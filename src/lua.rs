@@ -257,55 +257,55 @@ impl Builder {
 
 fn install_builders(state: &mut State) -> dellingr::Result<()> {
     state.push_rust_fn(builder_fixture)?;
-    state.set_global("fixture");
+    state.set_global("fixture")?;
     state.push_rust_fn(builder_account)?;
-    state.set_global("account");
+    state.set_global("account")?;
     state.push_rust_fn(builder_oauth)?;
-    state.set_global("oauth");
+    state.set_global("oauth")?;
     state.push_rust_fn(builder_caldav)?;
-    state.set_global("caldav");
+    state.set_global("caldav")?;
     state.push_rust_fn(builder_announce)?;
-    state.set_global("announce");
+    state.set_global("announce")?;
     state.push_rust_fn(builder_mailbox)?;
-    state.set_global("mailbox");
+    state.set_global("mailbox")?;
     state.push_rust_fn(builder_email)?;
-    state.set_global("email");
+    state.set_global("email")?;
     state.push_rust_fn(builder_bulk_emails)?;
-    state.set_global("bulk_emails");
+    state.set_global("bulk_emails")?;
     state.push_rust_fn(builder_bulk_threads)?;
-    state.set_global("bulk_threads");
+    state.set_global("bulk_threads")?;
     state.push_rust_fn(builder_bulk_mailboxes)?;
-    state.set_global("bulk_mailboxes");
+    state.set_global("bulk_mailboxes")?;
     state.push_rust_fn(builder_on)?;
-    state.set_global("on");
+    state.set_global("on")?;
     state.push_rust_fn(builder_change)?;
-    state.set_global("change");
+    state.set_global("change")?;
     state.push_rust_fn(builder_contact_folder)?;
-    state.set_global("contact_folder");
+    state.set_global("contact_folder")?;
     state.push_rust_fn(builder_contact)?;
-    state.set_global("contact");
+    state.set_global("contact")?;
     state.push_rust_fn(builder_contact_group)?;
-    state.set_global("contact_group");
+    state.set_global("contact_group")?;
     state.push_rust_fn(builder_other_contact)?;
-    state.set_global("other_contact");
+    state.set_global("other_contact")?;
     state.push_rust_fn(builder_directory_person)?;
-    state.set_global("directory_person");
+    state.set_global("directory_person")?;
     state.push_rust_fn(builder_category)?;
-    state.set_global("category");
+    state.set_global("category")?;
     state.push_rust_fn(builder_group)?;
-    state.set_global("group");
+    state.set_global("group")?;
     state.push_rust_fn(builder_send_as)?;
-    state.set_global("send_as");
+    state.set_global("send_as")?;
     state.push_rust_fn(builder_acl)?;
-    state.set_global("acl");
+    state.set_global("acl")?;
     state.push_rust_fn(builder_discovery)?;
-    state.set_global("discovery");
+    state.set_global("discovery")?;
     state.push_rust_fn(builder_wait)?;
-    state.set_global("wait");
+    state.set_global("wait")?;
     state.push_rust_fn(builder_mock_done)?;
-    state.set_global("mock_done");
+    state.set_global("mock_done")?;
     state.push_rust_fn(builder_mock_fail)?;
-    state.set_global("mock_fail");
+    state.set_global("mock_fail")?;
     Ok(())
 }
 
@@ -776,7 +776,7 @@ fn read_webfinger_links(
         LuaType::Nil => Ok(Vec::new()),
         LuaType::Table => {
             let arr = state.get_top() as isize;
-            let len = state.table_len(arr);
+            let len = state.raw_len(arr)?;
             let mut out = Vec::with_capacity(len);
             for i in 1..=len {
                 state.push_number(i as f64)?;
@@ -844,7 +844,7 @@ fn read_contact_email_array_opt_present(
         LuaType::Table => {
             // Read inline (matching the body of read_contact_email_array_opt).
             let arr = state.get_top() as isize;
-            let len = state.table_len(arr);
+            let len = state.raw_len(arr)?;
             let mut out = Vec::with_capacity(len);
             for i in 1..=len {
                 state.push_number(i as f64)?;
@@ -894,7 +894,7 @@ fn read_contact_phone_array_opt(
         LuaType::Nil => Ok(Vec::new()),
         LuaType::Table => {
             let arr = state.get_top() as isize;
-            let len = state.table_len(arr);
+            let len = state.raw_len(arr)?;
             let mut out = Vec::with_capacity(len);
             for i in 1..=len {
                 state.push_number(i as f64)?;
@@ -960,7 +960,7 @@ fn read_contact_email_array_opt(
         LuaType::Nil => Ok(Vec::new()),
         LuaType::Table => {
             let arr = state.get_top() as isize;
-            let len = state.table_len(arr);
+            let len = state.raw_len(arr)?;
             let mut out = Vec::with_capacity(len);
             for i in 1..=len {
                 state.push_number(i as f64)?;
@@ -1367,7 +1367,7 @@ fn read_attachment_array_at_top(
     key: &str,
 ) -> dellingr::Result<Vec<RawAttachment>> {
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     let mut out = Vec::with_capacity(len);
     for i in 1..=len {
         state.push_number(i as f64)?;
@@ -1533,7 +1533,7 @@ fn read_group_create(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
         }
     }
     let arr = state.get_top() as isize;
-    for i in 1..=state.table_len(arr) {
+    for i in 1..=state.raw_len(arr)? {
         state.push_number(i as f64)?;
         state.get_table_raw(arr)?;
         if state.typ(-1) != LuaType::Table {
@@ -1582,7 +1582,7 @@ fn read_group_update(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
         }
     }
     let arr = state.get_top() as isize;
-    for i in 1..=state.table_len(arr) {
+    for i in 1..=state.raw_len(arr)? {
         state.push_number(i as f64)?;
         state.get_table_raw(arr)?;
         if state.typ(-1) != LuaType::Table {
@@ -1648,7 +1648,7 @@ fn read_contact_folder_create(
         }
     }
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     for i in 1..=len {
         state.push_number(i as f64)?;
         state.get_table_raw(arr)?;
@@ -1693,7 +1693,7 @@ fn read_contact_folder_update(
         }
     }
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     for i in 1..=len {
         state.push_number(i as f64)?;
         state.get_table_raw(arr)?;
@@ -1740,7 +1740,7 @@ fn read_contact_create(
         }
     }
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     for i in 1..=len {
         state.push_number(i as f64)?;
         state.get_table_raw(arr)?;
@@ -1789,7 +1789,7 @@ fn read_contact_update(
         }
     }
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     for i in 1..=len {
         state.push_number(i as f64)?;
         state.get_table_raw(arr)?;
@@ -1852,7 +1852,7 @@ fn read_email_create(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
         }
     }
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     let mut entries: Vec<RawEmail> = Vec::with_capacity(len);
     for i in 1..=len {
         state.push_number(i as f64)?;
@@ -1960,7 +1960,7 @@ fn read_email_update(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
         }
     }
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     for i in 1..=len {
         state.push_number(i as f64)?;
         state.get_table_raw(arr)?;
@@ -2005,7 +2005,7 @@ fn read_email_reaction(
         }
     }
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     for i in 1..=len {
         state.push_number(i as f64)?;
         state.get_table_raw(arr)?;
@@ -2046,7 +2046,7 @@ fn read_email_move(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> dell
         }
     }
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     for i in 1..=len {
         state.push_number(i as f64)?;
         state.get_table_raw(arr)?;
@@ -2085,7 +2085,7 @@ fn read_acl_grant(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> delli
         }
     }
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     for i in 1..=len {
         state.push_number(i as f64)?;
         state.get_table_raw(arr)?;
@@ -2127,7 +2127,7 @@ fn read_acl_revoke(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> dell
         }
     }
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     for i in 1..=len {
         state.push_number(i as f64)?;
         state.get_table_raw(arr)?;
@@ -2202,7 +2202,7 @@ fn read_mailbox_create(
         }
     }
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     let mut raws: Vec<RawMailbox> = Vec::with_capacity(len);
     for i in 1..=len {
         state.push_number(i as f64)?;
@@ -2256,7 +2256,7 @@ fn read_mailbox_update(
         }
     }
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     for i in 1..=len {
         state.push_number(i as f64)?;
         state.get_table_raw(arr)?;
@@ -2300,7 +2300,7 @@ fn read_event_create(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
         }
     }
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     for i in 1..=len {
         state.push_number(i as f64)?;
         state.get_table_raw(arr)?;
@@ -2358,7 +2358,7 @@ fn read_event_update(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
         }
     }
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     for i in 1..=len {
         state.push_number(i as f64)?;
         state.get_table_raw(arr)?;
@@ -2580,7 +2580,7 @@ fn read_string_array_opt_present(
 #[allow(clippy::cast_possible_wrap)]
 fn read_string_array_at_top(state: &mut State, key: &str) -> dellingr::Result<Vec<String>> {
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     let mut out = Vec::with_capacity(len);
     for i in 1..=len {
         state.push_number(i as f64)?;
@@ -2630,7 +2630,7 @@ fn read_address_array_opt(
 #[allow(clippy::cast_possible_wrap)]
 fn read_address_array_at_top(state: &mut State, key: &str) -> dellingr::Result<Vec<RawAddress>> {
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     let mut out = Vec::with_capacity(len);
     for i in 1..=len {
         state.push_number(i as f64)?;
@@ -2697,7 +2697,7 @@ fn read_event_attendee_array_at_top(
     key: &str,
 ) -> dellingr::Result<Vec<RawEventAttendee>> {
     let arr = state.get_top() as isize;
-    let len = state.table_len(arr);
+    let len = state.raw_len(arr)?;
     let mut out = Vec::with_capacity(len);
     for i in 1..=len {
         state.push_number(i as f64)?;

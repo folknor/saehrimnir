@@ -2,3 +2,6 @@ project = "saehrimnir"
 
 [test]
 debug = true
+
+[bin]
+debug = false
