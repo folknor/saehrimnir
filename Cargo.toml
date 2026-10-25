@@ -10,7 +10,7 @@ version = "0.0.0"
 edition = "2024"
 description = "Deterministic mock JMAP server for testing ratatoskr's sync code."
 license = "Apache-2.0 OR MIT"
-rust-version = "1.97"
+rust-version = "1.99"
 
 [[bin]]
 name = "saehrimnir"
@@ -24,12 +24,12 @@ serde_json = "1"
 toml = "1.1.2"
 jiff = { version = "0.2.35", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-dellingr = "0.5.0"
+dellingr = "0.6.0"
 rand = "0.10"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rcgen = { version = "0.14.8", default-features = false, features = ["pem", "ring"] }
-mail-parser = "0.11.3"
+mail-parser = "1.0.0"
 # SHA-256 for the fixture identity digest. Already in the tree as a
 # rustls transitive; declaring it directly costs no extra compilation.
 ring = "0.17"

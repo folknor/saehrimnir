@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use jiff::{SignedDuration, Timestamp};
-use dellingr::{Anchor, ArgCount, LuaType, RetCount, State, error::ErrorKind};
+use dellingr::{Anchor, ArgCount, LuaType, Program, RetCount, RustFunc, State, error::ErrorKind};
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
 
@@ -103,8 +103,8 @@ pub fn load_source_with_dispatcher_and_dir(
     state.set_user_data(LuaExtras::default());
     install_builders(&mut state).map_err(|e| format!("install builders for {chunk_name}: {e}"))?;
 
-    state
-        .load_string_named(source, Some(chunk_name.to_string()))
+    Program::compile(source, Some(chunk_name.as_bytes()))
+        .and_then(|program| state.load(&program))
         .map_err(|e| format!("parse {chunk_name}: {e}"))?;
     state
         .call(ArgCount::Fixed(0), RetCount::Fixed(0))
@@ -256,56 +256,38 @@ impl Builder {
 // ── Builder registration ────────────────────────────────────────────
 
 fn install_builders(state: &mut State) -> dellingr::Result<()> {
-    state.push_rust_fn(builder_fixture)?;
-    state.set_global("fixture")?;
-    state.push_rust_fn(builder_account)?;
-    state.set_global("account")?;
-    state.push_rust_fn(builder_oauth)?;
-    state.set_global("oauth")?;
-    state.push_rust_fn(builder_caldav)?;
-    state.set_global("caldav")?;
-    state.push_rust_fn(builder_announce)?;
-    state.set_global("announce")?;
-    state.push_rust_fn(builder_mailbox)?;
-    state.set_global("mailbox")?;
-    state.push_rust_fn(builder_email)?;
-    state.set_global("email")?;
-    state.push_rust_fn(builder_bulk_emails)?;
-    state.set_global("bulk_emails")?;
-    state.push_rust_fn(builder_bulk_threads)?;
-    state.set_global("bulk_threads")?;
-    state.push_rust_fn(builder_bulk_mailboxes)?;
-    state.set_global("bulk_mailboxes")?;
-    state.push_rust_fn(builder_on)?;
-    state.set_global("on")?;
-    state.push_rust_fn(builder_change)?;
-    state.set_global("change")?;
-    state.push_rust_fn(builder_contact_folder)?;
-    state.set_global("contact_folder")?;
-    state.push_rust_fn(builder_contact)?;
-    state.set_global("contact")?;
-    state.push_rust_fn(builder_contact_group)?;
-    state.set_global("contact_group")?;
-    state.push_rust_fn(builder_other_contact)?;
-    state.set_global("other_contact")?;
-    state.push_rust_fn(builder_directory_person)?;
-    state.set_global("directory_person")?;
-    state.push_rust_fn(builder_category)?;
-    state.set_global("category")?;
-    state.push_rust_fn(builder_group)?;
-    state.set_global("group")?;
-    state.push_rust_fn(builder_send_as)?;
-    state.set_global("send_as")?;
-    state.push_rust_fn(builder_acl)?;
-    state.set_global("acl")?;
-    state.push_rust_fn(builder_discovery)?;
-    state.set_global("discovery")?;
-    state.push_rust_fn(builder_wait)?;
-    state.set_global("wait")?;
-    state.push_rust_fn(builder_mock_done)?;
-    state.set_global("mock_done")?;
-    state.push_rust_fn(builder_mock_fail)?;
-    state.set_global("mock_fail")?;
+    const BUILDERS: &[(&str, RustFunc)] = &[
+        ("fixture", builder_fixture),
+        ("account", builder_account),
+        ("oauth", builder_oauth),
+        ("caldav", builder_caldav),
+        ("announce", builder_announce),
+        ("mailbox", builder_mailbox),
+        ("email", builder_email),
+        ("bulk_emails", builder_bulk_emails),
+        ("bulk_threads", builder_bulk_threads),
+        ("bulk_mailboxes", builder_bulk_mailboxes),
+        ("on", builder_on),
+        ("change", builder_change),
+        ("contact_folder", builder_contact_folder),
+        ("contact", builder_contact),
+        ("contact_group", builder_contact_group),
+        ("other_contact", builder_other_contact),
+        ("directory_person", builder_directory_person),
+        ("category", builder_category),
+        ("group", builder_group),
+        ("send_as", builder_send_as),
+        ("acl", builder_acl),
+        ("discovery", builder_discovery),
+        ("wait", builder_wait),
+        ("mock_done", builder_mock_done),
+        ("mock_fail", builder_mock_fail),
+    ];
+    for &(name, func) in BUILDERS {
+        let handle = state.add_rust_fn(func)?;
+        state.push_rust_fn(handle)?;
+        state.set_global(name)?;
+    }
     Ok(())
 }
 
@@ -1711,7 +1693,7 @@ fn read_contact_folder_update(
         state.pop(1)?;
         let op = crate::fixture::contact_folder_update_op(id, display_name, parent_folder_id)
             .map_err(|e| {
-                state.error(ErrorKind::InternalError(format!(
+                state.error(host_error(format!(
                     "contact_folder_update entry {i}: {e}"
                 )))
             })?;
@@ -1825,7 +1807,7 @@ fn read_contact_update(
             notes,
         };
         let op = crate::fixture::contact_update_op(id, fields).map_err(|e| {
-            state.error(ErrorKind::InternalError(format!(
+            state.error(host_error(format!(
                 "contact_update entry {i}: {e}"
             )))
         })?;
@@ -1974,7 +1956,7 @@ fn read_email_update(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
         let mailbox_ids = read_string_array_opt_present(state, entry_idx, "mailbox_ids")?;
         state.pop(1)?;
         let op = crate::fixture::email_update_op(id, keywords, mailbox_ids).map_err(|e| {
-            state.error(ErrorKind::InternalError(format!(
+            state.error(host_error(format!(
                 "email_update entry {i}: {e}"
             )))
         })?;
@@ -2021,7 +2003,7 @@ fn read_email_reaction(
         state.pop(1)?;
         let op = crate::fixture::email_reaction_op(id, reaction_type, reaction_count, clear)
             .map_err(|e| {
-                state.error(ErrorKind::InternalError(format!(
+                state.error(host_error(format!(
                     "email_reaction entry {i}: {e}"
                 )))
             })?;
@@ -2059,7 +2041,7 @@ fn read_email_move(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> dell
         let mailbox_ids = read_string_array(state, entry_idx, "mailbox_ids")?;
         state.pop(1)?;
         let op = crate::fixture::email_move_op(id, mailbox_ids).map_err(|e| {
-            state.error(ErrorKind::InternalError(format!(
+            state.error(host_error(format!(
                 "email_move entry {i}: {e}"
             )))
         })?;
@@ -2101,7 +2083,7 @@ fn read_acl_grant(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> delli
         };
         state.pop(1)?;
         let op = crate::fixture::acl_grant_op(raw).map_err(|e| {
-            state.error(ErrorKind::InternalError(format!(
+            state.error(host_error(format!(
                 "acl_grant entry {i}: {e}"
             )))
         })?;
@@ -2142,7 +2124,7 @@ fn read_acl_revoke(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> dell
         };
         state.pop(1)?;
         let op = crate::fixture::acl_revoke_op(raw).map_err(|e| {
-            state.error(ErrorKind::InternalError(format!(
+            state.error(host_error(format!(
                 "acl_revoke entry {i}: {e}"
             )))
         })?;
@@ -2228,7 +2210,7 @@ fn read_mailbox_create(
     for raw in raws {
         let mb_id = raw.id.clone();
         let op = crate::fixture::mailbox_create_op(raw).map_err(|e| {
-            state.error(ErrorKind::InternalError(format!(
+            state.error(host_error(format!(
                 "mailbox_create {mb_id:?}: {e}"
             )))
         })?;
@@ -2275,7 +2257,7 @@ fn read_mailbox_update(
         let op =
             crate::fixture::mailbox_update_op(id, name, parent_id, sort_order, role, is_subscribed)
                 .map_err(|e| {
-                    state.error(ErrorKind::InternalError(format!(
+                    state.error(host_error(format!(
                         "mailbox_update entry {i}: {e}"
                     )))
                 })?;
@@ -2333,7 +2315,7 @@ fn read_event_create(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
         };
         state.pop(1)?;
         let op = crate::fixture::event_create_op(raw).map_err(|e| {
-            state.error(ErrorKind::InternalError(format!(
+            state.error(host_error(format!(
                 "event_create entry {i} {e}"
             )))
         })?;
@@ -2376,7 +2358,7 @@ fn read_event_update(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
         state.pop(1)?;
         let op = crate::fixture::event_update_op(id, subject, start, end, location, body_text)
             .map_err(|e| {
-                state.error(ErrorKind::InternalError(format!(
+                state.error(host_error(format!(
                     "event_update entry {i}: {e}"
                 )))
             })?;
@@ -2435,12 +2417,18 @@ fn builder_mut(state: &mut State) -> dellingr::Result<&mut Builder> {
 }
 
 fn extras_mut(state: &mut State) -> dellingr::Result<&mut LuaExtras> {
-    let missing = state.error(ErrorKind::InternalError("extras user_data missing".into()));
+    let missing = state.error(host_error("extras user_data missing"));
     state.user_data_mut::<LuaExtras>().ok_or(missing)
 }
 
 fn fail<T>(state: &State, msg: impl Into<String>) -> dellingr::Result<T> {
-    Err(state.error(ErrorKind::InternalError(msg.into())))
+    Err(state.error(host_error(msg)))
+}
+
+/// Builder / validation failures are host errors in dellingr's
+/// taxonomy; `InternalError` is reserved for dellingr's own bugs.
+fn host_error(msg: impl Into<String>) -> ErrorKind {
+    ErrorKind::HostError(msg.into().into())
 }
 
 /// Push the value at `t[key]` to the stack top; returns its `LuaType`.
@@ -2822,17 +2810,18 @@ impl Dispatcher {
     {
         let mut inner = self.inner.lock().expect("dispatcher mutex poisoned");
         let key = (protocol.to_string(), command.to_string());
-        let anchor = match inner.handlers.get(&key).copied() {
-            Some(a) => a,
-            None => return Override::None,
-        };
+        if !inner.handlers.contains_key(&key) {
+            return Override::None;
+        }
         let call_index = {
-            let entry = inner.call_counts.entry(key).or_insert(0);
+            let entry = inner.call_counts.entry(key.clone()).or_insert(0);
             *entry += 1;
             *entry
         };
+        let inner = &mut *inner;
+        let anchor = &inner.handlers[&key];
         let result = run_dispatch(&mut inner.state, anchor, call_index, build_req);
-        DispatcherInner::drain_exit(&mut inner);
+        DispatcherInner::drain_exit(inner);
         result
     }
 
@@ -2887,7 +2876,7 @@ impl DispatcherInner {
     }
 }
 
-fn run_dispatch<F>(state: &mut State, anchor: Anchor, call_index: u64, build_req: F) -> Override
+fn run_dispatch<F>(state: &mut State, anchor: &Anchor, call_index: u64, build_req: F) -> Override
 where
     F: FnOnce(&mut State) -> dellingr::Result<()>,
 {

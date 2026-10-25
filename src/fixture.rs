@@ -3040,13 +3040,9 @@ pub fn parse_rfc822_email(raw: &[u8]) -> ParsedRfc822 {
     let Some(msg) = parser.parse(raw) else {
         return ParsedRfc822::default();
     };
-    let address_of = |addr: &mail_parser::Addr| Address {
-        name: addr.name.as_ref().map(std::string::ToString::to_string),
-        email: addr
-            .address
-            .as_ref()
-            .map(std::string::ToString::to_string)
-            .unwrap_or_default(),
+    let address_of = |addr: mail_parser::Mailbox| Address {
+        name: addr.name().map(str::to_string),
+        email: addr.address().map(str::to_string).unwrap_or_default(),
     };
     let from = msg.from().and_then(|a| a.first()).map(address_of);
     let to = msg

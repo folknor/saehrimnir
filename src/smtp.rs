@@ -81,9 +81,9 @@ pub struct ParsedSubmission {
     /// assert arbitrary outgoing headers - e.g. the MDN
     /// `Disposition-Notification-To` bifrost's raw-MDN send emits -
     /// without the projection having to enumerate a fixed allowlist.
-    /// Values are the decoded header text (RFC 2047 unfolded by
-    /// `mail-parser`); duplicate header names appear once per
-    /// occurrence.
+    /// Names keep their on-the-wire spelling; values are the raw
+    /// bytes after the colon, trimmed but NOT RFC 2047-decoded or
+    /// unfolded. Duplicate header names appear once per occurrence.
     pub headers: Vec<(String, String)>,
 }
 
@@ -105,26 +105,31 @@ impl Submission {
     /// otherwise the parser is lenient enough that anything `lettre`
     /// might emit will round-trip.
     pub fn parse_mime(&self) -> Option<ParsedSubmission> {
-        use mail_parser::MimeHeaders;
         let parser = mail_parser::MessageParser::default();
         let msg = parser.parse(&self.data)?;
         let subject = msg.subject().map(str::to_string);
-        // Project every top-level header (name, decoded value) in
+        // Project every top-level header (name, raw value) in
         // document order so a gate can assert arbitrary outgoing
         // headers (e.g. `Disposition-Notification-To`) without the
         // projection enumerating a fixed allowlist.
         let headers = msg
-            .headers_raw()
-            .map(|(name, value)| (name.to_string(), value.trim().to_string()))
+            .headers()
+            .iter()
+            .map(|h| {
+                (
+                    h.raw_name().to_string(),
+                    String::from_utf8_lossy(h.raw_value()).trim().to_string(),
+                )
+            })
             .collect::<Vec<_>>();
         let mut text_bodies = Vec::new();
-        for i in 0..msg.text_body_count() {
+        for i in 0..msg.text_body().len() {
             if let Some(t) = msg.body_text(i) {
                 text_bodies.push(t.into_owned());
             }
         }
         let mut html_bodies = Vec::new();
-        for i in 0..msg.html_body_count() {
+        for i in 0..msg.html_body().len() {
             if let Some(h) = msg.body_html(i) {
                 html_bodies.push(h.into_owned());
             }
@@ -134,8 +139,8 @@ impl Submission {
             let content_type = match a.content_type() {
                 Some(ct) => format!(
                     "{}/{}",
-                    ct.c_type,
-                    ct.c_subtype.as_deref().unwrap_or("octet-stream")
+                    ct.ctype(),
+                    ct.subtype().unwrap_or("octet-stream")
                 ),
                 None => "application/octet-stream".to_string(),
             };
@@ -151,7 +156,7 @@ impl Submission {
             attachments.push(ParsedAttachment {
                 filename: a.attachment_name().map(str::to_string),
                 content_type,
-                data: a.contents().to_vec(),
+                data: a.decoded().into_owned(),
                 content_id,
             });
         }
