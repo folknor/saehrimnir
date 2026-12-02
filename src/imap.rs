@@ -961,10 +961,15 @@ impl Conn {
 
     /// `GETACL <mailbox>` (RFC 4314). Lists every identifier and its
     /// rights on the mailbox: the owning account (always
-    /// [`OWNER_RIGHTS`]) plus each declared `[[acl]]` grant. The
-    /// authenticated account must itself hold rights on the mailbox to
-    /// read the ACL (v0 treats any held right as sufficient - real
-    /// servers gate on the `a` administer right).
+    /// [`OWNER_RIGHTS`]) plus each declared `[[acl]]` grant.
+    ///
+    /// Reading an ACL needs the administer right `a` (RFC 4314 section
+    /// 4), so an owner always may and a grantee only when its grant
+    /// carries `a`. A grantee without `l` gets the same bare NO as an
+    /// unknown name: RFC 4314 section 6 forbids GETACL revealing a
+    /// mailbox the caller cannot LIST. One with `l` but not `a` already
+    /// sees the mailbox, so it is told why (`NO [NOPERM]`). Rights are
+    /// read live, in the same guard as the ACL itself.
     async fn cmd_getacl(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
         if !self.is_authenticated() {
             return self
@@ -976,16 +981,20 @@ impl Conn {
                 .write_line(&format!("{tag} BAD GETACL expects \"mailbox\""))
                 .await;
         };
-        let Some(resolved) = self.resolve_mailbox(&name) else {
-            return self
-                .write_line(&format!("{tag} NO GETACL unknown or inaccessible mailbox"))
-                .await;
-        };
         // Owner identifier first (full rights), then each grant in
         // declared order. Read from owned data so the guard drops
         // before the write.
-        let pairs: Vec<(String, String)> = {
+        let listing: Result<(String, Vec<(String, String)>), String> = (|| {
             let fix = self.fix_read();
+            let resolved = resolve_mailbox_in(&fix, &self.account_id, &name)
+                .filter(|r| holds(&r.rights, "l"))
+                .ok_or_else(|| "NO GETACL unknown or inaccessible mailbox".to_string())?;
+            if !holds(&resolved.rights, "a") {
+                return Err(format!(
+                    "NO [NOPERM] GETACL requires the administer right (requires \"a\", holds {:?})",
+                    resolved.rights
+                ));
+            }
             let owner_name = fix
                 .account(&resolved.account_id)
                 .map(|a| a.name.clone())
@@ -998,14 +1007,18 @@ impl Conn {
                     .unwrap_or_else(|| g.identifier.clone());
                 pairs.push((ident, g.rights.clone()));
             }
-            pairs
+            Ok((resolved.path, pairs))
+        })();
+        let (path, pairs) = match listing {
+            Ok(l) => l,
+            Err(tail) => return self.write_line(&format!("{tag} {tail}")).await,
         };
         let rendered: String = pairs
             .iter()
             .map(|(id, rights)| format!("{id} {rights}"))
             .collect::<Vec<_>>()
             .join(" ");
-        self.write_line(&format!("* ACL \"{}\" {rendered}", resolved.path))
+        self.write_line(&format!("* ACL \"{path}\" {rendered}"))
             .await?;
         self.write_line(&format!("{tag} OK GETACL completed")).await
     }
@@ -2125,8 +2138,15 @@ impl Conn {
     /// via `mailbox_ids[]`, "copy" is a set-insert; the source
     /// mailbox keeps the email and its UID). Returns `NO TRYCREATE`
     /// when the target name does not resolve to a fixture mailbox.
-    /// COPYUID is omitted in v0 - ratatoskr's copy code accepts a
-    /// bare OK.
+    ///
+    /// The tagged OK carries `[COPYUID ...]` (RFC 4315 section 3) for
+    /// the messages that gained a slot in the target. A message already
+    /// a member of the target - a COPY into the selected mailbox
+    /// included - is a no-op here: one email holds at most one UID slot
+    /// per mailbox, so the model cannot make the distinct second
+    /// message real IMAP would, and no UID was assigned to report. It is
+    /// left out of the COPYUID pairs rather than reported at the UID it
+    /// already had, which would name the original as its own copy.
     async fn cmd_uid_copy(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
         if !matches!(self.state, State::Selected) {
             return self
@@ -2161,11 +2181,12 @@ impl Conn {
         let acct = self.effective_account().to_string();
         // `Err` carries the whole tagged-response tail.
         let stale: bool;
-        let outcome: Result<(), String> = {
+        // `Ok` carries the COPYUID code (possibly empty).
+        let outcome: Result<String, String> = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
             stale = self.selection_is_stale(&fix);
             let target = if stale {
-                Ok(String::new())
+                Err(String::new())
             } else {
                 copy_move_target(
                     &fix,
@@ -2178,13 +2199,17 @@ impl Conn {
                 )
             };
             match target {
-                _ if stale => Ok(()),
+                _ if stale => Ok(String::new()),
                 Err(tail) => Err(tail),
-                Ok(target_id) => {
+                Ok(target) => {
+                    let target_id = target.fixture_id;
+                    let dst_uidvalidity = fix.imap_uidvalidity(&target_id);
+                    // Ascending by source uid, so the pairs line up.
                     let matched = matched_messages(&fix, &acct, &selected_id, &set);
+                    let mut pairs: Vec<(u32, u32)> = Vec::new();
                     let _ = fix.mutate(|f| {
                         let mut diff = crate::fixture::MutationDiff::default();
-                        for (_, _, email_id) in matched {
+                        for (_, uid, email_id) in matched {
                             let Some(idx) = f.emails.iter().position(|e| e.id == email_id) else {
                                 continue;
                             };
@@ -2194,12 +2219,13 @@ impl Conn {
                                 diff.email_updated.push(email.id.clone());
                                 // Allocate a fresh UID in the
                                 // target mailbox; never reused.
-                                f.assign_uid(&target_id, email_id.clone());
+                                let dst = f.assign_uid(&target_id, email_id.clone());
+                                pairs.push((uid, dst));
                             }
                         }
                         diff
                     });
-                    Ok(())
+                    Ok(copyuid_code(dst_uidvalidity, &pairs, &target.rights))
                 }
             }
         };
@@ -2207,8 +2233,8 @@ impl Conn {
             return self.bye_stale_selection().await;
         }
         match outcome {
-            Ok(()) => {
-                self.write_line(&format!("{tag} OK UID COPY completed"))
+            Ok(code) => {
+                self.write_line(&format!("{tag} OK {code}UID COPY completed"))
                     .await
             }
             Err(tail) => self.write_line(&format!("{tag} {tail}")).await,
@@ -2273,6 +2299,7 @@ impl Conn {
         let mut expunged_seqs: Vec<u32> = Vec::new();
         // COPYUID names the DESTINATION's UIDVALIDITY (RFC 4315 3).
         let mut dst_uidvalidity: u32 = 1;
+        let mut target_rights = String::new();
 
         let acct = self.effective_account().to_string();
         // `Err` carries the whole tagged-response tail.
@@ -2281,7 +2308,7 @@ impl Conn {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
             stale = self.selection_is_stale(&fix);
             let target = if stale {
-                Ok(String::new())
+                Err(String::new())
             } else {
                 copy_move_target(
                     &fix,
@@ -2298,8 +2325,10 @@ impl Conn {
                 Err(tail) => Err(tail),
                 // Moving into the already-selected mailbox changes no
                 // slots; accept it as a no-op rather than erroring.
-                Ok(target_id) if target_id == selected_id => Ok(()),
-                Ok(target_id) => {
+                Ok(target) if target.fixture_id == selected_id => Ok(()),
+                Ok(target) => {
+                    let target_id = target.fixture_id;
+                    target_rights = target.rights;
                     dst_uidvalidity = fix.imap_uidvalidity(&target_id);
                     // `(seq, uid, id)` from the shared live view, already
                     // ascending by uid, so the COPYUID source / dest
@@ -2367,27 +2396,12 @@ impl Conn {
         }
 
         // Tagged OK carries COPYUID (RFC 6851 Section 4.3) with the
-        // destination incarnation's UIDVALIDITY. Omit COPYUID when
-        // nothing moved.
-        if src_uids.is_empty() {
-            self.write_line(&format!("{tag} OK UID MOVE completed"))
-                .await
-        } else {
-            let src = src_uids
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let dst = dst_uids
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            self.write_line(&format!(
-                "{tag} OK [COPYUID {dst_uidvalidity} {src} {dst}] UID MOVE completed"
-            ))
+        // destination incarnation's UIDVALIDITY; none when nothing
+        // moved or the target is not selectable by the viewer.
+        let pairs: Vec<(u32, u32)> = src_uids.into_iter().zip(dst_uids).collect();
+        let code = copyuid_code(dst_uidvalidity, &pairs, &target_rights);
+        self.write_line(&format!("{tag} OK {code}UID MOVE completed"))
             .await
-        }
     }
 
     /// `UID EXPUNGE <set>` - per RFC 4315. Removes every matched
@@ -2866,7 +2880,7 @@ fn copy_move_target(
     target_name: &str,
     verb: &str,
     move_gate: Option<&MoveGate<'_>>,
-) -> Result<String, String> {
+) -> Result<ResolvedMailbox, String> {
     let Some(target) = resolve_mailbox_in(fix, viewer, target_name) else {
         if shared_mailbox_path_exists(fix, viewer, target_name) {
             return Err(format!(
@@ -2894,7 +2908,33 @@ fn copy_move_target(
     if target.account_id != selection_owner {
         return Err(cross_account_refusal(verb));
     }
-    Ok(target.fixture_id)
+    Ok(target)
+}
+
+/// The `[COPYUID ...] ` response code (with its trailing space) a
+/// successful `UID COPY` / `UID MOVE` puts before its tagged text, or
+/// the empty string when there is none to send. `pairs` are
+/// `(source uid, destination uid)` in ascending source order; RFC 4315
+/// section 3 lists them positionally. None is sent when no message
+/// gained a destination UID, nor when the viewer's `target_rights` lack
+/// `r`: RFC 4315 section 3 (and RFC 9051 section 6.4.7, as a MUST NOT)
+/// withholds COPYUID from a client that could not SELECT the target.
+fn copyuid_code(uidvalidity: u32, pairs: &[(u32, u32)], target_rights: &str) -> String {
+    if pairs.is_empty() || !holds(target_rights, "r") {
+        return String::new();
+    }
+    let join = |f: fn(&(u32, u32)) -> u32| {
+        pairs
+            .iter()
+            .map(|p| f(p).to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "[COPYUID {uidvalidity} {} {}] ",
+        join(|p| p.0),
+        join(|p| p.1)
+    )
 }
 
 /// Tagged-response tail refusing a COPY / MOVE whose source selection
@@ -3342,14 +3382,22 @@ fn parse_uid_set(s: &str) -> Option<UidSet> {
         if part.is_empty() {
             return None;
         }
-        if let Some((lo, hi)) = part.split_once(':') {
-            let lo: u32 = lo.parse().ok()?;
-            let hi = if hi == "*" {
-                None
-            } else {
-                Some(hi.parse().ok()?)
+        if let Some((a, b)) = part.split_once(':') {
+            // RFC 3501 section 9 (seq-range): `4:2` is `2:4`, and `*`
+            // may stand on either side (`*:4` is `4:*`).
+            let end = |s: &str| -> Option<Option<u32>> {
+                if s == "*" {
+                    Some(None)
+                } else {
+                    s.parse().ok().map(Some)
+                }
             };
-            items.push(UidSetItem::Range(lo, hi));
+            let item = match (end(a)?, end(b)?) {
+                (Some(x), Some(y)) => UidSetItem::Range(x.min(y), Some(x.max(y))),
+                (Some(x), None) | (None, Some(x)) => UidSetItem::Range(x, None),
+                (None, None) => return None,
+            };
+            items.push(item);
         } else {
             items.push(UidSetItem::Single(part.parse().ok()?));
         }

@@ -929,7 +929,10 @@ mailbox (`Fixture::imap_advertises_other_namespace`: any static
 grantee's shared mailboxes as `#user/<owner>/<path>` (a bare
 `LIST "" "*"` stays personal-only); `MYRIGHTS` / `GETACL` report
 rights (owner holds `lrswipkxtea` implicitly, grants default
-`lr`). `SELECT #user/<owner>/<path>` records the owner on the
+`lr`; reading the ACL through GETACL needs the administer right `a`,
+so a grantee without it is refused). `UID COPY` / `UID MOVE` answer
+`OK [COPYUID ...]` for the UIDs they assign, withheld when the target
+lacks `r`. `SELECT #user/<owner>/<path>` records the owner on the
 connection's `Selection` (`owner`), and every selected-mailbox read
 (`UID FETCH` / `UID SEARCH` / `IDLE`) scopes through
 `effective_account()` so a shared SELECT reads the owner's

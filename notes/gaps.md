@@ -114,15 +114,19 @@ gated on our own advertisement - ENVELOPE breaks it regardless.
 
 | Item | bifrost evidence | sæhrimnir status | Effort |
 |---|---|---|---|
-| `UIDPLUS` / `COPYUID` on `UID COPY` (and `UID MOVE`) | bifrost parses `COPYUID`/`APPENDUID` response codes (`account/error.rs:922-923`); mutate path needs the new UID after copy/move | OMITTED in v0 (explicit comment, `src/imap.rs:944`); `UIDPLUS` not in `CAPABILITIES` | M - advertise `UIDPLUS`, emit `[COPYUID <uidvalidity> <src> <dst>]` on COPY/MOVE |
 | `SELECT (QRESYNC ...)` + `VANISHED` responses | `factory.rs:349` ENABLEs QRESYNC; `changes.rs` does QRESYNC SELECT and reads `VANISHED` for delta | MISSING (no `VANISHED` emit). bifrost **degrades to CONDSTORE** on QRESYNC SELECT failure (`changes.rs:268`), so soft - BUT the CONDSTORE fallback still needs MODSEQ FETCH (above) to work | M - either implement VANISHED, or rely on CONDSTORE fallback once MODSEQ lands |
 
-**OPEN: the `UIDPLUS` / `COPYUID` row above is stale, and its residue is
-COPY.** `UIDPLUS` and `MOVE` are in `CAPABILITIES`, and `UID MOVE`
-answers `OK [COPYUID ...]`. `UID COPY` still omits `COPYUID` (a code
-comment at `cmd_uid_copy` calls it a v0 omission), although RFC 4315
-has a UIDPLUS server send it on COPY into a mailbox with persistent
-UIDs, which every mock mailbox has. Rewrite the row to that residue.
+**OPEN: `UID MOVE` sends `COPYUID` in the tagged OK, after the
+expunge report.** RFC 6851 section 4.3 advises, and RFC 9051 requires,
+an untagged `* OK [COPYUID ...]` before the `EXPUNGE` / `VANISHED`
+lines. bifrost expects the untagged form but also parses the tagged
+one, so nothing breaks today; changing it is a contract change to
+`reference/ratatoskr-imap-surface.md`.
+
+**OPEN: a bare `*` in a UID set is `BAD`.** `parse_uid_set` accepts
+`*` only as a range end (`n:*`, `*:n`); a lone `*` (the highest UID)
+does not parse, so `UID FETCH *` replies `BAD`. Serving it needs the
+set to know the mailbox's highest live UID when matching.
 
 ### Intentional omissions confirmed safe
 `APPEND`, plain `MOVE`, `NOTIFY`, and `COMPRESS` return `BAD` and

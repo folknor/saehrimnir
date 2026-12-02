@@ -646,7 +646,12 @@ async fn uid_copy_makes_email_visible_in_target_mailbox() {
         e UID FETCH 1:* (UID)\r\n\
         f LOGOUT\r\n";
     let out = run_with_imap_small(script).await;
-    assert!(out.contains("c OK UID COPY completed"));
+    // COPYUID (RFC 4315): Archive's UIDVALIDITY, source UID 1, the
+    // UID the copy was assigned in Archive.
+    assert!(
+        out.contains("c OK [COPYUID 1 1 1] UID COPY completed\r\n"),
+        "{out}"
+    );
     // Archive's first SELECT now reports EXISTS 1 (was 0); FETCH
     // returns the copied email.
     assert!(out.contains("d OK [READ-WRITE] SELECT completed"));
@@ -837,7 +842,10 @@ async fn uid_copy_then_source_expunge_keeps_target_uid_stable() {
         h STATUS \"Archive\" (UIDNEXT)\r\n\
         i LOGOUT\r\n";
     let out = run_with_imap_small(script).await;
-    assert!(out.contains("c OK UID COPY completed"));
+    assert!(
+        out.contains("c OK [COPYUID 1 1 1] UID COPY completed\r\n"),
+        "{out}"
+    );
     assert!(out.contains("e OK UID EXPUNGE completed"));
 
     // Archive sees the copied email at UID 1 (its first allocation
@@ -1456,7 +1464,8 @@ async fn myrights_and_getacl_report_shared_grants() {
         a2 MYRIGHTS \"INBOX\"\r\n\
         a3 MYRIGHTS \"#user/bob@example.com/INBOX\"\r\n\
         a4 GETACL \"#user/bob@example.com/INBOX\"\r\n\
-        a5 LOGOUT\r\n";
+        a5 GETACL \"INBOX\"\r\n\
+        a6 LOGOUT\r\n";
     let out = run_with_fixture_path("fixtures/imap-shared.toml", script).await;
 
     assert!(
@@ -1467,11 +1476,68 @@ async fn myrights_and_getacl_report_shared_grants() {
         out.contains("* MYRIGHTS \"#user/bob@example.com/INBOX\" lr\r\n"),
         "shared rights: {out}"
     );
+    // An `lr` grantee sees the mailbox but may not read its ACL: that
+    // needs the administer right `a` (RFC 4314 section 4).
+    assert!(!out.contains("* ACL \"#user/"), "grantee acl: {out}");
+    assert!(
+        out.contains("a4 NO [NOPERM] GETACL requires the administer right"),
+        "grantee acl refusal: {out}"
+    );
+    // The owner holds `a` on its own mailbox.
+    assert!(
+        out.contains("* ACL \"INBOX\" alice@example.com lrswipkxtea\r\na5 OK GETACL completed"),
+        "owner acl: {out}"
+    );
+}
+
+/// GETACL with a grant carrying `a` lists the owner and every grant;
+/// a grant with `a` but no `l` is concealed like an unknown mailbox
+/// (RFC 4314 section 6: GETACL must not reveal what LIST would not).
+#[tokio::test]
+async fn getacl_needs_administer_and_hides_unlistable_mailboxes() {
+    async fn run(rights: &str) -> String {
+        let mut fix = fixture::load(std::path::Path::new("fixtures/imap-shared.toml")).unwrap();
+        fix.acls[0].rights = rights.to_string();
+        let fix = saehrimnir::shared::handle(fix);
+        let (server, mut client) = tokio::io::duplex(32 * 1024);
+        let (_tx, rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let mut rx = rx;
+            imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
+        });
+        client
+            .write_all(
+                b"a1 LOGIN \"alice\" \"pw\"\r\n\
+                  a2 GETACL \"#user/bob@example.com/INBOX\"\r\n\
+                  a3 GETACL \"#user/bob@example.com/Nope\"\r\n\
+                  a4 LOGOUT\r\n",
+            )
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).await.unwrap();
+        task.await.unwrap().unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    let out = run("lra").await;
     assert!(
         out.contains(
-            "* ACL \"#user/bob@example.com/INBOX\" bob@example.com lrswipkxtea alice@example.com lr\r\n"
+            "* ACL \"#user/bob@example.com/INBOX\" bob@example.com lrswipkxtea alice@example.com lra\r\na2 OK GETACL completed"
         ),
-        "acl listing: {out}"
+        "administer grant: {out}"
+    );
+    assert!(
+        out.contains("a3 NO GETACL unknown or inaccessible mailbox"),
+        "unknown: {out}"
+    );
+
+    let out = run("ra").await;
+    assert!(!out.contains("* ACL"), "unlistable: {out}");
+    assert!(
+        out.contains("a2 NO GETACL unknown or inaccessible mailbox"),
+        "unlistable answers like unknown: {out}"
     );
 }
 
@@ -1561,10 +1627,10 @@ async fn shared_folder_rights_distinguish_readonly_from_writable() {
         out.contains("* MYRIGHTS \"#user/bob@example.com/Projects\" lrswipkxte\r\n"),
         "writable rights: {out}"
     );
+    // Writable is still short of `a`, so the ACL itself stays the
+    // owner's to read.
     assert!(
-        out.contains(
-            "* ACL \"#user/bob@example.com/Projects\" bob@example.com lrswipkxtea alice@example.com lrswipkxte\r\n"
-        ),
+        out.contains("a4 NO [NOPERM] GETACL requires the administer right"),
         "acl listing: {out}"
     );
 
@@ -1719,6 +1785,82 @@ async fn shared_selection_copy_into_own_mailbox_is_refused() {
     );
 }
 
+/// COPYUID on `UID COPY` names only the UIDs the copy assigned. A
+/// message already in the target (a re-copy, or a copy into the
+/// selected mailbox) gains no slot - one email holds at most one UID per
+/// mailbox - so it is left out of the pairs, and a COPY that assigned
+/// nothing is a bare OK. A target the viewer may insert into but not
+/// SELECT (no `r`) gets no COPYUID at all (RFC 4315 section 3). A
+/// reversed range (`2:1`) is the same set as `1:2` (RFC 3501 section 9).
+#[tokio::test]
+async fn uid_copy_copyuid_names_only_assigned_uids() {
+    let script = b"\
+        a1 LOGIN \"alice\" \"pw\"\r\n\
+        a2 SELECT \"#user/bob@example.com/Projects\"\r\n\
+        a3 UID COPY 1 \"#user/bob@example.com/Projects\"\r\n\
+        a4 UID COPY 1 \"#user/bob@example.com/Archive\"\r\n\
+        a5 SELECT \"#user/bob@example.com/INBOX\"\r\n\
+        a6 UID COPY 1:* \"#user/bob@example.com/Projects\"\r\n\
+        a7 UID COPY 1 \"#user/bob@example.com/Projects\"\r\n\
+        a8 LOGOUT\r\n";
+    let mut fix = fixture::load(std::path::Path::new("fixtures/imap-shared-copy.toml")).unwrap();
+    // Archive: insert without read.
+    fix.acls[2].rights = "li".to_string();
+    let fix = saehrimnir::shared::handle(fix);
+    let (server, mut client) = tokio::io::duplex(32 * 1024);
+    let (_tx, rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut rx = rx;
+        imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
+    });
+    client.write_all(script).await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut buf = Vec::new();
+    client.read_to_end(&mut buf).await.unwrap();
+    task.await.unwrap().unwrap();
+    let out = String::from_utf8(buf).unwrap();
+
+    assert!(
+        out.contains("a3 OK UID COPY completed\r\n"),
+        "self-copy: {out}"
+    );
+    assert!(
+        out.contains("a4 OK UID COPY completed\r\n"),
+        "no r on target: {out}"
+    );
+    assert!(
+        out.contains("a6 OK [COPYUID 1 1 2] UID COPY completed\r\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("a7 OK UID COPY completed\r\n"),
+        "re-copy: {out}"
+    );
+}
+
+/// A reversed UID range names the same messages as its ascending form.
+#[tokio::test]
+async fn reversed_uid_range_matches_like_ascending() {
+    let script = b"\
+        a LOGIN \"u\" \"p\"\r\n\
+        b SELECT \"INBOX\"\r\n\
+        c UID FETCH 2:1 (UID)\r\n\
+        d UID FETCH 1:2 (UID)\r\n\
+        e UID FETCH *:2 (UID)\r\n\
+        f UID FETCH 2:* (UID)\r\n\
+        g LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+    let strip = |s: &str| s.split_once("\r\n").map_or("", |(_, r)| r).to_string();
+    let c = strip(window(&out, "b", "c"));
+    let d = strip(window(&out, "c", "d"));
+    let e = strip(window(&out, "d", "e"));
+    let f = strip(window(&out, "e", "f"));
+    assert!(c.contains(" FETCH (UID 1)"), "{out}");
+    assert_eq!(c, d, "{out}");
+    assert!(e.contains(" FETCH (UID 2)"), "{out}");
+    assert_eq!(e, f, "{out}");
+}
+
 /// COPY's `i` right is judged on the DESTINATION (RFC 4314 section 4),
 /// so a read-only (`lr`) shared source copies into a same-owner
 /// insert-only (`lri`) shared target, addressed by its `#user/` name.
@@ -1734,9 +1876,12 @@ async fn shared_copy_from_read_only_source_into_same_owner_target() {
         a7 UID FETCH 1:* (UID)\r\n\
         a8 LOGOUT\r\n";
     let out = run_with_fixture_path("fixtures/imap-shared-copy.toml", script).await;
-    assert!(out.contains("a3 OK UID COPY completed"), "{out}");
     assert!(
-        out.contains("a4 OK UID COPY completed"),
+        out.contains("a3 OK [COPYUID 1 1 1] UID COPY completed\r\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("a4 OK [COPYUID 1 1 2] UID COPY completed\r\n"),
         "case-insensitive name: {out}"
     );
     assert!(out.contains("a5 OK"), "{out}");
@@ -2155,7 +2300,10 @@ async fn examine_refuses_every_write_but_copy() {
             "{tag}: {out}"
         );
     }
-    assert!(out.contains("A008 OK UID COPY completed\r\n"), "{out}");
+    assert!(
+        out.contains("A008 OK [COPYUID 1 1 1] UID COPY completed\r\n"),
+        "{out}"
+    );
     assert!(
         out.contains("* STATUS \"Archive\" (MESSAGES 1)\r\n"),
         "the copy landed in the (empty) Archive: {out}"

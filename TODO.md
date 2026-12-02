@@ -106,11 +106,6 @@ Defects surfaced while landing earlier slices, none in their scope:
   another account than the selection's owner is refused because a
   fixture `Email` belongs to one account; serving it needs COPY to
   mint a new target-owned email (fresh id, copied bytes and keywords).
-- **IMAP GETACL answers for any grant.** RFC 4314 gates reading an ACL
-  on the administer right `a` (or `l` + any of the ACL rights); the
-  mock returns the full ACL to any grantee. No fixture grants `a`, so
-  gating it would need a fixture that does before a test can see the
-  allowed case.
 - **IMAP COPY keeps every flag regardless of target rights.** RFC 4314
   has COPY drop the flags the caller may not set on the destination;
   the fixture models a copy as a mailbox-membership add on one

@@ -503,10 +503,24 @@ delta on the same fixture.
   email and its UID; the copy appears in the target with that
   mailbox's local sequence numbering. Unknown target -> `NO
   [TRYCREATE]`; shared (`#user/...`) targets and the rights checks
-  are under "Shared folders". COPYUID is omitted in v0.
+  are under "Shared folders". The tagged OK carries
+  `[COPYUID <target uidvalidity> <src uids> <dst uids>]` (RFC 4315)
+  pairing, in ascending source-UID order, each message that gained a
+  slot in the target. A message already in the target - a re-copy, or
+  a copy into the selected mailbox itself - is a no-op: the model
+  cannot make the distinct second message real IMAP would, so no UID
+  was assigned and it is left out of the pairs (never reported at the
+  UID it already had). A COPY that assigned nothing is a bare
+  `OK UID COPY completed`.
 - `UID MOVE` into a mailbox the message already belongs to keeps the
   UID it holds there (and `COPYUID` names it) rather than minting a
   second slot, so an email is never two messages of one mailbox.
+- Neither COPY nor MOVE sends `COPYUID` when the viewer lacks `r` on
+  the target (RFC 4315 section 3; RFC 9051 section 6.4.7 makes it a
+  MUST NOT): a client that could not SELECT the target is not told
+  its UIDs.
+- A sequence set's ranges may be written either way round (`4:2` is
+  `2:4`, `*:4` is `4:*`, RFC 3501 section 9) on every UID command.
 - `UID EXPUNGE <set>` removes every matched email that carries
   `\Deleted` *from the current mailbox*. If the email no longer
   belongs to any mailbox after the operation, the email is
@@ -568,7 +582,13 @@ rights = "lr"                  # RFC 4314 rights; default "lr"
   holds no grant.
 - `GETACL <mailbox>` -> `* ACL <mailbox> <owner> lrswipkxtea
   <grantee> <rights> ...` (owner first, always full rights, then each
-  grant in declared order).
+  grant in declared order). Reading an ACL needs the administer right
+  `a` (RFC 4314 section 4): an owner always holds it, a grantee only
+  when its grant carries it. A grantee with `l` but not `a` gets
+  `NO [NOPERM] GETACL requires the administer right ...`; one without
+  `l` gets the same bare `NO GETACL unknown or inaccessible mailbox`
+  as an unknown name, since RFC 4314 section 6 forbids GETACL
+  revealing a mailbox LIST would not. Rights are read live.
 - `SELECT #user/<owner>/<path>` + `UID FETCH` / `UID SEARCH` /
   `IDLE` read the owner's messages while the connection stays
   authenticated as the borrowing account (per-selection account
