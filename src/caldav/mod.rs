@@ -440,9 +440,9 @@ fn propfind_principal(fixture: &crate::fixture::Fixture, user: &str, body: &str)
             xml::escape(&fixture.primary_account().name),
         ));
     }
-    // RFC 6638 scheduling discovery. `calendar-user-address-set` is the
-    // principal's own address (a `mailto:` of the account's email, which
-    // is `account.name` by the fixture convention); `schedule-outbox-URL`
+    // RFC 6638 scheduling discovery gates the client RSVP capability.
+    // `calendar-user-address-set` is the principal's own address (a
+    // `mailto:` of `account.name` by the fixture convention). `schedule-outbox-URL`
     // points at the collection bifrost POSTs the iTIP REPLY to during an
     // RSVP.
     //

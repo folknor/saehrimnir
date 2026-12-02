@@ -961,6 +961,11 @@ Things that WILL break calendar sync if wrong:
   is `invalidProperties` naming `recurrenceRules`, since the stored
   RRULE `UNTIL` has no fraction and dropping it would make the series
   endless.
+- `CalendarEvent/set` accepts durations in weeks, days, hours,
+  minutes, and seconds. Years and calendar months are rejected with
+  `invalidProperties`. Seconds may have a nonzero fraction of up to
+  nine digits with no trailing zero. Timed events retain fractional
+  starts and durations on reads and when a patch moves the start.
 
 ## Headers, transport, status codes
 

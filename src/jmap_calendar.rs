@@ -1093,11 +1093,11 @@ fn apply_event_patch(
                 }
             });
         let old_span = event.end.duration_since(event.start);
-        let secs = old_span.as_secs().max(0);
+        let secs = old_span.as_secs();
         let default_duration = if event.is_all_day {
             format!("P{}D", (secs / 86400).max(1))
         } else {
-            format_duration_iso8601(secs)
+            format_duration_iso8601(old_span)
         };
         let duration_str = obj
             .get("duration")
@@ -1111,14 +1111,6 @@ fn apply_event_patch(
                     &["start", "duration"],
                 )
             })?;
-        // A timed event whose patch names no `duration` keeps its exact
-        // span: the ISO string above is whole seconds, and a stored
-        // client fraction would otherwise be floored away.
-        let end = if !event.is_all_day && !obj.contains_key("duration") && !old_span.is_negative() {
-            start.checked_add(old_span).unwrap_or(end)
-        } else {
-            end
-        };
         event.start = start;
         event.end = end;
     }
@@ -1218,23 +1210,27 @@ fn format_jscalendar_times(start: Timestamp, end: Timestamp, is_all_day: bool) -
         let days = (end.duration_since(start).as_secs() / 86400).max(1);
         (start_str, format!("P{days}D"))
     } else {
-        let start_str = start.strftime("%Y-%m-%dT%H:%M:%S").to_string();
-        let secs = end.duration_since(start).as_secs().max(0);
-        (start_str, format_duration_iso8601(secs))
+        let start_str = crate::timeutil::civil_utc(start).to_string();
+        (
+            start_str,
+            format_duration_iso8601(end.duration_since(start)),
+        )
     }
 }
 
-fn format_duration_iso8601(mut secs: i64) -> String {
-    if secs <= 0 {
+fn format_duration_iso8601(duration: jiff::SignedDuration) -> String {
+    if duration <= jiff::SignedDuration::ZERO {
         return "PT0S".into();
     }
+    let mut secs = duration.as_secs();
+    let nanos = duration.subsec_nanos();
     let mut out = String::from("P");
     let days = secs / 86400;
     if days > 0 {
         out.push_str(&format!("{days}D"));
         secs %= 86400;
     }
-    if secs > 0 {
+    if secs > 0 || nanos > 0 {
         out.push('T');
         let hours = secs / 3600;
         if hours > 0 {
@@ -1242,11 +1238,15 @@ fn format_duration_iso8601(mut secs: i64) -> String {
             secs %= 3600;
         }
         let minutes = secs / 60;
-        if minutes > 0 {
+        if minutes > 0 || (hours > 0 && (secs % 60 > 0 || nanos > 0)) {
             out.push_str(&format!("{minutes}M"));
             secs %= 60;
         }
-        if secs > 0 {
+        if nanos > 0 {
+            let fraction = format!("{nanos:09}");
+            let fraction = fraction.trim_end_matches('0');
+            out.push_str(&format!("{secs}.{fraction}S"));
+        } else if secs > 0 {
             out.push_str(&format!("{secs}S"));
         }
     }
@@ -1267,58 +1267,63 @@ fn parse_jscalendar_times(
         // refuses it. The fraction is kept.
         crate::timeutil::utc(crate::timeutil::parse_local_date_time(start).ok()?)?
     };
-    let secs = parse_iso8601_duration(duration);
-    Some((
-        start_dt,
-        start_dt
-            .checked_add(jiff::SignedDuration::from_secs(secs))
-            .ok()?,
-    ))
+    let duration = parse_iso8601_duration(duration)?;
+    Some((start_dt, start_dt.checked_add(duration).ok()?))
 }
 
-fn parse_iso8601_duration(s: &str) -> i64 {
-    let mut total: i64 = 0;
-    let mut in_time = false;
-    let mut buf = String::new();
-    for ch in s.chars() {
-        match ch {
-            'P' => {}
-            'T' => in_time = true,
-            'W' => {
-                if let Ok(n) = buf.parse::<i64>() {
-                    total += n * 7 * 86400;
-                }
-                buf.clear();
-            }
-            'D' => {
-                if let Ok(n) = buf.parse::<i64>() {
-                    total += n * 86400;
-                }
-                buf.clear();
-            }
-            'H' if in_time => {
-                if let Ok(n) = buf.parse::<i64>() {
-                    total += n * 3600;
-                }
-                buf.clear();
-            }
-            'M' if in_time => {
-                if let Ok(n) = buf.parse::<i64>() {
-                    total += n * 60;
-                }
-                buf.clear();
-            }
-            'S' if in_time => {
-                if let Ok(n) = buf.parse::<i64>() {
-                    total += n;
-                }
-                buf.clear();
-            }
-            c if c.is_ascii_digit() => buf.push(c),
-            _ => {}
-        }
+fn parse_iso8601_duration(s: &str) -> Option<jiff::SignedDuration> {
+    let components = s.strip_prefix('P')?;
+    let (date, time) = match components.split_once('T') {
+        Some((date, time)) if !time.is_empty() => (date, time),
+        Some(_) => return None,
+        None if !components.is_empty() => (components, ""),
+        None => return None,
+    };
+    // JSCalendar has weeks and days, but no years or calendar months.
+    let (weeks, date) = duration_component(date, 'W')?;
+    let (days, date) = duration_component(date, 'D')?;
+    if !date.is_empty() {
+        return None;
     }
-    total
+    let (hours, time) = duration_component(time, 'H')?;
+    let (minutes, time) = duration_component(time, 'M')?;
+    let (seconds, nanos) = if time.is_empty() {
+        (0, 0)
+    } else {
+        let seconds = time.strip_suffix('S')?;
+        if let Some((whole, fraction)) = seconds.split_once('.') {
+            if fraction.len() > 9 || fraction.ends_with('0') {
+                return None;
+            }
+            let nanos = i32::try_from(duration_digits(fraction)?).ok()?
+                * 10_i32.pow(9 - u32::try_from(fraction.len()).ok()?);
+            (duration_digits(whole)?, nanos)
+        } else {
+            (duration_digits(seconds)?, 0)
+        }
+    };
+    let total = weeks
+        .checked_mul(604800)?
+        .checked_add(days.checked_mul(86400)?)?
+        .checked_add(hours.checked_mul(3600)?)?
+        .checked_add(minutes.checked_mul(60)?)?
+        .checked_add(seconds)?;
+    Some(jiff::SignedDuration::new(total, nanos))
+}
+
+fn duration_component(s: &str, suffix: char) -> Option<(i64, &str)> {
+    match s.split_once(suffix) {
+        Some((digits, rest)) => Some((duration_digits(digits)?, rest)),
+        None => Some((0, s)),
+    }
+}
+
+fn duration_digits(s: &str) -> Option<i64> {
+    if s.bytes().all(|byte| byte.is_ascii_digit()) {
+        s.parse().ok()
+    } else {
+        None
+    }
 }
 
 // ── Shared helpers ──────────────────────────────────────────────────
@@ -1358,13 +1363,64 @@ mod tests {
 
     #[test]
     fn iso8601_duration_round_trips() {
-        assert_eq!(parse_iso8601_duration("PT1H"), 3600);
-        assert_eq!(parse_iso8601_duration("PT1H30M"), 5400);
-        assert_eq!(parse_iso8601_duration("P1D"), 86400);
-        assert_eq!(parse_iso8601_duration("P1DT2H"), 93600);
-        assert_eq!(format_duration_iso8601(3600), "PT1H");
-        assert_eq!(format_duration_iso8601(5400), "PT1H30M");
-        assert_eq!(format_duration_iso8601(86400), "P1D");
+        assert_eq!(
+            parse_iso8601_duration("PT1H"),
+            Some(jiff::SignedDuration::from_secs(3600))
+        );
+        assert_eq!(
+            parse_iso8601_duration("PT1H30M"),
+            Some(jiff::SignedDuration::from_secs(5400))
+        );
+        assert_eq!(
+            parse_iso8601_duration("P1D"),
+            Some(jiff::SignedDuration::from_secs(86400))
+        );
+        assert_eq!(
+            parse_iso8601_duration("P1DT2H"),
+            Some(jiff::SignedDuration::from_secs(93600))
+        );
+        assert_eq!(
+            format_duration_iso8601(jiff::SignedDuration::from_secs(3600)),
+            "PT1H"
+        );
+        assert_eq!(
+            format_duration_iso8601(jiff::SignedDuration::from_secs(5400)),
+            "PT1H30M"
+        );
+        assert_eq!(
+            format_duration_iso8601(jiff::SignedDuration::from_secs(86400)),
+            "P1D"
+        );
+    }
+
+    #[test]
+    fn jscalendar_duration_preserves_fractions_and_rejects_bad_components() {
+        for duration in ["PT1.5S", "PT0.25S", "P1DT1H0M0.000000001S"] {
+            let start = "2026-01-15T09:00:00.75";
+            let (begin, end) = parse_jscalendar_times(start, duration, false).unwrap();
+            assert_eq!(
+                format_jscalendar_times(begin, end, false),
+                (start.into(), duration.into())
+            );
+        }
+        for invalid in [
+            "P1Y2M3D",
+            "P1M",
+            "P1Y",
+            "PT",
+            "PT1.S",
+            "PT1.50S",
+            "PT0.0000000001S",
+            "PT1M2H",
+            "PT1S2S",
+            "PT9223372036854775807H",
+        ] {
+            assert!(parse_iso8601_duration(invalid).is_none(), "{invalid}");
+        }
+        assert_eq!(
+            parse_iso8601_duration("PT1.5S"),
+            Some(jiff::SignedDuration::new(1, 500_000_000))
+        );
     }
 
     #[test]

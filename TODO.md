@@ -167,13 +167,6 @@ Google Calendar). Only items that need work end up here.
   it. JSCalendar permits arbitrary participant ids; key on a
   stable hash of email instead. Same shape as the `loc1`
   hardcode for locations (latent because we only ever emit one).
-- **[bugs] `parse_iso8601_duration` silently drops year and
-  month-`M` components.** `src/jmap_calendar.rs:691-734`. `'Y'`
-  and pre-`T` `'M'` fall into the catchall arm; `buf` keeps
-  growing across the next valid suffix. `"P1Y2M3D"` parses to
-  123 days. v0 fixtures don't author year/month durations, so
-  the failure is silent miscalculation rather than rejection.
-  Reject unknown suffixes once a fixture wants them.
 - **[bugs] gcal POST/PATCH/DELETE accept mutations regardless of
   `accessRole`.** `src/gcal/events.rs:269-405`. Hidden today
   because `serialize_calendar` hardcodes `accessRole: "owner"`
@@ -364,12 +357,14 @@ bidirectional sync (list + per-address GET + PATCH on
 ## CalDAV (future work)
 
 v0 surface is complete (see `AGENTS.md` "Status"). Recurrence
-read + write paths are landed across all four calendar protocols,
+read and write paths are implemented across the calendar protocols,
 and `MKCALENDAR` creates new calendar collections (records a
 `calendar_created` transition observable by Graph `/me/calendars`
-and JMAP `Calendar/changes`). Out of scope until a fixture forces
-it: PROPPATCH, ACLs, delegation, free-busy, scheduling (iTIP /
-iMIP), VALARM, attachments, per-event VTIMEZONE.
+and JMAP `Calendar/changes`). Beyond RFC 6638 RSVP discovery and outbox
+reply logging, the scheduling gaps are the inbox, schedule-response XML,
+and delivery to the organizer. Also out of scope until a fixture needs them are PROPPATCH,
+ACLs, delegation, free-busy, VALARM, attachments, and per-event
+VTIMEZONE.
 
 ## Lua dynamic surface
 
@@ -410,12 +405,6 @@ What's left:
   Closing it means storing the zone on those writes and teaching the
   Graph / gcal read projections (which emit UTC today) and the
   recurrence expander about it.
-- **JMAP `duration` parsing ignores fractional seconds.**
-  `jmap_calendar::parse_iso8601_duration` skips the `.`, so `PT1.5S`
-  reads as 15 seconds and `PT0.25S` as 25 (RFC 8984 1.4.6 allows the
-  fraction), and `format_duration_iso8601` only writes whole seconds.
-  A client event start keeps its fraction now, so the duration is the
-  remaining sub-second loss on `CalendarEvent/set`.
 
 ## Cosmetic and housekeeping
 

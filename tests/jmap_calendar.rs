@@ -943,6 +943,70 @@ async fn jmap_calendar_event_set_create_with_recurrence_rules_round_trips() {
 }
 
 #[tokio::test]
+async fn jmap_calendar_event_set_round_trips_fractional_duration_and_rejects_calendar_units() {
+    let r = recurrence_router();
+    let event = |duration| {
+        json!({
+            "calendarIds": { "cal-work": true },
+            "start": "2026-03-02T10:00:00.75",
+            "duration": duration
+        })
+    };
+    let response = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1",
+            "create": {
+                "valid": event("PT1.5S"),
+                "invalid": event("P1Y2M3D")
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        response[1]["notCreated"]["invalid"]["type"],
+        "invalidProperties"
+    );
+    let id = response[1]["created"]["valid"]["id"].as_str().unwrap();
+    let response = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1",
+            "update": { (id): { "duration": "P1M" } }
+        }),
+    )
+    .await;
+    assert_eq!(response[1]["notUpdated"][id]["type"], "invalidProperties");
+
+    let start = "2026-03-02T11:00:00.125";
+    let response = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1",
+            "update": { (id): { "start": start } }
+        }),
+    )
+    .await;
+    assert!(response[1]["updated"].as_object().unwrap().contains_key(id));
+
+    let response = jmap_call(
+        &r,
+        "CalendarEvent/get",
+        json!({
+            "accountId": "account-1",
+            "ids": [id]
+        }),
+    )
+    .await;
+    let event = &response[1]["list"][0];
+    assert_eq!(event["start"], start);
+    assert_eq!(event["duration"], "PT1.5S");
+}
+
+#[tokio::test]
 async fn jmap_calendar_event_set_update_clears_recurrence() {
     let r = recurrence_router();
     let body = json!({

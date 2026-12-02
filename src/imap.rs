@@ -1548,8 +1548,9 @@ impl Conn {
         }
     }
 
-    /// `IDLE` (RFC 2177). Valid only in the Selected state. Replies
-    /// `+ idling`, then parks: a wake from the shared push hub (driven
+    /// The server advertises `IDLE` (RFC 2177) and handles it in the
+    /// Selected state. It replies `+ idling`, then parks: a wake from
+    /// the shared push hub (driven
     /// by the test-admin state-mutation trigger, the same path that
     /// fires the JMAP WebSocket / Gmail Pub/Sub / Graph webhook
     /// surfaces) makes the connection recompute the selected mailbox's
@@ -2161,8 +2162,9 @@ impl Conn {
         }
     }
 
-    /// `UID MOVE <set> <mailbox>` - RFC 6851 Section 3. Moves every
-    /// matched message out of the selected mailbox into the target:
+    /// The MOVE capability enables `UID MOVE <set> <mailbox>` (RFC 6851
+    /// Section 3). It moves each matched message from the selected
+    /// mailbox into the target:
     /// it gains the target mailbox (with a fresh UID via
     /// `Fixture::assign_uid`) and loses the source mailbox (its source
     /// slot retired via `retire_uid`, never reused - RFC 3501 Section

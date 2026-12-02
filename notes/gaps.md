@@ -112,19 +112,10 @@ gated on our own advertisement - ENVELOPE breaks it regardless.
 | `UIDPLUS` / `COPYUID` on `UID COPY` (and `UID MOVE`) | bifrost parses `COPYUID`/`APPENDUID` response codes (`account/error.rs:922-923`); mutate path needs the new UID after copy/move | OMITTED in v0 (explicit comment, `src/imap.rs:944`); `UIDPLUS` not in `CAPABILITIES` | M - advertise `UIDPLUS`, emit `[COPYUID <uidvalidity> <src> <dst>]` on COPY/MOVE |
 | `SELECT (QRESYNC ...)` + `VANISHED` responses | `factory.rs:349` ENABLEs QRESYNC; `changes.rs` does QRESYNC SELECT and reads `VANISHED` for delta | MISSING (no `VANISHED` emit). bifrost **degrades to CONDSTORE** on QRESYNC SELECT failure (`changes.rs:268`), so soft - BUT the CONDSTORE fallback still needs MODSEQ FETCH (above) to work | M - either implement VANISHED, or rely on CONDSTORE fallback once MODSEQ lands |
 
-### P2
-`UID MOVE` (RFC 6851), `APPEND`, `IDLE`, `NOTIFY` - not on the default
-open/sync path; only flag if a fixture/flow drives them.
-
-Stale (2026-12-02): this row and "Intentional omissions" below still
-list `IDLE` (and `UID MOVE`) as unimplemented / `BAD` by design. `IDLE`
-is implemented (`src/imap.rs::cmd_idle`, see AGENTS.md "Push"), and so
-is `UID MOVE`. Both lines need rewording to what is actually missing.
-
 ### Intentional omissions confirmed safe
-Write paths beyond STORE/COPY/EXPUNGE, IDLE, NOTIFY return `BAD` by
-design and bifrost does not drive them on the open/sync path. SASL
-mechanism ladder order is irrelevant: the mock accepts any mechanism.
+`APPEND`, plain `MOVE`, `NOTIFY`, and `COMPRESS` return `BAD` and
+are outside bifrost's open/sync path. SASL mechanism ladder order is
+irrelevant because the mock accepts any mechanism.
 
 ---
 
@@ -299,19 +290,9 @@ the two pieces are coupled - ship them together or not at all.
 
 ### P2
 `calendar-query` text-match / prop-filter (we honour only `time-range`,
-return unfiltered for text queries -> `event_search` false positives);
-principal `calendar-user-address-set` + `schedule-outbox-URL`
-(best-effort, swallowed); RFC 6638 scheduling POST (intentional, never
-reached).
-
-Stale (2026-12-02): the line above calls the scheduling props
-best-effort and the outbox POST never reached, and TODO.md's CalDAV
-section lists "scheduling (iTIP / iMIP)" as out of scope. Both
-contradict AGENTS.md: bifrost now derives `event_rsvp` from
-`calendar-user-address-set` + `schedule-outbox-URL`, and the mock
-serves an RFC 6638 slice (outbox POST recorded, `[caldav] scheduling`
-switch). Reword both to the slice's actual boundary (no inbox, no
-schedule-response XML, no delivery).
+return unfiltered for text queries -> `event_search` false positives).
+Beyond RFC 6638 RSVP discovery and outbox reply logging, the scheduling
+gaps are the inbox, schedule-response XML, and delivery to the organizer.
 
 ### Confirmed safe
 PROPPATCH (never sent), ACLs, MKCALENDAR (we implement it; bifrost
