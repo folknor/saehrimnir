@@ -745,6 +745,52 @@ async fn list_messages_in_inbox() {
     );
 }
 
+/// `internetMessageHeaders` is the assembled header block: a raw-bytes
+/// email serves the headers it carries (the ones the canonical fields
+/// have no slot for), folds undone, while `internetMessageId` stays the
+/// canonical convenience field.
+#[tokio::test]
+async fn internet_message_headers_read_the_raw_header_block() {
+    let raw = "From: alice@example.com\r\n\
+               Message-ID: <raw@example.com>\r\n\
+               Authentication-Results: mx.example.com;\r\n dkim=pass\r\n\
+               List-Unsubscribe: <mailto:u@example.com>\r\n\
+               List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+               Disposition-Notification-To: alice@example.com\r\n\
+               \r\n\
+               body\r\n";
+    let scenario = format!(
+        r#"
+        fixture({{ name = "raw-headers" }})
+        account({{ id = "account-1", name = "alice@example.com" }})
+        mailbox({{ id = "mb-inbox", name = "Inbox", role = "inbox" }})
+        email({{
+            id = "e1",
+            mailbox_ids = {{"mb-inbox"}},
+            received_at = "2026-01-15T10:00:00Z",
+            message_id = {{"<canonical@example.com>"}},
+            body_text = "ignored",
+            body_raw_bytes = {raw:?},
+        }})
+        "#
+    );
+    let (status, v) =
+        get_json_with(router_with_lua_scenario(&scenario), "/v1.0/me/messages/e1").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["internetMessageHeaders"],
+        json!([
+            {"name": "From", "value": "alice@example.com"},
+            {"name": "Message-ID", "value": "<raw@example.com>"},
+            {"name": "Authentication-Results", "value": "mx.example.com; dkim=pass"},
+            {"name": "List-Unsubscribe", "value": "<mailto:u@example.com>"},
+            {"name": "List-Unsubscribe-Post", "value": "List-Unsubscribe=One-Click"},
+            {"name": "Disposition-Notification-To", "value": "alice@example.com"},
+        ])
+    );
+    assert_eq!(v["internetMessageId"], "<canonical@example.com>");
+}
+
 #[tokio::test]
 async fn list_messages_with_filter_after_drops_older_messages() {
     // Only email-002 received at 2026-01-15T11:00; email-001 at 10:00.
@@ -2825,6 +2871,66 @@ async fn graph_users_batch_subrequests_scope_by_account() {
     let r2 = by_id("2");
     assert_eq!(r2["status"], 404);
     assert_eq!(r2["body"]["error"]["code"], "ErrorItemNotFound");
+}
+
+/// Real Graph takes the object id or the userPrincipalName in
+/// `users/{user}`; every shape resolves through one resolver: the routed
+/// twins, `$batch` sub-request URLs, and a subscription resource.
+#[tokio::test]
+async fn graph_users_segment_accepts_the_account_name() {
+    let (status, v) = get_json_with(
+        multi_account_graph_router(),
+        "/v1.0/users/Secondary@Example.com/mailFolders",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["value"][0]["id"], "mbx-secondary-inbox");
+
+    let (status, v) = send_json(
+        &multi_account_graph_router(),
+        "POST",
+        "/v1.0/$batch",
+        Some(json!({"requests": [{ "id": "1", "method": "GET",
+            "url": "/users/secondary%40example.com/messages/email-secondary-001" }]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["responses"][0]["status"], 200, "{v}");
+    assert_eq!(v["responses"][0]["body"]["id"], "email-secondary-001");
+
+    let handle = saehrimnir::shared::handle(
+        fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap(),
+    );
+    let state = graph::AppState::for_test(handle);
+    let push = state.shared.push.clone();
+    let app = graph::router(state);
+    let (status, v) = send_json(
+        &app,
+        "POST",
+        "/v1.0/subscriptions",
+        Some(
+            json!({"resource": "users/secondary@example.com/mailFolders('inbox')/messages",
+               "changeType": "created", "notificationUrl": "http://127.0.0.1:1/hook"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    let subs = push.graph_subscriptions();
+    assert_eq!(subs[0]["account_id"], "account-secondary", "{subs:?}");
+
+    // An unknown user is a 404, not a subscription silently bound to
+    // the bearer's own account.
+    let (status, v) = send_json(
+        &app,
+        "POST",
+        "/v1.0/subscriptions",
+        Some(json!({"resource": "users/nobody@example.com/messages",
+               "changeType": "created", "notificationUrl": "http://127.0.0.1:1/hook"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["error"]["code"], "ResourceNotFound");
+    assert_eq!(push.graph_subscriptions().len(), 1);
 }
 
 #[tokio::test]

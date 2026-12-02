@@ -169,31 +169,20 @@ mail/calendar/contacts/categories delta, but the same single-message /
 `$value` / `$batch` / `calendarView` gaps apply on that prefix too.
 
 ### P2
-**OPEN: a container move is invisible to the container it left.**
-JMAP `CalendarEvent/set` and `ContactCard/set` can move an event / card
-to another calendar / address book (whole map or member paths). The
-move records only `event_updated` / `contact_updated`, and the
-per-container walkers (`Fixture::event_delta_since`,
-`Fixture::contact_delta_since`) filter created / updated ids by the
-record's CURRENT container and tombstones by `*_destroyed_parents`. So
-the destination's Graph `calendarView/delta` /
-`contactFolders/{id}/contacts/delta` reports the record, while the
-source's reports neither an update nor a `@removed` tombstone, and a
-consumer keeps a stale copy in the old container. Needs the old parent
-recorded on a move (a `*_moved_from` sidecar parallel to the id) and
-the per-container walk to emit a tombstone for an id that left. The
-account-wide walks (JMAP `/changes`, People) are unaffected.
-
-**OPEN: `internetMessageHeaders` never reads the raw header block.**
-`internet_message_headers` (`src/graph/mail.rs`) builds the array from
-the canonical `message_id` / `in_reply_to` / `references` fields only,
-even for an email carrying `raw_bytes`. The consumer looks headers such
-as `Authentication-Results`, `List-Unsubscribe`, `List-Unsubscribe-Post`
-and `Disposition-Notification-To` up in this array, so a fixture that
-stages them through raw bytes reaches JMAP `header:*`, IMAP `BODY[]`,
-Gmail raw and Graph `$value`, but never Graph JSON. Serving them means
-projecting the assembled header block (the bytes JMAP `header:*` reads)
-into the array.
+**OPEN: a change script can reissue a destroyed event or contact id.**
+The change-script `event_create` / `contact_create` ops
+(`src/test_admin.rs`) refuse only an id that is LIVE, so a script can
+destroy `ev-1` and later create a different `ev-1`. Every change-log
+walk assumes an id names one record lifetime: RFC 8620 dominance
+cancels or collapses the two lifetimes' entries into one, and the
+per-container walk (`ChangeLog::container_delta_since`) reads a moved
+record's starting calendar / folder off its first move in the window,
+which may belong to the earlier lifetime. Mailboxes have a
+never-reissue rule (`Fixture::mint_mailbox_id`); events and contacts
+need the same retired-id ledger, or the step applier should refuse a
+reuse.
+No fixture reuses an id today. JMAP, Graph, gcal, CalDAV and CardDAV
+creates mint fresh ids and are not affected.
 
 **DONE:** message writeback - `PATCH /me/messages/{id}` (`isRead` /
 `flag.flagStatus` / `categories` mapped to fixture keywords;

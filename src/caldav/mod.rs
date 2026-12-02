@@ -866,7 +866,11 @@ fn last_state_touching_calendar(fixture: &crate::fixture::Fixture, calendar_id: 
         if touches_live {
             return t.to_state.clone();
         }
-        if t.event_destroyed_parents.iter().any(|p| p == calendar_id) {
+        // An event leaving the calendar (destroyed, or moved to another
+        // calendar) changes this collection too.
+        if t.event_destroyed_parents.iter().any(|p| p == calendar_id)
+            || t.event_moved.iter().any(|m| m.from == calendar_id)
+        {
             return t.to_state.clone();
         }
     }

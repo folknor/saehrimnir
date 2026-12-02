@@ -147,9 +147,16 @@ there.
   resolution rides parallel vectors captured at retire time
   (`*_destroyed_accounts` for email / mailbox / calendar /
   contact_folder / category, `*_destroyed_parents` for event /
-  contact). RFC 8620 §5.2 dominance applies after the walk
+  contact). A cross-container move of an event / contact stays an
+  update and also records `event_moved` / `contact_moved`
+  (`ContainerMove { id, from }`), which only the per-calendar /
+  per-folder walk (`ChangeLog::container_delta_since`, behind Graph
+  delta, gcal sync tokens and the CalDAV / CardDAV CTags) reads, to
+  tombstone the record in the container it left. RFC 8620 §5.2
+  dominance applies after the walk
   (created+destroyed cancels, created+updated collapses, etc.).
-  Unknown / evicted `sinceState` returns `cannotCalculateChanges`.
+  Unknown / evicted `sinceState` returns `cannotCalculateChanges`;
+  the seed counts as evicted once the ring has dropped anything.
   Out-of-scope JMAP methods (`Email/copy`, etc.) still return
   `unknownMethod`. The send surface is implemented: the
   `Blob/upload` HTTP route (`POST /jmap/upload/{accountId}`,
@@ -344,9 +351,9 @@ there.
   to RFC 9610 AddressBook + RFC 9553 JSContact Card objects;
   mutations land via `Fixture::mutate` and append the same
   `contact_*` transitions Graph `contacts/delta` and the People
-  listener observe. `ContactCard/changes` unions
-  `contact_delta_since` across the account's folders since JMAP
-  carries no address-book filter on `/changes`.
+  listener observe. `ContactCard/changes` walks the account-wide
+  `contact_delta_since_any` since JMAP carries no address-book
+  filter on `/changes`.
 - `src/jmap_headers.rs` - `Email/get` custom header properties
   (RFC 8621 §4.1.3, `header:{name}[:as{Form}][:all]`): validates the
   ones `properties` names (form permitted per header, §4.1.2) and
@@ -777,9 +784,9 @@ in `src/jmap_contacts.rs`. Session advertises
 `isDefault` / `myRights` all-true), `ContactCard/get` (no-ids list +
 filtered + notFound), `ContactCard/query` (`inAddressBook` + `text`
 filters, `position` / `limit` / `calculateTotal` paging, id-sorted),
-`ContactCard/changes` (account-scoped union of
-`contact_delta_since` across the account's folders; JMAP carries no
-address-book filter on `/changes`), and `ContactCard/set` create /
+`ContactCard/changes` (the account-wide `contact_delta_since_any`
+walk; JMAP carries no address-book filter on `/changes`, and a union
+of the per-folder walks would report a moved card destroyed), and `ContactCard/set` create /
 update / destroy through `Fixture::mutate`. Each `Contact` projects
 to a JSContact Card - `@type` / `version` / `uid` / `kind`, `id`,
 `addressBookIds` (the contact's folder maps to its AddressBook),

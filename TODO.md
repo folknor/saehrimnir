@@ -106,13 +106,6 @@ Defects surfaced while landing earlier slices, none in their scope:
   another account than the selection's owner is refused because a
   fixture `Email` belongs to one account; serving it needs COPY to
   mint a new target-owned email (fresh id, copied bytes and keywords).
-- **Graph `/users/{segment}` can match one account by id and another
-  by name.** `src/graph/settings.rs` resolves the subscription
-  resource's segment with `a.id == segment || a.name == segment`,
-  first match. Names are now unique among names, but nothing stops one
-  account's id equalling another's name (ids may be email-shaped, as in
-  `fixtures/graph-reserved-ids.toml`). Either reject that overlap at
-  load or resolve ids before names.
 - **IMAP GETACL answers for any grant.** RFC 4314 gates reading an ACL
   on the administer right `a` (or `l` + any of the ACL rights); the
   mock returns the full ACL to any grantee. No fixture grants `a`, so

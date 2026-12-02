@@ -23,7 +23,7 @@ catchall 404).
 | Endpoint | Behaviour |
 |---|---|
 | `GET /v1.0/me` | Bearer-resolved account (`oauth::account_from_bearer`, fallback-to-primary), projected as a Graph user: `id`, `displayName`, `mail`, `userPrincipalName` (all derived from `account.name` since the fixture `Account` carries only id + email). `$select` is ignored (we always emit the full set). |
-| `GET /v1.0/users/{id}` | The named declared account; `me` aliases the primary; unknown id 404s `ResourceNotFound`. Same projection. |
+| `GET /v1.0/users/{id}` | The named declared account (id or name, see "Multi-account routing"); `me` aliases the primary; unknown user 404s `ResourceNotFound`. Same projection. |
 | `GET /v1.0/users` + `GET /v1.0/me/users` | GAL directory search (bifrost's `directory_search`, which addresses `/me/users`). Matches declared accounts by `startswith(displayName,'X') or startswith(mail,'X')` (case-insensitive); no filter lists all. Returns a `value` collection of bare user entities. |
 
 ## Calendar (`src/graph/calendar.rs`)
@@ -39,7 +39,7 @@ fixture.
 | `GET /v1.0/me/calendars/{id}` | `id` accepts the literal id or the alias `default` (resolves to the first calendar with `is_default = true`, then the first declared calendar). |
 | `GET /v1.0/me/calendars/{id}/events` | `$top` / `$skiptoken` paginate; default top is 50, max 256. `@odata.nextLink` is emitted while a window remains. |
 | `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=` | The non-delta time-range read bifrost's `events_in_range` drives. Filters the calendar's events to those overlapping `[startDateTime, endDateTime)` (coarse - bifrost re-checks client-side); absent bound is open on that side; a present bound that is not a strict RFC 3339 date-time is 400 `ErrorInvalidParameter`. An offsetless bound is UTC (Graph's rule for these params); the fraction is kept. `startDateTime` / `endDateTime` are non-`$` params; `$top` / `$skiptoken` paginate. |
-| `GET /v1.0/me/calendars/{id}/calendarView/delta` | First call (no `$deltatoken`) returns the full event list; follow-up calls walk `Fixture::change_log` between the supplied state and the current state, returning created/updated events as full bodies and destroyed events as Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`). `@odata.deltaLink` carries the post-mutation fixture state. Unknown / evicted token falls back to a fresh bootstrap. |
+| `GET /v1.0/me/calendars/{id}/calendarView/delta` | First call (no `$deltatoken`) returns the full event list; follow-up calls walk `Fixture::change_log` between the supplied state and the current state, returning created/updated events as full bodies and destroyed events as Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`). An event that was in this calendar at the token's state and has since moved to another calendar is a tombstone here too (and a full body in the calendar it went to); one that only passed through is in neither end's view and is not reported. `@odata.deltaLink` carries the post-mutation fixture state. Unknown / evicted token falls back to a fresh bootstrap. |
 | `GET /v1.0/me/events/{id}` | Single event. 404 if not declared. |
 | `POST /v1.0/me/calendars/{id}/events` | 201 with the freshly created event projected via `serialize_event`. Server id is `mock-event-N` (1-based, counted against current `fixture.events.len()`). Mutates the fixture under a write guard, bumps `Fixture::state`, records `event_created` in the change log. Logs `(graph, "POST /v1.0/me/calendars/{id}/events", { body })` to the request log. |
 | `PATCH /v1.0/me/events/{id}` | 200 with the post-patch event. Honours `subject`, `start`, `end`, `body.content`, `location.displayName`, `isAllDay`, `attendees`. Records `event_updated`. |
@@ -89,7 +89,7 @@ shape matches what ratatoskr's `GraphContact` /
 | `PATCH /v1.0/me/contacts/{id}` | Sparse update of `displayName` / `emailAddresses` (null clears, omitted untouched). 200 / 404. |
 | `DELETE /v1.0/me/contacts/{id}` | 204 / 404. Records `contact_destroyed`. |
 | `$filter=emailAddresses/any(a:a/address eq '...')` | Honoured on both contact-list endpoints (case-insensitive address match). Other filter shapes fall through to the full list. |
-| `GET /v1.0/me/contactFolders/{id}/contacts/delta` | First call (no `$deltatoken`) paginates the full contact dump for the folder, emitting `@odata.deltaLink` only on the final page. Follow-ups walk `Fixture::change_log` between the supplied state and the current state. Created/updated contacts project as full bodies; destroyed contacts emit Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`). `$deltatoken=latest` returns an empty page with a fresh deltaLink (no contact dump). Unknown / evicted token falls back to bootstrap (real Graph emits 410 Gone; ratatoskr handles that by retriggering full sync, so an immediate bootstrap is a coherent v0 stand-in). |
+| `GET /v1.0/me/contactFolders/{id}/contacts/delta` | First call (no `$deltatoken`) paginates the full contact dump for the folder, emitting `@odata.deltaLink` only on the final page. Follow-ups walk `Fixture::change_log` between the supplied state and the current state. Created/updated contacts project as full bodies; destroyed contacts emit Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`), as does a contact that has moved out of the folder since the token's state (the calendar delta's rule). `$deltatoken=latest` returns an empty page with a fresh deltaLink (no contact dump). Unknown / evicted token falls back to bootstrap (real Graph emits 410 Gone; ratatoskr handles that by retriggering full sync, so an immediate bootstrap is a coherent v0 stand-in). |
 | `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. bifrost syncs its synthetic default book (id `contacts`) through this, on every Graph account, so a fixture with no contact folders answers an empty page plus deltaLink rather than 404 (a 404 here terminates the consumer's sync stream at open). The static `delta` segment outranks `/me/contacts/{cid}`. |
 | `GET /v1.0/me/contactFolders/{id}/childFolders` | Folders whose wire parent (see the list row above) is `{id}` - so the default folder's children equal the top-level listing, `$top` / `$skiptoken` paged. bifrost's address-book discovery walks this for every folder `/contactFolders` lists, so a leaf answers an empty collection; an unknown `{id}` 404s `ErrorItemNotFound`. |
 
@@ -165,11 +165,18 @@ they intentionally do not create account delta-log entries or push fan-out.
 
 Graph mail surfaces both `/v1.0/me/...` and
 `/v1.0/users/{userId}/...` for the same handler set. `me`
-scopes to the primary account; a `userId` matching a declared
+scopes to the primary account; a `userId` naming a declared
 `[[account]]` scopes to that account; `me` is also accepted as
-the literal value of `{userId}`. An unknown `userId` returns
-HTTP 404 with the Graph `{"error": {"code":
-"ResourceNotFound"}}` envelope. Folder lookups (including
+the literal value of `{userId}`. As on real Graph, `{userId}` is
+the object id or the userPrincipalName: the account `id` (exact
+match) or, failing that, the account `name` (case-insensitive).
+The loader rejects an account id equal to another account's name,
+so the segment always names at most one account. The same resolver
+serves the routed twins, `$batch` sub-request URLs and a
+`users/{userId}/...` subscription resource. An unknown `userId`
+returns HTTP 404 with the Graph `{"error": {"code":
+"ResourceNotFound"}}` envelope (a subscription whose resource names
+an unknown user too, rather than binding to the bearer). Folder lookups (including
 well-known aliases like `inbox`, `drafts`) are scoped to the
 named account, so a `/v1.0/users/{secondary}/mailFolders/inbox`
 request resolves the secondary account's inbox - not the
@@ -524,9 +531,18 @@ Mapping from saehrimnir's fixture:
 - fixture `from`, `to`, `cc`, `bcc`, `reply_to` -> the recipient
   arrays in their natural shape.
 - fixture `received_at`, `sent_at` -> ISO 8601 strings.
-- fixture `message_id`, `in_reply_to`, `references` ->
-  `internetMessageHeaders` entries plus the standalone
-  `internetMessageId`.
+- `internetMessageHeaders` -> every field of the message's assembled
+  header block, in order, each value unfolded with its leading
+  whitespace dropped: the same block IMAP `BODY[HEADER]`, `$value` and
+  JMAP `header:*` read. For an ordinary email that block is rendered
+  from the canonical fields (`From`, `To`, `Date`, `Subject`,
+  `Message-ID`, `In-Reply-To`, `References`, `MIME-Version`,
+  `Content-Type`, ...); for a `body_raw_bytes` email it is the raw
+  block verbatim, which is how a fixture stages `Authentication-Results`
+  / `List-Unsubscribe` / `Disposition-Notification-To`.
+- fixture `message_id` -> the standalone `internetMessageId` (first
+  entry), canonical even for a raw-bytes email, like the other
+  convenience properties.
 - fixture `reaction_type`, `reaction_count` ->
   `singleValueExtendedProperties` entries (below).
 

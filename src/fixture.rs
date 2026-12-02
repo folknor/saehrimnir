@@ -402,11 +402,11 @@ pub struct MailboxIncarnations {
 /// changes from arbitrarily-old states.
 ///
 /// The seed state (the value of `Fixture::state` at load time) is
-/// recorded separately and is *never* evicted: it always sits one
-/// step before the first retained transition. A fresh
-/// `sinceState == seed` therefore always resolves to the full delta
-/// across every retained transition, regardless of how many later
-/// mutations have rolled in.
+/// recorded separately, since it is no transition's `to_state`. It
+/// resolves to the full delta only while it still sits one step before
+/// the first retained transition; once the ring has evicted anything,
+/// a walk from the seed would silently omit the evicted changes, so the
+/// seed becomes unknown like every other evicted state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ChangeLog {
     transitions: std::collections::VecDeque<Transition>,
@@ -459,6 +459,11 @@ pub struct Transition {
     /// doesn't surface tombstones for sibling calendars. Length
     /// must equal `event_destroyed`.
     pub event_destroyed_parents: Vec<String>,
+    /// Events this transition moved to another calendar, each with the
+    /// calendar it left. The id is also in `event_updated`. Lets the
+    /// per-calendar walk tombstone an event in the calendar it left
+    /// (see [`ContainerMove`]).
+    pub event_moved: Vec<ContainerMove>,
     pub calendar_created: Vec<String>,
     pub calendar_updated: Vec<String>,
     pub calendar_destroyed: Vec<String>,
@@ -473,6 +478,9 @@ pub struct Transition {
     /// `event_destroyed_parents`; lets folder-scoped
     /// `contacts/delta` filter tombstones.
     pub contact_destroyed_parents: Vec<String>,
+    /// Contacts this transition moved to another folder, each with the
+    /// folder it left. Same role as `event_moved`.
+    pub contact_moved: Vec<ContainerMove>,
     pub contact_folder_created: Vec<String>,
     pub contact_folder_updated: Vec<String>,
     pub contact_folder_destroyed: Vec<String>,
@@ -517,6 +525,21 @@ pub struct AclRef {
     pub mailbox_id: String,
     pub identifier: String,
     pub owner_account_id: String,
+}
+
+/// One record moved between two containers of its account (an event to
+/// another calendar, a contact to another folder) by an update. `from`
+/// is the container it left; where it went is its live parent. The move
+/// is still an update (the id rides `*_updated` too), so account-wide
+/// walks (JMAP `/changes`, People) see one update and nothing else; only
+/// a per-container walk reads this, to tombstone the record in the
+/// container it left. A move is deliberately not recorded as
+/// destroyed + created: RFC 8620 dominance would cancel that pair on
+/// every account-wide walk and lose the update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerMove {
+    pub id: String,
+    pub from: String,
 }
 
 /// What [`Fixture::destroy_mailbox_cascade`] does with the messages in
@@ -579,6 +602,9 @@ pub struct MutationDiff {
     pub event_updated: Vec<String>,
     pub event_destroyed: Vec<String>,
     pub event_destroyed_parents: Vec<String>,
+    /// Cross-calendar moves (see [`ContainerMove`]). A producer that
+    /// pushes one also pushes the id to `event_updated`.
+    pub event_moved: Vec<ContainerMove>,
     pub calendar_created: Vec<String>,
     pub calendar_updated: Vec<String>,
     pub calendar_destroyed: Vec<String>,
@@ -587,6 +613,8 @@ pub struct MutationDiff {
     pub contact_updated: Vec<String>,
     pub contact_destroyed: Vec<String>,
     pub contact_destroyed_parents: Vec<String>,
+    /// Cross-folder moves, as `event_moved`.
+    pub contact_moved: Vec<ContainerMove>,
     pub contact_folder_created: Vec<String>,
     pub contact_folder_updated: Vec<String>,
     pub contact_folder_destroyed: Vec<String>,
@@ -695,9 +723,8 @@ impl ChangeLog {
     }
 
     /// Push a freshly-recorded transition, evicting the oldest when
-    /// the ring is full. The seed is never part of the ring, so a
-    /// `sinceState == seed` always resolves to the full retained
-    /// delta regardless of eviction.
+    /// the ring is full (which also retires the seed as a walkable
+    /// `sinceState`; see `window`).
     fn push(&mut self, trans: Transition) {
         if self.transitions.len() >= ChangeLog::MAX_TRANSITIONS {
             self.transitions.pop_front();
@@ -731,26 +758,11 @@ impl ChangeLog {
     where
         F: Fn(&'a Transition) -> (&'a Vec<String>, &'a Vec<String>, &'a Vec<String>),
     {
-        if since == self.state {
-            return Some(DeltaSet::default());
-        }
-        let seed_known = since == self.seed;
-        let head_known = self.transitions.iter().any(|t| t.from_state == since);
-        if !seed_known && !head_known {
-            return None;
-        }
-        let mut started = seed_known;
+        let walked = self.window(since)?;
         let mut created: Vec<String> = Vec::new();
         let mut updated: Vec<String> = Vec::new();
         let mut destroyed: Vec<String> = Vec::new();
-        for t in &self.transitions {
-            if !started {
-                if t.from_state == since {
-                    started = true;
-                } else {
-                    continue;
-                }
-            }
+        for t in walked {
             let (c, u, d) = project(t);
             created.extend(c.iter().cloned());
             updated.extend(u.iter().cloned());
@@ -764,58 +776,94 @@ impl ChangeLog {
         })
     }
 
-    /// Like [`Self::delta_since`], but the destroyed walk is filtered
-    /// by a parent id (calendar / folder). For each transition the
-    /// `parents` projector returns a `Vec<String>` parallel to the
-    /// destroyed list; only destroyed ids whose corresponding parent
-    /// matches `parent_id` are accumulated. Created / updated are
-    /// unfiltered here - the caller filters those against the live
-    /// resource's parent.
-    fn delta_since_filtered_destroys<'a, F, G>(
+    /// The retained transitions after `since`, oldest first, or `None`
+    /// when the log cannot say what happened since then.
+    ///
+    /// `since == state` is the empty window. A retained `from_state`
+    /// starts the window there. The seed starts it at the front only
+    /// while nothing has been evicted: once the ring has dropped a
+    /// transition, the seed is older than the oldest retained state and
+    /// a walk from it would silently omit whatever was dropped, so it
+    /// resolves to `None` like any other evicted token.
+    fn window(&self, since: &str) -> Option<impl Iterator<Item = &Transition>> {
+        let skip = if since == self.state {
+            self.transitions.len()
+        } else if since == self.seed
+            && u64::try_from(self.transitions.len()).is_ok_and(|n| n == self.counter)
+        {
+            0
+        } else {
+            self.transitions
+                .iter()
+                .position(|t| t.from_state == since)?
+        };
+        Some(self.transitions.iter().skip(skip))
+    }
+
+    /// Delta of ONE container (a calendar or a contact folder): the
+    /// changes a client holding the container's contents at `since`
+    /// needs to reach its contents now.
+    ///
+    /// - Destroyed: ids destroyed while in the container (`parents` is
+    ///   parallel to the destroyed list), plus ids that were in it at
+    ///   `since` and are not in it now. The second set comes from the
+    ///   `moves` sidecar: a record's parent at `since` is the `from` of
+    ///   its FIRST move in the window (later moves only say where it
+    ///   went next, so an A -> B -> C walk tombstones it in A, never in
+    ///   B, which was empty at both ends), and it has left when
+    ///   `live_parent` now names another container or none. A record
+    ///   created in the window is in `created` too, so dominance cancels
+    ///   the pair.
+    /// - Created / updated: after dominance, only ids whose live parent
+    ///   is the container, since the account's log mixes every
+    ///   container it owns.
+    fn container_delta_since<'a, F, G, M, L>(
         &'a self,
         since: &str,
         project: F,
         parents: G,
-        parent_id: &str,
+        moves: M,
+        container: &str,
+        live_parent: L,
     ) -> Option<DeltaSet>
     where
         F: Fn(&'a Transition) -> (&'a Vec<String>, &'a Vec<String>, &'a Vec<String>),
-        G: Fn(&'a Transition) -> Option<&'a Vec<String>>,
+        G: Fn(&'a Transition) -> &'a Vec<String>,
+        M: Fn(&'a Transition) -> &'a Vec<ContainerMove>,
+        L: Fn(&str) -> Option<&'a str>,
     {
-        if since == self.state {
-            return Some(DeltaSet::default());
-        }
-        let seed_known = since == self.seed;
-        let head_known = self.transitions.iter().any(|t| t.from_state == since);
-        if !seed_known && !head_known {
-            return None;
-        }
-        let mut started = seed_known;
+        let walked = self.window(since)?;
         let mut created: Vec<String> = Vec::new();
         let mut updated: Vec<String> = Vec::new();
         let mut destroyed: Vec<String> = Vec::new();
-        for t in &self.transitions {
-            if !started {
-                if t.from_state == since {
-                    started = true;
-                } else {
-                    continue;
-                }
-            }
+        let mut start_parent: HashMap<&'a str, &'a str> = HashMap::new();
+        let mut moved_order: Vec<&'a str> = Vec::new();
+        for t in walked {
             let (c, u, d) = project(t);
             created.extend(c.iter().cloned());
             updated.extend(u.iter().cloned());
-            if let Some(p) = parents(t)
-                && p.len() == d.len()
-            {
-                for (id, parent) in d.iter().zip(p.iter()) {
-                    if parent == parent_id {
-                        destroyed.push(id.clone());
-                    }
+            let p = parents(t);
+            debug_assert_eq!(p.len(), d.len(), "destroyed parents must be parallel");
+            for (id, parent) in d.iter().zip(p.iter()) {
+                if parent == container {
+                    destroyed.push(id.clone());
+                }
+            }
+            for m in moves(t) {
+                if !start_parent.contains_key(m.id.as_str()) {
+                    start_parent.insert(m.id.as_str(), m.from.as_str());
+                    moved_order.push(m.id.as_str());
                 }
             }
         }
+        for id in moved_order {
+            if start_parent[id] == container && live_parent(id) != Some(container) {
+                destroyed.push(id.to_string());
+            }
+        }
         apply_dominance_and_dedup(&mut created, &mut updated, &mut destroyed);
+        created.retain(|id| live_parent(id) == Some(container));
+        updated.retain(|id| live_parent(id) == Some(container));
         Some(DeltaSet {
             created,
             updated,
@@ -1414,7 +1462,7 @@ impl Fixture {
 /// was both created and destroyed in the window is omitted entirely
 /// (the caller never knew it existed); created+updated collapses to
 /// created; destroyed+updated collapses to destroyed.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct DeltaSet {
     pub created: Vec<String>,
     pub updated: Vec<String>,
@@ -1856,6 +1904,10 @@ impl Fixture {
             sub.event_destroyed.push(id);
             sub.event_destroyed_parents.push(parent);
         }
+        for m in diff.event_moved {
+            let a = resolve_event(&m.id);
+            out.entry(a).or_default().event_moved.push(m);
+        }
         for id in diff.calendar_created {
             let a = resolve_calendar(&id);
             out.entry(a).or_default().calendar_created.push(id);
@@ -1890,6 +1942,10 @@ impl Fixture {
             let sub = out.entry(a).or_default();
             sub.contact_destroyed.push(id);
             sub.contact_destroyed_parents.push(parent);
+        }
+        for m in diff.contact_moved {
+            let a = resolve_contact(&m.id);
+            out.entry(a).or_default().contact_moved.push(m);
         }
         for id in diff.contact_folder_created {
             let a = resolve_folder(&id);
@@ -1968,25 +2024,6 @@ impl Fixture {
         }
     }
 
-    /// Parent-filtered analogue of [`Self::walk_account`].
-    fn walk_account_filtered<'a, F, G>(
-        &'a self,
-        since: &str,
-        account_id: &str,
-        project: F,
-        parents: G,
-        parent_id: &str,
-    ) -> Option<DeltaSet>
-    where
-        F: Fn(&'a Transition) -> (&'a Vec<String>, &'a Vec<String>, &'a Vec<String>),
-        G: Fn(&'a Transition) -> Option<&'a Vec<String>>,
-    {
-        match self.account_logs.get(account_id) {
-            Some(log) => log.delta_since_filtered_destroys(since, project, parents, parent_id),
-            None => self.seed_only_delta(since),
-        }
-    }
-
     /// Resolution for an account with no log yet: the seed is the only
     /// known state.
     fn seed_only_delta(&self, since: &str) -> Option<DeltaSet> {
@@ -2028,42 +2065,37 @@ impl Fixture {
     /// ring) return `None`; the Graph layer converts that to a full
     /// re-bootstrap.
     ///
-    /// All three sets are scoped to the named calendar:
-    /// - Destroyed ids are filtered against `event_destroyed_parents`
-    ///   recorded at retire time (the event is gone from the live
-    ///   fixture by then).
-    /// - Created / updated ids are filtered against the live event's
-    ///   current `calendar_id`, since the account's log mixes ids
-    ///   across every calendar the account owns.
+    /// All three sets are scoped to the named calendar, including an
+    /// event that moved out of it (a tombstone here, an update in the
+    /// calendar it went to); see `ChangeLog::container_delta_since`.
     pub fn event_delta_since(&self, since: &str, calendar_id: &str) -> Option<DeltaSet> {
         // Resolve the calendar's owning account so we walk the right
         // per-account log. An unknown calendar has no transitions of
         // its own; seed-only resolution applies.
-        let account_id = match self.calendars.iter().find(|c| c.id == calendar_id) {
-            Some(c) => c.account_id.clone(),
-            None => return self.seed_only_delta(since),
+        let Some(account_id) = self
+            .calendars
+            .iter()
+            .find(|c| c.id == calendar_id)
+            .map(|c| c.account_id.as_str())
+        else {
+            return self.seed_only_delta(since);
         };
-        let mut delta = self.walk_account_filtered(
-            since,
-            &account_id,
-            |t| (&t.event_created, &t.event_updated, &t.event_destroyed),
-            |t| Some(&t.event_destroyed_parents),
-            calendar_id,
-        )?;
-        // The account may own several calendars; the log mixes their
-        // created / updated ids, so filter those down to this calendar.
+        let Some(log) = self.account_logs.get(account_id) else {
+            return self.seed_only_delta(since);
+        };
         let live: HashMap<&str, &str> = self
             .events
             .iter()
             .map(|e| (e.id.as_str(), e.calendar_id.as_str()))
             .collect();
-        delta
-            .created
-            .retain(|id| live.get(id.as_str()).copied() == Some(calendar_id));
-        delta
-            .updated
-            .retain(|id| live.get(id.as_str()).copied() == Some(calendar_id));
-        Some(delta)
+        log.container_delta_since(
+            since,
+            |t| (&t.event_created, &t.event_updated, &t.event_destroyed),
+            |t| &t.event_destroyed_parents,
+            |t| &t.event_moved,
+            calendar_id,
+            |id| live.get(id).copied(),
+        )
     }
 
     /// Per-account sending-identity delta. Drives JMAP
@@ -2101,25 +2133,36 @@ impl Fixture {
     }
 
     /// Contact-side analogue. Drives the Graph
-    /// `/v1.0/me/contactFolders/{id}/contacts/delta` surface. Resolves
-    /// the folder's owning account, then walks that account's log with
-    /// the tombstone set scoped to the named folder via
-    /// `contact_destroyed_parents`. (Created / updated stay
-    /// account-wide, matching the pre-per-account behaviour - the Graph
-    /// layer re-fetches per folder.) Tokens older than the seed (or
-    /// evicted from the account's bounded ring) return `None`; the
-    /// Graph layer translates that to a 410 Gone.
+    /// `/v1.0/me/contactFolders/{id}/contacts/delta` surface. All three
+    /// sets are scoped to the named folder by the same rule as
+    /// [`Self::event_delta_since`], a contact that moved out included.
+    /// Tokens older than the seed (or evicted from the account's
+    /// bounded ring) return `None`; the Graph layer falls back to a full
+    /// dump.
     pub fn contact_delta_since(&self, since: &str, folder_id: &str) -> Option<DeltaSet> {
-        let account_id = match self.contact_folders.iter().find(|f| f.id == folder_id) {
-            Some(f) => f.account_id.clone(),
-            None => return self.seed_only_delta(since),
+        let Some(account_id) = self
+            .contact_folders
+            .iter()
+            .find(|f| f.id == folder_id)
+            .map(|f| f.account_id.as_str())
+        else {
+            return self.seed_only_delta(since);
         };
-        self.walk_account_filtered(
+        let Some(log) = self.account_logs.get(account_id) else {
+            return self.seed_only_delta(since);
+        };
+        let live: HashMap<&str, &str> = self
+            .contacts
+            .iter()
+            .map(|c| (c.id.as_str(), c.folder_id.as_str()))
+            .collect();
+        log.container_delta_since(
             since,
-            &account_id,
             |t| (&t.contact_created, &t.contact_updated, &t.contact_destroyed),
-            |t| Some(&t.contact_destroyed_parents),
+            |t| &t.contact_destroyed_parents,
+            |t| &t.contact_moved,
             folder_id,
+            |id| live.get(id).copied(),
         )
     }
 
@@ -2333,6 +2376,7 @@ fn transition_from_diff(from_state: String, to_state: String, diff: MutationDiff
         event_updated: diff.event_updated,
         event_destroyed: diff.event_destroyed,
         event_destroyed_parents: diff.event_destroyed_parents,
+        event_moved: diff.event_moved,
         calendar_created: diff.calendar_created,
         calendar_updated: diff.calendar_updated,
         calendar_destroyed: diff.calendar_destroyed,
@@ -2341,6 +2385,7 @@ fn transition_from_diff(from_state: String, to_state: String, diff: MutationDiff
         contact_updated: diff.contact_updated,
         contact_destroyed: diff.contact_destroyed,
         contact_destroyed_parents: diff.contact_destroyed_parents,
+        contact_moved: diff.contact_moved,
         contact_folder_created: diff.contact_folder_created,
         contact_folder_updated: diff.contact_folder_updated,
         contact_folder_destroyed: diff.contact_folder_destroyed,
@@ -4556,6 +4601,21 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
                 return Err(format!(
                     "duplicate account name {:?} (accounts {first:?} and {:?}; names are compared case-insensitively)",
                     a.name, a.id
+                ));
+            }
+        }
+        // Graph `users/{user}` takes an account id OR a name, so one
+        // account's id spelling another's name would make that segment
+        // name two accounts (ids may be email-shaped, as a shared
+        // mailbox's is). An id equal to its own account's name is one
+        // account and fine.
+        for a in &raw.accounts {
+            if let Some(other) = names.get(&a.id.to_ascii_lowercase())
+                && *other != a.id
+            {
+                return Err(format!(
+                    "account id {:?} equals the name of account {other:?} (names are compared case-insensitively); a Graph users/{{user}} segment could not tell them apart",
+                    a.id
                 ));
             }
         }
@@ -6887,6 +6947,144 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
         "#;
         let err = parse(s).unwrap_err();
         assert!(err.contains("duplicate account id"), "got: {err}");
+    }
+
+    /// A Graph `users/{user}` segment is an id or a name, so one
+    /// account's id spelling another's name is ambiguous; an id equal to
+    /// its own name is one account.
+    #[test]
+    fn account_id_equal_to_another_accounts_name_rejected() {
+        let s = r#"
+            name = "ma"
+            [[account]]
+            id = "a1"
+            name = "Shared@Contoso.com"
+            is_personal = true
+            primary = true
+            [[account]]
+            id = "shared@contoso.com"
+            name = "other@contoso.com"
+            is_personal = true
+        "#;
+        let err = parse(s).unwrap_err();
+        assert!(err.contains("equals the name of account"), "got: {err}");
+        let own = s
+            .replace("other@contoso.com", "shared@contoso.com")
+            .replace("Shared@Contoso.com", "a1@contoso.com");
+        parse(&own).expect("an id equal to its own name is one account");
+    }
+
+    const THREE_CALENDARS: &str = r#"
+        name = "cal"
+        [[account]]
+        id = "a1"
+        name = "a1@example.com"
+        is_personal = true
+        [[calendar]]
+        id = "A"
+        name = "A"
+        [[calendar]]
+        id = "B"
+        name = "B"
+        [[calendar]]
+        id = "C"
+        name = "C"
+        [[event]]
+        id = "ev"
+        calendar_id = "A"
+        subject = "s"
+        start = "2026-01-15T09:00:00Z"
+        end = "2026-01-15T10:00:00Z"
+    "#;
+
+    fn move_event(fix: &mut Fixture, id: &str, to: &str) -> String {
+        fix.mutate(|f| {
+            let e = f.events.iter_mut().find(|e| e.id == id).unwrap();
+            let from = std::mem::replace(&mut e.calendar_id, to.to_string());
+            MutationDiff {
+                event_updated: vec![id.to_string()],
+                event_moved: vec![ContainerMove {
+                    id: id.to_string(),
+                    from,
+                }],
+                ..MutationDiff::default()
+            }
+        })
+        .to_state
+    }
+
+    /// The per-calendar walk compares the calendar's contents at the two
+    /// ends of the window: A -> B -> C tombstones in A only, since B was
+    /// empty at both ends; a later window starting while it sat in B
+    /// tombstones it in B.
+    #[test]
+    fn container_walk_tombstones_only_where_the_record_started() {
+        let mut fix = parse(THREE_CALENDARS).unwrap();
+        let s0 = fix.state_for("a1").to_string();
+        let s1 = move_event(&mut fix, "ev", "B");
+        move_event(&mut fix, "ev", "C");
+        let d = |fix: &Fixture, since: &str, cal: &str| fix.event_delta_since(since, cal).unwrap();
+        assert_eq!(d(&fix, &s0, "A").destroyed, vec!["ev"]);
+        assert!(d(&fix, &s0, "A").updated.is_empty());
+        assert_eq!(d(&fix, &s0, "B"), DeltaSet::default());
+        assert_eq!(d(&fix, &s0, "C").updated, vec!["ev"]);
+        assert!(d(&fix, &s0, "C").destroyed.is_empty());
+        assert_eq!(d(&fix, &s1, "B").destroyed, vec!["ev"]);
+        assert!(d(&fix, &s1, "A").destroyed.is_empty());
+        // Out and back again: an update where it started, no tombstone.
+        move_event(&mut fix, "ev", "A");
+        let back = d(&fix, &s0, "A");
+        assert_eq!(back.updated, vec!["ev"]);
+        assert!(back.destroyed.is_empty());
+        assert_eq!(d(&fix, &s0, "C"), DeltaSet::default());
+    }
+
+    /// Created in A and moved away inside the window: the client never
+    /// had it in A, so created + tombstone cancel.
+    #[test]
+    fn container_walk_cancels_a_create_that_moved_away() {
+        let mut fix = parse(THREE_CALENDARS).unwrap();
+        let s0 = fix.state_for("a1").to_string();
+        fix.mutate(|f| {
+            let mut e = f.events[0].clone();
+            e.id = "ev2".into();
+            f.events.push(e);
+            MutationDiff {
+                event_created: vec!["ev2".into()],
+                ..MutationDiff::default()
+            }
+        });
+        move_event(&mut fix, "ev2", "B");
+        assert_eq!(
+            fix.event_delta_since(&s0, "A").unwrap(),
+            DeltaSet::default()
+        );
+        assert_eq!(
+            fix.event_delta_since(&s0, "B").unwrap().created,
+            vec!["ev2"]
+        );
+    }
+
+    /// Once the ring has evicted a transition, the seed no longer sits
+    /// before the oldest retained one, so a walk from it would omit the
+    /// evicted change; it must be unknown, like any evicted state.
+    #[test]
+    fn seed_is_unknown_once_the_ring_has_evicted() {
+        let mut fix = parse(THREE_CALENDARS).unwrap();
+        let seed = fix.state_for("a1").to_string();
+        move_event(&mut fix, "ev", "B");
+        assert!(fix.event_delta_since(&seed, "A").is_some());
+        for i in 0..ChangeLog::MAX_TRANSITIONS {
+            let to = if i % 2 == 0 { "C" } else { "B" };
+            move_event(&mut fix, "ev", to);
+        }
+        assert!(fix.event_delta_since(&seed, "A").is_none());
+        assert!(fix.event_delta_since_any(&seed, "a1").is_none());
+        let head = fix.state_for("a1").to_string();
+        assert_eq!(
+            fix.event_delta_since_any(&head, "a1"),
+            Some(DeltaSet::default())
+        );
     }
 
     /// Account names are lookup keys (LOGIN, `#user/<name>/...`, EWS,

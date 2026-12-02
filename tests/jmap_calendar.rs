@@ -812,6 +812,71 @@ async fn jmap_event_set_surfaces_in_graph_calendar_view_delta() {
     );
 }
 
+#[tokio::test]
+async fn jmap_event_move_tombstones_the_calendar_it_left() {
+    // A move is one update on the account-wide walk, but a per-calendar
+    // walk must see it leave: a tombstone in the source calendar's
+    // delta, the event itself in the destination's.
+    let (jmap, graph_r) = cross_protocol_routers();
+    let window = "?startDateTime=2026-01-01T00:00:00Z&endDateTime=2027-01-01T00:00:00Z";
+    let mut links = Vec::new();
+    for cal in ["cal-work", "cal-personal"] {
+        let body = graph_get(
+            &graph_r,
+            &format!("/v1.0/me/calendars/{cal}/calendarView/delta{window}"),
+        )
+        .await;
+        let link = body["@odata.deltaLink"].as_str().unwrap();
+        links.push(
+            link.split_once("/v1.0/")
+                .map(|(_, rest)| format!("/v1.0/{rest}"))
+                .unwrap(),
+        );
+    }
+    let changes_since = jmap_call(
+        &jmap,
+        "CalendarEvent/get",
+        json!({"accountId": "account-1", "ids": []}),
+    )
+    .await[1]["state"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let resp = jmap_call(
+        &jmap,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1",
+            "update": {"ev-001": {"calendarIds": {"cal-personal": true}}},
+        }),
+    )
+    .await;
+    assert!(resp[1]["updated"].get("ev-001").is_some(), "{resp:?}");
+
+    let source = graph_get(&graph_r, &links[0]).await;
+    let source = source["value"].as_array().unwrap();
+    assert_eq!(source.len(), 1, "{source:?}");
+    assert_eq!(source[0]["id"], "ev-001");
+    assert!(source[0].get("@removed").is_some(), "{source:?}");
+
+    let dest = graph_get(&graph_r, &links[1]).await;
+    let dest = dest["value"].as_array().unwrap();
+    assert_eq!(dest.len(), 1, "{dest:?}");
+    assert_eq!(dest[0]["id"], "ev-001");
+    assert!(dest[0].get("@removed").is_none(), "{dest:?}");
+
+    // The account-wide JMAP walk still sees one update, no destroy.
+    let changes = jmap_call(
+        &jmap,
+        "CalendarEvent/changes",
+        json!({"accountId": "account-1", "sinceState": changes_since}),
+    )
+    .await;
+    assert_eq!(changes[1]["updated"], json!(["ev-001"]), "{changes:?}");
+    assert_eq!(changes[1]["destroyed"], json!([]), "{changes:?}");
+}
+
 // ── Recurrence ──────────────────────────────────────────────────────
 
 fn recurrence_router() -> axum::Router {

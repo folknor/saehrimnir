@@ -234,9 +234,13 @@ canonical `body_text` is the source of truth on every wire and
 nothing changes. When it IS set, IMAP / JMAP / Gmail all switch to
 the raw block; structured headers (subject, from, to, ...) keep
 flowing from the canonical fields so the wire is still
-addressable. JMAP `header:*` properties and `size` are the exception:
-they read the raw block itself, like IMAP `BODY[HEADER]` and
-`RFC822.SIZE`. Mutually exclusive with `attachments` (the raw block
+addressable. JMAP `header:*` properties, Graph
+`internetMessageHeaders` and `size` are the exception: they read the
+raw block itself, like IMAP `BODY[HEADER]` and `RFC822.SIZE`. So a
+header the canonical fields have no slot for (`Authentication-Results`,
+`List-Unsubscribe`, ...) is staged by writing it into the raw block,
+and a raw block without a `Message-ID` field serves none in those
+header views even when the canonical `message_id` is set. Mutually exclusive with `attachments` (the raw block
 IS the entire body, so authoring per-attachment metadata alongside
 is rejected at load time). For pure-IMAP adversarial fixtures,
 `body_text` can be a minimal placeholder.

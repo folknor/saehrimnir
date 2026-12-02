@@ -214,11 +214,37 @@ pub fn ok_json(v: Value) -> Response {
     (StatusCode::OK, Json(v)).into_response()
 }
 
+/// The declared account a Graph `users/{user}` segment names. Real
+/// Graph takes either the user's object id or its userPrincipalName
+/// there, so `{user}` is the account id (exact) or, failing that, the
+/// account `name` (its address, compared case-insensitively like every
+/// other name lookup); `me` aliases the primary. The loader rejects an
+/// account id that equals another account's name, so the id-first
+/// order never decides between two accounts.
+///
+/// The one resolver for every Graph `users/{user}` shape: the routed
+/// `/v1.0/users/{user}/...` twins, the hand-parsed `$batch`
+/// sub-request URLs, and a `users/{user}/...` subscription resource.
+pub(crate) fn graph_user<'a>(
+    fixture: &'a crate::fixture::Fixture,
+    user: &str,
+) -> Option<&'a crate::fixture::Account> {
+    if user == "me" {
+        return Some(fixture.primary_account());
+    }
+    fixture.account(user).or_else(|| {
+        fixture
+            .accounts
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(user))
+    })
+}
+
 /// Resolve the `{user}` path segment from `/v1.0/users/{user}/...`
-/// to the matching declared `account_id`. `me` is accepted as an
-/// alias for the primary account. Returns `Err(Response)` (HTTP
-/// 404 with `{"error": {"code": "ResourceNotFound"}}`) for an
-/// unknown id so each handler can early-return with one line.
+/// to the matching declared `account_id` through [`graph_user`].
+/// Returns `Err(Response)` (HTTP 404 with
+/// `{"error": {"code": "ResourceNotFound"}}`) for an unknown user so
+/// each handler can early-return with one line.
 ///
 /// Used by the per-account routing layer in `mail.rs`,
 /// `calendar.rs`, `contacts.rs`, and `label_sync.rs`. Lives here
@@ -228,10 +254,7 @@ pub(crate) fn resolve_user_account(
     fixture: &crate::fixture::Fixture,
     user: &str,
 ) -> Result<String, Response> {
-    if user == "me" {
-        return Ok(fixture.primary_account().id.clone());
-    }
-    match fixture.account(user) {
+    match graph_user(fixture, user) {
         Some(a) => Ok(a.id.clone()),
         None => Err(error(
             StatusCode::NOT_FOUND,

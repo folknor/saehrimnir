@@ -187,6 +187,18 @@ pub(crate) fn project(block: &str, props: &[HeaderProperty], obj: &mut Map<Strin
     }
 }
 
+/// Every field of a header block, in order, as `(name, value)` with the
+/// value unfolded and its leading whitespace dropped: the shape a header
+/// list such as Graph `internetMessageHeaders` serves. Shares the field
+/// splitter with the JMAP `header:*` projection, so both read the same
+/// fields out of the same block.
+pub(crate) fn unfolded_fields(block: &str) -> Vec<(&str, String)> {
+    split_fields(block)
+        .into_iter()
+        .map(|(name, raw)| (name, unfold(raw).trim_start().to_string()))
+        .collect()
+}
+
 /// Split a header block into `(name, raw value)` pairs in order. The raw
 /// value runs from the octet after the colon up to, not including, the
 /// field's terminating CRLF: leading whitespace and internal folds are

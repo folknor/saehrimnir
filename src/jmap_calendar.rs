@@ -15,17 +15,18 @@
 //! `Calendar/changes` uses the raw seed-or-current state machine
 //! (calendars are a near-static fixture surface; mutating them
 //! through JMAP is tracked separately). `CalendarEvent/changes`
-//! walks the change_log via `Fixture::event_delta_since`, which
-//! takes a `calendar_id` filter; JMAP doesn't carry one, so we walk
-//! the union of every fixture calendar and merge the resulting
-//! delta sets.
+//! walks the account's change log via `Fixture::event_delta_since_any`:
+//! JMAP carries no calendar filter on `/changes`, and a move between
+//! calendars must stay one update there (the per-calendar walk would
+//! make it a tombstone in the calendar it left).
 
 use jiff::Timestamp;
 use jiff::civil;
 use serde_json::{Map, Value, json};
 
 use crate::fixture::{
-    Address, Calendar, Event, EventAttendee, Fixture, MutationDiff, ParticipationStatus,
+    Address, Calendar, ContainerMove, Event, EventAttendee, Fixture, MutationDiff,
+    ParticipationStatus,
 };
 use crate::jmap::{invalid_property, set_error, set_error_with_properties};
 use crate::jmap_scope::{CreatedIds, SetScope};
@@ -854,7 +855,13 @@ pub(crate) fn calendar_event_set(
             let mut clone = fix.events[idx].clone();
             match apply_event_patch(fix, scope, &mut clone, patch) {
                 Ok(()) => {
-                    fix.events[idx] = clone;
+                    let from = std::mem::replace(&mut fix.events[idx], clone).calendar_id;
+                    if from != fix.events[idx].calendar_id {
+                        diff.event_moved.push(ContainerMove {
+                            id: id.clone(),
+                            from,
+                        });
+                    }
                     diff.event_updated.push(id.clone());
                     updated_out.insert(id, Value::Null);
                 }

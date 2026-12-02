@@ -419,15 +419,16 @@ monotonic). Semantics:
   back, `hasMoreChanges = false`, `created/updated/destroyed = []`.
   `Email/changes` additionally returns `updatedProperties: null`
   per RFC 8621 §4.2.
-- `sinceState` matches the seed or any retained transition's
-  `from_state` -> walk forward, union the per-resource ids with
+- `sinceState` matches any retained transition's `from_state`, or
+  the seed while the ring has evicted nothing -> walk forward, union the per-resource ids with
   RFC 8620 §5.2 dominance: created+destroyed cancels, created+
   updated collapses to created, destroyed+updated collapses to
   destroyed. Per-list dedup preserves first-seen order so the
   byte-stable invariant holds.
 - `sinceState` is unknown (older than seed, or evicted from the
-  bounded ring at `ChangeLog::MAX_TRANSITIONS = 256`) ->
-  `cannotCalculateChanges`. The client falls back to a fresh
+  bounded ring at `ChangeLog::MAX_TRANSITIONS`, the seed included
+  once anything has been evicted, since a walk from it would omit the
+  dropped changes) -> `cannotCalculateChanges`. The client falls back to a fresh
   `Email/query` + `Email/get` round.
 
 A fixture with no recorded mutations (the post-load steady state)
@@ -765,9 +766,10 @@ What the v0 mock serves:
   substring over display name + email address) filters, plus
   `position` / `limit` / `calculateTotal`. Ids sort ascending for
   byte-stable paging.
-- `ContactCard/changes` - account-scoped union of
-  `contact_delta_since` over the account's folders (JMAP has no
-  per-address-book filter on `/changes`). Unknown / evicted
+- `ContactCard/changes` - the account-wide walk
+  (`contact_delta_since_any`; JMAP has no per-address-book filter on
+  `/changes`). A card moved between address books is one update here,
+  never a destroy. Unknown / evicted
   `sinceState` returns `cannotCalculateChanges`.
 - `ContactCard/set` - create / update / destroy through
   `Fixture::mutate`, recording `contact_*` transitions (so a JMAP

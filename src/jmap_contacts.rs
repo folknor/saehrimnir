@@ -8,11 +8,10 @@
 //! - `AddressBook/get` projects each `ContactFolder` to an AddressBook.
 //! - `ContactCard/get` / `ContactCard/query` project each `Contact` to
 //!   a JSContact Card.
-//! - `ContactCard/changes` walks the change_log via the per-folder
-//!   `Fixture::contact_delta_since`, unioned over the account's
-//!   folders (JMAP carries no address-book filter on `/changes`, but we
-//!   still scope by account so a multi-account fixture's secondary
-//!   cards don't leak into the primary's walk).
+//! - `ContactCard/changes` walks the account's change log via
+//!   `Fixture::contact_delta_since_any` (JMAP carries no address-book
+//!   filter on `/changes`, and the per-account log already keeps a
+//!   multi-account fixture's secondary cards out of the primary's walk).
 //! - `ContactCard/set` create / update / destroy mutate the shared
 //!   fixture and record the same `contact_*` transitions Graph
 //!   `contacts/delta` and the People listener observe, so a JMAP write
@@ -28,7 +27,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::fixture::{
-    Contact, ContactEmail, ContactFolder, ContactPhone, DeltaSet, Fixture, MutationDiff,
+    Contact, ContactEmail, ContactFolder, ContactPhone, ContainerMove, Fixture, MutationDiff,
 };
 use crate::jmap::{invalid_property, parse_patch, set_error};
 use crate::jmap_scope::{CreatedIds, SetScope};
@@ -379,24 +378,26 @@ fn parse_filter(raw: Option<&Value>) -> Result<Filter, Value> {
 // ── ContactCard/changes ─────────────────────────────────────────────
 
 /// RFC 9610 §2.5 (a JMAP `/changes`). JMAP carries no address-book
-/// filter on `/changes`, so walk the union of `contact_delta_since`
-/// across the account's folders. Scoping to the account's folders
-/// keeps a multi-account fixture's secondary card changes out of the
-/// primary's delta (the per-folder helper already scopes tombstones
-/// via `contact_destroyed_parents`).
+/// filter on `/changes`, so this is the account-wide walk, as
+/// `CalendarEvent/changes` is. NOT a union of the per-folder walks: a
+/// card moved between address books is a tombstone in the book it left,
+/// so the union would report a moved card destroyed, and it would drop
+/// the tombstones of cards whose address book is itself gone.
 pub(crate) fn contact_card_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
     let since_state = require_since_state(args)?;
 
-    let delta = account_contact_delta(fixture, since_state, account_id).ok_or_else(|| {
-        json!({
-            "type": "cannotCalculateChanges",
-            "description": format!(
-                "sinceState {since_state:?} is not a known fixture state \
-                 (older than the seed or evicted from the bounded change log)"
-            ),
-        })
-    })?;
+    let delta = fixture
+        .contact_delta_since_any(since_state, account_id)
+        .ok_or_else(|| {
+            json!({
+                "type": "cannotCalculateChanges",
+                "description": format!(
+                    "sinceState {since_state:?} is not a known fixture state \
+                     (older than the seed or evicted from the bounded change log)"
+                ),
+            })
+        })?;
 
     Ok(json!({
         "accountId": account_id,
@@ -407,41 +408,6 @@ pub(crate) fn contact_card_changes(fixture: &Fixture, args: &Value) -> Result<Va
         "updated": delta.updated,
         "destroyed": delta.destroyed,
     }))
-}
-
-/// Account-scoped contact delta: union the per-folder
-/// `contact_delta_since` over every address book the account owns. An
-/// unknown `sinceState` surfaces as `None` (the per-folder helper
-/// returns `None`); an account with no folders defers to the
-/// cross-folder walker purely to validate the state token (the result
-/// is empty either way).
-fn account_contact_delta(fixture: &Fixture, since: &str, account_id: &str) -> Option<DeltaSet> {
-    let folders: Vec<String> = fixture
-        .contact_folders_for(account_id)
-        .map(|f| f.id.clone())
-        .collect();
-    if folders.is_empty() {
-        return fixture.contact_delta_since_any(since, account_id);
-    }
-    let mut out = DeltaSet::default();
-    for fid in &folders {
-        let d = fixture.contact_delta_since(since, fid)?;
-        out.created.extend(d.created);
-        out.updated.extend(d.updated);
-        out.destroyed.extend(d.destroyed);
-    }
-    // A contact that moved between two of the account's folders in the
-    // window can surface in both folders' deltas; dedup keeps the wire
-    // arrays clean while preserving first-seen order.
-    dedup_preserve_order(&mut out.created);
-    dedup_preserve_order(&mut out.updated);
-    dedup_preserve_order(&mut out.destroyed);
-    Some(out)
-}
-
-fn dedup_preserve_order(ids: &mut Vec<String>) {
-    let mut seen = std::collections::HashSet::new();
-    ids.retain(|id| seen.insert(id.clone()));
 }
 
 // ── ContactCard/set ─────────────────────────────────────────────────
@@ -539,7 +505,13 @@ pub(crate) fn contact_card_set(
             let mut clone = fix.contacts[idx].clone();
             match apply_contact_patch(fix, scope, &mut clone, patch) {
                 Ok(()) => {
-                    fix.contacts[idx] = clone;
+                    let from = std::mem::replace(&mut fix.contacts[idx], clone).folder_id;
+                    if from != fix.contacts[idx].folder_id {
+                        diff.contact_moved.push(ContainerMove {
+                            id: id.clone(),
+                            from,
+                        });
+                    }
                     diff.contact_updated.push(id.clone());
                     updated_out.insert(id, Value::Null);
                 }

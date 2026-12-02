@@ -562,7 +562,11 @@ fn last_state_touching_addressbook(fixture: &crate::fixture::Fixture, book: &str
         if touches_live {
             return t.to_state.clone();
         }
-        if t.contact_destroyed_parents.iter().any(|p| p == book) {
+        // A card leaving the book (destroyed, or moved to another book)
+        // changes this collection too.
+        if t.contact_destroyed_parents.iter().any(|p| p == book)
+            || t.contact_moved.iter().any(|m| m.from == book)
+        {
             return t.to_state.clone();
         }
     }

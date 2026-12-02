@@ -91,7 +91,8 @@ read.
 
 ## Sync-token contract
 
-- Token unknown / not the seed and not the current `state` →
+- Token unknown (evicted from the change log - the seed too, once
+  anything has been evicted) and not the current `state` →
   HTTP 410 with `error.errors[0].reason = "fullSyncRequired"`.
   ratatoskr's recovery branch matches on the substring
   `"sync token"` (case-insensitive) and the `"410"` substring.

@@ -305,7 +305,8 @@ feature gate guards these. All routes are scoped under `/test/`.
   "notification_url", "namespace", "emits" }`, ordered by id.
   `namespace` is `personal` (`me/...`), `shared` (`users/{id}/...`,
   which also binds the subscription to *that* principal's account
-  rather than the bearer's), or `public` (the org-wide public-folder
+  rather than the bearer's; a segment naming no declared account is
+  refused 404 at create), or `public` (the org-wide public-folder
   tree). Only `personal` and `shared` emit.
 - `GET /test/push/graph/excluded` -> every subscription a state
   advance deliberately skipped, as `{ "subscription_id",

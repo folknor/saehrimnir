@@ -2689,22 +2689,15 @@ fn dispatch_batch_request(
     // segments (`move`, `singleValueExtendedProperties`, ...).
     let (account_id, message_id, rest): (String, &str, &[&str]) = match segs.as_slice() {
         ["me", "messages", id, rest @ ..] => (fix.primary_account().id.clone(), *id, rest),
-        ["users", user, "messages", id, rest @ ..] => {
-            let account_id = if *user == "me" {
-                fix.primary_account().id.clone()
-            } else {
-                match fix.account(user) {
-                    Some(a) => a.id.clone(),
-                    None => {
-                        return (
-                            404,
-                            batch_error("ResourceNotFound", &format!("user {user:?} not found")),
-                        );
-                    }
-                }
-            };
-            (account_id, *id, rest)
-        }
+        ["users", user, "messages", id, rest @ ..] => match super::graph_user(fix, user) {
+            Some(a) => (a.id.clone(), *id, rest),
+            None => {
+                return (
+                    404,
+                    batch_error("ResourceNotFound", &format!("user {user:?} not found")),
+                );
+            }
+        },
         _ => return not_implemented(),
     };
     if message_id.is_empty() {
@@ -3014,24 +3007,22 @@ fn flag_value(keywords: &[String]) -> Value {
     json!({"flagStatus": status})
 }
 
+/// Every field of the message's assembled header block, in order: the
+/// block IMAP `BODY[HEADER]`, `$value` and JMAP `header:*` read, so the
+/// array can never disagree with the wire. For an ordinary fixture email
+/// the block is rendered from the canonical fields; for a raw-bytes email
+/// it is the raw block verbatim, which is how a fixture stages headers
+/// the canonical shape has no slot for (`Authentication-Results`,
+/// `List-Unsubscribe`, ...). The convenience properties (`from`,
+/// `subject`, `internetMessageId`, ...) stay canonical, as JMAP's do.
 fn internet_message_headers(e: &Email) -> Value {
-    let mut headers = Vec::new();
-    for id in &e.message_id {
-        headers.push(json!({"name": "Message-ID", "value": id}));
-    }
-    if !e.in_reply_to.is_empty() {
-        headers.push(json!({
-            "name": "In-Reply-To",
-            "value": e.in_reply_to.join(" "),
-        }));
-    }
-    if !e.references.is_empty() {
-        headers.push(json!({
-            "name": "References",
-            "value": e.references.join(" "),
-        }));
-    }
-    Value::Array(headers)
+    let block = crate::imap::assembled_rfc822_headers(e);
+    Value::Array(
+        crate::jmap_headers::unfolded_fields(&block)
+            .into_iter()
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect(),
+    )
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────

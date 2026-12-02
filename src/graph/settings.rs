@@ -185,9 +185,19 @@ async fn create_subscription(
     // by its namespace, not by its account.
     let account_id = {
         let fix = state.fixture();
-        account_for_subscription_resource(&fix, &resource).unwrap_or_else(|| {
-            crate::oauth::account_from_bearer(&fix, &state.shared.token_store, &headers)
-        })
+        match account_for_subscription_resource(&fix, &resource) {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                crate::oauth::account_from_bearer(&fix, &state.shared.token_store, &headers)
+            }
+            Err(user) => {
+                return super::error(
+                    StatusCode::NOT_FOUND,
+                    "ResourceNotFound",
+                    &format!("user {user:?} not found"),
+                );
+            }
+        }
     };
     let change_type = body
         .get("changeType")
@@ -236,27 +246,30 @@ async fn create_subscription(
         .into_response()
 }
 
-/// Resolve the account a `users/{id}/...` subscription resource names.
-/// `{id}` may be the declared account id or its address (real clients
-/// use either the objectId or the UPN); an id that matches neither, or
-/// a resource that isn't in the `users/` shape, yields `None` and the
-/// caller falls back to the bearer's account.
+/// Resolve the account a `users/{user}/...` subscription resource
+/// names, through the same [`super::graph_user`] every other Graph
+/// `users/{user}` shape uses (account id or address). A resource that
+/// isn't in the `users/` shape yields `Ok(None)` and the caller falls
+/// back to the bearer's account. A `users/` segment naming no declared
+/// account is `Err(segment)`, a 404 like any other unknown Graph user:
+/// binding it to the bearer instead would silently subscribe the caller
+/// to its OWN mailbox under a resource that names someone else's.
 fn account_for_subscription_resource(
     fixture: &crate::fixture::Fixture,
     resource: &str,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     if crate::push::namespace_for_resource(resource) != crate::push::PushNamespace::Shared {
-        return None;
+        return Ok(None);
     }
     // The namespace check above already established the (case-
     // insensitive) `users/` prefix, so slicing past it is safe.
-    let rest = resource.trim_start_matches('/').get("users/".len()..)?;
-    let segment = rest.split('/').next()?.trim_matches('\'');
-    fixture
-        .accounts
-        .iter()
-        .find(|a| a.id == segment || a.name == segment)
-        .map(|a| a.id.clone())
+    let Some(rest) = resource.trim_start_matches('/').get("users/".len()..) else {
+        return Ok(None);
+    };
+    let segment = rest.split('/').next().unwrap_or("").trim_matches('\'');
+    super::graph_user(fixture, segment)
+        .map(|a| Some(a.id.clone()))
+        .ok_or_else(|| segment.to_string())
 }
 
 /// Renew (PATCH): update the stored expiration and echo it back. An
