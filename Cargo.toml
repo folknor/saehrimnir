@@ -22,9 +22,9 @@ axum = { version = "0.8", features = ["ws"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.1.2"
-jiff = { version = "0.2.35", features = ["serde"] }
+jiff = { version = "1.1.0", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-dellingr = "0.6.0"
+dellingr = "0.8.0"
 rand = "0.10"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

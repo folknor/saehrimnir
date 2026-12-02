@@ -1206,8 +1206,8 @@ async fn gmail_message_target_modify_leaves_thread_siblings_intact() {
     let c_before = thread_labels(&before, "msg-c");
     // The siblings must differ from each other, or "unchanged" could
     // hold by accident on a uniform thread.
-    assert!(c_before.contains(&"UNREAD".to_string()), "{c_before:?}");
-    assert!(!a_before.contains(&"UNREAD".to_string()), "{a_before:?}");
+    assert!(c_before.iter().any(|l| l == "UNREAD"), "{c_before:?}");
+    assert!(!a_before.iter().any(|l| l == "UNREAD"), "{a_before:?}");
 
     // Star exactly one message of the thread.
     let (status, modified) = post_json(
@@ -1234,7 +1234,7 @@ async fn gmail_message_target_modify_leaves_thread_siblings_intact() {
     assert_eq!(after["messages"].as_array().unwrap().len(), 3);
     assert_eq!(thread_labels(&after, "msg-a"), a_before);
     assert_eq!(thread_labels(&after, "msg-c"), c_before);
-    assert!(thread_labels(&after, "msg-b").contains(&"STARRED".to_string()));
+    assert!(thread_labels(&after, "msg-b").iter().any(|l| l == "STARRED"));
 
     // And the delta names that one message alone. This is the half a
     // consumer cannot fake: a thread-scoped record would let a
@@ -1426,11 +1426,11 @@ async fn gmail_batch_modify_applies_add_and_remove_in_one_request() {
     for id in ["msg-1", "msg-2"] {
         let labels = message_labels(app.clone(), id).await;
         assert!(
-            labels.contains(&"Label_mb-work".to_string()),
+            labels.iter().any(|l| l == "Label_mb-work"),
             "{id} missed the destination: {labels:?}"
         );
         assert!(
-            !labels.contains(&"INBOX".to_string()),
+            !labels.iter().any(|l| l == "INBOX"),
             "{id} kept the source it was moved out of: {labels:?}"
         );
         // Both halves landed on the same message in the same request -
@@ -1493,9 +1493,9 @@ async fn gmail_batch_modify_move_to_inbox_strips_spam_and_trash() {
 
     for id in ["msg-spam", "msg-trash"] {
         let labels = message_labels(app.clone(), id).await;
-        assert!(labels.contains(&"INBOX".to_string()), "{id}: {labels:?}");
-        assert!(!labels.contains(&"SPAM".to_string()), "{id}: {labels:?}");
-        assert!(!labels.contains(&"TRASH".to_string()), "{id}: {labels:?}");
+        assert!(labels.iter().any(|l| l == "INBOX"), "{id}: {labels:?}");
+        assert!(!labels.iter().any(|l| l == "SPAM"), "{id}: {labels:?}");
+        assert!(!labels.iter().any(|l| l == "TRASH"), "{id}: {labels:?}");
         // Exactly the inbox, not the inbox alongside the container it
         // was supposed to leave.
         assert_eq!(mailbox_ids(&handle, id), vec!["mb-inbox".to_string()]);
@@ -1559,8 +1559,8 @@ async fn gmail_modify_add_then_remove_ordering_leaves_the_destination_on() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(mailbox_ids(&handle, "msg-3"), vec!["mb-work".to_string()]);
     let labels = message_labels(app, "msg-3").await;
-    assert!(labels.contains(&"Label_mb-work".to_string()), "{labels:?}");
-    assert!(!labels.contains(&"INBOX".to_string()), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "Label_mb-work"), "{labels:?}");
+    assert!(!labels.iter().any(|l| l == "INBOX"), "{labels:?}");
 }
 
 // ── Archive: a message with zero containers ─────────────────────────
@@ -1635,7 +1635,7 @@ async fn gmail_batch_modify_archive_lands_every_message_in_all_mail() {
         assert!(
             !message_labels(app.clone(), id)
                 .await
-                .contains(&"INBOX".to_string())
+                .iter().any(|l| l == "INBOX")
         );
     }
 }

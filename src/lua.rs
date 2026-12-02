@@ -284,7 +284,7 @@ fn install_builders(state: &mut State) -> dellingr::Result<()> {
         ("mock_fail", builder_mock_fail),
     ];
     for &(name, func) in BUILDERS {
-        let handle = state.add_rust_fn(func)?;
+        let handle = state.add_rust_fn(name, func)?;
         state.push_rust_fn(handle)?;
         state.set_global(name)?;
     }
@@ -2770,7 +2770,7 @@ pub struct Dispatcher {
 }
 
 struct DispatcherInner {
-    state: State,
+    state: Box<State>,
     handlers: HandlerMap,
     call_counts: HashMap<(String, String), u64>,
     /// Latched mock-exit signal. Drained out of `LuaExtras` after
@@ -2779,7 +2779,7 @@ struct DispatcherInner {
 }
 
 impl Dispatcher {
-    fn new(state: State, handlers: HandlerMap) -> Self {
+    fn new(state: Box<State>, handlers: HandlerMap) -> Self {
         let me = Self {
             inner: Mutex::new(DispatcherInner {
                 state,

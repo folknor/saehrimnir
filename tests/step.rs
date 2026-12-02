@@ -883,7 +883,7 @@ async fn fixture_step_request_log_records_step_endpoint_separately() {
         .iter()
         .map(|e| e["command"].as_str().unwrap().to_string())
         .collect();
-    assert!(cmd_before.contains(&"Email/get".to_string()));
+    assert!(cmd_before.iter().any(|c| c == "Email/get"));
 
     // Apply a step.
     let (status, _) = step(&app, json!({})).await;
@@ -909,7 +909,7 @@ async fn fixture_step_request_log_records_step_endpoint_separately() {
         .map(|e| e["command"].as_str().unwrap().to_string())
         .collect();
     assert!(
-        cmd_after.contains(&"Email/changes".to_string()),
+        cmd_after.iter().any(|c| c == "Email/changes"),
         "follow-up sync should use Email/changes after a step"
     );
     // /test/fixture/step itself does not appear: the route does not
@@ -1055,7 +1055,7 @@ async fn gmail_single_message_step_leaves_thread_siblings_intact() {
     let (status, after) = gmail_get(&mail, "/gmail/v1/users/me/threads/thread-003").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(after["messages"].as_array().unwrap().len(), 2);
-    assert!(message_labels(&after, "email-003a").contains(&"STARRED".to_string()));
+    assert!(message_labels(&after, "email-003a").iter().any(|l| l == "STARRED"));
     assert_eq!(
         message_labels(&after, "email-003b"),
         sibling_before,
