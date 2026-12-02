@@ -137,11 +137,7 @@ impl Submission {
         let mut attachments = Vec::new();
         for a in msg.attachments() {
             let content_type = match a.content_type() {
-                Some(ct) => format!(
-                    "{}/{}",
-                    ct.ctype(),
-                    ct.subtype().unwrap_or("octet-stream")
-                ),
+                Some(ct) => format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or("octet-stream")),
                 None => "application/octet-stream".to_string(),
             };
             // `Content-ID` round-trips with angle brackets stripped so

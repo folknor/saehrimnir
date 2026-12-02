@@ -1031,9 +1031,7 @@ fn report_calendar_query(
 /// REPORT body. Returns `(start, end)` as parsed UTC datetimes,
 /// or None if the element isn't present (or one of the attributes
 /// fails to parse).
-fn parse_time_range(
-    body: &str,
-) -> Option<(jiff::Timestamp, jiff::Timestamp)> {
+fn parse_time_range(body: &str) -> Option<(jiff::Timestamp, jiff::Timestamp)> {
     let idx = body.find("time-range")?;
     let tail = &body[idx..];
     let start = extract_attr(tail, "start").and_then(|s| ical::parse_dt(&s))?;

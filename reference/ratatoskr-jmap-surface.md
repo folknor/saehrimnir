@@ -291,9 +291,28 @@ with a per-item `SetError`:
 ```json
 "notUpdated": { "email-001": {
   "type": "invalidProperties",
-  "description": "mailboxIds must name at least one mailbox: ..."
+  "description": "mailboxIds must name at least one mailbox: ...",
+  "properties": ["mailboxIds"]
 }}
 ```
+
+Every `invalidProperties` SetError the mock emits across the JMAP
+`/set` surfaces carries the RFC 8620 §5.3 `properties` array naming
+the offending property (for a malformed patch value, the patch path
+itself, e.g. `keywords/$seen`). The key is omitted, not `[]`, when the
+whole object rather than one field is at fault (a create body or patch
+that is not a JSON object).
+
+The same refusal reaches `EmailSubmission/set`'s
+`onSuccessUpdateEmail`. Per RFC 8621 §7.5 that argument is an implicit
+`Email/set`, and the mock returns its response directly after the
+`EmailSubmission/set` response under the same callId whenever
+`onSuccessUpdateEmail` or `onSuccessDestroyEmail` is present. A
+rejected patch leaves the submission in `created` (it did succeed) and
+puts the email id in the implicit `Email/set`'s `notUpdated`; a
+destroyed email shows in its `destroyed`. The mock also logs the
+rejection, and any `onSuccess*` key naming no create in the call, to
+stderr.
 
 This covers every shape that reaches the empty set:
 

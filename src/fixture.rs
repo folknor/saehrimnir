@@ -4942,8 +4942,7 @@ pub(crate) fn event_create_op(raw: RawEvent) -> Result<ChangeOp, String> {
     let id_for_msg = raw.id.clone();
     let start = parse_ts(&raw.start).map_err(|e| format!("{id_for_msg:?} start: {e}"))?;
     let end = parse_ts(&raw.end).map_err(|e| format!("{id_for_msg:?} end: {e}"))?;
-    let mut recurrence_exdates: Vec<Timestamp> =
-        Vec::with_capacity(raw.recurrence_exdates.len());
+    let mut recurrence_exdates: Vec<Timestamp> = Vec::with_capacity(raw.recurrence_exdates.len());
     for s in &raw.recurrence_exdates {
         recurrence_exdates
             .push(parse_ts(s).map_err(|e| format!("{id_for_msg:?} recurrence_exdates: {e}"))?);

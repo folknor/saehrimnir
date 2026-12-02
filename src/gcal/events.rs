@@ -364,11 +364,7 @@ fn parse_range_bound(s: &str) -> Option<jiff::Timestamp> {
 
 /// Half-open overlap test against `[min, max)`; an absent bound is open
 /// on that side.
-fn event_in_window(
-    e: &Event,
-    min: Option<jiff::Timestamp>,
-    max: Option<jiff::Timestamp>,
-) -> bool {
+fn event_in_window(e: &Event, min: Option<jiff::Timestamp>, max: Option<jiff::Timestamp>) -> bool {
     if let Some(m) = min
         && e.end <= m
     {

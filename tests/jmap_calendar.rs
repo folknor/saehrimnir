@@ -765,6 +765,32 @@ async fn jmap_calendar_event_get_emits_recurrence_rules() {
     );
 }
 
+/// RFC 8620 §5.3: an `invalidProperties` SetError names the offending
+/// property, so a create against an undeclared calendar points at
+/// `calendarIds`.
+#[tokio::test]
+async fn jmap_calendar_event_set_unknown_calendar_names_calendar_ids() {
+    let r = recurrence_router();
+    let body = json!({
+        "accountId": "account-1",
+        "create": {
+            "new-1": {
+                "@type": "Event",
+                "calendarIds": { "cal-nope": true },
+                "title": "Nowhere",
+                "start": "2026-03-02T10:00:00",
+                "duration": "PT30M",
+                "timeZone": "UTC"
+            }
+        }
+    });
+    let resp = jmap_call(&r, "CalendarEvent/set", body).await;
+    assert_eq!(resp[0], "CalendarEvent/set");
+    let err = &resp[1]["notCreated"]["new-1"];
+    assert_eq!(err["type"], "invalidProperties");
+    assert_eq!(err["properties"], json!(["calendarIds"]));
+}
+
 #[tokio::test]
 async fn jmap_calendar_event_set_create_with_recurrence_rules_round_trips() {
     let r = recurrence_router();

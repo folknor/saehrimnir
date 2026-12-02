@@ -1423,10 +1423,7 @@ fn serialize_event(_fixture: &Fixture, e: &Event) -> Value {
 /// Translate a parsed RRULE into Graph's structured `recurrence`
 /// object. See `reference/ratatoskr-graph-surface.md` for the schema
 /// reference and Stage-1 scope.
-fn graph_recurrence(
-    rule: &crate::recurrence::ParsedRule,
-    start: jiff::Timestamp,
-) -> Option<Value> {
+fn graph_recurrence(rule: &crate::recurrence::ParsedRule, start: jiff::Timestamp) -> Option<Value> {
     use crate::recurrence::Frequency;
     let freq = rule.freq?;
     let interval = rule.interval.unwrap_or(1);
@@ -1476,13 +1473,9 @@ fn graph_recurrence(
             }
         }
         Frequency::Yearly => {
-            let month = rule
-                .by_month
-                .first()
-                .copied()
-                .unwrap_or_else(|| {
-                    u8::try_from(crate::timeutil::civil_utc(start).month()).unwrap_or(1)
-                });
+            let month = rule.by_month.first().copied().unwrap_or_else(|| {
+                u8::try_from(crate::timeutil::civil_utc(start).month()).unwrap_or(1)
+            });
             if let Some(&day) = rule.by_month_day.first().filter(|d| **d > 0) {
                 json!({
                     "type": "absoluteYearly",

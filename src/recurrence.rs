@@ -358,9 +358,7 @@ pub fn event_matches_range(
 /// keeps the parser permissive against well-formed real-world rules.
 fn parse_until(s: &str) -> Option<Timestamp> {
     // UTC date-time, e.g. `20260315T100000Z`.
-    if let Ok(dt) =
-        jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", s.trim_end_matches('Z'))
-    {
+    if let Ok(dt) = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", s.trim_end_matches('Z')) {
         return crate::timeutil::utc(dt);
     }
     // Date-only form, e.g. `20260315`: midnight UTC.
@@ -376,14 +374,7 @@ mod tests {
 
     /// Test-local stand-in for the old `Utc.with_ymd_and_hms`: an
     /// `Option<Timestamp>` the call sites unwrap, same as before.
-    fn utc_ymd_hms(
-        y: i16,
-        mo: i8,
-        d: i8,
-        h: i8,
-        mi: i8,
-        s: i8,
-    ) -> Option<Timestamp> {
+    fn utc_ymd_hms(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> Option<Timestamp> {
         crate::timeutil::ymd_hms(y, mo, d, h, mi, s)
     }
 
@@ -423,19 +414,13 @@ mod tests {
     #[test]
     fn parses_until_in_utc_form() {
         let r = ParsedRule::parse("FREQ=DAILY;UNTIL=20260315T100000Z");
-        assert_eq!(
-            r.until,
-            Some(utc_ymd_hms(2026, 3, 15, 10, 0, 0).unwrap())
-        );
+        assert_eq!(r.until, Some(utc_ymd_hms(2026, 3, 15, 10, 0, 0).unwrap()));
     }
 
     #[test]
     fn parses_until_date_only_form() {
         let r = ParsedRule::parse("FREQ=DAILY;UNTIL=20260315");
-        assert_eq!(
-            r.until,
-            Some(utc_ymd_hms(2026, 3, 15, 0, 0, 0).unwrap())
-        );
+        assert_eq!(r.until, Some(utc_ymd_hms(2026, 3, 15, 0, 0, 0).unwrap()));
     }
 
     #[test]

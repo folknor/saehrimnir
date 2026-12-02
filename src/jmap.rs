@@ -54,9 +54,18 @@ pub fn handle(
     // `maxCallsInRequest` (16) so this stays cheap.
     let mut prior: Vec<(String, Value)> = Vec::with_capacity(req.method_calls.len());
     for (name, args, call_id) in req.method_calls {
-        let (out_name, out_args) = dispatch(fixture, dispatcher, &name, &args, &prior);
+        let mut implicit = Vec::new();
+        let (out_name, out_args) =
+            dispatch_with_implicit(fixture, dispatcher, &name, &args, &prior, &mut implicit);
         prior.push((call_id.clone(), out_args.clone()));
-        responses.push((out_name, out_args, call_id));
+        responses.push((out_name, out_args, call_id.clone()));
+        // RFC 8620 §5.3 / RFC 8621 §7.5: a method may make implicit
+        // calls whose responses follow its own in `methodResponses`,
+        // under the SAME callId (e.g. `EmailSubmission/set`'s implicit
+        // `Email/set` for `onSuccessUpdateEmail` / `onSuccessDestroyEmail`).
+        for (implicit_name, implicit_args) in implicit {
+            responses.push((implicit_name, implicit_args, call_id.clone()));
+        }
     }
     let session_state = fixture
         .read()
@@ -70,12 +79,27 @@ pub fn handle(
     }
 }
 
+#[cfg(test)]
 fn dispatch(
     fixture: &FixtureHandle,
     dispatcher: Option<&std::sync::Arc<crate::lua::Dispatcher>>,
     name: &str,
     args: &Value,
     prior: &[(String, Value)],
+) -> (String, Value) {
+    dispatch_with_implicit(fixture, dispatcher, name, args, prior, &mut Vec::new())
+}
+
+/// Dispatch one method call. `implicit` collects the responses of any
+/// implicit method calls the handler made (RFC 8620 §5.3), which the
+/// envelope loop appends directly after this call's own response.
+fn dispatch_with_implicit(
+    fixture: &FixtureHandle,
+    dispatcher: Option<&std::sync::Arc<crate::lua::Dispatcher>>,
+    name: &str,
+    args: &Value,
+    prior: &[(String, Value)],
+    implicit: &mut Vec<(String, Value)>,
 ) -> (String, Value) {
     // Reactive callback: a registered handler can override the
     // method response. Surfaced fields: `account_id` (when present),
@@ -131,7 +155,14 @@ fn dispatch(
             "CalendarEvent/set" => crate::jmap_calendar::calendar_event_set(&mut fix, args),
             "ContactCard/set" => crate::jmap_contacts::contact_card_set(&mut fix, args),
             "Email/import" => email_import(&mut fix, args),
-            "EmailSubmission/set" => email_submission_set(&mut fix, args, prior),
+            "EmailSubmission/set" => {
+                email_submission_set(&mut fix, args, prior).map(|(response, email_set)| {
+                    if let Some(email_set) = email_set {
+                        implicit.push(("Email/set".to_string(), email_set));
+                    }
+                    response
+                })
+            }
             _ => unreachable!(),
         };
         return match res {
@@ -1489,15 +1520,15 @@ fn build_email_from_create(fix: &mut Fixture, body: &Value) -> Result<(String, E
     let mailbox_ids = jmap_bool_set(
         body.get("mailboxIds")
             .and_then(Value::as_object)
-            .ok_or_else(|| set_error("invalidProperties", "missing mailboxIds"))?,
+            .ok_or_else(|| invalid_property("mailboxIds", "missing mailboxIds"))?,
     );
     if mailbox_ids.is_empty() {
         return Err(empty_mailbox_ids_error());
     }
     for id in &mailbox_ids {
         if !fix.mailboxes.iter().any(|m| &m.id == id) {
-            return Err(set_error(
-                "invalidProperties",
+            return Err(invalid_property(
+                "mailboxIds",
                 &format!("unknown mailboxId {id:?}"),
             ));
         }
@@ -1658,12 +1689,12 @@ pub(crate) fn apply_email_patch(email: &mut Email, patch: &Value) -> Result<(), 
             "keywords" => {
                 let map = value
                     .as_object()
-                    .ok_or_else(|| set_error("invalidProperties", "keywords must be an object"))?;
+                    .ok_or_else(|| invalid_property("keywords", "keywords must be an object"))?;
                 email.keywords = jmap_bool_set(map);
             }
             "mailboxIds" => {
                 let map = value.as_object().ok_or_else(|| {
-                    set_error("invalidProperties", "mailboxIds must be an object")
+                    invalid_property("mailboxIds", "mailboxIds must be an object")
                 })?;
                 touches_mailboxes = true;
                 email.mailbox_ids = jmap_bool_set(map);
@@ -1678,8 +1709,8 @@ pub(crate) fn apply_email_patch(email: &mut Email, patch: &Value) -> Result<(), 
                     }
                     Some(false) => email.keywords.retain(|k| k != name),
                     None => {
-                        return Err(set_error(
-                            "invalidProperties",
+                        return Err(invalid_property(
+                            path,
                             &format!("{path} expects true, false, or null"),
                         ));
                     }
@@ -1696,16 +1727,16 @@ pub(crate) fn apply_email_patch(email: &mut Email, patch: &Value) -> Result<(), 
                     }
                     Some(false) => email.mailbox_ids.retain(|m| m != id),
                     None => {
-                        return Err(set_error(
-                            "invalidProperties",
+                        return Err(invalid_property(
+                            path,
                             &format!("{path} expects true, false, or null"),
                         ));
                     }
                 }
             }
             other => {
-                return Err(set_error(
-                    "invalidProperties",
+                return Err(invalid_property(
+                    other,
                     &format!("v0 mock does not implement patch path {other:?}"),
                 ));
             }
@@ -1777,8 +1808,8 @@ fn jmap_bool_set(map: &Map<String, Value>) -> Vec<String> {
 /// the id lands in `notUpdated` / `notCreated`, no mutation is applied,
 /// and the account's state does not advance for it.
 fn empty_mailbox_ids_error() -> Value {
-    set_error(
-        "invalidProperties",
+    invalid_property(
+        "mailboxIds",
         "mailboxIds must name at least one mailbox: RFC 8621 has no All Mail, \
          so an email in no mailbox is not a representable state",
     )
@@ -1872,7 +1903,7 @@ fn build_email_from_import(fix: &mut Fixture, body: &Value) -> Result<(String, E
     let blob_id = body
         .get("blobId")
         .and_then(Value::as_str)
-        .ok_or_else(|| set_error("invalidProperties", "missing blobId"))?;
+        .ok_or_else(|| invalid_property("blobId", "missing blobId"))?;
     let raw = fix
         .uploaded_blobs
         .get(blob_id)
@@ -1884,15 +1915,15 @@ fn build_email_from_import(fix: &mut Fixture, body: &Value) -> Result<(String, E
     let mailbox_ids = jmap_bool_set(
         body.get("mailboxIds")
             .and_then(Value::as_object)
-            .ok_or_else(|| set_error("invalidProperties", "missing mailboxIds"))?,
+            .ok_or_else(|| invalid_property("mailboxIds", "missing mailboxIds"))?,
     );
     if mailbox_ids.is_empty() {
         return Err(empty_mailbox_ids_error());
     }
     for id in &mailbox_ids {
         if !fix.mailboxes.iter().any(|m| &m.id == id) {
-            return Err(set_error(
-                "invalidProperties",
+            return Err(invalid_property(
+                "mailboxIds",
                 &format!("unknown mailboxId {id:?}"),
             ));
         }
@@ -1977,7 +2008,7 @@ fn email_submission_set(
     fixture: &mut Fixture,
     args: &Value,
     prior: &[(String, Value)],
-) -> Result<Value, Value> {
+) -> Result<(Value, Option<Value>), Value> {
     let account_id = require_account(fixture, args)?.to_string();
     let creates = args
         .get("create")
@@ -2007,6 +2038,33 @@ fn email_submission_set(
     let mut created_out = Map::new();
     let mut not_created = Map::new();
     let mut updated_out = Map::new();
+    // The implicit Email/set's result maps (RFC 8621 §7.5).
+    let mut implicit_updated = Map::new();
+    let mut implicit_not_updated = Map::new();
+    let mut implicit_destroyed: Vec<String> = Vec::new();
+    // Whether the client asked for any implicit Email/set at all; a
+    // plain submission with neither argument gets no extra response.
+    let wants_implicit_email_set = args
+        .get("onSuccessUpdateEmail")
+        .is_some_and(|v| !v.is_null())
+        || args
+            .get("onSuccessDestroyEmail")
+            .is_some_and(|v| !v.is_null());
+
+    // An `onSuccess*` key that names no create in this call can never
+    // fire. A real server ignores it silently; flag it so a typo'd
+    // fixture or client key does not pass green with nothing moved.
+    for key in on_success_update.keys().chain(on_success_destroy.iter()) {
+        let names_a_create = key
+            .strip_prefix('#')
+            .is_some_and(|create_id| creates.contains_key(create_id));
+        if !names_a_create {
+            eprintln!(
+                "saehrimnir: EmailSubmission/set onSuccess key {key:?} names no \
+                 submission created in this call; ignored"
+            );
+        }
+    }
 
     let old_state = fixture.state_for(&account_id).to_string();
     fixture.mutate(|fix| {
@@ -2015,17 +2073,14 @@ fn email_submission_set(
             let Some(email_id) = resolve_submission_email_id(sub, prior) else {
                 not_created.insert(
                     create_id.clone(),
-                    set_error("invalidProperties", "missing or unresolvable emailId"),
+                    invalid_property("emailId", "missing or unresolvable emailId"),
                 );
                 continue;
             };
             if !fix.emails.iter().any(|e| e.id == email_id) {
                 not_created.insert(
                     create_id.clone(),
-                    set_error(
-                        "invalidProperties",
-                        &format!("emailId {email_id:?} not found"),
-                    ),
+                    invalid_property("emailId", &format!("emailId {email_id:?} not found")),
                 );
                 continue;
             }
@@ -2036,11 +2091,25 @@ fn email_submission_set(
                 if let Some(idx) = fix.emails.iter().position(|e| e.id == email_id) {
                     let old_mailboxes = fix.emails[idx].mailbox_ids.clone();
                     let mut clone = fix.emails[idx].clone();
-                    if apply_email_patch(&mut clone, patch).is_ok() {
-                        let new_mailboxes = clone.mailbox_ids.clone();
-                        fix.emails[idx] = clone;
-                        fix.sync_mailbox_uids(&email_id, &old_mailboxes, &new_mailboxes);
-                        diff.email_updated.push(email_id.clone());
+                    match apply_email_patch(&mut clone, patch) {
+                        Ok(()) => {
+                            let new_mailboxes = clone.mailbox_ids.clone();
+                            fix.emails[idx] = clone;
+                            fix.sync_mailbox_uids(&email_id, &old_mailboxes, &new_mailboxes);
+                            diff.email_updated.push(email_id.clone());
+                            implicit_updated.insert(email_id.clone(), Value::Null);
+                        }
+                        Err(err) => {
+                            // RFC 8621 §7.5: the submission itself has
+                            // succeeded; only the implicit Email/set
+                            // failed, so the rejection rides that
+                            // response's `notUpdated`, not `notCreated`.
+                            eprintln!(
+                                "saehrimnir: EmailSubmission/set onSuccessUpdateEmail \
+                                 {key:?} rejected for email {email_id:?}: {err}"
+                            );
+                            implicit_not_updated.insert(email_id.clone(), err);
+                        }
                     }
                 }
             } else if on_success_destroy.contains(&key)
@@ -2054,6 +2123,7 @@ fn email_submission_set(
                 }
                 diff.email_destroyed.push(email_id.clone());
                 diff.email_destroyed_accounts.push(owner);
+                implicit_destroyed.push(email_id.clone());
             }
             let undo_status = sub
                 .get("undoStatus")
@@ -2079,16 +2149,37 @@ fn email_submission_set(
         updated_out.insert(id.clone(), Value::Null);
     }
 
-    Ok(set_response(
-        &account_id,
-        &old_state,
-        &new_state,
-        created_out,
-        not_created,
-        updated_out,
-        Map::new(),
-        vec![],
-        Map::new(),
+    // RFC 8621 §7.5: `onSuccessUpdateEmail` / `onSuccessDestroyEmail`
+    // are an implicit `Email/set` whose response is returned right after
+    // this one under the same callId. The mock keeps one state token per
+    // account for every type, so old/new state are the same pair.
+    let implicit_email_set = wants_implicit_email_set.then(|| {
+        set_response(
+            &account_id,
+            &old_state,
+            &new_state,
+            Map::new(),
+            Map::new(),
+            implicit_updated,
+            implicit_not_updated,
+            implicit_destroyed,
+            Map::new(),
+        )
+    });
+
+    Ok((
+        set_response(
+            &account_id,
+            &old_state,
+            &new_state,
+            created_out,
+            not_created,
+            updated_out,
+            Map::new(),
+            vec![],
+            Map::new(),
+        ),
+        implicit_email_set,
     ))
 }
 
@@ -2280,7 +2371,7 @@ fn build_mailbox_from_create(
     let name = body
         .get("name")
         .and_then(Value::as_str)
-        .ok_or_else(|| set_error("invalidProperties", "missing name"))?
+        .ok_or_else(|| invalid_property("name", "missing name"))?
         .to_string();
     let parent_id = body.get("parentId").and_then(|v| {
         if v.is_null() {
@@ -2292,8 +2383,8 @@ fn build_mailbox_from_create(
     if let Some(pid) = &parent_id {
         let parent = fix.mailboxes.iter().find(|m| &m.id == pid);
         let Some(parent) = parent else {
-            return Err(set_error(
-                "invalidProperties",
+            return Err(invalid_property(
+                "parentId",
                 &format!("unknown parentId {pid:?}"),
             ));
         };
@@ -2302,8 +2393,8 @@ fn build_mailbox_from_create(
         // there's no way to honour both - reject so callers see the
         // mismatch.
         if parent.account_id != request_account_id {
-            return Err(set_error(
-                "invalidProperties",
+            return Err(invalid_property(
+                "parentId",
                 &format!(
                     "parentId {pid:?} belongs to account {:?} but request accountId is {request_account_id:?}",
                     parent.account_id,
@@ -2321,7 +2412,7 @@ fn build_mailbox_from_create(
         .and_then(|v| if v.is_null() { None } else { v.as_str() })
         .map(crate::fixture::Role::parse)
         .transpose()
-        .map_err(|e: String| set_error("invalidProperties", &e))?;
+        .map_err(|e: String| invalid_property("role", &e))?;
     let id = fix.fresh_mailbox_id();
     Ok(Mailbox {
         id,
@@ -2343,7 +2434,7 @@ pub(crate) fn apply_mailbox_patch(mailbox: &mut Mailbox, patch: &Value) -> Resul
             "name" => {
                 let s = value
                     .as_str()
-                    .ok_or_else(|| set_error("invalidProperties", "name must be a string"))?;
+                    .ok_or_else(|| invalid_property("name", "name must be a string"))?;
                 mailbox.name = s.to_string();
             }
             "parentId" => {
@@ -2352,8 +2443,8 @@ pub(crate) fn apply_mailbox_patch(mailbox: &mut Mailbox, patch: &Value) -> Resul
                 } else if let Some(s) = value.as_str() {
                     mailbox.parent_id = Some(s.to_string());
                 } else {
-                    return Err(set_error(
-                        "invalidProperties",
+                    return Err(invalid_property(
+                        "parentId",
                         "parentId must be a string or null",
                     ));
                 }
@@ -2364,15 +2455,15 @@ pub(crate) fn apply_mailbox_patch(mailbox: &mut Mailbox, patch: &Value) -> Resul
                 } else if let Some(n) = value.as_i64() {
                     mailbox.sort_order = Some(n);
                 } else {
-                    return Err(set_error(
-                        "invalidProperties",
+                    return Err(invalid_property(
+                        "sortOrder",
                         "sortOrder must be an integer or null",
                     ));
                 }
             }
             "isSubscribed" => {
                 let b = value.as_bool().ok_or_else(|| {
-                    set_error("invalidProperties", "isSubscribed must be a boolean")
+                    invalid_property("isSubscribed", "isSubscribed must be a boolean")
                 })?;
                 mailbox.is_subscribed = b;
             }
@@ -2382,13 +2473,10 @@ pub(crate) fn apply_mailbox_patch(mailbox: &mut Mailbox, patch: &Value) -> Resul
                 } else if let Some(s) = value.as_str() {
                     mailbox.role = Some(
                         crate::fixture::Role::parse(s)
-                            .map_err(|e: String| set_error("invalidProperties", &e))?,
+                            .map_err(|e: String| invalid_property("role", &e))?,
                     );
                 } else {
-                    return Err(set_error(
-                        "invalidProperties",
-                        "role must be a string or null",
-                    ));
+                    return Err(invalid_property("role", "role must be a string or null"));
                 }
             }
             _other => {
@@ -2410,11 +2498,50 @@ pub(crate) fn apply_mailbox_patch(mailbox: &mut Mailbox, patch: &Value) -> Resul
 
 // ── /set helpers ────────────────────────────────────────────────────
 
-fn set_error(kind: &str, description: &str) -> Value {
-    json!({
-        "type": kind,
-        "description": description,
-    })
+/// The one RFC 8620 §5.3 `SetError` builder, shared by every JMAP `/set`
+/// surface (`jmap.rs`, `jmap_calendar.rs`, `jmap_contacts.rs`).
+///
+/// `properties` is the RFC's optional "properties" array: for an
+/// `invalidProperties` error the server SHOULD name the offending
+/// properties so a client (or a fixture author staring at a red
+/// harness run) can tell which field was wrong. Empty means "no single
+/// property is at fault" (e.g. the whole create body is not an object)
+/// and omits the key entirely rather than emitting `[]`.
+pub(crate) fn set_error_with_properties(
+    kind: &str,
+    description: &str,
+    properties: &[&str],
+) -> Value {
+    let mut out = Map::new();
+    out.insert("type".to_string(), Value::String(kind.to_string()));
+    out.insert(
+        "description".to_string(),
+        Value::String(description.to_string()),
+    );
+    if !properties.is_empty() {
+        out.insert(
+            "properties".to_string(),
+            Value::Array(
+                properties
+                    .iter()
+                    .map(|p| Value::String((*p).to_string()))
+                    .collect(),
+            ),
+        );
+    }
+    Value::Object(out)
+}
+
+/// A `SetError` that names no property (`notFound`, `blobNotFound`, or an
+/// `invalidProperties` where the whole object rather than one field is
+/// malformed).
+pub(crate) fn set_error(kind: &str, description: &str) -> Value {
+    set_error_with_properties(kind, description, &[])
+}
+
+/// `invalidProperties` naming the offending property, per RFC 8620 §5.3.
+pub(crate) fn invalid_property(property: &str, description: &str) -> Value {
+    set_error_with_properties("invalidProperties", description, &[property])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2684,6 +2811,23 @@ mod tests {
         let (name, body) = dispatch(&f, None, "Email/copy", &json!({}), &[]);
         assert_eq!(name, "error");
         assert_eq!(body.get("type").unwrap(), "unknownMethod");
+    }
+
+    #[test]
+    fn set_error_wire_shape_carries_properties_only_when_named() {
+        assert_eq!(
+            set_error("notFound", "no such email"),
+            json!({"type": "notFound", "description": "no such email"}),
+            "no `properties` key at all, not an empty array"
+        );
+        assert_eq!(
+            invalid_property("mailboxIds", "bad"),
+            json!({
+                "type": "invalidProperties",
+                "description": "bad",
+                "properties": ["mailboxIds"],
+            })
+        );
     }
 
     #[test]
@@ -3043,15 +3187,9 @@ mod tests {
     #[test]
     fn email_query_unknown_anchor_is_anchor_not_found() {
         let f = fix_for_query();
-        let err = email_query(
-            &f,
-            &json!({"accountId": "acct", "anchor": "no-such-id"}),
-        )
-        .unwrap_err();
-        assert_eq!(
-            err.get("type").unwrap().as_str().unwrap(),
-            "anchorNotFound"
-        );
+        let err =
+            email_query(&f, &json!({"accountId": "acct", "anchor": "no-such-id"})).unwrap_err();
+        assert_eq!(err.get("type").unwrap().as_str().unwrap(), "anchorNotFound");
     }
 
     #[test]
@@ -3068,10 +3206,7 @@ mod tests {
             }),
         )
         .unwrap_err();
-        assert_eq!(
-            err.get("type").unwrap().as_str().unwrap(),
-            "anchorNotFound"
-        );
+        assert_eq!(err.get("type").unwrap().as_str().unwrap(), "anchorNotFound");
     }
 
     #[test]

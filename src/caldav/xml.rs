@@ -279,7 +279,10 @@ mod tests {
             href_path("https://dav.example.test/calendars/u/cal/"),
             "/calendars/u/cal/"
         );
-        assert_eq!(href_path("/addressbooks/u/book/c.vcf"), "/addressbooks/u/book/c.vcf");
+        assert_eq!(
+            href_path("/addressbooks/u/book/c.vcf"),
+            "/addressbooks/u/book/c.vcf"
+        );
         assert_eq!(href_path("https://dav.example.test"), "/");
     }
 

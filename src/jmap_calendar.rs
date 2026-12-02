@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 use crate::fixture::{
     Address, Calendar, Event, EventAttendee, Fixture, MutationDiff, ParticipationStatus,
 };
+use crate::jmap::{invalid_property, set_error, set_error_with_properties};
 
 // ── Calendar/get ────────────────────────────────────────────────────
 
@@ -849,11 +850,11 @@ fn build_event_from_create(fix: &mut Fixture, body: &Value) -> Result<(String, E
                 .find(|(_, v)| v.as_bool() == Some(true))
                 .map(|(k, _)| k.clone())
         })
-        .ok_or_else(|| set_error("invalidProperties", "missing calendarIds"))?;
+        .ok_or_else(|| invalid_property("calendarIds", "missing calendarIds"))?;
 
     if !fix.calendars.iter().any(|c| c.id == calendar_id) {
-        return Err(set_error(
-            "invalidProperties",
+        return Err(invalid_property(
+            "calendarIds",
             &format!("unknown calendar {calendar_id:?}"),
         ));
     }
@@ -875,13 +876,19 @@ fn build_event_from_create(fix: &mut Fixture, body: &Value) -> Result<(String, E
     let start_str = obj
         .get("start")
         .and_then(Value::as_str)
-        .ok_or_else(|| set_error("invalidProperties", "missing start"))?;
+        .ok_or_else(|| invalid_property("start", "missing start"))?;
     let duration_str = obj
         .get("duration")
         .and_then(Value::as_str)
         .unwrap_or(if is_all_day { "P1D" } else { "PT1H" });
-    let (start, end) = parse_jscalendar_times(start_str, duration_str, is_all_day)
-        .ok_or_else(|| set_error("invalidProperties", "could not parse start/duration"))?;
+    let (start, end) =
+        parse_jscalendar_times(start_str, duration_str, is_all_day).ok_or_else(|| {
+            set_error_with_properties(
+                "invalidProperties",
+                "could not parse start/duration",
+                &["start", "duration"],
+            )
+        })?;
 
     let location = obj
         .get("locations")
@@ -1037,7 +1044,13 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Value> {
             .and_then(Value::as_str)
             .unwrap_or(&default_duration);
         let (start, end) = parse_jscalendar_times(&start_str, duration_str, event.is_all_day)
-            .ok_or_else(|| set_error("invalidProperties", "could not parse start/duration"))?;
+            .ok_or_else(|| {
+                set_error_with_properties(
+                    "invalidProperties",
+                    "could not parse start/duration",
+                    &["start", "duration"],
+                )
+            })?;
         event.start = start;
         event.end = end;
     }
@@ -1131,11 +1144,7 @@ fn participant_index(pid: &str) -> Option<usize> {
 
 // ── JSCalendar time helpers ─────────────────────────────────────────
 
-fn format_jscalendar_times(
-    start: Timestamp,
-    end: Timestamp,
-    is_all_day: bool,
-) -> (String, String) {
+fn format_jscalendar_times(start: Timestamp, end: Timestamp, is_all_day: bool) -> (String, String) {
     if is_all_day {
         let start_str = start.strftime("%Y-%m-%d").to_string();
         let days = (end.duration_since(start).as_secs() / 86400).max(1);
@@ -1268,10 +1277,6 @@ fn require_since_state(args: &Value) -> Result<&str, Value> {
 
 fn invalid_args(description: &str) -> Value {
     json!({"type": "invalidArguments", "description": description})
-}
-
-fn set_error(kind: &str, description: &str) -> Value {
-    json!({"type": kind, "description": description})
 }
 
 #[cfg(test)]

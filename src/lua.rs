@@ -16,8 +16,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use jiff::{SignedDuration, Timestamp};
 use dellingr::{Anchor, ArgCount, LuaType, Program, RetCount, RustFunc, State, error::ErrorKind};
+use jiff::{SignedDuration, Timestamp};
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
 
@@ -1188,7 +1188,8 @@ fn builder_bulk_threads(state: &mut State) -> dellingr::Result<u8> {
         for msg_i in 0..messages_per_thread {
             let n = msg_i + 1;
             let msg_id = format!("{thread_id}-{n:0msg_pad$}");
-            let received_at = thread_start + SignedDuration::from_secs(msg_i as i64 * reply_interval);
+            let received_at =
+                thread_start + SignedDuration::from_secs(msg_i as i64 * reply_interval);
             let subject = if msg_i == 0 {
                 first_subject.clone()
             } else {
@@ -1693,9 +1694,7 @@ fn read_contact_folder_update(
         state.pop(1)?;
         let op = crate::fixture::contact_folder_update_op(id, display_name, parent_folder_id)
             .map_err(|e| {
-                state.error(host_error(format!(
-                    "contact_folder_update entry {i}: {e}"
-                )))
+                state.error(host_error(format!("contact_folder_update entry {i}: {e}")))
             })?;
         ops.push(op);
     }
@@ -1806,11 +1805,8 @@ fn read_contact_update(
             department,
             notes,
         };
-        let op = crate::fixture::contact_update_op(id, fields).map_err(|e| {
-            state.error(host_error(format!(
-                "contact_update entry {i}: {e}"
-            )))
-        })?;
+        let op = crate::fixture::contact_update_op(id, fields)
+            .map_err(|e| state.error(host_error(format!("contact_update entry {i}: {e}"))))?;
         ops.push(op);
     }
     state.pop(1)?;
@@ -1955,11 +1951,8 @@ fn read_email_update(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
         let keywords = read_string_array_opt_present(state, entry_idx, "keywords")?;
         let mailbox_ids = read_string_array_opt_present(state, entry_idx, "mailbox_ids")?;
         state.pop(1)?;
-        let op = crate::fixture::email_update_op(id, keywords, mailbox_ids).map_err(|e| {
-            state.error(host_error(format!(
-                "email_update entry {i}: {e}"
-            )))
-        })?;
+        let op = crate::fixture::email_update_op(id, keywords, mailbox_ids)
+            .map_err(|e| state.error(host_error(format!("email_update entry {i}: {e}"))))?;
         ops.push(op);
     }
     state.pop(1)?;
@@ -2002,11 +1995,7 @@ fn read_email_reaction(
         let clear = read_bool_opt(state, entry_idx, "clear")?.unwrap_or(false);
         state.pop(1)?;
         let op = crate::fixture::email_reaction_op(id, reaction_type, reaction_count, clear)
-            .map_err(|e| {
-                state.error(host_error(format!(
-                    "email_reaction entry {i}: {e}"
-                )))
-            })?;
+            .map_err(|e| state.error(host_error(format!("email_reaction entry {i}: {e}"))))?;
         ops.push(op);
     }
     state.pop(1)?;
@@ -2040,11 +2029,8 @@ fn read_email_move(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> dell
         let id = read_string(state, entry_idx, "id")?;
         let mailbox_ids = read_string_array(state, entry_idx, "mailbox_ids")?;
         state.pop(1)?;
-        let op = crate::fixture::email_move_op(id, mailbox_ids).map_err(|e| {
-            state.error(host_error(format!(
-                "email_move entry {i}: {e}"
-            )))
-        })?;
+        let op = crate::fixture::email_move_op(id, mailbox_ids)
+            .map_err(|e| state.error(host_error(format!("email_move entry {i}: {e}"))))?;
         ops.push(op);
     }
     state.pop(1)?;
@@ -2082,11 +2068,8 @@ fn read_acl_grant(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> delli
             rights: read_string_opt(state, entry_idx, "rights")?,
         };
         state.pop(1)?;
-        let op = crate::fixture::acl_grant_op(raw).map_err(|e| {
-            state.error(host_error(format!(
-                "acl_grant entry {i}: {e}"
-            )))
-        })?;
+        let op = crate::fixture::acl_grant_op(raw)
+            .map_err(|e| state.error(host_error(format!("acl_grant entry {i}: {e}"))))?;
         ops.push(op);
     }
     state.pop(1)?;
@@ -2123,11 +2106,8 @@ fn read_acl_revoke(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> dell
             identifier: read_string(state, entry_idx, "identifier")?,
         };
         state.pop(1)?;
-        let op = crate::fixture::acl_revoke_op(raw).map_err(|e| {
-            state.error(host_error(format!(
-                "acl_revoke entry {i}: {e}"
-            )))
-        })?;
+        let op = crate::fixture::acl_revoke_op(raw)
+            .map_err(|e| state.error(host_error(format!("acl_revoke entry {i}: {e}"))))?;
         ops.push(op);
     }
     state.pop(1)?;
@@ -2209,11 +2189,8 @@ fn read_mailbox_create(
     state.pop(1)?;
     for raw in raws {
         let mb_id = raw.id.clone();
-        let op = crate::fixture::mailbox_create_op(raw).map_err(|e| {
-            state.error(host_error(format!(
-                "mailbox_create {mb_id:?}: {e}"
-            )))
-        })?;
+        let op = crate::fixture::mailbox_create_op(raw)
+            .map_err(|e| state.error(host_error(format!("mailbox_create {mb_id:?}: {e}"))))?;
         ops.push(op);
     }
     Ok(())
@@ -2256,11 +2233,7 @@ fn read_mailbox_update(
         state.pop(1)?;
         let op =
             crate::fixture::mailbox_update_op(id, name, parent_id, sort_order, role, is_subscribed)
-                .map_err(|e| {
-                    state.error(host_error(format!(
-                        "mailbox_update entry {i}: {e}"
-                    )))
-                })?;
+                .map_err(|e| state.error(host_error(format!("mailbox_update entry {i}: {e}"))))?;
         ops.push(op);
     }
     state.pop(1)?;
@@ -2314,11 +2287,8 @@ fn read_event_create(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
             account_id: read_string_opt(state, entry_idx, "account_id")?,
         };
         state.pop(1)?;
-        let op = crate::fixture::event_create_op(raw).map_err(|e| {
-            state.error(host_error(format!(
-                "event_create entry {i} {e}"
-            )))
-        })?;
+        let op = crate::fixture::event_create_op(raw)
+            .map_err(|e| state.error(host_error(format!("event_create entry {i} {e}"))))?;
         ops.push(op);
     }
     state.pop(1)?;
@@ -2357,11 +2327,7 @@ fn read_event_update(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
         let body_text = read_string_opt(state, entry_idx, "body_text")?;
         state.pop(1)?;
         let op = crate::fixture::event_update_op(id, subject, start, end, location, body_text)
-            .map_err(|e| {
-                state.error(host_error(format!(
-                    "event_update entry {i}: {e}"
-                )))
-            })?;
+            .map_err(|e| state.error(host_error(format!("event_update entry {i}: {e}"))))?;
         ops.push(op);
     }
     state.pop(1)?;

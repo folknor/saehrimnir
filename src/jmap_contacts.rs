@@ -30,6 +30,7 @@ use serde_json::{Map, Value, json};
 use crate::fixture::{
     Contact, ContactEmail, ContactFolder, ContactPhone, DeltaSet, Fixture, MutationDiff,
 };
+use crate::jmap::{invalid_property, set_error};
 
 /// Server-side cap on `ContactCard/query` `limit` (mirrors
 /// `Email/query`).
@@ -569,22 +570,22 @@ fn build_contact_from_create(
         .ok_or_else(|| set_error("invalidProperties", "create body must be an object"))?;
 
     let folder_id = first_address_book(obj.get("addressBookIds"))
-        .ok_or_else(|| set_error("invalidProperties", "missing addressBookIds"))?;
+        .ok_or_else(|| invalid_property("addressBookIds", "missing addressBookIds"))?;
     let folder = fix
         .contact_folders
         .iter()
         .find(|f| f.id == folder_id)
         .ok_or_else(|| {
-            set_error(
-                "invalidProperties",
+            invalid_property(
+                "addressBookIds",
                 &format!("unknown addressBook {folder_id:?}"),
             )
         })?;
     // The card's address book pins its account; the request accountId
     // must agree (no cross-account creates in v0).
     if folder.account_id != request_account_id {
-        return Err(set_error(
-            "invalidProperties",
+        return Err(invalid_property(
+            "addressBookIds",
             &format!(
                 "addressBook {folder_id:?} belongs to account {:?} but request accountId is {request_account_id:?}",
                 folder.account_id,
@@ -660,8 +661,8 @@ fn apply_contact_patch(fix: &Fixture, contact: &mut Contact, patch: &Value) -> R
                 // take the first key flagged `true`.
                 if let Some(new_folder) = first_address_book(Some(v)) {
                     if !fix.contact_folders.iter().any(|f| f.id == new_folder) {
-                        return Err(set_error(
-                            "invalidProperties",
+                        return Err(invalid_property(
+                            "addressBookIds",
                             &format!("unknown addressBook {new_folder:?}"),
                         ));
                     }
@@ -794,8 +795,4 @@ fn require_since_state(args: &Value) -> Result<&str, Value> {
 
 fn invalid_args(description: &str) -> Value {
     json!({"type": "invalidArguments", "description": description})
-}
-
-fn set_error(kind: &str, description: &str) -> Value {
-    json!({"type": kind, "description": description})
 }

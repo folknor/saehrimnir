@@ -1055,7 +1055,11 @@ async fn gmail_single_message_step_leaves_thread_siblings_intact() {
     let (status, after) = gmail_get(&mail, "/gmail/v1/users/me/threads/thread-003").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(after["messages"].as_array().unwrap().len(), 2);
-    assert!(message_labels(&after, "email-003a").iter().any(|l| l == "STARRED"));
+    assert!(
+        message_labels(&after, "email-003a")
+            .iter()
+            .any(|l| l == "STARRED")
+    );
     assert_eq!(
         message_labels(&after, "email-003b"),
         sibling_before,

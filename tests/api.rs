@@ -189,6 +189,13 @@ async fn jmap_raw_send_uploads_imports_and_submits_into_sent() {
         mr[1][1]["created"]["submit0"]["id"],
         format!("submission-{imported_id}")
     );
+    // RFC 8621 §7.5: onSuccessUpdateEmail is an implicit Email/set whose
+    // response follows the submission's under the same callId.
+    assert_eq!(mr.len(), 3, "{mr:?}");
+    assert_eq!(mr[2][0], "Email/set");
+    assert_eq!(mr[2][2], "c1");
+    assert_eq!(mr[2][1]["updated"], json!({ imported_id.clone(): null }));
+    assert!(mr[2][1]["notUpdated"].is_null());
 
     // 3. A follow-up Email/get reflects the sent message in Sent with
     //    the parsed subject, no longer in Drafts.
@@ -204,6 +211,147 @@ async fn jmap_raw_send_uploads_imports_and_submits_into_sent() {
     assert_eq!(email["subject"], "Raw send");
     assert_eq!(email["mailboxIds"]["mbx-sent"], true);
     assert!(email["mailboxIds"].get("mbx-drafts").is_none());
+}
+
+/// A rejected `onSuccessUpdateEmail` patch used to be swallowed: the
+/// submission reported success, the email stayed put, and nothing on the
+/// wire said why. RFC 8621 §7.5 makes the patch an implicit `Email/set`,
+/// so the rejection belongs in THAT response's `notUpdated` while the
+/// submission itself still lands in `created`.
+#[tokio::test]
+async fn email_submission_rejected_on_success_update_surfaces_in_implicit_email_set() {
+    let app = send_router();
+    let v = post_jmap(
+        app.clone(),
+        json!({
+            "using": [
+                "urn:ietf:params:jmap:core",
+                "urn:ietf:params:jmap:mail",
+                "urn:ietf:params:jmap:submission"
+            ],
+            "methodCalls": [
+                ["EmailSubmission/set", {
+                    "accountId": "account-1",
+                    "create": { "submit0": { "emailId": "draft-001" } },
+                    // Drops the only membership and adds none: an email
+                    // in no mailbox, which RFC 8621 §4.1.1 forbids.
+                    "onSuccessUpdateEmail": {
+                        "#submit0": { "mailboxIds/mbx-drafts": null }
+                    }
+                }, "c0"]
+            ]
+        }),
+    )
+    .await;
+    let mr = v["methodResponses"].as_array().unwrap();
+    assert_eq!(mr.len(), 2, "{mr:?}");
+
+    assert_eq!(mr[0][0], "EmailSubmission/set");
+    assert_eq!(
+        mr[0][1]["created"]["submit0"]["id"], "submission-draft-001",
+        "the submission itself succeeded"
+    );
+    assert!(mr[0][1]["notCreated"].is_null());
+
+    assert_eq!(mr[1][0], "Email/set");
+    assert_eq!(mr[1][2], "c0", "implicit response shares the callId");
+    assert!(mr[1][1]["updated"].is_null(), "{:?}", mr[1][1]);
+    let err = &mr[1][1]["notUpdated"]["draft-001"];
+    assert_eq!(err["type"], "invalidProperties");
+    assert_eq!(err["properties"], json!(["mailboxIds"]));
+
+    // The refused patch applied nothing.
+    let got = post_jmap(
+        app,
+        json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [["Email/get", { "accountId": "account-1", "ids": ["draft-001"] }, "g0"]],
+        }),
+    )
+    .await;
+    assert_eq!(
+        got["methodResponses"][0][1]["list"][0]["mailboxIds"],
+        json!({ "mbx-drafts": true })
+    );
+}
+
+/// No `onSuccess*` argument means no implicit call, so no extra
+/// `Email/set` response appears.
+#[tokio::test]
+async fn email_submission_without_on_success_emits_no_implicit_email_set() {
+    let v = post_jmap(
+        send_router(),
+        json!({
+            "using": [
+                "urn:ietf:params:jmap:core",
+                "urn:ietf:params:jmap:mail",
+                "urn:ietf:params:jmap:submission"
+            ],
+            "methodCalls": [
+                ["EmailSubmission/set", {
+                    "accountId": "account-1",
+                    "create": { "submit0": { "emailId": "draft-001" } }
+                }, "c0"]
+            ]
+        }),
+    )
+    .await;
+    let mr = v["methodResponses"].as_array().unwrap();
+    assert_eq!(mr.len(), 1, "{mr:?}");
+    assert_eq!(mr[0][0], "EmailSubmission/set");
+}
+
+/// `onSuccessDestroyEmail` reports through the implicit `Email/set`'s
+/// `destroyed`.
+#[tokio::test]
+async fn email_submission_on_success_destroy_reports_in_implicit_email_set() {
+    let v = post_jmap(
+        send_router(),
+        json!({
+            "using": [
+                "urn:ietf:params:jmap:core",
+                "urn:ietf:params:jmap:mail",
+                "urn:ietf:params:jmap:submission"
+            ],
+            "methodCalls": [
+                ["EmailSubmission/set", {
+                    "accountId": "account-1",
+                    "create": { "submit0": { "emailId": "draft-001" } },
+                    "onSuccessDestroyEmail": ["#submit0"]
+                }, "c0"]
+            ]
+        }),
+    )
+    .await;
+    let mr = v["methodResponses"].as_array().unwrap();
+    assert_eq!(mr.len(), 2, "{mr:?}");
+    assert_eq!(mr[1][0], "Email/set");
+    assert_eq!(mr[1][1]["destroyed"], json!(["draft-001"]));
+}
+
+/// A missing `emailId` is `invalidProperties` naming `emailId`.
+#[tokio::test]
+async fn email_submission_missing_email_id_names_the_property() {
+    let v = post_jmap(
+        send_router(),
+        json!({
+            "using": [
+                "urn:ietf:params:jmap:core",
+                "urn:ietf:params:jmap:mail",
+                "urn:ietf:params:jmap:submission"
+            ],
+            "methodCalls": [
+                ["EmailSubmission/set", {
+                    "accountId": "account-1",
+                    "create": { "submit0": {} }
+                }, "c0"]
+            ]
+        }),
+    )
+    .await;
+    let err = &v["methodResponses"][0][1]["notCreated"]["submit0"];
+    assert_eq!(err["type"], "invalidProperties");
+    assert_eq!(err["properties"], json!(["emailId"]));
 }
 
 #[tokio::test]
@@ -2987,6 +3135,11 @@ async fn email_set_full_replace_to_empty_mailbox_ids_is_rejected() {
     let body = &v["methodResponses"][0][1];
     assert!(body["updated"].is_null(), "nothing may report as updated");
     assert_eq!(body["notUpdated"]["email-001"]["type"], "invalidProperties");
+    // RFC 8620 §5.3: the SetError names the offending property.
+    assert_eq!(
+        body["notUpdated"]["email-001"]["properties"],
+        json!(["mailboxIds"])
+    );
     assert_eq!(
         body["oldState"], body["newState"],
         "a refused update must not bump state"
@@ -3256,6 +3409,11 @@ async fn email_set_create_with_empty_mailbox_ids_is_rejected() {
         assert!(body["created"].is_null(), "mailboxIds {mailbox_ids:?}");
         assert_eq!(
             body["notCreated"]["draft"]["type"], "invalidProperties",
+            "mailboxIds {mailbox_ids:?}"
+        );
+        assert_eq!(
+            body["notCreated"]["draft"]["properties"],
+            json!(["mailboxIds"]),
             "mailboxIds {mailbox_ids:?}"
         );
         assert_eq!(body["oldState"], body["newState"]);

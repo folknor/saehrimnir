@@ -1234,7 +1234,11 @@ async fn gmail_message_target_modify_leaves_thread_siblings_intact() {
     assert_eq!(after["messages"].as_array().unwrap().len(), 3);
     assert_eq!(thread_labels(&after, "msg-a"), a_before);
     assert_eq!(thread_labels(&after, "msg-c"), c_before);
-    assert!(thread_labels(&after, "msg-b").iter().any(|l| l == "STARRED"));
+    assert!(
+        thread_labels(&after, "msg-b")
+            .iter()
+            .any(|l| l == "STARRED")
+    );
 
     // And the delta names that one message alone. This is the half a
     // consumer cannot fake: a thread-scoped record would let a
@@ -1635,7 +1639,8 @@ async fn gmail_batch_modify_archive_lands_every_message_in_all_mail() {
         assert!(
             !message_labels(app.clone(), id)
                 .await
-                .iter().any(|l| l == "INBOX")
+                .iter()
+                .any(|l| l == "INBOX")
         );
     }
 }

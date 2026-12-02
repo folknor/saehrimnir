@@ -65,7 +65,9 @@ mod tests {
         // fraction. This is the one place the two forms diverge, and
         // the request log is the only surface that sees it (fixture
         // timestamps are all whole seconds).
-        let sub = ts.checked_add(jiff::SignedDuration::from_millis(100)).unwrap();
+        let sub = ts
+            .checked_add(jiff::SignedDuration::from_millis(100))
+            .unwrap();
         assert_eq!(format!("{sub:.0}"), "2026-01-15T10:00:00Z");
         assert_eq!(sub.to_string(), "2026-01-15T10:00:00.1Z");
     }
