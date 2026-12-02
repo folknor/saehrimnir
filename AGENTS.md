@@ -1352,8 +1352,10 @@ harness injects a fixed set of endpoint env vars with no EWS slot -
 without the co-mount a harness run cannot reach the surface at all.
 Each mount carries its own `base_url`, so the Autodiscover URLs
 point back at whichever listener the request arrived on; the merged
-routes sit outside Graph's bearer / log middleware (EWS is
-accept-all). SOAP over plain HTTP, every EWS response `text/xml`
+routes sit outside Graph's bearer / log middleware, so the EWS router
+carries its own bearer layer and both mounts enforce identically
+under `[oauth] enforce` (bare 401 + `WWW-Authenticate: Bearer`; a
+streaming subscription is then owner-only). SOAP over plain HTTP, every EWS response `text/xml`
 wrapped in a `<s:Envelope>`. Autodiscover
 (`/autodiscover/autodiscover.svc`): `GetUserSettings` returns
 `ExternalEwsUrl` built from the mount's own base URL, so a
@@ -1393,8 +1395,8 @@ the public-folder mailbox, which `PublicFolderInformation` also
 names). `ChangeKey` is a per-item hash of that item's own fixture
 data, so it moves only when the item does. XML is
 hand-rolled (`src/ews/xml.rs`), caldav-style. Read-only in v0 (no
-CreateItem/UpdateItem/DeleteItem, no sync-delta, no auth
-enforcement; `EffectiveRights` are reported, not enforced - there is
+CreateItem/UpdateItem/DeleteItem, no sync-delta, no NTLM / Basic
+auth; `EffectiveRights` are reported, not enforced - there is
 no write surface to enforce them against).
 `fixtures/ews-public.toml` (POX alternatives, folder classes, an
 item with an HTML body + attachment) and

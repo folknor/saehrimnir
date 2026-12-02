@@ -45,16 +45,27 @@ The two mounts are separate routers over the same `SharedHandles`,
 each with its own `base_url`, so the EWS / Autodiscover URLs a client
 gets back point at the listener its request arrived on. The merged
 routes sit outside the Graph router's bearer-enforcement and
-request-log middleware (they are added after those layers), which
-matches EWS being accept-all; EWS logs its own entries under the
-`ews` protocol tag either way.
+request-log middleware (they are added after those layers), so they
+carry their own: the EWS router applies its own bearer layer (see
+below), identically on both mounts, and EWS logs its own entries
+under the `ews` protocol tag. Graph's `log_request` side effects (a
+`graph`-tagged request row, announce triggers, the `graph` latency
+knob) do not fire for EWS paths on the Graph port.
 
 SOAP over plain HTTP; every response is `text/xml; charset=utf-8`
 wrapped in a `<s:Envelope><s:Body>...</s:Body></s:Envelope>`. XML is
 hand-rolled (`src/ews/xml.rs`) in the CalDAV small-well-known-bodies
-style. Auth is accept-all (no bearer enforcement); a streaming
+style.
+
+Auth follows the fixture's `[oauth] enforce` switch like every other
+HTTP listener. Off (the default): accept-all, and a streaming
 `Subscribe` resolves its account from the bearer if one is present,
-else the primary account.
+else the primary account. On: every EWS and Autodiscover route
+answers a request without an active bearer with a bare HTTP `401`,
+empty body, `WWW-Authenticate: Bearer` (not a SOAP fault - a SOAP
+client classifies the HTTP status before parsing a body). No route is
+exempt; bifrost sends a bearer on Autodiscover and EWS alike. Under
+enforcement a streaming subscription is also owner-only: see below.
 
 ## Autodiscover (GetUserSettings)
 
@@ -217,6 +228,14 @@ webhook surfaces:
   `ConnectionStatus = Closed` + `ErrorInvalidSubscription`.
 - `Unsubscribe` - drops the subscription (and its queue).
 
+Under `[oauth] enforce = true`, `GetStreamingEvents` and `Unsubscribe`
+on a subscription bound to a different account than the bearer's
+answer `ResponseClass="Error"` with `ErrorSubscriptionAccessDenied`
+(real EWS's code for another account's subscription) and neither
+drain nor drop it. With enforcement off there is no check: a
+token-less caller resolves to the primary account and would otherwise
+be denied every non-primary subscription.
+
 This is a poll-drain model, not a true held-open long-poll: it keeps
 the surface deterministic (step, then poll) and testable via
 `oneshot`. NewMail events omit a fabricated `ItemId` - the Watermark +
@@ -236,4 +255,4 @@ client reacts to the event by `GetItem`-ing it.
   answers the direct POST only.
 - Enforcement of `EffectiveRights` (they are reported, not enforced -
   there is no write surface to enforce them against).
-- NTLM / Basic / OAuth enforcement (accept-all).
+- NTLM / Basic auth (only bearer enforcement, opt-in, is modelled).

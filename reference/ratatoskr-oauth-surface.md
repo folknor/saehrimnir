@@ -126,6 +126,11 @@ When `true`:
   shared response-body schema, so the rejection is the bare HTTP
   `401`; clients identify the listener by header rather than by
   body shape.
+- EWS + Autodiscover (`/EWS/Exchange.asmx`, `/[Aa]utodiscover/...`)
+  -> the same bare `401` + `WWW-Authenticate: Bearer` as CalDAV, on
+  both the dedicated EWS listener and the co-mount on the Graph
+  listener (the EWS router carries its own layer, because it is
+  merged into the Graph router after Graph's layers wrap it).
 - IMAP and SMTP are unaffected; they have their own auth surfaces.
 
 The bearer must be present in the `TokenStore`. Tokens get there

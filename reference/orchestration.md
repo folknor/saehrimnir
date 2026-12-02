@@ -460,7 +460,7 @@ OAuth provider routes (also mounted on the JMAP listener):
   `{"token": "..."}`; drops the token so subsequent requests 401.
 
 Full surface details in `reference/ratatoskr-oauth-surface.md`. Bearer
-enforcement on the mail HTTP listeners (JMAP, Graph, Gmail) is
+enforcement on the HTTP protocol listeners is
 opt-in via `[oauth] enforce = true` in the fixture; default keeps
 the v0 "no auth" baseline.
 

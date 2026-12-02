@@ -318,7 +318,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // arrived on. The merge is safe because the EWS router declares no
     // fallback of its own (axum panics when merging two routers that
     // both set one) and its three paths do not collide with any Graph
-    // route.
+    // route. The merged routes land OUTSIDE Graph's bearer and
+    // request-log layers (those wrap only what `graph::router` built),
+    // which is why `ews::router` carries its own bearer layer: under
+    // `[oauth] enforce` both mounts refuse a token-less request.
     // The response-status sink is applied to the merged router, so it
     // covers the co-mounted EWS routes too (tagged `graph`: the tag
     // names the listener, the path tells the two surfaces apart).

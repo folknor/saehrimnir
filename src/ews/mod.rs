@@ -49,12 +49,14 @@ pub mod xml;
 
 use axum::{
     Router,
-    extract::State,
+    extract::{Request, State},
     http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
 };
 
+use crate::oauth::BearerDecision;
 use crate::push::EwsSubscription;
 use crate::shared::SharedHandles;
 
@@ -108,27 +110,79 @@ pub fn router(state: AppState) -> Router {
         .route("/autodiscover/autodiscover.xml", post(autodiscover_pox))
         .route("/Autodiscover/Autodiscover.xml", post(autodiscover_pox))
         .route("/EWS/Exchange.asmx", post(ews_endpoint))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_bearer_middleware,
+        ))
         .with_state(state)
 }
 
-pub async fn serve(
-    listener: tokio::net::TcpListener,
-    state: AppState,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
-) -> std::io::Result<()> {
-    let app = router(state);
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<crate::connection_id::ConnInfo>(),
-    )
-    .with_graceful_shutdown(async move {
-        while shutdown_rx.changed().await.is_ok() {
-            if *shutdown_rx.borrow() {
-                return;
-            }
-        }
-    })
-    .await
+/// When `fixture.oauth.enforce` is true, reject EWS and Autodiscover
+/// requests without a valid `Authorization: Bearer` header before
+/// dispatch. The layer lives on THIS router, not the Graph one,
+/// because `main.rs` merges this router into the Graph listener after
+/// Graph's own layers are applied: without it, an enforcing fixture
+/// had an unauthenticated hole on the Graph port (every Graph path,
+/// even the 404 fallback, 401s, while the EWS paths answered 200),
+/// and the dedicated `--ews-port` listener was open too. Owning the
+/// check here makes both mounts answer identically.
+///
+/// The denial is a bare HTTP 401 with `WWW-Authenticate: Bearer`
+/// (CalDAV's shape, and what Exchange Online answers an OAuth client
+/// with), not a SOAP fault and not Graph's JSON envelope: a SOAP
+/// client classifies the HTTP status before it parses any body.
+/// bifrost sends a bearer on both its EWS and Autodiscover requests,
+/// so no route here is exempt.
+async fn enforce_bearer_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // Drop the read guard before awaiting the inner handler chain.
+    let decision = {
+        let fixture = state.fixture();
+        crate::oauth::check_bearer(&fixture, &state.shared.token_store, req.headers())
+    };
+    match decision {
+        BearerDecision::Allow => next.run(req).await,
+        BearerDecision::Deny(_reason) => (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response(),
+    }
+}
+
+/// Under enforcement, whether the caller may touch subscription `sub`.
+/// A valid bearer only proves the caller is SOME account; without this
+/// check account B could drain or drop account A's streaming
+/// subscription by id. Real EWS answers that with
+/// `ErrorSubscriptionAccessDenied`. Accept-all mode (enforcement off)
+/// skips it: a client there may present no token at all, which
+/// resolves to the primary account and would wrongly deny a
+/// subscription bound to any other one.
+fn subscription_access_denied(
+    state: &AppState,
+    headers: &HeaderMap,
+    sub: &EwsSubscription,
+) -> bool {
+    let fixture = state.fixture();
+    if !fixture.oauth.enforce {
+        return false;
+    }
+    crate::oauth::account_from_bearer(&fixture, &state.shared.token_store, headers)
+        != sub.account_id
+}
+
+/// The per-operation `ErrorSubscriptionAccessDenied` response for
+/// `op` (`GetStreamingEvents` / `Unsubscribe`).
+fn subscription_access_denied_response(op: &str) -> Response {
+    soap(&format!(
+        "<m:{op}Response><m:ResponseMessages>\
+<m:{op}ResponseMessage ResponseClass=\"Error\">\
+<m:ResponseCode>ErrorSubscriptionAccessDenied</m:ResponseCode>\
+</m:{op}ResponseMessage></m:ResponseMessages></m:{op}Response>"
+    ))
 }
 
 /// Wrap an operation-response fragment in the SOAP envelope + emit as
@@ -446,10 +500,10 @@ async fn ews_endpoint(State(state): State<AppState>, headers: HeaderMap, body: S
         get_item(&state, &body)
     } else if xml::has_element(&body, "Unsubscribe") {
         log(&state, "POST /EWS Unsubscribe");
-        unsubscribe(&state, &body)
+        unsubscribe(&state, &headers, &body)
     } else if xml::has_element(&body, "GetStreamingEvents") {
         log(&state, "POST /EWS GetStreamingEvents");
-        get_streaming_events(&state, &body)
+        get_streaming_events(&state, &headers, &body)
     } else if xml::has_element(&body, "Subscribe") {
         log(&state, "POST /EWS Subscribe");
         subscribe(&state, &headers, &body)
@@ -899,9 +953,9 @@ fn subscribe(state: &AppState, headers: &HeaderMap, _body: &str) -> Response {
 /// the subscription since the last poll. Unknown subscription -> a
 /// `Closed` connection status; a known one with no pending events -> a
 /// heartbeat-shaped `OK` with an empty notifications set.
-fn get_streaming_events(state: &AppState, body: &str) -> Response {
+fn get_streaming_events(state: &AppState, headers: &HeaderMap, body: &str) -> Response {
     let sub_id = xml::element_text(body, "SubscriptionId").unwrap_or_default();
-    if state.shared.push.ews_get_subscription(&sub_id).is_none() {
+    let Some(sub) = state.shared.push.ews_get_subscription(&sub_id) else {
         let inner = "<m:GetStreamingEventsResponse><m:ResponseMessages>\
 <m:GetStreamingEventsResponseMessage ResponseClass=\"Error\">\
 <m:ResponseCode>ErrorInvalidSubscription</m:ResponseCode>\
@@ -910,6 +964,9 @@ fn get_streaming_events(state: &AppState, body: &str) -> Response {
 </m:GetStreamingEventsResponse>"
             .to_string();
         return soap(&inner);
+    };
+    if subscription_access_denied(state, headers, &sub) {
+        return subscription_access_denied_response("GetStreamingEvents");
     }
     let events = state.shared.push.ews_drain_events(&sub_id);
     let notifications = if events.is_empty() {
@@ -945,8 +1002,13 @@ fn get_streaming_events(state: &AppState, body: &str) -> Response {
 }
 
 /// `Unsubscribe` - drop the streaming subscription.
-fn unsubscribe(state: &AppState, body: &str) -> Response {
+fn unsubscribe(state: &AppState, headers: &HeaderMap, body: &str) -> Response {
     let sub_id = xml::element_text(body, "SubscriptionId").unwrap_or_default();
+    if let Some(sub) = state.shared.push.ews_get_subscription(&sub_id)
+        && subscription_access_denied(state, headers, &sub)
+    {
+        return subscription_access_denied_response("Unsubscribe");
+    }
     let removed = state.shared.push.ews_delete_subscription(&sub_id);
     let (class, code) = if removed {
         ("Success", "NoError")

@@ -37,14 +37,15 @@
 //!     An unknown-but-not-revoked refresh token keeps the primary
 //!     fallback.
 //!
-//! Bearer enforcement on the mail-protocol HTTP listeners (JMAP,
-//! Graph, Gmail) is gated by `fixture.oauth.enforce`. When `false`
-//! (default), all listeners accept any bearer (or none) per the
-//! "no auth in v0" baseline. When `true`, requests without a valid
+//! Bearer enforcement on every HTTP protocol listener is gated by
+//! `fixture.oauth.enforce`. When `false` (default), all listeners
+//! accept any bearer (or none) per the "no auth in v0" baseline.
+//! When `true`, requests without a valid
 //! `Authorization: Bearer <active-token>` header receive a
-//! protocol-shaped 401 / error envelope; see
-//! `crate::oauth::enforce_bearer`. IMAP and SMTP have their own
-//! auth surfaces and are unaffected.
+//! protocol-shaped 401 / error envelope. Each listener applies the
+//! shared [`check_bearer`] decision in its own middleware (JMAP per
+//! handler); `reference/ratatoskr-oauth-surface.md` lists them. IMAP
+//! and SMTP have their own auth surfaces and are unaffected.
 //!
 //! Determinism: token strings are
 //! `mock-access-{counter}-{hash(grant)}` where `counter` is reset

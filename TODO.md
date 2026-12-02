@@ -115,14 +115,6 @@ Defects surfaced while landing earlier slices, none in their scope:
   rights. The gate checks the selected source, so a read-only shared
   source over-refuses with `NOPERM`. Over-refusal only, no
   mis-write; fix together with the item above.
-- **The Graph co-mount bypasses bearer enforcement.** Merging the EWS
-  router into the Graph listener puts the EWS routes outside Graph's
-  bearer middleware. That is correct for EWS itself (accept-all by
-  design), but it means a fixture with `[oauth] enforce = true` has
-  an unauthenticated hole on the Graph port: a request to an EWS path
-  there skips the enforcement every other Graph route applies. Decide
-  whether the merged routes should carry their own enforcement layer,
-  or whether the co-mount should be gated off when enforcement is on.
 
 ## From the 2026-05-10 multi-agent review (today's slice)
 

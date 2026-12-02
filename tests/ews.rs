@@ -848,3 +848,194 @@ async fn streaming_subscription_delivers_events_on_state_advance() {
         "{out}"
     );
 }
+
+// ── Bearer enforcement ──────────────────────────────────────────────
+
+/// Shared handles over `ews-public.toml` with `[oauth] enforce = true`
+/// and the caller's token store, so a test can mint tokens the routers
+/// will accept.
+fn enforcing_handles(store: saehrimnir::oauth::TokenStore) -> saehrimnir::shared::SharedHandles {
+    let mut fix =
+        saehrimnir::fixture::load(std::path::Path::new("fixtures/ews-public.toml")).unwrap();
+    fix.oauth = saehrimnir::fixture::OAuthConfig {
+        enforce: true,
+        issuer: "https://saehrimnir.test/oauth".to_string(),
+    };
+    saehrimnir::shared::SharedHandles::for_test(saehrimnir::shared::handle(fix))
+        .with_token_store(store)
+}
+
+/// Both mounts over one set of enforcing handles: the dedicated EWS
+/// router, and the Graph router with EWS merged in after Graph's
+/// layers, exactly as `main.rs` builds the Graph listener.
+fn enforcing_mounts(shared: &saehrimnir::shared::SharedHandles) -> (axum::Router, axum::Router) {
+    let ews_state = || ews::AppState {
+        shared: shared.clone(),
+        base_url: "http://127.0.0.1:0".to_string(),
+    };
+    let dedicated = ews::router(ews_state());
+    let graph_mounted = saehrimnir::graph::router(saehrimnir::graph::AppState {
+        shared: shared.clone(),
+    })
+    .merge(ews::router(ews_state()));
+    (dedicated, graph_mounted)
+}
+
+async fn post_as(
+    router: axum::Router,
+    path: &str,
+    body: &str,
+    token: Option<&str>,
+) -> (StatusCode, Option<String>, String) {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(header::HOST, "127.0.0.1:9999")
+        .header(header::CONTENT_TYPE, "text/xml; charset=utf-8");
+    if let Some(token) = token {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let resp = router
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let www = resp
+        .headers()
+        .get(header::WWW_AUTHENTICATE)
+        .map(|v| v.to_str().unwrap().to_string());
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, www, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// Under `[oauth] enforce = true` every EWS and Autodiscover route
+/// answers a token-less request 401 + `WWW-Authenticate: Bearer`, on
+/// the dedicated listener AND on the Graph co-mount. The co-mount used
+/// to sit outside Graph's bearer layer, so an enforcing fixture had an
+/// unauthenticated hole on the Graph port. With a valid token both
+/// mounts serve the request.
+#[tokio::test]
+async fn bearer_enforcement_covers_both_ews_mounts() {
+    let store = saehrimnir::oauth::TokenStore::default();
+    let shared = enforcing_handles(store.clone());
+    let (dedicated, graph_mounted) = enforcing_mounts(&shared);
+
+    let autodiscover = envelope(
+        "<GetUserSettingsRequestMessage xmlns=\"http://schemas.microsoft.com/exchange/2010/Autodiscover\">\
+<Request><Users><User><Mailbox>user@example.com</Mailbox></User></Users>\
+<RequestedSettings><Setting>ExternalEwsUrl</Setting></RequestedSettings></Request>\
+</GetUserSettingsRequestMessage>",
+    );
+    let pox = "<Autodiscover><Request><EMailAddress>user@example.com</EMailAddress>\
+<AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a</AcceptableResponseSchema>\
+</Request></Autodiscover>"
+        .to_string();
+    let find_folder = envelope(
+        "<m:FindFolder Traversal=\"Deep\"><m:FolderShape><t:BaseShape>Default</t:BaseShape>\
+</m:FolderShape><m:ParentFolderIds><t:DistinguishedFolderId Id=\"publicfoldersroot\"/>\
+</m:ParentFolderIds></m:FindFolder>",
+    );
+    let routes = [
+        ("/autodiscover/autodiscover.svc", &autodiscover),
+        ("/Autodiscover/Autodiscover.svc", &autodiscover),
+        ("/autodiscover/autodiscover.xml", &pox),
+        ("/Autodiscover/Autodiscover.xml", &pox),
+        ("/EWS/Exchange.asmx", &find_folder),
+    ];
+
+    let token = store.mint("authorization_code", "account-primary", 1);
+    for (mount, app) in [("dedicated", &dedicated), ("graph", &graph_mounted)] {
+        for (path, body) in routes {
+            let (status, www, _) = post_as(app.clone(), path, body, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{mount} {path}");
+            assert_eq!(www.as_deref(), Some("Bearer"), "{mount} {path}");
+
+            let (status, _, out) = post_as(app.clone(), path, body, Some("not-a-token")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{mount} {path}: {out}");
+
+            let (status, _, out) = post_as(app.clone(), path, body, Some(&token)).await;
+            assert_eq!(status, StatusCode::OK, "{mount} {path}: {out}");
+        }
+    }
+
+    // The Graph routes the EWS ones are merged beside keep their own
+    // enforcement and envelope.
+    let req = Request::builder()
+        .uri("/v1.0/me/mailFolders")
+        .header(header::HOST, "127.0.0.1:9999")
+        .body(Body::empty())
+        .unwrap();
+    let resp = graph_mounted.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("InvalidAuthenticationToken"),
+        "graph 401 envelope"
+    );
+}
+
+/// Under enforcement a valid bearer only proves the caller is SOME
+/// account. A streaming subscription belongs to the account that
+/// created it: another account's token gets
+/// `ErrorSubscriptionAccessDenied` on `GetStreamingEvents` and
+/// `Unsubscribe`, and neither drains nor drops the subscription.
+#[tokio::test]
+async fn streaming_subscription_is_owner_only_under_enforcement() {
+    let store = saehrimnir::oauth::TokenStore::default();
+    let shared = enforcing_handles(store.clone());
+    let (app, _) = enforcing_mounts(&shared);
+    let owner = store.mint("authorization_code", "account-primary", 1);
+    let other = store.mint("authorization_code", "account-shared", 2);
+
+    let subscribe = envelope(
+        "<m:Subscribe><m:StreamingSubscriptionRequest>\
+<t:FolderIds><t:DistinguishedFolderId Id=\"inbox\"/></t:FolderIds>\
+<t:EventTypes><t:EventType>NewMailEvent</t:EventType></t:EventTypes>\
+</m:StreamingSubscriptionRequest></m:Subscribe>",
+    );
+    let (_, _, out) = post_as(app.clone(), "/EWS/Exchange.asmx", &subscribe, Some(&owner)).await;
+    let sub_id = out
+        .split("<m:SubscriptionId>")
+        .nth(1)
+        .unwrap()
+        .split("</m:SubscriptionId>")
+        .next()
+        .unwrap()
+        .to_string();
+
+    shared.push.emit_state_advance(&[AccountPush {
+        account_id: "account-primary".to_string(),
+        email_address: "user@example.com".to_string(),
+        state: "seed.1".to_string(),
+        history_id: 2,
+        has_calendars: false,
+        has_contacts: false,
+        change_type: "created".to_string(),
+        resource_id: None,
+    }]);
+
+    let poll = envelope(&format!(
+        "<m:GetStreamingEvents><m:SubscriptionIds>\
+<t:SubscriptionId>{sub_id}</t:SubscriptionId></m:SubscriptionIds>\
+<m:ConnectionTimeout>1</m:ConnectionTimeout></m:GetStreamingEvents>"
+    ));
+    let unsub = envelope(&format!(
+        "<m:Unsubscribe><m:SubscriptionId>{sub_id}</m:SubscriptionId></m:Unsubscribe>"
+    ));
+
+    for body in [&poll, &unsub] {
+        let (status, _, out) = post_as(app.clone(), "/EWS/Exchange.asmx", body, Some(&other)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            out.contains("<m:ResponseCode>ErrorSubscriptionAccessDenied</m:ResponseCode>"),
+            "{out}"
+        );
+    }
+
+    // The foreign attempts neither drained the event nor dropped the
+    // subscription: the owner still receives it, then unsubscribes.
+    let (_, _, out) = post_as(app.clone(), "/EWS/Exchange.asmx", &poll, Some(&owner)).await;
+    assert!(out.contains("<t:NewMailEvent>"), "{out}");
+    let (_, _, out) = post_as(app, "/EWS/Exchange.asmx", &unsub, Some(&owner)).await;
+    assert!(out.contains("ResponseClass=\"Success\""), "{out}");
+}
