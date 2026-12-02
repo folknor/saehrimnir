@@ -190,10 +190,18 @@ the canonical `body_text` + `attachments`:
   `payload.headers[]` keeps the structured headers so ratatoskr's
   Gmail metadata path still finds From / To / Subject. `snippet`
   and `sizeEstimate` read off the raw bytes too.
-- Graph: not yet wired (Graph projects a parsed metadata view,
-  which sidesteps the malformed-MIME testing surface that
-  ratatoskr's Graph mail parser exercises). Track in TODO.md if
-  a fixture needs Graph adversarial coverage.
+- Graph: `GET .../messages/{id}/$value` returns the raw bytes
+  verbatim (it shares the IMAP assembly). The JSON message
+  projection still reads the structured fields and does not
+  consult the raw block.
+
+The same slot is what every raw delivery fills (JMAP
+`Email/import`, Gmail `messages.send`, Graph raw-MIME create, and
+the `POST /test/email` admin route in `reference/orchestration.md`):
+those paths store the delivered bytes here and parse from / to /
+subject / Message-ID / text body out of them, and they too leave
+`attachments` empty, so a multipart delivery's parts are visible
+only through the raw surfaces above.
 
 ```toml
 [[email]]

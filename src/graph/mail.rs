@@ -2360,52 +2360,21 @@ fn create_draft_mime_core(
     folder_id: &str,
     raw: &[u8],
 ) -> Value {
-    let parsed = crate::fixture::parse_rfc822_email(raw);
-    let raw_string = String::from_utf8_lossy(raw).into_owned();
     let acct = account_id.to_string();
     let fid = folder_id.to_string();
     let mut projected = Value::Null;
     let _ = fix.mutate(|f| {
         let id = f.mint_email_id();
-        // Determinism: anchor to the newest existing message, or a fixed
-        // epoch in an empty fixture (mirrors JMAP Email/import + the
-        // structured Graph draft path).
-        let received_at = f
-            .emails
-            .iter()
-            .map(|e| e.received_at)
-            .max()
-            .unwrap_or_else(|| {
-                "2026-01-01T00:00:00Z"
-                    .parse::<jiff::Timestamp>()
-                    .expect("hardcoded RFC3339")
-            });
-        let email = Email {
-            id: id.clone(),
-            account_id: acct.clone(),
-            thread_id: id.clone(),
-            mailbox_ids: vec![fid.clone()],
-            keywords: vec!["$draft".to_string()],
-            size: i64::try_from(raw.len()).unwrap_or(i64::MAX),
+        let received_at = f.delivery_anchor();
+        let email = Email::from_raw_rfc822(
+            id.clone(),
+            acct.clone(),
+            None,
+            vec![fid.clone()],
+            vec!["$draft".to_string()],
             received_at,
-            sent_at: received_at,
-            from: parsed.from.clone(),
-            to: parsed.to.clone(),
-            cc: vec![],
-            bcc: vec![],
-            reply_to: vec![],
-            subject: parsed.subject.clone(),
-            preview: None,
-            message_id: parsed.message_id.clone(),
-            in_reply_to: vec![],
-            references: vec![],
-            has_attachment: false,
-            body: Body::Text(parsed.body_text.clone().unwrap_or_default()),
-            attachments: vec![],
-            raw_bytes: Some(raw_string.clone()),
-            reaction_type: None,
-            reaction_count: None,
-        };
+            raw,
+        );
         f.emails.push(email.clone());
         f.assign_uid(&fid, id.clone());
         let etag = email_etag(f, &acct, &id);

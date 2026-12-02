@@ -289,6 +289,9 @@ there.
   identity survives it),
   `/test/fixture/step` (cursor-driven application of the Lua-authored
   `change(...)` script; one Transition per step, atomic apply),
+  `/test/email` (on-demand raw RFC 822 delivery, committed as a
+  one-op `email_create` step through the same transaction; cursor
+  untouched),
   `/test/snapshot-state` (thin JSON projection of fixture state),
   `/test/latency` (GET / POST per-protocol latency knob).
 - `src/latency.rs` - `LatencyKnob: Arc<Mutex<HashMap<String, u64>>>`.
@@ -481,6 +484,11 @@ there.
   message semantics: IMAP unlinks and destroys orphans, Graph moves to
   Deleted Items before a permanent subtree delete, Gmail strips the
   label and keeps every message.
+- `tests/inject.rs` - `POST /test/email` on-demand raw delivery:
+  one transition visible through `Email/changes`, raw headers and
+  MIME parts reaching `bodyValues`, the script cursor left alone,
+  never-reissued ids, reset dropping the message, and refusals
+  that mint nothing.
 - `tests/backfill_race.rs` - asserts what the MOCK does with a
   mid-walk change: it lands strictly between two pages of one walk, it
   is really published on the change feed (not just applied), and the

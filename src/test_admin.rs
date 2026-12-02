@@ -16,6 +16,8 @@
 //! - `POST /test/fixture/reset` -> `reset_fixture`
 //! - `POST /test/fixture/step` -> `step_fixture` (drives
 //!   `apply_change_step` against the fixture's `change_script`)
+//! - `POST /test/email` -> `inject_email` (one raw RFC 822 message,
+//!   committed as a one-op `email_create` step; cursor untouched)
 //! - `GET /test/snapshot-state` -> `snapshot_state`
 //! - `GET /test/push/jmap`, `GET /test/push/graph`,
 //!   `GET /test/push/graph/excluded`, `GET /test/push/subscriptions`
@@ -47,6 +49,7 @@ pub fn router(state: AppState) -> Router {
         .route("/test/fixture/identity", get(fixture_identity))
         .route("/test/fixture/reset", post(reset_fixture))
         .route("/test/fixture/step", post(step_fixture))
+        .route("/test/email", post(inject_email))
         .route("/test/snapshot-state", get(snapshot_state))
         .route("/test/latency", get(get_latency).post(set_latency))
         .route(
@@ -936,6 +939,52 @@ pub(crate) fn advance_change_cursor(
         ));
     }
 
+    let committed = commit_step(&mut fix, &step)?;
+
+    *cursor += 1;
+    let cursor_after = *cursor;
+    drop(cursor);
+
+    let new_state = fix.primary_state().to_string();
+    let fixture_name = fix.name.clone();
+    drop(fix);
+
+    // Fire the push surfaces (JMAP StateChange / Gmail Pub/Sub / Graph
+    // webhook) for the touched accounts. No-op for accounts with no
+    // registered subscriber. See `crate::push`.
+    shared.push.emit_state_advance(&committed.pushes);
+
+    Ok(StepResult::Applied(Box::new(AppliedStep {
+        step_id: step.id,
+        fixture_name,
+        cursor_after,
+        new_state,
+        trans: committed.trans,
+        moved: committed.moved,
+    })))
+}
+
+/// A step applied and recorded under the caller's fixture guard, with
+/// the push snapshots its touched accounts need. The caller drops the
+/// guard and then hands `pushes` to `PushHub::emit_state_advance`.
+struct CommittedStep {
+    trans: crate::fixture::Transition,
+    moved: Vec<String>,
+    pushes: Vec<crate::push::AccountPush>,
+}
+
+/// The one transaction every admin-side mutation runs: atomic apply of
+/// a `ChangeStep` (snapshot the touched sections, `apply_change_step`,
+/// rewind on any per-op error), one `record_transition`, and the
+/// per-account push snapshots. Used by the change-script cursor
+/// (`advance_change_cursor`) and by `POST /test/email`, which wraps
+/// its message in a one-op step, so an injected email is applied by
+/// exactly the code a scripted `email_create` is. Never touches the
+/// change cursor.
+fn commit_step(
+    fix: &mut crate::fixture::Fixture,
+    step: &crate::fixture::ChangeStep,
+) -> Result<CommittedStep, (StatusCode, Value)> {
     // Atomic apply: snapshot every mutable fixture section the
     // step might touch so we can rewind on per-op error. Pre-fix
     // every step deep-cloned every section unconditionally;
@@ -945,7 +994,7 @@ pub(crate) fn advance_change_cursor(
     // clone those vecs. mailbox_uid_history is touched by every
     // email-shaped op (assign_uid / retire_uid); snapshot it
     // whenever any email op exists.
-    let touched = StepTouches::from_step(&step);
+    let touched = StepTouches::from_step(step);
     let saved_emails = touched.emails.then(|| fix.emails.clone());
     let saved_mailboxes = touched.mailboxes.then(|| fix.mailboxes.clone());
     let saved_events = touched.events.then(|| fix.events.clone());
@@ -958,7 +1007,7 @@ pub(crate) fn advance_change_cursor(
     let mut diff = crate::fixture::MutationDiff::default();
     let mut moved: Vec<String> = Vec::new();
     let apply_result: Result<(), (StatusCode, Value)> =
-        apply_change_step(&mut fix, &step, &mut diff, &mut moved);
+        apply_change_step(fix, step, &mut diff, &mut moved);
 
     if let Err((code, payload)) = apply_result {
         // Rewind. The mutation never happened; the cursor stays put.
@@ -996,13 +1045,6 @@ pub(crate) fn advance_change_cursor(
     // way `record_transition` advances per-account logs.
     let diff_for_push = diff.clone();
     let trans = fix.record_transition(diff);
-
-    *cursor += 1;
-    let cursor_after = *cursor;
-    drop(cursor);
-
-    let new_state = fix.primary_state().to_string();
-    let fixture_name = fix.name.clone();
 
     // Build the per-account push snapshots while we still hold the
     // fixture guard (the push hub never re-locks the fixture). The
@@ -1051,21 +1093,152 @@ pub(crate) fn advance_change_cursor(
             }
         })
         .collect();
-    drop(fix);
-
-    // Fire the push surfaces (JMAP StateChange / Gmail Pub/Sub / Graph
-    // webhook) for the touched accounts. No-op for accounts with no
-    // registered subscriber. See `crate::push`.
-    shared.push.emit_state_advance(&pushes);
-
-    Ok(StepResult::Applied(Box::new(AppliedStep {
-        step_id: step.id,
-        fixture_name,
-        cursor_after,
-        new_state,
+    Ok(CommittedStep {
         trans,
         moved,
-    })))
+        pushes,
+    })
+}
+
+/// `POST /test/email` -> deliver one raw RFC 822 message into the
+/// fixture on demand, with no authored change step.
+///
+/// Body: `{ "mailbox_ids": [..], "raw": "<RFC 822 text>",
+/// "keywords"?: [..], "received_at"?: "<RFC 3339>",
+/// "thread_id"?: "<id>" }`. The message is projected by
+/// `Email::from_raw_rfc822` (the same projection every raw delivery
+/// path uses), wrapped in a one-op `email_create` step and committed
+/// through `commit_step`, so it lands as one transition and fires the
+/// same push fan-out a scripted step does. The change cursor is never
+/// touched. Everything is validated before the id is minted, so a
+/// refused request consumes nothing.
+async fn inject_email(State(state): State<AppState>, body: Option<Json<Value>>) -> Response {
+    let bad = |detail: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "malformed body", "detail": detail })),
+        )
+            .into_response()
+    };
+    let Some(Json(Value::Object(body))) = body else {
+        return bad("expected a JSON object");
+    };
+    let string_list = |key: &str, required: bool| -> Result<Vec<String>, String> {
+        match body.get(key) {
+            None if required => Err(format!("`{key}` is required")),
+            None => Ok(Vec::new()),
+            Some(Value::Array(items)) => {
+                let mut out: Vec<String> = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(s) = item.as_str() else {
+                        return Err(format!("`{key}` must be an array of strings"));
+                    };
+                    if out.iter().any(|o| o == s) {
+                        return Err(format!("`{key}` repeats {s:?}"));
+                    }
+                    out.push(s.to_string());
+                }
+                Ok(out)
+            }
+            Some(_) => Err(format!("`{key}` must be an array of strings")),
+        }
+    };
+    let mailbox_ids = match string_list("mailbox_ids", true) {
+        Ok(v) if v.is_empty() => return bad("`mailbox_ids` must name at least one mailbox"),
+        Ok(v) => v,
+        Err(e) => return bad(&e),
+    };
+    let keywords = match string_list("keywords", false) {
+        Ok(v) => v,
+        Err(e) => return bad(&e),
+    };
+    let Some(raw) = body.get("raw").and_then(Value::as_str) else {
+        return bad("`raw` is required and must be a string");
+    };
+    let received_at = match body.get("received_at") {
+        None => None,
+        Some(Value::String(s)) => match crate::timeutil::parse_authored(s) {
+            Ok(t) => Some(t),
+            Err(e) => return bad(&format!("`received_at`: {e}")),
+        },
+        Some(_) => return bad("`received_at` must be an RFC 3339 string"),
+    };
+    let thread_id = match body.get("thread_id") {
+        None => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return bad("`thread_id` must be a string"),
+    };
+
+    let Ok(mut fix) = state.shared.fixture.write() else {
+        let (code, payload) = lock_poisoned("fixture");
+        return (code, Json(payload)).into_response();
+    };
+    let mut account_id: Option<String> = None;
+    for mid in &mailbox_ids {
+        let Some(mb) = fix.mailboxes.iter().find(|m| &m.id == mid) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": "unknownMailbox",
+                    "detail": format!("mailbox {mid:?} not in fixture"),
+                })),
+            )
+                .into_response();
+        };
+        match &account_id {
+            None => account_id = Some(mb.account_id.clone()),
+            Some(prev) if prev != &mb.account_id => {
+                return bad(&format!(
+                    "mailbox {mid:?} lives in account {:?} but a sibling lives in {prev:?}",
+                    mb.account_id
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    let account_id = account_id.expect("mailbox_ids is non-empty");
+    let received_at = received_at.unwrap_or_else(|| fix.delivery_anchor());
+    let id = fix.mint_email_id();
+    let email = crate::fixture::Email::from_raw_rfc822(
+        id.clone(),
+        account_id.clone(),
+        thread_id,
+        mailbox_ids.clone(),
+        keywords,
+        received_at,
+        raw.as_bytes(),
+    );
+    let step = crate::fixture::ChangeStep {
+        id: format!("inject:{id}"),
+        ops: vec![crate::fixture::ChangeOp::EmailCreate(Box::new(email))],
+    };
+    let committed = match commit_step(&mut fix, &step) {
+        Ok(c) => c,
+        Err((code, payload)) => return (code, Json(payload)).into_response(),
+    };
+    let uids: Map<String, Value> = mailbox_ids
+        .iter()
+        .map(|mb| {
+            let uid = fix
+                .mailbox_uid_history
+                .get(mb)
+                .and_then(|slots| slots.iter().position(|s| s.as_deref() == Some(id.as_str())))
+                .map_or(Value::Null, |pos| json!(pos + 1));
+            (mb.clone(), uid)
+        })
+        .collect();
+    let new_state = fix.state_for(&account_id).to_string();
+    drop(fix);
+    state.shared.push.emit_state_advance(&committed.pushes);
+
+    Json(json!({
+        "ok": true,
+        "email_id": id,
+        "account_id": account_id,
+        "state": new_state,
+        "uids": uids,
+    }))
+    .into_response()
 }
 
 /// A poisoned lock means some earlier handler panicked while holding

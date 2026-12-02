@@ -475,6 +475,46 @@ feature gate guards these. All routes are scoped under `/test/`.
     "op_index": N, "kind": "...", "detail": "..."}` when an op
     rejects (unknown id, duplicate id, invalid patch, ...).
     The fixture is not mutated; the cursor does not advance.
+- `POST /test/email` -> deliver one raw RFC 822 message on demand,
+  with no authored change step. Body:
+  ```text
+  { "mailbox_ids": ["<id>", ...],   required, non-empty, no repeats,
+                                    all in one account
+    "raw": "<RFC 822 text>",        required
+    "keywords": ["$seen", ...],     optional
+    "received_at": "<RFC 3339>",    optional, strict
+    "thread_id": "<id>" }           optional, defaults to the email id
+  ```
+  `raw` is a JSON string, so it carries text: binary parts must be
+  MIME-encoded (base64 / quoted-printable), as they are on the wire
+  anyway. The bytes are stored verbatim as the email's raw-bytes slot
+  and the structured fields (from, first to, subject, Message-ID, text
+  body) are parsed from them, exactly as the protocol raw-delivery
+  paths (JMAP `Email/import`, Gmail `messages.send`, Graph raw-MIME
+  create) do; what each protocol then shows of the raw bytes is the
+  raw-bytes section of `reference/fixture-format.md` (MIME parts are
+  not projected into structured attachments). With no `received_at`
+  the message is stamped with the newest `received_at` in the whole
+  fixture (or `2026-01-01T00:00:00Z` when it holds no mail), not the
+  `Date:` header.
+
+  The message is applied as a one-op `email_create` step through the
+  same transaction `POST /test/fixture/step` uses: one transition on
+  the owning account, IMAP UIDs assigned per mailbox, and the same
+  push fan-out (JMAP StateChange, Gmail Pub/Sub, Graph webhook, IMAP
+  IDLE, EWS). The change cursor does not move and no announce trigger
+  fires. The id is minted `mock-email-<n>` and never reissued
+  (minting skips any id a change script authored). Reset drops the
+  message with the rest of the post-load drift.
+
+  Responses:
+  - 200 + `{ "ok": true, "email_id": "<id>", "account_id": "<id>",
+    "state": "<owning account's post-delivery state token>",
+    "uids": { "<mailbox_id>": <uid>, ... } }`.
+  - 400 + `{ "error": "malformed body", "detail": "..." }` for a
+    shape error, a cross-account mailbox set or a bad timestamp.
+  - 404 + `{ "error": "unknownMailbox", "detail": "..." }`.
+  A refused request mutates nothing and mints no id.
 
 The request log is process-scoped: a fresh saehrimnir start is
 always an empty log. The log is a 100k-entry drop-oldest ring

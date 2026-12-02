@@ -2727,45 +2727,17 @@ fn build_email_from_import(
     let mailbox_ids = create_mailbox_ids(fix, scope, body)?;
     let keywords = create_keywords(body)?;
     let account_id = scope.account_id.to_string();
-    let received_at = fix
-        .emails
-        .iter()
-        .map(|e| e.received_at)
-        .max()
-        .unwrap_or_else(|| {
-            "2026-01-01T00:00:00Z"
-                .parse::<jiff::Timestamp>()
-                .expect("hardcoded RFC3339")
-        });
+    let received_at = fix.delivery_anchor();
     let server_id = fix.mint_email_id();
-    let parsed = crate::fixture::parse_rfc822_email(&raw);
-    let raw_string = String::from_utf8_lossy(&raw).into_owned();
-    let email = Email {
-        id: server_id.clone(),
+    let email = Email::from_raw_rfc822(
+        server_id.clone(),
         account_id,
-        thread_id: server_id.clone(),
+        None,
         mailbox_ids,
         keywords,
-        size: i64::try_from(raw.len()).unwrap_or(i64::MAX),
         received_at,
-        sent_at: received_at,
-        from: parsed.from,
-        to: parsed.to,
-        cc: vec![],
-        bcc: vec![],
-        reply_to: vec![],
-        subject: parsed.subject,
-        preview: None,
-        message_id: parsed.message_id,
-        in_reply_to: vec![],
-        references: vec![],
-        has_attachment: false,
-        body: crate::fixture::Body::Text(parsed.body_text.unwrap_or_default()),
-        attachments: vec![],
-        raw_bytes: Some(raw_string),
-        reaction_type: None,
-        reaction_count: None,
-    };
+        &raw,
+    );
     Ok((server_id, email))
 }
 

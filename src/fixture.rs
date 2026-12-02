@@ -1425,10 +1425,37 @@ impl Fixture {
         format!("mock-event-{}", self.synthetic_event_seq)
     }
 
-    /// Email-side analogue of [`Self::mint_event_id`].
+    /// Mint a never-before-issued email id (`mock-email-<n>`). Same rule
+    /// as [`Self::mint_mailbox_id`]: the counter only grows,
+    /// `record_transition` teaches it every `mock-email-N` id any path
+    /// created (a change script may author one), and the live-id probe
+    /// covers an authored id the high-water mark has not seen yet.
     pub fn mint_email_id(&mut self) -> String {
-        self.synthetic_email_seq += 1;
-        format!("mock-email-{}", self.synthetic_email_seq)
+        loop {
+            self.synthetic_email_seq += 1;
+            let candidate = format!("mock-email-{}", self.synthetic_email_seq);
+            if !self.emails.iter().any(|e| e.id == candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    /// Default `received_at` for a message delivered from raw RFC 822
+    /// bytes with no timestamp of its own: the newest `received_at` in
+    /// the whole fixture, or `2026-01-01T00:00:00Z` when it holds no
+    /// mail. Fixture-wide rather than per-account on purpose - it is a
+    /// deterministic anchor, not a chronology claim; a caller that
+    /// needs a specific time supplies one.
+    pub fn delivery_anchor(&self) -> Timestamp {
+        self.emails
+            .iter()
+            .map(|e| e.received_at)
+            .max()
+            .unwrap_or_else(|| {
+                "2026-01-01T00:00:00Z"
+                    .parse::<Timestamp>()
+                    .expect("hardcoded RFC3339")
+            })
     }
 
     /// Category-side analogue. Drives
@@ -1596,6 +1623,9 @@ impl Fixture {
             "mock-mailbox-",
         );
         self.synthetic_mailbox_seq = self.synthetic_mailbox_seq.max(created_max);
+        let created_email_max =
+            max_mock_seq(diff.email_created.iter().map(String::as_str), "mock-email-");
+        self.synthetic_email_seq = self.synthetic_email_seq.max(created_email_max);
         // Partition the diff per owning account (lookups run against
         // the just-mutated fixture, so created/updated resources are
         // live; destroyed ids resolve through the parallel
@@ -3261,11 +3291,12 @@ pub struct Email {
     /// the canonical headers + `body` + `attachments`. Lets fixtures
     /// hand-author malformed MIME (broken boundaries, non-canonical
     /// header layouts, encoded-word edge cases) for client-tolerance
-    /// tests. JMAP / Gmail / Graph projections ignore this field and
-    /// keep reading from the structured fields, so a fixture that
-    /// wants useful content on the other protocols sets `body_text`
-    /// alongside; a pure-IMAP adversarial fixture can leave
-    /// `body_text` minimal. Mutually exclusive with `attachments`
+    /// tests. Other protocols read it too, per the raw-bytes section of
+    /// `reference/fixture-format.md` (JMAP `bodyValues`, Gmail payload
+    /// body and `format=raw`, Graph `$value`); their structured fields
+    /// (subject, addresses, preview) still come from the canonical
+    /// fields, so a fixture wanting useful content there sets them
+    /// alongside. Mutually exclusive with `attachments`
     /// (the raw bytes are the entire body, including any MIME
     /// structure the author wanted).
     pub raw_bytes: Option<String>,
@@ -3287,6 +3318,57 @@ pub struct Email {
     /// a message others reacted to but the owner did not carries a
     /// count with no owner type. `None` omits the property.
     pub reaction_count: Option<i64>,
+}
+
+impl Email {
+    /// The one projection of a delivered RFC 822 message into a fixture
+    /// `Email`, shared by every raw delivery path (JMAP `Email/import`,
+    /// Graph raw-MIME draft create, Gmail `messages.send`, and
+    /// `POST /test/email`). The bytes are kept verbatim in `raw_bytes`
+    /// (lossy UTF-8, like every raw slot); `from` / `to` / `subject` /
+    /// `message_id` / text body come from [`parse_rfc822_email`].
+    /// Attachments are NOT projected into `attachments` (so
+    /// `has_attachment` is false): MIME structure is only visible
+    /// through the raw surfaces, see the raw-bytes section of
+    /// `reference/fixture-format.md`. `thread_id` defaults to the id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_raw_rfc822(
+        id: String,
+        account_id: String,
+        thread_id: Option<String>,
+        mailbox_ids: Vec<String>,
+        keywords: Vec<String>,
+        received_at: Timestamp,
+        raw: &[u8],
+    ) -> Self {
+        let parsed = parse_rfc822_email(raw);
+        Self {
+            thread_id: thread_id.unwrap_or_else(|| id.clone()),
+            id,
+            account_id,
+            mailbox_ids,
+            keywords,
+            size: i64::try_from(raw.len()).unwrap_or(i64::MAX),
+            received_at,
+            sent_at: received_at,
+            from: parsed.from,
+            to: parsed.to,
+            cc: vec![],
+            bcc: vec![],
+            reply_to: vec![],
+            subject: parsed.subject,
+            preview: None,
+            message_id: parsed.message_id,
+            in_reply_to: vec![],
+            references: vec![],
+            has_attachment: false,
+            body: Body::Text(parsed.body_text.unwrap_or_default()),
+            attachments: vec![],
+            raw_bytes: Some(String::from_utf8_lossy(raw).into_owned()),
+            reaction_type: None,
+            reaction_count: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

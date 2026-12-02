@@ -273,7 +273,17 @@ end up here.
 Remaining items are unblocked-but-unneeded.
 
 - Future growth on the change-script surface: attachments inside
-  `email_create` ops (currently rejected at load).
+  `email_create` ops (currently rejected at load). For a mid-run
+  message with attachments, `POST /test/email` carries them inside
+  its raw RFC 822 bytes.
+- Raw deliveries (`Email::from_raw_rfc822`: `POST /test/email`, JMAP
+  `Email/import`, Gmail `messages.send`, Graph raw-MIME create) keep
+  `attachments` empty and parse only first From / first To / subject /
+  Message-ID / text body. A multipart message's parts are therefore
+  invisible to JMAP `attachments` / `hasAttachment`, Graph
+  `hasAttachments` and attachment downloads, and IMAP `BODY[N]` for
+  N > 1 (NIL). Projecting MIME parts into `Attachment` rows would
+  close all of these at once.
 - `body_html` parallel to `body_text`. Reserved in
   `reference/fixture-format.md`; not implemented. Pressing once IMAP
   needs to render an HTML wire body or Graph wants HTML rendering.
