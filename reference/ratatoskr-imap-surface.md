@@ -16,8 +16,29 @@ so the next person can re-verify after the client drifts.
   paths the client reads and validates the greeting; STARTTLS path
   explicitly checks for `OK` in the response (plain greeting and
   STARTTLS response). `connection.rs`.
-- v0 mock plan: plaintext only (`security = "none"`). No STARTTLS, no
-  TLS, no compression. The mock will not advertise STARTTLS.
+- The mock serves all three modes:
+  - `"none"` and `"starttls"`: the plain IMAP listener (sentinel
+    `IMAP`). Its pre-auth `CAPABILITY` reply appends `STARTTLS` to the
+    advertised set; bifrost refuses to upgrade unless it sees it, and
+    re-issues `CAPABILITY` after the handshake, which no longer lists
+    it. `STARTTLS` replies `OK Begin TLS negotiation now` and the next
+    byte is the TLS handshake; the connection stays Not Authenticated.
+    It is `BAD` once encrypted or after authentication. Bytes the
+    client pipelined after the `STARTTLS` line (already in the
+    server's read buffer, so they would be read as if sent over TLS)
+    get `* BYE` and a close instead of an upgrade. A plaintext client
+    ignores the advertisement (bifrost upgrades only when its mode is
+    `starttls`), and the post-auth `[CAPABILITY ...]` resp-texts on
+    LOGIN / AUTHENTICATE never carry `STARTTLS`.
+  - `"tls"`: the implicit-TLS listener, bound only under
+    `--imaps-port` (sentinel `IMAPS`): handshake first, then the same
+    greeting over TLS, never offering `STARTTLS`.
+  - Both serve the one per-process self-signed certificate whose PEM
+    the mock writes beside the readiness file; trusting it is the
+    client's side. See `reference/orchestration.md`.
+  - A handshake that has not completed within 10 seconds, or is
+    interrupted by shutdown, drops the connection.
+- No compression.
 - After connection the client sends `CAPABILITY`, then authenticates,
   then `ENABLE QRESYNC`.
 
@@ -47,8 +68,10 @@ so the next person can re-verify after the client drifts.
     the OAuth `TokenStore`, same store the Google-family
     listeners use); if no bearer match, the `user=` field is
     tried instead.
-- No STARTTLS check is needed for plaintext paths; the gate is on the
-  security mode, not a capability probe.
+- On a plaintext path the client's decision to send credentials is
+  its own auth policy (bifrost's `allow_cleartext_without_tls`), not a
+  capability probe; the mock never advertises `LOGINDISABLED`, so it
+  accepts credentials over either transport.
 
 ## Capabilities
 
@@ -79,6 +102,9 @@ The mock advertises:
 
 Advertised in v0:
 
+- `STARTTLS` (RFC 3501 6.2.1) - only in the pre-auth `CAPABILITY`
+  reply of an unencrypted connection. See "Connection lifecycle".
+
 - `IDLE` (RFC 2177) - advertised in CAPABILITY and implemented. The
   test-admin state-mutation trigger (`POST /test/fixture/step` ->
   `PushHub::emit_state_advance`) wakes an idling connection so it emits
@@ -87,7 +113,7 @@ Advertised in v0:
 
 NOT advertised in v0:
 
-- `NOTIFY`, `COMPRESS`, `STARTTLS`, `APPEND` (write paths),
+- `NOTIFY`, `COMPRESS`, `APPEND` (write paths),
   `XLIST` (Google extension; client falls back to LIST + attributes).
 - `SPECIAL-USE` is fine to advertise or omit; only the per-folder
   attribute flags matter (`\Sent`, `\Trash`, etc.) and those are

@@ -70,8 +70,10 @@ pub struct Args {
     pub carddav_port: u16,
 
     /// Exchange Web Services (EWS) mock port. `0` (default) picks an
-    /// ephemeral port; the chosen port lands in the readiness file
-    /// under `EWS <port>`. Mounts the SOAP Autodiscover endpoint
+    /// ephemeral port. No readiness-file line (the harness-side reader
+    /// rejects the name; see `reference/orchestration.md`), so a
+    /// harness reaches EWS through the Graph listener's co-mount.
+    /// Mounts the SOAP Autodiscover endpoint
     /// (`/autodiscover/autodiscover.svc`) and the EWS operation
     /// endpoint (`/EWS/Exchange.asmx`: FindFolder / FindItem / GetItem
     /// over public folders + Subscribe / GetStreamingEvents /
@@ -79,11 +81,29 @@ pub struct Args {
     #[arg(long = "ews-port", default_value_t = 0)]
     pub ews_port: u16,
 
+    /// Implicit-TLS IMAP port (the `imaps` / 993 shape: TLS handshake
+    /// before the greeting). Opt-in: absent means the listener is not
+    /// bound and no sentinel line is written. When given (`0` picks an
+    /// ephemeral port) the chosen port lands in the readiness file
+    /// under `IMAPS <port>`. The plain IMAP port offers STARTTLS either
+    /// way.
+    #[arg(long = "imaps-port")]
+    pub imaps_port: Option<u16>,
+
     /// Path to write the readiness sentinel once every listener is
-    /// bound. One line per protocol, e.g.:
-    /// `JMAP 12345\nIMAP 23456\nSMTP 34567\nGRAPH 45678\nGMAIL 56789\n`.
+    /// bound. One `<NAME> <port>` line per announced protocol, e.g.
+    /// `JMAP 12345\nIMAP 23456\n...`; `reference/orchestration.md`
+    /// lists which names appear.
     #[arg(long)]
     pub readiness_file: PathBuf,
+
+    /// Where to write the PEM certificate the TLS listeners serve
+    /// (an OUTPUT path; the cert is generated fresh per process). A
+    /// client trusts it by adding this file as a root. Written before
+    /// the readiness sentinel, so readiness implies it exists.
+    /// Defaults to `tls-cert.pem` beside the readiness file.
+    #[arg(long)]
+    pub tls_cert_out: Option<PathBuf>,
 
     /// Path to the TOML fixture file.
     #[arg(long)]
@@ -119,14 +139,29 @@ impl Args {
         if let Some(p) = &self.request_log_file {
             return Some(p.clone());
         }
-        let dir = self
-            .readiness_file
+        Some(self.readiness_dir().join(DEFAULT_REQUEST_LOG_FILE))
+    }
+
+    /// The TLS certificate file to write: the explicit
+    /// `--tls-cert-out`, else `tls-cert.pem` in the readiness file's
+    /// directory.
+    pub fn tls_cert_path(&self) -> PathBuf {
+        self.tls_cert_out
+            .clone()
+            .unwrap_or_else(|| self.readiness_dir().join(DEFAULT_TLS_CERT_FILE))
+    }
+
+    fn readiness_dir(&self) -> PathBuf {
+        self.readiness_file
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf);
-        Some(dir.join(DEFAULT_REQUEST_LOG_FILE))
+            .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf)
     }
 }
+
+/// File name of the default TLS certificate file, beside the readiness
+/// file.
+pub const DEFAULT_TLS_CERT_FILE: &str = "tls-cert.pem";
 
 /// File name of the default on-disk request log, beside the readiness
 /// file.

@@ -301,6 +301,43 @@ fn request_log_streams_beside_the_sentinel_and_survives_sigkill() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+/// The TLS certificate is on disk beside the sentinel by the time the
+/// sentinel appears, and the `IMAPS` line is written only when
+/// `--imaps-port` asked for the listener (a harness reader that does
+/// not know the name must never see it unasked).
+#[test]
+fn tls_cert_beside_the_sentinel_and_imaps_line_is_opt_in() {
+    let scratch = unique_scratch_dir("tls-default");
+    let ready = scratch.join("ready");
+    let guard = spawn_with(&ready, &[]);
+    let body = std::fs::read_to_string(&ready).expect("read sentinel");
+    assert!(!body.contains("IMAPS"), "{body}");
+    let pem = std::fs::read_to_string(scratch.join("tls-cert.pem")).expect("cert file");
+    assert!(pem.starts_with("-----BEGIN CERTIFICATE-----"), "{pem}");
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    let scratch = unique_scratch_dir("tls-imaps");
+    let ready = scratch.join("ready");
+    let cert = scratch.join("elsewhere.pem");
+    let guard = spawn_with(
+        &ready,
+        &[
+            std::ffi::OsStr::new("--imaps-port"),
+            std::ffi::OsStr::new("0"),
+            std::ffi::OsStr::new("--tls-cert-out"),
+            cert.as_os_str(),
+        ],
+    );
+    let body = std::fs::read_to_string(&ready).expect("read sentinel");
+    let imaps = parse_port(&body, "IMAPS");
+    assert_ne!(imaps, parse_port(&body, "IMAP"));
+    assert!(cert.exists());
+    assert!(!scratch.join("tls-cert.pem").exists());
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 /// `--request-log-file` overrides the default location;
 /// `--no-request-log` writes nothing.
 #[test]

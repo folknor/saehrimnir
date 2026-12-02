@@ -14,17 +14,14 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use jiff::Timestamp;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufStream};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufStream};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
-/// Marker trait that combines the four bounds we need on the per-
-/// connection stream. Lets `Conn` hold a `Box<dyn AsyncStream>` so the
-/// underlying type can swap from a plaintext TCP/duplex stream to a
-/// `TlsStream` after STARTTLS without each handler being generic.
-pub trait AsyncStream: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncStream for T {}
+/// The per-connection stream bound, shared with IMAP (see
+/// [`crate::tls::Stream`]).
+pub use crate::tls::Stream as AsyncStream;
 
 /// One captured SMTP submission. Tests read these via
 /// [`SubmissionLog::snapshot`].
@@ -223,11 +220,7 @@ pub async fn serve(
     loop {
         tokio::select! {
             biased;
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return Ok(());
-                }
-            }
+            _ = crate::shutdown::requested(&mut shutdown) => return Ok(()),
             accept = listener.accept() => {
                 match accept {
                     Ok((stream, peer)) => {
@@ -409,24 +402,16 @@ impl Conn {
         shutdown: &mut watch::Receiver<bool>,
     ) -> std::io::Result<ReadOutcome> {
         let mut buf = String::new();
-        loop {
-            buf.clear();
-            tokio::select! {
-                biased;
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        return Ok(ReadOutcome::Shutdown);
-                    }
-                    continue;
-                }
-                r = self.stream_mut().read_line(&mut buf) => {
-                    let n = r?;
-                    return Ok(if n == 0 {
-                        ReadOutcome::PeerClosed
-                    } else {
-                        ReadOutcome::Line(strip_crlf(&buf).to_string())
-                    });
-                }
+        tokio::select! {
+            biased;
+            _ = crate::shutdown::requested(shutdown) => Ok(ReadOutcome::Shutdown),
+            r = self.stream_mut().read_line(&mut buf) => {
+                let n = r?;
+                Ok(if n == 0 {
+                    ReadOutcome::PeerClosed
+                } else {
+                    ReadOutcome::Line(strip_crlf(&buf).to_string())
+                })
             }
         }
     }
@@ -535,11 +520,7 @@ impl Conn {
             .take()
             .expect("smtp stream already taken in cmd_starttls");
         let inner: Box<dyn AsyncStream> = bufstream.into_inner();
-        let tls = match acceptor.accept(inner).await {
-            Ok(t) => t,
-            Err(e) => return Err(e),
-        };
-        let new_boxed: Box<dyn AsyncStream> = Box::new(tls);
+        let new_boxed = crate::tls::accept(&acceptor, inner).await?;
         self.stream = Some(BufStream::new(new_boxed));
         self.tls_active = true;
         // Per RFC 3207 §4.2 the server MUST discard any prior knowledge

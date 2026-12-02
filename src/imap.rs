@@ -6,22 +6,20 @@
 //! spawns one task per accepted socket and stops accepting when the
 //! shared shutdown future fires.
 //!
-//! v0 scope: plaintext only, accept any credential. Currently
-//! implemented: greeting, `CAPABILITY`, `NOOP`, `LOGOUT`, `LOGIN`,
-//! `AUTHENTICATE` (PLAIN / XOAUTH2 / OAUTHBEARER), `ENABLE QRESYNC`,
-//! `LIST`, `STATUS`, `SELECT` / `EXAMINE`, `UID SEARCH`, `UID FETCH`.
-//! Everything else returns tagged `BAD`. See
-//! `reference/ratatoskr-imap-surface.md` for what the client expects on
-//! the wire.
+//! Accepts any credential. Transport is plaintext with `STARTTLS` when
+//! the process has a TLS acceptor, or TLS from the first byte on the
+//! opt-in implicit-TLS listener ([`Transport`]). The commands handled
+//! are the arms of `Conn::dispatch`; anything else returns tagged
+//! `BAD`. See `reference/ratatoskr-imap-surface.md` for what the client
+//! expects on the wire.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf,
-};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
 
 use jiff::Timestamp;
 use jiff::civil;
@@ -34,9 +32,10 @@ use crate::fixture::{Address, Body, Email, Fixture, Mailbox, OWNER_RIGHTS, Role}
 pub const GREETING: &str = "* OK saehrimnir IMAP4rev1 ready\r\n";
 
 /// Capabilities advertised in response to `CAPABILITY` and on every
-/// `OK [CAPABILITY ...]` resp-text. Authenticated set; the
-/// pre-auth set adds `LOGINDISABLED`-equivalents only if we ever grow
-/// real auth, which v0 does not.
+/// `OK [CAPABILITY ...]` resp-text. The pre-auth `CAPABILITY` reply
+/// appends `STARTTLS` when it is on offer (`Conn::offers_starttls`);
+/// nothing is ever `LOGINDISABLED`, since auth accepts anything over
+/// either transport.
 pub const CAPABILITIES: &str = "IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL";
 
 /// Other-users namespace prefix (RFC 2342). Mailboxes another account
@@ -72,40 +71,77 @@ enum State {
     Logout,
 }
 
+/// The process-wide handles every IMAP connection is served with.
+/// Cheap to clone (each is an `Arc` underneath).
+#[derive(Clone)]
+pub struct Handles {
+    pub fixture: crate::shared::FixtureHandle,
+    /// `None` for callback-free scenarios (TOML fixtures or Lua
+    /// scenarios that registered no `on()` handlers); when present,
+    /// protocol commands consult it before generating their default
+    /// responses.
+    pub dispatcher: Option<Arc<crate::lua::Dispatcher>>,
+    pub token_store: crate::oauth::TokenStore,
+    pub request_log: crate::request_log::RequestLog,
+    pub latency: crate::latency::LatencyKnob,
+    pub push: crate::push::PushHub,
+    /// The process TLS acceptor. `Some` makes a plaintext connection
+    /// advertise and honour `STARTTLS`; it is also what the
+    /// implicit-TLS listener handshakes with. `None` (the test
+    /// default) keeps the plaintext wire byte-identical to a server
+    /// with no TLS at all.
+    pub tls: Option<Arc<TlsAcceptor>>,
+}
+
+impl Handles {
+    /// Handles over `fixture` with every other handle fresh and no TLS.
+    pub fn new(fixture: crate::shared::FixtureHandle) -> Self {
+        Self {
+            fixture,
+            dispatcher: None,
+            token_store: crate::oauth::TokenStore::default(),
+            request_log: crate::request_log::RequestLog::default(),
+            latency: crate::latency::LatencyKnob::default(),
+            push: crate::push::PushHub::new(),
+            tls: None,
+        }
+    }
+}
+
+/// How an accepted socket starts out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// Plaintext greeting; `STARTTLS` upgrades if an acceptor exists.
+    Plain,
+    /// TLS handshake before the greeting (the `imaps` port). Requires
+    /// `Handles::tls`.
+    ImplicitTls,
+}
+
 /// Run the accept loop until `shutdown` flips. Each accepted connection
 /// runs in its own task; in-flight connections drop when their socket
 /// is closed or when the shutdown signal interrupts a read.
-#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listener: TcpListener,
-    fixture: crate::shared::FixtureHandle,
-    dispatcher: Option<Arc<crate::lua::Dispatcher>>,
-    token_store: crate::oauth::TokenStore,
-    request_log: crate::request_log::RequestLog,
-    latency: crate::latency::LatencyKnob,
-    push: crate::push::PushHub,
+    handles: Handles,
+    transport: Transport,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     loop {
         tokio::select! {
             biased;
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return Ok(());
-                }
-            }
+            _ = crate::shutdown::requested(&mut shutdown) => return Ok(()),
             accept = listener.accept() => {
                 match accept {
                     Ok((stream, peer)) => {
-                        let fix = Arc::clone(&fixture);
-                        let disp = dispatcher.clone();
-                        let store = token_store.clone();
-                        let log = request_log.clone();
-                        let lat = latency.clone();
-                        let push = push.clone();
+                        let handles = handles.clone();
                         let mut sd = shutdown.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = serve_connection(stream, fix, disp, store, log, lat, push, &mut sd).await {
+                            let r = match transport {
+                                Transport::Plain => serve_connection(stream, handles, &mut sd).await,
+                                Transport::ImplicitTls => serve_tls_connection(stream, handles, &mut sd).await,
+                            };
+                            if let Err(e) = r {
                                 eprintln!("saehrimnir: imap connection {peer}: {e}");
                             }
                         });
@@ -119,25 +155,75 @@ pub async fn serve(
     }
 }
 
-/// Drive a single IMAP connection. `dispatcher` is `None` for
-/// callback-free scenarios (TOML fixtures or Lua scenarios that
-/// registered no `on()` handlers); when present, protocol commands
-/// consult it before generating their default responses.
-#[allow(clippy::too_many_arguments)]
+/// Drive a single plaintext IMAP connection (greeting first, then
+/// commands; `STARTTLS` upgrades in place when `handles.tls` is set).
 pub async fn serve_connection<S>(
     stream: S,
-    fixture: crate::shared::FixtureHandle,
-    dispatcher: Option<Arc<crate::lua::Dispatcher>>,
-    token_store: crate::oauth::TokenStore,
-    request_log: crate::request_log::RequestLog,
-    latency: crate::latency::LatencyKnob,
-    push: crate::push::PushHub,
+    handles: Handles,
     shutdown: &mut watch::Receiver<bool>,
 ) -> std::io::Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: crate::tls::Stream + 'static,
 {
-    let (reader, writer) = tokio::io::split(stream);
+    let connection_id = crate::connection_id::next();
+    run_connection(Box::new(stream), false, connection_id, handles, shutdown).await
+}
+
+/// Drive a single implicit-TLS IMAP connection: the TLS handshake runs
+/// before anything else, then the greeting goes out over TLS. Errors
+/// when `handles.tls` is `None`.
+pub async fn serve_tls_connection<S>(
+    stream: S,
+    handles: Handles,
+    shutdown: &mut watch::Receiver<bool>,
+) -> std::io::Result<()>
+where
+    S: crate::tls::Stream + 'static,
+{
+    let Some(acceptor) = handles.tls.clone() else {
+        return Err(std::io::Error::other(
+            "implicit-TLS IMAP connection without a TLS acceptor",
+        ));
+    };
+    // Allocated per accepted socket, before the handshake, like the
+    // plain path: a socket whose handshake fails still had an id.
+    let connection_id = crate::connection_id::next();
+    let Some(tls) = handshake(&acceptor, Box::new(stream), shutdown).await? else {
+        return Ok(());
+    };
+    run_connection(tls, true, connection_id, handles, shutdown).await
+}
+
+/// Server-side TLS handshake raced against shutdown. `Ok(None)` means
+/// shutdown won and the connection should just end.
+async fn handshake(
+    acceptor: &TlsAcceptor,
+    stream: Box<dyn crate::tls::Stream>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> std::io::Result<Option<Box<dyn crate::tls::Stream>>> {
+    tokio::select! {
+        biased;
+        _ = crate::shutdown::requested(shutdown) => Ok(None),
+        r = crate::tls::accept(acceptor, stream) => r.map(Some),
+    }
+}
+
+async fn run_connection(
+    stream: Box<dyn crate::tls::Stream>,
+    tls_active: bool,
+    connection_id: u64,
+    handles: Handles,
+    shutdown: &mut watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let Handles {
+        fixture,
+        dispatcher,
+        token_store,
+        request_log,
+        latency,
+        push,
+        tls,
+    } = handles;
     let primary_account_id = fixture
         .read()
         .expect("fixture lock poisoned")
@@ -145,8 +231,7 @@ where
         .id
         .clone();
     let mut conn = Conn {
-        reader: BufReader::new(reader),
-        writer,
+        io: BufReader::new(stream),
         state: State::NotAuthenticated,
         fixture,
         dispatcher,
@@ -157,10 +242,12 @@ where
         selected_account: None,
         selected_rights: None,
         account_id: primary_account_id,
-        connection_id: crate::connection_id::next(),
+        connection_id,
         push,
         qresync_enabled: false,
         condstore_enabled: false,
+        tls,
+        tls_active,
     };
 
     conn.write_line(GREETING.trim_end_matches("\r\n")).await?;
@@ -182,12 +269,21 @@ where
     }
 }
 
-/// Per-connection bag. Reader/writer are split halves so a handler can
-/// emit continuation prompts and read responses without re-locking.
-struct Conn<S: AsyncRead + AsyncWrite + Unpin> {
-    reader: BufReader<ReadHalf<S>>,
-    writer: WriteHalf<S>,
+/// Per-connection bag: the stream plus the session state every command
+/// handler reads and writes.
+struct Conn {
+    /// The connection's byte stream, plaintext or TLS. Type-erased so
+    /// `STARTTLS` can swap the plaintext stream for a `TlsStream` over
+    /// it mid-session. `BufReader` passes writes straight through.
+    io: BufReader<Box<dyn crate::tls::Stream>>,
     state: State,
+    /// The process TLS acceptor, if any. Gates whether `STARTTLS` is
+    /// advertised and honoured.
+    tls: Option<Arc<TlsAcceptor>>,
+    /// Whether this connection is already encrypted (implicit-TLS
+    /// port, or a completed `STARTTLS`). An encrypted connection
+    /// neither advertises nor accepts `STARTTLS` again.
+    tls_active: bool,
     fixture: crate::shared::FixtureHandle,
     dispatcher: Option<Arc<crate::lua::Dispatcher>>,
     /// Token store. Used to resolve `AUTHENTICATE XOAUTH2` /
@@ -267,11 +363,11 @@ enum ReadOutcome {
     Shutdown,
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
+impl Conn {
     async fn write_line(&mut self, s: &str) -> std::io::Result<()> {
-        self.writer.write_all(s.as_bytes()).await?;
-        self.writer.write_all(b"\r\n").await?;
-        self.writer.flush().await
+        self.io.write_all(s.as_bytes()).await?;
+        self.io.write_all(b"\r\n").await?;
+        self.io.flush().await
     }
 
     /// Read one CRLF-terminated line. Used both for top-level commands
@@ -279,7 +375,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     /// races shutdown because the surrounding flow is bounded.
     async fn read_line(&mut self) -> std::io::Result<Option<String>> {
         let mut buf = String::new();
-        let n = self.reader.read_line(&mut buf).await?;
+        let n = self.io.read_line(&mut buf).await?;
         if n == 0 {
             Ok(None)
         } else {
@@ -306,24 +402,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         shutdown: &mut watch::Receiver<bool>,
     ) -> std::io::Result<ReadOutcome> {
         let mut buf = String::new();
-        loop {
-            buf.clear();
-            tokio::select! {
-                biased;
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        return Ok(ReadOutcome::Shutdown);
-                    }
-                    continue;
-                }
-                r = self.reader.read_line(&mut buf) => {
-                    let n = r?;
-                    return Ok(if n == 0 {
-                        ReadOutcome::PeerClosed
-                    } else {
-                        ReadOutcome::Line(strip_crlf(&buf).to_string())
-                    });
-                }
+        tokio::select! {
+            biased;
+            _ = crate::shutdown::requested(shutdown) => Ok(ReadOutcome::Shutdown),
+            r = self.io.read_line(&mut buf) => {
+                let n = r?;
+                Ok(if n == 0 {
+                    ReadOutcome::PeerClosed
+                } else {
+                    ReadOutcome::Line(strip_crlf(&buf).to_string())
+                })
             }
         }
     }
@@ -424,6 +512,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             .record_with_conn("imap", recorded, detail, Some(self.connection_id));
         match cmd_upper.as_str() {
             "CAPABILITY" => self.cmd_capability(parsed.tag).await,
+            "STARTTLS" => self.cmd_starttls(parsed.tag, parsed.args, shutdown).await,
             "NOOP" => self.cmd_noop(parsed.tag).await,
             "LOGOUT" => self.cmd_logout(parsed.tag).await,
             "LOGIN" => self.cmd_login(parsed.tag, parsed.args).await,
@@ -451,11 +540,78 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
 
     // ── Commands ────────────────────────────────────────────────────
 
+    /// `STARTTLS` is on offer only before authentication, on a
+    /// plaintext connection, in a process that has a TLS acceptor
+    /// (RFC 3501 6.2.1). The post-auth `[CAPABILITY ...]` resp-texts
+    /// on LOGIN / AUTHENTICATE never carry it.
+    fn offers_starttls(&self) -> bool {
+        self.tls.is_some() && !self.tls_active && self.state == State::NotAuthenticated
+    }
+
     async fn cmd_capability(&mut self, tag: &str) -> std::io::Result<()> {
-        self.write_line(&format!("* CAPABILITY {CAPABILITIES}"))
-            .await?;
+        let line = if self.offers_starttls() {
+            format!("* CAPABILITY {CAPABILITIES} STARTTLS")
+        } else {
+            format!("* CAPABILITY {CAPABILITIES}")
+        };
+        self.write_line(&line).await?;
         self.write_line(&format!("{tag} OK CAPABILITY completed"))
             .await
+    }
+
+    /// RFC 3501 6.2.1 / RFC 2595. Refused with `BAD` when not on offer
+    /// (no acceptor, already encrypted, or already authenticated). A
+    /// client that pipelined bytes after the `STARTTLS` line has them
+    /// sitting in our read buffer, where they would be read as if they
+    /// had arrived over TLS (the plaintext command-injection attack);
+    /// the connection is closed instead. On success the plaintext
+    /// stream is handed to the acceptor and every later byte, in both
+    /// directions, is TLS. Session state is otherwise unchanged: the
+    /// client is still Not Authenticated and re-issues CAPABILITY.
+    async fn cmd_starttls(
+        &mut self,
+        tag: &str,
+        args: &str,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> std::io::Result<()> {
+        if !args.trim().is_empty() {
+            return self
+                .write_line(&format!("{tag} BAD STARTTLS takes no arguments"))
+                .await;
+        }
+        let acceptor = match &self.tls {
+            Some(a) if self.offers_starttls() => Arc::clone(a),
+            _ => {
+                let why = if self.tls.is_none() {
+                    "STARTTLS not supported"
+                } else if self.tls_active {
+                    "TLS already active"
+                } else {
+                    "STARTTLS only before authentication"
+                };
+                return self.write_line(&format!("{tag} BAD {why}")).await;
+            }
+        };
+        if !self.io.buffer().is_empty() {
+            let _ = self.write_line("* BYE data pipelined after STARTTLS").await;
+            self.state = State::Logout;
+            return Ok(());
+        }
+        self.write_line(&format!("{tag} OK Begin TLS negotiation now"))
+            .await?;
+        // Swap a throwaway stream in so the real one can be moved into
+        // the handshake; it is replaced (or the connection ends) below.
+        let placeholder: Box<dyn crate::tls::Stream> =
+            Box::new(tokio::io::join(tokio::io::empty(), tokio::io::sink()));
+        let plain = std::mem::replace(&mut self.io, BufReader::new(placeholder)).into_inner();
+        match handshake(&acceptor, plain, shutdown).await? {
+            Some(tls) => {
+                self.io = BufReader::new(tls);
+                self.tls_active = true;
+            }
+            None => self.state = State::Logout,
+        }
+        Ok(())
     }
 
     async fn cmd_noop(&mut self, tag: &str) -> std::io::Result<()> {
@@ -1370,14 +1526,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             let mut line = String::new();
             tokio::select! {
                 biased;
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        let _ = self.write_line("* BYE saehrimnir shutting down").await;
-                        self.state = State::Logout;
-                        return Ok(());
-                    }
+                _ = crate::shutdown::requested(shutdown) => {
+                    let _ = self.write_line("* BYE saehrimnir shutting down").await;
+                    self.state = State::Logout;
+                    return Ok(());
                 }
-                r = self.reader.read_line(&mut line) => {
+                r = self.io.read_line(&mut line) => {
                     let n = r?;
                     if n == 0 {
                         // Peer closed mid-idle; end the connection.
@@ -1657,8 +1811,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
     /// one shot (no extra trailing CRLF appended by us; the caller's
     /// payload already terminates the FETCH response).
     async fn write_response(&mut self, payload: &str) -> std::io::Result<()> {
-        self.writer.write_all(payload.as_bytes()).await?;
-        self.writer.flush().await
+        self.io.write_all(payload.as_bytes()).await?;
+        self.io.flush().await
     }
 
     /// `UID STORE <set> <flag-op> <flags>` - persistent flag
@@ -4202,17 +4356,7 @@ mod tests {
         let (_tx, rx) = watch::channel(false);
         let server_task = tokio::spawn(async move {
             let mut rx = rx;
-            serve_connection(
-                server,
-                fix,
-                None,
-                crate::oauth::TokenStore::default(),
-                crate::request_log::RequestLog::default(),
-                crate::latency::LatencyKnob::default(),
-                crate::push::PushHub::new(),
-                &mut rx,
-            )
-            .await
+            serve_connection(server, Handles::new(fix), &mut rx).await
         });
 
         client.write_all(script).await.unwrap();
@@ -4241,12 +4385,21 @@ mod tests {
             "got: {out:?}"
         );
         assert!(out.contains("a1 OK CAPABILITY completed\r\n"));
+        // STARTTLS is banned only because this connection has no TLS
+        // acceptor; `tests/imap_tls.rs` covers the advertised case.
         for k in ["STARTTLS", "COMPRESS", "NOTIFY", "APPEND"] {
             assert!(
                 !out.contains(k),
                 "advertised banned capability {k}: {out:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn starttls_without_acceptor_is_bad() {
+        let out = run_script(b"a STARTTLS\r\nb NOOP\r\n").await;
+        assert!(out.contains("a BAD STARTTLS not supported\r\n"), "{out:?}");
+        assert!(out.contains("b OK NOOP completed"));
     }
 
     #[tokio::test]
@@ -4988,17 +5141,7 @@ mod tests {
         let fix = fixture();
         let server_task = tokio::spawn(async move {
             let mut rx = rx;
-            serve_connection(
-                server,
-                fix,
-                None,
-                crate::oauth::TokenStore::default(),
-                crate::request_log::RequestLog::default(),
-                crate::latency::LatencyKnob::default(),
-                crate::push::PushHub::new(),
-                &mut rx,
-            )
-            .await
+            serve_connection(server, Handles::new(fix), &mut rx).await
         });
 
         // Read greeting first so the server is parked on the read.

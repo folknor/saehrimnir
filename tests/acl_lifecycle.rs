@@ -120,17 +120,7 @@ async fn acl_grant_and_revoke_are_observable_on_a_live_imap_connection() {
     let fix = std::sync::Arc::clone(&handle);
     let task = tokio::spawn(async move {
         let mut rx = rx;
-        imap::serve_connection(
-            server,
-            fix,
-            None,
-            saehrimnir::oauth::TokenStore::default(),
-            saehrimnir::request_log::RequestLog::default(),
-            saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
-            &mut rx,
-        )
-        .await
+        imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
     });
 
     // Baseline: bob's INBOX is shared, Projects is not.
@@ -284,17 +274,7 @@ async fn myrights_follows_a_mid_run_grant() {
     let fix = std::sync::Arc::clone(&handle);
     let task = tokio::spawn(async move {
         let mut rx = rx;
-        imap::serve_connection(
-            server,
-            fix,
-            None,
-            saehrimnir::oauth::TokenStore::default(),
-            saehrimnir::request_log::RequestLog::default(),
-            saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
-            &mut rx,
-        )
-        .await
+        imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
     });
 
     let out = exchange(

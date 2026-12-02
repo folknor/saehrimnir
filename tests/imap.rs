@@ -20,17 +20,7 @@ async fn run_with_fixture_path(path: &str, script: &[u8]) -> String {
     let (_tx, rx) = watch::channel(false);
     let task = tokio::spawn(async move {
         let mut rx = rx;
-        imap::serve_connection(
-            server,
-            fix,
-            None,
-            saehrimnir::oauth::TokenStore::default(),
-            saehrimnir::request_log::RequestLog::default(),
-            saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
-            &mut rx,
-        )
-        .await
+        imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
     });
 
     client.write_all(script).await.unwrap();
@@ -213,17 +203,7 @@ async fn run_with_attach_fixture(script: &[u8]) -> String {
     let (_tx, rx) = watch::channel(false);
     let task = tokio::spawn(async move {
         let mut rx = rx;
-        imap::serve_connection(
-            server,
-            fix,
-            None,
-            saehrimnir::oauth::TokenStore::default(),
-            saehrimnir::request_log::RequestLog::default(),
-            saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
-            &mut rx,
-        )
-        .await
+        imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
     });
 
     client.write_all(script).await.unwrap();
@@ -295,12 +275,10 @@ async fn run_with_lua_scenario(scenario: &str, imap_script: &[u8]) -> String {
         let mut rx = rx;
         imap::serve_connection(
             server,
-            fix,
-            dispatcher,
-            saehrimnir::oauth::TokenStore::default(),
-            saehrimnir::request_log::RequestLog::default(),
-            saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
+            imap::Handles {
+                dispatcher,
+                ..imap::Handles::new(fix)
+            },
             &mut rx,
         )
         .await
@@ -455,17 +433,7 @@ async fn run_with_imap_small(script: &[u8]) -> String {
     let (_tx, rx) = watch::channel(false);
     let task = tokio::spawn(async move {
         let mut rx = rx;
-        imap::serve_connection(
-            server,
-            fix,
-            None,
-            saehrimnir::oauth::TokenStore::default(),
-            saehrimnir::request_log::RequestLog::default(),
-            saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
-            &mut rx,
-        )
-        .await
+        imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
     });
 
     client.write_all(script).await.unwrap();
@@ -521,12 +489,10 @@ async fn imap_dispatch_records_request_log_entries() {
         let mut rx = rx;
         imap::serve_connection(
             server,
-            fix,
-            None,
-            saehrimnir::oauth::TokenStore::default(),
-            log_clone,
-            saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
+            imap::Handles {
+                request_log: log_clone,
+                ..imap::Handles::new(fix)
+            },
             &mut rx,
         )
         .await
@@ -578,12 +544,10 @@ async fn imap_uid_fetch_log_distinguishes_body_from_metadata() {
         let mut rx = rx;
         imap::serve_connection(
             server,
-            fix,
-            None,
-            saehrimnir::oauth::TokenStore::default(),
-            log_clone,
-            saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
+            imap::Handles {
+                request_log: log_clone,
+                ..imap::Handles::new(fix)
+            },
             &mut rx,
         )
         .await
@@ -1035,12 +999,10 @@ async fn run_with_multi_account(script: &[u8], store: saehrimnir::oauth::TokenSt
         let mut rx = rx;
         imap::serve_connection(
             server,
-            fix,
-            None,
-            store,
-            saehrimnir::request_log::RequestLog::default(),
-            saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
+            imap::Handles {
+                token_store: store,
+                ..imap::Handles::new(fix)
+            },
             &mut rx,
         )
         .await
@@ -1141,12 +1103,10 @@ async fn per_connection_id_groups_request_log_entries() {
             let mut rx = rx;
             imap::serve_connection(
                 server,
-                fix,
-                None,
-                saehrimnir::oauth::TokenStore::default(),
-                log,
-                saehrimnir::latency::LatencyKnob::default(),
-                saehrimnir::push::PushHub::new(),
+                imap::Handles {
+                    request_log: log,
+                    ..imap::Handles::new(fix)
+                },
                 &mut rx,
             )
             .await

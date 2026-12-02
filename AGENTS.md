@@ -232,9 +232,13 @@ there.
   via `strftime` because jiff's own RFC 2822 printer emits an
   unpadded day and `-0000`, both of which would move the
   byte-stable IMAP / Gmail transcripts.
-- `src/tls.rs` - self-signed cert + `tokio_rustls::TlsAcceptor`
-  generated at startup. Used by SMTP for STARTTLS upgrades; clients
-  must accept invalid certs.
+- `src/tls.rs` - the one per-process self-signed cert +
+  `tokio_rustls::TlsAcceptor` every TLS listener shares (SMTP and
+  IMAP STARTTLS, the opt-in `--imaps-port` implicit-TLS IMAP
+  listener), the shared `Stream` bound that lets a connection swap to
+  TLS mid-session, and the bounded handshake. `main.rs` writes the
+  cert PEM beside the readiness file before the sentinel so a client
+  can trust it as a root (`reference/orchestration.md`).
 - `src/shutdown.rs` - SIGTERM/SIGINT handler.
 - `src/lib.rs` - library surface; `main.rs` keeps just the runtime.
 - `src/request_log.rs` - cross-protocol request log. `RequestLog`
@@ -444,6 +448,10 @@ there.
 - `tests/api.rs` - JMAP integration tests via
   `tower::ServiceExt::oneshot`.
 - `tests/imap.rs` - IMAP integration tests over a duplex stream.
+- `tests/imap_tls.rs` - IMAP STARTTLS and implicit TLS over real TCP
+  through `imap::serve`, with the client trusting only the cert PEM
+  `tls::make_identity` returns (the bytes `main.rs` publishes) and
+  verifying it against `127.0.0.1` rather than skipping verification.
 - `tests/smtp.rs` - SMTP integration tests over a duplex stream.
 - `tests/identity.rs` - JMAP Identity tests: implicit primary,
   account scoping, update round trip through `Identity/changes` and
@@ -774,6 +782,15 @@ Integration tests in `tests/jmap_calendar.rs` cover the
 read-path projection, the changes envelope, the create /
 update / destroy round trip, and the cross-protocol
 visibility assertion.
+
+IMAP transport: all three of bifrost's security modes. The plain
+listener offers `STARTTLS` pre-auth; `--imaps-port` binds an opt-in
+implicit-TLS listener announced as a conditional `IMAPS` sentinel
+line. Connections run over a type-erased `Box<dyn tls::Stream>` so
+STARTTLS swaps the stream in place; `imap::Handles` bundles the
+process handles (including the acceptor) a connection is served
+with. See `reference/ratatoskr-imap-surface.md` § "Connection
+lifecycle".
 
 IMAP: complete for v0's read path (greeting, `CAPABILITY`, `LOGIN`/
 `AUTHENTICATE`, `ENABLE QRESYNC`, `NAMESPACE`, `LIST`, `STATUS`,

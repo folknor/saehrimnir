@@ -37,8 +37,8 @@ brokkr sync-smoke <script.lua>
     │     on BackstopExpired: SIGKILL mock, preserve dir, fail
     │
     ├─ read sentinel content → parse per-protocol ports
-    │     (one line per protocol:
-    │      JMAP/IMAP/SMTP/GRAPH/GMAIL/CALDAV/CARDDAV/PEOPLE/GCAL/EWS <port>)
+    │     (one `<NAME> <port>` line per announced protocol; see
+    │      "Readiness sentinel contract" for which names appear)
     │
     ├─ spawn harness binary
     │     env: RATATOSKR_TEST_JMAP_ENDPOINT=http://127.0.0.1:<jmap-port>
@@ -81,8 +81,9 @@ Plan 3 wires whatever names are configured; we don't hardcode them.
   an empty file.
 - **Content:** one line per protocol, each `<NAME> <port>\n`, with
   `<NAME>` upper-case: `JMAP`, `IMAP`, `SMTP`, `GRAPH`, `GMAIL`,
-  `CALDAV`, `CARDDAV`, `PEOPLE`, `GCAL`. Every line is always present (we bind every listener,
-  even when the test only cares about one). Brokkr's
+  `CALDAV`, `CARDDAV`, `PEOPLE`, `GCAL`. Each of those lines is
+  always present (we bind every listener, even when the test only
+  cares about one). Brokkr's
   `wait_for_sentinel` doesn't parse the content (it's
   presence-only); plan-3-side code reads the file and picks the
   port for the protocol it cares about.
@@ -94,6 +95,25 @@ Plan 3 wires whatever names are configured; we don't hardcode them.
   surface through its co-mount on the Graph listener instead; the
   dedicated `--ews-port` listener is for direct/manual use. Restore
   the line only in lockstep with brokkr learning the name.
+
+  `IMAPS <port>` is the one CONDITIONAL line: the implicit-TLS IMAP
+  listener is bound, and announced, only when the spawner passes
+  `--imaps-port <PORT>` (`0` = ephemeral). A spawner that does not
+  pass the flag never sees the name, so the reader's unknown-name
+  rejection cannot trip on it; a spawner that does must know the
+  name. The plain `IMAP` listener offers STARTTLS regardless.
+- **TLS certificate:** every TLS-capable listener (SMTP and IMAP
+  STARTTLS, the implicit-TLS IMAP port) serves one self-signed
+  certificate generated fresh per process, with subject alt names
+  `localhost`, `saehrimnir.test` and IP `127.0.0.1`. Its PEM is
+  written atomically to `tls-cert.pem` beside the readiness file
+  (`--tls-cert-out <PATH>` moves it) BEFORE the sentinel, so once the
+  sentinel exists the cert does too. A client trusts the mock by
+  adding that file as a root certificate (a self-signed leaf is
+  accepted as an explicit trust anchor by OpenSSL / native-tls and
+  rustls alike) and connecting to `127.0.0.1`; turning verification
+  off also works. Cert generation or the write failing is fatal at
+  startup.
 - **Brokkr's watcher:** polls the path until it appears or a backstop
   fires. Returns `Appeared` or `BackstopExpired` as first-class
   outcomes. No inotify; polling is fine.
@@ -103,7 +123,8 @@ Plan 3 wires whatever names are configured; we don't hardcode them.
 
 **None mandated by brokkr.** All inputs come via CLI flags:
 `--fixture`, `--port`, `--readiness-file`, `--log-file`,
-`--request-log-file` / `--no-request-log`. We should not
+`--request-log-file` / `--no-request-log`, `--imaps-port`,
+`--tls-cert-out` (`sæhrimnir --help` is the full list). We should not
 read environment for fixture data - keeps the CLI the single source
 of truth and makes manual `brokkr mock-serve` invocations debuggable.
 
@@ -175,6 +196,9 @@ Our own outputs go to wherever the CLI flags point:
   a failed or killed run shows which URL a protocol 404d.
   `--request-log-file <PATH>` moves it, `--no-request-log` turns it
   off. Shape in `reference/request-log.md`.
+- `tls-cert.pem` → the TLS certificate, beside the readiness file by
+  default (see "Readiness sentinel contract"); `--tls-cert-out
+  <PATH>` moves it.
 
 We do not write into the harness binary's artefact dir
 (`BROKKR_HARNESS_ARTEFACT_DIR`, which lives at

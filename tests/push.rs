@@ -626,12 +626,10 @@ async fn imap_idle_observes_exists_and_expunge_on_step() {
         let mut rx = rx;
         imap::serve_connection(
             server,
-            fix,
-            None,
-            saehrimnir::oauth::TokenStore::default(),
-            saehrimnir::request_log::RequestLog::default(),
-            saehrimnir::latency::LatencyKnob::default(),
-            push,
+            imap::Handles {
+                push,
+                ..imap::Handles::new(fix)
+            },
             &mut rx,
         )
         .await

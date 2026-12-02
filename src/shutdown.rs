@@ -20,3 +20,22 @@ pub async fn wait_for_signal() {
 pub async fn wait_for_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
+
+/// Resolve once the process-wide shutdown watch says `true`, or once
+/// its sender is gone (nobody can ever say "keep going" again, so that
+/// is shutdown too). Pending otherwise. The one rule every
+/// connection-level `select!` uses: treating a closed channel as
+/// "not yet" instead makes `changed()` return `Err` immediately on
+/// every poll, so a `biased` select spins on that arm forever and
+/// starves the branch it was racing (a read, a TLS handshake and its
+/// timeout).
+pub async fn requested(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}

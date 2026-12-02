@@ -137,17 +137,7 @@ async fn imap_session(fix: FixtureHandle, script: &[u8]) -> String {
     let (_tx, rx) = watch::channel(false);
     let task = tokio::spawn(async move {
         let mut rx = rx;
-        imap::serve_connection(
-            server,
-            fix,
-            None,
-            saehrimnir::oauth::TokenStore::default(),
-            saehrimnir::request_log::RequestLog::default(),
-            saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
-            &mut rx,
-        )
-        .await
+        imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
     });
     client.write_all(script).await.unwrap();
     client.shutdown().await.unwrap();

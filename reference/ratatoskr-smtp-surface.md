@@ -17,10 +17,11 @@ outbound message. That makes the surface small.
 - Server greeting line required before any commands. `lettre` parses
   any `220 ...` greeting; mock will emit
   `220 saehrimnir ESMTP ready\r\n`.
-- v0 mock: plaintext + STARTTLS. The acceptor self-signs an ephemeral
-  cert at startup (subject alt names: `localhost`, `saehrimnir.test`)
-  and offers `STARTTLS` in the EHLO capability list. Clients must
-  accept invalid certs - typical for a test mock. No direct TLS on
+- v0 mock: plaintext + STARTTLS, offered in the EHLO capability list
+  until the upgrade. The certificate is the per-process self-signed
+  one every TLS listener shares; a client either trusts the PEM the
+  mock writes beside the readiness file or skips verification (see
+  `reference/orchestration.md`). No direct TLS on
   port 465 (`lettre`'s `tls`/`starttls` modes both work, but the
   former needs a connected TLS handshake before the greeting which
   v0 does not support).
@@ -74,7 +75,8 @@ outbound message. That makes the surface small.
   - `8BITMIME` - so we don't have to advertise a quoted-printable
     transformation.
   - `AUTH PLAIN LOGIN XOAUTH2` - for the three mechanisms above.
-- NOT advertised: `CHUNKING`, `BURL`, `DSN`, `STARTTLS`, `PIPELINING`.
+  - `STARTTLS` - before the upgrade only (see "Connection lifecycle").
+- NOT advertised: `CHUNKING`, `BURL`, `DSN`, `PIPELINING`.
 
 ## Submission flow
 

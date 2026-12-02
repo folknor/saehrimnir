@@ -36,6 +36,25 @@ async fn serve_http(
     .await
 }
 
+/// Whether two output paths name the same file, seeing through `..`,
+/// `.` and symlinked directories: each path's parent is canonicalized
+/// (it must exist for us to write there anyway) and its file name
+/// re-attached. Falls back to a literal comparison when a parent
+/// cannot be resolved; the write that follows reports that error.
+fn same_location(a: &std::path::Path, b: &std::path::Path) -> bool {
+    fn resolve(p: &std::path::Path) -> Option<std::path::PathBuf> {
+        let parent = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        Some(std::fs::canonicalize(parent).ok()?.join(p.file_name()?))
+    }
+    match (resolve(a), resolve(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = cli::Args::parse();
@@ -126,56 +145,97 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ews_addr = ews_listener.local_addr()?;
     eprintln!("saehrimnir: ews listening on {ews_addr}");
 
-    sentinel::write_ready(
-        &args.readiness_file,
-        &[
-            ProtocolPort {
-                name: "JMAP",
-                port: jmap_addr.port(),
-            },
-            ProtocolPort {
-                name: "IMAP",
-                port: imap_addr.port(),
-            },
-            ProtocolPort {
-                name: "SMTP",
-                port: smtp_addr.port(),
-            },
-            ProtocolPort {
-                name: "GRAPH",
-                port: graph_addr.port(),
-            },
-            ProtocolPort {
-                name: "GMAIL",
-                port: gmail_addr.port(),
-            },
-            ProtocolPort {
-                name: "CALDAV",
-                port: caldav_addr.port(),
-            },
-            ProtocolPort {
-                name: "CARDDAV",
-                port: carddav_addr.port(),
-            },
-            ProtocolPort {
-                name: "PEOPLE",
-                port: people_addr.port(),
-            },
-            ProtocolPort {
-                name: "GCAL",
-                port: gcal_addr.port(),
-            },
-            // Deliberately no EWS line. Brokkr's harness-side sentinel
-            // reader maps each line onto a protocol it knows, and EWS is
-            // not one of them, so announcing it fails the run before the
-            // test process starts. The listener above still binds and
-            // serves; a harness run reaches the EWS surface through the
-            // co-mount on the Graph listener, which is the whole reason
-            // that co-mount exists. Add the line back only together with
-            // brokkr learning the name.
-        ],
-    )
-    .await?;
+    // Opt-in implicit-TLS IMAP listener; bound only when asked for.
+    let imaps_listener = match args.imaps_port {
+        Some(port) => {
+            let l = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
+            eprintln!("saehrimnir: imaps listening on {}", l.local_addr()?);
+            Some(l)
+        }
+        None => None,
+    };
+
+    // The one TLS identity every TLS-capable listener serves (SMTP and
+    // IMAP STARTTLS, implicit-TLS IMAP). Generated and its certificate
+    // published BEFORE the sentinel, so a harness that waits on
+    // readiness can load the cert as a trust root. Failure is fatal: a
+    // harness configured for TLS would otherwise fail later with a
+    // far less legible handshake error.
+    let tls_identity = tls::make_identity().map_err(|e| format!("tls: {e}"))?;
+    let tls_cert_path = args.tls_cert_path();
+    if same_location(&tls_cert_path, &args.readiness_file) {
+        // The sentinel would overwrite the cert, and readiness would
+        // then claim a certificate that is no longer on disk.
+        return Err(format!(
+            "tls cert path {} is the readiness file; pass a different --tls-cert-out",
+            tls_cert_path.display()
+        )
+        .into());
+    }
+    sentinel::write_atomic(&tls_cert_path, tls_identity.cert_pem.as_bytes())
+        .await
+        .map_err(|e| format!("tls cert {}: {e}", tls_cert_path.display()))?;
+    eprintln!(
+        "saehrimnir: tls certificate written: {}",
+        tls_cert_path.display()
+    );
+
+    let mut ready = vec![
+        ProtocolPort {
+            name: "JMAP",
+            port: jmap_addr.port(),
+        },
+        ProtocolPort {
+            name: "IMAP",
+            port: imap_addr.port(),
+        },
+        ProtocolPort {
+            name: "SMTP",
+            port: smtp_addr.port(),
+        },
+        ProtocolPort {
+            name: "GRAPH",
+            port: graph_addr.port(),
+        },
+        ProtocolPort {
+            name: "GMAIL",
+            port: gmail_addr.port(),
+        },
+        ProtocolPort {
+            name: "CALDAV",
+            port: caldav_addr.port(),
+        },
+        ProtocolPort {
+            name: "CARDDAV",
+            port: carddav_addr.port(),
+        },
+        ProtocolPort {
+            name: "PEOPLE",
+            port: people_addr.port(),
+        },
+        ProtocolPort {
+            name: "GCAL",
+            port: gcal_addr.port(),
+        },
+        // Deliberately no EWS line. Brokkr's harness-side sentinel
+        // reader maps each line onto a protocol it knows, and EWS is
+        // not one of them, so announcing it fails the run before the
+        // test process starts. The listener above still binds and
+        // serves; a harness run reaches the EWS surface through the
+        // co-mount on the Graph listener, which is the whole reason
+        // that co-mount exists. Add the line back only together with
+        // brokkr learning the name.
+    ];
+    // IMAPS is announced only when `--imaps-port` asked for it, so a
+    // harness that does not pass the flag (and whose reader does not
+    // know the name) never sees the line.
+    if let Some(l) = &imaps_listener {
+        ready.push(ProtocolPort {
+            name: "IMAPS",
+            port: l.local_addr()?.port(),
+        });
+    }
+    sentinel::write_ready(&args.readiness_file, &ready).await?;
     eprintln!(
         "saehrimnir: readiness sentinel written: {}",
         args.readiness_file.display()
@@ -253,27 +313,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // JMAP server via axum + watch-driven graceful shutdown.
     let jmap_task = tokio::spawn(serve_http(jmap_listener, app, shutdown_rx.clone()));
 
-    // IMAP server. Threads the optional Lua dispatcher so reactive
-    // callbacks (currently UID FETCH) can fire.
-    let imap_shutdown_rx = shutdown_rx.clone();
-    let imap_fixture = Arc::clone(&fixture);
-    let imap_dispatcher = dispatcher.clone();
-    let imap_request_log = request_log.clone();
-    let imap_latency = shared.latency.clone();
-    let imap_token_store = shared.token_store.clone();
-    let imap_push = shared.push.clone();
-    let imap_task = tokio::spawn(async move {
-        imap::serve(
-            imap_listener,
-            imap_fixture,
-            imap_dispatcher,
-            imap_token_store,
-            imap_request_log,
-            imap_latency,
-            imap_push,
-            imap_shutdown_rx,
-        )
-        .await
+    // IMAP servers: the plain listener (STARTTLS-capable) and, when
+    // asked for, the implicit-TLS one. Both thread the optional Lua
+    // dispatcher so reactive callbacks can fire.
+    let imap_handles = imap::Handles {
+        fixture: Arc::clone(&fixture),
+        dispatcher: dispatcher.clone(),
+        token_store: shared.token_store.clone(),
+        request_log: request_log.clone(),
+        latency: shared.latency.clone(),
+        push: shared.push.clone(),
+        tls: Some(Arc::clone(&tls_identity.acceptor)),
+    };
+    let imap_task = tokio::spawn(imap::serve(
+        imap_listener,
+        imap_handles.clone(),
+        imap::Transport::Plain,
+        shutdown_rx.clone(),
+    ));
+    let imaps_task = imaps_listener.map(|l| {
+        tokio::spawn(imap::serve(
+            l,
+            imap_handles,
+            imap::Transport::ImplicitTls,
+            shutdown_rx.clone(),
+        ))
     });
 
     // SMTP server. The submission log is the same handle exposed to
@@ -282,13 +346,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let smtp_shutdown_rx = shutdown_rx.clone();
     let smtp_log_clone = smtp_log.clone();
     let smtp_dispatcher = dispatcher.clone();
-    let smtp_tls = match tls::make_acceptor() {
-        Ok(a) => Some(Arc::new(a)),
-        Err(e) => {
-            eprintln!("saehrimnir: STARTTLS disabled - cert generation failed: {e}");
-            None
-        }
-    };
+    let smtp_tls = Some(Arc::clone(&tls_identity.acceptor));
     let smtp_request_log = request_log.clone();
     let smtp_latency = shared.latency.clone();
     let smtp_fixture = Arc::clone(&fixture);
@@ -448,6 +506,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let drain = async move {
         let _ = jmap_task.await;
         let _ = imap_task.await;
+        if let Some(t) = imaps_task {
+            let _ = t.await;
+        }
         let _ = smtp_task.await;
         let _ = graph_task.await;
         let _ = gmail_task.await;
