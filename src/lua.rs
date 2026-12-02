@@ -622,15 +622,20 @@ fn builder_category(state: &mut State) -> dellingr::Result<u8> {
     Ok(0)
 }
 
-/// `send_as { send_as_email, display_name?, reply_to_address?,
-///   signature?, is_primary?, is_default?, treat_as_alias?,
-///   account_id? }`. Gmail SendAs identity. The `send_as_email` is
-/// the primary key per account. Multi-account fixtures may declare
-/// the same address under different accounts.
+/// `send_as { send_as_email, id?, display_name?, reply_to_address?,
+///   reply_to?, signature?, text_signature?, is_primary?, is_default?,
+///   treat_as_alias?, account_id? }`. Sending identity (Gmail sendAs
+/// and JMAP Identity). The `send_as_email` is the primary key per
+/// account. Multi-account fixtures may declare the same address under
+/// different accounts.
 fn builder_send_as(state: &mut State) -> dellingr::Result<u8> {
     require_one_table_arg(state, "send_as")?;
     let sa = crate::fixture::RawSendAs {
         send_as_email: read_string(state, 1, "send_as_email")?,
+        id: read_string_opt(state, 1, "id")?,
+        text_signature: read_string_opt(state, 1, "text_signature")?,
+        // Lua cannot tell an absent key from `{}`; both read as unset.
+        reply_to: Some(read_address_array_opt(state, 1, "reply_to")?).filter(|v| !v.is_empty()),
         account_id: read_string_opt(state, 1, "account_id")?,
         display_name: read_string_opt(state, 1, "display_name")?,
         reply_to_address: read_string_opt(state, 1, "reply_to_address")?,

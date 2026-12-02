@@ -270,18 +270,74 @@ What the mock serves (RFC 8621 section 2.3 over RFC 8620 section 5.5):
 - `Mailbox/queryChanges` always answers `cannotCalculateChanges`.
   bifrost defines the method but no sync path calls it.
 
+## Identities
+
+`Identity/get`, `Identity/changes`, `Identity/set` (RFC 8621 §6),
+served by `src/jmap_identity.rs`. They ride
+`urn:ietf:params:jmap:submission`, which every account advertises, so
+bifrost does issue them against the mock. Reached by (bifrost
+`sync/pim/settings.rs`, `pim/submission.rs`):
+
+- `identities_list` (settings): `Identity/get` with `properties`
+  `id, name, email, replyTo, textSignature, htmlSignature`.
+- `foreign_sending_identity`: a send through a shared / delegate
+  account issues `Identity/get` with the FOREIGN account's
+  `accountId` and takes the first row whose `email` is non-empty and
+  has no `*`; none is `Unsupported(IdentitySelection)`.
+- `primary_sending_identity`: a scheduled send that names an identity
+  id but no From issues a by-id `Identity/get`.
+- `identity_update`: `Identity/set` `update` of `name`,
+  `textSignature`, `htmlSignature`, `replyTo`; it requires the id in
+  `updated` (silence is an unanswered write).
+
+Mock contract:
+
+- Identities are the fixture's sending identities (`[[send_as]]`,
+  `reference/fixture-format.md`), the same rows Gmail `sendAs`
+  serves. Every account has at least its own address as a row, so a
+  shared-account send always finds a concrete identity.
+- Every property is returned unless `properties` narrows it (`id`
+  always). `name` / `textSignature` / `htmlSignature` default to `""`,
+  `replyTo` is `null` when unset, `bcc` is always `null`,
+  `mayDelete` is always `false`. `state` is the account's token.
+- Lookups are scoped to `accountId`: another account's identity id is
+  `notFound` to get and to set.
+- `Identity/get` answers a repeated id once.
+- `Identity/set`: every `create` and a `destroy` of an existing
+  identity are per-item `forbidden` (rows are fixed by the fixture); a
+  `destroy` or `update` of an id not in the account is `notFound`. A
+  wrongly-typed `create` / `update` / `destroy` / `ifInState` is a
+  method-level `invalidArguments`. `update` patches only top-level
+  properties (a pointer inside one is `invalidPatch`); `id` / `email` /
+  `mayDelete` may be echoed unchanged but a changed value is
+  `invalidProperties`, as is a `null` string property or an unknown
+  property. A non-null `bcc` is `forbidden` (no slot to store it). A
+  real change advances the account state; an update that changes
+  nothing is still reported in `updated` but leaves
+  `oldState == newState`. An empty string and an absent value are one
+  state.
+- Not enforced here (nor by any other JMAP method in the mock): the
+  session's `maxObjectsInGet` / `maxObjectsInSet`, and `maxChanges`
+  on `Identity/changes`.
+- `Identity/changes` reports only `updated` (rows are never created or
+  destroyed at runtime); unknown / evicted `sinceState` is
+  `cannotCalculateChanges`.
+- `EmailSubmission/set` does not validate `identityId`.
+
 ## Methods bifrost-jmap can issue that the mock does not serve
 
 Each answers `unknownMethod`, which bifrost maps to
 `CapabilityChanged`. None is reached by open, inventory, delta, the
 flag / move / delete mutations, draft save, or a plain immediate send.
+Where bifrost gates a method on a capability the session does not
+advertise (vacation, quota), it refuses locally as unsupported and the
+method never reaches the wire against this mock.
 
 | Method | Reached by (bifrost `sync/`) |
 |---|---|
-| `Identity/get`, `Identity/set` | settings (`pim/settings.rs`); also send when the account is foreign (shared / delegate) or when a scheduled send names an identity but no From (`pim/submission.rs`) |
-| `EmailSubmission/get` | reschedule of a scheduled send |
-| `VacationResponse/get`, `/set` | settings |
-| `Quota/get` | settings |
+| `EmailSubmission/get` | reschedule of a scheduled send (`pim/submission.rs` `reschedule_send`) |
+| `VacationResponse/get`, `/set` | settings; gated on `urn:ietf:params:jmap:vacationresponse`, not advertised |
+| `Quota/get` | settings; gated on `urn:ietf:params:jmap:quota`, not advertised |
 | `SieveScript/query`, `/get`, `/set`, `/validate` | server-side filters (`filters.rs`) |
 | `Thread/changes` | served, but no current sync path calls it |
 | `Email/query` with search filters (`text`, `from`, `to`, `subject`, `body`, `hasAttachment`, `hasKeyword`, `sentBefore/After`, FilterOperator) and `collapseThreads` | server search (`pim/search.rs`) - the mock's `Email/query` answers `unsupportedFilter` |

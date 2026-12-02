@@ -484,6 +484,10 @@ pub struct Transition {
     pub acl_granted: Vec<AclRef>,
     /// Shared-folder ACL grants withdrawn by this mutation.
     pub acl_revoked: Vec<AclRef>,
+    /// Sending identities (`Fixture::send_as` rows) whose JMAP-visible
+    /// fields changed. Identities are fixed at load (never created or
+    /// destroyed at runtime), so there is no created / destroyed list.
+    pub identity_updated: Vec<String>,
 }
 
 /// One shared-folder ACL touch, as recorded in a [`MutationDiff`] /
@@ -585,6 +589,9 @@ pub struct MutationDiff {
     pub acl_granted: Vec<AclRef>,
     /// Shared-folder ACL grants withdrawn by this mutation.
     pub acl_revoked: Vec<AclRef>,
+    /// Sending identity ids whose JMAP-visible fields changed. Routed
+    /// to the row's account.
+    pub identity_updated: Vec<String>,
 }
 
 impl MutationDiff {
@@ -612,6 +619,7 @@ impl MutationDiff {
             && self.category_destroyed.is_empty()
             && self.acl_granted.is_empty()
             && self.acl_revoked.is_empty()
+            && self.identity_updated.is_empty()
     }
 }
 
@@ -1832,6 +1840,14 @@ impl Fixture {
                 out.entry(acct).or_default().acl_revoked.push(a.clone());
             }
         }
+        for id in diff.identity_updated {
+            let a = self
+                .send_as
+                .iter()
+                .find(|s| s.id == id)
+                .map_or_else(|| primary.clone(), |s| s.account_id.clone());
+            out.entry(a).or_default().identity_updated.push(id);
+        }
 
         out
     }
@@ -1946,6 +1962,14 @@ impl Fixture {
             .updated
             .retain(|id| live.get(id.as_str()).copied() == Some(calendar_id));
         Some(delta)
+    }
+
+    /// Per-account sending-identity delta. Drives JMAP
+    /// `Identity/changes`. Identities are fixed at load, so `created`
+    /// and `destroyed` are always empty.
+    pub fn identity_delta_since_account(&self, since: &str, account_id: &str) -> Option<DeltaSet> {
+        static NONE: Vec<String> = Vec::new();
+        self.walk_account(since, account_id, |t| (&NONE, &t.identity_updated, &NONE))
     }
 
     /// Per-account calendar delta. Drives the JMAP `Calendar/changes`
@@ -2225,6 +2249,7 @@ fn transition_from_diff(from_state: String, to_state: String, diff: MutationDiff
         category_destroyed_accounts: diff.category_destroyed_accounts,
         acl_granted: diff.acl_granted,
         acl_revoked: diff.acl_revoked,
+        identity_updated: diff.identity_updated,
     };
     debug_assert_eq!(
         trans.event_destroyed.len(),
@@ -2896,25 +2921,36 @@ pub struct Category {
     pub color: Option<String>,
 }
 
-/// Gmail SendAs identity. Mirrors the wire shape exposed under
-/// `GET /gmail/v1/users/me/settings/sendAs` and accepted by the
-/// `PATCH .../sendAs/{sendAsEmail}` mutation. Real Gmail tracks many
+/// A sending identity, authored as a `[[send_as]]` row. The one
+/// canonical record both Gmail `settings/sendAs` and JMAP `Identity`
+/// project (real Gmail and real JMAP servers both model "an address
+/// this account may send as"). Every account holds an implicit primary
+/// row for its own address (`Account::name`) unless one is authored;
+/// see `reference/fixture-format.md`. Real Gmail tracks many more
 /// fields (`smtpMsa`, `verificationStatus`, etc.); v0 carries the
-/// subset ratatoskr's sync code reads or writes. Mutations land
-/// through a brief write guard on `Fixture` without bumping the
-/// state token - Gmail does not expose a `/changes` endpoint for
-/// sendAs, so harness scripts re-fetch to observe the update.
+/// subset ratatoskr's sync code reads or writes. A change to a
+/// JMAP-visible field (name, reply-to, either signature) from either
+/// protocol goes through `Fixture::mutate` with `identity_updated`, so
+/// the account state advances and `Identity/changes` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendAs {
+    /// JMAP `Identity` id. Authored, or derived from account and
+    /// address; unique across the fixture.
+    pub id: String,
     /// Account this identity belongs to.
     pub account_id: String,
-    /// `sendAsEmail` in the wire shape; the primary key per account.
+    /// `sendAsEmail` in the wire shape; the primary key per account
+    /// (Gmail addresses a row by it in the URL path).
     pub send_as_email: String,
     pub display_name: Option<String>,
-    pub reply_to_address: Option<String>,
-    /// HTML signature blob. Real Gmail accepts inline HTML; we
-    /// pass it through unchanged.
+    /// JMAP `replyTo`. Gmail's `replyToAddress` is the first entry's
+    /// email.
+    pub reply_to: Vec<Address>,
+    /// HTML signature blob (Gmail `signature`, JMAP `htmlSignature`).
+    /// Real Gmail accepts inline HTML; we pass it through unchanged.
     pub signature: Option<String>,
+    /// Plain-text signature (JMAP `textSignature`). Gmail has no slot.
+    pub text_signature: Option<String>,
     pub is_primary: bool,
     pub is_default: bool,
     /// Real Gmail's `treatAsAlias` flag. Defaults to true for
@@ -3711,6 +3747,14 @@ pub(crate) struct RawCategory {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct RawSendAs {
     pub(crate) send_as_email: String,
+    #[serde(default)]
+    pub(crate) id: Option<String>,
+    #[serde(default)]
+    pub(crate) text_signature: Option<String>,
+    /// Full JMAP `replyTo` list (bare strings or `{ name, email }`).
+    /// Mutually exclusive with the one-address `reply_to_address`.
+    #[serde(default)]
+    pub(crate) reply_to: Option<Vec<RawAddress>>,
     #[serde(default)]
     pub(crate) account_id: Option<String>,
     #[serde(default)]
@@ -4916,35 +4960,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         });
     }
 
-    // SendAs identities. Flat per-account; primary key per account
-    // is the `send_as_email` address. Real Gmail accepts the same
-    // address under multiple accounts (e.g. an alias shared across
-    // mailboxes), so we scope the uniqueness check to
-    // `(account_id, send_as_email)`.
-    let mut send_as_keys: HashMap<(String, String), ()> = HashMap::new();
-    let mut send_as_entries = Vec::with_capacity(raw.send_as.len());
-    for sa in raw.send_as {
-        let acct = resolve_account(sa.account_id.as_ref(), "send_as", &sa.send_as_email)?;
-        if send_as_keys
-            .insert((acct.clone(), sa.send_as_email.clone()), ())
-            .is_some()
-        {
-            return Err(format!(
-                "duplicate send_as {:?} on account {:?}",
-                sa.send_as_email, acct,
-            ));
-        }
-        send_as_entries.push(SendAs {
-            account_id: acct,
-            send_as_email: sa.send_as_email,
-            display_name: sa.display_name,
-            reply_to_address: sa.reply_to_address,
-            signature: sa.signature,
-            is_primary: sa.is_primary.unwrap_or(false),
-            is_default: sa.is_default.unwrap_or(false),
-            treat_as_alias: sa.treat_as_alias.unwrap_or(true),
-        });
-    }
+    let send_as_entries = normalize_send_as(raw.send_as, &accounts, &resolve_account)?;
 
     // Master categories. Flat list per account, ids unique.
     let mut category_ids: HashMap<String, ()> = HashMap::new();
@@ -6147,6 +6163,189 @@ pub(crate) fn normalize_email(
         reaction_type: em.reaction_type,
         reaction_count: em.reaction_count,
     })
+}
+
+/// Sending identities (`[[send_as]]`). Rows are the account's aliases
+/// plus its primary: an account whose rows do not name its own address
+/// (`Account::name`, compared case-insensitively) gets an implicit
+/// primary row for it, appended after the authored rows in account
+/// declaration order. Real Gmail and real JMAP servers always expose
+/// the account's own address as a sending identity, and bifrost's
+/// shared-account send reads the foreign account's identities, so an
+/// account with no identity at all is not a state the mock stages.
+///
+/// Rules: `(account_id, send_as_email)` is unique (Gmail addresses a
+/// row by its address in the URL path; real Gmail accepts the same
+/// address under different accounts). `is_primary` belongs to the
+/// own-address row only and is implied there. At most one
+/// `is_default` per account; with none authored the primary is the
+/// default. Identity ids are the authored `id` or
+/// `identity-<account_id>-<send_as_email>` with every character
+/// outside JMAP's Id charset (`A-Za-z0-9_-`) mapped to `_`, unique
+/// across the fixture.
+fn normalize_send_as<R>(
+    raw: Vec<RawSendAs>,
+    accounts: &[Account],
+    resolve_account: &R,
+) -> Result<Vec<SendAs>, String>
+where
+    R: Fn(Option<&String>, &str, &str) -> Result<String, String>,
+{
+    let own_address = |acct: &str| {
+        accounts
+            .iter()
+            .find(|a| a.id == acct)
+            .map(|a| a.name.clone())
+            .unwrap_or_default()
+    };
+    let mut keys: HashMap<(String, String), ()> = HashMap::new();
+    let mut out = Vec::with_capacity(raw.len() + accounts.len());
+    for sa in raw {
+        let acct = resolve_account(sa.account_id.as_ref(), "send_as", &sa.send_as_email)?;
+        if keys
+            .insert((acct.clone(), sa.send_as_email.to_ascii_lowercase()), ())
+            .is_some()
+        {
+            return Err(format!(
+                "duplicate send_as {:?} on account {:?}",
+                sa.send_as_email, acct,
+            ));
+        }
+        let is_own = sa.send_as_email.eq_ignore_ascii_case(&own_address(&acct));
+        match (is_own, sa.is_primary) {
+            (false, Some(true)) => {
+                return Err(format!(
+                    "send_as {:?} on account {:?}: is_primary is reserved for the account's own address {:?}",
+                    sa.send_as_email,
+                    acct,
+                    own_address(&acct),
+                ));
+            }
+            (true, Some(false)) => {
+                return Err(format!(
+                    "send_as {:?} on account {:?}: the account's own address is always its primary identity",
+                    sa.send_as_email, acct,
+                ));
+            }
+            _ => {}
+        }
+        if sa.reply_to_address.is_some() && sa.reply_to.is_some() {
+            return Err(format!(
+                "send_as {:?}: set reply_to_address or reply_to, not both",
+                sa.send_as_email
+            ));
+        }
+        if let Some(id) = &sa.id
+            && (id.is_empty()
+                || id.len() > 255
+                || !id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        {
+            return Err(format!(
+                "send_as {:?}: id {id:?} must be non-empty and use only A-Za-z0-9_- (JMAP Id charset)",
+                sa.send_as_email
+            ));
+        }
+        out.push(SendAs {
+            id: sa
+                .id
+                .unwrap_or_else(|| derived_identity_id(&acct, &sa.send_as_email)),
+            account_id: acct,
+            send_as_email: sa.send_as_email,
+            // An empty string is stored as absent: the JMAP projection
+            // renders both as "", so keeping them distinct would let an
+            // `Identity/set` to "" report a change nothing can see.
+            display_name: sa.display_name.filter(|s| !s.is_empty()),
+            reply_to: sa
+                .reply_to_address
+                .filter(|s| !s.is_empty())
+                .map(|email| Address { name: None, email })
+                .into_iter()
+                .chain(sa.reply_to.into_iter().flatten().map(Address::from))
+                .collect(),
+            signature: sa.signature.filter(|s| !s.is_empty()),
+            text_signature: sa.text_signature.filter(|s| !s.is_empty()),
+            is_primary: is_own,
+            is_default: sa.is_default.unwrap_or(false),
+            treat_as_alias: sa.treat_as_alias.unwrap_or(true),
+        });
+    }
+    for account in accounts {
+        // bifrost skips an identity whose address holds `*` (a wildcard
+        // cannot be a From), so a wildcard primary would leave the
+        // account with no usable identity.
+        if account.name.contains('*') {
+            return Err(format!(
+                "account {:?}: name {:?} holds `*`; it is the account's primary sending identity and must be a concrete address",
+                account.id, account.name
+            ));
+        }
+        if !out
+            .iter()
+            .any(|s| s.account_id == account.id && s.is_primary)
+        {
+            out.push(SendAs {
+                id: derived_identity_id(&account.id, &account.name),
+                account_id: account.id.clone(),
+                send_as_email: account.name.clone(),
+                display_name: None,
+                reply_to: Vec::new(),
+                signature: None,
+                text_signature: None,
+                is_primary: true,
+                is_default: false,
+                treat_as_alias: true,
+            });
+        }
+        let defaults = out
+            .iter()
+            .filter(|s| s.account_id == account.id && s.is_default)
+            .count();
+        if defaults > 1 {
+            return Err(format!(
+                "account {:?}: more than one send_as is_default",
+                account.id
+            ));
+        }
+        if defaults == 0
+            && let Some(p) = out
+                .iter_mut()
+                .find(|s| s.account_id == account.id && s.is_primary)
+        {
+            p.is_default = true;
+        }
+    }
+    let mut ids: HashMap<&str, &str> = HashMap::new();
+    for s in &out {
+        if s.id.len() > 255 {
+            return Err(format!(
+                "send_as {:?}: derived identity id exceeds the 255-octet JMAP Id limit; set an explicit `id`",
+                s.send_as_email
+            ));
+        }
+        if let Some(prev) = ids.insert(s.id.as_str(), s.send_as_email.as_str()) {
+            return Err(format!(
+                "send_as identity id {:?} is used by both {prev:?} and {:?}; set an explicit `id` on one",
+                s.id, s.send_as_email
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Default JMAP Identity id for a `[[send_as]]` row.
+fn derived_identity_id(account_id: &str, email: &str) -> String {
+    format!("identity-{account_id}-{email}")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// Cheap email-shape check for `account.name`. Not RFC 5322

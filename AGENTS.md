@@ -326,6 +326,10 @@ there.
   listener observe. `ContactCard/changes` unions
   `contact_delta_since` across the account's folders since JMAP
   carries no address-book filter on `/changes`.
+- `src/jmap_identity.rs` - JMAP Identity surface (RFC 8621 §6):
+  `Identity/get` / `Identity/changes` / `Identity/set` (update only)
+  over the fixture's `[[send_as]]` sending identities, scoped to the
+  request's `accountId`.
 - `src/jmap_principals.rs` - JMAP principals surface (RFC 9670),
   `Principal/get` only. Projects each fixture `Account` as its own
   owner principal (`principal-<account_id>`, `email` = the account
@@ -437,6 +441,9 @@ there.
   `tower::ServiceExt::oneshot`.
 - `tests/imap.rs` - IMAP integration tests over a duplex stream.
 - `tests/smtp.rs` - SMTP integration tests over a duplex stream.
+- `tests/identity.rs` - JMAP Identity tests: implicit primary,
+  account scoping, update round trip through `Identity/changes` and
+  the Gmail `sendAs` projection, and the refusal set.
 - `tests/graph.rs` - Graph integration tests via
   `tower::ServiceExt::oneshot`.
 - `tests/gmail.rs` - Gmail integration tests via
@@ -649,9 +656,24 @@ unknown or immutable property, or carrying a wrongly-typed value, is
 classifies both identically (request malformed), keeping the wire code
 as evidence.
 The methods bifrost-jmap can issue that stay `unknownMethod`
-(Identity, VacationResponse, Quota, SieveScript, EmailSubmission/get,
+(VacationResponse, Quota, SieveScript, EmailSubmission/get,
 search-filtered `Email/query`, ...) and which consumer flow reaches
 each are tabled in `reference/ratatoskr-jmap-surface.md`.
+
+JMAP identities: `Identity/get`, `Identity/changes` and `Identity/set`
+(update only) in `src/jmap_identity.rs`, projecting the fixture's
+sending identities (`[[send_as]]` rows, shared with Gmail `sendAs`).
+They ride the `urn:ietf:params:jmap:submission` capability every
+account advertises, and bifrost reads them for settings, for a send
+through a shared / delegate account (against the FOREIGN account's
+id) and for a scheduled send naming an identity but no From. Every
+account has at least its own-address primary row, so that send always
+finds a concrete identity. Lookups and updates are scoped to the
+request's `accountId`. Create, and destroy of an existing identity,
+are per-item `forbidden` (`mayDelete: false`); a real update advances the account state via
+`identity_updated`, which `Identity/changes` walks. `EmailSubmission/set`
+still ignores `identityId`. See `reference/ratatoskr-jmap-surface.md`
+§ "Identities".
 Any `Email/set` create or update whose result would be an EMPTY
 `mailboxIds` is refused with a per-item `invalidProperties` `SetError`
 (RFC 8621 §4.1.1: an Email always belongs to at least one Mailbox, and
@@ -1172,10 +1194,13 @@ keyed `(account_id, send_as_email)`. List + GET scope to the
 bearer-resolved account; PATCH does a sparse merge on
 `displayName` / `replyToAddress` / `signature` / `isDefault` /
 `treatAsAlias` (real Gmail's read-only `isPrimary` is silently
-ignored on write). PATCH writes through a brief write guard
-without recording a change-log transition, since Gmail has no
-`sendAs`-side `/changes` endpoint and harness scripts re-GET to
-observe the update. Catchall returns Gmail error envelope. Module
+ignored on write; `isDefault: true` clears the other rows' flag).
+The rows are the same sending identities JMAP `Identity` projects,
+and every account carries an implicit primary row for its own
+address, so the list is never empty. A PATCH that changes a
+JMAP-visible field (`displayName` / `replyToAddress` / `signature`)
+goes through `Fixture::mutate` with `identity_updated`, advancing the
+account state; Gmail-only flags record nothing. Catchall returns Gmail error envelope. Module
 structure leaves room for People-API contacts and Drive sibling
 files.
 

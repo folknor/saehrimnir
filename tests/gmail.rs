@@ -469,12 +469,17 @@ async fn attachment_fetch_returns_404_for_missing_blobs() {
 }
 
 #[tokio::test]
-async fn send_as_empty_fixture_returns_empty_list() {
-    // `fixtures/jmap-small.toml` declares no `[[send_as]]` rows;
-    // a GET still returns the envelope with an empty array.
+async fn send_as_without_rows_lists_the_implicit_primary() {
+    // `fixtures/jmap-small.toml` declares no `[[send_as]]` rows. Real
+    // Gmail always lists the account's own address, and the loader
+    // materialises that primary row, so the list is never empty.
     let (status, v) = get_json("/gmail/v1/users/me/settings/sendAs").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["sendAs"].as_array().unwrap().len(), 0);
+    let list = v["sendAs"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{v:?}");
+    assert_eq!(list[0]["sendAsEmail"], "test@example.com");
+    assert_eq!(list[0]["isPrimary"], true);
+    assert_eq!(list[0]["isDefault"], true);
 }
 
 fn multi_account_router() -> axum::Router {

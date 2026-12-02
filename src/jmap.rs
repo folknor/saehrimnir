@@ -172,9 +172,11 @@ fn dispatch_with_implicit(
             | "ContactCard/set"
             | "Email/import"
             | "EmailSubmission/set"
+            | "Identity/set"
     ) {
         let mut fix = fixture.write().expect("fixture lock poisoned");
         let res = match name {
+            "Identity/set" => crate::jmap_identity::identity_set(&mut fix, args),
             "Email/set" => email_set(&mut fix, args, created),
             "Mailbox/set" => mailbox_set(&mut fix, args, created),
             "CalendarEvent/set" => {
@@ -244,6 +246,14 @@ fn dispatch_with_implicit(
             Err(err) => ("error".to_string(), err),
         },
         "Principal/get" => match crate::jmap_principals::principal_get(&fix, args) {
+            Ok(v) => (name.to_string(), v),
+            Err(err) => ("error".to_string(), err),
+        },
+        "Identity/get" => match crate::jmap_identity::identity_get(&fix, args) {
+            Ok(v) => (name.to_string(), v),
+            Err(err) => ("error".to_string(), err),
+        },
+        "Identity/changes" => match crate::jmap_identity::identity_changes(&fix, args) {
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
         },

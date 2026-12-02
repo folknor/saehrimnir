@@ -1994,18 +1994,52 @@ async fn patch_send_as(
     // body replaces the stored value; absent fields are left alone.
     // We apply the same shape so ratatoskr's signature-sync path can
     // toggle a single field without round-tripping the rest.
-    let entry = &mut fixture.send_as[idx];
-    if let Some(v) = patch.get("displayName") {
-        entry.display_name = v.as_str().map(String::from);
+    // The body is a SendAs resource: string fields take a string (or
+    // null to clear), flags take a bool. A wrong type is refused before
+    // anything is applied, rather than read as a clear.
+    let Some(obj) = patch.as_object() else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "patch body must be a JSON object",
+            "invalidArgument",
+        );
+    };
+    for (key, v) in obj {
+        let ok = match key.as_str() {
+            "displayName" | "replyToAddress" | "signature" => v.is_string() || v.is_null(),
+            "isDefault" | "treatAsAlias" | "isPrimary" => v.is_boolean(),
+            _ => true,
+        };
+        if !ok {
+            return error(
+                StatusCode::BAD_REQUEST,
+                &format!("sendAs field {key:?} has the wrong type"),
+                "invalidArgument",
+            );
+        }
     }
+    let mut entry = fixture.send_as[idx].clone();
+    if let Some(v) = patch.get("displayName") {
+        entry.display_name = v.as_str().filter(|s| !s.is_empty()).map(String::from);
+    }
+    // Gmail sees one reply-to address: the first of the row's JMAP
+    // `replyTo` list. Echoing that same address back keeps the rest of
+    // the list; a different value (or a clear) is a new single
+    // reply-to, since Gmail has no way to express more than one.
     if let Some(v) = patch.get("replyToAddress") {
-        entry.reply_to_address = v.as_str().map(String::from);
+        let new = v.as_str().filter(|s| !s.is_empty());
+        if new != entry.reply_to.first().map(|a| a.email.as_str()) {
+            entry.reply_to = new
+                .map(|email| Address {
+                    name: None,
+                    email: email.to_string(),
+                })
+                .into_iter()
+                .collect();
+        }
     }
     if let Some(v) = patch.get("signature") {
-        entry.signature = v.as_str().map(String::from);
-    }
-    if let Some(v) = patch.get("isDefault").and_then(Value::as_bool) {
-        entry.is_default = v;
+        entry.signature = v.as_str().filter(|s| !s.is_empty()).map(String::from);
     }
     if let Some(v) = patch.get("treatAsAlias").and_then(Value::as_bool) {
         entry.treat_as_alias = v;
@@ -2013,8 +2047,41 @@ async fn patch_send_as(
     // `isPrimary` is read-only in real Gmail (mirrors the underlying
     // account's primary address); v0 ignores the field on PATCH so a
     // client mistakenly setting it doesn't corrupt the fixture.
-    let updated = entry.clone();
-    ok_json(serialize_send_as(&updated))
+    //
+    // The row is also the account's JMAP Identity, so a change to a
+    // field that Identity projects (name, reply-to, signature) goes
+    // through `mutate` and advances the account state, exactly as a
+    // JMAP `Identity/set` would. Gmail-only flags (`isDefault`,
+    // `treatAsAlias`) do not move the JMAP projection and record no
+    // transition. Known compromise: the per-account state is also
+    // Gmail's historyId, so such a PATCH emits an empty history
+    // record, as a Graph category write already does.
+    let old = &fixture.send_as[idx];
+    let jmap_visible = old.display_name != entry.display_name
+        || old.reply_to != entry.reply_to
+        || old.signature != entry.signature;
+    let id = entry.id.clone();
+    let account = entry.account_id.clone();
+    let make_default = patch.get("isDefault").and_then(Value::as_bool);
+    fixture.mutate(|f| {
+        f.send_as[idx] = entry;
+        if let Some(v) = make_default {
+            // Gmail keeps exactly one default per account: setting one
+            // clears the others. Clearing the only default is ignored.
+            if v {
+                for (i, s) in f.send_as.iter_mut().enumerate() {
+                    if s.account_id == account {
+                        s.is_default = i == idx;
+                    }
+                }
+            }
+        }
+        MutationDiff {
+            identity_updated: if jmap_visible { vec![id] } else { vec![] },
+            ..Default::default()
+        }
+    });
+    ok_json(serialize_send_as(&fixture.send_as[idx]))
 }
 
 fn serialize_send_as(sa: &crate::fixture::SendAs) -> Value {
@@ -2026,8 +2093,8 @@ fn serialize_send_as(sa: &crate::fixture::SendAs) -> Value {
     if let Some(d) = &sa.display_name {
         out.insert("displayName".to_string(), Value::String(d.clone()));
     }
-    if let Some(r) = &sa.reply_to_address {
-        out.insert("replyToAddress".to_string(), Value::String(r.clone()));
+    if let Some(r) = sa.reply_to.first() {
+        out.insert("replyToAddress".to_string(), Value::String(r.email.clone()));
     }
     if let Some(s) = &sa.signature {
         out.insert("signature".to_string(), Value::String(s.clone()));

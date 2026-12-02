@@ -561,6 +561,52 @@ CRUD set; mutations land via `Fixture::mutate` and bump
 `fixture.state`. The Lua loader exposes the same block via
 `category({...})`.
 
+## Sending identities (optional)
+
+```toml
+[[send_as]]
+account_id = "account-primary"     # optional; defaults to the primary account
+send_as_email = "alias@example.com"
+id = "identity-alias"              # optional JMAP Identity id
+display_name = "Alias"             # Gmail displayName, JMAP name
+reply_to_address = "desk@example.com"   # or the full JMAP list:
+# reply_to = ["desk@example.com", { name = "Desk", email = "d2@example.com" }]
+signature = "<p>HTML</p>"          # Gmail signature, JMAP htmlSignature
+text_signature = "-- plain"        # JMAP textSignature (no Gmail slot)
+is_default = true                  # Gmail isDefault
+treat_as_alias = true              # Gmail treatAsAlias (default true)
+is_primary = true                  # only on the account's own address
+```
+
+One table for an account's sending identities, projected by Gmail
+`settings/sendAs` and JMAP `Identity`. Every account has its own
+address (`[[account]] name`) as its primary identity: if no row names
+it, the loader appends one (no name, no signatures) after the authored
+rows, in account order. So the identity list is never empty.
+
+Validation:
+
+- `(account_id, send_as_email)` is unique (address compared
+  case-insensitively).
+- `reply_to_address` and `reply_to` are mutually exclusive. Gmail
+  shows the first reply-to address only.
+- An empty string in `display_name` / `signature` / `text_signature`
+  is the same as leaving it out.
+- `[[account]] name` must not contain `*`: it is the account's
+  primary identity, and a wildcard is not a usable From.
+- `is_primary = true` on any other address is an error, and so is
+  `is_primary = false` on the account's own address (it is always the
+  primary).
+- At most one `is_default = true` per account; with none, the primary
+  is the default.
+- `id` defaults to `identity-<account_id>-<send_as_email>` with every
+  character outside `A-Za-z0-9_-` mapped to `_`. An authored `id` must
+  use only those characters. Every id is at most 255 octets and unique
+  across the fixture; on a derived-id collision or overflow set `id`
+  explicitly.
+
+The Lua loader exposes the same block via `send_as({...})`.
+
 ## Groups (optional)
 
 Cross-account groups for the Microsoft Graph `/v1.0/groups/...`

@@ -354,16 +354,30 @@ the updated Message; `threads/{id}/modify` answers 200 with
 `batch*` forms and `DELETE /threads/{id}` answer 204. A thread the
 account cannot see is a `notFound`, not a silent success.
 
-### SendAs / signatures (out of scope for read-only mail sync)
+### SendAs / signatures
 
 ```
-GET /gmail/v1/users/me/settings/sendAs
-PUT /gmail/v1/users/me/settings/sendAs/{email}
+GET   /gmail/v1/users/me/settings/sendAs
+GET   /gmail/v1/users/me/settings/sendAs/{email}
+PATCH /gmail/v1/users/me/settings/sendAs/{email}
 ```
 
-Used for signature sync. v0 mock emits an empty `sendAs[]` so the
-write path never fires; bidirectional signature sync is a v1
-concern.
+Used for signature sync. Rows project from the fixture's sending
+identities (`[[send_as]]`, see `reference/fixture-format.md`), the
+same rows JMAP `Identity` serves. The list is never empty: every
+account carries its own address as the primary (and, unless another
+row is authored default, the default) identity, as real Gmail does.
+PATCH is a sparse merge of `displayName` / `replyToAddress` /
+`signature` / `isDefault` / `treatAsAlias`; `isDefault: true` clears
+the flag on the account's other rows, and `isPrimary` is ignored. A
+non-object body, or a string field holding anything but a string or
+`null`, or a flag holding a non-bool, is `400 invalidArgument` with
+nothing applied. Echoing the current `replyToAddress` keeps a longer
+JMAP `replyTo` list intact; a different value replaces it.
+A change to `displayName`, `replyToAddress` or `signature` advances
+the account state (it is also a JMAP Identity change), which as for
+any non-message transition shows up as one empty `history.list`
+record; `isDefault` / `treatAsAlias` alone record nothing.
 
 ## Message model
 
