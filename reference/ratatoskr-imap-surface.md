@@ -53,11 +53,13 @@ so the next person can re-verify after the client drifts.
   and matched against the fixture's declared `[[account]]`s. A
   match rebinds the connection's `account_id`; subsequent LIST /
   STATUS / SELECT / FETCH return only that account's mailboxes
-  and messages. An unrecognised user (or no AUTH at all) keeps
+  and messages, plus whatever other accounts share with it through
+  the `#user/` namespace (see "Shared folders"). An unrecognised user (or no AUTH at all) keeps
   the connection on the fixture's primary account, matching the
   v0 no-auth baseline.
   - **LOGIN**: the (quoted) username arg is matched
-    case-insensitively against `account.name`.
+    case-insensitively against `account.name` (unique
+    case-insensitively, loader-enforced).
   - **AUTHENTICATE PLAIN**: base64 of `\0user\0pass`. `user` is
     matched as above.
   - **AUTHENTICATE LOGIN**: the single continuation line is
@@ -184,7 +186,28 @@ NOT advertised in v0:
   - `* FLAGS (\Seen \Flagged \Draft ...)` - supported flags.
   - `* OK [PERMANENTFLAGS (\Seen \Flagged \* ...)]` - flags clients
     can set/create. The `\*` token signals custom-keyword support
-    (`Flag::MayCreate` in `client/mod.rs`).
+    (`Flag::MayCreate` in `client/mod.rs`). Derived from the rights the
+    session holds on the mailbox (RFC 4314 section 4): `\Seen` with
+    `s`, `\Deleted` with `t`, `\Flagged` / `\Draft` / `\Answered` and
+    `\*` with `w`. A personal mailbox (owner rights) lists all of
+    them; an `EXAMINE` lists none (`PERMANENTFLAGS ()`).
+- `EXAMINE` opens the same mailbox read-only (RFC 3501 6.3.2) and
+  completes `OK [READ-ONLY] EXAMINE completed` whatever the rights.
+  Every write on the selection - `UID STORE`, `UID EXPUNGE`, `UID MOVE`
+  (into the selection itself too) - is refused with
+  `NO [READ-ONLY] <cmd> not permitted on a read-only (EXAMINE)
+  selection` and changes nothing. `UID COPY` writes only its target, so
+  it is not refused.
+- `SELECT`, `EXAMINE` and `STATUS` need the read right `r` (RFC 4314
+  section 4). Personal mailboxes always have it; a shared grant
+  without it answers `NO [NOPERM] <cmd> requires the read right
+  (requires "r", holds "...")`. Any failed SELECT / EXAMINE leaves the
+  connection with nothing selected.
+- `STATUS` resolves a name exactly as `SELECT` does, personal or
+  `#user/<owner>/<path>`, and reports a shared mailbox's counts and
+  `HIGHESTMODSEQ` from its owner's account, echoing the canonical
+  path. Resolution and every reported value come from one fixture
+  read.
 
 ## Message fetching - initial sync
 
@@ -534,7 +557,11 @@ rights = "lr"                  # RFC 4314 rights; default "lr"
 - `LIST "" "#user/*"` -> the grantee sees each shared mailbox as
   `#user/<owner-name>/<owner-path>` (e.g. `#user/bob@example.com/
   INBOX`) with the owner's role attributes. A bare `LIST "" "*"`
-  stays personal-only.
+  stays personal-only. Listing needs the lookup right `l`: a grant
+  without it is left out of the listing (not an error) but still
+  resolves by name for `SELECT` / `STATUS`, which need `r` instead.
+  The owner segment is unambiguous because the loader rejects two
+  accounts whose names differ only in case.
 - `MYRIGHTS <mailbox>` -> the authenticated account's rights: full
   `lrswipkxtea` on a personal mailbox it owns, the granted rights on
   a shared one. `NO` when the name doesn't resolve or the account
@@ -545,28 +572,47 @@ rights = "lr"                  # RFC 4314 rights; default "lr"
 - `SELECT #user/<owner>/<path>` + `UID FETCH` / `UID SEARCH` /
   `IDLE` read the owner's messages while the connection stays
   authenticated as the borrowing account (per-selection account
-  override). A shared folder the account holds no grant on returns
-  `NO SELECT unknown mailbox`.
-- Writes are gated on the granted rights, not blanket-refused, and the
-  rights are read live from the fixture at command time (the same view
-  `MYRIGHTS` reports), so a mid-session `acl_revoke` or `acl_grant`
-  moves the gate without a reselect. `UID STORE` needs `w` and
-  `UID EXPUNGE` needs `e` on the shared selection; a selection whose
-  grant lacks it gets `NO [NOPERM] <cmd> not permitted on this shared
-  folder (requires "w", holds "lr")`. A grant of `lrswipkxte` therefore
-  accepts the same writes a personal mailbox does. Personal selections
-  are never gated (the owner holds `lrswipkxtea` implicitly).
+  override). A `#user/` path naming a real mailbox the account holds
+  no grant on (typically one whose grant was revoked after discovery)
+  returns `NO [NOPERM] SELECT access revoked`, not an unqualified NO:
+  bifrost maps NOPERM on a previously shared scope to ScopeRevoked and
+  disables only that scope, where a bare NO turns the account
+  terminal. A path naming no mailbox at all is `NO SELECT unknown
+  mailbox`. `STATUS` and `EXAMINE` answer the same way.
+- Writes are gated on the granted rights, not blanket-refused, by one
+  gate every selection write goes through (personal selections hold
+  `lrswipkxtea` and so pass it). The rights are read live from the
+  fixture under the same write guard the mutation then runs under (the
+  view `MYRIGHTS` reports), so a mid-session `acl_revoke` or
+  `acl_grant` moves the gate without a reselect and cannot land
+  between check and write. `UID EXPUNGE` needs `e`; a selection
+  lacking it gets `NO [NOPERM] UID EXPUNGE not permitted on the
+  selected folder (requires "e", holds "lr")`. `UID STORE` is judged
+  per flag (RFC 4314 section 4): changing `\Seen` needs `s`,
+  `\Deleted` needs `t`, any other flag or keyword needs `w`. A STORE
+  applies the changes the rights cover and silently leaves the rest
+  (a `FLAGS` replace keeps flags it may not remove), and is refused
+  whole - `NO [NOPERM] UID STORE ... (requires one of "w", holds
+  "lrs")` - only when it could change nothing: `+FLAGS` / `-FLAGS`
+  naming no flag whose right is held, or `FLAGS` with none of `s` /
+  `t` / `w`. A grant of `lrswipkxte` therefore accepts the same
+  writes a personal mailbox does. System flag names are matched
+  case-insensitively; any other backslash token (`\Recent`, an
+  unknown extension) is `BAD`, never stored as a keyword.
+  `fixtures/imap-rights.toml` stages a `lrs` (seen-only), an `lte`
+  (no read) and an `r` (no lookup) grant.
 - `UID COPY` / `UID MOVE` resolve the target in both namespaces, so
   `#user/<owner>/<path>` names a target as well as a personal path
   does, and check rights on BOTH sides, in this order:
   1. Unknown target -> `NO [TRYCREATE]`; a `#user/...` path naming a
      real mailbox the account holds no grant on -> `NO [NOPERM] <cmd>
      target ... access revoked` (the SELECT distinction).
-  2. Source: `UID MOVE` needs `t` + `e` (RFC 6851 4.2, the union of
-     the STORE `\Deleted`, COPY and EXPUNGE rights) -> else
-     `NO [NOPERM] <cmd> not permitted on the source folder ...`.
-     `UID COPY` needs nothing beyond the selection, so a read-only
-     (`lr`) source copies.
+  2. Source: `UID MOVE` goes through the selection write gate above:
+     refused `READ-ONLY` on an `EXAMINE` selection, and needing `t` +
+     `e` (RFC 6851 4.2, the union of the STORE `\Deleted`, COPY and
+     EXPUNGE rights) -> else `NO [NOPERM] UID MOVE not permitted on
+     the selected folder ...`. `UID COPY` needs nothing beyond the
+     selection, so a read-only (`lr` or `EXAMINE`) source copies.
   3. Target: `i` (RFC 4314 4 puts COPY's insert right on the
      destination) -> else `NO [NOPERM] <cmd> not permitted on the
      target folder ...`.
@@ -582,12 +628,14 @@ rights = "lr"                  # RFC 4314 rights; default "lr"
      in-account membership add.
   `UID MOVE` into the selected mailbox itself is an accepted no-op
   that needs only `i` on it (RFC 6851 3.3: allowed whenever COPY there
-  is). `fixtures/imap-shared-copy.toml` stages each rights split.
+  is), except on an `EXAMINE` selection.
+  `fixtures/imap-shared-copy.toml` stages each rights split.
 - `SELECT` on a shared folder with no write-shaped right (none of
   `i` / `w` / `s` / `e` / `t`) completes `OK [READ-ONLY]`, so a client
   learns the folder is read-only without a separate `MYRIGHTS` round
   trip. The tagged verb still names the command that was issued
-  (`SELECT`, not `EXAMINE`).
+  (`SELECT`, not `EXAMINE`). An insert-only (`lri`) grant is
+  `READ-WRITE` with `PERMANENTFLAGS ()`.
 - `fixtures/shared-rights.toml` stages a read-only (`lr`) and a
   writable (`lrswipkxte`) shared folder in the same fixture, which is
   what a consumer needs in order to prove it distinguishes them
@@ -606,7 +654,19 @@ each command. So on one connection, with no reconnect:
   `LIST "" "#user/*"`, become selectable, and start reporting rights
   through `MYRIGHTS` / `GETACL`;
 - an `acl_revoke` makes a previously visible one disappear from the
-  listing and go back to `NO SELECT unknown mailbox`.
+  listing and answer `NO [NOPERM] SELECT access revoked`.
+
+A change to the rights on the CURRENTLY selected mailbox is announced
+to that session before its next command (and on IDLE entry and each
+IDLE wake), untagged and only when something moved:
+`* OK [PERMANENTFLAGS (...)] permanent flags changed`, then
+`* OK [READ-WRITE]` / `* OK [READ-ONLY] access changed` (RFC 4314
+section 4). The write gate is the authority; the announcement is what
+lets the client stop offering what it would refuse. Read access is
+latched for the open selection (RFC 4314 does not require `r` to be
+rechecked after SELECT): after a full revoke the session is told
+`PERMANENTFLAGS ()` + `READ-ONLY`, every write refuses, and `UID
+FETCH` / `UID SEARCH` / `IDLE` keep serving until it reselects.
 
 Both advance the grantee's state token as well as the owner's, so a
 consumer polling as the grantee sees the change on its next sync the

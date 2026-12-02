@@ -278,6 +278,83 @@ async fn acl_grant_and_revoke_are_observable_on_a_live_imap_connection() {
     let _ = task.await;
 }
 
+/// Rights are checked per command, so when they move under an open
+/// selection the session is told before its next command (RFC 4314
+/// section 4): an untagged PERMANENTFLAGS and access code, and the write
+/// gate follows the same live rights. Read access stays latched: FETCH
+/// keeps serving after the grant is gone.
+#[tokio::test]
+async fn rights_change_on_the_selection_is_announced_and_gates_writes() {
+    let (_router, handle) = harness();
+
+    let (server, mut client) = tokio::io::duplex(64 * 1024);
+    let (_tx, rx) = watch::channel(false);
+    let fix = std::sync::Arc::clone(&handle);
+    let task = tokio::spawn(async move {
+        let mut rx = rx;
+        imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
+    });
+
+    let out = exchange(
+        &mut client,
+        &format!("a1 LOGIN \"alice\" \"pw\"\r\na2 SELECT \"{BOB_INBOX}\"\r\n"),
+        "a2 OK",
+    )
+    .await;
+    assert!(
+        out.contains("* OK [PERMANENTFLAGS ()] flags writable\r\n"),
+        "{out}"
+    );
+    assert!(out.contains("a2 OK [READ-ONLY] SELECT completed"), "{out}");
+
+    // Widen the grant under the open selection.
+    {
+        let mut fix = handle.write().unwrap();
+        let grant = fix
+            .acls
+            .iter_mut()
+            .find(|g| g.mailbox_id == "mbx-bob-inbox")
+            .unwrap();
+        grant.rights = "lrsw".to_string();
+    }
+    let out = exchange(&mut client, "a3 UID STORE 1 +FLAGS (\\Seen)\r\n", "a3 ").await;
+    assert!(
+        out.contains(
+            "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Draft \\Answered \\*)] permanent flags changed\r\n* OK [READ-WRITE] access changed\r\n"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("a3 OK UID STORE completed"), "{out}");
+
+    // Withdraw it entirely.
+    handle
+        .write()
+        .unwrap()
+        .acls
+        .retain(|g| g.mailbox_id != "mbx-bob-inbox");
+    let out = exchange(
+        &mut client,
+        "a4 UID STORE 1 -FLAGS (\\Seen)\r\na5 UID FETCH 1 (UID FLAGS)\r\n",
+        "a5 ",
+    )
+    .await;
+    assert!(
+        out.contains("* OK [PERMANENTFLAGS ()] permanent flags changed\r\n* OK [READ-ONLY] access changed\r\n"),
+        "{out}"
+    );
+    assert!(out.contains("a4 NO [NOPERM] UID STORE"), "{out}");
+    assert!(
+        out.contains("* 1 FETCH (UID 1 FLAGS (\\Seen))\r\na5 OK"),
+        "read stays latched, the refused STORE changed nothing: {out}"
+    );
+    // Announced once: nothing changed since, so nothing is repeated.
+    let out = exchange(&mut client, "a6 NOOP\r\na7 LOGOUT\r\n", "a7 OK").await;
+    assert!(!out.contains("PERMANENTFLAGS"), "{out}");
+
+    drop(client);
+    let _ = task.await;
+}
+
 /// MYRIGHTS / GETACL read the same live grant set, so a mid-run grant
 /// is reportable through the RFC 4314 surface too, not just LIST.
 #[tokio::test]

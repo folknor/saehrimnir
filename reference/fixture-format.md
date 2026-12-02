@@ -20,7 +20,11 @@ id = "account-1"
 # Used as both the JMAP account name and the address ratatoskr stores
 # in its accounts row. Should be an email-shaped string - the client
 # falls back to it when principals lookup fails (out of scope for v0,
-# but cheap to satisfy).
+# but cheap to satisfy). Unique across accounts, compared
+# case-insensitively: IMAP LOGIN, SMTP AUTH, EWS Autodiscover and the
+# Graph `/users/{segment}` resolver look accounts up by name, and IMAP
+# spells a shared mailbox `#user/<name>/<path>`, so the loader rejects
+# a second account whose name differs only in case.
 name = "test@example.com"
 # true = the authenticating user's own account (the common case).
 # false = a foreign / shared mailbox the user merely has access to;
@@ -707,12 +711,17 @@ Validation:
 - `(mailbox_id, identifier)` pairs are unique.
 
 Drives IMAP `NAMESPACE` / `LIST "" "#user/*"` / `MYRIGHTS` /
-`GETACL` and shared-folder `SELECT` + read. The granted `rights` also
-gate writes: `UID STORE` needs `w` and `UID EXPUNGE` needs `e` on the
-shared selection, `UID COPY` needs `i` on the target, `UID MOVE` needs
-`t` + `e` on the source and `i` on the target (`#user/...` targets
-resolve too; `fixtures/imap-shared-copy.toml` stages the splits), and
-a `SELECT` with no write-shaped right completes `OK [READ-ONLY]`.
+`GETACL` and shared-folder `SELECT` / `STATUS` + read. The granted
+`rights` are honoured letter by letter: `l` lists the mailbox under
+`#user/`, `r` lets `SELECT` / `EXAMINE` / `STATUS` open it, and writes
+are gated per command - `UID STORE` per flag (`s` for `\Seen`, `t` for
+`\Deleted`, `w` for the rest, applying what the rights cover), `UID
+EXPUNGE` needs `e`, `UID COPY` needs `i` on the target, `UID MOVE`
+needs `t` + `e` on the source and `i` on the target (`#user/...`
+targets resolve too; `fixtures/imap-shared-copy.toml` stages the
+splits, `fixtures/imap-rights.toml` the `lrs` / `lte` / `r` ones), and
+a `SELECT` with no write-shaped right completes `OK [READ-ONLY]`. See
+`reference/ratatoskr-imap-surface.md` "Shared folders".
 So `rights = "lr"` is a read-only shared folder and
 `rights = "lrswipkxte"` is a writable one; `fixtures/shared-rights.toml`
 stages both in one fixture. The Lua loader exposes the same shape via

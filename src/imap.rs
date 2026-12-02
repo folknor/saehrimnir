@@ -238,9 +238,7 @@ async fn run_connection(
         token_store,
         request_log,
         latency,
-        selected: None,
-        selected_epoch: None,
-        selected_account: None,
+        selection: None,
         account_id: primary_account_id,
         connection_id,
         push,
@@ -269,6 +267,9 @@ async fn run_connection(
         if stale {
             return conn.bye_stale_selection().await;
         }
+        // Rights are checked per command, so a mid-session ACL change
+        // is announced before the next command runs (RFC 4314 section 4).
+        conn.refresh_selection_status().await?;
         conn.dispatch(&line, shutdown).await?;
         if conn.state == State::Logout {
             return Ok(());
@@ -285,6 +286,46 @@ async fn run_connection(
 struct SelectedEpoch {
     uidvalidity: u32,
     reset_epoch: u64,
+}
+
+/// The mailbox a successful SELECT / EXAMINE opened, and everything the
+/// session pinned about it. `None` on the connection whenever nothing is
+/// selected: a failed SELECT / EXAMINE clears it (RFC 3501 6.3.1), as
+/// does CLOSE.
+struct Selection {
+    /// Fixture id of the selected mailbox.
+    mailbox_id: String,
+    /// Account whose messages the mailbox holds: the shared folder's
+    /// owner for a `#user/<owner>/...` selection, else the connection's
+    /// own account. Every selected-mailbox read scopes through it, so a
+    /// shared SELECT reads the owner's messages while the connection
+    /// stays authenticated as the borrowing account.
+    owner: String,
+    /// The incarnation the SELECT / EXAMINE announced. UIDs must not
+    /// change meaning within a session (RFC 3501 2.3.1.1), so once the
+    /// live mailbox stops matching it - a UID-space reset, a delete, any
+    /// `/test/fixture/reset` rewind - every UID this session holds is
+    /// void and the connection is closed with `* BYE`, as real servers
+    /// do (RFC 2683 3.4.3). See [`Conn::selection_is_stale`].
+    epoch: SelectedEpoch,
+    /// Opened with EXAMINE: read-only whatever the rights (RFC 3501
+    /// 6.3.2). Every write on the selection refuses
+    /// (`Conn::selection_write_refusal`).
+    examined: bool,
+    /// The PERMANENTFLAGS and access the session was last told. Rights
+    /// are read live per command, so when they move mid-session the
+    /// difference is announced untagged (`Conn::refresh_selection_status`).
+    announced: SelectionStatus,
+}
+
+/// What the rights on a selection let the client do, in the two shapes
+/// the wire reports: the PERMANENTFLAGS list and READ-WRITE / READ-ONLY.
+/// Derived only by [`selection_status`].
+#[derive(Clone, PartialEq, Eq)]
+struct SelectionStatus {
+    /// Space-joined PERMANENTFLAGS content, without the parentheses.
+    permanent_flags: String,
+    read_write: bool,
 }
 
 /// Per-connection bag: the stream plus the session state every command
@@ -315,28 +356,9 @@ struct Conn {
     /// Per-protocol latency knob (test-only). Consulted before each
     /// dispatched command so harness scripts can simulate slow links.
     latency: crate::latency::LatencyKnob,
-    /// Fixture id of the currently selected mailbox, if any. Set by
-    /// SELECT/EXAMINE, cleared on CLOSE/UNSELECT (which we don't yet
-    /// handle).
-    selected: Option<String>,
-    /// The incarnation the SELECT/EXAMINE of `selected` announced. UIDs
-    /// must not change meaning within a session (RFC 3501 2.3.1.1), so
-    /// once the live mailbox stops matching it - a UID-space reset, a
-    /// delete, any `/test/fixture/reset` rewind - every UID this
-    /// session holds is void and the connection is closed with
-    /// `* BYE`, as real servers do (RFC 2683 3.4.3). See
-    /// [`Self::selection_is_stale`]. Set and cleared alongside
-    /// `selected`.
-    selected_epoch: Option<SelectedEpoch>,
-    /// Owning account of the currently selected mailbox when it is a
-    /// shared folder reached through the `#user/<owner>/...` other-
-    /// users namespace; `None` for a personal selection (the common
-    /// case), which scopes to `account_id`. Every selected-mailbox
-    /// read (FETCH / SEARCH / IDLE) scopes through
-    /// [`Self::effective_account`], so a shared SELECT reads the
-    /// owner's messages while the connection stays authenticated as
-    /// the borrowing account. Cleared alongside `selected`.
-    selected_account: Option<String>,
+    /// The open selection, if any. Set by a successful SELECT/EXAMINE,
+    /// cleared by a failed one and by CLOSE.
+    selection: Option<Selection>,
     /// Account this connection is scoped to. Default = primary;
     /// LOGIN and AUTHENTICATE parse the supplied credential and
     /// rebind to a matching declared account if the username (or
@@ -842,11 +864,14 @@ impl Conn {
         // stays personal-only - matching real servers, where the
         // other-users namespace is not walked unless explicitly named
         // - so shared entries are appended only when the pattern
-        // references the prefix.
+        // references the prefix. Listing needs the lookup right `l`
+        // (RFC 4314 section 4); a grant without it is omitted, not an
+        // error, and still resolves for SELECT / STATUS (which need `r`).
         if pattern.contains(SHARED_NAMESPACE_PREFIX) {
             entries.extend(
                 list_shared_mailboxes(&self.fix_read(), &self.account_id)
                     .into_iter()
+                    .filter(|s| holds(&s.rights, "l"))
                     .map(|s| ListEntry {
                         fixture_id: s.fixture_id,
                         path: s.path,
@@ -990,51 +1015,98 @@ impl Conn {
     /// otherwise the connection's own account. Every selected-mailbox
     /// read scopes through this.
     fn effective_account(&self) -> &str {
-        self.selected_account.as_deref().unwrap_or(&self.account_id)
+        self.selection
+            .as_ref()
+            .map_or(&self.account_id, |s| s.owner.as_str())
     }
 
-    /// Reject a mutating command the current selection's rights do not
-    /// cover. `needed` is the RFC 4314 right(s) the command requires
-    /// (`w` write flags, `e` expunge); the held set comes from the
-    /// fixture `[[acl]]` grant, so one fixture can stage a read-only
-    /// shared folder (`lr`) next to a writable one (`lrswipkxte`) and
-    /// the two behave differently.
+    /// Fixture id of the selected mailbox. Only called from handlers
+    /// that already required the Selected state.
+    fn selected_id(&self) -> String {
+        self.selection
+            .as_ref()
+            .map(|s| s.mailbox_id.clone())
+            .expect("Selected state requires selected mailbox")
+    }
+
+    /// The rights the authenticated account holds on the selected
+    /// mailbox right now: read LIVE from the fixture, never from a
+    /// SELECT-time snapshot, so a change-script `acl_grant` /
+    /// `acl_revoke` moves every gate without a reselect. A personal
+    /// selection holds [`OWNER_RIGHTS`]; a revoked grant holds nothing.
+    fn live_selection_rights(&self, fix: &Fixture) -> String {
+        self.selection
+            .as_ref()
+            .and_then(|s| fix.rights_for(&s.mailbox_id, &self.account_id))
+            .unwrap_or_default()
+    }
+
+    /// The one write gate on the selected mailbox, for every command
+    /// that mutates it (UID STORE, UID EXPUNGE, the source side of UID
+    /// MOVE; UID COPY writes only its target and never comes here).
+    /// Takes the caller's WRITE guard, so the rights it checks are the
+    /// rights the mutation then runs under - no revoke can land between
+    /// the two. Returns the tagged-response tail to refuse with.
     ///
-    /// Rights are read LIVE from the fixture, not from a snapshot taken
-    /// at SELECT: a change-script `acl_grant` / `acl_revoke` is visible
-    /// on an open connection for LIST / SELECT / MYRIGHTS, and the write
-    /// gate must agree with what MYRIGHTS would report now. A revoked
-    /// grant holds nothing. COPY / MOVE do not come through here: their
-    /// rights span two mailboxes and are checked under the mutation's
-    /// own write guard (`copy_move_target`).
-    ///
-    /// Returns `Ok(true)` when it wrote the rejection (caller returns
-    /// immediately), `Ok(false)` when the command may proceed. A
-    /// personal selection always proceeds.
-    async fn reject_shared_write(
-        &mut self,
-        tag: &str,
-        cmd: &str,
-        needed: &str,
-    ) -> std::io::Result<bool> {
-        if self.selected_account.is_none() {
-            return Ok(false);
+    /// Order: an EXAMINE selection refuses every write whatever the
+    /// rights (RFC 3501 6.3.2 - `READ-ONLY` names the selection's state,
+    /// not a missing right); then the live rights must hold `needed`
+    /// (`e` for EXPUNGE, `te` for MOVE; STORE passes `""` and filters per
+    /// flag itself, see [`flag_right`]).
+    fn selection_write_refusal(&self, fix: &Fixture, verb: &str, needed: &str) -> Option<String> {
+        if self.selection.as_ref().is_some_and(|s| s.examined) {
+            return Some(format!(
+                "NO [READ-ONLY] {verb} not permitted on a read-only (EXAMINE) selection"
+            ));
         }
-        let held = match self.selected.as_deref() {
-            Some(sel) => self
-                .fix_read()
-                .rights_for(sel, &self.account_id)
-                .unwrap_or_default(),
-            None => String::new(),
+        let held = self.live_selection_rights(fix);
+        (!holds(&held, needed)).then(|| {
+            format!(
+                "NO [NOPERM] {verb} not permitted on the selected folder (requires {needed:?}, holds {held:?})"
+            )
+        })
+    }
+
+    /// Announce, untagged, whatever the live rights on the selection now
+    /// let the client do that differs from what it was last told:
+    /// `PERMANENTFLAGS` first, then `READ-WRITE` / `READ-ONLY`. RFC 4314
+    /// section 4 asks a server that checks rights per command to do this
+    /// when they change. Runs before each command and on IDLE entry and
+    /// wakes. Read access is latched for the open selection (RFC 4314
+    /// does not require `r` to be rechecked after SELECT), so a full
+    /// revoke announces `PERMANENTFLAGS ()` + `READ-ONLY` while FETCH
+    /// keeps serving.
+    async fn refresh_selection_status(&mut self) -> std::io::Result<()> {
+        let Some(examined) = self.selection.as_ref().map(|s| s.examined) else {
+            return Ok(());
         };
-        if !holds(&held, needed) {
+        let live = {
+            let fix = self.fix_read();
+            selection_status(&self.live_selection_rights(&fix), examined)
+        };
+        let Some(announced) = self.selection.as_ref().map(|s| s.announced.clone()) else {
+            return Ok(());
+        };
+        if live.permanent_flags != announced.permanent_flags {
             self.write_line(&format!(
-                "{tag} NO [NOPERM] {cmd} not permitted on this shared folder (requires {needed:?}, holds {held:?})"
+                "* OK [PERMANENTFLAGS ({})] permanent flags changed",
+                live.permanent_flags
             ))
             .await?;
-            return Ok(true);
         }
-        Ok(false)
+        if live.read_write != announced.read_write {
+            let code = if live.read_write {
+                "READ-WRITE"
+            } else {
+                "READ-ONLY"
+            };
+            self.write_line(&format!("* OK [{code}] access changed"))
+                .await?;
+        }
+        if let Some(sel) = self.selection.as_mut() {
+            sel.announced = live;
+        }
+        Ok(())
     }
 
     /// Resolve a mailbox name - personal or `#user/...` shared - for
@@ -1057,25 +1129,24 @@ impl Conn {
                     .await;
             }
         };
-        // Name resolution and every reported value come from ONE guard,
-        // so a change step (a UID-space reset in particular) cannot pair
-        // one incarnation's UIDNEXT with another's UIDVALIDITY.
+        // Name resolution, the read-right check and every reported value
+        // come from ONE guard, so a change step (a UID-space reset in
+        // particular) cannot pair one incarnation's UIDNEXT with
+        // another's UIDVALIDITY. The name resolves exactly as SELECT
+        // resolves it, personal or `#user/<owner>/...`, and a shared
+        // mailbox reports its OWNER's counts and modseq.
         let snapshot = {
             let fix = self.fix_read();
-            list_mailboxes(&fix, &self.account_id)
-                .into_iter()
-                .find(|e| e.path.eq_ignore_ascii_case(&parsed.name))
-                .map(|entry| {
-                    let counts = mailbox_counts(&fix, &self.account_id, &entry.fixture_id);
-                    let uidvalidity = fix.imap_uidvalidity(&entry.fixture_id);
-                    let hms = fix.imap_highestmodseq(&self.account_id);
-                    (entry, counts, uidvalidity, hms)
-                })
+            open_for_read(&fix, &self.account_id, &parsed.name, "STATUS").map(|resolved| {
+                let counts = mailbox_counts(&fix, &resolved.account_id, &resolved.fixture_id);
+                let uidvalidity = fix.imap_uidvalidity(&resolved.fixture_id);
+                let hms = fix.imap_highestmodseq(&resolved.account_id);
+                (resolved, counts, uidvalidity, hms)
+            })
         };
-        let Some((entry, counts, uidvalidity, hms)) = snapshot else {
-            return self
-                .write_line(&format!("{tag} NO STATUS unknown mailbox"))
-                .await;
+        let (entry, counts, uidvalidity, hms) = match snapshot {
+            Ok(s) => s,
+            Err(tail) => return self.write_line(&format!("{tag} {tail}")).await,
         };
         let mut items = Vec::with_capacity(parsed.items.len());
         for item in &parsed.items {
@@ -1115,12 +1186,13 @@ impl Conn {
     /// would let a reset land in between and the command act on
     /// renumbered UIDs. `false` when nothing is selected.
     fn selection_is_stale(&self, fix: &Fixture) -> bool {
-        let (Some(id), Some(announced)) = (self.selected.as_deref(), self.selected_epoch) else {
+        let Some(sel) = self.selection.as_ref() else {
             return false;
         };
-        fix.reset_epoch != announced.reset_epoch
+        let id = sel.mailbox_id.as_str();
+        fix.reset_epoch != sel.epoch.reset_epoch
             || !fix.mailboxes.iter().any(|m| m.id == id)
-            || fix.imap_uidvalidity(id) != announced.uidvalidity
+            || fix.imap_uidvalidity(id) != sel.epoch.uidvalidity
     }
 
     /// End a session whose selection went stale (see
@@ -1143,6 +1215,11 @@ impl Conn {
                 .write_line(&format!("{tag} BAD SELECT requires authentication"))
                 .await;
         }
+        // Per RFC 3501 6.3.1 any SELECT / EXAMINE closes the current
+        // selection first; a failed one - malformed arguments included -
+        // leaves the connection with none.
+        self.state = State::Authenticated;
+        self.selection = None;
         // RFC 7162 select-parameters ride after the mailbox name:
         // bifrost sends `SELECT INBOX (CONDSTORE)`, and a QRESYNC-capable
         // client may send `SELECT INBOX (QRESYNC (<uidvalidity> <modseq>
@@ -1158,101 +1235,81 @@ impl Conn {
             }
         };
         let name = select.name.clone();
-        // Resolve personal or `#user/...` shared name to its owning
-        // account + fixture id. A shared name the viewer holds no
-        // grant on resolves to None -> NO, so cross-principal access
-        // without an ACL is refused.
-        let Some(resolved) = self.resolve_mailbox(&name) else {
-            // Per RFC, on NO SELECT the connection drops back to
-            // Authenticated state.
-            self.state = State::Authenticated;
-            self.selected = None;
-            self.selected_epoch = None;
-            self.selected_account = None;
-            // A path in the other-users namespace can name a real mailbox
-            // whose ACL was withdrawn after the client discovered it. Keep
-            // that distinct from an invented mailbox: bifrost maps NOPERM
-            // on a previously shared scope to ScopeRevoked, which disables
-            // only that scope. Reporting it as an unqualified NO loses the
-            // permission class and incorrectly turns the account terminal.
-            if shared_mailbox_path_exists(&self.fix_read(), &self.account_id, &name) {
-                return self
-                    .write_line(&format!("{tag} NO [NOPERM] SELECT access revoked"))
-                    .await;
-            }
-            return self
-                .write_line(&format!("{tag} NO SELECT unknown mailbox"))
-                .await;
-        };
-        // Scope every projection below to the mailbox's owning account
-        // (the shared folder's owner, or this connection's own account
-        // for a personal mailbox).
-        let owner = resolved.account_id.clone();
-        let entry_id = resolved.fixture_id.clone();
-        let rights = resolved.rights.clone();
+        let verb = if read_write { "SELECT" } else { "EXAMINE" };
+        let examined = !read_write;
 
-        // Everything the SELECT response reports is read under ONE guard:
-        // a change step landing between two reads (a UID-space reset in
-        // particular) would otherwise pair one incarnation's UIDVALIDITY
-        // with another's UIDNEXT / VANISHED set. The projections own
-        // their data, so the guard drops before the first write.
+        // Resolution, the read-right check and everything the response
+        // reports are read under ONE guard: a change step landing between
+        // two reads (a UID-space reset in particular) would otherwise pair
+        // one incarnation's UIDVALIDITY with another's UIDNEXT / VANISHED
+        // set, or open a mailbox whose grant was just revoked. The
+        // projections own their data, so the guard drops before the
+        // first write.
         let snapshot = {
             let fix = self.fix_read();
-            // The name resolved under an earlier guard; a delete landing
-            // since then must not let this SELECT open a gone mailbox.
-            if !fix.mailboxes.iter().any(|m| m.id == entry_id) {
-                None
-            } else {
-                let counts = mailbox_counts(&fix, &owner, &entry_id);
-                let first_unseen_idx = mailbox_messages(&fix, &owner, &entry_id)
-                    .iter()
-                    .position(|(_, e)| !e.keywords.iter().any(|k| k == "$seen"));
-                let uidvalidity = fix.imap_uidvalidity(&entry_id);
-                let highestmodseq = fix.imap_highestmodseq(&owner);
-                // RFC 7162 QRESYNC: when the client opened with a
-                // `(QRESYNC (...))` parameter, report the UIDs that have been
-                // expunged so it can prune its cache without a full `UID
-                // SEARCH ALL` diff. We resolve "gone" straight from the
-                // mailbox's UID history (a retired slot is `None`), bounded
-                // to the client's known-UID set when it supplied one (the
-                // optional 3rd QRESYNC element). No known set -> report every
-                // gone slot; the client ignores UIDs it never knew.
-                // A QRESYNC parameter naming another UIDVALIDITY describes a
-                // previous incarnation of this mailbox (a recreate or a
-                // UID-space reset); RFC 7162 3.2.5.1 has the server ignore
-                // it, so no VANISHED is reported against UIDs that never
-                // belonged to this one.
-                let gone = select
-                    .qresync
-                    .as_ref()
-                    .filter(|qr| qr.uidvalidity == uidvalidity)
-                    .map(|qr| expunged_uids(&fix, &entry_id, qr.known_uids.as_ref()))
-                    .unwrap_or_default();
-                // Captured under this guard, not re-read when the
-                // selection is recorded below: a reset landing while the
-                // response is written must leave this session holding the
-                // epoch of the image it announced, so it is seen stale.
-                let reset_epoch = fix.reset_epoch;
-                Some((
-                    counts,
-                    first_unseen_idx,
-                    uidvalidity,
-                    highestmodseq,
-                    gone,
-                    reset_epoch,
-                ))
+            match open_for_read(&fix, &self.account_id, &name, verb) {
+                Err(tail) => Err(tail),
+                Ok(resolved) => {
+                    let owner = resolved.account_id.clone();
+                    let entry_id = resolved.fixture_id.clone();
+                    let status = selection_status(&resolved.rights, examined);
+                    let counts = mailbox_counts(&fix, &owner, &entry_id);
+                    let first_unseen_idx = mailbox_messages(&fix, &owner, &entry_id)
+                        .iter()
+                        .position(|(_, e)| !e.keywords.iter().any(|k| k == "$seen"));
+                    let uidvalidity = fix.imap_uidvalidity(&entry_id);
+                    let highestmodseq = fix.imap_highestmodseq(&owner);
+                    // RFC 7162 QRESYNC: when the client opened with a
+                    // `(QRESYNC (...))` parameter, report the UIDs that have been
+                    // expunged so it can prune its cache without a full `UID
+                    // SEARCH ALL` diff. We resolve "gone" straight from the
+                    // mailbox's UID history (a retired slot is `None`), bounded
+                    // to the client's known-UID set when it supplied one (the
+                    // optional 3rd QRESYNC element). No known set -> report every
+                    // gone slot; the client ignores UIDs it never knew.
+                    // A QRESYNC parameter naming another UIDVALIDITY describes a
+                    // previous incarnation of this mailbox (a recreate or a
+                    // UID-space reset); RFC 7162 3.2.5.1 has the server ignore
+                    // it, so no VANISHED is reported against UIDs that never
+                    // belonged to this one.
+                    let gone = select
+                        .qresync
+                        .as_ref()
+                        .filter(|qr| qr.uidvalidity == uidvalidity)
+                        .map(|qr| expunged_uids(&fix, &entry_id, qr.known_uids.as_ref()))
+                        .unwrap_or_default();
+                    // Captured under this guard, not re-read when the
+                    // selection is recorded below: a reset landing while the
+                    // response is written must leave this session holding the
+                    // epoch of the image it announced, so it is seen stale.
+                    let reset_epoch = fix.reset_epoch;
+                    Ok((
+                        owner,
+                        entry_id,
+                        status,
+                        counts,
+                        first_unseen_idx,
+                        uidvalidity,
+                        highestmodseq,
+                        gone,
+                        reset_epoch,
+                    ))
+                }
             }
         };
-        let Some((counts, first_unseen_idx, uidvalidity, highestmodseq, gone, reset_epoch)) =
-            snapshot
-        else {
-            self.state = State::Authenticated;
-            self.selected = None;
-            self.selected_epoch = None;
-            self.selected_account = None;
-            return self
-                .write_line(&format!("{tag} NO SELECT unknown mailbox"))
-                .await;
+        let (
+            owner,
+            entry_id,
+            status,
+            counts,
+            first_unseen_idx,
+            uidvalidity,
+            highestmodseq,
+            gone,
+            reset_epoch,
+        ) = match snapshot {
+            Ok(s) => s,
+            Err(tail) => return self.write_line(&format!("{tag} {tail}")).await,
         };
 
         // Untagged responses, RFC 3501 sec 6.3.1. Order does not
@@ -1262,9 +1319,12 @@ impl Conn {
         self.write_line("* 0 RECENT").await?;
         self.write_line("* FLAGS (\\Seen \\Flagged \\Draft \\Answered \\Deleted)")
             .await?;
-        self.write_line(
-            "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Draft \\Answered \\Deleted \\*)] flags writable",
-        )
+        // PERMANENTFLAGS lists only what the live rights let this
+        // session change (RFC 4314 section 4); an EXAMINE changes nothing.
+        self.write_line(&format!(
+            "* OK [PERMANENTFLAGS ({})] flags writable",
+            status.permanent_flags
+        ))
         .await?;
         if let Some(idx) = first_unseen_idx {
             self.write_line(&format!("* OK [UNSEEN {}] first unseen", idx + 1))
@@ -1294,34 +1354,26 @@ impl Conn {
 
         // A SELECT the account holds no write-shaped right on opens
         // READ-ONLY, which is how a client learns a shared folder is
-        // read-only without a separate MYRIGHTS round trip. Any of
-        // insert / write-flags / seen / expunge / delete-message
-        // counts as writable. Personal mailboxes carry OWNER_RIGHTS,
-        // so this only ever downgrades a shared selection.
-        let writable = "iwset".chars().any(|c| rights.contains(c));
-        let access = if read_write && writable {
+        // read-only without a separate MYRIGHTS round trip. The verb
+        // names the command that was issued, not the access level
+        // granted: an EXAMINE always reports EXAMINE, and a SELECT
+        // downgraded to READ-ONLY still reports SELECT.
+        let access = if status.read_write {
             "READ-WRITE"
         } else {
             "READ-ONLY"
         };
-        // The verb names the command that was issued, not the access
-        // level granted: an EXAMINE always reports EXAMINE, and a
-        // SELECT downgraded to READ-ONLY still reports SELECT.
-        let verb = if read_write { "SELECT" } else { "EXAMINE" };
         self.state = State::Selected;
-        self.selected = Some(entry_id);
-        self.selected_epoch = Some(SelectedEpoch {
-            uidvalidity,
-            reset_epoch,
+        self.selection = Some(Selection {
+            mailbox_id: entry_id,
+            owner,
+            epoch: SelectedEpoch {
+                uidvalidity,
+                reset_epoch,
+            },
+            examined,
+            announced: status,
         });
-        // Remember the owning account only for a shared selection; a
-        // personal selection leaves it None so `effective_account`
-        // falls back to `account_id`.
-        self.selected_account = if owner == self.account_id {
-            None
-        } else {
-            Some(owner)
-        };
         self.write_line(&format!("{tag} OK [{access}] {verb} completed"))
             .await
     }
@@ -1332,9 +1384,7 @@ impl Conn {
                 .write_line(&format!("{tag} BAD CLOSE requires SELECT"))
                 .await;
         }
-        self.selected = None;
-        self.selected_epoch = None;
-        self.selected_account = None;
+        self.selection = None;
         self.state = State::Authenticated;
         self.write_line(&format!("{tag} OK CLOSE completed")).await
     }
@@ -1570,10 +1620,7 @@ impl Conn {
                 .write_line(&format!("{tag} BAD IDLE requires SELECT first"))
                 .await;
         }
-        let selected_id = self
-            .selected
-            .clone()
-            .expect("Selected state requires selected mailbox");
+        let selected_id = self.selected_id();
         // Register a waiter on the shared push hub for this connection's
         // account, and snapshot the mailbox's current live-UID view so
         // the first wake diffs against the pre-IDLE state. The receiver
@@ -1592,6 +1639,10 @@ impl Conn {
         let Some(mut last_uids) = last_uids else {
             return self.bye_stale_selection().await;
         };
+        // Re-read the rights AFTER the waiter is registered: an ACL change
+        // landing between the pre-command refresh and the registration
+        // would otherwise go unannounced until some later wake.
+        self.refresh_selection_status().await?;
         self.write_line("+ idling").await?;
         loop {
             let mut line = String::new();
@@ -1676,7 +1727,9 @@ impl Conn {
             self.write_line(&format!("* {arrivals} RECENT")).await?;
         }
         *last_uids = new_uids;
-        Ok(())
+        // An ACL grant / revoke advances the owner's state too, so it
+        // wakes this idler; announce what it changed.
+        self.refresh_selection_status().await
     }
 
     async fn cmd_uid(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
@@ -1777,10 +1830,7 @@ impl Conn {
             attrs.insert(0, FetchAttr::Uid);
         }
 
-        let selected_id = self
-            .selected
-            .clone()
-            .expect("Selected state requires selected mailbox");
+        let selected_id = self.selected_id();
 
         // Reactive callback: a registered `on("imap", "UID FETCH",
         // ...)` handler can override the response. `nil` return =
@@ -1919,11 +1969,6 @@ impl Conn {
     /// Emits a `* <seq> FETCH (UID x FLAGS (...))` per matched
     /// message unless `.SILENT` was requested, then a tagged OK.
     async fn cmd_uid_store(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
-        // Flag writes need the `w` (write) right; `\Seen` alone would
-        // technically be `s`, but the mock does not split the two.
-        if self.reject_shared_write(tag, "UID STORE", "w").await? {
-            return Ok(());
-        }
         let (uid_set_str, after) = match split_after_set(args) {
             Some(p) => p,
             None => {
@@ -1964,10 +2009,7 @@ impl Conn {
             }
         };
 
-        let selected_id = self
-            .selected
-            .clone()
-            .expect("Selected state requires selected mailbox");
+        let selected_id = self.selected_id();
         let acct = self.effective_account().to_string();
         // RFC 7162 3.1: UNCHANGEDSINCE is itself CONDSTORE-enabling, and
         // once CONDSTORE is enabled every untagged FETCH a STORE causes
@@ -1987,15 +2029,26 @@ impl Conn {
         // (the same source `UID FETCH` / `UID SEARCH` use), never from
         // the email's position in the fixture: positions diverge from
         // UIDs as soon as a slot is retired or a message arrives.
-        let (lines, modified, stale): (Vec<String>, Vec<u32>, bool) = {
+        //
+        // The write gate and the per-flag rights are read under this same
+        // write guard, so a revoke cannot land between check and mutation.
+        let (lines, modified, stale, refused): (Vec<String>, Vec<u32>, bool, Option<String>) = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
             // A stale selection resolves no UIDs (so nothing mutates)
             // and ends the session below.
             let stale = self.selection_is_stale(&fix);
+            let held = self.live_selection_rights(&fix);
+            let refused = if stale {
+                None
+            } else {
+                self.selection_write_refusal(&fix, "UID STORE", "")
+                    .or_else(|| store_op.refusal(&held))
+            };
+            let blocked = stale || refused.is_some();
             let targets: Vec<(u32, u32, String, u64)> = mailbox_messages(&fix, &acct, &selected_id)
                 .into_iter()
                 .enumerate()
-                .filter(|(_, (uid, _))| !stale && set.matches(*uid))
+                .filter(|(_, (uid, _))| !blocked && set.matches(*uid))
                 .map(|(i, (uid, email))| {
                     let seq = u32::try_from(i + 1).expect("seq fits in u32");
                     let modseq = fix.email_modseq(&acct, &email.id);
@@ -2019,7 +2072,7 @@ impl Conn {
                     let Some(email) = f.emails.iter_mut().find(|e| &e.id == id) else {
                         continue;
                     };
-                    if store_op.apply_in_place(email) {
+                    if store_op.apply_in_place(email, &held) {
                         diff.email_updated.push(email.id.clone());
                     }
                     applied.push((*seq, *uid, id.clone()));
@@ -2042,10 +2095,13 @@ impl Conn {
                     emitted.push(format!("* {seq} FETCH ({})\r\n", items.join(" ")));
                 }
             }
-            (emitted, modified, stale)
+            (emitted, modified, stale, refused)
         };
         if stale {
             return self.bye_stale_selection().await;
+        }
+        if let Some(tail) = refused {
+            return self.write_line(&format!("{tag} {tail}")).await;
         }
 
         for line in lines {
@@ -2101,10 +2157,7 @@ impl Conn {
                     .await;
             }
         };
-        let selected_id = self
-            .selected
-            .clone()
-            .expect("Selected state requires selected mailbox");
+        let selected_id = self.selected_id();
         let acct = self.effective_account().to_string();
         // `Err` carries the whole tagged-response tail.
         let stale: bool;
@@ -2121,7 +2174,7 @@ impl Conn {
                     &acct,
                     &target_name,
                     "UID COPY",
-                    false,
+                    None,
                 )
             };
             match target {
@@ -2210,10 +2263,7 @@ impl Conn {
                     .await;
             }
         };
-        let selected_id = self
-            .selected
-            .clone()
-            .expect("Selected state requires selected mailbox");
+        let selected_id = self.selected_id();
 
         // Collected for the wire report: `(src_uid, dst_uid)` pairs in
         // ascending source-uid order (COPYUID's two lists correspond
@@ -2240,7 +2290,7 @@ impl Conn {
                     &acct,
                     &target_name,
                     "UID MOVE",
-                    true,
+                    Some(&|needed: &str| self.selection_write_refusal(&fix, "UID MOVE", needed)),
                 )
             };
             match target {
@@ -2350,9 +2400,6 @@ impl Conn {
     /// after the operation, it is destroyed entirely; otherwise
     /// it survives in its other mailboxes.
     async fn cmd_uid_expunge(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
-        if self.reject_shared_write(tag, "UID EXPUNGE", "e").await? {
-            return Ok(());
-        }
         if !matches!(self.state, State::Selected) {
             return self
                 .write_line(&format!("{tag} BAD UID EXPUNGE requires SELECT first"))
@@ -2366,14 +2413,19 @@ impl Conn {
                     .await;
             }
         };
-        let selected_id = self
-            .selected
-            .clone()
-            .expect("Selected state requires selected mailbox");
+        let selected_id = self.selected_id();
         let stale: bool;
+        let refused: Option<String>;
         let expunged_seqs: Vec<(u32, u32)> = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
             stale = self.selection_is_stale(&fix);
+            // The write gate reads rights under the mutation's own guard.
+            refused = if stale {
+                None
+            } else {
+                self.selection_write_refusal(&fix, "UID EXPUNGE", "e")
+            };
+            let stale = stale || refused.is_some();
             let mut seqs: Vec<(u32, u32)> = Vec::new();
             // The `* N EXPUNGE` sequence number is the message's position
             // in the shared live view (highest first, so no renumbering
@@ -2417,6 +2469,9 @@ impl Conn {
         if stale {
             return self.bye_stale_selection().await;
         }
+        if let Some(tail) = refused {
+            return self.write_line(&format!("{tag} {tail}")).await;
+        }
 
         if self.qresync_enabled {
             // RFC 7162 3.2.10: once QRESYNC is enabled the server MUST
@@ -2437,10 +2492,7 @@ impl Conn {
     }
 
     async fn cmd_uid_search(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
-        let selected_id = self
-            .selected
-            .clone()
-            .expect("Selected state requires selected mailbox");
+        let selected_id = self.selected_id();
         // Parse first (no fixture access); the BAD-criteria branch
         // returns through `.await` and we must not hold the read
         // guard across that.
@@ -2499,7 +2551,8 @@ struct ListEntry {
     attributes: Vec<String>,
 }
 
-/// A mailbox name resolved for SELECT / MYRIGHTS / GETACL. Covers both
+/// A mailbox name resolved for SELECT / STATUS / MYRIGHTS / GETACL /
+/// a COPY or MOVE target. Covers both
 /// personal mailboxes (owned by the authenticated account) and shared
 /// folders reached through the `#user/...` namespace.
 struct ResolvedMailbox {
@@ -2741,6 +2794,44 @@ fn resolve_mailbox_in(fix: &Fixture, viewer: &str, name: &str) -> Option<Resolve
     }
 }
 
+/// Resolve a mailbox a command is about to READ - SELECT, EXAMINE,
+/// STATUS - and require the read right `r` on it (RFC 4314 section 4:
+/// all three need `r`; a grant such as `lte` lists and resolves but does
+/// not open). Returns the tagged-response tail to refuse with:
+///
+/// - a shared path naming a real mailbox the viewer holds no grant on
+///   (typically one whose grant was revoked after discovery) is
+///   `NO [NOPERM] <verb> access revoked`, never an unqualified NO:
+///   bifrost maps NOPERM on a previously shared scope to ScopeRevoked,
+///   which disables only that scope, while a bare NO loses the
+///   permission class and turns the account terminal;
+/// - a grant without `r` is `NO [NOPERM]` naming the missing right;
+/// - anything else unresolvable is `NO <verb> unknown mailbox`.
+fn open_for_read(
+    fix: &Fixture,
+    viewer: &str,
+    name: &str,
+    verb: &str,
+) -> Result<ResolvedMailbox, String> {
+    let Some(resolved) = resolve_mailbox_in(fix, viewer, name) else {
+        if shared_mailbox_path_exists(fix, viewer, name) {
+            return Err(format!("NO [NOPERM] {verb} access revoked"));
+        }
+        return Err(format!("NO {verb} unknown mailbox"));
+    };
+    if !holds(&resolved.rights, "r") {
+        return Err(format!(
+            "NO [NOPERM] {verb} requires the read right (requires \"r\", holds {:?})",
+            resolved.rights
+        ));
+    }
+    Ok(resolved)
+}
+
+/// The source-side write gate `copy_move_target` runs for a MOVE: given
+/// the rights the move needs on the source, the refusal tail, if any.
+type MoveGate<'a> = dyn Fn(&str) -> Option<String> + 'a;
+
 /// Resolve and authorise a `UID COPY` / `UID MOVE` target, under the
 /// caller's write guard, returning the target's fixture id or the whole
 /// tagged-response tail to refuse with. The checks, in order:
@@ -2749,11 +2840,13 @@ fn resolve_mailbox_in(fix: &Fixture, viewer: &str, name: &str) -> Option<Resolve
 ///    other-users (`#user/<owner>/...`) namespace. A shared path naming
 ///    a real mailbox whose grant is gone is `NOPERM` (as on SELECT); an
 ///    unknown name is `TRYCREATE`.
-/// 2. Source rights, read live (`Fixture::rights_for`, never the
-///    SELECT-time view): MOVE needs `t` + `e` on the source (RFC 6851
-///    section 4.2: the union of the STORE `\Deleted`, COPY and EXPUNGE
-///    rights), COPY needs nothing beyond the selection. A source grant
-///    revoked mid-session holds nothing.
+/// 2. Source, MOVE only, through `move_gate` (the caller's
+///    `Conn::selection_write_refusal`, so MOVE shares the one write gate
+///    STORE and EXPUNGE use): refused on an EXAMINE selection, and
+///    needing `t` + `e` on the source (RFC 6851 section 4.2: the union of
+///    the STORE `\Deleted`, COPY and EXPUNGE rights), read live. COPY
+///    passes `None`: it writes only the target, so it is legal from an
+///    EXAMINE selection and needs nothing beyond it on the source.
 /// 3. Destination rights: `i` (RFC 4314 section 4 puts COPY's insert
 ///    right on the destination, not the source).
 /// 4. Owner: a target owned by another account than the selection's
@@ -2763,7 +2856,8 @@ fn resolve_mailbox_in(fix: &Fixture, viewer: &str, name: &str) -> Option<Resolve
 ///
 /// MOVE into the selected mailbox itself is a no-op the caller accepts;
 /// RFC 6851 section 3.3 allows it whenever COPY there would be, so it
-/// needs `i` on the target but not the source's `t` / `e`.
+/// needs `i` on the target but not the source's `t` / `e` (an EXAMINE
+/// selection still refuses it: MOVE is a write verb on the source).
 fn copy_move_target(
     fix: &Fixture,
     viewer: &str,
@@ -2771,7 +2865,7 @@ fn copy_move_target(
     selection_owner: &str,
     target_name: &str,
     verb: &str,
-    is_move: bool,
+    move_gate: Option<&MoveGate<'_>>,
 ) -> Result<String, String> {
     let Some(target) = resolve_mailbox_in(fix, viewer, target_name) else {
         if shared_mailbox_path_exists(fix, viewer, target_name) {
@@ -2781,16 +2875,15 @@ fn copy_move_target(
         }
         return Err(format!("NO [TRYCREATE] unknown mailbox {target_name:?}"));
     };
-    let source_needed = if is_move && target.fixture_id != selected_id {
-        "te"
-    } else {
-        ""
-    };
-    let source_held = fix.rights_for(selected_id, viewer).unwrap_or_default();
-    if !holds(&source_held, source_needed) {
-        return Err(format!(
-            "NO [NOPERM] {verb} not permitted on the source folder (requires {source_needed:?}, holds {source_held:?})"
-        ));
+    if let Some(gate) = move_gate {
+        let needed = if target.fixture_id == selected_id {
+            ""
+        } else {
+            "te"
+        };
+        if let Some(tail) = gate(needed) {
+            return Err(tail);
+        }
     }
     if !holds(&target.rights, "i") {
         return Err(format!(
@@ -3302,49 +3395,149 @@ impl StoreOp {
     /// projections expect to see. Returns true when the mutation
     /// changed at least one keyword (caller uses the bit to decide
     /// whether to bump fixture state).
-    fn apply_in_place(&self, email: &mut Email) -> bool {
+    ///
+    /// Only changes `held` covers land: each keyword whose membership
+    /// the operation would flip is kept as it was unless `held` carries
+    /// its [`flag_right`]. RFC 4314 section 4 has a STORE succeed on the
+    /// flags it may change rather than fail whole, and a `FLAGS`
+    /// replace therefore keeps the flags it may not remove.
+    fn apply_in_place(&self, email: &mut Email, held: &str) -> bool {
         let requested: Vec<String> = self.flags.iter().map(|f| imap_flag_to_keyword(f)).collect();
-        let before = email.keywords.clone();
+        let mut before = email.keywords.clone();
+        before.sort();
+        before.dedup();
+        let mut wanted = before.clone();
         match self.kind {
-            StoreKind::Add => {
-                for k in &requested {
-                    if !email.keywords.iter().any(|x| x == k) {
-                        email.keywords.push(k.clone());
-                    }
-                }
-            }
-            StoreKind::Remove => {
-                email.keywords.retain(|k| !requested.iter().any(|r| r == k));
-            }
-            StoreKind::Replace => {
-                email.keywords = requested;
-            }
+            StoreKind::Add => wanted.extend(requested),
+            StoreKind::Remove => wanted.retain(|k| !requested.iter().any(|r| r == k)),
+            StoreKind::Replace => wanted = requested,
         }
-        // Stable order in the fixture so successive STOREs that
-        // converge on the same set produce a byte-identical
-        // projection downstream.
-        email.keywords.sort();
-        email.keywords.dedup();
-        let mut sorted_before = before;
-        sorted_before.sort();
-        sorted_before.dedup();
-        email.keywords != sorted_before
+        wanted.sort();
+        wanted.dedup();
+        let permitted = |k: &String| held.contains(flag_right(k));
+        // Kept: already there and either still wanted or not ours to
+        // remove. Added: newly wanted and ours to set. Sorted and
+        // deduplicated so successive STOREs that converge on the same
+        // set produce a byte-identical projection downstream.
+        let mut next: Vec<String> = before
+            .iter()
+            .filter(|k| wanted.contains(k) || !permitted(k))
+            .cloned()
+            .chain(
+                wanted
+                    .iter()
+                    .filter(|k| !before.contains(k) && permitted(k))
+                    .cloned(),
+            )
+            .collect();
+        next.sort();
+        next.dedup();
+        let changed = next != before;
+        email.keywords = next;
+        changed
+    }
+
+    /// Refuse the whole STORE only when `held` lets it change nothing at
+    /// all, decided before any message is touched: `+FLAGS` / `-FLAGS`
+    /// when no named flag's right is held, `FLAGS` when none of the flag
+    /// rights (`s`, `t`, `w`) is. Anything else proceeds and
+    /// [`Self::apply_in_place`] drops the unpermitted part (RFC 4314
+    /// section 4 forbids failing a STORE that can change any flag).
+    fn refusal(&self, held: &str) -> Option<String> {
+        let rights: String = match self.kind {
+            StoreKind::Replace => "stw".to_string(),
+            StoreKind::Add | StoreKind::Remove => self
+                .flags
+                .iter()
+                .map(|f| flag_right(&imap_flag_to_keyword(f)))
+                .collect(),
+        };
+        if rights.is_empty() || rights.chars().any(|c| held.contains(c)) {
+            return None;
+        }
+        let mut needed: Vec<char> = rights.chars().collect();
+        needed.sort_unstable();
+        needed.dedup();
+        let needed: String = needed.into_iter().collect();
+        Some(format!(
+            "NO [NOPERM] UID STORE not permitted on the selected folder (requires one of {needed:?}, holds {held:?})"
+        ))
     }
 }
+
+/// The RFC 4314 right that governs changing one fixture keyword:
+/// `\Seen` needs `s`, `\Deleted` needs `t`, every other flag and keyword
+/// needs `w`. Classified by the fixture keyword, i.e. by effect: in the
+/// fixture's keyword set `$deleted` IS this server's `\Deleted` (it
+/// reads back as `\Deleted` and EXPUNGE acts on it), so storing either
+/// spelling needs `t`. The one rights-to-flags table:
+/// the STORE filter and [`selection_status`]'s PERMANENTFLAGS both
+/// read it.
+fn flag_right(keyword: &str) -> char {
+    match keyword {
+        "$seen" => 's',
+        "$deleted" => 't',
+        _ => 'w',
+    }
+}
+
+/// What `rights` let a selection do, as the wire reports it. An EXAMINE
+/// changes nothing. PERMANENTFLAGS lists each system flag whose
+/// [`flag_right`] is held, plus `\*` (new keywords) with `w`; access is
+/// READ-WRITE when any of insert / write / seen / expunge / delete is
+/// held (RFC 4314 section 4's list), so an insert-only `lri` grant is
+/// READ-WRITE with no permanent flags. Owner rights print exactly the
+/// full list.
+fn selection_status(rights: &str, examined: bool) -> SelectionStatus {
+    if examined {
+        return SelectionStatus {
+            permanent_flags: String::new(),
+            read_write: false,
+        };
+    }
+    let mut flags: Vec<&str> = SYSTEM_FLAGS
+        .iter()
+        .filter(|(_, keyword)| rights.contains(flag_right(keyword)))
+        .map(|(wire, _)| *wire)
+        .collect();
+    if rights.contains('w') {
+        flags.push("\\*");
+    }
+    SelectionStatus {
+        permanent_flags: flags.join(" "),
+        read_write: "iwset".chars().any(|c| rights.contains(c)),
+    }
+}
+
+/// The IMAP system flags this server stores, wire spelling first, with
+/// the fixture keyword each maps to. Order is the FLAGS / PERMANENTFLAGS
+/// order.
+const SYSTEM_FLAGS: [(&str, &str); 5] = [
+    ("\\Seen", "$seen"),
+    ("\\Flagged", "$flagged"),
+    ("\\Draft", "$draft"),
+    ("\\Answered", "$answered"),
+    ("\\Deleted", "$deleted"),
+];
 
 /// Reverse of `flags_for`: translate an IMAP wire flag token into
 /// the fixture's canonical keyword. The standard system flags
 /// project to their `$`-prefixed JMAP keywords; custom tokens pass
 /// through verbatim.
+/// System flag names are case-insensitive (RFC 3501 2.3.2); a token is
+/// only ever a system flag or a keyword, since `parse_store_op` refuses
+/// any other backslash token. The fixture spellings of the system
+/// flags (`$seen`, `$deleted`, ...) are matched case-insensitively too
+/// and canonicalised, so `$Deleted` is the same flag as `\Deleted` -
+/// same stored keyword, same [`flag_right`] - rather than a separate
+/// keyword that would slip past the `t` check.
 fn imap_flag_to_keyword(token: &str) -> String {
-    match token {
-        "\\Seen" => "$seen".to_string(),
-        "\\Flagged" => "$flagged".to_string(),
-        "\\Draft" => "$draft".to_string(),
-        "\\Answered" => "$answered".to_string(),
-        "\\Deleted" => "$deleted".to_string(),
-        other => other.to_string(),
-    }
+    SYSTEM_FLAGS
+        .iter()
+        .find(|(wire, keyword)| {
+            wire.eq_ignore_ascii_case(token) || keyword.eq_ignore_ascii_case(token)
+        })
+        .map_or_else(|| token.to_string(), |(_, keyword)| (*keyword).to_string())
 }
 
 /// Split an optional RFC 7162 store-modifier list (`(UNCHANGEDSINCE n)`)
@@ -3384,6 +3577,15 @@ fn parse_store_op(s: &str) -> Option<StoreOp> {
         _ => return None,
     };
     let flags = parse_flag_list(rest.trim())?;
+    // A backslash token that is not one of the stored system flags
+    // (`\Recent`, which STORE may not set, or an unknown extension) is
+    // not a keyword either; refusing it keeps it out of the fixture's
+    // keyword set.
+    if flags.iter().any(|f| {
+        f.starts_with('\\') && !SYSTEM_FLAGS.iter().any(|(w, _)| w.eq_ignore_ascii_case(f))
+    }) {
+        return None;
+    }
     Some(StoreOp {
         kind,
         flags,

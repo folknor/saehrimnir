@@ -106,29 +106,27 @@ Defects surfaced while landing earlier slices, none in their scope:
   another account than the selection's owner is refused because a
   fixture `Email` belongs to one account; serving it needs COPY to
   mint a new target-owned email (fresh id, copied bytes and keywords).
-- **IMAP writes ignore EXAMINE.** The connection records no selection
-  mode, so `UID STORE` / `UID EXPUNGE` / `UID MOVE` after `EXAMINE`
-  mutate the examined mailbox; RFC 3501 6.3.2 makes it read-only. The
-  fix is one selection-mode gate for every write, not a MOVE special
-  case.
-- **IMAP SELECT does not require `r`.** Any live grant makes a shared
-  mailbox selectable, so a grant of e.g. `lte` opens it and a MOVE out
-  passes the source `t` + `e` check without the read right RFC 4314
-  requires for SELECT.
-- **IMAP STORE / EXPUNGE rights are checked under a read guard, not the
-  mutation's write guard.** A revoke landing between the check and the
-  mutation is not seen (COPY / MOVE check under their write guard).
-  A mid-session rights change also does not update the
-  `FLAGS` / `PERMANENTFLAGS` / `READ-ONLY` the SELECT reported (RFC
-  4314 5.1.1 asks for that when rights are checked per command).
-- **IMAP STATUS cannot name a `#user/` mailbox.** It resolves only the
-  personal namespace (`NO STATUS unknown mailbox`); `resolve_mailbox_in`
-  is the resolver it should share with SELECT / COPY / MOVE.
-- **Duplicate account names collide in the `#user/` namespace.** The
-  loader rejects duplicate account ids, not names; two owners with one
-  name sharing same-path mailboxes yield one `#user/<name>/<path>`, and
-  the resolver silently picks the first. Reject case-insensitive
-  duplicate names at load, or pick a unique owner segment.
+- **Graph `/users/{segment}` can match one account by id and another
+  by name.** `src/graph/settings.rs` resolves the subscription
+  resource's segment with `a.id == segment || a.name == segment`,
+  first match. Names are now unique among names, but nothing stops one
+  account's id equalling another's name (ids may be email-shaped, as in
+  `fixtures/graph-reserved-ids.toml`). Either reject that overlap at
+  load or resolve ids before names.
+- **IMAP GETACL answers for any grant.** RFC 4314 gates reading an ACL
+  on the administer right `a` (or `l` + any of the ACL rights); the
+  mock returns the full ACL to any grantee. No fixture grants `a`, so
+  gating it would need a fixture that does before a test can see the
+  allowed case.
+- **JMAP serves `$deleted` as a keyword.** The fixture stores IMAP
+  `\Deleted` as the keyword `$deleted`, and `Email/get` emits every
+  fixture keyword verbatim, so a message flagged `\Deleted` over IMAP
+  shows `"$deleted": true` in JMAP. RFC 8621 has no JMAP keyword
+  for `\Deleted` and says such messages should not be visible there.
+- **IMAP COPY keeps every flag regardless of target rights.** RFC 4314
+  has COPY drop the flags the caller may not set on the destination;
+  the fixture models a copy as a mailbox-membership add on one
+  `Email`, whose single keyword set cannot differ per mailbox.
 
 ## From the 2026-05-10 multi-agent review (today's slice)
 

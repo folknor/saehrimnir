@@ -112,6 +112,13 @@ gated on our own advertisement - ENVELOPE breaks it regardless.
 | `UIDPLUS` / `COPYUID` on `UID COPY` (and `UID MOVE`) | bifrost parses `COPYUID`/`APPENDUID` response codes (`account/error.rs:922-923`); mutate path needs the new UID after copy/move | OMITTED in v0 (explicit comment, `src/imap.rs:944`); `UIDPLUS` not in `CAPABILITIES` | M - advertise `UIDPLUS`, emit `[COPYUID <uidvalidity> <src> <dst>]` on COPY/MOVE |
 | `SELECT (QRESYNC ...)` + `VANISHED` responses | `factory.rs:349` ENABLEs QRESYNC; `changes.rs` does QRESYNC SELECT and reads `VANISHED` for delta | MISSING (no `VANISHED` emit). bifrost **degrades to CONDSTORE** on QRESYNC SELECT failure (`changes.rs:268`), so soft - BUT the CONDSTORE fallback still needs MODSEQ FETCH (above) to work | M - either implement VANISHED, or rely on CONDSTORE fallback once MODSEQ lands |
 
+**OPEN: the `UIDPLUS` / `COPYUID` row above is stale, and its residue is
+COPY.** `UIDPLUS` and `MOVE` are in `CAPABILITIES`, and `UID MOVE`
+answers `OK [COPYUID ...]`. `UID COPY` still omits `COPYUID` (a code
+comment at `cmd_uid_copy` calls it a v0 omission), although RFC 4315
+has a UIDPLUS server send it on COPY into a mailbox with persistent
+UIDs, which every mock mailbox has. Rewrite the row to that residue.
+
 ### Intentional omissions confirmed safe
 `APPEND`, plain `MOVE`, `NOTIFY`, and `COMPRESS` return `BAD` and
 are outside bifrost's open/sync path. SASL mechanism ladder order is
@@ -176,6 +183,17 @@ consumer keeps a stale copy in the old container. Needs the old parent
 recorded on a move (a `*_moved_from` sidecar parallel to the id) and
 the per-container walk to emit a tombstone for an id that left. The
 account-wide walks (JMAP `/changes`, People) are unaffected.
+
+**OPEN: `internetMessageHeaders` never reads the raw header block.**
+`internet_message_headers` (`src/graph/mail.rs`) builds the array from
+the canonical `message_id` / `in_reply_to` / `references` fields only,
+even for an email carrying `raw_bytes`. The consumer looks headers such
+as `Authentication-Results`, `List-Unsubscribe`, `List-Unsubscribe-Post`
+and `Disposition-Notification-To` up in this array, so a fixture that
+stages them through raw bytes reaches JMAP `header:*`, IMAP `BODY[]`,
+Gmail raw and Graph `$value`, but never Graph JSON. Serving them means
+projecting the assembled header block (the bytes JMAP `header:*` reads)
+into the array.
 
 **DONE:** message writeback - `PATCH /me/messages/{id}` (`isRead` /
 `flag.flagStatus` / `categories` mapped to fixture keywords;

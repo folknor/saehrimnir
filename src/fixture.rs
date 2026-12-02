@@ -4544,6 +4544,21 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
                 return Err(format!("duplicate account id {:?}", a.id));
             }
         }
+        // Names are lookup keys too, matched case-insensitively: IMAP
+        // LOGIN and SMTP AUTH bind by name, EWS Autodiscover and the Graph
+        // `/users/{segment}` resolver look accounts up by it, and IMAP's
+        // other-users namespace spells a shared mailbox
+        // `#user/<owner name>/<path>`. Two accounts sharing a name would
+        // make every one of those silently pick the first.
+        let mut names: HashMap<String, &str> = HashMap::new();
+        for a in &raw.accounts {
+            if let Some(first) = names.insert(a.name.to_ascii_lowercase(), a.id.as_str()) {
+                return Err(format!(
+                    "duplicate account name {:?} (accounts {first:?} and {:?}; names are compared case-insensitively)",
+                    a.name, a.id
+                ));
+            }
+        }
     }
     // Promote the lone account in single-account fixtures to primary
     // automatically so authors don't have to write `primary = true`
@@ -6872,6 +6887,30 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
         "#;
         let err = parse(s).unwrap_err();
         assert!(err.contains("duplicate account id"), "got: {err}");
+    }
+
+    /// Account names are lookup keys (LOGIN, `#user/<name>/...`, EWS,
+    /// Graph), compared case-insensitively, so a case variant collides.
+    #[test]
+    fn duplicate_account_name_rejected_case_insensitively() {
+        let s = r#"
+            name = "ma"
+            [[account]]
+            id = "a1"
+            name = "Bob@example.com"
+            is_personal = true
+            primary = true
+            [[account]]
+            id = "a2"
+            name = "bob@EXAMPLE.com"
+            is_personal = true
+        "#;
+        let err = parse(s).unwrap_err();
+        assert!(err.contains("duplicate account name"), "got: {err}");
+        assert!(
+            err.contains("\"a1\"") && err.contains("\"a2\""),
+            "got: {err}"
+        );
     }
 
     #[test]

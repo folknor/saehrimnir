@@ -1765,7 +1765,7 @@ async fn shared_move_checks_source_and_target_rights() {
         b1 LOGOUT\r\n";
     let out = run_with_fixture_path("fixtures/imap-shared-copy.toml", script).await;
     assert!(
-        out.contains("a3 NO [NOPERM] UID MOVE not permitted on the source folder (requires \"te\", holds \"lr\")"),
+        out.contains("a3 NO [NOPERM] UID MOVE not permitted on the selected folder (requires \"te\", holds \"lr\")"),
         "{out}"
     );
     assert!(
@@ -2110,4 +2110,206 @@ async fn store_without_condstore_reports_no_modseq() {
     // (SELECT's `[HIGHESTMODSEQ 1]` code is always sent; no per-message
     // MODSEQ is.)
     assert!(!out.contains("MODSEQ ("), "{out}");
+}
+
+// -- Selection mode and rights (RFC 3501 6.3.2, RFC 4314 section 4) ----
+
+/// EXAMINE opens read-only whatever the rights: every write on the
+/// selection is refused with `READ-ONLY` (not NOPERM - no right is
+/// missing) and nothing mutates, while COPY, which writes only its
+/// target, still lands.
+#[tokio::test]
+async fn examine_refuses_every_write_but_copy() {
+    let script = b"\
+        A001 LOGIN \"u\" \"p\"\r\n\
+        A002 EXAMINE INBOX\r\n\
+        A003 UID STORE 2 +FLAGS (\\Seen)\r\n\
+        A004 UID STORE 1 +FLAGS (\\Deleted)\r\n\
+        A005 UID EXPUNGE 1:*\r\n\
+        A006 UID MOVE 1 \"Archive\"\r\n\
+        A007 UID MOVE 1 \"INBOX\"\r\n\
+        A008 UID COPY 1 \"Archive\"\r\n\
+        A009 UID FETCH 1:* (UID FLAGS)\r\n\
+        A010 STATUS \"Archive\" (MESSAGES)\r\n\
+        A011 LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+    assert!(
+        out.contains("* OK [PERMANENTFLAGS ()] flags writable\r\n"),
+        "an EXAMINE can change no flag: {out}"
+    );
+    assert!(
+        out.contains("A002 OK [READ-ONLY] EXAMINE completed\r\n"),
+        "{out}"
+    );
+    for (tag, verb) in [
+        ("A003", "UID STORE"),
+        ("A004", "UID STORE"),
+        ("A005", "UID EXPUNGE"),
+        ("A006", "UID MOVE"),
+        ("A007", "UID MOVE"),
+    ] {
+        assert!(
+            out.contains(&format!(
+                "{tag} NO [READ-ONLY] {verb} not permitted on a read-only (EXAMINE) selection\r\n"
+            )),
+            "{tag}: {out}"
+        );
+    }
+    assert!(out.contains("A008 OK UID COPY completed\r\n"), "{out}");
+    assert!(
+        out.contains("* STATUS \"Archive\" (MESSAGES 1)\r\n"),
+        "the copy landed in the (empty) Archive: {out}"
+    );
+    assert!(!out.contains("EXPUNGE\r\n* "), "nothing expunged: {out}");
+    // Both messages still in INBOX with their original flags.
+    assert!(
+        out.contains("* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged))\r\n"),
+        "{out}"
+    );
+}
+
+/// A personal SELECT still prints the full PERMANENTFLAGS list: the
+/// owner holds every right.
+#[tokio::test]
+async fn personal_select_keeps_full_permanentflags() {
+    let script = b"\
+        A001 LOGIN \"u\" \"p\"\r\n\
+        A002 SELECT INBOX\r\n\
+        A003 LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+    assert!(
+        out.contains(
+            "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Draft \\Answered \\Deleted \\*)] flags writable\r\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("A002 OK [READ-WRITE] SELECT completed\r\n"),
+        "{out}"
+    );
+}
+
+/// SELECT, EXAMINE and STATUS need `r`: a `lte` grant lists (it has `l`)
+/// but does not open, so a MOVE out of it can never start. A grant
+/// without `l` is the converse: unlisted, but opened by name.
+#[tokio::test]
+async fn read_right_gates_select_examine_and_status() {
+    let script = b"\
+        a1 LOGIN \"alice\" \"pw\"\r\n\
+        a2 LIST \"\" \"#user/*\"\r\n\
+        a3 SELECT \"#user/bob@example.com/INBOX\"\r\n\
+        a4 EXAMINE \"#user/bob@example.com/INBOX\"\r\n\
+        a5 STATUS \"#user/bob@example.com/INBOX\" (MESSAGES)\r\n\
+        a6 UID MOVE 1 \"#user/bob@example.com/Projects\"\r\n\
+        a7 SELECT \"#user/bob@example.com/Archive\"\r\n\
+        b1 SELECT \"#user/bob@example.com/INBOX\"\r\n\
+        b2 UID FETCH 1 (UID)\r\n\
+        b3 SELECT \"#user/bob@example.com/Archive\"\r\n\
+        b4 SELECT (\r\n\
+        b5 UID FETCH 1 (UID)\r\n\
+        b6 LOGOUT\r\n";
+    let out = run_with_fixture_path("fixtures/imap-rights.toml", script).await;
+    let list = window(&out, "a1", "a2");
+    assert!(list.contains("#user/bob@example.com/INBOX"), "{list}");
+    assert!(list.contains("#user/bob@example.com/Projects"), "{list}");
+    assert!(
+        !list.contains("#user/bob@example.com/Archive"),
+        "a grant without l is not listed: {list}"
+    );
+    for (tag, verb) in [("a3", "SELECT"), ("a4", "EXAMINE"), ("a5", "STATUS")] {
+        assert!(
+            out.contains(&format!(
+                "{tag} NO [NOPERM] {verb} requires the read right (requires \"r\", holds \"lte\")\r\n"
+            )),
+            "{tag}: {out}"
+        );
+    }
+    // Nothing was ever selected, so the MOVE cannot start.
+    assert!(out.contains("a6 BAD"), "{out}");
+    assert!(
+        out.contains("a7 OK [READ-ONLY] SELECT completed\r\n"),
+        "an r-only grant opens by name: {out}"
+    );
+    // A refused SELECT, and a malformed one, each close the selection
+    // that was open before them (RFC 3501 6.3.1).
+    assert!(out.contains("b1 NO [NOPERM]"), "{out}");
+    assert!(out.contains("b2 BAD"), "selection survived a NO: {out}");
+    assert!(out.contains("b3 OK"), "{out}");
+    assert!(out.contains("b4 BAD"), "{out}");
+    assert!(out.contains("b5 BAD"), "selection survived a BAD: {out}");
+}
+
+/// STATUS resolves the other-users namespace exactly as SELECT does and
+/// reports the OWNER's counts.
+#[tokio::test]
+async fn status_reports_a_shared_mailbox() {
+    let script = b"\
+        a1 LOGIN \"alice\" \"pw\"\r\n\
+        a2 STATUS \"#user/BOB@example.com/projects\" (MESSAGES UNSEEN UIDNEXT UIDVALIDITY)\r\n\
+        a3 STATUS \"#user/bob@example.com/Nope\" (MESSAGES)\r\n\
+        a4 LOGOUT\r\n";
+    let out = run_with_fixture_path("fixtures/imap-rights.toml", script).await;
+    assert!(
+        out.contains(
+            "* STATUS \"#user/bob@example.com/Projects\" (MESSAGES 1 UNSEEN 1 UIDNEXT 2 UIDVALIDITY 1)\r\n"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("a3 NO STATUS unknown mailbox\r\n"), "{out}");
+}
+
+/// A STORE changes the flags the rights cover and leaves the rest
+/// (RFC 4314 section 4): with `s` alone, `\Seen` lands, `\Flagged` is
+/// neither added nor removed, and a STORE naming only flags it may not
+/// touch is refused whole.
+#[tokio::test]
+async fn store_applies_only_the_flags_the_rights_cover() {
+    let script = b"\
+        a1 LOGIN \"alice\" \"pw\"\r\n\
+        a2 SELECT \"#user/bob@example.com/Projects\"\r\n\
+        a3 UID STORE 1 +FLAGS (\\seen \\Answered)\r\n\
+        a4 UID STORE 1 -FLAGS (\\Flagged)\r\n\
+        a5 UID STORE 1 FLAGS ()\r\n\
+        a6 UID STORE 1 +FLAGS (\\Recent)\r\n\
+        a7 UID FETCH 1 (UID FLAGS)\r\n\
+        a8 UID STORE 1 +FLAGS ($Deleted)\r\n\
+        a9 LOGOUT\r\n";
+    let out = run_with_fixture_path("fixtures/imap-rights.toml", script).await;
+    assert!(
+        out.contains("* OK [PERMANENTFLAGS (\\Seen)] flags writable\r\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("a2 OK [READ-WRITE] SELECT completed\r\n"),
+        "{out}"
+    );
+    // Lower-case system flag name, and \Answered silently dropped.
+    assert!(
+        out.contains("* 1 FETCH (UID 1 FLAGS (\\Flagged \\Seen))\r\na3 OK UID STORE completed\r\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("a4 NO [NOPERM] UID STORE not permitted on the selected folder (requires one of \"w\", holds \"lrs\")\r\n"),
+        "{out}"
+    );
+    // The replace clears \Seen (ours) and keeps \Flagged (not ours).
+    assert!(
+        out.contains("* 1 FETCH (UID 1 FLAGS (\\Flagged))\r\na5 OK UID STORE completed\r\n"),
+        "{out}"
+    );
+    assert!(out.contains("a6 BAD"), "\\Recent is not storable: {out}");
+    assert!(
+        out.contains("* 1 FETCH (UID 1 FLAGS (\\Flagged))\r\na7 OK"),
+        "{out}"
+    );
+    // `$Deleted` is the `\Deleted` flag in any case, so it needs `t`,
+    // not the `w` a fresh keyword would.
+    assert!(
+        out.contains("a8 NO [NOPERM] UID STORE not permitted on the selected folder (requires one of \"t\", holds \"lrs\")\r\n"),
+        "{out}"
+    );
 }

@@ -580,6 +580,11 @@ there.
   mailbox plus an ungranted one, so each source / target rights check
   and the TRYCREATE / NOPERM / CANNOT outcomes can be driven alone.
   Drives the shared COPY / MOVE tests in `tests/imap.rs`.
+- `fixtures/imap-rights.toml` - grants that are not all-or-nothing:
+  `lte` (listed, never opened - no `r`), `lrs` (READ-WRITE with only
+  `\Seen` permanent, so a STORE applies part of itself) and `r`
+  (unlisted - no `l` - but selectable by name). Drives the rights
+  and EXAMINE tests in `tests/imap.rs`.
 - `fixtures/imap-acl-lifecycle.toml` - shared-folder ACL lifecycle:
   two accounts, one grant at load, and a change script that grants a
   second mailbox mid-run (post-attach ACL addition) then revokes the
@@ -894,17 +899,26 @@ grantee's shared mailboxes as `#user/<owner>/<path>` (a bare
 `LIST "" "*"` stays personal-only); `MYRIGHTS` / `GETACL` report
 rights (owner holds `lrswipkxtea` implicitly, grants default
 `lr`). `SELECT #user/<owner>/<path>` records the owner on the
-connection's `selected_account`, and every selected-mailbox read
+connection's `Selection` (`owner`), and every selected-mailbox read
 (`UID FETCH` / `UID SEARCH` / `IDLE`) scopes through
 `effective_account()` so a shared SELECT reads the owner's
 messages while the connection stays authenticated as the
 borrowing account. A shared folder the account holds no grant on
-`NO`s on SELECT/MYRIGHTS/GETACL. Writes on a shared selection are
-gated on the *granted rights*, not blanket-refused, read live from the
-fixture per command (`Fixture::rights_for`, so a mid-session revoke
-moves the gate): `UID STORE` needs `w` and `UID EXPUNGE` `e` on the
-selection, returning `NO [NOPERM] ... (requires "w", holds "lr")`
-when it is missing. `UID COPY` / `UID MOVE` resolve personal and
+`NO`s on SELECT/MYRIGHTS/GETACL (`NO [NOPERM]` when the path names a
+real mailbox). SELECT / EXAMINE / STATUS need `r` (STATUS resolves
+`#user/` names like SELECT and reports the owner's counts) and LIST
+needs `l`. The connection's one `Selection` records the mode, and
+every selection write (`UID STORE`, `UID EXPUNGE`, the source of
+`UID MOVE`) goes through one gate, `selection_write_refusal`, under
+the mutation's own write guard: an EXAMINE refuses `NO [READ-ONLY]`,
+then the live rights (`Fixture::rights_for`, so a mid-session revoke
+moves the gate) must hold `e` for EXPUNGE / `te` for MOVE; STORE is
+judged per flag (`s` `\Seen`, `t` `\Deleted`, `w` the rest - the
+`flag_right` table PERMANENTFLAGS is also derived from), applying
+what the rights cover. A rights change on the open selection is
+announced untagged (PERMANENTFLAGS, READ-WRITE / READ-ONLY) before
+the next command and on IDLE wakes; read access stays latched.
+`UID COPY` / `UID MOVE` resolve personal and
 `#user/` targets alike and check both sides under their write guard
 (`copy_move_target`): COPY needs `i` on the target, MOVE `t` + `e` on
 the source plus `i` on the target; a same-owner shared target is a
