@@ -308,6 +308,21 @@ fn session_document(
                 "principalId": crate::jmap_principals::principal_id_for(&acct.id),
             }),
         );
+        // RFC 9670 account-level principals capability, on the account
+        // that holds the principal data - the one every owner block names
+        // as `accountIdForPrincipal`. A client gates `Principal/get` on
+        // the TARGET account advertising this (bifrost's
+        // `require_capability`), so without it the owner-email lookup is
+        // refused locally and fails soft to no owner at all; the
+        // session-level block alone is not enough.
+        if acct.id == primary_id {
+            caps.insert(
+                "urn:ietf:params:jmap:principals".to_string(),
+                json!({
+                    "currentUserPrincipalId": crate::jmap_principals::principal_id_for(&primary_id),
+                }),
+            );
+        }
         // `isPersonal` is fixture-driven (`[[account]] is_personal`).
         // A foreign / shared mailbox staged with `is_personal = false`
         // advertises as non-personal here, which is how a JMAP client

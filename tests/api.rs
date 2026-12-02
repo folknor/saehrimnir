@@ -442,6 +442,19 @@ async fn session_advertises_an_owner_principal_on_every_account() {
         accounts["account-alice"]["accountCapabilities"]["urn:ietf:params:jmap:principals:owner"]["principalId"],
         "principal-account-alice"
     );
+    // The `Principal/get` target account must itself advertise the
+    // account-level principals capability, or a client refuses the call
+    // before sending it. Only the principals account carries it.
+    assert_eq!(
+        accounts["account-alice"]["accountCapabilities"]["urn:ietf:params:jmap:principals"]["currentUserPrincipalId"],
+        "principal-account-alice"
+    );
+    assert!(
+        accounts["account-team"]["accountCapabilities"]
+            .get("urn:ietf:params:jmap:principals")
+            .is_none(),
+        "{accounts:?}"
+    );
 }
 
 /// The whole point of the surface: a shared account's owner email,
