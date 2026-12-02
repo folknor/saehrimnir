@@ -71,6 +71,7 @@ foreign mailbox's owner email resolves; served by
 | Advertised JMAP limits not enforced | found while landing JMAP Identity (2026-12-02) | the session advertises `maxObjectsInGet` / `maxObjectsInSet` (500) but no `/get` or `/set` handler answers `requestTooLarge`, and no `/changes` handler honours `maxChanges` (always `hasMoreChanges: false`). Repo-wide, so not fixed per method | S-M |
 | Gmail `historyId` moves on non-mailbox changes | found while landing JMAP Identity (2026-12-02) | the per-account change log is also Gmail's history counter, so a Graph category write or a sending-identity change (JMAP `Identity/set`, Gmail `sendAs` PATCH) emits an empty `history.list` record. Real Gmail history covers mailbox changes only. bifrost tolerates empty records; a fix decouples Gmail history from non-mail transitions | M |
 | `Email/queryChanges` | `sync/changes.rs:298-308`, only for `CursorScope::Query` which JMAP inventory never registers | MISSING (catchall) - not driven in v0 | - |
+| `Email/get` custom `header:*` properties always null | not checked against bifrost; found while scoping `POST /test/email` (2026-12-02) | `serialize_email` (`src/jmap.rs`) emits `header:List-Unsubscribe:asText`, `header:List-Unsubscribe-Post:asText` and `header:Disposition-Notification-To:asText` as `null` unconditionally, even for a raw-bytes message (fixture `body_raw_bytes`, `Email/import`, `POST /test/email`) that carries those headers; any other requested `header:*` property is not served at all. IMAP `BODY[]` and Gmail `raw` surface the same headers, so the protocols disagree on one message. Fix: read the requested headers out of `raw_bytes` when present | S |
 | `Email/set` create response `threadId` / `size` | not checked against bifrost; found while scoping `/set` ids (2026-12-02) | `email_set`'s `created` entry reports `threadId` = the new email id (matches the stored `thread_id`, so consistent) but `size: 0` while the stored `Email.size` is the body length; `Email/import` reports the real size. A client trusting the create response sees a size `Email/get` contradicts | S |
 
 ### Driven-but-unused note (not gaps)
@@ -115,6 +116,11 @@ gated on our own advertisement - ENVELOPE breaks it regardless.
 ### P2
 `UID MOVE` (RFC 6851), `APPEND`, `IDLE`, `NOTIFY` - not on the default
 open/sync path; only flag if a fixture/flow drives them.
+
+Stale (2026-12-02): this row and "Intentional omissions" below still
+list `IDLE` (and `UID MOVE`) as unimplemented / `BAD` by design. `IDLE`
+is implemented (`src/imap.rs::cmd_idle`, see AGENTS.md "Push"), and so
+is `UID MOVE`. Both lines need rewording to what is actually missing.
 
 ### Intentional omissions confirmed safe
 Write paths beyond STORE/COPY/EXPUNGE, IDLE, NOTIFY return `BAD` by
@@ -298,6 +304,15 @@ return unfiltered for text queries -> `event_search` false positives);
 principal `calendar-user-address-set` + `schedule-outbox-URL`
 (best-effort, swallowed); RFC 6638 scheduling POST (intentional, never
 reached).
+
+Stale (2026-12-02): the line above calls the scheduling props
+best-effort and the outbox POST never reached, and TODO.md's CalDAV
+section lists "scheduling (iTIP / iMIP)" as out of scope. Both
+contradict AGENTS.md: bifrost now derives `event_rsvp` from
+`calendar-user-address-set` + `schedule-outbox-URL`, and the mock
+serves an RFC 6638 slice (outbox POST recorded, `[caldav] scheduling`
+switch). Reword both to the slice's actual boundary (no inbox, no
+schedule-response XML, no delivery).
 
 ### Confirmed safe
 PROPPATCH (never sent), ACLs, MKCALENDAR (we implement it; bifrost

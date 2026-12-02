@@ -241,7 +241,6 @@ async fn run_connection(
         selected: None,
         selected_epoch: None,
         selected_account: None,
-        selected_rights: None,
         account_id: primary_account_id,
         connection_id,
         push,
@@ -338,14 +337,6 @@ struct Conn {
     /// owner's messages while the connection stays authenticated as
     /// the borrowing account. Cleared alongside `selected`.
     selected_account: Option<String>,
-    /// RFC 4314 rights the authenticated account holds on the
-    /// currently selected mailbox, as reported by `MYRIGHTS`. Set by
-    /// SELECT/EXAMINE from the resolved mailbox, cleared alongside
-    /// `selected`. Personal mailboxes get [`OWNER_RIGHTS`]; a shared
-    /// folder gets whatever its `[[acl]]` grant confers, which is what
-    /// makes the write gate below fixture-driven rather than a blanket
-    /// "shared is read-only" rule.
-    selected_rights: Option<String>,
     /// Account this connection is scoped to. Default = primary;
     /// LOGIN and AUTHENTICATE parse the supplied credential and
     /// rebind to a matching declared account if the username (or
@@ -1002,23 +993,20 @@ impl Conn {
         self.selected_account.as_deref().unwrap_or(&self.account_id)
     }
 
-    /// True when the authenticated account holds every RFC 4314 right
-    /// in `needed` on the current selection. A personal selection has
-    /// no recorded rights string and is always permitted (the owner
-    /// holds [`OWNER_RIGHTS`] implicitly).
-    fn holds_rights(&self, needed: &str) -> bool {
-        match &self.selected_rights {
-            Some(held) => needed.chars().all(|c| held.contains(c)),
-            None => true,
-        }
-    }
-
     /// Reject a mutating command the current selection's rights do not
     /// cover. `needed` is the RFC 4314 right(s) the command requires
-    /// (`w` write flags, `i` insert, `t` delete-message, `e` expunge);
-    /// the held set comes from the fixture `[[acl]]` grant, so one
-    /// fixture can stage a read-only shared folder (`lr`) next to a
-    /// writable one (`lrswipkxte`) and the two behave differently.
+    /// (`w` write flags, `e` expunge); the held set comes from the
+    /// fixture `[[acl]]` grant, so one fixture can stage a read-only
+    /// shared folder (`lr`) next to a writable one (`lrswipkxte`) and
+    /// the two behave differently.
+    ///
+    /// Rights are read LIVE from the fixture, not from a snapshot taken
+    /// at SELECT: a change-script `acl_grant` / `acl_revoke` is visible
+    /// on an open connection for LIST / SELECT / MYRIGHTS, and the write
+    /// gate must agree with what MYRIGHTS would report now. A revoked
+    /// grant holds nothing. COPY / MOVE do not come through here: their
+    /// rights span two mailboxes and are checked under the mutation's
+    /// own write guard (`copy_move_target`).
     ///
     /// Returns `Ok(true)` when it wrote the rejection (caller returns
     /// immediately), `Ok(false)` when the command may proceed. A
@@ -1029,10 +1017,19 @@ impl Conn {
         cmd: &str,
         needed: &str,
     ) -> std::io::Result<bool> {
-        if self.selected_account.is_some() && !self.holds_rights(needed) {
+        if self.selected_account.is_none() {
+            return Ok(false);
+        }
+        let held = match self.selected.as_deref() {
+            Some(sel) => self
+                .fix_read()
+                .rights_for(sel, &self.account_id)
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        if !holds(&held, needed) {
             self.write_line(&format!(
-                "{tag} NO [NOPERM] {cmd} not permitted on this shared folder (requires {needed:?}, holds {:?})",
-                self.selected_rights.as_deref().unwrap_or("")
+                "{tag} NO [NOPERM] {cmd} not permitted on this shared folder (requires {needed:?}, holds {held:?})"
             ))
             .await?;
             return Ok(true);
@@ -1040,37 +1037,10 @@ impl Conn {
         Ok(false)
     }
 
-    /// Resolve a mailbox name - personal (`INBOX`, `Work/Reports`) or
-    /// shared (`#user/<owner>/<path>`) - to the owning account, the
-    /// fixture mailbox id, the canonical wire path, and the rights the
-    /// authenticated account holds on it. `None` when the name doesn't
-    /// resolve or the account has no access (no ACL grant on a shared
-    /// folder).
+    /// Resolve a mailbox name - personal or `#user/...` shared - for
+    /// the authenticated account. See [`resolve_mailbox_in`].
     fn resolve_mailbox(&self, name: &str) -> Option<ResolvedMailbox> {
-        let fix = self.fix_read();
-        if name.starts_with(SHARED_NAMESPACE_PREFIX) {
-            let shared = list_shared_mailboxes(&fix, &self.account_id);
-            let entry = shared
-                .into_iter()
-                .find(|s| s.path.eq_ignore_ascii_case(name))?;
-            Some(ResolvedMailbox {
-                account_id: entry.owner_account_id,
-                fixture_id: entry.fixture_id,
-                path: entry.path,
-                rights: entry.rights,
-            })
-        } else {
-            let entries = list_mailboxes(&fix, &self.account_id);
-            let entry = entries
-                .into_iter()
-                .find(|e| e.path.eq_ignore_ascii_case(name))?;
-            Some(ResolvedMailbox {
-                account_id: self.account_id.clone(),
-                fixture_id: entry.fixture_id,
-                path: entry.path,
-                rights: OWNER_RIGHTS.to_string(),
-            })
-        }
+        resolve_mailbox_in(&self.fix_read(), &self.account_id, name)
     }
 
     async fn cmd_status(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
@@ -1199,7 +1169,6 @@ impl Conn {
             self.selected = None;
             self.selected_epoch = None;
             self.selected_account = None;
-            self.selected_rights = None;
             // A path in the other-users namespace can name a real mailbox
             // whose ACL was withdrawn after the client discovered it. Keep
             // that distinct from an invented mailbox: bifrost maps NOPERM
@@ -1281,7 +1250,6 @@ impl Conn {
             self.selected = None;
             self.selected_epoch = None;
             self.selected_account = None;
-            self.selected_rights = None;
             return self
                 .write_line(&format!("{tag} NO SELECT unknown mailbox"))
                 .await;
@@ -1346,7 +1314,6 @@ impl Conn {
             uidvalidity,
             reset_epoch,
         });
-        self.selected_rights = Some(rights);
         // Remember the owning account only for a shared selection; a
         // personal selection leaves it None so `effective_account`
         // falls back to `account_id`.
@@ -1368,7 +1335,6 @@ impl Conn {
         self.selected = None;
         self.selected_epoch = None;
         self.selected_account = None;
-        self.selected_rights = None;
         self.state = State::Authenticated;
         self.write_line(&format!("{tag} OK CLOSE completed")).await
     }
@@ -2105,10 +2071,6 @@ impl Conn {
     /// COPYUID is omitted in v0 - ratatoskr's copy code accepts a
     /// bare OK.
     async fn cmd_uid_copy(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
-        // COPY inserts into the target mailbox: the `i` right.
-        if self.reject_shared_write(tag, "UID COPY", "i").await? {
-            return Ok(());
-        }
         if !matches!(self.state, State::Selected) {
             return self
                 .write_line(&format!("{tag} BAD UID COPY requires SELECT first"))
@@ -2148,20 +2110,23 @@ impl Conn {
         let outcome: Result<(), String> = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
             stale = self.selection_is_stale(&fix);
-            // Resolve target mailbox name against the fixture-side
-            // path projection (matches LIST output, case-insensitive
-            // for INBOX as elsewhere).
-            let target_id = list_mailboxes(&fix, &self.account_id)
-                .iter()
-                .find(|e| e.path.eq_ignore_ascii_case(&target_name))
-                .map(|e| e.fixture_id.clone());
-            match target_id {
+            let target = if stale {
+                Ok(String::new())
+            } else {
+                copy_move_target(
+                    &fix,
+                    &self.account_id,
+                    &selected_id,
+                    &acct,
+                    &target_name,
+                    "UID COPY",
+                    false,
+                )
+            };
+            match target {
                 _ if stale => Ok(()),
-                None => Err(format!("NO [TRYCREATE] unknown mailbox {target_name:?}")),
-                Some(target_id) if !owned_by(&fix, &target_id, &acct) => {
-                    Err(cross_account_refusal("UID COPY"))
-                }
-                Some(target_id) => {
+                Err(tail) => Err(tail),
+                Ok(target_id) => {
                     let matched = matched_messages(&fix, &acct, &selected_id, &set);
                     let _ = fix.mutate(|f| {
                         let mut diff = crate::fixture::MutationDiff::default();
@@ -2214,10 +2179,6 @@ impl Conn {
     /// MOVE nor UIDPLUS before this, so an IMAP move could not land at
     /// all. Returns `NO [TRYCREATE]` when the target does not resolve.
     async fn cmd_uid_move(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
-        // MOVE is COPY + delete: insert plus delete-message.
-        if self.reject_shared_write(tag, "UID MOVE", "it").await? {
-            return Ok(());
-        }
         if !matches!(self.state, State::Selected) {
             return self
                 .write_line(&format!("{tag} BAD UID MOVE requires SELECT first"))
@@ -2267,20 +2228,26 @@ impl Conn {
         let resolved: Result<(), String> = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
             stale = self.selection_is_stale(&fix);
-            let target_id = list_mailboxes(&fix, &self.account_id)
-                .iter()
-                .find(|e| e.path.eq_ignore_ascii_case(&target_name))
-                .map(|e| e.fixture_id.clone());
-            match target_id {
+            let target = if stale {
+                Ok(String::new())
+            } else {
+                copy_move_target(
+                    &fix,
+                    &self.account_id,
+                    &selected_id,
+                    &acct,
+                    &target_name,
+                    "UID MOVE",
+                    true,
+                )
+            };
+            match target {
                 _ if stale => Ok(()),
-                None => Err(format!("NO [TRYCREATE] unknown mailbox {target_name:?}")),
+                Err(tail) => Err(tail),
                 // Moving into the already-selected mailbox changes no
                 // slots; accept it as a no-op rather than erroring.
-                Some(target_id) if target_id == selected_id => Ok(()),
-                Some(target_id) if !owned_by(&fix, &target_id, &acct) => {
-                    Err(cross_account_refusal("UID MOVE"))
-                }
-                Some(target_id) => {
+                Ok(target_id) if target_id == selected_id => Ok(()),
+                Ok(target_id) => {
                     dst_uidvalidity = fix.imap_uidvalidity(&target_id);
                     // `(seq, uid, id)` from the shared live view, already
                     // ascending by uid, so the COPYUID source / dest
@@ -2603,7 +2570,16 @@ fn shared_mailbox_path_exists(fixture: &Fixture, viewer: &str, path: &str) -> bo
         if account.id == viewer {
             return false;
         }
-        let Some(owner_path) = rest.strip_prefix(&format!("{}/", account.name)) else {
+        // Owner segment matched ASCII-case-insensitively, as the
+        // accessible-path lookup in `resolve_mailbox_in` matches the
+        // whole path: a case variant that resolved before a revoke must
+        // still read as a known mailbox after it.
+        let owner = format!("{}/", account.name);
+        let Some(owner_path) = rest
+            .get(..owner.len())
+            .filter(|head| head.eq_ignore_ascii_case(&owner))
+            .map(|_| &rest[owner.len()..])
+        else {
             return false;
         };
         list_mailboxes(fixture, &account.id)
@@ -2726,24 +2702,116 @@ fn mailbox_messages<'a>(
         .collect()
 }
 
-/// Whether `mailbox_id` belongs to `account_id`.
-fn owned_by(fixture: &Fixture, mailbox_id: &str, account_id: &str) -> bool {
-    fixture
-        .mailboxes
-        .iter()
-        .any(|m| m.id == mailbox_id && m.account_id == account_id)
+/// Whether `held` carries every RFC 4314 right letter in `needed`.
+fn holds(held: &str, needed: &str) -> bool {
+    needed.chars().all(|c| held.contains(c))
+}
+
+/// Resolve a mailbox name - personal (`INBOX`, `Work/Reports`) or
+/// shared (`#user/<owner>/<path>`) - for `viewer` to the owning
+/// account, the fixture mailbox id, the canonical wire path, and the
+/// rights `viewer` holds on it. `None` when the name doesn't resolve or
+/// the viewer has no access (no ACL grant on a shared folder); callers
+/// that must tell those two apart ask [`shared_mailbox_path_exists`].
+/// A free function over `&Fixture` so COPY / MOVE can resolve inside
+/// the write guard their mutation runs under.
+fn resolve_mailbox_in(fix: &Fixture, viewer: &str, name: &str) -> Option<ResolvedMailbox> {
+    if name.starts_with(SHARED_NAMESPACE_PREFIX) {
+        let entry = list_shared_mailboxes(fix, viewer)
+            .into_iter()
+            .find(|s| s.path.eq_ignore_ascii_case(name))?;
+        Some(ResolvedMailbox {
+            account_id: entry.owner_account_id,
+            fixture_id: entry.fixture_id,
+            path: entry.path,
+            rights: entry.rights,
+        })
+    } else {
+        let entry = list_mailboxes(fix, viewer)
+            .into_iter()
+            .find(|e| e.path.eq_ignore_ascii_case(name))?;
+        Some(ResolvedMailbox {
+            account_id: viewer.to_string(),
+            fixture_id: entry.fixture_id,
+            path: entry.path,
+            rights: OWNER_RIGHTS.to_string(),
+        })
+    }
+}
+
+/// Resolve and authorise a `UID COPY` / `UID MOVE` target, under the
+/// caller's write guard, returning the target's fixture id or the whole
+/// tagged-response tail to refuse with. The checks, in order:
+///
+/// 1. The name resolves in the viewer's personal namespace or its
+///    other-users (`#user/<owner>/...`) namespace. A shared path naming
+///    a real mailbox whose grant is gone is `NOPERM` (as on SELECT); an
+///    unknown name is `TRYCREATE`.
+/// 2. Source rights, read live (`Fixture::rights_for`, never the
+///    SELECT-time view): MOVE needs `t` + `e` on the source (RFC 6851
+///    section 4.2: the union of the STORE `\Deleted`, COPY and EXPUNGE
+///    rights), COPY needs nothing beyond the selection. A source grant
+///    revoked mid-session holds nothing.
+/// 3. Destination rights: `i` (RFC 4314 section 4 puts COPY's insert
+///    right on the destination, not the source).
+/// 4. Owner: a target owned by another account than the selection's
+///    owner is refused (`cross_account_refusal`). Same owner - a
+///    personal-to-personal copy, or `#user/bob/A` to `#user/bob/B` -
+///    is a plain in-account membership add.
+///
+/// MOVE into the selected mailbox itself is a no-op the caller accepts;
+/// RFC 6851 section 3.3 allows it whenever COPY there would be, so it
+/// needs `i` on the target but not the source's `t` / `e`.
+fn copy_move_target(
+    fix: &Fixture,
+    viewer: &str,
+    selected_id: &str,
+    selection_owner: &str,
+    target_name: &str,
+    verb: &str,
+    is_move: bool,
+) -> Result<String, String> {
+    let Some(target) = resolve_mailbox_in(fix, viewer, target_name) else {
+        if shared_mailbox_path_exists(fix, viewer, target_name) {
+            return Err(format!(
+                "NO [NOPERM] {verb} target {target_name:?} access revoked"
+            ));
+        }
+        return Err(format!("NO [TRYCREATE] unknown mailbox {target_name:?}"));
+    };
+    let source_needed = if is_move && target.fixture_id != selected_id {
+        "te"
+    } else {
+        ""
+    };
+    let source_held = fix.rights_for(selected_id, viewer).unwrap_or_default();
+    if !holds(&source_held, source_needed) {
+        return Err(format!(
+            "NO [NOPERM] {verb} not permitted on the source folder (requires {source_needed:?}, holds {source_held:?})"
+        ));
+    }
+    if !holds(&target.rights, "i") {
+        return Err(format!(
+            "NO [NOPERM] {verb} not permitted on the target folder (requires \"i\", holds {:?})",
+            target.rights
+        ));
+    }
+    if target.account_id != selection_owner {
+        return Err(cross_account_refusal(verb));
+    }
+    Ok(target.fixture_id)
 }
 
 /// Tagged-response tail refusing a COPY / MOVE whose source selection
-/// and target belong to different accounts - in practice a shared
+/// and target belong to different accounts - a shared
 /// `#user/<owner>/...` selection copied into the borrower's own
-/// mailbox. Real IMAP would create a new message owned by the target
+/// mailbox, or a personal selection copied into someone else's shared
+/// folder. Real IMAP would create a new message owned by the target
 /// account; this mock's `Email` belongs to exactly one account (the
-/// loader rejects one straddling two), and adding the borrower's
-/// mailbox to the owner's email would build exactly that, so the
-/// operation is refused with RFC 5530 `CANNOT` instead of corrupting
-/// the fixture. The rights gate runs first, so `NOPERM` keeps
-/// precedence.
+/// loader rejects one straddling two), and adding the other account's
+/// mailbox to the email would build exactly that, so the operation is
+/// refused with RFC 5530 `CANNOT` instead of corrupting the fixture.
+/// The rights checks run first, so `NOPERM` keeps precedence.
 fn cross_account_refusal(verb: &str) -> String {
     format!(
         "NO [CANNOT] {verb} across accounts is not modelled (source and target have different owners)"

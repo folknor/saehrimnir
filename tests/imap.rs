@@ -1719,6 +1719,94 @@ async fn shared_selection_copy_into_own_mailbox_is_refused() {
     );
 }
 
+/// COPY's `i` right is judged on the DESTINATION (RFC 4314 section 4),
+/// so a read-only (`lr`) shared source copies into a same-owner
+/// insert-only (`lri`) shared target, addressed by its `#user/` name.
+#[tokio::test]
+async fn shared_copy_from_read_only_source_into_same_owner_target() {
+    let script = b"\
+        a1 LOGIN \"alice\" \"pw\"\r\n\
+        a2 SELECT \"#user/bob@example.com/INBOX\"\r\n\
+        a3 UID COPY 1 \"#user/bob@example.com/Archive\"\r\n\
+        a4 UID COPY 1 \"#user/BOB@EXAMPLE.COM/Projects\"\r\n\
+        a5 UID FETCH 1 (UID)\r\n\
+        a6 SELECT \"#user/bob@example.com/Archive\"\r\n\
+        a7 UID FETCH 1:* (UID)\r\n\
+        a8 LOGOUT\r\n";
+    let out = run_with_fixture_path("fixtures/imap-shared-copy.toml", script).await;
+    assert!(out.contains("a3 OK UID COPY completed"), "{out}");
+    assert!(
+        out.contains("a4 OK UID COPY completed"),
+        "case-insensitive name: {out}"
+    );
+    assert!(out.contains("a5 OK"), "{out}");
+    let archive = out.split("a5 OK").nth(1).unwrap();
+    assert!(
+        archive.contains("* 1 EXISTS\r\n"),
+        "copied into archive: {archive}"
+    );
+    assert!(archive.contains("* 1 FETCH (UID 1)\r\n"), "{archive}");
+}
+
+/// MOVE needs `t` + `e` on the source and `i` on the target (RFC 6851
+/// section 4.2). Each refusal names the side that is short.
+#[tokio::test]
+async fn shared_move_checks_source_and_target_rights() {
+    let script = b"\
+        a1 LOGIN \"alice\" \"pw\"\r\n\
+        a2 SELECT \"#user/bob@example.com/INBOX\"\r\n\
+        a3 UID MOVE 1 \"#user/bob@example.com/Archive\"\r\n\
+        a4 SELECT \"#user/bob@example.com/Projects\"\r\n\
+        a5 UID MOVE 1 \"#user/bob@example.com/INBOX\"\r\n\
+        a6 UID COPY 1 \"#user/bob@example.com/INBOX\"\r\n\
+        a7 UID MOVE 1 \"#user/bob@example.com/Archive\"\r\n\
+        a8 SELECT \"#user/bob@example.com/Archive\"\r\n\
+        a9 UID MOVE 1 \"#user/bob@example.com/Archive\"\r\n\
+        b1 LOGOUT\r\n";
+    let out = run_with_fixture_path("fixtures/imap-shared-copy.toml", script).await;
+    assert!(
+        out.contains("a3 NO [NOPERM] UID MOVE not permitted on the source folder (requires \"te\", holds \"lr\")"),
+        "{out}"
+    );
+    assert!(
+        out.contains("a5 NO [NOPERM] UID MOVE not permitted on the target folder (requires \"i\", holds \"lr\")"),
+        "{out}"
+    );
+    assert!(
+        out.contains("a6 NO [NOPERM] UID COPY not permitted on the target folder"),
+        "{out}"
+    );
+    assert!(out.contains("* 1 EXPUNGE\r\n"), "{out}");
+    assert!(
+        out.contains("a7 OK [COPYUID 1 1 1] UID MOVE completed"),
+        "{out}"
+    );
+    // MOVE into the selection itself is COPY-shaped: `i` on the target
+    // suffices, the source's missing `t` / `e` does not refuse it.
+    assert!(out.contains("a9 OK UID MOVE completed"), "{out}");
+}
+
+/// Target resolution distinguishes a real mailbox the viewer holds no
+/// grant on (NOPERM, as SELECT does) from an unknown name (TRYCREATE),
+/// and a target of a different owner than the selection stays CANNOT.
+#[tokio::test]
+async fn shared_copy_target_resolution_outcomes() {
+    let script = b"\
+        a1 LOGIN \"alice\" \"pw\"\r\n\
+        a2 SELECT \"#user/bob@example.com/Projects\"\r\n\
+        a3 UID COPY 1 \"#user/bob@example.com/Hidden\"\r\n\
+        a4 UID COPY 1 \"#user/bob@example.com/Nope\"\r\n\
+        a5 SELECT INBOX\r\n\
+        a6 UID COPY 1 \"#user/bob@example.com/Projects\"\r\n\
+        a7 UID MOVE 1 \"#user/bob@example.com/Projects\"\r\n\
+        a8 LOGOUT\r\n";
+    let out = run_with_fixture_path("fixtures/imap-shared-copy.toml", script).await;
+    assert!(out.contains("a3 NO [NOPERM] UID COPY target"), "{out}");
+    assert!(out.contains("a4 NO [TRYCREATE]"), "{out}");
+    assert!(out.contains("a6 NO [CANNOT] UID COPY"), "{out}");
+    assert!(out.contains("a7 NO [CANNOT] UID MOVE"), "{out}");
+}
+
 /// bifrost guards every STORE with the MODSEQ its CONDSTORE inventory
 /// cached: `UID STORE <uid> (UNCHANGEDSINCE <modseq>) <op> (<flags>)`.
 /// The draft discard is that STORE of `\Deleted` followed by

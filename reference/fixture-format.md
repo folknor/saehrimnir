@@ -703,9 +703,11 @@ Validation:
 
 Drives IMAP `NAMESPACE` / `LIST "" "#user/*"` / `MYRIGHTS` /
 `GETACL` and shared-folder `SELECT` + read. The granted `rights` also
-gate writes on the shared selection: `UID STORE` needs `w`, `UID
-COPY` needs `i`, `UID MOVE` needs `i` + `t`, `UID EXPUNGE` needs `e`,
-and a `SELECT` with no write-shaped right completes `OK [READ-ONLY]`.
+gate writes: `UID STORE` needs `w` and `UID EXPUNGE` needs `e` on the
+shared selection, `UID COPY` needs `i` on the target, `UID MOVE` needs
+`t` + `e` on the source and `i` on the target (`#user/...` targets
+resolve too; `fixtures/imap-shared-copy.toml` stages the splits), and
+a `SELECT` with no write-shaped right completes `OK [READ-ONLY]`.
 So `rights = "lr"` is a read-only shared folder and
 `rights = "lrswipkxte"` is a writable one; `fixtures/shared-rights.toml`
 stages both in one fixture. The Lua loader exposes the same shape via

@@ -479,7 +479,8 @@ delta on the same fixture.
   matched email's `mailbox_ids[]`. The source mailbox keeps the
   email and its UID; the copy appears in the target with that
   mailbox's local sequence numbering. Unknown target -> `NO
-  [TRYCREATE]`. COPYUID is omitted in v0.
+  [TRYCREATE]`; shared (`#user/...`) targets and the rights checks
+  are under "Shared folders". COPYUID is omitted in v0.
 - `UID MOVE` into a mailbox the message already belongs to keeps the
   UID it holds there (and `COPYUID` names it) rather than minting a
   second slot, so an email is never two messages of one mailbox.
@@ -546,25 +547,42 @@ rights = "lr"                  # RFC 4314 rights; default "lr"
   authenticated as the borrowing account (per-selection account
   override). A shared folder the account holds no grant on returns
   `NO SELECT unknown mailbox`.
-- Writes on a shared selection are gated on the granted rights, not
-  blanket-refused. Each mutating command names the RFC 4314 right it
-  needs - `UID STORE` -> `w`, `UID COPY` -> `i`, `UID MOVE` -> `i`+`t`,
-  `UID EXPUNGE` -> `e` - and a selection whose grant lacks it gets
-  `NO [NOPERM] <cmd> not permitted on this shared folder (requires
-  "w", holds "lr")`. A grant of `lrswipkxte` therefore accepts the
-  same writes a personal mailbox does. Personal selections are never
-  gated (the owner holds `lrswipkxtea` implicitly).
-- `UID COPY` / `UID MOVE` from a shared selection into a mailbox of a
-  different account (in practice the borrower's own, since target
-  names resolve in the authenticated account's personal namespace)
-  are refused with `NO [CANNOT] ... across accounts is not modelled`
-  after the rights gate passes, and nothing changes. A real server
-  would create a new message owned by the target account; the
-  fixture's `Email` belongs to exactly one account, and adding the
-  borrower's mailbox to the owner's email would build the straddling
-  email the loader rejects. A `#user/...` target name does not
-  resolve (`NO [TRYCREATE]`), and the `i` right is checked on the
-  source selection rather than on the destination RFC 4314 names.
+- Writes are gated on the granted rights, not blanket-refused, and the
+  rights are read live from the fixture at command time (the same view
+  `MYRIGHTS` reports), so a mid-session `acl_revoke` or `acl_grant`
+  moves the gate without a reselect. `UID STORE` needs `w` and
+  `UID EXPUNGE` needs `e` on the shared selection; a selection whose
+  grant lacks it gets `NO [NOPERM] <cmd> not permitted on this shared
+  folder (requires "w", holds "lr")`. A grant of `lrswipkxte` therefore
+  accepts the same writes a personal mailbox does. Personal selections
+  are never gated (the owner holds `lrswipkxtea` implicitly).
+- `UID COPY` / `UID MOVE` resolve the target in both namespaces, so
+  `#user/<owner>/<path>` names a target as well as a personal path
+  does, and check rights on BOTH sides, in this order:
+  1. Unknown target -> `NO [TRYCREATE]`; a `#user/...` path naming a
+     real mailbox the account holds no grant on -> `NO [NOPERM] <cmd>
+     target ... access revoked` (the SELECT distinction).
+  2. Source: `UID MOVE` needs `t` + `e` (RFC 6851 4.2, the union of
+     the STORE `\Deleted`, COPY and EXPUNGE rights) -> else
+     `NO [NOPERM] <cmd> not permitted on the source folder ...`.
+     `UID COPY` needs nothing beyond the selection, so a read-only
+     (`lr`) source copies.
+  3. Target: `i` (RFC 4314 4 puts COPY's insert right on the
+     destination) -> else `NO [NOPERM] <cmd> not permitted on the
+     target folder ...`.
+  4. Owner: a target owned by a different account than the
+     selection's owner (a shared selection into the borrower's own
+     mailbox, or a personal selection into someone's shared folder) is
+     refused with `NO [CANNOT] ... across accounts is not modelled`,
+     and nothing changes. A real server would create a new message
+     owned by the target account; the fixture's `Email` belongs to
+     exactly one account, and adding the other account's mailbox to
+     the email would build the straddling email the loader rejects.
+     Same owner (`#user/bob/INBOX` -> `#user/bob/Archive`) is a plain
+     in-account membership add.
+  `UID MOVE` into the selected mailbox itself is an accepted no-op
+  that needs only `i` on it (RFC 6851 3.3: allowed whenever COPY there
+  is). `fixtures/imap-shared-copy.toml` stages each rights split.
 - `SELECT` on a shared folder with no write-shaped right (none of
   `i` / `w` / `s` / `e` / `t`) completes `OK [READ-ONLY]`, so a client
   learns the folder is read-only without a separate `MYRIGHTS` round

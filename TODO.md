@@ -102,19 +102,33 @@ reconciliation, and coverage of the previously-untested `batchModify`
 
 Defects surfaced while landing earlier slices, none in their scope:
 
-- **IMAP COPY / MOVE cannot target a shared mailbox.** Target names
-  resolve only in the authenticated account's personal namespace, so
-  a `#user/<owner>/...` destination (e.g. archiving a message inside
-  a shared folder to the owner's Archive) replies `NO [TRYCREATE]`.
-  Resolving it means classifying the target by owner: same owner as
-  the selection is a plain in-account copy; a different owner stays
-  `NO [CANNOT]` until COPY can mint a target-owned email.
-- **IMAP COPY / MOVE check `i` on the source, not the destination.**
-  RFC 4314 puts COPY's `i` right on the destination mailbox, and
-  RFC 6851 makes MOVE need the union of the STORE, COPY and EXPUNGE
-  rights. The gate checks the selected source, so a read-only shared
-  source over-refuses with `NOPERM`. Over-refusal only, no
-  mis-write; fix together with the item above.
+- **IMAP cross-owner COPY / MOVE is `NO [CANNOT]`.** A target owned by
+  another account than the selection's owner is refused because a
+  fixture `Email` belongs to one account; serving it needs COPY to
+  mint a new target-owned email (fresh id, copied bytes and keywords).
+- **IMAP writes ignore EXAMINE.** The connection records no selection
+  mode, so `UID STORE` / `UID EXPUNGE` / `UID MOVE` after `EXAMINE`
+  mutate the examined mailbox; RFC 3501 6.3.2 makes it read-only. The
+  fix is one selection-mode gate for every write, not a MOVE special
+  case.
+- **IMAP SELECT does not require `r`.** Any live grant makes a shared
+  mailbox selectable, so a grant of e.g. `lte` opens it and a MOVE out
+  passes the source `t` + `e` check without the read right RFC 4314
+  requires for SELECT.
+- **IMAP STORE / EXPUNGE rights are checked under a read guard, not the
+  mutation's write guard.** A revoke landing between the check and the
+  mutation is not seen (COPY / MOVE check under their write guard).
+  A mid-session rights change also does not update the
+  `FLAGS` / `PERMANENTFLAGS` / `READ-ONLY` the SELECT reported (RFC
+  4314 5.1.1 asks for that when rights are checked per command).
+- **IMAP STATUS cannot name a `#user/` mailbox.** It resolves only the
+  personal namespace (`NO STATUS unknown mailbox`); `resolve_mailbox_in`
+  is the resolver it should share with SELECT / COPY / MOVE.
+- **Duplicate account names collide in the `#user/` namespace.** The
+  loader rejects duplicate account ids, not names; two owners with one
+  name sharing same-path mailboxes yield one `#user/<name>/<path>`, and
+  the resolver silently picks the first. Reject case-insensitive
+  duplicate names at load, or pick a unique owner segment.
 
 ## From the 2026-05-10 multi-agent review (today's slice)
 

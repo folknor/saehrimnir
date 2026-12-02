@@ -569,6 +569,12 @@ there.
   `isPersonal` projection. Drives the rights tests in
   `tests/imap.rs` / `tests/ews.rs` and the non-personal session
   test in `tests/api.rs`.
+- `fixtures/imap-shared-copy.toml` - IMAP `UID COPY` / `UID MOVE`
+  across the other-users namespace: one owner sharing a read-only
+  (`lr`), a writable (`lrswipkxte`) and an insert-only (`lri`)
+  mailbox plus an ungranted one, so each source / target rights check
+  and the TRYCREATE / NOPERM / CANNOT outcomes can be driven alone.
+  Drives the shared COPY / MOVE tests in `tests/imap.rs`.
 - `fixtures/imap-acl-lifecycle.toml` - shared-folder ACL lifecycle:
   two accounts, one grant at load, and a change script that grants a
   second mailbox mid-run (post-attach ACL addition) then revokes the
@@ -887,12 +893,16 @@ connection's `selected_account`, and every selected-mailbox read
 messages while the connection stays authenticated as the
 borrowing account. A shared folder the account holds no grant on
 `NO`s on SELECT/MYRIGHTS/GETACL. Writes on a shared selection are
-gated on the *granted rights*, not blanket-refused: the connection
-records the selection's rights (`selected_rights`) and each
-mutating command names the RFC 4314 right it needs (`UID STORE` ->
-`w`, `UID COPY` -> `i`, `UID MOVE` -> `i`+`t`, `UID EXPUNGE` ->
-`e`), returning `NO [NOPERM] ... (requires "w", holds "lr")` when
-it is missing. A `SELECT` with no write-shaped right
+gated on the *granted rights*, not blanket-refused, read live from the
+fixture per command (`Fixture::rights_for`, so a mid-session revoke
+moves the gate): `UID STORE` needs `w` and `UID EXPUNGE` `e` on the
+selection, returning `NO [NOPERM] ... (requires "w", holds "lr")`
+when it is missing. `UID COPY` / `UID MOVE` resolve personal and
+`#user/` targets alike and check both sides under their write guard
+(`copy_move_target`): COPY needs `i` on the target, MOVE `t` + `e` on
+the source plus `i` on the target; a same-owner shared target is a
+plain membership add, a different-owner one is `NO [CANNOT]`
+(`fixtures/imap-shared-copy.toml`). A `SELECT` with no write-shaped right
 (none of `iwset`) completes `OK [READ-ONLY]` while still naming the
 verb the client issued. So `rights = "lr"` is a read-only shared
 folder and `rights = "lrswipkxte"` a writable one.

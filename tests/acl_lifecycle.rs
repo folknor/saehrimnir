@@ -236,6 +236,21 @@ async fn acl_grant_and_revoke_are_observable_on_a_live_imap_connection() {
         "the surviving grant must stay listed: {out}"
     );
 
+    // COPY / MOVE resolve their target against the live grants too: the
+    // still-selected Projects folder can no longer name the revoked INBOX
+    // as a target, and the refusal is NOPERM for the same reason SELECT's
+    // is.
+    let out = exchange(
+        &mut client,
+        &format!("b1 UID COPY 1 \"{BOB_INBOX}\"\r\n"),
+        "b1 ",
+    )
+    .await;
+    assert!(
+        out.contains("b1 NO [NOPERM] UID COPY target"),
+        "revoked target must be refused with NOPERM: {out}"
+    );
+
     let out = exchange(
         &mut client,
         &format!("a7 SELECT \"{BOB_INBOX}\"\r\n"),
