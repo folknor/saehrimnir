@@ -358,7 +358,11 @@ there.
   (RFC 8621 §4.1.3, `header:{name}[:as{Form}][:all]`): validates the
   ones `properties` names (form permitted per header, §4.1.2) and
   serves them from the assembled message's header block, the bytes
-  IMAP `BODY[HEADER]` serves. None is emitted unrequested.
+  IMAP `BODY[HEADER]` serves. None is emitted unrequested. Also the
+  inverse for `Email/set` create (`encode_create`: a `header:*` value
+  encoded back to field text by its form) and the block readers
+  `sender` / `field_addresses` behind `Email/get` `sender` and the
+  submission From check.
 - `src/jmap_identity.rs` - JMAP Identity surface (RFC 8621 §6):
   `Identity/get` / `Identity/changes` / `Identity/set` (update only)
   over the fixture's `[[send_as]]` sending identities, scoped to the
@@ -734,7 +738,11 @@ are per-item `forbidden` (`mayDelete: false`); a real update advances the accoun
 `identity_updated`, which `Identity/changes` walks. `EmailSubmission/set`
 refuses a present `identityId` the account does not hold
 (`invalidProperties`, before any onSuccess action) and accepts an
-omitted one, which bifrost's raw-MIME send sends. See `reference/ratatoskr-jmap-surface.md`
+omitted one, which bifrost's raw-MIME send sends. With one present,
+the message From (read from the assembled header block) must be an
+address the identity covers (`forbiddenFrom`) and so must an explicit
+envelope MAIL FROM (`forbiddenMailFrom`); a wildcard `*@domain`
+identity covers its whole domain. See `reference/ratatoskr-jmap-surface.md`
 § "Identities".
 Any `Email/set` create or update whose result would be an EMPTY
 `mailboxIds` is refused with a per-item `invalidProperties` `SetError`
@@ -747,15 +755,31 @@ never end up empty" before touching either path.
 (`{ id, emailIds }`, emailIds sorted by `receivedAt` ascending,
 account-scoped); bifrost's JMAP `Account::open` probes it during
 discovery, so without it the account fails to open with
-`Wire(Jmap(UnknownMethod))`. `Thread/changes` projects the
-per-account email delta onto threads (threads of created emails ->
-`created`, of updated emails -> `updated`, deduped; `destroyed`
-always empty since a gone email's `thread_id` is unrecoverable -
-bifrost re-fetches via `Thread/get` and reconciles). Current bifrost
+`Wire(Jmap(UnknownMethod))`. `Thread/changes` projects each touched
+email's JMAP visibility at both ends of the window onto its thread
+(visible membership appeared -> `created`, emptied -> `destroyed`,
+changed while it persisted -> `updated`; a member's keyword change
+reports nothing, a Thread being only its `emailIds`). Current bifrost
 defines the `Thread/changes` method type but never issues it (its
 delta cycle walks `Email/changes` / `Mailbox/changes` and drops
 Thread push state for want of a thread cursor), so this handler is
 RFC surface kept for completeness, not a consumer-driven path.
+A message carrying IMAP `\Deleted` (fixture keyword `$deleted`) is
+invisible to JMAP (RFC 8621 §4.1.1, a MUST): every JMAP read and id
+lookup goes through `Fixture::jmap_emails_for`, mailbox counts leave
+it out, and `Email/changes` reports it by visibility at both ends of
+the window - `record_transition` records each touched email's
+before / after visibility (`JmapVisibility`, against the
+`Fixture::jmap_visible` ledger) - so gaining `\Deleted` is a destroy
+and losing it a create. A JMAP write may not set `$deleted`. See
+`reference/ratatoskr-jmap-surface.md` § "IMAP `\Deleted` is
+invisible to JMAP".
+`Email/set` create stores or refuses every property it names (never
+drops one): `sentAt`, `inReplyTo`, `references`, `sender` and
+`header:*` properties included, the last two kept as ordered extra
+header fields (`Email::extra_headers`) rendered after the canonical
+block, so every header surface carries them. See
+`reference/ratatoskr-jmap-surface.md` § "`Email/set` create".
 
 JMAP principals: `Principal/get` only (RFC 9670), in
 `src/jmap_principals.rs`. Serves exactly one consumer flow - the

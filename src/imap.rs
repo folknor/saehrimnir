@@ -4230,6 +4230,14 @@ fn render_rfc822_headers(email: &Email) -> String {
     if !email.references.is_empty() {
         push_header(&mut out, "References", &email.references.join(" "));
     }
+    // Raw values carry their own leading whitespace and folds (RFC 8621
+    // section 4.1.2.1), so they follow the colon with nothing added.
+    for (name, raw) in &email.extra_headers {
+        out.push_str(name);
+        out.push(':');
+        out.push_str(raw);
+        out.push_str("\r\n");
+    }
     push_header(&mut out, "MIME-Version", "1.0");
     if email.attachments.is_empty() {
         push_header(&mut out, "Content-Type", "text/plain; charset=utf-8");
@@ -4509,6 +4517,21 @@ fn push_header(out: &mut String, name: &str, value: &str) {
 
 fn format_address(a: &Address) -> String {
     match &a.name {
+        // A display name holding an RFC 5322 special (a comma above all)
+        // is a quoted-string, or a parser reads `Doe, Jane <j@x>` as two
+        // addresses. A plain phrase stays bare, as fixtures have always
+        // rendered.
+        Some(name)
+            if name.contains([
+                '(', ')', '<', '>', '[', ']', ':', ';', '@', '\\', ',', '.', '"',
+            ]) =>
+        {
+            format!(
+                "\"{}\" <{}>",
+                name.replace('\\', "\\\\").replace('"', "\\\""),
+                a.email
+            )
+        }
         Some(name) => format!("{name} <{}>", a.email),
         None => format!("<{}>", a.email),
     }
@@ -4642,6 +4665,7 @@ mod tests {
             synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_label_colors: std::collections::BTreeMap::new(),
+            jmap_visible: std::collections::BTreeMap::new(),
         })
     }
 
@@ -4670,6 +4694,7 @@ mod tests {
             body: Body::Text("x".into()),
             attachments: vec![],
             raw_bytes: None,
+            extra_headers: Vec::new(),
             reaction_type: None,
             reaction_count: None,
         };
@@ -4754,6 +4779,7 @@ mod tests {
             synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_label_colors: std::collections::BTreeMap::new(),
+            jmap_visible: std::collections::BTreeMap::new(),
         };
         // Test fixture - rebuild as if loaded.
         fix.rebuild_uid_history();
@@ -5558,6 +5584,7 @@ mod tests {
             body: Body::Text("hi\nthere".into()),
             attachments: vec![],
             raw_bytes: None,
+            extra_headers: Vec::new(),
             reaction_type: None,
             reaction_count: None,
         };

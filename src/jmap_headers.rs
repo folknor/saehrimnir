@@ -165,6 +165,239 @@ pub(crate) fn requested(args: &Value) -> Result<Vec<HeaderProperty>, Value> {
     Ok(out)
 }
 
+/// Header fields an `Email/set` create may not name as a `header:*`
+/// property. The first group has a convenience property the mock stores
+/// in a structured slot (`sender` included: it is kept as a field but
+/// spelled through its convenience property), so accepting the header
+/// form as well would give one header two stores that could disagree;
+/// the convenience property is the supported spelling. `MIME-Version` is
+/// emitted by the message assembler. `Content-*` is refused by RFC 8621
+/// section 4.6 on the top-level Email.
+const CREATE_REFUSED: &[&str] = &[
+    "From",
+    "Sender",
+    "To",
+    "Cc",
+    "Bcc",
+    "Reply-To",
+    "Subject",
+    "Date",
+    "Message-ID",
+    "In-Reply-To",
+    "References",
+    "MIME-Version",
+];
+
+/// One `header:*` property of an `Email/set` create, encoded into the
+/// field instances it stands for: `(name, raw value)`, the raw value
+/// carrying its leading whitespace. `None` when `prop` is not a header
+/// property. An error is the description of an `invalidProperties`
+/// naming `prop`.
+///
+/// Without `:all` the value is one instance (or none, for `null`); with
+/// it, an array of instances. Each form encodes its JMAP value back to
+/// header text (RFC 8621 section 4.1.2), so reading the property back
+/// in the same form returns the value written.
+pub(crate) fn encode_create(
+    prop: &str,
+    value: &Value,
+) -> Option<Result<(String, Vec<String>), String>> {
+    let parsed = match parse_property(prop)? {
+        Ok(p) => p,
+        Err(err) => {
+            let why = err["description"].as_str().unwrap_or("invalid").to_string();
+            return Some(Err(why));
+        }
+    };
+    if parsed.name.len() >= 8 && parsed.name[..8].eq_ignore_ascii_case("Content-") {
+        return Some(Err(format!(
+            "{prop}: Content-* header fields belong on body parts, not the Email (RFC 8621 section 4.6)"
+        )));
+    }
+    if let Some(refused) = CREATE_REFUSED
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case(&parsed.name))
+    {
+        return Some(Err(if *refused == "MIME-Version" {
+            format!("{prop}: MIME-Version is set by the server")
+        } else {
+            format!(
+                "{prop}: the mock stores {refused} through its convenience property; set that instead"
+            )
+        }));
+    }
+    let instances: Vec<&Value> = if parsed.all {
+        match value {
+            Value::Array(items) => items.iter().collect(),
+            Value::Null => vec![],
+            _ => return Some(Err(format!("{prop}: an :all value must be an array"))),
+        }
+    } else if value.is_null() {
+        vec![]
+    } else {
+        vec![value]
+    };
+    let mut out = Vec::with_capacity(instances.len());
+    for v in instances {
+        match encode(v, parsed.form) {
+            Ok(raw) => out.push(raw),
+            Err(why) => return Some(Err(format!("{prop}: {why}"))),
+        }
+    }
+    Some(Ok((parsed.name, out)))
+}
+
+/// Whether `raw` is safe as a header field value: no NUL, and every CR
+/// or LF is part of a CRLF fold (CRLF followed by space or tab), so a
+/// value cannot end its field and start another.
+pub(crate) fn safe_raw_value(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            0 => return false,
+            b'\r' => {
+                if b.get(i + 1) != Some(&b'\n') || !matches!(b.get(i + 2), Some(b' ' | b'\t')) {
+                    return false;
+                }
+                i += 2;
+            }
+            b'\n' => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A text value with no line breaks at all, for structured pieces
+/// (display names, addresses, message ids) where a fold has no meaning.
+fn single_line(s: &str) -> Result<&str, String> {
+    if s.contains(['\r', '\n', '\0']) {
+        Err(format!("{s:?} contains a line break"))
+    } else {
+        Ok(s)
+    }
+}
+
+/// RFC 2047 encoded word for non-ASCII text, the text itself otherwise.
+fn encode_text(s: &str) -> String {
+    if s.is_ascii() {
+        s.to_string()
+    } else {
+        format!(
+            "=?UTF-8?B?{}?=",
+            crate::ews::xml::base64_standard(s.as_bytes())
+        )
+    }
+}
+
+/// One `EmailAddress` (`{ name, email }`) as header text.
+fn encode_mailbox(v: &Value) -> Result<String, String> {
+    let email = single_line(
+        v.get("email")
+            .and_then(Value::as_str)
+            .ok_or("an EmailAddress needs a string email")?,
+    )?;
+    if email.contains(['<', '>', ',', ' ']) {
+        return Err(format!("{email:?} is not an address"));
+    }
+    match v.get("name") {
+        None | Some(Value::Null) => Ok(email.to_string()),
+        Some(Value::String(name)) => {
+            let name = single_line(name)?;
+            let display = if name.is_ascii() {
+                format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                encode_text(name)
+            };
+            Ok(format!("{display} <{email}>"))
+        }
+        Some(_) => Err("an EmailAddress name must be a string or null".into()),
+    }
+}
+
+fn encode_mailboxes(v: &Value) -> Result<String, String> {
+    let list = v.as_array().ok_or("expected an EmailAddress array")?;
+    Ok(list
+        .iter()
+        .map(encode_mailbox)
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", "))
+}
+
+fn string_list(v: &Value, what: &str) -> Result<Vec<String>, String> {
+    v.as_array()
+        .ok_or_else(|| format!("expected an array of {what}"))?
+        .iter()
+        .map(|s| {
+            s.as_str()
+                .ok_or_else(|| format!("expected an array of {what}"))
+                .and_then(|s| single_line(s).map(str::to_string))
+        })
+        .collect()
+}
+
+/// Encode one field instance's JMAP value in `form` to its raw value
+/// (leading space included).
+fn encode(v: &Value, form: Form) -> Result<String, String> {
+    let body = match form {
+        Form::Raw => {
+            let raw = v.as_str().ok_or("an asRaw value must be a string")?;
+            if !safe_raw_value(raw) {
+                return Err("a raw value may hold CR or LF only as a CRLF fold".into());
+            }
+            return Ok(raw.to_string());
+        }
+        Form::Text => encode_text(single_line(
+            v.as_str().ok_or("an asText value must be a string")?,
+        )?),
+        Form::Addresses => encode_mailboxes(v)?,
+        Form::GroupedAddresses => {
+            let groups = v.as_array().ok_or("expected an EmailAddressGroup array")?;
+            let mut parts = Vec::new();
+            for g in groups {
+                let members = encode_mailboxes(
+                    g.get("addresses")
+                        .ok_or("an EmailAddressGroup needs addresses")?,
+                )?;
+                match g.get("name") {
+                    None | Some(Value::Null) => {
+                        if !members.is_empty() {
+                            parts.push(members);
+                        }
+                    }
+                    Some(Value::String(name)) => {
+                        let name = single_line(name)?;
+                        if name.contains([':', ';', ',', '"']) {
+                            return Err(format!("group name {name:?} needs quoting"));
+                        }
+                        parts.push(format!("{}: {members};", encode_text(name)));
+                    }
+                    Some(_) => return Err("a group name must be a string or null".into()),
+                }
+            }
+            parts.join(", ")
+        }
+        Form::MessageIds => string_list(v, "message ids")?
+            .iter()
+            .map(|id| format!("<{id}>"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        Form::Date => {
+            let s = v.as_str().ok_or("an asDate value must be a string")?;
+            let ts = crate::timeutil::parse_wire_instant(s)?;
+            crate::timeutil::rfc2822(ts)
+        }
+        Form::Urls => string_list(v, "URLs")?
+            .iter()
+            .map(|u| format!("<{u}>"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    Ok(format!(" {body}"))
+}
+
 /// Insert each requested header property into `obj`, read out of the
 /// assembled header block `block` (field lines, each CRLF-terminated).
 pub(crate) fn project(block: &str, props: &[HeaderProperty], obj: &mut Map<String, Value>) {
@@ -185,6 +418,30 @@ pub(crate) fn project(block: &str, props: &[HeaderProperty], obj: &mut Map<Strin
         };
         obj.insert(p.key.clone(), value);
     }
+}
+
+/// The `Email/get` `sender` property: by RFC 8621 section 4.1.4 it is
+/// `header:Sender:asAddresses`, so it is read from the same block (the
+/// last instance), `null` when the message has no Sender field.
+pub(crate) fn sender(block: &str) -> Value {
+    split_fields(block)
+        .iter()
+        .rev()
+        .find(|(n, _)| n.eq_ignore_ascii_case("Sender"))
+        .map_or(Value::Null, |(_, raw)| addresses(raw))
+}
+
+/// Every mailbox address of every `name` field in the block, in order.
+pub(crate) fn field_addresses(block: &str, name: &str) -> Vec<String> {
+    split_fields(block)
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .flat_map(|(_, raw)| match addresses(raw) {
+            Value::Array(list) => list,
+            _ => vec![],
+        })
+        .filter_map(|m| m["email"].as_str().map(str::to_string))
+        .collect()
 }
 
 /// Every field of a header block, in order, as `(name, value)` with the

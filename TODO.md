@@ -111,11 +111,6 @@ Defects surfaced while landing earlier slices, none in their scope:
   mock returns the full ACL to any grantee. No fixture grants `a`, so
   gating it would need a fixture that does before a test can see the
   allowed case.
-- **JMAP serves `$deleted` as a keyword.** The fixture stores IMAP
-  `\Deleted` as the keyword `$deleted`, and `Email/get` emits every
-  fixture keyword verbatim, so a message flagged `\Deleted` over IMAP
-  shows `"$deleted": true` in JMAP. RFC 8621 has no JMAP keyword
-  for `\Deleted` and says such messages should not be visible there.
 - **IMAP COPY keeps every flag regardless of target rights.** RFC 4314
   has COPY drop the flags the caller may not set on the destination;
   the fixture models a copy as a mailbox-membership add on one

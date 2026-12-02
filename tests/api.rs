@@ -958,8 +958,8 @@ async fn thread_get_explicit_ids_partitions_found_and_not_found() {
 
 #[tokio::test]
 async fn thread_changes_projects_email_delta_onto_threads() {
-    // bifrost drives Thread/changes on the first delta cycle after
-    // open; before it existed the dispatcher returned unknownMethod.
+    // A Thread is only its `emailIds`: a member's keyword change leaves
+    // it unchanged, and losing its last member destroys it.
     let app = router();
 
     // Seed state via an empty Email/get.
@@ -1003,8 +1003,7 @@ async fn thread_changes_projects_email_delta_onto_threads() {
     )
     .await;
 
-    // Thread/changes since the seed now reports email-001's thread as
-    // updated.
+    // The keyword change moved the state but not the thread's members.
     let v = jmap_call_on(
         &app,
         "Thread/changes",
@@ -1014,10 +1013,35 @@ async fn thread_changes_projects_email_delta_onto_threads() {
     .await;
     let r = &v["methodResponses"][0][1];
     assert_eq!(r["created"], json!([]));
-    assert_eq!(r["updated"], json!(["email-001"]));
+    assert_eq!(r["updated"], json!([]));
     assert_eq!(r["destroyed"], json!([]));
     let new_state = r["newState"].as_str().unwrap().to_string();
     assert_ne!(new_state, seed);
+
+    // Destroying its only email tombstones the thread, even though the
+    // email is gone by the time the walk runs.
+    jmap_call_on(
+        &app,
+        "Email/set",
+        json!({ "accountId": "account-1", "destroy": ["email-001"] }),
+        "t2b",
+    )
+    .await;
+    let v = jmap_call_on(
+        &app,
+        "Thread/changes",
+        json!({ "accountId": "account-1", "sinceState": seed }),
+        "t3b",
+    )
+    .await;
+    assert_eq!(
+        v["methodResponses"][0][1]["destroyed"],
+        json!(["email-001"])
+    );
+    let new_state = v["methodResponses"][0][1]["newState"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // From the post-mutation state, the delta is empty again.
     let v = jmap_call_on(
@@ -5736,4 +5760,345 @@ async fn mailbox_destroy_refuses_a_parent_until_its_children_are_gone() {
     let body = &v["methodResponses"][0][1];
     assert!(body["notDestroyed"].is_null(), "{body:?}");
     assert_eq!(body["destroyed"], json!([c, p]));
+}
+
+/// The create bifrost's read-receipt send makes: a `header:*` field, the
+/// threading ids, `sentAt` and `sender` used to be dropped silently. Each
+/// now reaches the assembled message, so `Email/get` reads it back in the
+/// form it was written and the blob carries the same bytes.
+#[tokio::test]
+async fn email_set_create_keeps_header_properties_and_compose_fields() {
+    let app = send_router();
+    let v = jmap_call_on(
+        &app,
+        "Email/set",
+        json!({
+            "accountId": "account-1",
+            "create": { "c": {
+                "mailboxIds": { "mbx-drafts": true },
+                "from": [{ "name": null, "email": "test@example.com" }],
+                "to": [{ "name": "Builder, Bob", "email": "bob@example.com" }],
+                "subject": "Receipt please",
+                "sentAt": "2026-03-01T09:30:00+01:00",
+                "inReplyTo": ["orig@example.com"],
+                "references": ["root@example.com", "orig@example.com"],
+                "sender": [{ "name": "Ann, Assistant", "email": "ann@example.com" }],
+                "header:Disposition-Notification-To:asAddresses":
+                    [{ "name": null, "email": "test@example.com" }],
+                "header:X-Trace": "  raw\r\n folded",
+                "bodyStructure": { "type": "text/plain", "partId": "1" },
+                "bodyValues": { "1": { "value": "Body." } }
+            } }
+        }),
+        "create",
+    )
+    .await;
+    let body = &v["methodResponses"][0][1];
+    assert!(body["notCreated"].is_null(), "{body:?}");
+    let id = body["created"]["c"]["id"].as_str().unwrap().to_string();
+
+    let v = jmap_call_on(
+        &app,
+        "Email/get",
+        json!({
+            "accountId": "account-1",
+            "ids": [id],
+            "properties": [
+                "header:Disposition-Notification-To:asAddresses",
+                "header:X-Trace",
+                "header:Date:asDate",
+            ],
+        }),
+        "get",
+    )
+    .await;
+    let e = &v["methodResponses"][0][1]["list"][0];
+    assert_eq!(
+        e["header:Disposition-Notification-To:asAddresses"],
+        json!([{ "name": null, "email": "test@example.com" }]),
+        "{e:?}"
+    );
+    assert_eq!(e["header:X-Trace"], "  raw\r\n folded");
+    assert_eq!(e["header:Date:asDate"], "2026-03-01T08:30:00Z");
+    assert_eq!(e["sentAt"], "2026-03-01T08:30:00Z");
+    assert_eq!(
+        e["sender"],
+        json!([{ "name": "Ann, Assistant", "email": "ann@example.com" }])
+    );
+    assert_eq!(e["inReplyTo"], json!(["orig@example.com"]));
+    assert_eq!(
+        e["references"],
+        json!(["root@example.com", "orig@example.com"])
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/jmap/download/account-1/blob-{id}/m.eml"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = resp.into_body().collect().await.unwrap().to_bytes();
+    let raw = String::from_utf8(raw.to_vec()).unwrap();
+    assert!(
+        raw.contains("Disposition-Notification-To: test@example.com\r\n"),
+        "{raw}"
+    );
+    assert!(raw.contains("X-Trace:  raw\r\n folded\r\n"), "{raw}");
+    assert!(raw.contains("In-Reply-To: <orig@example.com>\r\n"), "{raw}");
+    assert!(
+        raw.contains("To: \"Builder, Bob\" <bob@example.com>\r\n"),
+        "{raw}"
+    );
+}
+
+/// What an `Email/set` create cannot hold is refused with
+/// `invalidProperties` naming it, never dropped.
+#[tokio::test]
+async fn email_set_create_refuses_what_it_cannot_store() {
+    let app = send_router();
+    let cases: Vec<(Value, &str)> = vec![
+        (json!({ "id": "x" }), "id"),
+        (json!({ "flavour": "x" }), "flavour"),
+        (json!({ "headers": [] }), "headers"),
+        (
+            json!({ "header:From:asAddresses": [] }),
+            "header:From:asAddresses",
+        ),
+        (
+            json!({ "header:content-type": " text/html" }),
+            "header:content-type",
+        ),
+        (
+            json!({ "header:MIME-Version": " 1.0" }),
+            "header:MIME-Version",
+        ),
+        (
+            json!({ "header:X-Bad": " a\r\nX-Injected: b" }),
+            "header:X-Bad",
+        ),
+        (json!({ "header:X-Bad": " a\nb" }), "header:X-Bad"),
+        (
+            json!({ "header:List-Post:asText": "x" }),
+            "header:List-Post:asText",
+        ),
+        (json!({ "subject": "a\r\nBcc: x@example.com" }), "subject"),
+        (json!({ "keywords": { "$Deleted": true } }), "keywords"),
+        (json!({ "sentAt": "yesterday" }), "sentAt"),
+    ];
+    for (extra, prop) in cases {
+        let mut create = json!({ "mailboxIds": { "mbx-drafts": true } });
+        for (k, val) in extra.as_object().unwrap() {
+            create[k] = val.clone();
+        }
+        let v = jmap_call_on(
+            &app,
+            "Email/set",
+            json!({ "accountId": "account-1", "create": { "c": create } }),
+            "c",
+        )
+        .await;
+        let err = &v["methodResponses"][0][1]["notCreated"]["c"];
+        assert_eq!(err["type"], "invalidProperties", "{prop}: {v:?}");
+        assert_eq!(err["properties"], json!([prop]), "{prop}: {v:?}");
+    }
+    // One header named by two properties.
+    let v = jmap_call_on(
+        &app,
+        "Email/set",
+        json!({ "accountId": "account-1", "create": { "c": {
+            "mailboxIds": { "mbx-drafts": true },
+            "header:X-A": " 1",
+            "header:x-a:asText": "2",
+        } } }),
+        "dup",
+    )
+    .await;
+    let err = &v["methodResponses"][0][1]["notCreated"]["c"];
+    assert_eq!(err["type"], "invalidProperties", "{v:?}");
+}
+
+fn submission(email_id: &str, envelope: Option<Value>) -> Value {
+    let mut sub = json!({
+        "emailId": email_id,
+        "identityId": "identity-account-1-test_example_com",
+    });
+    if let Some(env) = envelope {
+        sub["envelope"] = env;
+    }
+    json!({
+        "using": [
+            "urn:ietf:params:jmap:core",
+            "urn:ietf:params:jmap:mail",
+            "urn:ietf:params:jmap:submission"
+        ],
+        "methodCalls": [
+            ["EmailSubmission/set", {
+                "accountId": "account-1",
+                "create": { "s": sub }
+            }, "c0"]
+        ]
+    })
+}
+
+/// RFC 8621 sections 7.5 and 9.6: a submission naming an identity is
+/// refused `forbiddenFrom` when the message From is not that identity's
+/// address and `forbiddenMailFrom` when an explicit envelope MAIL FROM
+/// is not; an omitted envelope and the empty reverse-path pass.
+#[tokio::test]
+async fn email_submission_checks_from_and_mail_from_against_the_identity() {
+    let app = send_router();
+    let rcpt = json!([{ "email": "bob@example.com" }]);
+    let outcome = |v: &Value| v["methodResponses"][0][1].clone();
+
+    // email-001 is From alice@example.com, not the identity's address.
+    let v = post_jmap(app.clone(), submission("email-001", None)).await;
+    assert_eq!(
+        outcome(&v)["notCreated"]["s"]["type"],
+        "forbiddenFrom",
+        "{v:?}"
+    );
+
+    let v = post_jmap(
+        app.clone(),
+        submission(
+            "draft-001",
+            Some(json!({ "mailFrom": { "email": "other@example.com" }, "rcptTo": rcpt })),
+        ),
+    )
+    .await;
+    assert_eq!(
+        outcome(&v)["notCreated"]["s"]["type"],
+        "forbiddenMailFrom",
+        "{v:?}"
+    );
+
+    let v = post_jmap(
+        app.clone(),
+        submission("draft-001", Some(json!({ "mailFrom": { "email": 7 } }))),
+    )
+    .await;
+    assert_eq!(
+        outcome(&v)["notCreated"]["s"]["properties"],
+        json!(["envelope"])
+    );
+
+    for env in [
+        None,
+        Some(json!({ "mailFrom": { "email": "test@example.com" }, "rcptTo": rcpt })),
+        Some(json!({ "mailFrom": { "email": "" }, "rcptTo": rcpt })),
+    ] {
+        let v = post_jmap(app.clone(), submission("draft-001", env.clone())).await;
+        assert_eq!(
+            outcome(&v)["created"]["s"]["id"],
+            "submission-draft-001",
+            "{env:?}: {v:?}"
+        );
+    }
+}
+
+/// RFC 8621 section 4.1.1: a message carrying IMAP `\Deleted` MUST NOT be
+/// visible over JMAP. It drops out of reads and counts, leaves the change
+/// feed as a destroy and comes back as a create, and a JMAP write cannot
+/// set the keyword.
+#[tokio::test]
+async fn imap_deleted_messages_are_invisible_to_jmap() {
+    let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
+    let handle = saehrimnir::shared::handle(fix);
+    let app = routes::router(routes::AppState::for_test(Arc::clone(&handle)));
+    let set_deleted = |on: bool| {
+        handle.write().unwrap().mutate(|f| {
+            let e = f.emails.iter_mut().find(|e| e.id == "email-001").unwrap();
+            if on {
+                e.keywords.push("$deleted".into());
+            } else {
+                e.keywords.retain(|k| k != "$deleted");
+            }
+            fixture::MutationDiff {
+                email_updated: vec!["email-001".into()],
+                ..Default::default()
+            }
+        })
+    };
+    let s0 = handle.read().unwrap().state_for("account-1").to_string();
+    set_deleted(true);
+    let s1 = handle.read().unwrap().state_for("account-1").to_string();
+
+    let v = jmap_call_on(
+        &app,
+        "Email/get",
+        json!({ "accountId": "account-1", "ids": ["email-001"] }),
+        "g",
+    )
+    .await;
+    assert_eq!(v["methodResponses"][0][1]["notFound"], json!(["email-001"]));
+    let v = jmap_call_on(
+        &app,
+        "Email/query",
+        json!({ "accountId": "account-1" }),
+        "q",
+    )
+    .await;
+    assert_eq!(v["methodResponses"][0][1]["ids"], json!(["draft-001"]));
+    let v = jmap_call_on(
+        &app,
+        "Mailbox/get",
+        json!({ "accountId": "account-1", "ids": ["mbx-inbox"] }),
+        "m",
+    )
+    .await;
+    assert_eq!(v["methodResponses"][0][1]["list"][0]["totalEmails"], 0);
+
+    let changes = |method: &'static str, since: String| {
+        let app = app.clone();
+        async move {
+            let v = jmap_call_on(
+                &app,
+                method,
+                json!({ "accountId": "account-1", "sinceState": since }),
+                "ch",
+            )
+            .await;
+            v["methodResponses"][0][1].clone()
+        }
+    };
+    let ch = changes("Email/changes", s0.clone()).await;
+    assert_eq!(ch["destroyed"], json!(["email-001"]), "{ch:?}");
+    assert_eq!(ch["updated"], json!([]), "{ch:?}");
+    let ch = changes("Thread/changes", s0.clone()).await;
+    assert_eq!(ch["destroyed"], json!(["email-001"]), "{ch:?}");
+
+    let v = jmap_call_on(
+        &app,
+        "Email/set",
+        json!({ "accountId": "account-1", "update": { "email-001": { "keywords/$seen": true } } }),
+        "u",
+    )
+    .await;
+    assert_eq!(
+        v["methodResponses"][0][1]["notUpdated"]["email-001"]["type"],
+        "notFound"
+    );
+    let v = jmap_call_on(
+        &app,
+        "Email/set",
+        json!({ "accountId": "account-1", "update": { "draft-001": { "keywords/$deleted": true } } }),
+        "u2",
+    )
+    .await;
+    assert_eq!(
+        v["methodResponses"][0][1]["notUpdated"]["draft-001"]["properties"],
+        json!(["keywords"])
+    );
+
+    set_deleted(false);
+    let ch = changes("Email/changes", s1).await;
+    assert_eq!(ch["created"], json!(["email-001"]), "{ch:?}");
+    let ch = changes("Email/changes", s0).await;
+    assert_eq!(ch["updated"], json!(["email-001"]), "{ch:?}");
+    assert_eq!(ch["created"], json!([]), "{ch:?}");
 }

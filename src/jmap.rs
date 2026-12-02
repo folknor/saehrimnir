@@ -411,8 +411,7 @@ fn serialize_mailbox(fixture: &Fixture, m: &Mailbox) -> Value {
 
 fn mailbox_counts(fixture: &Fixture, m: &Mailbox) -> (u64, u64, u64, u64) {
     let in_box = fixture
-        .emails
-        .iter()
+        .jmap_emails_for(&m.account_id)
         .filter(|e| e.mailbox_ids.iter().any(|id| id == &m.id))
         .collect::<Vec<_>>();
     let total_emails = in_box.len() as u64;
@@ -917,17 +916,12 @@ fn mailbox_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
 fn email_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
     let since_state = require_since_state(args)?;
-    let delta = fixture
-        .email_delta_since_account(since_state, account_id)
-        .ok_or_else(|| {
-            json!({
-                "type": "cannotCalculateChanges",
-                "description": format!(
-                    "sinceState {since_state:?} is not a known fixture state \
-                     (older than the seed or evicted from the bounded change log)"
-                ),
-            })
-        })?;
+    // The JMAP view of the account's change log: a message that gained or
+    // lost IMAP `\Deleted` left or entered JMAP, so it is reported as a
+    // destroy or a create, not an update (RFC 8621 section 4.1.1).
+    let (delta, _) = fixture
+        .jmap_email_thread_delta_since(since_state, account_id)
+        .ok_or_else(|| cannot_calculate_changes(since_state))?;
     Ok(changes_response(
         account_id,
         since_state,
@@ -935,6 +929,16 @@ fn email_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         delta,
         true,
     ))
+}
+
+fn cannot_calculate_changes(since_state: &str) -> Value {
+    json!({
+        "type": "cannotCalculateChanges",
+        "description": format!(
+            "sinceState {since_state:?} is not a known fixture state \
+             (older than the seed or evicted from the bounded change log)"
+        ),
+    })
 }
 
 fn require_account<'a>(fixture: &'a Fixture, args: &'a Value) -> Result<&'a str, Value> {
@@ -1103,7 +1107,7 @@ fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     // inventory walk anchors against). An explicit `sort` applies its
     // comparators in order, then `id` ascending as the final tiebreak.
     let mut matches: Vec<&crate::fixture::Email> = fixture
-        .emails_for(account_id)
+        .jmap_emails_for(account_id)
         .filter(|e| filter.matches(e))
         .collect();
     if sort.is_empty() {
@@ -1300,7 +1304,7 @@ impl ThreadKeywords {
         if keywords.is_empty() {
             return out;
         }
-        for e in fixture.emails_for(account_id) {
+        for e in fixture.jmap_emails_for(account_id) {
             for k in &keywords {
                 let has = e.keywords.iter().any(|x| x == k);
                 let slot = out
@@ -1570,7 +1574,7 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
                         "description": "ids must be an array of strings",
                     }));
                 };
-                match fixture.emails_for(account_id).find(|e| e.id == id) {
+                match fixture.jmap_emails_for(account_id).find(|e| e.id == id) {
                     Some(e) => list.push(serialize(e)),
                     None => not_found.push(Value::String(id.to_string())),
                 }
@@ -1582,7 +1586,7 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
             // our session capabilities). v0 fixtures stay well under
             // that, so no truncation logic.
             let all = fixture
-                .emails_for(account_id)
+                .jmap_emails_for(account_id)
                 .map(serialize)
                 .collect::<Vec<_>>();
             (Value::Array(all), Value::Array(vec![]))
@@ -1635,15 +1639,9 @@ fn serialize_email(e: &Email, fetch_text: bool, fetch_html: bool, fetch_all: boo
     obj.insert("mailboxIds".to_string(), bool_map(&e.mailbox_ids));
     obj.insert("keywords".to_string(), bool_map(&e.keywords));
 
-    obj.insert("messageId".to_string(), string_array_or_null(&e.message_id));
-    obj.insert(
-        "inReplyTo".to_string(),
-        string_array_or_null(&e.in_reply_to),
-    );
-    obj.insert(
-        "references".to_string(),
-        string_array_or_null(&e.references),
-    );
+    obj.insert("messageId".to_string(), message_ids_or_null(&e.message_id));
+    obj.insert("inReplyTo".to_string(), message_ids_or_null(&e.in_reply_to));
+    obj.insert("references".to_string(), message_ids_or_null(&e.references));
 
     obj.insert(
         "from".to_string(),
@@ -1656,6 +1654,14 @@ fn serialize_email(e: &Email, fetch_text: bool, fetch_html: bool, fetch_all: boo
     obj.insert("cc".to_string(), serialize_address_list(&e.cc));
     obj.insert("bcc".to_string(), serialize_address_list(&e.bcc));
     obj.insert("replyTo".to_string(), serialize_address_list(&e.reply_to));
+    // RFC 8621 section 4.1.4: `sender` is `header:Sender:asAddresses`.
+    // The Email has no Sender slot, so it is read from the assembled
+    // header block, where a created email's `sender` and a raw message's
+    // own Sender field both live.
+    obj.insert(
+        "sender".to_string(),
+        crate::jmap_headers::sender(&crate::imap::assembled_rfc822_headers(e)),
+    );
 
     obj.insert(
         "subject".to_string(),
@@ -1807,11 +1813,26 @@ fn bool_map(ids: &[String]) -> Value {
     Value::Object(m)
 }
 
-fn string_array_or_null(xs: &[String]) -> Value {
+/// `messageId` / `inReplyTo` / `references`: the fixture stores each
+/// msg-id as its header spelling (`<id@host>`); JMAP's parsed MessageIds
+/// form drops the angle brackets (RFC 8621 section 4.1.2.5), and the
+/// convenience properties are that form of their header.
+fn message_ids_or_null(xs: &[String]) -> Value {
     if xs.is_empty() {
         Value::Null
     } else {
-        Value::Array(xs.iter().map(|s| Value::String(s.clone())).collect())
+        Value::Array(
+            xs.iter()
+                .map(|s| {
+                    let bare = s
+                        .trim()
+                        .strip_prefix('<')
+                        .and_then(|s| s.strip_suffix('>'))
+                        .unwrap_or(s.trim());
+                    Value::String(bare.to_string())
+                })
+                .collect(),
+        )
     }
 }
 
@@ -1868,7 +1889,7 @@ fn thread_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
             // RFC: null = all threads. Distinct threadIds in the
             // account, sorted for byte-stable ordering.
             let mut threads: Vec<&str> = fixture
-                .emails_for(account_id)
+                .jmap_emails_for(account_id)
                 .map(|e| e.thread_id.as_str())
                 .collect();
             threads.sort_unstable();
@@ -1889,7 +1910,10 @@ fn thread_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
                         "description": "ids must be an array of strings",
                     }));
                 };
-                if fixture.emails_for(account_id).any(|e| e.thread_id == tid) {
+                if fixture
+                    .jmap_emails_for(account_id)
+                    .any(|e| e.thread_id == tid)
+                {
                     list.push(serialize_thread(fixture, account_id, tid));
                 } else {
                     not_found.push(Value::String(tid.to_string()));
@@ -1924,7 +1948,7 @@ fn thread_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
 /// lexicographic as a deterministic tiebreak.
 fn serialize_thread(fixture: &Fixture, account_id: &str, thread_id: &str) -> Value {
     let mut emails: Vec<&Email> = fixture
-        .emails_for(account_id)
+        .jmap_emails_for(account_id)
         .filter(|e| e.thread_id == thread_id)
         .collect();
     emails.sort_by(|a, b| {
@@ -1942,90 +1966,32 @@ fn serialize_thread(fixture: &Fixture, account_id: &str, thread_id: &str) -> Val
 
 // ── Thread/changes ──────────────────────────────────────────────────
 //
-// RFC 8621 §3.2. bifrost seeds a Thread cursor at account open
-// (`sync/factory.rs`) and drives `Thread/changes` for it on the first
-// delta cycle right after open (`sync/changes.rs`); before this
-// landed the dispatcher returned `unknownMethod`, terminating the
-// Thread sync scope.
+// RFC 8621 section 3.2. Current bifrost does not drive it (its JMAP delta
+// cycle rejects a Thread cursor and derives threads from the Email
+// inventory); it is RFC surface kept for completeness.
 //
-// The mock has no thread-specific change log - threads are derived
-// from each email's `thread_id`. So we project the per-account email
-// delta onto threads: a thread is reported whenever one of its emails
-// changed in the window. Threads of created emails land in `created`,
-// threads of updated emails in `updated` (deduped; a thread already
-// in `created` is not repeated). `destroyed` is always empty: a
-// destroyed email's `thread_id` is unrecoverable from the log (the
-// email is gone), so v0 does not synthesise thread tombstones -
-// bifrost re-fetches the reported threads via `Thread/get` and
-// reconciles membership, which collapses an emptied thread to an
-// empty `emailIds` rather than a tombstone. Unknown / evicted
-// `sinceState` returns `cannotCalculateChanges`, same as
-// `Email/changes`.
+// The mock has no thread-specific change log - threads are derived from
+// each email's `thread_id` - so the thread delta is projected from the
+// JMAP email visibility each touched email had at both ends of the
+// window (`Fixture::jmap_email_thread_delta_since`): a thread whose
+// visible membership appeared is created, one that emptied (its last
+// visible email destroyed, or hidden by IMAP `\Deleted`) is destroyed,
+// and one that kept a visible member while one changed is updated.
+// Unknown / evicted `sinceState` returns `cannotCalculateChanges`, same
+// as `Email/changes`.
 fn thread_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
     let since_state = require_since_state(args)?;
-    let delta = fixture
-        .email_delta_since_account(since_state, account_id)
-        .ok_or_else(|| {
-            json!({
-                "type": "cannotCalculateChanges",
-                "description": format!(
-                    "sinceState {since_state:?} is not a known fixture state \
-                     (older than the seed or evicted from the bounded change log)"
-                ),
-            })
-        })?;
-
-    let thread_of = |email_id: &str| {
-        fixture
-            .emails
-            .iter()
-            .find(|e| e.id == email_id)
-            .map(|e| e.thread_id.clone())
-    };
-
-    let mut created: Vec<String> = Vec::new();
-    for id in &delta.created {
-        if let Some(t) = thread_of(id)
-            && !created.contains(&t)
-        {
-            created.push(t);
-        }
-    }
-    let mut updated: Vec<String> = Vec::new();
-    for id in &delta.updated {
-        if let Some(t) = thread_of(id)
-            && !created.contains(&t)
-            && !updated.contains(&t)
-        {
-            updated.push(t);
-        }
-    }
-
-    let mut out = Map::new();
-    out.insert(
-        "accountId".to_string(),
-        Value::String(account_id.to_string()),
-    );
-    out.insert(
-        "oldState".to_string(),
-        Value::String(since_state.to_string()),
-    );
-    out.insert(
-        "newState".to_string(),
-        Value::String(fixture.state_for(account_id).to_string()),
-    );
-    out.insert("hasMoreChanges".to_string(), Value::Bool(false));
-    out.insert(
-        "created".to_string(),
-        Value::Array(created.into_iter().map(Value::String).collect()),
-    );
-    out.insert(
-        "updated".to_string(),
-        Value::Array(updated.into_iter().map(Value::String).collect()),
-    );
-    out.insert("destroyed".to_string(), Value::Array(vec![]));
-    Ok(Value::Object(out))
+    let (_, threads) = fixture
+        .jmap_email_thread_delta_since(since_state, account_id)
+        .ok_or_else(|| cannot_calculate_changes(since_state))?;
+    Ok(changes_response(
+        account_id,
+        since_state,
+        fixture.state_for(account_id),
+        threads,
+        false,
+    ))
 }
 
 // ── Email/set ───────────────────────────────────────────────────────
@@ -2141,13 +2107,14 @@ fn email_set(
         // is `notFound` here exactly as it is to `Email/get` - apply the
         // patch to a clone, and swap the clone in only on success so a
         // rejection leaves no partial mutation. Build the id -> idx map
-        // once; per-update `position` would otherwise be O(U · N).
+        // once; per-update `position` would otherwise be O(U · N). A
+        // message hidden from JMAP by IMAP `\Deleted` is `notFound` too.
         let scope = SetScope::new(&account_id, created);
         let id_to_idx: std::collections::HashMap<String, usize> = fix
             .emails
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.account_id == account_id)
+            .filter(|(_, e)| e.account_id == account_id && e.jmap_visible())
             .map(|(i, e)| (e.id.clone(), i))
             .collect();
         for (raw_id, patch) in &updates {
@@ -2158,6 +2125,10 @@ fn email_set(
                 not_updated.insert(raw_id.clone(), set_error("notFound", "no such email"));
                 continue;
             };
+            if patch_sets_deleted_keyword(patch) {
+                not_updated.insert(id, deleted_keyword_refusal());
+                continue;
+            }
             let old_mailboxes = fix.emails[idx].mailbox_ids.clone();
             let mut clone = fix.emails[idx].clone();
             match apply_email_patch(fix, scope, &mut clone, patch) {
@@ -2193,7 +2164,11 @@ fn email_set(
         let memberships: std::collections::HashMap<String, Vec<String>> = fix
             .emails
             .iter()
-            .filter(|e| e.account_id == account_id && destroy_set.contains(e.id.as_str()))
+            .filter(|e| {
+                e.account_id == account_id
+                    && e.jmap_visible()
+                    && destroy_set.contains(e.id.as_str())
+            })
             .map(|e| (e.id.clone(), e.mailbox_ids.clone()))
             .collect();
         fix.emails
@@ -2240,50 +2215,118 @@ fn build_email_from_create(
     let body = body
         .as_object()
         .ok_or_else(|| set_error("invalidProperties", "create body must be an object"))?;
+    // RFC 8620 section 5.3: a property the server does not recognise, or
+    // one the server sets, is `invalidProperties` naming it - never a
+    // silent drop. `header:*` properties are validated below.
+    let unknown: Vec<&str> = body
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !k.starts_with("header:") && !EMAIL_CREATE_PROPERTIES.contains(k))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(set_error_with_properties(
+            "invalidProperties",
+            &format!(
+                "properties not settable on an Email create: {}",
+                unknown.join(", ")
+            ),
+            &unknown,
+        ));
+    }
     let mailbox_ids = create_mailbox_ids(fix, scope, body)?;
     let keywords = create_keywords(body)?;
-    let server_id = fix.mint_email_id();
     // Determinism: a create-into-empty-fixture must produce the
     // same timestamp every run. The fixture has no clock; we anchor
     // to a fixed epoch so byte-stable transcripts hold even when
     // the create path fires from a fresh fixture.
-    let received_at = fix
-        .emails
-        .iter()
-        .map(|e| e.received_at)
-        .max()
-        .unwrap_or_else(|| {
-            "2026-01-01T00:00:00Z"
-                .parse::<jiff::Timestamp>()
-                .expect("hardcoded RFC3339")
-        });
+    let received_at = match body.get("receivedAt") {
+        None | Some(Value::Null) => fix
+            .emails
+            .iter()
+            .map(|e| e.received_at)
+            .max()
+            .unwrap_or_else(|| {
+                "2026-01-01T00:00:00Z"
+                    .parse::<jiff::Timestamp>()
+                    .expect("hardcoded RFC3339")
+            }),
+        Some(v) => v
+            .as_str()
+            .and_then(|s| crate::timeutil::parse_utc_date(s).ok())
+            .ok_or_else(|| invalid_property("receivedAt", "receivedAt must be a UTCDate"))?,
+    };
+    let sent_at = match body.get("sentAt") {
+        None | Some(Value::Null) => received_at,
+        Some(v) => v
+            .as_str()
+            .and_then(|s| crate::timeutil::parse_wire_instant(s).ok())
+            .ok_or_else(|| invalid_property("sentAt", "sentAt must be a Date"))?,
+    };
     // The new email lives in the request's account; every mailbox it
     // names was checked to belong there by `create_mailbox_ids`.
     let account_id = scope.account_id.to_string();
     // Project the structured compose properties bifrost's client-send path
-    // sets on the `Email/set` create (RFC 8621 §4.6): subject, the address
-    // lists, and the body. Without this a sent message round-trips with an
-    // empty subject / no sender, so a send-writeback gate cannot identify it.
-    let subject = body
-        .get("subject")
-        .and_then(Value::as_str)
-        .map(std::string::ToString::to_string);
-    let from = jmap_address_list(body, "from").into_iter().next();
-    let to = jmap_address_list(body, "to");
-    let cc = jmap_address_list(body, "cc");
-    let bcc = jmap_address_list(body, "bcc");
-    let reply_to = jmap_address_list(body, "replyTo");
-    let message_id = body
-        .get("messageId")
-        .and_then(Value::as_array)
-        .map(|ids| {
-            ids.iter()
-                .filter_map(Value::as_str)
-                .map(std::string::ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    // sets on the `Email/set` create (RFC 8621 section 4.6): subject, the
+    // address lists, the threading ids, `sentAt`, `sender`, the body and
+    // any `header:*` field. Every one reaches the assembled message, so
+    // `Email/get`, IMAP `BODY[]`, the blob and Graph read back what was
+    // written.
+    let subject = match body.get("subject") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.contains(['\r', '\n', '\0']) => Some(s.clone()),
+        Some(_) => {
+            return Err(invalid_property(
+                "subject",
+                "subject must be a single-line string",
+            ));
+        }
+    };
+    let from = create_address_list(body, "from")?;
+    if from.len() > 1 {
+        return Err(invalid_property(
+            "from",
+            "the mock stores one From address per Email",
+        ));
+    }
+    let from = from.into_iter().next();
+    let to = create_address_list(body, "to")?;
+    let cc = create_address_list(body, "cc")?;
+    let bcc = create_address_list(body, "bcc")?;
+    let reply_to = create_address_list(body, "replyTo")?;
+    let sender = create_address_list(body, "sender")?;
+    let message_id = create_message_ids(body, "messageId")?;
+    let in_reply_to = create_message_ids(body, "inReplyTo")?;
+    let references = create_message_ids(body, "references")?;
+    let mut extra_headers: Vec<(String, String)> = Vec::new();
+    if !sender.is_empty() {
+        let raw = sender
+            .iter()
+            .map(|a| json!({ "name": a.name, "email": a.email }))
+            .collect::<Vec<_>>();
+        let (_, mut raws) =
+            crate::jmap_headers::encode_create("header:X:asAddresses", &Value::Array(raw))
+                .expect("a header property")
+                .map_err(|why| invalid_property("sender", &why))?;
+        extra_headers.extend(raws.drain(..).map(|r| ("Sender".to_string(), r)));
+    }
+    // RFC 8621 section 4.6: one header field may not be given by two
+    // properties (two forms of one name, or `:all` plus a single form).
+    let mut header_names: Vec<String> = Vec::new();
+    for (prop, value) in body.iter().filter(|(k, _)| k.starts_with("header:")) {
+        let (name, raws) = crate::jmap_headers::encode_create(prop, value)
+            .expect("starts with header:")
+            .map_err(|why| invalid_property(prop, &why))?;
+        if header_names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            return Err(invalid_property(
+                prop,
+                &format!("{prop}: the {name} header is given by more than one property"),
+            ));
+        }
+        header_names.push(name.clone());
+        extra_headers.extend(raws.into_iter().map(|r| (name.clone(), r)));
+    }
     let body_text = jmap_text_body(body);
+    let server_id = fix.mint_email_id();
 
     let email = Email {
         id: server_id.clone(),
@@ -2292,7 +2335,7 @@ fn build_email_from_create(
         mailbox_ids,
         keywords,
         received_at,
-        sent_at: received_at,
+        sent_at,
         from,
         to,
         cc,
@@ -2301,16 +2344,100 @@ fn build_email_from_create(
         subject,
         preview: None,
         message_id,
-        in_reply_to: vec![],
-        references: vec![],
+        in_reply_to,
+        references,
         has_attachment: false,
         body: crate::fixture::Body::Text(body_text),
         attachments: vec![],
         raw_bytes: None,
+        extra_headers,
         reaction_type: None,
         reaction_count: None,
     };
     Ok((server_id, email))
+}
+
+/// The non-`header:*` properties an `Email/set` create accepts. The body
+/// properties are all accepted, though only the plain-text body is kept:
+/// bifrost sends `bodyStructure` and `bodyValues` on every create.
+const EMAIL_CREATE_PROPERTIES: &[&str] = &[
+    "mailboxIds",
+    "keywords",
+    "receivedAt",
+    "sentAt",
+    "messageId",
+    "inReplyTo",
+    "references",
+    "sender",
+    "from",
+    "to",
+    "cc",
+    "bcc",
+    "replyTo",
+    "subject",
+    "bodyStructure",
+    "bodyValues",
+    "textBody",
+    "htmlBody",
+    "attachments",
+];
+
+/// A create's `EmailAddress[]` property, each entry `{ name, email }` with
+/// no line break in either part (they are rendered into header fields).
+fn create_address_list(body: &Map<String, Value>, key: &str) -> Result<Vec<Address>, Value> {
+    let entries = match body.get(key) {
+        None | Some(Value::Null) => return Ok(vec![]),
+        Some(Value::Array(entries)) => entries,
+        Some(_) => return Err(invalid_property(key, &format!("{key} must be an array"))),
+    };
+    let bad = || {
+        invalid_property(
+            key,
+            &format!("{key} entries must be single-line EmailAddresses"),
+        )
+    };
+    let clean = |s: &str| !s.contains(['\r', '\n', '\0']);
+    entries
+        .iter()
+        .map(|entry| {
+            let email = entry
+                .get("email")
+                .and_then(Value::as_str)
+                .filter(|e| clean(e))
+                .ok_or_else(bad)?;
+            let name = match entry.get("name") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(n)) if clean(n) => Some(n.clone()),
+                Some(_) => return Err(bad()),
+            };
+            Ok(Address {
+                name,
+                email: email.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// A create's `String[]` message-id property (`messageId` / `inReplyTo`
+/// / `references`): JMAP ids come without angle brackets (RFC 8621
+/// section 4.1.2.5); they are stored bracketed, the fixture's own
+/// spelling, which the header renderer writes verbatim.
+fn create_message_ids(body: &Map<String, Value>, key: &str) -> Result<Vec<String>, Value> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::Array(ids)) => ids
+            .iter()
+            .map(|id| {
+                id.as_str()
+                    .filter(|s| !s.is_empty() && !s.contains(['\r', '\n', '\0', '<', '>', ' ']))
+                    .map(|s| format!("<{s}>"))
+                    .ok_or_else(|| {
+                        invalid_property(key, &format!("{key} entries must be bare message ids"))
+                    })
+            })
+            .collect(),
+        Some(_) => Err(invalid_property(key, &format!("{key} must be an array"))),
+    }
 }
 
 /// The `mailboxIds` of an `Email/set` create or `Email/import` entry.
@@ -2347,9 +2474,14 @@ fn create_mailbox_ids(
 }
 
 fn create_keywords(body: &Map<String, Value>) -> Result<Vec<String>, Value> {
-    body.get("keywords")
+    let keywords = body
+        .get("keywords")
         .and_then(Value::as_object)
-        .map_or_else(|| Ok(Vec::new()), |m| strict_bool_set(m, "keywords"))
+        .map_or_else(|| Ok(Vec::new()), |m| strict_bool_set(m, "keywords"))?;
+    if keywords.iter().any(|k| is_imap_deleted_keyword(k)) {
+        return Err(deleted_keyword_refusal());
+    }
+    Ok(keywords)
 }
 
 /// Parse a JMAP `Set` property serialized as an `Id[Boolean]` /
@@ -2380,29 +2512,42 @@ fn strict_bool_set(map: &Map<String, Value>, prop: &str) -> Result<Vec<String>, 
     Ok(out)
 }
 
-/// Parse a JMAP `EmailAddress[]` property (`from` / `to` / `cc` / `bcc` /
-/// `replyTo`) - each entry `{ "name": <string|null>, "email": <string> }`
-/// (RFC 8621 §4.1.2) - into the fixture address shape, dropping entries with
-/// no `email`.
-fn jmap_address_list(body: &Map<String, Value>, key: &str) -> Vec<Address> {
-    body.get(key)
-        .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| {
-                    let email = entry.get("email").and_then(Value::as_str)?;
-                    Some(Address {
-                        name: entry
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(std::string::ToString::to_string),
-                        email: email.to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// The fixture keyword that spells IMAP `\Deleted`. RFC 8621 section
+/// 4.1.1: JMAP has no such keyword, and a message carrying it MUST NOT
+/// be visible over JMAP (see `Fixture::jmap_emails_for`). So a JMAP
+/// write may not set it either: here it would not be a user keyword
+/// `$deleted` but IMAP `\Deleted`, hiding the message from the writer.
+/// Keywords compare case-insensitively.
+pub(crate) fn is_imap_deleted_keyword(keyword: &str) -> bool {
+    keyword.eq_ignore_ascii_case(crate::fixture::IMAP_DELETED_KEYWORD)
+}
+
+fn deleted_keyword_refusal() -> Value {
+    invalid_property(
+        "keywords",
+        "$deleted is IMAP \\Deleted here, which JMAP does not expose (RFC 8621 section 4.1.1)",
+    )
+}
+
+/// Whether an `Email/set` update patch sets the `\Deleted` keyword,
+/// through the whole `keywords` map or a `keywords/<name>` path.
+fn patch_sets_deleted_keyword(patch: &Value) -> bool {
+    let Some(patch) = patch.as_object() else {
+        return false;
+    };
+    patch.iter().any(|(path, value)| {
+        if path == "keywords" {
+            value.as_object().is_some_and(|m| {
+                m.iter()
+                    .any(|(k, v)| is_imap_deleted_keyword(k) && v.as_bool() == Some(true))
+            })
+        } else {
+            path.strip_prefix("keywords/").is_some_and(|k| {
+                is_imap_deleted_keyword(&k.replace("~1", "/").replace("~0", "~"))
+                    && value.as_bool() == Some(true)
+            })
+        }
+    })
 }
 
 /// Resolve the plain-text body of an `Email/set` create. The compose path
@@ -2776,6 +2921,86 @@ fn build_email_from_import(
 // so a follow-up cancel/reschedule can address it. bifrost reads
 // `created.<createId>.id` (and, for a scheduled send, returns it as the
 // undo handle).
+/// Whether `address` may be sent from by an identity whose address is
+/// `identity`. RFC 8621 section 6: an identity address may be a
+/// wildcard `*@domain`, matching any local part at that domain. Domains
+/// compare case-insensitively, local parts exactly (RFC 5321 section
+/// 2.4).
+pub(crate) fn identity_permits(identity: &str, address: &str) -> bool {
+    let (Some((id_local, id_domain)), Some((local, domain))) =
+        (identity.rsplit_once('@'), address.rsplit_once('@'))
+    else {
+        return false;
+    };
+    id_domain.eq_ignore_ascii_case(domain) && (id_local == "*" || id_local == local)
+}
+
+/// A submission's `envelope.mailFrom.email`: `Ok(None)` for an omitted
+/// or `null` envelope (the server then derives MAIL FROM, RFC 8621
+/// section 7), the address otherwise. A malformed envelope is
+/// `invalidProperties` naming `envelope`.
+fn parse_envelope_mail_from(sub: &Value) -> Result<Option<String>, Value> {
+    let envelope = match sub.get("envelope") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(env)) => env,
+        Some(_) => {
+            return Err(invalid_property(
+                "envelope",
+                "envelope must be an object or null",
+            ));
+        }
+    };
+    let bad = |why: &str| invalid_property("envelope", why);
+    let mail_from = envelope
+        .get("mailFrom")
+        .and_then(Value::as_object)
+        .ok_or_else(|| bad("envelope.mailFrom must be an Address object"))?;
+    let email = mail_from
+        .get("email")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("envelope.mailFrom.email must be a string"))?;
+    if !envelope.get("rcptTo").is_some_and(Value::is_array) {
+        return Err(bad("envelope.rcptTo must be an Address array"));
+    }
+    Ok(Some(email.to_string()))
+}
+
+/// RFC 8621 section 7.5 / 9.6 sender checks for a submission naming an
+/// identity whose address is `identity`: every From mailbox of the
+/// message must be one the identity may send as (`forbiddenFrom`; a
+/// message with no From has nothing it may send as), and an explicit
+/// envelope MAIL FROM must be too (`forbiddenMailFrom`; the empty
+/// reverse-path is allowed). The From is read from the ASSEMBLED header
+/// block, every instance and every mailbox, so a raw message is judged
+/// by the bytes it will actually send. An omitted envelope is never an
+/// error: the server derives MAIL FROM, falling back to the identity's
+/// own address. The Sender field is not consulted - From names the
+/// author, which is what the identity has to cover.
+fn submission_sender_refusal(email: &Email, sub: &Value, identity: &str) -> Result<(), Value> {
+    let block = crate::imap::assembled_rfc822_headers(email);
+    let from = crate::jmap_headers::field_addresses(&block, "From");
+    if from.is_empty() || !from.iter().all(|a| identity_permits(identity, a)) {
+        return Err(set_error(
+            "forbiddenFrom",
+            &format!(
+                "the message From {from:?} is not permitted for the identity address {identity:?}"
+            ),
+        ));
+    }
+    if let Some(mail_from) = parse_envelope_mail_from(sub)?
+        && !mail_from.is_empty()
+        && !identity_permits(identity, &mail_from)
+    {
+        return Err(set_error(
+            "forbiddenMailFrom",
+            &format!(
+                "envelope mailFrom {mail_from:?} is not permitted for the identity address {identity:?}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn email_submission_set(
     fixture: &mut Fixture,
     args: &Value,
@@ -2860,7 +3085,7 @@ fn email_submission_set(
             let Some(email_idx) = fix
                 .emails
                 .iter()
-                .position(|e| e.id == email_id && e.account_id == account_id)
+                .position(|e| e.id == email_id && e.account_id == account_id && e.jmap_visible())
             else {
                 not_created.insert(
                     create_id.clone(),
@@ -2878,10 +3103,11 @@ fn email_submission_set(
             // consumer flow on a client gap this mock cannot fix. A
             // present-but-null or non-string value is refused.
             if let Some(identity) = sub.get("identityId") {
-                let known = identity
-                    .as_str()
-                    .is_some_and(|id| fix.send_as_for(&account_id).any(|s| s.id == id));
-                if !known {
+                let Some(address) = identity.as_str().and_then(|id| {
+                    fix.send_as_for(&account_id)
+                        .find(|s| s.id == id)
+                        .map(|s| s.send_as_email.clone())
+                }) else {
                     not_created.insert(
                         create_id.clone(),
                         invalid_property(
@@ -2890,14 +3116,23 @@ fn email_submission_set(
                         ),
                     );
                     continue;
+                };
+                if let Err(err) = submission_sender_refusal(&fix.emails[email_idx], sub, &address) {
+                    not_created.insert(create_id.clone(), err);
+                    continue;
                 }
+            } else if let Err(err) = parse_envelope_mail_from(sub) {
+                not_created.insert(create_id.clone(), err);
+                continue;
             }
             // Server-side onSuccess action, keyed by this submission's
             // create-id with the RFC 8621 `#` create-reference prefix.
             let key = format!("#{create_id}");
             let idx = email_idx;
             if let Some(patch) = on_success_update.get(&key) {
-                {
+                if patch_sets_deleted_keyword(patch) {
+                    implicit_not_updated.insert(email_id.clone(), deleted_keyword_refusal());
+                } else {
                     let old_mailboxes = fix.emails[idx].mailbox_ids.clone();
                     let mut clone = fix.emails[idx].clone();
                     match apply_email_patch(
@@ -3241,6 +3476,12 @@ fn mailbox_set(
             }
         }
         pending.retain(|id| {
+            // Counts messages JMAP cannot see (IMAP `\Deleted`) too, on
+            // purpose: this destroy drops the mailbox without touching its
+            // members, so letting it through would leave a hidden email
+            // naming a gone mailbox. The cost is that a mailbox holding
+            // only hidden messages refuses with `mailboxHasEmail` while
+            // reporting `totalEmails: 0`, until IMAP expunges them.
             let has_email = fix.emails.iter().any(|e| e.mailbox_ids.contains(id));
             if has_email {
                 not_destroyed.insert(
@@ -3821,6 +4062,7 @@ mod tests {
                     body: Body::Text("x".into()),
                     attachments: vec![],
                     raw_bytes: None,
+                    extra_headers: Vec::new(),
                     reaction_type: None,
                     reaction_count: None,
                 },
@@ -3846,6 +4088,7 @@ mod tests {
                     body: Body::Text("y".into()),
                     attachments: vec![],
                     raw_bytes: None,
+                    extra_headers: Vec::new(),
                     reaction_type: None,
                     reaction_count: None,
                 },
@@ -3877,6 +4120,7 @@ mod tests {
             synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_label_colors: std::collections::BTreeMap::new(),
+            jmap_visible: std::collections::BTreeMap::new(),
         }
     }
 
@@ -3950,6 +4194,15 @@ mod tests {
         let (name, body) = dispatch(&f, None, "Email/copy", &json!({}), &[]);
         assert_eq!(name, "error");
         assert_eq!(body.get("type").unwrap(), "unknownMethod");
+    }
+
+    #[test]
+    fn identity_wildcards_match_any_local_part_at_their_domain() {
+        assert!(identity_permits("*@Example.com", "anyone@example.COM"));
+        assert!(identity_permits("me@example.com", "me@EXAMPLE.com"));
+        assert!(!identity_permits("me@example.com", "Me@example.com"));
+        assert!(!identity_permits("*@example.com", "me@sub.example.com"));
+        assert!(!identity_permits("me@example.com", "not-an-address"));
     }
 
     #[test]
@@ -4076,6 +4329,7 @@ mod tests {
             body: Body::Text("x".into()),
             attachments: vec![],
             raw_bytes: None,
+            extra_headers: Vec::new(),
             reaction_type: None,
             reaction_count: None,
         }
@@ -4151,6 +4405,7 @@ mod tests {
             synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_label_colors: std::collections::BTreeMap::new(),
+            jmap_visible: std::collections::BTreeMap::new(),
         }
     }
 
@@ -4528,6 +4783,7 @@ mod tests {
                 body: Body::Text("hello".into()),
                 attachments: vec![],
                 raw_bytes: None,
+                extra_headers: Vec::new(),
                 reaction_type: None,
                 reaction_count: None,
             }],
@@ -4558,6 +4814,7 @@ mod tests {
             synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_label_colors: std::collections::BTreeMap::new(),
+            jmap_visible: std::collections::BTreeMap::new(),
         }
     }
 
@@ -4625,7 +4882,7 @@ mod tests {
         assert!(item.get("inReplyTo").unwrap().is_null());
         assert!(item.get("references").unwrap().is_null());
         let mid = item.get("messageId").unwrap().as_array().unwrap();
-        assert_eq!(mid[0], "<e1@example.com>");
+        assert_eq!(mid[0], "e1@example.com");
 
         // Body part shape.
         let tb = item.get("textBody").unwrap().as_array().unwrap();

@@ -2498,6 +2498,7 @@ fn create_draft_core(fix: &mut Fixture, account_id: &str, folder_id: &str, body:
             body: Body::Text(body_text),
             attachments: vec![],
             raw_bytes: None,
+            extra_headers: Vec::new(),
             reaction_type: None,
             reaction_count: None,
         };

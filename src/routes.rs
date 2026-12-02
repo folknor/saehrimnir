@@ -598,21 +598,21 @@ fn open_fault_response(status: u16, detail: &str) -> Response {
 /// Blob-download endpoint per RFC 8620 §6.2. The session resource
 /// advertises the URL template `/jmap/download/{accountId}/{blobId}/
 /// {name}` plus an `accept` query string; we accept any path-shape
-/// the client renders and resolve `blob_id` against every email's
-/// attachments. Filenames are echoed in `Content-Disposition` but
-/// otherwise unused for resolution. The mock doesn't validate
-/// `account_id` (single-account in v0).
+/// the client renders and resolve `blob_id` against the emails of the
+/// path's `accountId` that JMAP can see (a message hidden by IMAP
+/// `\Deleted` serves no blob, RFC 8621 section 4.1.1). Filenames are
+/// echoed in `Content-Disposition` but otherwise unused for resolution.
 async fn download(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((_account_id, blob_id, _name)): Path<(String, String, String)>,
+    Path((account_id, blob_id, _name)): Path<(String, String, String)>,
 ) -> Response {
     if let Err(deny) = enforce_bearer(&state, &headers) {
         return *deny;
     }
     state.shared.latency.sleep_for_attachment(&blob_id).await;
     let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
-    for email in &fixture.emails {
+    for email in fixture.jmap_emails_for(&account_id) {
         // Whole-message raw RFC822 blob. The `Email` object reports its
         // own `blobId` as `blob-<id>` (see `src/jmap.rs`); bifrost's
         // `open_raw_rfc822` (`crates/jmap/src/sync/blob.rs`) reads that

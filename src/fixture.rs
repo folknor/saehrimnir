@@ -309,6 +309,11 @@ pub struct Fixture {
     /// `POST /test/fixture/reset` (the baseline clone carries an empty
     /// map). Same lifecycle as `uploaded_blobs`.
     pub gmail_label_colors: BTreeMap<String, GmailLabelColor>,
+    /// The emails JMAP could see as of the last recorded transition
+    /// (seeded from the loaded emails, so part of the reset baseline).
+    /// `record_transition` reads it for each touched email's "before"
+    /// visibility and moves it forward; see [`JmapVisibility`].
+    pub jmap_visible: BTreeMap<String, JmapSeen>,
 }
 
 /// A Gmail user-label color pair. Mirrors the Gmail API `color` object
@@ -443,6 +448,10 @@ pub struct Transition {
     /// sync is change-script-driven). See
     /// `reference/ratatoskr-gmail-surface.md`.
     pub email_label_changes: Vec<EmailLabelChange>,
+    /// JMAP visibility of every email this transition touched (see
+    /// [`JmapVisibility`]). Filled by `record_transition`, never by a
+    /// producer.
+    pub email_jmap: Vec<JmapVisibility>,
     pub mailbox_created: Vec<String>,
     pub mailbox_updated: Vec<String>,
     pub mailbox_destroyed: Vec<String>,
@@ -571,6 +580,34 @@ pub struct EmailLabelChange {
     pub removed: Vec<String>,
 }
 
+/// The fixture keyword spelling IMAP `\Deleted`. RFC 8621 section 4.1.1:
+/// a message carrying it MUST NOT be visible over JMAP.
+pub const IMAP_DELETED_KEYWORD: &str = "$deleted";
+
+/// One touched email's JMAP visibility across one transition: whether
+/// JMAP could see it before (`false` for an email the transition
+/// created) and after (`false` for one it destroyed). Recorded by
+/// [`Fixture::record_transition`] for every email id the diff names, so
+/// the JMAP `Email/changes` / `Thread/changes` walkers can tell a message
+/// that appeared or vanished from JMAP (IMAP `\Deleted` toggled) from an
+/// ordinary update. `thread_id` survives a destroy, so a gone message's
+/// thread is still known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JmapVisibility {
+    pub id: String,
+    pub account_id: String,
+    pub thread_id: String,
+    pub before: bool,
+    pub after: bool,
+}
+
+/// Where a JMAP-visible email lived at the last recorded transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JmapSeen {
+    pub account_id: String,
+    pub thread_id: String,
+}
+
 /// Resource-id deltas a single mutator pass produced. Returned by the
 /// closure passed to [`Fixture::mutate`]; the caller never constructs
 /// transitions directly. An all-empty `MutationDiff` is treated as a
@@ -593,6 +630,9 @@ pub struct MutationDiff {
     /// `email_updated` (see [`Transition::email_label_changes`]).
     /// Routed per-account by email id in `split_diff_by_account`.
     pub email_label_changes: Vec<EmailLabelChange>,
+    /// Filled by `record_transition` from the touched email ids; a
+    /// producer leaves it empty. Not counted by `is_empty`.
+    pub email_jmap: Vec<JmapVisibility>,
     pub mailbox_created: Vec<String>,
     pub mailbox_updated: Vec<String>,
     pub mailbox_destroyed: Vec<String>,
@@ -1462,7 +1502,7 @@ impl Fixture {
 /// was both created and destroyed in the window is omitted entirely
 /// (the caller never knew it existed); created+updated collapses to
 /// created; destroyed+updated collapses to destroyed.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeltaSet {
     pub created: Vec<String>,
     pub updated: Vec<String>,
@@ -1682,6 +1722,8 @@ impl Fixture {
         let created_email_max =
             max_mock_seq(diff.email_created.iter().map(String::as_str), "mock-email-");
         self.synthetic_email_seq = self.synthetic_email_seq.max(created_email_max);
+        let mut diff = diff;
+        diff.email_jmap = self.observe_jmap_visibility(&diff);
         // Partition the diff per owning account (lookups run against
         // the just-mutated fixture, so created/updated resources are
         // live; destroyed ids resolve through the parallel
@@ -1700,6 +1742,166 @@ impl Fixture {
         }
         let agg_to = self.primary_state().to_string();
         transition_from_diff(agg_from, agg_to, agg_diff)
+    }
+
+    /// Every email id the diff touches, with its JMAP visibility before
+    /// (the `jmap_visible` ledger, as of the previous transition) and
+    /// after (the live fixture), then the ledger moved to the live state
+    /// for those ids. Only a touched email can change visibility, since
+    /// visibility is a function of the email's own keywords and
+    /// existence, so the ledger stays exact for the rest.
+    fn observe_jmap_visibility(&mut self, diff: &MutationDiff) -> Vec<JmapVisibility> {
+        let gone: HashMap<&str, &str> = diff
+            .email_destroyed
+            .iter()
+            .map(String::as_str)
+            .zip(diff.email_destroyed_accounts.iter().map(String::as_str))
+            .collect();
+        let mut seen_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let touched = diff
+            .email_created
+            .iter()
+            .chain(&diff.email_updated)
+            .chain(&diff.email_destroyed);
+        for id in touched {
+            if !seen_ids.insert(id.as_str()) {
+                continue;
+            }
+            let live = self.emails.iter().find(|e| &e.id == id);
+            let before = self.jmap_visible.get(id.as_str());
+            let after = live.is_some_and(Email::jmap_visible);
+            let (account_id, thread_id) = match (live, before) {
+                (Some(e), _) => (e.account_id.clone(), e.thread_id.clone()),
+                (None, Some(seen)) => (seen.account_id.clone(), seen.thread_id.clone()),
+                (None, None) => (
+                    gone.get(id.as_str())
+                        .map_or_else(|| self.primary_account().id.clone(), |a| (*a).to_string()),
+                    id.clone(),
+                ),
+            };
+            out.push(JmapVisibility {
+                id: id.clone(),
+                account_id: account_id.clone(),
+                thread_id: thread_id.clone(),
+                before: before.is_some(),
+                after,
+            });
+        }
+        for v in &out {
+            if v.after {
+                self.jmap_visible.insert(
+                    v.id.clone(),
+                    JmapSeen {
+                        account_id: v.account_id.clone(),
+                        thread_id: v.thread_id.clone(),
+                    },
+                );
+            } else {
+                self.jmap_visible.remove(&v.id);
+            }
+        }
+        out
+    }
+
+    /// The emails of `account_id` JMAP may see: RFC 8621 section 4.1.1
+    /// hides a message carrying IMAP `\Deleted` from every JMAP read and
+    /// count. Every JMAP read and id lookup goes through this.
+    pub fn jmap_emails_for<'a>(
+        &'a self,
+        account_id: &'a str,
+    ) -> impl Iterator<Item = &'a Email> + 'a {
+        self.emails_for(account_id).filter(|e| e.jmap_visible())
+    }
+
+    /// The JMAP-visible emails as a ledger, for `jmap_visible`'s initial
+    /// value (at load, and for a fixture built in place by a test).
+    pub fn jmap_visible_ledger(emails: &[Email]) -> BTreeMap<String, JmapSeen> {
+        emails
+            .iter()
+            .filter(|e| e.jmap_visible())
+            .map(|e| {
+                (
+                    e.id.clone(),
+                    JmapSeen {
+                        account_id: e.account_id.clone(),
+                        thread_id: e.thread_id.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The JMAP email and thread deltas of one account since `since`,
+    /// from the visibility each touched email had at both ends of the
+    /// window (its first entry's `before`, its last entry's `after`):
+    /// hidden -> visible is created, visible -> hidden destroyed,
+    /// visible -> visible updated, hidden -> hidden nothing. A message
+    /// gaining IMAP `\Deleted` thus leaves JMAP as a destroy and comes
+    /// back as a create, and one that was invisible throughout never
+    /// shows up. Threads follow the same rule over "has a visible
+    /// member": a touched email's thread is created / destroyed as its
+    /// visible membership appears or empties, and updated only when that
+    /// membership changed while it persisted.
+    /// `None` when the log cannot answer for `since`.
+    pub fn jmap_email_thread_delta_since(
+        &self,
+        since: &str,
+        account_id: &str,
+    ) -> Option<(DeltaSet, DeltaSet)> {
+        let Some(log) = self.account_logs.get(account_id) else {
+            return self.seed_only_delta(since).map(|d| (d.clone(), d));
+        };
+        let mut ends: Vec<(&str, &str, bool, bool)> = Vec::new();
+        let mut index: HashMap<&str, usize> = HashMap::new();
+        for t in log.window(since)? {
+            for v in &t.email_jmap {
+                match index.get(v.id.as_str()) {
+                    Some(&i) => ends[i].3 = v.after,
+                    None => {
+                        index.insert(v.id.as_str(), ends.len());
+                        ends.push((v.id.as_str(), v.thread_id.as_str(), v.before, v.after));
+                    }
+                }
+            }
+        }
+        let mut emails = DeltaSet::default();
+        for (id, _, before, after) in &ends {
+            match (before, after) {
+                (false, true) => emails.created.push((*id).to_string()),
+                (true, false) => emails.destroyed.push((*id).to_string()),
+                (true, true) => emails.updated.push((*id).to_string()),
+                (false, false) => {}
+            }
+        }
+        // A thread is visible at `since` when any member was: a touched
+        // member by its window-start visibility, an untouched one by its
+        // current visibility (untouched means unchanged).
+        let mut threads = DeltaSet::default();
+        let mut thread_order: Vec<&str> = Vec::new();
+        for (_, thread, _, _) in &ends {
+            if !thread_order.contains(thread) {
+                thread_order.push(thread);
+            }
+        }
+        for thread in thread_order {
+            let touched = ends.iter().filter(|e| e.1 == thread);
+            let untouched_visible = self
+                .jmap_emails_for(account_id)
+                .any(|e| e.thread_id == thread && !index.contains_key(e.id.as_str()));
+            let was = untouched_visible || touched.clone().any(|e| e.2);
+            let is = untouched_visible || touched.clone().any(|e| e.3);
+            // A Thread is only its `emailIds`, so it is updated when its
+            // visible membership moved, not when a member's keywords did.
+            let membership_moved = touched.clone().any(|e| e.2 != e.3);
+            match (was, is) {
+                (false, true) => threads.created.push(thread.to_string()),
+                (true, false) => threads.destroyed.push(thread.to_string()),
+                (true, true) if membership_moved => threads.updated.push(thread.to_string()),
+                _ => {}
+            }
+        }
+        Some((emails, threads))
     }
 
     /// The set of `account_id`s a `MutationDiff` touches, resolved with
@@ -1859,6 +2061,12 @@ impl Fixture {
         for change in diff.email_label_changes {
             let a = resolve_email(&change.id);
             out.entry(a).or_default().email_label_changes.push(change);
+        }
+        for v in diff.email_jmap {
+            out.entry(v.account_id.clone())
+                .or_default()
+                .email_jmap
+                .push(v);
         }
         for (id, acct) in diff
             .email_destroyed
@@ -2368,6 +2576,7 @@ fn transition_from_diff(from_state: String, to_state: String, diff: MutationDiff
         email_destroyed: diff.email_destroyed,
         email_destroyed_accounts: diff.email_destroyed_accounts,
         email_label_changes: diff.email_label_changes,
+        email_jmap: diff.email_jmap,
         mailbox_created: diff.mailbox_created,
         mailbox_updated: diff.mailbox_updated,
         mailbox_destroyed: diff.mailbox_destroyed,
@@ -3379,6 +3588,13 @@ pub struct Email {
     /// (the raw bytes are the entire body, including any MIME
     /// structure the author wanted).
     pub raw_bytes: Option<String>,
+    /// Header fields with no canonical slot, as ordered `(name, raw
+    /// value)` field instances, rendered verbatim (`name:` then the raw
+    /// value, which carries its own leading whitespace and folds) after
+    /// the canonical block. Filled by a JMAP `Email/set` create's
+    /// `header:*` properties and its `sender`; ignored when
+    /// `raw_bytes` is set, whose block is the raw block itself.
+    pub extra_headers: Vec<(String, String)>,
     /// The signed-in user's own Exchange reaction on this message
     /// (`"like"`, `"heart"`, ...). Projected on the Graph
     /// `singleValueExtendedProperties` read as the named property
@@ -3400,6 +3616,16 @@ pub struct Email {
 }
 
 impl Email {
+    /// Whether JMAP may see this email: not when it carries IMAP
+    /// `\Deleted` (RFC 8621 section 4.1.1). Keywords compare
+    /// case-insensitively.
+    pub fn jmap_visible(&self) -> bool {
+        !self
+            .keywords
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(IMAP_DELETED_KEYWORD))
+    }
+
     /// The one projection of a delivered RFC 822 message into a fixture
     /// `Email`, shared by every raw delivery path (JMAP `Email/import`,
     /// Graph raw-MIME draft create, Gmail `messages.send`, and
@@ -3443,6 +3669,7 @@ impl Email {
             body: Body::Text(parsed.body_text.unwrap_or_default()),
             attachments: vec![],
             raw_bytes: Some(String::from_utf8_lossy(raw).into_owned()),
+            extra_headers: Vec::new(),
             reaction_type: None,
             reaction_count: None,
         }
@@ -5311,7 +5538,9 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     let synthetic_mailbox_seq =
         max_mock_seq(mailboxes.iter().map(|m| m.id.as_str()), "mock-mailbox-")
             .max(mailboxes.len() as u64);
+    let jmap_visible = Fixture::jmap_visible_ledger(&emails);
     let mut fixture = Fixture {
+        jmap_visible,
         name: raw.name,
         // Stamped by the loader that owns the source bytes; normalize
         // only ever sees the parsed `RawFixture`.
@@ -6457,6 +6686,7 @@ pub(crate) fn normalize_email(
         body,
         attachments,
         raw_bytes: em.body_raw_bytes,
+        extra_headers: Vec::new(),
         reaction_type: em.reaction_type,
         reaction_count: em.reaction_count,
     })

@@ -99,7 +99,9 @@ paths, add a `[mailbox.rights]` sub-table; not needed for v0.
 id = "email-001"
 thread_id = "thread-1"           # optional; defaults to id
 mailbox_ids = ["mbx-inbox"]      # required; each must exist
-keywords = ["$seen"]             # optional; "$seen", "$flagged", or user labels
+keywords = ["$seen"]             # optional; "$seen", "$flagged", or user labels;
+                                 # "$deleted" is IMAP \Deleted, which hides
+                                 # the message from JMAP entirely
 received_at = "2026-01-15T10:00:00Z"
 sent_at = "2026-01-15T09:59:50Z" # optional; defaults to received_at
 from = "alice@example.com"       # or { name = "Alice", email = "alice@example.com" }
@@ -236,9 +238,12 @@ the raw block; structured headers (subject, from, to, ...) keep
 flowing from the canonical fields so the wire is still
 addressable. JMAP `header:*` properties, Graph
 `internetMessageHeaders` and `size` are the exception: they read the
-raw block itself, like IMAP `BODY[HEADER]` and `RFC822.SIZE`. So a
+raw block itself, like IMAP `BODY[HEADER]` and `RFC822.SIZE`, and so
+does JMAP `sender`, which has no canonical slot. So a fixture stages a
 header the canonical fields have no slot for (`Authentication-Results`,
-`List-Unsubscribe`, ...) is staged by writing it into the raw block,
+`List-Unsubscribe`, `Sender`, ...) by writing it into the raw block
+(at runtime a JMAP `Email/set` create can also carry such fields, as
+`header:*` properties, without going raw),
 and a raw block without a `Message-ID` field serves none in those
 header views even when the canonical `message_id` is set. Mutually exclusive with `attachments` (the raw block
 IS the entire body, so authoring per-attachment metadata alongside

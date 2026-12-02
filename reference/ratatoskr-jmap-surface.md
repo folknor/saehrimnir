@@ -108,18 +108,27 @@ The standard RFC 8621 §4.1 properties:
 
 ```
 id, blobId, threadId, mailboxIds, keywords, size, receivedAt,
-messageId, inReplyTo, references, from, to, cc, bcc, replyTo,
-subject, sentAt, hasAttachment, preview, textBody, htmlBody,
-attachments
+messageId, inReplyTo, references, sender, from, to, cc, bcc,
+replyTo, subject, sentAt, hasAttachment, preview, textBody,
+htmlBody, attachments
 ```
 
 The mock always emits that full set; the `properties` list is not
-projected. Current bifrost requests no custom `header:*` property on
-any `Email/get` (the legacy ratatoskr client asked for
-`header:List-Unsubscribe:asText` and two siblings, a form RFC 8621
-§4.1.2.2 forbids on an RFC 2369 list header). Its only header use is
-writing `header:Disposition-Notification-To:asAddresses` on an
-`Email/set` create.
+projected. `messageId` / `inReplyTo` / `references` are the parsed
+MessageIds form (RFC 8621 §4.1.2.5), so bare ids without angle
+brackets, whatever spelling the fixture stores. `sender` is
+`header:Sender:asAddresses` by definition (§4.1.4); the Email has no
+Sender slot, so it is read from the assembled header block (`null`
+when the message has no Sender field). Current bifrost requests no
+custom `header:*` property on any `Email/get` (the legacy ratatoskr
+client asked for `header:List-Unsubscribe:asText` and two siblings, a
+form RFC 8621 §4.1.2.2 forbids on an RFC 2369 list header). Its only
+header use is writing `header:Disposition-Notification-To:asAddresses`
+on an `Email/set` create (see "`Email/set` create" below).
+
+A message carrying IMAP `\Deleted` (the fixture keyword `$deleted`) is
+not visible over JMAP at all (RFC 8621 §4.1.1, a MUST): see
+"IMAP `\Deleted` is invisible to JMAP" below.
 
 Custom header properties (`header:{name}[:as{Form}][:all]`,
 `src/jmap_headers.rs`) are served when, and only when, `properties`
@@ -367,9 +376,32 @@ Mock contract:
   destroy the email. An OMITTED `identityId` is accepted, although
   RFC 8621 §7 makes the property required: bifrost's raw-MIME send
   (the read-receipt path) creates its submission without one, and
-  refusing it would fail that consumer flow. The envelope `mailFrom`
-  is not checked against the identity's address (`forbiddenFrom` is
-  not modelled).
+  refusing it would fail that consumer flow.
+- With an `identityId` present, the submission is also checked against
+  that identity's address (RFC 8621 §7.5 / §9.6), after `identityId`
+  and before any `onSuccess*` action:
+  - every From mailbox of the message - every From field and every
+    mailbox in it, read from the ASSEMBLED header block, so a raw
+    message is judged by the bytes it sends - must be one the identity
+    may send as, else `forbiddenFrom`. A message with no From fails.
+    `Sender` is not consulted: From names the author, which is what the
+    identity has to cover. bifrost's foreign on-behalf-of send keeps the
+    caller's From while naming the foreign identity, so a From that is
+    not the foreign identity's address is refused here, as a real
+    server enforcing the rule would.
+  - an explicit `envelope.mailFrom.email` must be one the identity may
+    send as, else `forbiddenMailFrom`; the empty reverse-path is
+    allowed. An omitted or `null` envelope is never an error (the
+    server derives MAIL FROM, falling back to the identity's own
+    address). A malformed envelope - not an object, `mailFrom` not an
+    Address with a string `email`, `rcptTo` not an array - is
+    `invalidProperties` naming `envelope`, with or without an
+    `identityId`.
+  - An identity address may be a wildcard `*@domain` (RFC 8621 §6): it
+    permits any local part at that domain. Domains compare
+    case-insensitively, local parts exactly.
+  With no `identityId` neither check runs (see the omitted-identity
+  rule above).
 
 ## Methods bifrost-jmap can issue that the mock does not serve
 
@@ -424,7 +456,15 @@ monotonic). Semantics:
   RFC 8620 §5.2 dominance: created+destroyed cancels, created+
   updated collapses to created, destroyed+updated collapses to
   destroyed. Per-list dedup preserves first-seen order so the
-  byte-stable invariant holds.
+  byte-stable invariant holds. `Email/changes` reaches the same
+  result through each email's JMAP visibility at both ends of the
+  window, which also turns a message hidden or revealed by IMAP
+  `\Deleted` into a destroy or a create (see "IMAP `\Deleted` is
+  invisible to JMAP").
+- A change that only moves a mailbox's counts (a keyword or `\Deleted`
+  toggled on a member) records no mailbox update, so `Mailbox/changes`
+  does not report it. That diverges from RFC 8621, whose Mailbox
+  counts are Mailbox properties, so their change is a Mailbox update.
 - `sinceState` is unknown (older than seed, or evicted from the
   bounded ring at `ChangeLog::MAX_TRANSITIONS`, the seed included
   once anything has been evicted, since a walk from it would omit the
@@ -446,6 +486,54 @@ visible to the next `Email/changes` / `Mailbox/changes`.
 
 `ifInState`, when present, is checked against the current state
 before any mutation; mismatch returns `stateMismatch`.
+
+### `Email/set` create
+
+Every property a create names is either stored or refused; none is
+dropped (RFC 8620 §5.3). Accepted: `mailboxIds`, `keywords`,
+`receivedAt` (a `UTCDate`; omitted, the deterministic anchor - the
+latest `receivedAt` in the fixture, or a fixed epoch), `sentAt` (a
+`Date`, the `Date` header; omitted, `receivedAt`), `messageId` /
+`inReplyTo` / `references` (bare ids, stored bracketed), `from` (one
+address: the Email model holds a single From), `to`, `cc`, `bcc`,
+`replyTo`, `sender`, `subject`, the body properties (`bodyStructure`,
+`bodyValues`, `textBody`, `htmlBody`, `attachments` - bifrost sends
+`bodyStructure` + `bodyValues` on every create; only the plain-text
+value is kept, HTML parts and attachments are not modelled) and
+`header:*` properties. Any other property, a server-set one (`id`,
+`blobId`, `threadId`, `size`, `preview`, `hasAttachment`) and
+`headers` are `invalidProperties` naming them. A subject, address or
+message id containing a line break is refused, so no value can start
+a header field of its own.
+
+`header:{name}[:as{Form}][:all]` (bifrost writes
+`header:Disposition-Notification-To:asAddresses` on a read-receipt
+send):
+
+- The value is encoded back to header text by its form - `asRaw`
+  verbatim (its leading whitespace and folds kept; a CR or LF other
+  than a CRLF fold is refused), `asText` (RFC 2047 when not ASCII),
+  `asAddresses` / `asGroupedAddresses` (display names quoted),
+  `asMessageIds`, `asDate`, `asURLs` - so reading the property back in
+  the same form returns what was written. With `:all` the value is an
+  array of field instances.
+- Stored as ordered extra fields on the Email and rendered after the
+  canonical header block, so `Email/get` `header:*`, IMAP `BODY[]`, the
+  blob download and Graph `internetMessageHeaders` all carry them.
+- Refused (`invalidProperties` naming the property): a form §4.1.2
+  forbids on that header; `Content-*` (§4.6: body-part fields, not the
+  Email's); `MIME-Version` (the server writes it); and, as a mock
+  limit, every header with a convenience property - `From`, `Sender`,
+  `To`, `Cc`, `Bcc`, `Reply-To`, `Subject`, `Date`, `Message-ID`,
+  `In-Reply-To`, `References`. RFC 8621 lets `header:From` stand in for
+  `from`, but the mock stores those in structured slots, and a second
+  store could disagree with the first; the convenience property is the
+  supported spelling. Names compare case-insensitively.
+- One header field named by two properties (two forms of one name,
+  in any case) is `invalidProperties`.
+
+`sender` has no slot of its own: it is stored as a `Sender` field, and
+`Email/get` reads `sender` back from the header block for every email.
 
 `Email/set` patch shapes ratatoskr drives:
 
@@ -574,7 +662,11 @@ that downstream sync would then ingest.
 `Mailbox/set` honours `name`, `parentId`, `sortOrder`, `role`,
 `isSubscribed` on both create and update. Destroy fails with
 `mailboxHasEmail` while any email still references the mailbox
-in its `mailboxIds`, and with `mailboxHasChild` (RFC 8621 §2.5) while
+in its `mailboxIds` - including one hidden from JMAP by IMAP `\Deleted`,
+since the destroy drops the mailbox without touching its members and
+letting it through would leave that email naming a gone mailbox (an
+accepted side channel: such a mailbox reports `totalEmails: 0` yet
+refuses until IMAP expunges) - and with `mailboxHasChild` (RFC 8621 §2.5) while
 any mailbox that survives the call still names it as `parentId`. A
 child destroyed in the SAME call stops blocking its parent, but only
 once it is actually gone: destroys run in waves, so a child refused
@@ -635,9 +727,11 @@ RFC 8620 §5.3 scopes every id in a `/set` call to the request's
   report it gone.
 
 `EmailSubmission/set` scopes only what it models: the `emailId` it
-submits must be an email of the request's account (`notCreated`
-otherwise), a present `identityId` must be one of that account's
-identities (see "Identities"), and the implicit `Email/set` acts on
+submits must be a JMAP-visible email of the request's account
+(`notCreated` otherwise), a present `identityId` must be one of that
+account's identities whose address covers the message From and any
+explicit envelope MAIL FROM (see "Identities"), and the implicit
+`Email/set` acts on
 that email. Its
 `update` map (cancel / reschedule) is acknowledged without lookup, as
 the mock keeps no submission records.
@@ -693,20 +787,61 @@ What the mock serves:
   doesn't set one, so an un-threaded fixture is all single-message
   threads). `emailIds` is sorted by `receivedAt` ascending (RFC 8621
   §3) with `id` lexicographic as a deterministic tiebreak.
-- Reads scope to the request's `accountId` via `emails_for`, so a
-  multi-account fixture's secondary threads don't leak.
+- Reads scope to the request's `accountId` via `jmap_emails_for`, so a
+  multi-account fixture's secondary threads don't leak and a message
+  hidden by IMAP `\Deleted` is not a member.
 - `state` reuses the fixture-level state token, like the other
   `/get` responses.
 
 `Thread/changes` (RFC 8621 §3.2) is implemented, though current
-bifrost defines the method type and never issues it. The mock has no thread-specific change log, so it projects the
-per-account email delta (`email_delta_since_account`) onto threads -
-threads of created emails go to `created`, of updated emails to
-`updated` (deduped). `destroyed` is always empty: a destroyed
-email's `thread_id` is unrecoverable from the log, so v0 emits no
-thread tombstones; bifrost re-fetches the reported threads via
-`Thread/get` and reconciles (an emptied thread reads back with empty
-`emailIds`). Unknown / evicted `sinceState` -> `cannotCalculateChanges`.
+bifrost defines the method type and never issues it. The mock has no
+thread-specific change log, so it is projected from the same
+per-email JMAP visibility record `Email/changes` walks (below): a
+thread whose visible membership appeared in the window is `created`,
+one that emptied (its last visible email destroyed or hidden) is
+`destroyed`, and one that kept a visible member while that membership
+changed is `updated`. A member's keyword change leaves the Thread -
+which is only its `emailIds` - unreported. The record keeps each
+email's `thread_id`, so a destroyed email still tombstones its thread.
+Unknown / evicted `sinceState` -> `cannotCalculateChanges`.
+
+## IMAP `\Deleted` is invisible to JMAP
+
+RFC 8621 §4.1.1: JMAP has no `\Deleted` keyword, and a message carrying
+it MUST NOT be visible over JMAP, counts included. The fixture spells
+IMAP `\Deleted` as the keyword `$deleted` (compared case-insensitively),
+and every JMAP read and id lookup goes through
+`Fixture::jmap_emails_for`, which drops such a message:
+
+- `Email/get` reports it `notFound`; `Email/query`, `Thread/get` and
+  `Mailbox/get` counts (`totalEmails`, `unreadEmails`, the thread
+  counts) leave it out; the `/jmap/download/{accountId}/...` blobs of
+  it 404 (that route now resolves within its path `accountId`).
+- `Email/set` update / destroy of it is `notFound`; `EmailSubmission/set`
+  naming it is `invalidProperties` on `emailId`, as for any missing
+  email.
+- `Email/changes` reports by visibility at both ends of the window, not
+  by what the log recorded: `record_transition` stores, for every email
+  a transition touches, whether JMAP could see it before and after
+  (`JmapVisibility`, against the `Fixture::jmap_visible` ledger, which
+  is part of the reset baseline). Per email, hidden -> visible is
+  `created`, visible -> hidden `destroyed`, visible -> visible
+  `updated`, hidden throughout nothing - which also yields RFC 8620
+  §5.2 dominance. So an IMAP `STORE +FLAGS (\Deleted)` leaves JMAP as a
+  destroy and its undo comes back as a create; an update to an unseen
+  id is never reported (ratatoskr hydrates an unknown `updated` id with
+  `Email/get`, and `notFound` there fails the hydration).
+- A JMAP write may not SET the keyword: an `Email/set` create, an
+  `Email/import`, an `Email/set` update and an `onSuccessUpdateEmail`
+  patch that would add `$deleted` are `invalidProperties` naming
+  `keywords`. Here it would not be a user keyword but IMAP `\Deleted`,
+  hiding the message from its own writer. The change-script
+  `email_update` op shares the patch code but is not a JMAP write, so
+  it can still stage the flag.
+- `Mailbox/set` destroy still counts a hidden member (see
+  "`Email/set` and `Mailbox/set`").
+
+Graph and Gmail never projected `$deleted` and are unaffected.
 
 ## Contacts (`AddressBook/*` + `ContactCard/*`)
 
