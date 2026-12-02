@@ -234,12 +234,19 @@ record per transition newer than `startHistoryId`:
   `labelsRemoved` with the precise `labelIds` that moved (bifrost
   applies each as a `ScopeChange::Added` / `Removed`).
 
-The label delta is captured at mutation time into the change log's
-`email_label_changes` sidecar, by BOTH mutation paths: the
-change-script step applier (`src/test_admin.rs`, for a change that
-arrives from the server) and the served mutation verbs
-(`modify_one` in `src/gmail/mail.rs`, for a change the consumer
-made itself). Either way the record is MESSAGE-scoped, never
+The label delta (the change log's `email_label_changes`) is derived
+by `record_transition`, not supplied by the writer: it compares each
+email's label set at the previous transition (`Observed::emails`) with
+its label set now. So every writer reports its label movement - the
+change-script step applier (a change that arrives from the server),
+the served Gmail verbs (`modify_one`, a change the consumer made
+itself), and JMAP / IMAP / Graph writes alike (a Graph send reports
+`DRAFT` removed and `SENT` added). A multi-op change step reports its
+net change, one record per transition. A mailbox role change relabels
+its members (`INBOX`, `TRASH`, ...) without touching them, so they
+are re-observed too and report label records only. A created or
+destroyed message gets no label record; `messagesAdded` /
+`messagesDeleted` cover it. Either way the record is MESSAGE-scoped, never
 thread-scoped - which is what lets a consumer tell "one message of
 this thread changed" apart from "every message in this thread
 changed". A `startHistoryId` older than the bounded ring can

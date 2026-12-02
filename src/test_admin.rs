@@ -1208,7 +1208,8 @@ async fn inject_email(State(state): State<AppState>, body: Option<Json<Value>>) 
     let account_id = account_id.expect("mailbox_ids is non-empty");
     let received_at = received_at.unwrap_or_else(|| fix.delivery_anchor());
     let id = fix.mint_email_id();
-    let email = crate::fixture::Email::from_raw_rfc822(
+    let explicit_thread = thread_id.is_some();
+    let mut email = crate::fixture::Email::from_raw_rfc822(
         id.clone(),
         account_id.clone(),
         thread_id,
@@ -1217,6 +1218,10 @@ async fn inject_email(State(state): State<AppState>, body: Option<Json<Value>>) 
         received_at,
         raw.as_bytes(),
     );
+    // A delivery is threaded by the server unless the caller pinned it.
+    if !explicit_thread && let Some(thread) = fix.reply_thread(&email) {
+        email.thread_id = thread;
+    }
     let step = crate::fixture::ChangeStep {
         id: format!("inject:{id}"),
         ops: vec![crate::fixture::ChangeOp::EmailCreate(Box::new(email))],
@@ -1473,7 +1478,6 @@ fn apply_change_step(
                     }
                 };
                 let old_mailboxes = fix.emails[idx].mailbox_ids.clone();
-                let old_labels = fix.gmail_label_ids(&fix.emails[idx]);
                 let mut clone = fix.emails[idx].clone();
                 // Scoped to the email's own account: a change script
                 // can no more file an email into another account's (or
@@ -1490,13 +1494,9 @@ fn apply_change_step(
                     ));
                 }
                 let new_mailboxes = clone.mailbox_ids.clone();
-                let new_labels = fix.gmail_label_ids(&clone);
                 fix.emails[idx] = clone;
                 fix.sync_mailbox_uids(id, &old_mailboxes, &new_mailboxes);
                 diff.email_updated.push(id.clone());
-                if let Some(c) = crate::fixture::gmail_label_change(id, &old_labels, &new_labels) {
-                    diff.email_label_changes.push(c);
-                }
             }
             ChangeOp::EmailReaction {
                 id,
@@ -1573,15 +1573,10 @@ fn apply_change_step(
                     }
                 };
                 let old_mailboxes = fix.emails[idx].mailbox_ids.clone();
-                let old_labels = fix.gmail_label_ids(&fix.emails[idx]);
                 fix.emails[idx].mailbox_ids = mailbox_ids.clone();
-                let new_labels = fix.gmail_label_ids(&fix.emails[idx]);
                 fix.sync_mailbox_uids(id, &old_mailboxes, mailbox_ids);
                 diff.email_updated.push(id.clone());
                 moved.push(id.clone());
-                if let Some(c) = crate::fixture::gmail_label_change(id, &old_labels, &new_labels) {
-                    diff.email_label_changes.push(c);
-                }
             }
             ChangeOp::EmailDestroy { id } => {
                 let Some(idx) = fix.emails.iter().position(|e| &e.id == id) else {

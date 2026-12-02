@@ -680,8 +680,8 @@ async fn mailbox_changes_with_matching_state_returns_empty_delta() {
     assert_eq!(body["created"], json!([]));
     assert_eq!(body["updated"], json!([]));
     assert_eq!(body["destroyed"], json!([]));
-    // Mailbox/changes does NOT carry updatedProperties.
-    assert!(body.get("updatedProperties").is_none());
+    // RFC 8621 section 2.2: always present; null with nothing to narrow.
+    assert_eq!(body.get("updatedProperties"), Some(&Value::Null));
 }
 
 #[tokio::test]
@@ -698,7 +698,7 @@ async fn mailbox_changes_with_unknown_state_returns_cannot_calculate() {
 }
 
 #[tokio::test]
-async fn email_changes_with_matching_state_returns_empty_delta_with_updated_properties_null() {
+async fn email_changes_with_matching_state_returns_empty_standard_delta() {
     let v = jmap_call(
         "Email/changes",
         json!({"accountId": "account-1", "sinceState": "fixture-state"}),
@@ -712,7 +712,8 @@ async fn email_changes_with_matching_state_returns_empty_delta_with_updated_prop
     assert_eq!(body["created"], json!([]));
     assert_eq!(body["updated"], json!([]));
     assert_eq!(body["destroyed"], json!([]));
-    assert!(body["updatedProperties"].is_null());
+    // RFC 8621 section 4.3: the standard /changes method, nothing added.
+    assert!(body.get("updatedProperties").is_none());
 }
 
 #[tokio::test]
@@ -6101,4 +6102,219 @@ async fn imap_deleted_messages_are_invisible_to_jmap() {
     let ch = changes("Email/changes", s0).await;
     assert_eq!(ch["updated"], json!(["email-001"]), "{ch:?}");
     assert_eq!(ch["created"], json!([]), "{ch:?}");
+}
+
+async fn mailbox_changes_on(app: &axum::Router, since: &str) -> Value {
+    let v = jmap_call_on(
+        app,
+        "Mailbox/changes",
+        json!({ "accountId": "account-1", "sinceState": since }),
+        "mc",
+    )
+    .await;
+    v["methodResponses"][0][1].clone()
+}
+
+async fn inbox_counts(app: &axum::Router) -> Value {
+    let v = jmap_call_on(
+        app,
+        "Mailbox/get",
+        json!({ "accountId": "account-1", "ids": ["mbx-inbox"] }),
+        "mg",
+    )
+    .await;
+    let m = &v["methodResponses"][0][1]["list"][0];
+    json!([
+        m["totalEmails"],
+        m["unreadEmails"],
+        m["totalThreads"],
+        m["unreadThreads"]
+    ])
+}
+
+/// RFC 8621 section 2.2: a change that only moves a mailbox's counts
+/// reports the mailbox as updated, with the count names as
+/// `updatedProperties`; a window that also carries a real mailbox
+/// update reports `null`. Section 2.1: `$draft` is not unread.
+#[tokio::test]
+async fn mailbox_changes_report_count_only_moves() {
+    let app = router();
+    assert_eq!(inbox_counts(&app).await, json!([2, 2, 2, 2]));
+
+    jmap_call_on(
+        &app,
+        "Email/set",
+        json!({ "accountId": "account-1", "update": { "email-001": { "keywords/$seen": true } } }),
+        "u",
+    )
+    .await;
+    assert_eq!(inbox_counts(&app).await, json!([2, 1, 2, 1]));
+    let ch = mailbox_changes_on(&app, "fixture-state").await;
+    assert_eq!(ch["updated"], json!(["mbx-inbox"]), "{ch:?}");
+    assert_eq!(
+        ch["updatedProperties"],
+        json!([
+            "totalEmails",
+            "unreadEmails",
+            "totalThreads",
+            "unreadThreads"
+        ])
+    );
+
+    // A body-only-shaped write that moves no count records no mailbox.
+    let state = ch["newState"].as_str().unwrap().to_string();
+    jmap_call_on(
+        &app,
+        "Email/set",
+        json!({ "accountId": "account-1", "update": { "email-001": { "keywords/$flagged": true } } }),
+        "f",
+    )
+    .await;
+    let ch = mailbox_changes_on(&app, &state).await;
+    assert_eq!(ch["updated"], json!([]), "{ch:?}");
+    assert_eq!(ch["updatedProperties"], Value::Null);
+
+    jmap_call_on(
+        &app,
+        "Email/set",
+        json!({ "accountId": "account-1", "update": { "email-002": { "keywords/$draft": true } } }),
+        "d",
+    )
+    .await;
+    assert_eq!(inbox_counts(&app).await, json!([2, 0, 2, 0]));
+
+    jmap_call_on(
+        &app,
+        "Mailbox/set",
+        json!({ "accountId": "account-1", "update": { "mbx-archive": { "name": "Old" } } }),
+        "r",
+    )
+    .await;
+    let ch = mailbox_changes_on(&app, "fixture-state").await;
+    assert_eq!(ch["updated"], json!(["mbx-inbox", "mbx-archive"]), "{ch:?}");
+    assert_eq!(ch["updatedProperties"], Value::Null);
+}
+
+/// RFC 8621 section 2.1 `unreadThreads`: a thread is unread for a
+/// mailbox when ANY of its emails is unread, wherever filed - except an
+/// email only in Trash, which counts only for Trash.
+#[test]
+fn unread_threads_follow_the_whole_thread_and_the_trash_rules() {
+    let mut fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
+    fix.mutate(|f| {
+        for e in &mut f.emails {
+            e.thread_id = "t".into();
+        }
+        f.emails[0].keywords.push("$seen".into());
+        f.emails[1].mailbox_ids = vec!["mbx-archive".into()];
+        fixture::MutationDiff {
+            email_updated: vec!["email-001".into(), "email-002".into()],
+            ..Default::default()
+        }
+    });
+    // email-002 (unread) sits in Archive; email-001 (read) in Inbox. One
+    // thread, unread for Inbox through its Archive member.
+    let counts = fix.jmap_mailbox_counts("account-1");
+    assert_eq!(counts["mbx-inbox"].unread_threads, 1);
+    assert_eq!(counts["mbx-inbox"].unread_emails, 0);
+
+    // Make Archive the Trash: the unread email is now only in Trash and
+    // stops making the Inbox thread unread - with no email touched.
+    fix.mutate(|f| {
+        f.mailboxes[1].role = Some(fixture::Role::Trash);
+        fixture::MutationDiff {
+            mailbox_updated: vec!["mbx-archive".into()],
+            ..Default::default()
+        }
+    });
+    let counts = fix.jmap_mailbox_counts("account-1");
+    assert_eq!(counts["mbx-inbox"].unread_threads, 0);
+    assert_eq!(counts["mbx-archive"].unread_threads, 1);
+    let (delta, counts_only) = fix
+        .mailbox_changes_since("fixture-state", "account-1")
+        .unwrap();
+    assert!(
+        delta.updated.iter().any(|id| id == "mbx-inbox"),
+        "{delta:?}"
+    );
+    assert!(!counts_only, "the role change is a producer update");
+    // The role change also relabels the member it touched no field of.
+    let fixture::GmailHistory::Delta { records, .. } = fix.gmail_history_since("account-1", 2)
+    else {
+        panic!("known history");
+    };
+    assert_eq!(
+        records[0].labels_added,
+        vec![("email-002".to_string(), vec!["TRASH".to_string()])]
+    );
+}
+
+/// A created reply joins the thread its `inReplyTo` names when the
+/// subjects match after reply-prefix stripping; a changed subject keeps
+/// it a thread of its own.
+#[tokio::test]
+async fn email_set_create_reply_joins_the_thread_it_answers() {
+    let app = router();
+    let create = |subject: &'static str| {
+        let app = app.clone();
+        async move {
+            let v = jmap_call_on(
+                &app,
+                "Email/set",
+                json!({ "accountId": "account-1", "create": { "r": {
+                    "mailboxIds": { "mbx-inbox": true },
+                    "subject": subject,
+                    "inReplyTo": ["email-001@example.com"],
+                    "references": ["email-001@example.com"],
+                    "bodyStructure": { "type": "text/plain", "partId": "1" },
+                    "bodyValues": { "1": { "value": "x" } }
+                } } }),
+                "c",
+            )
+            .await;
+            v["methodResponses"][0][1]["created"]["r"].clone()
+        }
+    };
+    let joined = create("RE: [list]  hello").await;
+    assert_eq!(joined["threadId"], "email-001", "{joined:?}");
+    let own = create("Something else").await;
+    assert_eq!(own["threadId"], own["id"], "{own:?}");
+
+    let v = jmap_call_on(
+        &app,
+        "Thread/get",
+        json!({ "accountId": "account-1", "ids": ["email-001"] }),
+        "t",
+    )
+    .await;
+    assert_eq!(
+        v["methodResponses"][0][1]["list"][0]["emailIds"],
+        json!(["email-001", joined["id"]])
+    );
+}
+
+/// `Email/import` reads the reply headers off the raw message, so an
+/// imported reply threads like a created one.
+#[test]
+fn imported_reply_headers_are_projected_and_thread() {
+    let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
+    let raw = "From: bob@example.com\r\nSubject: Re: Hello\r\n\
+               Message-ID: <r1@example.com>\r\n\
+               In-Reply-To: <email-001@example.com>\r\n\
+               References: <root@example.com> <email-001@example.com>\r\n\r\nhi\r\n";
+    let email = fixture::Email::from_raw_rfc822(
+        "imp".into(),
+        "account-1".into(),
+        None,
+        vec!["mbx-inbox".into()],
+        vec![],
+        fix.delivery_anchor(),
+        raw.as_bytes(),
+    );
+    assert_eq!(email.in_reply_to, vec!["<email-001@example.com>"]);
+    assert_eq!(
+        email.references,
+        vec!["<root@example.com>", "<email-001@example.com>"]
+    );
+    assert_eq!(fix.reply_thread(&email).as_deref(), Some("email-001"));
 }

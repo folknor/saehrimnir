@@ -520,13 +520,8 @@ async fn delete_label(
             if e.account_id != acct || !e.keywords.iter().any(|k| k == &mailbox_id) {
                 continue;
             }
-            let before = f.gmail_label_ids(e);
             f.emails[idx].keywords.retain(|k| k != &mailbox_id);
-            let after = f.gmail_label_ids(&f.emails[idx]);
             let eid = f.emails[idx].id.clone();
-            if let Some(change) = crate::fixture::gmail_label_change(&eid, &before, &after) {
-                diff.email_label_changes.push(change);
-            }
             diff.email_updated.push(eid);
         }
         for m in &mut f.mailboxes {
@@ -1173,9 +1168,8 @@ fn label_wrappers(items: &[(String, Vec<String>)], fixture: &Fixture) -> Vec<Val
 // `ids` list) and `users.messages.batchDelete` (destroy an `ids`
 // list); the singular `users.messages.modify` is the per-message form
 // real clients use. Each mutates the shared fixture and records the
-// same change-log transition the read path observes - including the
-// Gmail label-set delta sidecar (`email_label_changes`) - so a
-// follow-up `history.list` / resync reflects it. Gmail label ids map
+// same change-log transition the read path observes (whose Gmail
+// label-set delta `record_transition` derives) - so a follow-up `history.list` / resync reflects it. Gmail label ids map
 // onto the fixture keyword / mailbox model via the inverse of
 // `Fixture::gmail_label_ids` (the read projection): the flag labels
 // UNREAD / STARRED / DRAFT toggle `$`-keywords, the folder-role labels
@@ -1675,7 +1669,6 @@ fn modify_one(
         else {
             return MutationDiff::default();
         };
-        let before = f.gmail_label_ids(&f.emails[idx]);
         let old_mailboxes = f.emails[idx].mailbox_ids.clone();
         // `apply_gmail_label` touches exactly these two fields, so
         // they are the whole rollback snapshot.
@@ -1703,15 +1696,11 @@ fn modify_one(
         }
         let new_mailboxes = f.emails[idx].mailbox_ids.clone();
         f.sync_mailbox_uids(&mid, &old_mailboxes, &new_mailboxes);
-        let after = f.gmail_label_ids(&f.emails[idx]);
-        let mut diff = MutationDiff {
+        // `record_transition` derives the `history.list` label delta.
+        MutationDiff {
             email_updated: vec![mid.clone()],
             ..Default::default()
-        };
-        if let Some(change) = crate::fixture::gmail_label_change(&mid, &before, &after) {
-            diff.email_label_changes.push(change);
         }
-        diff
     });
     if refused {
         ModifyOutcome::NoArchiveMailbox

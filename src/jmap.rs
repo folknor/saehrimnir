@@ -317,11 +317,14 @@ fn mailbox_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         }));
     }
 
+    let counts = fixture.jmap_mailbox_counts(account_id);
+    let serialize_mailbox =
+        |m: &Mailbox| serialize_mailbox(m, counts.get(&m.id).copied().unwrap_or_default());
     let (list, not_found) = match args.get("ids") {
         None | Some(Value::Null) => {
             let all = fixture
                 .mailboxes_for(account_id)
-                .map(|m| serialize_mailbox(fixture, m))
+                .map(serialize_mailbox)
                 .collect::<Vec<_>>();
             (Value::Array(all), Value::Array(vec![]))
         }
@@ -336,7 +339,7 @@ fn mailbox_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
                     }));
                 };
                 match fixture.mailboxes_for(account_id).find(|m| m.id == id) {
-                    Some(m) => list.push(serialize_mailbox(fixture, m)),
+                    Some(m) => list.push(serialize_mailbox(m)),
                     None => not_found.push(Value::String(id.to_string())),
                 }
             }
@@ -364,8 +367,16 @@ fn mailbox_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     Ok(Value::Object(out))
 }
 
-fn serialize_mailbox(fixture: &Fixture, m: &Mailbox) -> Value {
-    let (total_emails, unread_emails, total_threads, unread_threads) = mailbox_counts(fixture, m);
+/// One mailbox's JMAP projection. `counts` comes from
+/// [`Fixture::jmap_mailbox_counts`], the same function the change log
+/// compares across a transition to report count-only `Mailbox/changes`.
+fn serialize_mailbox(m: &Mailbox, counts: crate::fixture::MailboxCounts) -> Value {
+    let crate::fixture::MailboxCounts {
+        total_emails,
+        unread_emails,
+        total_threads,
+        unread_threads,
+    } = counts;
 
     let mut obj = Map::new();
     obj.insert("id".to_string(), Value::String(m.id.clone()));
@@ -407,34 +418,6 @@ fn serialize_mailbox(fixture: &Fixture, m: &Mailbox) -> Value {
     obj.insert("myRights".to_string(), my_rights_all_true());
     obj.insert("isSubscribed".to_string(), Value::Bool(m.is_subscribed));
     Value::Object(obj)
-}
-
-fn mailbox_counts(fixture: &Fixture, m: &Mailbox) -> (u64, u64, u64, u64) {
-    let in_box = fixture
-        .jmap_emails_for(&m.account_id)
-        .filter(|e| e.mailbox_ids.iter().any(|id| id == &m.id))
-        .collect::<Vec<_>>();
-    let total_emails = in_box.len() as u64;
-    let unread_emails = in_box
-        .iter()
-        .filter(|e| !e.keywords.iter().any(|k| k == "$seen"))
-        .count() as u64;
-
-    let mut threads: Vec<&str> = in_box.iter().map(|e| e.thread_id.as_str()).collect();
-    threads.sort_unstable();
-    threads.dedup();
-    let total_threads = threads.len() as u64;
-
-    let mut unread_threads_set: Vec<&str> = in_box
-        .iter()
-        .filter(|e| !e.keywords.iter().any(|k| k == "$seen"))
-        .map(|e| e.thread_id.as_str())
-        .collect();
-    unread_threads_set.sort_unstable();
-    unread_threads_set.dedup();
-    let unread_threads = unread_threads_set.len() as u64;
-
-    (total_emails, unread_emails, total_threads, unread_threads)
 }
 
 // ── Mailbox/query ───────────────────────────────────────────────────
@@ -877,12 +860,11 @@ const QUERY_LIMIT_CAP: u64 = 256;
 // RFC conformance points verified during the 2026-05-09 review and
 // preserved here so a regression trips a known assertion:
 //
-//   - `Email/changes` always emits `updatedProperties: null`. RFC
-//     §4.2 lets the server set this to `null` when it cannot
-//     determine which subset of properties changed; "all
-//     properties" is the safe fallback.
-//   - `Mailbox/changes` deliberately *omits* `updatedProperties`;
-//     RFC §2.5 does not define that field for mailboxes.
+//   - `Mailbox/changes` always carries `updatedProperties` (RFC 8621
+//     §2.2): the four count names when every update in the window is
+//     a count move the change log derived, else `null`.
+//   - `Email/changes` is the plain RFC 8620 §5.2 method (RFC 8621
+//     §4.3) and carries no `updatedProperties`.
 //   - Missing `sinceState` returns `invalidArguments` per RFC
 //     §3.2 (required-arg violation).
 //   - Mismatched `sinceState` returns `cannotCalculateChanges`
@@ -893,24 +875,31 @@ const QUERY_LIMIT_CAP: u64 = 256;
 fn mailbox_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
     let since_state = require_since_state(args)?;
-    let delta = fixture
-        .mailbox_delta_since_account(since_state, account_id)
-        .ok_or_else(|| {
-            json!({
-                "type": "cannotCalculateChanges",
-                "description": format!(
-                    "sinceState {since_state:?} is not a known fixture state \
-                     (older than the seed or evicted from the bounded change log)"
-                ),
-            })
-        })?;
-    Ok(changes_response(
+    let (delta, counts_only) = fixture
+        .mailbox_changes_since(since_state, account_id)
+        .ok_or_else(|| cannot_calculate_changes(since_state))?;
+    let mut out = changes_response(
         account_id,
         since_state,
         fixture.state_for(account_id),
         delta,
-        false,
-    ))
+    );
+    // RFC 8621 section 2.2: the count names when only counts changed,
+    // else null (the server cannot narrow it).
+    let updated_properties = if counts_only {
+        json!([
+            "totalEmails",
+            "unreadEmails",
+            "totalThreads",
+            "unreadThreads"
+        ])
+    } else {
+        Value::Null
+    };
+    out.as_object_mut()
+        .expect("changes_response builds an object")
+        .insert("updatedProperties".to_string(), updated_properties);
+    Ok(out)
 }
 
 fn email_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
@@ -927,7 +916,6 @@ fn email_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         since_state,
         fixture.state_for(account_id),
         delta,
-        true,
     ))
 }
 
@@ -971,15 +959,15 @@ fn require_since_state(args: &Value) -> Result<&str, Value> {
         })
 }
 
-/// Build the changes response envelope shared by `Mailbox/changes`
-/// and `Email/changes`. `is_email` toggles the `updatedProperties:
-/// null` field, which is `Email/changes`-only per RFC 8621 §4.2.
+/// Build the RFC 8620 section 5.2 standard `/changes` response envelope
+/// shared by `Mailbox/changes` and `Email/changes`. `Mailbox/changes`
+/// adds RFC 8621 section 2.2 `updatedProperties` on top; `Email/changes`
+/// (section 4.3) is the standard method with nothing added.
 fn changes_response(
     account_id: &str,
     old_state: &str,
     new_state: &str,
     delta: crate::fixture::DeltaSet,
-    is_email: bool,
 ) -> Value {
     let mut out = Map::new();
     out.insert(
@@ -1001,9 +989,6 @@ fn changes_response(
         "destroyed".to_string(),
         Value::Array(delta.destroyed.into_iter().map(Value::String).collect()),
     );
-    if is_email {
-        out.insert("updatedProperties".to_string(), Value::Null);
-    }
     Value::Object(out)
 }
 
@@ -1990,7 +1975,6 @@ fn thread_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         since_state,
         fixture.state_for(account_id),
         threads,
-        false,
     ))
 }
 
@@ -2354,7 +2338,16 @@ fn build_email_from_create(
         reaction_type: None,
         reaction_count: None,
     };
-    Ok((server_id, email))
+    Ok((server_id, with_reply_thread(fix, email)))
+}
+
+/// `threadId` is server-set (RFC 8621 section 4.1.1): a created or
+/// imported reply joins the thread its headers name.
+fn with_reply_thread(fix: &Fixture, mut email: Email) -> Email {
+    if let Some(thread) = fix.reply_thread(&email) {
+        email.thread_id = thread;
+    }
+    email
 }
 
 /// The non-`header:*` properties an `Email/set` create accepts. The body
@@ -2896,7 +2889,7 @@ fn build_email_from_import(
         received_at,
         &raw,
     );
-    Ok((server_id, email))
+    Ok((server_id, with_reply_thread(fix, email)))
 }
 
 // ── EmailSubmission/set ─────────────────────────────────────────────
@@ -4120,7 +4113,7 @@ mod tests {
             synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_label_colors: std::collections::BTreeMap::new(),
-            jmap_visible: std::collections::BTreeMap::new(),
+            observed: crate::fixture::Observed::default(),
         }
     }
 
@@ -4405,7 +4398,7 @@ mod tests {
             synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_label_colors: std::collections::BTreeMap::new(),
-            jmap_visible: std::collections::BTreeMap::new(),
+            observed: crate::fixture::Observed::default(),
         }
     }
 
@@ -4814,7 +4807,7 @@ mod tests {
             synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_label_colors: std::collections::BTreeMap::new(),
-            jmap_visible: std::collections::BTreeMap::new(),
+            observed: crate::fixture::Observed::default(),
         }
     }
 

@@ -139,6 +139,44 @@ async fn graph_create_draft_then_send() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// The send's move into Sent and its `$draft` drop land in ONE
+/// transition, so everything the change log derives from it sees the
+/// whole send: the Gmail label delta names the dropped `DRAFT`, and both
+/// mailboxes' counts moved.
+#[tokio::test]
+async fn graph_send_records_the_draft_drop_in_its_transition() {
+    let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
+    let handle = saehrimnir::shared::handle(fix);
+    let app = graph::router(graph::AppState::for_test(Arc::clone(&handle)));
+
+    let (status, _) = send_json(&app, "POST", "/v1.0/me/messages/draft-001/send", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, v) = get_json_with(app.clone(), "/v1.0/me/messages/draft-001").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["isDraft"], false);
+    assert_eq!(v["parentFolderId"], "mbx-sent");
+
+    let fix = handle.read().unwrap();
+    let fixture::GmailHistory::Delta { records, .. } = fix.gmail_history_since("account-1", 1)
+    else {
+        panic!("history from the seed is known");
+    };
+    assert_eq!(records.len(), 1, "one send, one transition: {records:?}");
+    assert_eq!(
+        records[0].labels_removed,
+        vec![("draft-001".to_string(), vec!["DRAFT".to_string()])]
+    );
+    assert_eq!(
+        records[0].labels_added,
+        vec![("draft-001".to_string(), vec!["SENT".to_string()])]
+    );
+    let (delta, counts_only) = fix
+        .mailbox_changes_since("fixture-state", "account-1")
+        .unwrap();
+    assert_eq!(delta.updated, vec!["mbx-drafts", "mbx-sent"]);
+    assert!(counts_only);
+}
+
 #[tokio::test]
 async fn graph_raw_mime_draft_create_then_send() {
     // bifrost's Graph `send_raw_message` (the raw-MIME import path

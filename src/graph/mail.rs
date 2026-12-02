@@ -2376,7 +2376,7 @@ fn create_draft_mime_core(
     let _ = fix.mutate(|f| {
         let id = f.mint_email_id();
         let received_at = f.delivery_anchor();
-        let email = Email::from_raw_rfc822(
+        let mut email = Email::from_raw_rfc822(
             id.clone(),
             acct.clone(),
             None,
@@ -2385,6 +2385,10 @@ fn create_draft_mime_core(
             received_at,
             raw,
         );
+        // Exchange threads server-side: a reply joins its conversation.
+        if let Some(thread) = f.reply_thread(&email) {
+            email.thread_id = thread;
+        }
         f.emails.push(email.clone());
         f.assign_uid(&fid, id.clone());
         let etag = email_etag(f, &acct, &id);
@@ -2404,44 +2408,55 @@ async fn send_message_impl(state: AppState, account_id: &str, message_id: &str) 
     }) {
         return o;
     }
-    let exists = {
-        let fixture = state.fixture();
-        fixture.emails_for(account_id).any(|e| e.id == message_id)
-    };
-    if !exists {
-        return error(
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    if send_core(&mut fix, account_id, message_id) {
+        StatusCode::ACCEPTED.into_response()
+    } else {
+        error(
             StatusCode::NOT_FOUND,
             "ErrorItemNotFound",
             &format!("message {message_id:?} not found"),
-        );
+        )
     }
-    // Real Graph delivers the draft and files the sent copy in
-    // sentitems; v0 models that as a move into the Sent-role mailbox so
-    // a follow-up `messages/delta` reflects the sent message (and the
-    // draft leaves Drafts). Records an `email_updated` transition. When
-    // the account has no Sent-role mailbox the draft stays put (the
-    // pre-cut behaviour); the send still acknowledges 202.
-    let sent_mailbox = {
-        let fixture = state.fixture();
-        fixture
-            .mailboxes_for(account_id)
-            .find(|m| m.role == Some(Role::Sent))
-            .map(|m| m.id.clone())
+}
+
+/// Real Graph delivers the draft and files the sent copy in sentitems;
+/// v0 models that as a move into the Sent-role mailbox that also drops
+/// `$draft`, so a follow-up `messages/delta` reflects the sent message.
+/// Both halves land in ONE transition under the caller's write guard,
+/// with the Sent mailbox resolved under that same guard: a write made
+/// after `record_transition` would be missing from the change log's
+/// derived entries (the Gmail `DRAFT` label delta, the mailbox counts).
+/// When the account has no Sent-role mailbox the draft stays put and the
+/// send still succeeds. `false` when the message does not exist.
+fn send_core(fix: &mut Fixture, account_id: &str, message_id: &str) -> bool {
+    let Some(idx) = fix
+        .emails
+        .iter()
+        .position(|e| e.account_id == account_id && e.id == message_id)
+    else {
+        return false;
     };
-    if let Some(sent) = sent_mailbox {
-        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        // `None` If-Match: send has no precondition. Drops the `$draft`
-        // keyword so the filed copy reads as a normal sent message.
-        let _ = move_message_core(&mut fix, account_id, message_id, &sent, None);
-        if let Some(idx) = fix
-            .emails
-            .iter()
-            .position(|e| e.account_id == account_id && e.id == message_id)
-        {
-            fix.emails[idx].keywords.retain(|k| k != "$draft");
+    let Some(sent) = fix
+        .mailboxes_for(account_id)
+        .find(|m| m.role == Some(Role::Sent))
+        .map(|m| m.id.clone())
+    else {
+        return true;
+    };
+    let mid = message_id.to_string();
+    let _ = fix.mutate(|f| {
+        let old = f.emails[idx].mailbox_ids.clone();
+        let new = vec![sent];
+        f.emails[idx].mailbox_ids = new.clone();
+        f.emails[idx].keywords.retain(|k| k != "$draft");
+        f.sync_mailbox_uids(&mid, &old, &new);
+        MutationDiff {
+            email_updated: vec![mid.clone()],
+            ..Default::default()
         }
-    }
-    StatusCode::ACCEPTED.into_response()
+    });
+    true
 }
 
 fn create_draft_core(fix: &mut Fixture, account_id: &str, folder_id: &str, body: &Value) -> Value {

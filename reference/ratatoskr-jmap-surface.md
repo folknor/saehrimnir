@@ -219,6 +219,12 @@ Per mailbox (`crates/jmap/src/sync/mailbox.rs`):
 
 Counts (`totalEmails`, `unreadEmails`, etc.) and `sortOrder` are not
 read by the parser, but the mock still emits them. Either way works.
+The counts follow RFC 8621 §2.1 over the JMAP-visible emails: unread
+means neither `$seen` nor `$draft`; `unreadThreads` counts a thread
+with a member in the mailbox when ANY email of that thread is unread,
+wherever it is filed, except that an email only in the Trash-role
+mailbox does not make a thread unread for another mailbox, and only an
+email in Trash does for Trash.
 
 ## `Email/query` shape
 
@@ -449,8 +455,9 @@ monotonic). Semantics:
 
 - `sinceState == fixture.state` -> empty delta. `newState` echoes
   back, `hasMoreChanges = false`, `created/updated/destroyed = []`.
-  `Email/changes` additionally returns `updatedProperties: null`
-  per RFC 8621 §4.2.
+  `Mailbox/changes` always carries `updatedProperties` (RFC 8621
+  §2.2, below); `Email/changes` is the plain RFC 8620 §5.2 method
+  (RFC 8621 §4.3) and carries none.
 - `sinceState` matches any retained transition's `from_state`, or
   the seed while the ring has evicted nothing -> walk forward, union the per-resource ids with
   RFC 8620 §5.2 dominance: created+destroyed cancels, created+
@@ -461,10 +468,22 @@ monotonic). Semantics:
   window, which also turns a message hidden or revealed by IMAP
   `\Deleted` into a destroy or a create (see "IMAP `\Deleted` is
   invisible to JMAP").
-- A change that only moves a mailbox's counts (a keyword or `\Deleted`
-  toggled on a member) records no mailbox update, so `Mailbox/changes`
-  does not report it. That diverges from RFC 8621, whose Mailbox
-  counts are Mailbox properties, so their change is a Mailbox update.
+- A change that only moves a mailbox's counts is a Mailbox update.
+  Mailbox counts are Mailbox properties (RFC 8621 §2.1), so a keyword
+  or `\Deleted` toggled on a member, a move, a thread join or a Trash
+  role change all report every mailbox whose four counts moved. The
+  change log derives this instead of trusting producers: it keeps the
+  counts each mailbox last served (`Observed::counts`) and, after
+  every transition that touches mail, recomputes them for the touched
+  accounts with the same function `Mailbox/get` serves
+  (`Fixture::jmap_mailbox_counts`), recording the movers in
+  `Transition::mailbox_counts_moved`. A mailbox that moved no count is
+  not reported (a `$flagged` toggle reports nothing).
+- `updatedProperties` is the four count names (`totalEmails`,
+  `unreadEmails`, `totalThreads`, `unreadThreads`) when every surviving
+  update in the window, after dominance, came only from a count move,
+  and `null` otherwise: a window that also renamed, re-parented or
+  re-roled any of those mailboxes, or that has no updates at all.
 - `sinceState` is unknown (older than seed, or evicted from the
   bounded ring at `ChangeLog::MAX_TRANSITIONS`, the seed included
   once anything has been evicted, since a walk from it would omit the
@@ -785,7 +804,16 @@ What the mock serves:
   thread resource - threads are derived from each email's
   `thread_id` (which defaults to the email's own id when the fixture
   doesn't set one, so an un-threaded fixture is all single-message
-  threads). `emailIds` is sorted by `receivedAt` ascending (RFC 8621
+  threads). A message the server creates - `Email/set` create or
+  `Email/import` - joins a thread by its reply headers instead
+  (`Fixture::reply_thread`, the v0 form of the RFC 8621 §3 suggestion):
+  its `inReplyTo` ids, then its `references` last to first, are looked
+  up as Message-IDs in the same account, and the first match whose
+  subject equals the new one after stripping leading `[list]` tags and
+  `Re:` / `Fwd:` / `Fw:` / `Aw:` / `Sv:` / `Vs:` prefixes (whitespace
+  and case ignored) gives its `thread_id`. No match, or a deliberately
+  changed subject, leaves the message its own thread. Authored fixture
+  mail is never re-threaded. `emailIds` is sorted by `receivedAt` ascending (RFC 8621
   §3) with `id` lexicographic as a deterministic tiebreak.
 - Reads scope to the request's `accountId` via `jmap_emails_for`, so a
   multi-account fixture's secondary threads don't leak and a message
@@ -823,7 +851,7 @@ and every JMAP read and id lookup goes through
 - `Email/changes` reports by visibility at both ends of the window, not
   by what the log recorded: `record_transition` stores, for every email
   a transition touches, whether JMAP could see it before and after
-  (`JmapVisibility`, against the `Fixture::jmap_visible` ledger, which
+  (`JmapVisibility`, against the `Fixture::observed` ledger, which
   is part of the reset baseline). Per email, hidden -> visible is
   `created`, visible -> hidden `destroyed`, visible -> visible
   `updated`, hidden throughout nothing - which also yields RFC 8620

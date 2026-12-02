@@ -152,7 +152,16 @@ there.
   (`ContainerMove { id, from }`), which only the per-calendar /
   per-folder walk (`ChangeLog::container_delta_since`, behind Graph
   delta, gcal sync tokens and the CalDAV / CardDAV CTags) reads, to
-  tombstone the record in the container it left. RFC 8620 §5.2
+  tombstone the record in the container it left. Some entries are
+  derived, never produced: `record_transition` diffs the fixture
+  against `Fixture::observed` (each email's account / thread / JMAP
+  visibility / Gmail labels and each mailbox's JMAP counts, as of the
+  previous transition) to fill `email_jmap` (JMAP visibility),
+  `email_label_changes` (Gmail history labels) and
+  `mailbox_counts_moved` (count-only `Mailbox/changes` updates), then
+  moves the ledger forward. Every mutation must therefore land inside
+  a transition: a write after `record_transition` is invisible to the
+  next diff. RFC 8620 §5.2
   dominance applies after the walk
   (created+destroyed cancels, created+updated collapses, etc.).
   Unknown / evicted `sinceState` returns `cannotCalculateChanges`;
@@ -755,7 +764,11 @@ never end up empty" before touching either path.
 (`{ id, emailIds }`, emailIds sorted by `receivedAt` ascending,
 account-scoped); bifrost's JMAP `Account::open` probes it during
 discovery, so without it the account fails to open with
-`Wire(Jmap(UnknownMethod))`. `Thread/changes` projects each touched
+`Wire(Jmap(UnknownMethod))`. A server-created message (`Email/set`
+create, `Email/import`, Graph raw-MIME draft, `POST /test/email`
+without `thread_id`) joins the thread its `inReplyTo` / `references`
+name when the subjects match (`Fixture::reply_thread`); authored mail
+keeps its explicit `thread_id`. `Thread/changes` projects each touched
 email's JMAP visibility at both ends of the window onto its thread
 (visible membership appeared -> `created`, emptied -> `destroyed`,
 changed while it persisted -> `updated`; a member's keyword change
@@ -770,7 +783,7 @@ lookup goes through `Fixture::jmap_emails_for`, mailbox counts leave
 it out, and `Email/changes` reports it by visibility at both ends of
 the window - `record_transition` records each touched email's
 before / after visibility (`JmapVisibility`, against the
-`Fixture::jmap_visible` ledger) - so gaining `\Deleted` is a destroy
+`Fixture::observed` ledger) - so gaining `\Deleted` is a destroy
 and losing it a create. A JMAP write may not set `$deleted`. See
 `reference/ratatoskr-jmap-surface.md` § "IMAP `\Deleted` is
 invisible to JMAP".
@@ -1276,10 +1289,10 @@ log and emits one record per transition newer than `startHistoryId`:
 `email_created` -> `messagesAdded`, `email_destroyed` ->
 `messagesDeleted`, and an updated email's label-set delta ->
 `labelsAdded` / `labelsRemoved` with the precise moved labels. The
-label delta is captured at mutation time into the change log's
-`email_label_changes` sidecar by BOTH mutation paths - the
-change-script step applier and the served mutation verbs - and is
-always MESSAGE-scoped, never thread-scoped, which is what lets a
+label delta (`email_label_changes`) is derived by `record_transition`
+from each email's label set at the previous transition
+(`Observed::emails`) and now, so every protocol's write reports it,
+and is always MESSAGE-scoped, never thread-scoped, which is what lets a
 consumer tell "one message of this thread changed" apart from
 "every message in this thread changed". An evicted
 `startHistoryId` 404s with `historyId` to trigger a full resync) +

@@ -5,6 +5,7 @@
 //! returned [`Fixture`] is read-only and feeds every JMAP response.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -309,11 +310,8 @@ pub struct Fixture {
     /// `POST /test/fixture/reset` (the baseline clone carries an empty
     /// map). Same lifecycle as `uploaded_blobs`.
     pub gmail_label_colors: BTreeMap<String, GmailLabelColor>,
-    /// The emails JMAP could see as of the last recorded transition
-    /// (seeded from the loaded emails, so part of the reset baseline).
-    /// `record_transition` reads it for each touched email's "before"
-    /// visibility and moves it forward; see [`JmapVisibility`].
-    pub jmap_visible: BTreeMap<String, JmapSeen>,
+    /// The fixture as of the last recorded transition; see [`Observed`].
+    pub observed: Observed,
 }
 
 /// A Gmail user-label color pair. Mirrors the Gmail API `color` object
@@ -443,9 +441,10 @@ pub struct Transition {
     /// that an email was updated, not which labels changed; the Gmail
     /// `history.list` `labelsAdded` / `labelsRemoved` projection needs
     /// the precise delta (bifrost applies each label add / remove as a
-    /// `ScopeChange`). Captured at mutation time by the change-script
-    /// step applier; empty for other producers in v0 (incremental Gmail
-    /// sync is change-script-driven). See
+    /// `ScopeChange`). Derived by `record_transition` from each email's
+    /// label set at the previous transition ([`Observed::emails`]) and
+    /// now, so every protocol's write reports its label movement and a
+    /// multi-op step reports the net change. See
     /// `reference/ratatoskr-gmail-surface.md`.
     pub email_label_changes: Vec<EmailLabelChange>,
     /// JMAP visibility of every email this transition touched (see
@@ -457,6 +456,14 @@ pub struct Transition {
     pub mailbox_destroyed: Vec<String>,
     /// Parallel to `mailbox_destroyed`. Captured at destroy time.
     pub mailbox_destroyed_accounts: Vec<String>,
+    /// Mailboxes whose JMAP counts (`totalEmails` / `unreadEmails` /
+    /// `totalThreads` / `unreadThreads`) moved in this transition while
+    /// the mailbox itself lived on both sides. Derived by
+    /// `record_transition` (see [`Observed::counts`]), never by a
+    /// producer. Only `Mailbox/changes` reads it: an entry is an update
+    /// there, and a window whose every surviving update came from here
+    /// reports the count names as `updatedProperties`.
+    pub mailbox_counts_moved: Vec<String>,
     pub event_created: Vec<String>,
     pub event_updated: Vec<String>,
     pub event_destroyed: Vec<String>,
@@ -601,11 +608,41 @@ pub struct JmapVisibility {
     pub after: bool,
 }
 
-/// Where a JMAP-visible email lived at the last recorded transition.
+/// What the fixture looked like at the last recorded transition: the
+/// "before" side every derived change-log entry is computed against.
+/// Seeded from the loaded fixture ([`Fixture::observe_all`]), so it is
+/// part of the reset baseline, and moved forward only by
+/// `record_transition`. That makes "every mutation lands inside a
+/// transition" load-bearing: a write made outside one is invisible to
+/// the next diff against this ledger.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Observed {
+    /// Every email, visible to JMAP or not.
+    pub emails: BTreeMap<String, EmailSeen>,
+    /// Every live mailbox's JMAP counts as last served.
+    pub counts: BTreeMap<String, MailboxCounts>,
+}
+
+/// One email as of the last recorded transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JmapSeen {
+pub struct EmailSeen {
     pub account_id: String,
     pub thread_id: String,
+    /// [`Email::jmap_visible`].
+    pub visible: bool,
+    /// [`Fixture::gmail_label_ids`], computed with the mailbox roles of
+    /// the time, so a later role change reads as a label change.
+    pub labels: Vec<String>,
+}
+
+/// The four RFC 8621 section 2.1 Mailbox counts. See
+/// [`Fixture::jmap_mailbox_counts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MailboxCounts {
+    pub total_emails: u64,
+    pub unread_emails: u64,
+    pub total_threads: u64,
+    pub unread_threads: u64,
 }
 
 /// Resource-id deltas a single mutator pass produced. Returned by the
@@ -626,8 +663,8 @@ pub struct MutationDiff {
     /// email. Producers must push to both vectors at the same time
     /// so the per-account delta walker can filter tombstones.
     pub email_destroyed_accounts: Vec<String>,
-    /// Gmail label deltas for updated emails. Sidecar to
-    /// `email_updated` (see [`Transition::email_label_changes`]).
+    /// Gmail label deltas. Filled by `record_transition`; a producer
+    /// leaves it empty (see [`Transition::email_label_changes`]).
     /// Routed per-account by email id in `split_diff_by_account`.
     pub email_label_changes: Vec<EmailLabelChange>,
     /// Filled by `record_transition` from the touched email ids; a
@@ -638,6 +675,10 @@ pub struct MutationDiff {
     pub mailbox_destroyed: Vec<String>,
     /// Parallel to `mailbox_destroyed`.
     pub mailbox_destroyed_accounts: Vec<String>,
+    /// Filled per account by `record_transition`; a producer leaves it
+    /// empty. Not counted by `is_empty`. See
+    /// [`Transition::mailbox_counts_moved`].
+    pub mailbox_counts_moved: Vec<String>,
     pub event_created: Vec<String>,
     pub event_updated: Vec<String>,
     pub event_destroyed: Vec<String>,
@@ -1623,13 +1664,8 @@ impl Fixture {
                 diff.email_destroyed.push(email.id);
                 diff.email_destroyed_accounts.push(email.account_id);
             } else {
-                let before = self.gmail_label_ids(&self.emails[idx]);
                 self.emails[idx].mailbox_ids.retain(|m| m != mailbox_id);
                 self.retire_uid(mailbox_id, &eid);
-                let after = self.gmail_label_ids(&self.emails[idx]);
-                if let Some(change) = gmail_label_change(&eid, &before, &after) {
-                    diff.email_label_changes.push(change);
-                }
                 diff.email_updated.push(eid);
             }
         }
@@ -1723,13 +1759,37 @@ impl Fixture {
             max_mock_seq(diff.email_created.iter().map(String::as_str), "mock-email-");
         self.synthetic_email_seq = self.synthetic_email_seq.max(created_email_max);
         let mut diff = diff;
-        diff.email_jmap = self.observe_jmap_visibility(&diff);
+        debug_assert!(
+            diff.email_jmap.is_empty()
+                && diff.email_label_changes.is_empty()
+                && diff.mailbox_counts_moved.is_empty(),
+            "derived diff fields are filled by record_transition, not by a producer"
+        );
+        let (email_jmap, label_changes) = self.observe_emails(&diff);
+        diff.email_jmap = email_jmap;
+        diff.email_label_changes = label_changes;
         // Partition the diff per owning account (lookups run against
         // the just-mutated fixture, so created/updated resources are
         // live; destroyed ids resolve through the parallel
         // account/parent vectors captured at retire time).
-        let agg_diff = diff.clone();
-        let per_account = self.split_diff_by_account(diff);
+        let touches_mail = !(diff.email_created.is_empty()
+            && diff.email_updated.is_empty()
+            && diff.email_destroyed.is_empty()
+            && diff.mailbox_created.is_empty()
+            && diff.mailbox_updated.is_empty()
+            && diff.mailbox_destroyed.is_empty());
+        let mut per_account = self.split_diff_by_account(diff.clone());
+        if touches_mail {
+            for (account_id, sub) in &mut per_account {
+                sub.mailbox_counts_moved = self.observe_counts(account_id, sub);
+                diff.mailbox_counts_moved
+                    .extend(sub.mailbox_counts_moved.iter().cloned());
+            }
+            for id in &diff.mailbox_destroyed {
+                self.observed.counts.remove(id);
+            }
+        }
+        let agg_diff = diff;
         let seed = self.state_seed.clone();
         for (account_id, sub) in per_account {
             let log = self
@@ -1744,21 +1804,36 @@ impl Fixture {
         transition_from_diff(agg_from, agg_to, agg_diff)
     }
 
-    /// Every email id the diff touches, with its JMAP visibility before
-    /// (the `jmap_visible` ledger, as of the previous transition) and
-    /// after (the live fixture), then the ledger moved to the live state
-    /// for those ids. Only a touched email can change visibility, since
-    /// visibility is a function of the email's own keywords and
-    /// existence, so the ledger stays exact for the rest.
-    fn observe_jmap_visibility(&mut self, diff: &MutationDiff) -> Vec<JmapVisibility> {
+    /// Diff every email the transition touched against
+    /// [`Observed::emails`], then move the ledger to the live state.
+    ///
+    /// Returns each touched email's JMAP visibility before and after
+    /// ([`JmapVisibility`]), and the Gmail label delta of every email
+    /// that existed on both sides and whose label set moved. Only a
+    /// touched email can change visibility (a function of its own
+    /// keywords and existence), so the ledger stays exact for the rest.
+    /// Labels also depend on mailbox roles, so the members of every
+    /// mailbox the diff updates are re-observed too, for their labels
+    /// only: they get no visibility entry, which `Email/changes` would
+    /// read as an update of an email nothing changed. A created or
+    /// destroyed email gets no label delta; Gmail reports it as
+    /// `messagesAdded` / `messagesDeleted`.
+    fn observe_emails(
+        &mut self,
+        diff: &MutationDiff,
+    ) -> (Vec<JmapVisibility>, Vec<EmailLabelChange>) {
         let gone: HashMap<&str, &str> = diff
             .email_destroyed
             .iter()
             .map(String::as_str)
             .zip(diff.email_destroyed_accounts.iter().map(String::as_str))
             .collect();
+        let live: HashMap<&str, &Email> = self.emails.iter().map(|e| (e.id.as_str(), e)).collect();
+        let roles = self.mailbox_roles();
         let mut seen_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let mut out = Vec::new();
+        let mut visibility = Vec::new();
+        let mut labels = Vec::new();
+        let mut ledger: Vec<(String, Option<EmailSeen>)> = Vec::new();
         let touched = diff
             .email_created
             .iter()
@@ -1768,10 +1843,9 @@ impl Fixture {
             if !seen_ids.insert(id.as_str()) {
                 continue;
             }
-            let live = self.emails.iter().find(|e| &e.id == id);
-            let before = self.jmap_visible.get(id.as_str());
-            let after = live.is_some_and(Email::jmap_visible);
-            let (account_id, thread_id) = match (live, before) {
+            let now = live.get(id.as_str()).copied();
+            let before = self.observed.emails.get(id.as_str());
+            let (account_id, thread_id) = match (now, before) {
                 (Some(e), _) => (e.account_id.clone(), e.thread_id.clone()),
                 (None, Some(seen)) => (seen.account_id.clone(), seen.thread_id.clone()),
                 (None, None) => (
@@ -1780,28 +1854,211 @@ impl Fixture {
                     id.clone(),
                 ),
             };
-            out.push(JmapVisibility {
+            visibility.push(JmapVisibility {
                 id: id.clone(),
-                account_id: account_id.clone(),
-                thread_id: thread_id.clone(),
-                before: before.is_some(),
-                after,
+                account_id,
+                thread_id,
+                before: before.is_some_and(|s| s.visible),
+                after: now.is_some_and(Email::jmap_visible),
             });
+            let seen = now.map(|e| EmailSeen::of(e, &roles));
+            if let (Some(b), Some(a)) = (before, &seen)
+                && let Some(c) = gmail_label_change(id, &b.labels, &a.labels)
+            {
+                labels.push(c);
+            }
+            ledger.push((id.clone(), seen));
         }
-        for v in &out {
-            if v.after {
-                self.jmap_visible.insert(
-                    v.id.clone(),
-                    JmapSeen {
-                        account_id: v.account_id.clone(),
-                        thread_id: v.thread_id.clone(),
-                    },
-                );
-            } else {
-                self.jmap_visible.remove(&v.id);
+        if !diff.mailbox_updated.is_empty() {
+            for e in &self.emails {
+                if seen_ids.contains(e.id.as_str())
+                    || !e
+                        .mailbox_ids
+                        .iter()
+                        .any(|m| diff.mailbox_updated.contains(m))
+                {
+                    continue;
+                }
+                let seen = EmailSeen::of(e, &roles);
+                if let Some(b) = self.observed.emails.get(&e.id)
+                    && let Some(c) = gmail_label_change(&e.id, &b.labels, &seen.labels)
+                {
+                    labels.push(c);
+                }
+                ledger.push((e.id.clone(), Some(seen)));
             }
         }
-        out
+        for (id, seen) in ledger {
+            match seen {
+                Some(s) => {
+                    self.observed.emails.insert(id, s);
+                }
+                None => {
+                    self.observed.emails.remove(&id);
+                }
+            }
+        }
+        (visibility, labels)
+    }
+
+    /// Recompute `account_id`'s mailbox counts, move
+    /// [`Observed::counts`] to them, and return the mailboxes whose
+    /// counts moved, in fixture order. A mailbox `sub` created has no
+    /// "before" to compare and is reported as created instead.
+    fn observe_counts(&mut self, account_id: &str, sub: &MutationDiff) -> Vec<String> {
+        let now = self.jmap_mailbox_counts(account_id);
+        let mut moved = Vec::new();
+        for (id, counts) in now {
+            let prev = self.observed.counts.insert(id.clone(), counts);
+            if prev.is_some_and(|p| p != counts) && !sub.mailbox_created.contains(&id) {
+                moved.push(id);
+            }
+        }
+        // `jmap_mailbox_counts` is keyed by id; report in fixture order.
+        let order: HashMap<&str, usize> = self
+            .mailboxes
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.id.as_str(), i))
+            .collect();
+        moved.sort_by_key(|id| order.get(id.as_str()).copied().unwrap_or(usize::MAX));
+        moved
+    }
+
+    /// Seed [`Observed`] from the fixture as it stands. Called once by
+    /// the loader, and by a test that builds a fixture in place before
+    /// mutating it; never on a fixture with history, whose ledger is the
+    /// "before" its next transition is diffed against.
+    pub fn observe_all(&mut self) {
+        let roles = self.mailbox_roles();
+        self.observed.emails = self
+            .emails
+            .iter()
+            .map(|e| (e.id.clone(), EmailSeen::of(e, &roles)))
+            .collect();
+        let accounts: Vec<String> = self.accounts.iter().map(|a| a.id.clone()).collect();
+        self.observed.counts = accounts
+            .iter()
+            .flat_map(|a| self.jmap_mailbox_counts(a))
+            .collect();
+    }
+
+    /// The thread a message the SERVER is creating joins, from its reply
+    /// headers - the v0 form of the RFC 8621 section 3 suggestion. The
+    /// parents are tried in order: each `in_reply_to` id, then the
+    /// `references` ids last to first (nearest ancestor first). The first
+    /// email of the same account (fixture order) carrying that
+    /// Message-ID whose subject matches under [`thread_subject`] wins;
+    /// no match leaves the message its own thread (`None`). The subject
+    /// check is what keeps a reply whose subject was deliberately changed
+    /// in a thread of its own.
+    ///
+    /// Used where the protocol leaves threading to the server and the
+    /// caller named no thread: JMAP `Email/set` create and `Email/import`,
+    /// the Graph raw-MIME draft, `POST /test/email`. Never for authored
+    /// fixture mail (explicit `thread_id`, `reference/fixture-format.md`)
+    /// or Gmail `messages.send` (Gmail joins a thread only on an explicit
+    /// `threadId`).
+    pub fn reply_thread(&self, email: &Email) -> Option<String> {
+        let subject = thread_subject(email.subject.as_deref().unwrap_or(""));
+        let bare = |id: &str| {
+            id.trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_string()
+        };
+        let parents = email
+            .in_reply_to
+            .iter()
+            .chain(email.references.iter().rev())
+            .map(|id| bare(id));
+        for parent in parents {
+            let found = self.emails_for(&email.account_id).find(|e| {
+                e.id != email.id
+                    && e.message_id.iter().any(|m| bare(m) == parent)
+                    && thread_subject(e.subject.as_deref().unwrap_or("")) == subject
+            });
+            if let Some(e) = found {
+                return Some(e.thread_id.clone());
+            }
+        }
+        None
+    }
+
+    /// Mailbox id -> role, for [`gmail_labels_with`].
+    fn mailbox_roles(&self) -> HashMap<String, Option<Role>> {
+        self.mailboxes
+            .iter()
+            .map(|m| (m.id.clone(), m.role))
+            .collect()
+    }
+
+    /// RFC 8621 section 2.1 counts of every mailbox of `account_id`,
+    /// over the emails JMAP may see:
+    ///
+    /// - `totalEmails` / `unreadEmails`: members, and members with
+    ///   neither `$seen` nor `$draft`.
+    /// - `totalThreads`: threads with a member in the mailbox.
+    /// - `unreadThreads`: those threads in which ANY email of the
+    ///   account is unread, wherever it is filed - except that an email
+    ///   only in Trash does not make a thread unread for another mailbox,
+    ///   and only an email in Trash does for the Trash mailbox.
+    ///
+    /// `Mailbox/get` serves these, and `record_transition` compares them
+    /// across every mail-touching transition, so the two cannot drift.
+    pub fn jmap_mailbox_counts(&self, account_id: &str) -> BTreeMap<String, MailboxCounts> {
+        let trash: std::collections::HashSet<&str> = self
+            .mailboxes_for(account_id)
+            .filter(|m| m.role == Some(Role::Trash))
+            .map(|m| m.id.as_str())
+            .collect();
+        let has = |e: &Email, kw: &str| e.keywords.iter().any(|k| k.eq_ignore_ascii_case(kw));
+        let unread = |e: &Email| !has(e, "$seen") && !has(e, "$draft");
+        let mut unread_outside_trash: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        let mut unread_in_trash: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for e in self.jmap_emails_for(account_id).filter(|e| unread(e)) {
+            if e.mailbox_ids.iter().any(|m| trash.contains(m.as_str())) {
+                unread_in_trash.insert(&e.thread_id);
+            }
+            if e.mailbox_ids.iter().any(|m| !trash.contains(m.as_str())) {
+                unread_outside_trash.insert(&e.thread_id);
+            }
+        }
+        let mut members: BTreeMap<&str, (u64, u64, BTreeSet<&str>)> = self
+            .mailboxes_for(account_id)
+            .map(|m| (m.id.as_str(), (0, 0, BTreeSet::new())))
+            .collect();
+        for e in self.jmap_emails_for(account_id) {
+            let is_unread = unread(e);
+            for m in &e.mailbox_ids {
+                if let Some((total, unread, threads)) = members.get_mut(m.as_str()) {
+                    *total += 1;
+                    *unread += u64::from(is_unread);
+                    threads.insert(&e.thread_id);
+                }
+            }
+        }
+        members
+            .into_iter()
+            .map(|(id, (total, unread, threads))| {
+                let unread_threads = if trash.contains(id) {
+                    &unread_in_trash
+                } else {
+                    &unread_outside_trash
+                };
+                let counts = MailboxCounts {
+                    total_emails: total,
+                    unread_emails: unread,
+                    total_threads: threads.len() as u64,
+                    unread_threads: threads
+                        .iter()
+                        .filter(|t| unread_threads.contains(*t))
+                        .count() as u64,
+                };
+                (id.to_string(), counts)
+            })
+            .collect()
     }
 
     /// The emails of `account_id` JMAP may see: RFC 8621 section 4.1.1
@@ -1812,24 +2069,6 @@ impl Fixture {
         account_id: &'a str,
     ) -> impl Iterator<Item = &'a Email> + 'a {
         self.emails_for(account_id).filter(|e| e.jmap_visible())
-    }
-
-    /// The JMAP-visible emails as a ledger, for `jmap_visible`'s initial
-    /// value (at load, and for a fixture built in place by a test).
-    pub fn jmap_visible_ledger(emails: &[Email]) -> BTreeMap<String, JmapSeen> {
-        emails
-            .iter()
-            .filter(|e| e.jmap_visible())
-            .map(|e| {
-                (
-                    e.id.clone(),
-                    JmapSeen {
-                        account_id: e.account_id.clone(),
-                        thread_id: e.thread_id.clone(),
-                    },
-                )
-            })
-            .collect()
     }
 
     /// The JMAP email and thread deltas of one account since `since`,
@@ -2257,12 +2496,45 @@ impl Fixture {
         })
     }
 
-    /// Per-account mailbox delta. Same shape as
-    /// [`Self::email_delta_since_account`].
+    /// Per-account mailbox delta, as JMAP `Mailbox/changes` reports it:
+    /// a mailbox whose counts moved is updated even when no producer
+    /// touched it ([`Transition::mailbox_counts_moved`]). Same shape as
+    /// [`Self::email_delta_since_account`] otherwise.
     pub fn mailbox_delta_since_account(&self, since: &str, account_id: &str) -> Option<DeltaSet> {
-        self.walk_account(since, account_id, |t| {
-            (&t.mailbox_created, &t.mailbox_updated, &t.mailbox_destroyed)
-        })
+        self.mailbox_changes_since(since, account_id)
+            .map(|(d, _)| d)
+    }
+
+    /// [`Self::mailbox_delta_since_account`] plus whether every
+    /// surviving update in the window is count-only (RFC 8621 section
+    /// 2.2 `updatedProperties`). `false` on an empty `updated`: there is
+    /// nothing to narrow.
+    pub fn mailbox_changes_since(&self, since: &str, account_id: &str) -> Option<(DeltaSet, bool)> {
+        let Some(log) = self.account_logs.get(account_id) else {
+            return self.seed_only_delta(since).map(|d| (d, false));
+        };
+        let mut created: Vec<String> = Vec::new();
+        let mut updated: Vec<String> = Vec::new();
+        let mut destroyed: Vec<String> = Vec::new();
+        let mut produced: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for t in log.window(since)? {
+            created.extend(t.mailbox_created.iter().cloned());
+            updated.extend(t.mailbox_updated.iter().cloned());
+            updated.extend(t.mailbox_counts_moved.iter().cloned());
+            destroyed.extend(t.mailbox_destroyed.iter().cloned());
+            produced.extend(t.mailbox_updated.iter().map(String::as_str));
+        }
+        apply_dominance_and_dedup(&mut created, &mut updated, &mut destroyed);
+        let counts_only =
+            !updated.is_empty() && updated.iter().all(|id| !produced.contains(id.as_str()));
+        Some((
+            DeltaSet {
+                created,
+                updated,
+                destroyed,
+            },
+            counts_only,
+        ))
     }
 
     /// Per-calendar event delta. Drives the Microsoft Graph
@@ -2394,43 +2666,60 @@ impl Fixture {
     /// delegates here so the read projection and the `history.list`
     /// label-delta capture agree byte-for-byte.
     pub fn gmail_label_ids(&self, email: &Email) -> Vec<String> {
-        let by_id: HashMap<&str, &Mailbox> =
-            self.mailboxes.iter().map(|m| (m.id.as_str(), m)).collect();
-        let mut out = Vec::new();
-        for mb_id in &email.mailbox_ids {
-            let Some(m) = by_id.get(mb_id.as_str()) else {
-                continue;
-            };
-            match m.role {
-                Some(Role::Inbox) => out.push("INBOX".to_string()),
-                Some(Role::Sent) => out.push("SENT".to_string()),
-                Some(Role::Drafts) => out.push("DRAFT".to_string()),
-                Some(Role::Trash) => out.push("TRASH".to_string()),
-                Some(Role::Junk) => out.push("SPAM".to_string()),
-                Some(Role::Important) => out.push("IMPORTANT".to_string()),
-                Some(Role::Archive) => {}
-                None => out.push(format!("Label_{}", m.id)),
-            }
-        }
-        if !email.keywords.iter().any(|k| k == "$seen") {
-            out.push("UNREAD".to_string());
-        }
-        if email.keywords.iter().any(|k| k == "$flagged") {
-            out.push("STARRED".to_string());
-        }
-        if email.keywords.iter().any(|k| k == "$draft") {
-            out.push("DRAFT".to_string());
-        }
-        for keyword in &email.keywords {
-            if !keyword.starts_with('$') {
-                out.push(format!("Label_{keyword}"));
-            }
-        }
-        out.sort();
-        out.dedup();
-        out
+        gmail_labels_with(&self.mailbox_roles(), email)
     }
+}
 
+/// [`Fixture::gmail_label_ids`] against a prebuilt mailbox-role map, so
+/// a pass over many emails builds the map once.
+fn gmail_labels_with(roles: &HashMap<String, Option<Role>>, email: &Email) -> Vec<String> {
+    let mut out = Vec::new();
+    for mb_id in &email.mailbox_ids {
+        let Some(role) = roles.get(mb_id.as_str()) else {
+            continue;
+        };
+        match role {
+            Some(Role::Inbox) => out.push("INBOX".to_string()),
+            Some(Role::Sent) => out.push("SENT".to_string()),
+            Some(Role::Drafts) => out.push("DRAFT".to_string()),
+            Some(Role::Trash) => out.push("TRASH".to_string()),
+            Some(Role::Junk) => out.push("SPAM".to_string()),
+            Some(Role::Important) => out.push("IMPORTANT".to_string()),
+            Some(Role::Archive) => {}
+            None => out.push(format!("Label_{mb_id}")),
+        }
+    }
+    if !email.keywords.iter().any(|k| k == "$seen") {
+        out.push("UNREAD".to_string());
+    }
+    if email.keywords.iter().any(|k| k == "$flagged") {
+        out.push("STARRED".to_string());
+    }
+    if email.keywords.iter().any(|k| k == "$draft") {
+        out.push("DRAFT".to_string());
+    }
+    for keyword in &email.keywords {
+        if !keyword.starts_with('$') {
+            out.push(format!("Label_{keyword}"));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+impl EmailSeen {
+    fn of(e: &Email, roles: &HashMap<String, Option<Role>>) -> Self {
+        Self {
+            account_id: e.account_id.clone(),
+            thread_id: e.thread_id.clone(),
+            visible: e.jmap_visible(),
+            labels: gmail_labels_with(roles, e),
+        }
+    }
+}
+
+impl Fixture {
     /// Current Gmail `historyId` for `account_id`, as a `u64`. Mapped
     /// from the per-account change-log counter as `counter + 1` so a
     /// freshly-loaded fixture reports `1` (never `0`; real Gmail
@@ -2518,6 +2807,40 @@ impl Fixture {
     }
 }
 
+/// A subject as [`Fixture::reply_thread`] compares it: leading list tags
+/// (`[...]`) and reply / forward prefixes (`Re`, `Fwd`, `Fw`, `Aw`, `Sv`,
+/// `Vs`, each followed by `:`) stripped repeatedly, then every whitespace
+/// character dropped and the rest lowercased. A fixed v0 predicate, not
+/// an exhaustive list of localized prefixes.
+pub fn thread_subject(subject: &str) -> String {
+    let mut s = subject.trim();
+    loop {
+        let before = s;
+        if let Some(rest) = s.strip_prefix('[')
+            && let Some(end) = rest.find(']')
+        {
+            s = rest[end + 1..].trim_start();
+        }
+        for prefix in ["re", "fwd", "fw", "aw", "sv", "vs"] {
+            if s.len() > prefix.len()
+                && s.is_char_boundary(prefix.len())
+                && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+                && s[prefix.len()..].trim_start().starts_with(':')
+            {
+                s = s[prefix.len()..].trim_start()[1..].trim_start();
+                break;
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 /// Compute one email's Gmail label-set delta from its before / after
 /// label sets. Returns `None` when nothing moved (so a body-only
 /// update records no spurious `labelsAdded` / `labelsRemoved`).
@@ -2581,6 +2904,7 @@ fn transition_from_diff(from_state: String, to_state: String, diff: MutationDiff
         mailbox_updated: diff.mailbox_updated,
         mailbox_destroyed: diff.mailbox_destroyed,
         mailbox_destroyed_accounts: diff.mailbox_destroyed_accounts,
+        mailbox_counts_moved: diff.mailbox_counts_moved,
         event_created: diff.event_created,
         event_updated: diff.event_updated,
         event_destroyed: diff.event_destroyed,
@@ -3631,11 +3955,14 @@ impl Email {
     /// Graph raw-MIME draft create, Gmail `messages.send`, and
     /// `POST /test/email`). The bytes are kept verbatim in `raw_bytes`
     /// (lossy UTF-8, like every raw slot); `from` / `to` / `subject` /
-    /// `message_id` / text body come from [`parse_rfc822_email`].
+    /// `message_id` / `in_reply_to` / `references` / text body come from
+    /// [`parse_rfc822_email`].
     /// Attachments are NOT projected into `attachments` (so
     /// `has_attachment` is false): MIME structure is only visible
     /// through the raw surfaces, see the raw-bytes section of
-    /// `reference/fixture-format.md`. `thread_id` defaults to the id.
+    /// `reference/fixture-format.md`. `thread_id` defaults to the id; a
+    /// caller where the server owns threading follows up with
+    /// [`Fixture::reply_thread`].
     #[allow(clippy::too_many_arguments)]
     pub fn from_raw_rfc822(
         id: String,
@@ -3663,8 +3990,8 @@ impl Email {
             subject: parsed.subject,
             preview: None,
             message_id: parsed.message_id,
-            in_reply_to: vec![],
-            references: vec![],
+            in_reply_to: parsed.in_reply_to,
+            references: parsed.references,
             has_attachment: false,
             body: Body::Text(parsed.body_text.unwrap_or_default()),
             attachments: vec![],
@@ -3843,6 +4170,9 @@ pub struct ParsedRfc822 {
     pub from: Option<Address>,
     pub to: Vec<Address>,
     pub message_id: Vec<String>,
+    /// `In-Reply-To` / `References` msg-ids, bracketed.
+    pub in_reply_to: Vec<String>,
+    pub references: Vec<String>,
     pub body_text: Option<String>,
 }
 
@@ -3866,15 +4196,23 @@ pub fn parse_rfc822_email(raw: &[u8]) -> ParsedRfc822 {
         .and_then(|a| a.first())
         .map(|a| vec![address_of(a)])
         .unwrap_or_default();
+    // Msg-ids are stored bracketed, the spelling authored fixtures and
+    // `Email/set` create store (mail-parser hands them back bare).
     let message_id = msg
         .message_id()
-        .map(|m| vec![m.to_string()])
+        .map(|m| vec![format!("<{m}>")])
         .unwrap_or_default();
+    let msg_ids = |v: Option<mail_parser::TextList<'_>>| -> Vec<String> {
+        v.map(|ids| ids.iter().map(|id| format!("<{id}>")).collect())
+            .unwrap_or_default()
+    };
     ParsedRfc822 {
         subject: msg.subject().map(std::string::ToString::to_string),
         from,
         to,
         message_id,
+        in_reply_to: msg_ids(msg.in_reply_to()),
+        references: msg_ids(msg.references()),
         body_text: msg.body_text(0).map(std::borrow::Cow::into_owned),
     }
 }
@@ -5538,9 +5876,8 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     let synthetic_mailbox_seq =
         max_mock_seq(mailboxes.iter().map(|m| m.id.as_str()), "mock-mailbox-")
             .max(mailboxes.len() as u64);
-    let jmap_visible = Fixture::jmap_visible_ledger(&emails);
     let mut fixture = Fixture {
-        jmap_visible,
+        observed: Observed::default(),
         name: raw.name,
         // Stamped by the loader that owns the source bytes; normalize
         // only ever sees the parsed `RawFixture`.
@@ -5582,6 +5919,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     // rename away) knows which path it vacated. See
     // `MailboxIncarnations`.
     fixture.observe_mailbox_paths();
+    fixture.observe_all();
     Ok(fixture)
 }
 

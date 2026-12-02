@@ -68,12 +68,9 @@ foreign mailbox's owner email resolves; served by
 | Whole-message blob download (`blob-{id}` / `blob-{id}-text`) | `sync/blob.rs:55-113` (`Email/get` BlobId -> `download(blob-{id})`); cap `open_raw_rfc822` unconditional | **DONE** - `download` (`src/routes.rs`) now serves the assembled RFC822 (`crate::imap::assembled_rfc822`) for `blob-{id}` and the body text for `blob-{id}-text`, before the `attachments[].blob_id` scan. Unblocks the JMAP MDN read-receipt detect path (`Disposition-Notification-To` scan over the whole raw) | S (shipped) |
 | `EmailSubmission/get` | `sync/pim/submission.rs` `reschedule_send` (reads the scheduled submission's `emailId` + envelope, then cancels and re-creates) | MISSING - and `EmailSubmission/set` stores no submission at all (mints `submission-<emailId>`, delivers immediately), so serving `/get` first needs a submission store holding `emailId`, `envelope` and `undoStatus` | M |
 | `Email/set` create keeps only the plain-text body | `sync/pim/body.rs` sends `bodyStructure` + `bodyValues` on every create, with HTML parts and uploaded attachments on a rich send | found while landing strict `Email/set` create (2026-12-02): `bodyStructure` / `htmlBody` / `attachments` are accepted (refusing them would fail every bifrost create) but only the first text value is stored, so an HTML or attachment send succeeds while losing content. Needs a body-part model on create (HTML part, attachment blobs from `Blob/upload`) | M |
-| `Mailbox/changes` misses count-only changes | any keyword toggle; now also IMAP `\Deleted` hiding a message | found while landing JMAP `\Deleted` invisibility (2026-12-02): a change that moves `totalEmails` / `unreadEmails` / thread counts records only an email update, so `Mailbox/changes` reports nothing for the mailboxes whose counts moved. A fix records the touched email's mailboxes (before and after) as mailbox updates | S-M |
 | No server-generated `Message-ID` on create | bifrost's create builder sets no `messageId` | found while landing strict `Email/set` create (2026-12-02): a create without `messageId` stores and renders none, where RFC 8621 §4.6 has the server generate one. A deterministic `<id@host>` from the minted email id would do | S |
-| Created reply is its own thread | bifrost sends `inReplyTo` / `references` on a reply | found while landing strict `Email/set` create (2026-12-02): those ids are now stored and rendered, but `thread_id` is still the new email's own id, so a reply never joins the thread it answers. RFC 8621 §3 leaves the algorithm open but suggests matching message ids | S-M |
 | `from` holds one address | - | found while landing strict `Email/set` create (2026-12-02): `Email.from` is a single `Address`, so a create with two From mailboxes is refused and a raw / imported message with several serves only the first on `from` (the header block keeps them all, and the submission From check reads the block). Widening it touches every protocol's projection | M |
-| `Email/import` projects few headers | - | found while landing strict `Email/set` create (2026-12-02): `Email::from_raw_rfc822` fills only subject, first From, To, Message-ID and the text body; `cc` / `bcc` / `replyTo` / `inReplyTo` / `references` / `sentAt` (it uses `receivedAt`) stay empty on the convenience properties while the raw block carries them | S-M |
-| Graph send removes `$draft` outside its diff | `src/graph/mail.rs` send path | found while landing JMAP `\Deleted` invisibility (2026-12-02): the send drops `$draft` after its transition was recorded, so that keyword change is in no transition. Harmless to JMAP visibility (only `$deleted` drives it), but a change no log reports | S |
+| `Email/import` projects few headers | - | found while landing strict `Email/set` create (2026-12-02): `Email::from_raw_rfc822` fills only subject, first From, To, Message-ID, In-Reply-To, References and the text body; `cc` / `bcc` / `replyTo` / `sentAt` (it uses `receivedAt`) stay empty on the convenience properties while the raw block carries them | S-M |
 | Advertised JMAP limits not enforced | found while landing JMAP Identity (2026-12-02) | the session advertises `maxObjectsInGet` / `maxObjectsInSet` (500) but no `/get` or `/set` handler answers `requestTooLarge`, and no `/changes` handler honours `maxChanges` (always `hasMoreChanges: false`). Repo-wide, so not fixed per method | S-M |
 | Gmail `historyId` moves on non-mailbox changes | found while landing JMAP Identity (2026-12-02) | the per-account change log is also Gmail's history counter, so a Graph category write or a sending-identity change (JMAP `Identity/set`, Gmail `sendAs` PATCH) emits an empty `history.list` record. Real Gmail history covers mailbox changes only. bifrost tolerates empty records; a fix decouples Gmail history from non-mail transitions | M |
 | `Email/queryChanges` | `sync/changes.rs:298-308`, only for `CursorScope::Query` which JMAP inventory never registers | MISSING (catchall) - not driven in v0 | - |
@@ -178,6 +175,16 @@ mail/calendar/contacts/categories delta, but the same single-message /
 `$value` / `$batch` / `calendarView` gaps apply on that prefix too.
 
 ### P2
+**OPEN: a structured (JSON) Graph draft never joins a conversation.**
+`create_draft_core` (`src/graph/mail.rs`) reads no reply headers
+(`internetMessageHeaders`, or the `createReply` / `replyAll` actions
+that set them on real Graph), so its draft keeps
+`in_reply_to` / `references` empty and its `conversationId` is its own
+id. The raw-MIME draft threads by its headers
+(`Fixture::reply_thread`); the JSON one would need the reply actions
+or the header list modelled first. Found while landing reply threading
+(2026-12-03).
+
 **OPEN: a change script can reissue a destroyed event or contact id.**
 The change-script `event_create` / `contact_create` ops
 (`src/test_admin.rs`) refuse only an id that is LIVE, so a script can

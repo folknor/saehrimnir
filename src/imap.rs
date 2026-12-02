@@ -4713,7 +4713,7 @@ mod tests {
             synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_label_colors: std::collections::BTreeMap::new(),
-            jmap_visible: std::collections::BTreeMap::new(),
+            observed: crate::fixture::Observed::default(),
         })
     }
 
@@ -4827,10 +4827,11 @@ mod tests {
             synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_label_colors: std::collections::BTreeMap::new(),
-            jmap_visible: std::collections::BTreeMap::new(),
+            observed: crate::fixture::Observed::default(),
         };
         // Test fixture - rebuild as if loaded.
         fix.rebuild_uid_history();
+        fix.observe_all();
         crate::shared::handle(fix)
     }
 

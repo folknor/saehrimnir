@@ -300,14 +300,20 @@ v0 serves:
   and any `send_raw`) POSTs `Content-Type: text/plain` with the
   STANDARD base64 of the RFC822 octets. The create handler branches on
   the content type: JSON parses the Graph shape, text/plain decodes the
-  base64 and parses the MIME (subject / from / to / message-id / body),
-  filing either as a `$draft`-keyworded Email in the Drafts-role
+  base64 and parses the MIME (subject / from / to / message-id /
+  in-reply-to / references / body; a reply joins the conversation its
+  headers name, see the `Thread/get` section of
+  `reference/ratatoskr-jmap-surface.md`), filing either as a
+  `$draft`-keyworded Email in the Drafts-role
   mailbox (or the first mailbox if none), recording `email_created`;
   returns 201 with a real id (GET/PATCH find it). Send returns 202 and
   moves the draft into the Sent-role mailbox (dropping `$draft`) when
   one exists, so a follow-up `messages/delta` returns the sent copy
   addressed per the MIME `To:`; with no Sent-role mailbox the draft
-  stays put.
+  stays put. The move and the `$draft` drop are one transition, with
+  the Sent mailbox resolved under the same write guard, so the Gmail
+  `DRAFT` label delta and the JMAP mailbox counts derived from it see
+  the whole send. An unknown id is 404 `ErrorItemNotFound`.
 - `GET /v1.0/me/messages/{id}/$value` (+ `/users/{u}` twin) -
   assembled RFC 822 bytes (`text/plain`), bifrost's `open_raw_rfc822`
   body-fetch path. Reuses `crate::imap::assembled_rfc822`, so the
