@@ -378,27 +378,39 @@ create and destroy / rename.
   advances and push / IDLE wake.
 
 A session whose selected mailbox stops being the incarnation its
-SELECT announced - the UIDVALIDITY moved by this reset or by a
-`POST /test/fixture/reset` rewind, or the mailbox was deleted - holds
-UIDs that no longer mean
+SELECT announced - the UIDVALIDITY moved by this reset, the mailbox
+was deleted, or any `POST /test/fixture/reset` rewind happened since -
+holds UIDs that no longer mean
 what they did, which RFC 3501 2.3.1.1 forbids within a session. The
-mock ends it with `* BYE selected mailbox UIDVALIDITY changed` and
+mock ends it with `* BYE selected mailbox changed incarnation` and
 closes the connection (RFC 2683 3.4.3), the way real servers handle
 it. The check runs before every command (NOOP included) and again
 under the fixture guard each UID-resolving command (`UID FETCH` /
 `SEARCH` / `STORE` / `COPY` / `MOVE` / `EXPUNGE`) resolves its UIDs
 with, so a reset landing mid-command cannot be served against
 renumbered UIDs. `STATUS` and `SELECT` likewise read every value they
-report under one guard. An idling session is closed on the wake the
-reset's step sends.
+report under one guard, and a `UID FETCH` answered by a Lua override
+re-checks after the callback. An idling session is closed on the wake
+the reset's step sends.
 
-The check compares the selected mailbox's liveness and UIDVALIDITY,
-nothing else. A `POST /test/fixture/reset` that rewinds a mailbox to
-the SAME UIDVALIDITY it was selected under (the common case: never
-reset, still 1) is not detected, and the session goes on reading the
-rewound baseline, where a UID it saw expunged can reappear. That
-endpoint also sends no IDLE wake. A harness that resets the fixture
-should reconnect its IMAP sessions.
+A fixture rewind is caught even when it leaves the UIDVALIDITY where
+it was (the common case: never reset, still 1), where a UID the
+session saw expunged would otherwise reappear. The fixture carries a
+process-volatile `reset_epoch` that the reset endpoint keeps across
+the baseline clone and bumps; SELECT records it beside the
+UIDVALIDITY, under the same guard, and the check compares both. The
+endpoint then wakes every IDLE waiter on every account, so an idling
+session is closed at once. A session with nothing selected holds no
+UIDs and is left open.
+
+Across sessions the rewind is deliberately NOT an incarnation change:
+the baseline comes back with its original UIDVALIDITYs, so post-reset
+transcripts stay byte-identical to a fresh process. A client that
+reconnects and kept its UID cache from before the reset would see
+expunged UIDs return under the same UIDVALIDITY. A harness that
+resets the fixture must therefore quiesce its consumer (no reconnect
+across the reset), clear the consumer's sync state, reset, then
+resume it.
 
 ## CONDSTORE enablement
 

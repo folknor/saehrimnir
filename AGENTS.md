@@ -930,7 +930,9 @@ held there, with a fresh UID space. The change script's
 index rebuild): next UIDVALIDITY, live messages renumbered from 1,
 committed inside `record_transition` so a failed step leaves no
 trace. A session whose selected mailbox changed incarnation (reset,
-delete, a fixture-reset rewind that moves its UIDVALIDITY) is closed
+delete, any `/test/fixture/reset` rewind - tracked by the fixture's
+`reset_epoch`, which the rewind keeps and bumps, and announced to
+idlers by a wake of every IDLE waiter) is closed
 with `* BYE`, checked before
 every command and again under the guard each UID-resolving command
 uses (`Conn::selection_is_stale`). See

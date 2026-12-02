@@ -99,6 +99,14 @@ pub struct Fixture {
     /// Source-identity digest of the file this fixture was loaded
     /// from. Populated by the loaders; see [`FixtureIdentity`].
     pub identity: FixtureIdentity,
+    /// How many `POST /test/fixture/reset` rewinds this process has
+    /// served. Process-volatile, not authored: every loader starts it at
+    /// 0, and the reset handler carries it across the baseline clone and
+    /// bumps it, so it is the one value a rewind cannot take back. An
+    /// IMAP SELECT records it beside the UIDVALIDITY it announced, which
+    /// is how a session notices a rewind that left the UIDVALIDITY where
+    /// it was (see `imap::Conn::selection_is_stale`). Never on the wire.
+    pub reset_epoch: u64,
     /// Shared state-token seed (e.g. `"fixture-state"`). Every
     /// account's state string is `{seed}` at load and `{seed}.{N}`
     /// after its Nth mutation; the seed is the same value for every
@@ -5235,6 +5243,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         // Stamped by the loader that owns the source bytes; normalize
         // only ever sees the parsed `RawFixture`.
         identity: FixtureIdentity::default(),
+        reset_epoch: 0,
         state_seed,
         accounts,
         mailboxes,

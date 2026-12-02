@@ -398,7 +398,7 @@ feature gate guards these. All routes are scoped under `/test/`.
 - `POST /test/fixture/reset` -> 204; reset in-process mutable
   state to the post-load baseline. The route is the source of
   truth on what "reset" means; the handler in
-  `src/routes.rs::reset_fixture` defers to this section. v0
+  `src/test_admin.rs::reset_fixture` defers to this section. v0
   reset clears:
   - the SMTP submission log,
   - the cross-protocol request log (everything `GET /test/requests`
@@ -419,6 +419,14 @@ feature gate guards these. All routes are scoped under `/test/`.
   the same `change(...)` script in one process by hitting reset
   between runs; the fixture is back to its pristine post-load
   shape and step-1 applies again.
+
+  Every IMAP session that had a mailbox selected before the reset
+  is closed with `* BYE` on its next command, and an idling one at
+  once (the reset wakes every IDLE waiter). The rewind restores the
+  baseline UIDVALIDITYs, so it is not an incarnation change a
+  reconnecting client can detect: quiesce the consumer, clear its
+  sync state, reset, then resume it. See
+  `reference/ratatoskr-imap-surface.md` § "UID-space reset".
 - `POST /test/fixture/step` -> apply the cursor's current step
   from the Lua-authored change script. Body is JSON; both `{}`
   and an empty body are valid. An optional `{"expect": "step-id"}`

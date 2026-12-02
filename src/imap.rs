@@ -239,7 +239,7 @@ async fn run_connection(
         request_log,
         latency,
         selected: None,
-        selected_uidvalidity: None,
+        selected_epoch: None,
         selected_account: None,
         selected_rights: None,
         account_id: primary_account_id,
@@ -277,6 +277,17 @@ async fn run_connection(
     }
 }
 
+/// What a SELECT/EXAMINE pinned the selection to, both values read
+/// under the guard that produced the response. UIDVALIDITY catches a
+/// UID-space reset; the fixture's `reset_epoch` catches a
+/// `/test/fixture/reset` rewind, which can restore a baseline with the
+/// same UIDVALIDITY and older UID contents.
+#[derive(Clone, Copy)]
+struct SelectedEpoch {
+    uidvalidity: u32,
+    reset_epoch: u64,
+}
+
 /// Per-connection bag: the stream plus the session state every command
 /// handler reads and writes.
 struct Conn {
@@ -309,16 +320,15 @@ struct Conn {
     /// SELECT/EXAMINE, cleared on CLOSE/UNSELECT (which we don't yet
     /// handle).
     selected: Option<String>,
-    /// UIDVALIDITY the SELECT/EXAMINE of `selected` announced. UIDs
+    /// The incarnation the SELECT/EXAMINE of `selected` announced. UIDs
     /// must not change meaning within a session (RFC 3501 2.3.1.1), so
     /// once the live mailbox stops matching it - a UID-space reset, a
-    /// delete, a `/test/fixture/reset` rewind that moves the
-    /// UIDVALIDITY (a rewind to the same value is NOT seen: this
-    /// compares liveness and UIDVALIDITY only) - every UID this session
-    /// holds is void and the connection is closed with `* BYE`, as real
-    /// servers do (RFC 2683 3.4.3). See [`Self::selection_is_stale`].
-    /// Set and cleared alongside `selected`.
-    selected_uidvalidity: Option<u32>,
+    /// delete, any `/test/fixture/reset` rewind - every UID this
+    /// session holds is void and the connection is closed with
+    /// `* BYE`, as real servers do (RFC 2683 3.4.3). See
+    /// [`Self::selection_is_stale`]. Set and cleared alongside
+    /// `selected`.
+    selected_epoch: Option<SelectedEpoch>,
     /// Owning account of the currently selected mailbox when it is a
     /// shared folder reached through the `#user/<owner>/...` other-
     /// users namespace; `None` for a personal selection (the common
@@ -1125,27 +1135,31 @@ impl Conn {
     }
 
     /// Whether the selected mailbox no longer is the incarnation this
-    /// session's SELECT announced: it is gone, or its UIDVALIDITY moved
-    /// (a change-script UID-space reset, a `/test/fixture/reset` rewind
-    /// from a bumped value).
+    /// session's SELECT announced: it is gone, its UIDVALIDITY moved (a
+    /// change-script UID-space reset), or a `/test/fixture/reset` rewind
+    /// happened since - with or without moving the UIDVALIDITY, since a
+    /// rewind to the same value can still bring back a UID this session
+    /// saw expunged.
     /// Takes the caller's guard so a UID-resolving command checks the
     /// epoch under the SAME guard it resolves UIDs with; a separate read
     /// would let a reset land in between and the command act on
     /// renumbered UIDs. `false` when nothing is selected.
     fn selection_is_stale(&self, fix: &Fixture) -> bool {
-        let (Some(id), Some(announced)) = (self.selected.as_deref(), self.selected_uidvalidity)
-        else {
+        let (Some(id), Some(announced)) = (self.selected.as_deref(), self.selected_epoch) else {
             return false;
         };
-        !fix.mailboxes.iter().any(|m| m.id == id) || fix.imap_uidvalidity(id) != announced
+        fix.reset_epoch != announced.reset_epoch
+            || !fix.mailboxes.iter().any(|m| m.id == id)
+            || fix.imap_uidvalidity(id) != announced.uidvalidity
     }
 
     /// End a session whose selection went stale (see
-    /// [`Self::selection_is_stale`]). The client reconnects, re-SELECTs
-    /// and sees the new UIDVALIDITY, which is the signal it acts on.
+    /// [`Self::selection_is_stale`]). The client reconnects and
+    /// re-SELECTs; after a UID-space reset it sees the new UIDVALIDITY,
+    /// which is the signal it acts on.
     async fn bye_stale_selection(&mut self) -> std::io::Result<()> {
         self.state = State::Logout;
-        self.write_line("* BYE selected mailbox UIDVALIDITY changed")
+        self.write_line("* BYE selected mailbox changed incarnation")
             .await
     }
 
@@ -1183,7 +1197,7 @@ impl Conn {
             // Authenticated state.
             self.state = State::Authenticated;
             self.selected = None;
-            self.selected_uidvalidity = None;
+            self.selected_epoch = None;
             self.selected_account = None;
             self.selected_rights = None;
             // A path in the other-users namespace can name a real mailbox
@@ -1245,13 +1259,27 @@ impl Conn {
                     .filter(|qr| qr.uidvalidity == uidvalidity)
                     .map(|qr| expunged_uids(&fix, &entry_id, qr.known_uids.as_ref()))
                     .unwrap_or_default();
-                Some((counts, first_unseen_idx, uidvalidity, highestmodseq, gone))
+                // Captured under this guard, not re-read when the
+                // selection is recorded below: a reset landing while the
+                // response is written must leave this session holding the
+                // epoch of the image it announced, so it is seen stale.
+                let reset_epoch = fix.reset_epoch;
+                Some((
+                    counts,
+                    first_unseen_idx,
+                    uidvalidity,
+                    highestmodseq,
+                    gone,
+                    reset_epoch,
+                ))
             }
         };
-        let Some((counts, first_unseen_idx, uidvalidity, highestmodseq, gone)) = snapshot else {
+        let Some((counts, first_unseen_idx, uidvalidity, highestmodseq, gone, reset_epoch)) =
+            snapshot
+        else {
             self.state = State::Authenticated;
             self.selected = None;
-            self.selected_uidvalidity = None;
+            self.selected_epoch = None;
             self.selected_account = None;
             self.selected_rights = None;
             return self
@@ -1314,7 +1342,10 @@ impl Conn {
         let verb = if read_write { "SELECT" } else { "EXAMINE" };
         self.state = State::Selected;
         self.selected = Some(entry_id);
-        self.selected_uidvalidity = Some(uidvalidity);
+        self.selected_epoch = Some(SelectedEpoch {
+            uidvalidity,
+            reset_epoch,
+        });
         self.selected_rights = Some(rights);
         // Remember the owning account only for a shared selection; a
         // personal selection leaves it None so `effective_account`
@@ -1335,7 +1366,7 @@ impl Conn {
                 .await;
         }
         self.selected = None;
-        self.selected_uidvalidity = None;
+        self.selected_epoch = None;
         self.selected_account = None;
         self.selected_rights = None;
         self.state = State::Authenticated;
@@ -1800,6 +1831,12 @@ impl Conn {
                 Ok(())
             });
             if let crate::lua::Override::Tagged { status, message } = result {
+                // The callback can sleep (`wait`), so a reset can land
+                // inside it; end the session on this command rather than
+                // answer one more from a stale selection.
+                if self.selection_is_stale(&self.fix_read()) {
+                    return self.bye_stale_selection().await;
+                }
                 return self.write_line(&format!("{tag} {status} {message}")).await;
             }
         }
@@ -4289,6 +4326,7 @@ mod tests {
         crate::shared::handle(Fixture {
             name: "t".into(),
             identity: crate::fixture::FixtureIdentity::default(),
+            reset_epoch: 0,
             state_seed: "s1".into(),
             accounts: vec![Account {
                 id: "a".into(),
@@ -4360,6 +4398,7 @@ mod tests {
         let mut fix = Fixture {
             name: "f".into(),
             identity: crate::fixture::FixtureIdentity::default(),
+            reset_epoch: 0,
             state_seed: "s1".into(),
             accounts: vec![Account {
                 id: "a".into(),

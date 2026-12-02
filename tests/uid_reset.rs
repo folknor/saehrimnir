@@ -143,7 +143,7 @@ async fn reset_renumbers_from_one_under_a_greater_uidvalidity() {
     c.write_all(b"a4 NOOP\r\n").await.unwrap();
     let out = read_to_close(&mut c).await;
     assert!(
-        out.contains("* BYE selected mailbox UIDVALIDITY changed"),
+        out.contains("* BYE selected mailbox changed incarnation"),
         "{out}"
     );
     assert!(!out.contains("a4 OK"), "{out}");
@@ -218,7 +218,7 @@ async fn idle_session_is_closed_by_a_reset() {
     step(&h.router, "rebuild-inbox").await;
     let out = read_to_close(&mut c).await;
     assert!(
-        out.contains("* BYE selected mailbox UIDVALIDITY changed"),
+        out.contains("* BYE selected mailbox changed incarnation"),
         "{out}"
     );
 }
@@ -242,16 +242,8 @@ async fn failed_step_rewinds_a_queued_reset() {
     assert!(!status.is_success());
 }
 
-/// `POST /test/fixture/reset` rewinds the UIDVALIDITY with the rest of
-/// the fixture image.
-#[tokio::test]
-async fn fixture_reset_rewinds_the_uidvalidity() {
-    let h = harness();
-    step(&h.router, "expunge-middle").await;
-    step(&h.router, "rebuild-inbox").await;
-    assert_eq!(h.handle.read().unwrap().imap_uidvalidity("mbx-inbox"), 2);
-    let resp = h
-        .router
+async fn fixture_reset(router: &axum::Router) {
+    let resp = router
         .clone()
         .oneshot(
             Request::builder()
@@ -263,6 +255,73 @@ async fn fixture_reset_rewinds_the_uidvalidity() {
         .await
         .unwrap();
     assert!(resp.status().is_success());
+}
+
+/// A `POST /test/fixture/reset` that leaves the UIDVALIDITY where it was
+/// still voids an open selection: the rewind brings back UID 2, which
+/// this session saw expunged, under the very UIDVALIDITY it holds.
+#[tokio::test]
+async fn fixture_reset_to_the_same_uidvalidity_closes_a_selected_session() {
+    let h = harness();
+    let mut c = connect(&h);
+    exchange(&mut c, "a1 LOGIN u p\r\na2 SELECT INBOX\r\n", "a2 OK").await;
+    step(&h.router, "expunge-middle").await;
+    let out = exchange(&mut c, "a3 UID SEARCH ALL\r\n", "a3 OK").await;
+    assert!(out.contains("* SEARCH 1 3\r\n"), "{out}");
+
+    fixture_reset(&h.router).await;
+    assert_eq!(h.handle.read().unwrap().imap_uidvalidity("mbx-inbox"), 1);
+    c.write_all(b"a4 UID SEARCH ALL\r\n").await.unwrap();
+    let out = read_to_close(&mut c).await;
+    assert!(
+        out.contains("* BYE selected mailbox changed incarnation"),
+        "{out}"
+    );
+    assert!(!out.contains("* SEARCH"), "{out}");
+
+    // An unselected session is untouched, and a SELECT after the reset
+    // pins the new epoch: it works normally.
+    let mut c = connect(&h);
+    let out = exchange(
+        &mut c,
+        "b1 LOGIN u p\r\nb2 SELECT INBOX\r\nb3 UID SEARCH ALL\r\n",
+        "b3 OK",
+    )
+    .await;
+    assert!(out.contains("* SEARCH 1 2 3\r\n"), "{out}");
+}
+
+/// The reset wakes every idler, so an idling session is closed at once
+/// rather than on its next command.
+#[tokio::test]
+async fn fixture_reset_closes_an_idling_session() {
+    let h = harness();
+    step(&h.router, "expunge-middle").await;
+    let mut c = connect(&h);
+    exchange(
+        &mut c,
+        "a1 LOGIN u p\r\na2 SELECT INBOX\r\na3 IDLE\r\n",
+        "+ idling",
+    )
+    .await;
+    fixture_reset(&h.router).await;
+    let out = read_to_close(&mut c).await;
+    assert!(
+        out.contains("* BYE selected mailbox changed incarnation"),
+        "{out}"
+    );
+    assert!(!out.contains("EXISTS"), "{out}");
+}
+
+/// `POST /test/fixture/reset` rewinds the UIDVALIDITY with the rest of
+/// the fixture image.
+#[tokio::test]
+async fn fixture_reset_rewinds_the_uidvalidity() {
+    let h = harness();
+    step(&h.router, "expunge-middle").await;
+    step(&h.router, "rebuild-inbox").await;
+    assert_eq!(h.handle.read().unwrap().imap_uidvalidity("mbx-inbox"), 2);
+    fixture_reset(&h.router).await;
     let fix = h.handle.read().unwrap();
     assert_eq!(fix.imap_uidvalidity("mbx-inbox"), 1);
     assert_eq!(fix.uidnext("mbx-inbox"), 4);

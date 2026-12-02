@@ -3732,6 +3732,7 @@ mod tests {
         Fixture {
             name: "t".into(),
             identity: crate::fixture::FixtureIdentity::default(),
+            reset_epoch: 0,
             state_seed: "s1".into(),
             accounts: vec![Account {
                 id: "acct".into(),
@@ -4050,6 +4051,7 @@ mod tests {
         Fixture {
             name: "q".into(),
             identity: crate::fixture::FixtureIdentity::default(),
+            reset_epoch: 0,
             state_seed: "s1".into(),
             accounts: vec![Account {
                 id: "acct".into(),
@@ -4446,6 +4448,7 @@ mod tests {
         Fixture {
             name: "g".into(),
             identity: crate::fixture::FixtureIdentity::default(),
+            reset_epoch: 0,
             state_seed: "s1".into(),
             accounts: vec![Account {
                 id: "acct".into(),

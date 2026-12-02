@@ -650,6 +650,20 @@ impl PushHub {
         });
     }
 
+    /// Wake every IMAP `IDLE` waiter on every account. Called by
+    /// `POST /test/fixture/reset` after it installs the rewound image:
+    /// a rewind touches every account at once and advances no state
+    /// token, so `emit_state_advance` has nothing to fan out, yet each
+    /// idler must re-read the fixture to find its selection stale.
+    /// Prunes waiters whose receiver was dropped.
+    pub fn wake_all_imap(&self) {
+        self.inner
+            .imap_idle
+            .lock()
+            .expect("imap_idle lock poisoned")
+            .retain(|w| w.tx.send(()).is_ok());
+    }
+
     fn emit_jmap(&self, p: &AccountPush) {
         let frame = jmap_state_change(p);
         let text = serde_json::to_string(&frame).unwrap_or_default();

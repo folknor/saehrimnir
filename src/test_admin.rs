@@ -402,9 +402,18 @@ async fn reset_fixture(State(state): State<AppState>) -> StatusCode {
         .expect("cursor lock poisoned");
     {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+        // The epoch survives the rewind and moves, under the same guard
+        // that swaps the image, so an IMAP session that SELECTed before
+        // it is stale even when every UIDVALIDITY came back unchanged.
+        let epoch = fix.reset_epoch + 1;
         *fix = (*state.shared.baseline).clone();
+        fix.reset_epoch = epoch;
     }
     *cursor = 0;
+    // Only after the new image is installed and the guard released: a
+    // woken idler re-reads the fixture, sees its stale selection and
+    // ends with `* BYE`. Earlier, it would diff the old image and park.
+    state.shared.push.wake_all_imap();
     StatusCode::NO_CONTENT
 }
 
