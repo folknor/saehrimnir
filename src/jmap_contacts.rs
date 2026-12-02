@@ -31,6 +31,7 @@ use crate::fixture::{
     Contact, ContactEmail, ContactFolder, ContactPhone, DeltaSet, Fixture, MutationDiff,
 };
 use crate::jmap::{invalid_patch, invalid_property, parse_patch, set_error};
+use crate::jmap_scope::{CreatedIds, SetScope};
 
 /// Server-side cap on `ContactCard/query` `limit` (mirrors
 /// `Email/query`).
@@ -452,7 +453,11 @@ fn dedup_preserve_order(ids: &mut Vec<String>) {
 /// `Contact` only stores a display name + emails + folder, so JSContact
 /// `phones` / `organizations` / `notes` / `media` patches are accepted
 /// but not durably stored (mirroring the People-API write-back).
-pub(crate) fn contact_card_set(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
+pub(crate) fn contact_card_set(
+    fixture: &mut Fixture,
+    args: &Value,
+    created: &mut CreatedIds,
+) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?.to_string();
     if let Some(if_in_state) = args.get("ifInState").and_then(Value::as_str)
         && if_in_state != fixture.state_for(&account_id)
@@ -498,10 +503,11 @@ pub(crate) fn contact_card_set(fixture: &mut Fixture, args: &Value) -> Result<Va
         let mut diff = MutationDiff::default();
 
         for (client_id, body) in &creates {
-            match build_contact_from_create(fix, &account_id, body) {
+            match build_contact_from_create(fix, SetScope::new(&account_id, created), body) {
                 Ok((server_id, contact)) => {
                     fix.contacts.push(contact);
                     diff.contact_created.push(server_id.clone());
+                    created.insert(client_id, &server_id);
                     created_out.insert(
                         client_id.clone(),
                         json!({ "id": server_id, "uid": server_id }),
@@ -513,38 +519,39 @@ pub(crate) fn contact_card_set(fixture: &mut Fixture, args: &Value) -> Result<Va
             }
         }
 
-        for (id, patch) in &updates {
-            // RFC 8620 §5.3: ids are scoped to the request's account, so
-            // a card that lives in another account is `notFound` here,
-            // exactly as it is to `ContactCard/get`.
-            let Some(idx) = fix
-                .contacts
-                .iter()
-                .position(|c| &c.id == id && c.account_id == account_id)
-            else {
-                not_updated.insert(id.clone(), set_error("notFound", "no such contact"));
+        // RFC 8620 §5.3: ids are scoped to the request's account, so a
+        // card that lives in another account is `notFound` here, exactly
+        // as it is to `ContactCard/get`.
+        let scope = SetScope::new(&account_id, created);
+        let locate = |fix: &Fixture, raw: &str| {
+            scope.record_id(raw).and_then(|id| {
+                fix.contacts
+                    .iter()
+                    .position(|c| c.id == id && c.account_id == account_id)
+                    .map(|idx| (id, idx))
+            })
+        };
+        for (raw_id, patch) in &updates {
+            let Some((id, idx)) = locate(fix, raw_id) else {
+                not_updated.insert(raw_id.clone(), set_error("notFound", "no such contact"));
                 continue;
             };
             let mut clone = fix.contacts[idx].clone();
-            match apply_contact_patch(fix, &account_id, &mut clone, patch) {
+            match apply_contact_patch(fix, scope, &mut clone, patch) {
                 Ok(()) => {
                     fix.contacts[idx] = clone;
                     diff.contact_updated.push(id.clone());
-                    updated_out.insert(id.clone(), Value::Null);
+                    updated_out.insert(id, Value::Null);
                 }
                 Err(err) => {
-                    not_updated.insert(id.clone(), err);
+                    not_updated.insert(id, err);
                 }
             }
         }
 
-        for id in &destroys {
-            let Some(idx) = fix
-                .contacts
-                .iter()
-                .position(|c| &c.id == id && c.account_id == account_id)
-            else {
-                not_destroyed.insert(id.clone(), set_error("notFound", "no such contact"));
+        for raw_id in &destroys {
+            let Some((id, idx)) = locate(fix, raw_id) else {
+                not_destroyed.insert(raw_id.clone(), set_error("notFound", "no such contact"));
                 continue;
             };
             let parent = fix.contacts[idx].folder_id.clone();
@@ -573,17 +580,21 @@ pub(crate) fn contact_card_set(fixture: &mut Fixture, args: &Value) -> Result<Va
 
 fn build_contact_from_create(
     fix: &mut Fixture,
-    request_account_id: &str,
+    scope: SetScope<'_>,
     body: &Value,
 ) -> Result<(String, Contact), Value> {
     let obj = body
         .as_object()
         .ok_or_else(|| set_error("invalidProperties", "create body must be an object"))?;
 
-    let folder_id = first_address_book(obj.get("addressBookIds"))
-        .ok_or_else(|| invalid_property("addressBookIds", "missing addressBookIds"))?;
-    check_address_book(fix, request_account_id, &folder_id)?;
-    let account_id = request_account_id.to_string();
+    // The address book must exist AND belong to the request's account
+    // (`SetScope::address_book`, the rule create and update share).
+    if obj.get("addressBookIds").is_none() {
+        return Err(invalid_property("addressBookIds", "missing addressBookIds"));
+    }
+    let raw_folder = SetScope::single_member(obj.get("addressBookIds"), "addressBookIds")?;
+    let folder_id = scope.address_book(fix, &raw_folder, "addressBookIds")?;
+    let account_id = scope.account_id.to_string();
     let display_name = name_full(obj.get("name"));
     let emails = parse_emails(obj.get("emails"));
     let phones = parse_phones(obj.get("phones"));
@@ -609,38 +620,6 @@ fn build_contact_from_create(
     ))
 }
 
-/// The address book a card is placed in must exist AND belong to the
-/// request's account (RFC 8620 §5.3: every id in a `/set` call is
-/// scoped to `accountId`, so another account's address book is as
-/// unknown as a missing one). Shared by create and update so the two
-/// cannot drift apart again.
-fn check_address_book(
-    fix: &Fixture,
-    request_account_id: &str,
-    folder_id: &str,
-) -> Result<(), Value> {
-    let folder = fix
-        .contact_folders
-        .iter()
-        .find(|f| f.id == folder_id)
-        .ok_or_else(|| {
-            invalid_property(
-                "addressBookIds",
-                &format!("unknown addressBook {folder_id:?}"),
-            )
-        })?;
-    if folder.account_id != request_account_id {
-        return Err(invalid_property(
-            "addressBookIds",
-            &format!(
-                "addressBook {folder_id:?} belongs to account {:?} but request accountId is {request_account_id:?}",
-                folder.account_id,
-            ),
-        ));
-    }
-    Ok(())
-}
-
 /// Stored JSContact properties: a pointer BELOW one of these would need
 /// the mock to keep the map keys it flattens away, so it is refused
 /// rather than silently dropped.
@@ -648,7 +627,7 @@ const STORED_CARD_PROPS: &[&str] = &["name", "emails", "phones", "organizations"
 
 fn apply_contact_patch(
     fix: &Fixture,
-    request_account_id: &str,
+    scope: SetScope<'_>,
     contact: &mut Contact,
     patch: &Value,
 ) -> Result<(), Value> {
@@ -668,19 +647,24 @@ fn apply_contact_patch(
                     let map = e.value.as_object().ok_or_else(|| {
                         invalid_property("addressBookIds", "addressBookIds must be an object")
                     })?;
-                    books = map
-                        .iter()
-                        .filter(|(_, v)| v.as_bool() == Some(true))
-                        .map(|(k, _)| k.clone())
-                        .collect();
+                    books.clear();
+                    for (k, _) in map.iter().filter(|(_, v)| v.as_bool() == Some(true)) {
+                        let id = scope.resolve(k, "addressBookIds")?;
+                        if !books.contains(&id) {
+                            books.push(id);
+                        }
+                    }
                 }
                 2 => {
-                    let id = &e.path[1];
+                    let raw = &e.path[1];
                     if e.value.is_null() || e.value.as_bool() == Some(false) {
-                        books.retain(|b| b != id);
+                        if let Some(id) = scope.record_id(raw) {
+                            books.retain(|b| b != &id);
+                        }
                     } else if e.value.as_bool() == Some(true) {
-                        if !books.contains(id) {
-                            books.push(id.clone());
+                        let id = scope.resolve(raw, "addressBookIds")?;
+                        if !books.contains(&id) {
+                            books.push(id);
                         }
                     } else {
                         return Err(invalid_property(
@@ -718,8 +702,7 @@ fn apply_contact_patch(
                 ),
             ));
         };
-        check_address_book(fix, request_account_id, only)?;
-        contact.folder_id = only.clone();
+        contact.folder_id = scope.address_book(fix, only, "addressBookIds")?;
     }
     for e in &entries {
         if e.path.len() > 1 {
@@ -772,14 +755,6 @@ fn apply_contact_patch(
         }
     }
     Ok(())
-}
-
-/// First key flagged `true` in an `addressBookIds` / membership map.
-fn first_address_book(v: Option<&Value>) -> Option<String> {
-    v?.as_object()?
-        .iter()
-        .find(|(_, val)| val.as_bool() == Some(true))
-        .map(|(k, _)| k.clone())
 }
 
 /// JSContact `name.full`, trimmed to `Some` only when non-empty.

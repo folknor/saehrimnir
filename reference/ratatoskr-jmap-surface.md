@@ -395,7 +395,11 @@ structural `invalidPatch` checks.
 `keywords` and `mailboxIds` are both RFC 8620 `Set`s, so a member's value MUST be
 `true`: on the full-replace form a key mapped to `false` is NOT a
 member and is dropped, exactly as if it had been omitted. That keeps
-the two forms agreeing on what `false` means.
+the two forms agreeing on what `false` means. `null` is a removal only
+on the per-member patch form (`mailboxIds/<id>: null`); in a whole map,
+as in any other value that is not a boolean (a string, a number), it is
+`invalidProperties`, in create bodies as well as patches, rather than a
+silently dropped key.
 
 ### `mailboxIds` can never end up empty
 
@@ -466,13 +470,90 @@ that downstream sync would then ingest.
 `Mailbox/set` honours `name`, `parentId`, `sortOrder`, `role`,
 `isSubscribed` on both create and update. Destroy fails with
 `mailboxHasEmail` while any email still references the mailbox
-in its `mailboxIds`, mirroring real JMAP servers.
+in its `mailboxIds`, and with `mailboxHasChild` (RFC 8621 §2.5) while
+any mailbox that survives the call still names it as `parentId`. A
+child destroyed in the SAME call stops blocking its parent, but only
+once it is actually gone: destroys run in waves, so a child refused
+for its emails keeps its parent alive rather than leaving a dangling
+`parentId`. `destroyed` lists ids in the order they went (children
+first).
+
+A `parentId` (create or update) must name a mailbox of the request's
+account other than the mailbox itself. Whether the new parents close a
+CYCLE is judged on the forest the whole call leaves behind, not record
+by record: RFC 8620 §5.3 allows a transiently invalid intermediate
+state, so a swap (A leaves B while B moves under A) applies, while the
+parent changes that would really sit on a cycle are refused
+(`invalidProperties`, `parentId`) and nothing else in the call is
+affected.
 
 Server-assigned ids are deterministic for byte-stable transcripts:
-created emails come back as `mock-email-<n>` (1-based, counted
-against `fixture.emails.len()` at create time) and created
-mailboxes as `mock-mailbox-<n>`. Counter values reset across
-fixture loads but advance monotonically within one process.
+created emails come back as `mock-email-<n>` and created mailboxes as
+`mock-mailbox-<n>`. Counter values reset across fixture loads.
+
+### Account scoping
+
+RFC 8620 §5.3 scopes every id in a `/set` call to the request's
+`accountId`. Across `Email/set`, `Mailbox/set`, `CalendarEvent/set`,
+`ContactCard/set` and `Email/import`:
+
+- a record in another account is `notFound` to update and destroy,
+  exactly as it is to `/get` (and an update that fails is reported
+  under the resolved server id, never under a `#creationId`);
+- a container a record is placed in - an email's `mailboxIds` member,
+  a mailbox's `parentId`, an event's `calendarIds`, a card's
+  `addressBookIds` - must exist AND belong to the request's account,
+  on create and on update alike; a missing or foreign one is
+  `invalidProperties` naming the property. An email whose
+  `mailboxIds` straddle two accounts is refused, and a created record
+  lives in the request's account (never in whichever account its first
+  container happened to belong to);
+- for an email patch the check runs on the folded result, so removing
+  a membership (`mailboxIds/<id>: null`) never needs `<id>` to exist;
+- an event and a card live in exactly one container in the fixture, so
+  a whole `calendarIds` / `addressBookIds` map must name exactly one
+  (every `true` key counts; a second one is refused, not dropped). The
+  `calendarIds/<id>` member-path form is NOT applied on
+  `CalendarEvent/set` update yet - it falls to the accept-and-ignore
+  catch-all for unknown JSCalendar keys, so it reports success without
+  moving the event. `addressBookIds/<id>` member paths are applied.
+
+`EmailSubmission/set` scopes only what it models: the `emailId` it
+submits must be an email of the request's account (`notCreated`
+otherwise), and the implicit `Email/set` acts on that email. Its
+`update` map (cancel / reschedule) is acknowledged without lookup, as
+the mock keeps no submission records.
+
+The rule is one function per container kind (`jmap_scope::SetScope`),
+shared by every create and update path. The test-admin change script's
+`email_update` / `mailbox_update` ops run through the same patch
+appliers scoped to the record's own account, and `email_move` /
+`mailbox_destroy` apply the same account and `mailboxHasChild` rules.
+
+### Creation references
+
+RFC 8620 §3.3 / §5.3: any Id position in a `/set` call may carry
+`#<creationId>`, naming the record a create earlier in the same API
+request produced. The mock keeps ONE request-wide, untyped map, seeded
+from the request's `createdIds` and grown by every successful create
+of every method (`Email/set`, `Mailbox/set`, `CalendarEvent/set`,
+`ContactCard/set`, the `Email/import` `emails` keys, and
+`EmailSubmission/set`). A reused creation id maps to the most recent
+SUCCESSFUL create. References resolve in update keys and destroy
+entries (an unknown one is `notFound`), and in `mailboxIds` keys and
+`mailboxIds/#x` paths, `parentId`, `calendarIds`, `addressBookIds` and
+a plain `EmailSubmission` `emailId` (an unknown one is
+`invalidProperties`). Mailbox creates within one call run in
+dependency order, so a child may name a parent that sorts after it;
+creates that wait on each other are refused as a cycle.
+
+The response carries `createdIds` iff the request did, holding the seed
+plus every creation. This is distinct from the RFC 8620 §3.7 result
+reference (`"#emailId": { resultOf, name, path }`) bifrost's send path
+uses, which keeps resolving against earlier responses as before.
+bifrost sends no `createdIds` envelope today; its only creation
+reference is the `#<submissionCreateId>` key of `onSuccessUpdateEmail`
+/ `onSuccessDestroyEmail`.
 
 ## `Thread/get`
 

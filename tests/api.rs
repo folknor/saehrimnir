@@ -5166,3 +5166,419 @@ async fn principal_get_reports_the_requesting_accounts_state() {
     assert_ne!(mr[1][1]["state"], secondary_new, "{v:?}");
     assert_eq!(mr[2][1]["state"], secondary_new, "{v:?}");
 }
+
+// ── /set account scoping and creation references ────────────────────
+
+/// RFC 8620 §5.3 scopes every `/set` id to `accountId`: another
+/// account's email is `notFound` to update and destroy, and a mailbox of
+/// another account (or no mailbox at all) cannot become a membership on
+/// create or update.
+#[tokio::test]
+async fn email_set_is_scoped_to_the_request_account() {
+    let app = multi_account_router();
+    let v = jmap_call_on(
+        &app,
+        "Email/set",
+        json!({
+            "accountId": "account-primary",
+            "create": {
+                "foreign": { "mailboxIds": { "mbx-secondary-inbox": true } },
+                "straddle": {
+                    "mailboxIds": { "mbx-primary-inbox": true, "mbx-secondary-inbox": true }
+                }
+            },
+            "update": {
+                "email-secondary-001": { "keywords/$seen": true },
+                "email-primary-001": { "mailboxIds/mbx-secondary-inbox": true }
+            },
+            "destroy": ["email-secondary-001"]
+        }),
+        "c",
+    )
+    .await;
+    let body = &v["methodResponses"][0][1];
+    assert!(body["created"].is_null(), "{body:?}");
+    assert!(body["updated"].is_null(), "{body:?}");
+    assert!(body["destroyed"].is_null(), "{body:?}");
+    for key in ["foreign", "straddle"] {
+        assert_eq!(
+            body["notCreated"][key]["type"], "invalidProperties",
+            "{body:?}"
+        );
+        assert_eq!(body["notCreated"][key]["properties"], json!(["mailboxIds"]));
+    }
+    assert_eq!(
+        body["notUpdated"]["email-secondary-001"]["type"],
+        "notFound"
+    );
+    assert_eq!(
+        body["notUpdated"]["email-primary-001"]["properties"],
+        json!(["mailboxIds"])
+    );
+    assert_eq!(
+        body["notDestroyed"]["email-secondary-001"]["type"],
+        "notFound"
+    );
+    assert_eq!(body["oldState"], body["newState"], "nothing may have moved");
+
+    // An unknown mailbox is refused the same way on update.
+    let v = jmap_call(
+        "Email/set",
+        json!({
+            "accountId": "account-1",
+            "update": { "email-001": { "mailboxIds/mbx-phantom": true } }
+        }),
+        "u",
+    )
+    .await;
+    let body = &v["methodResponses"][0][1];
+    assert_eq!(
+        body["notUpdated"]["email-001"]["type"], "invalidProperties",
+        "{body:?}"
+    );
+}
+
+#[tokio::test]
+async fn mailbox_and_event_set_are_scoped_to_the_request_account() {
+    let app = multi_account_router();
+    let v = jmap_call_on(
+        &app,
+        "Mailbox/set",
+        json!({
+            "accountId": "account-primary",
+            "update": {
+                "mbx-secondary-inbox": { "name": "Hijacked" },
+                "mbx-primary-inbox": { "parentId": "mbx-secondary-inbox" }
+            },
+            "destroy": ["mbx-secondary-inbox"]
+        }),
+        "m",
+    )
+    .await;
+    let body = &v["methodResponses"][0][1];
+    assert_eq!(
+        body["notUpdated"]["mbx-secondary-inbox"]["type"], "notFound",
+        "{body:?}"
+    );
+    assert_eq!(
+        body["notUpdated"]["mbx-primary-inbox"]["properties"],
+        json!(["parentId"])
+    );
+    assert_eq!(
+        body["notDestroyed"]["mbx-secondary-inbox"]["type"],
+        "notFound"
+    );
+
+    let v = jmap_call_on(
+        &app,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-primary",
+            "create": {
+                "e": {
+                    "calendarIds": { "cal-secondary": true },
+                    "title": "x",
+                    "start": "2026-03-01T10:00:00"
+                }
+            },
+            "update": {
+                "ev-secondary-001": { "title": "Hijacked" },
+                "ev-primary-001": { "calendarIds": { "cal-secondary": true } }
+            },
+            "destroy": ["ev-secondary-001"]
+        }),
+        "e",
+    )
+    .await;
+    let body = &v["methodResponses"][0][1];
+    assert_eq!(
+        body["notCreated"]["e"]["properties"],
+        json!(["calendarIds"]),
+        "{body:?}"
+    );
+    assert_eq!(body["notUpdated"]["ev-secondary-001"]["type"], "notFound");
+    assert_eq!(
+        body["notUpdated"]["ev-primary-001"]["properties"],
+        json!(["calendarIds"])
+    );
+    assert_eq!(body["notDestroyed"]["ev-secondary-001"]["type"], "notFound");
+}
+
+/// RFC 8620 §3.3 / §5.3 creation references. A child create may name a
+/// parent created in the same call regardless of map order, later calls
+/// resolve `#id` in create bodies and patch paths, and the response
+/// echoes the request's `createdIds` grown by every create.
+#[tokio::test]
+async fn creation_references_resolve_across_the_request() {
+    let v = post_jmap_to(
+        router(),
+        json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "createdIds": { "seeded": "mbx-archive" },
+            "methodCalls": [
+                ["Mailbox/set", {
+                    "accountId": "account-1",
+                    // "a-child" sorts before "z-parent", so a single
+                    // in-order pass would see the reference unresolved.
+                    "create": {
+                        "a-child": { "name": "Child", "parentId": "#z-parent" },
+                        "z-parent": { "name": "Parent", "parentId": "#seeded" }
+                    }
+                }, "m"],
+                ["Email/set", {
+                    "accountId": "account-1",
+                    "create": { "msg": { "mailboxIds": { "#z-parent": true } } },
+                    "update": { "email-001": { "mailboxIds/#a-child": true } }
+                }, "e"],
+                ["Email/set", {
+                    "accountId": "account-1",
+                    "update": { "#msg": { "keywords/$seen": true } },
+                    "destroy": ["#nobody"]
+                }, "f"],
+                ["Mailbox/get", { "accountId": "account-1", "ids": null }, "g"],
+            ],
+        }),
+    )
+    .await;
+    let mr = &v["methodResponses"];
+    let parent = mr[0][1]["created"]["z-parent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child = mr[0][1]["created"]["a-child"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let msg = mr[1][1]["created"]["msg"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(mr[1][1]["notUpdated"].is_null(), "{v:?}");
+    assert_eq!(mr[2][1]["updated"], json!({ msg.clone(): null }), "{v:?}");
+    assert_eq!(mr[2][1]["notDestroyed"]["#nobody"]["type"], "notFound");
+
+    let list = mr[3][1]["list"].as_array().unwrap();
+    let parent_of = |id: &str| {
+        list.iter()
+            .find(|m| m["id"] == id)
+            .map(|m| m["parentId"].clone())
+            .unwrap()
+    };
+    assert_eq!(parent_of(&child), json!(parent));
+    assert_eq!(parent_of(&parent), json!("mbx-archive"));
+
+    assert_eq!(
+        v["createdIds"],
+        json!({
+            "seeded": "mbx-archive",
+            "a-child": child,
+            "z-parent": parent,
+            "msg": msg,
+        })
+    );
+
+    // Without a request `createdIds` the response omits the field.
+    let v = jmap_call("Mailbox/get", json!({ "accountId": "account-1" }), "g").await;
+    assert!(v.get("createdIds").is_none(), "{v:?}");
+}
+
+/// A failed update addressed by `#x` reports the server id; a whole
+/// `mailboxIds` map holding `null` is malformed; a `calendarIds` map
+/// naming a second (foreign) calendar is refused rather than dropped.
+#[tokio::test]
+async fn set_edge_shapes_are_refused_not_dropped() {
+    let v = post_jmap_to(
+        router(),
+        json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [
+                ["Email/set", {
+                    "accountId": "account-1",
+                    "create": { "m": { "mailboxIds": { "mbx-inbox": true } } }
+                }, "c"],
+                ["Email/set", {
+                    "accountId": "account-1",
+                    "update": {
+                        "#m": { "mailboxIds/mbx-phantom": true },
+                        "email-001": { "mailboxIds": { "mbx-inbox": true, "mbx-archive": null } }
+                    }
+                }, "u"],
+            ],
+        }),
+    )
+    .await;
+    let mr = &v["methodResponses"];
+    let m = mr[0][1]["created"]["m"]["id"].as_str().unwrap();
+    let not_updated = &mr[1][1]["notUpdated"];
+    assert_eq!(not_updated[m]["type"], "invalidProperties", "{v:?}");
+    assert!(not_updated.get("#m").is_none(), "{v:?}");
+    assert_eq!(
+        not_updated["email-001"]["properties"],
+        json!(["mailboxIds"])
+    );
+
+    let v = jmap_call_on(
+        &multi_account_router(),
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-primary",
+            "update": {
+                "ev-primary-001": {
+                    "calendarIds": { "cal-primary": true, "cal-secondary": true }
+                }
+            }
+        }),
+        "e",
+    )
+    .await;
+    assert_eq!(
+        v["methodResponses"][0][1]["notUpdated"]["ev-primary-001"]["properties"],
+        json!(["calendarIds"])
+    );
+}
+
+/// Creates that reference each other can never resolve.
+#[tokio::test]
+async fn mailbox_create_reference_cycle_is_refused() {
+    let v = jmap_call(
+        "Mailbox/set",
+        json!({
+            "accountId": "account-1",
+            "create": {
+                "a": { "name": "A", "parentId": "#b" },
+                "b": { "name": "B", "parentId": "#a" }
+            }
+        }),
+        "m",
+    )
+    .await;
+    let body = &v["methodResponses"][0][1];
+    assert!(body["created"].is_null(), "{body:?}");
+    for key in ["a", "b"] {
+        assert_eq!(body["notCreated"][key]["properties"], json!(["parentId"]));
+    }
+}
+
+/// A parent cycle is judged on the forest the WHOLE call leaves behind:
+/// a swap that is only transiently cyclic succeeds, a real cycle is
+/// refused without moving anything.
+#[tokio::test]
+async fn mailbox_parent_cycles_are_judged_on_the_final_forest() {
+    let app = router();
+    let v = jmap_call_on(
+        &app,
+        "Mailbox/set",
+        json!({
+            "accountId": "account-1",
+            "update": {
+                "mbx-archive": { "parentId": "mbx-inbox" },
+                "mbx-inbox": { "parentId": "mbx-archive" }
+            }
+        }),
+        "cycle",
+    )
+    .await;
+    let body = &v["methodResponses"][0][1];
+    assert!(body["updated"].is_null(), "{body:?}");
+    assert_eq!(
+        body["notUpdated"]["mbx-archive"]["properties"],
+        json!(["parentId"])
+    );
+    assert_eq!(
+        body["notUpdated"]["mbx-inbox"]["properties"],
+        json!(["parentId"])
+    );
+
+    let v = jmap_call_on(
+        &app,
+        "Mailbox/set",
+        json!({
+            "accountId": "account-1",
+            "update": { "mbx-archive": { "parentId": "mbx-archive" } }
+        }),
+        "self",
+    )
+    .await;
+    assert_eq!(
+        v["methodResponses"][0][1]["notUpdated"]["mbx-archive"]["properties"],
+        json!(["parentId"])
+    );
+
+    // archive under inbox, then swap in one call: inbox under archive.
+    jmap_call_on(
+        &app,
+        "Mailbox/set",
+        json!({
+            "accountId": "account-1",
+            "update": { "mbx-archive": { "parentId": "mbx-inbox" } }
+        }),
+        "nest",
+    )
+    .await;
+    let v = jmap_call_on(
+        &app,
+        "Mailbox/set",
+        json!({
+            "accountId": "account-1",
+            "update": {
+                "mbx-archive": { "parentId": null },
+                "mbx-inbox": { "parentId": "mbx-archive" }
+            }
+        }),
+        "swap",
+    )
+    .await;
+    let body = &v["methodResponses"][0][1];
+    assert!(body["notUpdated"].is_null(), "{body:?}");
+    assert_eq!(
+        body["updated"],
+        json!({ "mbx-archive": null, "mbx-inbox": null })
+    );
+}
+
+/// RFC 8621 §2.5 `mailboxHasChild`: a parent outlives a child that is not
+/// actually destroyed, so no `parentId` is ever left dangling.
+#[tokio::test]
+async fn mailbox_destroy_refuses_a_parent_until_its_children_are_gone() {
+    let app = router();
+    let v = jmap_call_on(
+        &app,
+        "Mailbox/set",
+        json!({
+            "accountId": "account-1",
+            "create": {
+                "p": { "name": "P" },
+                "c": { "name": "C", "parentId": "#p" }
+            }
+        }),
+        "mk",
+    )
+    .await;
+    let created = &v["methodResponses"][0][1]["created"];
+    let p = created["p"]["id"].as_str().unwrap().to_string();
+    let c = created["c"]["id"].as_str().unwrap().to_string();
+
+    let v = jmap_call_on(
+        &app,
+        "Mailbox/set",
+        json!({ "accountId": "account-1", "destroy": [p.clone()] }),
+        "alone",
+    )
+    .await;
+    assert_eq!(
+        v["methodResponses"][0][1]["notDestroyed"][&p]["type"],
+        "mailboxHasChild"
+    );
+
+    // Child and parent together, child listed last: both go.
+    let v = jmap_call_on(
+        &app,
+        "Mailbox/set",
+        json!({ "accountId": "account-1", "destroy": [p.clone(), c.clone()] }),
+        "both",
+    )
+    .await;
+    let body = &v["methodResponses"][0][1];
+    assert!(body["notDestroyed"].is_null(), "{body:?}");
+    assert_eq!(body["destroyed"], json!([c, p]));
+}

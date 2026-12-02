@@ -26,6 +26,7 @@ pub mod jmap;
 pub mod jmap_calendar;
 pub mod jmap_contacts;
 pub mod jmap_principals;
+pub mod jmap_scope;
 pub mod latency;
 pub mod lua;
 pub mod oauth;

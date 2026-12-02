@@ -68,6 +68,7 @@ foreign mailbox's owner email resolves; served by
 | Whole-message blob download (`blob-{id}` / `blob-{id}-text`) | `sync/blob.rs:55-113` (`Email/get` BlobId -> `download(blob-{id})`); cap `open_raw_rfc822` unconditional | **DONE** - `download` (`src/routes.rs`) now serves the assembled RFC822 (`crate::imap::assembled_rfc822`) for `blob-{id}` and the body text for `blob-{id}-text`, before the `attachments[].blob_id` scan. Unblocks the JMAP MDN read-receipt detect path (`Disposition-Notification-To` scan over the whole raw) | S (shipped) |
 | `Blob/upload` (`uploadUrl`) | `sync/pim.rs:344`; reached only via send-with-attachment (submission-gated) | MISSING - session advertises `uploadUrl` but no `/jmap/upload/{accountId}` route | M - inert until submission lands |
 | `Email/queryChanges` | `sync/changes.rs:298-308`, only for `CursorScope::Query` which JMAP inventory never registers | MISSING (catchall) - not driven in v0 | - |
+| `Email/set` create response `threadId` / `size` | not checked against bifrost; found while scoping `/set` ids (2026-12-02) | `email_set`'s `created` entry reports `threadId` = the new email id (matches the stored `thread_id`, so consistent) but `size: 0` while the stored `Email.size` is the body length; `Email/import` reports the real size. A client trusting the create response sees a size `Email/get` contradicts | S |
 
 ### Driven-but-unused note (not gaps)
 bifrost's NEW client does **not** drive `Calendar/changes`,

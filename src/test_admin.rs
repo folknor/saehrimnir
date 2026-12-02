@@ -1280,7 +1280,13 @@ fn apply_change_step(
                 let old_mailboxes = fix.emails[idx].mailbox_ids.clone();
                 let old_labels = fix.gmail_label_ids(&fix.emails[idx]);
                 let mut clone = fix.emails[idx].clone();
-                if let Err(err) = crate::jmap::apply_email_patch(&mut clone, patch) {
+                // Scoped to the email's own account: a change script
+                // can no more file an email into another account's (or
+                // a missing) mailbox than `Email/set` can.
+                let account = clone.account_id.clone();
+                let no_creations = crate::jmap_scope::CreatedIds::default();
+                let scope = crate::jmap_scope::SetScope::new(&account, &no_creations);
+                if let Err(err) = crate::jmap::apply_email_patch(fix, scope, &mut clone, patch) {
                     return Err(step_apply_error(
                         &step.id,
                         i,
@@ -1329,13 +1335,34 @@ fn apply_change_step(
                 diff.email_updated.push(id.clone());
             }
             ChangeOp::EmailMove { id, mailbox_ids } => {
+                let owner = fix
+                    .emails
+                    .iter()
+                    .find(|e| &e.id == id)
+                    .map(|e| e.account_id.clone());
                 for mid in mailbox_ids {
-                    if !fix.mailboxes.iter().any(|m| &m.id == mid) {
+                    let Some(mailbox) = fix.mailboxes.iter().find(|m| &m.id == mid) else {
                         return Err(step_apply_error(
                             &step.id,
                             i,
                             "unknownMailbox",
                             &format!("email_move {id:?}: mailbox {mid:?} not in fixture"),
+                        ));
+                    };
+                    // An email lives in one account; moving it into
+                    // another account's mailbox would straddle the two.
+                    if let Some(owner) = &owner
+                        && &mailbox.account_id != owner
+                    {
+                        return Err(step_apply_error(
+                            &step.id,
+                            i,
+                            "accountMismatch",
+                            &format!(
+                                "email_move {id:?}: mailbox {mid:?} belongs to account {:?}, \
+                                 email to {owner:?}",
+                                mailbox.account_id
+                            ),
                         ));
                     }
                 }
@@ -1442,12 +1469,25 @@ fn apply_change_step(
                     }
                 };
                 let mut clone = fix.mailboxes[idx].clone();
-                if let Err(err) = crate::jmap::apply_mailbox_patch(&mut clone, patch) {
+                let account = clone.account_id.clone();
+                let no_creations = crate::jmap_scope::CreatedIds::default();
+                let scope = crate::jmap_scope::SetScope::new(&account, &no_creations);
+                if let Err(err) = crate::jmap::apply_mailbox_patch(fix, scope, &mut clone, patch) {
                     return Err(step_apply_error(
                         &step.id,
                         i,
                         "invalidPatch",
                         &format!("mailbox_update {id:?}: {err}"),
+                    ));
+                }
+                let mut overlay = fix.mailboxes.clone();
+                overlay[idx] = clone.clone();
+                if !crate::jmap_scope::mailbox_parent_cycles(&overlay).is_empty() {
+                    return Err(step_apply_error(
+                        &step.id,
+                        i,
+                        "invalidPatch",
+                        &format!("mailbox_update {id:?}: parentId would make it its own ancestor"),
                     ));
                 }
                 fix.mailboxes[idx] = clone;
@@ -1464,6 +1504,20 @@ fn apply_change_step(
                         i,
                         "mailboxHasEmail",
                         &format!("mailbox_destroy {id:?}: mailbox is referenced by an email"),
+                    ));
+                }
+                // RFC 8621 §2.5 `mailboxHasChild`: destroying a parent
+                // would leave its children with a dangling `parentId`.
+                if fix
+                    .mailboxes
+                    .iter()
+                    .any(|m| m.parent_id.as_deref() == Some(id.as_str()))
+                {
+                    return Err(step_apply_error(
+                        &step.id,
+                        i,
+                        "mailboxHasChild",
+                        &format!("mailbox_destroy {id:?}: mailbox still has child mailboxes"),
                     ));
                 }
                 let account_id = fix

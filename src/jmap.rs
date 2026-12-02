@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::fixture::{Address, Attachment, Body, Disposition, Email, Fixture, Mailbox};
+use crate::jmap_scope::{CreatedIds, SetScope};
 use crate::shared::FixtureHandle;
 
 /// Wire-level request envelope.
@@ -17,8 +18,9 @@ pub struct JmapRequest {
     pub using: Vec<String>,
     #[serde(rename = "methodCalls")]
     pub method_calls: Vec<MethodCall>,
+    /// RFC 8620 §3.3 `Id[Id]`: seeds the request-wide creation-id map.
     #[serde(rename = "createdIds", default)]
-    pub created_ids: Option<Value>,
+    pub created_ids: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// Wire-level response envelope.
@@ -28,8 +30,10 @@ pub struct JmapResponse {
     pub method_responses: Vec<MethodResponse>,
     #[serde(rename = "sessionState")]
     pub session_state: String,
+    /// RFC 8620 §3.4: present iff the request carried `createdIds`, and
+    /// then holds the seed plus every creation this request made.
     #[serde(rename = "createdIds", skip_serializing_if = "Option::is_none")]
-    pub created_ids: Option<Value>,
+    pub created_ids: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// `[name, arguments, callId]` per RFC 8620 §3.3.
@@ -53,10 +57,22 @@ pub fn handle(
     // `Email/import`). Cloned per call; envelopes are bounded at
     // `maxCallsInRequest` (16) so this stays cheap.
     let mut prior: Vec<(String, Value)> = Vec::with_capacity(req.method_calls.len());
+    // RFC 8620 §3.3: one creation-id map for the whole request, kept even
+    // when the request sent no `createdIds` (references within this
+    // request must still resolve; only the response field is omitted).
+    let echo_created_ids = req.created_ids.is_some();
+    let mut created = CreatedIds::new(req.created_ids.unwrap_or_default());
     for (name, args, call_id) in req.method_calls {
         let mut implicit = Vec::new();
-        let (out_name, out_args) =
-            dispatch_with_implicit(fixture, dispatcher, &name, &args, &prior, &mut implicit);
+        let (out_name, out_args) = dispatch_with_implicit(
+            fixture,
+            dispatcher,
+            &name,
+            &args,
+            &prior,
+            &mut created,
+            &mut implicit,
+        );
         prior.push((call_id.clone(), out_args.clone()));
         responses.push((out_name, out_args, call_id.clone()));
         // RFC 8620 §5.3 / RFC 8621 §7.5: a method may make implicit
@@ -75,7 +91,7 @@ pub fn handle(
     JmapResponse {
         method_responses: responses,
         session_state,
-        created_ids: req.created_ids,
+        created_ids: echo_created_ids.then(|| created.into_map()),
     }
 }
 
@@ -87,7 +103,15 @@ fn dispatch(
     args: &Value,
     prior: &[(String, Value)],
 ) -> (String, Value) {
-    dispatch_with_implicit(fixture, dispatcher, name, args, prior, &mut Vec::new())
+    dispatch_with_implicit(
+        fixture,
+        dispatcher,
+        name,
+        args,
+        prior,
+        &mut CreatedIds::default(),
+        &mut Vec::new(),
+    )
 }
 
 /// Dispatch one method call. `implicit` collects the responses of any
@@ -99,6 +123,7 @@ fn dispatch_with_implicit(
     name: &str,
     args: &Value,
     prior: &[(String, Value)],
+    created: &mut CreatedIds,
     implicit: &mut Vec<(String, Value)>,
 ) -> (String, Value) {
     // Reactive callback: a registered handler can override the
@@ -150,13 +175,15 @@ fn dispatch_with_implicit(
     ) {
         let mut fix = fixture.write().expect("fixture lock poisoned");
         let res = match name {
-            "Email/set" => email_set(&mut fix, args),
-            "Mailbox/set" => mailbox_set(&mut fix, args),
-            "CalendarEvent/set" => crate::jmap_calendar::calendar_event_set(&mut fix, args),
-            "ContactCard/set" => crate::jmap_contacts::contact_card_set(&mut fix, args),
-            "Email/import" => email_import(&mut fix, args),
+            "Email/set" => email_set(&mut fix, args, created),
+            "Mailbox/set" => mailbox_set(&mut fix, args, created),
+            "CalendarEvent/set" => {
+                crate::jmap_calendar::calendar_event_set(&mut fix, args, created)
+            }
+            "ContactCard/set" => crate::jmap_contacts::contact_card_set(&mut fix, args, created),
+            "Email/import" => email_import(&mut fix, args, created),
             "EmailSubmission/set" => {
-                email_submission_set(&mut fix, args, prior).map(|(response, email_set)| {
+                email_submission_set(&mut fix, args, prior, created).map(|(response, email_set)| {
                     if let Some(email_set) = email_set {
                         implicit.push(("Email/set".to_string(), email_set));
                     }
@@ -1998,7 +2025,11 @@ fn thread_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
 // Create / destroy are full-replace and ID-removal respectively;
 // they round-trip through `Email/changes` with no extra trickery.
 
-fn email_set(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
+fn email_set(
+    fixture: &mut Fixture,
+    args: &Value,
+    created: &mut CreatedIds,
+) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?.to_string();
     if let Some(if_in_state) = args.get("ifInState").and_then(Value::as_str)
         && if_in_state != fixture.state_for(&account_id)
@@ -2052,7 +2083,7 @@ fn email_set(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
         // tests that round-trip a brand-new email can rely on a
         // stable shape.
         for (client_id, body) in &creates {
-            match build_email_from_create(fix, body) {
+            match build_email_from_create(fix, SetScope::new(&account_id, created), body) {
                 Ok((server_id, email)) => {
                     let mailboxes = email.mailbox_ids.clone();
                     fix.emails.push(email);
@@ -2060,6 +2091,7 @@ fn email_set(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
                         fix.assign_uid(mb, server_id.clone());
                     }
                     diff.email_created.push(server_id.clone());
+                    created.insert(client_id, &server_id);
                     created_out.insert(
                         client_id.clone(),
                         json!({
@@ -2076,66 +2108,81 @@ fn email_set(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
             }
         }
 
-        // Updates: locate by id, apply the patch, record. We mutate
-        // a clone first so a partial failure on one property leaves
-        // the original untouched; on success we swap the clone back
-        // in. Build an id -> idx map once; per-update `position`
-        // would otherwise be O(U · N).
+        // Updates: locate by (accountId, id) - RFC 8620 §5.3 scopes
+        // every id to the request's account, so another account's email
+        // is `notFound` here exactly as it is to `Email/get` - apply the
+        // patch to a clone, and swap the clone in only on success so a
+        // rejection leaves no partial mutation. Build the id -> idx map
+        // once; per-update `position` would otherwise be O(U · N).
+        let scope = SetScope::new(&account_id, created);
         let id_to_idx: std::collections::HashMap<String, usize> = fix
             .emails
             .iter()
             .enumerate()
+            .filter(|(_, e)| e.account_id == account_id)
             .map(|(i, e)| (e.id.clone(), i))
             .collect();
-        for (id, patch) in &updates {
-            let Some(&idx) = id_to_idx.get(id) else {
-                not_updated.insert(id.clone(), set_error("notFound", "no such email"));
+        for (raw_id, patch) in &updates {
+            let Some((id, idx)) = scope
+                .record_id(raw_id)
+                .and_then(|id| id_to_idx.get(&id).map(|&idx| (id, idx)))
+            else {
+                not_updated.insert(raw_id.clone(), set_error("notFound", "no such email"));
                 continue;
             };
             let old_mailboxes = fix.emails[idx].mailbox_ids.clone();
             let mut clone = fix.emails[idx].clone();
-            match apply_email_patch(&mut clone, patch) {
+            match apply_email_patch(fix, scope, &mut clone, patch) {
                 Ok(()) => {
                     let new_mailboxes = clone.mailbox_ids.clone();
                     fix.emails[idx] = clone;
-                    fix.sync_mailbox_uids(id, &old_mailboxes, &new_mailboxes);
+                    fix.sync_mailbox_uids(&id, &old_mailboxes, &new_mailboxes);
                     diff.email_updated.push(id.clone());
-                    updated_out.insert(id.clone(), Value::Null);
+                    updated_out.insert(id, Value::Null);
                 }
+                // Keyed by the resolved server id: `#x` is request-side
+                // reference syntax, not an `Id`.
                 Err(err) => {
-                    not_updated.insert(id.clone(), err);
+                    not_updated.insert(id, err);
                 }
             }
         }
 
-        // Destroys: snapshot mailbox memberships + account for every
-        // id we're about to drop, then a single-pass retain. Pre-fix
-        // this was an O(D · N) loop of `position` + `remove`. Walking
-        // the request `destroys` afterwards preserves response order.
-        // The account snapshot lands in `email_destroyed_accounts`
-        // so the per-account `Email/changes` walker can filter
-        // tombstones.
-        let destroy_set: std::collections::HashSet<&str> =
-            destroys.iter().map(String::as_str).collect();
-        let memberships: std::collections::HashMap<String, (Vec<String>, String)> = fix
+        // Destroys: resolve each entry within the account, snapshot
+        // mailbox memberships + owning account for every id about to
+        // drop, then a single-pass retain. Walking the request
+        // `destroys` afterwards preserves response order. The account
+        // snapshot lands in `email_destroyed_accounts` so the
+        // per-account `Email/changes` walker can filter tombstones.
+        let resolved: Vec<(&String, Option<String>)> = destroys
+            .iter()
+            .map(|raw| (raw, scope.record_id(raw)))
+            .collect();
+        let destroy_set: std::collections::HashSet<&str> = resolved
+            .iter()
+            .filter_map(|(_, id)| id.as_deref())
+            .collect();
+        let memberships: std::collections::HashMap<String, Vec<String>> = fix
             .emails
             .iter()
-            .filter(|e| destroy_set.contains(e.id.as_str()))
-            .map(|e| (e.id.clone(), (e.mailbox_ids.clone(), e.account_id.clone())))
+            .filter(|e| e.account_id == account_id && destroy_set.contains(e.id.as_str()))
+            .map(|e| (e.id.clone(), e.mailbox_ids.clone()))
             .collect();
-        fix.emails.retain(|e| !destroy_set.contains(e.id.as_str()));
-        for id in &destroys {
-            match memberships.get(id) {
-                Some((mailboxes, account_id)) => {
+        fix.emails
+            .retain(|e| !(e.account_id == account_id && memberships.contains_key(&e.id)));
+        let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (raw, id) in resolved {
+            match id.and_then(|id| memberships.get(&id).map(|m| (id, m))) {
+                Some((id, mailboxes)) if done.insert(id.clone()) => {
                     for mb in mailboxes {
-                        fix.retire_uid(mb, id);
+                        fix.retire_uid(mb, &id);
                     }
                     diff.email_destroyed.push(id.clone());
                     diff.email_destroyed_accounts.push(account_id.clone());
-                    destroyed_out.push(id.clone());
+                    destroyed_out.push(id);
                 }
-                None => {
-                    not_destroyed.insert(id.clone(), set_error("notFound", "no such email"));
+                _ => {
+                    not_destroyed.insert(raw.clone(), set_error("notFound", "no such email"));
                 }
             }
         }
@@ -2157,38 +2204,16 @@ fn email_set(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
     ))
 }
 
-fn build_email_from_create(fix: &mut Fixture, body: &Value) -> Result<(String, Email), Value> {
+fn build_email_from_create(
+    fix: &mut Fixture,
+    scope: SetScope<'_>,
+    body: &Value,
+) -> Result<(String, Email), Value> {
     let body = body
         .as_object()
         .ok_or_else(|| set_error("invalidProperties", "create body must be an object"))?;
-    // RFC 8621 §4.6 create: `mailboxIds` is a required property and
-    // must place the new Email somewhere. Absent is `invalidProperties`
-    // for the missing property; present-but-empty (or all-`false`) is
-    // `invalidProperties` for the same reason an update cannot empty
-    // it - see `empty_mailbox_ids_error`. Refusing here also keeps the
-    // account derivation below honest: with no mailbox to derive from
-    // it would silently fall back to the primary account.
-    let mailbox_ids = jmap_bool_set(
-        body.get("mailboxIds")
-            .and_then(Value::as_object)
-            .ok_or_else(|| invalid_property("mailboxIds", "missing mailboxIds"))?,
-    );
-    if mailbox_ids.is_empty() {
-        return Err(empty_mailbox_ids_error());
-    }
-    for id in &mailbox_ids {
-        if !fix.mailboxes.iter().any(|m| &m.id == id) {
-            return Err(invalid_property(
-                "mailboxIds",
-                &format!("unknown mailboxId {id:?}"),
-            ));
-        }
-    }
-    let keywords: Vec<String> = body
-        .get("keywords")
-        .and_then(Value::as_object)
-        .map(jmap_bool_set)
-        .unwrap_or_default();
+    let mailbox_ids = create_mailbox_ids(fix, scope, body)?;
+    let keywords = create_keywords(body)?;
     let server_id = fix.mint_email_id();
     // Determinism: a create-into-empty-fixture must produce the
     // same timestamp every run. The fixture has no clock; we anchor
@@ -2204,16 +2229,9 @@ fn build_email_from_create(fix: &mut Fixture, body: &Value) -> Result<(String, E
                 .parse::<jiff::Timestamp>()
                 .expect("hardcoded RFC3339")
         });
-    // Email/set create is scoped to the primary account in v0;
-    // mailboxIds in the body must belong to it. Stage 3 of the
-    // multi-account refactor lets JMAP route mutations into a
-    // non-primary account through the request's accountId.
-    let account_id = fix
-        .mailboxes
-        .iter()
-        .find(|m| mailbox_ids.iter().any(|id| id == &m.id))
-        .map(|m| m.account_id.clone())
-        .unwrap_or_else(|| fix.primary_account().id.clone());
+    // The new email lives in the request's account; every mailbox it
+    // names was checked to belong there by `create_mailbox_ids`.
+    let account_id = scope.account_id.to_string();
     // Project the structured compose properties bifrost's client-send path
     // sets on the `Email/set` create (RFC 8621 §4.6): subject, the address
     // lists, and the body. Without this a sent message round-trips with an
@@ -2266,6 +2284,73 @@ fn build_email_from_create(fix: &mut Fixture, body: &Value) -> Result<(String, E
         reaction_count: None,
     };
     Ok((server_id, email))
+}
+
+/// The `mailboxIds` of an `Email/set` create or `Email/import` entry.
+///
+/// RFC 8621 §4.6: `mailboxIds` is required and must place the new Email
+/// somewhere. Absent is `invalidProperties` for the missing property;
+/// present-but-empty (or all-`false`) is `invalidProperties` for the same
+/// reason an update cannot empty it - see `empty_mailbox_ids_error`. Every
+/// member resolves through the scope (a `#creationId` key names a mailbox
+/// created earlier in the request) and must be a mailbox of the request's
+/// account: an email straddling two accounts is not representable.
+fn create_mailbox_ids(
+    fix: &Fixture,
+    scope: SetScope<'_>,
+    body: &Map<String, Value>,
+) -> Result<Vec<String>, Value> {
+    let raw = strict_bool_set(
+        body.get("mailboxIds")
+            .and_then(Value::as_object)
+            .ok_or_else(|| invalid_property("mailboxIds", "missing mailboxIds"))?,
+        "mailboxIds",
+    )?;
+    let mut mailbox_ids: Vec<String> = Vec::with_capacity(raw.len());
+    for key in &raw {
+        let id = scope.mailbox(fix, key, "mailboxIds")?;
+        if !mailbox_ids.contains(&id) {
+            mailbox_ids.push(id);
+        }
+    }
+    if mailbox_ids.is_empty() {
+        return Err(empty_mailbox_ids_error());
+    }
+    Ok(mailbox_ids)
+}
+
+fn create_keywords(body: &Map<String, Value>) -> Result<Vec<String>, Value> {
+    body.get("keywords")
+        .and_then(Value::as_object)
+        .map_or_else(|| Ok(Vec::new()), |m| strict_bool_set(m, "keywords"))
+}
+
+/// Parse a JMAP `Set` property serialized as an `Id[Boolean]` /
+/// `String[Boolean]` map (RFC 8620 §1.2, RFC 8621 §4.1.1) into its
+/// members. A key mapped to `false` is not a member, so an
+/// all-`false` map collapses to the empty set exactly like `{}` - callers
+/// that require a non-empty result (`mailboxIds` everywhere) check
+/// afterwards, so `{}` and `{"mbx-x": false}` land on the same error
+/// instead of one of them silently manufacturing a membership; any
+/// other value type is a malformed record (`invalidProperties`), not a
+/// silently dropped key.
+fn strict_bool_set(map: &Map<String, Value>, prop: &str) -> Result<Vec<String>, Value> {
+    let mut out = Vec::new();
+    for (key, value) in map {
+        // `null` is a PATCH removal encoding (`mailboxIds/<id>: null`),
+        // not a value a whole map may hold.
+        match value.as_bool() {
+            Some(true) => out.push(key.clone()),
+            Some(false) => {}
+            None => {
+                return Err(invalid_property(
+                    prop,
+                    &format!("{prop}/{key} must be true or false"),
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Parse a JMAP `EmailAddress[]` property (`from` / `to` / `cc` / `bcc` /
@@ -2325,7 +2410,21 @@ fn jmap_text_body(body: &Map<String, Value>) -> String {
 /// `Ok`, so a rejection applies no partial mutation: the fixture, the
 /// per-account state token, and the change log all stay exactly as they
 /// were.
-pub(crate) fn apply_email_patch(email: &mut Email, patch: &Value) -> Result<(), Value> {
+///
+/// Mailbox ids resolve through `scope`: a `#creationId` in a
+/// `mailboxIds/<id>` path or a whole-map key names a mailbox created
+/// earlier in the request, and every RESULTING member must be a mailbox
+/// of the scope's account, so an update cannot leave a membership in a
+/// mailbox no listing serves. Removals need no such check - dropping a
+/// membership the email does not hold is a no-op. The change-script
+/// caller passes a scope of the email's own account and an empty
+/// creation map.
+pub(crate) fn apply_email_patch(
+    fix: &Fixture,
+    scope: SetScope<'_>,
+    email: &mut Email,
+    patch: &Value,
+) -> Result<(), Value> {
     let entries = parse_patch(patch)?;
     // Pointer validity (`invalidPatch`) is judged for the whole patch
     // before any record-level verdict (`invalidProperties`), so which
@@ -2381,14 +2480,21 @@ pub(crate) fn apply_email_patch(email: &mut Email, patch: &Value) -> Result<(), 
                 let map = value
                     .as_object()
                     .ok_or_else(|| invalid_property("keywords", "keywords must be an object"))?;
-                email.keywords = jmap_bool_set(map);
+                email.keywords = strict_bool_set(map, "keywords")?;
             }
             ("mailboxIds", None) => {
                 let map = value.as_object().ok_or_else(|| {
                     invalid_property("mailboxIds", "mailboxIds must be an object")
                 })?;
                 touches_mailboxes = true;
-                email.mailbox_ids = jmap_bool_set(map);
+                let mut members = Vec::new();
+                for key in strict_bool_set(map, "mailboxIds")? {
+                    let id = scope.resolve(&key, "mailboxIds")?;
+                    if !members.contains(&id) {
+                        members.push(id);
+                    }
+                }
+                email.mailbox_ids = members;
             }
             ("keywords", Some(name)) => {
                 let name = name.as_str();
@@ -2408,15 +2514,21 @@ pub(crate) fn apply_email_patch(email: &mut Email, patch: &Value) -> Result<(), 
                 }
             }
             ("mailboxIds", Some(id)) => {
-                let id = id.as_str();
                 touches_mailboxes = true;
                 match patch_set_member(value) {
                     Some(true) => {
-                        if !email.mailbox_ids.iter().any(|m| m == id) {
-                            email.mailbox_ids.push(id.to_string());
+                        let id = scope.resolve(id, path)?;
+                        if !email.mailbox_ids.contains(&id) {
+                            email.mailbox_ids.push(id);
                         }
                     }
-                    Some(false) => email.mailbox_ids.retain(|m| m != id),
+                    // An unresolvable reference names no mailbox the
+                    // email could be in, so removing it is a no-op.
+                    Some(false) => {
+                        if let Some(id) = scope.record_id(id) {
+                            email.mailbox_ids.retain(|m| m != &id);
+                        }
+                    }
                     None => {
                         return Err(invalid_property(
                             path,
@@ -2455,6 +2567,13 @@ pub(crate) fn apply_email_patch(email: &mut Email, patch: &Value) -> Result<(), 
     if touches_mailboxes && email.mailbox_ids.is_empty() {
         return Err(empty_mailbox_ids_error());
     }
+    // Like the emptiness check, judged on the folded result: every
+    // mailbox the email ends up in must exist in the scope's account.
+    if touches_mailboxes {
+        for id in &email.mailbox_ids {
+            scope.mailbox(fix, id, "mailboxIds")?;
+        }
+    }
     Ok(())
 }
 
@@ -2464,7 +2583,7 @@ pub(crate) fn apply_email_patch(email: &mut Email, patch: &Value) -> Result<(), 
 /// `false` also removes it - a `Set` member whose value is not `true`
 /// is not a member, so `false` and "absent" mean the same thing, which
 /// keeps the per-key form agreeing with the full-replace form parsed by
-/// [`jmap_bool_set`]. Anything else (a number, a string, an object) is
+/// [`strict_bool_set`]. Anything else (a number, a string, an object) is
 /// `None` -> `invalidProperties`: the patch is well-formed, the record
 /// it would produce is not (RFC 8620 §5.3 reserves `invalidPatch` for a
 /// malformed PatchObject).
@@ -2473,23 +2592,6 @@ fn patch_set_member(value: &Value) -> Option<bool> {
         return Some(false);
     }
     value.as_bool()
-}
-
-/// Parse a JMAP `Set` property serialized as an `Id[Boolean]` /
-/// `String[Boolean]` map (RFC 8620 §1.2, RFC 8621 §4.1.1 for
-/// `mailboxIds` and `keywords`) into the fixture's flat member vector.
-///
-/// The value for a present member MUST be `true`, so a key mapped to
-/// `false` is NOT a member: an all-`false` map collapses to the empty
-/// set, exactly like `{}`. Callers that require a non-empty result
-/// (`mailboxIds` everywhere) check for emptiness afterwards, which
-/// makes `{}` and `{"mbx-x": false}` land on the same error instead of
-/// one of them silently manufacturing a membership.
-fn jmap_bool_set(map: &Map<String, Value>) -> Vec<String> {
-    map.iter()
-        .filter(|(_, value)| value.as_bool() == Some(true))
-        .map(|(key, _)| key.clone())
-        .collect()
 }
 
 /// The single `SetError` for "this would leave the email in no
@@ -2521,7 +2623,11 @@ fn empty_mailbox_ids_error() -> Value {
 // `raw_bytes` so the IMAP + JMAP body surfaces echo exactly what was
 // sent. Response shape mirrors `Email/set`'s created map so bifrost's
 // `EmailImportResponse` deserializes (`created.<id>.id`).
-fn email_import(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
+fn email_import(
+    fixture: &mut Fixture,
+    args: &Value,
+    created: &mut CreatedIds,
+) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?.to_string();
     let emails = args
         .get("emails")
@@ -2536,7 +2642,7 @@ fn email_import(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
     fixture.mutate(|fix| {
         let mut diff = crate::fixture::MutationDiff::default();
         for (client_id, body) in &emails {
-            match build_email_from_import(fix, body) {
+            match build_email_from_import(fix, SetScope::new(&account_id, created), body) {
                 Ok((server_id, email)) => {
                     let size = email.size;
                     let mailboxes = email.mailbox_ids.clone();
@@ -2545,6 +2651,8 @@ fn email_import(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
                         fix.assign_uid(mb, server_id.clone());
                     }
                     diff.email_created.push(server_id.clone());
+                    // RFC 8621 §4.8: the `emails` keys are creation ids.
+                    created.insert(client_id, &server_id);
                     created_out.insert(
                         client_id.clone(),
                         json!({
@@ -2591,7 +2699,11 @@ fn email_import(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
 /// `blobId` to previously-uploaded bytes, parse them, and project the
 /// structured fields. The mailboxIds / keywords come from the import
 /// entry (Drafts + `$draft` in bifrost's flow).
-fn build_email_from_import(fix: &mut Fixture, body: &Value) -> Result<(String, Email), Value> {
+fn build_email_from_import(
+    fix: &mut Fixture,
+    scope: SetScope<'_>,
+    body: &Value,
+) -> Result<(String, Email), Value> {
     let body = body
         .as_object()
         .ok_or_else(|| set_error("invalidProperties", "import entry must be an object"))?;
@@ -2606,35 +2718,10 @@ fn build_email_from_import(fix: &mut Fixture, body: &Value) -> Result<(String, E
         .ok_or_else(|| set_error("blobNotFound", &format!("unknown blobId {blob_id:?}")))?;
     // Same membership rule as `Email/set` create (RFC 8621 §4.8 imports
     // an Email, so it lands under the same §4.1.1 invariant): the
-    // import must name at least one real mailbox.
-    let mailbox_ids = jmap_bool_set(
-        body.get("mailboxIds")
-            .and_then(Value::as_object)
-            .ok_or_else(|| invalid_property("mailboxIds", "missing mailboxIds"))?,
-    );
-    if mailbox_ids.is_empty() {
-        return Err(empty_mailbox_ids_error());
-    }
-    for id in &mailbox_ids {
-        if !fix.mailboxes.iter().any(|m| &m.id == id) {
-            return Err(invalid_property(
-                "mailboxIds",
-                &format!("unknown mailboxId {id:?}"),
-            ));
-        }
-    }
-    let keywords: Vec<String> = body
-        .get("keywords")
-        .and_then(Value::as_object)
-        .map(jmap_bool_set)
-        .unwrap_or_default();
-
-    let account_id = fix
-        .mailboxes
-        .iter()
-        .find(|m| mailbox_ids.iter().any(|id| id == &m.id))
-        .map(|m| m.account_id.clone())
-        .unwrap_or_else(|| fix.primary_account().id.clone());
+    // import must name at least one mailbox of the request's account.
+    let mailbox_ids = create_mailbox_ids(fix, scope, body)?;
+    let keywords = create_keywords(body)?;
+    let account_id = scope.account_id.to_string();
     let received_at = fix
         .emails
         .iter()
@@ -2703,6 +2790,7 @@ fn email_submission_set(
     fixture: &mut Fixture,
     args: &Value,
     prior: &[(String, Value)],
+    created: &mut CreatedIds,
 ) -> Result<(Value, Option<Value>), Value> {
     let account_id = require_account(fixture, args)?.to_string();
     let creates = args
@@ -2765,28 +2853,45 @@ fn email_submission_set(
     fixture.mutate(|fix| {
         let mut diff = crate::fixture::MutationDiff::default();
         for (create_id, sub) in &creates {
-            let Some(email_id) = resolve_submission_email_id(sub, prior) else {
+            // Two distinct reference mechanisms reach `emailId`: the
+            // RFC 8620 §3.7 result reference `#emailId` (resolved against
+            // `prior`), and a plain `emailId` string that may itself be a
+            // §5.3 `#creationId` (resolved through `created`).
+            let Some(email_id) =
+                resolve_submission_email_id(sub, prior).and_then(|id| created.resolve(&id))
+            else {
                 not_created.insert(
                     create_id.clone(),
                     invalid_property("emailId", "missing or unresolvable emailId"),
                 );
                 continue;
             };
-            if !fix.emails.iter().any(|e| e.id == email_id) {
+            // Scoped to the request's account like every other `/set` id.
+            let Some(email_idx) = fix
+                .emails
+                .iter()
+                .position(|e| e.id == email_id && e.account_id == account_id)
+            else {
                 not_created.insert(
                     create_id.clone(),
                     invalid_property("emailId", &format!("emailId {email_id:?} not found")),
                 );
                 continue;
-            }
+            };
             // Server-side onSuccess action, keyed by this submission's
             // create-id with the RFC 8621 `#` create-reference prefix.
             let key = format!("#{create_id}");
+            let idx = email_idx;
             if let Some(patch) = on_success_update.get(&key) {
-                if let Some(idx) = fix.emails.iter().position(|e| e.id == email_id) {
+                {
                     let old_mailboxes = fix.emails[idx].mailbox_ids.clone();
                     let mut clone = fix.emails[idx].clone();
-                    match apply_email_patch(&mut clone, patch) {
+                    match apply_email_patch(
+                        fix,
+                        SetScope::new(&account_id, created),
+                        &mut clone,
+                        patch,
+                    ) {
                         Ok(()) => {
                             let new_mailboxes = clone.mailbox_ids.clone();
                             fix.emails[idx] = clone;
@@ -2807,9 +2912,7 @@ fn email_submission_set(
                         }
                     }
                 }
-            } else if on_success_destroy.contains(&key)
-                && let Some(idx) = fix.emails.iter().position(|e| e.id == email_id)
-            {
+            } else if on_success_destroy.contains(&key) {
                 let mailboxes = fix.emails[idx].mailbox_ids.clone();
                 let owner = fix.emails[idx].account_id.clone();
                 fix.emails.remove(idx);
@@ -2824,6 +2927,7 @@ fn email_submission_set(
                 .get("undoStatus")
                 .and_then(Value::as_str)
                 .unwrap_or("final");
+            created.insert(create_id, &format!("submission-{email_id}"));
             created_out.insert(
                 create_id.clone(),
                 json!({
@@ -2906,7 +3010,11 @@ fn resolve_submission_email_id(sub: &Value, prior: &[(String, Value)]) -> Option
 // counter / sub-resource fields (`totalEmails`, `unreadEmails`, ...)
 // are derived at read time and cannot be patched.
 
-fn mailbox_set(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
+fn mailbox_set(
+    fixture: &mut Fixture,
+    args: &Value,
+    created: &mut CreatedIds,
+) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?.to_string();
     if let Some(if_in_state) = args.get("ifInState").and_then(Value::as_str)
         && if_in_state != fixture.state_for(&account_id)
@@ -2952,64 +3060,175 @@ fn mailbox_set(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
     fixture.mutate(|fix| {
         let mut diff = crate::fixture::MutationDiff::default();
 
-        for (client_id, body) in &creates {
-            match build_mailbox_from_create(fix, &account_id, body) {
-                Ok(mailbox) => {
-                    let server_id = mailbox.id.clone();
-                    fix.mailboxes.push(mailbox);
-                    diff.mailbox_created.push(server_id.clone());
-                    created_out.insert(
+        // Creates run in dependency order (RFC 8620 §5.3: a create may
+        // reference another create in the same call, and the server must
+        // order them so the reference resolves). A create whose
+        // `parentId` is `#x`, with `x` a create of this call not yet
+        // processed, waits for a later pass. A pass that makes no
+        // progress leaves only creates waiting on each other - a cycle -
+        // and those are refused. A create that FAILS leaves any earlier
+        // mapping of its creation id in place, so `#x` then resolves to
+        // that (RFC 8620 §5.3: the most recent successful create wins).
+        let mut pending: Vec<(&String, &Value)> = creates.iter().collect();
+        while !pending.is_empty() {
+            let waiting_on_pending = |body: &Value, pending: &[(&String, &Value)]| {
+                body.get("parentId")
+                    .and_then(Value::as_str)
+                    .and_then(|p| p.strip_prefix('#'))
+                    .is_some_and(|x| pending.iter().any(|(cid, _)| cid.as_str() == x))
+            };
+            let (ready, rest): (Vec<_>, Vec<_>) = pending
+                .iter()
+                .copied()
+                .partition(|(_, body)| !waiting_on_pending(body, &pending));
+            if ready.is_empty() {
+                for (client_id, _) in rest {
+                    not_created.insert(
                         client_id.clone(),
-                        json!({
-                            "id": server_id,
-                            "totalEmails": 0,
-                            "unreadEmails": 0,
-                            "totalThreads": 0,
-                            "unreadThreads": 0,
-                            "myRights": {
-                                "mayReadItems": true,
-                                "mayAddItems": true,
-                                "mayRemoveItems": true,
-                                "maySetSeen": true,
-                                "maySetKeywords": true,
-                                "mayCreateChild": true,
-                                "mayRename": true,
-                                "mayDelete": true,
-                                "maySubmit": true,
-                            },
-                        }),
+                        invalid_property(
+                            "parentId",
+                            "parentId references a mailbox created in this call that \
+                             itself waits on this one (creation reference cycle)",
+                        ),
                     );
                 }
-                Err(err) => {
-                    not_created.insert(client_id.clone(), err);
+                break;
+            }
+            for (client_id, body) in ready {
+                let built =
+                    build_mailbox_from_create(fix, SetScope::new(&account_id, created), body);
+                match built {
+                    Ok(mailbox) => {
+                        let server_id = mailbox.id.clone();
+                        fix.mailboxes.push(mailbox);
+                        diff.mailbox_created.push(server_id.clone());
+                        created.insert(client_id, &server_id);
+                        created_out.insert(
+                            client_id.clone(),
+                            json!({
+                                "id": server_id,
+                                "totalEmails": 0,
+                                "unreadEmails": 0,
+                                "totalThreads": 0,
+                                "unreadThreads": 0,
+                                "myRights": {
+                                    "mayReadItems": true,
+                                    "mayAddItems": true,
+                                    "mayRemoveItems": true,
+                                    "maySetSeen": true,
+                                    "maySetKeywords": true,
+                                    "mayCreateChild": true,
+                                    "mayRename": true,
+                                    "mayDelete": true,
+                                    "maySubmit": true,
+                                },
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        not_created.insert(client_id.clone(), err);
+                    }
                 }
             }
+            pending = rest;
         }
 
-        for (id, patch) in &updates {
-            let Some(idx) = fix.mailboxes.iter().position(|m| &m.id == id) else {
-                not_updated.insert(id.clone(), set_error("notFound", "no such mailbox"));
+        // Updates: locate by (accountId, id), patch a clone. `parentId`
+        // is checked per record (exists in the account, not the mailbox
+        // itself) inside `apply_mailbox_patch`, but a CYCLE is a property
+        // of the batch's final forest, not of one record: RFC 8620 §5.3
+        // allows a transiently invalid intermediate state when the final
+        // state is valid (A drops its parent B while B moves under A), so
+        // the check runs on the overlay of every accepted clone. Each
+        // round refuses the parent-changing updates sitting on a cycle
+        // and re-checks; the pre-call forest is acyclic, so reverting
+        // converges.
+        let scope = SetScope::new(&account_id, created);
+        let mut accepted: Vec<(String, usize, Mailbox)> = Vec::new();
+        for (raw_id, patch) in &updates {
+            let Some((id, idx)) = scope.record_id(raw_id).and_then(|id| {
+                fix.mailboxes
+                    .iter()
+                    .position(|m| m.id == id && m.account_id == account_id)
+                    .map(|idx| (id, idx))
+            }) else {
+                not_updated.insert(raw_id.clone(), set_error("notFound", "no such mailbox"));
                 continue;
             };
-            let mut clone = fix.mailboxes[idx].clone();
-            match apply_mailbox_patch(&mut clone, patch) {
+            let mut clone = accepted
+                .iter()
+                .find(|(_, i, _)| *i == idx)
+                .map_or_else(|| fix.mailboxes[idx].clone(), |(_, _, m)| m.clone());
+            match apply_mailbox_patch(fix, scope, &mut clone, patch) {
                 Ok(()) => {
-                    fix.mailboxes[idx] = clone;
-                    diff.mailbox_updated.push(id.clone());
-                    updated_out.insert(id.clone(), Value::Null);
+                    accepted.retain(|(_, i, _)| *i != idx);
+                    accepted.push((id, idx, clone));
                 }
                 Err(err) => {
-                    not_updated.insert(id.clone(), err);
+                    not_updated.insert(id, err);
                 }
             }
         }
+        loop {
+            let mut overlay = fix.mailboxes.clone();
+            for (_, idx, clone) in &accepted {
+                overlay[*idx] = clone.clone();
+            }
+            let on_cycle = crate::jmap_scope::mailbox_parent_cycles(&overlay);
+            if on_cycle.is_empty() {
+                break;
+            }
+            let before = accepted.len();
+            accepted.retain(|(id, idx, clone)| {
+                let refuse =
+                    on_cycle.contains(id) && clone.parent_id != fix.mailboxes[*idx].parent_id;
+                if refuse {
+                    not_updated.insert(id.clone(), mailbox_cycle_error());
+                }
+                !refuse
+            });
+            if accepted.len() == before {
+                // Unreachable: every cycle in the overlay contains at
+                // least one changed parent edge. Refuse the lot rather
+                // than commit a cycle.
+                for (id, _, _) in accepted.drain(..) {
+                    not_updated.insert(id, mailbox_cycle_error());
+                }
+                break;
+            }
+        }
+        for (id, idx, clone) in accepted {
+            fix.mailboxes[idx] = clone;
+            diff.mailbox_updated.push(id.clone());
+            updated_out.insert(id, Value::Null);
+        }
 
-        for id in &destroys {
-            // RFC 8621 §2.5: destroying a mailbox that still
-            // contains emails is rejected with `mailboxHasEmail`.
-            // We follow the same shape so ratatoskr's destroy path
-            // sees the realistic failure mode.
-            if fix.emails.iter().any(|e| e.mailbox_ids.contains(id)) {
+        // Destroys, judged against the state the call leaves behind.
+        // RFC 8621 §2.5: a mailbox still holding emails is
+        // `mailboxHasEmail`, one still parenting another mailbox is
+        // `mailboxHasChild`. A child destroyed in the same call stops
+        // blocking its parent, but only once it has ACTUALLY gone - a
+        // child refused for its emails keeps its parent alive, or the
+        // parent's destroy would strand it with a dangling `parentId`.
+        // So destroys run in waves: each wave takes every pending
+        // mailbox no surviving mailbox names as parent.
+        let mut pending: Vec<String> = Vec::new();
+        for raw in &destroys {
+            let id = scope.record_id(raw).filter(|id| {
+                fix.mailboxes
+                    .iter()
+                    .any(|m| &m.id == id && m.account_id == account_id)
+            });
+            match id {
+                Some(id) if !pending.contains(&id) => pending.push(id),
+                _ => {
+                    not_destroyed.insert(raw.clone(), set_error("notFound", "no such mailbox"));
+                }
+            }
+        }
+        pending.retain(|id| {
+            let has_email = fix.emails.iter().any(|e| e.mailbox_ids.contains(id));
+            if has_email {
                 not_destroyed.insert(
                     id.clone(),
                     set_error(
@@ -3017,25 +3236,35 @@ fn mailbox_set(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
                         "mailbox still contains emails; destroy them first",
                     ),
                 );
-                continue;
             }
-            // Snapshot the account before removal so we can record it
-            // parallel to the destroyed id.
-            let account = fix
-                .mailboxes
-                .iter()
-                .find(|m| &m.id == id)
-                .map(|m| m.account_id.clone());
-            let len_before = fix.mailboxes.len();
-            fix.mailboxes.retain(|m| &m.id != id);
-            if fix.mailboxes.len() < len_before {
+            !has_email
+        });
+        loop {
+            let (ready, blocked): (Vec<String>, Vec<String>) =
+                pending.into_iter().partition(|id| {
+                    !fix.mailboxes
+                        .iter()
+                        .any(|m| m.parent_id.as_deref() == Some(id.as_str()))
+                });
+            pending = blocked;
+            if ready.is_empty() {
+                break;
+            }
+            fix.mailboxes.retain(|m| !ready.contains(&m.id));
+            for id in ready {
                 diff.mailbox_destroyed.push(id.clone());
-                diff.mailbox_destroyed_accounts
-                    .push(account.expect("mailbox existed before retain"));
-                destroyed_out.push(id.clone());
-            } else {
-                not_destroyed.insert(id.clone(), set_error("notFound", "no such mailbox"));
+                diff.mailbox_destroyed_accounts.push(account_id.clone());
+                destroyed_out.push(id);
             }
+        }
+        for id in pending {
+            not_destroyed.insert(
+                id,
+                set_error(
+                    "mailboxHasChild",
+                    "mailbox still has child mailboxes; move or destroy them first",
+                ),
+            );
         }
 
         diff
@@ -3055,11 +3284,21 @@ fn mailbox_set(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
     ))
 }
 
+/// The `SetError` for a `parentId` change that would put a mailbox on a
+/// parent cycle in the state the call leaves behind.
+fn mailbox_cycle_error() -> Value {
+    invalid_property(
+        "parentId",
+        "parentId would make this mailbox its own ancestor",
+    )
+}
+
 fn build_mailbox_from_create(
     fix: &Fixture,
-    request_account_id: &str,
+    scope: SetScope<'_>,
     body: &Value,
 ) -> Result<Mailbox, Value> {
+    let request_account_id = scope.account_id;
     let body = body
         .as_object()
         .ok_or_else(|| set_error("invalidProperties", "create body must be an object"))?;
@@ -3068,35 +3307,19 @@ fn build_mailbox_from_create(
         .and_then(Value::as_str)
         .ok_or_else(|| invalid_property("name", "missing name"))?
         .to_string();
-    let parent_id = body.get("parentId").and_then(|v| {
-        if v.is_null() {
-            None
-        } else {
-            v.as_str().map(String::from)
-        }
-    });
-    if let Some(pid) = &parent_id {
-        let parent = fix.mailboxes.iter().find(|m| &m.id == pid);
-        let Some(parent) = parent else {
+    // A child mailbox lives in its parent's account, so the parent must
+    // be a mailbox of the request's account (a `#creationId` resolves to
+    // one created earlier in the request).
+    let parent_id = match body.get("parentId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(scope.mailbox(fix, raw, "parentId")?),
+        Some(_) => {
             return Err(invalid_property(
                 "parentId",
-                &format!("unknown parentId {pid:?}"),
-            ));
-        };
-        // A child mailbox must inherit the parent's account. If the
-        // request targets a different account than the parent's,
-        // there's no way to honour both - reject so callers see the
-        // mismatch.
-        if parent.account_id != request_account_id {
-            return Err(invalid_property(
-                "parentId",
-                &format!(
-                    "parentId {pid:?} belongs to account {:?} but request accountId is {request_account_id:?}",
-                    parent.account_id,
-                ),
+                "parentId must be a string or null",
             ));
         }
-    }
+    };
     let sort_order = body.get("sortOrder").and_then(Value::as_i64);
     let is_subscribed = body
         .get("isSubscribed")
@@ -3120,7 +3343,20 @@ fn build_mailbox_from_create(
     })
 }
 
-pub(crate) fn apply_mailbox_patch(mailbox: &mut Mailbox, patch: &Value) -> Result<(), Value> {
+/// Apply a `Mailbox/set` update patch to `mailbox` (a clone; callers swap
+/// it in only on `Ok`).
+///
+/// A `parentId` resolves through `scope` and must name a mailbox of the
+/// scope's account other than this one. Whether the new parent closes a
+/// CYCLE is not judged here: that depends on every other parent change
+/// in the same call, so callers check the final forest with
+/// [`crate::jmap_scope::mailbox_parent_cycles`].
+pub(crate) fn apply_mailbox_patch(
+    fix: &Fixture,
+    scope: SetScope<'_>,
+    mailbox: &mut Mailbox,
+    patch: &Value,
+) -> Result<(), Value> {
     let entries = parse_patch(patch)?;
     // Pointer-validity pass first (`invalidPatch`), then the record
     // pass (`invalidProperties`), so the error type never depends on the
@@ -3181,7 +3417,11 @@ pub(crate) fn apply_mailbox_patch(mailbox: &mut Mailbox, patch: &Value) -> Resul
                 if value.is_null() {
                     mailbox.parent_id = None;
                 } else if let Some(s) = value.as_str() {
-                    mailbox.parent_id = Some(s.to_string());
+                    let parent = scope.mailbox(fix, s, "parentId")?;
+                    if parent == mailbox.id {
+                        return Err(mailbox_cycle_error());
+                    }
+                    mailbox.parent_id = Some(parent);
                 } else {
                     return Err(invalid_property(
                         "parentId",

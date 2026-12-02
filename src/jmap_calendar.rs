@@ -28,6 +28,7 @@ use crate::fixture::{
     Address, Calendar, Event, EventAttendee, Fixture, MutationDiff, ParticipationStatus,
 };
 use crate::jmap::{invalid_property, set_error, set_error_with_properties};
+use crate::jmap_scope::{CreatedIds, SetScope};
 
 // ── Calendar/get ────────────────────────────────────────────────────
 
@@ -729,7 +730,11 @@ fn parse_event_utc(val: &Value) -> Result<i64, Value> {
 
 // ── CalendarEvent/set ───────────────────────────────────────────────
 
-pub(crate) fn calendar_event_set(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
+pub(crate) fn calendar_event_set(
+    fixture: &mut Fixture,
+    args: &Value,
+    created: &mut CreatedIds,
+) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?.to_string();
     if let Some(if_in_state) = args.get("ifInState").and_then(Value::as_str)
         && if_in_state != fixture.state_for(&account_id)
@@ -775,10 +780,11 @@ pub(crate) fn calendar_event_set(fixture: &mut Fixture, args: &Value) -> Result<
         let mut diff = MutationDiff::default();
 
         for (client_id, body) in &creates {
-            match build_event_from_create(fix, body) {
+            match build_event_from_create(fix, SetScope::new(&account_id, created), body) {
                 Ok((server_id, event)) => {
                     fix.events.push(event);
                     diff.event_created.push(server_id.clone());
+                    created.insert(client_id, &server_id);
                     created_out.insert(
                         client_id.clone(),
                         json!({"id": server_id, "uid": server_id}),
@@ -790,27 +796,38 @@ pub(crate) fn calendar_event_set(fixture: &mut Fixture, args: &Value) -> Result<
             }
         }
 
-        for (id, patch) in &updates {
-            let Some(idx) = fix.events.iter().position(|e| &e.id == id) else {
-                not_updated.insert(id.clone(), set_error("notFound", "no such event"));
+        // RFC 8620 §5.3: update and destroy ids are scoped to the
+        // request's account, so another account's event is `notFound`.
+        let scope = SetScope::new(&account_id, created);
+        let locate = |fix: &Fixture, raw: &str| {
+            scope.record_id(raw).and_then(|id| {
+                fix.events
+                    .iter()
+                    .position(|e| e.id == id && e.account_id == account_id)
+                    .map(|idx| (id, idx))
+            })
+        };
+        for (raw_id, patch) in &updates {
+            let Some((id, idx)) = locate(fix, raw_id) else {
+                not_updated.insert(raw_id.clone(), set_error("notFound", "no such event"));
                 continue;
             };
             let mut clone = fix.events[idx].clone();
-            match apply_event_patch(&mut clone, patch) {
+            match apply_event_patch(fix, scope, &mut clone, patch) {
                 Ok(()) => {
                     fix.events[idx] = clone;
                     diff.event_updated.push(id.clone());
-                    updated_out.insert(id.clone(), Value::Null);
+                    updated_out.insert(id, Value::Null);
                 }
                 Err(err) => {
-                    not_updated.insert(id.clone(), err);
+                    not_updated.insert(id, err);
                 }
             }
         }
 
-        for id in &destroys {
-            let Some(idx) = fix.events.iter().position(|e| &e.id == id) else {
-                not_destroyed.insert(id.clone(), set_error("notFound", "no such event"));
+        for raw_id in &destroys {
+            let Some((id, idx)) = locate(fix, raw_id) else {
+                not_destroyed.insert(raw_id.clone(), set_error("notFound", "no such event"));
                 continue;
             };
             let parent = fix.events[idx].calendar_id.clone();
@@ -837,27 +854,22 @@ pub(crate) fn calendar_event_set(fixture: &mut Fixture, args: &Value) -> Result<
     }))
 }
 
-fn build_event_from_create(fix: &mut Fixture, body: &Value) -> Result<(String, Event), Value> {
+fn build_event_from_create(
+    fix: &mut Fixture,
+    scope: SetScope<'_>,
+    body: &Value,
+) -> Result<(String, Event), Value> {
     let obj = body
         .as_object()
         .ok_or_else(|| set_error("invalidProperties", "create body must be an object"))?;
 
-    let calendar_id = obj
-        .get("calendarIds")
-        .and_then(Value::as_object)
-        .and_then(|m| {
-            m.iter()
-                .find(|(_, v)| v.as_bool() == Some(true))
-                .map(|(k, _)| k.clone())
-        })
-        .ok_or_else(|| invalid_property("calendarIds", "missing calendarIds"))?;
-
-    if !fix.calendars.iter().any(|c| c.id == calendar_id) {
-        return Err(invalid_property(
-            "calendarIds",
-            &format!("unknown calendar {calendar_id:?}"),
-        ));
+    if obj.get("calendarIds").is_none() {
+        return Err(invalid_property("calendarIds", "missing calendarIds"));
     }
+    let raw_calendar = SetScope::single_member(obj.get("calendarIds"), "calendarIds")?;
+    // The calendar must exist in the request's account (a `#creationId`
+    // resolves first); the event inherits that account.
+    let calendar_id = scope.calendar(fix, &raw_calendar, "calendarIds")?;
 
     let title = obj
         .get("title")
@@ -901,12 +913,7 @@ fn build_event_from_create(fix: &mut Fixture, body: &Value) -> Result<(String, E
     let (organizer, attendees) = parse_participants(obj.get("participants"));
 
     let server_id = fix.mint_event_id();
-    let account_id = fix
-        .calendars
-        .iter()
-        .find(|c| c.id == calendar_id)
-        .map(|c| c.account_id.clone())
-        .unwrap_or_else(|| fix.primary_account().id.clone());
+    let account_id = scope.account_id.to_string();
     let recurrence_rule = obj
         .get("recurrenceRules")
         .and_then(parse_jscalendar_recurrence_rules);
@@ -941,7 +948,12 @@ fn build_event_from_create(fix: &mut Fixture, body: &Value) -> Result<(String, E
     ))
 }
 
-fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Value> {
+fn apply_event_patch(
+    fix: &Fixture,
+    scope: SetScope<'_>,
+    event: &mut Event,
+    body: &Value,
+) -> Result<(), Value> {
     // Structural PatchObject validation (RFC 8620 §5.3 `invalidPatch`:
     // not an object, malformed pointer, one path prefixing another).
     crate::jmap::parse_patch(body)?;
@@ -988,13 +1000,11 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Value> {
                 apply_participant_path_patch(event, key, v);
             }
             "calendarIds" => {
-                if let Some(new_cal) = v.as_object().and_then(|m| {
-                    m.iter()
-                        .find(|(_, vv)| vv.as_bool() == Some(true))
-                        .map(|(k, _)| k.clone())
-                }) {
-                    event.calendar_id = new_cal;
-                }
+                // Same rule as create: exactly one calendar, of the
+                // request's account. (The `calendarIds/<id>` member-path
+                // form is not applied yet; it falls to the catch-all.)
+                let new_cal = SetScope::single_member(Some(v), "calendarIds")?;
+                event.calendar_id = scope.calendar(fix, &new_cal, "calendarIds")?;
             }
             "recurrenceRules" => {
                 // null / empty array clears recurrence; a

@@ -85,7 +85,9 @@ there.
   its default scope (no-bearer / unknown-token requests fall
   back to primary). Method handlers (`Mailbox/get`, `Email/get`,
   `Email/query`, `Calendar/get`, `CalendarEvent/get`) honour the
-  request's `accountId` arg.
+  request's `accountId` arg, and so does every `/set`-class method:
+  update / destroy ids and every referenced container resolve
+  through `jmap_scope::SetScope` (see `src/jmap_scope.rs`).
   Every Graph resource family (mail, calendar, contacts,
   categories) exposes parallel `/v1.0/users/{userId}/...`
   routes alongside `/v1.0/me/...` (`me` aliases the primary;
@@ -297,6 +299,16 @@ there.
   fast ones (leave `attachment` at 0 to keep the others instant).
 - `src/jmap.rs` - JMAP request envelope, dispatcher, per-method
   handlers.
+- `src/jmap_scope.rs` - what every JMAP `/set`-class method resolves
+  ids through. `CreatedIds` is the RFC 8620 §3.3 request-wide
+  creation-id map (`jmap::handle` seeds it from the request's
+  `createdIds`, every successful create grows it, the response echoes
+  it iff the request sent one). `SetScope` pairs it with the request's
+  `accountId` and holds the one rule per container kind (mailbox,
+  calendar, address book): resolve a `#creationId`, then require the
+  record to exist in that account. `mailbox_parent_cycles` judges a
+  `parentId` forest. See `reference/ratatoskr-jmap-surface.md`
+  § "Account scoping" / "Creation references".
 - `src/jmap_calendar.rs` - JMAP calendar surface (`Calendar/get`
   + `Calendar/changes` + `CalendarEvent/get` + `CalendarEvent/
   changes` + `CalendarEvent/set`). Projects fixture `Calendar` /
