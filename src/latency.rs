@@ -62,7 +62,7 @@ impl LatencyKnob {
     /// Synchronous variant for the IMAP / SMTP dispatch loops, which
     /// already block on tokio I/O reads but accept that the
     /// per-command sleep is part of the connection timeline.
-    pub fn lookup(&self, protocol: &str) -> u64 {
+    fn lookup(&self, protocol: &str) -> u64 {
         let g = self.0.lock().expect("latency knob mutex poisoned");
         let global = g.get("global").copied().unwrap_or(0);
         let specific = g.get(protocol).copied().unwrap_or(0);

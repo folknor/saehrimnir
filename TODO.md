@@ -130,10 +130,6 @@ Google Calendar). Only items that need work end up here.
   C = calendar count and T ≤ 256. Fixtures have ≤ ~10 calendars
   today; ~2,560 string compares per request is fine. Worth a
   `delta_since_any` helper if a fixture grows >50 calendars.
-- **[perf] `Cow<str>` raw_bytes path always clones.**
-  `src/jmap.rs:917-920`. The Owned arm calls `.to_string()` on
-  an already-borrowed `&str`. `Cow::Borrowed(raw)` would work.
-  Cleanup, not a hot path.
 - **[arch] Three near-identical `mod.rs` files for the
   Google-family listeners.** `src/{gmail,gcal,people}/mod.rs`
   duplicate ~70 lines each (bearer middleware, `log_request`,
@@ -151,9 +147,6 @@ Google Calendar). Only items that need work end up here.
   Defensible at v0 (single resource family); split into
   `src/jmap/calendar/{mod,jscalendar,set,changes}.rs` if it grows
   another resource (e.g. `Calendar/set`, `ParticipantIdentity`).
-- **[arch] `_arc_keepalive` dead helpers.** `src/gcal/mod.rs:167`,
-  `src/people/mod.rs:168`. Copied from a gmail import-warning
-  workaround that no longer applies. Delete.
 - **[arch] JSCalendar participant id scheme is positional
   (`org`, `att1`, `att2`, ...).** `src/jmap_calendar.rs:225`.
   Removing one attendee from a fixture renumbers everyone after
@@ -223,8 +216,6 @@ escape hatch).
   the output buffer would suffice.
 - **[perf] `imap::mailbox_counts` builds a `Vec<&Email>`** to
   count exists / unseen; could be two iterator counts.
-- **[arch] `LatencyKnob::lookup` is `pub` and used only by
-  internal callers.** Could be `pub(crate)`.
 - **[arch] `shared::SharedHandles::for_test` builds its own
   `baseline` from a read of the live fixture.** Tests that
   hit `/test/fixture/reset` would rewind to whatever the

@@ -9,7 +9,7 @@ name = "saehrimnir"
 version = "0.0.0"
 edition = "2024"
 description = "Deterministic mock JMAP server for testing ratatoskr's sync code."
-license = "Apache-2.0 OR MIT"
+license = "MIT OR Apache-2.0"
 rust-version = "1.99"
 
 [[bin]]

@@ -195,7 +195,3 @@ pub async fn serve(
     })
     .await
 }
-
-// Suppress unused-import warning when test helpers aren't compiled.
-#[allow(dead_code)]
-fn _arc_keepalive(_: Arc<()>) {}

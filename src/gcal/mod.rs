@@ -187,6 +187,3 @@ pub async fn serve(
     })
     .await
 }
-
-#[allow(dead_code)]
-fn _arc_keepalive(_: Arc<()>) {}
