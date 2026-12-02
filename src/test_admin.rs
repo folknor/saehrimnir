@@ -213,6 +213,7 @@ pub struct SubmissionJson {
     pub rcpt_params: Vec<std::collections::BTreeMap<String, String>>,
     pub auth_mechanism: Option<String>,
     pub account_id: String,
+    #[serde(serialize_with = "crate::timeutil::serialize_wall_clock")]
     pub received_at: Timestamp,
     pub raw_size: usize,
     pub parsed: Option<ParsedJson>,
@@ -644,16 +645,6 @@ async fn clear_fail_open(State(state): State<AppState>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-/// `GET /test/snapshot-state` -> 200 + JSON dump of the fixture's
-/// current mutable state across every resource family. Used by
-/// harness scripts that want to verify post-step state without
-/// re-walking every protocol.
-///
-/// The shape is deliberately a thin projection of the relevant
-/// `Fixture` fields; raw bodies and attachments are deliberately
-/// omitted (they bloat the response and aren't what assertions
-/// check). For per-protocol wire shape, hit the protocol's GET
-/// endpoints instead.
 /// `GET /test/fixture/identity` -> `{ name, path, sha256 }` for the
 /// fixture source this process was launched with.
 ///
@@ -681,6 +672,25 @@ async fn fixture_identity(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
+/// `GET /test/snapshot-state` -> 200 + JSON dump of the fixture's
+/// current mutable state across every resource family. Used by
+/// harness scripts that want to verify post-step state without
+/// re-walking every protocol.
+///
+/// The shape is deliberately a thin projection of the relevant
+/// `Fixture` fields; raw bodies and attachments are deliberately
+/// omitted (they bloat the response and aren't what assertions
+/// check). For per-protocol wire shape, hit the protocol's GET
+/// endpoints instead.
+///
+/// Instants (`received_at`, `start`, `end`) render as jiff `Display`:
+/// RFC 3339 UTC with a `Z` suffix and the shortest fraction, which for
+/// an authored instant (always a whole second) is no fraction at all.
+/// This is the contract (`reference/orchestration.md`), chosen over
+/// chrono's former `+00:00`: it matches every protocol wire's form,
+/// and it reports the stored instant truthfully, so a sub-second
+/// instant a protocol write path stored shows its fraction rather
+/// than being rounded to the wire's second precision.
 async fn snapshot_state(State(state): State<AppState>) -> Json<Value> {
     let fix = state.shared.fixture.read().expect("fixture lock poisoned");
     let mailboxes: Vec<Value> = fix

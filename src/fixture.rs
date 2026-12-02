@@ -5937,9 +5937,10 @@ fn normalize_change_step(
     Ok(ChangeStep { id, ops })
 }
 
+/// The authored-timestamp parser for fixtures and change scripts:
+/// strict RFC 3339, fraction dropped. See `timeutil::parse_authored`.
 pub fn parse_ts(s: &str) -> Result<Timestamp, String> {
-    s.parse::<Timestamp>()
-        .map_err(|e| format!("invalid RFC3339 timestamp {s:?}: {e}"))
+    crate::timeutil::parse_authored(s).map_err(|e| format!("invalid RFC3339 timestamp {s:?}: {e}"))
 }
 
 /// Load one owner's `[[...attachment]]` rows: dedupe blob ids, parse

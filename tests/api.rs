@@ -2349,7 +2349,14 @@ async fn test_snapshot_state_projects_fixture_image() {
     assert!(!emails.is_empty());
     // Body bytes deliberately not in snapshot.
     assert!(emails[0].get("body_text").is_none());
-    assert!(emails[0]["received_at"].is_string());
+    // The pinned instant form: RFC 3339 UTC, `Z` suffix (not chrono's
+    // former `+00:00`), no fraction for a whole-second instant.
+    assert!(
+        emails
+            .iter()
+            .any(|e| e["received_at"] == "2026-01-15T10:00:00Z"),
+        "{emails:?}"
+    );
 }
 
 #[tokio::test]
@@ -2391,6 +2398,14 @@ async fn test_requests_stable_strips_received_at() {
     let v = body_json(resp).await;
     let arr = v.as_array().unwrap();
     assert!(arr.iter().any(|e| e.get("received_at").is_some()));
+    // Wall-clock form: fixed nine fractional digits, `Z`
+    // (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`, 30 bytes).
+    for e in arr {
+        let s = e["received_at"].as_str().unwrap();
+        assert_eq!(s.len(), 30, "{s}");
+        assert_eq!(&s[19..20], ".", "{s}");
+        assert!(s.ends_with('Z'), "{s}");
+    }
 
     // With ?stable=true: received_at gone.
     let resp = app

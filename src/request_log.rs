@@ -9,7 +9,8 @@
 //! which captures *parsed messages* rather than per-command
 //! envelopes.
 //!
-//! Determinism note: `received_at` is a wall-clock timestamp, so
+//! Determinism note: `received_at` is a wall-clock timestamp
+//! (`timeutil::wall_clock`: RFC 3339 UTC, nine fractional digits), so
 //! rendered JSON is *not* byte-identical across runs. Tests that
 //! need byte-stable output should assert on `protocol` / `command`
 //! / `detail` and ignore `received_at`. The wall clock is the only
@@ -42,6 +43,9 @@ pub const REQUEST_LOG_CAP: usize = 100_000;
 pub struct RequestEntry {
     pub protocol: &'static str,
     pub command: String,
+    /// Wall clock, rendered by `timeutil::wall_clock` (fixed nine
+    /// fractional digits).
+    #[serde(serialize_with = "crate::timeutil::serialize_wall_clock")]
     pub received_at: Timestamp,
     pub detail: Value,
     /// Per-accepted-TCP-connection id assigned by
@@ -146,7 +150,7 @@ impl RequestLog {
                 "kind": "request",
                 "protocol": entry.protocol,
                 "command": entry.command,
-                "received_at": entry.received_at,
+                "received_at": crate::timeutil::wall_clock(entry.received_at),
                 "detail": entry.detail,
                 "connection_id": entry.connection_id,
             }));
@@ -173,7 +177,7 @@ impl RequestLog {
                 "path": path,
                 "query": query,
                 "status": status,
-                "received_at": Timestamp::now(),
+                "received_at": crate::timeutil::wall_clock(Timestamp::now()),
                 "connection_id": connection_id,
             }));
         }

@@ -66,7 +66,10 @@ Each row carries:
 {
   "protocol":     "jmap" | "imap" | "smtp" | "graph" | "gmail" | "caldav" | "people",
   "command":      string  (protocol-native verb)
-  "received_at":  RFC 3339 timestamp (wall clock; not byte-stable)
+  "received_at":  RFC 3339 UTC timestamp, exactly nine fractional
+                  digits, e.g. 2026-01-15T10:00:00.100000000Z
+                  (wall clock; not byte-stable; fixed width so it
+                  sorts as text; same form in the jsonl sink)
   "detail":       object  (per-protocol structured extras)
   "connection_id": optional u64  (per-TCP-connection id, omitted when
                                   the entry has no connection context)

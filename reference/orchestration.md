@@ -229,7 +229,11 @@ feature gate guards these. All routes are scoped under `/test/`.
     - `UID` sub-commands are recorded as `"UID <SUB>"`), SMTP verb
     (`"EHLO"`, `"MAIL"`, ...), or for HTTP-based protocols the
     request `METHOD path` with the query string stripped.
-  - `received_at`: wall-clock RFC3339 timestamp. The only
+  - `received_at`: wall-clock RFC 3339 UTC timestamp with exactly
+    nine fractional digits (`2026-01-15T10:00:00.100000000Z`), so
+    the strings sort as text in time order. The same form is used by
+    the `requests.jsonl` sink lines and `GET /test/smtp/submissions`.
+    The only
     non-deterministic field saehrimnir emits anywhere; tests
     asserting on byte-stable JSON should ignore it.
   - `detail`: free-form JSON object with protocol-specific extras
@@ -259,6 +263,10 @@ feature gate guards these. All routes are scoped under `/test/`.
     "public_folders":   [{ "id", "display_name", "parent_id",
                            "folder_class" }] }
   ```
+  `received_at`, `start` and `end` are RFC 3339 UTC with a `Z`
+  suffix and the shortest fraction (`2026-01-15T10:00:00Z`; authored
+  instants are whole seconds, so a fraction appears only on an
+  instant a protocol write path stored with one).
   `acls` is the live shared-folder grant set - mutable, since the
   change script can grant / revoke mid-run. `public_folders` is the
   org-wide tree (immutable in v0), included so a fixture staging

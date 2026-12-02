@@ -274,10 +274,23 @@ fixtures debuggable.
 
 ### Timestamps
 
-ISO-8601 in. Stored as Unix seconds internally, emitted as Unix seconds
-on the wire (per RFC 8621). Sub-second precision is dropped. The mock
-never reads system time - every timestamp on the wire comes from the
-fixture.
+Every authored timestamp (TOML and Lua fixtures, change-script ops,
+`bulk_emails` / `bulk_threads` `start_at`) is a strict RFC 3339
+`date-time`: `YYYY-MM-DDTHH:MM:SS`, an optional `.` plus one or more
+fraction digits, then `Z` or `+HH:MM` / `-HH:MM` (`T` and `Z` may be
+lowercase). Anything else is a load error, including forms the
+underlying `jiff` parser would otherwise take: a space separator, a
+missing seconds or minutes field, a comma fraction, ISO basic forms,
+RFC 9557 `[...]` annotations, a missing offset, and a leap second
+(`:60`). Sub-second precision is dropped (truncated), so every authored
+instant is a whole second; an event whose start and end differ only
+below a second loads zero-length. Instants are stored as UTC and every
+protocol wire renders them in its own form (RFC 3339 `Z` strings,
+Gmail `internalDate` milliseconds, RFC 2822 `Date:` headers). The
+protocol-data path never reads system time: every protocol timestamp
+comes from the fixture or from a client write. The request log and the
+SMTP submission log carry a wall-clock `received_at` (see
+`reference/request-log.md`).
 
 ### Address shape
 

@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use dellingr::{Anchor, ArgCount, LuaType, Program, RetCount, RustFunc, State, error::ErrorKind};
-use jiff::{SignedDuration, Timestamp};
+use jiff::SignedDuration;
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
 
@@ -1029,7 +1029,7 @@ fn builder_bulk_emails(state: &mut State) -> dellingr::Result<u8> {
     let interval_seconds = read_int_opt(state, 1, "interval_seconds")?.unwrap_or(60);
     let id_prefix = read_string_opt(state, 1, "id_prefix")?.unwrap_or_else(|| "bulk".to_string());
 
-    let start = match start_at_raw.parse::<Timestamp>() {
+    let start = match crate::fixture::parse_ts(&start_at_raw) {
         Ok(dt) => dt,
         Err(e) => return fail(state, format!("bulk_emails bad start_at: {e}")),
     };
@@ -1152,7 +1152,7 @@ fn builder_bulk_threads(state: &mut State) -> dellingr::Result<u8> {
     let reply_interval = read_int_opt(state, 1, "reply_interval_seconds")?.unwrap_or(300);
     let id_prefix = read_string_opt(state, 1, "id_prefix")?.unwrap_or_else(|| "thread".to_string());
 
-    let start = match start_at_raw.parse::<Timestamp>() {
+    let start = match crate::fixture::parse_ts(&start_at_raw) {
         Ok(dt) => dt,
         Err(e) => return fail(state, format!("bulk_threads bad start_at: {e}")),
     };

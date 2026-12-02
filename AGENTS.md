@@ -224,7 +224,11 @@ there.
   `jiff::Timestamp` everywhere (fixture, wire, request log); the
   civil <-> instant conversions all go through `tz::Offset::UTC`
   rather than a named `TimeZone`, so nothing depends on a tzdb
-  being installed. `rfc2822` spells the mail `Date:` header out
+  being installed. `parse_authored` is the strict RFC 3339 parser
+  for authored timestamps (fixtures, change scripts, Lua
+  `start_at`; jiff alone accepts a superset), dropping the fraction;
+  `wall_clock` renders the request / submission log `received_at`
+  with a fixed nine-digit fraction. `rfc2822` spells the mail `Date:` header out
   via `strftime` because jiff's own RFC 2822 printer emits an
   unpadded day and `-0000`, both of which would move the
   byte-stable IMAP / Gmail transcripts.

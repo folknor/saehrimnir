@@ -1253,7 +1253,9 @@ fn parse_graph_datetime(v: Option<&Value>) -> Option<jiff::Timestamp> {
     } else {
         format!("{s}Z")
     };
-    crate::fixture::parse_ts(&normalised).ok()
+    // Client wire input, not authored fixture text, so jiff's own
+    // acceptance rather than the strict authored parser.
+    normalised.parse::<jiff::Timestamp>().ok()
 }
 
 fn parse_graph_attendee(v: &Value) -> Option<EventAttendee> {
