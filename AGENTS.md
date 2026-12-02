@@ -599,13 +599,24 @@ there.
 
 ## Status
 
-JMAP: complete for v0 (session resource, `Mailbox/get`, `Email/query`,
+JMAP: complete for v0 (session resource, `Mailbox/get`, `Mailbox/query`
+(RFC 8621 section 2.3: all five filter conditions plus AND / OR / NOT,
+`sortOrder` / `name` / `parentId` comparators with an `id` tiebreak,
+`sortAsTree` / `filterAsTree`, position incl. negative, anchor +
+anchorOffset with `anchorNotFound`, limit, calculateTotal; bifrost's
+mailbox inventory pages through it, and without it every JMAP sync
+terminated with `CapabilityChanged`), `Mailbox/queryChanges`
+(always `cannotCalculateChanges`), `Email/query`,
 `Email/get`, `Thread/get`, `Mailbox/changes` + `Email/changes` walking
 the real per-state change log, plus `Email/set` and `Mailbox/set`
 mutators honouring the create / update / destroy maps and the patch
 shapes ratatoskr drives - `keywords` / `keywords/<flag>`, `mailboxIds`
 / `mailboxIds/<id>`, plus `name` / `parentId` / `sortOrder` / `role` /
 `isSubscribed` on mailboxes. Full integration test coverage).
+The methods bifrost-jmap can issue that stay `unknownMethod`
+(Identity, VacationResponse, Quota, SieveScript, EmailSubmission/get,
+search-filtered `Email/query`, ...) and which consumer flow reaches
+each are tabled in `reference/ratatoskr-jmap-surface.md`.
 Any `Email/set` create or update whose result would be an EMPTY
 `mailboxIds` is refused with a per-item `invalidProperties` `SetError`
 (RFC 8621 §4.1.1: an Email always belongs to at least one Mailbox, and

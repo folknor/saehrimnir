@@ -371,6 +371,14 @@ async fn find_item_lists_folder_items() {
     );
     // Announcements item does not leak into Engineering's listing.
     assert!(!out.contains("Office closed Friday"), "{out}");
+    // The item class is inherited from the IPF.Note folder. The consumer
+    // drops a public item whose ItemClass is absent (it reads as an
+    // empty, non-mail class), so this element is load-bearing.
+    assert!(
+        out.contains("<t:Message><t:ItemId Id=\"pi-eng-001\""),
+        "{out}"
+    );
+    assert!(out.contains("<t:ItemClass>IPM.Note</t:ItemClass>"), "{out}");
 
     // IdOnly shape drops the subject/from projection.
     let body = envelope(
@@ -407,6 +415,8 @@ async fn get_item_returns_body_and_per_item_error() {
         out.contains("<t:Body BodyType=\"Text\">The office is closed this Friday.</t:Body>"),
         "{out}"
     );
+    // Hydration re-checks the class, so GetItem carries it too.
+    assert!(out.contains("<t:ItemClass>IPM.Note</t:ItemClass>"), "{out}");
     // The unknown id degrades to a per-item error, not a batch failure.
     assert!(out.contains("ErrorItemNotFound"), "{out}");
     assert!(out.contains("ResponseClass=\"Success\""), "{out}");

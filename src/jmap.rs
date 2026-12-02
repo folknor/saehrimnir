@@ -176,6 +176,14 @@ fn dispatch_with_implicit(
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
         },
+        "Mailbox/query" => match mailbox_query(&fix, args) {
+            Ok(v) => (name.to_string(), v),
+            Err(err) => ("error".to_string(), err),
+        },
+        "Mailbox/queryChanges" => match mailbox_query_changes(&fix, args) {
+            Ok(v) => (name.to_string(), v),
+            Err(err) => ("error".to_string(), err),
+        },
         "Email/query" => match email_query(&fix, args) {
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
@@ -389,6 +397,399 @@ fn mailbox_counts(fixture: &Fixture, m: &Mailbox) -> (u64, u64, u64, u64) {
     let unread_threads = unread_threads_set.len() as u64;
 
     (total_emails, unread_emails, total_threads, unread_threads)
+}
+
+// ── Mailbox/query ───────────────────────────────────────────────────
+
+/// RFC 8621 §2.3 `FilterCondition`, plus the RFC 8620 §5.5
+/// `FilterOperator` tree around it. A condition's present keys are
+/// AND-ed; `parentId` / `role` distinguish "absent" from "null".
+enum MailboxFilter {
+    Condition {
+        parent_id: Option<Option<String>>,
+        name: Option<String>,
+        role: Option<Option<String>>,
+        has_any_role: Option<bool>,
+        is_subscribed: Option<bool>,
+    },
+    And(Vec<MailboxFilter>),
+    Or(Vec<MailboxFilter>),
+    Not(Vec<MailboxFilter>),
+}
+
+impl MailboxFilter {
+    fn matches(&self, m: &Mailbox) -> bool {
+        match self {
+            Self::Condition {
+                parent_id,
+                name,
+                role,
+                has_any_role,
+                is_subscribed,
+            } => {
+                if let Some(want) = parent_id
+                    && want.as_deref() != m.parent_id.as_deref()
+                {
+                    return false;
+                }
+                // RFC 8621 §2.3: `name` "contains the given string",
+                // matched case-insensitively.
+                if let Some(needle) = name
+                    && !m.name.to_lowercase().contains(&needle.to_lowercase())
+                {
+                    return false;
+                }
+                let actual_role = m.role.map(crate::fixture::Role::as_str);
+                if let Some(want) = role
+                    && want.as_deref() != actual_role
+                {
+                    return false;
+                }
+                if let Some(want) = has_any_role
+                    && *want != actual_role.is_some()
+                {
+                    return false;
+                }
+                if let Some(want) = is_subscribed
+                    && *want != m.is_subscribed
+                {
+                    return false;
+                }
+                true
+            }
+            Self::And(cs) => cs.iter().all(|c| c.matches(m)),
+            Self::Or(cs) => cs.iter().any(|c| c.matches(m)),
+            Self::Not(cs) => !cs.iter().any(|c| c.matches(m)),
+        }
+    }
+}
+
+fn unsupported_filter(description: impl Into<String>) -> Value {
+    json!({"type": "unsupportedFilter", "description": description.into()})
+}
+
+fn parse_mailbox_filter(v: &Value) -> Result<MailboxFilter, Value> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| unsupported_filter("filter must be an object".to_string()))?;
+    if let Some(op) = obj.get("operator") {
+        let conditions = obj
+            .get("conditions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                unsupported_filter("FilterOperator requires a conditions array".to_string())
+            })?
+            .iter()
+            .map(parse_mailbox_filter)
+            .collect::<Result<Vec<_>, _>>()?;
+        return match op.as_str() {
+            Some("AND") => Ok(MailboxFilter::And(conditions)),
+            Some("OR") => Ok(MailboxFilter::Or(conditions)),
+            Some("NOT") => Ok(MailboxFilter::Not(conditions)),
+            _ => Err(unsupported_filter(format!("unknown operator {op}"))),
+        };
+    }
+    let nullable_str = |key: &str, val: &Value| -> Result<Option<String>, Value> {
+        match val {
+            Value::Null => Ok(None),
+            Value::String(s) => Ok(Some(s.clone())),
+            _ => Err(unsupported_filter(format!(
+                "filter.{key} must be a string or null"
+            ))),
+        }
+    };
+    let boolean = |key: &str, val: &Value| -> Result<bool, Value> {
+        val.as_bool()
+            .ok_or_else(|| unsupported_filter(format!("filter.{key} must be a boolean")))
+    };
+    let mut parent_id = None;
+    let mut name = None;
+    let mut role = None;
+    let mut has_any_role = None;
+    let mut is_subscribed = None;
+    for (key, val) in obj {
+        match key.as_str() {
+            "parentId" => parent_id = Some(nullable_str(key, val)?),
+            "name" => {
+                name = Some(
+                    val.as_str()
+                        .ok_or_else(|| unsupported_filter("filter.name must be a string"))?
+                        .to_string(),
+                );
+            }
+            "role" => role = Some(nullable_str(key, val)?),
+            "hasAnyRole" => has_any_role = Some(boolean(key, val)?),
+            "isSubscribed" => is_subscribed = Some(boolean(key, val)?),
+            other => {
+                return Err(unsupported_filter(format!(
+                    "Mailbox/query does not support filter.{other:?}"
+                )));
+            }
+        }
+    }
+    Ok(MailboxFilter::Condition {
+        parent_id,
+        name,
+        role,
+        has_any_role,
+        is_subscribed,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum MailboxSortKey {
+    SortOrder,
+    Name,
+    ParentId,
+}
+
+fn parse_mailbox_sort(raw: Option<&Value>) -> Result<Vec<(MailboxSortKey, bool)>, Value> {
+    let Some(v) = raw else { return Ok(Vec::new()) };
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = v.as_array().ok_or_else(
+        || json!({"type": "invalidArguments", "description": "sort must be an array"}),
+    )?;
+    arr.iter()
+        .map(|c| {
+            let property = c.get("property").and_then(Value::as_str).ok_or_else(|| {
+                json!({"type": "invalidArguments", "description": "comparator requires a property"})
+            })?;
+            let key = match property {
+                "sortOrder" => MailboxSortKey::SortOrder,
+                "name" => MailboxSortKey::Name,
+                "parentId" => MailboxSortKey::ParentId,
+                other => {
+                    return Err(json!({
+                        "type": "unsupportedSort",
+                        "description": format!("Mailbox/query cannot sort by {other:?}"),
+                    }));
+                }
+            };
+            // RFC 8620 §5.5: isAscending defaults to true.
+            let ascending = c
+                .get("isAscending")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            Ok((key, ascending))
+        })
+        .collect()
+}
+
+fn compare_mailboxes(
+    a: &Mailbox,
+    b: &Mailbox,
+    sort: &[(MailboxSortKey, bool)],
+) -> std::cmp::Ordering {
+    for (key, ascending) in sort {
+        let ord = match key {
+            MailboxSortKey::SortOrder => a.sort_order.unwrap_or(0).cmp(&b.sort_order.unwrap_or(0)),
+            // Case-folded first (the default i;unicode-casemap shape),
+            // raw bytes second so two case-variants still order stably.
+            MailboxSortKey::Name => a
+                .name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.name.cmp(&b.name)),
+            MailboxSortKey::ParentId => a.parent_id.cmp(&b.parent_id),
+        };
+        let ord = if *ascending { ord } else { ord.reverse() };
+        if ord.is_ne() {
+            return ord;
+        }
+    }
+    // Deterministic final tiebreak (RFC 8620 §5.5 requires a stable
+    // order across calls; ids are unique within an account).
+    a.id.cmp(&b.id)
+}
+
+fn optional_bool(args: &Value, key: &str) -> Result<bool, Value> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(v) => v.as_bool().ok_or_else(|| {
+            json!({"type": "invalidArguments", "description": format!("{key} must be a boolean")})
+        }),
+    }
+}
+
+/// RFC 8621 §2.3 on top of RFC 8620 §5.5. bifrost's mailbox inventory
+/// pages through this (`sortOrder` asc, `name` asc, `limit`, first page
+/// `position: 0`, later pages `anchor` = previous page's last id +
+/// `anchorOffset: 1`, done on an empty `ids` page) and then
+/// `Mailbox/get`s each page. Before it existed the dispatcher answered
+/// `unknownMethod`, which bifrost maps to `CapabilityChanged`, so every
+/// JMAP initial sync terminated in mailbox inventory.
+// The `expect`s convert bounded mailbox counts / clamped indices; they
+// cannot fire and are not wire errors.
+#[allow(clippy::unwrap_in_result)]
+fn mailbox_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
+    let account_id = require_account(fixture, args)?;
+    let filter = match args.get("filter") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_mailbox_filter(v)?),
+    };
+    let sort = parse_mailbox_sort(args.get("sort"))?;
+    let sort_as_tree = optional_bool(args, "sortAsTree")?;
+    let filter_as_tree = optional_bool(args, "filterAsTree")?;
+
+    let position = match args.get("position") {
+        None | Some(Value::Null) => 0i64,
+        Some(v) => v.as_i64().ok_or_else(
+            || json!({"type": "invalidArguments", "description": "position must be an integer"}),
+        )?,
+    };
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                json!({"type": "invalidArguments", "description": "limit must be a non-negative integer"})
+            })?;
+            Some(n)
+        }
+    };
+    let anchor = match args.get("anchor") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str().ok_or_else(
+            || json!({"type": "invalidArguments", "description": "anchor must be a string"}),
+        )?),
+    };
+    let anchor_offset = match args.get("anchorOffset") {
+        None | Some(Value::Null) => 0i64,
+        Some(v) => v.as_i64().ok_or_else(|| {
+            json!({"type": "invalidArguments", "description": "anchorOffset must be an integer"})
+        })?,
+    };
+    let calculate_total = optional_bool(args, "calculateTotal")?;
+
+    let mut all: Vec<&Mailbox> = fixture.mailboxes_for(account_id).collect();
+    all.sort_by(|a, b| compare_mailboxes(a, b, &sort));
+    let by_id: std::collections::BTreeMap<&str, &Mailbox> =
+        all.iter().map(|m| (m.id.as_str(), *m)).collect();
+
+    let passes = |m: &Mailbox| filter.as_ref().is_none_or(|f| f.matches(m));
+    // filterAsTree: a mailbox is only in the results if every ancestor
+    // also matches. The walk is bounded by the account's mailbox count
+    // so a (loader-rejected, but defensively handled) cycle cannot spin.
+    let included = |m: &Mailbox| {
+        if !passes(m) {
+            return false;
+        }
+        if !filter_as_tree {
+            return true;
+        }
+        let mut cur = m.parent_id.as_deref();
+        let mut hops = 0;
+        while let Some(pid) = cur {
+            let Some(parent) = by_id.get(pid) else { break };
+            if !passes(parent) {
+                return false;
+            }
+            cur = parent.parent_id.as_deref();
+            hops += 1;
+            if hops > all.len() {
+                break;
+            }
+        }
+        true
+    };
+
+    // sortAsTree: depth-first, each sibling group in comparator order,
+    // a parent before its children. A mailbox whose parent is not in
+    // this account counts as a root.
+    let ordered: Vec<&Mailbox> = if sort_as_tree {
+        let mut children: std::collections::BTreeMap<Option<&str>, Vec<&Mailbox>> =
+            std::collections::BTreeMap::new();
+        for m in all.iter().copied() {
+            let parent = m.parent_id.as_deref().filter(|p| by_id.contains_key(p));
+            children.entry(parent).or_default().push(m);
+        }
+        let mut out = Vec::with_capacity(all.len());
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stack: Vec<&Mailbox> = children
+            .get(&None)
+            .into_iter()
+            .flatten()
+            .rev()
+            .copied()
+            .collect();
+        while let Some(m) = stack.pop() {
+            if !seen.insert(m.id.as_str()) {
+                continue;
+            }
+            out.push(m);
+            if let Some(kids) = children.get(&Some(m.id.as_str())) {
+                stack.extend(kids.iter().rev().copied());
+            }
+        }
+        out
+    } else {
+        all.clone()
+    };
+    let matches: Vec<&Mailbox> = ordered.into_iter().filter(|m| included(m)).collect();
+    let total = matches.len();
+
+    let start = if let Some(anchor_id) = anchor {
+        let Some(idx) = matches.iter().position(|m| m.id == anchor_id) else {
+            return Err(json!({
+                "type": "anchorNotFound",
+                "description": format!("anchor {anchor_id:?} is not in the query results"),
+            }));
+        };
+        let idx = i64::try_from(idx).expect("mailbox count fits in i64");
+        usize::try_from((idx + anchor_offset).max(0)).expect("clamped at zero")
+    } else if position < 0 {
+        // RFC 8620 §5.5: a negative position counts back from the end,
+        // clamped at the head.
+        let total_i = i64::try_from(total).expect("mailbox count fits in i64");
+        usize::try_from((total_i + position).max(0)).expect("clamped at zero")
+    } else {
+        usize::try_from(position).unwrap_or(usize::MAX)
+    };
+    let start = start.min(total);
+    let capped = limit.map(|n| n.min(QUERY_LIMIT_CAP));
+    let end = match capped {
+        Some(n) => start
+            .saturating_add(usize::try_from(n).unwrap_or(usize::MAX))
+            .min(total),
+        None => total,
+    };
+    let ids: Vec<Value> = matches[start..end]
+        .iter()
+        .map(|m| Value::String(m.id.clone()))
+        .collect();
+
+    let mut out = Map::new();
+    out.insert(
+        "accountId".to_string(),
+        Value::String(account_id.to_string()),
+    );
+    out.insert(
+        "queryState".to_string(),
+        Value::String(fixture.state_for(account_id).to_string()),
+    );
+    out.insert("canCalculateChanges".to_string(), Value::Bool(false));
+    out.insert("position".to_string(), Value::Number(start.into()));
+    out.insert("ids".to_string(), Value::Array(ids));
+    if calculate_total {
+        out.insert("total".to_string(), Value::Number(total.into()));
+    }
+    if let (Some(asked), Some(served)) = (limit, capped)
+        && asked != served
+    {
+        out.insert("limit".to_string(), Value::Number(served.into()));
+    }
+    Ok(Value::Object(out))
+}
+
+/// RFC 8620 §5.6. `Mailbox/query` reports `canCalculateChanges: false`,
+/// so every call is `cannotCalculateChanges` (after the account check).
+fn mailbox_query_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
+    require_account(fixture, args)?;
+    Err(json!({
+        "type": "cannotCalculateChanges",
+        "description": "Mailbox/query does not support queryChanges",
+    }))
 }
 
 fn my_rights_all_true() -> Value {

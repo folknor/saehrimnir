@@ -116,12 +116,20 @@ the local name of the first element inside `soap:Body`.
   `ChildFolderCount`, and `EffectiveRights`. Element order follows the
   EWS `t:FolderType` sequence.
 - `FindItem` - items in the `ParentFolderIds/FolderId`. `BaseShape`
-  `IdOnly` emits just the `ItemId`; anything else emits Subject,
-  DateTimeReceived, From. Unknown folder -> `ErrorFolderNotFound`.
+  `IdOnly` emits just the `ItemId`; anything else emits ItemClass,
+  Subject, DateTimeReceived, From. Unknown folder -> `ErrorFolderNotFound`.
+- Item class: a `[[public_item]]` has no class of its own and inherits
+  its folder's - `IPF.<X>` becomes `IPM.<X>`, anything else `IPM.Note`.
+  The wire element follows it: `t:CalendarItem` for `IPM.Appointment*`,
+  `t:Contact` for `IPM.Contact*`, else `t:Message`. The `ItemClass`
+  element is REQUIRED by the consumer: bifrost admits a public item to
+  the mail path only when its class is a mail class and its element a
+  message type, and an absent `ItemClass` reads as an empty, non-mail
+  class, so every item is dropped with only a support-only warning.
 - `GetItem` - hydrate item bodies by `ItemIds/ItemId`. Each requested
   id gets its own `GetItemResponseMessage`; an unknown id degrades that
   one message to `ErrorItemNotFound` (per-item, not batch-wide). The
-  `t:Message` carries ItemId, ParentFolderId, Subject,
+  item element carries ItemId, ParentFolderId, ItemClass, Subject,
   DateTimeReceived, `Body`, `Attachments` (metadata only, omitted when
   there are none), `HasAttachments`, From, and ToRecipients. The body
   is `BodyType="HTML"` when the fixture item stages `body_html`, else

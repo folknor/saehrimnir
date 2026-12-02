@@ -61,14 +61,19 @@ code paths.
 
 In order, every method `jmap_initial_sync` reaches:
 
-1. `Mailbox/get` (no ids = list all). Reads list + `state` token.
-   Source: `crates/jmap/src/sync/`.
-2. `Mailbox/get` again (also no ids), this time for the state token
-   only - called by `get_mailbox_state` after the list is persisted.
-   Same call, just discards the list.
+1. Open/discovery: `Mailbox/get` (no ids, or `properties: [id, name]`)
+   plus an empty-ids `Email/get` for the state tokens, then
+   `Mailbox/changes` against the discovered state.
+   Source: `crates/jmap/src/sync/factory.rs`, `sync/discover.rs`.
+2. Mailbox inventory: `Mailbox/query` paged exactly like the
+   `Email/query` walk below (see "`Mailbox/query` shape"), each page
+   followed by a `Mailbox/get` of that page's ids. A server without
+   `Mailbox/query` answers `unknownMethod`, which bifrost maps to
+   `CapabilityChanged` and terminates the whole sync.
+   Source: `crates/jmap/src/sync/inventory.rs` (`mailbox_inventory`).
 3. `Email/query` in a loop until a page returns an EMPTY ids array.
-   Per call: filter `{ "after": <UTCDate> }` (RFC3339 string per RFC
-   8621, integer unix seconds also accepted by the mock), sort
+   Per call: no filter for the primary account (`{ "inMailbox": id }`
+   only on a legacy per-mailbox foreign scope), sort
    `[{"property": "receivedAt", "isAscending": false}]`, `limit`.
    The first page sends `position: 0`; every later page instead sends
    `anchor: <last id of the previous page>` + `anchorOffset: 1`
@@ -202,11 +207,13 @@ What the client sends (`crates/jmap/src/sync/`):
 What the client reads off the response:
 
 - `ids` - array of email ids.
-- `queryState` - pinned across the walk; a page whose `queryState`
-  differs from the first page's terminates the walk WITHOUT `Done`
-  so the engine restarts the scope.
+- `queryState` - NOT pinned: ordinary delivery moves it, and the
+  anchor (not the state) is what keeps the walk coherent.
 - Loop terminates when `ids` comes back EMPTY (not on a partial
   page - a partial page still advances the anchor and re-queries).
+- A page that contains the previous page's anchor id is a contract
+  violation (`InventoryWalk::observe_inventory_page`): the walk
+  terminates rather than looping. `anchorOffset: 1` must exclude it.
 
 So the mock must:
 - Honor `position` and `limit`, AND honor `anchor`/`anchorOffset` -
@@ -215,6 +222,64 @@ So the mock must:
 - Return a stable `queryState` while the fixture is unmutated.
 - Return an empty `ids` array once the anchor is the last match, so
   the loop exits.
+
+## `Mailbox/query` shape
+
+What bifrost's mailbox inventory sends: `accountId`, `sort`
+`[{"property": "sortOrder", "isAscending": true}, {"property": "name",
+"isAscending": true}]`, `limit` = the account's `maxObjectsInGet`,
+`position: 0` on the first page and `anchor` (previous page's last id)
++ `anchorOffset: 1` on every later page, ending on an empty `ids` page.
+Same anchor-overrides-position and re-served-anchor rules as
+`Email/query`.
+
+What the mock serves (RFC 8621 section 2.3 over RFC 8620 section 5.5):
+
+- Account-scoped; unknown account -> `accountNotFound`.
+- `FilterCondition` keys `parentId` (string or null = top level),
+  `name` (case-insensitive substring), `role` (string or null = no
+  role), `hasAnyRole`, `isSubscribed`, AND-ed within a condition;
+  `FilterOperator` `AND` / `OR` / `NOT` nest arbitrarily. Any other key
+  -> `unsupportedFilter`.
+- Comparators `sortOrder` (absent sortOrder sorts as 0, matching what
+  `Mailbox/get` emits), `name` (case-folded, then raw), `parentId`;
+  `isAscending` defaults to true; `id` is the final tiebreak so the
+  order is total and deterministic. Any other property ->
+  `unsupportedSort`.
+- `sortAsTree` (depth-first, parent before children, siblings in
+  comparator order; a mailbox whose parent is outside the account is a
+  root) and `filterAsTree` (a mailbox is dropped when any ancestor
+  fails the filter) are both implemented.
+- `position` (negative counts back from the end, clamped at 0),
+  `anchor` + `anchorOffset` (unknown anchor -> `anchorNotFound`),
+  `limit` (absent = all; capped at 256 with the capped `limit` echoed),
+  `calculateTotal`.
+- Response: `accountId`, `queryState` (the account's state token),
+  `canCalculateChanges: false`, `position` (resolved start), `ids`,
+  `total` only when asked.
+- `Mailbox/queryChanges` always answers `cannotCalculateChanges`.
+  bifrost defines the method but no sync path calls it.
+
+## Methods bifrost-jmap can issue that the mock does not serve
+
+Each answers `unknownMethod`, which bifrost maps to
+`CapabilityChanged`. None is reached by open, inventory, delta, the
+flag / move / delete mutations, draft save, or a plain immediate send.
+
+| Method | Reached by (bifrost `sync/`) |
+|---|---|
+| `Identity/get`, `Identity/set` | settings (`pim/settings.rs`); also send when the account is foreign (shared / delegate) or when a scheduled send names an identity but no From (`pim/submission.rs`) |
+| `EmailSubmission/get` | reschedule of a scheduled send |
+| `VacationResponse/get`, `/set` | settings |
+| `Quota/get` | settings |
+| `SieveScript/query`, `/get`, `/set`, `/validate` | server-side filters (`filters.rs`) |
+| `Thread/changes` | served, but no current sync path calls it |
+| `Email/query` with search filters (`text`, `from`, `to`, `subject`, `body`, `hasAttachment`, `hasKeyword`, `sentBefore/After`, FilterOperator) and `collapseThreads` | server search (`pim/search.rs`) - the mock's `Email/query` answers `unsupportedFilter` |
+| `Email/copy`, `Email/parse`, `SearchSnippet/get`, `Blob/copy`, `Blob/get`, `Blob/lookup`, `Principal/getAvailability`, `CalendarEvent/parse`, `ContactCard/parse`, `Core/echo`, every `*/queryChanges` but Mailbox's, `AddressBook/set`, `Calendar/set`, `ShareNotification/*` | no sync path |
+
+The WebSocket upgrade sends `Sec-WebSocket-Protocol: jmap`
+(`client_ws.rs`) and rejects a response without it, so the mock's
+`ws.protocols(["jmap"])` echo is what the handshake needs.
 
 ## State tokens
 

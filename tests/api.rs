@@ -4472,3 +4472,258 @@ async fn fixture_identity_survives_reset() {
     .await;
     assert_eq!(before, after);
 }
+
+// ── Mailbox/query ──────────────────────────────────────────────────
+
+/// Seven mailboxes, so a page size of 3 walks four pages (3, 3, 1, then
+/// the empty terminal page). Flat `sortOrder asc, name asc` order is
+/// proj-a ("Alpha"), proj-b ("beta"), inbox, drafts, sent, zeta
+/// ("aardvark"), work: names compare case-folded, so "beta" sorts
+/// before "Inbox" and "aardvark" before "Work".
+const MAILBOX_QUERY_SCENARIO: &str = r#"
+fixture({ name = "mailbox-query" })
+account({ id = "acct", name = "q@example.com" })
+mailbox({ id = "inbox", name = "Inbox", role = "inbox", sort_order = 0, is_subscribed = true })
+mailbox({ id = "sent", name = "Sent", role = "sent", sort_order = 1, is_subscribed = true })
+mailbox({ id = "drafts", name = "Drafts", role = "drafts", sort_order = 1, is_subscribed = true })
+mailbox({ id = "work", name = "Work", sort_order = 5, is_subscribed = true })
+mailbox({ id = "proj-a", name = "Alpha", parent_id = "work", sort_order = 0, is_subscribed = true })
+mailbox({ id = "proj-b", name = "beta", parent_id = "work", sort_order = 0, is_subscribed = false })
+mailbox({ id = "zeta", name = "aardvark", sort_order = 5, is_subscribed = true })
+"#;
+
+const FLAT_ORDER: [&str; 7] = [
+    "proj-a", "proj-b", "inbox", "drafts", "sent", "zeta", "work",
+];
+
+async fn mailbox_query_call(args: Value) -> Value {
+    let mut args = args;
+    args["accountId"] = json!("acct");
+    let body = post_jmap(
+        router_with_lua_scenario(MAILBOX_QUERY_SCENARIO),
+        json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [["Mailbox/query", args, "q"]],
+        }),
+    )
+    .await;
+    body["methodResponses"][0].clone()
+}
+
+fn ids_of(response: &Value) -> Vec<String> {
+    response[1]["ids"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no ids in {response}"))
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// bifrost-jmap's mailbox inventory walk, request for request: sort
+/// `sortOrder` asc then `name` asc, `limit` = page size, first page
+/// `position: 0`, later pages `anchor` = previous last id with
+/// `anchorOffset: 1`, each page followed by a `Mailbox/get` of its ids,
+/// stopping on an empty ids page. bifrost also refuses a page that
+/// re-serves the previous anchor, which this asserts too.
+#[tokio::test]
+async fn mailbox_query_serves_bifrost_inventory_walk_across_pages() {
+    let app = router_with_lua_scenario(MAILBOX_QUERY_SCENARIO);
+    let sort = json!([
+        {"property": "sortOrder", "isAscending": true},
+        {"property": "name", "isAscending": true},
+    ]);
+    let mut anchor: Option<String> = None;
+    let mut walked: Vec<String> = Vec::new();
+    let mut pages = Vec::new();
+    loop {
+        let mut query = json!({"accountId": "acct", "sort": sort, "limit": 3});
+        match &anchor {
+            Some(a) => {
+                query["anchor"] = json!(a);
+                query["anchorOffset"] = json!(1);
+            }
+            None => query["position"] = json!(0),
+        }
+        let body = post_jmap(
+            app.clone(),
+            json!({
+                "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                "methodCalls": [["Mailbox/query", query, "q"]],
+            }),
+        )
+        .await;
+        let resp = &body["methodResponses"][0];
+        assert_eq!(resp[0], "Mailbox/query", "{resp}");
+        assert_eq!(resp[1]["accountId"], "acct");
+        assert_eq!(resp[1]["canCalculateChanges"], false);
+        assert!(resp[1]["queryState"].is_string());
+        let ids = ids_of(resp);
+        pages.push(ids.len());
+        if ids.is_empty() {
+            break;
+        }
+        if let Some(a) = &anchor {
+            assert!(!ids.contains(a), "page re-served anchor {a}: {ids:?}");
+        }
+        let get = post_jmap(
+            app.clone(),
+            json!({
+                "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                "methodCalls": [["Mailbox/get", {"accountId": "acct", "ids": ids}, "g"]],
+            }),
+        )
+        .await;
+        let got: Vec<&str> = get["methodResponses"][0][1]["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, ids.iter().map(String::as_str).collect::<Vec<_>>());
+        anchor = ids.last().cloned();
+        walked.extend(ids);
+        assert!(pages.len() < 10, "walk did not terminate");
+    }
+    assert_eq!(pages, vec![3, 3, 1, 0]);
+    assert_eq!(walked, FLAT_ORDER);
+}
+
+#[tokio::test]
+async fn mailbox_query_anchor_continuation_reports_resolved_position() {
+    let resp = mailbox_query_call(json!({
+        "sort": [{"property": "sortOrder"}, {"property": "name"}],
+        "anchor": "inbox", "anchorOffset": 1, "limit": 2, "position": 0,
+    }))
+    .await;
+    assert_eq!(ids_of(&resp), ["drafts", "sent"]);
+    assert_eq!(resp[1]["position"], 3);
+}
+
+#[tokio::test]
+async fn mailbox_query_unknown_anchor_is_anchor_not_found() {
+    let resp = mailbox_query_call(json!({"anchor": "no-such", "anchorOffset": 1})).await;
+    assert_eq!(resp[0], "error");
+    assert_eq!(resp[1]["type"], "anchorNotFound");
+}
+
+#[tokio::test]
+async fn mailbox_query_negative_position_counts_from_the_end() {
+    let resp = mailbox_query_call(json!({
+        "sort": [{"property": "sortOrder"}, {"property": "name"}],
+        "position": -2, "calculateTotal": true,
+    }))
+    .await;
+    assert_eq!(ids_of(&resp), ["zeta", "work"]);
+    assert_eq!(resp[1]["position"], 5);
+    assert_eq!(resp[1]["total"], 7);
+}
+
+#[tokio::test]
+async fn mailbox_query_total_only_when_asked() {
+    let resp = mailbox_query_call(json!({})).await;
+    assert!(resp[1].get("total").is_none());
+    assert_eq!(ids_of(&resp).len(), 7);
+}
+
+#[tokio::test]
+async fn mailbox_query_filter_conditions() {
+    let sort = json!([{"property": "sortOrder"}, {"property": "name"}]);
+    let cases = [
+        (
+            json!({"parentId": null}),
+            vec!["inbox", "drafts", "sent", "zeta", "work"],
+        ),
+        (json!({"parentId": "work"}), vec!["proj-a", "proj-b"]),
+        (
+            json!({"role": null}),
+            vec!["proj-a", "proj-b", "zeta", "work"],
+        ),
+        (json!({"role": "sent"}), vec!["sent"]),
+        (json!({"hasAnyRole": true}), vec!["inbox", "drafts", "sent"]),
+        (json!({"isSubscribed": false}), vec!["proj-b"]),
+        (
+            json!({"name": "A"}),
+            vec!["proj-a", "proj-b", "drafts", "zeta"],
+        ),
+        (
+            json!({"operator": "OR", "conditions": [{"role": "inbox"}, {"parentId": "work"}]}),
+            vec!["proj-a", "proj-b", "inbox"],
+        ),
+        (
+            json!({"operator": "NOT", "conditions": [{"hasAnyRole": true}]}),
+            vec!["proj-a", "proj-b", "zeta", "work"],
+        ),
+        (
+            json!({"operator": "AND", "conditions": [{"parentId": null}, {"hasAnyRole": false}]}),
+            vec!["zeta", "work"],
+        ),
+    ];
+    for (filter, want) in cases {
+        let resp = mailbox_query_call(json!({"filter": filter, "sort": sort})).await;
+        assert_eq!(ids_of(&resp), want, "filter {filter}");
+    }
+}
+
+#[tokio::test]
+async fn mailbox_query_filter_as_tree_drops_descendants_of_non_matches() {
+    let resp = mailbox_query_call(json!({
+        "filter": {"name": "a"},
+        "filterAsTree": true,
+        "sort": [{"property": "sortOrder"}, {"property": "name"}],
+    }))
+    .await;
+    assert_eq!(ids_of(&resp), ["drafts", "zeta"]);
+}
+
+#[tokio::test]
+async fn mailbox_query_sort_as_tree_places_children_after_parent() {
+    let resp = mailbox_query_call(json!({
+        "sortAsTree": true,
+        "sort": [{"property": "sortOrder"}, {"property": "name"}],
+    }))
+    .await;
+    assert_eq!(
+        ids_of(&resp),
+        [
+            "inbox", "drafts", "sent", "zeta", "work", "proj-a", "proj-b"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mailbox_query_descending_and_unknown_sort() {
+    let resp = mailbox_query_call(json!({
+        "sort": [{"property": "sortOrder", "isAscending": false}, {"property": "name"}],
+        "limit": 2,
+    }))
+    .await;
+    assert_eq!(ids_of(&resp), ["zeta", "work"]);
+
+    let resp = mailbox_query_call(json!({"sort": [{"property": "totalEmails"}]})).await;
+    assert_eq!(resp[0], "error");
+    assert_eq!(resp[1]["type"], "unsupportedSort");
+
+    let resp = mailbox_query_call(json!({"filter": {"myRights": true}})).await;
+    assert_eq!(resp[0], "error");
+    assert_eq!(resp[1]["type"], "unsupportedFilter");
+}
+
+#[tokio::test]
+async fn mailbox_query_changes_cannot_calculate_and_unknown_account_errors() {
+    let body = post_jmap(
+        router_with_lua_scenario(MAILBOX_QUERY_SCENARIO),
+        json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [
+                ["Mailbox/queryChanges", {"accountId": "acct", "sinceQueryState": "x"}, "a"],
+                ["Mailbox/query", {"accountId": "nobody"}, "b"],
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(
+        body["methodResponses"][0][1]["type"],
+        "cannotCalculateChanges"
+    );
+    assert_eq!(body["methodResponses"][1][1]["type"], "accountNotFound");
+}

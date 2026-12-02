@@ -482,23 +482,29 @@ fn find_item(state: &AppState, body: &str) -> Response {
         return response_message_error("FindItem", "ErrorFolderNotFound", "no such public folder");
     }
 
+    let (class, element) = fixture
+        .public_folder(&folder_id)
+        .map(|f| item_class_for(&f.folder_class))
+        .unwrap_or(("IPM.Note".to_string(), "Message"));
     let mut rows = String::new();
     let mut count = 0usize;
     for it in fixture.public_items_in(&folder_id) {
         count += 1;
         if id_only {
             rows.push_str(&format!(
-                "<t:Message><t:ItemId Id=\"{}\" ChangeKey=\"{ck}\"/></t:Message>",
+                "<t:{element}><t:ItemId Id=\"{}\" ChangeKey=\"{ck}\"/></t:{element}>",
                 xml::escape(&it.id)
             ));
         } else {
             rows.push_str(&format!(
-                "<t:Message><t:ItemId Id=\"{}\" ChangeKey=\"{ck}\"/>\
+                "<t:{element}><t:ItemId Id=\"{}\" ChangeKey=\"{ck}\"/>\
+<t:ItemClass>{}</t:ItemClass>\
 <t:Subject>{}</t:Subject>\
 <t:DateTimeReceived>{}</t:DateTimeReceived>\
 <t:From><t:Mailbox><t:EmailAddress>{}</t:EmailAddress></t:Mailbox></t:From>\
-</t:Message>",
+</t:{element}>",
                 xml::escape(&it.id),
+                xml::escape(&class),
                 xml::escape(&it.subject),
                 it.received_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 xml::escape(&it.from.email),
@@ -514,6 +520,29 @@ fn find_item(state: &AppState, body: &str) -> Response {
 </m:FindItemResponseMessage></m:ResponseMessages></m:FindItemResponse>",
     );
     soap(&inner)
+}
+
+/// The `t:ItemClass` and wire element for an item in a folder of the given
+/// `FolderClass`. The fixture's `[[public_item]]` carries no class of its
+/// own, so it inherits its folder's: `IPF.<X>` maps to `IPM.<X>` (anything
+/// else is `IPM.Note`). The class is load-bearing, not cosmetic: the
+/// consumer admits a public item to the mail path only when its
+/// `ItemClass` is a mail class AND its wire element is a message type, and
+/// an omitted `ItemClass` reads as an empty, non-mail class - every item
+/// is then dropped as unhandled with nothing but a support-only warning.
+fn item_class_for(folder_class: &str) -> (String, &'static str) {
+    let class = match folder_class.strip_prefix("IPF.") {
+        Some(rest) if !rest.is_empty() => format!("IPM.{rest}"),
+        _ => "IPM.Note".to_string(),
+    };
+    let element = if class == "IPM.Appointment" || class.starts_with("IPM.Appointment.") {
+        "CalendarItem"
+    } else if class == "IPM.Contact" || class.starts_with("IPM.Contact.") {
+        "Contact"
+    } else {
+        "Message"
+    };
+    (class, element)
 }
 
 /// The `t:Body` element for a public item. `body_html` wins when the
@@ -590,20 +619,26 @@ fn get_item(state: &AppState, body: &str) -> Response {
                         )
                     })
                     .collect();
+                let (class, element) = fixture
+                    .public_folder(&it.folder_id)
+                    .map(|f| item_class_for(&f.folder_class))
+                    .unwrap_or(("IPM.Note".to_string(), "Message"));
                 messages.push_str(&format!(
                     "<m:GetItemResponseMessage ResponseClass=\"Success\">\
-<m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message>\
+<m:ResponseCode>NoError</m:ResponseCode><m:Items><t:{element}>\
 <t:ItemId Id=\"{}\" ChangeKey=\"{ck}\"/>\
 <t:ParentFolderId Id=\"{}\" ChangeKey=\"{ck}\"/>\
+<t:ItemClass>{}</t:ItemClass>\
 <t:Subject>{}</t:Subject>\
 <t:DateTimeReceived>{}</t:DateTimeReceived>\
 {body}{attachments}\
 <t:HasAttachments>{has_attachments}</t:HasAttachments>\
 <t:From><t:Mailbox><t:EmailAddress>{}</t:EmailAddress></t:Mailbox></t:From>\
 <t:ToRecipients>{recipients}</t:ToRecipients>\
-</t:Message></m:Items></m:GetItemResponseMessage>",
+</t:{element}></m:Items></m:GetItemResponseMessage>",
                     xml::escape(&it.id),
                     xml::escape(&it.folder_id),
+                    xml::escape(&class),
                     xml::escape(&it.subject),
                     it.received_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
                     xml::escape(&it.from.email),
