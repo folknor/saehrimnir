@@ -1641,3 +1641,128 @@ async fn shared_folder_rights_distinguish_readonly_from_writable() {
     assert!(!out.contains("NO [NOPERM]"), "unexpected refusal: {out}");
     assert!(out.contains("\\Seen"), "flag should have landed: {out}");
 }
+
+// -- bifrost wire forms: raw read, conditional STORE, discard --------
+
+/// bifrost's `open_raw_rfc822` sends exactly `UID FETCH <uid>
+/// (BODY.PEEK[])` - no UID item - and keys every response on its UID.
+/// RFC 3501 6.4.8 / RFC 9051 6.4.9 require the UID data item in every
+/// FETCH a UID command causes, listed or not. Without it bifrost reads
+/// the tagged OK as "no answer for that UID" and reports
+/// `NotFound(Message)`.
+#[tokio::test]
+async fn uid_fetch_always_carries_uid_for_bifrost_raw_read() {
+    let script = b"\
+        A001 LOGIN \"u\" \"p\"\r\n\
+        A002 SELECT INBOX\r\n\
+        A003 UID FETCH 2 (BODY.PEEK[])\r\n\
+        A004 UID FETCH 1 (FLAGS)\r\n\
+        A005 LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+    assert!(
+        out.contains("* 2 FETCH (UID 2 BODY[] {"),
+        "raw read response must name its UID: {out}"
+    );
+    assert!(
+        out.contains("* 1 FETCH (UID 1 FLAGS ("),
+        "every UID FETCH response carries UID: {out}"
+    );
+    assert!(out.contains("A003 OK UID FETCH completed\r\n"), "{out}");
+}
+
+/// After an expunge the remaining message's sequence number and UID
+/// differ. The raw read must answer under the UID it was asked for.
+#[tokio::test]
+async fn uid_store_and_fetch_address_uids_not_positions_after_expunge() {
+    let script = b"\
+        A001 LOGIN \"u\" \"p\"\r\n\
+        A002 SELECT INBOX\r\n\
+        A003 UID STORE 1 +FLAGS.SILENT (\\Deleted)\r\n\
+        A004 UID EXPUNGE 1\r\n\
+        A005 UID STORE 2 +FLAGS (\\Seen)\r\n\
+        A006 UID FETCH 2 (BODY.PEEK[])\r\n\
+        A007 LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+    assert!(out.contains("* 1 EXPUNGE\r\n"), "{out}");
+    // email-002 is now sequence 1 but still UID 2.
+    assert!(
+        out.contains("* 1 FETCH (UID 2 FLAGS (\\Flagged \\Seen))\r\n"),
+        "STORE must resolve UID 2 through the UID history: {out}"
+    );
+    assert!(out.contains("* 1 FETCH (UID 2 BODY[] {"), "{out}");
+}
+
+/// bifrost guards every STORE with the MODSEQ its CONDSTORE inventory
+/// cached: `UID STORE <uid> (UNCHANGEDSINCE <modseq>) <op> (<flags>)`.
+/// The draft discard is that STORE of `\Deleted` followed by
+/// `UID EXPUNGE`. Before the modifier parsed, the STORE replied BAD and
+/// the discard surfaced as "account operation failed".
+#[tokio::test]
+async fn uid_store_unchangedsince_applies_then_reports_modified() {
+    let script = b"\
+        A001 LOGIN \"u\" \"p\"\r\n\
+        A002 SELECT INBOX (CONDSTORE)\r\n\
+        A003 UID FETCH 1:* (UID FLAGS ENVELOPE RFC822.SIZE MODSEQ)\r\n\
+        A004 UID STORE 2 (UNCHANGEDSINCE 1) +FLAGS.SILENT (\\Deleted)\r\n\
+        A005 UID STORE 2 (UNCHANGEDSINCE 1) +FLAGS (\\Seen)\r\n\
+        A006 UID EXPUNGE 2\r\n\
+        A007 LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+    assert!(out.contains("MODSEQ (1)"), "baseline modseq: {out}");
+    // Guard passes: applied, and the silent store still reports the new
+    // MODSEQ (RFC 7162 3.1.3) without FLAGS.
+    let a4 = out.split("A003 OK").nth(1).unwrap();
+    let a4 = &a4[..a4.find("A004 OK").expect("A004 must complete OK")];
+    assert!(a4.contains("* 2 FETCH (UID 2 MODSEQ ("), "{a4}");
+    assert!(!a4.contains("FLAGS"), "silent store emits no FLAGS: {a4}");
+    assert!(!a4.contains("MODSEQ (1)"), "modseq must advance: {a4}");
+    // Guard fails now that the message moved past modseq 1.
+    assert!(
+        out.contains("A005 OK [MODIFIED 2] "),
+        "stale UNCHANGEDSINCE must be refused with MODIFIED: {out}"
+    );
+    assert!(out.contains("* 2 EXPUNGE\r\n"), "{out}");
+    assert!(out.contains("A006 OK UID EXPUNGE completed\r\n"), "{out}");
+}
+
+#[tokio::test]
+async fn uid_store_rejects_malformed_modifier() {
+    let script = b"\
+        A001 LOGIN \"u\" \"p\"\r\n\
+        A002 SELECT INBOX\r\n\
+        A003 UID STORE 2 (NOTAMODIFIER 1) +FLAGS (\\Seen)\r\n\
+        A004 LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+    assert!(out.contains("A003 BAD "), "{out}");
+}
+
+/// With QRESYNC enabled, bifrost's delta FETCH carries the VANISHED
+/// modifier (`(CHANGEDSINCE n VANISHED)`) and expunges must come back as
+/// `* VANISHED`, never `* n EXPUNGE` (RFC 7162 3.2.6 / 3.2.10).
+#[tokio::test]
+async fn qresync_expunge_and_fetch_report_vanished() {
+    let script = b"\
+        A001 LOGIN \"u\" \"p\"\r\n\
+        A002 ENABLE QRESYNC\r\n\
+        A003 SELECT INBOX\r\n\
+        A004 UID STORE 1 +FLAGS.SILENT (\\Deleted)\r\n\
+        A005 UID EXPUNGE 1\r\n\
+        A006 UID FETCH 1:* (FLAGS) (CHANGEDSINCE 1 VANISHED)\r\n\
+        A007 LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+    assert!(!out.contains(" EXPUNGE\r\n"), "{out}");
+    assert!(out.contains("* VANISHED 1\r\n"), "{out}");
+    assert!(out.contains("* VANISHED (EARLIER) 1\r\n"), "{out}");
+    assert!(out.contains("A006 OK UID FETCH completed\r\n"), "{out}");
+}
+
+#[tokio::test]
+async fn vanished_modifier_without_qresync_is_bad() {
+    let script = b"\
+        A001 LOGIN \"u\" \"p\"\r\n\
+        A002 SELECT INBOX\r\n\
+        A003 UID FETCH 1:* (FLAGS) (CHANGEDSINCE 1 VANISHED)\r\n\
+        A004 LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+    assert!(out.contains("A003 BAD "), "{out}");
+}

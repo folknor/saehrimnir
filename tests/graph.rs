@@ -1851,6 +1851,88 @@ async fn graph_contacts_delta_initial_dump_then_latest_shortcut() {
     assert!(v3["@odata.deltaLink"].is_string());
 }
 
+/// bifrost's synthetic default address book (id `contacts`) syncs
+/// through the MAILBOX-level `/me/contacts/delta`, in exactly this
+/// shape. Before the route existed the request matched
+/// `/me/contacts/{contact}` with id "delta" and 404'd, which failed
+/// the consumer's whole sync stream right after open. Serves the
+/// default Contacts folder's contacts only.
+#[tokio::test]
+async fn graph_default_book_contacts_delta_in_bifrost_shape() {
+    let app = router_contacts();
+    let (status, v) = get_json_with(
+        app.clone(),
+        "/v1.0/me/contacts/delta?$select=id,displayName,emailAddresses,parentFolderId&$top=250",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let ids: Vec<&str> = v["value"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["contact-001", "contact-002", "contact-003"]);
+    let delta_link = v["@odata.deltaLink"].as_str().unwrap();
+    assert!(
+        delta_link.contains("/v1.0/me/contacts/delta?"),
+        "{delta_link}"
+    );
+    let follow = delta_link
+        .split_once("/v1.0/")
+        .map(|(_, p)| format!("/v1.0/{p}"))
+        .unwrap();
+    let (status, v2) = get_json_with(app.clone(), &follow).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(v2["value"].as_array().unwrap().is_empty());
+    assert!(v2["@odata.deltaLink"].is_string());
+
+    // The /users/{id} twin.
+    let (status, v3) = get_json_with(
+        app,
+        "/v1.0/users/account-1/contacts/delta?$select=id,displayName,emailAddresses,parentFolderId&$top=250",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v3["value"].as_array().unwrap().len(), 3);
+}
+
+/// A mail-only fixture (no contact folders at all - the shape of the
+/// consumer's `graph-initial`) still has the default book bifrost
+/// always discovers, so its delta is an empty page plus deltaLink.
+#[tokio::test]
+async fn graph_default_book_contacts_delta_without_contact_folders() {
+    let (status, v) = get_json(
+        "/v1.0/me/contacts/delta?$select=id,displayName,emailAddresses,parentFolderId&$top=250",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(v["value"].as_array().unwrap().is_empty());
+    assert!(v["@odata.deltaLink"].is_string());
+}
+
+/// bifrost's address-book discovery walks `childFolders` of every
+/// folder `/contactFolders` returns; a leaf answers an empty
+/// collection, an unknown folder 404s.
+#[tokio::test]
+async fn graph_contact_child_folders_in_bifrost_shape() {
+    let (status, v) = get_json_with(
+        router_contacts(),
+        "/v1.0/me/contactFolders/cf-vendors/childFolders?$select=id,displayName,parentFolderId&$top=250",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(v["value"].as_array().unwrap().is_empty());
+    assert!(v.get("@odata.nextLink").is_none());
+
+    let (status, _) = get_json_with(
+        router_contacts(),
+        "/v1.0/me/contactFolders/cf-bogus/childFolders?$select=id,displayName,parentFolderId&$top=250",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 // ── Master categories ───────────────────────────────────────────────
 
 fn categories_router_with_log(log: saehrimnir::request_log::RequestLog) -> axum::Router {

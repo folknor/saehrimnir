@@ -191,6 +191,21 @@ mock:
   advances. When `CHANGEDSINCE` is present the mock also auto-appends
   `MODSEQ` to the response even if the client did not list it
   (RFC 7162 3.1.4.1).
+- bifrost's raw body read (`open_raw_rfc822`, `account/blob.rs`) is a
+  bare `UID FETCH <uid> (BODY.PEEK[])` with NO `UID` item, and it keys
+  each response on its UID: a response without one counts as "no
+  answer for that UID", which it reports as `NotFound(Message)` (an
+  expunged message). RFC 3501 6.4.8 / RFC 9051 6.4.9 require the UID
+  data item in every FETCH response a UID command causes, so the mock
+  always emits `UID` first, listed or not.
+- With QRESYNC enabled bifrost's delta FETCH carries the VANISHED
+  modifier, `(CHANGEDSINCE <n> VANISHED)` (RFC 7162 3.2.6). The mock
+  answers expunged UIDs in the set with `* VANISHED (EARLIER) <uids>`
+  ahead of the FETCH responses (it keeps no per-expunge modseq, so it
+  over-reports every retired slot in the set, which the RFC permits).
+  VANISHED without QRESYNC enabled replies `BAD`. Likewise `UID
+  EXPUNGE` under QRESYNC reports `* VANISHED <uids>` rather than
+  `* <seq> EXPUNGE` (RFC 7162 3.2.10).
 
 Before both were parsed, the unknown attr made `parse_fetch_attrs`
 return `None` and the whole `UID FETCH` replied `BAD`, breaking
@@ -292,7 +307,18 @@ delta on the same fixture.
   -> `$deleted`; custom tokens pass through). `+FLAGS` /
   `-FLAGS` / `FLAGS` (replace) all supported, plus `.SILENT`.
   Each touched email is recorded as `email_updated` in the
-  resulting transition.
+  resulting transition. The set is resolved through the mailbox's
+  UID history (like `UID FETCH`), and each untagged response is
+  `* <seq> FETCH (UID <uid> ...)` with the real sequence number.
+- `UID STORE <set> (UNCHANGEDSINCE <modseq>) <flag-op> <flags>`
+  (RFC 7162 3.1.3) is the form bifrost sends for every target it
+  holds a cached MODSEQ for - in practice every message its CONDSTORE
+  inventory fetched, including the `\Deleted` leg of a draft discard.
+  A message whose `email_modseq` exceeds the value is left untouched
+  and named in a tagged `OK [MODIFIED <uids>]`. With the modifier (or
+  QRESYNC enabled) every applied message reports its new `MODSEQ`,
+  even under `.SILENT` (which then suppresses only `FLAGS`). Any other
+  store modifier replies `BAD`.
 - `UID COPY <set> <mailbox>` adds the target mailbox id to each
   matched email's `mailbox_ids[]`. The source mailbox keeps the
   email and its UID; the copy appears in the target with that

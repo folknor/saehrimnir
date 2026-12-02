@@ -733,9 +733,11 @@ impl Fixture {
     }
 
     /// Current state token for the primary account. The few genuinely
-    /// session-/process-wide reporting sites (JMAP `sessionState`, the
-    /// `/test/snapshot-state` + `/test/fixture/step` admin endpoints)
-    /// report this rather than any one resource account's token.
+    /// process-wide reporting sites (the `/test/snapshot-state` +
+    /// `/test/fixture/step` admin endpoints) report this rather than any
+    /// one resource account's token. NOT the JMAP `sessionState`, which
+    /// names the Session object and must not move on data mutations -
+    /// see `routes::session_state`.
     pub fn primary_state(&self) -> &str {
         self.state_for(&self.primary_account().id)
     }

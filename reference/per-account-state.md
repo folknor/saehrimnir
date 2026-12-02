@@ -7,8 +7,10 @@ seed). `record_transition` splits each `MutationDiff` per owning
 account via `split_diff_by_account` and advances only the touched
 accounts' logs; `state_for(account_id)` is the single read helper every
 per-protocol reporting site routes through (`primary_state()` for the
-genuinely session-/process-wide sites: JMAP `sessionState`,
-`/test/snapshot-state`, `/test/fixture/step`). The walkers
+process-wide admin sites `/test/snapshot-state` and
+`/test/fixture/step`). JMAP `sessionState` is NOT a data state: it is
+`routes::session_state`, a hash of the session document that moves only
+when the session resource would. The walkers
 (`email_delta_since_account`, `mailbox_delta_since_account`,
 `calendar_delta_since_account`, `event_delta_since`,
 `event_delta_since_any`, `contact_delta_since`,

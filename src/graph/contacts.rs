@@ -44,6 +44,13 @@ pub fn router() -> Router<AppState> {
         .route("/v1.0/me/contactFolders", get(list_folders_me))
         .route("/v1.0/me/contactFolders/{folder}", get(get_folder_me))
         .route(
+            "/v1.0/me/contactFolders/{folder}/childFolders",
+            get(list_child_folders_me),
+        )
+        // Static `delta` outranks the `{contact}` capture below, so
+        // this is not read as a single-contact GET of id "delta".
+        .route("/v1.0/me/contacts/delta", get(delta_default_contacts_me))
+        .route(
             "/v1.0/me/contactFolders/{folder}/contacts",
             get(list_contacts_me).post(create_contact_in_folder_me),
         )
@@ -70,6 +77,14 @@ pub fn router() -> Router<AppState> {
         .route(
             "/v1.0/users/{user}/contactFolders/{folder}",
             get(get_folder_user),
+        )
+        .route(
+            "/v1.0/users/{user}/contactFolders/{folder}/childFolders",
+            get(list_child_folders_user),
+        )
+        .route(
+            "/v1.0/users/{user}/contacts/delta",
+            get(delta_default_contacts_user),
         )
         .route(
             "/v1.0/users/{user}/contactFolders/{folder}/contacts",
@@ -137,7 +152,26 @@ async fn delta_contacts_me(
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    delta_contacts_impl(state, &account_id, &folder, headers, raw_query, true).await
+    delta_contacts_impl(state, &account_id, Some(&folder), headers, raw_query, true).await
+}
+
+async fn delta_default_contacts_me(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let account_id = state.fixture().primary_account().id.clone();
+    delta_contacts_impl(state, &account_id, None, headers, raw_query, true).await
+}
+
+async fn list_child_folders_me(
+    State(state): State<AppState>,
+    Path(folder): Path<String>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let account_id = state.fixture().primary_account().id.clone();
+    list_child_folders_impl(state, &account_id, &folder, headers, raw_query, true).await
 }
 
 async fn get_contact_in_folder_me(
@@ -215,7 +249,33 @@ async fn delta_contacts_user(
         Ok(id) => id,
         Err(r) => return r,
     };
-    delta_contacts_impl(state, &account_id, &folder, headers, raw_query, false).await
+    delta_contacts_impl(state, &account_id, Some(&folder), headers, raw_query, false).await
+}
+
+async fn delta_default_contacts_user(
+    State(state): State<AppState>,
+    Path(user): Path<String>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let account_id = match super::resolve_user_account(&state.fixture(), &user) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    delta_contacts_impl(state, &account_id, None, headers, raw_query, false).await
+}
+
+async fn list_child_folders_user(
+    State(state): State<AppState>,
+    Path((user, folder)): Path<(String, String)>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let account_id = match super::resolve_user_account(&state.fixture(), &user) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    list_child_folders_impl(state, &account_id, &folder, headers, raw_query, false).await
 }
 
 async fn get_contact_in_folder_user(
@@ -319,6 +379,81 @@ async fn get_folder_impl(state: AppState, account_id: &str, folder: &str) -> Res
             &format!("contact folder {folder:?} not declared in fixture"),
         ),
     }
+}
+
+/// `GET .../contactFolders/{id}/childFolders`: the folders whose
+/// `parent_folder_id` is `{id}`. bifrost's address-book discovery
+/// walks this for EVERY folder `/contactFolders` returns (nested
+/// books are only reachable that way on real Graph), so a leaf must
+/// answer an empty collection, not a 404 - a 404 fails discovery
+/// and with it the whole account's sync stream. Unknown parent 404s
+/// `ErrorItemNotFound` as real Graph does.
+async fn list_child_folders_impl(
+    state: AppState,
+    account_id: &str,
+    folder: &str,
+    headers: HeaderMap,
+    raw_query: Option<String>,
+    me_path: bool,
+) -> Response {
+    let fixture = state.fixture();
+    let parent_id = match resolve_folder(&fixture, folder, account_id) {
+        Some(f) => f.id.clone(),
+        None => {
+            return error(
+                StatusCode::NOT_FOUND,
+                "ErrorItemNotFound",
+                &format!("contact folder {folder:?} not declared in fixture"),
+            );
+        }
+    };
+    let q = odata::OdataQuery::parse(raw_query.as_deref());
+    let host = host_or_default(&headers);
+    let path = if me_path {
+        format!("/v1.0/me/contactFolders/{folder}/childFolders")
+    } else {
+        format!("/v1.0/users/{account_id}/contactFolders/{folder}/childFolders")
+    };
+    let top = q.page_size(FOLDERS_DEFAULT_TOP, FOLDERS_MAX_TOP);
+    let Some(offset) = q.offset() else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "InvalidQueryParameter",
+            "$skiptoken did not decode - reset pagination by retrying without it",
+        );
+    };
+    let children: Vec<&ContactFolder> = fixture
+        .contact_folders_for(account_id)
+        .filter(|f| f.parent_folder_id.as_deref() == Some(parent_id.as_str()))
+        .collect();
+    let value: Vec<Value> = children
+        .iter()
+        .skip(offset as usize)
+        .take(top as usize)
+        .map(|f| serialize_folder(f))
+        .collect();
+    let next_offset_val = (offset as usize) + value.len();
+    let mut envelope = Map::new();
+    envelope.insert(
+        "@odata.context".to_string(),
+        Value::String(format!(
+            "https://graph.microsoft.com/v1.0/$metadata#me/contactFolders(\"{parent_id}\")/childFolders"
+        )),
+    );
+    envelope.insert("value".to_string(), Value::Array(value));
+    if children.len() > next_offset_val {
+        let next_off = u32::try_from(next_offset_val).unwrap_or(u32::MAX);
+        envelope.insert(
+            "@odata.nextLink".to_string(),
+            Value::String(odata::build_next_link(
+                &host,
+                &path,
+                raw_query.as_deref(),
+                next_off,
+            )),
+        );
+    }
+    ok_json(Value::Object(envelope))
 }
 
 async fn list_contacts_impl(
@@ -535,41 +670,65 @@ async fn get_contact_impl(state: AppState, account_id: &str, contact: &str) -> R
     }
 }
 
+/// Contact delta. `folder = Some(id)` is the folder-scoped
+/// `/contactFolders/{id}/contacts/delta`; `None` is the mailbox-level
+/// `/contacts/delta`, which bifrost drives for its synthetic default
+/// book (id `contacts`) since the default Contacts folder has no
+/// translated folder id on its side. Real Graph's `/me/contacts`
+/// collection is the default Contacts folder's items, so `None`
+/// resolves to the account's `is_default` folder; an account with no
+/// default folder declared has an empty default book and gets an
+/// empty page ending on a deltaLink, never a 404 (a 404 there fails
+/// the consumer's whole sync stream).
 async fn delta_contacts_impl(
     state: AppState,
     account_id: &str,
-    folder: &str,
+    folder: Option<&str>,
     headers: HeaderMap,
     raw_query: Option<String>,
     me_path: bool,
 ) -> Response {
-    let folder_owned = folder.to_string();
+    let folder_owned = folder.unwrap_or("default").to_string();
     if let Some(o) = super::maybe_override(&state, "delta_contacts", move |s| {
         crate::lua::req_set_str(s, "folder", &folder_owned)
     }) {
         return o;
     }
     let fixture = state.fixture();
-    let folder_id = match resolve_folder(&fixture, folder, account_id) {
-        Some(f) => f.id.clone(),
-        None => {
-            return error(
-                StatusCode::NOT_FOUND,
-                "ResourceNotFound",
-                &format!("contact folder {folder:?} not declared in fixture"),
-            );
-        }
+    // An empty folder id matches no contact, which is exactly the
+    // empty default book.
+    let folder_id = match folder {
+        Some(folder) => match resolve_folder(&fixture, folder, account_id) {
+            Some(f) => f.id.clone(),
+            None => {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    "ResourceNotFound",
+                    &format!("contact folder {folder:?} not declared in fixture"),
+                );
+            }
+        },
+        None => resolve_folder(&fixture, "default", account_id)
+            .map(|f| f.id.clone())
+            .unwrap_or_default(),
     };
     let q = odata::OdataQuery::parse(raw_query.as_deref());
     let host = host_or_default(&headers);
-    let path = if me_path {
-        format!("/v1.0/me/contactFolders/{folder}/contacts/delta")
-    } else {
-        format!("/v1.0/users/{account_id}/contactFolders/{folder}/contacts/delta")
+    let path = match (folder, me_path) {
+        (Some(folder), true) => format!("/v1.0/me/contactFolders/{folder}/contacts/delta"),
+        (Some(folder), false) => {
+            format!("/v1.0/users/{account_id}/contactFolders/{folder}/contacts/delta")
+        }
+        (None, true) => "/v1.0/me/contacts/delta".to_string(),
+        (None, false) => format!("/v1.0/users/{account_id}/contacts/delta"),
     };
-    let context = format!(
-        "https://graph.microsoft.com/v1.0/$metadata#me/contactFolders(\"{folder_id}\")/contacts"
-    );
+    let context = if folder.is_some() {
+        format!(
+            "https://graph.microsoft.com/v1.0/$metadata#me/contactFolders(\"{folder_id}\")/contacts"
+        )
+    } else {
+        "https://graph.microsoft.com/v1.0/$metadata#contacts".to_string()
+    };
 
     if q.deltatoken.as_deref() == Some("latest") {
         let delta_link = odata::build_delta_link(

@@ -1461,7 +1461,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                     .await;
             }
         };
-        let changedsince = match parse_changedsince(modifiers_str) {
+        let (changedsince, vanished) = match parse_changedsince(modifiers_str) {
+            // RFC 7162 3.2.6: VANISHED is only valid once QRESYNC is
+            // enabled (and only alongside CHANGEDSINCE, which the parser
+            // already enforces).
+            Ok((_, true)) if !self.qresync_enabled => {
+                return self
+                    .write_line(&format!(
+                        "{tag} BAD UID FETCH VANISHED requires ENABLE QRESYNC"
+                    ))
+                    .await;
+            }
             Ok(v) => v,
             Err(()) => {
                 return self
@@ -1477,6 +1487,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         // that advances a per-message cache.
         if changedsince.is_some() && !attrs.contains(&FetchAttr::ModSeq) {
             attrs.push(FetchAttr::ModSeq);
+        }
+        // RFC 3501 6.4.8 / RFC 9051 6.4.9: every FETCH response caused by
+        // a UID command MUST carry the UID data item, even when the client
+        // did not list it. bifrost's raw read sends a bare
+        // `UID FETCH <uid> (BODY.PEEK[])` and keys each response on its
+        // UID; a response without one reads as "no answer for that UID",
+        // i.e. an expunged message (`NotFound(Message)`). Prepended so a
+        // client asking for UID explicitly sees no change in item order.
+        if !attrs.contains(&FetchAttr::Uid) {
+            attrs.insert(0, FetchAttr::Uid);
         }
 
         let selected_id = self
@@ -1520,6 +1540,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         // mailbox view (1-based), not the UID. UIDs can have gaps
         // after EXPUNGE / mailboxIds-removal; sequence numbers
         // never do.
+        // RFC 7162 3.2.6: with VANISHED, expunged UIDs in the requested
+        // set are reported as `* VANISHED (EARLIER) <uids>` before the
+        // FETCH responses. The mock keeps no per-expunge modseq, so it
+        // reports every retired slot in the set; RFC 7162 permits a
+        // server to over-report, and the client must tolerate it.
+        if vanished {
+            let gone: Vec<u32> = {
+                let fix = self.fix_read();
+                expunged_uids(&fix, &selected_id, Some(&set))
+            };
+            if !gone.is_empty() {
+                self.write_line(&format!(
+                    "* VANISHED (EARLIER) {}",
+                    format_uid_ranges(&gone)
+                ))
+                .await?;
+            }
+        }
         let snapshot: Vec<(u32, u32, u64, Email)> = {
             let fix = self.fix_read();
             let acct = self.effective_account();
@@ -1611,6 +1649,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                     .await;
             }
         };
+        // RFC 7162 3.1.3: an optional `(UNCHANGEDSINCE <modseq>)` store
+        // modifier sits between the set and the flag operation. bifrost
+        // sends it on every STORE whose target it holds a cached MODSEQ
+        // for (`UID STORE 2 (UNCHANGEDSINCE 100) +FLAGS.SILENT (\Deleted)`),
+        // which is every message its CONDSTORE inventory fetched.
+        let (unchanged_since, after) = match parse_store_modifiers(after) {
+            Ok(p) => p,
+            Err(()) => {
+                return self
+                    .write_line(&format!("{tag} BAD UID STORE bad modifier list"))
+                    .await;
+            }
+        };
         let store_op = match parse_store_op(after) {
             Some(op) => op,
             None => {
@@ -1624,48 +1675,89 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             .selected
             .clone()
             .expect("Selected state requires selected mailbox");
+        let acct = self.effective_account().to_string();
+        // RFC 7162 3.1.3: with UNCHANGEDSINCE (or CONDSTORE enabled) every
+        // FETCH a STORE causes carries the message's new MODSEQ, and a
+        // `.SILENT` store still reports MODSEQ (only FLAGS is suppressed).
+        let report_modseq = unchanged_since.is_some() || self.qresync_enabled;
         // Mutate under a write guard, collect the per-message FETCH
         // lines for emission *after* the guard drops. Every matched
         // message contributes one transition entry under
         // `email_updated` so a JMAP `Email/changes` against the
         // pre-mutation state reflects the writeback.
-        let lines: Vec<String> = {
+        //
+        // UIDs and sequence numbers come from the mailbox's UID history
+        // (the same source `UID FETCH` / `UID SEARCH` use), never from
+        // the email's position in the fixture: positions diverge from
+        // UIDs as soon as a slot is retired or a message arrives.
+        let (lines, modified): (Vec<String>, Vec<u32>) = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
-            let mut emitted: Vec<String> = Vec::new();
+            let targets: Vec<(u32, u32, String, u64)> = mailbox_messages(&fix, &acct, &selected_id)
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (uid, _))| set.matches(*uid))
+                .map(|(i, (uid, email))| {
+                    let seq = u32::try_from(i + 1).expect("seq fits in u32");
+                    let modseq = fix.email_modseq(&acct, &email.id);
+                    (seq, uid, email.id.clone(), modseq)
+                })
+                .collect();
+            let mut modified: Vec<u32> = Vec::new();
+            let mut applied: Vec<(u32, u32, String)> = Vec::new();
             let _ = fix.mutate(|f| {
                 let mut diff = crate::fixture::MutationDiff::default();
-                let mailbox_indices: Vec<usize> = f
-                    .emails
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.mailbox_ids.iter().any(|id| id == &selected_id))
-                    .map(|(i, _)| i)
-                    .collect();
-                for (slot, idx) in mailbox_indices.iter().copied().enumerate() {
-                    let uid = u32::try_from(slot + 1).expect("mailbox seq fits in u32");
-                    if !set.matches(uid) {
+                for (seq, uid, id, modseq) in &targets {
+                    // RFC 7162 3.1.3: a message whose MODSEQ is above the
+                    // client's UNCHANGEDSINCE is left untouched and named
+                    // in the tagged `[MODIFIED ...]` code.
+                    if let Some(since) = unchanged_since
+                        && *modseq > since
+                    {
+                        modified.push(*uid);
                         continue;
                     }
-                    let email = &mut f.emails[idx];
-                    let changed = store_op.apply_in_place(email);
-                    if changed {
+                    let Some(email) = f.emails.iter_mut().find(|e| &e.id == id) else {
+                        continue;
+                    };
+                    if store_op.apply_in_place(email) {
                         diff.email_updated.push(email.id.clone());
                     }
-                    if !store_op.silent {
-                        let flags = flags_for(email);
-                        emitted.push(format!("* {uid} FETCH (UID {uid} FLAGS ({flags}))\r\n"));
-                    }
+                    applied.push((*seq, *uid, id.clone()));
                 }
                 diff
             });
-            emitted
+            let mut emitted = Vec::new();
+            for (seq, uid, id) in applied {
+                let Some(email) = fix.emails.iter().find(|e| e.id == id) else {
+                    continue;
+                };
+                let mut items = vec![format!("UID {uid}")];
+                if !store_op.silent {
+                    items.push(format!("FLAGS ({})", flags_for(email)));
+                }
+                if report_modseq {
+                    items.push(format!("MODSEQ ({})", fix.email_modseq(&acct, &id)));
+                }
+                if items.len() > 1 {
+                    emitted.push(format!("* {seq} FETCH ({})\r\n", items.join(" ")));
+                }
+            }
+            (emitted, modified)
         };
 
         for line in lines {
             self.write_response(&line).await?;
         }
-        self.write_line(&format!("{tag} OK UID STORE completed"))
+        if modified.is_empty() {
+            self.write_line(&format!("{tag} OK UID STORE completed"))
+                .await
+        } else {
+            self.write_line(&format!(
+                "{tag} OK [MODIFIED {}] conditional STORE failed",
+                format_uid_ranges(&modified)
+            ))
             .await
+        }
     }
 
     /// `UID COPY <set> <mailbox>` - per RFC 3501 §6.4.8. Adds the
@@ -1980,9 +2072,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             .selected
             .clone()
             .expect("Selected state requires selected mailbox");
-        let expunged_seqs: Vec<u32> = {
+        let expunged_seqs: Vec<(u32, u32)> = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
-            let mut seqs: Vec<u32> = Vec::new();
+            let mut seqs: Vec<(u32, u32)> = Vec::new();
             let _ = fix.mutate(|f| {
                 let mut diff = crate::fixture::MutationDiff::default();
                 // Walk uid_history for the source mailbox; emit
@@ -2008,7 +2100,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                         (seq, uid, id)
                     })
                     .collect();
-                let mut victims: Vec<(u32, String)> = live
+                let mut victims: Vec<(u32, u32, String)> = live
                     .iter()
                     .filter(|(_seq, uid, id)| {
                         if !set.matches(*uid) {
@@ -2019,11 +2111,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                             .find(|e| &e.id == id)
                             .is_some_and(|e| e.keywords.iter().any(|k| k == "$deleted"))
                     })
-                    .map(|(seq, _, id)| (*seq, id.clone()))
+                    .cloned()
                     .collect();
-                victims.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
-                seqs = victims.iter().map(|(seq, _)| *seq).collect();
-                for (_seq, id) in &victims {
+                victims.sort_by_key(|(seq, _, _)| std::cmp::Reverse(*seq));
+                seqs = victims.iter().map(|(seq, uid, _)| (*seq, *uid)).collect();
+                for (_seq, _uid, id) in &victims {
                     let Some(idx) = f.emails.iter().position(|e| &e.id == id) else {
                         continue;
                     };
@@ -2043,8 +2135,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             seqs
         };
 
-        for seq in expunged_seqs {
-            self.write_line(&format!("* {seq} EXPUNGE")).await?;
+        if self.qresync_enabled {
+            // RFC 7162 3.2.10: once QRESYNC is enabled the server MUST
+            // report expunges as `* VANISHED <uids>`, never `* n EXPUNGE`.
+            let mut uids: Vec<u32> = expunged_seqs.iter().map(|(_, uid)| *uid).collect();
+            uids.sort_unstable();
+            if !uids.is_empty() {
+                self.write_line(&format!("* VANISHED {}", format_uid_ranges(&uids)))
+                    .await?;
+            }
+        } else {
+            for (seq, _uid) in expunged_seqs {
+                self.write_line(&format!("* {seq} EXPUNGE")).await?;
+            }
         }
         self.write_line(&format!("{tag} OK UID EXPUNGE completed"))
             .await
@@ -2805,6 +2908,27 @@ fn imap_flag_to_keyword(token: &str) -> String {
     }
 }
 
+/// Split an optional RFC 7162 store-modifier list (`(UNCHANGEDSINCE n)`)
+/// off the front of a `UID STORE` tail. Returns the modseq (if any) and
+/// the remaining flag-operation text. `Err` for a parenthesised list
+/// holding anything other than exactly one `UNCHANGEDSINCE <valzer>`.
+fn parse_store_modifiers(s: &str) -> Result<(Option<u64>, &str), ()> {
+    let s = s.trim_start();
+    let Some(rest) = s.strip_prefix('(') else {
+        return Ok((None, s));
+    };
+    let (inner, after) = rest.split_once(')').ok_or(())?;
+    let mut parts = inner.split_whitespace();
+    let (Some(name), Some(value), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(());
+    };
+    if !name.eq_ignore_ascii_case("UNCHANGEDSINCE") {
+        return Err(());
+    }
+    let value: u64 = value.parse().map_err(|_| ())?;
+    Ok((Some(value), after.trim_start()))
+}
+
 fn parse_store_op(s: &str) -> Option<StoreOp> {
     let s = s.trim();
     let (op_token, rest) = s.split_once(' ')?;
@@ -2983,13 +3107,15 @@ fn parse_part_section(token: &str) -> Option<FetchAttr> {
     }
 }
 
-/// Returns `Ok(Some(modseq))` if the modifiers contained
-/// `CHANGEDSINCE n`, `Ok(None)` if no modifiers were present, or
-/// `Err(())` on parse failure.
-fn parse_changedsince(modifiers: &str) -> Result<Option<u64>, ()> {
+/// Returns `Ok((Some(modseq), vanished))` if the modifiers contained
+/// `CHANGEDSINCE n` (optionally followed by the RFC 7162 3.2.6
+/// `VANISHED` modifier, which bifrost's QRESYNC delta sends as
+/// `(CHANGEDSINCE n VANISHED)`), `Ok((None, false))` if no modifiers
+/// were present, or `Err(())` on parse failure.
+fn parse_changedsince(modifiers: &str) -> Result<(Option<u64>, bool), ()> {
     let m = modifiers.trim();
     if m.is_empty() {
-        return Ok(None);
+        return Ok((None, false));
     }
     let inner = m
         .strip_prefix('(')
@@ -3001,10 +3127,15 @@ fn parse_changedsince(modifiers: &str) -> Result<Option<u64>, ()> {
         return Err(());
     }
     let val: u64 = it.next().ok_or(())?.parse().map_err(|_| ())?;
+    let vanished = match it.next() {
+        None => false,
+        Some(v) if v.eq_ignore_ascii_case("VANISHED") => true,
+        Some(_) => return Err(()),
+    };
     if it.next().is_some() {
         return Err(());
     }
-    Ok(Some(val))
+    Ok((Some(val), vanished))
 }
 
 /// Parsed `SELECT`/`EXAMINE` arguments: the mailbox name plus the

@@ -1506,8 +1506,62 @@ async fn full_initial_sync_dispatch_in_a_single_request() {
     for (i, expected) in ["0", "1", "2", "3"].iter().enumerate() {
         assert_eq!(mr[i][2], *expected);
     }
-    assert_eq!(v["sessionState"], "fixture-state");
+    // `sessionState` is the session token, not the mail data state.
+    assert_ne!(v["sessionState"], "fixture-state");
+    assert!(v["sessionState"].as_str().unwrap().starts_with("sess-"));
     assert_eq!(mr[3][1]["state"], "fixture-state");
+}
+
+/// RFC 8620 §2 / §3.4: `sessionState` identifies the Session object.
+/// It must equal the session resource's `state` (bifrost compares the
+/// two by exact string equality and reopens the account on mismatch)
+/// and must NOT move when mail data does.
+#[tokio::test]
+async fn session_state_matches_session_resource_and_survives_email_set() {
+    let app = router();
+    let session = |app: axum::Router| async move {
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/jmap/session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        body_json(resp).await["state"].as_str().unwrap().to_string()
+    };
+    let before = session(app.clone()).await;
+
+    let v = post_jmap_to(
+        app.clone(),
+        json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [["Email/set", {
+                "accountId": "account-1",
+                "update": {"email-001": {"keywords/$flagged": true}},
+            }, "0"]],
+        }),
+    )
+    .await;
+    let set = &v["methodResponses"][0];
+    assert_eq!(set[0], "Email/set", "{v:?}");
+    assert!(set[1]["updated"].get("email-001").is_some(), "{v:?}");
+    assert_ne!(
+        set[1]["oldState"], set[1]["newState"],
+        "data state advanced: {v:?}"
+    );
+    assert_eq!(
+        v["sessionState"],
+        json!(before),
+        "sessionState did not move"
+    );
+    assert_eq!(
+        session(app).await,
+        before,
+        "session resource state did not move"
+    );
 }
 
 #[tokio::test]

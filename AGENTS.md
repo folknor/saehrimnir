@@ -132,8 +132,12 @@ there.
   via `split_diff_by_account`), so account B's churn never moves
   account A's token nor evicts A's `sinceState` boundary. Every
   reporting site reads `Fixture::state_for(accountId)`
-  (`primary_state()` for the session-/process-wide sites: JMAP
-  `sessionState`, `/test/snapshot-state`, `/test/fixture/step`).
+  (`primary_state()` for the process-wide admin sites
+  `/test/snapshot-state` and `/test/fixture/step`). JMAP
+  `sessionState` and the session resource's `state` are NOT data
+  state: both read `routes::session_state`, a hash of the session
+  document that moves only when the session would (RFC 8620 §3.4);
+  bifrost reopens the account on any mismatch.
   `Email/changes` / `Mailbox/changes` walk the requesting account's
   log via `email_delta_since_account` / `mailbox_delta_since_account`;
   since the log already holds only that account's ids, no post-walk

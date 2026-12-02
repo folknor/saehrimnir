@@ -199,12 +199,52 @@ async fn session(
     // accountId.
     let caller_id =
         crate::oauth::account_from_bearer(&fixture, &state.shared.token_store, &headers);
+    let mut doc = session_document(&fixture, &caller_id, state.base_url.as_str());
+    doc.insert("state".to_string(), Value::String(session_state(&fixture)));
+    Ok(Json(Value::Object(doc)))
+}
+
+/// RFC 8620 session state token: identifies the Session OBJECT, so it
+/// moves only when the session resource would (accounts, capabilities,
+/// urls), never on mail / calendar / contacts data churn. The session
+/// resource's `state` and every `/jmap/api` response's `sessionState`
+/// read it here (the WebSocket channel carries only `StateChange` push
+/// frames, which have no `sessionState`), and the client compares them by exact
+/// string equality: any drift makes bifrost reopen the account
+/// (`SyncState(CapabilityChanged)`).
+///
+/// Derived as FNV-1a 64 over the canonical session document - projected
+/// for the fixture primary, with an empty base URL - serialized through
+/// the BTreeMap-backed `serde_json::Map`, so it is byte-stable for a
+/// given fixture and changes exactly when the fixture-derived session
+/// content does (an account added, a calendar / contacts capability
+/// flipping). The caller-dependent fields (`primaryAccounts`,
+/// `username`) and the listener base URL are fixed by that projection,
+/// so every bearer on one process sees one token; the base URL is
+/// constant for the process lifetime anyway.
+pub fn session_state(fixture: &crate::fixture::Fixture) -> String {
+    let doc = session_document(fixture, &fixture.primary_account().id, "");
+    let bytes = serde_json::to_vec(&Value::Object(doc)).expect("session document serializes");
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("sess-{hash:016x}")
+}
+
+/// The session resource minus its `state` (which `session_state`
+/// derives from this document).
+fn session_document(
+    fixture: &crate::fixture::Fixture,
+    caller_id: &str,
+    base: &str,
+) -> serde_json::Map<String, Value> {
     let caller_account = fixture
-        .account(&caller_id)
+        .account(caller_id)
         .unwrap_or_else(|| fixture.primary_account());
     let primary_id = caller_account.id.clone();
     let primary_name = caller_account.name.clone();
-    let base = state.base_url.as_str();
 
     // Stage 2 of the multi-account refactor: enumerate every
     // declared account, deriving per-account capabilities from
@@ -395,7 +435,7 @@ async fn session(
         top_caps.insert("urn:ietf:params:jmap:contacts".to_string(), json!({}));
     }
 
-    Ok(Json(json!({
+    let Value::Object(doc) = json!({
         "capabilities": Value::Object(top_caps),
         "accounts": accounts,
         "primaryAccounts": primary,
@@ -404,8 +444,10 @@ async fn session(
         "downloadUrl": format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?accept={{type}}"),
         "uploadUrl": format!("{base}/jmap/upload/{{accountId}}"),
         "eventSourceUrl": format!("{base}/jmap/eventsource/?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"),
-        "state": fixture.primary_state()
-    })))
+    }) else {
+        unreachable!("json! object literal is an object")
+    };
+    doc
 }
 
 /// JMAP method-call endpoint. Always 200; per-call errors land in the

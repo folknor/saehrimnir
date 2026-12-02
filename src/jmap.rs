@@ -67,11 +67,11 @@ pub fn handle(
             responses.push((implicit_name, implicit_args, call_id.clone()));
         }
     }
-    let session_state = fixture
-        .read()
-        .expect("fixture lock poisoned")
-        .primary_state()
-        .to_string();
+    // Session state, NOT data state: RFC 8620 §3.4 ties `sessionState`
+    // to the Session object, and bifrost reopens the account on any
+    // mismatch with the session resource's `state`.
+    let session_state =
+        crate::routes::session_state(&fixture.read().expect("fixture lock poisoned"));
     JmapResponse {
         method_responses: responses,
         session_state,
@@ -2843,11 +2843,53 @@ mod tests {
             created_ids: None,
         };
         let resp = handle(&f, None, req);
-        assert_eq!(resp.session_state, "s1");
+        assert_eq!(
+            resp.session_state,
+            crate::routes::session_state(&f.read().unwrap())
+        );
+        assert_ne!(
+            resp.session_state, "s1",
+            "session state is not the data state"
+        );
         assert_eq!(resp.method_responses.len(), 1);
         let (name, _args, call_id) = &resp.method_responses[0];
         assert_eq!(name, "Mailbox/get");
         assert_eq!(call_id, "c0");
+    }
+
+    /// RFC 8620 §3.4: `sessionState` names the Session object, so a data
+    /// mutation must not move it. bifrost reopens the account on any
+    /// change, so a drifting value fails every sync at start.
+    #[test]
+    fn session_state_survives_email_set() {
+        let f = crate::shared::handle(fix());
+        let before_data = f.read().unwrap().primary_state().to_string();
+        let before = crate::routes::session_state(&f.read().unwrap());
+        let req = JmapRequest {
+            using: vec!["urn:ietf:params:jmap:mail".into()],
+            method_calls: vec![(
+                "Email/set".into(),
+                json!({"accountId": "acct", "update": {"e1": {"keywords/$flagged": true}}}),
+                "c0".into(),
+            )],
+            created_ids: None,
+        };
+        let resp = handle(&f, None, req);
+        assert_eq!(resp.method_responses[0].0, "Email/set");
+        assert!(
+            resp.method_responses[0].1["updated"]
+                .as_object()
+                .is_some_and(|u| u.contains_key("e1")),
+            "update applied: {:?}",
+            resp.method_responses[0].1
+        );
+        assert_ne!(
+            f.read().unwrap().primary_state(),
+            before_data,
+            "data state advanced"
+        );
+        assert_eq!(resp.session_state, before, "session state did not");
+        assert_eq!(crate::routes::session_state(&f.read().unwrap()), before);
     }
 
     #[test]

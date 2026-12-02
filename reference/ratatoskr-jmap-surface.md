@@ -634,6 +634,19 @@ Things that WILL break calendar sync if wrong:
   args, callId], ...]}`).
 - Response is `{"methodResponses": [[name, result, callId], ...],
   "sessionState": "<string>"}`.
+- `sessionState` (every API response) and the session resource's
+  `state` are the SAME token, `routes::session_state`: FNV-1a 64 over
+  the canonical session document (projected for the fixture primary,
+  base URL blanked), spelled `sess-<16 hex>`. Per RFC 8620 §2 / §3.4 it
+  names the Session object, so it moves only when the session content
+  does (an account added, a calendar / contacts capability flipping),
+  never on a mail / calendar / contacts mutation. It is NOT the
+  per-account data state (`{seed}.{N}`). bifrost compares the response
+  value to the session's `state` by exact string equality and reopens
+  the account on any difference (surfacing as
+  `SyncState(CapabilityChanged)`), so reporting the data state here
+  breaks every sync at start. The WebSocket push channel carries only
+  `StateChange` frames, which have no `sessionState`.
 - bifrost's reqwest layer handles 401/redirects/retries - v0
   always returns 200 on the API endpoint.
 - The session URL accepts `GET` and returns `application/json`.
