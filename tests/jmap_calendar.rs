@@ -112,8 +112,8 @@ async fn calendar_event_query_filters_by_calendar_and_range() {
             "accountId": "account-1",
             "filter": { "operator": "AND", "conditions": [
                 { "inCalendar": "cal-work" },
-                { "after": "2026-01-01T00:00:00Z" },
-                { "before": "2026-01-31T00:00:00Z" },
+                { "after": "2026-01-01T00:00:00" },
+                { "before": "2026-01-31T00:00:00" },
             ] },
             "calculateTotal": true,
         }),
@@ -121,6 +121,46 @@ async fn calendar_event_query_filters_by_calendar_and_range() {
     .await;
     assert_eq!(resp[1]["ids"], json!(["ev-001"]));
     assert_eq!(resp[1]["total"], 1);
+
+    // The bounds are LocalDateTime only: a UTCDate or a unix integer is
+    // the wrong type and is refused, not read as UTC.
+    for bad in [json!("2026-01-01T00:00:00Z"), json!(0)] {
+        let resp = jmap_call(
+            &r,
+            "CalendarEvent/query",
+            json!({ "accountId": "account-1", "filter": { "after": bad } }),
+        )
+        .await;
+        assert_eq!(resp[0], "error", "{bad}");
+        assert_eq!(resp[1]["type"], "invalidArguments", "{bad}");
+    }
+
+    // The bounds are read in the query's `timeZone`. ev-001 runs
+    // 09:00-09:15Z on 2026-01-15; 23:00-23:10 that day in
+    // Pacific/Kiritimati (UTC+14) is 09:00-09:10Z, so it matches there
+    // and not when the same digits are read as UTC.
+    let window = json!({ "after": "2026-01-15T23:00:00", "before": "2026-01-15T23:10:00" });
+    let resp = jmap_call(
+        &r,
+        "CalendarEvent/query",
+        json!({ "accountId": "account-1", "timeZone": "Pacific/Kiritimati", "filter": window }),
+    )
+    .await;
+    assert_eq!(resp[1]["ids"], json!(["ev-001"]));
+    let resp = jmap_call(
+        &r,
+        "CalendarEvent/query",
+        json!({ "accountId": "account-1", "filter": window }),
+    )
+    .await;
+    assert_eq!(resp[1]["ids"], json!([]));
+    let resp = jmap_call(
+        &r,
+        "CalendarEvent/query",
+        json!({ "accountId": "account-1", "timeZone": "Mars/Olympus" }),
+    )
+    .await;
+    assert_eq!(resp[1]["type"], "invalidArguments");
 
     // text matches the subject of the February event.
     let resp = jmap_call(
@@ -931,4 +971,40 @@ async fn jmap_calendar_event_set_update_clears_recurrence() {
         event.get("recurrenceRules").is_none(),
         "expected recurrenceRules cleared: {event}"
     );
+}
+
+/// A fixture event with a `time_zone` stores its wall-clock digits as
+/// if UTC. `ev-tzid` is 09:00-09:30 Europe/Oslo on 2026-06-02 (UTC+2),
+/// i.e. 07:00-07:30Z, and the range filter must compare THAT against a
+/// UTC query, not the stored 09:00Z digits.
+#[tokio::test]
+async fn calendar_event_query_compares_a_zoned_event_by_its_real_instants() {
+    let fix = fixture::load(Path::new("fixtures/calendar-pull-small.toml")).unwrap();
+    let r = routes::router(routes::AppState::for_test(shared::handle(fix)));
+    let query = |after: &str, before: &str| {
+        json!({
+            "accountId": "account-1",
+            "filter": { "inCalendar": "cal-work", "after": after, "before": before },
+        })
+    };
+    let has_tzid = |resp: &Value| {
+        resp[1]["ids"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("ev-tzid"))
+    };
+    let resp = jmap_call(
+        &r,
+        "CalendarEvent/query",
+        query("2026-06-02T06:50:00", "2026-06-02T07:10:00"),
+    )
+    .await;
+    assert!(has_tzid(&resp), "{resp}");
+    let resp = jmap_call(
+        &r,
+        "CalendarEvent/query",
+        query("2026-06-02T08:50:00", "2026-06-02T09:10:00"),
+    )
+    .await;
+    assert!(!has_tzid(&resp), "{resp}");
 }

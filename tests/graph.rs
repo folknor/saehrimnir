@@ -760,6 +760,19 @@ async fn list_messages_with_filter_after_drops_older_messages() {
         .map(|m| m["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, vec!["email-002"]);
+
+    // Offsetless is UTC; a malformed value is a 400, not a dropped filter.
+    let (status, v) = get_json(
+        "/v1.0/me/mailFolders/inbox/messages?$filter=receivedDateTime%20ge%202026-01-15T10:30:00",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["value"].as_array().unwrap().len(), 1);
+    let (status, _) = get_json(
+        "/v1.0/me/mailFolders/inbox/messages?$filter=receivedDateTime%20ge%202026-01-15T10:30Z",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -1513,6 +1526,115 @@ async fn graph_calendar_view_delta_does_not_leak_tombstones_across_calendars() {
 /// next `calendarView/delta` cycle. Proves the mutation surface
 /// actually persists into the change log and round-trips through
 /// the Graph delta endpoint - closes the M6.10 audit gap on item 3.
+#[tokio::test]
+async fn graph_event_write_reads_offsetless_date_time_in_its_time_zone() {
+    // Real Graph sends `dateTime` offsetless (often with a seven-digit
+    // fraction) beside a separate `timeZone`, a Windows or IANA id.
+    let app = calendar_router();
+    let create = |start: &str, end: &str, tz: &str| {
+        serde_json::json!({
+            "subject": "Zoned",
+            "start": { "dateTime": start, "timeZone": tz },
+            "end":   { "dateTime": end, "timeZone": tz },
+        })
+    };
+    for (start, end, tz, want_start, want_end) in [
+        (
+            "2026-04-01T09:00:00.0000000",
+            "2026-04-01T10:00:00.0000000",
+            "UTC",
+            "2026-04-01T09:00:00Z",
+            "2026-04-01T10:00:00Z",
+        ),
+        // Oslo is UTC+2 in April (DST).
+        (
+            "2026-04-01T09:00:00",
+            "2026-04-01T10:00:00",
+            "W. Europe Standard Time",
+            "2026-04-01T07:00:00Z",
+            "2026-04-01T08:00:00Z",
+        ),
+        (
+            "2026-04-01T09:00:00",
+            "2026-04-01T10:00:00",
+            "Europe/Oslo",
+            "2026-04-01T07:00:00Z",
+            "2026-04-01T08:00:00Z",
+        ),
+        // An explicit offset on dateTime wins over timeZone.
+        (
+            "2026-04-01T09:00:00+01:00",
+            "2026-04-01T10:00:00+01:00",
+            "Europe/Oslo",
+            "2026-04-01T08:00:00Z",
+            "2026-04-01T09:00:00Z",
+        ),
+    ] {
+        let (status, v) = json_request(
+            app.clone(),
+            "POST",
+            "/v1.0/me/calendars/cal-work/events",
+            Some(create(start, end, tz)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{tz} {start}: {v}");
+        assert_eq!(v["start"]["dateTime"], want_start, "{tz} {start}");
+        assert_eq!(v["end"]["dateTime"], want_end, "{tz} {start}");
+    }
+
+    // A zone neither vocabulary knows, and the jiff-superset shapes a
+    // strict parser refuses, are 400 rather than a UTC guess.
+    for (start, tz) in [
+        ("2026-04-01T09:00:00", "Mars Standard Time"),
+        ("2026-04-01 09:00:00", "UTC"),
+        ("2026-04-01T09:00", "UTC"),
+    ] {
+        let (status, _) = json_request(
+            app.clone(),
+            "POST",
+            "/v1.0/me/calendars/cal-work/events",
+            Some(create(start, "2026-04-01T10:00:00", tz)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{tz} {start}");
+    }
+    // A present non-string zone is refused even beside an offset.
+    let (status, _) = json_request(
+        app.clone(),
+        "POST",
+        "/v1.0/me/calendars/cal-work/events",
+        Some(serde_json::json!({
+            "start": { "dateTime": "2026-04-01T09:00:00Z", "timeZone": null },
+            "end":   { "dateTime": "2026-04-01T10:00:00Z", "timeZone": "UTC" },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // PATCH takes the same shape.
+    let (status, v) = json_request(
+        app.clone(),
+        "PATCH",
+        "/v1.0/me/events/ev-001",
+        Some(serde_json::json!({
+            "start": { "dateTime": "2026-01-15T10:00:00", "timeZone": "W. Europe Standard Time" },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["start"]["dateTime"], "2026-01-15T09:00:00Z");
+}
+
+#[tokio::test]
+async fn graph_calendar_view_refuses_a_malformed_bound() {
+    let (status, _) = get_json_with(
+        calendar_router(),
+        "/v1.0/me/calendars/cal-work/calendarView?startDateTime=2026-01-01%2000:00:00&endDateTime=2026-02-01T00:00:00",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn graph_calendar_mutations_round_trip_through_delta() {
     // Pin one router so every request hits the same fixture handle.

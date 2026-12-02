@@ -2,11 +2,15 @@
 //!
 //! Every timestamp in the fixture and on every wire is UTC, so the
 //! conversions between `jiff::Timestamp` (an instant) and
-//! `jiff::civil::DateTime` (a wall-clock reading) all go through the
-//! fixed UTC offset. Going through `tz::Offset::UTC` rather than a
-//! named `TimeZone` keeps the conversion independent of a tzdb being
-//! present, which matters because the mock has to behave identically
-//! on hosts that ship no zoneinfo.
+//! `jiff::civil::DateTime` (a wall-clock reading) go through the fixed
+//! UTC offset. Where a client names a zone ([`resolve_zone`]), the
+//! rules come from the tzdb compiled into the binary, never the
+//! host's zoneinfo, so the mock behaves identically on hosts that ship
+//! none.
+//!
+//! Every timestamp the mock READS - authored or client-sent - is
+//! lexed once by [`parse_parts`]; the per-protocol rules on top decide
+//! what the pieces mean.
 
 use jiff::Timestamp;
 use jiff::civil;
@@ -54,28 +58,68 @@ pub fn serialize_wall_clock<S: serde::Serializer>(ts: &Timestamp, s: S) -> Resul
     s.collect_str(&format_args!("{ts:.9}"))
 }
 
-/// Parse an AUTHORED timestamp (fixture file, change script, Lua
-/// builder argument) as strict RFC 3339 `date-time` and drop any
-/// fraction, so every authored instant is a whole second.
+/// What follows the clock in an RFC 3339-shaped date-time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suffix {
+    /// `Z` (or `z`; see [`Parts::canonical_case`]).
+    Z,
+    /// A numeric `+HH:MM` / `-HH:MM` offset.
+    Offset(Offset),
+    /// Nothing: a wall-clock reading with no zone of its own.
+    None,
+}
+
+/// The lexical pieces of one strict `YYYY-MM-DDTHH:MM:SS[.f][suffix]`
+/// date-time, before any protocol gives it a zone meaning.
 ///
-/// jiff's own parser is a superset of RFC 3339 (space separator,
-/// missing seconds or minutes, comma fraction, ISO basic forms,
-/// RFC 9557 annotations), and has no strict mode, so the shape is
-/// checked here by hand first: `YYYY-MM-DD`, `T`/`t`, `HH:MM:SS`, an
-/// optional `.` plus one or more digits (any count; RFC 3339 sets no
-/// limit, jiff stops at nine, and the digits are discarded anyway),
-/// then `Z`/`z` or `+HH:MM`/`-HH:MM`. A leap second (`SS = 60`) is
-/// refused: jiff would silently fold it onto `:59`, changing the
-/// instant. jiff then range-checks the fields.
-///
-/// Protocol WRITE paths (Graph / gcal / JMAP / CalDAV client input)
-/// do not go through this: they parse client bytes, not authored
-/// fixture text, and keep jiff's acceptance.
-pub fn parse_authored(s: &str) -> Result<Timestamp, String> {
+/// This is the ONE syntax check every timestamp the mock reads goes
+/// through, authored or client-sent. jiff's own parser is a superset
+/// of RFC 3339 (space separator, missing seconds or minutes, comma
+/// fraction, ISO basic forms, RFC 9557 annotations) with no strict
+/// mode, so the shape is checked here by hand and jiff only
+/// range-checks the fields. What the pieces MEAN - whether a suffix is
+/// required, which suffix, what zone a bare reading is in, whether the
+/// fraction is kept - is each caller's protocol rule, deliberately not
+/// decided here: a filter bound must keep its fraction where a stored
+/// authored instant drops it, and a Graph write resolves a bare
+/// reading through its `timeZone` where a JMAP query reads it in the
+/// query's zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Parts {
+    /// The clock reading, fraction included (first nine digits).
+    pub civil: civil::DateTime,
+    pub suffix: Suffix,
+    /// How many fraction digits the text carried (0 = none). Can
+    /// exceed nine; [`Parts::civil`] then holds only the first nine.
+    pub fraction_digits: usize,
+    /// The fraction is absent or ends in a non-zero digit - the
+    /// normalised form RFC 8620 1.4 and RFC 8984 1.4.4 require.
+    pub fraction_normalized: bool,
+    /// The `T` separator and any `Z` are upper case.
+    pub canonical_case: bool,
+}
+
+impl Parts {
+    /// The instant, when the text carried its own offset.
+    pub fn instant(&self) -> Option<Timestamp> {
+        let off = match self.suffix {
+            Suffix::Z => Offset::UTC,
+            Suffix::Offset(o) => o,
+            Suffix::None => return None,
+        };
+        off.to_timestamp(self.civil).ok()
+    }
+}
+
+/// Split `s` into [`Parts`], or say why it is not a strict
+/// `YYYY-MM-DDTHH:MM:SS[.digits][Z|+HH:MM|-HH:MM]`. A leap second
+/// (`SS = 60`) is refused: jiff would fold it onto `:59`, changing the
+/// instant.
+pub fn parse_parts(s: &str) -> Result<Parts, String> {
     let b = s.as_bytes();
     let digits =
         |r: std::ops::Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
-    let shape_ok = b.len() >= 20
+    let shape_ok = b.len() >= 19
         && digits(0..4)
         && b[4] == b'-'
         && digits(5..7)
@@ -88,35 +132,173 @@ pub fn parse_authored(s: &str) -> Result<Timestamp, String> {
         && b[16] == b':'
         && digits(17..19);
     if !shape_ok {
-        return Err("not an RFC 3339 date-time (YYYY-MM-DDTHH:MM:SS plus offset)".into());
+        return Err("not an RFC 3339 date-time (YYYY-MM-DDTHH:MM:SS)".into());
     }
     if &b[17..19] == b"60" {
         return Err("leap second (:60) is not supported".into());
     }
     let mut i = 19;
+    let mut fraction_digits = 0;
+    let mut nanos: i32 = 0;
     if b.get(i) == Some(&b'.') {
         let start = i + 1;
         i = start;
         while b.get(i).is_some_and(u8::is_ascii_digit) {
             i += 1;
         }
-        if i == start {
+        fraction_digits = i - start;
+        if fraction_digits == 0 {
             return Err("fraction separator '.' with no digits".into());
         }
+        for k in 0..9 {
+            let d = if k < fraction_digits {
+                i32::from(b[start + k] - b'0')
+            } else {
+                0
+            };
+            nanos = nanos * 10 + d;
+        }
     }
-    let offset = &s[i..];
-    let ob = offset.as_bytes();
-    let offset_ok = matches!(offset, "Z" | "z")
-        || (ob.len() == 6
-            && matches!(ob[0], b'+' | b'-')
-            && ob[1..3].iter().all(u8::is_ascii_digit)
-            && ob[3] == b':'
-            && ob[4..6].iter().all(u8::is_ascii_digit));
-    if !offset_ok {
-        return Err("offset must be Z or +HH:MM / -HH:MM".into());
+    let fraction_normalized = fraction_digits == 0 || b[i - 1] != b'0';
+    let rest = &s[i..];
+    let rb = rest.as_bytes();
+    let suffix = match rest {
+        "" => Suffix::None,
+        "Z" | "z" => Suffix::Z,
+        _ if rb.len() == 6
+            && matches!(rb[0], b'+' | b'-')
+            && rb[1..3].iter().all(u8::is_ascii_digit)
+            && rb[3] == b':'
+            && rb[4..6].iter().all(u8::is_ascii_digit) =>
+        {
+            let h = i32::from((rb[1] - b'0') * 10 + (rb[2] - b'0'));
+            let m = i32::from((rb[4] - b'0') * 10 + (rb[5] - b'0'));
+            if h > 23 || m > 59 {
+                return Err("offset out of range".into());
+            }
+            let secs = (h * 3600 + m * 60) * if rb[0] == b'-' { -1 } else { 1 };
+            Suffix::Offset(Offset::from_seconds(secs).map_err(|e| e.to_string())?)
+        }
+        _ => return Err("suffix must be Z, +HH:MM / -HH:MM, or nothing".into()),
+    };
+    let base: civil::DateTime = s[..19]
+        .replace('t', "T")
+        .parse()
+        .map_err(|e: jiff::Error| e.to_string())?;
+    let civil = base
+        .with()
+        .subsec_nanosecond(nanos)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(Parts {
+        civil,
+        suffix,
+        fraction_digits,
+        fraction_normalized,
+        canonical_case: b[10] == b'T' && rest != "z",
+    })
+}
+
+/// Parse an AUTHORED timestamp (fixture file, change script, Lua
+/// builder argument, admin control-plane text) as strict RFC 3339
+/// `date-time` and drop any fraction, so every authored instant is a
+/// whole second. Any fraction digit count is accepted (RFC 3339 sets
+/// no limit; the digits are discarded anyway); an offset is required.
+pub fn parse_authored(s: &str) -> Result<Timestamp, String> {
+    let p = parse_parts(s)?;
+    let ts = p
+        .instant()
+        .ok_or_else(|| "offset must be Z or +HH:MM / -HH:MM".to_string())?;
+    Timestamp::from_second(ts.as_second()).map_err(|e| e.to_string())
+}
+
+/// [`parse_parts`] for CLIENT wire input: at most nine fraction digits
+/// (the most an instant here can hold; a longer fraction would be
+/// silently cut, so it is refused instead). The fraction is KEPT -
+/// unlike [`parse_authored`] - because a client bound must compare at
+/// the precision it was sent, and a client write is stored as sent.
+pub fn parse_wire_parts(s: &str) -> Result<Parts, String> {
+    let p = parse_parts(s)?;
+    if p.fraction_digits > 9 {
+        return Err("more than nine fraction digits".into());
     }
-    let whole = format!("{}{offset}", &s[..19]);
-    whole.parse::<Timestamp>().map_err(|e| e.to_string())
+    Ok(p)
+}
+
+/// A client RFC 3339 instant that must carry its own offset (`Z` or
+/// numeric), fraction kept.
+pub fn parse_wire_instant(s: &str) -> Result<Timestamp, String> {
+    parse_wire_parts(s)?
+        .instant()
+        .ok_or_else(|| "date-time must carry an offset (Z or +HH:MM)".into())
+}
+
+/// RFC 8620 1.4 `UTCDate`: a [`parse_wire_parts`] date-time whose
+/// `T` and `Z` are upper case, whose offset is exactly `Z` (`+00:00`
+/// names the same instant but is not a `UTCDate`), and whose fraction,
+/// if any, is non-zero and has no trailing zero.
+pub fn parse_utc_date(s: &str) -> Result<Timestamp, String> {
+    let p = parse_wire_parts(s)?;
+    if p.suffix != Suffix::Z || !p.canonical_case {
+        return Err("UTCDate must end in an upper-case Z with an upper-case T".into());
+    }
+    if !p.fraction_normalized {
+        return Err("UTCDate fraction must be omitted when zero and carry no trailing zero".into());
+    }
+    p.instant().ok_or_else(|| "UTCDate out of range".into())
+}
+
+/// RFC 8984 1.4.4 `LocalDateTime`: a [`parse_wire_parts`] date-time
+/// with NO suffix, an upper-case `T`, and a normalised fraction.
+pub fn parse_local_date_time(s: &str) -> Result<civil::DateTime, String> {
+    let p = parse_wire_parts(s)?;
+    if p.suffix != Suffix::None {
+        return Err("LocalDateTime carries no offset or Z".into());
+    }
+    if !p.canonical_case {
+        return Err("LocalDateTime separator must be an upper-case T".into());
+    }
+    if !p.fraction_normalized {
+        return Err(
+            "LocalDateTime fraction must be omitted when zero and carry no trailing zero".into(),
+        );
+    }
+    Ok(p.civil)
+}
+
+/// Which zone-id vocabularies [`resolve_zone`] accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneIds {
+    /// IANA ids only (JMAP, Google Calendar).
+    Iana,
+    /// IANA ids plus Windows ids (Microsoft Graph), the latter mapped
+    /// through CLDR's territory-001 row (`src/windows_zones.rs`).
+    IanaAndWindows,
+}
+
+/// Resolve a client-named time zone to its rules. The database is the
+/// one compiled into the binary (jiff `tzdb-bundle-always`, system
+/// zoneinfo disabled), so the answer does not depend on the host.
+/// `None` for a name the vocabulary does not know.
+pub fn resolve_zone(name: &str, ids: ZoneIds) -> Option<jiff::tz::TimeZone> {
+    if matches!(name, "UTC" | "Etc/UTC") {
+        return Some(jiff::tz::TimeZone::UTC);
+    }
+    if ids == ZoneIds::IanaAndWindows
+        && let Ok(i) =
+            crate::windows_zones::WINDOWS_TO_IANA.binary_search_by(|(w, _)| (*w).cmp(name))
+    {
+        return jiff::tz::TimeZone::get(crate::windows_zones::WINDOWS_TO_IANA[i].1).ok();
+    }
+    jiff::tz::TimeZone::get(name).ok()
+}
+
+/// The instant a wall-clock reading names in `tz`. A reading in a DST
+/// gap or fold resolves with jiff's `compatible` rule (gap: the later
+/// side; fold: the earlier occurrence), the RFC 5545 / Temporal
+/// convention calendar servers follow.
+pub fn local_to_instant(dt: civil::DateTime, tz: &jiff::tz::TimeZone) -> Option<Timestamp> {
+    tz.to_ambiguous_timestamp(dt).compatible().ok()
 }
 
 /// A UTC instant from its calendar/clock components. `None` on an
@@ -197,6 +379,76 @@ mod tests {
         ] {
             assert!(parse_authored(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn wire_parts_keep_the_fraction_and_cap_it_at_nine_digits() {
+        let p = parse_wire_parts("2026-01-15T10:00:00.0000000").unwrap();
+        assert_eq!(p.suffix, Suffix::None);
+        assert_eq!(p.fraction_digits, 7);
+        assert!(!p.fraction_normalized);
+        assert_eq!(p.instant(), None);
+        let t = parse_wire_instant("2026-01-15T10:00:00.25+01:00").unwrap();
+        let want = ymd_hms(2026, 1, 15, 9, 0, 0)
+            .unwrap()
+            .checked_add(jiff::SignedDuration::from_millis(250))
+            .unwrap();
+        assert_eq!(t, want);
+        assert!(parse_wire_parts("2026-01-15T10:00:00.1234567890Z").is_err());
+        assert!(parse_wire_instant("2026-01-15T10:00:00").is_err());
+        assert!(parse_wire_parts("2026-01-15 10:00:00Z").is_err());
+        assert!(parse_wire_parts("2026-01-15T10:00:00+24:00").is_err());
+    }
+
+    #[test]
+    fn utc_date_is_rfc8620_exactly() {
+        assert!(parse_utc_date("2026-01-15T10:00:00Z").is_ok());
+        assert!(parse_utc_date("2026-01-15T10:00:00.5Z").is_ok());
+        for bad in [
+            "2026-01-15T10:00:00+00:00",
+            "2026-01-15T10:00:00z",
+            "2026-01-15t10:00:00Z",
+            "2026-01-15T10:00:00.0Z",
+            "2026-01-15T10:00:00.50Z",
+            "2026-01-15T10:00:00",
+        ] {
+            assert!(parse_utc_date(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn local_date_time_has_no_suffix() {
+        assert!(parse_local_date_time("2026-01-15T10:00:00").is_ok());
+        assert!(parse_local_date_time("2026-01-15T10:00:00Z").is_err());
+        assert!(parse_local_date_time("2026-01-15T10:00:00.10").is_err());
+    }
+
+    /// Zone names resolve against the bundled database, Windows ids
+    /// only where the caller's vocabulary includes them.
+    #[test]
+    fn zones_resolve_from_the_bundled_tzdb() {
+        let winter = civil::date(2026, 1, 15).at(10, 0, 0, 0);
+        let oslo = resolve_zone("Europe/Oslo", ZoneIds::Iana).unwrap();
+        assert_eq!(
+            local_to_instant(winter, &oslo),
+            ymd_hms(2026, 1, 15, 9, 0, 0)
+        );
+        let w = resolve_zone("W. Europe Standard Time", ZoneIds::IanaAndWindows).unwrap();
+        assert_eq!(local_to_instant(winter, &w), ymd_hms(2026, 1, 15, 9, 0, 0));
+        assert!(resolve_zone("W. Europe Standard Time", ZoneIds::Iana).is_none());
+        assert!(resolve_zone("Mars/Olympus", ZoneIds::IanaAndWindows).is_none());
+        assert_eq!(
+            resolve_zone("UTC", ZoneIds::Iana).map(|tz| local_to_instant(winter, &tz)),
+            Some(ymd_hms(2026, 1, 15, 10, 0, 0))
+        );
+    }
+
+    /// The generated table is sorted, which `resolve_zone`'s binary
+    /// search relies on.
+    #[test]
+    fn windows_zone_table_is_sorted() {
+        let t = crate::windows_zones::WINDOWS_TO_IANA;
+        assert!(t.windows(2).all(|w| w[0].0 < w[1].0));
     }
 
     /// The mail `Date:` header form, which the IMAP and Gmail

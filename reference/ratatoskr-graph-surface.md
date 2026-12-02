@@ -38,13 +38,26 @@ fixture.
 | `GET /v1.0/me/calendars` | OData-shaped envelope. Order = fixture declaration order. |
 | `GET /v1.0/me/calendars/{id}` | `id` accepts the literal id or the alias `default` (resolves to the first calendar with `is_default = true`, then the first declared calendar). |
 | `GET /v1.0/me/calendars/{id}/events` | `$top` / `$skiptoken` paginate; default top is 50, max 256. `@odata.nextLink` is emitted while a window remains. |
-| `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=` | The non-delta time-range read bifrost's `events_in_range` drives. Filters the calendar's events to those overlapping `[startDateTime, endDateTime)` (coarse - bifrost re-checks client-side); absent bound is open on that side. `startDateTime` / `endDateTime` are non-`$` params; `$top` / `$skiptoken` paginate. |
+| `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=` | The non-delta time-range read bifrost's `events_in_range` drives. Filters the calendar's events to those overlapping `[startDateTime, endDateTime)` (coarse - bifrost re-checks client-side); absent bound is open on that side; a present bound that is not a strict RFC 3339 date-time is 400 `ErrorInvalidParameter`. An offsetless bound is UTC (Graph's rule for these params); the fraction is kept. `startDateTime` / `endDateTime` are non-`$` params; `$top` / `$skiptoken` paginate. |
 | `GET /v1.0/me/calendars/{id}/calendarView/delta` | First call (no `$deltatoken`) returns the full event list; follow-up calls walk `Fixture::change_log` between the supplied state and the current state, returning created/updated events as full bodies and destroyed events as Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`). `@odata.deltaLink` carries the post-mutation fixture state. Unknown / evicted token falls back to a fresh bootstrap. |
 | `GET /v1.0/me/events/{id}` | Single event. 404 if not declared. |
 | `POST /v1.0/me/calendars/{id}/events` | 201 with the freshly created event projected via `serialize_event`. Server id is `mock-event-N` (1-based, counted against current `fixture.events.len()`). Mutates the fixture under a write guard, bumps `Fixture::state`, records `event_created` in the change log. Logs `(graph, "POST /v1.0/me/calendars/{id}/events", { body })` to the request log. |
 | `PATCH /v1.0/me/events/{id}` | 200 with the post-patch event. Honours `subject`, `start`, `end`, `body.content`, `location.displayName`, `isAllDay`, `attendees`. Records `event_updated`. |
 | `DELETE /v1.0/me/events/{id}` | 204 with no body. Removes the event and records `event_destroyed`. Logs `(graph, "DELETE /v1.0/me/events/{id}", { id })`. |
 | `POST /v1.0/me/events/{id}/{accept\|decline\|tentativelyAccept}` | RSVP (bifrost addresses it via `/me/events/{id}`, not the calendar-scoped path). 202 Accepted; accept-and-ignore - the fixture `Event` has no per-attendee response-status slot, so nothing durably changes and no transition is recorded. Unknown action -> 400, unknown event -> 404. |
+
+Event writes (POST and PATCH) read `start` / `end` as Graph
+`dateTimeTimeZone`: `dateTime` is a strict RFC 3339 date-time,
+usually offsetless and often with a seven-digit fraction
+(`2026-03-02T10:00:00.0000000`). An explicit offset on `dateTime`
+wins; otherwise the reading is placed in `timeZone` - absent means
+UTC; a Windows id (`W. Europe Standard Time`, mapped through CLDR's
+territory-001 row) or an IANA id resolves against the bundled tzdb.
+A `timeZone` that is present but not a string, or that names no
+known zone, is 400 `BadRequest` even when the offset wins - never
+read as UTC. The fraction is kept on the stored instant. The zone
+itself is not stored (reads stay UTC), so a recurring series is
+anchored to UTC and does not follow the written zone across DST.
 
 Event projection populates `subject`, `bodyPreview`, `body`
 (`contentType: "text"`), `start`/`end` (`{ dateTime, timeZone }`,
@@ -408,6 +421,12 @@ GET /v1.0/me/mailFolders/{folderId}/messages
     &$orderby=receivedDateTime desc
 ```
 
+The mock honours a `$filter` that is exactly `receivedDateTime ge
+<value>` (any other or compound filter is ignored). `<value>` is a
+strict RFC 3339 date-time; offsetless is UTC, the fraction is kept,
+and a malformed value is 400 `BadRequest` rather than a dropped
+filter.
+
 `MESSAGE_SELECT` fields (in `types.rs`):
 
 ```
@@ -609,9 +628,13 @@ attachments, this is the moment to fill it in.
 
 - camelCase everywhere (`types.rs` uses
   `#[serde(rename_all = "camelCase")]`).
-- ISO 8601 dates accepted with or without timezone, with or without
-  fractional seconds. Mock will always emit
-  `<yyyy>-<mm>-<dd>T<HH>:<MM>:<SS>Z` (full UTC).
+- The client accepts ISO 8601 dates with or without timezone, with
+  or without fractional seconds. The mock always emits
+  `<yyyy>-<mm>-<dd>T<HH>:<MM>:<SS>Z` (full UTC). What the mock
+  accepts from the client is strict RFC 3339 shape (`T` separator,
+  seconds present, `.` fraction of at most nine digits), with or
+  without an offset as each route above states; jiff's wider forms
+  (space separator, missing seconds, comma fraction) are refused.
 - `@odata.nextLink` MUST be an absolute URL or the client breaks
   (`sync/folders.rs`).
 - 401 triggers token refresh; v0 never returns 401.

@@ -746,6 +746,16 @@ async fn list_messages_impl(
     if let Some(filter) = &q.filter
         && let Some(after) = parse_received_ge_filter(filter)
     {
+        let after = match after {
+            Ok(ts) => ts,
+            Err(e) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "BadRequest",
+                    &format!("invalid receivedDateTime in $filter: {e}"),
+                );
+            }
+        };
         messages.retain(|e| e.received_at >= after);
     }
     let total = messages.len() as u64;
@@ -3303,10 +3313,27 @@ fn base64_standard(input: &[u8]) -> String {
 }
 
 /// Parse the only `$filter` shape ratatoskr emits during initial mail
-/// sync: `receivedDateTime ge <iso8601>`.
-fn parse_received_ge_filter(filter: &str) -> Option<jiff::Timestamp> {
+/// sync: `receivedDateTime ge <iso8601>`. The value is a strict
+/// RFC 3339 date-time; an offsetless one is UTC (OData
+/// `DateTimeOffset` literals default there), and the fraction is kept
+/// so the bound compares at the precision sent.
+///
+/// `None` when the filter is not this shape (the caller ignores
+/// unmodelled filters); `Some(Err)` when it is, but the value is not a
+/// strict date-time - a 400 at the caller, since dropping the filter
+/// would widen the result and hide the client's bad timestamp.
+fn parse_received_ge_filter(filter: &str) -> Option<Result<jiff::Timestamp, String>> {
     let s = filter.trim();
     let rest = s.strip_prefix("receivedDateTime")?.trim_start();
-    let rest = rest.strip_prefix("ge")?.trim_start();
-    rest.trim().parse::<jiff::Timestamp>().ok()
+    let rest = rest.strip_prefix("ge")?.trim();
+    // Only the bare single clause is this shape; a compound filter
+    // (`... and subject eq 'x'`) is unmodelled and ignored as before.
+    if rest.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(crate::timeutil::parse_wire_parts(rest).and_then(|p| {
+        p.instant()
+            .or_else(|| crate::timeutil::utc(p.civil))
+            .ok_or_else(|| "out of range".to_string())
+    }))
 }

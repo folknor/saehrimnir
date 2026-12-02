@@ -22,7 +22,12 @@ axum = { version = "0.8", features = ["ws"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.1.2"
-jiff = { version = "1.1.0", features = ["serde"] }
+# Defaults off: the system zoneinfo lookup (`tz-system`,
+# `tzdb-zoneinfo`) would make a named-zone conversion depend on the
+# host. `tzdb-bundle-always` embeds the database instead, pinned by
+# Cargo.lock, so a client write naming a zone resolves identically
+# everywhere.
+jiff = { version = "1.1.0", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
 clap = { version = "4", features = ["derive"] }
 dellingr = "0.8.0"
 rand = "0.10"

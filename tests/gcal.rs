@@ -225,6 +225,97 @@ async fn list_events_with_unknown_sync_token_returns_410() {
     );
 }
 
+/// Calendar v3: `dateTime` needs an offset "unless a time zone is
+/// explicitly specified in `timeZone`". An offsetless reading is placed
+/// in that IANA zone; with no zone, an unknown one, or a non-RFC 3339
+/// shape the write is refused rather than read as UTC.
+#[tokio::test]
+async fn event_write_reads_offsetless_date_time_in_its_time_zone() {
+    let r = router();
+    let (status, created) = http(
+        &r,
+        "POST",
+        "/calendar/v3/calendars/cal-personal/events",
+        Some(json!({
+            "summary": "Zoned",
+            "start": {"dateTime": "2026-03-01T12:00:00", "timeZone": "Europe/Oslo"},
+            "end": {"dateTime": "2026-03-01T13:00:00", "timeZone": "Europe/Oslo"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["start"]["dateTime"], "2026-03-01T11:00:00Z");
+    assert_eq!(created["end"]["dateTime"], "2026-03-01T12:00:00Z");
+
+    for (dt, tz) in [
+        (json!("2026-03-01T12:00:00"), json!(null)),
+        (
+            json!("2026-03-01T12:00:00"),
+            json!("W. Europe Standard Time"),
+        ),
+        (json!("2026-03-01 12:00:00Z"), json!("UTC")),
+        (json!("2026-03-01T12:00Z"), json!("UTC")),
+        (json!("2026-03-01T12:00:00Z"), json!(5)),
+    ] {
+        let (status, _) = http(
+            &r,
+            "POST",
+            "/calendar/v3/calendars/cal-personal/events",
+            Some(json!({
+                "summary": "Bad",
+                "start": {"dateTime": dt, "timeZone": tz},
+                "end": {"dateTime": "2026-03-01T13:00:00Z"}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{dt} {tz}");
+    }
+
+    // PATCH: a lone `start` applies (the stored end is kept); a lone
+    // malformed `end` is refused rather than silently ignored.
+    let id = created["id"].as_str().unwrap();
+    let uri = format!("/calendar/v3/calendars/cal-personal/events/{id}");
+    let (status, patched) = http(
+        &r,
+        "PATCH",
+        &uri,
+        Some(json!({"start": {"dateTime": "2026-03-01T10:30:00Z"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["start"]["dateTime"], "2026-03-01T10:30:00Z");
+    assert_eq!(patched["end"]["dateTime"], "2026-03-01T12:00:00Z");
+    let (status, _) = http(
+        &r,
+        "PATCH",
+        &uri,
+        Some(json!({"end": {"dateTime": "2026-03-01T13:00"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// A supplied `timeMin` / `timeMax` must be RFC 3339 with an offset;
+/// anything else is a 400, not an open bound.
+#[tokio::test]
+async fn malformed_range_bound_is_refused() {
+    let r = router();
+    for q in [
+        "timeMin=2026-01-01T00:00:00",
+        "timeMax=2026-01-01%2000:00:00Z",
+        "timeMin=2026-02-01T00:00:00Z&timeMax=2026-02-01T00:00:00Z",
+    ] {
+        let (status, _) = http(
+            &r,
+            "GET",
+            &format!("/calendar/v3/calendars/cal-personal/events?{q}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{q}");
+    }
+}
+
 #[tokio::test]
 async fn create_patch_delete_round_trip() {
     let r = router();

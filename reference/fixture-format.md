@@ -300,6 +300,13 @@ comes from the fixture or from a client write. The request log and the
 SMTP submission log carry a wall-clock `received_at` (see
 `reference/request-log.md`).
 
+Client-sent timestamps go through the same strict shape check (no
+jiff superset), but under each protocol's own rule for the offset and
+the fraction, documented in the per-protocol surface docs. Unlike an
+authored instant, a client write keeps its fraction (at most nine
+digits); the wire reads still render whole seconds, so the fraction
+shows only on `/test/snapshot-state`.
+
 ### Address shape
 
 Per `crates/jmap/src/parse.rs`, the client expects each
@@ -405,9 +412,13 @@ time_zone = "Europe/Oslo"    # optional; timed values project as a
                              # DTSTART;TZID=<zone>:<local> and JMAP a
                              # bare `start` + `timeZone`. The stored
                              # UTC clock-face digits become the local
-                             # wall-clock under the zone (no tz-db
-                             # conversion). Ignored for all-day and by
-                             # Graph / Google (which keep UTC).
+                             # wall-clock under the zone (projected
+                             # verbatim; range filters - JMAP
+                             # CalendarEvent/query, CalDAV time-range -
+                             # read them in the zone to compare). Must
+                             # be a known IANA id, else a load error.
+                             # Ignored for all-day and by Graph /
+                             # Google (which keep UTC).
 reminders = [                # optional; VALARM (CalDAV) + JSCalendar
                              # `alerts` (JMAP). Graph / Google omit.
     { trigger = "-PT15M" },                       # relative-to-start

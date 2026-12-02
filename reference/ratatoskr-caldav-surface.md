@@ -84,8 +84,13 @@ v0 normalises both.
 `REPORT calendar-query` filters by `<C:time-range
 start="20260101T000000Z" end="20260131T235959Z"/>` inside the
 nested `<C:comp-filter name="VEVENT">`. v0 honours UTC-shaped
-RFC 5545 timestamps (`YYYYMMDDTHHMMSSZ`) and returns events
-whose `[start, end)` overlaps the query range.
+RFC 5545 timestamps (`YYYYMMDDTHHMMSSZ`; a strict RFC 3339 instant
+with an offset is accepted as a fallback, fraction kept) and returns
+events whose `[start, end)` overlaps the query range. Either
+attribute may be absent (that side is open, RFC 4791 9.9); a present
+one that does not parse is a 400 rather than a dropped range. An
+event carrying a fixture `time_zone` (projected as a TZID wall-clock)
+is compared by its stored digits read in that zone.
 
 `GET` on an event URL returns the iCalendar body verbatim with
 the `ETag` header set.

@@ -2861,10 +2861,12 @@ pub struct Event {
     /// emits `timeZone: "<zone>"` with a bare local `start`, so the
     /// event carries a TZID-bearing wall-clock rather than a UTC `Z`
     /// instant. The stored `start` / `end` clock-face digits are used
-    /// verbatim as the local wall-clock under the zone (dependency-free,
-    /// deterministic - no tz-database conversion). Ignored for all-day
-    /// events and by Graph / Google (which keep UTC). None keeps the
-    /// pre-existing UTC projection.
+    /// verbatim as the local wall-clock under the zone; the
+    /// projections do no conversion. Range filters do: they compare by
+    /// [`Event::real_span`], the digits read in the zone. Must be a
+    /// known IANA id (checked at load). Ignored for all-day events and
+    /// by Graph / Google (which keep UTC). None keeps the pre-existing
+    /// UTC projection.
     pub time_zone: Option<String>,
     /// Reminders / alarms. Projected as `VALARM` on CalDAV and JMAP
     /// `alerts`. Empty by default.
@@ -2885,6 +2887,31 @@ pub struct Event {
     /// JMAP / Google ignore this field and project structurally. None
     /// keeps the structured projection.
     pub raw_ical: Option<String>,
+}
+
+impl Event {
+    /// The real instants `start` / `end` stand for. Equal to the stored
+    /// values, except for a timed event whose `time_zone` resolves
+    /// (IANA, bundled tzdb): its stored digits are that zone's
+    /// wall-clock (see `time_zone`), so the real instant is those digits
+    /// read in the zone. Every range filter that compares an event with
+    /// a client-sent instant (JMAP `CalendarEvent/query`, the CalDAV
+    /// `time-range` REPORT - the two surfaces that project the zone)
+    /// goes through this, so the bound and the event are compared in
+    /// the same terms.
+    pub fn real_span(&self) -> (Timestamp, Timestamp) {
+        let zone = (!self.is_all_day)
+            .then_some(self.time_zone.as_deref())
+            .flatten()
+            .and_then(|z| crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana));
+        let Some(tz) = zone else {
+            return (self.start, self.end);
+        };
+        let real = |ts| {
+            crate::timeutil::local_to_instant(crate::timeutil::civil_utc(ts), &tz).unwrap_or(ts)
+        };
+        (real(self.start), real(self.end))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4768,6 +4795,17 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
                 parse_ts(s).map_err(|e| format!("event {:?} recurrence_exdates: {e}", ev.id))?,
             );
         }
+        // The zone is projected verbatim (CalDAV TZID, JMAP timeZone) and
+        // read by `Event::real_span`; an id the bundled tzdb does not know
+        // would make those two disagree, so it is refused here.
+        if let Some(z) = &ev.time_zone
+            && crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana).is_none()
+        {
+            return Err(format!(
+                "event {:?}: time_zone {z:?} is not a known IANA time zone id",
+                ev.id
+            ));
+        }
         events.push(Event {
             id: ev.id,
             account_id: parent_acct,
@@ -5459,6 +5497,14 @@ pub(crate) fn event_create_op(raw: RawEvent) -> Result<ChangeOp, String> {
     for s in &raw.recurrence_exdates {
         recurrence_exdates
             .push(parse_ts(s).map_err(|e| format!("{id_for_msg:?} recurrence_exdates: {e}"))?);
+    }
+    // Same rule as the static `[[event]]` path: see `Event::real_span`.
+    if let Some(z) = &raw.time_zone
+        && crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana).is_none()
+    {
+        return Err(format!(
+            "{id_for_msg:?}: time_zone {z:?} is not a known IANA time zone id"
+        ));
     }
     Ok(ChangeOp::EventCreate(Box::new(Event {
         id: raw.id,

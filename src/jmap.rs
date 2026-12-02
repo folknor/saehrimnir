@@ -1403,14 +1403,14 @@ fn compare_emails(
 /// rejected because ratatoskr never sends one during initial sync.
 #[derive(Default)]
 struct Filter {
-    after: Option<i64>,
-    before: Option<i64>,
+    after: Option<jiff::Timestamp>,
+    before: Option<jiff::Timestamp>,
     in_mailbox: Option<String>,
 }
 
 impl Filter {
     fn matches(&self, e: &crate::fixture::Email) -> bool {
-        let ts = e.received_at.as_second();
+        let ts = e.received_at;
         if let Some(a) = self.after
             && ts < a
         {
@@ -1431,30 +1431,29 @@ impl Filter {
 }
 
 /// Accept either an integer (unix seconds, legacy) or a JMAP `UTCDate`
-/// string (RFC3339, e.g. `"2026-01-15T11:00:00Z"`). Per RFC 8621
-/// §4.4.1 `after`/`before` are `UTCDate`; ratatoskr's notes still
-/// describe an integer, so both shapes are accepted.
-fn parse_utc_date(field: &str, val: &Value) -> Result<i64, Value> {
+/// string (e.g. `"2026-01-15T11:00:00Z"`). Per RFC 8621 §4.4.1
+/// `after`/`before` are `UTCDate`; ratatoskr's notes still describe an
+/// integer, so both shapes are accepted. The string form is held to
+/// RFC 8620 §1.4 exactly (`timeutil::parse_utc_date`: upper-case `Z`
+/// only, normalised fraction), since a real server refuses the rest
+/// and accepting it here would hide the client bug; the fraction is
+/// kept so the bound compares at the precision sent.
+fn parse_utc_date(field: &str, val: &Value) -> Result<jiff::Timestamp, Value> {
+    let bad = || {
+        json!({
+            "type": "invalidArguments",
+            "description": format!(
+                "filter.{field} must be an RFC 8620 UTCDate string or unix-seconds integer",
+            ),
+        })
+    };
     if let Some(i) = val.as_i64() {
-        return Ok(i);
+        return jiff::Timestamp::from_second(i).map_err(|_| bad());
     }
     if let Some(s) = val.as_str() {
-        let parsed = s.parse::<jiff::Timestamp>().map_err(|_| {
-            json!({
-                "type": "invalidArguments",
-                "description": format!(
-                    "filter.{field} must be an RFC3339 UTCDate string or unix-seconds integer",
-                ),
-            })
-        })?;
-        return Ok(parsed.as_second());
+        return crate::timeutil::parse_utc_date(s).map_err(|_| bad());
     }
-    Err(json!({
-        "type": "invalidArguments",
-        "description": format!(
-            "filter.{field} must be an RFC3339 UTCDate string or unix-seconds integer",
-        ),
-    }))
+    Err(bad())
 }
 
 fn parse_filter(raw: Option<&Value>) -> Result<Filter, Value> {

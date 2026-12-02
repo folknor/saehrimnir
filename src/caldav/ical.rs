@@ -31,8 +31,9 @@ pub(crate) fn parse_dt(s: &str) -> Option<Timestamp> {
     if let Ok(dt) = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", s.trim_end_matches('Z')) {
         return crate::timeutil::utc(dt);
     }
-    // RFC 3339 fallback (some clients send full timestamps).
-    if let Ok(dt) = s.parse::<Timestamp>() {
+    // Strict RFC 3339 fallback with an offset (some clients send full
+    // timestamps), not jiff's superset; the fraction is kept.
+    if let Ok(dt) = crate::timeutil::parse_wire_instant(s) {
         return Some(dt);
     }
     // Date-only form (`YYYYMMDD`), as emitted for an all-day

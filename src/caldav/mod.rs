@@ -983,7 +983,14 @@ fn report_calendar_query(
     calendar_id: &str,
     body: &str,
 ) -> Response {
-    let range = parse_time_range(body);
+    let range = match parse_time_range(body) {
+        Ok(r) => r,
+        Err(attr) => {
+            return bad_request(&format!(
+                "time-range {attr} is not an iCalendar UTC date-time"
+            ));
+        }
+    };
     let mut out = String::new();
     out.push_str(r#"<?xml version="1.0" encoding="utf-8"?>"#);
     out.push('\n');
@@ -1004,8 +1011,8 @@ fn report_calendar_query(
         .iter()
         .filter(|e| !empty_mode && e.calendar_id == calendar_id)
     {
-        if let Some((start, end)) = range
-            && !overlaps(ev, start, end)
+        if let Some(r) = range
+            && !overlaps(ev, r)
         {
             continue;
         }
@@ -1027,16 +1034,27 @@ fn report_calendar_query(
     multistatus(out)
 }
 
+/// A parsed `<C:time-range>`: either side may be absent (open), per
+/// RFC 4791 9.9.
+type TimeRange = (Option<jiff::Timestamp>, Option<jiff::Timestamp>);
+
 /// Parse a `<C:time-range start="..." end="..."/>` element from a
-/// REPORT body. Returns `(start, end)` as parsed UTC datetimes,
-/// or None if the element isn't present (or one of the attributes
-/// fails to parse).
-fn parse_time_range(body: &str) -> Option<(jiff::Timestamp, jiff::Timestamp)> {
-    let idx = body.find("time-range")?;
+/// REPORT body. `Ok(None)` when there is no time-range; `Err` naming
+/// the attribute when one is present but does not parse - refused at
+/// the caller rather than read as an open bound, which would widen the
+/// result and hide the client's bad timestamp.
+fn parse_time_range(body: &str) -> Result<Option<TimeRange>, &'static str> {
+    let Some(idx) = body.find("time-range") else {
+        return Ok(None);
+    };
     let tail = &body[idx..];
-    let start = extract_attr(tail, "start").and_then(|s| ical::parse_dt(&s))?;
-    let end = extract_attr(tail, "end").and_then(|s| ical::parse_dt(&s))?;
-    Some((start, end))
+    let mut range: TimeRange = (None, None);
+    for (slot, name) in [(&mut range.0, "start"), (&mut range.1, "end")] {
+        if let Some(s) = extract_attr(tail, name) {
+            *slot = Some(ical::parse_dt(&s).ok_or(name)?);
+        }
+    }
+    Ok(Some(range))
 }
 
 /// Pull a quoted attribute value out of a tag. Tolerant of either
@@ -1076,17 +1094,17 @@ fn event_body(ev: &crate::fixture::Event) -> String {
 /// `recurrence_rule`) matches iff its DTSTART falls before the window
 /// closes and its RRULE `UNTIL` (when present) does not end the series
 /// before the window opens. See [`crate::recurrence::event_matches_range`].
-fn overlaps(
-    ev: &crate::fixture::Event,
-    range_start: jiff::Timestamp,
-    range_end: jiff::Timestamp,
-) -> bool {
+/// The time-range is in real instants, so the event is compared by
+/// `Event::real_span` (a TZID event's digits read in its zone), not by
+/// its stored digits.
+fn overlaps(ev: &crate::fixture::Event, (range_start, range_end): TimeRange) -> bool {
+    let (start, end) = ev.real_span();
     crate::recurrence::event_matches_range(
-        ev.start,
-        ev.end,
+        start,
+        end,
         ev.recurrence_rule.as_deref(),
-        Some(range_start),
-        Some(range_end),
+        range_start,
+        range_end,
     )
 }
 

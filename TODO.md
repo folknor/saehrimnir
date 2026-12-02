@@ -349,7 +349,7 @@ bidirectional sync (list + per-address GET + PATCH on
 
 ## CalDAV (future work)
 
-v0 surface is complete (see `CLAUDE.md` "Status"). Recurrence
+v0 surface is complete (see `AGENTS.md` "Status"). Recurrence
 read + write paths are landed across all four calendar protocols,
 and `MKCALENDAR` creates new calendar collections (records a
 `calendar_created` transition observable by Graph `/me/calendars`
@@ -382,31 +382,26 @@ What's left:
   `crates/calendar/src/lib.rs:12`). Sæhrimnir's listeners are in
   place; ratatoskr just needs the env-driven base URL plumbing.
 
-## From the chrono -> jiff migration
+## Calendar time zones and durations
 
-The authored-input and control-plane forms are settled (strict RFC
-3339 authored timestamps, whole seconds; see
-`reference/fixture-format.md` "Timestamps"). Residue on the protocol
-write paths:
-
-- **Graph event writes reject every offsetless `dateTime`.**
-  `src/graph/calendar.rs::parse_graph_datetime` decides "already has
-  an offset" by `s.contains('-')`, which every date matches, so the
-  `Z` it means to append to `2026-03-02T10:00:00` is never appended
-  and jiff then refuses the string. Real Graph sends offsetless
-  `dateTime` beside a separate `timeZone`, so a POST / PATCH carrying
-  the standard shape silently drops start / end. Fix by checking
-  only the text after the `T` for an offset, and honour `timeZone`
-  (or at least `UTC`).
-- **Protocol write paths parse client timestamps with jiff's
-  superset.** Graph mail / calendar, gcal, JMAP, JMAP calendar,
-  CalDAV and Gmail call `str::parse::<Timestamp>()` directly, so a
-  client sending a space-separated or seconds-less time is accepted
-  where a real server would refuse it, hiding a client bug, and a
-  sub-second client value is stored with its fraction. Decide per
-  protocol whether to refuse and whether to truncate; the authored
-  parser (`timeutil::parse_authored`) is the strict shape check to
-  reuse.
+- **Graph and Google event writes drop the zone they were written
+  in.** `parse_graph_datetime` / gcal `parse_date_time` resolve an
+  offsetless `dateTime` through its `timeZone` to a real instant, but
+  the stored `Event.time_zone` stays `None` (the fixture model keeps
+  Graph / Google on UTC, `reference/fixture-format.md` `[[event]]
+  time_zone`). For a single event that is exact. For a RECURRING one
+  it is not: the series is anchored to a fixed UTC time, so across a
+  DST change its occurrences drift an hour off the wall time the
+  client wrote, where the real servers expand in the named zone.
+  Closing it means storing the zone on those writes and teaching the
+  Graph / gcal read projections (which emit UTC today) and the
+  recurrence expander about it.
+- **JMAP `duration` parsing ignores fractional seconds.**
+  `jmap_calendar::parse_iso8601_duration` skips the `.`, so `PT1.5S`
+  reads as 15 seconds and `PT0.25S` as 25 (RFC 8984 1.4.6 allows the
+  fraction), and `format_duration_iso8601` only writes whole seconds.
+  A client event start keeps its fraction now, so the duration is the
+  remaining sub-second loss on `CalendarEvent/set`.
 
 ## Cosmetic and housekeeping
 

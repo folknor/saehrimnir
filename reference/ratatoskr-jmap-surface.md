@@ -185,7 +185,11 @@ What the client sends (`crates/jmap/src/sync/`):
 - `filter` - for initial sync: `{ "after": <UTCDate> }`. Per RFC 8621
   §4.4.1, `after`/`before` are `UTCDate` strings (RFC3339, "Z"-suffixed,
   e.g. `"2026-01-15T11:00:00Z"`). The mock parser also accepts a
-  unix-seconds integer for legacy callers. `after` is inclusive
+  unix-seconds integer for legacy callers. The string form is held to
+  RFC 8620 §1.4 exactly - upper-case `T` and `Z`, `Z` only (`+00:00`
+  is the same instant but not a `UTCDate`), a fraction only when
+  non-zero and without trailing zeros - else `invalidArguments`; the
+  fraction is compared at full precision. `after` is inclusive
   (`receivedAt >= after`); `before` is exclusive (`receivedAt < before`).
   For thread-scoped lookups (used outside initial sync):
   `{ "inThread": "<thread_id>" }`.
@@ -878,6 +882,14 @@ objects. The wire shape needs:
   `calculateTotal`. Events sort by `start` ascending (id tiebreak).
   bifrost re-filters the time range client-side, so the mock's
   overlap test is coarse (`end > after`, `start < before`).
+  `after` / `before` are JSCalendar `LocalDateTime`s (no suffix,
+  upper-case `T`, normalised fraction kept) read in the query's
+  `timeZone` argument (an IANA id; absent or null = `Etc/UTC`, which
+  is what bifrost relies on - it sends bare UTC clock values and no
+  `timeZone`). A `UTCDate`, a unix integer, or an unknown zone is
+  `invalidArguments`. Events are compared by their real instants: a
+  fixture event with a `time_zone` has its stored digits read in that
+  zone first.
 - `CalendarEvent/changes` - walks the change_log via
   `Fixture::event_delta_since` unioned across every declared
   calendar, since JMAP carries no calendar-id filter on
@@ -897,7 +909,14 @@ Things that WILL break calendar sync if wrong:
   `sync_events_delta`'s error mapper to decide on a full re-sync.
 - `start` must be a JSCalendar LocalDateTime (no Z suffix). RFC 3339
   with offset is parsed as a fallback in ratatoskr but the
-  canonical wire form is local.
+  canonical wire form is local. On `CalendarEvent/set` the mock
+  accepts ONLY that form for a timed `start` (normalised fraction
+  kept; a `Z` / offset / jiff-superset shape is per-item
+  `invalidProperties`), and a `recurrenceRules` `until` must be a
+  whole-second LocalDateTime - a fraction, another shape or `null`
+  is `invalidProperties` naming `recurrenceRules`, since the stored
+  RRULE `UNTIL` has no fraction and dropping it would make the series
+  endless.
 
 ## Headers, transport, status codes
 

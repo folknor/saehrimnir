@@ -204,9 +204,36 @@ async fn list_events(
     // `orderBy=startTime` requests start-ordered results. Keep events
     // overlapping `[timeMin, timeMax)`; an absent bound is open on that
     // side. The overlap stays coarse (bifrost re-filters client-side),
-    // matching the Graph / JMAP calendar mocks.
-    let time_min = params.time_min.as_deref().and_then(parse_range_bound);
-    let time_max = params.time_max.as_deref().and_then(parse_range_bound);
+    // matching the Graph / JMAP calendar mocks. A supplied bound that
+    // is not RFC 3339 with an offset is a 400, as Google answers -
+    // reading it as open would widen the result and hide the client's
+    // bad timestamp.
+    let mut bounds = [None, None];
+    for (slot, (name, raw)) in bounds
+        .iter_mut()
+        .zip([("timeMin", &params.time_min), ("timeMax", &params.time_max)])
+    {
+        if let Some(s) = raw.as_deref() {
+            let Some(ts) = parse_range_bound(s) else {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("{name} must be an RFC 3339 timestamp with a time zone offset"),
+                    "badRequest",
+                );
+            };
+            *slot = Some(ts);
+        }
+    }
+    let [time_min, time_max] = bounds;
+    if let (Some(min), Some(max)) = (time_min, time_max)
+        && max <= min
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "timeMax must be greater than timeMin",
+            "badRequest",
+        );
+    }
     let mut all: Vec<&Event> = fixture
         .events_for(&account_id)
         .filter(|e| e.calendar_id == calendar)
@@ -355,11 +382,16 @@ fn serialize_event_times(e: &Event) -> (Value, Value) {
     }
 }
 
-/// Parse a Google Calendar range bound (`timeMin` / `timeMax`) as an
-/// RFC 3339 instant. bifrost always sends these with an offset (`Z` or
-/// `+HH:MM`), so a bare offsetless value returns None (open bound).
+/// Parse a Google Calendar range bound (`timeMin` / `timeMax`) as a
+/// strict RFC 3339 instant; Google requires the offset here, and
+/// bifrost always sends one (`Z` or `+HH:MM`). `None` - which the
+/// caller turns into a 400 - for an offsetless value or any shape
+/// outside strict RFC 3339. Google documents that milliseconds on these
+/// bounds are ignored, so the fraction is dropped here (unlike the
+/// other client bounds, which keep theirs).
 fn parse_range_bound(s: &str) -> Option<jiff::Timestamp> {
-    s.parse::<jiff::Timestamp>().ok()
+    let ts = crate::timeutil::parse_wire_instant(s).ok()?;
+    jiff::Timestamp::from_second(ts.as_second()).ok()
 }
 
 /// Half-open overlap test against `[min, max)`; an absent bound is open
@@ -700,11 +732,40 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
     if let Some(v) = obj.get("location") {
         event.location = v.as_str().map(str::to_string);
     }
-    if (obj.contains_key("start") || obj.contains_key("end"))
-        && let Some((s, e, all_day)) = parse_event_times(obj.get("start"), obj.get("end"))
-    {
-        event.start = s;
-        event.end = e;
+    // PATCH semantics: each supplied half replaces its side, an absent
+    // half keeps the stored one. A supplied half that does not parse
+    // is refused, as on create - silently keeping the old time would
+    // report success for a write that did not happen. The halves must
+    // agree on timed vs all-day.
+    if obj.contains_key("start") || obj.contains_key("end") {
+        let bad = |what: &str| {
+            Box::new(error(
+                StatusCode::BAD_REQUEST,
+                &format!("{what} malformed"),
+                "badRequest",
+            ))
+        };
+        let start = match obj.get("start") {
+            Some(v) => Some(parse_when(v).ok_or_else(|| bad("start"))?),
+            None => None,
+        };
+        let end = match obj.get("end") {
+            Some(v) => Some(parse_when(v).ok_or_else(|| bad("end"))?),
+            None => None,
+        };
+        let all_day = start.or(end).map_or(event.is_all_day, |(_, d)| d);
+        if start.is_some_and(|(_, d)| d != all_day)
+            || end.is_some_and(|(_, d)| d != all_day)
+            || (start.is_none() || end.is_none()) && all_day != event.is_all_day
+        {
+            return Err(bad("start / end (mixed timed and all-day)"));
+        }
+        if let Some((s, _)) = start {
+            event.start = s;
+        }
+        if let Some((e, _)) = end {
+            event.end = e;
+        }
         event.is_all_day = all_day;
     }
     if let Some(arr) = obj.get("attendees").and_then(Value::as_array) {
@@ -741,21 +802,45 @@ fn parse_event_times(
     start: Option<&Value>,
     end: Option<&Value>,
 ) -> Option<(jiff::Timestamp, jiff::Timestamp, bool)> {
-    let s = start?;
-    let e = end?;
-    if let (Some(sdt), Some(edt)) = (parse_date_time(s), parse_date_time(e)) {
-        return Some((sdt, edt, false));
-    }
-    let sd = s.get("date").and_then(Value::as_str)?;
-    let ed = e.get("date").and_then(Value::as_str)?;
-    let sdt = crate::timeutil::utc_midnight(jiff::civil::Date::strptime("%Y-%m-%d", sd).ok()?)?;
-    let edt = crate::timeutil::utc_midnight(jiff::civil::Date::strptime("%Y-%m-%d", ed).ok()?)?;
-    Some((sdt, edt, true))
+    let (sdt, s_all_day) = parse_when(start?)?;
+    let (edt, e_all_day) = parse_when(end?)?;
+    (s_all_day == e_all_day).then_some((sdt, edt, s_all_day))
 }
 
+/// One `EventDateTime`: a timed `dateTime` (see [`parse_date_time`])
+/// or an all-day `date` (midnight UTC), with the all-day flag.
+fn parse_when(v: &Value) -> Option<(jiff::Timestamp, bool)> {
+    if v.get("dateTime").is_some() {
+        return Some((parse_date_time(v)?, false));
+    }
+    let d = v.get("date").and_then(Value::as_str)?;
+    let ts = crate::timeutil::utc_midnight(jiff::civil::Date::strptime("%Y-%m-%d", d).ok()?)?;
+    Some((ts, true))
+}
+
+/// A Google `EventDateTime`'s instant. Per the Calendar v3 contract
+/// `dateTime` is RFC 3339 and "a time zone offset is required unless a
+/// time zone is explicitly specified in `timeZone`": an offset on
+/// `dateTime` wins, else the wall-clock reading is placed in the IANA
+/// `timeZone` (resolved through the bundled tzdb). Neither, or an
+/// unknown zone, is `None` - never a silent UTC reading. The fraction
+/// is kept.
 fn parse_date_time(v: &Value) -> Option<jiff::Timestamp> {
     let s = v.get("dateTime")?.as_str()?;
-    s.parse::<jiff::Timestamp>().ok()
+    let p = crate::timeutil::parse_wire_parts(s).ok()?;
+    // A present `timeZone` must be a known IANA id string even when the
+    // offset wins, so a bad zone is never accepted just because unused.
+    let tz = match v.get("timeZone") {
+        None => None,
+        Some(z) => Some(crate::timeutil::resolve_zone(
+            z.as_str()?,
+            crate::timeutil::ZoneIds::Iana,
+        )?),
+    };
+    if let Some(ts) = p.instant() {
+        return Some(ts);
+    }
+    crate::timeutil::local_to_instant(p.civil, &tz?)
 }
 
 fn parse_address(v: &Value) -> Option<Address> {

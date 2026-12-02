@@ -46,3 +46,4 @@ pub mod templates;
 pub mod test_admin;
 pub mod timeutil;
 pub mod tls;
+mod windows_zones;

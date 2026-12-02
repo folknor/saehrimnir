@@ -32,14 +32,30 @@ In order:
    - Subsequent calls: `syncToken=<previous>` instead of
      `timeMin`/`timeMax`.
    - All calls: optional `pageToken` for mid-list paging.
+   - Mock: a supplied `timeMin` / `timeMax` must be a strict RFC 3339
+     date-time WITH an offset (Google requires it), else 400
+     `badRequest`; an absent one is open. The sub-second part is
+     ignored, as Google documents. Both present with `timeMax <=
+     timeMin` is 400.
    Sync-token recovery: `google.rs` matches on `"410"`
    or `"sync token"` (case-insensitive) substrings, returns an
    empty result + `new_sync_token: None` so the caller drops
    the saved token and re-bootstraps.
 
 3. `POST /calendar/v3/calendars/{id}/events` - create. Echoes
-   the created event in the 200 response.
-4. `PATCH /calendar/v3/calendars/{id}/events/{eid}` - update.
+   the created event in the 200 response. `start` / `end`
+   `dateTime` is a strict RFC 3339 date-time; per the Calendar v3
+   contract an offset is required unless `timeZone` names the zone.
+   So an offset wins, else the reading is placed in the IANA
+   `timeZone` (bundled tzdb). No offset and no zone, a `timeZone`
+   that is not a string or not a known IANA id (checked even when
+   the offset wins), or a non-RFC 3339 shape: 400. The fraction is
+   kept; the zone is not stored (reads emit UTC), so a recurring
+   series does not follow the written zone across DST.
+4. `PATCH /calendar/v3/calendars/{id}/events/{eid}` - update. Each
+   supplied `start` / `end` half replaces its side under the same
+   rules (an absent half keeps the stored one); a malformed half, or
+   halves mixing timed and all-day, is 400.
 5. `DELETE /calendar/v3/calendars/{id}/events/{eid}` - 204 / no
    body.
 

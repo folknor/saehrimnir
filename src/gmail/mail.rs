@@ -2156,6 +2156,10 @@ fn hex(b: u8) -> Option<u8> {
     }
 }
 
+/// The Gmail listener's only client date input: a `q=after:YYYY/M/D`
+/// search date, not an RFC 3339 timestamp, so it is not one of the
+/// `timeutil::parse_parts` wire timestamps. (Gmail parses no client
+/// RFC 3339 timestamp anywhere; message dates come from the fixture.)
 fn parse_after_query(q: &str) -> Option<jiff::civil::Date> {
     let rest = q.trim().strip_prefix("after:")?.trim();
     jiff::civil::Date::strptime("%Y/%m/%d", rest).ok()

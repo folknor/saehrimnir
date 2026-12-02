@@ -382,6 +382,42 @@ async fn report_calendar_query_filters_by_time_range() {
     );
 }
 
+/// A time-range side may be absent (open, RFC 4791 9.9), but a side
+/// that is present and does not parse is refused - it used to drop the
+/// whole range and return every event.
+#[tokio::test]
+async fn report_calendar_query_time_range_sides() {
+    let query = |range: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:prop><D:getetag/></D:prop>
+  <C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT">
+    <C:time-range {range}/>
+  </C:comp-filter></C:comp-filter></C:filter>
+</C:calendar-query>"#
+        )
+    };
+    let (status, response) = send(
+        "REPORT",
+        "/calendars/account-1/cal-work/",
+        Some("1"),
+        &query(r#"start="20260120T000000Z""#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(response.contains("ev-002.ics"), "{response}");
+    assert!(!response.contains("ev-001.ics"), "{response}");
+    let (status, _) = send(
+        "REPORT",
+        "/calendars/account-1/cal-work/",
+        Some("1"),
+        &query(r#"start="2026-01-20 00:00:00Z" end="20260131T235959Z""#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn report_calendar_query_with_no_range_returns_all_events() {
     let body = r#"<?xml version="1.0" encoding="utf-8"?>

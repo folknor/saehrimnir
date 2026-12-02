@@ -665,10 +665,23 @@ async fn calendar_view_impl(
         );
     }
     let q = odata::OdataQuery::parse(raw_query.as_deref());
-    let start =
-        odata::query_param(raw_query.as_deref(), "startDateTime").and_then(|s| parse_view_dt(&s));
-    let end =
-        odata::query_param(raw_query.as_deref(), "endDateTime").and_then(|s| parse_view_dt(&s));
+    // An absent bound is open; a present but malformed one is a 400, as
+    // real Graph answers, rather than an open bound that would hide
+    // the client's bad timestamp behind a wider result.
+    let mut bounds = [None, None];
+    for (slot, name) in bounds.iter_mut().zip(["startDateTime", "endDateTime"]) {
+        if let Some(s) = odata::query_param(raw_query.as_deref(), name) {
+            let Some(ts) = parse_view_dt(&s) else {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "ErrorInvalidParameter",
+                    &format!("{name} is not a valid date-time: {s:?}"),
+                );
+            };
+            *slot = Some(ts);
+        }
+    }
+    let [start, end] = bounds;
     let top = q.top.unwrap_or(EVENTS_DEFAULT_TOP).clamp(1, EVENTS_MAX_TOP);
     let skip = parse_skiptoken(q.skiptoken.as_deref())
         .or(q.skip)
@@ -713,18 +726,15 @@ async fn calendar_view_impl(
     ok_json(Value::Object(envelope))
 }
 
-/// Parse a Graph `calendarView` range bound: an RFC3339 instant
-/// (`2026-01-01T00:00:00Z`) or a naive local datetime
-/// (`2026-01-01T00:00:00`, treated as UTC, which is how Graph emits
-/// `startDateTime` / `endDateTime` without an offset).
+/// Parse a Graph `calendarView` range bound: a strict RFC 3339
+/// date-time with an offset (`2026-01-01T00:00:00Z`), or without one
+/// (`2026-01-01T00:00:00`), which Graph documents as UTC for these
+/// bounds (`Prefer: outlook.timezone` shapes the response, not the
+/// bounds). The fraction is kept so the bound compares at the
+/// precision sent.
 fn parse_view_dt(s: &str) -> Option<jiff::Timestamp> {
-    if let Ok(dt) = s.parse::<jiff::Timestamp>() {
-        return Some(dt);
-    }
-    jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S%.f", s)
-        .or_else(|_| jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", s))
-        .ok()
-        .and_then(crate::timeutil::utc)
+    let p = crate::timeutil::parse_wire_parts(s).ok()?;
+    p.instant().or_else(|| crate::timeutil::utc(p.civil))
 }
 
 /// Recurrence-aware range match. A non-recurring event overlaps
@@ -1111,20 +1121,10 @@ fn build_event_from_create(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let start = parse_graph_datetime(obj.get("start")).ok_or_else(|| {
-        Box::new(error(
-            StatusCode::BAD_REQUEST,
-            "BadRequest",
-            "missing or malformed start.dateTime",
-        ))
-    })?;
-    let end = parse_graph_datetime(obj.get("end")).ok_or_else(|| {
-        Box::new(error(
-            StatusCode::BAD_REQUEST,
-            "BadRequest",
-            "missing or malformed end.dateTime",
-        ))
-    })?;
+    let start = parse_graph_datetime(obj.get("start"), "start")
+        .map_err(|e| Box::new(error(StatusCode::BAD_REQUEST, "BadRequest", &e)))?;
+    let end = parse_graph_datetime(obj.get("end"), "end")
+        .map_err(|e| Box::new(error(StatusCode::BAD_REQUEST, "BadRequest", &e)))?;
     let body_text = obj
         .get("body")
         .and_then(|v| v.get("content"))
@@ -1188,22 +1188,12 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
                 event.subject = v.as_str().unwrap_or("").to_string();
             }
             "start" => {
-                event.start = parse_graph_datetime(Some(v)).ok_or_else(|| {
-                    Box::new(error(
-                        StatusCode::BAD_REQUEST,
-                        "BadRequest",
-                        "malformed start.dateTime in patch",
-                    ))
-                })?;
+                event.start = parse_graph_datetime(Some(v), "start")
+                    .map_err(|e| Box::new(error(StatusCode::BAD_REQUEST, "BadRequest", &e)))?;
             }
             "end" => {
-                event.end = parse_graph_datetime(Some(v)).ok_or_else(|| {
-                    Box::new(error(
-                        StatusCode::BAD_REQUEST,
-                        "BadRequest",
-                        "malformed end.dateTime in patch",
-                    ))
-                })?;
+                event.end = parse_graph_datetime(Some(v), "end")
+                    .map_err(|e| Box::new(error(StatusCode::BAD_REQUEST, "BadRequest", &e)))?;
             }
             "body" => {
                 event.body_text = v.get("content").and_then(Value::as_str).map(str::to_string);
@@ -1246,16 +1236,38 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
     Ok(())
 }
 
-fn parse_graph_datetime(v: Option<&Value>) -> Option<jiff::Timestamp> {
-    let s = v?.get("dateTime")?.as_str()?;
-    let normalised = if s.ends_with('Z') || s.contains('+') || s.contains('-') {
-        s.to_string()
-    } else {
-        format!("{s}Z")
+/// Resolve a Graph `dateTimeTimeZone` (`{ dateTime, timeZone }`) to an
+/// instant. Graph sends `dateTime` offsetless (`2026-03-02T10:00:00`,
+/// often with a seven-digit fraction) and names the zone separately,
+/// as a Windows id (`W. Europe Standard Time`) or an IANA id. So: an
+/// explicit offset on `dateTime` wins; otherwise the wall-clock
+/// reading is placed in `timeZone` (absent = UTC), resolved through
+/// the bundled tzdb. A zone neither vocabulary knows is refused rather
+/// than read as UTC, which would store a wrong instant. The fraction
+/// is kept. `field` names the property for the error text.
+fn parse_graph_datetime(v: Option<&Value>, field: &str) -> Result<jiff::Timestamp, String> {
+    let s = v
+        .and_then(|v| v.get("dateTime"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing {field}.dateTime"))?;
+    let parts = crate::timeutil::parse_wire_parts(s)
+        .map_err(|e| format!("malformed {field}.dateTime: {e}"))?;
+    // Absent = UTC; present must be a string naming a known zone (a
+    // null or other JSON type is malformed input, not an omission to
+    // default). Validated even when the offset wins below, so a bad
+    // zone is never accepted just because it went unused.
+    let zone = match v.and_then(|v| v.get("timeZone")) {
+        None => "UTC",
+        Some(Value::String(z)) => z.as_str(),
+        Some(_) => return Err(format!("{field}.timeZone must be a string")),
     };
-    // Client wire input, not authored fixture text, so jiff's own
-    // acceptance rather than the strict authored parser.
-    normalised.parse::<jiff::Timestamp>().ok()
+    let tz = crate::timeutil::resolve_zone(zone, crate::timeutil::ZoneIds::IanaAndWindows)
+        .ok_or_else(|| format!("unknown {field}.timeZone '{zone}'"))?;
+    if let Some(ts) = parts.instant() {
+        return Ok(ts);
+    }
+    crate::timeutil::local_to_instant(parts.civil, &tz)
+        .ok_or_else(|| format!("{field}.dateTime out of range"))
 }
 
 fn parse_graph_attendee(v: &Value) -> Option<EventAttendee> {

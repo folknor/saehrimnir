@@ -391,7 +391,39 @@ fn jscalendar_recurrence_rule(rule: &crate::recurrence::ParsedRule) -> Option<Va
 /// path (Stage 1 of recurrence read-side already documents the
 /// omission); EXDATEs the fixture wants to author go through the
 /// static `[[event]]` shape.
-fn parse_jscalendar_recurrence_rules(v: &Value) -> Option<String> {
+///
+/// A present `until` that is not a whole-second LocalDateTime is a
+/// per-item `invalidProperties` rather than a rule silently stored
+/// without its end (which turned a bounded series into an endless
+/// one). A fractional `until` is refused because the stored RRULE
+/// `UNTIL` has no fraction, so keeping it would move the boundary.
+fn parse_jscalendar_recurrence_rules(v: &Value) -> Result<Option<String>, Value> {
+    let until = match v
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|f| f.get("until"))
+    {
+        // An explicit `until: null` is not a LocalDateTime either; reading
+        // it as "absent" would store an unbounded series.
+        None => None,
+        Some(u) => Some(
+            u.as_str()
+                .and_then(|s| crate::timeutil::parse_local_date_time(s).ok())
+                .filter(|dt| dt.subsec_nanosecond() == 0)
+                .and_then(crate::timeutil::utc)
+                .ok_or_else(|| {
+                    set_error_with_properties(
+                        "invalidProperties",
+                        "recurrenceRules until must be a whole-second LocalDateTime",
+                        &["recurrenceRules"],
+                    )
+                })?,
+        ),
+    };
+    Ok(rrule_from_jscalendar(v, until))
+}
+
+fn rrule_from_jscalendar(v: &Value, until: Option<Timestamp>) -> Option<String> {
     use crate::recurrence::{ByDay, Frequency, ParsedRule, Weekday};
     let arr = v.as_array()?;
     let first = arr.first()?.as_object()?;
@@ -452,11 +484,7 @@ fn parse_jscalendar_recurrence_rules(v: &Value) -> Option<String> {
     {
         rule.count = Some(c);
     }
-    if let Some(u) = first.get("until").and_then(Value::as_str)
-        && let Ok(dt) = civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", u)
-    {
-        rule.until = crate::timeutil::utc(dt);
-    }
+    rule.until = until;
     crate::recurrence::format_rrule(&rule)
 }
 
@@ -533,7 +561,16 @@ pub(crate) fn calendar_event_changes(fixture: &Fixture, args: &Value) -> Result<
 #[allow(clippy::unwrap_in_result)]
 pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
-    let filter = parse_event_filter(args.get("filter"))?;
+    // The zone the filter's LocalDateTime bounds are read in (JMAP
+    // Calendars `CalendarEvent/query` `timeZone`, default `Etc/UTC`).
+    let tz = match args.get("timeZone") {
+        None | Some(Value::Null) => jiff::tz::TimeZone::UTC,
+        Some(v) => v
+            .as_str()
+            .and_then(|z| crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana))
+            .ok_or_else(|| invalid_args("timeZone must be a known IANA time zone id"))?,
+    };
+    let filter = parse_event_filter(args.get("filter"), &tz)?;
 
     let position = match args.get("position") {
         None | Some(Value::Null) => 0u64,
@@ -600,8 +637,8 @@ pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Va
 #[derive(Default)]
 struct EventFilter {
     in_calendar: Option<String>,
-    after: Option<i64>,
-    before: Option<i64>,
+    after: Option<Timestamp>,
+    before: Option<Timestamp>,
     text: Option<String>,
 }
 
@@ -616,14 +653,15 @@ impl EventFilter {
         // to the shared recurrence-aware matcher so a recurring master
         // whose DTSTART predates the window still matches when its rule
         // recurs into it (and an UNTIL-ended series drops out).
-        let range_start = self.after.and_then(|a| Timestamp::from_second(a).ok());
-        let range_end = self.before.and_then(|b| Timestamp::from_second(b).ok());
+        // The bounds are real instants; compare the event's real
+        // instants (`Event::real_span`), not its stored digits.
+        let (start, end) = e.real_span();
         if !crate::recurrence::event_matches_range(
-            e.start,
-            e.end,
+            start,
+            end,
             e.recurrence_rule.as_deref(),
-            range_start,
-            range_end,
+            self.after,
+            self.before,
         ) {
             return false;
         }
@@ -642,7 +680,7 @@ impl EventFilter {
     }
 }
 
-fn parse_event_filter(raw: Option<&Value>) -> Result<EventFilter, Value> {
+fn parse_event_filter(raw: Option<&Value>, tz: &jiff::tz::TimeZone) -> Result<EventFilter, Value> {
     let mut f = EventFilter::default();
     let Some(v) = raw else { return Ok(f) };
     if v.is_null() {
@@ -660,15 +698,19 @@ fn parse_event_filter(raw: Option<&Value>) -> Result<EventFilter, Value> {
             .and_then(Value::as_array)
             .ok_or_else(|| invalid_args("filter.conditions must be an array"))?;
         for c in conditions {
-            apply_event_condition(&mut f, c)?;
+            apply_event_condition(&mut f, c, tz)?;
         }
         return Ok(f);
     }
-    apply_event_condition(&mut f, v)?;
+    apply_event_condition(&mut f, v, tz)?;
     Ok(f)
 }
 
-fn apply_event_condition(f: &mut EventFilter, c: &Value) -> Result<(), Value> {
+fn apply_event_condition(
+    f: &mut EventFilter,
+    c: &Value,
+    tz: &jiff::tz::TimeZone,
+) -> Result<(), Value> {
     let obj = c
         .as_object()
         .ok_or_else(|| invalid_args("filter condition must be an object"))?;
@@ -681,8 +723,8 @@ fn apply_event_condition(f: &mut EventFilter, c: &Value) -> Result<(), Value> {
                         .to_string(),
                 );
             }
-            "after" => f.after = Some(parse_event_utc(val)?),
-            "before" => f.before = Some(parse_event_utc(val)?),
+            "after" => f.after = Some(parse_query_bound("after", val, tz)?),
+            "before" => f.before = Some(parse_query_bound("before", val, tz)?),
             "text" => {
                 f.text = Some(
                     val.as_str()
@@ -701,31 +743,28 @@ fn apply_event_condition(f: &mut EventFilter, c: &Value) -> Result<(), Value> {
     Ok(())
 }
 
-/// Accept a JSCalendar `UTCDate`, a bare JSCalendar local date-time, or a
-/// unix-seconds integer, returning the unix timestamp. The bifrost pull
-/// surface intentionally serializes its UTC range boundary as a bare
-/// JSCalendar date-time, so the mock treats that form as UTC too.
-fn parse_event_utc(val: &Value) -> Result<i64, Value> {
-    if let Some(i) = val.as_i64() {
-        return Ok(i);
-    }
-    if let Some(s) = val.as_str() {
-        if let Ok(value) = s.parse::<Timestamp>() {
-            return Ok(value.as_second());
-        }
-        return civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", s)
-            .ok()
-            .and_then(crate::timeutil::utc)
-            .map(Timestamp::as_second)
-            .ok_or_else(|| {
-                invalid_args(
-                    "after/before must be an RFC3339 UTCDate, bare JSCalendar date-time, or unix seconds",
-                )
-            });
-    }
-    Err(invalid_args(
-        "after/before must be a date-time or unix seconds",
-    ))
+/// A `CalendarEvent/query` `after` / `before` bound. JMAP Calendars
+/// types both as a `LocalDateTime` read in the query's `timeZone`
+/// argument (default `Etc/UTC`), so that is the only form accepted:
+/// a `UTCDate` (`...Z`) or a unix-seconds integer is `invalidArguments`,
+/// as a real server would answer - the mock used to take both, which
+/// hid a client sending the wrong type. bifrost sends bare UTC clock
+/// values with no `timeZone`, which is the default-zone case. The
+/// fraction is kept. The bound is a real instant; `EventFilter::matches`
+/// compares it against each event's `Event::real_span`.
+fn parse_query_bound(
+    field: &str,
+    val: &Value,
+    tz: &jiff::tz::TimeZone,
+) -> Result<Timestamp, Value> {
+    val.as_str()
+        .and_then(|s| crate::timeutil::parse_local_date_time(s).ok())
+        .and_then(|dt| crate::timeutil::local_to_instant(dt, tz))
+        .ok_or_else(|| {
+            invalid_args(&format!(
+                "filter.{field} must be a JSCalendar LocalDateTime"
+            ))
+        })
 }
 
 // ── CalendarEvent/set ───────────────────────────────────────────────
@@ -914,9 +953,10 @@ fn build_event_from_create(
 
     let server_id = fix.mint_event_id();
     let account_id = scope.account_id.to_string();
-    let recurrence_rule = obj
-        .get("recurrenceRules")
-        .and_then(parse_jscalendar_recurrence_rules);
+    let recurrence_rule = match obj.get("recurrenceRules") {
+        Some(v) => parse_jscalendar_recurrence_rules(v)?,
+        None => None,
+    };
     Ok((
         server_id.clone(),
         Event {
@@ -1018,7 +1058,7 @@ fn apply_event_patch(
                     event.recurrence_rule = None;
                     event.recurrence_exdates.clear();
                 } else {
-                    event.recurrence_rule = parse_jscalendar_recurrence_rules(v);
+                    event.recurrence_rule = parse_jscalendar_recurrence_rules(v)?;
                     event.recurrence_exdates.clear();
                 }
             }
@@ -1046,10 +1086,14 @@ fn apply_event_patch(
                 if event.is_all_day {
                     event.start.strftime("%Y-%m-%d").to_string()
                 } else {
-                    event.start.strftime("%Y-%m-%dT%H:%M:%S").to_string()
+                    // civil Display: the normalised LocalDateTime,
+                    // fraction included when the stored start has one,
+                    // so a duration-only patch keeps the start exact.
+                    crate::timeutil::civil_utc(event.start).to_string()
                 }
             });
-        let secs = event.end.duration_since(event.start).as_secs().max(0);
+        let old_span = event.end.duration_since(event.start);
+        let secs = old_span.as_secs().max(0);
         let default_duration = if event.is_all_day {
             format!("P{}D", (secs / 86400).max(1))
         } else {
@@ -1067,6 +1111,14 @@ fn apply_event_patch(
                     &["start", "duration"],
                 )
             })?;
+        // A timed event whose patch names no `duration` keeps its exact
+        // span: the ISO string above is whole seconds, and a stored
+        // client fraction would otherwise be floored away.
+        let end = if !event.is_all_day && !obj.contains_key("duration") && !old_span.is_negative() {
+            start.checked_add(old_span).unwrap_or(end)
+        } else {
+            end
+        };
         event.start = start;
         event.end = end;
     }
@@ -1210,10 +1262,10 @@ fn parse_jscalendar_times(
         let date = civil::Date::strptime("%Y-%m-%d", start).ok()?;
         crate::timeutil::utc_midnight(date)?
     } else {
-        match civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", start) {
-            Ok(dt) => crate::timeutil::utc(dt)?,
-            Err(_) => start.parse::<Timestamp>().ok()?,
-        }
+        // RFC 8984 `start` is a LocalDateTime only; the RFC 3339
+        // fallback the mock used to take is refused, as a real server
+        // refuses it. The fraction is kept.
+        crate::timeutil::utc(crate::timeutil::parse_local_date_time(start).ok()?)?
     };
     let secs = parse_iso8601_duration(duration);
     Some((
@@ -1325,6 +1377,52 @@ mod tests {
         let (s2, e2) = parse_jscalendar_times(&s, &d, false).unwrap();
         assert_eq!(s2, start);
         assert_eq!(e2, end);
+    }
+
+    /// `start` is an RFC 8984 LocalDateTime and nothing else: the
+    /// RFC 3339 / jiff-superset forms a real server refuses are refused,
+    /// and a normalised fraction is kept rather than truncated.
+    #[test]
+    fn jscalendar_start_is_strict_local_date_time() {
+        for bad in [
+            "2026-01-15T09:00:00Z",
+            "2026-01-15T09:00:00+01:00",
+            "2026-01-15 09:00:00",
+            "2026-01-15T09:00",
+            "2026-01-15t09:00:00",
+            "2026-01-15T09:00:00.50",
+        ] {
+            assert!(
+                parse_jscalendar_times(bad, "PT1H", false).is_none(),
+                "{bad}"
+            );
+        }
+        let (s, _) = parse_jscalendar_times("2026-01-15T09:00:00.5", "PT1H", false).unwrap();
+        let want = utc_ymd_hms(2026, 1, 15, 9, 0, 0)
+            .unwrap()
+            .checked_add(jiff::SignedDuration::from_millis(500))
+            .unwrap();
+        assert_eq!(s, want);
+    }
+
+    #[test]
+    fn recurrence_until_refuses_what_it_used_to_drop() {
+        let ok = json!([{ "frequency": "daily", "until": "2026-02-01T00:00:00" }]);
+        assert!(
+            parse_jscalendar_recurrence_rules(&ok)
+                .unwrap()
+                .unwrap()
+                .contains("UNTIL=")
+        );
+        for bad in [
+            json!("2026-02-01T00:00:00Z"),
+            json!("2026-02-01T00:00:00.5"),
+            json!("2026-02-01"),
+            json!(null),
+        ] {
+            let v = json!([{ "frequency": "daily", "until": bad }]);
+            assert!(parse_jscalendar_recurrence_rules(&v).is_err(), "{bad}");
+        }
     }
 
     #[test]
