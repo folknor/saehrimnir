@@ -255,9 +255,17 @@ async fn graph_settings_stubs() {
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
+/// Folder CRUD needs a Deleted Items folder: a Graph DELETE is
+/// recoverable and moves the folder there (see `delete_folder_core`), so
+/// an account without one refuses the delete as a fixture gap.
+fn router_with_deleted_items() -> axum::Router {
+    let fix = fixture::load(std::path::Path::new("fixtures/mailbox-delete.toml")).unwrap();
+    graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)))
+}
+
 #[tokio::test]
 async fn graph_mailfolder_crud_round_trip() {
-    let app = router();
+    let app = router_with_deleted_items();
 
     // Create a top-level folder.
     let (status, v) = send_json(
@@ -2995,7 +3003,7 @@ async fn graph_patch_recurrence_clears_with_null() {
 /// move *response*, never the list readback the gate asserts on.
 #[tokio::test]
 async fn folder_move_reparent_round_trips_through_list() {
-    let app = router();
+    let app = router_with_deleted_items();
 
     let (status, parent) = send_json(
         &app,
@@ -3092,7 +3100,8 @@ async fn folder_move_reparent_round_trips_through_list() {
         "rename dropped the parent"
     );
 
-    // Delete both; neither appears in the top-level list.
+    // Delete both; neither appears in the top-level list. (bifrost sends a
+    // plain DELETE, which moves a folder to Deleted Items.)
     let (status, _) = send_json(
         &app,
         "DELETE",
@@ -3110,6 +3119,7 @@ async fn folder_move_reparent_round_trips_through_list() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
+    let app_for_trash = app.clone();
     let (_, list) = get_json_with(app, "/v1.0/me/mailFolders").await;
     let ids: Vec<&str> = list["value"]
         .as_array()
@@ -3125,6 +3135,18 @@ async fn folder_move_reparent_round_trips_through_list() {
         !ids.contains(&parent_id.as_str()),
         "deleted parent still listed"
     );
+    // A plain DELETE is recoverable: both now sit under Deleted Items,
+    // where a recursive walk still finds them.
+    let (_, trash) =
+        get_json_with(app_for_trash, "/v1.0/me/mailFolders/mbx-trash/childFolders").await;
+    let in_trash: Vec<&str> = trash["value"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["id"].as_str())
+        .collect();
+    assert!(in_trash.contains(&child_id.as_str()), "{trash}");
+    assert!(in_trash.contains(&parent_id.as_str()), "{trash}");
 }
 
 // ── Message reactions (singleValueExtendedProperties) ────────────────

@@ -956,10 +956,17 @@ fn apply_event_patch(
 ) -> Result<(), Value> {
     // Structural PatchObject validation (RFC 8620 §5.3 `invalidPatch`:
     // not an object, malformed pointer, one path prefixing another).
-    crate::jmap::parse_patch(body)?;
+    let entries = crate::jmap::parse_patch(body)?;
     let obj = body
         .as_object()
         .ok_or_else(|| crate::jmap::invalid_patch("patch must be an object"))?;
+    // `calendarIds` in either spelling - the whole map or the
+    // `calendarIds/<id>` member paths a move sends - through the same
+    // fold `ContactCard/set` uses: exactly one calendar, of the
+    // request's account.
+    if let Some(only) = scope.fold_single_membership(&event.calendar_id, &entries, "calendarIds")? {
+        event.calendar_id = scope.calendar(fix, &only, "calendarIds")?;
+    }
     for (k, v) in obj {
         match k.as_str() {
             "title" => event.subject = v.as_str().unwrap_or("").to_string(),
@@ -999,12 +1006,8 @@ fn apply_event_patch(
             key if key.starts_with("participants/") => {
                 apply_participant_path_patch(event, key, v);
             }
-            "calendarIds" => {
-                // Same rule as create: exactly one calendar, of the
-                // request's account. (The `calendarIds/<id>` member-path
-                // form is not applied yet; it falls to the catch-all.)
-                let new_cal = SetScope::single_member(Some(v), "calendarIds")?;
-                event.calendar_id = scope.calendar(fix, &new_cal, "calendarIds")?;
+            key if key == "calendarIds" || key.starts_with("calendarIds/") => {
+                // Folded above.
             }
             "recurrenceRules" => {
                 // null / empty array clears recurrence; a

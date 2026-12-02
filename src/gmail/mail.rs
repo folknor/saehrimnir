@@ -321,7 +321,7 @@ async fn create_label(
     let color = parse_label_color(&body);
     let new_id = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        let new_id = fix.fresh_mailbox_id();
+        let new_id = fix.mint_mailbox_id();
         if let Some(c) = color.clone() {
             fix.gmail_label_colors.insert(new_id.clone(), c);
         }
@@ -445,55 +445,105 @@ async fn patch_label(
     }
 }
 
-/// `DELETE /gmail/v1/users/me/labels/{id}` (`labels.delete`). Drops the
-/// backing mailbox (and any stored color) so a subsequent
-/// `labels.list` no longer reports it. Returns 204. 404 when the id is
-/// not a known user label.
+/// `DELETE /gmail/v1/users/me/labels/{id}` (`labels.delete`). Real Gmail
+/// deletes the label and removes it from every message and thread that
+/// carries it; the messages themselves survive. So:
+///
+/// 1. Each carrying message has the label stripped through
+///    [`modify_one`] - one `history.list` record per message, with the
+///    exact `labelsRemoved` - and a message left in no mailbox lands in
+///    All Mail (the account's `role = "archive"` mailbox). If any message
+///    would be orphaned and the account declares no archive mailbox, the
+///    whole delete is refused up front with the same fixture-gap 400 the
+///    modify paths give, before anything mutates (a v0 fixture-model
+///    limitation, not Gmail behaviour: real Gmail never refuses).
+/// 2. A message carrying a user KEYWORD with the label's id projects the
+///    same `Label_<id>`; that keyword is cleared too, or the message
+///    would still advertise a label that no longer exists.
+/// 3. Child labels (nested by `parent_id`) survive, re-parented to the
+///    deleted label's parent, as Gmail's name-based nesting does.
+/// 4. The mailbox goes through `Fixture::destroy_mailbox_cascade` (now
+///    memberless), which also revokes its ACL grants and drops its color.
+///
+/// Returns 204; 404 when the id is not a known user label.
 async fn delete_label(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(label_id): Path<String>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
-    let Some(mailbox_id) = label_id.strip_prefix("Label_").map(str::to_string) else {
-        return error(
-            StatusCode::NOT_FOUND,
-            &format!("label {label_id:?} not found"),
-            "notFound",
-        );
-    };
-    let removed = {
-        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        let exists = fix
-            .mailboxes
-            .iter()
-            .any(|m| m.account_id == account_id && m.id == mailbox_id && m.role.is_none());
-        if exists {
-            fix.gmail_label_colors.remove(&mailbox_id);
-            let mid = mailbox_id.clone();
-            let acct = account_id.clone();
-            let _ = fix.mutate(move |f| {
-                f.mailboxes.retain(|m| m.id != mid);
-                MutationDiff {
-                    mailbox_destroyed: vec![mid.clone()],
-                    mailbox_destroyed_accounts: vec![acct.clone()],
-                    ..Default::default()
-                }
-            });
-            true
-        } else {
-            false
-        }
-    };
-    if removed {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
+    let not_found = || {
         error(
             StatusCode::NOT_FOUND,
             &format!("label {label_id:?} not found"),
             "notFound",
         )
+    };
+    let Some(mailbox_id) = label_id.strip_prefix("Label_").map(str::to_string) else {
+        return not_found();
+    };
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    let Some(parent) = fix
+        .mailboxes
+        .iter()
+        .find(|m| m.account_id == account_id && m.id == mailbox_id && m.role.is_none())
+        .map(|m| m.parent_id.clone())
+    else {
+        drop(fix);
+        return not_found();
+    };
+    let has_archive = fix
+        .mailboxes_for(&account_id)
+        .any(|m| m.role == Some(Role::Archive));
+    let members: Vec<String> = fix
+        .emails_for(&account_id)
+        .filter(|e| e.mailbox_ids.iter().any(|m| m == &mailbox_id))
+        .map(|e| e.id.clone())
+        .collect();
+    let orphans = fix
+        .emails_for(&account_id)
+        .any(|e| !e.mailbox_ids.is_empty() && e.mailbox_ids.iter().all(|m| m == &mailbox_id));
+    if orphans && !has_archive {
+        drop(fix);
+        return modify_gap_error(&ModifyOutcome::NoArchiveMailbox);
     }
+    let remove = [label_id.clone()];
+    for id in &members {
+        let outcome = modify_one(&mut fix, &account_id, id, &[], &remove);
+        debug_assert_eq!(outcome, ModifyOutcome::Applied, "preflighted strip of {id}");
+    }
+    let acct = account_id.clone();
+    let _ = fix.mutate(move |f| {
+        let mut diff = MutationDiff::default();
+        for idx in 0..f.emails.len() {
+            let e = &f.emails[idx];
+            if e.account_id != acct || !e.keywords.iter().any(|k| k == &mailbox_id) {
+                continue;
+            }
+            let before = f.gmail_label_ids(e);
+            f.emails[idx].keywords.retain(|k| k != &mailbox_id);
+            let after = f.gmail_label_ids(&f.emails[idx]);
+            let eid = f.emails[idx].id.clone();
+            if let Some(change) = crate::fixture::gmail_label_change(&eid, &before, &after) {
+                diff.email_label_changes.push(change);
+            }
+            diff.email_updated.push(eid);
+        }
+        for m in &mut f.mailboxes {
+            if m.parent_id.as_deref() == Some(mailbox_id.as_str()) {
+                m.parent_id = parent.clone();
+                diff.mailbox_updated.push(m.id.clone());
+            }
+        }
+        f.destroy_mailbox_cascade(
+            &mailbox_id,
+            crate::fixture::MemberPolicy::UnlinkDestroyOrphans,
+            &mut diff,
+        );
+        diff
+    });
+    drop(fix);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn label_counts(fixture: &Fixture, label_id: &str, account_id: &str) -> (u64, u64, u64, u64) {

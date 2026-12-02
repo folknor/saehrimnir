@@ -356,9 +356,27 @@ rename (`{ displayName }`); `POST .../mailFolders/{id}/move`
 (`{ destinationId }`, the literal `msgfolderroot` re-parents to top);
 `DELETE .../mailFolders/{id}`. All mutate the shared `Mailbox` set
 through `Fixture::mutate` (`mailbox_*` transitions, observed by JMAP
-`Mailbox/changes`). New folder ids are `mock-mailbox-N`. Delete
-removes the folder only - it does not cascade to the messages that
-referenced it (v0 simplification).
+`Mailbox/changes`). New folder ids are `mock-mailbox-N`, never reissued
+after a delete.
+
+`DELETE` follows Exchange's folder lifecycle (bifrost sends a plain
+`DELETE`, never `permanentDelete`):
+
+- A default folder (any role-bearing mailbox), or a folder with one in
+  its subtree, is refused: 400 `ErrorDeleteDistinguishedFolder` (the
+  EWS code; Graph documents none, so this is the mock's chosen shape).
+- Outside Deleted Items the delete is RECOVERABLE: the folder moves
+  under the account's `role = "trash"` mailbox with its subtree and
+  messages intact (`mailbox_updated`). It therefore stays visible to a
+  recursive `/mailFolders` + `/childFolders` walk, under Deleted Items.
+- Inside Deleted Items it is permanent: the subtree goes leaves first,
+  and every message in it is destroyed, other mailbox memberships
+  notwithstanding (an Exchange item lives in one folder; on the shared
+  fixture the message disappears from every protocol's view).
+- An account with no `role = "trash"` mailbox cannot express the
+  recoverable branch; the delete is refused with 400
+  `ErrorInvalidRequest` naming the missing declaration rather than
+  being silently made permanent. Real Graph always has Deleted Items.
 
 ### Folder resolution
 

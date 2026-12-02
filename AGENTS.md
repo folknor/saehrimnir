@@ -453,6 +453,15 @@ there.
   `fixtures/jmap-bulk.lua`. Verifies pagination through the four
   protocol layers (JMAP `Email/query`, Graph `messages` and
   `messages/delta`, Gmail `threads`) without drops or dupes.
+- `tests/mailbox_delete.rs` - mailbox ids and deletes across
+  protocols against `fixtures/mailbox-delete.toml` (a solo, a
+  multi-mailbox, a nested, and a label-plus-same-named-keyword message,
+  a granted mailbox, Trash and Archive). Pins that a minted mailbox id
+  is never reissued (including ids a change script authors), that no
+  delete leaves an email naming a gone mailbox, and each protocol's own
+  message semantics: IMAP unlinks and destroys orphans, Graph moves to
+  Deleted Items before a permanent subtree delete, Gmail strips the
+  label and keeps every message.
 - `tests/backfill_race.rs` - asserts what the MOCK does with a
   mid-walk change: it lands strictly between two pages of one walk, it
   is really published on the change feed (not just applied), and the
@@ -772,7 +781,7 @@ breaking initial mail sync. Single-part text emails stay byte-
 identical to the pre-attachment wire format; multipart kicks in only
 when `email.attachments` is non-empty (boundary is
 `=_saehrimnir_<email-id>_=`). Plus a persistent mutation surface:
-`UID STORE`, `UID COPY`, `UID EXPUNGE`, and the mailbox-CRUD commands `CREATE` / `RENAME` / `DELETE` (`RENAME` re-parents to serve bifrost's container move; `DELETE` refuses a non-empty mailbox). Each takes a brief
+`UID STORE`, `UID COPY`, `UID EXPUNGE`, and the mailbox-CRUD commands `CREATE` / `RENAME` / `DELETE` (`RENAME` re-parents to serve bifrost's container move; `DELETE` removes the mailbox with its messages - each loses the membership and one left in no mailbox is destroyed - refusing only `INBOX` and a mailbox with inferiors; the Graph and Gmail deletes share the same `Fixture::destroy_mailbox_cascade`, so no delete leaves an email naming a gone mailbox, and every protocol's create mints through `Fixture::mint_mailbox_id`, which never reissues a destroyed id). Each takes a brief
 write guard, mutates the shared `Fixture`, bumps `state`, and
 records a transition so the change surfaces in the next JMAP
 `Email/changes`. `UID STORE` translates IMAP wire flags
@@ -891,7 +900,10 @@ a user (no filter = all). Mail:
 childFolders; plus CRUD - POST create [top-level + childFolders],
 PATCH rename, POST `/move` re-parent [`msgfolderroot` = top], DELETE,
 all mutating the shared `Mailbox` set with `mailbox_*` transitions;
-folder delete does not cascade to messages in v0), `/v1.0/me/mailFolders/{id}/messages` (with `$top` /
+DELETE moves a folder under Deleted Items (recoverable; it needs a
+`role = "trash"` mailbox and refuses default folders), and only a
+delete from inside Deleted Items is permanent, destroying the subtree
+and its messages - see `reference/ratatoskr-graph-surface.md`), `/v1.0/me/mailFolders/{id}/messages` (with `$top` /
 `$skip` / `$skiptoken` / `$filter`), `/v1.0/me/mailFolders/{id}/
 messages/delta` (initial dump; follow-up `$deltatoken` calls walk the
 account's change log between the supplied state and the current state -

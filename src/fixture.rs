@@ -263,6 +263,17 @@ pub struct Fixture {
     /// produced by JMAP `ContactCard/set` create. Same shape as
     /// `synthetic_event_seq`.
     pub synthetic_contact_seq: u64,
+    /// High-water mark for synthesized `mock-mailbox-N` ids, minted by
+    /// [`Self::mint_mailbox_id`] for every protocol's container create.
+    /// Unlike the other counters it also LEARNS: `record_transition`
+    /// raises it past every `mock-mailbox-N` any mutation path created
+    /// (a change script can author one), so a destroyed id is never
+    /// minted again. Ids are this server's identity contract - a
+    /// reissued id aliases a client's stale references (a `createdIds`
+    /// map, a cached mailbox) and folds a destroy and a create into one
+    /// JMAP `/changes` entry. A change script that authors a retired
+    /// literal id on purpose is fault injection the mint path never does.
+    pub synthetic_mailbox_seq: u64,
     /// Volatile blob store backing JMAP `Blob/upload`. Keyed by the
     /// minted `blobId` (`uploadblob-N`), each entry holds the uploaded
     /// content type and bytes. JMAP `Email/import` reads from here to
@@ -487,6 +498,22 @@ pub struct AclRef {
     pub mailbox_id: String,
     pub identifier: String,
     pub owner_account_id: String,
+}
+
+/// What [`Fixture::destroy_mailbox_cascade`] does with the messages in
+/// the mailbox it destroys. The protocols disagree, so the caller picks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberPolicy {
+    /// Drop the membership; destroy a message only when it was its last
+    /// mailbox. IMAP `DELETE` (the same rule `UID EXPUNGE` applies), and
+    /// Gmail `labels.delete` (which strips first, so no member is left).
+    UnlinkDestroyOrphans,
+    /// Destroy every member outright, other memberships notwithstanding.
+    /// Graph permanent folder delete: an Exchange item lives in one
+    /// folder, so its folder's permanent removal removes the item. On the
+    /// shared fixture this is a cross-protocol deletion - the message
+    /// leaves every other mailbox it projects into too.
+    DestroyAll,
 }
 
 /// One updated email's Gmail label-set delta. `id` is the email id;
@@ -852,30 +879,29 @@ impl Fixture {
         self.accounts.iter().find(|a| a.id == id)
     }
 
+    /// Mint a never-before-issued mailbox id (`mock-mailbox-<n>`). Every
+    /// protocol's container-create path goes through here. The counter
+    /// (`synthetic_mailbox_seq`) only grows, so a create after a delete
+    /// gets a fresh id rather than the destroyed one; the live-id probe
+    /// covers an authored id that is not of the `mock-mailbox-N` shape
+    /// the high-water mark learns from. The first mint after load is
+    /// still `mock-mailbox-<declared count + 1>`.
+    pub fn mint_mailbox_id(&mut self) -> String {
+        loop {
+            self.synthetic_mailbox_seq += 1;
+            let candidate = format!("mock-mailbox-{}", self.synthetic_mailbox_seq);
+            if !self.mailboxes.iter().any(|m| m.id == candidate) {
+                return candidate;
+            }
+        }
+    }
+
     /// Mailboxes scoped to one account. The full
     /// `fixture.mailboxes` field stays public for the few sites
     /// that need a cross-account view (loader, snapshot, lookup
     /// by id); per-protocol handlers should go through this
     /// helper so a future per-account route addition reads as a
     /// one-line argument change rather than a rewrite.
-    /// Mint a fixture-unique mailbox id (`mock-mailbox-<n>`), probing
-    /// for a free suffix so a create after a delete never collides with
-    /// a surviving id. The bare `mailboxes.len() + 1` scheme is unsafe:
-    /// deleting a low-numbered mailbox while a higher one survives lets
-    /// the next create reuse the survivor's id. Every protocol's
-    /// container-create path goes through here so the id space stays
-    /// collision-free across CRUD interleavings.
-    pub fn fresh_mailbox_id(&self) -> String {
-        let mut n = self.mailboxes.len() + 1;
-        loop {
-            let candidate = format!("mock-mailbox-{n}");
-            if !self.mailboxes.iter().any(|m| m.id == candidate) {
-                return candidate;
-            }
-            n += 1;
-        }
-    }
-
     pub fn mailboxes_for<'a>(
         &'a self,
         account_id: &'a str,
@@ -1338,6 +1364,90 @@ impl Fixture {
         format!("mock-contact-{}", self.synthetic_contact_seq)
     }
 
+    /// Destroy mailbox `mailbox_id` together with everything that refers
+    /// to it, recording it all into `diff`. Called from inside a
+    /// `mutate` closure by every protocol delete that removes a mailbox
+    /// still holding messages (IMAP `DELETE`, Graph permanent folder
+    /// delete, Gmail `labels.delete`), so none of them leaves an email
+    /// naming a mailbox that no longer exists.
+    ///
+    /// The CALLER decides the protocol's semantics: it refuses or
+    /// re-parents children first (a child would be left with a dangling
+    /// `parent_id`, so this panics in debug if one remains), and picks
+    /// what happens to member messages through `members`. Each member
+    /// either loses the membership (recorded as `email_updated` plus its
+    /// Gmail label delta) or is destroyed (UID slots retired in every mailbox it was in, owner
+    /// recorded in the parallel sidecar). Every `[[acl]]` grant on the
+    /// mailbox is revoked and any stored Gmail label color dropped.
+    pub fn destroy_mailbox_cascade(
+        &mut self,
+        mailbox_id: &str,
+        members: MemberPolicy,
+        diff: &mut MutationDiff,
+    ) {
+        let Some(mailbox) = self.mailbox_by_id(mailbox_id).cloned() else {
+            return;
+        };
+        debug_assert!(
+            !self
+                .mailboxes
+                .iter()
+                .any(|m| m.parent_id.as_deref() == Some(mailbox_id)),
+            "destroy_mailbox_cascade: caller left children under {mailbox_id:?}"
+        );
+        let member_ids: Vec<String> = self
+            .emails
+            .iter()
+            .filter(|e| e.mailbox_ids.iter().any(|m| m == mailbox_id))
+            .map(|e| e.id.clone())
+            .collect();
+        for eid in member_ids {
+            let Some(idx) = self.emails.iter().position(|e| e.id == eid) else {
+                continue;
+            };
+            let sole = self.emails[idx].mailbox_ids.iter().all(|m| m == mailbox_id);
+            let destroy = match members {
+                MemberPolicy::DestroyAll => true,
+                MemberPolicy::UnlinkDestroyOrphans => sole,
+            };
+            if destroy {
+                let email = self.emails.remove(idx);
+                for mb in &email.mailbox_ids {
+                    self.retire_uid(mb, &email.id);
+                }
+                diff.email_destroyed.push(email.id);
+                diff.email_destroyed_accounts.push(email.account_id);
+            } else {
+                let before = self.gmail_label_ids(&self.emails[idx]);
+                self.emails[idx].mailbox_ids.retain(|m| m != mailbox_id);
+                self.retire_uid(mailbox_id, &eid);
+                let after = self.gmail_label_ids(&self.emails[idx]);
+                if let Some(change) = gmail_label_change(&eid, &before, &after) {
+                    diff.email_label_changes.push(change);
+                }
+                diff.email_updated.push(eid);
+            }
+        }
+        let owner = mailbox.account_id.clone();
+        let mut kept = Vec::with_capacity(self.acls.len());
+        for acl in std::mem::take(&mut self.acls) {
+            if acl.mailbox_id == mailbox_id {
+                diff.acl_revoked.push(AclRef {
+                    mailbox_id: acl.mailbox_id,
+                    identifier: acl.identifier,
+                    owner_account_id: owner.clone(),
+                });
+            } else {
+                kept.push(acl);
+            }
+        }
+        self.acls = kept;
+        self.gmail_label_colors.remove(mailbox_id);
+        self.mailboxes.retain(|m| m.id != mailbox_id);
+        diff.mailbox_destroyed.push(mailbox_id.to_string());
+        diff.mailbox_destroyed_accounts.push(owner);
+    }
+
     /// Store an uploaded blob and return its minted `blobId`. The id
     /// is `uploadblob-N` where N is one past the current store size,
     /// so it is deterministic for a given request sequence and never
@@ -1396,6 +1506,14 @@ impl Fixture {
             return transition_from_diff(agg_from.clone(), agg_from, MutationDiff::default());
         }
         self.track_mailbox_incarnations(&diff);
+        // Learn every synthesized-shape mailbox id any path created,
+        // live or not (created-and-destroyed in one diff counts), so
+        // `mint_mailbox_id` never reissues it.
+        let created_max = max_mock_seq(
+            diff.mailbox_created.iter().map(String::as_str),
+            "mock-mailbox-",
+        );
+        self.synthetic_mailbox_seq = self.synthetic_mailbox_seq.max(created_max);
         // Partition the diff per owning account (lookups run against
         // the just-mutated fixture, so created/updated resources are
         // live; destroyed ids resolve through the parallel
@@ -1442,8 +1560,8 @@ impl Fixture {
     /// account vectors (`*_destroyed_accounts`) or, for events /
     /// contacts whose parent still lives, the parent's account. An id
     /// whose account cannot be resolved falls back to the primary
-    /// account (defensive; not reachable in v0 where deletes never
-    /// cascade across the parent that carries the account).
+    /// account (defensive: every destroy path records the sidecar, and a
+    /// created-then-destroyed id resolves through it).
     fn split_diff_by_account(&self, diff: MutationDiff) -> BTreeMap<String, MutationDiff> {
         let primary = self.primary_account().id.clone();
         let email_acct: HashMap<&str, &str> = self
@@ -1482,19 +1600,37 @@ impl Fixture {
             .map(|c| (c.id.as_str(), c.account_id.as_str()))
             .collect();
 
+        // A record created and destroyed inside one diff (a change step's
+        // ordered ops can do that) is no longer live, so its created /
+        // updated entries resolve through the destroy's account sidecar;
+        // otherwise a secondary account's create would land in the
+        // primary's log while its destroy lands in the secondary's, and
+        // neither log could cancel the pair.
+        let email_gone: HashMap<String, String> = diff
+            .email_destroyed
+            .iter()
+            .cloned()
+            .zip(diff.email_destroyed_accounts.iter().cloned())
+            .collect();
+        let mailbox_gone: HashMap<String, String> = diff
+            .mailbox_destroyed
+            .iter()
+            .cloned()
+            .zip(diff.mailbox_destroyed_accounts.iter().cloned())
+            .collect();
         let resolve_email = |id: &str| {
             email_acct
                 .get(id)
-                .copied()
-                .unwrap_or(primary.as_str())
-                .to_string()
+                .map(|a| (*a).to_string())
+                .or_else(|| email_gone.get(id).cloned())
+                .unwrap_or_else(|| primary.clone())
         };
         let resolve_mailbox = |id: &str| {
             mailbox_acct
                 .get(id)
-                .copied()
-                .unwrap_or(primary.as_str())
-                .to_string()
+                .map(|a| (*a).to_string())
+                .or_else(|| mailbox_gone.get(id).cloned())
+                .unwrap_or_else(|| primary.clone())
         };
         let resolve_calendar = |id: &str| {
             calendar_acct
@@ -4868,6 +5004,9 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     let synthetic_contact_seq =
         max_mock_seq(contacts.iter().map(|c| c.id.as_str()), "mock-contact-")
             .max(contacts.len() as u64);
+    let synthetic_mailbox_seq =
+        max_mock_seq(mailboxes.iter().map(|m| m.id.as_str()), "mock-mailbox-")
+            .max(mailboxes.len() as u64);
     let mut fixture = Fixture {
         name: raw.name,
         // Stamped by the loader that owns the source bytes; normalize
@@ -4901,6 +5040,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         synthetic_email_seq,
         synthetic_category_seq,
         synthetic_contact_seq,
+        synthetic_mailbox_seq,
         uploaded_blobs: BTreeMap::new(),
         gmail_label_colors: BTreeMap::new(),
     };

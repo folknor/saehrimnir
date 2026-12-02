@@ -475,6 +475,30 @@ Mapping from saehrimnir's fixture:
   - non-`$`-prefixed keywords -> become user labels with id
     `Label_<keyword>`.
 
+### Deleting a user label
+
+`DELETE /gmail/v1/users/me/labels/Label_<mb-id>` (`labels.delete`)
+does what real Gmail does: the label goes and every message keeps
+existing.
+
+- Each message carrying the label has it stripped through the same
+  per-message modify the `modify` endpoints use, so `history.list`
+  reports one `labelsRemoved` per message. A message left with no
+  container lands in All Mail (the `role = "archive"` mailbox, as in
+  the archive section above).
+- If any message would be left with no container and the account
+  declares no archive mailbox, the whole delete is refused up front
+  with the modify paths' `400 invalidArgument`, before anything
+  changes. A fixture-model limitation, not Gmail behaviour.
+- A user keyword with the label's id projects the same `Label_<mb-id>`
+  and is cleared too, or the message would keep advertising a label
+  that no longer exists.
+- Child labels (nested by `parent_id`) survive, re-parented to the
+  deleted label's parent. The label's ACL grants and stored color go
+  with it.
+- Label ids minted by `labels.create` (`Label_mock-mailbox-<n>`) are
+  never reissued after a delete.
+
 ## Pagination
 
 All list endpoints use `nextPageToken` cursors. The client treats

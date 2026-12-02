@@ -163,6 +163,21 @@ mail/calendar/contacts/categories delta, but the same single-message /
 `$value` / `$batch` / `calendarView` gaps apply on that prefix too.
 
 ### P2
+**OPEN: a container move is invisible to the container it left.**
+JMAP `CalendarEvent/set` and `ContactCard/set` can move an event / card
+to another calendar / address book (whole map or member paths). The
+move records only `event_updated` / `contact_updated`, and the
+per-container walkers (`Fixture::event_delta_since`,
+`Fixture::contact_delta_since`) filter created / updated ids by the
+record's CURRENT container and tombstones by `*_destroyed_parents`. So
+the destination's Graph `calendarView/delta` /
+`contactFolders/{id}/contacts/delta` reports the record, while the
+source's reports neither an update nor a `@removed` tombstone, and a
+consumer keeps a stale copy in the old container. Needs the old parent
+recorded on a move (a `*_moved_from` sidecar parallel to the id) and
+the per-container walk to emit a tombstone for an id that left. The
+account-wide walks (JMAP `/changes`, People) are unaffected.
+
 **DONE:** message writeback - `PATCH /me/messages/{id}` (`isRead` /
 `flag.flagStatus` / `categories` mapped to fixture keywords;
 `importance` accepted but not stored), `DELETE /me/messages/{id}`

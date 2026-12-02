@@ -1160,7 +1160,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 match parent_resolved {
                     Err(e) => Err(e),
                     Ok(parent_id) => {
-                        let new_id = fix.fresh_mailbox_id();
+                        let new_id = fix.mint_mailbox_id();
                         let account_id = self.account_id.clone();
                         let leaf = leaf.to_string();
                         let created_id = new_id.clone();
@@ -1261,12 +1261,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         }
     }
 
-    /// `DELETE <mailbox>` (RFC 3501 6.3.4). Resolves by path and drops
-    /// the mailbox from the fixture set so a subsequent `LIST` no longer
-    /// reports it. bifrost guards with a `STATUS ... MESSAGES` first and
-    /// refuses to delete a non-empty mailbox, so v0 does not need to
-    /// cascade message deletion. A mailbox with children is refused
-    /// (RFC 3501: deleting a `\Noselect` parent is a `NO`).
+    /// `DELETE <mailbox>` (RFC 3501 6.3.4). Resolves by path and removes
+    /// the mailbox WITH its messages, as a real server does: each member
+    /// loses the membership, and one left in no mailbox is destroyed
+    /// (the `UID EXPUNGE` rule), through
+    /// `Fixture::destroy_mailbox_cascade`. Not relying on the client:
+    /// a consumer that skips its own emptiness check must not leave
+    /// emails naming a mailbox that is gone. `INBOX` is refused (RFC
+    /// 3501 forbids deleting it), and so is a mailbox with inferiors -
+    /// RFC 3501 would let a selectable parent become `\Noselect`, but
+    /// the fixture has no `\Noselect` mailbox to model that, and a `NO`
+    /// is always a server's to give.
     async fn cmd_delete(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
         if !self.is_authenticated() {
             return self
@@ -1293,24 +1298,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                         .mailboxes
                         .iter()
                         .any(|m| m.parent_id.as_deref() == Some(id.as_str()));
-                    if has_children {
+                    let is_inbox = fix
+                        .mailbox_by_id(&id)
+                        .is_some_and(|m| m.role == Some(Role::Inbox));
+                    if is_inbox {
+                        Err("DELETE of INBOX is not permitted".to_string())
+                    } else if has_children {
                         Err(format!("DELETE mailbox {name:?} has inferior mailboxes"))
                     } else {
-                        let account_id = fix
-                            .mailboxes
-                            .iter()
-                            .find(|m| m.id == id)
-                            .map(|m| m.account_id.clone());
-                        let destroyed_id = id.clone();
                         let _ = fix.mutate(move |f| {
                             let mut diff = crate::fixture::MutationDiff::default();
-                            let len_before = f.mailboxes.len();
-                            f.mailboxes.retain(|m| m.id != id);
-                            if f.mailboxes.len() < len_before {
-                                diff.mailbox_destroyed.push(destroyed_id);
-                                diff.mailbox_destroyed_accounts
-                                    .push(account_id.expect("mailbox existed before retain"));
-                            }
+                            f.destroy_mailbox_cascade(
+                                &id,
+                                crate::fixture::MemberPolicy::UnlinkDestroyOrphans,
+                                &mut diff,
+                            );
                             diff
                         });
                         Ok(())
@@ -4038,6 +4040,7 @@ mod tests {
             synthetic_email_seq: 0,
             synthetic_category_seq: 0,
             synthetic_contact_seq: 0,
+            synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_label_colors: std::collections::BTreeMap::new(),
         })
@@ -4149,6 +4152,7 @@ mod tests {
             synthetic_email_seq: 0,
             synthetic_category_seq: 0,
             synthetic_contact_seq: 0,
+            synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_label_colors: std::collections::BTreeMap::new(),
         };

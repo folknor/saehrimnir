@@ -3294,7 +3294,7 @@ fn mailbox_cycle_error() -> Value {
 }
 
 fn build_mailbox_from_create(
-    fix: &Fixture,
+    fix: &mut Fixture,
     scope: SetScope<'_>,
     body: &Value,
 ) -> Result<Mailbox, Value> {
@@ -3331,7 +3331,7 @@ fn build_mailbox_from_create(
         .map(crate::fixture::Role::parse)
         .transpose()
         .map_err(|e: String| invalid_property("role", &e))?;
-    let id = fix.fresh_mailbox_id();
+    let id = fix.mint_mailbox_id();
     Ok(Mailbox {
         id,
         account_id: request_account_id.to_string(),
@@ -3861,6 +3861,7 @@ mod tests {
             synthetic_email_seq: 0,
             synthetic_category_seq: 0,
             synthetic_contact_seq: 0,
+            synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_label_colors: std::collections::BTreeMap::new(),
         }
@@ -4134,6 +4135,7 @@ mod tests {
             synthetic_email_seq: 0,
             synthetic_category_seq: 0,
             synthetic_contact_seq: 0,
+            synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_label_colors: std::collections::BTreeMap::new(),
         }
@@ -4540,6 +4542,7 @@ mod tests {
             synthetic_email_seq: 0,
             synthetic_category_seq: 0,
             synthetic_contact_seq: 0,
+            synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_label_colors: std::collections::BTreeMap::new(),
         }

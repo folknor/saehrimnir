@@ -1,0 +1,127 @@
+name = "mailbox-delete"
+
+# Deleting a mailbox that still holds messages, across the three
+# protocol deletes that can reach one (IMAP DELETE, Graph mailFolder
+# DELETE, Gmail labels.delete). Each protocol decides differently what
+# happens to the messages; this fixture stages every case they tell
+# apart:
+#
+#   - email-solo lives only in Work      -> orphaned by unlinking
+#   - email-shared lives in Work + Inbox -> survives an unlink
+#   - email-sub lives in Work/Sub        -> rides a subtree operation
+#   - email-tagged lives in Inbox + Tag and carries the user keyword
+#     "mbx-tag", which projects to the same Gmail label as the Tag
+#     mailbox; a label delete must clear both.
+#
+# Work is shared with a second account so a delete has a grant to
+# revoke. Trash and Archive exist so Graph's recoverable delete and
+# Gmail's All Mail fallback are both expressible.
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+is_personal = true
+primary = true
+
+[[account]]
+id = "account-2"
+name = "other@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "mbx-inbox"
+account_id = "account-1"
+name = "Inbox"
+role = "inbox"
+sort_order = 0
+
+[[mailbox]]
+id = "mbx-archive"
+account_id = "account-1"
+name = "Archive"
+role = "archive"
+sort_order = 1
+
+[[mailbox]]
+id = "mbx-trash"
+account_id = "account-1"
+name = "Deleted Items"
+role = "trash"
+sort_order = 2
+
+[[mailbox]]
+id = "mbx-work"
+account_id = "account-1"
+name = "Work"
+sort_order = 3
+
+[[mailbox]]
+id = "mbx-work-sub"
+account_id = "account-1"
+name = "Sub"
+parent_id = "mbx-work"
+sort_order = 4
+
+[[mailbox]]
+id = "mbx-tag"
+account_id = "account-1"
+name = "Tag"
+sort_order = 5
+
+[[mailbox]]
+id = "mbx-other-inbox"
+account_id = "account-2"
+name = "Inbox"
+role = "inbox"
+sort_order = 0
+
+[[email]]
+id = "email-solo"
+mailbox_ids = ["mbx-work"]
+from = "alice@example.com"
+to = ["test@example.com"]
+subject = "Only in Work"
+received_at = "2026-01-15T10:00:00Z"
+body_text = "Solo."
+
+[[email]]
+id = "email-shared"
+mailbox_ids = ["mbx-work", "mbx-inbox"]
+from = "carol@example.com"
+to = ["test@example.com"]
+subject = "In Work and Inbox"
+received_at = "2026-01-15T11:00:00Z"
+body_text = "Shared."
+
+[[email]]
+id = "email-sub"
+mailbox_ids = ["mbx-work-sub"]
+from = "dave@example.com"
+to = ["test@example.com"]
+subject = "In Work/Sub"
+received_at = "2026-01-15T12:00:00Z"
+body_text = "Sub."
+
+[[email]]
+id = "email-tagged"
+mailbox_ids = ["mbx-inbox", "mbx-tag"]
+keywords = ["mbx-tag"]
+from = "erin@example.com"
+to = ["test@example.com"]
+subject = "Tagged twice"
+received_at = "2026-01-15T13:00:00Z"
+body_text = "Tagged."
+
+[[email]]
+id = "email-other"
+mailbox_ids = ["mbx-other-inbox"]
+from = "frank@example.com"
+to = ["other@example.com"]
+subject = "Other account"
+received_at = "2026-01-15T14:00:00Z"
+body_text = "Other."
+
+[[acl]]
+mailbox_id = "mbx-work"
+identifier = "account-2"
+rights = "lr"

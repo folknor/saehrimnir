@@ -29,7 +29,8 @@ use axum::response::IntoResponse;
 
 use super::{AppState, error, odata, ok_json};
 use crate::fixture::{
-    Address, Attachment, Body, Disposition, Email, Fixture, Mailbox, MutationDiff, Role,
+    Address, Attachment, Body, Disposition, Email, Fixture, Mailbox, MemberPolicy, MutationDiff,
+    Role,
 };
 
 /// Default page size for messages, matching ratatoskr's BATCH_SIZE.
@@ -1379,11 +1380,14 @@ async fn delete_folder_impl(state: AppState, account_id: &str, folder: &str) -> 
             &format!("mailFolder {folder:?} not found"),
         );
     };
-    {
+    let outcome = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        delete_folder_core(&mut fix, account_id, &folder_id);
+        delete_folder_core(&mut fix, account_id, &folder_id)
+    };
+    match outcome {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err((status, code, message)) => error(status, code, &message),
     }
-    StatusCode::NO_CONTENT.into_response()
 }
 
 /// Resolve a folder id-or-alias to its real mailbox id under a brief
@@ -1399,7 +1403,7 @@ fn create_folder_core(
     parent_id: Option<String>,
     name: String,
 ) -> Value {
-    let new_id = fix.fresh_mailbox_id();
+    let new_id = fix.mint_mailbox_id();
     let mailbox = Mailbox {
         id: new_id.clone(),
         account_id: account_id.to_string(),
@@ -1477,26 +1481,102 @@ fn move_folder_core(
     projected
 }
 
-fn delete_folder_core(fix: &mut Fixture, account_id: &str, folder_id: &str) -> bool {
-    let acct = account_id.to_string();
-    let fid = folder_id.to_string();
+/// `DELETE mailFolders/{id}` with Exchange's folder lifecycle:
+///
+/// - A default (role-bearing) folder cannot be deleted, and neither can a
+///   folder with one in its subtree: `ErrorDeleteDistinguishedFolder`
+///   (the EWS code; Graph documents no specific code, so this is the
+///   mock's chosen shape).
+/// - Outside Deleted Items, delete is RECOVERABLE: the folder moves under
+///   Deleted Items with its subtree and messages untouched, a plain
+///   `mailbox_updated`.
+/// - Inside Deleted Items it is permanent: the whole subtree goes, leaves
+///   first, and every message in it is destroyed
+///   (`MemberPolicy::DestroyAll`).
+/// - An account with no `role = "trash"` mailbox cannot express the
+///   recoverable branch, so the delete is refused as a fixture gap rather
+///   than silently made permanent.
+fn delete_folder_core(
+    fix: &mut Fixture,
+    account_id: &str,
+    folder_id: &str,
+) -> Result<(), (StatusCode, &'static str, String)> {
     if !fix
         .mailboxes
         .iter()
-        .any(|m| m.account_id == acct && m.id == fid)
+        .any(|m| m.account_id == account_id && m.id == folder_id)
     {
-        return false;
+        return Err((
+            StatusCode::NOT_FOUND,
+            "ErrorItemNotFound",
+            format!("mailFolder {folder_id:?} not found"),
+        ));
     }
-    let _ = fix.mutate(move |f| {
-        f.mailboxes
-            .retain(|m| !(m.account_id == acct && m.id == fid));
-        MutationDiff {
-            mailbox_destroyed: vec![fid.clone()],
-            mailbox_destroyed_accounts: vec![acct.clone()],
-            ..Default::default()
+    // Subtree, parents before children; reversed it is leaves first.
+    let mut subtree = vec![folder_id.to_string()];
+    let mut i = 0;
+    while i < subtree.len() {
+        let parent = subtree[i].clone();
+        subtree.extend(
+            fix.mailboxes
+                .iter()
+                .filter(|m| m.parent_id.as_deref() == Some(parent.as_str()))
+                .map(|m| m.id.clone()),
+        );
+        i += 1;
+    }
+    if let Some(m) = fix
+        .mailboxes
+        .iter()
+        .find(|m| subtree.contains(&m.id) && m.role.is_some())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "ErrorDeleteDistinguishedFolder",
+            format!(
+                "mailFolder {:?} is a default folder and cannot be deleted",
+                m.id
+            ),
+        ));
+    }
+    let Some(trash) = fix
+        .mailboxes_for(account_id)
+        .find(|m| m.role == Some(Role::Trash))
+        .map(|m| m.id.clone())
+    else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "ErrorInvalidRequest",
+            "folder delete moves the folder to Deleted Items, but the account declares \
+             no `role = \"trash\"` mailbox; add one to the fixture"
+                .to_string(),
+        ));
+    };
+    let mut inside_trash = false;
+    let mut cur = fix
+        .mailbox_by_id(folder_id)
+        .and_then(|m| m.parent_id.clone());
+    while let Some(p) = cur {
+        if p == trash {
+            inside_trash = true;
+            break;
         }
+        cur = fix.mailbox_by_id(&p).and_then(|m| m.parent_id.clone());
+    }
+    let fid = folder_id.to_string();
+    let _ = fix.mutate(move |f| {
+        let mut diff = MutationDiff::default();
+        if inside_trash {
+            for id in subtree.iter().rev() {
+                f.destroy_mailbox_cascade(id, MemberPolicy::DestroyAll, &mut diff);
+            }
+        } else if let Some(m) = f.mailboxes.iter_mut().find(|m| m.id == fid) {
+            m.parent_id = Some(trash);
+            diff.mailbox_updated.push(fid.clone());
+        }
+        diff
     });
-    true
+    Ok(())
 }
 
 fn folder_value(fixture: &Fixture, m: &Mailbox) -> Value {

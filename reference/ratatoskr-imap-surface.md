@@ -306,8 +306,11 @@ and the Graph / Gmail folder CRUD alike.
   Every other mailbox reports 1, so a fixture that never recreates a
   mailbox emits exactly what it did before the ledger existed.
 - A destroyed mailbox's UID history is dropped, so a recreate that
-  reuses the id (IMAP `CREATE` after `DELETE` usually does, through
-  `fresh_mailbox_id`) starts again at UID 1 / UIDNEXT 1. An id
+  reuses the id starts again at UID 1 / UIDNEXT 1. Only a change
+  script that authors a destroyed id again does that: every protocol's
+  create mints through `Fixture::mint_mailbox_id`, which never
+  reissues an id, so an IMAP `CREATE` after `DELETE` gets a new id and
+  is a recreate by PATH. An id
   destroyed and recreated inside ONE transition keeps its history (its
   new UIDs continue past the old ones - still never a reuse); the
   UIDVALIDITY moves regardless.
@@ -387,11 +390,21 @@ delta on the same fixture.
   and contributes `email_updated`. EXPUNGE responses fire in
   descending sequence-number order so no per-line renumbering is
   required.
+- `DELETE <mailbox>` removes the mailbox WITH its messages, the way a
+  real server does, without relying on the client to empty it first:
+  each member loses the membership, and one left in no mailbox is
+  destroyed (the `UID EXPUNGE` rule). Any `[[acl]]` grant on it is
+  revoked (`acl_revoked`). `DELETE INBOX` is refused, and so is a
+  mailbox with inferiors (RFC 3501 would let a selectable parent turn
+  `\Noselect`; the fixture has no `\Noselect` mailbox to model that).
+  Shared with the Graph and Gmail deletes through
+  `Fixture::destroy_mailbox_cascade`.
 
 ## Out of scope for v0
 
-- APPEND, MOVE, DELETE - destructive write paths not driven by
-  ratatoskr's writeback flow.
+- APPEND, and plain (non-`UID`) `MOVE` - not driven by ratatoskr's
+  writeback flow. (`UID MOVE` and `CREATE` / `RENAME` / `DELETE` are
+  implemented.)
 - NOTIFY, COMPRESS - bandwidth / push-refinement optimisations
   (`IDLE` itself is implemented; see above).
 - SETACL / DELETEACL / LISTRIGHTS - the ACL surface is read-only in

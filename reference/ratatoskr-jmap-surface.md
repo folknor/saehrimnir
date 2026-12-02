@@ -489,7 +489,14 @@ affected.
 
 Server-assigned ids are deterministic for byte-stable transcripts:
 created emails come back as `mock-email-<n>` and created mailboxes as
-`mock-mailbox-<n>`. Counter values reset across fixture loads.
+`mock-mailbox-<n>`. Counter values reset across fixture loads (and on
+`POST /test/fixture/reset`). Within a run a minted id is never issued
+again, even after its record is destroyed: a reissued mailbox id would
+alias a client's stale references (a `createdIds` map, a cached
+mailbox) and fold a destroy and a create into one `Mailbox/changes`
+entry. The mailbox counter also learns every `mock-mailbox-<n>` a
+change script authors. A change script that authors a destroyed id
+again on purpose is fault injection; the mint paths never do it.
 
 ### Account scoping
 
@@ -512,11 +519,16 @@ RFC 8620 §5.3 scopes every id in a `/set` call to the request's
   a membership (`mailboxIds/<id>: null`) never needs `<id>` to exist;
 - an event and a card live in exactly one container in the fixture, so
   a whole `calendarIds` / `addressBookIds` map must name exactly one
-  (every `true` key counts; a second one is refused, not dropped). The
-  `calendarIds/<id>` member-path form is NOT applied on
-  `CalendarEvent/set` update yet - it falls to the accept-and-ignore
-  catch-all for unknown JSCalendar keys, so it reports success without
-  moving the event. `addressBookIds/<id>` member paths are applied.
+  (every `true` key counts; a second one is refused, not dropped). On
+  update the member-path form (`calendarIds/<old>: null` +
+  `calendarIds/<new>: true`, the shape a move sends, and the same for
+  `addressBookIds`) is folded over the current container by one shared
+  rule (`SetScope::fold_single_membership`); a patch that ends in zero
+  or two containers is `invalidProperties` and moves nothing. Known
+  gap: a moved event or card is reported only as `updated`, so the
+  per-container Graph deltas (`calendarView/delta`,
+  `contactFolders/{id}/contacts/delta`) of the container it LEFT do not
+  report it gone.
 
 `EmailSubmission/set` scopes only what it models: the `emailId` it
 submits must be an email of the request's account (`notCreated`

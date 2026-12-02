@@ -259,6 +259,72 @@ async fn calendar_event_set_applies_participant_path_patch() {
     assert_eq!(parts["att2"]["participationStatus"], "needs-action");
 }
 
+/// A move sends `calendarIds` as member paths, `calendarIds/<old>: null`
+/// + `calendarIds/<new>: true`. That form used to fall to the
+/// unknown-key catch-all and report `updated` without moving the event.
+/// It now goes through the same fold `ContactCard/set` uses: the move
+/// lands, and a patch that would leave the event in zero or two calendars
+/// is refused naming `calendarIds`.
+#[tokio::test]
+async fn calendar_event_set_applies_calendar_ids_member_paths() {
+    let r = router();
+    let moved = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1",
+            "update": {
+                "ev-001": { "calendarIds/cal-work": null, "calendarIds/cal-personal": true }
+            }
+        }),
+    )
+    .await;
+    assert!(
+        moved[1]["updated"]
+            .as_object()
+            .unwrap()
+            .contains_key("ev-001"),
+        "{moved:?}"
+    );
+    let got = jmap_call(
+        &r,
+        "CalendarEvent/get",
+        json!({"accountId": "account-1", "ids": ["ev-001"]}),
+    )
+    .await;
+    assert_eq!(
+        got[1]["list"][0]["calendarIds"],
+        json!({ "cal-personal": true })
+    );
+
+    for patch in [
+        json!({ "calendarIds/cal-personal": null }),
+        json!({ "calendarIds/cal-work": true }),
+        json!({ "calendarIds/cal-nope": true, "calendarIds/cal-personal": null }),
+    ] {
+        let refused = jmap_call(
+            &r,
+            "CalendarEvent/set",
+            json!({ "accountId": "account-1", "update": { "ev-001": patch } }),
+        )
+        .await;
+        let err = &refused[1]["notUpdated"]["ev-001"];
+        assert_eq!(err["type"], "invalidProperties", "{patch}: {refused:?}");
+        assert_eq!(err["properties"], json!(["calendarIds"]), "{patch}");
+    }
+    let got = jmap_call(
+        &r,
+        "CalendarEvent/get",
+        json!({"accountId": "account-1", "ids": ["ev-001"]}),
+    )
+    .await;
+    assert_eq!(
+        got[1]["list"][0]["calendarIds"],
+        json!({ "cal-personal": true }),
+        "a refused patch must not move the event"
+    );
+}
+
 #[tokio::test]
 async fn calendar_event_changes_returns_empty_at_seed_state() {
     let r = router();

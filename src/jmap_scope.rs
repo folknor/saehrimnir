@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::fixture::Fixture;
-use crate::jmap::invalid_property;
+use crate::jmap::{PatchEntry, invalid_patch, invalid_property};
 
 /// The request-wide creation-id map (RFC 8620 §3.3): creation id (without
 /// the `#`) to the server id the create minted. A reused creation id maps
@@ -162,6 +162,74 @@ impl<'a> SetScope<'a> {
                 prop,
                 &format!(
                     "{prop} must name exactly one container (the mock models one), got {members:?}"
+                ),
+            )),
+        }
+    }
+
+    /// Fold an update patch's container-membership entries (`prop` is
+    /// `calendarIds` or `addressBookIds`, an `Id[Boolean]` set) over the
+    /// record's `current` container, for a record kind the fixture places
+    /// in exactly one container. Both spellings count: the whole map
+    /// (judged by [`Self::single_member`]) and member paths
+    /// (`<prop>/<id>: true` adds, `null` / `false` removes - the form
+    /// bifrost's move sends). Returns `None` when the patch does not
+    /// touch `prop`, else the one container the set ends at, already
+    /// creation-resolved; check it with [`Self::calendar`] /
+    /// [`Self::address_book`]. A set that ends empty or with more than
+    /// one member is refused rather than half-applied. RFC 8620 §5.3
+    /// forbids `prop` alongside `prop/<id>` in one patch, and
+    /// `parse_patch` has already refused that, so the two never mix.
+    pub(crate) fn fold_single_membership(
+        &self,
+        current: &str,
+        entries: &[PatchEntry<'_>],
+        prop: &str,
+    ) -> Result<Option<String>, Value> {
+        let mut members: Vec<String> = vec![current.to_string()];
+        let mut touched = false;
+        for e in entries.iter().filter(|e| e.path[0] == prop) {
+            touched = true;
+            match e.path.len() {
+                1 => {
+                    let only = Self::single_member(Some(e.value), prop)?;
+                    members = vec![self.resolve(&only, prop)?];
+                }
+                2 => {
+                    let raw = &e.path[1];
+                    if e.value.is_null() || e.value.as_bool() == Some(false) {
+                        if let Some(id) = self.record_id(raw) {
+                            members.retain(|m| m != &id);
+                        }
+                    } else if e.value.as_bool() == Some(true) {
+                        let id = self.resolve(raw, prop)?;
+                        if !members.contains(&id) {
+                            members.push(id);
+                        }
+                    } else {
+                        return Err(invalid_property(
+                            prop,
+                            &format!("{} expects true, false, or null", e.raw),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(invalid_patch(&format!(
+                        "patch path {:?} indexes into a {prop} boolean",
+                        e.raw
+                    )));
+                }
+            }
+        }
+        if !touched {
+            return Ok(None);
+        }
+        match <[String; 1]>::try_from(members) {
+            Ok([only]) => Ok(Some(only)),
+            Err(members) => Err(invalid_property(
+                prop,
+                &format!(
+                    "record must end in exactly one container (the mock models one), got {members:?}"
                 ),
             )),
         }

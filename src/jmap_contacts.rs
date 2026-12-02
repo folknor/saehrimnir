@@ -30,7 +30,7 @@ use serde_json::{Map, Value, json};
 use crate::fixture::{
     Contact, ContactEmail, ContactFolder, ContactPhone, DeltaSet, Fixture, MutationDiff,
 };
-use crate::jmap::{invalid_patch, invalid_property, parse_patch, set_error};
+use crate::jmap::{invalid_property, parse_patch, set_error};
 use crate::jmap_scope::{CreatedIds, SetScope};
 
 /// Server-side cap on `ContactCard/query` `limit` (mirrors
@@ -634,53 +634,17 @@ fn apply_contact_patch(
     let entries = parse_patch(patch)?;
     // `addressBookIds` is an `Id[Boolean]` set (RFC 9610 §2): bifrost's
     // move sends it as member paths, `addressBookIds/<old>: null` +
-    // `addressBookIds/<new>: true`, never as a whole-object value. Fold
-    // the whole patch into a membership set, then check the result.
-    let mut books: Vec<String> = vec![contact.folder_id.clone()];
-    let mut touches_books = false;
+    // `addressBookIds/<new>: true`. RFC 9610 §2 also requires at least
+    // one address book, and the fixture `Contact` holds exactly one, so
+    // the shared fold refuses any other outcome.
+    if let Some(only) =
+        scope.fold_single_membership(&contact.folder_id, &entries, "addressBookIds")?
+    {
+        contact.folder_id = scope.address_book(fix, &only, "addressBookIds")?;
+    }
     for e in &entries {
         let head = e.path[0].as_str();
-        if head == "addressBookIds" {
-            touches_books = true;
-            match e.path.len() {
-                1 => {
-                    let map = e.value.as_object().ok_or_else(|| {
-                        invalid_property("addressBookIds", "addressBookIds must be an object")
-                    })?;
-                    books.clear();
-                    for (k, _) in map.iter().filter(|(_, v)| v.as_bool() == Some(true)) {
-                        let id = scope.resolve(k, "addressBookIds")?;
-                        if !books.contains(&id) {
-                            books.push(id);
-                        }
-                    }
-                }
-                2 => {
-                    let raw = &e.path[1];
-                    if e.value.is_null() || e.value.as_bool() == Some(false) {
-                        if let Some(id) = scope.record_id(raw) {
-                            books.retain(|b| b != &id);
-                        }
-                    } else if e.value.as_bool() == Some(true) {
-                        let id = scope.resolve(raw, "addressBookIds")?;
-                        if !books.contains(&id) {
-                            books.push(id);
-                        }
-                    } else {
-                        return Err(invalid_property(
-                            "addressBookIds",
-                            &format!("{} expects true, false, or null", e.raw),
-                        ));
-                    }
-                }
-                _ => {
-                    return Err(invalid_patch(&format!(
-                        "patch path {:?} indexes into an addressBookIds boolean",
-                        e.raw
-                    )));
-                }
-            }
-        } else if e.path.len() > 1 && STORED_CARD_PROPS.contains(&head) {
+        if head != "addressBookIds" && e.path.len() > 1 && STORED_CARD_PROPS.contains(&head) {
             return Err(invalid_property(
                 head,
                 &format!(
@@ -689,20 +653,6 @@ fn apply_contact_patch(
                 ),
             ));
         }
-    }
-    if touches_books {
-        // RFC 9610 §2: a card belongs to at least one address book. The
-        // fixture `Contact` holds exactly one, so more than one is a
-        // mock limitation, reported rather than half-applied.
-        let [only] = books.as_slice() else {
-            return Err(invalid_property(
-                "addressBookIds",
-                &format!(
-                    "card must end in exactly one address book (mock models one), got {books:?}"
-                ),
-            ));
-        };
-        contact.folder_id = scope.address_book(fix, only, "addressBookIds")?;
     }
     for e in &entries {
         if e.path.len() > 1 {
