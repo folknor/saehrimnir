@@ -1853,6 +1853,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             .selected
             .clone()
             .expect("Selected state requires selected mailbox");
+        let acct = self.effective_account().to_string();
+        // `Err` carries the whole tagged-response tail.
         let outcome: Result<(), String> = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
             // Resolve target mailbox name against the fixture-side
@@ -1863,28 +1865,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 .find(|e| e.path.eq_ignore_ascii_case(&target_name))
                 .map(|e| e.fixture_id.clone());
             match target_id {
-                None => Err(format!("unknown mailbox {target_name:?}")),
+                None => Err(format!("NO [TRYCREATE] unknown mailbox {target_name:?}")),
+                Some(target_id) if !owned_by(&fix, &target_id, &acct) => {
+                    Err(cross_account_refusal("UID COPY"))
+                }
                 Some(target_id) => {
+                    let matched = matched_messages(&fix, &acct, &selected_id, &set);
                     let _ = fix.mutate(|f| {
                         let mut diff = crate::fixture::MutationDiff::default();
-                        // Walk uid_history for the source mailbox so
-                        // UIDs match the wire view (slot N -> uid
-                        // N+1, skipping retired slots).
-                        let source_uids: Vec<(u32, String)> = f
-                            .uid_history(&selected_id)
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, slot)| {
-                                slot.as_ref().map(|id| {
-                                    let uid = u32::try_from(i + 1).expect("uid fits in u32");
-                                    (uid, id.clone())
-                                })
-                            })
-                            .collect();
-                        for (uid, email_id) in source_uids {
-                            if !set.matches(uid) {
-                                continue;
-                            }
+                        for (_, _, email_id) in matched {
                             let Some(idx) = f.emails.iter().position(|e| e.id == email_id) else {
                                 continue;
                             };
@@ -1908,10 +1897,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 self.write_line(&format!("{tag} OK UID COPY completed"))
                     .await
             }
-            Err(reason) => {
-                self.write_line(&format!("{tag} NO [TRYCREATE] {reason}"))
-                    .await
-            }
+            Err(tail) => self.write_line(&format!("{tag} {tail}")).await,
         }
     }
 
@@ -1980,6 +1966,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         // COPYUID names the DESTINATION's UIDVALIDITY (RFC 4315 3).
         let mut dst_uidvalidity: u32 = 1;
 
+        let acct = self.effective_account().to_string();
+        // `Err` carries the whole tagged-response tail.
         let resolved: Result<(), String> = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
             let target_id = list_mailboxes(&fix, &self.account_id)
@@ -1987,47 +1975,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 .find(|e| e.path.eq_ignore_ascii_case(&target_name))
                 .map(|e| e.fixture_id.clone());
             match target_id {
-                None => Err(format!("unknown mailbox {target_name:?}")),
+                None => Err(format!("NO [TRYCREATE] unknown mailbox {target_name:?}")),
                 // Moving into the already-selected mailbox changes no
                 // slots; accept it as a no-op rather than erroring.
                 Some(target_id) if target_id == selected_id => Ok(()),
+                Some(target_id) if !owned_by(&fix, &target_id, &acct) => {
+                    Err(cross_account_refusal("UID MOVE"))
+                }
                 Some(target_id) => {
                     dst_uidvalidity = fix.imap_uidvalidity(&target_id);
+                    // `(seq, uid, id)` from the shared live view, already
+                    // ascending by uid, so the COPYUID source / dest
+                    // lists line up.
+                    let matched = matched_messages(&fix, &acct, &selected_id, &set);
                     let _ = fix.mutate(|f| {
                         let mut diff = crate::fixture::MutationDiff::default();
-                        // Live (seq, uid, id) view of the source mailbox
-                        // (slot index + 1 = uid; seq = live-slot ordinal).
-                        let mut matched: Vec<(u32, u32, String)> = f
-                            .uid_history(&selected_id)
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, slot)| {
-                                slot.as_ref().map(|id| {
-                                    let uid = u32::try_from(i + 1).expect("uid fits in u32");
-                                    (uid, id.clone())
-                                })
-                            })
-                            .enumerate()
-                            .map(|(seq, (uid, id))| {
-                                let seq = u32::try_from(seq + 1).expect("seq fits in u32");
-                                (seq, uid, id)
-                            })
-                            .filter(|(_, uid, _)| set.matches(*uid))
-                            .collect();
-                        // Apply in ascending source-uid order so the
-                        // COPYUID source / dest lists line up.
-                        matched.sort_by_key(|(_, uid, _)| *uid);
                         for (seq, uid, id) in &matched {
                             let Some(idx) = f.emails.iter().position(|e| &e.id == id) else {
                                 continue;
                             };
-                            // Gain the target (membership + fresh UID)
-                            // before dropping the source so the message
-                            // is never momentarily folder-less.
-                            if !f.emails[idx].mailbox_ids.iter().any(|m| m == &target_id) {
+                            // Gain the target before dropping the source
+                            // so the message is never momentarily
+                            // folder-less. A message already in the
+                            // target keeps the UID it holds there: a
+                            // second slot would make one email two
+                            // messages of the target, and `retire_uid`
+                            // only ever clears one of them.
+                            let dst = if f.emails[idx].mailbox_ids.iter().any(|m| m == &target_id) {
+                                f.live_uid(&target_id, id)
+                                    .unwrap_or_else(|| f.assign_uid(&target_id, id.clone()))
+                            } else {
                                 f.emails[idx].mailbox_ids.push(target_id.clone());
-                            }
-                            let dst = f.assign_uid(&target_id, id.clone());
+                                f.assign_uid(&target_id, id.clone())
+                            };
                             f.emails[idx].mailbox_ids.retain(|m| m != &selected_id);
                             f.retire_uid(&selected_id, id);
                             src_uids.push(*uid);
@@ -2042,10 +2022,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             }
         };
 
-        if let Err(reason) = resolved {
-            return self
-                .write_line(&format!("{tag} NO [TRYCREATE] {reason}"))
-                .await;
+        if let Err(tail) = resolved {
+            return self.write_line(&format!("{tag} {tail}")).await;
         }
 
         // Untagged expunge report (RFC 6851 Section 3): VANISHED when
@@ -2125,44 +2103,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         let expunged_seqs: Vec<(u32, u32)> = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
             let mut seqs: Vec<(u32, u32)> = Vec::new();
-            let _ = fix.mutate(|f| {
-                let mut diff = crate::fixture::MutationDiff::default();
-                // Walk uid_history for the source mailbox; emit
-                // sequence numbers from the live (non-None) slot
-                // positions per RFC 3501. Each slot's uid is the
-                // slot index + 1; the IMAP `* N EXPUNGE` sequence
-                // number is the live-slot ordinal at the time of
-                // emission (highest first to avoid renumbering
-                // arithmetic).
-                let live: Vec<(u32, u32, String)> = f
-                    .uid_history(&selected_id)
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, slot)| {
-                        slot.as_ref().map(|id| {
-                            let uid = u32::try_from(i + 1).expect("uid fits in u32");
-                            (uid, id.clone())
-                        })
-                    })
-                    .enumerate()
-                    .map(|(seq, (uid, id))| {
-                        let seq = u32::try_from(seq + 1).expect("seq fits in u32");
-                        (seq, uid, id)
-                    })
-                    .collect();
-                let mut victims: Vec<(u32, u32, String)> = live
-                    .iter()
-                    .filter(|(_seq, uid, id)| {
-                        if !set.matches(*uid) {
-                            return false;
-                        }
-                        f.emails
+            // The `* N EXPUNGE` sequence number is the message's position
+            // in the shared live view (highest first, so no renumbering
+            // arithmetic is needed while emitting).
+            let acct = self.effective_account().to_string();
+            let mut victims: Vec<(u32, u32, String)> =
+                matched_messages(&fix, &acct, &selected_id, &set)
+                    .into_iter()
+                    .filter(|(_, _, id)| {
+                        fix.emails
                             .iter()
                             .find(|e| &e.id == id)
                             .is_some_and(|e| e.keywords.iter().any(|k| k == "$deleted"))
                     })
-                    .cloned()
                     .collect();
+            let _ = fix.mutate(|f| {
+                let mut diff = crate::fixture::MutationDiff::default();
                 victims.sort_by_key(|(seq, _, _)| std::cmp::Reverse(*seq));
                 seqs = victims.iter().map(|(seq, uid, _)| (*seq, *uid)).collect();
                 for (_seq, _uid, id) in &victims {
@@ -2414,13 +2370,22 @@ struct Counts {
     uidnext: u64,
 }
 
-/// Yield `(uid, email)` pairs for emails in `mailbox_id`. UIDs come
-/// from `Fixture::mailbox_uid_history`: the slot index plus one is
-/// the IMAP UID, never reused. Slots holding `None` (the email was
-/// removed from this mailbox via delete / move / expunge) are
-/// skipped; their UIDs stay assigned but are no longer addressable.
-/// Live email lookups go through a one-shot `id -> &Email` map so a
-/// big mailbox doesn't go quadratic.
+/// The live IMAP view of `mailbox_id`: `(uid, email)` pairs in
+/// sequence order, so the sequence number of an entry is its index
+/// plus one. This is the ONE definition of "the messages in a
+/// mailbox" every IMAP command numbers against - FETCH, STORE,
+/// SEARCH, COPY, MOVE, EXPUNGE, the IDLE diff and the SELECT / STATUS
+/// counts - so a UID and a sequence number mean the same message on
+/// every command of a connection.
+///
+/// UIDs come from `Fixture::mailbox_uid_history`: the slot index plus
+/// one is the IMAP UID, never reused. A slot counts only if it holds
+/// an email that is live in `account_id` (the selection's owner, i.e.
+/// `effective_account()`) AND still lists `mailbox_id` in its
+/// `mailbox_ids`; retired (`None`) slots and any slot failing either
+/// test are skipped before sequence numbers are assigned. Live email
+/// lookups go through a one-shot `id -> &Email` map so a big mailbox
+/// doesn't go quadratic.
 fn mailbox_messages<'a>(
     fixture: &'a Fixture,
     account_id: &'a str,
@@ -2436,11 +2401,58 @@ fn mailbox_messages<'a>(
         .enumerate()
         .filter_map(|(i, slot)| {
             slot.as_deref().and_then(|id| {
-                by_id.get(id).map(|e| {
-                    let uid = u32::try_from(i + 1).expect("uid fits in u32");
-                    (uid, *e)
-                })
+                by_id
+                    .get(id)
+                    .filter(|e| e.mailbox_ids.iter().any(|m| m == mailbox_id))
+                    .map(|e| {
+                        let uid = u32::try_from(i + 1).expect("uid fits in u32");
+                        (uid, *e)
+                    })
             })
+        })
+        .collect()
+}
+
+/// Whether `mailbox_id` belongs to `account_id`.
+fn owned_by(fixture: &Fixture, mailbox_id: &str, account_id: &str) -> bool {
+    fixture
+        .mailboxes
+        .iter()
+        .any(|m| m.id == mailbox_id && m.account_id == account_id)
+}
+
+/// Tagged-response tail refusing a COPY / MOVE whose source selection
+/// and target belong to different accounts - in practice a shared
+/// `#user/<owner>/...` selection copied into the borrower's own
+/// mailbox. Real IMAP would create a new message owned by the target
+/// account; this mock's `Email` belongs to exactly one account (the
+/// loader rejects one straddling two), and adding the borrower's
+/// mailbox to the owner's email would build exactly that, so the
+/// operation is refused with RFC 5530 `CANNOT` instead of corrupting
+/// the fixture. The rights gate runs first, so `NOPERM` keeps
+/// precedence.
+fn cross_account_refusal(verb: &str) -> String {
+    format!(
+        "NO [CANNOT] {verb} across accounts is not modelled (source and target have different owners)"
+    )
+}
+
+/// `(seq, uid, email_id)` for every message of [`mailbox_messages`]
+/// whose UID is in `set`, ascending. Owned ids, so a mutating command
+/// can compute its targets and then take `Fixture::mutate`.
+fn matched_messages(
+    fixture: &Fixture,
+    account_id: &str,
+    mailbox_id: &str,
+    set: &UidSet,
+) -> Vec<(u32, u32, String)> {
+    mailbox_messages(fixture, account_id, mailbox_id)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (uid, _))| set.matches(*uid))
+        .map(|(i, (uid, email))| {
+            let seq = u32::try_from(i + 1).expect("seq fits in u32");
+            (seq, uid, email.id.clone())
         })
         .collect()
 }
@@ -2456,15 +2468,9 @@ fn live_uids(fixture: &Fixture, account_id: &str, mailbox_id: &str) -> Vec<u32> 
 }
 
 fn mailbox_counts(fixture: &Fixture, account_id: &str, mailbox_id: &str) -> Counts {
-    let by_id: HashMap<&str, &Email> = fixture
-        .emails_for(account_id)
-        .map(|e| (e.id.as_str(), e))
-        .collect();
     let mut exists: u64 = 0;
     let mut unseen: u64 = 0;
-    for slot in fixture.uid_history(mailbox_id) {
-        let Some(id) = slot.as_deref() else { continue };
-        let Some(email) = by_id.get(id) else { continue };
+    for (_, email) in mailbox_messages(fixture, account_id, mailbox_id) {
         exists += 1;
         if !email.keywords.iter().any(|k| k == "$seen") {
             unseen += 1;

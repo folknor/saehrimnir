@@ -1257,10 +1257,20 @@ impl Fixture {
         u32::try_from(history.len()).expect("uid fits in u32")
     }
 
+    /// The live UID `email_id` holds in `mailbox_id`, if any.
+    pub fn live_uid(&self, mailbox_id: &str, email_id: &str) -> Option<u32> {
+        self.uid_history(mailbox_id)
+            .iter()
+            .position(|slot| slot.as_deref() == Some(email_id))
+            .map(|i| u32::try_from(i + 1).expect("uid fits in u32"))
+    }
+
     /// Mark the slot holding `email_id` in `mailbox_id` as retired
     /// (`None`). Idempotent: missing email or mailbox is a no-op.
-    /// A given email is in a mailbox at most once, so the first
-    /// matching slot wins. The slot is never reclaimed; UIDs
+    /// A given email is in a mailbox at most once (the loader and
+    /// `email_move_op` reject a duplicated `mailbox_ids` entry, and
+    /// every runtime writer adds a membership only when absent), so
+    /// the first matching slot wins. The slot is never reclaimed; UIDs
     /// past it stay assigned.
     pub fn retire_uid(&mut self, mailbox_id: &str, email_id: &str) {
         if let Some(history) = self.mailbox_uid_history.get_mut(mailbox_id) {
@@ -5181,14 +5191,24 @@ pub(crate) fn email_reaction_op(
     })
 }
 
+/// Whether `ids` names any entry twice.
+fn has_duplicate(ids: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    !ids.iter().all(|id| seen.insert(id.as_str()))
+}
+
 /// Build an `EmailMove` op. Empty `mailbox_ids` is rejected (a move
-/// to nowhere would orphan the email).
+/// to nowhere would orphan the email), and so is a repeated entry
+/// (one email would hold two UID slots in that mailbox).
 pub(crate) fn email_move_op(
     id: String,
     mailbox_ids: Vec<String>,
 ) -> Result<ChangeOp, &'static str> {
     if mailbox_ids.is_empty() {
         return Err("mailbox_ids must be non-empty");
+    }
+    if has_duplicate(&mailbox_ids) {
+        return Err("mailbox_ids must not repeat a mailbox");
     }
     Ok(ChangeOp::EmailMove { id, mailbox_ids })
 }
@@ -5989,6 +6009,12 @@ pub(crate) fn normalize_email(
             ));
         }
     }
+    // An email is in a mailbox at most once. A repeat would give it two
+    // IMAP UID slots in that mailbox, and since `retire_uid` clears one
+    // slot per removal the other would outlive the membership.
+    if has_duplicate(&em.mailbox_ids) {
+        return Err(format!("email {:?}: mailbox_ids repeats a mailbox", em.id));
+    }
 
     // Derive the email's account from its mailboxes (which carry
     // the authoritative account_id). All listed mailboxes must
@@ -6197,6 +6223,18 @@ mod tests {
     fn parse(s: &str) -> Result<Fixture, String> {
         let raw: RawFixture = toml::from_str(s).map_err(|e| e.to_string())?;
         normalize(raw)
+    }
+
+    /// A repeated mailbox would give the email two IMAP UID slots there.
+    #[test]
+    fn rejects_repeated_mailbox_ids() {
+        let doubled = MINIMAL.replace(
+            r#"mailbox_ids = ["mb-inbox"]"#,
+            r#"mailbox_ids = ["mb-inbox", "mb-inbox"]"#,
+        );
+        let err = parse(&doubled).unwrap_err();
+        assert!(err.contains("repeats a mailbox"), "{err}");
+        assert!(email_move_op("e1".into(), vec!["mb-inbox".into(), "mb-inbox".into()]).is_err());
     }
 
     #[test]

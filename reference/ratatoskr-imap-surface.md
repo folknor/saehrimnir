@@ -378,11 +378,21 @@ delta on the same fixture.
   every applied message reports its new `MODSEQ`, even under `.SILENT`
   (which then suppresses only `FLAGS`). Any other
   store modifier replies `BAD`.
+- Every command (FETCH, STORE, SEARCH, COPY, MOVE, EXPUNGE, the
+  SELECT / STATUS counts and the IDLE diff) resolves UIDs and
+  sequence numbers against one live view of the mailbox: UID-history
+  slots holding an email that is live in the selection's owner
+  account and still lists the mailbox, numbered after that filter. A
+  UID and a sequence number therefore name the same message on every
+  command of a connection.
 - `UID COPY <set> <mailbox>` adds the target mailbox id to each
   matched email's `mailbox_ids[]`. The source mailbox keeps the
   email and its UID; the copy appears in the target with that
   mailbox's local sequence numbering. Unknown target -> `NO
   [TRYCREATE]`. COPYUID is omitted in v0.
+- `UID MOVE` into a mailbox the message already belongs to keeps the
+  UID it holds there (and `COPYUID` names it) rather than minting a
+  second slot, so an email is never two messages of one mailbox.
 - `UID EXPUNGE <set>` removes every matched email that carries
   `\Deleted` *from the current mailbox*. If the email no longer
   belongs to any mailbox after the operation, the email is
@@ -454,6 +464,17 @@ rights = "lr"                  # RFC 4314 rights; default "lr"
   "w", holds "lr")`. A grant of `lrswipkxte` therefore accepts the
   same writes a personal mailbox does. Personal selections are never
   gated (the owner holds `lrswipkxtea` implicitly).
+- `UID COPY` / `UID MOVE` from a shared selection into a mailbox of a
+  different account (in practice the borrower's own, since target
+  names resolve in the authenticated account's personal namespace)
+  are refused with `NO [CANNOT] ... across accounts is not modelled`
+  after the rights gate passes, and nothing changes. A real server
+  would create a new message owned by the target account; the
+  fixture's `Email` belongs to exactly one account, and adding the
+  borrower's mailbox to the owner's email would build the straddling
+  email the loader rejects. A `#user/...` target name does not
+  resolve (`NO [TRYCREATE]`), and the `i` right is checked on the
+  source selection rather than on the destination RFC 4314 names.
 - `SELECT` on a shared folder with no write-shaped right (none of
   `i` / `w` / `s` / `e` / `t`) completes `OK [READ-ONLY]`, so a client
   learns the folder is read-only without a separate `MYRIGHTS` round

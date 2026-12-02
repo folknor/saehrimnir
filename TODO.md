@@ -100,20 +100,21 @@ reconciliation, and coverage of the previously-untested `batchModify`
   `fixtures/gmail-bulk-move.lua` exists partly to avoid that; fold
   the two if the thread fixture ever needs spam coverage.
 
-Two defects surfaced while landing an earlier slice, neither in its
-scope:
+Defects surfaced while landing earlier slices, none in their scope:
 
-- **BUG: `cmd_uid_store` derives UIDs positionally.** It walks the
-  mailbox's emails and treats `slot + 1` as the UID instead of
-  resolving through `mailbox_uid_history` the way the FETCH path
-  does. Retired slots are never reclaimed, so once an expunge has
-  retired a slot every later `UID STORE` addresses the WRONG message.
-  A consumer's IMAP flag-writeback gate that runs after an expunge
-  therefore asserts against a silently mis-targeted store. The
-  COPY / EXPUNGE neighbourhood shares the shape and wants the same
-  look. Fix by routing every UID resolution through
-  `mailbox_uid_history`, and pin it with a regression test that
-  expunges first and then stores.
+- **IMAP COPY / MOVE cannot target a shared mailbox.** Target names
+  resolve only in the authenticated account's personal namespace, so
+  a `#user/<owner>/...` destination (e.g. archiving a message inside
+  a shared folder to the owner's Archive) replies `NO [TRYCREATE]`.
+  Resolving it means classifying the target by owner: same owner as
+  the selection is a plain in-account copy; a different owner stays
+  `NO [CANNOT]` until COPY can mint a target-owned email.
+- **IMAP COPY / MOVE check `i` on the source, not the destination.**
+  RFC 4314 puts COPY's `i` right on the destination mailbox, and
+  RFC 6851 makes MOVE need the union of the STORE, COPY and EXPUNGE
+  rights. The gate checks the selected source, so a read-only shared
+  source over-refuses with `NOPERM`. Over-refusal only, no
+  mis-write; fix together with the item above.
 - **The Graph co-mount bypasses bearer enforcement.** Merging the EWS
   router into the Graph listener puts the EWS routes outside Graph's
   bearer middleware. That is correct for EWS itself (accept-all by

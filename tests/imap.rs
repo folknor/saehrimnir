@@ -1692,6 +1692,73 @@ async fn uid_store_and_fetch_address_uids_not_positions_after_expunge() {
     assert!(out.contains("* 1 FETCH (UID 2 BODY[] {"), "{out}");
 }
 
+/// `UID MOVE` into a mailbox the message already belongs to keeps the
+/// UID it holds there (COPYUID names it) instead of minting a second
+/// slot: one email must stay ONE message of the target, or a later
+/// expunge (which retires one slot) leaves a ghost UID behind and the
+/// sequence numbers of every later message drift.
+#[tokio::test]
+async fn uid_move_into_mailbox_already_holding_message_reuses_its_uid() {
+    let scenario = r#"
+        fixture({ name = "move-dup" })
+        account({ id = "a", name = "a@b" })
+        mailbox({ id = "mb-inbox", name = "Inbox", role = "inbox" })
+        mailbox({ id = "mb-arch", name = "Archive", role = "archive" })
+        email({ id = "e0", mailbox_ids = {"mb-arch"}, received_at = "2026-01-14T10:00:00Z", body_text = "x" })
+        email({ id = "e1", mailbox_ids = {"mb-inbox", "mb-arch"}, received_at = "2026-01-15T10:00:00Z", body_text = "y" })
+        email({ id = "e2", mailbox_ids = {"mb-arch"}, received_at = "2026-01-16T10:00:00Z", body_text = "z" })
+    "#;
+    let imap_script = b"\
+        a LOGIN \"u\" \"p\"\r\n\
+        b SELECT \"INBOX\"\r\n\
+        c UID MOVE 1 \"Archive\"\r\n\
+        d SELECT \"Archive\"\r\n\
+        e UID STORE 2 +FLAGS.SILENT (\\Deleted)\r\n\
+        f UID EXPUNGE 2\r\n\
+        g UID FETCH 1:* (UID)\r\n\
+        q LOGOUT\r\n";
+    let out = run_with_lua_scenario(scenario, imap_script).await;
+    // e1 already held Archive UID 2; the move reports it, not a new 4.
+    assert!(
+        out.contains("c OK [COPYUID 1 1 2] UID MOVE completed\r\n"),
+        "{out}"
+    );
+    assert!(out.contains("* 3 EXISTS\r\n"), "no duplicate slot: {out}");
+    // Expunging e1 removes it from Archive entirely.
+    assert!(out.contains("* 2 EXPUNGE\r\n"), "{out}");
+    assert!(out.contains("* 1 FETCH (UID 1)\r\n"), "{out}");
+    assert!(out.contains("* 2 FETCH (UID 3)\r\n"), "{out}");
+    assert!(!out.contains("FETCH (UID 4)"), "ghost uid survived: {out}");
+}
+
+/// A COPY / MOVE from a shared `#user/` selection into the borrower's
+/// own mailbox would attach the borrower's mailbox to an email the
+/// owner account owns - an email straddling two accounts, which the
+/// fixture loader itself rejects. Refused with `CANNOT`, fixture
+/// untouched.
+#[tokio::test]
+async fn shared_selection_copy_into_own_mailbox_is_refused() {
+    let script = b"\
+        a1 LOGIN \"alice\" \"pw\"\r\n\
+        a2 SELECT \"#user/bob@example.com/Projects\"\r\n\
+        a3 UID COPY 1 \"INBOX\"\r\n\
+        a4 UID MOVE 1 \"INBOX\"\r\n\
+        a5 UID FETCH 1 (UID)\r\n\
+        a6 SELECT INBOX\r\n\
+        a7 LOGOUT\r\n";
+    let out = run_with_fixture_path("fixtures/shared-rights.toml", script).await;
+    assert!(out.contains("a3 NO [CANNOT] UID COPY"), "{out}");
+    assert!(out.contains("a4 NO [CANNOT] UID MOVE"), "{out}");
+    assert!(
+        out.contains("* 1 FETCH (UID 1)\r\n"),
+        "source intact: {out}"
+    );
+    assert!(
+        out.contains("* 1 EXISTS\r\n"),
+        "alice inbox unchanged: {out}"
+    );
+}
+
 /// bifrost guards every STORE with the MODSEQ its CONDSTORE inventory
 /// cached: `UID STORE <uid> (UNCHANGEDSINCE <modseq>) <op> (<flags>)`.
 /// The draft discard is that STORE of `\Deleted` followed by

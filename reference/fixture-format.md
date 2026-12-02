@@ -854,6 +854,9 @@ The mock refuses to start (non-zero exit, stderr message) if:
 - TOML parse fails.
 - Any `email.mailbox_ids` references a mailbox not declared in the
   fixture.
+- Any `email.mailbox_ids` (or `email_move.mailbox_ids`) names the same
+  mailbox twice. An email is in a mailbox at most once; a repeat
+  would give it two IMAP UIDs there.
 - Any `email.mailbox_ids` is empty. An email has to live somewhere:
   JMAP requires a non-empty `mailboxIds`, IMAP and Graph both need a
   container, and the loader derives an email's account from its
