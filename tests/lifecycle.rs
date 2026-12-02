@@ -208,6 +208,136 @@ fn binary_boots_writes_sentinel_serves_jmap_and_exits_on_sigterm() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+fn parse_port(sentinel: &str, name: &str) -> u16 {
+    let prefix = format!("{name} ");
+    sentinel
+        .lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("no {name} line in sentinel:\n{sentinel}"))
+        .trim()
+        .parse()
+        .expect("port parse")
+}
+
+fn spawn_with(ready: &Path, extra: &[&std::ffi::OsStr]) -> ChildGuard {
+    let child = Command::new(binary())
+        .arg("--readiness-file")
+        .arg(ready)
+        .arg("--fixture")
+        .arg(fixture_path())
+        .args(extra)
+        .spawn()
+        .expect("spawn saehrimnir");
+    let guard = ChildGuard::new(child);
+    assert!(
+        wait_for_file(ready, Duration::from_secs(5)),
+        "sentinel did not appear",
+    );
+    guard
+}
+
+fn jsonl(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("each line is JSON"))
+        .collect()
+}
+
+/// The request log streams to `requests.jsonl` beside the readiness
+/// file by default - inside a consumer's per-run artefact dir with no
+/// consumer change - and survives a SIGKILL, because every line is
+/// written as it happens. A Graph catchall 404 shows up as a
+/// `response` line carrying protocol, method, path and status.
+#[test]
+fn request_log_streams_beside_the_sentinel_and_survives_sigkill() {
+    let scratch = unique_scratch_dir("reqlog");
+    let ready = scratch.join("mock-ready");
+    let guard = spawn_with(&ready, &[]);
+    let body = std::fs::read_to_string(&ready).expect("read sentinel");
+    let graph_port = parse_port(&body, "GRAPH");
+
+    let client = reqwest::blocking::Client::new();
+    let resp = client
+        .get(format!(
+            "http://127.0.0.1:{graph_port}/v1.0/me/notARealResource?$top=5"
+        ))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .expect("GET unknown graph path");
+    assert_eq!(resp.status().as_u16(), 404);
+    let resp = client
+        .get(format!("http://127.0.0.1:{graph_port}/v1.0/me/mailFolders"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .expect("GET mailFolders");
+    assert!(resp.status().is_success());
+
+    // No graceful shutdown: the file must already hold the lines.
+    drop(guard);
+
+    let lines = jsonl(&scratch.join("requests.jsonl"));
+    let miss = lines
+        .iter()
+        .find(|l| l["kind"] == "response" && l["path"] == "/v1.0/me/notARealResource")
+        .unwrap_or_else(|| panic!("no 404 response line: {lines:?}"));
+    assert_eq!(miss["protocol"], "graph");
+    assert_eq!(miss["method"], "GET");
+    assert_eq!(miss["status"], 404);
+    assert_eq!(miss["query"], "$top=5");
+    assert!(miss["connection_id"].is_u64(), "{miss}");
+    assert!(
+        lines.iter().any(|l| l["kind"] == "request"
+            && l["protocol"] == "graph"
+            && l["command"] == "GET /v1.0/me/notARealResource"),
+        "no request line: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l["kind"] == "response"
+            && l["path"] == "/v1.0/me/mailFolders"
+            && l["status"] == 200),
+        "{lines:?}"
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// `--request-log-file` overrides the default location;
+/// `--no-request-log` writes nothing.
+#[test]
+fn request_log_file_flag_and_opt_out() {
+    let scratch = unique_scratch_dir("reqlog-flags");
+    let ready = scratch.join("ready");
+    let custom = scratch.join("custom.jsonl");
+    let guard = spawn_with(
+        &ready,
+        &[
+            std::ffi::OsStr::new("--request-log-file"),
+            custom.as_os_str(),
+        ],
+    );
+    let body = std::fs::read_to_string(&ready).expect("read sentinel");
+    let jmap_port = parse_port(&body, "JMAP");
+    let resp = reqwest::blocking::Client::new()
+        .get(format!("http://127.0.0.1:{jmap_port}/jmap/session"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .expect("GET /jmap/session");
+    assert!(resp.status().is_success());
+    drop(guard);
+    assert!(
+        jsonl(&custom)
+            .iter()
+            .any(|l| l["protocol"] == "jmap" && l["path"] == "/jmap/session" && l["status"] == 200)
+    );
+    assert!(!scratch.join("requests.jsonl").exists());
+
+    let _ = std::fs::remove_file(&ready);
+    let guard = spawn_with(&ready, &[std::ffi::OsStr::new("--no-request-log")]);
+    drop(guard);
+    assert!(!scratch.join("requests.jsonl").exists());
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 #[test]
 fn binary_serves_lua_fixture_identically() {
     // Sanity: the same lifecycle works against the Lua fixture, not

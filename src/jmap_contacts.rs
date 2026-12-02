@@ -30,7 +30,7 @@ use serde_json::{Map, Value, json};
 use crate::fixture::{
     Contact, ContactEmail, ContactFolder, ContactPhone, DeltaSet, Fixture, MutationDiff,
 };
-use crate::jmap::{invalid_property, set_error};
+use crate::jmap::{invalid_patch, invalid_property, parse_patch, set_error};
 
 /// Server-side cap on `ContactCard/query` `limit` (mirrors
 /// `Email/query`).
@@ -514,12 +514,19 @@ pub(crate) fn contact_card_set(fixture: &mut Fixture, args: &Value) -> Result<Va
         }
 
         for (id, patch) in &updates {
-            let Some(idx) = fix.contacts.iter().position(|c| &c.id == id) else {
+            // RFC 8620 §5.3: ids are scoped to the request's account, so
+            // a card that lives in another account is `notFound` here,
+            // exactly as it is to `ContactCard/get`.
+            let Some(idx) = fix
+                .contacts
+                .iter()
+                .position(|c| &c.id == id && c.account_id == account_id)
+            else {
                 not_updated.insert(id.clone(), set_error("notFound", "no such contact"));
                 continue;
             };
             let mut clone = fix.contacts[idx].clone();
-            match apply_contact_patch(fix, &mut clone, patch) {
+            match apply_contact_patch(fix, &account_id, &mut clone, patch) {
                 Ok(()) => {
                     fix.contacts[idx] = clone;
                     diff.contact_updated.push(id.clone());
@@ -532,7 +539,11 @@ pub(crate) fn contact_card_set(fixture: &mut Fixture, args: &Value) -> Result<Va
         }
 
         for id in &destroys {
-            let Some(idx) = fix.contacts.iter().position(|c| &c.id == id) else {
+            let Some(idx) = fix
+                .contacts
+                .iter()
+                .position(|c| &c.id == id && c.account_id == account_id)
+            else {
                 not_destroyed.insert(id.clone(), set_error("notFound", "no such contact"));
                 continue;
             };
@@ -571,28 +582,8 @@ fn build_contact_from_create(
 
     let folder_id = first_address_book(obj.get("addressBookIds"))
         .ok_or_else(|| invalid_property("addressBookIds", "missing addressBookIds"))?;
-    let folder = fix
-        .contact_folders
-        .iter()
-        .find(|f| f.id == folder_id)
-        .ok_or_else(|| {
-            invalid_property(
-                "addressBookIds",
-                &format!("unknown addressBook {folder_id:?}"),
-            )
-        })?;
-    // The card's address book pins its account; the request accountId
-    // must agree (no cross-account creates in v0).
-    if folder.account_id != request_account_id {
-        return Err(invalid_property(
-            "addressBookIds",
-            &format!(
-                "addressBook {folder_id:?} belongs to account {:?} but request accountId is {request_account_id:?}",
-                folder.account_id,
-            ),
-        ));
-    }
-    let account_id = folder.account_id.clone();
+    check_address_book(fix, request_account_id, &folder_id)?;
+    let account_id = request_account_id.to_string();
     let display_name = name_full(obj.get("name"));
     let emails = parse_emails(obj.get("emails"));
     let phones = parse_phones(obj.get("phones"));
@@ -618,12 +609,127 @@ fn build_contact_from_create(
     ))
 }
 
-fn apply_contact_patch(fix: &Fixture, contact: &mut Contact, patch: &Value) -> Result<(), Value> {
-    let obj = patch
-        .as_object()
-        .ok_or_else(|| set_error("invalidProperties", "patch must be an object"))?;
-    for (k, v) in obj {
-        match k.as_str() {
+/// The address book a card is placed in must exist AND belong to the
+/// request's account (RFC 8620 §5.3: every id in a `/set` call is
+/// scoped to `accountId`, so another account's address book is as
+/// unknown as a missing one). Shared by create and update so the two
+/// cannot drift apart again.
+fn check_address_book(
+    fix: &Fixture,
+    request_account_id: &str,
+    folder_id: &str,
+) -> Result<(), Value> {
+    let folder = fix
+        .contact_folders
+        .iter()
+        .find(|f| f.id == folder_id)
+        .ok_or_else(|| {
+            invalid_property(
+                "addressBookIds",
+                &format!("unknown addressBook {folder_id:?}"),
+            )
+        })?;
+    if folder.account_id != request_account_id {
+        return Err(invalid_property(
+            "addressBookIds",
+            &format!(
+                "addressBook {folder_id:?} belongs to account {:?} but request accountId is {request_account_id:?}",
+                folder.account_id,
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Stored JSContact properties: a pointer BELOW one of these would need
+/// the mock to keep the map keys it flattens away, so it is refused
+/// rather than silently dropped.
+const STORED_CARD_PROPS: &[&str] = &["name", "emails", "phones", "organizations", "notes"];
+
+fn apply_contact_patch(
+    fix: &Fixture,
+    request_account_id: &str,
+    contact: &mut Contact,
+    patch: &Value,
+) -> Result<(), Value> {
+    let entries = parse_patch(patch)?;
+    // `addressBookIds` is an `Id[Boolean]` set (RFC 9610 §2): bifrost's
+    // move sends it as member paths, `addressBookIds/<old>: null` +
+    // `addressBookIds/<new>: true`, never as a whole-object value. Fold
+    // the whole patch into a membership set, then check the result.
+    let mut books: Vec<String> = vec![contact.folder_id.clone()];
+    let mut touches_books = false;
+    for e in &entries {
+        let head = e.path[0].as_str();
+        if head == "addressBookIds" {
+            touches_books = true;
+            match e.path.len() {
+                1 => {
+                    let map = e.value.as_object().ok_or_else(|| {
+                        invalid_property("addressBookIds", "addressBookIds must be an object")
+                    })?;
+                    books = map
+                        .iter()
+                        .filter(|(_, v)| v.as_bool() == Some(true))
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                }
+                2 => {
+                    let id = &e.path[1];
+                    if e.value.is_null() || e.value.as_bool() == Some(false) {
+                        books.retain(|b| b != id);
+                    } else if e.value.as_bool() == Some(true) {
+                        if !books.contains(id) {
+                            books.push(id.clone());
+                        }
+                    } else {
+                        return Err(invalid_property(
+                            "addressBookIds",
+                            &format!("{} expects true, false, or null", e.raw),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(invalid_patch(&format!(
+                        "patch path {:?} indexes into an addressBookIds boolean",
+                        e.raw
+                    )));
+                }
+            }
+        } else if e.path.len() > 1 && STORED_CARD_PROPS.contains(&head) {
+            return Err(invalid_property(
+                head,
+                &format!(
+                    "mock does not apply sub-property patch {:?}; send the whole {head} value",
+                    e.raw
+                ),
+            ));
+        }
+    }
+    if touches_books {
+        // RFC 9610 §2: a card belongs to at least one address book. The
+        // fixture `Contact` holds exactly one, so more than one is a
+        // mock limitation, reported rather than half-applied.
+        let [only] = books.as_slice() else {
+            return Err(invalid_property(
+                "addressBookIds",
+                &format!(
+                    "card must end in exactly one address book (mock models one), got {books:?}"
+                ),
+            ));
+        };
+        check_address_book(fix, request_account_id, only)?;
+        contact.folder_id = only.clone();
+    }
+    for e in &entries {
+        if e.path.len() > 1 {
+            // `addressBookIds/<id>` folded above; any other deep path
+            // targets an unstored JSContact property (refused above if
+            // stored), accepted and ignored like the top-level case.
+            continue;
+        }
+        let (k, v) = (e.path[0].as_str(), e.value);
+        match k {
             "name" => {
                 contact.display_name = if v.is_null() {
                     None
@@ -655,19 +761,7 @@ fn apply_contact_patch(fix: &Fixture, contact: &mut Contact, patch: &Value) -> R
                 };
             }
             "addressBookIds" => {
-                // Accept both the full-replace form (`{ id: true }`)
-                // and bifrost's move form (`{ old: null, new: true }`).
-                // The fixture contact lives in exactly one folder, so
-                // take the first key flagged `true`.
-                if let Some(new_folder) = first_address_book(Some(v)) {
-                    if !fix.contact_folders.iter().any(|f| f.id == new_folder) {
-                        return Err(invalid_property(
-                            "addressBookIds",
-                            &format!("unknown addressBook {new_folder:?}"),
-                        ));
-                    }
-                    contact.folder_id = new_folder;
-                }
+                // Folded into the membership set above.
             }
             _ => {
                 // JSContact phones / organizations / notes / media (and

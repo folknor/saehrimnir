@@ -4,7 +4,7 @@ use std::time::Duration;
 use clap::Parser;
 use saehrimnir::lua::MockExit;
 use saehrimnir::oauth::TokenStore;
-use saehrimnir::request_log::RequestLog;
+use saehrimnir::request_log::{RequestLog, with_response_sink};
 use saehrimnir::sentinel::ProtocolPort;
 use saehrimnir::{
     caldav, carddav, cli, gmail, graph, imap, routes, scenario, sentinel, shutdown, smtp, tls,
@@ -14,6 +14,27 @@ use tokio::sync::watch;
 /// Hard budget on graceful drain after SIGTERM. Plan-2 acceptance #6
 /// requires a clean shutdown within ~1 second.
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(1);
+
+/// Serve one HTTP listener with per-connection ids (`ConnInfo`) until
+/// the shutdown watch flips to `true`.
+async fn serve_http(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<saehrimnir::connection_id::ConnInfo>(),
+    )
+    .with_graceful_shutdown(async move {
+        while shutdown_rx.changed().await.is_ok() {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+        }
+    })
+    .await
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -168,7 +189,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Cross-protocol request log. Cloned into every protocol layer
     // so a single `GET /test/requests` snapshot covers everything.
-    let request_log = RequestLog::new();
+    // Mirrored to a JSON Lines file (default: beside the readiness
+    // file, i.e. inside the consumer's per-run artefact dir) so a
+    // failed run's artefacts show what was asked and what 404d, even
+    // when the mock is killed. A file that cannot be created is
+    // reported and skipped, never fatal.
+    let request_log = match args.request_log_path() {
+        Some(path) => match saehrimnir::request_log::FileSink::create(&path) {
+            Ok(sink) => {
+                eprintln!("saehrimnir: request log streaming to {}", path.display());
+                RequestLog::with_sink(Arc::new(sink))
+            }
+            Err(e) => {
+                eprintln!(
+                    "saehrimnir: request log file {} not written: {e}",
+                    path.display()
+                );
+                RequestLog::new()
+            }
+        },
+        None => RequestLog::new(),
+    };
 
     // OAuth token store. Cloned into every HTTP-based listener so
     // bearer enforcement (when the fixture asks for it) sees the
@@ -197,31 +238,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         open_fault: saehrimnir::open_fault::OpenFault::new(),
         announce_counts: saehrimnir::announce::AnnounceCounters::default(),
     };
-    let app = routes::router(routes::AppState {
-        shared: shared.clone(),
-        submission_log: smtp_log.clone(),
-        base_url,
-    });
+    let app = with_response_sink(
+        routes::router(routes::AppState {
+            shared: shared.clone(),
+            submission_log: smtp_log.clone(),
+            base_url,
+        }),
+        request_log.clone(),
+        "jmap",
+    );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // JMAP server via axum + watch-driven graceful shutdown.
-    let jmap_shutdown_rx = shutdown_rx.clone();
-    let jmap_task = tokio::spawn(
-        axum::serve(
-            jmap_listener,
-            app.into_make_service_with_connect_info::<saehrimnir::connection_id::ConnInfo>(),
-        )
-        .with_graceful_shutdown(async move {
-            let mut rx = jmap_shutdown_rx;
-            while rx.changed().await.is_ok() {
-                if *rx.borrow() {
-                    return;
-                }
-            }
-        })
-        .into_future(),
-    );
+    let jmap_task = tokio::spawn(serve_http(jmap_listener, app, shutdown_rx.clone()));
 
     // IMAP server. Threads the optional Lua dispatcher so reactive
     // callbacks (currently UID FETCH) can fire.
@@ -289,6 +319,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // fallback of its own (axum panics when merging two routers that
     // both set one) and its three paths do not collide with any Graph
     // route.
+    // The response-status sink is applied to the merged router, so it
+    // covers the co-mounted EWS routes too (tagged `graph`: the tag
+    // names the listener, the path tells the two surfaces apart).
     let graph_app = graph::router(graph::AppState {
         shared: shared.clone(),
     })
@@ -296,93 +329,86 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shared: shared.clone(),
         base_url: format!("http://{graph_addr}"),
     }));
-    let graph_shutdown_rx = shutdown_rx.clone();
-    let graph_task = tokio::spawn(
-        axum::serve(
-            graph_listener,
-            graph_app.into_make_service_with_connect_info::<saehrimnir::connection_id::ConnInfo>(),
-        )
-        .with_graceful_shutdown(async move {
-            let mut rx = graph_shutdown_rx;
-            while rx.changed().await.is_ok() {
-                if *rx.borrow() {
-                    return;
-                }
-            }
-        })
-        .into_future(),
-    );
+    let graph_task = tokio::spawn(serve_http(
+        graph_listener,
+        with_response_sink(graph_app, request_log.clone(), "graph"),
+        shutdown_rx.clone(),
+    ));
 
-    // Gmail server.
-    let gmail_app = gmail::router(gmail::AppState {
-        shared: shared.clone(),
-    });
-    let gmail_shutdown_rx = shutdown_rx.clone();
-    let gmail_task = tokio::spawn(
-        axum::serve(
-            gmail_listener,
-            gmail_app.into_make_service_with_connect_info::<saehrimnir::connection_id::ConnInfo>(),
-        )
-        .with_graceful_shutdown(async move {
-            let mut rx = gmail_shutdown_rx;
-            while rx.changed().await.is_ok() {
-                if *rx.borrow() {
-                    return;
-                }
-            }
-        })
-        .into_future(),
-    );
-
-    // CalDAV server. Reuses the same `SharedHandles` so the
-    // request log, latency knob, and fixture image are the same
-    // ones the other listeners see.
-    let caldav_state = caldav::AppState {
-        shared: shared.clone(),
-    };
-    let caldav_shutdown_rx = shutdown_rx.clone();
-    let caldav_task = tokio::spawn(async move {
-        caldav::serve(caldav_listener, caldav_state, caldav_shutdown_rx).await
-    });
-
-    // CardDAV server. Shares the same `SharedHandles` so the request
-    // log, latency knob, and fixture image match the other listeners.
-    let carddav_state = carddav::AppState {
-        shared: shared.clone(),
-    };
-    let carddav_shutdown_rx = shutdown_rx.clone();
-    let carddav_task = tokio::spawn(async move {
-        carddav::serve(carddav_listener, carddav_state, carddav_shutdown_rx).await
-    });
-
-    // Google People API server.
-    let people_state = saehrimnir::people::AppState {
-        shared: shared.clone(),
-    };
-    let people_shutdown_rx = shutdown_rx.clone();
-    let people_task = tokio::spawn(async move {
-        saehrimnir::people::serve(people_listener, people_state, people_shutdown_rx).await
-    });
-
-    // Google Calendar server.
-    let gcal_state = saehrimnir::gcal::AppState {
-        shared: shared.clone(),
-    };
-    let gcal_shutdown_rx = shutdown_rx.clone();
-    let gcal_task = tokio::spawn(async move {
-        saehrimnir::gcal::serve(gcal_listener, gcal_state, gcal_shutdown_rx).await
-    });
-
+    // Every remaining HTTP listener is served the same way: the
+    // module's router, wrapped in the response-status sink, under the
+    // shared graceful-shutdown watch. They all reuse the same
+    // `SharedHandles`, so the request log, latency knob, and fixture
+    // image are the ones the other listeners see.
+    let gmail_task = tokio::spawn(serve_http(
+        gmail_listener,
+        with_response_sink(
+            gmail::router(gmail::AppState {
+                shared: shared.clone(),
+            }),
+            request_log.clone(),
+            "gmail",
+        ),
+        shutdown_rx.clone(),
+    ));
+    let caldav_task = tokio::spawn(serve_http(
+        caldav_listener,
+        with_response_sink(
+            caldav::router(caldav::AppState {
+                shared: shared.clone(),
+            }),
+            request_log.clone(),
+            "caldav",
+        ),
+        shutdown_rx.clone(),
+    ));
+    let carddav_task = tokio::spawn(serve_http(
+        carddav_listener,
+        with_response_sink(
+            carddav::router(carddav::AppState {
+                shared: shared.clone(),
+            }),
+            request_log.clone(),
+            "carddav",
+        ),
+        shutdown_rx.clone(),
+    ));
+    let people_task = tokio::spawn(serve_http(
+        people_listener,
+        with_response_sink(
+            saehrimnir::people::router(saehrimnir::people::AppState {
+                shared: shared.clone(),
+            }),
+            request_log.clone(),
+            "people",
+        ),
+        shutdown_rx.clone(),
+    ));
+    let gcal_task = tokio::spawn(serve_http(
+        gcal_listener,
+        with_response_sink(
+            saehrimnir::gcal::router(saehrimnir::gcal::AppState {
+                shared: shared.clone(),
+            }),
+            request_log.clone(),
+            "gcal",
+        ),
+        shutdown_rx.clone(),
+    ));
     // Exchange Web Services (EWS) server. The Autodiscover response
     // advertises this listener's own base URL as the ExternalEwsUrl.
-    let ews_state = saehrimnir::ews::AppState {
-        shared,
-        base_url: format!("http://{ews_addr}"),
-    };
-    let ews_shutdown_rx = shutdown_rx.clone();
-    let ews_task = tokio::spawn(async move {
-        saehrimnir::ews::serve(ews_listener, ews_state, ews_shutdown_rx).await
-    });
+    let ews_task = tokio::spawn(serve_http(
+        ews_listener,
+        with_response_sink(
+            saehrimnir::ews::router(saehrimnir::ews::AppState {
+                shared,
+                base_url: format!("http://{ews_addr}"),
+            }),
+            request_log.clone(),
+            "ews",
+        ),
+        shutdown_rx.clone(),
+    ));
 
     // Race the OS signal handler against any mock_done()/mock_fail()
     // signal raised by a Lua scenario. If the dispatcher is absent

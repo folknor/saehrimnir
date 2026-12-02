@@ -72,18 +72,119 @@ pub struct RequestEntry {
 /// process-wide restart is preferable to silently degraded
 /// recording in a test mock.
 #[derive(Debug, Clone, Default)]
-pub struct RequestLog(Arc<Mutex<VecDeque<RequestEntry>>>);
+pub struct RequestLog {
+    entries: Arc<Mutex<VecDeque<RequestEntry>>>,
+    /// Optional on-disk JSON Lines mirror. See [`FileSink`].
+    sink: Option<Arc<FileSink>>,
+}
+
+/// Append-only JSON Lines mirror of the request log, so a consumer's
+/// failed harness run keeps a record of what the mock was asked (and
+/// what it answered) even when nobody called `GET /test/requests`
+/// before teardown, and even when the mock was SIGKILLed.
+///
+/// Each line is one complete JSON object written with a single
+/// `write_all` on an unbuffered `File` under a mutex, so lines never
+/// interleave and a killed process leaves every line it reported
+/// written (at worst the very last one is torn). Two line kinds:
+///
+/// - `"kind": "request"` - every [`RequestEntry`] as it is recorded,
+///   the same fields `GET /test/requests` serves.
+/// - `"kind": "response"` - one per HTTP request on every HTTP
+///   listener, written after the handler (including the catchall /
+///   fallback 404s) produced its status: `protocol`, `method`,
+///   `path`, `query`, `status`, `connection_id`. This is what shows
+///   which URL a protocol 404d. IMAP / SMTP have no per-request
+///   status line; their `request` lines carry the command.
+///
+/// Unlike the in-memory ring, the file is not capped and is not
+/// cleared by `DELETE /test/requests` or `POST /test/fixture/reset`:
+/// it is a forensic record of the whole process lifetime.
+#[derive(Debug)]
+pub struct FileSink {
+    file: Mutex<std::fs::File>,
+}
+
+impl FileSink {
+    /// Create (truncating) the file at `path`.
+    pub fn create(path: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self {
+            file: Mutex::new(std::fs::File::create(path)?),
+        })
+    }
+
+    /// Write one JSON value as one line. I/O errors are reported on
+    /// stderr and otherwise swallowed: losing a forensic line must
+    /// never fail the request being served.
+    pub fn write_line(&self, value: &Value) {
+        use std::io::Write;
+        let mut line = value.to_string();
+        line.push('\n');
+        let mut f = self.file.lock().expect("request log sink mutex poisoned");
+        if let Err(e) = f.write_all(line.as_bytes()) {
+            eprintln!("saehrimnir: request log file write failed: {e}");
+        }
+    }
+}
 
 impl RequestLog {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// A log that also mirrors every entry to `sink` (see [`FileSink`]).
+    pub fn with_sink(sink: Arc<FileSink>) -> Self {
+        Self {
+            entries: Arc::default(),
+            sink: Some(sink),
+        }
+    }
+
+    fn sink_entry(&self, entry: &RequestEntry) {
+        if let Some(sink) = &self.sink {
+            sink.write_line(&serde_json::json!({
+                "kind": "request",
+                "protocol": entry.protocol,
+                "command": entry.command,
+                "received_at": entry.received_at,
+                "detail": entry.detail,
+                "connection_id": entry.connection_id,
+            }));
+        }
+    }
+
+    /// Mirror one HTTP response status to the file sink (no-op without
+    /// one). Not added to the in-memory ring: `GET /test/requests`
+    /// keeps its one-entry-per-dispatch contract.
+    pub fn sink_response(
+        &self,
+        protocol: &'static str,
+        method: &str,
+        path: &str,
+        query: Option<&str>,
+        status: u16,
+        connection_id: Option<u64>,
+    ) {
+        if let Some(sink) = &self.sink {
+            sink.write_line(&serde_json::json!({
+                "kind": "response",
+                "protocol": protocol,
+                "method": method,
+                "path": path,
+                "query": query,
+                "status": status,
+                "received_at": Timestamp::now(),
+                "connection_id": connection_id,
+            }));
+        }
+    }
+
     /// Append one entry, evicting the oldest if the ring is full.
     /// Lock is held only for the push; the per-protocol callers
     /// build the `RequestEntry` first and hand it over.
     pub fn push(&self, entry: RequestEntry) {
-        let mut g = self.0.lock().expect("request log mutex poisoned");
+        self.sink_entry(&entry);
+        let mut g = self.entries.lock().expect("request log mutex poisoned");
         if g.len() >= REQUEST_LOG_CAP {
             g.pop_front();
         }
@@ -126,8 +227,9 @@ impl RequestLog {
     /// inside the loop so a batch larger than `REQUEST_LOG_CAP`
     /// still leaves a coherent (capped) tail.
     pub fn extend(&self, entries: impl IntoIterator<Item = RequestEntry>) {
-        let mut g = self.0.lock().expect("request log mutex poisoned");
+        let mut g = self.entries.lock().expect("request log mutex poisoned");
         for entry in entries {
+            self.sink_entry(&entry);
             if g.len() >= REQUEST_LOG_CAP {
                 g.pop_front();
             }
@@ -146,21 +248,67 @@ impl RequestLog {
     /// had just been handed back in the snapshot - a follow-up
     /// `GET /test/requests` would silently return fewer rows.
     pub fn snapshot(&self) -> Vec<RequestEntry> {
-        let g = self.0.lock().expect("request log mutex poisoned");
+        let g = self.entries.lock().expect("request log mutex poisoned");
         g.iter().cloned().collect()
     }
 
     pub fn clear(&self) {
-        self.0.lock().expect("request log mutex poisoned").clear();
+        self.entries
+            .lock()
+            .expect("request log mutex poisoned")
+            .clear();
     }
 
     pub fn len(&self) -> usize {
-        self.0.lock().expect("request log mutex poisoned").len()
+        self.entries
+            .lock()
+            .expect("request log mutex poisoned")
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// Wrap an HTTP listener's router so every response status is
+/// mirrored to the log's file sink as a `"kind": "response"` line
+/// (see [`FileSink`]). Outermost layer, so it sees every request -
+/// including bearer-denied ones and fallback / catchall 404s, which
+/// the per-protocol logging middleware may never record. A no-op
+/// pass-through when the log has no sink.
+pub fn with_response_sink(
+    router: axum::Router,
+    log: RequestLog,
+    protocol: &'static str,
+) -> axum::Router {
+    if log.sink.is_none() {
+        return router;
+    }
+    router.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let log = log.clone();
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().map(str::to_string);
+                let conn = req
+                    .extensions()
+                    .get::<axum::extract::ConnectInfo<crate::connection_id::ConnInfo>>()
+                    .map(|c| c.id);
+                let resp = next.run(req).await;
+                log.sink_response(
+                    protocol,
+                    &method,
+                    &path,
+                    query.as_deref(),
+                    resp.status().as_u16(),
+                    conn,
+                );
+                resp
+            }
+        },
+    ))
 }
 
 /// Inline mutation-body cap for request-log entries. Bodies whose

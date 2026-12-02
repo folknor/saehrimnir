@@ -190,12 +190,22 @@ What the client sends (`crates/jmap/src/sync/`):
   For thread-scoped lookups (used outside initial sync):
   `{ "inThread": "<thread_id>" }`.
   v0 needs `after`/`before` only; `inThread` can be a v1 concern.
-- `sort` - `[{ "property": "receivedAt" }]`. ratatoskr does not
-  pass `isAscending`,
-  but reads results in the order returned. **For determinism, sort
-  by `receivedAt` descending and break ties by `id` lexicographic.**
-  (Plan 2 explicitly decides this; the client doesn't care about
-  direction at the query level since it persists everything.)
+- `sort` - bifrost's inventory walk and search both send
+  `[{ "property": "receivedAt", "isAscending": false }]`. The mock
+  honours the RFC 8621 §4.4.2 comparators its fixture data carries:
+  `receivedAt`, `sentAt`, `size`, `from` / `to` (first address's name,
+  else its email), `subject` (base subject: leading `Re:` / `Fw:` /
+  `Fwd:` and trailing `(fwd)` stripped; RFC 5256 `[blob]` prefixes are
+  not), `hasKeyword`, `allInThreadHaveKeyword`,
+  `someInThreadHaveKeyword` (all three require `keyword`; the thread
+  forms look at every email of the thread in the account, not just the
+  filtered set). `isAscending` defaults to `true`; `collation` accepts
+  `i;unicode-casemap` (default) and `i;ascii-casemap` (case-folded) and
+  `i;octet`. `id` ascending is always the final tiebreak. Any other
+  property or collation is `unsupportedSort`; a missing `keyword` or a
+  non-boolean `isAscending` is `invalidArguments`. **With no `sort`
+  the order is `receivedAt` descending, `id` lexicographic tiebreak**,
+  the same order bifrost's explicit comparator yields.
 - `position` - `0` on the FIRST page only. Later pages omit it in
   favour of the anchor pair below.
 - `anchor` / `anchorOffset` - every page after the first anchors on
@@ -339,9 +349,50 @@ before any mutation; mismatch returns `stateMismatch`.
   `keywords/<flag>` (`true` to add, `null` or `false` to remove).
 - `mailboxIds` (full replace, `String[true]`) and
   `mailboxIds/<id>` (`true` to add, `null` or `false` to remove).
-- Other patch paths return `notUpdated[<id>] = invalidProperties`.
+- Anything else is refused per item, with the RFC 8620 §5.3 split
+  below.
 
-Both properties are RFC 8620 `Set`s, so a member's value MUST be
+### `invalidPatch` vs `invalidProperties`
+
+Every JMAP `/set` update (Email, Mailbox, ContactCard, CalendarEvent)
+first runs its PatchObject through `jmap::parse_patch`. Keys are RFC
+6901 pointers: `~1` decodes to `/` and `~0` to `~`, so bifrost's
+`keywords/work~1urgent` sets the keyword `work/urgent`.
+
+`invalidPatch` (no `properties` member; the RFC defines none for it) -
+the PatchObject itself is malformed:
+
+- the patch is not a JSON object;
+- a key has an empty reference token (`keywords/`, `a//b`) or a `~`
+  not followed by `0` / `1`;
+- one key is a prefix of another (`keywords` with `keywords/$seen`);
+- a pointer's parent does not exist or is not a container: below an
+  unknown property (`bogus/x`), below a keyword / mailbox boolean
+  (`keywords/$seen/x`), below a scalar Mailbox property (`name/x`).
+
+`invalidProperties` (with `properties`) - the patch is well-formed but
+the record it would produce is not: an unknown property (`bogus`), an
+immutable one (`subject`, or a pointer below it like `from/0`, since
+RFC 8621 §4 lets only `keywords` and `mailboxIds` change), a
+server-set Mailbox counter (`totalEmails`), or a wrongly-typed value
+(`keywords/$seen: "yes"`).
+
+bifrost maps both types to the same request-malformed classification
+and keeps the wire code as evidence, so the split changes no consumer
+behaviour; it exists so the mock answers what a conforming server
+answers.
+
+`Mailbox/set` additionally accepts `shareWith` (RFC 9670 adds it to
+Mailbox as a client-mutable `Id[MailboxRights]|null`) whole or as
+`shareWith/<id>` / `shareWith/<id>/<right>` pointers. bifrost's
+`MailboxPatch` can emit all three forms. The mock models no share list,
+so the value is type-checked and not stored.
+
+`ContactCard/set` and `CalendarEvent/set` keep accepting unknown
+top-level keys (JSContact / JSCalendar are extensible), but share the
+structural `invalidPatch` checks.
+
+`keywords` and `mailboxIds` are both RFC 8620 `Set`s, so a member's value MUST be
 `true`: on the full-replace form a key mapped to `false` is NOT a
 member and is dropped, exactly as if it had been omitted. That keeps
 the two forms agreeing on what `false` means.
@@ -363,10 +414,10 @@ with a per-item `SetError`:
 
 Every `invalidProperties` SetError the mock emits across the JMAP
 `/set` surfaces carries the RFC 8620 §5.3 `properties` array naming
-the offending property (for a malformed patch value, the patch path
-itself, e.g. `keywords/$seen`). The key is omitted, not `[]`, when the
-whole object rather than one field is at fault (a create body or patch
-that is not a JSON object).
+the offending property (for a wrongly-typed per-member value, the patch
+path itself, e.g. `keywords/$seen`). The key is omitted, not `[]`, when
+the whole object rather than one field is at fault (a create body that
+is not a JSON object; a patch that is not one is `invalidPatch`).
 
 The same refusal reaches `EmailSubmission/set`'s
 `onSuccessUpdateEmail`. Per RFC 8621 §7.5 that argument is an implicit
@@ -448,9 +499,8 @@ What the mock serves:
 - `state` reuses the fixture-level state token, like the other
   `/get` responses.
 
-`Thread/changes` (RFC 8621 §3.2) is implemented: bifrost seeds a
-Thread cursor at open and drives it on the first delta cycle. The
-mock has no thread-specific change log, so it projects the
+`Thread/changes` (RFC 8621 §3.2) is implemented, though current
+bifrost defines the method type and never issues it. The mock has no thread-specific change log, so it projects the
 per-account email delta (`email_delta_since_account`) onto threads -
 threads of created emails go to `created`, of updated emails to
 `updated` (deduped). `destroyed` is always empty: a destroyed
@@ -525,11 +575,18 @@ What the v0 mock serves:
   `Fixture::mutate`, recording `contact_*` transitions (so a JMAP
   create surfaces in a follow-up Graph `contacts/delta`). Create
   mints `mock-contact-<n>` and pins the card's account from its
-  `addressBookIds` folder. `name` / `emails` / `addressBookIds`
-  (full-replace or bifrost's `{old: null, new: true}` move shape)
-  apply; `phones` / `organizations` / `notes` / `media` are accepted
-  but not durably stored (the fixture `Contact` has no slots),
-  mirroring the People-API write-back.
+  `addressBookIds` folder. `name` / `emails` / `addressBookIds` apply.
+  `addressBookIds` takes the full-replace object or member pointers -
+  bifrost's move is `addressBookIds/<old>: null` +
+  `addressBookIds/<new>: true` - folded into one set that must end with
+  exactly one address book (the fixture `Contact` holds one), else
+  `invalidProperties`. Create AND update require that address book to
+  exist and belong to the request's `accountId`; a card in another
+  account is `notFound` to update and destroy. A pointer below a stored
+  property (`name/full`, `emails/e1`) is `invalidProperties`, because
+  the mock flattens those maps and cannot apply it. `media` and other
+  unmodelled properties are accepted and not stored, mirroring the
+  People-API write-back.
 
 All reads scope by `accountId`. Still out of scope
 (`unknownMethod`): `AddressBook/set`, `AddressBook/changes`,
@@ -610,7 +667,8 @@ Shapes served:
 ```
 
 `Principal/get` returns the RFC 8620 get envelope - `accountId`,
-`state`, `list`, `notFound`, all four mandatory - with each principal
+`state`, `list`, `notFound`, all four mandatory (`state` is the
+requesting account's own token, RFC 8620 §5.1) - with each principal
 projected as `{ id, type: "individual", name, email }`. `name` and
 `email` are both the fixture `[[account]] name`, which is the account's
 email address by mock-wide convention.

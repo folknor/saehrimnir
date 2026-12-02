@@ -66,7 +66,7 @@ shape matches what ratatoskr's `GraphContact` /
 
 | Endpoint | Notes |
 |----------|-------|
-| `GET /v1.0/me/contactFolders` | Paged via `$top` / `$skiptoken`; default top 100, max 250. Order = fixture declaration order. |
+| `GET /v1.0/me/contactFolders` | The folders directly inside the default Contacts folder, as real Graph lists them: never the `is_default` folder itself (bifrost synthesises it as the `contacts` book and syncs it via `/contacts/delta`, so listing it here made it discovered twice), never a grandchild (reached via `childFolders`). A fixture folder with no `parent_folder_id` is a child of the account's default folder and reports it as `parentFolderId`; with no default declared, parentless folders are listed top-level with no `parentFolderId`. Paged via `$top` / `$skiptoken`; default top 100, max 250. Order = fixture declaration order. |
 | `GET /v1.0/me/contactFolders/{id}` | `id` accepts the literal id or the alias `default` (resolves to the folder with `is_default = true`). |
 | `GET /v1.0/me/contactFolders/{id}/contacts` | Paged via `$top` / `$skiptoken`; default top 50, max 999 (matches ratatoskr's `?$top=999`). `$select` is parsed and ignored; we always emit the full `id, displayName, emailAddresses, parentFolderId` projection. |
 | `GET /v1.0/me/contactFolders/{id}/contacts/{cid}` | Single contact scoped to a folder. 404 if id mismatches the folder. |
@@ -78,7 +78,7 @@ shape matches what ratatoskr's `GraphContact` /
 | `$filter=emailAddresses/any(a:a/address eq '...')` | Honoured on both contact-list endpoints (case-insensitive address match). Other filter shapes fall through to the full list. |
 | `GET /v1.0/me/contactFolders/{id}/contacts/delta` | First call (no `$deltatoken`) paginates the full contact dump for the folder, emitting `@odata.deltaLink` only on the final page. Follow-ups walk `Fixture::change_log` between the supplied state and the current state. Created/updated contacts project as full bodies; destroyed contacts emit Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`). `$deltatoken=latest` returns an empty page with a fresh deltaLink (no contact dump). Unknown / evicted token falls back to bootstrap (real Graph emits 410 Gone; ratatoskr handles that by retriggering full sync, so an immediate bootstrap is a coherent v0 stand-in). |
 | `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. bifrost syncs its synthetic default book (id `contacts`) through this, on every Graph account, so a fixture with no contact folders answers an empty page plus deltaLink rather than 404 (a 404 here terminates the consumer's sync stream at open). The static `delta` segment outranks `/me/contacts/{cid}`. |
-| `GET /v1.0/me/contactFolders/{id}/childFolders` | Folders whose `parent_folder_id` is `{id}`, `$top` / `$skiptoken` paged. bifrost's address-book discovery walks this for every folder `/contactFolders` lists, so a leaf answers an empty collection; an unknown `{id}` 404s `ErrorItemNotFound`. |
+| `GET /v1.0/me/contactFolders/{id}/childFolders` | Folders whose wire parent (see the list row above) is `{id}` - so the default folder's children equal the top-level listing, `$top` / `$skiptoken` paged. bifrost's address-book discovery walks this for every folder `/contactFolders` lists, so a leaf answers an empty collection; an unknown `{id}` 404s `ErrorItemNotFound`. |
 
 Change-script ops (Lua `change({...})`):
 

@@ -144,6 +144,32 @@ pub fn element_text(xml: &str, tag: &str) -> Option<String> {
     Some(rest[..close].trim().to_string())
 }
 
+/// The text content of every element whose local name is `tag`, in
+/// document order. Self-closing elements are skipped. e.g. each
+/// `<a:Setting>` of an Autodiscover `RequestedSettings` block.
+pub fn all_element_text(xml: &str, tag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for open in element_spans(xml, tag).collect::<Vec<_>>() {
+        if let Some(text) = element_text(&xml[open..], tag) {
+            out.push(text);
+        }
+    }
+    out
+}
+
+/// FNV-1a 64-bit over `bytes`. Used for deterministic opaque tokens
+/// (`ChangeKey`, replica GUIDs): stable across runs, processes and
+/// toolchains, unlike `std`'s `DefaultHasher`, whose algorithm is not
+/// guaranteed between Rust releases.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

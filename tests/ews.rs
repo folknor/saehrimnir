@@ -351,6 +351,256 @@ async fn find_folder_shallow_lists_top_level_and_deep_lists_all() {
     );
 }
 
+/// bifrost's `get_folder_body`, verbatim in shape: Default shape plus
+/// EffectiveRights, FolderClass and `PR_REPLICA_LIST` (0x6698).
+fn bifrost_get_folder(folder_id: &str) -> String {
+    envelope(&format!(
+        "<m:GetFolder>
+  <m:FolderShape>
+    <t:BaseShape>Default</t:BaseShape>
+    <t:AdditionalProperties>
+      <t:FieldURI FieldURI=\"folder:EffectiveRights\"/>
+      <t:FieldURI FieldURI=\"folder:FolderClass\"/>
+      <t:ExtendedFieldURI PropertyTag=\"0x6698\" PropertyType=\"Binary\"/>
+    </t:AdditionalProperties>
+  </m:FolderShape>
+  <m:FolderIds>
+    <t:FolderId Id=\"{folder_id}\"/>
+  </m:FolderIds>
+</m:GetFolder>"
+    ))
+}
+
+/// bifrost's `build_get_user_settings_soap` shape.
+fn bifrost_get_user_settings(mailbox: &str, settings: &[&str]) -> String {
+    let settings: String = settings
+        .iter()
+        .map(|s| format!("<a:Setting>{s}</a:Setting>"))
+        .collect();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\"
+               xmlns:a=\"http://schemas.microsoft.com/exchange/2010/Autodiscover\">
+  <soap:Header><a:RequestedServerVersion>Exchange2016</a:RequestedServerVersion></soap:Header>
+  <soap:Body><a:GetUserSettingsRequestMessage><a:Request>
+    <a:Users><a:User><a:Mailbox>{mailbox}</a:Mailbox></a:User></a:Users>
+    <a:RequestedSettings>{settings}</a:RequestedSettings>
+  </a:Request></a:GetUserSettingsRequestMessage></soap:Body>
+</soap:Envelope>"
+    )
+}
+
+/// The `<a:Value>` of the named UserSetting, if present.
+fn setting_value(out: &str, name: &str) -> Option<String> {
+    let after = out
+        .split(&format!("<a:Name>{name}</a:Name><a:Value>"))
+        .nth(1)?;
+    Some(after.split("</a:Value>").next()?.to_string())
+}
+
+/// `GetFolder` in bifrost's request shape returns the folder with its
+/// `PR_REPLICA_LIST`, whose GUID Autodiscover then resolves to the
+/// content mailbox - the whole content-routing chain bifrost walks per
+/// public folder. Before GetFolder was served, every folder fell back
+/// to hierarchy routing with a support-only warning.
+#[tokio::test]
+async fn get_folder_replica_list_resolves_to_a_content_mailbox() {
+    let app = ews::router(ews::AppState::for_test(fixture()));
+    let (status, out) = post(
+        app.clone(),
+        "/EWS/Exchange.asmx",
+        &bifrost_get_folder("pf-root-eng"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert!(
+        out.contains("<m:GetFolderResponseMessage ResponseClass=\"Success\">"),
+        "{out}"
+    );
+    assert!(out.contains("<t:FolderId Id=\"pf-root-eng\""), "{out}");
+    assert!(
+        out.contains("<t:DisplayName>Engineering</t:DisplayName>"),
+        "{out}"
+    );
+    assert!(
+        out.contains("<t:FolderClass>IPF.Note</t:FolderClass>"),
+        "{out}"
+    );
+    assert!(
+        out.contains("<t:ChildFolderCount>1</t:ChildFolderCount>"),
+        "{out}"
+    );
+    assert!(out.contains("<t:EffectiveRights>"), "{out}");
+
+    // The replica list: base64 of NUL-terminated ASCII `{GUID}`.
+    let value = out
+        .split("PropertyTag=\"0x6698\" PropertyType=\"Binary\"/><t:Value>")
+        .nth(1)
+        .expect("replica list missing")
+        .split("</t:Value>")
+        .next()
+        .unwrap();
+    let mut raw = format!("{{{}}}", ews::PUBLIC_FOLDER_MAILBOX_GUID).into_bytes();
+    raw.push(0);
+    assert_eq!(value, ews::xml::base64_standard(&raw));
+    // Schema order: ExtendedProperty precedes EffectiveRights.
+    assert!(out.find("<t:ExtendedProperty>") < out.find("<t:EffectiveRights>"));
+
+    // bifrost builds `<guid>@<domain>` (braces stripped) and asks for
+    // AutoDiscoverSMTPAddress.
+    let replica_smtp = format!("{}@example.com", ews::PUBLIC_FOLDER_MAILBOX_GUID);
+    let (_, out) = post(
+        app.clone(),
+        "/autodiscover/autodiscover.svc",
+        &bifrost_get_user_settings(&replica_smtp, &["AutoDiscoverSMTPAddress"]),
+    )
+    .await;
+    assert_eq!(
+        setting_value(&out, "AutoDiscoverSMTPAddress").as_deref(),
+        Some("PFMailbox1@example.com"),
+        "{out}"
+    );
+
+    // The hierarchy hint is answered too.
+    let (_, out) = post(
+        app.clone(),
+        "/autodiscover/autodiscover.svc",
+        &bifrost_get_user_settings(
+            "user@example.com",
+            &["PublicFolderInformation", "InternalRpcClientServer"],
+        ),
+    )
+    .await;
+    assert_eq!(
+        setting_value(&out, "PublicFolderInformation").as_deref(),
+        Some("PFMailbox1@example.com"),
+        "{out}"
+    );
+    // An ordinary address resolves to itself.
+    let (_, out) = post(
+        app.clone(),
+        "/autodiscover/autodiscover.svc",
+        &bifrost_get_user_settings("user@example.com", &["AutoDiscoverSMTPAddress"]),
+    )
+    .await;
+    assert_eq!(
+        setting_value(&out, "AutoDiscoverSMTPAddress").as_deref(),
+        Some("user@example.com"),
+        "{out}"
+    );
+
+    // Unknown folder degrades that message, not the batch.
+    let (status, out) = post(app, "/EWS/Exchange.asmx", &bifrost_get_folder("pf-bogus")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(out.contains("ErrorFolderNotFound"), "{out}");
+    assert!(!out.contains("<t:Folder>"), "{out}");
+}
+
+/// GetFolder without the 0x6698 property omits the replica list.
+#[tokio::test]
+async fn get_folder_omits_replica_list_unless_requested() {
+    let app = ews::router(ews::AppState::for_test(fixture()));
+    let body = envelope(
+        "<m:GetFolder><m:FolderShape><t:BaseShape>Default</t:BaseShape></m:FolderShape>\
+<m:FolderIds><t:FolderId Id=\"pf-eng-releases\"/></m:FolderIds></m:GetFolder>",
+    );
+    let (_, out) = post(app, "/EWS/Exchange.asmx", &body).await;
+    assert!(
+        out.contains("<t:ParentFolderId Id=\"pf-root-eng\""),
+        "{out}"
+    );
+    assert!(!out.contains("<t:ExtendedProperty>"), "{out}");
+}
+
+/// Every ChangeKey in a response: `(Id, ChangeKey)` pairs for each
+/// `ItemId` / `FolderId`.
+fn change_keys(out: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for tag in ["<t:ItemId Id=\"", "<t:FolderId Id=\""] {
+        for chunk in out.split(tag).skip(1) {
+            let id = chunk.split('"').next().unwrap().to_string();
+            let ck = chunk
+                .split("ChangeKey=\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+                .to_string();
+            pairs.push((id, ck));
+        }
+    }
+    pairs
+}
+
+/// ChangeKey is per item: distinct items carry distinct keys, and a
+/// mutation of the primary account's mail state (which has nothing to
+/// do with the public tree) moves none of them. It used to derive from
+/// the primary state, so every public item re-versioned on any
+/// primary-account change.
+/// Every public item's and folder's ChangeKey, via FindItem (IdOnly)
+/// per item-bearing folder plus a Deep FindFolder.
+async fn change_key_snapshot(app: &axum::Router) -> Vec<(String, String)> {
+    let mut keys = Vec::new();
+    for folder in ["pf-root-eng", "pf-root-announce"] {
+        let body = envelope(&format!(
+            "<m:FindItem Traversal=\"Shallow\"><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>\
+</m:ItemShape><m:ParentFolderIds><t:FolderId Id=\"{folder}\"/></m:ParentFolderIds></m:FindItem>"
+        ));
+        let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &body).await;
+        keys.extend(change_keys(&out));
+    }
+    let deep = envelope(
+        "<m:FindFolder Traversal=\"Deep\"><m:FolderShape><t:BaseShape>Default</t:BaseShape>\
+</m:FolderShape><m:ParentFolderIds>\
+<t:DistinguishedFolderId Id=\"publicfoldersroot\"/></m:ParentFolderIds></m:FindFolder>",
+    );
+    let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &deep).await;
+    keys.extend(change_keys(&out));
+    keys
+}
+
+#[tokio::test]
+async fn change_keys_are_per_item_and_ignore_primary_mutations() {
+    let handle = fixture();
+    let app = ews::router(ews::AppState::for_test(std::sync::Arc::clone(&handle)));
+
+    let before = change_key_snapshot(&app).await;
+    assert!(before.len() >= 6, "{before:?}");
+    let eng = before.iter().find(|(id, _)| id == "pi-eng-001").unwrap();
+    let ann = before
+        .iter()
+        .find(|(id, _)| id == "pi-announce-001")
+        .unwrap();
+    assert_ne!(eng.1, ann.1, "two items share a ChangeKey: {before:?}");
+
+    // GetItem reports the same key FindItem did.
+    let (_, out) = post(
+        app.clone(),
+        "/EWS/Exchange.asmx",
+        &envelope(
+            "<m:GetItem><m:ItemShape><t:BaseShape>AllProperties</t:BaseShape></m:ItemShape>\
+<m:ItemIds><t:ItemId Id=\"pi-eng-001\"/></m:ItemIds></m:GetItem>",
+        ),
+    )
+    .await;
+    assert!(change_keys(&out).contains(eng), "{out}");
+
+    // Advance the primary account's state.
+    let state_before = handle.read().unwrap().primary_state().to_string();
+    let _ = handle
+        .write()
+        .unwrap()
+        .mutate(|_| saehrimnir::fixture::MutationDiff {
+            email_destroyed: vec!["ghost".to_string()],
+            email_destroyed_accounts: vec!["account-primary".to_string()],
+            ..Default::default()
+        });
+    assert_ne!(handle.read().unwrap().primary_state(), state_before);
+
+    assert_eq!(change_key_snapshot(&app).await, before);
+}
+
 #[tokio::test]
 async fn find_item_lists_folder_items() {
     let app = ews::router(ews::AppState::for_test(fixture()));

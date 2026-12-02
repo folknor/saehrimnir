@@ -606,13 +606,27 @@ JMAP: complete for v0 (session resource, `Mailbox/get`, `Mailbox/query`
 anchorOffset with `anchorNotFound`, limit, calculateTotal; bifrost's
 mailbox inventory pages through it, and without it every JMAP sync
 terminated with `CapabilityChanged`), `Mailbox/queryChanges`
-(always `cannotCalculateChanges`), `Email/query`,
+(always `cannotCalculateChanges`), `Email/query` (RFC 8621 §4.4.2
+comparators `receivedAt` / `sentAt` / `size` / `from` / `to` /
+`subject` / `hasKeyword` / `allInThreadHaveKeyword` /
+`someInThreadHaveKeyword` with `isAscending`, casemap / octet
+collation and an `id` tiebreak; anything else is `unsupportedSort`;
+no `sort` keeps the `receivedAt`-desc default bifrost's walk uses),
 `Email/get`, `Thread/get`, `Mailbox/changes` + `Email/changes` walking
 the real per-state change log, plus `Email/set` and `Mailbox/set`
 mutators honouring the create / update / destroy maps and the patch
 shapes ratatoskr drives - `keywords` / `keywords/<flag>`, `mailboxIds`
 / `mailboxIds/<id>`, plus `name` / `parentId` / `sortOrder` / `role` /
-`isSubscribed` on mailboxes. Full integration test coverage).
+`isSubscribed` on mailboxes, with `shareWith` (RFC 9670) accepted but
+not stored. Full integration test coverage).
+Every `/set` update parses its PatchObject through
+`jmap::parse_patch` (RFC 6901 unescaping): a malformed patch (not an
+object, bad pointer, one path prefixing another, a pointer whose parent
+does not exist) is `invalidPatch`; a well-formed patch naming an
+unknown or immutable property, or carrying a wrongly-typed value, is
+`invalidProperties` naming the properties (RFC 8620 §5.3). bifrost
+classifies both identically (request malformed), keeping the wire code
+as evidence.
 The methods bifrost-jmap can issue that stay `unknownMethod`
 (Identity, VacationResponse, Quota, SieveScript, EmailSubmission/get,
 search-filtered `Email/query`, ...) and which consumer flow reaches
@@ -632,8 +646,11 @@ discovery, so without it the account fails to open with
 per-account email delta onto threads (threads of created emails ->
 `created`, of updated emails -> `updated`, deduped; `destroyed`
 always empty since a gone email's `thread_id` is unrecoverable -
-bifrost re-fetches via `Thread/get` and reconciles). bifrost drives
-it on the first delta cycle after open.
+bifrost re-fetches via `Thread/get` and reconciles). Current bifrost
+defines the `Thread/changes` method type but never issues it (its
+delta cycle walks `Email/changes` / `Mailbox/changes` and drops
+Thread push state for want of a thread cursor), so this handler is
+RFC surface kept for completeness, not a consumer-driven path.
 
 JMAP principals: `Principal/get` only (RFC 9670), in
 `src/jmap_principals.rs`. Serves exactly one consumer flow - the
@@ -815,9 +832,12 @@ moves-out call `retire_uid` to flip the slot to `None`. Slots
 are NEVER reclaimed, so existing UIDs stay stable and UIDNEXT
 (`uid_history.len() + 1`) only ever grows. Sequence numbers are
 the position in the live (non-retired) view, computed by the
-FETCH path. UIDVALIDITY stays pinned at 1 across the fixture
-lifetime; tests that need a UIDVALIDITY bump simulation use
-`POST /test/fixture/reset`.
+FETCH path. UIDVALIDITY is per mailbox incarnation
+(`Fixture::imap_uidvalidity`): a mailbox that was never recreated
+reports 1, and one created at a path (or under an id) a deleted or
+renamed-away mailbox held gets one more than the highest value ever
+held there, with a fresh UID space. See
+`reference/ratatoskr-imap-surface.md` § "Mailbox incarnations".
 
 SMTP: complete for v0's submission path (greeting, EHLO,
 AUTH PLAIN/LOGIN/XOAUTH2/OAUTHBEARER, MAIL FROM, RCPT TO, DATA with
@@ -1342,7 +1362,12 @@ bearer-resolved account; a fixture state advance enqueues a
 `NewMailEvent` per matching subscription; `GetStreamingEvents`
 drains it (one-shot poll-drain, not a held-open long-poll; unknown
 sub -> `ConnectionStatus Closed`); `Unsubscribe` drops it.
-`ChangeKey` derives from the fixture primary state (opaque). XML is
+`GetFolder` (per-id, the FindFolder folder shape plus the replica
+list when `PropertyTag="0x6698"` is requested; the replica GUID
+address resolves through Autodiscover `AutoDiscoverSMTPAddress` to
+the public-folder mailbox, which `PublicFolderInformation` also
+names). `ChangeKey` is a per-item hash of that item's own fixture
+data, so it moves only when the item does. XML is
 hand-rolled (`src/ews/xml.rs`), caldav-style. Read-only in v0 (no
 CreateItem/UpdateItem/DeleteItem, no sync-delta, no auth
 enforcement; `EffectiveRights` are reported, not enforced - there is

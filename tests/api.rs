@@ -720,8 +720,10 @@ async fn email_query_initial_sync_shape() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    // email-002 is newer (11:00 vs 10:00) so it lands first.
-    assert_eq!(ids, vec!["email-002", "email-001"]);
+    // The comparator omits isAscending, which RFC 8620 5.5 defaults to
+    // true: email-001 (10:00) precedes email-002 (11:00). This test used
+    // to expect newest-first only because the mock ignored `sort`.
+    assert_eq!(ids, vec!["email-001", "email-002"]);
     assert_eq!(result["total"].as_u64().unwrap(), 2);
     assert_eq!(result["canCalculateChanges"], false);
     assert_eq!(result["queryState"], "fixture-state");
@@ -4188,11 +4190,11 @@ async fn mailbox_set_create_move_round_trips_through_mailbox_get() {
         .unwrap();
     assert_eq!(child["parentId"], Value::Null);
 
-    // Move the child under the parent. bifrost's `container_move`
-    // serializes the lone `parentId` change plus a `role: null` (and,
-    // depending on builder state, a `shareWith: null`) clear that the
-    // mock must tolerate as a no-op. Replicate the full patch shape so
-    // the move is honest about what the wire carries.
+    // Move the child under the parent. Current bifrost's
+    // `container_move` sends the lone `parentId` (its `MailboxPatch`
+    // omits unset fields); the `role: null` / `shareWith: null` riders
+    // are valid RFC 8621 / RFC 9670 property clears an older builder
+    // sent, kept here so the mock keeps accepting them.
     let mut move_update = serde_json::Map::new();
     move_update.insert(
         child_id.clone(),
@@ -4739,4 +4741,428 @@ async fn mailbox_query_changes_cannot_calculate_and_unknown_account_errors() {
         "cannotCalculateChanges"
     );
     assert_eq!(body["methodResponses"][1][1]["type"], "accountNotFound");
+}
+
+// ── /set patch classification (RFC 8620 §5.3) ───────────────────────
+//
+// `invalidPatch` is a malformed PatchObject; `invalidProperties` is a
+// well-formed patch whose result is not a valid record. The mock must
+// tell the two apart rather than answering everything with one.
+
+async fn email_update_error(app: &axum::Router, patch: Value) -> Value {
+    let v = jmap_call_on(
+        app,
+        "Email/set",
+        json!({ "accountId": "account-1", "update": { "email-001": patch } }),
+        "u",
+    )
+    .await;
+    let body = &v["methodResponses"][0][1];
+    assert!(body["updated"].is_null(), "{body:?}");
+    body["notUpdated"]["email-001"].clone()
+}
+
+#[tokio::test]
+async fn email_set_malformed_patch_is_invalid_patch() {
+    let app = router();
+    for patch in [
+        json!("not an object"),
+        json!({ "keywords": {}, "keywords/$seen": true }),
+        json!({ "bogus/x": true }),
+        json!({ "keywords/$seen/x": true }),
+        json!({ "mailboxIds/mbx-inbox/x": true }),
+        json!({ "keywords/a~2b": true }),
+        json!({ "keywords/": true }),
+    ] {
+        let err = email_update_error(&app, patch.clone()).await;
+        assert_eq!(err["type"], "invalidPatch", "patch {patch:?} -> {err:?}");
+        assert!(err.get("properties").is_none(), "{err:?}");
+    }
+}
+
+#[tokio::test]
+async fn email_set_invalid_record_is_invalid_properties_naming_them() {
+    let app = router();
+    let err = email_update_error(&app, json!({ "subject": "x", "bogus": 1 })).await;
+    assert_eq!(err["type"], "invalidProperties", "{err:?}");
+    assert_eq!(err["properties"], json!(["bogus", "subject"]));
+
+    // A pointer below an immutable but KNOWN property is reachable, so
+    // it is the record (not the patch) that is wrong.
+    let err = email_update_error(&app, json!({ "from/0": "x" })).await;
+    assert_eq!(err["type"], "invalidProperties", "{err:?}");
+
+    let err = email_update_error(&app, json!({ "keywords/$seen": "yes" })).await;
+    assert_eq!(err["type"], "invalidProperties", "{err:?}");
+}
+
+/// RFC 6901: `~1` in a patch key is a `/` inside the keyword.
+#[tokio::test]
+async fn email_set_patch_keys_are_json_pointer_unescaped() {
+    let app = router();
+    let v = jmap_call_on(
+        &app,
+        "Email/set",
+        json!({
+            "accountId": "account-1",
+            "update": { "email-001": { "keywords/work~1urgent": true, "keywords/a~0b": true } }
+        }),
+        "u",
+    )
+    .await;
+    assert_eq!(
+        v["methodResponses"][0][1]["updated"],
+        json!({ "email-001": null })
+    );
+    let v = jmap_call_on(
+        &app,
+        "Email/get",
+        json!({ "accountId": "account-1", "ids": ["email-001"], "properties": ["keywords"] }),
+        "g",
+    )
+    .await;
+    let kw = &v["methodResponses"][0][1]["list"][0]["keywords"];
+    assert_eq!(kw["work/urgent"], true, "{kw:?}");
+    assert_eq!(kw["a~b"], true, "{kw:?}");
+}
+
+async fn mailbox_update(app: &axum::Router, patch: Value) -> Value {
+    let v = jmap_call_on(
+        app,
+        "Mailbox/set",
+        json!({ "accountId": "account-1", "update": { "mbx-archive": patch } }),
+        "m",
+    )
+    .await;
+    v["methodResponses"][0][1].clone()
+}
+
+/// `shareWith` (RFC 9670) is a real Mailbox property bifrost's
+/// `MailboxPatch` can emit whole or as `shareWith/<id>[/<right>]`
+/// paths; it is accepted. Genuinely unknown keys are refused, named.
+#[tokio::test]
+async fn mailbox_set_accepts_share_with_and_rejects_unknown_properties() {
+    let app = router();
+    for patch in [
+        json!({ "shareWith": null }),
+        json!({ "shareWith": { "u1": { "mayReadItems": true } } }),
+        json!({ "shareWith/u1": { "mayReadItems": true } }),
+        json!({ "shareWith/u1/mayReadItems": false, "name": "Archive" }),
+    ] {
+        let body = mailbox_update(&app, patch.clone()).await;
+        assert_eq!(
+            body["updated"],
+            json!({ "mbx-archive": null }),
+            "patch {patch:?} -> {body:?}"
+        );
+    }
+
+    let body = mailbox_update(&app, json!({ "bogusB": 1, "bogusA": 2, "name": "X" })).await;
+    let err = &body["notUpdated"]["mbx-archive"];
+    assert_eq!(err["type"], "invalidProperties", "{body:?}");
+    assert_eq!(err["properties"], json!(["bogusA", "bogusB"]));
+
+    let body = mailbox_update(&app, json!({ "totalEmails": 3 })).await;
+    let err = &body["notUpdated"]["mbx-archive"];
+    assert_eq!(err["type"], "invalidProperties", "{body:?}");
+    assert_eq!(err["properties"], json!(["totalEmails"]));
+
+    for patch in [
+        json!({ "name/x": "y" }),
+        json!({ "shareWith/u1/mayReadItems/x": true }),
+        json!({ "shareWith": {}, "shareWith/u1": {} }),
+        json!(["not", "an", "object"]),
+    ] {
+        let body = mailbox_update(&app, patch.clone()).await;
+        assert_eq!(
+            body["notUpdated"]["mbx-archive"]["type"], "invalidPatch",
+            "patch {patch:?} -> {body:?}"
+        );
+    }
+
+    // Nothing above renamed the mailbox: the rejected patches applied
+    // nothing, and the accepted rename kept the name.
+    let v = jmap_call_on(
+        &app,
+        "Mailbox/get",
+        json!({ "accountId": "account-1", "ids": ["mbx-archive"] }),
+        "g",
+    )
+    .await;
+    assert_eq!(v["methodResponses"][0][1]["list"][0]["name"], "Archive");
+}
+
+// ── ContactCard/set account scoping ─────────────────────────────────
+
+/// Create already refused another account's address book; update now
+/// does too, and a card in another account is `notFound` to update and
+/// destroy just as it is to `ContactCard/get`.
+#[tokio::test]
+async fn contact_card_set_update_refuses_another_accounts_address_book() {
+    let app = multi_account_router();
+    let v = jmap_call_on(
+        &app,
+        "ContactCard/set",
+        json!({
+            "accountId": "account-primary",
+            "update": {
+                "contact-primary-001": {
+                    "addressBookIds/cf-primary": null,
+                    "addressBookIds/cf-secondary": true
+                },
+                "contact-secondary-001": { "name": { "full": "Hijacked" } }
+            },
+            "destroy": ["contact-secondary-001"]
+        }),
+        "c",
+    )
+    .await;
+    let body = &v["methodResponses"][0][1];
+    assert!(body["updated"].is_null(), "{body:?}");
+    let err = &body["notUpdated"]["contact-primary-001"];
+    assert_eq!(err["type"], "invalidProperties", "{body:?}");
+    assert_eq!(err["properties"], json!(["addressBookIds"]));
+    assert_eq!(
+        body["notUpdated"]["contact-secondary-001"]["type"],
+        "notFound"
+    );
+    assert!(body["destroyed"].is_null(), "{body:?}");
+    assert_eq!(
+        body["notDestroyed"]["contact-secondary-001"]["type"],
+        "notFound"
+    );
+
+    let v = jmap_call_on(
+        &app,
+        "ContactCard/get",
+        json!({ "accountId": "account-primary", "ids": ["contact-primary-001"] }),
+        "g",
+    )
+    .await;
+    assert_eq!(
+        v["methodResponses"][0][1]["list"][0]["addressBookIds"],
+        json!({ "cf-primary": true })
+    );
+}
+
+/// bifrost moves a card with member paths, never a whole-object value.
+#[tokio::test]
+async fn contact_card_set_moves_via_address_book_member_paths() {
+    let app = contacts_router();
+    let v = jmap_call_on(
+        &app,
+        "ContactCard/set",
+        json!({
+            "accountId": "account-1",
+            "update": {
+                "contact-001": {
+                    "addressBookIds/cf-default": null,
+                    "addressBookIds/cf-vendors": true
+                }
+            }
+        }),
+        "c",
+    )
+    .await;
+    assert_eq!(
+        v["methodResponses"][0][1]["updated"],
+        json!({ "contact-001": null }),
+        "{v:?}"
+    );
+    let v = jmap_call_on(
+        &app,
+        "ContactCard/get",
+        json!({ "accountId": "account-1", "ids": ["contact-001"] }),
+        "g",
+    )
+    .await;
+    assert_eq!(
+        v["methodResponses"][0][1]["list"][0]["addressBookIds"],
+        json!({ "cf-vendors": true })
+    );
+
+    let v = jmap_call_on(
+        &app,
+        "ContactCard/set",
+        json!({
+            "accountId": "account-1",
+            "update": {
+                "contact-001": { "addressBookIds/cf-vendors/x": true },
+                "contact-002": { "addressBookIds/cf-default": null }
+            }
+        }),
+        "c2",
+    )
+    .await;
+    let body = &v["methodResponses"][0][1];
+    assert_eq!(body["notUpdated"]["contact-001"]["type"], "invalidPatch");
+    assert_eq!(
+        body["notUpdated"]["contact-002"]["type"], "invalidProperties",
+        "a card must stay in an address book: {body:?}"
+    );
+}
+
+// ── Email/query sort (RFC 8621 §4.4.2) ──────────────────────────────
+
+const EMAIL_SORT_SCENARIO: &str = r#"
+fixture({ name = "email-sort" })
+account({ id = "acct", name = "me@example.com" })
+mailbox({ id = "mbx", name = "Inbox", role = "inbox" })
+email({ id = "e-a", mailbox_ids = {"mbx"}, thread_id = "t1", from = "zed@example.com",
+  to = {"amy@example.com"}, subject = "Re: banana", keywords = {"$flagged"}, size = 300,
+  received_at = "2026-01-15T10:00:00Z", sent_at = "2026-01-15T09:00:00Z", body_text = "a" })
+email({ id = "e-b", mailbox_ids = {"mbx"}, thread_id = "t1", from = "Bob@example.com",
+  to = {"cat@example.com"}, subject = "apple", size = 100,
+  received_at = "2026-01-15T11:00:00Z", sent_at = "2026-01-15T08:00:00Z", body_text = "b" })
+email({ id = "e-c", mailbox_ids = {"mbx"}, thread_id = "t2", from = "amy@example.com",
+  to = {"bob@example.com"}, subject = "Fwd: cherry", keywords = {"$flagged"}, size = 200,
+  received_at = "2026-01-15T09:00:00Z", sent_at = "2026-01-15T10:00:00Z", body_text = "c" })
+email({ id = "e-d", mailbox_ids = {"mbx"}, thread_id = "t3", from = "amy@example.com",
+  to = {"bob@example.com"}, subject = "cherry", size = 200,
+  received_at = "2026-01-15T09:00:00Z", sent_at = "2026-01-15T07:00:00Z", body_text = "d" })
+"#;
+
+async fn sorted_email_ids(app: &axum::Router, sort: Option<Value>) -> Value {
+    let mut args = json!({ "accountId": "acct" });
+    if let Some(sort) = sort {
+        args["sort"] = sort;
+    }
+    let v = jmap_call_on(app, "Email/query", args, "q").await;
+    let body = &v["methodResponses"][0][1];
+    if body.get("ids").is_none() {
+        return body.clone();
+    }
+    body["ids"].clone()
+}
+
+#[tokio::test]
+async fn email_query_honours_sort_comparators_with_id_tiebreak() {
+    let app = router_with_lua_scenario(EMAIL_SORT_SCENARIO);
+    let cases = [
+        // No sort: unchanged default, receivedAt desc then id asc.
+        (None, json!(["e-b", "e-a", "e-c", "e-d"])),
+        (
+            Some(json!([{ "property": "receivedAt", "isAscending": false }])),
+            json!(["e-b", "e-a", "e-c", "e-d"]),
+        ),
+        (
+            Some(json!([{ "property": "receivedAt" }])),
+            json!(["e-c", "e-d", "e-a", "e-b"]),
+        ),
+        (
+            Some(json!([{ "property": "sentAt", "isAscending": true }])),
+            json!(["e-d", "e-b", "e-a", "e-c"]),
+        ),
+        (
+            Some(json!([{ "property": "size", "isAscending": true }])),
+            json!(["e-b", "e-c", "e-d", "e-a"]),
+        ),
+        // The id tiebreak stays ascending under a descending comparator.
+        (
+            Some(json!([{ "property": "size", "isAscending": false }])),
+            json!(["e-a", "e-c", "e-d", "e-b"]),
+        ),
+        (
+            Some(json!([{ "property": "from", "isAscending": true }])),
+            json!(["e-c", "e-d", "e-b", "e-a"]),
+        ),
+        (
+            Some(json!([{ "property": "from", "isAscending": true, "collation": "i;octet" }])),
+            json!(["e-b", "e-c", "e-d", "e-a"]),
+        ),
+        (
+            Some(json!([{ "property": "to", "isAscending": true }])),
+            json!(["e-a", "e-c", "e-d", "e-b"]),
+        ),
+        // Base subject: "Re: " / "Fwd: " stripped.
+        (
+            Some(json!([{ "property": "subject", "isAscending": true }])),
+            json!(["e-b", "e-a", "e-c", "e-d"]),
+        ),
+        (
+            Some(json!([
+                { "property": "hasKeyword", "keyword": "$flagged", "isAscending": false },
+                { "property": "receivedAt", "isAscending": true }
+            ])),
+            json!(["e-c", "e-a", "e-d", "e-b"]),
+        ),
+        (
+            Some(json!([
+                { "property": "someInThreadHaveKeyword", "keyword": "$flagged", "isAscending": false }
+            ])),
+            json!(["e-a", "e-b", "e-c", "e-d"]),
+        ),
+        (
+            Some(json!([
+                { "property": "allInThreadHaveKeyword", "keyword": "$flagged", "isAscending": false }
+            ])),
+            json!(["e-c", "e-a", "e-b", "e-d"]),
+        ),
+    ];
+    for (sort, expected) in cases {
+        let got = sorted_email_ids(&app, sort.clone()).await;
+        assert_eq!(got, expected, "sort {sort:?}");
+    }
+}
+
+#[tokio::test]
+async fn email_query_rejects_unsupported_sort() {
+    let app = router_with_lua_scenario(EMAIL_SORT_SCENARIO);
+    for sort in [
+        json!([{ "property": "preview" }]),
+        json!([{ "property": "subject", "collation": "i;basic" }]),
+    ] {
+        let v = jmap_call_on(
+            &app,
+            "Email/query",
+            json!({ "accountId": "acct", "sort": sort }),
+            "q",
+        )
+        .await;
+        assert_eq!(v["methodResponses"][0][0], "error", "{v:?}");
+        assert_eq!(v["methodResponses"][0][1]["type"], "unsupportedSort");
+    }
+    let v = jmap_call_on(
+        &app,
+        "Email/query",
+        json!({ "accountId": "acct", "sort": [{ "property": "hasKeyword" }] }),
+        "q",
+    )
+    .await;
+    assert_eq!(v["methodResponses"][0][1]["type"], "invalidArguments");
+}
+
+// ── Principal/get state is per account ──────────────────────────────
+
+/// RFC 8620 §5.1: `state` belongs to the requested account. A write on
+/// the secondary must not leak into what the primary is told, and the
+/// secondary must see its own advanced token.
+#[tokio::test]
+async fn principal_get_reports_the_requesting_accounts_state() {
+    let v = post_jmap_to(
+        multi_account_router(),
+        json!({
+            "using": [
+                "urn:ietf:params:jmap:core",
+                "urn:ietf:params:jmap:mail",
+                "urn:ietf:params:jmap:principals"
+            ],
+            "methodCalls": [
+                ["Mailbox/set", {
+                    "accountId": "account-secondary",
+                    "create": { "n": { "name": "Fresh" } }
+                }, "s"],
+                ["Principal/get", { "accountId": "account-primary", "ids": [] }, "p1"],
+                ["Principal/get", { "accountId": "account-secondary", "ids": [] }, "p2"],
+                ["Mailbox/get", { "accountId": "account-primary", "ids": [] }, "g1"],
+            ],
+        }),
+    )
+    .await;
+    let mr = &v["methodResponses"];
+    let secondary_new = mr[0][1]["newState"].as_str().unwrap();
+    assert_ne!(mr[0][1]["oldState"], mr[0][1]["newState"], "{v:?}");
+    assert_eq!(mr[1][1]["state"], mr[3][1]["state"], "{v:?}");
+    assert_ne!(mr[1][1]["state"], secondary_new, "{v:?}");
+    assert_eq!(mr[2][1]["state"], secondary_new, "{v:?}");
 }

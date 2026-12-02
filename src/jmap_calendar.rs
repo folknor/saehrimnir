@@ -942,9 +942,12 @@ fn build_event_from_create(fix: &mut Fixture, body: &Value) -> Result<(String, E
 }
 
 fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Value> {
+    // Structural PatchObject validation (RFC 8620 §5.3 `invalidPatch`:
+    // not an object, malformed pointer, one path prefixing another).
+    crate::jmap::parse_patch(body)?;
     let obj = body
         .as_object()
-        .ok_or_else(|| set_error("invalidProperties", "patch must be an object"))?;
+        .ok_or_else(|| crate::jmap::invalid_patch("patch must be an object"))?;
     for (k, v) in obj {
         match k.as_str() {
             "title" => event.subject = v.as_str().unwrap_or("").to_string(),

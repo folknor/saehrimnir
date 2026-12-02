@@ -102,7 +102,8 @@ Plan 3 wires whatever names are configured; we don't hardcode them.
 ## Env vars we are invoked with
 
 **None mandated by brokkr.** All inputs come via CLI flags:
-`--fixture`, `--port`, `--readiness-file`, `--log-file`. We should not
+`--fixture`, `--port`, `--readiness-file`, `--log-file`,
+`--request-log-file` / `--no-request-log`. We should not
 read environment for fixture data - keeps the CLI the single source
 of truth and makes manual `brokkr mock-serve` invocations debuggable.
 
@@ -166,6 +167,14 @@ Our own outputs go to wherever the CLI flags point:
   captures into `mock/stderr.log`. If set explicitly, we write to
   the configured path AND brokkr still captures stderr (which will
   be empty or near-empty in that case).
+- `requests.jsonl` → written by default beside the readiness file,
+  so it lands in whatever artefact dir the spawner put the sentinel
+  in (ratatoskr's in-tree harness passes `<artefact>/mock/readiness`,
+  making it `<artefact>/mock/requests.jsonl`). The request log
+  streamed line by line, plus one status line per HTTP response, so
+  a failed or killed run shows which URL a protocol 404d.
+  `--request-log-file <PATH>` moves it, `--no-request-log` turns it
+  off. Shape in `reference/request-log.md`.
 
 We do not write into the harness binary's artefact dir
 (`BROKKR_HARNESS_ARTEFACT_DIR`, which lives at

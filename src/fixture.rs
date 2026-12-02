@@ -209,7 +209,13 @@ pub struct Fixture {
     /// People / CalDAV delta surfaces walk the requesting account's
     /// log to compute deltas between two known states. See
     /// `reference/per-account-state.md`.
-    pub account_logs: BTreeMap<String, ChangeLog>,
+    ///
+    /// Derefs to `BTreeMap<String, ChangeLog>`; it also carries the
+    /// IMAP mailbox-incarnation ledger (`MailboxIncarnations`), which
+    /// lives here rather than as its own `Fixture` field so hand-built
+    /// test fixtures that spell `account_logs: Default::default()` pick
+    /// it up without a new struct-literal field.
+    pub account_logs: AccountLogs,
     /// Optional incremental-sync script. Populated by the Lua
     /// `change({...})` builder; empty for fixtures (TOML or Lua)
     /// that don't author any. The harness drives steps via
@@ -297,6 +303,61 @@ pub struct GmailLabelColor {
 pub struct UploadedBlob {
     pub content_type: String,
     pub data: Vec<u8>,
+}
+
+/// The per-account change logs plus the IMAP mailbox-incarnation
+/// ledger. Derefs to the log map so every `account_logs.get(..)` /
+/// `.entry(..)` site reads as before.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AccountLogs {
+    logs: BTreeMap<String, ChangeLog>,
+    incarnations: MailboxIncarnations,
+}
+
+impl std::ops::Deref for AccountLogs {
+    type Target = BTreeMap<String, ChangeLog>;
+    fn deref(&self) -> &Self::Target {
+        &self.logs
+    }
+}
+
+impl std::ops::DerefMut for AccountLogs {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.logs
+    }
+}
+
+/// IMAP mailbox incarnations (RFC 3501 2.3.1.1 / RFC 9051 2.3.1.1).
+///
+/// A UID is only meaningful under the `(mailbox name, UIDVALIDITY)` it
+/// was assigned in; a mailbox deleted and recreated under the same name
+/// must come back with a strictly greater UIDVALIDITY so a client's
+/// cached UIDs cannot resolve against the new incarnation. Every
+/// mailbox reports UIDVALIDITY 1 until it is a *re*-incarnation: a
+/// mailbox created (by any protocol or the change script) at a path a
+/// previous mailbox vacated - by delete or by renaming away - or
+/// under a mailbox id that previously existed, gets one more than the
+/// highest UIDVALIDITY ever held there. Mailboxes that are never
+/// recreated therefore keep reporting exactly 1, so pre-existing
+/// transcripts stay byte-stable. A RENAME keeps the moving mailbox's
+/// UIDVALIDITY (its UIDs move with it).
+///
+/// Bookkeeping runs inside `Fixture::record_transition`, the one point
+/// every mailbox mutation passes through. Paths are resolved against the
+/// snapshot taken after the previous mailbox-touching transition (or at
+/// load), because a destroyed mailbox is already gone by the time its
+/// transition is recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MailboxIncarnations {
+    /// UIDVALIDITY per mailbox id; absent = 1. Retained after a destroy
+    /// so a recreate under the same id lands strictly above it.
+    uidvalidity: HashMap<String, u32>,
+    /// Highest UIDVALIDITY a mailbox held when it left a path, keyed
+    /// by `(account_id, lowercased IMAP path)`.
+    vacated: HashMap<(String, String), u32>,
+    /// `mailbox id -> (account_id, lowercased IMAP path)` as of the
+    /// last observation.
+    paths: HashMap<String, (String, String)>,
 }
 
 /// Bounded ring of recent state transitions.
@@ -1047,6 +1108,114 @@ impl Fixture {
         u32::try_from(self.uid_history(mailbox_id).len() + 1).expect("uidnext fits in u32")
     }
 
+    /// IMAP UIDVALIDITY of the live mailbox `mailbox_id`: 1 for every
+    /// first incarnation, strictly greater for a mailbox recreated at a
+    /// path (or under an id) an earlier incarnation held. See
+    /// [`MailboxIncarnations`].
+    pub fn imap_uidvalidity(&self, mailbox_id: &str) -> u32 {
+        self.account_logs
+            .incarnations
+            .uidvalidity
+            .get(mailbox_id)
+            .copied()
+            .unwrap_or(1)
+    }
+
+    /// `mailbox id -> (account_id, lowercased IMAP path)` for every live
+    /// mailbox. The path mirrors the IMAP LIST projection: the INBOX
+    /// role is always `INBOX`, otherwise the parent chain joined by `/`.
+    fn live_mailbox_paths(&self) -> HashMap<String, (String, String)> {
+        let by_id: HashMap<&str, &Mailbox> =
+            self.mailboxes.iter().map(|m| (m.id.as_str(), m)).collect();
+        self.mailboxes
+            .iter()
+            .map(|m| {
+                let path = if m.role == Some(Role::Inbox) {
+                    "INBOX".to_string()
+                } else {
+                    let mut chain: Vec<&str> = vec![m.name.as_str()];
+                    let mut cur = m;
+                    while let Some(parent) =
+                        cur.parent_id.as_deref().and_then(|p| by_id.get(p).copied())
+                    {
+                        chain.push(parent.name.as_str());
+                        cur = parent;
+                    }
+                    chain.reverse();
+                    chain.join("/")
+                };
+                (
+                    m.id.clone(),
+                    (m.account_id.clone(), path.to_ascii_lowercase()),
+                )
+            })
+            .collect()
+    }
+
+    /// Snapshot every live mailbox's path into the incarnation ledger.
+    /// The loader calls this once; hand-built fixtures that mutate
+    /// mailboxes and care about UIDVALIDITY should call it after
+    /// construction. `record_transition` refreshes it on its own.
+    pub fn observe_mailbox_paths(&mut self) {
+        self.account_logs.incarnations.paths = self.live_mailbox_paths();
+    }
+
+    /// Advance the incarnation ledger across a mailbox-touching diff
+    /// (called from `record_transition` after the mutation landed).
+    fn track_mailbox_incarnations(&mut self, diff: &MutationDiff) {
+        if diff.mailbox_created.is_empty()
+            && diff.mailbox_updated.is_empty()
+            && diff.mailbox_destroyed.is_empty()
+        {
+            return;
+        }
+        let live = self.live_mailbox_paths();
+        let inc = &mut self.account_logs.incarnations;
+        // Every previously observed mailbox that is gone, or whose path
+        // moved (rename / re-parent, including a parent's rename), vacated
+        // its old path. Sorted so the ledger update is order-independent
+        // of HashMap iteration (it is a max, but keep it obviously so).
+        let mut previous: Vec<(&String, &(String, String))> = inc.paths.iter().collect();
+        previous.sort();
+        for (id, old) in previous {
+            if live.get(id) == Some(old) {
+                continue;
+            }
+            let uv = inc.uidvalidity.get(id).copied().unwrap_or(1);
+            let slot = inc.vacated.entry(old.clone()).or_insert(uv);
+            *slot = (*slot).max(uv);
+            if !live.contains_key(id) {
+                // Destroyed: pin its UIDVALIDITY so a recreate under the
+                // same id lands above it even at a different path.
+                inc.uidvalidity.insert(id.clone(), uv);
+            }
+        }
+        for id in &diff.mailbox_created {
+            let Some(key) = live.get(id) else { continue };
+            let by_path = inc.vacated.get(key).copied();
+            // A created id the ledger already knows is a reused id
+            // (destroyed earlier, or destroyed and recreated in this
+            // same diff).
+            let by_id = (inc.uidvalidity.contains_key(id) || inc.paths.contains_key(id))
+                .then(|| inc.uidvalidity.get(id).copied().unwrap_or(1));
+            if let Some(floor) = by_path.into_iter().chain(by_id).max() {
+                inc.uidvalidity.insert(id.clone(), floor + 1);
+            }
+        }
+        // A destroyed mailbox's UID space dies with it: a later mailbox
+        // reusing the id starts again at UID 1 under its new
+        // UIDVALIDITY. An id destroyed and recreated inside one diff
+        // keeps its history (the new incarnation's first UIDs may
+        // already sit in it); its UIDs continue past the old ones, which
+        // is still never a reuse, and the UIDVALIDITY moved regardless.
+        for id in &diff.mailbox_destroyed {
+            if !live.contains_key(id) {
+                self.mailbox_uid_history.remove(id);
+            }
+        }
+        self.account_logs.incarnations.paths = live;
+    }
+
     /// Allocate the next UID slot in `mailbox_id` for `email_id`.
     /// Pushes onto the history (slot index = uid - 1) and returns
     /// the assigned UID. Callers must invoke this whenever an
@@ -1119,6 +1288,7 @@ impl Fixture {
                     .push(Some(email.id.clone()));
             }
         }
+        self.observe_mailbox_paths();
     }
 }
 
@@ -1225,6 +1395,7 @@ impl Fixture {
         if diff.is_empty() {
             return transition_from_diff(agg_from.clone(), agg_from, MutationDiff::default());
         }
+        self.track_mailbox_incarnations(&diff);
         // Partition the diff per owning account (lookups run against
         // the just-mutated fixture, so created/updated resources are
         // live; destroyed ids resolve through the parallel
@@ -4697,7 +4868,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     let synthetic_contact_seq =
         max_mock_seq(contacts.iter().map(|c| c.id.as_str()), "mock-contact-")
             .max(contacts.len() as u64);
-    Ok(Fixture {
+    let mut fixture = Fixture {
         name: raw.name,
         // Stamped by the loader that owns the source bytes; normalize
         // only ever sees the parsed `RawFixture`.
@@ -4723,7 +4894,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         public_folders,
         public_items,
         send_as: send_as_entries,
-        account_logs: BTreeMap::new(),
+        account_logs: AccountLogs::default(),
         change_script,
         mailbox_uid_history,
         synthetic_event_seq,
@@ -4732,7 +4903,12 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         synthetic_contact_seq,
         uploaded_blobs: BTreeMap::new(),
         gmail_label_colors: BTreeMap::new(),
-    })
+    };
+    // Record where every loaded mailbox lives so a later delete (or
+    // rename away) knows which path it vacated. See
+    // `MailboxIncarnations`.
+    fixture.observe_mailbox_paths();
+    Ok(fixture)
 }
 
 /// Normalise the raw `[discovery."prefix"]` map into the typed

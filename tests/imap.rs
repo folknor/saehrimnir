@@ -1766,3 +1766,233 @@ async fn vanished_modifier_without_qresync_is_bad() {
     let out = run_with_imap_small(script).await;
     assert!(out.contains("A003 BAD "), "{out}");
 }
+
+// -- Mailbox incarnations: UIDVALIDITY across delete + recreate -----
+
+/// The transcript between the tagged completion of `from` and that of
+/// `to` (exclusive), i.e. the untagged responses `to` caused.
+fn window<'a>(out: &'a str, from: &str, to: &str) -> &'a str {
+    let start = out.find(&format!("{from} OK")).expect("from tag completes");
+    let rest = &out[start..];
+    let end = rest.find(&format!("{to} OK")).expect("to tag completes");
+    &rest[..end]
+}
+
+/// RFC 3501 2.3.1.1: a mailbox deleted and recreated under the same name
+/// must not let the old `(UIDVALIDITY, UID)` names resolve. Staged in
+/// bifrost's command forms: the old incarnation holds UID 1, is emptied
+/// and DELETEd, and a CREATE of the same name comes back with a strictly
+/// greater UIDVALIDITY and a fresh UID space starting at 1. A QRESYNC
+/// SELECT carrying the OLD UIDVALIDITY is not answered with VANISHED
+/// (RFC 7162 3.2.5.1), and the old UID 1 fetches nothing. COPYUID names
+/// the destination incarnation. bifrost's folder registry treats the
+/// changed UIDVALIDITY at the same name as a recreate and drops the old
+/// incarnation's cursor and MODSEQ cache.
+#[tokio::test]
+async fn deleted_and_recreated_mailbox_gets_new_uidvalidity_and_uid_space() {
+    let script = b"\
+        A001 LOGIN \"u\" \"p\"\r\n\
+        A002 ENABLE QRESYNC\r\n\
+        A003 CREATE \"Projects\"\r\n\
+        A004 SELECT \"Projects\" (CONDSTORE)\r\n\
+        A005 CLOSE\r\n\
+        A006 SELECT \"INBOX\" (CONDSTORE)\r\n\
+        A007 UID MOVE 1 \"Projects\"\r\n\
+        A008 SELECT \"Projects\" (CONDSTORE)\r\n\
+        A009 UID STORE 1 +FLAGS.SILENT (\\Deleted)\r\n\
+        A010 UID EXPUNGE 1\r\n\
+        A011 CLOSE\r\n\
+        A012 DELETE \"Projects\"\r\n\
+        A013 CREATE \"Projects\"\r\n\
+        A014 STATUS \"Projects\" (UIDNEXT UIDVALIDITY)\r\n\
+        A015 SELECT \"Projects\" (QRESYNC (1 1 1))\r\n\
+        A016 UID FETCH 1 (FLAGS)\r\n\
+        A017 CLOSE\r\n\
+        A018 SELECT \"INBOX\" (CONDSTORE)\r\n\
+        A019 UID MOVE 2 \"Projects\"\r\n\
+        A020 STATUS \"INBOX\" (UIDVALIDITY)\r\n\
+        A021 LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+
+    // First incarnation: UIDVALIDITY 1, the moved message lands at UID 1.
+    assert!(
+        window(&out, "A003", "A004").contains("* OK [UIDVALIDITY 1] "),
+        "{out}"
+    );
+    assert!(
+        out.contains("A007 OK [COPYUID 1 1 1] UID MOVE completed\r\n"),
+        "{out}"
+    );
+    assert!(out.contains("A010 OK UID EXPUNGE completed\r\n"), "{out}");
+    assert!(out.contains("A012 OK DELETE completed\r\n"), "{out}");
+    assert!(out.contains("A013 OK CREATE completed\r\n"), "{out}");
+
+    // Second incarnation: strictly greater UIDVALIDITY, fresh UID space.
+    assert!(
+        out.contains("* STATUS \"Projects\" (UIDNEXT 1 UIDVALIDITY 2)\r\n"),
+        "{out}"
+    );
+    let reselect = window(&out, "A014", "A015");
+    assert!(reselect.contains("* OK [UIDVALIDITY 2] "), "{reselect}");
+    assert!(reselect.contains("* OK [UIDNEXT 1] "), "{reselect}");
+    assert!(reselect.contains("* 0 EXISTS\r\n"), "{reselect}");
+    assert!(
+        !reselect.contains("VANISHED"),
+        "a stale-UIDVALIDITY QRESYNC must not report VANISHED: {reselect}"
+    );
+    // The old incarnation's UID 1 names nothing in the new one.
+    let old_uid = window(&out, "A015", "A016");
+    assert!(!old_uid.contains("FETCH"), "{old_uid}");
+
+    // A message moved into the new incarnation starts over at UID 1,
+    // reported under the new UIDVALIDITY.
+    assert!(
+        out.contains("A019 OK [COPYUID 2 2 1] UID MOVE completed\r\n"),
+        "{out}"
+    );
+    // A never-recreated mailbox keeps UIDVALIDITY 1.
+    assert!(
+        out.contains("* STATUS \"INBOX\" (UIDVALIDITY 1)\r\n"),
+        "{out}"
+    );
+}
+
+/// The same incarnation rule on the non-IMAP mutation paths (JMAP
+/// `Mailbox/set`, the change script, Graph / Gmail folder CRUD): they
+/// all land through `Fixture::mutate` / `record_transition`, which is
+/// where the ledger advances. Covers recreate under a new id, a path
+/// vacated by RENAME, and a recreate reusing the destroyed id at a new
+/// path.
+#[test]
+fn mailbox_recreated_through_any_mutation_path_gets_new_uidvalidity() {
+    use saehrimnir::fixture::{Mailbox, MutationDiff};
+
+    fn mailbox(id: &str, name: &str) -> Mailbox {
+        Mailbox {
+            id: id.to_string(),
+            account_id: "account-1".to_string(),
+            name: name.to_string(),
+            role: None,
+            parent_id: None,
+            sort_order: None,
+            is_subscribed: true,
+        }
+    }
+    fn create(fix: &mut fixture::Fixture, m: Mailbox) {
+        let _ = fix.mutate(|f| {
+            let mut d = MutationDiff::default();
+            d.mailbox_created.push(m.id.clone());
+            f.mailboxes.push(m);
+            d
+        });
+    }
+    fn destroy(fix: &mut fixture::Fixture, id: &str) {
+        let _ = fix.mutate(|f| {
+            f.mailboxes.retain(|m| m.id != id);
+            let mut d = MutationDiff::default();
+            d.mailbox_destroyed.push(id.to_string());
+            d.mailbox_destroyed_accounts.push("account-1".to_string());
+            d
+        });
+    }
+
+    let mut fix = fixture::load(std::path::Path::new("fixtures/imap-small.toml")).unwrap();
+    assert_eq!(fix.imap_uidvalidity("mbx-archive"), 1);
+
+    // Delete + recreate under a fresh id at the same path.
+    destroy(&mut fix, "mbx-archive");
+    create(&mut fix, mailbox("mbx-archive-2", "Archive"));
+    assert_eq!(fix.imap_uidvalidity("mbx-archive-2"), 2);
+
+    // Rename it away; the vacated path is a recreate site too, and the
+    // renamed mailbox keeps its own UIDVALIDITY.
+    let _ = fix.mutate(|f| {
+        f.mailboxes
+            .iter_mut()
+            .find(|m| m.id == "mbx-archive-2")
+            .unwrap()
+            .name = "Old".to_string();
+        let mut d = MutationDiff::default();
+        d.mailbox_updated.push("mbx-archive-2".to_string());
+        d
+    });
+    assert_eq!(fix.imap_uidvalidity("mbx-archive-2"), 2);
+    create(&mut fix, mailbox("mbx-archive-3", "archive"));
+    assert_eq!(
+        fix.imap_uidvalidity("mbx-archive-3"),
+        3,
+        "path match is case-insensitive, and above every earlier holder"
+    );
+
+    // Reusing the destroyed id at a never-used path still moves past it.
+    create(&mut fix, mailbox("mbx-archive", "Elsewhere"));
+    assert_eq!(fix.imap_uidvalidity("mbx-archive"), 2);
+
+    // A first incarnation at a never-used path, and the untouched INBOX,
+    // stay at 1.
+    create(&mut fix, mailbox("mbx-new", "Brand New"));
+    assert_eq!(fix.imap_uidvalidity("mbx-new"), 1);
+    assert_eq!(fix.imap_uidvalidity("mbx-inbox"), 1);
+}
+
+// -- CONDSTORE enablement (RFC 7162 3.1) ----------------------------
+
+/// Once any CONDSTORE-enabling command has run, every untagged FETCH a
+/// STORE causes carries MODSEQ, without UNCHANGEDSINCE and without
+/// QRESYNC. Each enabling form is driven on its own connection.
+#[tokio::test]
+async fn condstore_enabling_commands_make_store_report_modseq() {
+    let enablers: [&[u8]; 5] = [
+        b"A002 SELECT INBOX (CONDSTORE)\r\n",
+        b"A002 ENABLE CONDSTORE\r\nA0021 SELECT INBOX\r\n",
+        b"A002 STATUS INBOX (HIGHESTMODSEQ)\r\nA0021 SELECT INBOX\r\n",
+        b"A002 SELECT INBOX\r\nA0021 UID FETCH 1 (UID MODSEQ)\r\n",
+        b"A002 SELECT INBOX\r\nA0021 UID FETCH 1:* (FLAGS) (CHANGEDSINCE 5)\r\n",
+    ];
+    for enabler in enablers {
+        let mut script = b"A001 LOGIN \"u\" \"p\"\r\n".to_vec();
+        script.extend_from_slice(enabler);
+        script.extend_from_slice(
+            b"A003 UID STORE 2 +FLAGS (\\Seen)\r\n\
+              A004 UID STORE 1 +FLAGS.SILENT (\\Answered)\r\n\
+              A005 LOGOUT\r\n",
+        );
+        let out = run_with_imap_small(&script).await;
+        let label = String::from_utf8_lossy(enabler);
+        assert!(
+            out.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Seen) MODSEQ (2))\r\n"),
+            "{label}: {out}"
+        );
+        // .SILENT suppresses FLAGS but not MODSEQ.
+        assert!(
+            out.contains("* 1 FETCH (UID 1 MODSEQ (3))\r\n"),
+            "{label}: {out}"
+        );
+    }
+}
+
+/// A client that never enables CONDSTORE keeps the pre-CONDSTORE wire:
+/// no MODSEQ on STORE responses, and a silent STORE emits nothing.
+#[tokio::test]
+async fn store_without_condstore_reports_no_modseq() {
+    let script = b"\
+        A001 LOGIN \"u\" \"p\"\r\n\
+        A002 SELECT INBOX\r\n\
+        A003 UID STORE 2 +FLAGS (\\Seen)\r\n\
+        A004 UID STORE 1 +FLAGS.SILENT (\\Answered)\r\n\
+        A005 LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+    assert!(
+        out.contains(
+            "* 2 FETCH (UID 2 FLAGS (\\Flagged \\Seen))\r\nA003 OK UID STORE completed\r\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("A003 OK UID STORE completed\r\nA004 OK UID STORE completed\r\n"),
+        "{out}"
+    );
+    // (SELECT's `[HIGHESTMODSEQ 1]` code is always sent; no per-message
+    // MODSEQ is.)
+    assert!(!out.contains("MODSEQ ("), "{out}");
+}

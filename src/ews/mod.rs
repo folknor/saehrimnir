@@ -14,7 +14,8 @@
 //!   client learns about the shared mailboxes it should also open.
 //! - `POST /EWS/Exchange.asmx` - the EWS operation endpoint. Dispatch
 //!   is by the local name of the first element inside `soap:Body`:
-//!   `FindFolder` / `FindItem` / `GetItem` / `GetAttachment` over the
+//!   `FindFolder` / `GetFolder` / `FindItem` / `GetItem` /
+//!   `GetAttachment` over the
 //!   org-wide public-folder tree (`[[public_folder]]` /
 //!   `[[public_item]]`), plus the streaming-notification lifecycle
 //!   `Subscribe` (StreamingSubscription) / `GetStreamingEvents` /
@@ -184,12 +185,55 @@ fn log(state: &AppState, detail: &str) {
         .record("ews", detail.to_string(), serde_json::json!({}));
 }
 
-/// Deterministic opaque `ChangeKey` for a resource. EWS treats it as an
-/// opaque version token; we derive it from the fixture's primary state
-/// so a fixture mutation moves every key in lock-step (fine for the
-/// read-only public-folder surface).
-fn change_key(state: &AppState) -> String {
-    format!("CK-{}", state.fixture().primary_state())
+/// Deterministic opaque `ChangeKey` for one public item. EWS's
+/// `ChangeKey` is a per-item version: it moves when THAT item changes
+/// and never because something else in the store did. bifrost carries
+/// it as the item's server version (its fingerprint), so a key derived
+/// from a store-wide counter - as this once was, from the primary
+/// account's mail state - re-fingerprinted every public item on any
+/// unrelated primary-account mutation. Hashing the item's own content
+/// gives exactly the per-item semantics: public items are static in
+/// v0, so the key is stable, and should a later surface mutate one,
+/// its key moves with it alone.
+fn item_change_key(item: &crate::fixture::PublicItem) -> String {
+    format!("CK-{:016x}", xml::fnv1a64(format!("{item:?}").as_bytes()))
+}
+
+/// Per-folder `ChangeKey`, same rationale as [`item_change_key`]: a
+/// hash of the folder's own properties.
+fn folder_change_key(folder: &crate::fixture::PublicFolder) -> String {
+    format!("CK-{:016x}", xml::fnv1a64(format!("{folder:?}").as_bytes()))
+}
+
+/// `ChangeKey` for a folder reference by id (a `ParentFolderId`): the
+/// folder's own key, or a fixed key for the synthetic
+/// `publicfoldersroot`, which has no fixture properties to hash.
+fn folder_ref_change_key(fixture: &crate::fixture::Fixture, id: &str) -> String {
+    fixture
+        .public_folder(id)
+        .map_or_else(|| "CK-root".to_string(), folder_change_key)
+}
+
+/// The GUID of the one synthetic public-folder mailbox that holds both
+/// the public-folder hierarchy and every public folder's content. Real
+/// Exchange Online names each folder's content mailbox by GUID in the
+/// folder's `PR_REPLICA_LIST` (0x6698); a client resolves
+/// `<guid>@<domain>` through Autodiscover `AutoDiscoverSMTPAddress` to
+/// the mailbox's SMTP address and routes content ops there. One mailbox
+/// is what a small tenant has; the value is arbitrary but fixed.
+pub const PUBLIC_FOLDER_MAILBOX_GUID: &str = "5AE4B1D2-0000-4000-8000-5AE4B1D20001";
+
+/// SMTP local part of the synthetic public-folder mailbox. The domain is
+/// whichever one the asking client used (`<local>@<its domain>`).
+pub const PUBLIC_FOLDER_MAILBOX_LOCAL: &str = "PFMailbox1";
+
+/// `PR_REPLICA_LIST` bytes: each replica GUID as an ASCII
+/// `{GUID}` string, NUL-terminated (the binary shape bifrost's
+/// `decode_replica_bytes` walks).
+fn replica_list_bytes() -> Vec<u8> {
+    let mut out = format!("{{{PUBLIC_FOLDER_MAILBOX_GUID}}}").into_bytes();
+    out.push(0);
+    out
 }
 
 // ── Autodiscover ────────────────────────────────────────────────────
@@ -200,10 +244,55 @@ async fn autodiscover(State(state): State<AppState>, body: String) -> Response {
         return fault("unsupported Autodiscover request");
     }
     let ews_url = format!("{}/EWS/Exchange.asmx", state.base_url);
-    // Minimal GetUserSettings response: NoError + the ExternalEwsUrl a
-    // client needs to bind to the mock. Other settings (CasVersion,
-    // ExternalMailboxServer, ...) are omitted - v0 clients only need
-    // the EWS URL.
+    // GetUserSettings response: NoError + the ExternalEwsUrl a client
+    // needs to bind to the mock (always, requested or not, so a client
+    // that autodiscovers binds back here), plus the public-folder
+    // routing settings when requested:
+    // - `PublicFolderInformation`: the hierarchy mailbox SMTP.
+    // - `AutoDiscoverSMTPAddress`: the mailbox's real SMTP. For the
+    //   synthetic replica address `<PF mailbox GUID>@<domain>` (built
+    //   from a GetFolder `PR_REPLICA_LIST`) that is the public-folder
+    //   mailbox; for anything else it is the asked address itself.
+    // Settings the mock does not model (CasVersion, InternalRpcClient
+    // Server, ...) are omitted rather than reported as errors.
+    let mailbox = xml::element_text(&body, "Mailbox").unwrap_or_default();
+    let domain = mailbox
+        .rsplit_once('@')
+        .map(|(_, d)| d.to_string())
+        .unwrap_or_default();
+    let pf_mailbox = format!("{PUBLIC_FOLDER_MAILBOX_LOCAL}@{domain}");
+    let requested = xml::all_element_text(&body, "Setting");
+    let mut settings = vec![("ExternalEwsUrl".to_string(), ews_url)];
+    for name in &requested {
+        let value = match name.as_str() {
+            "PublicFolderInformation" if !domain.is_empty() => pf_mailbox.clone(),
+            "AutoDiscoverSMTPAddress" => {
+                let local = mailbox
+                    .rsplit_once('@')
+                    .map_or("", |(l, _)| l)
+                    .trim_matches(['{', '}']);
+                if local.eq_ignore_ascii_case(PUBLIC_FOLDER_MAILBOX_GUID) {
+                    pf_mailbox.clone()
+                } else {
+                    mailbox.clone()
+                }
+            }
+            _ => continue,
+        };
+        settings.push((name.clone(), value));
+    }
+    let settings_xml: String = settings
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "<a:UserSetting i:type=\"a:StringSetting\" \
+xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\">\
+<a:Name>{}</a:Name><a:Value>{}</a:Value></a:UserSetting>",
+                xml::escape(name),
+                xml::escape(value)
+            )
+        })
+        .collect();
     let inner = format!(
         "<GetUserSettingsResponseMessage \
 xmlns=\"http://schemas.microsoft.com/exchange/2010/Autodiscover\">\
@@ -214,14 +303,9 @@ xmlns=\"http://schemas.microsoft.com/exchange/2010/Autodiscover\">\
 <a:RedirectTarget xsi:nil=\"true\" \
 xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>\
 <a:UserSettingErrors/>\
-<a:UserSettings>\
-<a:UserSetting i:type=\"a:StringSetting\" \
-xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\">\
-<a:Name>ExternalEwsUrl</a:Name><a:Value>{}</a:Value></a:UserSetting>\
-</a:UserSettings>\
+<a:UserSettings>{settings_xml}</a:UserSettings>\
 </a:UserResponse></a:UserResponses></Response>\
-</GetUserSettingsResponseMessage>",
-        xml::escape(&ews_url)
+</GetUserSettingsResponseMessage>"
     );
     soap(&inner)
 }
@@ -348,6 +432,9 @@ async fn ews_endpoint(State(state): State<AppState>, headers: HeaderMap, body: S
     if xml::has_element(&body, "FindFolder") {
         log(&state, "POST /EWS FindFolder");
         find_folder(&state, &body)
+    } else if xml::has_element(&body, "GetFolder") {
+        log(&state, "POST /EWS GetFolder");
+        get_folder(&state, &body)
     } else if xml::has_element(&body, "FindItem") {
         log(&state, "POST /EWS FindItem");
         find_item(&state, &body)
@@ -378,7 +465,6 @@ async fn ews_endpoint(State(state): State<AppState>, headers: HeaderMap, body: S
 /// `FolderId Id="..."` means that folder's children.
 fn find_folder(state: &AppState, body: &str) -> Response {
     let deep = xml::element_attr(body, "FindFolder", "Traversal").as_deref() == Some("Deep");
-    let ck = change_key(state);
     let fixture = state.fixture();
 
     // An explicit `FolderId Id="..."` scopes to that folder's children;
@@ -400,30 +486,7 @@ fn find_folder(state: &AppState, body: &str) -> Response {
 
     let mut items = String::new();
     for f in &folders {
-        let total = fixture.public_items_in(&f.id).count();
-        let children = fixture.public_folders_under(Some(&f.id)).count();
-        // Element order follows the EWS `t:FolderType` sequence:
-        // FolderId, ParentFolderId, FolderClass, DisplayName,
-        // TotalCount, ChildFolderCount, ..., EffectiveRights.
-        let parent = match &f.parent_id {
-            Some(p) => format!(
-                "<t:ParentFolderId Id=\"{}\" ChangeKey=\"{ck}\"/>",
-                xml::escape(p)
-            ),
-            // A top-level public folder hangs off the synthetic root.
-            None => format!("<t:ParentFolderId Id=\"publicfoldersroot\" ChangeKey=\"{ck}\"/>"),
-        };
-        items.push_str(&format!(
-            "<t:Folder><t:FolderId Id=\"{}\" ChangeKey=\"{ck}\"/>{parent}\
-<t:FolderClass>{}</t:FolderClass>\
-<t:DisplayName>{}</t:DisplayName>\
-<t:TotalCount>{total}</t:TotalCount>\
-<t:ChildFolderCount>{children}</t:ChildFolderCount>{}</t:Folder>",
-            xml::escape(&f.id),
-            xml::escape(&f.folder_class),
-            xml::escape(&f.display_name),
-            effective_rights_xml(&f.effective_rights),
-        ));
+        items.push_str(&folder_xml(&fixture, f, ""));
     }
     let inner = format!(
         "<m:FindFolderResponse><m:ResponseMessages>\
@@ -433,6 +496,92 @@ fn find_folder(state: &AppState, body: &str) -> Response {
 <t:Folders>{items}</t:Folders></m:RootFolder>\
 </m:FindFolderResponseMessage></m:ResponseMessages></m:FindFolderResponse>",
         folders.len(),
+    );
+    soap(&inner)
+}
+
+/// One `<t:Folder>` element, shared by `FindFolder` and `GetFolder`.
+/// Element order follows the EWS `t:FolderType` sequence: FolderId,
+/// ParentFolderId, FolderClass, DisplayName, TotalCount,
+/// ChildFolderCount, ExtendedProperty (`extended`, pre-rendered, empty
+/// for none), EffectiveRights.
+fn folder_xml(
+    fixture: &crate::fixture::Fixture,
+    f: &crate::fixture::PublicFolder,
+    extended: &str,
+) -> String {
+    let total = fixture.public_items_in(&f.id).count();
+    let children = fixture.public_folders_under(Some(&f.id)).count();
+    // A top-level public folder hangs off the synthetic root.
+    let parent_id = f.parent_id.as_deref().unwrap_or("publicfoldersroot");
+    format!(
+        "<t:Folder><t:FolderId Id=\"{id}\" ChangeKey=\"{ck}\"/>\
+<t:ParentFolderId Id=\"{pid}\" ChangeKey=\"{pck}\"/>\
+<t:FolderClass>{class}</t:FolderClass>\
+<t:DisplayName>{name}</t:DisplayName>\
+<t:TotalCount>{total}</t:TotalCount>\
+<t:ChildFolderCount>{children}</t:ChildFolderCount>{extended}{rights}</t:Folder>",
+        id = xml::escape(&f.id),
+        ck = folder_change_key(f),
+        pid = xml::escape(parent_id),
+        pck = folder_ref_change_key(fixture, parent_id),
+        class = xml::escape(&f.folder_class),
+        name = xml::escape(&f.display_name),
+        rights = effective_rights_xml(&f.effective_rights),
+    )
+}
+
+/// `GetFolder` over the public-folder tree. bifrost calls it once per
+/// discovered public folder, with the folder's `FolderId` and an
+/// `AdditionalProperties` block naming `PR_REPLICA_LIST`
+/// (`ExtendedFieldURI PropertyTag="0x6698" PropertyType="Binary"`), to
+/// learn which content mailbox holds the folder's items. The replica
+/// list is emitted only when that property is requested, as real EWS
+/// does; it names [`PUBLIC_FOLDER_MAILBOX_GUID`], which Autodiscover
+/// `AutoDiscoverSMTPAddress` then resolves to the public-folder
+/// mailbox. Each requested id gets its own response message; an unknown
+/// id degrades that one to `ErrorFolderNotFound`, not the batch. The
+/// distinguished `publicfoldersroot` is not a fixture folder and so
+/// reports not-found here (bifrost never asks for it).
+fn get_folder(state: &AppState, body: &str) -> Response {
+    let ids = xml::all_element_attr(body, "FolderId", "Id");
+    let wants_replica = xml::all_element_attr(body, "ExtendedFieldURI", "PropertyTag")
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("0x6698"));
+    let fixture = state.fixture();
+
+    let extended = if wants_replica {
+        format!(
+            "<t:ExtendedProperty>\
+<t:ExtendedFieldURI PropertyTag=\"0x6698\" PropertyType=\"Binary\"/>\
+<t:Value>{}</t:Value></t:ExtendedProperty>",
+            xml::base64_standard(&replica_list_bytes())
+        )
+    } else {
+        String::new()
+    };
+
+    let mut messages = String::new();
+    for id in &ids {
+        match fixture.public_folder(id) {
+            Some(f) => messages.push_str(&format!(
+                "<m:GetFolderResponseMessage ResponseClass=\"Success\">\
+<m:ResponseCode>NoError</m:ResponseCode><m:Folders>{}</m:Folders>\
+</m:GetFolderResponseMessage>",
+                folder_xml(&fixture, f, &extended)
+            )),
+            None => messages.push_str(
+                "<m:GetFolderResponseMessage ResponseClass=\"Error\">\
+<m:MessageText>The specified folder could not be found in the store.</m:MessageText>\
+<m:ResponseCode>ErrorFolderNotFound</m:ResponseCode>\
+<m:DescriptiveLinkKey>0</m:DescriptiveLinkKey>\
+<m:Folders/></m:GetFolderResponseMessage>",
+            ),
+        }
+    }
+    let inner = format!(
+        "<m:GetFolderResponse><m:ResponseMessages>{messages}</m:ResponseMessages>\
+</m:GetFolderResponse>",
     );
     soap(&inner)
 }
@@ -468,7 +617,6 @@ fn effective_rights_xml(r: &crate::fixture::EffectiveRights) -> String {
 /// Subject, DateTimeReceived, From).
 fn find_item(state: &AppState, body: &str) -> Response {
     let id_only = xml::element_text(body, "BaseShape").as_deref() == Some("IdOnly");
-    let ck = change_key(state);
     let fixture = state.fixture();
 
     let Some(folder_id) = xml::element_attr(body, "FolderId", "Id") else {
@@ -490,6 +638,7 @@ fn find_item(state: &AppState, body: &str) -> Response {
     let mut count = 0usize;
     for it in fixture.public_items_in(&folder_id) {
         count += 1;
+        let ck = item_change_key(it);
         if id_only {
             rows.push_str(&format!(
                 "<t:{element}><t:ItemId Id=\"{}\" ChangeKey=\"{ck}\"/></t:{element}>",
@@ -602,7 +751,6 @@ fn attachments_xml(item: &crate::fixture::PublicItem) -> String {
 /// attachment metadata. Attachment *bytes* come from `GetAttachment`.
 fn get_item(state: &AppState, body: &str) -> Response {
     let ids = xml::all_element_attr(body, "ItemId", "Id");
-    let ck = change_key(state);
     let fixture = state.fixture();
 
     let mut messages = String::new();
@@ -627,7 +775,7 @@ fn get_item(state: &AppState, body: &str) -> Response {
                     "<m:GetItemResponseMessage ResponseClass=\"Success\">\
 <m:ResponseCode>NoError</m:ResponseCode><m:Items><t:{element}>\
 <t:ItemId Id=\"{}\" ChangeKey=\"{ck}\"/>\
-<t:ParentFolderId Id=\"{}\" ChangeKey=\"{ck}\"/>\
+<t:ParentFolderId Id=\"{}\" ChangeKey=\"{pck}\"/>\
 <t:ItemClass>{}</t:ItemClass>\
 <t:Subject>{}</t:Subject>\
 <t:DateTimeReceived>{}</t:DateTimeReceived>\
@@ -642,6 +790,8 @@ fn get_item(state: &AppState, body: &str) -> Response {
                     xml::escape(&it.subject),
                     it.received_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
                     xml::escape(&it.from.email),
+                    ck = item_change_key(it),
+                    pck = folder_ref_change_key(&fixture, &it.folder_id),
                     body = body_xml(it),
                     attachments = attachments_xml(it),
                     has_attachments = !it.attachments.is_empty(),

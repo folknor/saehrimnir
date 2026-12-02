@@ -60,12 +60,30 @@ else the primary account.
 
 `POST /autodiscover/autodiscover.svc` with a
 `GetUserSettingsRequestMessage` returns a `GetUserSettingsResponse`
-carrying `ErrorCode = NoError` and one `UserSetting`:
-`ExternalEwsUrl = <this listener>/EWS/Exchange.asmx`. The URL is built
-from the EWS listener's own bound base URL (`main.rs`), so a client
-that autodiscovers binds back to this process. Other settings
-(CasVersion, ExternalMailboxServer, ...) are omitted - v0 clients only
-need the EWS URL.
+carrying `ErrorCode = NoError` and these `UserSetting`s:
+
+- `ExternalEwsUrl = <this listener>/EWS/Exchange.asmx`, always
+  (requested or not). Built from the mount's own base URL, so a client
+  that autodiscovers binds back to this process.
+- `PublicFolderInformation`, when requested: the public-folder
+  hierarchy mailbox, `PFMailbox1@<domain of the asked Mailbox>`.
+- `AutoDiscoverSMTPAddress`, when requested: for the synthetic replica
+  address `<PF mailbox GUID>@<domain>` (braces optional, GUID compared
+  case-insensitively) the public-folder mailbox
+  `PFMailbox1@<domain>`; for any other address, the address itself.
+
+bifrost's public-folder discovery drives the chain: GetUserSettings
+(`PublicFolderInformation`, `InternalRpcClientServer`) for the
+hierarchy routing, `GetFolder` per folder for `PR_REPLICA_LIST`, then
+GetUserSettings (`AutoDiscoverSMTPAddress`) on `<guid>@<domain>` for
+each folder's content mailbox. Each unanswered link costs a
+support-only warning and a fallback route. One synthetic mailbox
+(GUID `PUBLIC_FOLDER_MAILBOX_GUID` in `src/ews/mod.rs`) holds both
+hierarchy and every folder's content, which is the small-tenant shape;
+consequently bifrost tags public items with that mailbox as owner.
+Other settings (CasVersion, InternalRpcClientServer,
+ExternalMailboxServer, ...) are omitted, not reported as
+`UserSettingErrors`.
 
 ## Autodiscover POX (delegate / shared-mailbox discovery)
 
@@ -115,6 +133,15 @@ the local name of the first element inside `soap:Body`.
   folder), `FolderClass`, `DisplayName`, `TotalCount`,
   `ChildFolderCount`, and `EffectiveRights`. Element order follows the
   EWS `t:FolderType` sequence.
+- `GetFolder` - one `GetFolderResponseMessage` per `FolderIds/FolderId`,
+  each carrying the same `t:Folder` projection as `FindFolder`. When the
+  request's `AdditionalProperties` names `ExtendedFieldURI
+  PropertyTag="0x6698"` (`PR_REPLICA_LIST`, which bifrost always asks
+  for), the folder also carries an `ExtendedProperty` (placed before
+  `EffectiveRights`, per the schema) whose base64 `Value` is the
+  NUL-terminated ASCII `{GUID}` of the public-folder mailbox - see the
+  Autodiscover section for how a client resolves it. An unknown id
+  degrades that one message to `ErrorFolderNotFound`.
 - `FindItem` - items in the `ParentFolderIds/FolderId`. `BaseShape`
   `IdOnly` emits just the `ItemId`; anything else emits ItemClass,
   Subject, DateTimeReceived, From. Unknown folder -> `ErrorFolderNotFound`.
@@ -162,8 +189,14 @@ Note the rights are *reported*, not enforced: there is still no EWS
 write surface, so nothing can test-drive the enforcement side. A
 consumer asserts on what it reads.
 
-`ChangeKey` derives from the fixture primary state token (opaque; moves
-in lock-step on a mutation). There is no EWS write surface in v0.
+`ChangeKey` is per resource: an FNV-1a hash of that item's (or
+folder's) own fixture properties, so it changes only when that item
+does. bifrost carries it as the item's server version, so a store-wide
+key (as this once was, from the primary account's mail state)
+re-fingerprinted every public item on any unrelated primary mutation.
+Public items are static in v0, so their keys are stable for the
+process lifetime. The synthetic `publicfoldersroot` reports
+`ChangeKey="CK-root"`. There is no EWS write surface in v0.
 
 ## Streaming notifications (wired to PushHub)
 

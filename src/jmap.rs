@@ -968,9 +968,10 @@ fn changes_response(
 const QUERY_LIMIT_DEFAULT: u64 = 50;
 
 /// RFC 8621 §4.4. v0 supports `{"after": <unix_seconds>}` and
-/// `{"inMailbox": <id>}` filter conditions; sort is hard-wired to
-/// `receivedAt` descending with `id` lexicographic as tiebreaker so
-/// the wire output is byte-stable for a given fixture.
+/// `{"inMailbox": <id>}` filter conditions. `sort` honours the §4.4.2
+/// comparators the fixture carries (see [`parse_email_sort`]); without
+/// one the order is `receivedAt` descending with `id` lexicographic as
+/// tiebreaker so the wire output is byte-stable for a given fixture.
 // `expect()` calls inside this fn are bounds-checked one line above
 // each use - they cannot panic and aren't wire errors to surface.
 #[allow(clippy::unwrap_in_result)]
@@ -1055,18 +1056,27 @@ fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    // Filtered + sorted id list. Sort is descending by receivedAt with
-    // id-lexicographic tiebreak, matching the determinism contract in
-    // reference/fixture-format.md.
+    let sort = parse_email_sort(args.get("sort"))?;
+
+    // Filtered + sorted id list. With no `sort` the order is descending
+    // by receivedAt with id-lexicographic tiebreak (the determinism
+    // contract in reference/fixture-format.md, and what bifrost's
+    // inventory walk anchors against). An explicit `sort` applies its
+    // comparators in order, then `id` ascending as the final tiebreak.
     let mut matches: Vec<&crate::fixture::Email> = fixture
         .emails_for(account_id)
         .filter(|e| filter.matches(e))
         .collect();
-    matches.sort_by(|a, b| {
-        b.received_at
-            .cmp(&a.received_at)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    if sort.is_empty() {
+        matches.sort_by(|a, b| {
+            b.received_at
+                .cmp(&a.received_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    } else {
+        let thread_keywords = ThreadKeywords::build(fixture, account_id, &sort);
+        matches.sort_by(|a, b| compare_emails(a, b, &sort, &thread_keywords));
+    }
 
     // RFC 8620 section 5.5: when `anchor` is supplied it OVERRIDES
     // `position` - the window starts at the anchor's index in the current
@@ -1115,6 +1125,240 @@ fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         out.insert("total".to_string(), Value::Number(total.into()));
     }
     Ok(Value::Object(out))
+}
+
+/// One RFC 8621 §4.4.2 Email/query sort property.
+#[derive(Clone, PartialEq, Eq)]
+enum EmailSortKey {
+    ReceivedAt,
+    SentAt,
+    Size,
+    From,
+    To,
+    Subject,
+    HasKeyword(String),
+    AllInThreadHaveKeyword(String),
+    SomeInThreadHaveKeyword(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Collation {
+    /// `i;unicode-casemap` (the RFC 8620 §5.5 default) and
+    /// `i;ascii-casemap`: compared case-folded.
+    CaseFold,
+    /// `i;octet`: raw code-point order.
+    Octet,
+}
+
+struct EmailComparator {
+    key: EmailSortKey,
+    ascending: bool,
+    collation: Collation,
+}
+
+/// RFC 8620 §5.5 Comparator list, restricted to the RFC 8621 §4.4.2
+/// properties the fixture `Email` carries. An unknown property or
+/// collation is `unsupportedSort`; a structurally wrong comparator is
+/// `invalidArguments`.
+fn parse_email_sort(raw: Option<&Value>) -> Result<Vec<EmailComparator>, Value> {
+    let Some(v) = raw else { return Ok(Vec::new()) };
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = v.as_array().ok_or_else(
+        || json!({"type": "invalidArguments", "description": "sort must be an array"}),
+    )?;
+    arr.iter()
+        .map(|c| {
+            let property = c.get("property").and_then(Value::as_str).ok_or_else(|| {
+                json!({"type": "invalidArguments", "description": "comparator requires a property"})
+            })?;
+            let keyword = || {
+                c.get("keyword")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        json!({
+                            "type": "invalidArguments",
+                            "description": format!("{property} comparator requires a keyword"),
+                        })
+                    })
+            };
+            let key = match property {
+                "receivedAt" => EmailSortKey::ReceivedAt,
+                "sentAt" => EmailSortKey::SentAt,
+                "size" => EmailSortKey::Size,
+                "from" => EmailSortKey::From,
+                "to" => EmailSortKey::To,
+                "subject" => EmailSortKey::Subject,
+                "hasKeyword" => EmailSortKey::HasKeyword(keyword()?),
+                "allInThreadHaveKeyword" => EmailSortKey::AllInThreadHaveKeyword(keyword()?),
+                "someInThreadHaveKeyword" => EmailSortKey::SomeInThreadHaveKeyword(keyword()?),
+                other => {
+                    return Err(json!({
+                        "type": "unsupportedSort",
+                        "description": format!("Email/query cannot sort by {other:?}"),
+                    }));
+                }
+            };
+            // RFC 8620 §5.5: isAscending defaults to true.
+            let ascending = match c.get("isAscending") {
+                None | Some(Value::Null) => true,
+                Some(b) => b.as_bool().ok_or_else(|| {
+                    json!({"type": "invalidArguments", "description": "isAscending must be a boolean"})
+                })?,
+            };
+            let collation = match c.get("collation").and_then(Value::as_str) {
+                None | Some("i;unicode-casemap" | "i;ascii-casemap") => Collation::CaseFold,
+                Some("i;octet") => Collation::Octet,
+                Some(other) => {
+                    return Err(json!({
+                        "type": "unsupportedSort",
+                        "description": format!("unsupported collation {other:?}"),
+                    }));
+                }
+            };
+            Ok(EmailComparator {
+                key,
+                ascending,
+                collation,
+            })
+        })
+        .collect()
+}
+
+/// Per-thread keyword aggregates for the two thread comparators,
+/// computed once per query over the account's emails (a thread's
+/// membership is not limited to the filtered result set: RFC 8621
+/// §4.4.2 speaks of "all the Emails in the same Thread").
+#[derive(Default)]
+struct ThreadKeywords {
+    /// (keyword, thread_id) -> (all have it, some have it)
+    map: std::collections::BTreeMap<(String, String), (bool, bool)>,
+}
+
+impl ThreadKeywords {
+    fn build(fixture: &Fixture, account_id: &str, sort: &[EmailComparator]) -> Self {
+        let mut out = Self::default();
+        let keywords: Vec<&str> = sort
+            .iter()
+            .filter_map(|c| match &c.key {
+                EmailSortKey::AllInThreadHaveKeyword(k)
+                | EmailSortKey::SomeInThreadHaveKeyword(k) => Some(k.as_str()),
+                _ => None,
+            })
+            .collect();
+        if keywords.is_empty() {
+            return out;
+        }
+        for e in fixture.emails_for(account_id) {
+            for k in &keywords {
+                let has = e.keywords.iter().any(|x| x == k);
+                let slot = out
+                    .map
+                    .entry(((*k).to_string(), e.thread_id.clone()))
+                    .or_insert((true, false));
+                slot.0 &= has;
+                slot.1 |= has;
+            }
+        }
+        out
+    }
+
+    fn get(&self, keyword: &str, thread_id: &str) -> (bool, bool) {
+        self.map
+            .get(&(keyword.to_string(), thread_id.to_string()))
+            .copied()
+            .unwrap_or((false, false))
+    }
+}
+
+/// RFC 8621 §4.4.2 `from` / `to`: the first address's name, or its
+/// email when it has no name, or the empty string.
+fn first_address_key(addr: Option<&crate::fixture::Address>) -> &str {
+    addr.map_or("", |a| a.name.as_deref().unwrap_or(a.email.as_str()))
+}
+
+/// RFC 8621 §4.4.2 `subject` sorts on the RFC 5256 §2.1 base subject.
+/// This is a subset: whitespace is collapsed and leading `re:` / `fw:`
+/// / `fwd:` plus trailing `(fwd)` are stripped repeatedly. RFC 5256's
+/// `[blob]` prefixes and `[fwd: ...]` wrappers are not unwrapped.
+fn base_subject(subject: &str) -> String {
+    let mut s: String = subject.split_whitespace().collect::<Vec<_>>().join(" ");
+    loop {
+        // ASCII-only lowering keeps byte offsets aligned with `s`.
+        let lower = s.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_suffix("(fwd)") {
+            s = s[..rest.len()].trim_end().to_string();
+            continue;
+        }
+        let stripped = ["re:", "fwd:", "fw:"]
+            .iter()
+            .find_map(|p| lower.starts_with(p).then_some(p.len()));
+        match stripped {
+            Some(n) => s = s[n..].trim_start().to_string(),
+            None => break,
+        }
+    }
+    s
+}
+
+fn collate(a: &str, b: &str, collation: Collation) -> std::cmp::Ordering {
+    match collation {
+        Collation::CaseFold => a.to_lowercase().cmp(&b.to_lowercase()),
+        Collation::Octet => a.cmp(b),
+    }
+}
+
+fn compare_emails(
+    a: &crate::fixture::Email,
+    b: &crate::fixture::Email,
+    sort: &[EmailComparator],
+    threads: &ThreadKeywords,
+) -> std::cmp::Ordering {
+    for c in sort {
+        let ord = match &c.key {
+            EmailSortKey::ReceivedAt => a.received_at.cmp(&b.received_at),
+            EmailSortKey::SentAt => a.sent_at.cmp(&b.sent_at),
+            EmailSortKey::Size => a.size.cmp(&b.size),
+            EmailSortKey::From => collate(
+                first_address_key(a.from.as_ref()),
+                first_address_key(b.from.as_ref()),
+                c.collation,
+            ),
+            EmailSortKey::To => collate(
+                first_address_key(a.to.first()),
+                first_address_key(b.to.first()),
+                c.collation,
+            ),
+            EmailSortKey::Subject => collate(
+                &base_subject(a.subject.as_deref().unwrap_or("")),
+                &base_subject(b.subject.as_deref().unwrap_or("")),
+                c.collation,
+            ),
+            // `false` sorts before `true` ascending (RFC 8621 §4.4.2:
+            // "Emails with the keyword ... sort after those without").
+            EmailSortKey::HasKeyword(k) => {
+                let has = |e: &crate::fixture::Email| e.keywords.iter().any(|x| x == k);
+                has(a).cmp(&has(b))
+            }
+            EmailSortKey::AllInThreadHaveKeyword(k) => threads
+                .get(k, &a.thread_id)
+                .0
+                .cmp(&threads.get(k, &b.thread_id).0),
+            EmailSortKey::SomeInThreadHaveKeyword(k) => threads
+                .get(k, &a.thread_id)
+                .1
+                .cmp(&threads.get(k, &b.thread_id).1),
+        };
+        let ord = if c.ascending { ord } else { ord.reverse() };
+        if ord.is_ne() {
+            return ord;
+        }
+    }
+    // Deterministic final tiebreak (RFC 8620 §5.5 requires a stable
+    // order across calls; ids are unique within an account).
+    a.id.cmp(&b.id)
 }
 
 /// v0 filter shape. FilterCondition keys are AND-ed together;
@@ -1736,7 +1980,13 @@ fn thread_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
 //   - `mailboxIds` (full replace) and `mailboxIds/<id>` (true=add,
 //     null/false=remove). RFC 8621 §4.1.1: a Set<Id> represented as
 //     `String[true]`.
-// Anything else is rejected as `notUpdated[<id>] = invalidProperties`.
+// Patch keys are RFC 6901 pointers (`~1` / `~0` unescaped). A
+// structurally malformed patch (not an object, empty token, bad `~`
+// escape, one path prefixing another, a pointer below a property the
+// Email does not have or below a keyword / mailbox boolean) is
+// `notUpdated[<id>] = invalidPatch`. A well-formed patch naming any
+// other property (unknown, or immutable per RFC 8621 §4) or carrying a
+// wrongly-typed value is `invalidProperties` naming the properties.
 //
 // So is any mutation that would leave an email in NO mailbox, whether
 // it arrives as a full replace (`mailboxIds: {}` / all-`false`) or as
@@ -2076,32 +2326,72 @@ fn jmap_text_body(body: &Map<String, Value>) -> String {
 /// per-account state token, and the change log all stay exactly as they
 /// were.
 pub(crate) fn apply_email_patch(email: &mut Email, patch: &Value) -> Result<(), Value> {
-    let obj = patch
-        .as_object()
-        .ok_or_else(|| set_error("invalidProperties", "patch must be an object"))?;
+    let entries = parse_patch(patch)?;
+    // Pointer validity (`invalidPatch`) is judged for the whole patch
+    // before any record-level verdict (`invalidProperties`), so which
+    // error a patch earns does not depend on key order.
+    //
+    // `keywords` and `mailboxIds` are `String[Boolean]` maps: one level
+    // of pointer below them addresses a member, anything deeper indexes
+    // into a boolean. Below any other KNOWN property the pointer is
+    // syntactically reachable on a real server but the property is
+    // immutable (RFC 8621 §4), which is a record verdict. Below an
+    // UNKNOWN property the parent does not exist, which RFC 8620 §5.3
+    // makes `invalidPatch`.
+    let mut bad_props: Vec<&str> = Vec::new();
+    for e in &entries {
+        let head = e.path[0].as_str();
+        let mutable = matches!(head, "keywords" | "mailboxIds");
+        if e.path.len() > 2 && mutable {
+            return Err(invalid_patch(&format!(
+                "patch path {:?} indexes into a {head} boolean value",
+                e.raw
+            )));
+        }
+        if e.path.len() > 1 && !EMAIL_PROPERTIES.contains(&head) {
+            return Err(invalid_patch(&format!(
+                "patch path {:?}: Email has no property {head:?} to patch into",
+                e.raw
+            )));
+        }
+        if !mutable && !bad_props.contains(&head) {
+            bad_props.push(head);
+        }
+    }
+    if !bad_props.is_empty() {
+        return Err(set_error_with_properties(
+            "invalidProperties",
+            &format!(
+                "only keywords and mailboxIds may change on an Email (RFC 8621 4); \
+                 unknown or immutable: {bad_props:?}"
+            ),
+            &bad_props,
+        ));
+    }
     // Whether any path in this patch touched membership. The
     // non-empty check below only fires for patches that could have
     // emptied the set, so a keywords-only patch against an email the
     // loader somehow let through unmailboxed still reports the error
     // it actually has, not a membership one.
     let mut touches_mailboxes = false;
-    for (path, value) in obj {
-        match path.as_str() {
-            "keywords" => {
+    for e in &entries {
+        let (path, value) = (e.raw, e.value);
+        match (e.path[0].as_str(), e.path.get(1)) {
+            ("keywords", None) => {
                 let map = value
                     .as_object()
                     .ok_or_else(|| invalid_property("keywords", "keywords must be an object"))?;
                 email.keywords = jmap_bool_set(map);
             }
-            "mailboxIds" => {
+            ("mailboxIds", None) => {
                 let map = value.as_object().ok_or_else(|| {
                     invalid_property("mailboxIds", "mailboxIds must be an object")
                 })?;
                 touches_mailboxes = true;
                 email.mailbox_ids = jmap_bool_set(map);
             }
-            other if other.starts_with("keywords/") => {
-                let name = other.strip_prefix("keywords/").expect("checked");
+            ("keywords", Some(name)) => {
+                let name = name.as_str();
                 match patch_set_member(value) {
                     Some(true) => {
                         if !email.keywords.iter().any(|k| k == name) {
@@ -2117,8 +2407,8 @@ pub(crate) fn apply_email_patch(email: &mut Email, patch: &Value) -> Result<(), 
                     }
                 }
             }
-            other if other.starts_with("mailboxIds/") => {
-                let id = other.strip_prefix("mailboxIds/").expect("checked");
+            ("mailboxIds", Some(id)) => {
+                let id = id.as_str();
                 touches_mailboxes = true;
                 match patch_set_member(value) {
                     Some(true) => {
@@ -2135,10 +2425,12 @@ pub(crate) fn apply_email_patch(email: &mut Email, patch: &Value) -> Result<(), 
                     }
                 }
             }
-            other => {
+            (other, _) => {
+                // Unreachable after the pre-pass; kept so the match is
+                // total without a panic path.
                 return Err(invalid_property(
                     other,
-                    &format!("v0 mock does not implement patch path {other:?}"),
+                    &format!("{path:?} is not a mutable Email property"),
                 ));
             }
         }
@@ -2173,7 +2465,9 @@ pub(crate) fn apply_email_patch(email: &mut Email, patch: &Value) -> Result<(), 
 /// is not a member, so `false` and "absent" mean the same thing, which
 /// keeps the per-key form agreeing with the full-replace form parsed by
 /// [`jmap_bool_set`]. Anything else (a number, a string, an object) is
-/// `None` -> `invalidProperties`.
+/// `None` -> `invalidProperties`: the patch is well-formed, the record
+/// it would produce is not (RFC 8620 §5.3 reserves `invalidPatch` for a
+/// malformed PatchObject).
 fn patch_set_member(value: &Value) -> Option<bool> {
     if value.is_null() {
         return Some(false);
@@ -2827,11 +3121,56 @@ fn build_mailbox_from_create(
 }
 
 pub(crate) fn apply_mailbox_patch(mailbox: &mut Mailbox, patch: &Value) -> Result<(), Value> {
-    let obj = patch
-        .as_object()
-        .ok_or_else(|| set_error("invalidProperties", "patch must be an object"))?;
-    for (path, value) in obj {
-        match path.as_str() {
+    let entries = parse_patch(patch)?;
+    // Pointer-validity pass first (`invalidPatch`), then the record
+    // pass (`invalidProperties`), so the error type never depends on the
+    // order the map yields keys.
+    let mut unknown: Vec<&str> = Vec::new();
+    for e in &entries {
+        let head = e.path[0].as_str();
+        if e.path.len() > 1 {
+            // `shareWith` is `Id[MailboxRights]|null` (added to Mailbox
+            // by RFC 9670, JMAP Sharing): `shareWith/<id>` and
+            // `shareWith/<id>/<right>` are real pointers. Every other
+            // modelled property is a scalar, so a deeper pointer into it
+            // has no container to land in.
+            if head == "shareWith" && e.path.len() <= 3 {
+                continue;
+            }
+            return Err(invalid_patch(&format!(
+                "patch path {:?} does not address an existing container",
+                e.raw
+            )));
+        }
+        let known = matches!(
+            head,
+            "name" | "parentId" | "sortOrder" | "isSubscribed" | "role" | "shareWith"
+        );
+        if !known {
+            unknown.push(head);
+        }
+    }
+    if !unknown.is_empty() {
+        let server_set = unknown.iter().all(|p| MAILBOX_SERVER_SET.contains(p));
+        let description = if server_set {
+            format!("Mailbox properties {unknown:?} are server-set and cannot be patched")
+        } else {
+            format!("unknown or immutable Mailbox properties {unknown:?}")
+        };
+        return Err(set_error_with_properties(
+            "invalidProperties",
+            &description,
+            &unknown,
+        ));
+    }
+    for e in &entries {
+        let (path, value) = (e.path[0].as_str(), e.value);
+        if e.path.len() > 1 {
+            // A `shareWith/...` sub-pointer: accepted, not stored (see
+            // the `shareWith` arm below).
+            continue;
+        }
+        match path {
             "name" => {
                 let s = value
                     .as_str()
@@ -2880,17 +3219,32 @@ pub(crate) fn apply_mailbox_patch(mailbox: &mut Mailbox, patch: &Value) -> Resul
                     return Err(invalid_property("role", "role must be a string or null"));
                 }
             }
-            _other => {
-                // A real JMAP server ignores patch keys it does not
-                // model (and null-valued keys clearing absent
-                // properties). bifrost's `Mailbox/set` update patch
-                // serializes `role: null` and `shareWith: null`
-                // alongside the property it actually changes
-                // (`name` / `parentId`); rejecting the unknown
-                // `shareWith` key surfaced to bifrost as
-                // `request.malformed` and broke rename / move. Accept
-                // any other key as a no-op so the modelled keys above
-                // still apply.
+            "shareWith" => {
+                // RFC 9670 (JMAP Sharing) adds `shareWith`
+                // (`Id[MailboxRights]|null`) to the Mailbox object as a
+                // client-mutable property, so a patch naming
+                // it is valid and must not be refused. bifrost's
+                // `MailboxPatch` can emit it whole or as
+                // `shareWith/<id>[/<right>]` paths. The mock models no
+                // per-mailbox share list, so it is accepted and not
+                // stored; only the value type is checked.
+                if !(value.is_null() || value.is_object()) {
+                    return Err(invalid_property(
+                        "shareWith",
+                        "shareWith must be an object or null",
+                    ));
+                }
+            }
+            // RFC 8620 §5.3 `invalidProperties`: a patch that names a
+            // property the type does not have (or one that is
+            // immutable) produces an invalid record. The pre-pass above
+            // already rejected these naming every one; this arm only
+            // keeps the match total.
+            other => {
+                return Err(invalid_property(
+                    other,
+                    &format!("unknown Mailbox property {other:?}"),
+                ));
             }
         }
     }
@@ -2944,6 +3298,136 @@ pub(crate) fn set_error(kind: &str, description: &str) -> Value {
 pub(crate) fn invalid_property(property: &str, description: &str) -> Value {
     set_error_with_properties("invalidProperties", description, &[property])
 }
+
+/// `invalidPatch` (RFC 8620 §5.3): "The PatchObject given to update the
+/// record was not a valid patch". The RFC defines no `properties`
+/// member for this type, so none is emitted.
+pub(crate) fn invalid_patch(description: &str) -> Value {
+    set_error("invalidPatch", description)
+}
+
+/// One entry of an RFC 8620 §5.3 PatchObject: the JSON Pointer key split
+/// into unescaped reference tokens (RFC 6901: `~1` -> `/`, `~0` -> `~`),
+/// the raw key as sent, and the value.
+pub(crate) struct PatchEntry<'a> {
+    pub(crate) path: Vec<String>,
+    pub(crate) raw: &'a str,
+    pub(crate) value: &'a Value,
+}
+
+/// Structural validation of a PatchObject, shared by every JMAP `/set`
+/// update path. Everything rejected here is `invalidPatch`, because it
+/// is the patch itself that is malformed, not the record it would
+/// produce:
+///
+/// - the patch is not a JSON object;
+/// - a key is not a well-formed pointer (an empty reference token, as in
+///   `""`, `keywords/` or `a//b`, or a `~` not followed by `0` / `1`);
+/// - one key is a prefix of another (`keywords` alongside
+///   `keywords/$seen`), which RFC 8620 §5.3 forbids outright.
+///
+/// Whether a well-formed path names something the object type HAS is a
+/// per-type question each caller answers: a pointer whose parent does
+/// not exist (or is not a container) is `invalidPatch`, a well-formed
+/// patch whose result is not a valid record (unknown or immutable
+/// property, wrong value type) is `invalidProperties`.
+pub(crate) fn parse_patch(patch: &Value) -> Result<Vec<PatchEntry<'_>>, Value> {
+    let obj = patch
+        .as_object()
+        .ok_or_else(|| invalid_patch("patch must be an object"))?;
+    let mut entries = Vec::with_capacity(obj.len());
+    for (raw, value) in obj {
+        let mut path = Vec::new();
+        for token in raw.split('/') {
+            if token.is_empty() {
+                return Err(invalid_patch(&format!(
+                    "patch path {raw:?} has an empty reference token"
+                )));
+            }
+            path.push(unescape_pointer_token(token).ok_or_else(|| {
+                invalid_patch(&format!(
+                    "patch path {raw:?} has a \"~\" not followed by 0 or 1 (RFC 6901)"
+                ))
+            })?);
+        }
+        entries.push(PatchEntry {
+            path,
+            raw: raw.as_str(),
+            value,
+        });
+    }
+    for a in &entries {
+        for b in &entries {
+            if a.path.len() < b.path.len() && b.path.starts_with(&a.path) {
+                return Err(invalid_patch(&format!(
+                    "patch path {:?} is a prefix of {:?} (RFC 8620 5.3)",
+                    a.raw, b.raw
+                )));
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn unescape_pointer_token(token: &str) -> Option<String> {
+    let mut out = String::with_capacity(token.len());
+    let mut chars = token.chars();
+    while let Some(c) = chars.next() {
+        if c == '~' {
+            match chars.next() {
+                Some('0') => out.push('~'),
+                Some('1') => out.push('/'),
+                _ => return None,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// RFC 8621 §4.1 Email properties. Every one except `keywords` and
+/// `mailboxIds` is immutable after creation (§4: "the only properties
+/// that may be changed ... are keywords and mailboxIds").
+const EMAIL_PROPERTIES: &[&str] = &[
+    "id",
+    "blobId",
+    "threadId",
+    "mailboxIds",
+    "keywords",
+    "size",
+    "receivedAt",
+    "messageId",
+    "inReplyTo",
+    "references",
+    "sender",
+    "from",
+    "to",
+    "cc",
+    "bcc",
+    "replyTo",
+    "subject",
+    "sentAt",
+    "hasAttachment",
+    "preview",
+    "bodyStructure",
+    "bodyValues",
+    "textBody",
+    "htmlBody",
+    "attachments",
+    "headers",
+];
+
+/// RFC 8621 §2 server-set Mailbox properties: immutable, so naming one
+/// in a patch is `invalidProperties`. Used only to word the error.
+const MAILBOX_SERVER_SET: &[&str] = &[
+    "id",
+    "totalEmails",
+    "unreadEmails",
+    "totalThreads",
+    "unreadThreads",
+    "myRights",
+];
 
 #[allow(clippy::too_many_arguments)]
 fn set_response(

@@ -122,11 +122,14 @@ NOT advertised in v0:
   SEARCH. `client/sync.rs`. bifrost opens with the RFC 7162
   CONDSTORE select-parameter: `SELECT INBOX (CONDSTORE)`. The mock
   parses the `(...)` select-parameter group (`parse_select_args`):
-  `CONDSTORE` is accepted, and `QRESYNC (<uidvalidity> <modseq>
-  [<known-uids> [<seq-match-data>]])` is accepted too (the
-  `uidvalidity` / `modseq` / seq-match elements are parsed for syntax
-  but not acted on - UIDVALIDITY is pinned and VANISHED is resolved
-  from UID history; the optional known-UID set bounds VANISHED output).
+  `CONDSTORE` is accepted (and latches the connection's
+  CONDSTORE-enabled state, see "CONDSTORE enablement" below), and
+  `QRESYNC (<uidvalidity> <modseq> [<known-uids> [<seq-match-data>]])`
+  is accepted too. The `modseq` / seq-match elements are parsed for
+  syntax only (VANISHED is resolved from UID history); the optional
+  known-UID set bounds VANISHED output; and a `uidvalidity` other than
+  the mailbox's current one suppresses VANISHED entirely (RFC 7162
+  3.2.5.1: the client's UIDs belong to a previous incarnation).
   An unknown select-param or any trailing junk replies `BAD`. Before
   this, the name-only astring parser rejected the trailing parens and
   replied `BAD` to bifrost's real SELECT.
@@ -134,6 +137,10 @@ NOT advertised in v0:
   - `* <n> EXISTS` - total messages.
   - `* OK [UIDVALIDITY <u32>]` - folder identity. Cached per-folder;
     mismatch on resync triggers full refetch (`sync_pipeline.rs`).
+    bifrost's folder registry treats a changed UIDVALIDITY at the same
+    name as a recreate and drops the old incarnation's cursor and
+    MODSEQ cache. Value: `Fixture::imap_uidvalidity`, see "Mailbox
+    incarnations" below.
   - `* OK [UIDNEXT <u32>]` - predicted next UID.
   - `* <n> RECENT` - parsed by async_imap, not actively used.
   - `* OK [HIGHESTMODSEQ <u64>]` - required for CONDSTORE/QRESYNC
@@ -254,8 +261,9 @@ sync run:
   non-CONDSTORE flag syncs (10-5 min intervals).
   `imap_delta_janitor.rs`.
 
-These must remain stable across runs. The mock pins UIDVALIDITY to 1
-and derives HIGHESTMODSEQ from the per-account change counter
+These must remain stable across runs. Every mailbox reports
+UIDVALIDITY 1 unless it is a recreated incarnation (below), and the
+mock derives HIGHESTMODSEQ from the per-account change counter
 (`Fixture::imap_highestmodseq` = counter + 1), so each mutation that
 bumps the account's log (JMAP `Email/set`, IMAP `UID STORE`/`COPY`/
 `EXPUNGE`, change-script `email_*` ops) advances HIGHESTMODSEQ, and
@@ -279,6 +287,53 @@ email list, so a delete / move would silently shift sibling UIDs
 - a real client treating the new message at the freed UID as a
 content update for the original would corrupt its cache. Reported
 by ratatoskr 2026-05-10.
+
+### Mailbox incarnations
+
+RFC 3501 / 9051 2.3.1.1: a mailbox deleted and recreated under the same
+name must not let the old `(UIDVALIDITY, UID)` names resolve. The mock
+keeps a per-fixture ledger (`MailboxIncarnations`, carried inside
+`Fixture::account_logs`) advanced by `Fixture::record_transition`, the
+point every mailbox mutation passes through - IMAP `CREATE` / `DELETE`
+/ `RENAME`, JMAP `Mailbox/set`, the change script's `mailbox_*` ops,
+and the Graph / Gmail folder CRUD alike.
+
+- A mailbox that leaves a path - destroyed, or renamed / re-parented
+  away (including through a parent's rename) - records the UIDVALIDITY
+  it held against `(account, lowercased path)`.
+- A mailbox CREATED at such a path, or under a mailbox id that existed
+  before, gets one more than the highest UIDVALIDITY ever held there.
+  Every other mailbox reports 1, so a fixture that never recreates a
+  mailbox emits exactly what it did before the ledger existed.
+- A destroyed mailbox's UID history is dropped, so a recreate that
+  reuses the id (IMAP `CREATE` after `DELETE` usually does, through
+  `fresh_mailbox_id`) starts again at UID 1 / UIDNEXT 1. An id
+  destroyed and recreated inside ONE transition keeps its history (its
+  new UIDs continue past the old ones - still never a reuse); the
+  UIDVALIDITY moves regardless.
+- A RENAME keeps the moving mailbox's UIDVALIDITY: its UIDs move with
+  it. Renaming onto a vacated path does not bump it.
+- `STATUS ... (UIDVALIDITY)`, the SELECT / EXAMINE `[UIDVALIDITY]`
+  code and `UID MOVE`'s `COPYUID` (destination incarnation) all read
+  the ledger.
+- `POST /test/fixture/reset` rewinds the ledger with the rest of the
+  fixture image.
+
+## CONDSTORE enablement
+
+RFC 7162 3.1: the connection latches CONDSTORE-enabled on any of
+`ENABLE CONDSTORE`, `ENABLE QRESYNC`, `SELECT` / `EXAMINE` with
+`(CONDSTORE)` or `(QRESYNC ...)`, a `UID FETCH` naming `MODSEQ` or
+carrying `CHANGEDSINCE`, a `UID STORE` carrying `UNCHANGEDSINCE`, or a
+`STATUS` asking for `HIGHESTMODSEQ`. Once enabled, every untagged
+FETCH a `UID STORE` causes carries `MODSEQ (<n>)` after `FLAGS`, and a
+`.SILENT` store still emits `* <seq> FETCH (UID <uid> MODSEQ (<n>))`.
+A connection that never enables CONDSTORE gets no per-message MODSEQ
+it did not ask for, so its transcripts are unchanged. (bifrost always
+selects with `(CONDSTORE)`, so its STORE responses carry MODSEQ.)
+Solicited `UID FETCH` responses are unaffected: they carry MODSEQ when
+it is requested or `CHANGEDSINCE` is present, as before. `UID SEARCH`
+has no `MODSEQ` criterion in the mock, so it is not an enabler here.
 
 ## Wire format strictness
 
@@ -315,9 +370,10 @@ delta on the same fixture.
   holds a cached MODSEQ for - in practice every message its CONDSTORE
   inventory fetched, including the `\Deleted` leg of a draft discard.
   A message whose `email_modseq` exceeds the value is left untouched
-  and named in a tagged `OK [MODIFIED <uids>]`. With the modifier (or
-  QRESYNC enabled) every applied message reports its new `MODSEQ`,
-  even under `.SILENT` (which then suppresses only `FLAGS`). Any other
+  and named in a tagged `OK [MODIFIED <uids>]`. The modifier enables
+  CONDSTORE, and with CONDSTORE enabled (see "CONDSTORE enablement")
+  every applied message reports its new `MODSEQ`, even under `.SILENT`
+  (which then suppresses only `FLAGS`). Any other
   store modifier replies `BAD`.
 - `UID COPY <set> <mailbox>` adds the target mailbox id to each
   matched email's `mailbox_ids[]`. The source mailbox keeps the

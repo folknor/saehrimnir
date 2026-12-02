@@ -160,6 +160,7 @@ where
         connection_id: crate::connection_id::next(),
         push,
         qresync_enabled: false,
+        condstore_enabled: false,
     };
 
     conn.write_line(GREETING.trim_end_matches("\r\n")).await?;
@@ -247,6 +248,17 @@ struct Conn<S: AsyncRead + AsyncWrite + Unpin> {
     /// 3.2.10). bifrost's `MoveConsumer` selects which it reads from
     /// the same enabled state, so the two must agree.
     qresync_enabled: bool,
+    /// Whether a CONDSTORE-enabling command (RFC 7162 Section 3.1) has
+    /// run on this connection: `ENABLE CONDSTORE` / `ENABLE QRESYNC`,
+    /// `SELECT` / `EXAMINE` with `(CONDSTORE)` or `(QRESYNC ...)`, a
+    /// `FETCH` naming `MODSEQ` or carrying `CHANGEDSINCE`, a `STORE`
+    /// carrying `UNCHANGEDSINCE`, or a `STATUS` asking for
+    /// `HIGHESTMODSEQ`. Latched for the connection's lifetime. Once set,
+    /// every untagged FETCH a STORE causes carries `MODSEQ` (RFC 7162
+    /// Section 3.1, which also requires UID; UID STORE always sends it).
+    /// A client that never enables CONDSTORE sees no MODSEQ it did not
+    /// ask for.
+    condstore_enabled: bool,
 }
 
 enum ReadOutcome {
@@ -610,8 +622,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 // Latch QRESYNC so the expunge-report shape on a later
                 // UID MOVE / UID EXPUNGE switches to `* VANISHED`.
                 self.qresync_enabled = true;
+                // RFC 7162 3.2.3: enabling QRESYNC implies CONDSTORE.
+                self.condstore_enabled = true;
             } else if ext.eq_ignore_ascii_case("CONDSTORE") {
                 enabled.push("CONDSTORE");
+                self.condstore_enabled = true;
             }
         }
         if !enabled.is_empty() {
@@ -905,8 +920,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 "UNSEEN" => format!("UNSEEN {}", counts.unseen),
                 "RECENT" => "RECENT 0".to_string(),
                 "UIDNEXT" => format!("UIDNEXT {}", counts.uidnext),
-                "UIDVALIDITY" => "UIDVALIDITY 1".to_string(),
+                "UIDVALIDITY" => format!(
+                    "UIDVALIDITY {}",
+                    self.fix_read().imap_uidvalidity(&entry.fixture_id)
+                ),
                 "HIGHESTMODSEQ" => {
+                    // RFC 7162 3.1: STATUS HIGHESTMODSEQ is a
+                    // CONDSTORE-enabling command.
+                    self.condstore_enabled = true;
                     let hms = self.fix_read().imap_highestmodseq(&self.account_id);
                     format!("HIGHESTMODSEQ {hms}")
                 }
@@ -1008,7 +1029,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             self.write_line(&format!("* OK [UNSEEN {}] first unseen", idx + 1))
                 .await?;
         }
-        self.write_line("* OK [UIDVALIDITY 1] folder identity")
+        // RFC 7162 3.1: `(CONDSTORE)` (and `(QRESYNC ...)`) on a
+        // successful SELECT / EXAMINE enable CONDSTORE.
+        if select.condstore || select.qresync.is_some() {
+            self.condstore_enabled = true;
+        }
+        let uidvalidity = self.fix_read().imap_uidvalidity(&entry_id);
+        self.write_line(&format!("* OK [UIDVALIDITY {uidvalidity}] folder identity"))
             .await?;
         self.write_line(&format!(
             "* OK [UIDNEXT {}] predicted next UID",
@@ -1027,7 +1054,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         // known-UID set when it supplied one (the optional 3rd QRESYNC
         // element). No known set -> report every gone slot; the client
         // ignores UIDs it never knew.
-        if let Some(qr) = &select.qresync {
+        // A QRESYNC parameter naming another UIDVALIDITY describes a
+        // previous incarnation of this mailbox; RFC 7162 3.2.5.1 has the
+        // server ignore it, so no VANISHED is reported against UIDs that
+        // never belonged to this one.
+        if let Some(qr) = select
+            .qresync
+            .as_ref()
+            .filter(|qr| qr.uidvalidity == uidvalidity)
+        {
             let gone = expunged_uids(&self.fix_read(), &entry_id, qr.known_uids.as_ref());
             if !gone.is_empty() {
                 self.write_line(&format!(
@@ -1485,6 +1520,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         // relies on the SELECT-level HIGHESTMODSEQ, but emitting the
         // per-message MODSEQ keeps the wire RFC-correct for any client
         // that advances a per-message cache.
+        // RFC 7162 3.1: a FETCH naming MODSEQ or carrying CHANGEDSINCE is
+        // CONDSTORE-enabling. Decided before the auto-append below so the
+        // check reads the client's own request.
+        if changedsince.is_some() || attrs.contains(&FetchAttr::ModSeq) {
+            self.condstore_enabled = true;
+        }
         if changedsince.is_some() && !attrs.contains(&FetchAttr::ModSeq) {
             attrs.push(FetchAttr::ModSeq);
         }
@@ -1676,10 +1717,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             .clone()
             .expect("Selected state requires selected mailbox");
         let acct = self.effective_account().to_string();
-        // RFC 7162 3.1.3: with UNCHANGEDSINCE (or CONDSTORE enabled) every
-        // FETCH a STORE causes carries the message's new MODSEQ, and a
-        // `.SILENT` store still reports MODSEQ (only FLAGS is suppressed).
-        let report_modseq = unchanged_since.is_some() || self.qresync_enabled;
+        // RFC 7162 3.1: UNCHANGEDSINCE is itself CONDSTORE-enabling, and
+        // once CONDSTORE is enabled every untagged FETCH a STORE causes
+        // carries UID and the message's new MODSEQ. Per 3.1.3 a `.SILENT`
+        // store still reports MODSEQ (only FLAGS is suppressed).
+        if unchanged_since.is_some() {
+            self.condstore_enabled = true;
+        }
+        let report_modseq = self.condstore_enabled;
         // Mutate under a write guard, collect the per-message FETCH
         // lines for emission *after* the guard drops. Every matched
         // message contributes one transition entry under
@@ -1930,6 +1975,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         let mut src_uids: Vec<u32> = Vec::new();
         let mut dst_uids: Vec<u32> = Vec::new();
         let mut expunged_seqs: Vec<u32> = Vec::new();
+        // COPYUID names the DESTINATION's UIDVALIDITY (RFC 4315 3).
+        let mut dst_uidvalidity: u32 = 1;
 
         let resolved: Result<(), String> = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
@@ -1943,6 +1990,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 // slots; accept it as a no-op rather than erroring.
                 Some(target_id) if target_id == selected_id => Ok(()),
                 Some(target_id) => {
+                    dst_uidvalidity = fix.imap_uidvalidity(&target_id);
                     let _ = fix.mutate(|f| {
                         let mut diff = crate::fixture::MutationDiff::default();
                         // Live (seq, uid, id) view of the source mailbox
@@ -2018,8 +2066,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             }
         }
 
-        // Tagged OK carries COPYUID (RFC 6851 Section 4.3); UIDVALIDITY
-        // is pinned at 1 across the fixture lifetime. Omit COPYUID when
+        // Tagged OK carries COPYUID (RFC 6851 Section 4.3) with the
+        // destination incarnation's UIDVALIDITY. Omit COPYUID when
         // nothing moved.
         if src_uids.is_empty() {
             self.write_line(&format!("{tag} OK UID MOVE completed"))
@@ -2036,7 +2084,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
                 .collect::<Vec<_>>()
                 .join(",");
             self.write_line(&format!(
-                "{tag} OK [COPYUID 1 {src} {dst}] UID MOVE completed"
+                "{tag} OK [COPYUID {dst_uidvalidity} {src} {dst}] UID MOVE completed"
             ))
             .await
         }
@@ -3145,6 +3193,8 @@ fn parse_changedsince(modifiers: &str) -> Result<(Option<u64>, bool), ()> {
 #[derive(Debug)]
 struct SelectArgs {
     name: String,
+    /// `(CONDSTORE)` select-parameter present.
+    condstore: bool,
     /// QRESYNC parameter when present. Carries the client's last-known
     /// view so the SELECT response can emit `VANISHED (EARLIER)`.
     qresync: Option<QResync>,
@@ -3153,6 +3203,11 @@ struct SelectArgs {
 /// The RFC 7162 QRESYNC select-parameter contents the mock acts on.
 #[derive(Debug)]
 struct QResync {
+    /// 1st element: the UIDVALIDITY the client's cache belongs to. When
+    /// it differs from the mailbox's current one, RFC 7162 3.2.5.1 says
+    /// the rest of the parameter is ignored (no VANISHED): the client's
+    /// UIDs name a previous incarnation.
+    uidvalidity: u32,
     /// 3rd element (optional): the UID set the client still believes is
     /// live. When present, `VANISHED (EARLIER)` is bounded to it; when
     /// absent the mock reports every expunged slot.
@@ -3162,10 +3217,10 @@ struct QResync {
 /// Parse `SELECT`/`EXAMINE` arguments: a mailbox astring optionally
 /// followed by a `(select-param ...)` group. Recognised params are
 /// `CONDSTORE` and `QRESYNC (<uidvalidity> <modseq> [<known-uids>
-/// [<seq-match-data>]])`. The `uidvalidity` / `modseq` / seq-match
-/// elements are parsed for syntax but not acted on - the mock pins
-/// UIDVALIDITY and resolves VANISHED straight from UID history - while
-/// the optional known-UID set is retained to bound VANISHED output.
+/// [<seq-match-data>]])`. The `modseq` / seq-match elements are parsed
+/// for syntax but not acted on - the mock resolves VANISHED straight
+/// from UID history - while the `uidvalidity` gates VANISHED and the
+/// optional known-UID set bounds it.
 /// Returns `None` on any syntax error so the caller replies `BAD`.
 fn parse_select_args(args: &str) -> Option<SelectArgs> {
     let mut p = AstringParser { s: args, i: 0 };
@@ -3173,6 +3228,7 @@ fn parse_select_args(args: &str) -> Option<SelectArgs> {
     p.skip_spaces();
     let mut out = SelectArgs {
         name,
+        condstore: false,
         qresync: None,
     };
     if p.eof() {
@@ -3184,14 +3240,15 @@ fn parse_select_args(args: &str) -> Option<SelectArgs> {
     while !p.consume(')') {
         let key = p.next_atom()?;
         if key.eq_ignore_ascii_case("CONDSTORE") {
-            // CONDSTORE-only: HIGHESTMODSEQ is always reported, so the
-            // flag needs no state beyond being accepted.
+            // HIGHESTMODSEQ is always reported; the flag only latches
+            // the connection's CONDSTORE-enabled state.
+            out.condstore = true;
         } else if key.eq_ignore_ascii_case("QRESYNC") {
             if !p.consume('(') {
                 return None;
             }
-            // uidvalidity + modseq: required, parsed for syntax only.
-            let _uidvalidity: u32 = p.next_atom()?.parse().ok()?;
+            // uidvalidity + modseq: required; modseq parsed for syntax.
+            let uidvalidity: u32 = p.next_atom()?.parse().ok()?;
             let _modseq: u64 = p.next_atom()?.parse().ok()?;
             // Optional known-UID set (3rd element). Absent when the next
             // token closes the QRESYNC group or opens the seq-match
@@ -3211,7 +3268,10 @@ fn parse_select_args(args: &str) -> Option<SelectArgs> {
             if !p.consume(')') {
                 return None;
             }
-            out.qresync = Some(QResync { known_uids });
+            out.qresync = Some(QResync {
+                uidvalidity,
+                known_uids,
+            });
         } else {
             // Unknown select-param: reject rather than silently mislead.
             return None;

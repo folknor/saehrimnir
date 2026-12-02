@@ -331,13 +331,24 @@ async fn list_folders_impl(
             );
         }
     };
-    let folders: Vec<&ContactFolder> = fixture.contact_folders_for(account_id).collect();
+    // Real Graph's `/contactFolders` lists the folders directly inside
+    // the default Contacts folder - never the default folder itself,
+    // and never a grandchild (those are reached via `childFolders`).
+    // bifrost synthesises the default book (id `contacts`, synced via
+    // `/contacts/delta`), so listing the default here made it discover
+    // that book twice.
+    let default_id = default_folder_id(&fixture, account_id);
+    let folders: Vec<&ContactFolder> = fixture
+        .contact_folders_for(account_id)
+        .filter(|f| !f.is_default)
+        .filter(|f| effective_parent(f, default_id.as_deref()) == default_id)
+        .collect();
     let total = folders.len();
     let value: Vec<Value> = folders
         .iter()
         .skip(offset as usize)
         .take(top as usize)
-        .map(|f| serialize_folder(f))
+        .map(|f| serialize_folder(f, default_id.as_deref()))
         .collect();
     let next_offset_val = (offset as usize) + value.len();
     let has_more = total > next_offset_val;
@@ -371,8 +382,9 @@ async fn get_folder_impl(state: AppState, account_id: &str, folder: &str) -> Res
         return o;
     }
     let fixture = state.fixture();
+    let default_id = default_folder_id(&fixture, account_id);
     match resolve_folder(&fixture, folder, account_id) {
-        Some(f) => ok_json(serialize_folder(f)),
+        Some(f) => ok_json(serialize_folder(f, default_id.as_deref())),
         None => error(
             StatusCode::NOT_FOUND,
             "ResourceNotFound",
@@ -422,15 +434,19 @@ async fn list_child_folders_impl(
             "$skiptoken did not decode - reset pagination by retrying without it",
         );
     };
+    let default_id = default_folder_id(&fixture, account_id);
     let children: Vec<&ContactFolder> = fixture
         .contact_folders_for(account_id)
-        .filter(|f| f.parent_folder_id.as_deref() == Some(parent_id.as_str()))
+        .filter(|f| !f.is_default)
+        .filter(|f| {
+            effective_parent(f, default_id.as_deref()).as_deref() == Some(parent_id.as_str())
+        })
         .collect();
     let value: Vec<Value> = children
         .iter()
         .skip(offset as usize)
         .take(top as usize)
-        .map(|f| serialize_folder(f))
+        .map(|f| serialize_folder(f, default_id.as_deref()))
         .collect();
     let next_offset_val = (offset as usize) + value.len();
     let mut envelope = Map::new();
@@ -830,15 +846,38 @@ async fn delta_contacts_impl(
 
 // ── Serialisation + helpers ──────────────────────────────────────────
 
-fn serialize_folder(folder: &ContactFolder) -> Value {
+/// The account's default Contacts folder id, if one is declared.
+fn default_folder_id(fixture: &Fixture, account_id: &str) -> Option<String> {
+    fixture
+        .contact_folders_for(account_id)
+        .find(|f| f.is_default)
+        .map(|f| f.id.clone())
+}
+
+/// The parent a folder has on the wire. On real Graph every user
+/// contact folder lives under the default Contacts folder, so a
+/// fixture folder declared without a parent is a direct child of the
+/// account's default folder (when one is declared). The default folder
+/// itself has no contact-folder parent.
+fn effective_parent(folder: &ContactFolder, default_id: Option<&str>) -> Option<String> {
+    if folder.is_default {
+        return None;
+    }
+    folder
+        .parent_folder_id
+        .clone()
+        .or_else(|| default_id.map(str::to_string))
+}
+
+fn serialize_folder(folder: &ContactFolder, default_id: Option<&str>) -> Value {
     let mut obj = Map::new();
     obj.insert("id".to_string(), Value::String(folder.id.clone()));
     obj.insert(
         "displayName".to_string(),
         Value::String(folder.display_name.clone()),
     );
-    if let Some(parent) = &folder.parent_folder_id {
-        obj.insert("parentFolderId".to_string(), Value::String(parent.clone()));
+    if let Some(parent) = effective_parent(folder, default_id) {
+        obj.insert("parentFolderId".to_string(), Value::String(parent));
     }
     Value::Object(obj)
 }

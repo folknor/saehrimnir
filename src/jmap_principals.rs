@@ -110,11 +110,15 @@ pub fn principal_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         "accountId".to_string(),
         Value::String(account_id.to_string()),
     );
-    // Principals are server-wide rather than per-account state, so the
-    // token is the process-wide one every session-level site reports.
+    // RFC 8620 §5.1: `state` is the state of this type's data IN THE
+    // REQUESTED ACCOUNT, compared against that account's later
+    // `/changes` / StateChange tokens. Reporting the primary's token
+    // here would hand a secondary-account caller a token from another
+    // account's sequence. The mock has no separate Principal state, so
+    // the account's own token is the honest (conservative) answer.
     out.insert(
         "state".to_string(),
-        Value::String(fixture.primary_state().to_string()),
+        Value::String(fixture.state_for(account_id).to_string()),
     );
     out.insert("list".to_string(), list);
     out.insert("notFound".to_string(), not_found);

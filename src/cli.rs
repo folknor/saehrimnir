@@ -92,4 +92,42 @@ pub struct Args {
     /// Optional log file path. Logs go to stderr if absent.
     #[arg(long)]
     pub log_file: Option<PathBuf>,
+
+    /// Where to stream the request log as JSON Lines, one line per
+    /// recorded request plus one per HTTP response status (see
+    /// `reference/request-log.md`). Each line is written as it
+    /// happens, so a killed mock still leaves the file. Defaults to
+    /// `requests.jsonl` beside the readiness file, which is how a
+    /// consumer harness that only passes `--readiness-file <run
+    /// dir>/...` gets it into its per-run artefacts unasked.
+    #[arg(long, conflicts_with = "no_request_log")]
+    pub request_log_file: Option<PathBuf>,
+
+    /// Do not write the request log to disk at all.
+    #[arg(long)]
+    pub no_request_log: bool,
 }
+
+impl Args {
+    /// The request-log file to write, if any: the explicit
+    /// `--request-log-file`, else `requests.jsonl` in the readiness
+    /// file's directory; `None` under `--no-request-log`.
+    pub fn request_log_path(&self) -> Option<PathBuf> {
+        if self.no_request_log {
+            return None;
+        }
+        if let Some(p) = &self.request_log_file {
+            return Some(p.clone());
+        }
+        let dir = self
+            .readiness_file
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf);
+        Some(dir.join(DEFAULT_REQUEST_LOG_FILE))
+    }
+}
+
+/// File name of the default on-disk request log, beside the readiness
+/// file.
+pub const DEFAULT_REQUEST_LOG_FILE: &str = "requests.jsonl";

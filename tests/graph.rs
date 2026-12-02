@@ -1622,21 +1622,88 @@ fn router_contacts() -> axum::Router {
     graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)))
 }
 
+/// Real Graph's `/contactFolders` lists only the children of the
+/// default Contacts folder: never the default folder itself (bifrost
+/// synthesises that book as `contacts`), and a parentless fixture
+/// folder reports the default folder as its `parentFolderId`.
 #[tokio::test]
-async fn graph_contact_folders_list_emits_two_folders() {
-    let (status, v) = get_json_with(router_contacts(), "/v1.0/me/contactFolders").await;
+async fn graph_contact_folders_list_excludes_the_default_folder() {
+    let (status, v) = get_json_with(
+        router_contacts(),
+        "/v1.0/me/contactFolders?$select=id,displayName,parentFolderId&$top=250",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         v["@odata.context"],
         "https://graph.microsoft.com/v1.0/$metadata#me/contactFolders"
     );
     let folders = v["value"].as_array().unwrap();
-    assert_eq!(folders.len(), 2);
-    assert_eq!(folders[0]["id"], "cf-default");
-    assert_eq!(folders[0]["displayName"], "Contacts");
-    assert_eq!(folders[1]["id"], "cf-vendors");
+    assert_eq!(folders.len(), 1, "{v}");
+    assert_eq!(folders[0]["id"], "cf-vendors");
+    assert_eq!(folders[0]["parentFolderId"], "cf-default");
     // No nextLink: the page fits in one shot.
     assert!(v.get("@odata.nextLink").is_none());
+}
+
+/// bifrost's discovery walk in its exact request shape: list
+/// `/contactFolders`, then `childFolders` of each folder returned.
+/// Over a default + child + grandchild tree it must see each real
+/// folder exactly once and never the default folder (which it
+/// already holds as the synthetic `contacts` book).
+#[tokio::test]
+async fn graph_contact_folder_discovery_walk_sees_each_folder_once() {
+    let mut fix =
+        fixture::load(std::path::Path::new("fixtures/graph-contacts-small.toml")).unwrap();
+    let account_id = fix.contact_folders[0].account_id.clone();
+    fix.contact_folders
+        .push(saehrimnir::fixture::ContactFolder {
+            id: "cf-europe".to_string(),
+            account_id,
+            display_name: "Europe".to_string(),
+            parent_folder_id: Some("cf-vendors".to_string()),
+            is_default: false,
+        });
+    let app = graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)));
+
+    let select = "$select=id,displayName,parentFolderId&$top=250";
+    let mut seen: Vec<String> = Vec::new();
+    let mut pending = vec![format!("/v1.0/me/contactFolders?{select}")];
+    while let Some(url) = pending.pop() {
+        let (status, v) = get_json_with(app.clone(), &url).await;
+        assert_eq!(status, StatusCode::OK, "{url}: {v}");
+        for f in v["value"].as_array().unwrap() {
+            let id = f["id"].as_str().unwrap().to_string();
+            pending.push(format!(
+                "/v1.0/me/contactFolders/{id}/childFolders?{select}"
+            ));
+            seen.push(id);
+        }
+    }
+    seen.sort();
+    assert_eq!(seen, ["cf-europe", "cf-vendors"]);
+
+    // The grandchild names its real parent.
+    let (_, v) = get_json_with(
+        app.clone(),
+        &format!("/v1.0/me/contactFolders/cf-vendors/childFolders?{select}"),
+    )
+    .await;
+    assert_eq!(v["value"][0]["parentFolderId"], "cf-vendors");
+
+    // The default folder's own childFolders are the top-level listing.
+    let (_, v) = get_json_with(
+        app,
+        &format!("/v1.0/me/contactFolders/cf-default/childFolders?{select}"),
+    )
+    .await;
+    let ids: Vec<&str> = v["value"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["cf-vendors"]);
 }
 
 #[tokio::test]
@@ -2438,12 +2505,20 @@ async fn graph_users_contact_folders_scope_by_account() {
     assert_eq!(folders.len(), 1);
     assert_eq!(folders[0]["id"], "cf-secondary");
 
-    // /me sees only primary's folder.
+    // /me's only folder is primary's DEFAULT folder, which real Graph
+    // never lists (it is the synthetic default book), so the listing
+    // is empty - and in particular carries no secondary folder.
     let (status, v) = get_json_with(multi_account_graph_router(), "/v1.0/me/contactFolders").await;
     assert_eq!(status, StatusCode::OK);
-    let folders = v["value"].as_array().unwrap();
-    assert_eq!(folders.len(), 1);
-    assert_eq!(folders[0]["id"], "cf-primary");
+    assert!(v["value"].as_array().unwrap().is_empty(), "{v}");
+    // The default folder is still addressable by id.
+    let (status, v) = get_json_with(
+        multi_account_graph_router(),
+        "/v1.0/me/contactFolders/cf-primary",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["id"], "cf-primary");
 }
 
 #[tokio::test]

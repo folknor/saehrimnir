@@ -13,10 +13,50 @@ the JMAP HTTP listener:
   call counters.
 
 The ring is capped at `REQUEST_LOG_CAP` (100k) entries; older
-entries drop off the front when full. `snapshot()` `mem::take`s
-under the mutex, releases it, then clones into the returned
-`Vec`, so a slow read doesn't pin every protocol listener while
-the snapshot materialises.
+entries drop off the front when full. `snapshot()` clones under
+the mutex, so a concurrent push waits for the clone rather than
+racing the cap.
+
+## On-disk mirror (`requests.jsonl`)
+
+The binary also streams the log to a JSON Lines file, so a failed
+consumer run's artefacts show what the mock was asked and what it
+answered without anyone having called `GET /test/requests` before
+teardown. Location:
+
+- default: `requests.jsonl` in the readiness file's directory. Every
+  consumer passes `--readiness-file` inside its per-run artefact dir
+  (ratatoskr's harness: `<artefact>/mock/readiness`), so the file
+  lands beside `stderr.log` with no consumer change;
+- `--request-log-file <PATH>`: explicit location;
+- `--no-request-log`: no file.
+
+A file that cannot be created is reported on stderr and skipped;
+it never stops the mock booting. In-process tests
+(`tower::ServiceExt::oneshot`) construct `RequestLog::new()` and
+write nothing.
+
+Each line is one JSON object, written with a single `write_all` to
+an unbuffered file as it happens, so a SIGKILLed mock still leaves
+every line it got to. Two kinds:
+
+- `{"kind": "request", "protocol", "command", "received_at",
+  "detail", "connection_id"}` - every `RequestEntry`, same fields as
+  `GET /test/requests`.
+- `{"kind": "response", "protocol", "method", "path", "query",
+  "status", "received_at", "connection_id"}` - one per HTTP request
+  on every HTTP listener (JMAP incl. `/test/*`, Graph incl. the EWS
+  co-mount, Gmail, CalDAV, CardDAV, People, gcal, EWS), written
+  after the handler returns. It is the OUTERMOST layer, so it also
+  sees bearer-denied requests and fallback / catchall 404s that the
+  per-protocol logging middleware never records. `protocol` names
+  the listener, so EWS calls through the Graph co-mount read
+  `"graph"`; the path tells them apart.
+
+IMAP and SMTP have no per-request status line; their `request` lines
+carry the command. Unlike the ring, the file is uncapped and is NOT
+cleared by `DELETE /test/requests` or `POST /test/fixture/reset`:
+it records the whole process lifetime.
 
 ## Entry shape
 
