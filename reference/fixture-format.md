@@ -96,7 +96,6 @@ id = "email-001"
 thread_id = "thread-1"           # optional; defaults to id
 mailbox_ids = ["mbx-inbox"]      # required; each must exist
 keywords = ["$seen"]             # optional; "$seen", "$flagged", or user labels
-size = 1024                      # optional; defaults to len(body) or 1024
 received_at = "2026-01-15T10:00:00Z"
 sent_at = "2026-01-15T09:59:50Z" # optional; defaults to received_at
 from = "alice@example.com"       # or { name = "Alice", email = "alice@example.com" }
@@ -110,6 +109,10 @@ message_id = ["<001@example.com>"]   # optional; array per RFC
 in_reply_to = ["<000@example.com>"]  # optional
 references = ["<000@example.com>"]   # optional
 has_attachment = false           # optional; auto-derived if attachments present
+# No `size` key: an email's size is the octet count of its assembled
+# message (JMAP `size`, IMAP `RFC822.SIZE`, the `blob-<id>` download),
+# derived at read time. Authoring one is a load error, since it could
+# only contradict the bytes served.
 
 # Body. Exactly one of:
 body_text = "First message body."
@@ -227,7 +230,9 @@ canonical `body_text` is the source of truth on every wire and
 nothing changes. When it IS set, IMAP / JMAP / Gmail all switch to
 the raw block; structured headers (subject, from, to, ...) keep
 flowing from the canonical fields so the wire is still
-addressable. Mutually exclusive with `attachments` (the raw block
+addressable. JMAP `header:*` properties and `size` are the exception:
+they read the raw block itself, like IMAP `BODY[HEADER]` and
+`RFC822.SIZE`. Mutually exclusive with `attachments` (the raw block
 IS the entire body, so authoring per-attachment metadata alongside
 is rejected at load time). For pure-IMAP adversarial fixtures,
 `body_text` can be a minimal placeholder.

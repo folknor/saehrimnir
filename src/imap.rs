@@ -3769,6 +3769,13 @@ pub(crate) fn assembled_rfc822(email: &Email) -> String {
     RenderedRfc822::for_email(email).full
 }
 
+/// The header block of [`assembled_rfc822`]: what `BODY[HEADER]` emits
+/// minus the blank separator line, each field CRLF-terminated. JMAP
+/// `header:*` properties read their values from it.
+pub(crate) fn assembled_rfc822_headers(email: &Email) -> String {
+    render_rfc822_headers(email)
+}
+
 /// string already terminates with `\r\n` and may contain CRLFs inside
 /// an IMAP literal block.
 fn fetch_response_line(
@@ -4443,7 +4450,6 @@ mod tests {
             thread_id: format!("t-{id}"),
             mailbox_ids: vec![mailbox.into()],
             keywords: if seen { vec!["$seen".into()] } else { vec![] },
-            size: 1,
             received_at: ts,
             sent_at: ts,
             from: None,
@@ -5326,7 +5332,6 @@ mod tests {
             thread_id: "t1".into(),
             mailbox_ids: vec!["mb".into()],
             keywords: vec![],
-            size: 0,
             received_at: ts,
             sent_at: ts,
             from: Some(Address {

@@ -35,6 +35,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rcgen = { version = "0.14.8", default-features = false, features = ["pem", "ring"] }
 mail-parser = "1.0.0"
+# NFC for JMAP `header:*:asText` (RFC 8621 section 4.1.2.2). Already in
+# Cargo.lock as a transitive dependency.
+icu_normalizer = "2"
 # SHA-256 for the fixture identity digest. Already in the tree as a
 # rustls transitive; declaring it directly costs no extra compilation.
 ring = "0.17"

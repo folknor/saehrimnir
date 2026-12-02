@@ -3304,7 +3304,6 @@ pub struct Email {
     pub thread_id: String,
     pub mailbox_ids: Vec<String>,
     pub keywords: Vec<String>,
-    pub size: i64,
     pub received_at: Timestamp,
     pub sent_at: Timestamp,
     pub from: Option<Address>,
@@ -3383,7 +3382,6 @@ impl Email {
             account_id,
             mailbox_ids,
             keywords,
-            size: i64::try_from(raw.len()).unwrap_or(i64::MAX),
             received_at,
             sent_at: received_at,
             from: parsed.from,
@@ -6312,9 +6310,16 @@ pub(crate) fn normalize_email(
         None => received_at,
     };
 
-    let size = em.size.unwrap_or_else(|| match &body {
-        Body::Text(s) => i64::try_from(s.len()).unwrap_or(i64::MAX),
-    });
+    // An email's size is the octet count of its assembled message (what
+    // JMAP `size`, IMAP `RFC822.SIZE` and the `blob-<id>` download all
+    // report), derived at read time. An authored value could only
+    // contradict the bytes served, so it is refused rather than ignored.
+    if em.size.is_some() {
+        return Err(format!(
+            "email {:?}: `size` is not authorable; it is derived from the assembled message",
+            em.id
+        ));
+    }
 
     let attachments =
         normalize_attachments(em.attachments, fixture_dir, &format!("email {:?}", em.id))?;
@@ -6361,7 +6366,6 @@ pub(crate) fn normalize_email(
         account_id: derived_account,
         mailbox_ids: em.mailbox_ids,
         keywords: em.keywords,
-        size,
         received_at,
         sent_at,
         from: em.from.map(Address::from),
@@ -6669,7 +6673,6 @@ mod tests {
         assert_eq!(fix.emails[0].mailbox_ids, vec!["mb-inbox".to_string()]);
         assert_eq!(fix.emails[0].sent_at, fix.emails[0].received_at);
         assert!(matches!(&fix.emails[0].body, Body::Text(t) if t == "hello"));
-        assert_eq!(fix.emails[0].size, 5);
         assert_eq!(
             fix.emails[0].from.as_ref().unwrap().email,
             "alice@example.com"

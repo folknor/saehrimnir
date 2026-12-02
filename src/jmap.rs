@@ -4,6 +4,8 @@
 //! here so `routes.rs` can stay just routing. The dispatcher returns
 //! `("error", {...})` for unknown or per-call failures, per RFC §3.5.2.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -1112,7 +1114,17 @@ fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         });
     } else {
         let thread_keywords = ThreadKeywords::build(fixture, account_id, &sort);
-        matches.sort_by(|a, b| compare_emails(a, b, &sort, &thread_keywords));
+        // `size` is derived by assembling the message, so assemble each
+        // match once rather than twice per comparison.
+        let sizes: HashMap<&str, i64> = if sort.iter().any(|c| c.key == EmailSortKey::Size) {
+            matches
+                .iter()
+                .map(|e| (e.id.as_str(), message_size(e)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        matches.sort_by(|a, b| compare_emails(a, b, &sort, &thread_keywords, &sizes));
     }
 
     // RFC 8620 section 5.5: when `anchor` is supplied it OVERRIDES
@@ -1352,12 +1364,13 @@ fn compare_emails(
     b: &crate::fixture::Email,
     sort: &[EmailComparator],
     threads: &ThreadKeywords,
+    sizes: &HashMap<&str, i64>,
 ) -> std::cmp::Ordering {
     for c in sort {
         let ord = match &c.key {
             EmailSortKey::ReceivedAt => a.received_at.cmp(&b.received_at),
             EmailSortKey::SentAt => a.sent_at.cmp(&b.sent_at),
-            EmailSortKey::Size => a.size.cmp(&b.size),
+            EmailSortKey::Size => sizes.get(a.id.as_str()).cmp(&sizes.get(b.id.as_str())),
             EmailSortKey::From => collate(
                 first_address_key(a.from.as_ref()),
                 first_address_key(b.from.as_ref()),
@@ -1498,12 +1511,13 @@ fn parse_filter(raw: Option<&Value>) -> Result<Filter, Value> {
 
 // ── Email/get ───────────────────────────────────────────────────────
 
-/// RFC 8621 §4.2. Always returns the full RFC 8621 §4.1 property set;
-/// the request's `properties` / `bodyProperties` lists are honoured by
-/// the client tolerantly (extra keys are ignored), so emitting
-/// everything is simpler than honouring the projection. The two custom
-/// `header:*:asText` keys ratatoskr asks for are always present and
-/// always `null` in v0.
+/// RFC 8621 §4.2. Always returns the full standard RFC 8621 §4.1
+/// property set; the request's `properties` / `bodyProperties` lists
+/// are not projected (the client ignores extra keys). The one thing
+/// read from `properties` is its `header:*` entries, which are
+/// validated before any id is looked at and served from the assembled
+/// header block (`crate::jmap_headers`); no header property is emitted
+/// unrequested.
 fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = args
         .get("accountId")
@@ -1520,6 +1534,7 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
             "description": format!("account {account_id:?} not found"),
         }));
     }
+    let headers = crate::jmap_headers::requested(args)?;
 
     let fetch_text = args
         .get("fetchTextBodyValues")
@@ -1533,6 +1548,13 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         .get("fetchAllBodyValues")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let serialize = |e: &Email| {
+        let mut v = serialize_email(e, fetch_text, fetch_html, fetch_all);
+        if let Value::Object(obj) = &mut v {
+            crate::jmap_headers::project(&crate::imap::assembled_rfc822_headers(e), &headers, obj);
+        }
+        v
+    };
 
     let (list, not_found) = match args.get("ids") {
         // Empty `ids` is the canonical shape ratatoskr's get_email_state
@@ -1549,7 +1571,7 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
                     }));
                 };
                 match fixture.emails_for(account_id).find(|e| e.id == id) {
-                    Some(e) => list.push(serialize_email(e, fetch_text, fetch_html, fetch_all)),
+                    Some(e) => list.push(serialize(e)),
                     None => not_found.push(Value::String(id.to_string())),
                 }
             }
@@ -1561,7 +1583,7 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
             // that, so no truncation logic.
             let all = fixture
                 .emails_for(account_id)
-                .map(|e| serialize_email(e, fetch_text, fetch_html, fetch_all))
+                .map(serialize)
                 .collect::<Vec<_>>();
             (Value::Array(all), Value::Array(vec![]))
         }
@@ -1595,7 +1617,7 @@ fn serialize_email(e: &Email, fetch_text: bool, fetch_html: bool, fetch_all: boo
         Value::String(format!("blob-{}", e.id)),
     );
     obj.insert("threadId".to_string(), Value::String(e.thread_id.clone()));
-    obj.insert("size".to_string(), Value::Number(e.size.into()));
+    obj.insert("size".to_string(), Value::Number(message_size(e).into()));
     // Per RFC 8621 §4.1.1: `receivedAt` is `UTCDate` and `sentAt` is
     // `Date`; both serialise as RFC3339 strings, not unix seconds.
     // Fixture timestamps are already in UTC, so the "Z"-suffixed
@@ -1663,17 +1685,27 @@ fn serialize_email(e: &Email, fetch_text: bool, fetch_html: bool, fetch_all: boo
         Value::Array(serialize_attachments(e)),
     );
 
-    // Custom-header keys ratatoskr requests; always present, always
-    // null until a fixture cares.
-    for k in [
-        "header:List-Unsubscribe:asText",
-        "header:List-Unsubscribe-Post:asText",
-        "header:Disposition-Notification-To:asText",
-    ] {
-        obj.insert(k.to_string(), Value::Null);
-    }
-
     Value::Object(obj)
+}
+
+/// RFC 8621 §4.1.1 `size`: the octet count of the message `blobId`
+/// names, i.e. the assembled message the `blob-<id>` download serves
+/// (and IMAP reports as `RFC822.SIZE`). Derived, never stored, so it
+/// cannot drift from those bytes.
+fn message_size(e: &Email) -> i64 {
+    i64::try_from(crate::imap::assembled_rfc822(e).len()).unwrap_or(i64::MAX)
+}
+
+/// The `created` entry `Email/set` and `Email/import` report for a new
+/// email (RFC 8621 §4.6 / §4.8: `id`, `blobId`, `threadId`, `size`),
+/// read off the record that was stored, so it agrees with `Email/get`.
+fn created_email_entry(e: &Email) -> Value {
+    json!({
+        "id": e.id,
+        "blobId": format!("blob-{}", e.id),
+        "threadId": e.thread_id,
+        "size": message_size(e),
+    })
 }
 
 fn serialize_attachments(e: &Email) -> Vec<Value> {
@@ -2089,6 +2121,7 @@ fn email_set(
         for (client_id, body) in &creates {
             match build_email_from_create(fix, SetScope::new(&account_id, created), body) {
                 Ok((server_id, email)) => {
+                    created_out.insert(client_id.clone(), created_email_entry(&email));
                     let mailboxes = email.mailbox_ids.clone();
                     fix.emails.push(email);
                     for mb in &mailboxes {
@@ -2096,15 +2129,6 @@ fn email_set(
                     }
                     diff.email_created.push(server_id.clone());
                     created.insert(client_id, &server_id);
-                    created_out.insert(
-                        client_id.clone(),
-                        json!({
-                            "id": server_id,
-                            "blobId": format!("blob-{server_id}"),
-                            "threadId": server_id,
-                            "size": 0,
-                        }),
-                    );
                 }
                 Err(err) => {
                     not_created.insert(client_id.clone(), err);
@@ -2267,7 +2291,6 @@ fn build_email_from_create(
         thread_id: server_id.clone(),
         mailbox_ids,
         keywords,
-        size: i64::try_from(body_text.len()).unwrap_or(i64::MAX),
         received_at,
         sent_at: received_at,
         from,
@@ -2648,7 +2671,7 @@ fn email_import(
         for (client_id, body) in &emails {
             match build_email_from_import(fix, SetScope::new(&account_id, created), body) {
                 Ok((server_id, email)) => {
-                    let size = email.size;
+                    created_out.insert(client_id.clone(), created_email_entry(&email));
                     let mailboxes = email.mailbox_ids.clone();
                     fix.emails.push(email);
                     for mb in &mailboxes {
@@ -2657,15 +2680,6 @@ fn email_import(
                     diff.email_created.push(server_id.clone());
                     // RFC 8621 §4.8: the `emails` keys are creation ids.
                     created.insert(client_id, &server_id);
-                    created_out.insert(
-                        client_id.clone(),
-                        json!({
-                            "id": server_id,
-                            "blobId": format!("blob-{server_id}"),
-                            "threadId": server_id,
-                            "size": size,
-                        }),
-                    );
                 }
                 Err(err) => {
                     not_created.insert(client_id.clone(), err);
@@ -2854,6 +2868,30 @@ fn email_submission_set(
                 );
                 continue;
             };
+            // RFC 8621 §7.5: an `identityId` the account does not hold is
+            // `invalidProperties`, refused before any onSuccess action
+            // can file or destroy the email. Identities are the account's
+            // `[[send_as]]` rows, the set `Identity/get` returns. An
+            // OMITTED `identityId` is accepted although §7 requires it:
+            // bifrost's raw-MIME send (the read-receipt path) creates its
+            // submission without one, and refusing it would fail that
+            // consumer flow on a client gap this mock cannot fix. A
+            // present-but-null or non-string value is refused.
+            if let Some(identity) = sub.get("identityId") {
+                let known = identity
+                    .as_str()
+                    .is_some_and(|id| fix.send_as_for(&account_id).any(|s| s.id == id));
+                if !known {
+                    not_created.insert(
+                        create_id.clone(),
+                        invalid_property(
+                            "identityId",
+                            &format!("identityId {identity} is not an identity of this account"),
+                        ),
+                    );
+                    continue;
+                }
+            }
             // Server-side onSuccess action, keyed by this submission's
             // create-id with the RFC 8621 `#` create-reference prefix.
             let key = format!("#{create_id}");
@@ -3767,7 +3805,6 @@ mod tests {
                     thread_id: "t1".into(),
                     mailbox_ids: vec!["mb-inbox".into()],
                     keywords: vec!["$seen".into()],
-                    size: 1,
                     received_at: ts,
                     sent_at: ts,
                     from: None,
@@ -3793,7 +3830,6 @@ mod tests {
                     thread_id: "t2".into(),
                     mailbox_ids: vec!["mb-inbox".into()],
                     keywords: vec![],
-                    size: 1,
                     received_at: ts,
                     sent_at: ts,
                     from: None,
@@ -4024,7 +4060,6 @@ mod tests {
             thread_id: format!("t-{id}"),
             mailbox_ids: vec![mailbox.into()],
             keywords: vec![],
-            size: 1,
             received_at: ts,
             sent_at: ts,
             from: None,
@@ -4471,7 +4506,6 @@ mod tests {
                 thread_id: "t1".into(),
                 mailbox_ids: vec!["mb-inbox".into()],
                 keywords: vec!["$seen".into(), "$flagged".into()],
-                size: 5,
                 received_at: ts,
                 sent_at: sent,
                 from: Some(Address {
@@ -4553,7 +4587,9 @@ mod tests {
         assert_eq!(item.get("id").unwrap(), "e1");
         assert_eq!(item.get("threadId").unwrap(), "t1");
         assert_eq!(item.get("blobId").unwrap(), "blob-e1");
-        assert_eq!(item.get("size").unwrap(), 5);
+        // The assembled message's octet count, what `blob-e1` serves.
+        let assembled = crate::imap::assembled_rfc822(&f.emails[0]);
+        assert_eq!(item.get("size").unwrap(), assembled.len());
         assert_eq!(item.get("subject").unwrap(), "hi");
         assert_eq!(item.get("hasAttachment").unwrap(), false);
 
@@ -4614,14 +4650,13 @@ mod tests {
             0
         );
 
-        // The three custom-header keys are always present, always null.
-        for k in [
-            "header:List-Unsubscribe:asText",
-            "header:List-Unsubscribe-Post:asText",
-            "header:Disposition-Notification-To:asText",
-        ] {
-            assert!(item.get(k).unwrap().is_null(), "{k} not null");
-        }
+        // No custom header property is emitted unrequested.
+        assert!(
+            item.as_object()
+                .unwrap()
+                .keys()
+                .all(|k| !k.starts_with("header:"))
+        );
     }
 
     #[test]

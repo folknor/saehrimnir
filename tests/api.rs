@@ -184,6 +184,8 @@ async fn jmap_raw_send_uploads_imports_and_submits_into_sent() {
         .as_str()
         .unwrap()
         .to_string();
+    // The imported message is the uploaded bytes verbatim.
+    assert_eq!(mr[0][1]["created"]["i0"]["size"], raw.len());
     assert_eq!(mr[1][0], "EmailSubmission/set");
     assert_eq!(
         mr[1][1]["created"]["submit0"]["id"],
@@ -203,7 +205,14 @@ async fn jmap_raw_send_uploads_imports_and_submits_into_sent() {
         app.clone(),
         json!({
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-            "methodCalls": [["Email/get", { "accountId": "account-1", "ids": [imported_id] }, "g0"]],
+            "methodCalls": [["Email/get", {
+                "accountId": "account-1",
+                "ids": [imported_id],
+                "properties": [
+                    "header:Disposition-Notification-To:asAddresses",
+                    "header:Disposition-Notification-To",
+                ],
+            }, "g0"]],
         }),
     )
     .await;
@@ -211,6 +220,66 @@ async fn jmap_raw_send_uploads_imports_and_submits_into_sent() {
     assert_eq!(email["subject"], "Raw send");
     assert_eq!(email["mailboxIds"]["mbx-sent"], true);
     assert!(email["mailboxIds"].get("mbx-drafts").is_none());
+    assert_eq!(email["size"], raw.len());
+    // A raw message's header properties read its own header block, the
+    // same bytes IMAP BODY[HEADER] serves.
+    assert_eq!(
+        email["header:Disposition-Notification-To:asAddresses"],
+        json!([{ "name": null, "email": "test@example.com" }])
+    );
+    assert_eq!(
+        email["header:Disposition-Notification-To"],
+        " test@example.com"
+    );
+}
+
+/// RFC 8621 §7.5: an `identityId` the account does not hold is
+/// `invalidProperties`, refused before any onSuccess action runs; the
+/// account's own identity is accepted, and an omitted one still is
+/// (bifrost's raw-MIME send names none).
+#[tokio::test]
+async fn email_submission_resolves_identity_id_against_the_account() {
+    let app = send_router();
+    let submit = |identity: Value| {
+        let mut sub = json!({ "emailId": "draft-001" });
+        sub["identityId"] = identity;
+        json!({
+            "using": [
+                "urn:ietf:params:jmap:core",
+                "urn:ietf:params:jmap:mail",
+                "urn:ietf:params:jmap:submission"
+            ],
+            "methodCalls": [
+                ["EmailSubmission/set", {
+                    "accountId": "account-1",
+                    "create": { "submit0": sub },
+                    "onSuccessDestroyEmail": ["#submit0"]
+                }, "c0"]
+            ]
+        })
+    };
+    for bad in [json!("identity-nobody"), json!(7), Value::Null] {
+        let v = post_jmap(app.clone(), submit(bad.clone())).await;
+        let mr = v["methodResponses"].as_array().unwrap();
+        let err = &mr[0][1]["notCreated"]["submit0"];
+        assert_eq!(err["type"], "invalidProperties", "{bad}: {mr:?}");
+        assert_eq!(err["properties"], json!(["identityId"]));
+        assert!(
+            mr[1][1]["destroyed"].is_null(),
+            "{bad}: a refused submission must not run its onSuccess action: {mr:?}"
+        );
+    }
+    let v = post_jmap(
+        app.clone(),
+        submit(json!("identity-account-1-test_example_com")),
+    )
+    .await;
+    let mr = v["methodResponses"].as_array().unwrap();
+    assert_eq!(
+        mr[0][1]["created"]["submit0"]["id"], "submission-draft-001",
+        "{mr:?}"
+    );
+    assert_eq!(mr[1][1]["destroyed"], json!(["draft-001"]));
 }
 
 /// A rejected `onSuccessUpdateEmail` patch used to be swallowed: the
@@ -787,14 +856,66 @@ async fn email_get_full_email_shape_with_body_values() {
 
     let part_id = item["textBody"][0]["partId"].as_str().unwrap();
     assert_eq!(item["bodyValues"][part_id]["value"], "First message body.");
-    // The three custom-header keys ratatoskr asks for are always present.
-    for k in [
-        "header:List-Unsubscribe:asText",
-        "header:List-Unsubscribe-Post:asText",
-        "header:Disposition-Notification-To:asText",
-    ] {
-        assert!(item.get(k).is_some(), "{k} missing");
-    }
+    // No custom header property is emitted unrequested.
+    assert!(
+        item.as_object()
+            .unwrap()
+            .keys()
+            .all(|k| !k.starts_with("header:"))
+    );
+}
+
+#[tokio::test]
+async fn email_get_serves_requested_header_properties_from_the_assembled_message() {
+    // A structured (non-raw) email: the header block is rendered from the
+    // canonical fields, so the parsed forms agree with the convenience
+    // properties and the raw form with what IMAP BODY[HEADER] carries.
+    let v = jmap_call(
+        "Email/get",
+        json!({
+            "accountId": "account-1",
+            "ids": ["email-001"],
+            "properties": [
+                "id",
+                "header:SUBJECT:asText",
+                "header:From:asAddresses",
+                "header:Message-ID:asMessageIds",
+                "header:MIME-Version",
+                "header:X-Absent:asText",
+                "header:X-Absent:all",
+            ],
+        }),
+        "g0",
+    )
+    .await;
+    let item = &v["methodResponses"][0][1]["list"][0];
+    assert_eq!(item["header:SUBJECT:asText"], item["subject"]);
+    assert_eq!(
+        item["header:From:asAddresses"][0]["email"],
+        item["from"][0]["email"]
+    );
+    assert_eq!(item["header:MIME-Version"], " 1.0");
+    assert!(item["header:Message-ID:asMessageIds"].is_array());
+    assert!(item["header:X-Absent:asText"].is_null());
+    assert_eq!(item["header:X-Absent:all"], json!([]));
+}
+
+#[tokio::test]
+async fn email_get_refuses_a_header_form_the_rfc_forbids() {
+    // RFC 8621 section 4.1.2.2: `asText` is not permitted on an RFC 2369
+    // list header; refused before any id is looked at.
+    let v = jmap_call(
+        "Email/get",
+        json!({
+            "accountId": "account-1",
+            "ids": [],
+            "properties": ["header:List-Unsubscribe:asText"],
+        }),
+        "g0",
+    )
+    .await;
+    assert_eq!(v["methodResponses"][0][0], "error");
+    assert_eq!(v["methodResponses"][0][1]["type"], "invalidArguments");
 }
 
 #[tokio::test]
@@ -3097,6 +3218,7 @@ async fn email_set_create_round_trips_through_email_get() {
     let server_id = body["created"]["draft"]["id"].as_str().unwrap().to_string();
     assert_eq!(server_id, "mock-email-3");
     assert!(body["notCreated"].is_null());
+    let created_entry = body["created"]["draft"].clone();
 
     let v = jmap_call_on(
         &app,
@@ -3121,6 +3243,12 @@ async fn email_set_create_round_trips_through_email_get() {
     assert_eq!(body["list"][0]["id"], server_id);
     assert_eq!(body["list"][0]["mailboxIds"], json!({ "mbx-inbox": true }));
     assert_eq!(body["list"][0]["keywords"], json!({ "$draft": true }));
+    // The create response's server-set properties are the stored
+    // email's: what Email/get reports, not placeholders.
+    for k in ["id", "blobId", "threadId", "size"] {
+        assert_eq!(created_entry[k], body["list"][0][k], "{k}");
+    }
+    assert!(created_entry["size"].as_u64().unwrap() > 0);
 }
 
 /// Created-then-destroyed in the same change window cancels per
@@ -5019,23 +5147,35 @@ async fn contact_card_set_moves_via_address_book_member_paths() {
 
 // ── Email/query sort (RFC 8621 §4.4.2) ──────────────────────────────
 
-const EMAIL_SORT_SCENARIO: &str = r#"
+// `size` is the assembled message's octet count, so the bodies set it:
+// e-b < e-c = e-d < e-a. e-c and e-d differ only in the five bytes
+// "Fwd: " of the subject, which e-d's five extra body bytes make up, so
+// they tie on size and exercise the id tiebreak.
+const EMAIL_SORT_SCENARIO_TEMPLATE: &str = r#"
 fixture({ name = "email-sort" })
 account({ id = "acct", name = "me@example.com" })
 mailbox({ id = "mbx", name = "Inbox", role = "inbox" })
 email({ id = "e-a", mailbox_ids = {"mbx"}, thread_id = "t1", from = "zed@example.com",
-  to = {"amy@example.com"}, subject = "Re: banana", keywords = {"$flagged"}, size = 300,
-  received_at = "2026-01-15T10:00:00Z", sent_at = "2026-01-15T09:00:00Z", body_text = "a" })
+  to = {"amy@example.com"}, subject = "Re: banana", keywords = {"$flagged"},
+  received_at = "2026-01-15T10:00:00Z", sent_at = "2026-01-15T09:00:00Z", body_text = "BODY_A" })
 email({ id = "e-b", mailbox_ids = {"mbx"}, thread_id = "t1", from = "Bob@example.com",
-  to = {"cat@example.com"}, subject = "apple", size = 100,
-  received_at = "2026-01-15T11:00:00Z", sent_at = "2026-01-15T08:00:00Z", body_text = "b" })
+  to = {"cat@example.com"}, subject = "apple",
+  received_at = "2026-01-15T11:00:00Z", sent_at = "2026-01-15T08:00:00Z", body_text = "BODY_B" })
 email({ id = "e-c", mailbox_ids = {"mbx"}, thread_id = "t2", from = "amy@example.com",
-  to = {"bob@example.com"}, subject = "Fwd: cherry", keywords = {"$flagged"}, size = 200,
-  received_at = "2026-01-15T09:00:00Z", sent_at = "2026-01-15T10:00:00Z", body_text = "c" })
+  to = {"bob@example.com"}, subject = "Fwd: cherry", keywords = {"$flagged"},
+  received_at = "2026-01-15T09:00:00Z", sent_at = "2026-01-15T10:00:00Z", body_text = "BODY_C" })
 email({ id = "e-d", mailbox_ids = {"mbx"}, thread_id = "t3", from = "amy@example.com",
-  to = {"bob@example.com"}, subject = "cherry", size = 200,
-  received_at = "2026-01-15T09:00:00Z", sent_at = "2026-01-15T07:00:00Z", body_text = "d" })
+  to = {"bob@example.com"}, subject = "cherry",
+  received_at = "2026-01-15T09:00:00Z", sent_at = "2026-01-15T07:00:00Z", body_text = "BODY_D" })
 "#;
+
+fn email_sort_scenario() -> String {
+    EMAIL_SORT_SCENARIO_TEMPLATE
+        .replace("BODY_A", &"a".repeat(300))
+        .replace("BODY_B", &"b".repeat(100))
+        .replace("BODY_C", &"c".repeat(200))
+        .replace("BODY_D", &"d".repeat(205))
+}
 
 async fn sorted_email_ids(app: &axum::Router, sort: Option<Value>) -> Value {
     let mut args = json!({ "accountId": "acct" });
@@ -5052,7 +5192,7 @@ async fn sorted_email_ids(app: &axum::Router, sort: Option<Value>) -> Value {
 
 #[tokio::test]
 async fn email_query_honours_sort_comparators_with_id_tiebreak() {
-    let app = router_with_lua_scenario(EMAIL_SORT_SCENARIO);
+    let app = router_with_lua_scenario(&email_sort_scenario());
     let cases = [
         // No sort: unchanged default, receivedAt desc then id asc.
         (None, json!(["e-b", "e-a", "e-c", "e-d"])),
@@ -5122,7 +5262,7 @@ async fn email_query_honours_sort_comparators_with_id_tiebreak() {
 
 #[tokio::test]
 async fn email_query_rejects_unsupported_sort() {
-    let app = router_with_lua_scenario(EMAIL_SORT_SCENARIO);
+    let app = router_with_lua_scenario(&email_sort_scenario());
     for sort in [
         json!([{ "property": "preview" }]),
         json!([{ "property": "subject", "collation": "i;basic" }]),

@@ -347,6 +347,11 @@ there.
   listener observe. `ContactCard/changes` unions
   `contact_delta_since` across the account's folders since JMAP
   carries no address-book filter on `/changes`.
+- `src/jmap_headers.rs` - `Email/get` custom header properties
+  (RFC 8621 §4.1.3, `header:{name}[:as{Form}][:all]`): validates the
+  ones `properties` names (form permitted per header, §4.1.2) and
+  serves them from the assembled message's header block, the bytes
+  IMAP `BODY[HEADER]` serves. None is emitted unrequested.
 - `src/jmap_identity.rs` - JMAP Identity surface (RFC 8621 §6):
   `Identity/get` / `Identity/changes` / `Identity/set` (update only)
   over the fixture's `[[send_as]]` sending identities, scoped to the
@@ -715,7 +720,9 @@ finds a concrete identity. Lookups and updates are scoped to the
 request's `accountId`. Create, and destroy of an existing identity,
 are per-item `forbidden` (`mayDelete: false`); a real update advances the account state via
 `identity_updated`, which `Identity/changes` walks. `EmailSubmission/set`
-still ignores `identityId`. See `reference/ratatoskr-jmap-surface.md`
+refuses a present `identityId` the account does not hold
+(`invalidProperties`, before any onSuccess action) and accepts an
+omitted one, which bifrost's raw-MIME send sends. See `reference/ratatoskr-jmap-surface.md`
 § "Identities".
 Any `Email/set` create or update whose result would be an EMPTY
 `mailboxIds` is refused with a per-item `invalidProperties` `SetError`

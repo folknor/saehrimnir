@@ -104,22 +104,56 @@ right):
 
 ## `Email/get` property list
 
-Exactly what `email_get_properties()` returns
-(`crates/jmap/src/parse.rs`):
+The standard RFC 8621 §4.1 properties:
 
 ```
 id, blobId, threadId, mailboxIds, keywords, size, receivedAt,
 messageId, inReplyTo, references, from, to, cc, bcc, replyTo,
 subject, sentAt, hasAttachment, preview, textBody, htmlBody,
-attachments,
-header:List-Unsubscribe:asText,
-header:List-Unsubscribe-Post:asText,
-header:Disposition-Notification-To:asText
+attachments
 ```
 
-The three header property names round-trip as keys in the response -
-returning `null` is fine, but the keys must be present (or absent
-without erroring). The client is tolerant of `null`.
+The mock always emits that full set; the `properties` list is not
+projected. Current bifrost requests no custom `header:*` property on
+any `Email/get` (the legacy ratatoskr client asked for
+`header:List-Unsubscribe:asText` and two siblings, a form RFC 8621
+§4.1.2.2 forbids on an RFC 2369 list header). Its only header use is
+writing `header:Disposition-Notification-To:asAddresses` on an
+`Email/set` create.
+
+Custom header properties (`header:{name}[:as{Form}][:all]`,
+`src/jmap_headers.rs`) are served when, and only when, `properties`
+names them; none is emitted unrequested:
+
+- Every requested header property is validated before any id is
+  looked at, even for an empty `ids`: the syntax, a known form
+  (`asRaw` / `asText` / `asAddresses` / `asGroupedAddresses` /
+  `asMessageIds` / `asDate` / `asURLs`, `Raw` when omitted), and the
+  form being one §4.1.2 permits on that header (e.g. `asURLs` on
+  `List-Unsubscribe`, never `asText`). A `properties` that is not an
+  array of strings, or any bad header property, is `invalidArguments`.
+- The response key is the property exactly as requested; the header
+  name matches case-insensitively. The last instance is served, or all
+  of them in order with `:all`. An absent header is `null` (`[]` with
+  `:all`).
+- Values are read from the ASSEMBLED message's header block, the bytes
+  IMAP `BODY[HEADER]` and the `blob-<id>` download serve. For an
+  ordinary fixture email that block is rendered from the canonical
+  fields, so the parsed forms agree with the convenience properties.
+  For a raw message (`body_raw_bytes`, `Email/import`,
+  `POST /test/email`, every raw delivery) it is the raw block, while
+  `from` / `subject` / ... stay canonical - the raw-bytes escape hatch
+  in `reference/fixture-format.md`.
+- `asRaw` keeps the leading whitespace and internal folds and drops the
+  final CRLF; `asText` unfolds, decodes RFC 2047 words, trims and
+  NFC-normalises. The typed decoding is `mail-parser`'s
+  `HeaderForm::parse`.
+
+`size` is the octet count of the assembled message (what the
+`blob-<id>` download serves and IMAP reports as `RFC822.SIZE`),
+derived at read time; a fixture cannot author it. The `created`
+entries of `Email/set` and `Email/import` (`id`, `blobId`, `threadId`,
+`size`) are read off the stored email, so they agree with `Email/get`.
 
 `fetchTextBodyValues` / `fetchHtmlBodyValues` are sent as arguments
 on the `Email/get` call (see RFC 8621 §4.2.2). Both are `true` for
@@ -326,7 +360,16 @@ Mock contract:
 - `Identity/changes` reports only `updated` (rows are never created or
   destroyed at runtime); unknown / evicted `sinceState` is
   `cannotCalculateChanges`.
-- `EmailSubmission/set` does not validate `identityId`.
+- `EmailSubmission/set` resolves a present `identityId` against these
+  rows for the request's account: an unknown, cross-account, `null` or
+  non-string value is a per-item `invalidProperties` naming
+  `identityId`, refused before any `onSuccess*` action can file or
+  destroy the email. An OMITTED `identityId` is accepted, although
+  RFC 8621 §7 makes the property required: bifrost's raw-MIME send
+  (the read-receipt path) creates its submission without one, and
+  refusing it would fail that consumer flow. The envelope `mailFrom`
+  is not checked against the identity's address (`forbiddenFrom` is
+  not modelled).
 
 ## Methods bifrost-jmap can issue that the mock does not serve
 
@@ -592,7 +635,9 @@ RFC 8620 §5.3 scopes every id in a `/set` call to the request's
 
 `EmailSubmission/set` scopes only what it models: the `emailId` it
 submits must be an email of the request's account (`notCreated`
-otherwise), and the implicit `Email/set` acts on that email. Its
+otherwise), a present `identityId` must be one of that account's
+identities (see "Identities"), and the implicit `Email/set` acts on
+that email. Its
 `update` map (cancel / reschedule) is acknowledged without lookup, as
 the mock keeps no submission records.
 
@@ -758,7 +803,6 @@ always orders by id).
 
 ## Things the mock can return as null/empty without breaking sync
 
-- The three custom `header:*:asText` properties.
 - `bcc`, `replyTo`, `inReplyTo`, `references`, `messageId`.
 - `attachments` (empty array).
 - `hasAttachment: false` paired with empty `attachments`.

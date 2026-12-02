@@ -2476,14 +2476,12 @@ fn create_draft_core(fix: &mut Fixture, account_id: &str, folder_id: &str, body:
                     .parse::<jiff::Timestamp>()
                     .expect("hardcoded RFC3339")
             });
-        let size = i64::try_from(body_text.len()).unwrap_or(i64::MAX);
         let email = Email {
             id: id.clone(),
             account_id: acct.clone(),
             thread_id: id.clone(),
             mailbox_ids: vec![fid.clone()],
             keywords: vec!["$draft".to_string()],
-            size,
             received_at,
             sent_at: received_at,
             from,
