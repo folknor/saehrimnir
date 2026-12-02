@@ -1416,6 +1416,8 @@ fn read_attachment_array_at_top(
 ///   role?, is_subscribed? }`. Patch routes through
 ///   `apply_mailbox_patch`.
 /// - `mailbox_destroy`: array of mailbox-id strings.
+/// - `mailbox_reset_uids`: array of mailbox-id strings; each gets a new
+///   IMAP UIDVALIDITY and its messages renumbered from UID 1.
 /// - `event_create`: array of event tables (id, calendar_id, subject,
 ///   start, end, plus optional body_preview, body_text, location,
 ///   organizer, attendees, is_all_day).
@@ -1463,6 +1465,9 @@ fn builder_change(state: &mut State) -> dellingr::Result<u8> {
     read_mailbox_update(state, 1, &mut ops)?;
     read_id_destroy(state, 1, "mailbox_destroy", &mut ops, |id| {
         ChangeOp::MailboxDestroy { id }
+    })?;
+    read_id_destroy(state, 1, "mailbox_reset_uids", &mut ops, |id| {
+        ChangeOp::MailboxResetUids { id }
     })?;
 
     // Event ops.

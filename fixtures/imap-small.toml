@@ -13,8 +13,8 @@ name = "imap-small"
 #     no messages.
 #
 # UIDs are derived per-mailbox from declaration order: in mbx-inbox
-# email-001 is UID 1 and email-002 is UID 2. UIDVALIDITY is pinned
-# to 1 by the IMAP layer.
+# email-001 is UID 1 and email-002 is UID 2. This fixture never
+# recreates or resets a mailbox, so every UIDVALIDITY stays 1.
 
 [[account]]
 id = "account-1"

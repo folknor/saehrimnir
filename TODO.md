@@ -273,11 +273,7 @@ end up here.
 Remaining items are unblocked-but-unneeded.
 
 - Future growth on the change-script surface: attachments inside
-  `email_create` ops (currently rejected at load), and bumping
-  IMAP UIDVALIDITY / HIGHESTMODSEQ from a step (today's IMAP
-  state derives mechanically from `Fixture::state`, so a step's
-  state advance already moves HIGHESTMODSEQ; bumping UIDVALIDITY
-  would need a fixture-side knob).
+  `email_create` ops (currently rejected at load).
 - `body_html` parallel to `body_text`. Reserved in
   `reference/fixture-format.md`; not implemented. Pressing once IMAP
   needs to render an HTML wire body or Graph wants HTML rendering.
@@ -304,6 +300,15 @@ Remaining items are unblocked-but-unneeded.
   batches client-side (`CHUNK_SIZE = 200`), so the wire boundary
   is invisible to it; flagged as a v1 thing if we ever want to
   test the batch boundary explicitly.
+- Open IMAP sessions do not survive `POST /test/fixture/reset`
+  correctly. The stale-selection check (`Conn::selection_is_stale`)
+  only sees a rewind that changes the selected mailbox's UIDVALIDITY;
+  a rewind to the same UIDVALIDITY goes unnoticed, so the session
+  reads the rewound baseline and a UID it saw expunged can reappear.
+  The endpoint also sends no IDLE wake. Fix: a process-volatile reset
+  generation (one the baseline clone cannot rewind) that SELECT
+  records and the stale check compares, plus a wake of every IMAP
+  waiter from the reset handler.
 
 ## Microsoft Graph (other future work)
 

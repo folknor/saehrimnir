@@ -260,6 +260,25 @@ fn lua_incremental_fixture_matches_equivalent_toml() {
     assert_eq!(from_toml.change_script[3].id, "move");
 }
 
+/// `mailbox_reset_uids` reads through both loaders into the same op.
+#[test]
+fn lua_uid_reset_fixture_matches_equivalent_toml() {
+    let from_toml = fixture::load(Path::new("fixtures/imap-uid-reset.toml")).unwrap();
+    let from_lua = fixture::load(Path::new("fixtures/imap-uid-reset.lua")).unwrap();
+    assert_eq!(content(from_toml.clone()), content(from_lua));
+    assert_eq!(
+        from_toml.change_script[2].ops,
+        vec![
+            fixture::ChangeOp::MailboxResetUids {
+                id: "mbx-inbox".into()
+            },
+            fixture::ChangeOp::MailboxResetUids {
+                id: "mbx-inbox".into()
+            },
+        ]
+    );
+}
+
 /// The reaction slots and the `email_reaction` change op have to land
 /// identically on both authoring paths - they share `RawFixture` and
 /// `normalize`, so a field wired into one loader and not the other is

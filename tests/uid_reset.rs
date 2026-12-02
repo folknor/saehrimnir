@@ -1,0 +1,269 @@
+#![allow(clippy::unwrap_used)]
+
+//! IMAP UID-space reset through the change-script control plane.
+//!
+//! `fixtures/imap-uid-reset.toml` stages what a server does after an
+//! index rebuild: the mailbox stays (same name, same id) but comes back
+//! under a strictly greater UIDVALIDITY with its messages renumbered
+//! from UID 1. A client holding UIDs from before must notice the
+//! UIDVALIDITY change and discard them; a session that had the mailbox
+//! selected across the reset is closed with `* BYE`, because UIDs may
+//! not change meaning within a session (RFC 3501 2.3.1.1).
+
+use axum::{
+    body::Body,
+    http::{Request, StatusCode, header},
+};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
+use tower::ServiceExt;
+
+use saehrimnir::{fixture, imap, routes};
+
+const FIXTURE: &str = "fixtures/imap-uid-reset.toml";
+
+struct Harness {
+    router: axum::Router,
+    handle: saehrimnir::shared::FixtureHandle,
+    push: saehrimnir::push::PushHub,
+}
+
+/// Admin router plus the fixture handle and push hub an IMAP connection
+/// binds to, so a step driven over HTTP is observable on the IMAP wire
+/// (including an IDLE wake).
+fn harness() -> Harness {
+    let fix = fixture::load(std::path::Path::new(FIXTURE)).unwrap();
+    let handle = saehrimnir::shared::handle(fix);
+    let state = routes::AppState::for_test(std::sync::Arc::clone(&handle));
+    let push = state.shared.push.clone();
+    let router = routes::router(state);
+    Harness {
+        router,
+        handle,
+        push,
+    }
+}
+
+async fn step(router: &axum::Router, expect: &str) -> (StatusCode, Value) {
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/test/fixture/step")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "expect": expect })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+fn connect(h: &Harness) -> tokio::io::DuplexStream {
+    let (server, client) = tokio::io::duplex(64 * 1024);
+    let (_tx, rx) = watch::channel(false);
+    let handles = imap::Handles {
+        push: h.push.clone(),
+        ..imap::Handles::new(std::sync::Arc::clone(&h.handle))
+    };
+    tokio::spawn(async move {
+        let _tx = _tx;
+        let mut rx = rx;
+        imap::serve_connection(server, handles, &mut rx).await
+    });
+    client
+}
+
+/// Read until `needle` appears, or the peer closes (returns what was
+/// read; the caller asserts on it).
+async fn read_until(client: &mut tokio::io::DuplexStream, needle: &str) -> String {
+    let mut acc = String::new();
+    let mut buf = [0u8; 4096];
+    while !acc.contains(needle) {
+        let r =
+            tokio::time::timeout(std::time::Duration::from_secs(3), client.read(&mut buf)).await;
+        let n = match r {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => panic!("read error: {e}"),
+            Err(_) => panic!("timed out waiting for {needle:?}; got so far: {acc:?}"),
+        };
+        if n == 0 {
+            break;
+        }
+        acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    acc
+}
+
+async fn exchange(client: &mut tokio::io::DuplexStream, script: &str, needle: &str) -> String {
+    client.write_all(script.as_bytes()).await.unwrap();
+    read_until(client, needle).await
+}
+
+/// Read to EOF: the server closed the connection.
+async fn read_to_close(client: &mut tokio::io::DuplexStream) -> String {
+    let mut acc = String::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let r =
+            tokio::time::timeout(std::time::Duration::from_secs(3), client.read(&mut buf)).await;
+        match r {
+            Ok(Ok(0)) => return acc,
+            Ok(Ok(n)) => acc.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Ok(Err(e)) => panic!("read error: {e}"),
+            Err(_) => panic!("connection was not closed; got: {acc:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn reset_renumbers_from_one_under_a_greater_uidvalidity() {
+    let h = harness();
+    let mut c = connect(&h);
+    let out = exchange(&mut c, "a1 LOGIN u p\r\na2 SELECT INBOX\r\n", "a2 OK").await;
+    assert!(out.contains("[UIDVALIDITY 1]"), "{out}");
+    assert!(out.contains("[UIDNEXT 4]"), "{out}");
+
+    let (status, body) = step(&h.router, "expunge-middle").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Same epoch: the open session keeps working, with the gap.
+    let out = exchange(&mut c, "a3 UID SEARCH ALL\r\n", "a3 OK").await;
+    assert!(out.contains("* SEARCH 1 3\r\n"), "{out}");
+
+    let (status, body) = step(&h.router, "rebuild-inbox").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The selected session's UIDs are void: any command ends it.
+    c.write_all(b"a4 NOOP\r\n").await.unwrap();
+    let out = read_to_close(&mut c).await;
+    assert!(
+        out.contains("* BYE selected mailbox UIDVALIDITY changed"),
+        "{out}"
+    );
+    assert!(!out.contains("a4 OK"), "{out}");
+
+    // A fresh session sees the rebuilt mailbox.
+    let mut c = connect(&h);
+    let out = exchange(
+        &mut c,
+        "b1 LOGIN u p\r\nb2 SELECT INBOX\r\nb3 UID SEARCH ALL\r\nb4 UID FETCH 1:* (UID ENVELOPE)\r\nb5 STATUS Archive (UIDVALIDITY UIDNEXT)\r\n",
+        "b5 OK",
+    )
+    .await;
+    assert!(out.contains("[UIDVALIDITY 2]"), "{out}");
+    assert!(out.contains("[UIDNEXT 3]"), "{out}");
+    assert!(out.contains("* SEARCH 1 2\r\n"), "{out}");
+    // UID 2 is now the rebuilt third message, same Message-ID.
+    let uid2 = out
+        .lines()
+        .find(|l| l.contains("FETCH (UID 2 "))
+        .unwrap_or_else(|| panic!("no UID 2 FETCH: {out}"));
+    assert!(uid2.contains("<003@example.com>"), "{uid2}");
+    // Another mailbox in the same account is not reset.
+    assert!(out.contains("UIDVALIDITY 1 UIDNEXT 2"), "{out}");
+    // ... and its bytes are the rebuilt ones, not the originals.
+    let out = exchange(&mut c, "b6 UID FETCH 2 (BODY.PEEK[TEXT])\r\n", "b6 OK").await;
+    assert!(out.contains("Third message, rebuilt bytes."), "{out}");
+    assert!(!out.contains("original bytes"), "{out}");
+}
+
+/// A QRESYNC SELECT naming the pre-reset UIDVALIDITY describes another
+/// epoch: no VANISHED may be reported, since the old tombstones are
+/// gone and the same UID numbers now name different messages.
+#[tokio::test]
+async fn qresync_against_the_old_epoch_reports_no_vanished() {
+    let h = harness();
+    step(&h.router, "expunge-middle").await;
+    let mut c = connect(&h);
+    let out = exchange(
+        &mut c,
+        "a1 LOGIN u p\r\na2 ENABLE QRESYNC\r\na3 SELECT INBOX (QRESYNC (1 1 1:3))\r\n",
+        "a3 OK",
+    )
+    .await;
+    assert!(out.contains("* VANISHED (EARLIER) 2"), "{out}");
+    step(&h.router, "rebuild-inbox").await;
+    let mut c = connect(&h);
+    let out = exchange(
+        &mut c,
+        "b1 LOGIN u p\r\nb2 ENABLE QRESYNC\r\nb3 SELECT INBOX (QRESYNC (1 1 1:3))\r\n",
+        "b3 OK",
+    )
+    .await;
+    assert!(out.contains("[UIDVALIDITY 2]"), "{out}");
+    assert!(!out.contains("VANISHED"), "{out}");
+}
+
+/// An idling session is closed on the wake, not left to diff UID
+/// numbers that may be identical across the reset.
+#[tokio::test]
+async fn idle_session_is_closed_by_a_reset() {
+    let h = harness();
+    let mut c = connect(&h);
+    exchange(
+        &mut c,
+        "a1 LOGIN u p\r\na2 SELECT INBOX\r\na3 IDLE\r\n",
+        "+ idling",
+    )
+    .await;
+    step(&h.router, "expunge-middle").await;
+    let out = read_until(&mut c, "EXPUNGE").await;
+    assert!(out.contains("* 2 EXPUNGE"), "{out}");
+    step(&h.router, "rebuild-inbox").await;
+    let out = read_to_close(&mut c).await;
+    assert!(
+        out.contains("* BYE selected mailbox UIDVALIDITY changed"),
+        "{out}"
+    );
+}
+
+/// A step that fails after queuing a reset leaves no trace of it: the
+/// reset commits with the step, never ahead of it.
+#[tokio::test]
+async fn failed_step_rewinds_a_queued_reset() {
+    let h = harness();
+    step(&h.router, "expunge-middle").await;
+    step(&h.router, "rebuild-inbox").await;
+    let before = h.handle.read().unwrap().clone();
+    let (status, body) = step(&h.router, "reset-twice").await;
+    assert!(!status.is_success(), "{status} {body}");
+    let after = h.handle.read().unwrap().clone();
+    assert_eq!(after.imap_uidvalidity("mbx-inbox"), 2);
+    assert_eq!(after.uidnext("mbx-inbox"), 3);
+    assert_eq!(after, before);
+    // The cursor did not move: the same step fails the same way again.
+    let (status, _) = step(&h.router, "reset-twice").await;
+    assert!(!status.is_success());
+}
+
+/// `POST /test/fixture/reset` rewinds the UIDVALIDITY with the rest of
+/// the fixture image.
+#[tokio::test]
+async fn fixture_reset_rewinds_the_uidvalidity() {
+    let h = harness();
+    step(&h.router, "expunge-middle").await;
+    step(&h.router, "rebuild-inbox").await;
+    assert_eq!(h.handle.read().unwrap().imap_uidvalidity("mbx-inbox"), 2);
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/test/fixture/reset")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let fix = h.handle.read().unwrap();
+    assert_eq!(fix.imap_uidvalidity("mbx-inbox"), 1);
+    assert_eq!(fix.uidnext("mbx-inbox"), 4);
+}

@@ -558,6 +558,13 @@ there.
   now-missing grant to pin the rewind path. Drives
   `tests/acl_lifecycle.rs`, which holds one IMAP connection open
   across both mutations.
+- `fixtures/imap-uid-reset.toml` and `fixtures/imap-uid-reset.lua` -
+  equivalent IMAP UID-space reset scenario: an expunge that leaves a
+  retired slot, then a `mailbox_reset_uids` rebuild that also swaps a
+  message for one with the same Message-ID and different bytes, then a
+  step that resets the same mailbox twice and must rewind whole.
+  Drives `tests/uid_reset.rs` (renumbering, the `* BYE` on a selected
+  or idling session, no cross-epoch VANISHED, rollback, fixture reset).
 - `fixtures/push-namespaces.toml` - personal + shared + public
   resources in one fixture: a personal mailbox, a shared mailbox
   owned by a second account and granted to the personal one via
@@ -900,8 +907,17 @@ FETCH path. UIDVALIDITY is per mailbox incarnation
 (`Fixture::imap_uidvalidity`): a mailbox that was never recreated
 reports 1, and one created at a path (or under an id) a deleted or
 renamed-away mailbox held gets one more than the highest value ever
-held there, with a fresh UID space. See
-`reference/ratatoskr-imap-surface.md` § "Mailbox incarnations".
+held there, with a fresh UID space. The change script's
+`mailbox_reset_uids` op moves it on a mailbox that stays live (an
+index rebuild): next UIDVALIDITY, live messages renumbered from 1,
+committed inside `record_transition` so a failed step leaves no
+trace. A session whose selected mailbox changed incarnation (reset,
+delete, a fixture-reset rewind that moves its UIDVALIDITY) is closed
+with `* BYE`, checked before
+every command and again under the guard each UID-resolving command
+uses (`Conn::selection_is_stale`). See
+`reference/ratatoskr-imap-surface.md` § "Mailbox incarnations" and
+§ "UID-space reset".
 
 SMTP: complete for v0's submission path (greeting, EHLO,
 AUTH PLAIN/LOGIN/XOAUTH2/OAUTHBEARER, MAIL FROM, RCPT TO, DATA with

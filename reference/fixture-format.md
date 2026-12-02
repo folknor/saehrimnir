@@ -1082,6 +1082,24 @@ Op contracts:
   `apply_mailbox_patch`.
 - **`mailbox_destroy`**: array of mailbox-id strings. Apply
   rejects destroy if any email still references the mailbox.
+- **`mailbox_reset_uids`**: array of mailbox-id strings. Resets each
+  mailbox's IMAP UID space the way a server does after an index
+  rebuild: a strictly greater UIDVALIDITY, and its live messages
+  renumbered from UID 1 in their existing order (UIDNEXT becomes
+  count + 1). Nothing else about the mailbox or its messages changes;
+  it records a `mailbox_updated` on the owner's log. The renumbering
+  takes effect when the step commits, after every op in it, so
+  messages the step creates in the mailbox are renumbered with the
+  rest, and a step that fails leaves no partial reset. Apply rejects
+  an unknown id and the same id twice in one step. An IMAP session with the mailbox selected is closed
+  with `* BYE` (see `reference/ratatoskr-imap-surface.md`
+  § "UID-space reset"). To stage a message that comes back with
+  different bytes under the same Message-ID across the rebuild, put an
+  `email_destroy` of the old message and an `email_create` of the new
+  one - a NEW fixture id, the same `message_id` - in the same step:
+  `email_create` runs before `email_destroy`, and a create reusing a
+  live fixture id is rejected. `fixtures/imap-uid-reset.{toml,lua}`
+  stages exactly that.
 - **`event_create` / `event_update` / `event_destroy`**: same
   shapes for calendar events, projecting through the Graph
   `calendarView/delta` path. Patches use plain RFC3339 strings

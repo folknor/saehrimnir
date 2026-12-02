@@ -229,8 +229,12 @@ pub struct Fixture {
     /// insertion-ordered list of email ids ever assigned a UID in
     /// that mailbox. The Nth slot's UID is `N + 1`. Slots flip to
     /// `None` when an email is removed from the mailbox (delete,
-    /// move out, expunge); slots are NEVER reclaimed, so existing
-    /// UIDs stay put and `UIDNEXT` (= len + 1) only ever grows.
+    /// move out, expunge); slots are NEVER reclaimed while the
+    /// mailbox's UIDVALIDITY holds, so existing UIDs stay put and
+    /// `UIDNEXT` (= len + 1) only grows. The one exception is a
+    /// UID-space reset, which compacts the history to its live slots
+    /// and bumps the UIDVALIDITY in the same commit
+    /// (`track_mailbox_incarnations`).
     /// This is the storage IMAP RFC 3501 §2.3.1.1 requires: a UID
     /// once assigned must never refer to a different message in
     /// the same `(UIDVALIDITY, mailbox)` pair, even after the
@@ -351,7 +355,10 @@ impl std::ops::DerefMut for AccountLogs {
 /// highest UIDVALIDITY ever held there. Mailboxes that are never
 /// recreated therefore keep reporting exactly 1, so pre-existing
 /// transcripts stay byte-stable. A RENAME keeps the moving mailbox's
-/// UIDVALIDITY (its UIDs move with it).
+/// UIDVALIDITY (its UIDs move with it). A UID-space reset
+/// ([`MutationDiff::reset_mailbox_uids`]) is the third mover: the
+/// mailbox stays live and takes the next value above its own and its
+/// path's high-water marks.
 ///
 /// Bookkeeping runs inside `Fixture::record_transition`, the one point
 /// every mailbox mutation passes through. Paths are resolved against the
@@ -592,9 +599,26 @@ pub struct MutationDiff {
     /// Sending identity ids whose JMAP-visible fields changed. Routed
     /// to the row's account.
     pub identity_updated: Vec<String>,
+    /// Mailboxes whose IMAP UID space is reset by this mutation: a new
+    /// UIDVALIDITY and its live messages renumbered from 1 (what a
+    /// server does after an index rebuild). Applied at commit, inside
+    /// `record_transition`, so a step that fails after queuing a reset
+    /// leaves the ledger and UID history untouched. Push only through
+    /// [`Self::reset_mailbox_uids`], which also records the mailbox in
+    /// `mailbox_updated` - that entry is what advances the owning
+    /// account's state and routes the transition; this field is not
+    /// split per account and does not count toward `is_empty`.
+    pub mailbox_uids_reset: Vec<String>,
 }
 
 impl MutationDiff {
+    /// Queue an IMAP UID-space reset of `mailbox_id` (see
+    /// [`Self::mailbox_uids_reset`]).
+    pub fn reset_mailbox_uids(&mut self, mailbox_id: &str) {
+        self.mailbox_uids_reset.push(mailbox_id.to_string());
+        self.mailbox_updated.push(mailbox_id.to_string());
+    }
+
     pub fn is_empty(&self) -> bool {
         self.email_created.is_empty()
             && self.email_updated.is_empty()
@@ -1136,8 +1160,10 @@ impl Fixture {
     }
 
     /// Predicted next UID for `mailbox_id`. Equals
-    /// `uid_history.len() + 1`; monotonically increasing across
-    /// the fixture's lifetime regardless of deletes / moves.
+    /// `uid_history.len() + 1`; only grows under one UIDVALIDITY,
+    /// regardless of deletes / moves. A UID-space reset
+    /// ([`MutationDiff::reset_mailbox_uids`]) shrinks it together with
+    /// a UIDVALIDITY bump.
     pub fn uidnext(&self, mailbox_id: &str) -> u32 {
         u32::try_from(self.uid_history(mailbox_id).len() + 1).expect("uidnext fits in u32")
     }
@@ -1247,7 +1273,45 @@ impl Fixture {
                 self.mailbox_uid_history.remove(id);
             }
         }
+        // A UID-space reset on a mailbox that stays live: the next
+        // UIDVALIDITY above anything this mailbox or its current path has
+        // held, and the live messages renumbered 1..n in their existing
+        // order. Dropping the retired slots is sound only because the
+        // UIDVALIDITY moves with it: a QRESYNC client's known-UID set
+        // names the old epoch, which SELECT ignores, so no VANISHED is
+        // ever computed across the reset. A reset naming a mailbox that
+        // is not live is skipped; the change-script applier refuses one
+        // before it gets here, so this is only a guard.
+        for id in &diff.mailbox_uids_reset {
+            let Some(key) = live.get(id) else { continue };
+            let inc = &mut self.account_logs.incarnations;
+            let current = inc.uidvalidity.get(id).copied().unwrap_or(1);
+            let floor = inc.vacated.get(key).copied().unwrap_or(1).max(current);
+            let next = floor
+                .checked_add(1)
+                .expect("UIDVALIDITY headroom is checked before a reset is queued");
+            inc.uidvalidity.insert(id.clone(), next);
+            if let Some(history) = self.mailbox_uid_history.get_mut(id) {
+                history.retain(Option::is_some);
+            }
+        }
         self.account_logs.incarnations.paths = live;
+    }
+
+    /// Whether the incarnation ledger has room for a UID-space reset in
+    /// the diff being built. One diff can lift the ledger-wide maximum
+    /// by at most two: a create in the same diff takes the max + 1 (its
+    /// floor is a value already in the ledger), and a reset takes one
+    /// above that. So a ledger whose maximum is at most `u32::MAX - 2`
+    /// can always take it, whatever else the step does. Callers queuing
+    /// [`MutationDiff::reset_mailbox_uids`] check this first, because
+    /// the bump runs inside the infallible `record_transition`.
+    pub fn uidvalidity_has_headroom(&self) -> bool {
+        let inc = &self.account_logs.incarnations;
+        inc.uidvalidity
+            .values()
+            .chain(inc.vacated.values())
+            .all(|&uv| uv <= u32::MAX - 2)
     }
 
     /// Allocate the next UID slot in `mailbox_id` for `email_id`.
@@ -2418,6 +2482,16 @@ pub enum ChangeOp {
     MailboxDestroy {
         id: String,
     },
+    /// Reset the mailbox's IMAP UID space as a server does after an
+    /// index rebuild: a strictly greater UIDVALIDITY, and its live
+    /// messages renumbered from UID 1 in their existing order (so
+    /// UIDNEXT becomes count + 1). The mailbox and its messages are
+    /// otherwise untouched. Lands as a `mailbox_updated` on the owner's
+    /// log; the renumbering itself commits with the step (see
+    /// [`MutationDiff::mailbox_uids_reset`]).
+    MailboxResetUids {
+        id: String,
+    },
     EventCreate(Box<Event>),
     EventUpdate {
         id: String,
@@ -3515,6 +3589,9 @@ pub(crate) struct RawChangeStep {
     pub(crate) mailbox_update: Vec<RawMailboxUpdate>,
     #[serde(default)]
     pub(crate) mailbox_destroy: Vec<String>,
+    /// `mailbox_reset_uids = ["<mailbox id>", ...]`.
+    #[serde(default)]
+    pub(crate) mailbox_reset_uids: Vec<String>,
     #[serde(default)]
     pub(crate) event_create: Vec<RawEvent>,
     #[serde(default)]
@@ -5834,6 +5911,9 @@ fn normalize_change_step(
     }
     for d in raw.mailbox_destroy {
         ops.push(ChangeOp::MailboxDestroy { id: d });
+    }
+    for r in raw.mailbox_reset_uids {
+        ops.push(ChangeOp::MailboxResetUids { id: r });
     }
 
     for ev in raw.event_create {

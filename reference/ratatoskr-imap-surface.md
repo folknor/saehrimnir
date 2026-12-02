@@ -288,7 +288,8 @@ sync run:
   `imap_delta_janitor.rs`.
 
 These must remain stable across runs. Every mailbox reports
-UIDVALIDITY 1 unless it is a recreated incarnation (below), and the
+UIDVALIDITY 1 unless it is a recreated incarnation or had its UID
+space reset by the change script (both below), and the
 mock derives HIGHESTMODSEQ from the per-account change counter
 (`Fixture::imap_highestmodseq` = counter + 1), so each mutation that
 bumps the account's log (JMAP `Email/set`, IMAP `UID STORE`/`COPY`/
@@ -306,8 +307,12 @@ ids per mailbox. Each new addition (load-time email declaration,
 JMAP `Email/set` create, change-script `EmailCreate`, `UID COPY`,
 `Email/set` mailboxIds add, change-script `EmailMove`) gets the
 next UID; deletions / moves-out flip the slot to a tombstone but
-the slot is NEVER reclaimed. UIDNEXT (= history.len() + 1) is
-monotonically increasing across the fixture's lifetime. Pre-fix
+the slot is NEVER reclaimed within one UIDVALIDITY. UIDNEXT (=
+history.len() + 1) only grows while the UIDVALIDITY holds. A mailbox
+that stays live gets a smaller UIDNEXT only from a UID-space reset,
+which moves the UIDVALIDITY with it (see "UID-space reset" below); a
+recreated mailbox starts a fresh UID space under its own new
+UIDVALIDITY ("Mailbox incarnations"). Pre-fix
 the mock derived UIDs from filter-then-enumerate over the live
 email list, so a delete / move would silently shift sibling UIDs
 - a real client treating the new message at the freed UID as a
@@ -347,6 +352,53 @@ and the Graph / Gmail folder CRUD alike.
   the ledger.
 - `POST /test/fixture/reset` rewinds the ledger with the rest of the
   fixture image.
+
+### UID-space reset
+
+A server that rebuilds its index keeps the mailbox (same name, same
+id) but hands it a new UIDVALIDITY and renumbers its messages from 1.
+The change script's `mailbox_reset_uids` op stages exactly that (see
+`reference/fixture-format.md`); it is the ledger's third mover besides
+create and destroy / rename.
+
+- The new UIDVALIDITY is one more than the higher of the mailbox's own
+  and the highest ever held at its current path, so it is strictly
+  greater than any value a client could have cached for that name.
+- The live messages keep their order and take UIDs 1..n; the retired
+  slots are dropped, so UIDNEXT becomes n + 1. Dropping them is sound
+  only because the UIDVALIDITY moved: a QRESYNC SELECT naming the old
+  value is ignored (RFC 7162 3.2.5.1), so no VANISHED is ever computed
+  across the reset.
+- Per-message MODSEQ is untouched; a client discards its cached
+  HIGHESTMODSEQ on a UIDVALIDITY change anyway.
+- The reset commits with its step, inside `record_transition`. A step
+  that fails after queuing one leaves the ledger and UID history as
+  they were.
+- The mailbox lands in `mailbox_updated`, so the owner's state token
+  advances and push / IDLE wake.
+
+A session whose selected mailbox stops being the incarnation its
+SELECT announced - the UIDVALIDITY moved by this reset or by a
+`POST /test/fixture/reset` rewind, or the mailbox was deleted - holds
+UIDs that no longer mean
+what they did, which RFC 3501 2.3.1.1 forbids within a session. The
+mock ends it with `* BYE selected mailbox UIDVALIDITY changed` and
+closes the connection (RFC 2683 3.4.3), the way real servers handle
+it. The check runs before every command (NOOP included) and again
+under the fixture guard each UID-resolving command (`UID FETCH` /
+`SEARCH` / `STORE` / `COPY` / `MOVE` / `EXPUNGE`) resolves its UIDs
+with, so a reset landing mid-command cannot be served against
+renumbered UIDs. `STATUS` and `SELECT` likewise read every value they
+report under one guard. An idling session is closed on the wake the
+reset's step sends.
+
+The check compares the selected mailbox's liveness and UIDVALIDITY,
+nothing else. A `POST /test/fixture/reset` that rewinds a mailbox to
+the SAME UIDVALIDITY it was selected under (the common case: never
+reset, still 1) is not detected, and the session goes on reading the
+rewound baseline, where a UID it saw expunged can reappear. That
+endpoint also sends no IDLE wake. A harness that resets the fixture
+should reconnect its IMAP sessions.
 
 ## CONDSTORE enablement
 

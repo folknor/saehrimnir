@@ -1170,6 +1170,9 @@ impl StepTouches {
                 ChangeOp::MailboxCreate(_)
                 | ChangeOp::MailboxUpdate { .. }
                 | ChangeOp::MailboxDestroy { .. } => t.mailboxes = true,
+                // Validated during apply, committed by
+                // `record_transition`: nothing to snapshot.
+                ChangeOp::MailboxResetUids { .. } => {}
                 ChangeOp::EventCreate(_)
                 | ChangeOp::EventUpdate { .. }
                 | ChangeOp::EventDestroy { .. } => t.events = true,
@@ -1502,6 +1505,33 @@ fn apply_change_step(
                 }
                 fix.mailboxes[idx] = clone;
                 diff.mailbox_updated.push(id.clone());
+            }
+            ChangeOp::MailboxResetUids { id } => {
+                if !fix.mailboxes.iter().any(|m| &m.id == id) {
+                    return Err(step_apply_error(
+                        &step.id,
+                        i,
+                        "notFound",
+                        &format!("mailbox_reset_uids {id:?}: no such mailbox"),
+                    ));
+                }
+                if diff.mailbox_uids_reset.contains(id) {
+                    return Err(step_apply_error(
+                        &step.id,
+                        i,
+                        "invalidArguments",
+                        &format!("mailbox_reset_uids {id:?}: reset twice in one step"),
+                    ));
+                }
+                if !fix.uidvalidity_has_headroom() {
+                    return Err(step_apply_error(
+                        &step.id,
+                        i,
+                        "invalidArguments",
+                        &format!("mailbox_reset_uids {id:?}: UIDVALIDITY is exhausted"),
+                    ));
+                }
+                diff.reset_mailbox_uids(id);
             }
             ChangeOp::MailboxDestroy { id } => {
                 let still_referenced = fix
