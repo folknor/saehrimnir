@@ -23,8 +23,12 @@ is unchanged (`{seed}.{N}`, per-account `N`). Ordered change steps
 capture the account of each raw create and update entry as it happens.
 Destroys capture their account directly, or alongside the parent for
 events and contacts. This keeps raw entries for successive lifetimes
-of one id in their respective accounts. Lifecycle walks still use
-the derived placement at the two ends of the window.
+of one id in their respective accounts. Net lifecycle walks use the
+derived placement at the two ends of the window. Gmail history instead
+keeps individual adds and deletes. It derives them from that placement
+and ordered retirement observations, and stores each added message's
+body and labels in the owning account's transition. Label diffs compare
+observations of a single surviving lifetime.
 
 The text below is the original design + assessment, retained for
 rationale.

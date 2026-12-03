@@ -1466,6 +1466,24 @@ fn multi_account_router() -> axum::Router {
 }
 
 #[tokio::test]
+async fn multi_account_propfind_secondary_principal_returns_its_displayname() {
+    let (status, body) = send_with(
+        multi_account_router(),
+        "PROPFIND",
+        "/principals/account-secondary/",
+        Some("0"),
+        r#"<D:propfind xmlns:D="DAV:"><D:prop><D:displayname/></D:prop></D:propfind>"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(
+        body.contains("<D:displayname>secondary@example.com</D:displayname>"),
+        "{body}"
+    );
+    assert!(!body.contains("primary@example.com"), "{body}");
+}
+
+#[tokio::test]
 async fn multi_account_secondary_principal_lists_only_secondary_calendars() {
     // The fixture declares `cal-primary` (account-primary) and
     // `cal-secondary` (account-secondary). Pre-fix, every principal

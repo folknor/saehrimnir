@@ -70,7 +70,6 @@ foreign mailbox's owner email resolves; served by
 | `Email/set` create keeps only the plain-text body | `sync/pim/body.rs` sends `bodyStructure` + `bodyValues` on every create, with HTML parts and uploaded attachments on a rich send | found while landing strict `Email/set` create (2026-12-02): `bodyStructure` / `htmlBody` / `attachments` are accepted (refusing them would fail every bifrost create) but only the first text value is stored, so an HTML or attachment send succeeds while losing content. Needs a body-part model on create (HTML part, attachment blobs from `Blob/upload`) | M |
 | No server-generated `Message-ID` on create | bifrost's create builder sets no `messageId` | found while landing strict `Email/set` create (2026-12-02): a create without `messageId` stores and renders none, where RFC 8621 §4.6 has the server generate one. A deterministic `<id@host>` from the minted email id would do | S |
 | `from` holds one address | - | found while landing strict `Email/set` create (2026-12-02): `Email.from` is a single `Address`, so a create with two From mailboxes is refused and a raw / imported message with several serves only the first on `from` (the header block keeps them all, and the submission From check reads the block). Widening it touches every protocol's projection | M |
-| `EmailSubmission/set` drops malformed `onSuccessDestroyEmail` | found while rejecting malformed `/set` `destroy` values (2026-12-03) | non-string members are silently dropped and a non-array value is treated as omitted, where the `/set` `destroy` parsers now refuse both with `invalidArguments` before any write | S |
 | Gmail `historyId` moves on non-mailbox changes | found while landing JMAP Identity (2026-12-02) | the per-account change log is also Gmail's history counter, so a Graph category write or a sending-identity change (JMAP `Identity/set`, Gmail `sendAs` PATCH) emits an empty `history.list` record. Real Gmail history covers mailbox changes only. bifrost tolerates empty records; a fix decouples Gmail history from non-mail transitions | M |
 | `Email/queryChanges` | `sync/changes.rs:298-308`, only for `CursorScope::Query` which JMAP inventory never registers | MISSING (catchall) - not driven in v0 | - |
 
@@ -275,18 +274,12 @@ connections and never calls otherContacts); Calendar `syncToken`
 Note: gcal list should tolerate (ignore) bifrost's `singleEvents` /
 `orderBy` params.
 
-**OPEN: Gmail `messagesAdded` hydrates by id alone.** The history wire
-serializer looks each added message up by its id at render time, so
-when one step reissues an id (create in account A, destroy, create in
-account B), the earlier lifetime's history entry renders the final
-lifetime's body, from another account. Found while routing raw change
-entries per lifetime (2026-12-03).
-
-**OPEN: Gmail derived label comparison spans id lifetimes.** The
-`email_label_changes` diff compares an email's labels at the previous
-transition with now by id, so a reissued id can compare labels across
-two lifetimes (possibly two accounts) of the same id. Found alongside
-the entry above.
+**OPEN: historical Gmail label wrappers resolve `threadId` from the
+live id.** A `labelsAdded` / `labelsRemoved` history record looks its
+`threadId` up from the current email at render time, so a label event
+recorded before a later reissue of the id can name the replacement's
+thread. Found while snapshotting `messagesAdded` per lifetime
+(2026-12-03).
 
 ---
 
@@ -315,13 +308,6 @@ PROPPATCH (never sent), ACLs, MKCALENDAR (we implement it; bifrost
 never sends it), If-Match/If-None-Match on PUT/DELETE (fully covered),
 OPTIONS (bifrost never sends), calendar-color namespace (bifrost parses
 namespace-agnostically).
-
-**OPEN: secondary principals report the primary display name.** CalDAV
-principal discovery answers `displayname` with the primary account's
-name even when the principal URL names a secondary account, so a
-multi-account discovery response identifies the wrong user by name.
-CardDAV had the same bug and now uses the URL principal's account.
-Found while fixing the CardDAV twin (2026-12-03).
 
 ---
 

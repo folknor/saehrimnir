@@ -224,24 +224,29 @@ reported space as `counter + 1`, so a freshly-loaded fixture reports
 walks the requesting account's change log and projects one history
 record per transition newer than `startHistoryId`:
 
-- `email_created` -> `messagesAdded` (full `message` body, so
+- A newly observed lifetime -> `messagesAdded` (full `message` body, so
   bifrost's `changes_from_history` reads `labelIds` and emits a
   `ScopeChange::Added` per label).
-- `email_destroyed` -> `messagesDeleted` (keyed on `message.id`;
+- A retired lifetime -> `messagesDeleted` (keyed on `message.id`;
   the email is gone so `threadId` echoes the id as a placeholder -
   bifrost ignores it on a tombstone).
 - a label-set delta on an updated email -> `labelsAdded` /
   `labelsRemoved` with the precise `labelIds` that moved (bifrost
   applies each as a `ScopeChange::Added` / `Removed`).
 
-Each raw add or delete from a change step is logged under the account
-that owned the message when the operation ran, even when the step
-reuses the id in another account.
+Each add or delete from a change step is logged under the account
+that owned that lifetime, even when the step reuses the id in another
+account. An add carries the body and labels observed at the transition
+boundary. If the lifetime also ended inside the step, the snapshot
+comes from its retirement. Polling history later returns that snapshot
+with the add record's historyId.
 
 The label delta (the change log's `email_label_changes`) is derived
 by `record_transition`, not supplied by the writer: it compares each
-email's label set at the previous transition (`Observed::emails`) with
-its label set now. So every writer reports its label movement - the
+surviving email's label set at the previous transition
+(`Observed::emails`) with its label set now. A replacement with the same
+id starts a new lifetime even if it preserves the account and thread.
+Every writer reports label movement - the
 change-script step applier (a change that arrives from the server),
 the served Gmail verbs (`modify_one`, a change the consumer made
 itself), and JMAP / IMAP / Graph writes alike (a Graph send reports

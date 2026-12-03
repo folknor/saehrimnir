@@ -307,13 +307,19 @@ async fn email_submission_rejected_on_success_update_surfaces_in_implicit_email_
                     "onSuccessUpdateEmail": {
                         "#submit0": { "mailboxIds/mbx-drafts": null }
                     }
-                }, "c0"]
+                }, "c0"],
+                ["EmailSubmission/set", {
+                    "accountId": "account-1",
+                    "create": { "submit1": { "emailId": "draft-001" } },
+                    "onSuccessUpdateEmail": { "#submit1": 7 },
+                    "onSuccessDestroyEmail": null
+                }, "c1"]
             ]
         }),
     )
     .await;
     let mr = v["methodResponses"].as_array().unwrap();
-    assert_eq!(mr.len(), 2, "{mr:?}");
+    assert_eq!(mr.len(), 4, "{mr:?}");
 
     assert_eq!(mr[0][0], "EmailSubmission/set");
     assert_eq!(
@@ -329,6 +335,12 @@ async fn email_submission_rejected_on_success_update_surfaces_in_implicit_email_
     assert_eq!(err["type"], "invalidProperties");
     assert_eq!(err["properties"], json!(["mailboxIds"]));
 
+    assert_eq!(mr[2][0], "EmailSubmission/set");
+    assert_eq!(mr[2][1]["created"]["submit1"]["id"], "submission-draft-001");
+    assert_eq!(mr[3][0], "Email/set");
+    assert_eq!(mr[3][2], "c1");
+    assert_eq!(mr[3][1]["notUpdated"]["draft-001"]["type"], "invalidPatch");
+
     // The refused patch applied nothing.
     let got = post_jmap(
         app,
@@ -342,6 +354,53 @@ async fn email_submission_rejected_on_success_update_surfaces_in_implicit_email_
         got["methodResponses"][0][1]["list"][0]["mailboxIds"],
         json!({ "mbx-drafts": true })
     );
+}
+
+#[tokio::test]
+async fn email_submission_rejects_malformed_on_success_arguments_before_writes() {
+    let app = send_router();
+    let get_args = json!({ "accountId": "account-1", "ids": ["draft-001"] });
+    let before = jmap_call_on(&app, "Email/get", get_args.clone(), "get").await;
+    for (update, destroy, argument) in [
+        (
+            json!({ "#submit0": { "mailboxIds": { "mbx-sent": true } } }),
+            json!("#submit0"),
+            "onSuccessDestroyEmail",
+        ),
+        (Value::Null, json!(["#submit0", 7]), "onSuccessDestroyEmail"),
+        (json!([]), json!(["#submit0"]), "onSuccessUpdateEmail"),
+    ] {
+        let v = post_jmap(
+            app.clone(),
+            json!({
+                "using": [
+                    "urn:ietf:params:jmap:core",
+                    "urn:ietf:params:jmap:mail",
+                    "urn:ietf:params:jmap:submission"
+                ],
+                "methodCalls": [
+                    ["EmailSubmission/set", {
+                        "accountId": "account-1",
+                        "create": { "submit0": { "emailId": "draft-001" } },
+                        "onSuccessUpdateEmail": update,
+                        "onSuccessDestroyEmail": destroy
+                    }, "submit"]
+                ]
+            }),
+        )
+        .await;
+        let replies = v["methodResponses"].as_array().unwrap();
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        let reply = &replies[0];
+        assert_eq!(reply[0], "error", "{reply}");
+        assert_eq!(reply[1]["type"], "invalidArguments", "{reply}");
+        assert!(reply[1]["description"].as_str().unwrap().contains(argument));
+        assert_eq!(reply[2], "submit");
+        assert_eq!(
+            jmap_call_on(&app, "Email/get", get_args.clone(), "get").await,
+            before
+        );
+    }
 }
 
 /// No `onSuccess*` argument means no implicit call, so no extra

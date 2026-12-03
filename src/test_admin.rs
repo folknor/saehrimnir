@@ -1613,7 +1613,8 @@ fn apply_change_step(
                 };
                 let mailboxes = fix.emails[idx].mailbox_ids.clone();
                 let account_id = fix.emails[idx].account_id.clone();
-                fix.emails.remove(idx);
+                let retired = fix.emails.remove(idx);
+                fix.observe_email_retirement(retired, diff);
                 for mb in &mailboxes {
                     fix.retire_uid(mb, id);
                 }

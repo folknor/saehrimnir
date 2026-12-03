@@ -2280,8 +2280,12 @@ fn build_email_from_create(
 
 /// Parse the nullable destroy list before any writes in a set call.
 pub(crate) fn destroy_ids(args: &Value) -> Result<Vec<String>, Value> {
+    parse_destroy_ids(args, "destroy")
+}
+
+fn parse_destroy_ids(args: &Value, argument: &str) -> Result<Vec<String>, Value> {
     // An invalid array member has no Id to key a notDestroyed error by.
-    args.get("destroy")
+    args.get(argument)
         .filter(|value| !value.is_null())
         .map(|value| serde_json::from_value(value.clone()))
         .transpose()
@@ -2289,7 +2293,7 @@ pub(crate) fn destroy_ids(args: &Value) -> Result<Vec<String>, Value> {
         .map_err(|_| {
             json!({
                 "type": "invalidArguments",
-                "description": "destroy must be an array of ids or null",
+                "description": format!("{argument} must be an array of ids or null"),
             })
         })
 }
@@ -2964,20 +2968,17 @@ fn email_submission_set(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let on_success_update = args
-        .get("onSuccessUpdateEmail")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let on_success_destroy: Vec<String> = args
-        .get("onSuccessDestroyEmail")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let on_success_update = match args.get("onSuccessUpdateEmail") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(patches)) => patches.clone(),
+        Some(_) => {
+            return Err(json!({
+                "type": "invalidArguments",
+                "description": "onSuccessUpdateEmail must be an object or null",
+            }));
+        }
+    };
+    let on_success_destroy = parse_destroy_ids(args, "onSuccessDestroyEmail")?;
 
     let mut created_out = Map::new();
     let mut not_created = Map::new();
@@ -3110,7 +3111,8 @@ fn email_submission_set(
             } else if on_success_destroy.contains(&key) {
                 let mailboxes = fix.emails[idx].mailbox_ids.clone();
                 let owner = fix.emails[idx].account_id.clone();
-                fix.emails.remove(idx);
+                let retired = fix.emails.remove(idx);
+                fix.observe_email_retirement(retired, &mut diff);
                 for mb in &mailboxes {
                     fix.retire_uid(mb, &email_id);
                 }

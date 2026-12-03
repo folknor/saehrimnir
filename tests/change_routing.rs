@@ -9,7 +9,8 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use saehrimnir::{
-    fixture::{self, ChangeOp, ChangeStep, Email, GmailHistory},
+    fixture::{self, Body as EmailBody, ChangeOp, ChangeStep, Email},
+    gmail,
     push::GraphSubscription,
     routes, shared,
 };
@@ -99,14 +100,32 @@ async fn graph_push_classifies_message_presence_per_account() {
     }
 }
 
+async fn gmail_history(router: &Router, token: &str) -> Value {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get("/gmail/v1/users/me/history?startHistoryId=1")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
 #[tokio::test]
-async fn raw_history_adds_follow_the_account_of_each_lifetime() {
+async fn history_adds_project_each_lifetimes_own_body_and_account() {
     let mut fixture = fixture::load(Path::new("fixtures/shared-rights.toml")).unwrap();
     let mut alice = fixture.emails_for("account-alice").next().unwrap().clone();
     let mut bob = fixture.emails_for("account-bob").next().unwrap().clone();
     let id = "reused";
     alice.id = id.into();
+    alice.body = EmailBody::Text("Alice lifetime".into());
     bob.id = id.into();
+    bob.body = EmailBody::Text("Bob lifetime".into());
     fixture.change_script = vec![ChangeStep {
         id: "reissue".into(),
         ops: vec![
@@ -116,17 +135,129 @@ async fn raw_history_adds_follow_the_account_of_each_lifetime() {
         ],
     }];
     let handle = shared::handle(fixture);
-    step(&routes::router(routes::AppState::for_test(std::sync::Arc::clone(&handle)))).await;
+    let mail = gmail::AppState::for_test(std::sync::Arc::clone(&handle));
+    let tokens = mail.shared.token_store.clone();
+    let mail = gmail::router(mail);
+    step(&routes::router(routes::AppState::for_test(handle))).await;
 
-    let fixture = handle.read().unwrap();
-    for (account, deleted) in [("account-alice", vec![id]), ("account-bob", vec![])] {
-        let GmailHistory::Delta { records, .. } = fixture.gmail_history_since(account, 1) else {
-            panic!("missing history for {account}");
-        };
-        assert_eq!(records.len(), 1, "{account}");
-        assert_eq!(records[0].messages_added, [id], "{account}");
-        assert_eq!(records[0].messages_deleted, deleted, "{account}");
+    for (account, snippet) in [
+        ("account-alice", "Alice lifetime"),
+        ("account-bob", "Bob lifetime"),
+    ] {
+        let token = tokens.mint("authorization_code", account, 0);
+        let history = gmail_history(&mail, &token).await;
+        let record = &history["history"][0];
+        let adds = record["messagesAdded"].as_array().unwrap();
+        assert_eq!(adds.len(), 1, "{account}");
+        assert_eq!(adds[0]["message"]["id"], id, "{account}");
+        assert_eq!(adds[0]["message"]["snippet"], snippet, "{account}");
+        if account == "account-alice" {
+            assert_eq!(record["messagesDeleted"][0]["message"]["id"], id);
+        } else {
+            assert!(record.get("messagesDeleted").is_none());
+        }
     }
+}
+
+#[tokio::test]
+async fn gmail_history_preserves_adds_after_later_replacement() {
+    let mut fixture = fixture::load(Path::new("fixtures/shared-rights.toml")).unwrap();
+    let mut alice = fixture.emails_for("account-alice").next().unwrap().clone();
+    let id = "reused";
+    alice.id = id.into();
+    alice.body = EmailBody::Text("Original lifetime".into());
+    let mut replacement = alice.clone();
+    replacement.body = EmailBody::Text("Replacement lifetime".into());
+    fixture.change_script = vec![
+        ChangeStep {
+            id: "first".into(),
+            ops: vec![ChangeOp::EmailCreate(Box::new(alice))],
+        },
+        ChangeStep {
+            id: "retire".into(),
+            ops: vec![ChangeOp::EmailDestroy { id: id.into() }],
+        },
+        ChangeStep {
+            id: "replace".into(),
+            ops: vec![ChangeOp::EmailCreate(Box::new(replacement))],
+        },
+    ];
+    let handle = shared::handle(fixture);
+    let mail = gmail::AppState::for_test(std::sync::Arc::clone(&handle));
+    let token = mail
+        .shared
+        .token_store
+        .mint("authorization_code", "account-alice", 0);
+    let admin = routes::router(routes::AppState::for_test(handle));
+    for id in ["first", "retire", "replace"] {
+        post(
+            &admin,
+            "/test/fixture/step",
+            "application/json",
+            json!({"expect": id}).to_string(),
+            StatusCode::OK,
+        )
+        .await;
+    }
+
+    let history = gmail_history(&gmail::router(mail), &token).await;
+    let records = history["history"].as_array().unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(
+        records[0]["messagesAdded"][0]["message"]["snippet"],
+        "Original lifetime"
+    );
+    assert_eq!(records[1]["messagesDeleted"][0]["message"]["id"], id);
+    assert_eq!(
+        records[2]["messagesAdded"][0]["message"]["snippet"],
+        "Replacement lifetime"
+    );
+}
+
+#[tokio::test]
+async fn gmail_labels_compare_only_within_the_same_lifetime() {
+    let mut fixture = fixture::load(Path::new("fixtures/shared-rights.toml")).unwrap();
+    let mut replacement = fixture.emails_for("account-alice").next().unwrap().clone();
+    let id = replacement.id.clone();
+    replacement.keywords.retain(|keyword| keyword != "$flagged");
+    replacement.keywords.push("$flagged".into());
+    // Ensure the two label sets differ even if the fixture starts starred.
+    fixture
+        .emails
+        .iter_mut()
+        .find(|email| email.id == id)
+        .unwrap()
+        .keywords
+        .retain(|keyword| keyword != "$flagged");
+    fixture.observe_all();
+    fixture.change_script = vec![ChangeStep {
+        id: "reissue".into(),
+        ops: vec![
+            ChangeOp::EmailDestroy { id: id.clone() },
+            ChangeOp::EmailCreate(Box::new(replacement)),
+        ],
+    }];
+    let handle = shared::handle(fixture);
+    let mail = gmail::AppState::for_test(std::sync::Arc::clone(&handle));
+    let token = mail
+        .shared
+        .token_store
+        .mint("authorization_code", "account-alice", 0);
+    step(&routes::router(routes::AppState::for_test(handle))).await;
+
+    let history = gmail_history(&gmail::router(mail), &token).await;
+    let record = &history["history"][0];
+    assert!(record.get("labelsAdded").is_none());
+    assert!(record.get("labelsRemoved").is_none());
+    assert_eq!(record["messagesDeleted"][0]["message"]["id"], id);
+    let message = &record["messagesAdded"][0]["message"];
+    assert_eq!(message["id"], id);
+    assert!(
+        message["labelIds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("STARRED"))
+    );
 }
 
 #[tokio::test]

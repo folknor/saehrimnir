@@ -441,9 +441,12 @@ fn propfind_principal(fixture: &crate::fixture::Fixture, user: &str, body: &str)
         ));
     }
     if requested.contains("displayname") {
+        let account = fixture
+            .account(user)
+            .expect("principal account validated by parse_path");
         props.push_str(&format!(
             "<D:displayname>{}</D:displayname>",
-            xml::escape(&fixture.primary_account().name),
+            xml::escape(&account.name),
         ));
     }
     // RFC 6638 scheduling discovery gates the client RSVP capability.

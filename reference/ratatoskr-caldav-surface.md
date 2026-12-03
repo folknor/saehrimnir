@@ -61,6 +61,8 @@ declared.)
    ```
 
    Returns `<C:calendar-home-set><href>/calendars/{user}/</href></C:calendar-home-set>`.
+   When requested, `DAV:displayname` returns the fixture account name
+   for the `{user}` in the principal URL.
 
 3. PROPFIND on `/calendars/{user}/` with Depth=1 listing
    `resourcetype`, `displayname`, `CS:getctag`,

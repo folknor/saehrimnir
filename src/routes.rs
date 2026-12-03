@@ -509,11 +509,7 @@ async fn limit_concurrency(
         let status = StatusCode::TOO_MANY_REQUESTS;
         return problem_response(
             status,
-            &jmap_limits::limit_problem(
-                limit,
-                status.as_u16(),
-                "Too many concurrent requests",
-            ),
+            &jmap_limits::limit_problem(limit, status.as_u16(), "Too many concurrent requests"),
         );
     };
     next.run(request).await

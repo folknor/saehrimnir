@@ -457,10 +457,13 @@ pub struct Transition {
     /// the precise delta (bifrost applies each label add / remove as a
     /// `ScopeChange`). Derived by `record_transition` from each email's
     /// label set at the previous transition ([`Observed::emails`]) and
-    /// now, so every protocol's write reports its label movement and a
-    /// multi-op step reports the net change. See
+    /// now for the same lifetime, so a multi-op step reports its net
+    /// label change. See
     /// `reference/ratatoskr-gmail-surface.md`.
     pub email_label_changes: Vec<EmailLabelChange>,
+    /// Message lifetimes that began or ended in this transition.
+    pub gmail_added: Vec<GmailMessageSnapshot>,
+    pub gmail_deleted: Vec<String>,
     /// JMAP visibility of every email this transition touched (see
     /// [`JmapVisibility`]). Filled by `record_transition`, never by a
     /// producer.
@@ -658,6 +661,13 @@ pub struct EmailLabelChange {
     pub removed: Vec<String>,
 }
 
+/// A message and its Gmail labels as observed during its own lifetime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GmailMessageSnapshot {
+    pub email: std::sync::Arc<Email>,
+    pub labels: Vec<String>,
+}
+
 /// The fixture keyword spelling IMAP `\Deleted`. RFC 8621 section 4.1.1:
 /// a message carrying it MUST NOT be visible over JMAP.
 pub const IMAP_DELETED_KEYWORD: &str = "$deleted";
@@ -754,6 +764,12 @@ pub struct MutationDiff {
     /// leaves it empty (see [`Transition::email_label_changes`]).
     /// Routed per-account by email id in `split_diff_by_account`.
     pub email_label_changes: Vec<EmailLabelChange>,
+    /// Ordered observations of emails retired inside a mutation, captured
+    /// before their mailbox roles can change. Discarded if the mutation fails.
+    pub gmail_retired: Vec<GmailMessageSnapshot>,
+    /// Derived by record_transition from presence and retirement observations.
+    pub gmail_added: Vec<GmailMessageSnapshot>,
+    pub gmail_deleted: Vec<(String, String)>,
     /// Filled by `record_transition` from the touched email ids; a
     /// producer leaves it empty. Not counted by `is_empty`.
     pub email_jmap: Vec<JmapVisibility>,
@@ -1761,8 +1777,9 @@ impl Fixture {
                 for mb in &email.mailbox_ids {
                     self.retire_uid(mb, &email.id);
                 }
-                diff.email_destroyed.push(email.id);
-                diff.email_destroyed_accounts.push(email.account_id);
+                diff.email_destroyed.push(email.id.clone());
+                diff.email_destroyed_accounts.push(email.account_id.clone());
+                self.observe_email_retirement(email, diff);
             } else {
                 self.emails[idx].mailbox_ids.retain(|m| m != mailbox_id);
                 self.retire_uid(mailbox_id, &eid);
@@ -1875,6 +1892,8 @@ impl Fixture {
         debug_assert!(
             diff.email_jmap.is_empty()
                 && diff.email_label_changes.is_empty()
+                && diff.gmail_added.is_empty()
+                && diff.gmail_deleted.is_empty()
                 && diff.mailbox_counts_moved.is_empty()
                 && diff.presence.is_empty(),
             "derived diff fields are filled by record_transition, not by a producer"
@@ -1883,6 +1902,7 @@ impl Fixture {
         diff.email_jmap = email_jmap;
         diff.email_label_changes = label_changes;
         diff.presence = self.observe_presence(&diff);
+        self.observe_gmail_lifetimes(&mut diff);
         // Route raw entries by owning account and project each derived
         // presence into the accounts at its two ends.
         let touches_mail = !(diff.email_created.is_empty()
@@ -1951,7 +1971,7 @@ impl Fixture {
     ///
     /// Returns each touched email's JMAP visibility before and after
     /// ([`JmapVisibility`]), and the Gmail label delta of every email
-    /// that existed on both sides and whose label set moved. Only a
+    /// whose lifetime spans both sides and whose label set moved. Only a
     /// touched email can change visibility (a function of its own
     /// keywords and existence), so the ledger stays exact for the rest.
     /// Labels also depend on mailbox roles, so the members of every
@@ -1972,6 +1992,11 @@ impl Fixture {
             .collect();
         let live: HashMap<&str, &Email> = self.emails.iter().map(|e| (e.id.as_str(), e)).collect();
         let roles = self.mailbox_roles();
+        let retired: std::collections::HashSet<&str> = diff
+            .gmail_retired
+            .iter()
+            .map(|snapshot| snapshot.email.id.as_str())
+            .collect();
         let mut seen_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut visibility = Vec::new();
         let mut labels = Vec::new();
@@ -1987,11 +2012,10 @@ impl Fixture {
             }
             let now = live.get(id.as_str()).copied();
             let before = self.observed.emails.get(id.as_str());
-            // An id destroyed and created again (reissued) in this diff
-            // may land in another account or thread. Its two ends then
-            // belong to different change logs / threads, so it reports
-            // as the old message leaving and a new one arriving, with no
-            // label delta between two different messages.
+            // An id with different account or thread placement at its
+            // two ends reports the old message leaving and the new one
+            // arriving. A retirement also breaks Gmail label continuity
+            // when the replacement keeps the same placement.
             if let (Some(e), Some(seen)) = (now, before)
                 && (e.account_id != seen.account_id || e.thread_id != seen.thread_id)
             {
@@ -2029,7 +2053,8 @@ impl Fixture {
                 after: now.is_some_and(Email::jmap_visible),
             });
             let seen = now.map(|e| EmailSeen::of(e, &roles));
-            if let (Some(b), Some(a)) = (before, &seen)
+            if !retired.contains(id.as_str())
+                && let (Some(b), Some(a)) = (before, &seen)
                 && let Some(c) = gmail_label_change(id, &b.labels, &a.labels)
             {
                 labels.push(c);
@@ -2066,6 +2091,63 @@ impl Fixture {
             }
         }
         (visibility, labels)
+    }
+
+    /// Capture the actual retired email at an ordered mutation boundary.
+    /// The observation travels with the transaction and is only committed
+    /// once the entire mutation succeeds.
+    pub fn observe_email_retirement(&self, email: Email, diff: &mut MutationDiff) {
+        let labels = self.gmail_label_ids(&email);
+        diff.gmail_retired.push(GmailMessageSnapshot {
+            email: std::sync::Arc::new(email),
+            labels,
+        });
+    }
+
+    fn observe_gmail_lifetimes(&self, diff: &mut MutationDiff) {
+        let presence: BTreeMap<_, _> = diff
+            .presence
+            .iter()
+            .filter(|p| p.kind == RecordKind::Email)
+            .map(|p| (p.id.as_str(), p))
+            .collect();
+        let mut retired = std::collections::HashSet::new();
+        for snapshot in std::mem::take(&mut diff.gmail_retired) {
+            let id = snapshot.email.id.as_str();
+            let first_retirement = retired.insert(snapshot.email.id.clone());
+            // Only the first retirement can end the lifetime observed
+            // before the transition. Any other retired email was also
+            // created inside this transition.
+            diff.gmail_deleted
+                .push((snapshot.email.id.clone(), snapshot.email.account_id.clone()));
+            if !first_retirement || presence.get(id).is_none_or(|p| p.before.is_none()) {
+                diff.gmail_added.push(snapshot);
+            }
+        }
+        for p in diff.presence.iter().filter(|p| p.kind == RecordKind::Email) {
+            let account_changed = p
+                .before
+                .as_ref()
+                .zip(p.after.as_ref())
+                .is_some_and(|(before, after)| before.account_id != after.account_id);
+            let was_retired = retired.contains(&p.id);
+            if !was_retired
+                && let Some(before) = &p.before
+                && (p.after.is_none() || account_changed)
+            {
+                diff.gmail_deleted
+                    .push((p.id.clone(), before.account_id.clone()));
+            }
+            if p.after.is_some()
+                && (p.before.is_none() || was_retired || account_changed)
+                && let Some(email) = self.emails.iter().find(|e| e.id == p.id)
+            {
+                diff.gmail_added.push(GmailMessageSnapshot {
+                    email: std::sync::Arc::new(email.clone()),
+                    labels: self.observed.emails[&p.id].labels.clone(),
+                });
+            }
+        }
     }
 
     /// Where the live record `(kind, id)` sits, or `None` when there is
@@ -2565,6 +2647,18 @@ impl Fixture {
                 .unwrap_or_else(|| resolve_email(&id));
             out.entry(a).or_default().email_updated.push(id);
         }
+        for snapshot in diff.gmail_added {
+            out.entry(snapshot.email.account_id.clone())
+                .or_default()
+                .gmail_added
+                .push(snapshot);
+        }
+        for (id, account) in diff.gmail_deleted {
+            out.entry(account.clone())
+                .or_default()
+                .gmail_deleted
+                .push((id, account));
+        }
         for change in diff.email_label_changes {
             let a = resolve_email(&change.id);
             out.entry(a).or_default().email_label_changes.push(change);
@@ -2991,8 +3085,8 @@ impl Fixture {
                 .collect();
             records.push(GmailHistoryRecord {
                 id: to_counter + 1,
-                messages_added: t.email_created.clone(),
-                messages_deleted: t.email_destroyed.clone(),
+                messages_added: t.gmail_added.clone(),
+                messages_deleted: t.gmail_deleted.clone(),
                 labels_added,
                 labels_removed,
             });
@@ -3070,13 +3164,13 @@ pub enum GmailHistory {
 }
 
 /// One Gmail `history.list` record, projected from a single change-log
-/// transition. `messages_added` / `messages_deleted` are email ids;
+/// transition. Adds carry snapshots and deletes carry email ids;
 /// `labels_added` / `labels_removed` pair an email id with the Gmail
 /// label ids that moved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GmailHistoryRecord {
     pub id: u64,
-    pub messages_added: Vec<String>,
+    pub messages_added: Vec<GmailMessageSnapshot>,
     pub messages_deleted: Vec<String>,
     pub labels_added: Vec<(String, Vec<String>)>,
     pub labels_removed: Vec<(String, Vec<String>)>,
@@ -3096,6 +3190,8 @@ fn transition_from_diff(from_state: String, to_state: String, diff: MutationDiff
         email_destroyed: diff.email_destroyed,
         email_destroyed_accounts: diff.email_destroyed_accounts,
         email_label_changes: diff.email_label_changes,
+        gmail_added: diff.gmail_added,
+        gmail_deleted: diff.gmail_deleted.into_iter().map(|(id, _)| id).collect(),
         email_jmap: diff.email_jmap,
         mailbox_created: diff.mailbox_created,
         mailbox_updated: diff.mailbox_updated,

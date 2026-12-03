@@ -728,8 +728,14 @@ The same refusal reaches `EmailSubmission/set`'s
 `onSuccessUpdateEmail`. Per RFC 8621 §7.5 that argument is an implicit
 `Email/set`, and the mock returns its response directly after the
 `EmailSubmission/set` response under the same callId whenever
-`onSuccessUpdateEmail` or `onSuccessDestroyEmail` is present. A
-rejected patch leaves the submission in `created` (it did succeed) and
+`onSuccessUpdateEmail` or `onSuccessDestroyEmail` is non-null.
+Omission and `null` are accepted for both. A non-null
+`onSuccessUpdateEmail` must be an object, and a non-null
+`onSuccessDestroyEmail` must be an array containing only strings.
+An invalid argument shape returns method-level `invalidArguments`
+before any mutation. A non-object patch inside a valid update map
+is reported as `invalidPatch` for the affected email. A rejected
+patch leaves the submission in `created` (it did succeed) and
 puts the email id in the implicit `Email/set`'s `notUpdated`; a
 destroyed email shows in its `destroyed`. The mock also logs the
 rejection, and any `onSuccess*` key naming no create in the call, to

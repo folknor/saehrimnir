@@ -748,7 +748,11 @@ async fn get_thread(
 }
 
 fn message_value(e: &Email, fixture: &Fixture) -> Value {
-    let label_ids = label_ids_for(e, fixture);
+    let labels = label_ids_for(e, fixture);
+    project_message(e, &labels, fixture.gmail_history_id(&e.account_id))
+}
+
+fn project_message(e: &Email, labels: &[String], history_id: u64) -> Value {
     let payload = build_payload(e);
     let body_size: u64 = match (e.raw_bytes.as_deref(), &e.body) {
         (Some(raw), _) => raw.len() as u64,
@@ -761,9 +765,9 @@ fn message_value(e: &Email, fixture: &Fixture) -> Value {
     json!({
         "id": e.id,
         "threadId": e.thread_id,
-        "labelIds": label_ids,
+        "labelIds": labels,
         "snippet": snippet,
-        "historyId": fixture.gmail_history_id(&e.account_id).to_string(),
+        "historyId": history_id.to_string(),
         "internalDate": e.received_at.as_millisecond().to_string(),
         "sizeEstimate": body_size,
         "payload": payload,
@@ -1107,8 +1111,9 @@ fn history_record_json(r: &crate::fixture::GmailHistoryRecord, fixture: &Fixture
         let arr: Vec<Value> = r
             .messages_added
             .iter()
-            .filter_map(|id| fixture.emails.iter().find(|e| &e.id == id))
-            .map(|e| json!({ "message": message_value(e, fixture) }))
+            .map(|snapshot| {
+                json!({ "message": project_message(&snapshot.email, &snapshot.labels, r.id) })
+            })
             .collect();
         obj.insert("messagesAdded".to_string(), Value::Array(arr));
     }
