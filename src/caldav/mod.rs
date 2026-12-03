@@ -1233,6 +1233,7 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
         written_start: parsed.written_start,
         reminders: parsed.reminders,
         raw_ical: None,
+        overrides: Default::default(),
     };
     // RFC 4791 5.3.4: a strong ETag in the PUT response promises that a
     // GET serves the octets just written. The mock stores the parsed

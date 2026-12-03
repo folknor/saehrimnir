@@ -19,10 +19,12 @@
 //! emits a rule only where it can say the same series.
 
 mod expand;
+mod overrides;
 pub use expand::{
-    Occurrence, Occurrences, Series, Stamp, any_occurrence, framed, instance_id,
+    NO_OVERRIDES, Occurrence, Occurrences, Series, Stamp, any_occurrence, framed, instance_id,
     is_reserved_instance_id, overlaps, overlaps_caldav, rule_generates_start, split_instance_id,
 };
+pub use overrides::{EventOverride, OverrideEnd};
 
 use jiff::Timestamp;
 
@@ -1265,6 +1267,7 @@ mod tests {
             exdates: &[],
             duration: None,
             written: None,
+            overrides: &NO_OVERRIDES,
         };
         any_occurrence(&series, &jiff::tz::TimeZone::UTC, rs, re, overlaps)
     }
@@ -1402,6 +1405,7 @@ mod tests {
             exdates: &[],
             duration: None,
             written: None,
+            overrides: &NO_OVERRIDES,
         }
     }
 
@@ -1522,6 +1526,7 @@ mod tests {
             exdates: &[],
             duration: None,
             written: None,
+            overrides: &NO_OVERRIDES,
         };
         assert_eq!(
             starts(&utc("FREQ=MONTHLY;COUNT=3"), 5),
@@ -1576,6 +1581,7 @@ mod tests {
             exdates: &[],
             duration: None,
             written: None,
+            overrides: &NO_OVERRIDES,
         };
         // Week 1 of 2025 is 2024-12-30 .. 2025-01-05; in calendar 2024 its
         // last day there is the 31st, in 2025 the 5th; week 1 of 2026
@@ -1617,6 +1623,7 @@ mod tests {
             exdates: &[],
             duration: None,
             written: None,
+            overrides: &NO_OVERRIDES,
         };
         assert_eq!(starts(&s, 5), vec![at(2026, 1, 5, 9, 0)]);
         assert!(!matches(

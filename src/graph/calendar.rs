@@ -308,9 +308,44 @@ async fn rsvp_impl(
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
     let idx = match resolve_write_target(&fix, account_id, calendar, event) {
         Ok(Target::Stored(i)) => i,
-        // Answering one occurrence makes an exception event on Graph,
-        // which the model does not keep.
-        Ok(Target::Instance { .. }) => return occurrence_write_refused(),
+        // Answering one occurrence sets the caller's status on that slot
+        // only (an exception on Graph). An address absent from the
+        // occurrence's effective attendee list answers nothing, as for a
+        // stored event.
+        Ok(Target::Instance { master, occ }) => {
+            let e = &fix.events[master];
+            let me = self_email.to_ascii_lowercase();
+            let stamp = occ.stamp(e.is_all_day);
+            let listed = e
+                .materialize(&occ)
+                .attendees
+                .iter()
+                .any(|a| a.email().eq_ignore_ascii_case(&me));
+            // The answer is recorded on the slot even when it equals the
+            // inherited one, so a later master answer cannot override it.
+            let assigned = e
+                .overrides
+                .get(&stamp)
+                .and_then(|ov| ov.statuses.get(&me))
+                .copied();
+            if listed && assigned != Some(target) {
+                let mut next = e.clone();
+                next.overrides
+                    .entry(stamp)
+                    .or_default()
+                    .statuses
+                    .insert(me, target);
+                let id = next.id.clone();
+                let _ = fix.mutate(|f| {
+                    f.events[master] = next;
+                    MutationDiff {
+                        event_updated: vec![id.clone()],
+                        ..Default::default()
+                    }
+                });
+            }
+            return StatusCode::ACCEPTED.into_response();
+        }
         Err(resp) => return resp,
     };
     // Set the authenticated user's own attendee status. Real Graph
@@ -1303,14 +1338,115 @@ fn resolve_write_target(
     Ok(target)
 }
 
-/// A write aimed at one occurrence: the model keeps no exception events,
-/// so it is refused rather than applied to the whole series.
-fn occurrence_write_refused() -> Response {
-    error(
-        StatusCode::BAD_REQUEST,
-        "ErrorInvalidRequest",
-        "changing a single occurrence of a series is not supported by this server",
-    )
+/// PATCH of one occurrence (`occ`, of the series at `idx`): makes or
+/// extends the slot's exception ([`crate::recurrence::EventOverride`]).
+/// The body is applied to the materialized occurrence through the same
+/// [`apply_event_patch`] a stored event uses, and only the properties
+/// the body NAMES are recorded as overridden, so an unnamed one keeps
+/// inheriting from the master. A start moved without an end keeps the
+/// occurrence's end instant, as a stored Graph event's PATCH does. An
+/// occurrence cannot leave its series' kind (`isAllDay`) nor carry a
+/// `recurrence`, and a time move must stay strictly between the days of
+/// the adjacent occurrences (Graph's `ErrorOccurrenceCrossingBoundary`).
+/// The instance id names the slot, so it survives the move.
+fn patch_occurrence(
+    fix: &mut Fixture,
+    idx: usize,
+    occ: &crate::recurrence::Occurrence,
+    parsed: &Value,
+) -> Result<Value, Box<Response>> {
+    use crate::recurrence::OverrideEnd;
+    let bad = |code: &str, m: &str| Box::new(error(StatusCode::BAD_REQUEST, code, m));
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| bad("BadRequest", "patch body must be a JSON object"))?;
+    let master = &fix.events[idx];
+    if obj
+        .get("isAllDay")
+        .is_some_and(|v| v.as_bool() != Some(master.is_all_day))
+    {
+        return Err(bad(
+            "ErrorInvalidRequest",
+            "an occurrence cannot switch between timed and all-day",
+        ));
+    }
+    if obj.get("recurrence").is_some_and(|v| !v.is_null()) {
+        return Err(bad(
+            "ErrorInvalidRequest",
+            "an occurrence of a series carries no recurrence",
+        ));
+    }
+    let mut body = obj.clone();
+    body.remove("isAllDay");
+    body.remove("recurrence");
+    let calendar_zone = fix
+        .calendars
+        .iter()
+        .find(|c| c.id == master.calendar_id && c.account_id == master.account_id)
+        .and_then(|c| c.time_zone.clone());
+    let mut eff = master.materialize(occ);
+    apply_event_patch(&mut eff, &Value::Object(body), calendar_zone)?;
+    let stamp = occ.stamp(master.is_all_day);
+    let mut ov = master.overrides.get(&stamp).cloned().unwrap_or_default();
+    let (start_given, end_given) = (obj.contains_key("start"), obj.contains_key("end"));
+    if start_given {
+        ov.start = Some(eff.start);
+        // A written clock is kept only when read in the series' zone.
+        ov.written_start = eff
+            .written_start
+            .filter(|_| eff.time_zone == master.time_zone);
+    }
+    if start_given || end_given {
+        ov.end = Some(OverrideEnd::Instant(eff.end));
+    }
+    if obj.contains_key("subject") {
+        ov.subject = Some(eff.subject.clone());
+    }
+    if obj.contains_key("body") {
+        ov.body_text = Some(eff.body_text.clone());
+    }
+    if obj.contains_key("location") {
+        ov.location = Some(eff.location.clone());
+    }
+    if obj.contains_key("attendees") {
+        // The replacement list carries each attendee's own status.
+        ov.attendees = Some(eff.attendees.clone());
+        ov.statuses.clear();
+    }
+    // Judged only when the start actually moves (the rule reads start
+    // days; an end-only edit cannot cross into a neighbour's day).
+    if eff.start != occ.start {
+        let series = crate::recurrence::Series::of(master);
+        let day = |ts: jiff::Timestamp| master.local(ts).date();
+        let (prev, next) = series.neighbours(&stamp);
+        let new_day = day(eff.start);
+        if prev.is_some_and(|p| day(p.start) >= new_day)
+            || next.is_some_and(|n| day(n.start) <= new_day)
+        {
+            return Err(bad(
+                "ErrorOccurrenceCrossingBoundary",
+                "an occurrence cannot move to or beyond the day of an adjacent occurrence",
+            ));
+        }
+    }
+    let mut next_event = master.clone();
+    next_event.overrides.insert(stamp, ov);
+    next_event
+        .settle_overrides(master)
+        .map_err(|m| bad("ErrorInvalidRequest", &m))?;
+    let master_id = next_event.id.clone();
+    let _ = fix.mutate(|f| {
+        f.events[idx] = next_event;
+        MutationDiff {
+            event_updated: vec![master_id.clone()],
+            ..Default::default()
+        }
+    });
+    let e = &fix.events[idx];
+    let now = crate::recurrence::Series::of(e)
+        .occurrence_at(&stamp)
+        .ok_or_else(|| bad("ErrorInvalidRequest", "the occurrence left its series"))?;
+    Ok(serialize_occurrence(fix, e, &now))
 }
 
 /// The merged-record series checks every Graph event write runs: the
@@ -1464,10 +1600,8 @@ async fn patch_event_impl(
     me_path: bool,
     connection_id: Option<u64>,
 ) -> Response {
-    match resolve_write_target(&state.fixture(), account_id, calendar, event) {
-        Ok(Target::Stored(_)) => {}
-        Ok(Target::Instance { .. }) => return occurrence_write_refused(),
-        Err(resp) => return resp,
+    if let Err(resp) = resolve_write_target(&state.fixture(), account_id, calendar, event) {
+        return resp;
     }
     let parsed = match parse_json_body(body).await {
         Ok(v) => v,
@@ -1489,7 +1623,12 @@ async fn patch_event_impl(
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
         let idx = match resolve_write_target(&fix, account_id, calendar, event) {
             Ok(Target::Stored(i)) => i,
-            Ok(Target::Instance { .. }) => return occurrence_write_refused(),
+            Ok(Target::Instance { master, occ }) => {
+                return match patch_occurrence(&mut fix, master, &occ, &parsed) {
+                    Ok(v) => ok_json(v),
+                    Err(resp) => *resp,
+                };
+            }
             Err(resp) => return resp,
         };
         let mut clone = fix.events[idx].clone();
@@ -1503,6 +1642,9 @@ async fn patch_event_impl(
         }
         if let Err(resp) = check_graph_series(Some(&fix.events[idx]), &clone) {
             return resp;
+        }
+        if let Err(m) = clone.settle_overrides(&fix.events[idx]) {
+            return error(StatusCode::BAD_REQUEST, "ErrorInvalidRequest", &m);
         }
         let updated_id = clone.id.clone();
         let view = clone.clone();
@@ -1553,9 +1695,13 @@ async fn delete_event_impl(
             Ok(Target::Stored(_)) => {}
             Ok(Target::Instance { master, occ }) => {
                 let master_id = fix.events[master].id.clone();
+                let stamp = occ.stamp(fix.events[master].is_all_day);
                 let _ = fix.mutate(|f| {
+                    // An edited occurrence becomes an exclusion: the slot
+                    // holds one state.
+                    f.events[master].overrides.remove(&stamp);
                     let ex = &mut f.events[master].recurrence_exdates;
-                    ex.push(occ.start);
+                    ex.push(occ.slot);
                     ex.sort();
                     MutationDiff {
                         event_updated: vec![master_id.clone()],
@@ -1685,6 +1831,7 @@ fn build_event_from_create(
         written_start: times.written,
         reminders: Vec::new(),
         raw_ical: None,
+        overrides: Default::default(),
     })
 }
 
@@ -2230,32 +2377,32 @@ fn serialize_event(_fixture: &Fixture, e: &Event) -> Value {
 }
 
 /// One occurrence of the series `e` as `calendarView` and a GET of its
-/// id serve it: the master's projection with the occurrence's id and
-/// times, `type: occurrence`, `seriesMasterId`, `originalStart` (its own
-/// start in UTC: the mock stores no moved occurrences, which bifrost
-/// reads as the recurrence id) and no `recurrence`, which bifrost would
-/// otherwise attach to every occurrence.
+/// id serve it: the occurrence materialized from the master (its
+/// override applied, [`Event::materialize`]) with the slot's instance id,
+/// `type: occurrence` (`exception` when edited), `seriesMasterId`,
+/// `originalStart` (the SLOT's start in UTC, which bifrost reads as the
+/// recurrence id and which a time move leaves alone) and no
+/// `recurrence`, which bifrost would otherwise attach to every
+/// occurrence and turn a time move into a series restart.
 fn serialize_occurrence(fix: &Fixture, e: &Event, occ: &crate::recurrence::Occurrence) -> Value {
-    let mut v = serialize_event(fix, e);
+    let eff = e.materialize(occ);
+    let mut v = serialize_event(fix, &eff);
     if let Value::Object(out) = &mut v {
         out.remove("recurrence");
         out.insert(
             "id".to_string(),
             Value::String(crate::recurrence::instance_id(&e.id, occ, e.is_all_day)),
         );
-        out.insert(
-            "start".to_string(),
-            json!({ "dateTime": occ.start.to_string(), "timeZone": "UTC" }),
-        );
-        out.insert(
-            "end".to_string(),
-            json!({ "dateTime": occ.end.to_string(), "timeZone": "UTC" }),
-        );
-        out.insert("type".to_string(), Value::String("occurrence".into()));
+        let kind = if occ.overridden {
+            "exception"
+        } else {
+            "occurrence"
+        };
+        out.insert("type".to_string(), Value::String(kind.into()));
         out.insert("seriesMasterId".to_string(), Value::String(e.id.clone()));
         out.insert(
             "originalStart".to_string(),
-            Value::String(occ.start.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()),
+            Value::String(occ.slot.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()),
         );
     }
     v

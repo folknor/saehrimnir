@@ -1473,17 +1473,31 @@ objects. The wire shape needs:
   a UTC bound (written through CalDAV or Google) as the zone's wall
   clock at it, and a date as its midnight for an all-day series or
   its 23:59:59 for a timed one. `count` with `until` is refused.
-- `recurrenceOverrides` - exclusions only. `/get` emits one
-  `{ "<LocalDateTime>": { "excluded": true } }` per stored exclusion,
-  keyed in the event's zone (midnight for all-day), which is what
-  bifrost reads. `/set` stores entries that are exactly
-  `{"excluded": true}`; any other override (an added occurrence `{}`,
-  a patched instance) has no slot and is `invalidProperties`, as is a
-  `recurrenceOverrides/<key>` path patch; `null` clears. A
+- `recurrenceOverrides` - exclusions and edited instances. `/get`
+  emits one `{ "<LocalDateTime>": { "excluded": true } }` per stored
+  exclusion, keyed in the event's zone (midnight for all-day), which is
+  what bifrost reads, and one PatchObject per instance edited through
+  Graph or Google (the per-slot override every calendar listener
+  shares, `src/recurrence/overrides.rs`), keyed by the slot's generated
+  wall clock and naming only what the edit set, each with its
+  effective value: `start`, `duration` (only when the edit pinned the
+  end), `title`, `description`, `locations`, `alerts`, the whole
+  `participants` for a replaced list, or
+  `participants/<id>/participationStatus` for one answer. Every
+  property the patch does not name follows the master, as the store
+  does. `/set` stores entries that are exactly `{"excluded": true}`;
+  any other override (an added occurrence `{}`, a patched instance) is
+  `invalidProperties`, as is a `recurrenceOverrides/<key>` path patch;
+  `null` clears. A supplied `recurrenceOverrides` replaces the whole
+  map, so it drops every edited instance it cannot restate. A
   `recurrenceRules` patch keeps the exclusions (a rule cleared to
   `null` takes them with it), and a patch that moves the zone or
   flips all-day re-reads each exclusion by the local key the client
-  last saw. A key cannot tell the two sides of a fold apart.
+  last saw. A write that reshapes the series drops each edit and
+  exclusion of a slot it no longer generates. A key cannot tell the
+  two sides of a fold apart. `CalendarEvent/query`'s `text` is a
+  series test: it searches the master and every edited instance, apart
+  from the time range.
 - `ParticipantIdentity/get` (JMAP Calendars) - bifrost's RSVP asks it
   for the account's scheduling addresses and answers as the
   participant whose `calendarAddress` matches one. Each account has

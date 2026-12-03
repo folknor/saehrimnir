@@ -175,6 +175,10 @@ href naming no member of the calendar is a status-only 404 row.
   `<C:valid-calendar-data/>`. A floating DATE-TIME (no TZID, no `Z`)
   is still read as UTC, not in the collection zone.
 - The time-range and the prop-filters are judged on the same VEVENT.
+  A structured event's master VEVENT is timed by its series minus the
+  edited instances, and each detached `RECURRENCE-ID` VEVENT (see
+  "Edited instances") by that instance's effective interval, so an
+  edited title matches only where the edited instance lies.
   An authored raw body is timed by its own VEVENTs: the master's
   instances minus those its `RECURRENCE-ID` overrides claim (a TZID
   or floating id by wall clock, a UTC one by instant, a DATE by date),
@@ -183,7 +187,8 @@ href naming no member of the calendar is a status-only 404 row.
   malformed, or holding RDATE, EXRULE, a `RANGE` override, several
   RRULEs or masters, an RRULE the expander does not model, or two
   overrides claiming one instance - is timed by the event's
-  structured `start` / `end` / rule instead.
+  structured `start` / `end` / rule instead (its generated instances,
+  structured edits ignored: the bytes served are the raw ones).
 - `<C:prop-filter name="...">` with no test (the property is
   defined), `<C:is-not-defined/>`, or `<C:text-match>` with
   `collation` and `negate-condition` - the four legs bifrost's event
@@ -453,6 +458,26 @@ Tests may rely on exactly this: the value changes whenever the
 resource is written (through any protocol) and stays stable when
 nothing has touched it. bifrost only checks byte equality.
 
+## Edited instances
+
+An instance edited through Graph or Google (the per-slot override every
+calendar listener shares, `src/recurrence/overrides.rs`) is served as a
+detached VEVENT after the master, one per edited instance in slot
+order: the master's `UID`, a `RECURRENCE-ID` naming the slot (`VALUE=DATE`
+for an all-day series, the slot's generated wall clock with the series
+`TZID` for a zoned one, UTC otherwise), and the instance's effective
+properties with no RRULE or EXDATE. GET, every REPORT and the PUT ETag
+comparison use the same serialization, so an edit moves the resource's
+ETag and its collection's CTag. A deleted instance is an EXDATE on the
+master and never a detached VEVENT.
+
+PUT does not ingest detached VEVENTs yet: a body with more than one
+VEVENT is 400 as before, and a body whose only VEVENT carries
+`RECURRENCE-ID` is 400 (it names no master; storing it as one would
+overwrite the series). A single-VEVENT PUT replaces the whole
+resource, so it drops every edited instance, as replacing a resource
+without its detached components does.
+
 ## Authentication
 
 By default, the listener accepts requests with any credentials or
@@ -472,6 +497,7 @@ Bearer header, 401 `invalid_token` for a rejected token); see
 - Delegation (`calendar-proxy-read-for` / `-write-for`).
 - Free-busy queries.
 - Scheduling inbox, scheduling delivery, and iMIP.
-- Recurrence expansion, RDATE, and RECURRENCE-ID overrides.
+- RDATE, and storing RECURRENCE-ID VEVENTs a PUT writes (see "Edited
+  instances").
 - Structured VEVENT attachments, per-event VTIMEZONE blocks (read
   or written), and VALARM content beyond the stored subset.

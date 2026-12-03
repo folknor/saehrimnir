@@ -238,10 +238,12 @@ after COUNT, exact span per instance):
 - An instance is listed when it ends after `timeMin` and starts before
   `timeMax` (an absent bound is open). Its id is
   `{masterId}_{YYYYMMDDTHHMMSSZ}` (UTC start) or `{masterId}_{YYYYMMDD}`
-  (all-day), Google's convention; it carries `recurringEventId`,
-  `originalStartTime` (its own start in the master's shape: the mock
-  stores no moved instances), the occurrence's `start` / `end`, the
-  master's `iCalUID` and `etag`, and no `recurrence`.
+  (all-day), Google's convention, naming the generated SLOT; it carries
+  `recurringEventId`, `originalStartTime` (the slot's start in the
+  master's shape, unchanged by a move), the instance's effective
+  `start` / `end` and fields (an edited instance's own, see below), the
+  master's `iCalUID` and `etag`, and no `recurrence`. An edited
+  instance is listed at its effective time, never at its slot.
 - An excluded occurrence is absent, or with `showDeleted=true` a
   cancelled stub `{id, status: "cancelled", recurringEventId,
   originalStartTime}`, the deletion notice bifrost reads.
@@ -263,12 +265,24 @@ loader does not refuse it yet).
 
 - `GET .../events/{instanceId}` serves the instance; an excluded one
   the cancelled stub. A stamp the series does not generate is 404.
-- `DELETE .../events/{instanceId}` cancels it: an exclusion on the
-  master (one `event_updated` on the master; `If-Match` and the role
-  are the master's). A second DELETE is 410 `deleted`.
-- `PATCH` and `move` of an instance are 400: the model keeps no
-  per-instance overrides, and applying the write to the whole series
-  would be a different write.
+- `DELETE .../events/{instanceId}` cancels it, dropping any edit of
+  it: an exclusion on the master (one `event_updated` on the master;
+  `If-Match` and the role are the master's). A second DELETE is 410
+  `deleted`.
+- `PATCH .../events/{instanceId}` edits that instance alone (an
+  exception), after the role and the master's `If-Match`: the
+  properties the body names (`summary`, `description`, `location`,
+  `attendees`, `start`, `end`) are recorded on the instance's slot and
+  every other one keeps following the series, including later series
+  edits. A `start` without an `end` keeps the instance's end. A
+  non-null `recurrence`, an `organizer`, or times of the other kind
+  (timed vs all-day) are 400; a PATCH of a cancelled instance is 410.
+  The answer, an instance GET and the `singleEvents` rows serve the
+  same instance. The edit is one `event_updated` on the master and
+  moves its `etag`. The rules are shared with Graph, CalDAV and JMAP
+  (`src/recurrence/overrides.rs`).
+- `move` of an instance to another calendar is 400 after the role
+  check: an instance cannot leave its series (a time move is a PATCH).
 
 Every write leaves a recurring series on a whole-second start with
 whole-second exclusions (400 otherwise), so instance ids and EXDATEs
@@ -279,7 +293,10 @@ part, RFC 5545 MUST-NOT combinations) is 400.
 
 ## What v0 doesn't surface
 
-- Moved or modified single instances (exception events).
+- Edited instances in the unexpanded (no `singleEvents`) list: it
+  serves masters only, so an edit shows there only as the master's
+  `etag` moving. bifrost reads Google calendars through
+  `singleEvents=true` alone.
 - Calendar-level mutation (`POST /calendarList`, etc.).
 - Free/busy queries.
 - `eventTypes`, `attachments`, `conferenceData`. Reserved for

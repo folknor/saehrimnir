@@ -40,30 +40,77 @@ pub(crate) fn parse_dt(s: &str) -> Option<Timestamp> {
     None
 }
 
-/// Project an [`Event`] into a single-VEVENT VCALENDAR text body.
+/// Project an [`Event`] into a VCALENDAR text body: its VEVENT, then one
+/// detached `RECURRENCE-ID` VEVENT per edited occurrence
+/// ([`crate::recurrence::Series::live_overrides`], slot order), each the
+/// occurrence materialized from the master ([`Event::materialize`]). The
+/// calendar-query evaluator pairs filters with VEVENTs in this order.
 pub(crate) fn event_to_ical(event: &Event) -> String {
     let mut out = String::new();
     out.push_str("BEGIN:VCALENDAR\r\n");
     out.push_str("VERSION:2.0\r\n");
     out.push_str("PRODID:-//saehrimnir//mock CalDAV//EN\r\n");
+    write_vevent(&mut out, event, None);
+    for occ in crate::recurrence::Series::of(event).live_overrides() {
+        write_vevent(&mut out, &event.materialize(&occ), Some((event, &occ)));
+    }
+    out.push_str("END:VCALENDAR\r\n");
+    out
+}
+
+/// The `RECURRENCE-ID` of the slot `occ` of `master`: a DATE for an
+/// all-day series, the slot's generated wall clock in a zoned series
+/// (its first civil reading, so a gap slot keeps the clock the rule
+/// generated), the UTC instant otherwise.
+fn write_recurrence_id(out: &mut String, master: &Event, occ: &crate::recurrence::Occurrence) {
+    if master.is_all_day {
+        out.push_str("RECURRENCE-ID;VALUE=DATE:");
+        out.push_str(&occ.slot.strftime("%Y%m%d").to_string());
+    } else if let (Some(tz), Some(_)) = (master.time_zone.as_deref(), master.zone()) {
+        let civil = occ
+            .civil
+            .first()
+            .copied()
+            .unwrap_or_else(|| master.local(occ.slot));
+        out.push_str("RECURRENCE-ID;TZID=");
+        out.push_str(&tzid_param(tz));
+        out.push(':');
+        out.push_str(&civil.strftime("%Y%m%dT%H%M%S").to_string());
+    } else {
+        out.push_str("RECURRENCE-ID:");
+        out.push_str(&format_dt(occ.slot));
+    }
+    out.push_str("\r\n");
+}
+
+/// One VEVENT. `detached` names the master and slot of an edited
+/// occurrence, which takes the master's UID and a `RECURRENCE-ID`.
+fn write_vevent(
+    out: &mut String,
+    event: &Event,
+    detached: Option<(&Event, &crate::recurrence::Occurrence)>,
+) {
     out.push_str("BEGIN:VEVENT\r\n");
-    write_line(&mut out, "UID", &event.id);
-    write_line(&mut out, "SUMMARY", &event.subject);
+    write_line(out, "UID", &event.id);
+    if let Some((master, occ)) = detached {
+        write_recurrence_id(out, master, occ);
+    }
+    write_line(out, "SUMMARY", &event.subject);
     if let Some(desc) = &event.body_text {
-        write_line(&mut out, "DESCRIPTION", desc);
+        write_line(out, "DESCRIPTION", desc);
     }
     if let Some(loc) = &event.location {
-        write_line(&mut out, "LOCATION", loc);
+        write_line(out, "LOCATION", loc);
     }
     let zone = event.zone();
-    write_datetime(&mut out, "DTSTART", event, event.start);
+    write_datetime(out, "DTSTART", event, event.start);
     // The end as it was written: a DURATION stays one (its days are
     // nominal, so a recurring series ends each occurrence by it), an
     // instant a DTEND. RFC 5545 durations have no fraction, so a JMAP
     // duration with one is served as the DTEND it reaches.
     match event.duration {
-        Some(d) if d.exact.subsec_nanos() == 0 => write_line(&mut out, "DURATION", &d.to_string()),
-        _ => write_datetime(&mut out, "DTEND", event, event.end),
+        Some(d) if d.exact.subsec_nanos() == 0 => write_line(out, "DURATION", &d.to_string()),
+        _ => write_datetime(out, "DTEND", event, event.end),
     }
     if let Some(rrule) = &event.recurrence_rule {
         // RRULE values are emitted unescaped: RFC 5545 §3.3.10 says
@@ -93,17 +140,15 @@ pub(crate) fn event_to_ical(event: &Event) -> String {
         out.push_str("\r\n");
     }
     if let Some(org) = &event.organizer {
-        write_address_line(&mut out, "ORGANIZER", org);
+        write_address_line(out, "ORGANIZER", org);
     }
     for attendee in &event.attendees {
-        write_attendee_line(&mut out, attendee);
+        write_attendee_line(out, attendee);
     }
     for reminder in &event.reminders {
-        write_valarm(&mut out, reminder);
+        write_valarm(out, reminder);
     }
     out.push_str("END:VEVENT\r\n");
-    out.push_str("END:VCALENDAR\r\n");
-    out
 }
 
 /// Emit a `DTSTART` / `DTEND` property.
@@ -886,6 +931,14 @@ pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
             "RDATE" | "EXRULE" => {
                 return Err(format!("{name} is not stored by this server"));
             }
+            // A lone detached occurrence names no master to replace the
+            // resource with; storing it as one would turn an instance
+            // edit into a whole-series overwrite.
+            "RECURRENCE-ID" => {
+                return Err(
+                    "a VEVENT with RECURRENCE-ID needs its master in the same resource".into(),
+                );
+            }
             _ => {}
         }
     }
@@ -997,6 +1050,7 @@ impl VeventTiming {
             exdates: &self.exdates,
             duration: self.duration,
             written: self.written,
+            overrides: &crate::recurrence::NO_OVERRIDES,
         }
     }
 }
@@ -1416,6 +1470,7 @@ mod tests {
             time_zone: None,
             reminders: vec![],
             raw_ical: None,
+            overrides: Default::default(),
             duration: None,
             written_start: None,
         }
@@ -1630,6 +1685,7 @@ mod tests {
             time_zone: None,
             reminders: vec![],
             raw_ical: None,
+            overrides: Default::default(),
             duration: None,
             written_start: None,
         };
@@ -1700,6 +1756,7 @@ mod tests {
             time_zone: None,
             reminders: vec![],
             raw_ical: None,
+            overrides: Default::default(),
             duration: None,
             written_start: None,
         };
@@ -1774,6 +1831,7 @@ mod tests {
             time_zone: None,
             reminders: vec![],
             raw_ical: None,
+            overrides: Default::default(),
             duration: None,
             written_start: None,
         };

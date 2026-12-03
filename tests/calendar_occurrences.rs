@@ -194,16 +194,18 @@ async fn google_instance_ids_read_delete_and_refuse_patch() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    // A single-instance PATCH has no slot to land in.
-    let (status, _) = http(
+    // A single-instance PATCH edits that instance alone.
+    let (status, v) = http(
         &g,
         "PATCH",
         &format!("{base}/ev-night_20260321T220000Z"),
         Some(json!({"summary": "moved"})),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    // DELETE cancels it: the master gains the exclusion.
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["summary"], "moved");
+    assert_eq!(v["id"], "ev-night_20260321T220000Z");
+    // DELETE cancels it, edit and all: the master gains the exclusion.
     let (status, _) = http(
         &g,
         "DELETE",
@@ -280,14 +282,16 @@ async fn graph_calendar_view_serves_occurrences() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["type"], "occurrence");
-    let (status, _) = http(
+    let (status, v) = http(
         &gr,
         "PATCH",
         "/v1.0/me/calendars/cal-1/events/ev-night_20260328T220000Z",
         Some(json!({"subject": "x"})),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["type"], "exception");
+    assert_eq!(v["subject"], "x");
     let (status, _) = http(
         &gr,
         "DELETE",

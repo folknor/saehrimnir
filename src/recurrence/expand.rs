@@ -67,13 +67,26 @@
 //!   DTSTART alone. Every write path refuses such a rule
 //!   ([`super::check_written_rule`]); only an authored fixture can hold
 //!   one.
+//! - Edited occurrences ([`super::EventOverride`]): the generator yields
+//!   SLOTS (the generated starts, the identity an instance id carries);
+//!   [`Series::occurrences`] then replaces each overridden slot by its
+//!   effective occurrence. Overridden slots are suppressed from the base
+//!   walk and the effective occurrences are found from the override map
+//!   itself, independently of where the base walk seeks, then merged in
+//!   by effective start (ties by slot). So a range read that walks
+//!   `occurrences` sees a moved occurrence at its new time and never at
+//!   its slot. An excluded slot ignores any override it holds.
 
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::{ByDay, Frequency, ParsedRule};
+use super::{ByDay, EventOverride, Frequency, OverrideEnd, ParsedRule};
+
+/// The override map of a series that has none (raw iCalendar timings,
+/// synthetic series).
+pub static NO_OVERRIDES: BTreeMap<Stamp, EventOverride> = BTreeMap::new();
 
 /// A recurring (or single) event as the expander reads it.
 #[derive(Debug, Clone)]
@@ -91,6 +104,8 @@ pub struct Series<'a> {
     /// The written wall clock of DTSTART when it differs from `start`'s
     /// reading (a gap): the anchor the rule generates from.
     pub written: Option<DateTime>,
+    /// Edited occurrences by slot ([`NO_OVERRIDES`] for none).
+    pub overrides: &'a BTreeMap<Stamp, EventOverride>,
 }
 
 impl<'a> Series<'a> {
@@ -104,7 +119,51 @@ impl<'a> Series<'a> {
             exdates: &e.recurrence_exdates,
             duration: e.duration,
             written: e.written_start.filter(|_| !e.is_all_day),
+            overrides: if e.recurrence_rule.is_some() {
+                &e.overrides
+            } else {
+                &NO_OVERRIDES
+            },
         }
+    }
+
+    /// The same series with its overrides ignored: the generated slots.
+    pub fn slots_only(&self) -> Self {
+        Self {
+            overrides: &NO_OVERRIDES,
+            ..self.clone()
+        }
+    }
+
+    /// The effective occurrence of `occ` (a generated slot): its
+    /// override applied, if it has one and is not excluded.
+    fn effective(&self, mut occ: Occurrence) -> Occurrence {
+        if occ.excluded {
+            return occ;
+        }
+        let Some(ov) = self.overrides.get(&occ.stamp(self.all_day)) else {
+            return occ;
+        };
+        occ.overridden = true;
+        let start = ov.start.unwrap_or(occ.slot);
+        let civil = ov
+            .written_start
+            .filter(|_| ov.start.is_some() && !self.all_day)
+            .unwrap_or_else(|| self.civil(start));
+        let end = match ov.end {
+            Some(OverrideEnd::Instant(t)) => Some(t),
+            Some(OverrideEnd::Duration(d)) => d.end_from(start, civil, self.zone.as_ref()),
+            None if ov.start.is_none() => Some(occ.end),
+            None => match self.duration {
+                Some(d) if !self.all_day => d.end_from(start, civil, self.zone.as_ref()),
+                _ => start.checked_add(self.end.duration_since(self.start)).ok(),
+            },
+        };
+        // Not clamped: an inverted interval is refused by every write
+        // (`Event::settle_overrides`), never silently repaired.
+        occ.start = start;
+        occ.end = end.unwrap_or(start);
+        occ
     }
 
     /// Whether the series recurs at all (a rule the engine expands).
@@ -143,10 +202,27 @@ impl<'a> Series<'a> {
         Occurrences::new(self, from)
     }
 
-    /// The occurrence an instance id's stamp names: an all-day series by
-    /// date label, a timed one by its exact (whole-second) start. `None`
-    /// when the series generates no such occurrence.
+    /// The generated slot an instance id's stamp names (an all-day
+    /// series by date label, a timed one by its exact whole-second
+    /// start), with its override applied. `None` when the series
+    /// generates no such slot.
     pub fn occurrence_at(&self, stamp: &Stamp) -> Option<Occurrence> {
+        self.slot_at(stamp).map(|o| self.effective(o))
+    }
+
+    /// Every live edited occurrence (an override whose slot the series
+    /// generates and does not exclude), effective, in slot order: the
+    /// order detached iCalendar VEVENTs are emitted in.
+    pub fn live_overrides(&self) -> Vec<Occurrence> {
+        self.overrides
+            .keys()
+            .filter_map(|stamp| self.occurrence_at(stamp))
+            .filter(|o| o.overridden)
+            .collect()
+    }
+
+    /// The generated slot `stamp` names, override NOT applied.
+    pub fn slot_at(&self, stamp: &Stamp) -> Option<Occurrence> {
         let key = match stamp {
             Stamp::Date(d) => crate::timeutil::utc_midnight(*d)?,
             Stamp::Utc(t) => *t,
@@ -155,30 +231,71 @@ impl<'a> Series<'a> {
             return None;
         }
         let from = self.max_span().and_then(|span| key.checked_sub(span).ok());
-        self.occurrences(from)
-            .take_while(|o| o.start <= key)
-            .find(|o| o.start == key)
+        Slots::new(self, from)
+            .take_while(|o| o.slot <= key)
+            .find(|o| o.slot == key)
+    }
+
+    /// The live (non-excluded) slots immediately before and after the
+    /// slot `stamp` names, each with its override applied.
+    pub fn neighbours(&self, stamp: &Stamp) -> (Option<Occurrence>, Option<Occurrence>) {
+        let Some(at) = self.slot_at(stamp) else {
+            return (None, None);
+        };
+        let mut prev = None;
+        for o in Slots::new(self, None) {
+            if o.slot == at.slot {
+                continue;
+            }
+            if o.slot > at.slot {
+                if !o.excluded {
+                    return (prev, Some(self.effective(o)));
+                }
+                continue;
+            }
+            if !o.excluded {
+                prev = Some(self.effective(o));
+            }
+        }
+        (prev, None)
     }
 }
 
 /// One occurrence of a series.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Occurrence {
-    /// The occurrence's start and recurrence key: an instant for a timed
-    /// series, the date label at UTC midnight for an all-day one.
+    /// The occurrence's effective start: its slot, or where an override
+    /// moved it. An all-day one is a date label at UTC midnight.
     pub start: Timestamp,
     pub end: Timestamp,
-    /// Every anchor-frame civil reading that resolved to `start` (two in
+    /// The generated start, the recurrence key the instance id carries
+    /// (`start` unless an override moved it).
+    pub slot: Timestamp,
+    /// Every anchor-frame civil reading that resolved to `slot` (two in
     /// a DST gap collision). Raw iCalendar RECURRENCE-IDs written with a
     /// TZID claim an occurrence by these.
     pub civil: Vec<DateTime>,
     /// Named by an EXDATE.
     pub excluded: bool,
+    /// Carries an override ([`super::EventOverride`]).
+    pub overridden: bool,
+}
+
+impl Occurrence {
+    /// The slot's identity: its date label for an all-day series, its
+    /// UTC start for a timed one.
+    pub fn stamp(&self, all_day: bool) -> Stamp {
+        if all_day {
+            Stamp::Date(crate::timeutil::civil_utc(self.slot).date())
+        } else {
+            Stamp::Utc(self.slot)
+        }
+    }
 }
 
 /// An instance id's suffix: `_YYYYMMDD` for an all-day occurrence,
 /// `_YYYYMMDDTHHMMSSZ` for a timed one (its UTC start).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stamp {
     Date(Date),
     Utc(Timestamp),
@@ -188,11 +305,12 @@ pub enum Stamp {
 /// `{id}_{YYYYMMDDTHHMMSSZ}` / `{id}_{YYYYMMDD}` convention. Graph uses
 /// the same shape (its real ids are opaque). The shape is RESERVED: no
 /// stored event may carry an id that splits by [`split_instance_id`].
+/// It names the SLOT, so it survives an override moving the occurrence.
 pub fn instance_id(master: &str, occ: &Occurrence, all_day: bool) -> String {
     if all_day {
-        format!("{master}_{}", occ.start.strftime("%Y%m%d"))
+        format!("{master}_{}", occ.slot.strftime("%Y%m%d"))
     } else {
-        format!("{master}_{}", occ.start.strftime("%Y%m%dT%H%M%SZ"))
+        format!("{master}_{}", occ.slot.strftime("%Y%m%dT%H%M%SZ"))
     }
 }
 
@@ -312,12 +430,15 @@ pub fn rule_generates_start(raw: &str, anchor: DateTime, all_day: bool) -> bool 
         exdates: &[],
         duration: None,
         written: None,
+        overrides: &NO_OVERRIDES,
     };
     let seed = Occurrence {
         start,
         end: start,
+        slot: start,
         civil: vec![anchor],
         excluded: false,
+        overridden: false,
     };
     let g = Generator::new(&series, rule, seed, None);
     let want = if all_day {
@@ -347,20 +468,77 @@ fn gcd(a: i64, b: i64) -> i64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
-/// Iterator over a series' occurrences; see the module docs.
+/// Iterator over a series' effective occurrences, in effective start
+/// order (ties by slot); see the module docs.
 pub struct Occurrences {
+    base: Slots,
+    /// Slots whose effective occurrence comes from `moved` instead.
+    skip: BTreeSet<Timestamp>,
+    /// The overridden occurrences, sorted.
+    moved: VecDeque<Occurrence>,
+    peeked: Option<Occurrence>,
+}
+
+impl Occurrences {
+    fn new(s: &Series<'_>, from: Option<Timestamp>) -> Self {
+        let mut moved: Vec<Occurrence> = Vec::new();
+        let mut skip = BTreeSet::new();
+        if !s.overrides.is_empty() {
+            for stamp in s.overrides.keys() {
+                if let Some(slot) = s.slot_at(stamp)
+                    && !slot.excluded
+                {
+                    skip.insert(slot.slot);
+                    moved.push(s.effective(slot));
+                }
+            }
+        }
+        moved.sort_by(|a, b| a.start.cmp(&b.start).then(a.slot.cmp(&b.slot)));
+        Self {
+            base: Slots::new(s, from),
+            skip,
+            moved: moved.into(),
+            peeked: None,
+        }
+    }
+}
+
+impl Iterator for Occurrences {
+    type Item = Occurrence;
+
+    fn next(&mut self) -> Option<Occurrence> {
+        if self.peeked.is_none() {
+            self.peeked = self.base.by_ref().find(|o| !self.skip.contains(&o.slot));
+        }
+        let take_moved = match (&self.peeked, self.moved.front()) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(b), Some(m)) => (m.start, m.slot) < (b.start, b.slot),
+        };
+        if take_moved {
+            self.moved.pop_front()
+        } else {
+            self.peeked.take()
+        }
+    }
+}
+
+/// Iterator over a series' generated slots (overrides not applied).
+struct Slots {
     generator: Option<Generator>,
     /// A single event (or an unexpandable rule): its one occurrence.
     single: Option<Occurrence>,
 }
 
-impl Occurrences {
+impl Slots {
     fn new(s: &Series<'_>, from: Option<Timestamp>) -> Self {
         let seed = Occurrence {
             start: s.start,
             end: s.end,
+            slot: s.start,
             civil: vec![s.anchor()],
             excluded: s.exdates.contains(&s.start),
+            overridden: false,
         };
         let rule = s.rule.map(ParsedRule::parse);
         let Some(rule) = rule.filter(|r| r.freq.is_some() && r.unmodelled.is_empty()) else {
@@ -376,7 +554,7 @@ impl Occurrences {
     }
 }
 
-impl Iterator for Occurrences {
+impl Iterator for Slots {
     type Item = Occurrence;
 
     fn next(&mut self) -> Option<Occurrence> {
@@ -744,8 +922,10 @@ impl Generator {
         Some(Occurrence {
             start: at,
             end: end.unwrap_or(at).max(at),
+            slot: at,
             civil,
             excluded: self.exdates.contains(&at),
+            overridden: false,
         })
     }
 }

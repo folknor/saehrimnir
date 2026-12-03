@@ -374,14 +374,22 @@ impl EventFilter {
         {
             return false;
         }
+        // `text` is a SERIES-level test (the query returns series ids):
+        // it searches the master and every live edited occurrence, so an
+        // occurrence retitled alone is found, and it is judged apart from
+        // the time range (an in-window occurrence and an out-of-window
+        // retitled one satisfy the two conditions independently).
         if let Some(t) = &self.text {
             let needle = t.to_lowercase();
-            let in_title = e.subject.to_lowercase().contains(&needle);
-            let in_body = e
-                .body_text
-                .as_deref()
-                .is_some_and(|d| d.to_lowercase().contains(&needle));
-            if !in_title && !in_body {
+            let hit = |ev: &Event| {
+                ev.subject.to_lowercase().contains(&needle)
+                    || ev
+                        .body_text
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(&needle))
+            };
+            let edited = crate::recurrence::Series::of(e).live_overrides();
+            if !hit(e) && !edited.iter().any(|o| hit(&e.materialize(o))) {
                 return false;
             }
         }
@@ -726,6 +734,7 @@ fn build_event_from_create(
         written_start: times.written,
         reminders: Vec::new(),
         raw_ical: None,
+        overrides: Default::default(),
     };
     check_series(&event)?;
     Ok((server_id, event))
@@ -759,6 +768,7 @@ fn apply_event_patch(
     let prior_duration = jscalendar::format_jscalendar_times(event).1;
     // The series frame before the patch, and each exclusion's local key
     // in it (what `recurrenceOverrides` showed the client).
+    let before = event.clone();
     let prior_zone = event.time_zone.clone();
     let prior_all_day = event.is_all_day;
     let prior_keys: Vec<jiff::civil::DateTime> = event
@@ -877,6 +887,9 @@ fn apply_event_patch(
     let tz = event.zone();
     if let Some(v) = obj.get("recurrenceOverrides") {
         event.recurrence_exdates = parse_recurrence_overrides(v, event.is_all_day, tz.as_ref())?;
+        // A whole-map replacement: the edited occurrences it does not
+        // restate are gone (it can restate only exclusions so far).
+        event.overrides.clear();
     } else if (prior_zone != event.time_zone || prior_all_day != event.is_all_day)
         && !event.recurrence_exdates.is_empty()
     {
@@ -903,7 +916,10 @@ fn apply_event_patch(
         moved.sort();
         event.recurrence_exdates = moved;
     }
-    check_series(event)
+    check_series(event)?;
+    event.settle_overrides(&before).map_err(|m| {
+        set_error_with_properties("invalidProperties", &m, &["start", "recurrenceRules"])
+    })
 }
 
 /// The merged-record series check every write runs

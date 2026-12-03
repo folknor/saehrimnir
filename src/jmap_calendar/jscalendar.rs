@@ -358,14 +358,80 @@ pub(super) fn parse_recurrence_overrides(
     Ok(out)
 }
 
-/// The `recurrenceOverrides` projection of an event's exclusions: each
-/// keyed by its LocalDateTime in the event's zone (midnight of the date
-/// for all-day). A key cannot tell a fold's two sides apart.
+/// The `recurrenceOverrides` projection of an event's exclusions and
+/// edited occurrences: each keyed by its LocalDateTime in the event's
+/// zone (midnight of the date for all-day). A key cannot tell a fold's
+/// two sides apart. An edited occurrence is a PatchObject naming only
+/// the properties its override sets ([`crate::recurrence::EventOverride`]),
+/// each with the occurrence's effective value, so an unnamed one keeps
+/// inheriting from the master as the store does.
 pub(super) fn serialize_recurrence_overrides(e: &Event) -> Option<Value> {
-    if e.recurrence_exdates.is_empty() {
+    let edited = crate::recurrence::Series::of(e).live_overrides();
+    if e.recurrence_exdates.is_empty() && edited.is_empty() {
         return None;
     }
     let mut map = Map::new();
+    for occ in &edited {
+        let Some(ov) = e.overrides.get(&occ.stamp(e.is_all_day)) else {
+            continue;
+        };
+        let key = if e.is_all_day {
+            crate::timeutil::civil_utc(occ.slot)
+                .date()
+                .to_datetime(civil::Time::midnight())
+        } else {
+            occ.civil
+                .first()
+                .copied()
+                .unwrap_or_else(|| e.local(occ.slot))
+        };
+        let eff = e.materialize(occ);
+        let full = serialize_event(&eff);
+        let mut patch = Map::new();
+        let mut take = |name: &str| {
+            patch.insert(
+                name.to_string(),
+                full.get(name).cloned().unwrap_or(Value::Null),
+            );
+        };
+        if ov.start.is_some() {
+            take("start");
+        }
+        // An end the override does not pin is inherited (the master's
+        // end rule from the moved start), so it is no patch entry.
+        if ov.end.is_some() {
+            take("duration");
+        }
+        if ov.subject.is_some() {
+            take("title");
+        }
+        if ov.body_text.is_some() {
+            take("description");
+        }
+        if ov.location.is_some() {
+            take("locations");
+        }
+        if ov.reminders.is_some() {
+            take("alerts");
+        }
+        if ov.attendees.is_some() {
+            take("participants");
+        } else {
+            for (id, att) in attendee_ids(&eff.attendees).into_iter().zip(&eff.attendees) {
+                if ov.statuses.contains_key(&att.email().to_ascii_lowercase()) {
+                    let status = serialize_participant(&att.address, false, att.status);
+                    patch.insert(
+                        format!("participants/{id}/participationStatus"),
+                        status
+                            .get("participationStatus")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
+                }
+            }
+        }
+        map.insert(key.to_string(), Value::Object(patch));
+    }
     for ex in &e.recurrence_exdates {
         let key = if e.is_all_day {
             crate::timeutil::civil_utc(*ex)
@@ -913,6 +979,7 @@ mod tests {
             written_start: None,
             reminders: vec![],
             raw_ical: None,
+            overrides: Default::default(),
         }
     }
 
@@ -1189,6 +1256,7 @@ mod tests {
                 },
             ],
             raw_ical: None,
+            overrides: Default::default(),
         };
         let v = serialize_event(&event);
         assert_eq!(v["timeZone"], "Europe/Oslo");

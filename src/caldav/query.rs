@@ -332,7 +332,11 @@ fn series_hits(
             ical::RecurrenceId::Instant(t) | ical::RecurrenceId::Date(t) => *t == occ.start,
         });
         let span = crate::recurrence::framed(&occ, series.all_day, frame);
-        if !occ.excluded && !taken && crate::recurrence::overlaps_caldav(span, lo, hi) {
+        if !occ.excluded
+            && !occ.overridden
+            && !taken
+            && crate::recurrence::overlaps_caldav(span, lo, hi)
+        {
             return true;
         }
     }
@@ -340,16 +344,19 @@ fn series_hits(
 }
 
 /// Judge a resource component by component: one VEVENT must satisfy the
-/// time-range AND every prop-filter. A structured event is its one
-/// VEVENT, timed by its stored series. A `raw_ical` body is timed by its
+/// time-range AND every prop-filter. A structured event's master VEVENT
+/// is timed by its stored series minus the overridden slots, and each
+/// detached `RECURRENCE-ID` VEVENT the projection emits for an edited
+/// occurrence by that occurrence's effective interval. A `raw_ical` body is timed by its
 /// own VEVENTs: the master's occurrences minus those its
 /// `RECURRENCE-ID` overrides claim, each override by its own interval
 /// (its `STATUS` is not consulted - the time-range tests instances).
 /// A raw body the evaluator cannot read (malformed, or a construct it
 /// does not model: RDATE, EXRULE, a `RANGE` override, several RRULEs,
 /// two overrides claiming one occurrence) is timed by the event's
-/// structured fields instead, the documented fixture contract for such
-/// bodies.
+/// structured series slots instead (its edited occurrences ignored: the
+/// served bytes are the raw ones), the documented fixture contract for
+/// such bodies.
 fn selects(selection: &Selection, frame: &jiff::tz::TimeZone, ev: &crate::fixture::Event) -> bool {
     let (range, props) = match selection {
         Selection::All => return true,
@@ -364,16 +371,27 @@ fn selects(selection: &Selection, frame: &jiff::tz::TimeZone, ev: &crate::fixtur
                 .get(i)
                 .is_some_and(|vevent| props.iter().all(|p| p.holds(vevent)))
     };
-    let structured = || {
-        let series = crate::recurrence::Series::of(ev);
+    let fallback = || {
+        let series = crate::recurrence::Series::of(ev).slots_only();
         (0..all_props.len().max(1))
             .any(|i| props_hold(i) && range.is_none_or(|r| series_hits(&series, &[], frame, r)))
     };
     if ev.raw_ical.is_none() {
-        return structured();
+        // The projection's VEVENT order: the master, then one detached
+        // VEVENT per live override in slot order.
+        let series = crate::recurrence::Series::of(ev);
+        let detached = series.live_overrides();
+        return props_hold(0) && range.is_none_or(|r| series_hits(&series, &[], frame, r))
+            || detached.iter().enumerate().any(|(i, occ)| {
+                props_hold(i + 1)
+                    && range.is_none_or(|r| {
+                        let span = crate::recurrence::framed(occ, ev.is_all_day, frame);
+                        crate::recurrence::overlaps_caldav(span, r.0, r.1)
+                    })
+            });
     }
     let Ok(timings) = ical::vevent_timings(&body) else {
-        return structured();
+        return fallback();
     };
     let claimed: Vec<&ical::RecurrenceId> = timings
         .iter()
@@ -382,7 +400,7 @@ fn selects(selection: &Selection, frame: &jiff::tz::TimeZone, ev: &crate::fixtur
     if let Some(master) = timings.iter().find(|t| t.recurrence_id.is_none())
         && claims_collide(master, &claimed)
     {
-        return structured();
+        return fallback();
     }
     timings.iter().enumerate().any(|(i, t)| {
         props_hold(i)
@@ -391,8 +409,10 @@ fn selects(selection: &Selection, frame: &jiff::tz::TimeZone, ev: &crate::fixtur
                     let own = crate::recurrence::Occurrence {
                         start: t.start,
                         end: t.end,
+                        slot: t.start,
                         civil: Vec::new(),
                         excluded: false,
+                        overridden: false,
                     };
                     let span = crate::recurrence::framed(&own, t.all_day, frame);
                     crate::recurrence::overlaps_caldav(span, r.0, r.1)

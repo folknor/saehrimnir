@@ -4326,9 +4326,131 @@ pub struct Event {
     /// served body. Graph / JMAP / Google ignore this field and project
     /// structurally. None keeps the structured projection.
     pub raw_ical: Option<String>,
+    /// Edited single occurrences of a recurring event, keyed by the slot
+    /// each edits (see [`crate::recurrence::EventOverride`] for the
+    /// inheritance rules). Graph PATCH / RSVP and Google PATCH of an
+    /// instance id write them; every range read and every occurrence
+    /// projection applies them. Always empty on a single event; kept
+    /// consistent with the series by [`Self::settle_overrides`].
+    pub overrides: BTreeMap<crate::recurrence::Stamp, crate::recurrence::EventOverride>,
 }
 
 impl Event {
+    /// The occurrence `occ` (from [`crate::recurrence::Series::of`] on
+    /// this event) as a single event: the master's fields with the slot's
+    /// override applied, the effective times, no recurrence. Every
+    /// occurrence projection renders this, so a field the override does
+    /// not set shows the master's live value.
+    pub fn materialize(&self, occ: &crate::recurrence::Occurrence) -> Event {
+        let mut e = self.clone();
+        e.recurrence_rule = None;
+        e.recurrence_exdates.clear();
+        e.overrides.clear();
+        e.start = occ.start;
+        e.end = occ.end;
+        e.duration = None;
+        e.written_start = None;
+        let Some(ov) = self.overrides.get(&occ.stamp(self.is_all_day)) else {
+            return e;
+        };
+        if ov.start.is_some() {
+            e.written_start = ov
+                .written_start
+                .filter(|w| !e.is_all_day && *w != e.local(e.start));
+        }
+        if let Some(s) = &ov.subject {
+            e.subject = s.clone();
+        }
+        if let Some(b) = &ov.body_text {
+            e.body_text = b.clone();
+            e.body_preview = b.as_ref().map(|t| t.chars().take(255).collect());
+        }
+        if let Some(l) = &ov.location {
+            e.location = l.clone();
+        }
+        if let Some(a) = &ov.attendees {
+            e.attendees = a.clone();
+        }
+        for att in &mut e.attendees {
+            if let Some(s) = ov.statuses.get(&att.email().to_ascii_lowercase()) {
+                att.status = *s;
+            }
+        }
+        if let Some(r) = &ov.reminders {
+            e.reminders = r.clone();
+        }
+        e
+    }
+
+    /// Bring the per-slot state back in line with the series after a
+    /// write (`before` is the record the write started from): drop every
+    /// override whose slot the series no longer generates (or now
+    /// excludes, or that edits nothing), drop every exclusion of a slot
+    /// `before` generated and the series no longer does (so it cannot
+    /// revive when a later edit brings the slot back), drop each
+    /// participant status whose address left the slot's effective list,
+    /// and refuse the write when a surviving edited occurrence would end
+    /// before it starts. Every event write calls it before committing, on
+    /// every surface.
+    pub fn settle_overrides(&mut self, before: &Event) -> Result<(), String> {
+        if self.recurrence_rule.is_none() {
+            self.overrides.clear();
+            return Ok(());
+        }
+        if before.recurrence_rule.is_some() {
+            let old = crate::recurrence::Series::of(before).slots_only();
+            let new = crate::recurrence::Series::of(self).slots_only();
+            let stamp = |ts: Timestamp| {
+                if self.is_all_day {
+                    crate::recurrence::Stamp::Date(crate::timeutil::civil_utc(ts).date())
+                } else {
+                    crate::recurrence::Stamp::Utc(ts)
+                }
+            };
+            let kept: Vec<Timestamp> = self
+                .recurrence_exdates
+                .iter()
+                .copied()
+                .filter(|ex| {
+                    let s = stamp(*ex);
+                    before.is_all_day != self.is_all_day
+                        || new.slot_at(&s).is_some()
+                        || old.slot_at(&s).is_none()
+                })
+                .collect();
+            self.recurrence_exdates = kept;
+        }
+        let keys: Vec<crate::recurrence::Stamp> = self.overrides.keys().copied().collect();
+        for stamp in keys {
+            let live = crate::recurrence::Series::of(self)
+                .slots_only()
+                .occurrence_at(&stamp)
+                .is_some_and(|o| !o.excluded);
+            if !live {
+                self.overrides.remove(&stamp);
+                continue;
+            }
+            let master = self.attendees.clone();
+            if let Some(ov) = self.overrides.get_mut(&stamp) {
+                let list = ov.attendees.as_ref().unwrap_or(&master);
+                let present: BTreeSet<String> = list
+                    .iter()
+                    .map(|a| a.email().to_ascii_lowercase())
+                    .collect();
+                ov.statuses.retain(|k, _| present.contains(k));
+                if ov.is_empty() {
+                    self.overrides.remove(&stamp);
+                }
+            }
+        }
+        let series = crate::recurrence::Series::of(self);
+        for occ in series.live_overrides() {
+            if occ.end < occ.start {
+                return Err("an edited occurrence would end before it starts".into());
+            }
+        }
+        Ok(())
+    }
     /// The resolved zone a timed event's wall clock renders in; `None`
     /// for a UTC or all-day event.
     pub fn zone(&self) -> Option<jiff::tz::TimeZone> {
@@ -7736,6 +7858,7 @@ fn authored_event(raw: RawEvent, account_id: String) -> Result<Event, String> {
         written_start: None,
         reminders: raw.reminders.into_iter().map(Reminder::from).collect(),
         raw_ical: raw.raw_ical,
+        overrides: BTreeMap::new(),
     };
     match (raw.end, raw.duration) {
         (Some(end), None) => event.end = instant(&end, "end")?,
@@ -8171,6 +8294,7 @@ pub(crate) fn apply_change_event_patch(
     let obj = patch
         .as_object()
         .ok_or_else(|| "patch must be an object".to_string())?;
+    let before = event.clone();
     let mut start_moved = false;
     let mut end_written = false;
     for (k, v) in obj {
@@ -8235,6 +8359,7 @@ pub(crate) fn apply_change_event_patch(
             .recompute_end()
             .ok_or("duration reaches out of range")?;
     }
+    event.settle_overrides(&before)?;
     // Judged on the record the patch leaves behind.
     event.check_stored()
 }
