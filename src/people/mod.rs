@@ -19,15 +19,20 @@
 //!   unconditionally during `address_books_list`, so a 404 breaks
 //!   the entire Google contact pull.
 //! - `GET /v1/otherContacts` (pages the fixture's `[[other_contact]]`
-//!   auto-collected corpus with readMask / pageToken).
+//!   auto-collected corpus with readMask / pageToken) and
+//!   `GET /v1/otherContacts/{id}` (one of them).
 //! - `people:listDirectoryPeople` / `people:searchDirectoryPeople`
 //!   (organization directory / GAL search over the fixture's
 //!   `[[directory_person]]` rows; an account with no directory
-//!   people answers 403, which bifrost swallows to an empty page).
+//!   people answers 403, a terminal refusal in bifrost).
+//! - `people:searchContacts` (phrase-prefix search of the personal
+//!   contacts) and `POST /v1/people:createContact`.
 //! - `PATCH /v1/people/{id}:updateContact?updatePersonFields=...`
-//!   (write-back; durably stores the patched name / email / phone /
-//!   organization / notes fields so they round-trip on the next
-//!   read, plus records `contact_updated`).
+//!   (write-back of the selected fields behind an etag precondition,
+//!   plus records `contact_updated`).
+//! - Every Person-emitting route enforces its `personFields` /
+//!   `readMask`; writes store or refuse each field. The photo verbs
+//!   are refused (the fixture has no photo to store).
 //! - `DELETE /v1/people/{id}:deleteContact` (write-back delete;
 //!   removes the contact and records a `contact_destroyed`
 //!   transition so the next delta emits a `metadata.deleted`
@@ -146,7 +151,19 @@ async fn log_request(State(state): State<AppState>, req: Request, next: Next) ->
 /// `(http_status, human_message, errors[0].reason)` - Google
 /// family convention. See `graph::error` for the OData reverse.
 pub fn error(status: StatusCode, message: &str, reason: &str) -> Response {
-    let body = json!({
+    // Google's canonical `error.status`, derived from the HTTP status
+    // (and, for a 400, the reason that distinguishes a precondition
+    // failure from a malformed request).
+    let canonical = match (status.as_u16(), reason) {
+        (400, "failedPrecondition") => "FAILED_PRECONDITION",
+        (400, _) => "INVALID_ARGUMENT",
+        (401, _) => "UNAUTHENTICATED",
+        (403, _) => "PERMISSION_DENIED",
+        (404, _) => "NOT_FOUND",
+        // Statuses with no single canonical spelling carry none.
+        _ => "",
+    };
+    let mut body = json!({
         "error": {
             "code": status.as_u16(),
             "message": message,
@@ -157,6 +174,9 @@ pub fn error(status: StatusCode, message: &str, reason: &str) -> Response {
             }],
         }
     });
+    if !canonical.is_empty() {
+        body["error"]["status"] = Value::String(canonical.into());
+    }
     (status, Json(body)).into_response()
 }
 

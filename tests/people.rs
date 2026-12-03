@@ -80,9 +80,11 @@ async fn get_single_person_returns_projection_and_404s_unknown() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["resourceName"], "people/contact-001");
-    assert_eq!(v["etag"], "etag-contact-001");
+    assert!(v["etag"].is_string());
     assert_eq!(v["names"][0]["displayName"], "Alice Anderson");
     assert_eq!(v["emailAddresses"][0]["value"], "alice@example.com");
+    // The mask is enforced: unrequested fields are absent.
+    assert!(v.get("metadata").is_none());
 
     // A bare id (older callers / hand-rolled requests) still resolves.
     let (status, v) = get(
@@ -94,7 +96,7 @@ async fn get_single_person_returns_projection_and_404s_unknown() {
     assert_eq!(v["resourceName"], "people/contact-001");
 
     // Unknown resource name 404s.
-    let (status, _) = get(&r, "/v1/people/people%2Fnope").await;
+    let (status, _) = get(&r, "/v1/people/people%2Fnope?personFields=names").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
@@ -103,7 +105,7 @@ async fn connections_initial_listing_returns_full_set_with_sync_token() {
     let r = router();
     let (status, v) = get(
         &r,
-        "/v1/people/me/connections?personFields=names,emailAddresses&pageSize=100&requestSyncToken=true",
+        "/v1/people/me/connections?personFields=names,emailAddresses,metadata&pageSize=100&requestSyncToken=true",
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -273,7 +275,9 @@ async fn connections_emits_metadata_deleted_tombstone_after_destroy() {
     // - contact-003 emitted as created (added in step 1)
     let (status, follow) = get(
         &people_r,
-        &format!("/v1/people/me/connections?personFields=names&pageSize=100&syncToken={token}"),
+        &format!(
+            "/v1/people/me/connections?personFields=names,metadata&pageSize=100&syncToken={token}"
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -334,13 +338,14 @@ async fn update_contact_records_transition_and_returns_person() {
     .await;
     let token = bootstrap["nextSyncToken"].as_str().unwrap().to_string();
 
-    // PATCH the first contact in the fixture (graph-contacts-small
-    // declares contact-001 ... contact-004). bifrost addresses it by
-    // the URL-encoded full server id `people%2Fcontact-001`, appending
-    // the literal `:updateContact` custom verb.
+    // bifrost prefetches the person, then PATCHes it back carrying the
+    // CONTACT source etag as its precondition.
+    let (_, prefetch) = get(&r, "/v1/people/contact-001?personFields=metadata").await;
+    let sources = prefetch["metadata"]["sources"].clone();
+    assert_eq!(sources[0]["etag"], prefetch["etag"]);
     let body = Body::from(
         serde_json::to_vec(&serde_json::json!({
-            "etag": "*",
+            "metadata": { "sources": sources },
             "phoneNumbers": [{ "value": "+1-555-0100" }],
             "organizations": [{ "name": "Hammerworks" }],
             "biographies": [{ "value": "prefers async" }],
@@ -350,7 +355,7 @@ async fn update_contact_records_transition_and_returns_person() {
     let (status, person) = request(
         &r,
         "PATCH",
-        "/v1/people/people%2Fcontact-001:updateContact?updatePersonFields=phoneNumbers,organizations,biographies",
+        "/v1/people/contact-001:updateContact?updatePersonFields=phoneNumbers,organizations,biographies&personFields=metadata",
         body,
         Some("application/json"),
     )
@@ -358,6 +363,8 @@ async fn update_contact_records_transition_and_returns_person() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(person["resourceName"], "people/contact-001");
     assert_eq!(person["metadata"]["deleted"], false);
+    // The version moved with the content.
+    assert_ne!(person["etag"], prefetch["etag"]);
 
     // The patched fields are durably stored: a fresh read-back through
     // get_person reflects the new phone / organization / notes.
@@ -374,7 +381,9 @@ async fn update_contact_records_transition_and_returns_person() {
     // Delta walk: contact-001 surfaces in the updated set.
     let (status, follow) = get(
         &r,
-        &format!("/v1/people/me/connections?personFields=names&pageSize=100&syncToken={token}"),
+        &format!(
+            "/v1/people/me/connections?personFields=names,metadata&pageSize=100&syncToken={token}"
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -514,13 +523,23 @@ async fn people_connections_scope_by_bearer_token() {
     let secondary_token = store.mint("authorization_code", "account-secondary", 2);
 
     let r = multi_account_people_router(store.clone());
-    let (_, v) = get_with_bearer(&r, "/v1/people/me/connections", &primary_token).await;
+    let (_, v) = get_with_bearer(
+        &r,
+        "/v1/people/me/connections?personFields=names",
+        &primary_token,
+    )
+    .await;
     let conns = v["connections"].as_array().unwrap();
     assert_eq!(conns.len(), 1);
     assert_eq!(conns[0]["resourceName"], "people/contact-primary-001");
 
     let r = multi_account_people_router(store);
-    let (_, v) = get_with_bearer(&r, "/v1/people/me/connections", &secondary_token).await;
+    let (_, v) = get_with_bearer(
+        &r,
+        "/v1/people/me/connections?personFields=names",
+        &secondary_token,
+    )
+    .await;
     let conns = v["connections"].as_array().unwrap();
     assert_eq!(conns.len(), 1);
     assert_eq!(conns[0]["resourceName"], "people/contact-secondary-001");
@@ -536,7 +555,7 @@ async fn people_update_cross_account_returns_404() {
         .oneshot(
             Request::builder()
                 .method("PATCH")
-                .uri("/v1/people/people%2Fcontact-primary-001:updateContact?updatePersonFields=displayName")
+                .uri("/v1/people/people%2Fcontact-primary-001:updateContact?updatePersonFields=names")
                 .header(
                     axum::http::header::AUTHORIZATION,
                     format!("Bearer {secondary_token}"),
@@ -548,4 +567,382 @@ async fn people_update_cross_account_returns_404() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+// ── Field masks, create, search, otherContacts get ───────────────────
+
+/// Field masks bifrost sends, verbatim (`PERSON_FIELDS` and the
+/// other-contacts list mask in its google crate).
+const BIFROST_PERSON_FIELDS: &str = "names,emailAddresses,phoneNumbers,addresses,organizations,photos,biographies,memberships,metadata";
+const BIFROST_OTHER_CONTACTS_MASK: &str = "names,emailAddresses,phoneNumbers,metadata";
+
+fn people_router() -> axum::Router {
+    let fix = fixture::load(Path::new("fixtures/people-small.toml")).unwrap();
+    people::router(people::AppState::for_test(shared::handle(fix)))
+}
+
+async fn send_json(
+    r: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: &serde_json::Value,
+) -> (StatusCode, Value) {
+    request(
+        r,
+        method,
+        uri,
+        Body::from(serde_json::to_vec(body).unwrap()),
+        Some("application/json"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn masks_are_required_validated_and_projected() {
+    let r = people_router();
+    for uri in [
+        "/v1/people/me/connections",
+        "/v1/people/contact-001",
+        "/v1/otherContacts",
+        "/v1/otherContacts/oc1",
+        "/v1/people:searchContacts?query=ada",
+    ] {
+        let (status, v) = get(&r, uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} without a mask");
+        assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
+    }
+    let (status, _) = get(&r, "/v1/people/contact-001?personFields=names,shoeSize").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // The other-contacts LIST takes only its documented subset.
+    let (status, _) = get(&r, "/v1/otherContacts?readMask=names,organizations").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, v) = get(&r, "/v1/people/contact-001?personFields=phoneNumbers").await;
+    assert_eq!(status, StatusCode::OK);
+    let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["etag", "phoneNumbers", "resourceName"]);
+
+    // bifrost's full mask is accepted everywhere it sends it.
+    let (status, v) = get(
+        &r,
+        &format!("/v1/people/me/connections?personFields={BIFROST_PERSON_FIELDS}&pageSize=1000"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        v["connections"][0]["memberships"][0]["contactGroupMembership"]["contactGroupResourceName"],
+        "contactGroups/friends"
+    );
+    let (status, v) = get(
+        &r,
+        &format!("/v1/otherContacts?readMask={BIFROST_OTHER_CONTACTS_MASK}&pageSize=1000"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["otherContacts"][0]["resourceName"], "otherContacts/oc1");
+}
+
+/// The full-page walk exactly as bifrost issues it: no `syncToken`, no
+/// `requestSyncToken`, its own mask and page size, then the returned
+/// `pageToken`. Every contact arrives exactly once. A token the mock
+/// never issued is refused rather than restarting the walk.
+#[tokio::test]
+async fn connections_full_page_walk_in_bifrost_shape() {
+    let r = router();
+    let mut seen = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let base =
+            format!("/v1/people/me/connections?personFields={BIFROST_PERSON_FIELDS}&pageSize=3");
+        let uri = match &token {
+            Some(t) => format!("{base}&pageToken={t}"),
+            None => base,
+        };
+        let (status, v) = get(&r, &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        for c in v["connections"].as_array().unwrap() {
+            seen.push(c["resourceName"].as_str().unwrap().to_string());
+        }
+        match v["nextPageToken"].as_str() {
+            Some(t) => token = Some(t.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            "people/contact-001",
+            "people/contact-002",
+            "people/contact-003",
+            "people/contact-100"
+        ]
+    );
+    let (status, _) = get(
+        &r,
+        "/v1/people/me/connections?personFields=names&pageToken=garbage",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn other_contact_get_reads_back_with_full_person_fields() {
+    let r = people_router();
+    let (status, v) = get(
+        &r,
+        &format!("/v1/otherContacts/oc1?personFields={BIFROST_PERSON_FIELDS}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["resourceName"], "otherContacts/oc1");
+    assert_eq!(v["emailAddresses"][0]["value"], "auto@example.test");
+    assert_eq!(v["metadata"]["sources"][0]["type"], "OTHER_CONTACT");
+    let (status, _) = get(&r, "/v1/otherContacts/nope?personFields=names").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn search_contacts_matches_phrase_prefixes_at_word_boundaries() {
+    let r = people_router();
+    let search =
+        |q: &str| format!("/v1/people:searchContacts?query={q}&readMask={BIFROST_PERSON_FIELDS}");
+    // Warmup: empty query succeeds with nothing.
+    let (status, v) = get(&r, &search("")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["results"].as_array().unwrap().len(), 0);
+
+    let names = |v: &Value| -> Vec<String> {
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["person"]["resourceName"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (_, v) = get(&r, &search("ada%20l")).await;
+    assert_eq!(names(&v), ["people/contact-001"]);
+    let (_, v) = get(&r, &search("LOVE")).await;
+    assert_eq!(names(&v), ["people/contact-001"]);
+    // Mid-word is not a match.
+    let (_, v) = get(&r, &search("ovelace")).await;
+    assert!(names(&v).is_empty());
+    // Email and organization prefixes, both contacts.
+    let (_, v) = get(&r, &search("engines")).await;
+    assert_eq!(names(&v), ["people/contact-001", "people/contact-002"]);
+    let (_, v) = get(&r, &search("charles%40")).await;
+    assert_eq!(names(&v), ["people/contact-002"]);
+    // Other contacts are not personal contacts.
+    let (_, v) = get(&r, &search("auto")).await;
+    assert!(names(&v).is_empty());
+
+    // Google caps an oversized page instead of refusing it.
+    let (status, v) = get(&r, &format!("{}&pageSize=31", search("ada"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(names(&v), ["people/contact-001"]);
+    let (status, _) = get(&r, &format!("{}&pageToken=x", search("ada"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = get(
+        &r,
+        &format!("/v1/people:searchContacts?readMask={BIFROST_PERSON_FIELDS}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn create_contact_stores_every_field_and_reads_back() {
+    let r = people_router();
+    // The body bifrost's `person_from_create` builds.
+    let body = serde_json::json!({
+        "names": [{ "givenName": "Grace Brewster", "familyName": "Hopper" }],
+        "emailAddresses": [{ "value": "grace@navy.example" }],
+        "phoneNumbers": [{ "value": "+15550001", "type": "work" }],
+        "organizations": [{ "name": "Navy", "title": "Rear Admiral" }],
+        "biographies": [{ "value": "COBOL" }],
+        "memberships": [{ "contactGroupMembership": {
+            "contactGroupResourceName": "contactGroups/friends"
+        } }],
+    });
+    let (status, created) = send_json(
+        &r,
+        "POST",
+        &format!("/v1/people:createContact?personFields={BIFROST_PERSON_FIELDS}"),
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["resourceName"].as_str().unwrap().to_string();
+    assert!(id.starts_with("people/mock-contact-"), "{id}");
+
+    let (status, v) = get(
+        &r,
+        &format!("/v1/{id}?personFields={BIFROST_PERSON_FIELDS}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v, created);
+    assert_eq!(v["names"][0]["givenName"], "Grace Brewster");
+    assert_eq!(v["names"][0]["familyName"], "Hopper");
+    assert_eq!(v["phoneNumbers"][0]["type"], "work");
+    assert_eq!(v["organizations"][0]["title"], "Rear Admiral");
+    assert_eq!(v["biographies"][0]["value"], "COBOL");
+    assert_eq!(
+        v["memberships"][0]["contactGroupMembership"]["contactGroupResourceName"],
+        "contactGroups/friends"
+    );
+    // An email with no label reads back with no label.
+    assert!(v["emailAddresses"][0].get("type").is_none());
+
+    // Searchable straight away.
+    let (_, s) = get(&r, "/v1/people:searchContacts?query=hopper&readMask=names").await;
+    assert_eq!(s["results"][0]["person"]["resourceName"], id.as_str());
+}
+
+#[tokio::test]
+async fn writes_refuse_what_the_fixture_cannot_store() {
+    let r = people_router();
+    let refused = [
+        serde_json::json!({ "addresses": [{ "city": "Arlington" }] }),
+        serde_json::json!({ "emailAddresses": [{ "value": "a@b.example", "type": "home" }] }),
+        serde_json::json!({ "emailAddresses": [{
+            "value": "a@b.example", "metadata": { "sourcePrimary": true }
+        }] }),
+        serde_json::json!({ "organizations": [{ "name": "A" }, { "name": "B" }] }),
+        serde_json::json!({ "names": [{ "givenName": "A", "middleName": "B" }] }),
+        serde_json::json!({ "memberships": [{ "contactGroupMembership": {
+            "contactGroupResourceName": "contactGroups/nope"
+        } }] }),
+        serde_json::json!({ "birthdays": [{ "text": "1906-12-09" }] }),
+        // A wrongly-typed value under a stored key is refused, not read
+        // as absent.
+        serde_json::json!({ "organizations": [{ "name": 42 }] }),
+        serde_json::json!({ "biographies": [{ "value": false }] }),
+        serde_json::json!({ "phoneNumbers": [{ "value": "+123", "type": [] }] }),
+        // A misspelt field would otherwise mint an empty contact.
+        serde_json::json!({ "emailAdresses": [{ "value": "a@b.example" }] }),
+    ];
+    for body in &refused {
+        let (status, v) = send_json(&r, "POST", "/v1/people:createContact", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {v}");
+        assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
+    }
+    // Nothing was minted by a refusal.
+    let (_, v) = get(&r, "/v1/people/me/connections?personFields=names").await;
+    assert_eq!(v["connections"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn update_writes_only_selected_fields_behind_the_etag() {
+    let r = people_router();
+    let (_, before) = get(
+        &r,
+        &format!("/v1/people/contact-001?personFields={BIFROST_PERSON_FIELDS}"),
+    )
+    .await;
+    // bifrost re-sends the whole fetched person; only `biographies`
+    // is selected, so the emptied phone list must NOT clear phones.
+    let mut body = before.clone();
+    body["biographies"] = serde_json::json!([{ "value": "first programmer" }]);
+    body["phoneNumbers"] = serde_json::json!([]);
+    let (status, after) = send_json(
+        &r,
+        "PATCH",
+        &format!(
+            "/v1/people/contact-001:updateContact?updatePersonFields=biographies&personFields={BIFROST_PERSON_FIELDS}"
+        ),
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["biographies"][0]["value"], "first programmer");
+    assert_eq!(after["phoneNumbers"], before["phoneNumbers"]);
+
+    // The old token is now stale: a precondition failure bifrost
+    // classifies as a concurrency conflict.
+    let (status, v) = send_json(
+        &r,
+        "PATCH",
+        "/v1/people/contact-001:updateContact?updatePersonFields=biographies",
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["errors"][0]["reason"], "failedPrecondition");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+
+    // bifrost drops the top-level etag when it sends a source token, and
+    // the source token is what is compared even beside a fresh top-level.
+    let mut source_only = body.clone();
+    source_only.as_object_mut().unwrap().remove("etag");
+    let mut stale_source_fresh_top = body.clone();
+    stale_source_fresh_top["etag"] = after["etag"].clone();
+    for stale in [source_only, stale_source_fresh_top] {
+        let (status, v) = send_json(
+            &r,
+            "PATCH",
+            "/v1/people/contact-001:updateContact?updatePersonFields=biographies",
+            &stale,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["errors"][0]["reason"], "failedPrecondition");
+    }
+
+    // A current token presented in a body describing another contact is
+    // malformed, not a licence to write.
+    let mut other = after.clone();
+    other["metadata"]["sources"][0]["id"] = serde_json::json!("contact-002");
+    let (status, v) = send_json(
+        &r,
+        "PATCH",
+        "/v1/people/contact-001:updateContact?updatePersonFields=biographies",
+        &other,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
+
+    // No CONTACT source at all is malformed, not a conflict.
+    let (status, v) = send_json(
+        &r,
+        "PATCH",
+        "/v1/people/contact-001:updateContact?updatePersonFields=biographies",
+        &serde_json::json!({ "etag": after["etag"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
+
+    // An unknown updatePersonFields entry is refused.
+    let (status, _) = send_json(
+        &r,
+        "PATCH",
+        "/v1/people/contact-001:updateContact?updatePersonFields=photos",
+        &after,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn photo_verbs_are_refused_terminally_not_404() {
+    let r = people_router();
+    let (status, v) = send_json(
+        &r,
+        "PATCH",
+        "/v1/people/contact-001:updateContactPhoto",
+        &serde_json::json!({ "photoBytes": "AQIDBA==" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
+    let (status, _) = request(
+        &r,
+        "DELETE",
+        &format!("/v1/people/contact-001:deleteContactPhoto?personFields={BIFROST_PERSON_FIELDS}"),
+        Body::empty(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

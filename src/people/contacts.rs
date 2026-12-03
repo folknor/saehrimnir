@@ -11,31 +11,33 @@
 //! with a token that matches the current state returns an empty
 //! delta + the same token. A token the fixture doesn't recognize
 //! (older than the seed or simply not one we ever issued) returns
-//! HTTP 410 with the standard People error envelope; ratatoskr's
+//! HTTP 410 with the standard People error envelope; a client's
 //! recovery path drops the saved token and re-bootstraps via a
-//! token-less call.
+//! token-less call. Current bifrost full-pages connections and never
+//! sends a sync token; the machinery is kept for clients that do.
 //!
-//! Contact-group, directory, and otherContacts coverage:
-//! - `GET /v1/contactGroups` returns the fixture's `[[contact_group]]`
-//!   rows (empty-but-200 when none are declared). bifrost-google
-//!   fetches this unconditionally during `address_books_list`, so a
-//!   404 would break the whole Google contact pull.
-//! - `GET /v1/otherContacts` pages the fixture's `[[other_contact]]`
-//!   auto-collected corpus (readMask / pageToken).
-//! - `people:listDirectoryPeople` / `people:searchDirectoryPeople`
-//!   serve the fixture's `[[directory_person]]` GAL rows; an account
-//!   with no directory people answers 403 (`PermissionDenied`), which
-//!   bifrost swallows to an empty page (personal-account behavior).
-//! - `PATCH .../{id}:updateContact` durably stores the patched
-//!   phone / organization / notes / name / email fields, so a
-//!   write-back round-trips on the next read.
+//! Field masks are enforced, not echoed. Every Person-emitting
+//! endpoint projects through `project`, keeping `resourceName` and
+//! `etag` plus exactly the requested fields; a required mask that is
+//! missing, or one naming a field outside the endpoint's vocabulary,
+//! is 400 `INVALID_ARGUMENT`. Tombstones are never masked:
+//! `metadata.deleted: true` is the only signal a deleted Person
+//! carries.
+//!
+//! Writes (`createContact`, `updateContact`) store or refuse every
+//! field they are handed, never drop one: `decode_write` returns 400
+//! naming the first field the fixture `Contact` cannot hold. See
+//! `reference/ratatoskr-people-surface.md` § "Writes: store or
+//! refuse".
+
+use std::collections::BTreeSet;
 
 use axum::{
     Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::Response,
-    routing::get,
+    routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -49,31 +51,98 @@ fn bearer_account(state: &AppState, headers: &HeaderMap) -> String {
     crate::oauth::account_from_bearer(&state.fixture(), &state.shared.token_store, headers)
 }
 
-/// People-API page size cap from
-/// `<ratatoskr>/crates/gmail/src/contacts/mod.rs::PAGE_SIZE`.
-/// We honour the request's `pageSize` but never exceed this.
+/// People-API page size cap. We honour the request's `pageSize` but
+/// never exceed this.
 const MAX_PAGE_SIZE: usize = 1000;
 const DEFAULT_PAGE_SIZE: usize = 100;
+/// `people:searchContacts` page size: default 10, maximum 30.
+const SEARCH_DEFAULT_PAGE_SIZE: usize = 10;
+const SEARCH_MAX_PAGE_SIZE: usize = 30;
+
+/// Every Person field a `personFields` / `readMask` may name (the
+/// People API `Person` resource).
+const PERSON_FIELDS: &[&str] = &[
+    "addresses",
+    "ageRanges",
+    "biographies",
+    "birthdays",
+    "calendarUrls",
+    "clientData",
+    "coverPhotos",
+    "emailAddresses",
+    "events",
+    "externalIds",
+    "genders",
+    "imClients",
+    "interests",
+    "locales",
+    "locations",
+    "memberships",
+    "metadata",
+    "miscKeywords",
+    "names",
+    "nicknames",
+    "occupations",
+    "organizations",
+    "phoneNumbers",
+    "photos",
+    "relations",
+    "sipAddresses",
+    "skills",
+    "urls",
+    "userDefined",
+];
+
+/// `otherContacts.list` accepts only this `readMask` subset for the
+/// CONTACT source. The single-resource `GET /v1/otherContacts/{id}`
+/// takes the full `PERSON_FIELDS` vocabulary, because bifrost reads an
+/// other-contact through the same `personFields` it uses for a
+/// personal contact.
+const OTHER_CONTACTS_LIST_FIELDS: &[&str] = &[
+    "emailAddresses",
+    "metadata",
+    "names",
+    "phoneNumbers",
+    "photos",
+];
+
+/// Fields `updatePersonFields` may name (the writable Person fields).
+const UPDATABLE_FIELDS: &[&str] = &[
+    "addresses",
+    "biographies",
+    "birthdays",
+    "calendarUrls",
+    "clientData",
+    "emailAddresses",
+    "events",
+    "externalIds",
+    "genders",
+    "imClients",
+    "interests",
+    "locales",
+    "locations",
+    "memberships",
+    "miscKeywords",
+    "names",
+    "nicknames",
+    "occupations",
+    "organizations",
+    "phoneNumbers",
+    "relations",
+    "sipAddresses",
+    "urls",
+    "userDefined",
+];
 
 /// Map an inbound People resource name onto the bare fixture contact id.
 ///
 /// `serialize_person` projects each contact outward as
-/// `resourceName: "people/{id}"`, and ratatoskr stores that whole
-/// string verbatim as the contact's server id. When bifrost addresses
-/// the contact for a read-back (`get_person`), an `updateContact`, or a
-/// `deleteContact`, it URL-encodes that server id into the request path
-/// (`bifrost-net`'s `encode_component` escapes `/` as `%2F`), so the
-/// wire path is `/v1/people/people%2F{id}[:verb]`. axum decodes the
-/// captured segment back to `people/{id}`, so the handler sees the
-/// `people/` prefix the fixture id does not carry. The read/pull path
-/// (`list_connections`) never hits this because it only ever projects
-/// resource names outward, so the prefix asymmetry surfaced only on the
-/// write-back paths.
-///
-/// Strip the `people/` prefix (decoded or still-percent-encoded, for
-/// robustness against any caller that doesn't decode) so the write path
-/// resolves exactly the contacts the read path serves. A bare id passes
-/// through unchanged.
+/// `resourceName: "people/{id}"`. Current bifrost keeps the slash
+/// literal (`/v1/people/{id}[:verb]`, so the route captures the bare
+/// id); older callers percent-encoded it (`/v1/people/people%2F{id}`),
+/// which axum decodes back to `people/{id}`. Strip the `people/` prefix
+/// (decoded or still-percent-encoded) so every form resolves the
+/// contacts the read path serves. A bare id passes through unchanged.
 fn fixture_contact_id(resource_name: &str) -> &str {
     resource_name
         .strip_prefix("people/")
@@ -86,43 +155,104 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/v1/people/me/connections", get(list_connections))
         .route("/v1/otherContacts", get(list_other_contacts))
+        // bifrost's `get` of an `otherContacts/{id}` card reads the
+        // resource name back with the literal slash.
+        .route("/v1/otherContacts/{id}", get(get_other_contact))
         // Google People contact groups. bifrost-google's
         // `address_books_list` fetches this UNCONDITIONALLY as step 1
         // of the whole Google contact pull, so a 404 here breaks every
         // downstream contact operation. An empty-but-200 groups list is
         // acceptable when the fixture declares none.
         .route("/v1/contactGroups", get(list_contact_groups))
-        // Organization directory (GAL) search. The custom-verb forms
-        // arrive as a single `people:{verb}` segment under `/v1/`.
+        // Custom-verb collection methods arrive as a single
+        // `people:{verb}` segment under `/v1/`.
         .route("/v1/people:listDirectoryPeople", get(list_directory_people))
         .route(
             "/v1/people:searchDirectoryPeople",
             get(search_directory_people),
         )
-        // Google's `:updateContact` / `:deleteContact` custom verbs
-        // arrive as a single segment (`{id}:updateContact`) on the
-        // `/v1/people/...` path. ratatoskr addresses contacts via
-        // their `people/{id}` resource name, so the wire URL is
-        // `/v1/people/{id}:updateContact`. We capture the whole
-        // segment as `spec` and pull off the `:verb` suffix in the
-        // handler.
+        .route("/v1/people:searchContacts", get(search_contacts))
+        .route("/v1/people:createContact", post(create_contact))
+        // Per-person custom verbs (`{id}:updateContact`, ...) arrive as
+        // one segment on `/v1/people/...`; the handlers pull the
+        // `:verb` suffix off the captured `spec`.
         .route(
             "/v1/people/{spec}",
-            get(get_person).patch(update_contact).delete(delete_contact),
+            get(get_person).patch(patch_person).delete(delete_person),
         )
+}
+
+// ── Field masks ─────────────────────────────────────────────────────
+
+/// A parsed field mask. `None` at a call site means "every field"
+/// (an optional mask that was not sent).
+struct FieldMask(BTreeSet<String>);
+
+/// Parse a comma-separated mask against `vocabulary`. A missing or
+/// empty mask is a 400 when `required`, else "all fields". An entry
+/// outside the vocabulary is a 400 naming it, as real People answers.
+#[allow(clippy::result_large_err)]
+fn parse_mask(
+    raw: Option<&str>,
+    param: &str,
+    vocabulary: &[&str],
+    required: bool,
+) -> Result<Option<FieldMask>, Response> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty());
+    let Some(raw) = raw else {
+        if required {
+            return Err(invalid_argument(&format!("{param} mask is required")));
+        }
+        return Ok(None);
+    };
+    let mut fields = BTreeSet::new();
+    for part in raw.split(',') {
+        let field = part.trim();
+        if !vocabulary.contains(&field) {
+            return Err(invalid_argument(&format!(
+                "invalid {param}: unknown or unsupported field {field:?}"
+            )));
+        }
+        fields.insert(field.to_string());
+    }
+    Ok(Some(FieldMask(fields)))
+}
+
+/// Keep `resourceName`, `etag` and the masked fields of a projected
+/// Person. A field the mask names but the record does not hold is
+/// simply absent, as on the real API.
+fn project(mut person: Value, mask: Option<&FieldMask>) -> Value {
+    let Some(mask) = mask else {
+        return person;
+    };
+    if let Value::Object(obj) = &mut person {
+        obj.retain(|k, _| k == "resourceName" || k == "etag" || mask.0.contains(k));
+    }
+    person
+}
+
+fn invalid_argument(message: &str) -> Response {
+    error(StatusCode::BAD_REQUEST, message, "invalidArgument")
+}
+
+// ── Reads ───────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, Default)]
+struct GetParams {
+    #[serde(default, rename = "personFields")]
+    person_fields: Option<String>,
 }
 
 /// `GET /v1/people/{resourceName}` - a single Person. bifrost's
 /// `get_person` drives this for `contact_get` AND for the etag
-/// prefetch before `updateContact`, so without it both the contact
-/// read and the contact write-back 404. The resource name arrives
-/// as the bare id segment (`people/{id}` -> `{id}` after the route
-/// prefix); the `{id}:verb` custom-verb forms keep their PATCH /
-/// DELETE handlers, so a `spec` carrying a `:` is not a plain GET.
+/// prefetch before `updateContact`. `personFields` is required. The
+/// `{id}:verb` custom-verb forms keep their PATCH / DELETE handlers,
+/// so a `spec` carrying a `:` is not a plain GET.
 async fn get_person(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(spec): Path<String>,
+    Query(params): Query<GetParams>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     if spec.contains(':') {
@@ -145,13 +275,56 @@ async fn get_person(
     }) {
         return o;
     }
+    let mask = match parse_mask(
+        params.person_fields.as_deref(),
+        "personFields",
+        PERSON_FIELDS,
+        true,
+    ) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
     let id = fixture_contact_id(&spec);
     let fixture = state.fixture();
     match fixture.contacts_for(&account_id).find(|c| c.id == id) {
-        Some(c) => ok_json(serialize_person(c)),
+        Some(c) => ok_json(project(serialize_person(c), mask.as_ref())),
         None => error(
             StatusCode::NOT_FOUND,
             &format!("person people/{id} not found"),
+            "notFound",
+        ),
+    }
+}
+
+/// `GET /v1/otherContacts/{id}` - one auto-collected contact, the read
+/// bifrost's `get` issues for an `otherContacts/*` card id. Same
+/// required `personFields` as a personal-contact get.
+async fn get_other_contact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(params): Query<GetParams>,
+) -> Response {
+    let mask = match parse_mask(
+        params.person_fields.as_deref(),
+        "personFields",
+        PERSON_FIELDS,
+        true,
+    ) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let account_id = bearer_account(&state, &headers);
+    let resource_name = format!("otherContacts/{id}");
+    let fixture = state.fixture();
+    match fixture
+        .other_contacts_for(&account_id)
+        .find(|c| c.id == resource_name)
+    {
+        Some(c) => ok_json(project(serialize_other_contact(c), mask.as_ref())),
+        None => error(
+            StatusCode::NOT_FOUND,
+            &format!("person {resource_name} not found"),
             "notFound",
         ),
     }
@@ -165,16 +338,10 @@ struct ListParams {
     page_token: Option<String>,
     #[serde(default, rename = "syncToken")]
     sync_token: Option<String>,
-    /// Echoed silently. The mock always emits the full Person
-    /// shape regardless of what fields were requested; ratatoskr's
-    /// parser tolerates extra fields. Captured so the request log
-    /// records what the client asked for.
     #[serde(default, rename = "personFields")]
-    _person_fields: Option<String>,
+    person_fields: Option<String>,
     #[serde(default, rename = "readMask")]
-    _read_mask: Option<String>,
-    #[serde(default, rename = "requestSyncToken")]
-    _request_sync_token: Option<String>,
+    read_mask: Option<String>,
 }
 
 async fn list_connections(
@@ -193,6 +360,16 @@ async fn list_connections(
     }) {
         return o;
     }
+    let mask = match parse_mask(
+        params.person_fields.as_deref(),
+        "personFields",
+        PERSON_FIELDS,
+        true,
+    ) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let mask = mask.as_ref();
 
     let account_id = bearer_account(&state, &headers);
     let fixture = state.fixture();
@@ -202,15 +379,11 @@ async fn list_connections(
     // - known historical state: walk the change_log, emit
     //   created/updated contacts as full Persons and destroyed
     //   contacts as `metadata.deleted: true` tombstones, then
-    //   emit the current state as `nextSyncToken`. ratatoskr's
-    //   recovery branch only fires on 410, so a known token
-    //   must produce an honest delta (or recovery breaks
-    //   silently: stale token returns full live list, missing
-    //   tombstones, contacts persist forever).
+    //   emit the current state as `nextSyncToken`. A recovery
+    //   branch only fires on 410, so a known token must produce
+    //   an honest delta.
     // - unknown / evicted token: HTTP 410 with the
-    //   `expired`-reason envelope. Real People API uses
-    //   `EXPIRED_TOKEN`; ratatoskr matches on the `syncToken`
-    //   substring + the 410 status, so this lands.
+    //   `expired`-reason envelope.
     if params.sync_token.as_deref() == Some(fixture.state_for(&account_id)) {
         return ok_json(json!({
             "connections": [],
@@ -234,7 +407,7 @@ async fn list_connections(
         let mut connections: Vec<Value> = Vec::new();
         for id in delta.created.iter().chain(delta.updated.iter()) {
             if let Some(c) = live_by_id.get(id.as_str()) {
-                connections.push(serialize_person(c));
+                connections.push(project(serialize_person(c), mask));
             }
         }
         for id in &delta.destroyed {
@@ -248,15 +421,16 @@ async fn list_connections(
         }));
     }
 
-    // Sort once (refs only), then serialize the requested page
-    // slice. Pre-fix this materialised every contact's full JSON
-    // before paging, which made each page request O(N) regardless
-    // of page_size.
+    // Full listing (bifrost's path): sort once (refs only), then
+    // serialize the requested page slice.
     let mut sorted: Vec<&Contact> = fixture.contacts_for(&account_id).collect();
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
     let total = sorted.len();
     let page_size = clamp_page_size(params.page_size);
-    let offset = parse_page_token(params.page_token.as_deref()).unwrap_or(0);
+    let offset = match page_offset(params.page_token.as_deref()) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
     if offset > total {
         return error(
             StatusCode::BAD_REQUEST,
@@ -267,7 +441,7 @@ async fn list_connections(
     let end = (offset + page_size).min(total);
     let slice: Vec<Value> = sorted[offset..end]
         .iter()
-        .map(|c| serialize_person(c))
+        .map(|c| project(serialize_person(c), mask))
         .collect();
     let mut body = Map::new();
     body.insert("connections".into(), Value::Array(slice));
@@ -302,6 +476,15 @@ async fn list_other_contacts(
     }) {
         return o;
     }
+    let mask = match parse_mask(
+        params.read_mask.as_deref(),
+        "readMask",
+        OTHER_CONTACTS_LIST_FIELDS,
+        true,
+    ) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
     let account_id = bearer_account(&state, &headers);
     let fixture = state.fixture();
     if let Some(token) = params.sync_token.as_deref()
@@ -322,7 +505,10 @@ async fn list_other_contacts(
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
     let total = sorted.len();
     let page_size = clamp_page_size(params.page_size);
-    let offset = parse_page_token(params.page_token.as_deref()).unwrap_or(0);
+    let offset = match page_offset(params.page_token.as_deref()) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
     if offset > total {
         return error(
             StatusCode::BAD_REQUEST,
@@ -333,7 +519,7 @@ async fn list_other_contacts(
     let end = (offset + page_size).min(total);
     let slice: Vec<Value> = sorted[offset..end]
         .iter()
-        .map(|c| serialize_other_contact(c))
+        .map(|c| project(serialize_other_contact(c), mask.as_ref()))
         .collect();
     let mut body = Map::new();
     body.insert("otherContacts".into(), Value::Array(slice));
@@ -370,7 +556,10 @@ async fn list_contact_groups(
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
     let total = sorted.len();
     let page_size = clamp_page_size(params.page_size);
-    let offset = parse_page_token(params.page_token.as_deref()).unwrap_or(0);
+    let offset = match page_offset(params.page_token.as_deref()) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
     if offset > total {
         return error(
             StatusCode::BAD_REQUEST,
@@ -402,16 +591,29 @@ async fn list_contact_groups(
     ok_json(Value::Object(body))
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct DirectoryParams {
+    #[serde(default, rename = "pageSize")]
+    page_size: Option<usize>,
+    #[serde(default, rename = "pageToken")]
+    page_token: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default, rename = "readMask")]
+    read_mask: Option<String>,
+}
+
 /// `GET /v1/people:listDirectoryPeople` - organization directory (GAL)
 /// enumeration (bifrost's empty-query directory path). An account that
-/// declares zero directory people models a personal Gmail account with
-/// no directory: it answers 403 (`PermissionDenied`), which bifrost
-/// swallows to an empty page. A corporate account returns its directory
-/// people, `pageSize` / `pageToken` paged.
+/// declares zero directory people models an account refused directory
+/// access: it answers 403 (`PermissionDenied`), which current bifrost
+/// propagates as a terminal authorization refusal (it no longer reads it
+/// as an empty page). A corporate account returns its directory people,
+/// `pageSize` / `pageToken` paged.
 async fn list_directory_people(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(params): Query<ListParams>,
+    Query(params): Query<DirectoryParams>,
 ) -> Response {
     if let Some(o) = super::maybe_override(&state, "list_directory_people", |_| Ok(())) {
         return o;
@@ -421,22 +623,12 @@ async fn list_directory_people(
     directory_page(&fixture, &account_id, &params, None)
 }
 
-#[derive(Debug, Deserialize, Default)]
-struct DirectoryParams {
-    #[serde(default, rename = "pageSize")]
-    page_size: Option<usize>,
-    #[serde(default, rename = "pageToken")]
-    page_token: Option<String>,
-    #[serde(default)]
-    query: Option<String>,
-}
-
 /// `GET /v1/people:searchDirectoryPeople` - directory search. Filters
 /// the account's directory people by a case-insensitive substring over
 /// display name / email / organization. An empty `query` (bifrost's
 /// cache-priming warmup) matches everything. No-directory accounts 403
-/// exactly as `listDirectoryPeople` does, so the warmup's own 403 short-
-/// circuits bifrost to an empty page.
+/// exactly as `listDirectoryPeople` does; bifrost treats the warmup's
+/// 403 as terminal and never sends the real query.
 async fn search_directory_people(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -452,17 +644,12 @@ async fn search_directory_people(
     }
     let account_id = bearer_account(&state, &headers);
     let fixture = state.fixture();
-    let list_params = ListParams {
-        page_size: params.page_size,
-        page_token: params.page_token.clone(),
-        ..Default::default()
-    };
     let needle = params
         .query
         .as_deref()
         .map(str::to_lowercase)
         .filter(|q| !q.is_empty());
-    directory_page(&fixture, &account_id, &list_params, needle.as_deref())
+    directory_page(&fixture, &account_id, &params, needle.as_deref())
 }
 
 /// Shared directory pagination + 403-absence rule for
@@ -471,12 +658,16 @@ async fn search_directory_people(
 fn directory_page(
     fixture: &Fixture,
     account_id: &str,
-    params: &ListParams,
+    params: &DirectoryParams,
     needle: Option<&str>,
 ) -> Response {
-    // No directory declared for this account -> the account has no
-    // directory at all (personal Gmail). 403 PermissionDenied; bifrost
-    // swallows it to an empty page.
+    let mask = match parse_mask(params.read_mask.as_deref(), "readMask", PERSON_FIELDS, true) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    // No directory declared for this account -> directory access is
+    // refused. 403 PermissionDenied, terminal in bifrost. A permitted but
+    // empty directory has no fixture spelling yet.
     if fixture.directory_people_for(account_id).next().is_none() {
         return error(
             StatusCode::FORBIDDEN,
@@ -494,7 +685,10 @@ fn directory_page(
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
     let total = sorted.len();
     let page_size = clamp_page_size(params.page_size);
-    let offset = parse_page_token(params.page_token.as_deref()).unwrap_or(0);
+    let offset = match page_offset(params.page_token.as_deref()) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
     if offset > total {
         return error(
             StatusCode::BAD_REQUEST,
@@ -505,7 +699,7 @@ fn directory_page(
     let end = (offset + page_size).min(total);
     let people: Vec<Value> = sorted[offset..end]
         .iter()
-        .map(|p| serialize_directory_person(p))
+        .map(|p| project(serialize_directory_person(p), mask.as_ref()))
         .collect();
     let mut body = Map::new();
     body.insert("people".into(), Value::Array(people));
@@ -530,14 +724,110 @@ fn directory_matches(p: &crate::fixture::DirectoryPerson, needle: &str) -> bool 
             .is_some_and(|c| c.to_lowercase().contains(needle))
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct SearchParams {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default, rename = "readMask")]
+    read_mask: Option<String>,
+    #[serde(default, rename = "pageSize")]
+    page_size: Option<usize>,
+    #[serde(default, rename = "pageToken")]
+    page_token: Option<String>,
+}
+
+/// `GET /v1/people:searchContacts` - search the account's personal
+/// contacts. bifrost issues an empty-query warmup first, then the real
+/// query. A missing `query` is 400; an empty one is a successful
+/// warmup with no results. Matching is the People rule: a
+/// case-insensitive phrase prefix starting at a word boundary of a
+/// name, email address, phone number or organization. The endpoint
+/// does not page (`pageSize` 0 or absent means 10, at most 30, no
+/// `nextPageToken`), so a `pageToken` is refused rather than silently
+/// replaying page one.
+async fn search_contacts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<SearchParams>,
+) -> Response {
+    if let Some(o) = super::maybe_override(&state, "search_contacts", |s| {
+        if let Some(q) = &params.query {
+            crate::lua::req_set_str(s, "query", q)?;
+        }
+        Ok(())
+    }) {
+        return o;
+    }
+    let mask = match parse_mask(params.read_mask.as_deref(), "readMask", PERSON_FIELDS, true) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let Some(query) = params.query.as_deref() else {
+        return invalid_argument("query is required");
+    };
+    if params.page_token.is_some() {
+        return invalid_argument("searchContacts does not page; pageToken is not accepted");
+    }
+    let page_size = match params.page_size {
+        None | Some(0) => SEARCH_DEFAULT_PAGE_SIZE,
+        // Google caps an oversized page rather than refusing it.
+        Some(n) => n.min(SEARCH_MAX_PAGE_SIZE),
+    };
+    let needle = query.trim().to_lowercase();
+    let account_id = bearer_account(&state, &headers);
+    let fixture = state.fixture();
+    let results: Vec<Value> = if needle.is_empty() {
+        Vec::new()
+    } else {
+        let mut matched: Vec<&Contact> = fixture
+            .contacts_for(&account_id)
+            .filter(|c| contact_matches_search(c, &needle))
+            .collect();
+        matched.sort_by(|a, b| a.id.cmp(&b.id));
+        matched
+            .into_iter()
+            .take(page_size)
+            .map(|c| json!({ "person": project(serialize_person(c), mask.as_ref()) }))
+            .collect()
+    };
+    ok_json(json!({ "results": results }))
+}
+
+fn contact_matches_search(c: &Contact, needle: &str) -> bool {
+    let fields = c
+        .display_name
+        .iter()
+        .chain(c.emails.iter().map(|e| &e.address))
+        .chain(c.phones.iter().map(|p| &p.number))
+        .chain(c.company.iter());
+    fields
+        .into_iter()
+        .any(|f| phrase_prefix_at_word_boundary(&f.to_lowercase(), needle))
+}
+
+/// True when `needle` is a prefix of `haystack` starting at its first
+/// character or right after a non-alphanumeric one. `foo n` matches
+/// `Foo Name`; `oo n` does not.
+fn phrase_prefix_at_word_boundary(haystack: &str, needle: &str) -> bool {
+    let mut prev_alnum = false;
+    for (i, ch) in haystack.char_indices() {
+        if !prev_alnum && haystack[i..].starts_with(needle) {
+            return true;
+        }
+        prev_alnum = ch.is_alphanumeric();
+    }
+    false
+}
+
 /// Project an `OtherContact` into a People `Person`. otherContacts
-/// carry only names / emails / phones / metadata (the read-mask subset
-/// bifrost requests), and their resource name lives under
-/// `otherContacts/*`.
+/// carry only names / emails / phones / metadata, and their resource
+/// name lives under `otherContacts/*` (the fixture id is the full
+/// resource name).
 fn serialize_other_contact(c: &OtherContact) -> Value {
     let mut obj = Map::new();
     obj.insert("resourceName".into(), Value::String(c.id.clone()));
     obj.insert("etag".into(), Value::String(format!("etag-{}", c.id)));
+    // Live records only; see `serialize_person` on `deleted`.
     let mut metadata = Map::new();
     metadata.insert("deleted".into(), Value::Bool(false));
     metadata.insert(
@@ -554,19 +844,11 @@ fn serialize_other_contact(c: &OtherContact) -> Value {
     let emails: Vec<Value> = c
         .emails
         .iter()
-        .map(|e| json!({ "value": e.address, "type": "other" }))
+        .map(|e| json!({ "value": e.address }))
         .collect();
     obj.insert("emailAddresses".into(), Value::Array(emails));
     if !c.phones.is_empty() {
-        let phones: Vec<Value> = c
-            .phones
-            .iter()
-            .map(|p| match &p.kind {
-                Some(k) => json!({ "value": p.number, "type": k }),
-                None => json!({ "value": p.number }),
-            })
-            .collect();
-        obj.insert("phoneNumbers".into(), Value::Array(phones));
+        obj.insert("phoneNumbers".into(), phones_value(&c.phones));
     }
     Value::Object(obj)
 }
@@ -577,6 +859,7 @@ fn serialize_directory_person(p: &crate::fixture::DirectoryPerson) -> Value {
     let mut obj = Map::new();
     obj.insert("resourceName".into(), Value::String(p.id.clone()));
     obj.insert("etag".into(), Value::String(format!("etag-{}", p.id)));
+    // Live records only; see `serialize_person` on `deleted`.
     let mut metadata = Map::new();
     metadata.insert("deleted".into(), Value::Bool(false));
     metadata.insert(
@@ -597,59 +880,435 @@ fn serialize_directory_person(p: &crate::fixture::DirectoryPerson) -> Value {
         .collect();
     obj.insert("emailAddresses".into(), Value::Array(emails));
     if !p.phones.is_empty() {
-        let phones: Vec<Value> = p
-            .phones
-            .iter()
-            .map(|ph| match &ph.kind {
-                Some(k) => json!({ "value": ph.number, "type": k }),
-                None => json!({ "value": ph.number }),
-            })
-            .collect();
-        obj.insert("phoneNumbers".into(), Value::Array(phones));
+        obj.insert("phoneNumbers".into(), phones_value(&p.phones));
     }
-    if p.company.is_some() || p.job_title.is_some() || p.department.is_some() {
-        let mut org = Map::new();
-        if let Some(company) = &p.company {
-            org.insert("name".into(), Value::String(company.clone()));
-        }
-        if let Some(title) = &p.job_title {
-            org.insert("title".into(), Value::String(title.clone()));
-        }
-        if let Some(dept) = &p.department {
-            org.insert("department".into(), Value::String(dept.clone()));
-        }
-        obj.insert(
-            "organizations".into(),
-            Value::Array(vec![Value::Object(org)]),
-        );
+    if let Some(org) = organization_value(
+        p.company.as_deref(),
+        p.job_title.as_deref(),
+        p.department.as_deref(),
+    ) {
+        obj.insert("organizations".into(), Value::Array(vec![org]));
     }
     Value::Object(obj)
 }
 
-// ── Mutations ───────────────────────────────────────────────────────
-
-#[derive(Debug, Deserialize, Default)]
-struct UpdateParams {
-    /// Comma-separated list of writable fields the client is touching
-    /// (`phoneNumbers`, `organizations`, `biographies`, ...). Echoed
-    /// into the request log. The patched name / email / phone /
-    /// organization / notes fields are applied to the stored `Contact`
-    /// (see `apply_person_patch`) so a re-read reflects them, and the
-    /// update records a `contact_updated` transition so the next delta
-    /// surfaces the contact.
-    #[serde(default, rename = "updatePersonFields")]
-    update_person_fields: Option<String>,
+fn phones_value(phones: &[ContactPhone]) -> Value {
+    Value::Array(
+        phones
+            .iter()
+            .map(|p| match &p.kind {
+                Some(k) => json!({ "value": p.number, "type": k }),
+                None => json!({ "value": p.number }),
+            })
+            .collect(),
+    )
 }
 
-async fn update_contact(
+fn organization_value(
+    company: Option<&str>,
+    title: Option<&str>,
+    department: Option<&str>,
+) -> Option<Value> {
+    if company.is_none() && title.is_none() && department.is_none() {
+        return None;
+    }
+    let mut org = Map::new();
+    if let Some(company) = company {
+        org.insert("name".into(), Value::String(company.into()));
+    }
+    if let Some(title) = title {
+        org.insert("title".into(), Value::String(title.into()));
+    }
+    if let Some(dept) = department {
+        org.insert("department".into(), Value::String(dept.into()));
+    }
+    Some(Value::Object(org))
+}
+
+// ── Writes ──────────────────────────────────────────────────────────
+
+/// The fields of a decoded Person write. `None` = the write does not
+/// touch the field; `Some` = replace it (an empty value clears).
+#[derive(Default)]
+struct PersonWrite {
+    display_name: Option<Option<String>>,
+    emails: Option<Vec<ContactEmail>>,
+    phones: Option<Vec<ContactPhone>>,
+    organization: Option<(Option<String>, Option<String>, Option<String>)>,
+    notes: Option<Option<String>>,
+    groups: Option<Vec<String>>,
+}
+
+impl PersonWrite {
+    fn apply(self, c: &mut Contact) {
+        if let Some(v) = self.display_name {
+            c.display_name = v;
+        }
+        if let Some(v) = self.emails {
+            c.emails = v;
+        }
+        if let Some(v) = self.phones {
+            c.phones = v;
+        }
+        if let Some((company, title, dept)) = self.organization {
+            c.company = company;
+            c.job_title = title;
+            c.department = dept;
+        }
+        if let Some(v) = self.notes {
+            c.notes = v;
+        }
+        if let Some(v) = self.groups {
+            c.groups = v;
+        }
+    }
+}
+
+/// Decode the `fields` of a Person body into a `PersonWrite`, storing
+/// or refusing every value: anything the fixture `Contact` cannot hold
+/// (postal addresses, a second name / organization / biography, an
+/// email label, an explicit preference, a name part beyond given /
+/// family, an unknown group) is an `Err` naming it, so a client is
+/// never acknowledged for a write the mock silently dropped. A field
+/// named but absent or empty clears. `memberships` must carry at least
+/// one membership when selected, as on the real API.
+fn decode_write(
+    body: &Value,
+    fields: &BTreeSet<String>,
+    known_groups: &BTreeSet<String>,
+) -> Result<PersonWrite, String> {
+    let mut w = PersonWrite::default();
+    for field in fields {
+        let entries = match body.get(field.as_str()) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(a)) => a.clone(),
+            Some(_) => return Err(format!("{field} must be an array")),
+        };
+        for entry in &entries {
+            if !entry.is_object() {
+                return Err(format!("{field} entries must be objects"));
+            }
+            check_preference(field, entry)?;
+        }
+        match field.as_str() {
+            "names" => {
+                single(field, &entries)?;
+                w.display_name = Some(match entries.first() {
+                    Some(n) => {
+                        allow_keys(
+                            field,
+                            n,
+                            &["givenName", "familyName", "displayName"],
+                            &["displayNameLastFirst", "unstructuredName"],
+                        )?;
+                        name_display(n)
+                    }
+                    None => None,
+                });
+            }
+            "emailAddresses" => {
+                let mut out = Vec::new();
+                for e in &entries {
+                    allow_keys(field, e, &["value"], &["formattedType"])?;
+                    let address = required_str(field, e, "value")?;
+                    out.push(ContactEmail {
+                        address,
+                        name: None,
+                    });
+                }
+                w.emails = Some(out);
+            }
+            "phoneNumbers" => {
+                let mut out = Vec::new();
+                for p in &entries {
+                    allow_keys(
+                        field,
+                        p,
+                        &["value", "type"],
+                        &["formattedType", "canonicalForm"],
+                    )?;
+                    let number = required_str(field, p, "value")?;
+                    let kind = opt_str(p, "type");
+                    out.push(ContactPhone { number, kind });
+                }
+                w.phones = Some(out);
+            }
+            "organizations" => {
+                single(field, &entries)?;
+                w.organization = Some(match entries.first() {
+                    Some(o) => {
+                        allow_keys(field, o, &["name", "title", "department"], &[])?;
+                        (
+                            opt_str(o, "name"),
+                            opt_str(o, "title"),
+                            opt_str(o, "department"),
+                        )
+                    }
+                    None => (None, None, None),
+                });
+            }
+            "biographies" => {
+                single(field, &entries)?;
+                w.notes = Some(match entries.first() {
+                    Some(b) => {
+                        allow_keys(field, b, &["value", "contentType"], &[])?;
+                        if let Some(ct) = b.get("contentType").and_then(Value::as_str)
+                            && ct != "TEXT_PLAIN"
+                        {
+                            return Err("biographies.contentType other than TEXT_PLAIN".into());
+                        }
+                        opt_str(b, "value")
+                    }
+                    None => None,
+                });
+            }
+            "memberships" => {
+                if entries.is_empty() {
+                    return Err("memberships selected without a contact group membership".into());
+                }
+                let mut groups = Vec::new();
+                for m in &entries {
+                    allow_keys(field, m, &["contactGroupMembership"], &[])?;
+                    let name = m
+                        .pointer("/contactGroupMembership/contactGroupResourceName")
+                        .and_then(Value::as_str)
+                        .ok_or("memberships.contactGroupMembership.contactGroupResourceName")?;
+                    if !known_groups.contains(name) {
+                        return Err(format!("memberships: unknown contact group {name:?}"));
+                    }
+                    groups.push(name.to_string());
+                }
+                w.groups = Some(groups);
+            }
+            // Writable on the real API but not modelled by the fixture
+            // `Contact`: selecting one is fine only as a clear of
+            // something the mock never holds.
+            other => {
+                if !entries.is_empty() {
+                    return Err(format!("{other} is not stored by this mock"));
+                }
+            }
+        }
+    }
+    Ok(w)
+}
+
+/// `metadata.sourcePrimary: true` states a preference the fixture
+/// cannot record; anything else under `metadata` is output-only.
+fn check_preference(field: &str, entry: &Value) -> Result<(), String> {
+    if entry.pointer("/metadata/sourcePrimary") == Some(&Value::Bool(true)) {
+        return Err(format!(
+            "{field}.metadata.sourcePrimary is not stored by this mock"
+        ));
+    }
+    Ok(())
+}
+
+fn single(field: &str, entries: &[Value]) -> Result<(), String> {
+    if entries.len() > 1 {
+        return Err(format!("{field} takes at most one value"));
+    }
+    Ok(())
+}
+
+/// Every key of `entry` must be `stored`, output-only (`ignored`, plus
+/// `metadata`), or null / empty. A stored key is a string (or null):
+/// a value of another type is refused rather than read as absent, which
+/// would silently clear what the client meant to write.
+/// `contactGroupMembership` is the one stored object, checked by its
+/// caller.
+fn allow_keys(field: &str, entry: &Value, stored: &[&str], ignored: &[&str]) -> Result<(), String> {
+    let Some(obj) = entry.as_object() else {
+        return Ok(());
+    };
+    for (k, v) in obj {
+        if stored.contains(&k.as_str()) {
+            if k != "contactGroupMembership" && !matches!(v, Value::Null | Value::String(_)) {
+                return Err(format!("{field}.{k} must be a string"));
+            }
+            continue;
+        }
+        if k == "metadata" || ignored.contains(&k.as_str()) {
+            continue;
+        }
+        let empty = match v {
+            Value::Null => true,
+            Value::String(s) => s.is_empty(),
+            Value::Array(a) => a.is_empty(),
+            Value::Object(o) => o.is_empty(),
+            _ => false,
+        };
+        if !empty {
+            return Err(format!("{field}.{k} is not stored by this mock"));
+        }
+    }
+    Ok(())
+}
+
+fn required_str(field: &str, entry: &Value, key: &str) -> Result<String, String> {
+    entry
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("{field}.{key} is required"))
+}
+
+fn opt_str(entry: &Value, key: &str) -> Option<String> {
+    entry
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// The stored display name of a written `Name`: given + family joined
+/// (bifrost writes those, `displayName` being output-only on the real
+/// API), else a supplied `displayName`.
+fn name_display(n: &Value) -> Option<String> {
+    let given = opt_str(n, "givenName").unwrap_or_default();
+    let family = opt_str(n, "familyName").unwrap_or_default();
+    let joined = format!("{given} {family}").trim().to_string();
+    if joined.is_empty() {
+        opt_str(n, "displayName")
+    } else {
+        Some(joined)
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct WriteParams {
+    #[serde(default, rename = "updatePersonFields")]
+    update_person_fields: Option<String>,
+    #[serde(default, rename = "personFields")]
+    person_fields: Option<String>,
+}
+
+/// `POST /v1/people:createContact` - bifrost's contact create. Every
+/// writable field present in the body is decoded through
+/// `decode_write` before an id is minted; the contact lands in the
+/// account's default contact folder (else its first), mints
+/// `mock-contact-<n>`, and records `contact_created`. `personFields`
+/// shapes the response and defaults to every field.
+async fn create_contact(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(spec): Path<String>,
-    Query(params): Query<UpdateParams>,
+    Query(params): Query<WriteParams>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     body: axum::body::Body,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
+    let parsed = match parse_json_body(body).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    state.shared.request_log.record_with_conn(
+        "people",
+        "POST /v1/people:createContact".to_string(),
+        json!({ "body": crate::request_log::body_detail(&parsed) }),
+        connection_id,
+    );
+    if let Some(o) = super::maybe_override(&state, "create_contact", |_| Ok(())) {
+        return o;
+    }
+    let mask = match parse_mask(
+        params.person_fields.as_deref(),
+        "personFields",
+        PERSON_FIELDS,
+        false,
+    ) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let Some(obj) = parsed.as_object() else {
+        return invalid_argument("body must be a Person object");
+    };
+    // Every body key is a writable field (decoded below) or an
+    // output-only Person field; anything else - a typo such as
+    // `emailAdresses` included - is refused rather than minting a
+    // contact without the data the client meant to send.
+    let mut fields = BTreeSet::new();
+    for key in obj.keys() {
+        if UPDATABLE_FIELDS.contains(&key.as_str()) {
+            fields.insert(key.clone());
+        } else if !matches!(key.as_str(), "resourceName" | "etag")
+            && !PERSON_FIELDS.contains(&key.as_str())
+        {
+            return invalid_argument(&format!("unknown Person field {key:?}"));
+        }
+    }
+
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    let known_groups: BTreeSet<String> = fix
+        .contact_groups_for(&account_id)
+        .map(|g| g.id.clone())
+        .collect();
+    let write = match decode_write(&parsed, &fields, &known_groups) {
+        Ok(w) => w,
+        Err(msg) => return invalid_argument(&msg),
+    };
+    let folder = fix
+        .contact_folders_for(&account_id)
+        .find(|f| f.is_default)
+        .or_else(|| fix.contact_folders_for(&account_id).next())
+        .map(|f| f.id.clone());
+    let Some(folder_id) = folder else {
+        return error(
+            StatusCode::FORBIDDEN,
+            "fixture declares no contact folder for this account, so it has nowhere to store a created contact",
+            "forbidden",
+        );
+    };
+    let mut created_id = String::new();
+    let acct = account_id.clone();
+    fix.mutate(|f| {
+        let id = f.mint_contact_id();
+        let mut contact = Contact {
+            id: id.clone(),
+            account_id: acct,
+            folder_id,
+            display_name: None,
+            emails: Vec::new(),
+            phones: Vec::new(),
+            company: None,
+            job_title: None,
+            department: None,
+            notes: None,
+            groups: Vec::new(),
+            malformed_vcard: false,
+        };
+        write.apply(&mut contact);
+        f.contacts.push(contact);
+        created_id = id.clone();
+        MutationDiff {
+            contact_created: vec![id],
+            ..Default::default()
+        }
+    });
+    let view = fix
+        .contacts_for(&account_id)
+        .find(|c| c.id == created_id)
+        .map(serialize_person);
+    drop(fix);
+    match view {
+        Some(p) => ok_json(project(p, mask.as_ref())),
+        None => error(StatusCode::NOT_FOUND, "contact vanished", "notFound"),
+    }
+}
+
+/// PATCH on `/v1/people/{spec}`: `:updateContact` writes fields,
+/// `:updateContactPhoto` is refused (see `photo_refusal`).
+async fn patch_person(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(spec): Path<String>,
+    Query(params): Query<WriteParams>,
+    crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
+    body: axum::body::Body,
+) -> Response {
+    if spec.ends_with(":updateContactPhoto") {
+        return photo_refusal();
+    }
     let Some(resource_name) = spec.strip_suffix(":updateContact") else {
         return error(
             StatusCode::NOT_FOUND,
@@ -657,6 +1316,7 @@ async fn update_contact(
             "notFound",
         );
     };
+    let account_id = bearer_account(&state, &headers);
     let id = fixture_contact_id(resource_name).to_string();
     let parsed = match parse_json_body(body).await {
         Ok(v) => v,
@@ -681,29 +1341,64 @@ async fn update_contact(
     }) {
         return o;
     }
+    let fields = match parse_mask(
+        params.update_person_fields.as_deref(),
+        "updatePersonFields",
+        UPDATABLE_FIELDS,
+        true,
+    ) {
+        Ok(Some(m)) => m.0,
+        Ok(None) => unreachable!("a required mask is never None"),
+        Err(resp) => return resp,
+    };
+    let mask = match parse_mask(
+        params.person_fields.as_deref(),
+        "personFields",
+        PERSON_FIELDS,
+        false,
+    ) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
 
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-    if !fix
-        .contacts
-        .iter()
-        .any(|c| c.account_id == account_id && c.id == id)
-    {
+    let Some(current) = fix.contacts_for(&account_id).find(|c| c.id == id) else {
         return error(
             StatusCode::NOT_FOUND,
             &format!("contact {id:?} not declared in fixture"),
             "notFound",
         );
+    };
+    // Precondition, compared under the same write guard as the write.
+    let current_etag = person_etag(current);
+    match presented_etag(&parsed, &id) {
+        Ok(presented) if presented == current_etag => {}
+        Ok(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "contact etag does not match the current version",
+                "failedPrecondition",
+            );
+        }
+        Err(msg) => return invalid_argument(&msg),
     }
+    let known_groups: BTreeSet<String> = fix
+        .contact_groups_for(&account_id)
+        .map(|g| g.id.clone())
+        .collect();
+    let write = match decode_write(&parsed, &fields, &known_groups) {
+        Ok(w) => w,
+        Err(msg) => return invalid_argument(&msg),
+    };
     let id_for_diff = id.clone();
     let acct = account_id.clone();
-    let body = parsed.clone();
-    let _ = fix.mutate(|f| {
-        if let Some(idx) = f
+    fix.mutate(|f| {
+        if let Some(c) = f
             .contacts
-            .iter()
-            .position(|c| c.account_id == acct && c.id == id_for_diff)
+            .iter_mut()
+            .find(|c| c.account_id == acct && c.id == id_for_diff)
         {
-            apply_person_patch(&mut f.contacts[idx], &body);
+            write.apply(c);
         }
         MutationDiff {
             contact_updated: vec![id_for_diff.clone()],
@@ -711,25 +1406,65 @@ async fn update_contact(
         }
     });
     let view = fix
-        .contacts
-        .iter()
-        .find(|c| c.account_id == account_id && c.id == id)
-        .cloned();
+        .contacts_for(&account_id)
+        .find(|c| c.id == id)
+        .map(serialize_person);
     drop(fix);
     match view {
-        Some(c) => ok_json(serialize_person(&c)),
-        // Should never happen: we just checked above and hold the
-        // write guard. Defensive only.
+        Some(p) => ok_json(project(p, mask.as_ref())),
         None => error(StatusCode::NOT_FOUND, "contact vanished", "notFound"),
     }
 }
 
-async fn delete_contact(
+/// The etag an `updateContact` body presents: the etag of its unique
+/// `CONTACT` source, else (a source without one) the top-level Person
+/// etag. No CONTACT source, or several, is a malformed request, and so
+/// is a body whose source `id` or `resourceName` names a different
+/// contact than the path: a valid token for one contact never licenses
+/// a write described as another.
+fn presented_etag(body: &Value, contact_id: &str) -> Result<String, String> {
+    let sources: Vec<&Value> = body
+        .pointer("/metadata/sources")
+        .and_then(Value::as_array)
+        .map(|s| s.iter().filter(|s| s["type"] == "CONTACT").collect())
+        .unwrap_or_default();
+    let [source] = sources.as_slice() else {
+        return Err("updateContact requires exactly one CONTACT source in person.metadata".into());
+    };
+    if let Some(id) = source.get("id")
+        && id.as_str() != Some(contact_id)
+    {
+        return Err(format!(
+            "CONTACT source id {id} does not name people/{contact_id}"
+        ));
+    }
+    if let Some(name) = body.get("resourceName")
+        && name.as_str() != Some(format!("people/{contact_id}").as_str())
+    {
+        return Err(format!(
+            "resourceName {name} does not name people/{contact_id}"
+        ));
+    }
+    source
+        .get("etag")
+        .or_else(|| body.get("etag"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "updateContact requires an etag".into())
+}
+
+/// DELETE on `/v1/people/{spec}`: `:deleteContact` removes the contact,
+/// `:deleteContactPhoto` is refused (see `photo_refusal`).
+async fn delete_person(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(spec): Path<String>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
+    if spec.ends_with(":deleteContactPhoto") {
+        return photo_refusal();
+    }
     let account_id = bearer_account(&state, &headers);
     let Some(resource_name) = spec.strip_suffix(":deleteContact") else {
         return error(
@@ -785,6 +1520,16 @@ async fn delete_contact(
     ok_json(json!({}))
 }
 
+/// `:updateContactPhoto` / `:deleteContactPhoto`. The fixture has no
+/// contact photo to store (the `Contact` record carries none), so a
+/// success here would acknowledge a write that never happened. The
+/// refusal is a terminal 400 `INVALID_ARGUMENT`: not 404 (which reads
+/// as "contact missing") and not 501 (which bifrost classifies as a
+/// retryable server error that did no work).
+fn photo_refusal() -> Response {
+    invalid_argument("contact photos are not stored by this mock")
+}
+
 // Err is an axum `Response` (large); allow rather than box (every `?`
 // caller would otherwise have to unbox).
 #[allow(clippy::result_large_err)]
@@ -836,14 +1581,23 @@ fn encode_page_token(offset: usize) -> String {
     format!("p.{offset}")
 }
 
-fn parse_page_token(t: Option<&str>) -> Option<usize> {
-    t?.strip_prefix("p.")?.parse().ok()
+/// The offset a `pageToken` names: 0 when absent, 400 when a token
+/// was supplied but is not one this mock issued. A malformed token is
+/// never read as "start over", which would replay page one to a
+/// client with no way to tell.
+#[allow(clippy::result_large_err)]
+fn page_offset(t: Option<&str>) -> Result<usize, Response> {
+    let Some(t) = t else {
+        return Ok(0);
+    };
+    t.strip_prefix("p.")
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| invalid_argument(&format!("pageToken {t:?} was not issued by this mock")))
 }
 
 /// People API tombstone shape: a Person whose `metadata.deleted`
-/// is true. ratatoskr's `PersonMetadata.deleted` (`crates/gmail/
-/// src/contacts/mod.rs:58-61`) routes these to delete-the-row.
-/// Other fields are minimised because the Person no longer
+/// is true. Never masked: it is the only signal the deleted Person
+/// carries. Other fields are minimised because the Person no longer
 /// exists - the resource name is the only addressable identity.
 fn tombstone_person(id: &str) -> Value {
     json!({
@@ -856,98 +1610,52 @@ fn tombstone_person(id: &str) -> Value {
     })
 }
 
-/// Apply a People `updateContact` Person body to a stored contact.
-/// bifrost sends the full modeled `Person` (it fetches, patches, and
-/// re-sends), so a field's presence in the body means "write it".
-/// Absent fields are left untouched.
-fn apply_person_patch(contact: &mut Contact, body: &Value) {
-    if let Some(names) = body.get("names").and_then(Value::as_array)
-        && let Some(name) = names.first()
+/// The contact's version token: a hash of its account and its full
+/// unmasked People projection (etags excluded), so it moves exactly
+/// when the People-visible content does, from any protocol's write,
+/// and is stable across reads and mask changes. Like the EWS
+/// `ChangeKey` it is content-derived, so a write that restores earlier
+/// content (A -> B -> A, or a same-content recreation under one id)
+/// revalidates the earlier token: a precondition against the current
+/// value, not a revision counter.
+fn person_etag(c: &Contact) -> String {
+    let body = person_body(c);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in c
+        .account_id
+        .bytes()
+        .chain([0u8])
+        .chain(body.to_string().into_bytes())
     {
-        let display = name
-            .get("displayName")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                let given = name.get("givenName").and_then(Value::as_str).unwrap_or("");
-                let family = name.get("familyName").and_then(Value::as_str).unwrap_or("");
-                let joined = format!("{given} {family}");
-                let joined = joined.trim().to_string();
-                (!joined.is_empty()).then_some(joined)
-            });
-        contact.display_name = display;
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    if let Some(emails) = body.get("emailAddresses").and_then(Value::as_array) {
-        contact.emails = emails
-            .iter()
-            .filter_map(|e| {
-                let address = e.get("value").and_then(Value::as_str)?.to_string();
-                Some(ContactEmail {
-                    address,
-                    name: None,
-                })
-            })
-            .collect();
-    }
-    if let Some(phones) = body.get("phoneNumbers").and_then(Value::as_array) {
-        contact.phones = phones
-            .iter()
-            .filter_map(|p| {
-                let number = p.get("value").and_then(Value::as_str)?.to_string();
-                let kind = people_phone_kind(p);
-                Some(ContactPhone { number, kind })
-            })
-            .collect();
-    }
-    if let Some(orgs) = body.get("organizations").and_then(Value::as_array) {
-        let org = orgs.first();
-        contact.company = org
-            .and_then(|o| o.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        contact.job_title = org
-            .and_then(|o| o.get("title"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        contact.department = org
-            .and_then(|o| o.get("department"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-    }
-    if let Some(bios) = body.get("biographies").and_then(Value::as_array) {
-        contact.notes = bios
-            .first()
-            .and_then(|b| b.get("value"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-    }
-}
-
-/// People phone `type` -> fixture kind. `custom` phones carry the label
-/// in `formattedType`; use that when present.
-fn people_phone_kind(p: &Value) -> Option<String> {
-    match (
-        p.get("type").and_then(Value::as_str),
-        p.get("formattedType").and_then(Value::as_str),
-    ) {
-        (Some("custom"), Some(label)) if !label.is_empty() => Some(label.to_string()),
-        (Some(t), _) => Some(t.to_string()),
-        _ => None,
-    }
+    format!("c{h:016x}")
 }
 
 fn serialize_person(c: &Contact) -> Value {
+    let etag = person_etag(c);
+    let mut person = person_body(c);
+    if let Some(Value::Object(source)) = person.pointer_mut("/metadata/sources/0") {
+        source.insert("etag".into(), Value::String(etag.clone()));
+    }
+    if let Value::Object(obj) = &mut person {
+        obj.insert("etag".into(), Value::String(etag));
+    }
+    person
+}
+
+/// The People projection of a live contact without its etags.
+///
+/// `metadata.deleted` is a literal `false` on purpose: a deleted contact
+/// is never projected here (it no longer exists in the fixture); every
+/// tombstone goes through `tombstone_person`, which sets it `true`.
+fn person_body(c: &Contact) -> Value {
     let mut obj = Map::new();
     obj.insert(
         "resourceName".into(),
         Value::String(format!("people/{}", c.id)),
     );
-    // ETag derives from the contact id so it stays byte-stable
-    // for a given fixture. Real People API emits an opaque base64
-    // token; ratatoskr's parser passes it through without
-    // interpretation.
-    obj.insert("etag".into(), Value::String(format!("etag-{}", c.id)));
-
     let mut metadata = Map::new();
     metadata.insert("deleted".into(), Value::Bool(false));
     metadata.insert(
@@ -960,55 +1668,41 @@ fn serialize_person(c: &Contact) -> Value {
     obj.insert("metadata".into(), Value::Object(metadata));
 
     if let Some(name) = &c.display_name {
-        obj.insert(
-            "names".into(),
-            Value::Array(vec![json!({
-                "displayName": name,
-                "givenName": name,
-                "familyName": "",
-            })]),
-        );
+        // Split the stored name the way a client composes it from
+        // given + family (last word is the family name), so a written
+        // name reads back as written.
+        let mut parts: Vec<&str> = name.split_whitespace().collect();
+        let mut entry = Map::new();
+        entry.insert("displayName".into(), Value::String(name.clone()));
+        if parts.len() > 1 {
+            let family = parts.pop().unwrap_or_default();
+            entry.insert("familyName".into(), Value::String(family.into()));
+        }
+        if !parts.is_empty() {
+            entry.insert("givenName".into(), Value::String(parts.join(" ")));
+        }
+        obj.insert("names".into(), Value::Array(vec![Value::Object(entry)]));
     }
 
+    // No email `type`: the fixture stores no label, and a fabricated
+    // one would read back as a label the client never wrote.
     let emails: Vec<Value> = c
         .emails
         .iter()
-        .map(|e| {
-            json!({
-                "value": e.address,
-                "type": "other",
-            })
-        })
+        .map(|e| json!({ "value": e.address }))
         .collect();
     obj.insert("emailAddresses".into(), Value::Array(emails));
 
     if !c.phones.is_empty() {
-        let phones: Vec<Value> = c
-            .phones
-            .iter()
-            .map(|p| match &p.kind {
-                Some(k) => json!({ "value": p.number, "type": k }),
-                None => json!({ "value": p.number }),
-            })
-            .collect();
-        obj.insert("phoneNumbers".into(), Value::Array(phones));
+        obj.insert("phoneNumbers".into(), phones_value(&c.phones));
     }
 
-    if c.company.is_some() || c.job_title.is_some() || c.department.is_some() {
-        let mut org = Map::new();
-        if let Some(company) = &c.company {
-            org.insert("name".into(), Value::String(company.clone()));
-        }
-        if let Some(title) = &c.job_title {
-            org.insert("title".into(), Value::String(title.clone()));
-        }
-        if let Some(dept) = &c.department {
-            org.insert("department".into(), Value::String(dept.clone()));
-        }
-        obj.insert(
-            "organizations".into(),
-            Value::Array(vec![Value::Object(org)]),
-        );
+    if let Some(org) = organization_value(
+        c.company.as_deref(),
+        c.job_title.as_deref(),
+        c.department.as_deref(),
+    ) {
+        obj.insert("organizations".into(), Value::Array(vec![org]));
     }
 
     if let Some(notes) = &c.notes {

@@ -1,0 +1,52 @@
+name = "people-small"
+
+# Google People surfaces beyond the plain connections list: a contact
+# group, an auto-collected other contact, and personal contacts with
+# enriched fields, so searchContacts, createContact with memberships,
+# the otherContacts single read and the field-mask projection each
+# have something to bite on. Drives the write and search tests in
+# tests/people.rs.
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "mbx-inbox"
+name = "Inbox"
+role = "inbox"
+sort_order = 0
+
+[[contact_folder]]
+id = "cf-other"
+display_name = "Other"
+
+[[contact_folder]]
+id = "cf-default"
+display_name = "Contacts"
+is_default = true
+
+[[contact_group]]
+id = "contactGroups/friends"
+name = "Friends"
+
+[[contact]]
+id = "contact-001"
+folder_id = "cf-default"
+display_name = "Ada Lovelace"
+emails = ["ada@engines.example"]
+phones = [{ number = "+15551234", kind = "mobile" }]
+company = "Analytical Engines"
+groups = ["contactGroups/friends"]
+
+[[contact]]
+id = "contact-002"
+folder_id = "cf-default"
+display_name = "Charles Babbage"
+emails = ["charles@engines.example"]
+
+[[other_contact]]
+id = "otherContacts/oc1"
+display_name = "Auto Collected"
+emails = ["auto@example.test"]

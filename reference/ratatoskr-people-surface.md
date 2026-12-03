@@ -1,191 +1,165 @@
-# Ratatoskr's People API client surface
+# The People API client surface
 
-What the v0 mock has to satisfy. Distilled from
-`<ratatoskr>/crates/gmail/src/contacts/` on 2026-05-10.
-Source-of-truth lives there; this file is a cheat sheet.
+What the mock has to satisfy for the Google People API. The client is
+bifrost's `crates/google/src/account/contacts.rs` (with the URL
+builders and field masks in `crates/google/src/people/api.rs`);
+that source is the truth, this file is the contract the mock keeps.
+The older ratatoskr People client (delta sync via `syncToken`) is
+described where the mock still serves it.
 
 ## Connection
 
-- Real Google People API host: `https://people.googleapis.com/v1`.
-  Different from Gmail's `https://www.googleapis.com/gmail/v1/users/me`.
-  Source: `crates/gmail/src/contacts/mod.rs`.
-- ratatoskr's HTTP client uses `GmailClient::get_absolute(&url, db)`
-  with the absolute URL; bearer auth re-uses the Gmail OAuth token.
-- ratatoskr does NOT yet have a `RATATOSKR_TEST_PEOPLE_ENDPOINT`
-  override. Until that lands, sæhrimnir's People listener is
-  reachable for unit tests via `oneshot` against the router but
-  unreachable from a live ratatoskr binary; the hardcoded
-  `PEOPLE_API_BASE` in ratatoskr blocks us. Adding the override
-  follows the same shape as `RATATOSKR_TEST_GMAIL_ENDPOINT` in
-  `crates/gmail/src/client.rs`.
+- Real Google People API host: `https://people.googleapis.com/v1`,
+  a different host from Gmail, so the mock serves People on its own
+  listener (`--people-port`, sentinel line `PEOPLE`). Bearer auth
+  reuses the Gmail OAuth token; reads scope to the bearer's account.
+- Every error uses the Google envelope: `error.code`, `error.message`,
+  `error.errors[0].reason`, plus `error.status` where the HTTP status
+  has one canonical spelling (`INVALID_ARGUMENT`, `FAILED_PRECONDITION`
+  for a 400 with reason `failedPrecondition`, `UNAUTHENTICATED`,
+  `PERMISSION_DENIED`, `NOT_FOUND`).
 
-## Endpoints invoked
+## Resource names in paths
 
-In order:
+`serialize_person` projects a contact as `resourceName:
+"people/{id}"`. bifrost keeps the slash literal when it puts a
+resource name in a path (`/v1/people/{id}[:verb]`,
+`/v1/otherContacts/{id}`); an older client percent-encoded it
+(`/v1/people/people%2F{id}`). `fixture_contact_id` strips a decoded
+or still-encoded `people/` prefix, so every form resolves the bare
+fixture id.
 
-1. `GET /v1/people/me/connections` - first call, no `syncToken`.
-   Query params:
-   - `personFields=<comma-separated>` (the "fields ratatoskr
-     reads back" - see Person shape below).
-   - `pageSize=1000` (default), or whatever the client picks.
-   - `requestSyncToken=true` (always set).
-   - `pageToken=...` (subsequent pages).
-   Source:
-   `crates/gmail/src/contacts/google_contacts.rs`.
+## Endpoints
 
-2. `GET /v1/people/me/connections?syncToken=<previous>` - delta
-   sync. Errors containing `"410"` or `"GONE"` or the substring
-   `"syncToken"` trigger a full re-sync via the no-token call.
-   Source: `crates/gmail/src/contacts/google_contacts.rs`.
+| Request | bifrost flow | Mock |
+|---|---|---|
+| `GET /v1/people/me/connections?personFields=..&pageSize=1000[&pageToken]` | `contacts_list` | Every contact of the account, id-sorted, `p.<offset>` page tokens; final page carries `nextSyncToken`. |
+| same with `syncToken` | old ratatoskr delta | Current token: empty delta, same token. Known older token: created / updated as Persons, destroyed as tombstones. Unknown / evicted: 410 `expired`. bifrost never sends one. |
+| `GET /v1/otherContacts?readMask=..&pageSize=1000[&pageToken]` | the synthetic other-contacts book | Pages `[[other_contact]]`. |
+| `GET /v1/otherContacts/{id}?personFields=..` | `contact_get` of an `otherContacts/*` card | One other contact, or 404. |
+| `GET /v1/people/{id}?personFields=..` | `contact_get`, and the prefetch before `updateContact` | One contact, or 404. |
+| `GET /v1/contactGroups?groupFields=..&pageSize=1000` | `address_books_list`, unconditionally | `[[contact_group]]` rows; empty-but-200 when none. A 404 here breaks the whole contact pull. |
+| `GET /v1/people:searchContacts?query=&readMask=..` then `?query=Q&readMask=..[&pageSize]` | `contacts_search` (warmup, then the query) | See "Search". |
+| `GET /v1/people:listDirectoryPeople` / `:searchDirectoryPeople` | `directory_search` | `[[directory_person]]` rows, substring search; an account with none answers 403, which bifrost reports as a terminal authorization refusal (a permitted but empty directory has no fixture spelling). |
+| `POST /v1/people:createContact?personFields=..` | `contact_create` | See "Writes". |
+| `PATCH /v1/people/{id}:updateContact?updatePersonFields=..&personFields=..` | `contact_update` | See "Writes". |
+| `DELETE /v1/people/{id}:deleteContact` | `contact_delete` | Removes the contact, records `contact_destroyed`, returns `{}`; the next delta carries a tombstone. |
+| `PATCH /v1/people/{id}:updateContactPhoto`, `DELETE /v1/people/{id}:deleteContactPhoto` | a patch carrying a photo | Refused, see "Photos". |
 
-3. `GET /v1/otherContacts` - same shape as connections, but
-   wrapping the response in `otherContacts[]` instead of
-   `connections[]` and the count in `totalSize` instead of
-   `totalPeople` / `totalItems`.
+## Field masks
 
-## Response shapes
+Every Person-emitting route enforces its mask. The response keeps
+`resourceName` and `etag` plus exactly the named fields; a named field
+the record does not hold is absent.
 
-`PeopleConnectionsResponse`
-(`crates/gmail/src/contacts/mod.rs`):
+- Required (400 `INVALID_ARGUMENT` when missing or empty):
+  `personFields` on connections and both single-resource GETs,
+  `readMask` on otherContacts, searchContacts and both directory
+  routes.
+- Optional (absent means every field): `personFields` on
+  `createContact` and `updateContact`.
+- Vocabulary: the People `Person` fields (`addresses`, `biographies`,
+  `emailAddresses`, `memberships`, `metadata`, `names`,
+  `organizations`, `phoneNumbers`, `photos`, and the rest of the
+  documented list). An entry outside it is a 400 naming it. The
+  otherContacts LIST takes only its documented subset
+  (`emailAddresses`, `metadata`, `names`, `phoneNumbers`, `photos`);
+  the single other-contact GET takes the full vocabulary because
+  bifrost reads it with the same `personFields` as a personal contact.
+- Tombstones are never masked: `metadata.deleted: true` is the only
+  signal a deleted Person carries. A live Person carries
+  `metadata.deleted: false` when `metadata` is requested.
 
-```
-{
-  "connections": [Person, ...],
-  "nextPageToken": <string?>,
-  "nextSyncToken": <string?>,
-  "totalPeople": <int?>,
-  "totalItems": <int?>
-}
-```
+## Person shape
 
-`OtherContactsResponse` (same file):
+- `resourceName`: `people/{id}` (other contacts and directory people
+  carry their fixture id, which is already a resource name).
+- `etag`, and `metadata.sources[0]` = `{ type: "CONTACT", id, etag }`
+  with the same token: a hash of the account and the contact's full
+  unmasked People projection. It moves exactly when the People-visible
+  content moves, from any protocol's write, and is stable across reads
+  and masks. Being content-derived, a write that restores earlier
+  content revalidates the earlier token: a precondition against the
+  current value, not a revision counter.
+- `names[0]`: `displayName` plus `givenName` / `familyName`, split the
+  way a client composes a name (the last word is the family name), so
+  a written name reads back as written.
+- `emailAddresses[].value` with NO `type`: the fixture stores no email
+  label, and a fabricated one would read back as a label nobody wrote.
+- `phoneNumbers[]` with `type` = the stored kind; `organizations[0]`
+  (`name` / `title` / `department`); `biographies[0].value`;
+  `memberships[].contactGroupMembership.contactGroupResourceName`.
+- No `photos` and no `addresses`: the fixture models neither.
 
-```
-{
-  "otherContacts": [Person, ...],
-  "nextPageToken": <string?>,
-  "nextSyncToken": <string?>,
-  "totalSize": <int?>
-}
-```
+## Search
 
-`Person` (same file): every field is `Option<...>`, and ratatoskr
-tolerates omission everywhere. The fields it actually reads:
+`people:searchContacts` searches the account's personal contacts
+(not other contacts, not the directory). A missing `query` is 400; an
+empty one is bifrost's warmup and answers `{ "results": [] }`. A
+contact matches when the query is a case-insensitive phrase prefix
+starting at a word boundary of its name, an email address, a phone
+number or its company (`ada l` matches `Ada Lovelace`, `ovelace` does
+not). Results are `{ "results": [{ "person": Person }] }`, id-sorted.
+The real endpoint does not page: `pageSize` absent or 0 means 10, above
+30 is capped to 30, no `nextPageToken` is ever emitted, and a `pageToken` is
+refused rather than silently replaying page one. bifrost filters by
+group membership after the cap, as against real Google.
 
-- `resourceName` (e.g. `people/c123`) - keyed in DB.
-- `etag` - opaque pass-through.
-- `metadata.deleted: bool` - tombstones.
-- `metadata.sources[]: {type, id}` - currently ignored, just
-  present.
-- `names[].displayName` / `givenName` / `familyName` - first entry
-  only.
-- `emailAddresses[].value` and `.type` - first valid lower-cased
-  email becomes the keying field for the
-  `google_contact_<account>_<email>` mapping.
-- `phoneNumbers[]`, `organizations[]`, `photos[]` - read but
-  optional; ratatoskr stores the first photo URL as the avatar.
+## Writes: store or refuse
 
-## Sync-token contract
+`createContact` and `updateContact` never acknowledge a field they did
+not store. One decoder (`decode_write`) turns the written fields into
+fixture changes or a 400 `INVALID_ARGUMENT` naming the first field the
+fixture `Contact` cannot hold:
 
-Real People API errors with HTTP 410 (`reason: "expiredSyncToken"`)
-when the saved token is no longer valid. ratatoskr's recovery code
-matches on three substrings to be robust to wording changes:
-`"410"`, `"GONE"`, `"syncToken"`. The mock's 410 envelope contains
-"syncToken expired or not recognised", which hits the third
-match.
+- postal `addresses` (non-empty);
+- more than one `names`, `organizations` or `biographies` entry;
+- an email `type` (the fixture has no email label slot);
+- `metadata.sourcePrimary: true` on any entry (no preference slot);
+- a name part beyond `givenName` / `familyName` / `displayName`, an
+  organization key beyond `name` / `title` / `department`, a biography
+  `contentType` other than `TEXT_PLAIN`;
+- a membership naming a contact group the account does not declare;
+- any other writable Person field (`birthdays`, `urls`, ...) carrying
+  a value.
 
-Once recovery fires, ratatoskr clears the saved token and retries
-without `syncToken`, expecting a full bootstrap response with a
-fresh `nextSyncToken` on the final page. The mock honours this:
+Output-only keys (`formattedType`, `canonicalForm`, the rest of an
+entry's `metadata`) are ignored. A selected field that is absent or
+empty clears.
 
-- Token unknown / not the seed and not the current `state` → 410.
-- Token equals current `state` → empty connections list, same
-  token echoed as `nextSyncToken`.
-- No token → full list, paged via `nextPageToken`, terminating
-  page carries `nextSyncToken`.
+- **Create.** Every writable field present in the body is decoded
+  before an id is minted, so a refusal mints nothing. The contact lands
+  in the account's default contact folder (else its first; an account
+  with no folder answers 403), gets `mock-contact-<n>` through
+  `Fixture::mint_contact_id`, and records `contact_created`, so it
+  surfaces on every protocol.
+- **Update.** `updatePersonFields` is required and selects what is
+  written: bifrost re-sends the whole prefetched Person, and a field
+  outside the mask is left alone even when the body carries it. An
+  unknown mask entry is a 400, and so is selecting `memberships`
+  without a membership. The precondition is the body's unique `CONTACT`
+  source etag (or, when that source carries none, the top-level
+  `etag`), compared under the same write guard as the write; a
+  mismatch is 400 with reason `failedPrecondition`, which bifrost
+  classifies as a concurrency conflict. No `CONTACT` source, or
+  several, is a malformed request. The update records
+  `contact_updated`.
+
+## Photos
+
+The fixture `Contact` carries no photo, so `updateContactPhoto` and
+`deleteContactPhoto` answer 400 `INVALID_ARGUMENT` ("contact photos
+are not stored by this mock"). A success would acknowledge a write
+that never happened; a 404 would read as "contact missing"; a 501 is
+what bifrost treats as a retryable server error that did no work. A
+fields-then-photo update therefore lands its fields and reports the
+photo leg as a terminal failure.
 
 ## Things that WILL break sync if wrong
 
-- A pre-final page that emits `nextSyncToken`. ratatoskr would
-  persist it before processing the next page.
-- A 200 (instead of 410) on an unknown sync token. ratatoskr
-  would try to apply the empty delta as the truth and lose
-  contacts.
-- Returning `{}` instead of `{"connections": [], ...}` on the
-  delta path. ratatoskr's serde derives expect the field to be
-  present (or `None`); a fully-empty body fails to parse.
-
-## Mutations (write-back)
-
-ratatoskr's contact editor pushes phone / company / notes back to
-Google through the People API custom verbs. The mock implements
-the request shape, durably stores the patched fields (the fixture
-`Contact` carries phones / company / job title / department /
-notes), and bumps the change log.
-
-- `PATCH /v1/people/{id}:updateContact?updatePersonFields=...`.
-  Body is a partial `Person` (`{etag, phoneNumbers, organizations,
-  biographies}`). Mock validates the contact exists, applies the
-  patch to the stored `Contact` via `apply_person_patch` (name /
-  emails / phones / organization / notes), records a
-  `contact_updated` transition, and echoes the updated Person
-  back. A follow-up `get_person` or `connections` read reflects
-  the new fields; the next delta surfaces the contact id in the
-  updated set.
-- `DELETE /v1/people/{id}:deleteContact`. Mock validates the
-  contact exists, removes it from `Fixture::contacts`, records a
-  `contact_destroyed` transition (with the contact's
-  `folder_id` as the destroyed parent), and returns `{}`. The
-  next `connections` delta surfaces the contact id as a
-  `metadata.deleted: true` tombstone.
-
-The custom verbs arrive on `/v1/people/{id}:updateContact` /
-`/v1/people/{id}:deleteContact` - the colon-prefixed verb is part
-of the path segment, not a query string.
-
-**Resource-name prefix.** `serialize_person` projects each contact
-as `resourceName: "people/{id}"`, and bifrost stores that whole
-string as the contact's server id, then URL-encodes it into the
-request path for the read-back / update / delete (`bifrost-net`
-`encode_component` escapes `/` as `%2F`). So the wire path is
-`/v1/people/people%2F{id}[:verb]`; axum decodes the captured
-segment back to `people/{id}`. The `get_person` / `update_contact`
-/ `delete_contact` handlers strip the `people/` prefix
-(`fixture_contact_id`) so they resolve the same bare fixture id the
-read path serves. A bare id (older callers / hand-rolled requests)
-still resolves.
-
-## bifrost note (the client we are migrating to)
-
-The sections above describe the OLD ratatoskr People client (delta
-via `syncToken`). bifrost's `crates/google/src/account/contacts.rs`
-differs and the mock must serve:
-
-- `GET /v1/people/{resourceName}` (single Person) - `get_person`,
-  used by `contact_get` AND the etag prefetch before `updateContact`.
-  Implemented on `/v1/people/{spec}` (the `{id}:verb` forms keep
-  PATCH / DELETE). bifrost sends the URL-encoded full server id
-  (`people%2F{id}`); the handler strips the `people/` prefix via
-  `fixture_contact_id`. Reads `resourceName` + `etag` + the
-  projected fields. **Without it both the contact read and the
-  contact write-back 404.**
-- bifrost full-pages `connections` (no `syncToken` / `requestSyncToken`
-  - the mock's 410 sync-token recovery is unused by bifrost, but the
-  plain paged list path still serves it).
-- `GET /v1/contactGroups` drives bifrost's `address_books_list`
-  (each group is an address book `contactGroups/{id}`, with
-  per-Person `memberships[].contactGroupMembership.
-  contactGroupResourceName` used to filter contacts by group).
-  Implemented: `list_contact_groups` projects the fixture's
-  `[[contact_group]]` rows and `serialize_person` emits the
-  `memberships[]`.
-
-## What v0 doesn't surface
-
-- `POST /v1/people:createContact`. ratatoskr doesn't yet create
-  Google contacts (only existing-contact write-back).
-- `otherContacts` actual data; the mock always returns an empty
-  list because the fixture format has no `[other_contact]` table
-  yet. Wire when a fixture needs it.
-- Photo URLs. The mock omits the `photos[]` field entirely,
-  which ratatoskr handles as "no avatar".
+- A pre-final connections page that emits `nextSyncToken`.
+- A 200 instead of 410 on an unknown sync token (old ratatoskr path).
+- `{}` instead of `{"connections": [], ...}` on an empty delta.
+- A 404 on `/v1/contactGroups`.
+- A `CONTACT` source without an `etag`: bifrost falls back to the
+  merged etag for unversioned updates and refuses versioned ones.
