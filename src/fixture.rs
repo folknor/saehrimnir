@@ -330,6 +330,10 @@ pub struct GmailLabelColor {
 /// [`Fixture::uploaded_blobs`] until an `Email/import` consumes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadedBlob {
+    /// The account the upload URL named (RFC 8620 section 6.1: a blob
+    /// belongs to the account it was uploaded to). `Email/import` and an
+    /// `Email/set` create resolve only their own account's uploads.
+    pub account_id: String,
     pub content_type: String,
     pub data: Vec<u8>,
 }
@@ -341,6 +345,11 @@ pub struct UploadedBlob {
 pub struct AccountLogs {
     logs: BTreeMap<String, ChangeLog>,
     incarnations: MailboxIncarnations,
+    /// JMAP EmailSubmission rows per account (`src/jmap_submission.rs`).
+    /// Here for the same reason as the incarnations: part of the fixture
+    /// image (so `POST /test/fixture/reset` rewinds it to the empty
+    /// baseline) without a new `Fixture` struct-literal field.
+    pub(crate) submissions: BTreeMap<String, crate::jmap_submission::SubmissionLedger>,
 }
 
 impl std::ops::Deref for AccountLogs {
@@ -1277,13 +1286,41 @@ impl Fixture {
     ) -> impl Iterator<Item = &'a PublicItem> + 'a {
         self.public_items
             .iter()
-            .filter(move |i| i.folder_id == folder_id)
+            .filter(move |i| !i.retired && i.folder_id == folder_id)
     }
 
-    /// A public-folder item by id, across every folder. Drives EWS
-    /// `GetItem`.
+    /// A live public-folder item by id, across every folder. Drives EWS
+    /// `GetItem`. A retired entry (deleted, or the source side of a
+    /// move) is invisible here.
     pub fn public_item(&self, id: &str) -> Option<&PublicItem> {
-        self.public_items.iter().find(|i| i.id == id)
+        self.public_items.iter().find(|i| !i.retired && i.id == id)
+    }
+
+    /// Mutable twin of [`Self::public_item`], for the EWS write surface.
+    pub fn public_item_mut(&mut self, id: &str) -> Option<&mut PublicItem> {
+        self.public_items
+            .iter_mut()
+            .find(|i| !i.retired && i.id == id)
+    }
+
+    /// A fresh public item id (`pubitem-N`) that no entry - live OR
+    /// retired - has ever held in this run. Retired entries stay in
+    /// `public_items` precisely so their ids stay reserved: `public_items`
+    /// only grows between resets, so scanning it is a complete record of
+    /// every id issued, and an id a client still holds from before a move
+    /// or delete can never come to name a different item. `None` only on
+    /// counter exhaustion.
+    pub fn mint_public_item_id(&self) -> Option<String> {
+        let mut n = u64::try_from(self.public_items.len())
+            .ok()?
+            .checked_add(1)?;
+        loop {
+            let id = format!("pubitem-{n}");
+            if !self.public_items.iter().any(|i| i.id == id) {
+                return Some(id);
+            }
+            n = n.checked_add(1)?;
+        }
     }
 
     /// A public-folder attachment by its EWS `AttachmentId` (the
@@ -1294,12 +1331,15 @@ impl Fixture {
     /// Returns the owning item alongside the attachment so the
     /// response can name it.
     pub fn public_attachment(&self, attachment_id: &str) -> Option<(&PublicItem, &Attachment)> {
-        self.public_items.iter().find_map(|it| {
-            it.attachments
-                .iter()
-                .find(|a| a.blob_id == attachment_id)
-                .map(|a| (it, a))
-        })
+        self.public_items
+            .iter()
+            .filter(|it| !it.retired)
+            .find_map(|it| {
+                it.attachments
+                    .iter()
+                    .find(|a| a.blob_id == attachment_id)
+                    .map(|a| (it, a))
+            })
     }
 
     /// Emails scoped to one account.
@@ -1814,15 +1854,53 @@ impl Fixture {
     }
 
     /// Store an uploaded blob and return its minted `blobId`. The id
-    /// is `uploadblob-N` where N is one past the current store size,
-    /// so it is deterministic for a given request sequence and never
-    /// collides within a run (the store is insert-only short of
-    /// `/test/fixture/reset`). Drives JMAP `Blob/upload`.
-    pub fn store_uploaded_blob(&mut self, content_type: String, data: Vec<u8>) -> String {
-        let blob_id = format!("uploadblob-{}", self.uploaded_blobs.len() + 1);
-        self.uploaded_blobs
-            .insert(blob_id.clone(), UploadedBlob { content_type, data });
+    /// is `uploadblob-N`, N counting up from one past the current store
+    /// size to the first id neither an upload nor any email attachment
+    /// carries at allocation time, so it is deterministic for a given
+    /// request sequence (the store is insert-only short of
+    /// `/test/fixture/reset`). A change script that later authors an
+    /// attachment under a minted upload id is fault injection the
+    /// allocator cannot see. Drives JMAP `Blob/upload`.
+    pub fn store_uploaded_blob(
+        &mut self,
+        account_id: String,
+        content_type: String,
+        data: Vec<u8>,
+    ) -> String {
+        // Skip any id an attachment already carries (a fixture or change
+        // script may author `uploadblob-N`): an upload and a stored
+        // attachment sharing an id would make the download route serve
+        // one payload under the id another resolves to.
+        let mut n = self.uploaded_blobs.len() + 1;
+        let blob_id = loop {
+            let candidate = format!("uploadblob-{n}");
+            let taken = self.uploaded_blobs.contains_key(&candidate)
+                || self
+                    .emails
+                    .iter()
+                    .flat_map(|e| e.attachments.iter())
+                    .any(|a| a.blob_id == candidate);
+            if !taken {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.uploaded_blobs.insert(
+            blob_id.clone(),
+            UploadedBlob {
+                account_id,
+                content_type,
+                data,
+            },
+        );
         blob_id
+    }
+
+    /// An uploaded blob of `account_id`, if one exists under `blob_id`.
+    pub fn uploaded_blob(&self, account_id: &str, blob_id: &str) -> Option<&UploadedBlob> {
+        self.uploaded_blobs
+            .get(blob_id)
+            .filter(|b| b.account_id == account_id)
     }
 
     /// Apply a mutation, record its transition, and bump `state`.
@@ -3068,8 +3146,12 @@ impl Fixture {
     /// `counter + 1` space). Returns [`GmailHistory::Unknown`] when
     /// `start` predates the oldest retained transition (the bounded
     /// ring evicted it) so the caller can 404 and trigger a full
-    /// re-sync, matching real Gmail. `start` at or past the current id
-    /// yields an empty delta paired with the current id.
+    /// re-sync, matching real Gmail, and likewise when `start` is past
+    /// the current id (never issued). `start` equal to the current id
+    /// yields an empty delta paired with the current id. Records are one
+    /// per transition, including transitions with no Gmail content; the
+    /// `history.list` handler drops those along with its `historyTypes`
+    /// filter.
     pub fn gmail_history_since(&self, account_id: &str, start: u64) -> GmailHistory {
         // Map the reported id back to counter space (`reported =
         // counter + 1`). `start == 0` and `start == 1` both mean "from
@@ -3088,7 +3170,14 @@ impl Fixture {
             };
         };
         let current = log.counter;
-        if start >= current {
+        if start > current {
+            // A cursor ahead of the head was never issued; answering it
+            // with an empty delta would hand back a LOWER watermark the
+            // client then checkpoints. Same answer as a never-mutated
+            // account gives any id past 1.
+            return GmailHistory::Unknown;
+        }
+        if start == current {
             return GmailHistory::Delta {
                 records: Vec::new(),
                 history_id: current + 1,
@@ -4098,9 +4187,9 @@ pub struct PublicFolder {
 
 /// One item (message) inside a [`PublicFolder`]. A deliberately small
 /// projection of the message shape EWS `FindItem` / `GetItem` need:
-/// subject, sender, recipients, body, attachments, and received time.
-/// Its EWS `ChangeKey` derives deterministically from the fixture
-/// state.
+/// subject, sender, recipients, body, attachments, received time, and
+/// the three fields the EWS write surface edits (read state, flag,
+/// categories). Its EWS `ChangeKey` is derived from `id` + `revision`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicItem {
     pub id: String,
@@ -4118,6 +4207,24 @@ pub struct PublicItem {
     /// projection; the bytes come back from `GetAttachment`.
     pub attachments: Vec<Attachment>,
     pub received_at: Timestamp,
+    /// EWS `IsRead`. One bit shared by every caller: real Exchange can
+    /// keep per-user read state on a public folder, which the mock does
+    /// not model.
+    pub is_read: bool,
+    /// EWS `Flag/FlagStatus`: `Flagged` when true, `NotFlagged` when false.
+    pub flagged: bool,
+    /// EWS `Categories`, in order. Empty means the property is absent.
+    pub categories: Vec<String>,
+    /// Write counter, not authorable: starts at 0 and advances on every
+    /// EWS write that changes the item, so the `ChangeKey` moves on each
+    /// effective change and never returns to an earlier value (a content
+    /// hash would, after an A to B to A edit).
+    pub revision: u64,
+    /// A deleted item, or the source side of a move. Kept in
+    /// `Fixture::public_items` with its payload dropped so its id stays
+    /// reserved (see `Fixture::mint_public_item_id`); every accessor
+    /// skips it.
+    pub retired: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4181,20 +4288,12 @@ pub struct Email {
     pub has_attachment: bool,
     pub body: Body,
     pub attachments: Vec<Attachment>,
-    /// IMAP-wire override. When `Some`, the IMAP layer emits these
-    /// bytes verbatim for `BODY[]` / `RFC822.SIZE` and slices them
-    /// for `BODY[HEADER]` / `BODY[TEXT]` instead of composing from
-    /// the canonical headers + `body` + `attachments`. Lets fixtures
-    /// hand-author malformed MIME (broken boundaries, non-canonical
-    /// header layouts, encoded-word edge cases) for client-tolerance
-    /// tests. Other protocols read it too, per the raw-bytes section of
-    /// `reference/fixture-format.md` (JMAP `bodyValues`, Gmail payload
-    /// body and `format=raw`, Graph `$value`); their structured fields
-    /// (subject, addresses, preview) still come from the canonical
-    /// fields, so a fixture wanting useful content there sets them
-    /// alongside. Mutually exclusive with `attachments`
-    /// (the raw bytes are the entire body, including any MIME
-    /// structure the author wanted).
+    /// The whole RFC 822 message, verbatim, replacing the one composed
+    /// from the canonical headers + `body` + `attachments` wherever a
+    /// protocol serves message bytes. Authored as `body_raw_bytes`; the
+    /// contract (which surfaces read it, what still comes from the
+    /// canonical fields, the exclusion with `attachments`) is the
+    /// raw-bytes section of `reference/fixture-format.md`.
     pub raw_bytes: Option<String>,
     /// Header fields with no canonical slot, as ordered `(name, raw
     /// value)` field instances, rendered verbatim (`name:` then the raw
@@ -4981,6 +5080,12 @@ pub(crate) struct RawPublicItem {
     #[serde(default, rename = "attachment")]
     pub(crate) attachments: Vec<RawAttachment>,
     pub(crate) received_at: String,
+    #[serde(default)]
+    pub(crate) is_read: bool,
+    #[serde(default)]
+    pub(crate) flagged: bool,
+    #[serde(default)]
+    pub(crate) categories: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -6099,6 +6204,11 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
             body_html: it.body_html,
             attachments,
             received_at,
+            is_read: it.is_read,
+            flagged: it.flagged,
+            categories: it.categories,
+            revision: 0,
+            retired: false,
         });
     }
 
@@ -6920,12 +7030,9 @@ fn normalize_change_step(
     let mut ops: Vec<ChangeOp> = Vec::new();
 
     for em in raw.email_create {
-        if !em.attachments.is_empty() {
-            return Err(format!(
-                "change step {id:?}: email_create entry {:?}: attachments are not supported in change scripts (v0)",
-                em.id
-            ));
-        }
+        // Attachments go through the same `normalize_email` rules as a
+        // baseline `[[email]]` (paths relative to the fixture, sizes,
+        // dispositions, the raw-bytes exclusion).
         let email_id = em.id.clone();
         let email = normalize_email(
             em,

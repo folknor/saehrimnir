@@ -33,8 +33,6 @@ L = large (subsystem).
 | 1 | ~~`GET /v1.0/me` (profile root) MISSING -> no Graph account opens at all~~ **DONE** (`src/graph/profile.rs`) | Graph | P0 | S |
 | 2 | ~~IMAP `FETCH` parser rejects `ENVELOPE` + `MODSEQ` -> initial inventory FETCH returns `BAD`~~ **DONE** (`src/imap.rs`) | IMAP | P0 (conditional) | M |
 | 3 | ~~`Thread/changes` MISSING -> first delta cycle after open fails~~ **DONE** (`src/jmap.rs`) | JMAP | P1 | S |
-| 4 | ~~Graph `POST /$batch` MISSING -> all message hydration + writes fail~~ **DONE** for the read/hydration path (`src/graph/mail.rs`); write sub-requests still per-item 501 | Graph | P0/P1 | L |
-| 5 | CalDAV `sync-collection` REPORT + `sync-token` PROPFIND prop MISSING (ship together) | CalDAV | P1 | M |
 | 6 | ~~People `GET /v1/people/{id}` (single) + `contactGroups.list` (drives `address_books_list`)~~ **DONE** (`src/people/contacts.rs`: single-GET, `GET /v1/contactGroups`, backed `otherContacts`, `people:listDirectoryPeople` / `searchDirectoryPeople` GAL) | Google | P1 | M |
 | 7 | ~~`CalendarEvent/query` MISSING -> JMAP calendar read path (query-based) cannot run~~ **DONE** (`src/jmap_calendar.rs`) | JMAP | P1 | M |
 | 8 | ~~No CardDAV surface at all~~ **DONE** (`src/carddav/`: discovery chain, addressbook listing + ctag, multiget/query REPORT, PUT/DELETE, malformed-vCard `failed_ids` affordance; `--carddav-port` + `CARDDAV` sentinel) | CardDAV | P1 | M |
@@ -66,12 +64,8 @@ foreign mailbox's owner email resolves; served by
 | Method | bifrost evidence | sæhrimnir status | Effort |
 |---|---|---|---|
 | Whole-message blob download (`blob-{id}` / `blob-{id}-text`) | `sync/blob.rs:55-113` (`Email/get` BlobId -> `download(blob-{id})`); cap `open_raw_rfc822` unconditional | **DONE** - `download` (`src/routes.rs`) now serves the assembled RFC822 (`crate::imap::assembled_rfc822`) for `blob-{id}` and the body text for `blob-{id}-text`, before the `attachments[].blob_id` scan. Unblocks the JMAP MDN read-receipt detect path (`Disposition-Notification-To` scan over the whole raw) | S (shipped) |
-| `EmailSubmission/get` | `sync/pim/submission.rs` `reschedule_send` (reads the scheduled submission's `emailId` + envelope, then cancels and re-creates) | MISSING - and `EmailSubmission/set` stores no submission at all (mints `submission-<emailId>`, delivers immediately), so serving `/get` first needs a submission store holding `emailId`, `envelope` and `undoStatus` | M |
-| `Email/set` create keeps only the plain-text body | `sync/pim/body.rs` sends `bodyStructure` + `bodyValues` on every create, with HTML parts and uploaded attachments on a rich send | found while landing strict `Email/set` create (2026-12-02): `bodyStructure` / `htmlBody` / `attachments` are accepted (refusing them would fail every bifrost create) but only the first text value is stored, so an HTML or attachment send succeeds while losing content. Needs a body-part model on create (HTML part, attachment blobs from `Blob/upload`) | M |
-| No server-generated `Message-ID` on create | bifrost's create builder sets no `messageId` | found while landing strict `Email/set` create (2026-12-02): a create without `messageId` stores and renders none, where RFC 8621 §4.6 has the server generate one. A deterministic `<id@host>` from the minted email id would do | S |
-| `from` holds one address | - | found while landing strict `Email/set` create (2026-12-02): `Email.from` is a single `Address`, so a create with two From mailboxes is refused and a raw / imported message with several serves only the first on `from` (the header block keeps them all, and the submission From check reads the block). Widening it touches every protocol's projection | M |
-| Gmail `historyId` moves on non-mailbox changes | found while landing JMAP Identity (2026-12-02) | the per-account change log is also Gmail's history counter, so a Graph category write or a sending-identity change (JMAP `Identity/set`, Gmail `sendAs` PATCH) emits an empty `history.list` record. Real Gmail history covers mailbox changes only. bifrost tolerates empty records; a fix decouples Gmail history from non-mail transitions | M |
-| `Email/queryChanges` | `sync/changes.rs:298-308`, only for `CursorScope::Query` which JMAP inventory never registers | MISSING (catchall) - not driven in v0 | - |
+| `Email/set` create drops the HTML body part | `sync/pim/body.rs` sends a text/html leaf (under `multipart/alternative` beside text/plain) on a rich send | Attachments from `Blob/upload` are now stored, but the text/html leaf is accepted and not stored: the fixture `Body` has one variant, `Text`, matched exhaustively by the IMAP, Gmail and Graph projections, so an HTML part needs a body model those three render (multipart/alternative on IMAP `BODY[]` / `BODYSTRUCTURE`, a Gmail `text/html` payload leaf, Graph `body.contentType`). The same model is what TODO.md's `body_html` fixture field needs. An HTML-only create stores an empty text body | M |
+| Structured `from` / `to` hold one address | - | `Email.from` is a single `Address` and a raw delivery's `to` keeps only the first To mailbox, so a create with two From mailboxes is refused, and IMAP `ENVELOPE` (built from `email.from` / `email.to`) and every other projection reading the structured slots rather than the header block serve only the first for a raw message. JMAP `Email/get` now reads `from` / `to` of a raw message from its header block (every mailbox). Widening the canonical slots touches the IMAP, Graph and Gmail projections | M |
 
 ### Driven-but-unused note (not gaps)
 bifrost's NEW client does **not** drive `Calendar/changes`,
@@ -84,32 +78,9 @@ now that bifrost has taken over they are dead weight from its POV.
 
 ## IMAP (`src/imap.rs`) - hand-verified against both trees
 
-**Conditional P0 (initial-sync blocker).** `parse_fetch_attrs`
-(`src/imap.rs:1833`) handles `UID FLAGS INTERNALDATE RFC822.SIZE
-RFC822/BODY[]/BODY[HEADER]/BODY[TEXT] BODYSTRUCTURE BODY[N]` - and
-nothing else; the fallthrough `other => parse_part_section(other)?`
-returns `None` for any non-`BODY[...]` token, which makes the whole
-`UID FETCH` reply `BAD`. bifrost's initial inventory FETCH is
-`(UID FLAGS ENVELOPE RFC822.SIZE [MODSEQ])`
-(`research/bifrost/.../imap/src/account/inventory.rs:225-231`,
-`get.rs:213-219`), and it appends `MODSEQ` precisely because we
-advertise `CONDSTORE QRESYNC` (`src/imap.rs:39`). So right after
-SELECT the inventory FETCH `BAD`s on `ENVELOPE` (always) and `MODSEQ`
-(because we advertise CONDSTORE). "Conditional" only in that MODSEQ is
-gated on our own advertisement - ENVELOPE breaks it regardless.
-
-### P0 (conditional)
-
-| Item | bifrost evidence | sæhrimnir status | Effort |
-|---|---|---|---|
-| `FETCH ENVELOPE` | `inventory.rs:227`, `get.rs:215` (every full projection) | **DONE** - `parse_fetch_attrs` parses `ENVELOPE`; `render_envelope` emits the RFC 3501 7.4.2 structure (date/subject/from/sender/reply-to/to/cc/bcc/in-reply-to/message-id) from fixture `Email` | M (shipped) |
-| `FETCH MODSEQ` (CONDSTORE) | `inventory.rs:231`, `get.rs:207/219`; `folder_registry.rs` requires a real per-message MODSEQ (errors on "FETCH returned MODSEQ 0") | **DONE** - emits the real per-message modseq (`1` on a never-mutated fixture) | M (shipped) |
-
-### P1
-
-| Item | bifrost evidence | sæhrimnir status | Effort |
-|---|---|---|---|
-| `SELECT (QRESYNC ...)` + `VANISHED` responses | ENABLEs QRESYNC, then QRESYNC SELECT reads `VANISHED` and the changed-message FETCHes for delta | **DONE** - `VANISHED (EARLIER)` and the changed-message `FETCH (UID FLAGS MODSEQ)` | M (shipped) |
+Open/sync, compose (`APPEND`) and shared-folder writes (including
+cross-owner `UID COPY` / `UID MOVE`) are served; what remains is the
+accepted residual below and the APPEND byte limits in `TODO.md`.
 
 **ACCEPTED: only IDLE announces external mailbox changes.** IDLE diffs
 the session's announced view on entry and on wake. NOOP and other
@@ -120,8 +91,8 @@ deferred because bifrost's FETCH and STORE consumers drop unrelated
 unsolicited FETCH responses (bifrost#9).
 
 ### Intentional omissions confirmed safe
-`APPEND`, plain `MOVE`, `NOTIFY`, and `COMPRESS` return `BAD` and
-are outside bifrost's open/sync path. SASL mechanism ladder order is
+Plain (non-`UID`) `MOVE`, `NOTIFY`, and `COMPRESS` return `BAD`;
+bifrost moves with `UID MOVE` and needs neither of the others. SASL mechanism ladder order is
 irrelevant because the mock accepts any mechanism.
 
 ---
@@ -148,32 +119,31 @@ client-side pre-wire.
 | METHOD path | bifrost evidence | sæhrimnir status | Effort |
 |---|---|---|---|
 | `GET /v1.0/me?$select=displayName,mail,userPrincipalName` (+ `/users/{id}?$select=...` for shared) | the FIRST call `GraphAccountFactory::open` makes (`research/bifrost/.../graph/src/account/mod.rs:290`, `api.rs:6-12`) | **DONE** - `src/graph/profile.rs` serves `/v1.0/me` (bearer-resolved) + `/v1.0/users/{id}` (named, `me` alias, unknown 404), projecting `id`/`displayName`/`mail`/`userPrincipalName` | S (shipped) |
-| `POST /v1.0/$batch` | `client.rs:323-328`; message hydration (`get.rs:95-123`) + every PIM write | **DONE for hydration** - `src/graph/mail.rs::batch` services `GET .../messages/{id}` sub-requests (the metadata-hydration path) and returns a per-item error for others, so write batches degrade per-item rather than batch-wide. Write sub-requests (PATCH/move/destroy) still per-item 501 -> P2 follow-up | L (read path shipped) |
 
 ### P1
 
 | METHOD path | bifrost evidence | sæhrimnir status | Effort |
 |---|---|---|---|
 | `GET /v1.0/me/messages/{id}?$select=...` (single message) | `get.rs:317-321` (inside $batch), `pim.rs:903-924` (read-modify-write) | **DONE** - `src/graph/mail.rs::get_message_impl` (+ `/users/{user}` twin), reuses `message_value`; shared `message_get_value` also feeds `$batch` | M (shipped) |
-| `GET /v1.0/me/messages?$select=...&$filter=conversationId eq '...'&$top=50` (collection + thread) | `pim.rs:932-944`, `search_url` `pim.rs:1487+` | **DONE** - `src/graph/mail.rs::list_messages_collection_impl` (account-wide, honours `conversationId` filter -> `thread_id`, `$top`/`$skiptoken` paging). `$search` falls through to full list -> P2 | M (shipped) |
+| `GET /v1.0/me/messages?$select=...&$filter=conversationId eq '...'&$top=50` (collection + thread) | `pim.rs:932-944`, `search_url` `pim.rs:1487+` | **DONE** - `src/graph/mail.rs::list_messages_collection_impl` (account-wide, honours `conversationId` filter -> `thread_id`, `$top`/`$skiptoken` paging) | M (shipped) |
 | `GET /v1.0/me/messages/{id}/$value` (assembled RFC822) | `blob.rs:198,259-266` (the only honest body path; metadata hydration defers real bytes here) | **DONE** - `src/graph/mail.rs::get_message_value_impl` reuses `crate::imap::assembled_rfc822` (multipart when attachments present) | M (shipped) |
 | `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=...` (non-delta range) | `calendar.rs:75-80` (`events_in_range`) | **DONE** - `src/graph/calendar.rs::calendar_view_impl` (+ `/users/{u}` twin); coarse `[start, end)` overlap filter, `$top`/`$skiptoken` paging | S (shipped) |
 | `GET /v1.0/me/contacts?$select=...&$top=N` (folder-agnostic list) | `contacts.rs:351,396` (`contacts_path` with no/`default` book) | **DONE** - `src/graph/contacts.rs::list_all_contacts_impl` (+ `/users/{u}` twin); account-wide across folders, `$top`/`$skiptoken` paging | S (shipped) |
 
-The shared-mailbox `/v1.0/users/{userId}/...` twins are covered for
-mail/calendar/contacts/categories delta, but the same single-message /
-`$value` / `$batch` / `calendarView` gaps apply on that prefix too.
-
 ### P2
-**OPEN: a structured (JSON) Graph draft never joins a conversation.**
-`create_draft_core` (`src/graph/mail.rs`) reads no reply headers
-(`internetMessageHeaders`, or the `createReply` / `replyAll` actions
-that set them on real Graph), so its draft keeps
-`in_reply_to` / `references` empty and its `conversationId` is its own
-id. The raw-MIME draft threads by its headers
-(`Fixture::reply_thread`); the JSON one would need the reply actions
-or the header list modelled first. Found while landing reply threading
-(2026-12-03).
+**OPEN: ambiguous-create draft recovery.** When bifrost's Graph send
+cannot tell whether its draft create landed, it looks the draft up by
+a marker it stamped on the create (`pim/send.rs::resolve_send_draft`:
+`GET .../messages?$filter=singleValueExtendedProperties/any(ep:ep/id
+eq '<BifrostSendDraft id>' and ep/value eq '<token>')&$top=2`, requiring
+exactly one `isDraft` row). The mock's JSON draft create does not
+persist arbitrary single-value extended properties (the fixture `Email`
+has slots only for the two reaction properties), so the lookup is
+answered 400 as an unmodelled lambda: recovery fails loudly instead of
+resolving an unrelated draft. Closing it needs a generic
+extended-property slot on `Email` filled by the create, and the
+`$filter` evaluator matching both comparisons against the SAME
+property entry. Found while landing message search (2026-12-03).
 
 **DONE:** message writeback - `PATCH /me/messages/{id}` (`isRead` /
 `flag.flagStatus` / `categories` mapped to fixture keywords;
@@ -225,16 +195,19 @@ The Graph write tier is now complete - every gap the audit
 identified (P0 / P1 read+sync AND the P2 write surface) is closed.
 
 ### Confirmed safe (do not flag)
-EWS, public folders, OneDrive/`host_attachment`, `attachment_upload`
-(bifrost returns Unsupported before the wire), `/groups` +
+Standalone `attachment_upload` (bifrost returns Unsupported before the
+wire), `/groups` +
 `/me/memberOf` (implemented and not even required), `masterCategories`
 (implemented; bifrost sets categories via `$batch` PATCH, not this
 endpoint).
 
-**Smell:** the catchall returns 404 `ResourceNotImplemented`; bifrost
-classifies Graph 404 as a hard not-found, so the profile-root 404
-surfaces as a misleading open failure. Fixing `GET /v1.0/me` is the
-single highest-leverage Graph change.
+### P2: OneDrive attachment hosting (`host_attachment`)
+Previously listed as safe; it is driven. An over-limit attachment goes
+through bifrost's `host_attachment` (`crates/graph/src/account/cloud.rs`):
+`POST {prefix}/drive/root:/Attachments/{name}:/createUploadSession`,
+ranged PUTs to the returned `uploadUrl`, then
+`POST {prefix}/drive/items/{id}/createLink`. All three fall to the Graph
+404 catchall. Fix lives in `src/graph/`.
 
 ---
 
@@ -248,49 +221,51 @@ all routed. Gaps are on the PIM / contacts / write paths.
 
 | METHOD path | sub-API | bifrost evidence | sæhrimnir status | Effort |
 |---|---|---|---|---|
-| `GET /v1/people/{resourceName}?personFields=...` (single) | People | `contacts.rs:213-227` (`get_person`); also the etag prefetch before `updateContact` | **DONE** - `src/people/contacts.rs::get_person` on `/v1/people/{spec}`; bifrost sends the URL-encoded full server id (`people%2F{id}`), handler strips the `people/` prefix via `fixture_contact_id` (a bare id still resolves); `{id}:verb` forms keep PATCH/DELETE. Unblocks `contact_get` + the update etag prefetch | M (shipped) |
+| `GET /v1/people/{resourceName}?personFields=...` (single) | People | `contacts.rs:213-227` (`get_person`); also the etag prefetch before `updateContact` | **DONE** - `src/people/contacts.rs::get_person` on `/v1/people/{spec}`; bifrost keeps the resource name's slash literal (older callers sent `people%2F{id}`), handler strips the `people/` prefix via `fixture_contact_id` (a bare id still resolves); `{id}:verb` forms keep PATCH/DELETE. Unblocks `contact_get` + the update etag prefetch | M (shipped) |
 | `GET /v1/contactGroups?groupFields=...` | People | `contacts.rs` (drives `address_books_list`) | **DONE** - `src/people/contacts.rs::list_contact_groups` projects the fixture `[[contact_group]]` rows; `serialize_person` emits per-Person `memberships[]` | M (shipped) |
-| `GET /v1/people/me/connections` without syncToken (full-page) | People | `contacts.rs:74-81` | PARTIAL - route exists but is built around `syncToken`/410 delta recovery that bifrost never uses; verify the plain full-list (no-token) path returns all connections | S (verify) |
 
 ### P2
-gcal single-event `GET /calendar/v3/calendars/{id}/events/{eventId}`
-(`calendar.rs:80-92`; we register only PATCH/DELETE on
-`events/{id}`) - breaks `event_get`/`event_rsvp`, **S**; gcal event
-`move`; Gmail `threads/{id}/modify` + `messages/{id}/modify` +
-`batchModify`/`batchDelete` + `messages/send` + drafts + settings
-filters/vacation + label CRUD + `watch`; People
-`createContact`/`searchContacts`/`listDirectoryPeople`/photo verbs.
+Gmail drafts (`POST /drafts`, `GET` / `PUT` / `DELETE /drafts/{id}`,
+`POST /drafts/send`), settings filters (`GET` / `POST /settings/filters`,
+`DELETE /settings/filters/{id}`) and `GET` / `PUT /settings/vacation` -
+all driven by bifrost's `gmail/api.rs`, all still falling to the Gmail
+404 catchall. People photo verbs are refused (no photo slot on the
+fixture `Contact`); tracked in TODO.md with the rest of the Contact
+model growth.
 
 ### Confirmed safe / dead mock surface
-Gmail attachments 404 stub (only on blob hydration); `/history`
-read-only no-op (valid "no changes"); People `syncToken`/410 machinery
-and `/otherContacts` (bifrost drives neither - it full-pages
-connections and never calls otherContacts); Calendar `syncToken`
-(bifrost pages via `pageToken`, recovers via `timeMin`/`timeMax`).
-Note: gcal list should tolerate (ignore) bifrost's `singleEvents` /
-`orderBy` params.
+People `syncToken`/410 machinery (bifrost full-pages connections and
+never sends a sync token);
+Calendar `syncToken` (bifrost pages via `pageToken`, recovers via
+`timeMin`/`timeMax`).
 
 ---
 
 ## CalDAV (`src/caldav/`)
 
-Discovery walk (OPTIONS, PROPFIND principal -> home -> calendar
-listing) and write-back (PUT/DELETE with If-Match/412) are correct and
-fully match bifrost. The break is the **incremental-sync cursor**, and
-the two pieces are coupled - ship them together or not at all.
-
-### P0 / P1 (coupled)
-
-| Item | bifrost evidence | sæhrimnir status | Effort |
-|---|---|---|---|
-| `<D:sync-token/>` property on the calendar PROPFIND | requested in `PROPFIND_CALENDARS` (`research/bifrost/.../caldav/src/client.rs:809`), parsed (`parse.rs:119-121`), seeds the cursor at open (`account.rs:127-133`) | MISSING - `calendar_props` emits resourcetype/displayname/getctag/color/privilege/comp-set but never `sync-token` (`src/caldav/mod.rs:544-592`). Result: cursor always `None`, bifrost silently degrades to full PROPFIND+diff every poll and **never exercises the real cursor path** | S |
-| `sync-collection` REPORT (RFC 6578) | `sync_events` posts `<D:sync-collection>` with `sync-token` + `sync-level` + `getetag` (`client.rs:273-284,611-623`); parses per-href status (404/410 = destroyed) + new token | MISSING - `handle_report` matches only `calendar-multiget` / `calendar-query`; anything else -> `bad_request` (`src/caldav/mod.rs:807-813`). Once we emit a sync-token, bifrost POSTs this and currently gets `400` = hard sync failure | M |
+Discovery, write-back, the RFC 6578 sync cursor (`sync-token` +
+`sync-collection`) and calendar-query text filtering all match what
+bifrost drives; see `reference/ratatoskr-caldav-surface.md`.
 
 ### P2
-`calendar-query` text-match / prop-filter (we honour only `time-range`,
-return unfiltered for text queries -> `event_search` false positives).
 Beyond RFC 6638 RSVP discovery and outbox reply logging, the scheduling
 gaps are the inbox, schedule-response XML, and delivery to the organizer.
+
+**OPEN: an event ETag (and calendar CTag) can revert to an earlier
+value after change-log eviction.** `event_etag` / `calendar_ctag`
+(`src/caldav/mod.rs`) are the newest RETAINED transition touching the
+resource, falling back to the change-log seed when none is retained.
+Once an account's bounded ring (256 transitions) drops the transition
+that last touched an event, its ETag goes back to `"{seed}/{id}"` -
+the value it had at load - while its bytes differ from the load-time
+event. A client holding the load-time ETag (offline across the update
+and the eviction) sees an unchanged validator and keeps stale data;
+an `If-Match` with that old tag also matches again. The reference doc
+promises the value changes when the resource changes. Needs a durable
+per-record revision (kept outside the bounded ring, rewound with
+`/test/fixture/reset`) or a validator derived from the served
+representation. CardDAV's contact ETag / address-book CTag derive the
+same way and share the hole.
 
 ### Confirmed safe
 PROPPATCH (never sent), ACLs, MKCALENDAR (we implement it; bifrost
@@ -317,16 +292,18 @@ shipped commits):
   PATCH/DELETE/move (direct + `$batch`), mailFolder CRUD, contact
   CRUD + email `$filter`, event RSVP, draft create + send, and the
   accept-and-ignore stubs (mailboxSettings, messageRules,
-  `/subscriptions`). Only deliberately-out-of-scope surfaces remain
-  (EWS, public folders, OneDrive, Drive hosting).
+  `/subscriptions`). OneDrive attachment hosting is still missing (see
+  the Graph P2 entry); EWS public folders are served on their own
+  listener (`src/ews/`), reads and the public-mail write set.
 - **Google:** People single-GET, `GET /v1/contactGroups`
   (address-book enumeration), fixture-backed `otherContacts`, and
   `people:listDirectoryPeople` / `searchDirectoryPeople` (GAL, with
   personal-account 403 -> empty) all shipped. Contact write-back now
   durably stores phone / org / notes.
 - **SMTP** is clean, including `FUTURERELEASE` advertisement.
-- **CalDAV** discovery/write are correct; the sync-token +
-  sync-collection pair is the one real gap (ship together).
+- **CalDAV** discovery, write-back, RFC 6578 sync and calendar-query
+  text filtering are served; what remains is scheduling delivery and
+  the validator-after-eviction hole in the CalDAV section.
 - **CardDAV** shipped (`src/carddav/`): the PROPFIND discovery chain,
   addressbook collection listing with CS:getctag, Depth:0 ctag
   short-circuit, `addressbook-multiget` + `addressbook-query` REPORTs,

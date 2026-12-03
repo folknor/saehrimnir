@@ -208,6 +208,10 @@ struct Builder {
     send_as: Vec<crate::fixture::RawSendAs>,
     /// Shared-folder ACL grants accumulated via `acl({...})`.
     acls: Vec<crate::fixture::RawAcl>,
+    /// EWS public folders accumulated via `public_folder({...})`.
+    public_folders: Vec<crate::fixture::RawPublicFolder>,
+    /// EWS public items accumulated via `public_item({...})`.
+    public_items: Vec<crate::fixture::RawPublicItem>,
 }
 
 impl Builder {
@@ -238,10 +242,8 @@ impl Builder {
             categories: self.categories,
             groups: self.groups,
             acls: self.acls,
-            // No Lua builders for the EWS public-folder tables yet;
-            // TOML-only in v0.
-            public_folders: vec![],
-            public_items: vec![],
+            public_folders: self.public_folders,
+            public_items: self.public_items,
             send_as: self.send_as,
             // Lua change_script lives in `Builder::change_script`
             // (fully-typed `Vec<ChangeStep>`) and is grafted onto
@@ -278,6 +280,8 @@ fn install_builders(state: &mut State) -> dellingr::Result<()> {
         ("group", builder_group),
         ("send_as", builder_send_as),
         ("acl", builder_acl),
+        ("public_folder", builder_public_folder),
+        ("public_item", builder_public_item),
         ("discovery", builder_discovery),
         ("wait", builder_wait),
         ("mock_done", builder_mock_done),
@@ -493,6 +497,66 @@ fn builder_acl(state: &mut State) -> dellingr::Result<u8> {
         rights: read_string_opt(state, 1, "rights")?,
     };
     builder_mut(state)?.acls.push(raw);
+    Ok(0)
+}
+
+/// `public_folder { id, display_name, parent_id?, folder_class?,
+/// effective_rights? = { create_associated?, create_contents?,
+/// create_hierarchy?, delete?, modify?, read?, view_private_items? } }`.
+/// The Lua mirror of TOML `[[public_folder]]`; validation (parent
+/// existence, cycles, non-empty class) and the rights defaults happen in
+/// `normalize`, shared with the TOML path.
+#[allow(clippy::cast_possible_wrap)]
+fn builder_public_folder(state: &mut State) -> dellingr::Result<u8> {
+    require_one_table_arg(state, "public_folder")?;
+    let effective_rights = read_table_opt(state, 1, "effective_rights", |state| {
+        let t = state.get_top() as isize;
+        Ok(crate::fixture::RawEffectiveRights {
+            create_associated: read_bool_opt(state, t, "create_associated")?,
+            create_contents: read_bool_opt(state, t, "create_contents")?,
+            create_hierarchy: read_bool_opt(state, t, "create_hierarchy")?,
+            delete: read_bool_opt(state, t, "delete")?,
+            modify: read_bool_opt(state, t, "modify")?,
+            read: read_bool_opt(state, t, "read")?,
+            view_private_items: read_bool_opt(state, t, "view_private_items")?,
+        })
+    })?;
+    let pf = crate::fixture::RawPublicFolder {
+        id: read_string(state, 1, "id")?,
+        display_name: read_string(state, 1, "display_name")?,
+        parent_id: read_string_opt(state, 1, "parent_id")?,
+        folder_class: read_string_opt(state, 1, "folder_class")?,
+        effective_rights,
+    };
+    builder_mut(state)?.public_folders.push(pf);
+    Ok(0)
+}
+
+/// `public_item { id, folder_id, subject, from, to?, body_text?,
+/// body_html?, attachments?, received_at, is_read?, flagged?,
+/// categories? }`. The Lua mirror of TOML `[[public_item]]`; `from` /
+/// `to` take the same bare-string or `{name, address}` shapes as
+/// `email`, `attachments` the same entries.
+fn builder_public_item(state: &mut State) -> dellingr::Result<u8> {
+    require_one_table_arg(state, "public_item")?;
+    let Some(from) = read_address_opt(state, 1, "from")? else {
+        return fail(state, "public_item: field \"from\" is required");
+    };
+    let it = crate::fixture::RawPublicItem {
+        id: read_string(state, 1, "id")?,
+        folder_id: read_string(state, 1, "folder_id")?,
+        subject: read_string(state, 1, "subject")?,
+        from,
+        to: read_address_array_opt(state, 1, "to")?,
+        body_text: read_string_opt(state, 1, "body_text")?.unwrap_or_default(),
+        body_html: read_string_opt(state, 1, "body_html")?,
+        attachments: read_attachment_array_opt(state, 1, "attachments")?,
+        received_at: read_string(state, 1, "received_at")?,
+        is_read: read_bool_opt(state, 1, "is_read")?.unwrap_or(false),
+        flagged: read_bool_opt(state, 1, "flagged")?.unwrap_or(false),
+        categories: read_string_array_opt(state, 1, "categories")?,
+    };
+    builder_mut(state)?.public_items.push(it);
     Ok(0)
 }
 
@@ -1851,15 +1915,6 @@ fn read_email_create(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
         }
         let entry_idx = state.get_top() as isize;
         let raw = read_raw_email_at(state, entry_idx)?;
-        if !raw.attachments.is_empty() {
-            state.pop(2)?;
-            return fail(
-                state,
-                format!(
-                    "email_create entry {i}: attachments are not supported in change scripts (v0)"
-                ),
-            );
-        }
         state.pop(1)?;
         entries.push(raw);
     }

@@ -404,6 +404,15 @@ there.
   `Identity/get` / `Identity/changes` / `Identity/set` (update only)
   over the fixture's `[[send_as]]` sending identities, scoped to the
   request's `accountId`.
+- `src/jmap_submission.rs` - JMAP EmailSubmission surface (RFC 8621
+  section 7): `EmailSubmission/get` and `/set` (create, cancel through
+  `update`, destroy) over per-account submission rows kept in
+  `Fixture::account_logs` (reset rewinds them), with their own
+  EmailSubmission state token for `ifInState`. FUTURERELEASE holds make
+  a row `pending` until canceled (no clock, no delivery); the
+  `onSuccess*` implicit `Email/set` runs once after every operation is
+  judged. Drives bifrost's scheduled-send reschedule. See
+  `reference/ratatoskr-jmap-surface.md` § "Submissions".
 - `src/jmap_principals.rs` - JMAP principals surface (RFC 9670),
   `Principal/get` only. Projects each fixture `Account` as its own
   owner principal (`principal-<account_id>`, `email` = the account
@@ -417,7 +426,8 @@ there.
   capture log.
 - `src/graph/` - Microsoft Graph mock. `mod.rs` (router, AppState,
   catchall 404, bearer middleware), `odata.rs` (query parsing,
-  pagination cursors, envelope), `mail.rs` (mail-sync handlers),
+  pagination cursors, envelope), `search.rs` (message-list `$filter`
+  and KQL `$search` parser + evaluator), `mail.rs` (mail-sync handlers),
   `calendar.rs` (calendar + event handlers, including echo-mode
   POST/PATCH/DELETE that record bodies in the request log),
   `contacts.rs` (contact + contactFolder GETs + contacts/delta
@@ -454,14 +464,20 @@ there.
   POST envelope, so a trigger there would need a different match key
   than `"<METHOD> <path>"`.
 - `src/caldav/` - CalDAV mock. `mod.rs` (single-handler dispatch
-  on PROPFIND / REPORT / GET / PUT / DELETE / OPTIONS for the
-  WebDAV verb surface ratatoskr's CalDavClient exercises), `xml.rs`
-  (light XML emission + body matching - escape, body_requests_prop,
-  collect_hrefs - hand-rolled rather than pulling quick-xml since
-  bodies are small and well-known), `ical.rs` (VCALENDAR/VEVENT
-  round-trip with the small subset of RFC 5545 v0 needs: UID /
-  SUMMARY / DESCRIPTION / LOCATION / DTSTART / DTEND / ORGANIZER /
-  ATTENDEE; line unfolding + TEXT escape). Reuses the existing
+  on PROPFIND / REPORT / GET / PUT / DELETE / MOVE / MKCALENDAR /
+  POST / OPTIONS for the WebDAV verb surface bifrost's CalDAV client
+  exercises; the streaming `Multistatus` writer; REPORT dispatch on
+  the strictly parsed root element), `query.rs` (calendar-query
+  filter grammar: time-range, prop-filter / text-match per VEVENT),
+  `sync.rs` (RFC 6578 sync-token + sync-collection over
+  `Fixture::event_delta_since`), `xml.rs` (hand-rolled emission;
+  request parsing on quick-xml - lenient local-name helpers shared
+  with CardDAV, plus a strict namespace-resolved `parse_tree`),
+  `ical.rs` (VCALENDAR/VEVENT round-trip with the subset of RFC 5545
+  v0 needs: UID / SUMMARY / DESCRIPTION / LOCATION / DTSTART / DTEND
+  / ORGANIZER / ATTENDEE / RRULE / EXDATE / VALARM on read; line
+  unfolding, quote-aware content lines, TEXT and RFC 6868 parameter
+  escaping). Reuses the existing
   `Calendar` / `Event` fixture types; PUT/DELETE mutate through
   `Fixture::mutate` so Graph `calendarView/delta` observes
   CalDAV writes.
@@ -523,6 +539,14 @@ there.
   enforced, `maxCallsInRequest`, `requestTooLarge` on `/get` (explicit
   and `ids: null`) and `/set`, `maxChanges` validation and paging
   through intermediate states.
+- `tests/submission.rs` - JMAP submissions and the `Email/set` create
+  body: the scheduled-send lifecycle (pending, `EmailSubmission/get`,
+  `ifInState`-guarded cancel, `cannotUnsend`, destroy), FUTURERELEASE
+  and envelope validation, two-phase `onSuccess*`, uploaded attachments
+  and the generated Message-ID on create, `blobNotFound`, and
+  `Email/queryChanges`.
+- `tests/change_attachments.rs` - a change-script `email_create` with
+  an attachment (`fixtures/change-attachment.toml`).
 - `tests/identity.rs` - JMAP Identity tests: implicit primary,
   account scoping, update round trip through `Identity/changes` and
   the Gmail `sendAs` projection, and the refusal set.
@@ -607,17 +631,26 @@ there.
 - `tests/people.rs` - People API integration tests via
   `tower::ServiceExt::oneshot`. Covers the no-token bootstrap
   + paging via `nextPageToken`, the same-token empty-delta
-  contract, the unknown-token 410 recovery, and `/v1/otherContacts`'s
-  empty-list shape.
+  contract, the unknown-token 410 recovery, the `/v1/otherContacts`
+  list and single read, field-mask enforcement, `searchContacts`,
+  `createContact`, the selected-field and etag-guarded
+  `updateContact`, the store-or-refuse write rule and the photo-verb
+  refusal (the last group against `fixtures/people-small.toml`, which
+  adds a contact group and an other contact).
 - `tests/caldav.rs` - CalDAV integration tests via
   `tower::ServiceExt::oneshot`. Covers OPTIONS, the discovery
   walk (root + well-known + principal + home + Depth 0/1),
   PROPFIND on a calendar, GET event ical, REPORT
-  calendar-multiget + calendar-query (time-range filter),
+  calendar-multiget + calendar-query (time-range and text-match /
+  prop-filter, with the 403 refusals),
   PUT/DELETE with If-Match, and a cross-protocol assertion that
   a CalDAV PUT surfaces in Graph `calendarView/delta`. Also `MOVE`
   between calendars, its refusals, the PUT 409 for an id live at
-  another resource, and 405 for unmodelled verbs.
+  another resource, and 405 for unmodelled verbs. The RFC 6578
+  sync-collection lifecycle (initial, no-change, create / update /
+  delete / MOVE deltas, token binding to collection and reset epoch,
+  request-shape refusals, the delete-and-restore window, the
+  tokenless `caldav_empty_report` calendar).
 - `tests/carddav.rs` - CardDAV relocation and identity tests via
   `tower::ServiceExt::oneshot`: `MOVE` between address books, its
   refusals, percent-decoded `Destination`, the PUT 409 for an id live
@@ -774,8 +807,8 @@ unknown or immutable property, or carrying a wrongly-typed value, is
 classifies both identically (request malformed), keeping the wire code
 as evidence.
 The methods bifrost-jmap can issue that stay `unknownMethod`
-(VacationResponse, Quota, SieveScript, EmailSubmission/get,
-search-filtered `Email/query`, ...) and which consumer flow reaches
+(VacationResponse, Quota, SieveScript, search-filtered
+`Email/query`, ...) and which consumer flow reaches
 each are tabled in `reference/ratatoskr-jmap-surface.md`.
 
 JMAP identities: `Identity/get`, `Identity/changes` and `Identity/set`
@@ -1145,8 +1178,10 @@ becomes a segment boundary. Only the path is decoded - the query
 keeps its own rules, where `+` is a space),
 `/v1.0/me/messages` (account-wide collection honouring
 `$filter=conversationId eq '...'` for bifrost's thread fetch, with
-`$top` / `$skiptoken` paging; non-`conversationId` filters and
-`$search` fall through to the full list; plus POST = draft create -
+`$top` / `$skiptoken` paging; it and the folder list evaluate
+bifrost's message-search `$filter` and KQL `$search` through
+`src/graph/search.rs`, answering 400 for anything unmodelled rather
+than the full list; plus POST = draft create -
 the handler branches on `Content-Type`: `application/json` stores a
 `$draft` Email from the structured Message [Drafts-role mailbox, or
 the first mailbox], while `text/plain` is bifrost's raw-MIME import
@@ -1275,7 +1310,9 @@ on `--gcal-port`. `GET /calendar/v3/users/me/calendarList` (id
 `pageToken` / `maxResults` paging, `nextSyncToken` emitted on
 the final page only, unknown token returns HTTP 410
 (`fullSyncRequired` reason - matches the substrings ratatoskr's
-recovery checks for). `POST` / `PATCH` / `DELETE` write through
+recovery checks for). `POST` / `PATCH` / `DELETE` and
+`POST .../events/{id}/move?destination=` (Google `events.move`, id
+kept, one `event_updated`) write through
 `Fixture::mutate` and record `event_*` transitions parallel to
 Graph / CalDAV / JMAP, so a Google-Calendar create surfaces in
 a Graph `calendarView/delta` follow-up. Sentinel grows
@@ -1289,8 +1326,8 @@ listener to Gmail (real People API lives on a different host).
 `/v1/people/me/connections` (paged with `pageSize` / `pageToken` /
 `syncToken` / `requestSyncToken`; tombstones via
 `metadata.deleted`; `nextSyncToken` on final page only) +
-`/v1/otherContacts` (empty list in v0; fixture format has no
-`[other_contact]` table yet) + `GET /v1/people/{id}` (single
+`/v1/otherContacts` (pages `[[other_contact]]`) +
+`GET /v1/otherContacts/{id}` + `GET /v1/people/{id}` (single
 Person; bifrost's `get_person` drives this for `contact_get` and
 the etag prefetch before `updateContact`, so without it both the
 read and the write-back 404 - the `{id}:verb` custom-verb forms
@@ -1298,17 +1335,26 @@ still route to PATCH / DELETE). Sync-token recovery: an unknown
 token returns 410 with the People error envelope, matching the
 substrings ratatoskr's recovery path checks for ("syncToken").
 A token matching the current fixture state returns an empty
-delta + the same token. bifrost addresses a single contact by the
-URL-encoded full server id it read back (`people%2F{id}`), so the
-`get_person` / `update_contact` / `delete_contact` handlers strip
-the `people/` prefix (`fixture_contact_id`) to reach the bare
-fixture id the read path serves (a bare id still resolves). Plus
-contact write-back:
-`PATCH /v1/people/{id}:updateContact?updatePersonFields=...` (validates
-the contact, applies the patch to the stored `Contact` via
-`apply_person_patch` so the patched name / emails / phone /
-organization / notes durably round-trip on the next read, records
-a `contact_updated` transition, echoes the updated Person back) and
+delta + the same token. bifrost never sends a sync token; it
+full-pages connections. A single contact is addressed as
+`/v1/people/{id}[:verb]` (older callers percent-encoded
+`people%2F{id}`); `fixture_contact_id` strips the `people/` prefix
+in either form. Every Person-emitting route enforces its
+`personFields` / `readMask` (required where Google requires it,
+validated against the endpoint's vocabulary, 400 `INVALID_ARGUMENT`
+otherwise), and the Google error envelope carries `error.status`.
+`people:searchContacts` does phrase-prefix search at word boundaries,
+cursorless. Writes store or refuse every field (`decode_write`): a
+value the fixture `Contact` cannot hold (email label, preference,
+addresses, a second organization) is a 400, never a silent drop.
+`POST /v1/people:createContact` mints `mock-contact-<n>` in the
+default contact folder and records `contact_created`;
+`PATCH /v1/people/{id}:updateContact` writes only the
+`updatePersonFields` selection, behind the CONTACT source etag (a
+content hash, so it moves with any protocol's write; a mismatch is
+400 `failedPrecondition`), and records `contact_updated`; the photo
+verbs are refused 400 (no photo slot). See
+`reference/ratatoskr-people-surface.md`.
 `DELETE /v1/people/{id}:deleteContact` (removes the contact and
 records `contact_destroyed` so the next delta emits a
 `metadata.deleted` tombstone). `GET /v1/contactGroups` (drives
@@ -1335,7 +1381,10 @@ base64url `raw` of the assembled RFC 822 bytes that bifrost's
 `raw_bytes()` requires) +
 `/history` (real incremental projection - `historyId` is the
 per-account change-log counter + 1; the handler walks the account's
-log and emits one record per transition newer than `startHistoryId`:
+log and emits one record per transition newer than `startHistoryId`
+that carries a change of a requested `historyTypes` type (a non-mail
+transition - category, identity, calendar, contact - moves the
+`historyId` but emits no record):
 `email_created` -> `messagesAdded`, `email_destroyed` ->
 `messagesDeleted`, and an updated email's label-set delta ->
 `labelsAdded` / `labelsRemoved` with the precise moved labels. The
@@ -1345,8 +1394,9 @@ from each email's label set at the previous transition
 and is always MESSAGE-scoped, never thread-scoped, which is what lets a
 consumer tell "one message of this thread changed" apart from
 "every message in this thread changed". An evicted
-`startHistoryId` 404s with `historyId` to trigger a full resync) +
-`/messages/{id}/attachments/{aid}` (404 stub) + the mutation verbs
+`startHistoryId` 404s with `historyId` to trigger a full resync, and
+so does one past the head) +
+`/messages/{id}/attachments/{aid}` (attachment bytes) + the mutation verbs
 (`POST /messages/{id}/modify` -> 200 + updated Message,
 `POST /threads/{id}/modify` -> 200 + `GmailThread`,
 `DELETE /threads/{id}` -> 204 permanent destroy,
@@ -1500,8 +1550,20 @@ emits displayname / ctag / Apple calendar-color / privilege-set /
 supported-calendar-component-set. Event surface:
 `PROPFIND` Depth=1 lists VEVENT resources; `GET <event>.ics`
 returns the iCalendar body + ETag; `REPORT calendar-multiget`
-batch-fetches by href list (404 propstat for unknown hrefs);
-`REPORT calendar-query` honours `<C:time-range>` on VEVENT.
+batch-fetches by href list (status-only 404 for unknown hrefs);
+`REPORT calendar-query` honours `<C:time-range>` on VEVENT and
+`prop-filter` / `text-match` (bifrost's four event-search legs)
+judged per VEVENT of the served body, refusing unmodelled filter
+shapes and collations with the named 403 rather than answering
+unfiltered; `REPORT sync-collection` (RFC 6578) walks
+`Fixture::event_delta_since` from the calendar's `sync-token`, a URI
+binding the owning account's state to the owner, the calendar and
+the fixture's reset epoch. Report rows carry only the requested
+properties. REPORT bodies parse strictly (quick-xml, namespace
+resolved) and dispatch on the root element. Members are scoped by
+owner as well as calendar id, so a deleted calendar's retained events
+never surface under another principal (MKCALENDAR of such an id by
+another principal is 403).
 Mutating verbs: `PUT` parses the VEVENT body and either creates
 or updates the matching fixture event under `Fixture::mutate`,
 honouring `If-Match` (`*` requires existence; specific ETag
@@ -1521,8 +1583,8 @@ applies the same three rules to contacts. See
 the event with the same If-Match semantics. Mutations land on
 the change_log so a subsequent Graph `calendarView/delta`
 observes the CalDAV write through the same `event_*` id sets.
-ETags and CTags derive deterministically from `Fixture::state`
-plus the resource id. `MKCALENDAR` on
+ETags and CTags derive deterministically from the newest retained
+change-log transition touching the resource, plus its id. `MKCALENDAR` on
 `/calendars/{user}/{cal}/` parses optional `displayname` /
 `calendar-color` props from the request body, creates the
 fixture `Calendar` bound to the principal's account, and records
@@ -1592,8 +1654,8 @@ channel - a bare (non-SOAP) `<Autodiscover>` document carrying the
 requesting user's EXCH protocol block plus an
 `<AlternativeMailboxes>` block projecting every declared account
 other than the requesting one. EWS
-operations (`/EWS/Exchange.asmx`, dispatched by the first
-`soap:Body` element's local name): `FindFolder` (Deep = whole tree,
+operations (`/EWS/Exchange.asmx`, dispatched by operation local name
+anywhere in the body, in a fixed priority order): `FindFolder` (Deep = whole tree,
 Shallow = children of `publicfoldersroot` or a named `FolderId`;
 emits FolderId + ChangeKey + ParentFolderId + FolderClass +
 DisplayName + TotalCount + ChildFolderCount + EffectiveRights, the
@@ -1618,16 +1680,26 @@ sub -> `ConnectionStatus Closed`); `Unsubscribe` drops it.
 list when `PropertyTag="0x6698"` is requested; the replica GUID
 address resolves through Autodiscover `AutoDiscoverSMTPAddress` to
 the public-folder mailbox, which `PublicFolderInformation` also
-names). `ChangeKey` is a per-item hash of that item's own fixture
-data, so it moves only when the item does. XML is
-hand-rolled (`src/ews/xml.rs`), caldav-style. Read-only in v0 (no
-CreateItem/UpdateItem/DeleteItem, no sync-delta, no NTLM / Basic
-auth; `EffectiveRights` are reported, not enforced - there is
-no write surface to enforce them against).
+names). Public MAIL items are writable with the bifrost write set:
+`UpdateItem` (IsRead, Flag, Categories; `NeverOverwrite` guarded by
+the ChangeKey), `DeleteItem`, `MoveItem` (mints a never-reissued
+`pubitem-N`, returned under `ReturnNewItemIds`), each per item with
+the folder's `EffectiveRights` enforced (`ErrorAccessDenied`). An
+item's `ChangeKey` is its id hash plus a write revision, so it moves
+only when that item does and never returns to an old value. Writes
+take the fixture write guard with no change-log transition (public
+items belong to no account, and bifrost polls rather than subscribes
+public folders); a deleted or moved-away item stays in
+`public_items` retired, so its id stays reserved. XML is
+hand-rolled (`src/ews/xml.rs`), caldav-style. No CreateItem, no
+sync-delta, no public-to-mailbox move leg, no NTLM / Basic auth.
 `fixtures/ews-public.toml` (POX alternatives, folder classes, an
-item with an HTML body + attachment) and
+item with an HTML body + attachment),
 `fixtures/shared-rights.toml` (a read-only and a writable public
-folder in one fixture) + `tests/ews.rs` cover the surface. See
+folder in one fixture) and `fixtures/ews-public-writes.toml` (one
+folder per rights shape for the write surface, with a `.lua` twin
+that pins the `public_folder` / `public_item` Lua builders) +
+`tests/ews.rs` cover the surface. See
 `reference/ratatoskr-ews-surface.md`.
 
 Discovery (WebFinger / OIDC / autoconfig): complete for v0.

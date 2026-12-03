@@ -431,6 +431,9 @@ caldav_empty_report = true   # optional; the CalDAV calendar-query
                              # 207 multistatus regardless of the
                              # events the calendar holds (exercises a
                              # consumer's empty-pull deletion guard).
+                             # Such a calendar advertises no RFC 6578
+                             # sync-token, so the consumer stays on
+                             # the snapshot path the guard lives on.
 
 [[event]]
 time_zone = "Europe/Oslo"    # optional; timed values project as a
@@ -575,9 +578,9 @@ phones = [{ number = "+15550000", kind = "work" }]  # optional
 
 # Directory (GAL) people - people:listDirectoryPeople /
 # searchDirectoryPeople. An account with ZERO directory_person rows
-# answers 403 (models a personal account with no directory; bifrost
-# swallows it to an empty page). Declare rows to make a GAL fetch
-# return results.
+# answers 403 (models an account refused directory access; bifrost
+# reports it as a terminal authorization refusal, not an empty page).
+# Declare rows to make a GAL fetch return results.
 [[directory_person]]
 id = "people/dir1"             # People resource name
 display_name = "Directory Person"
@@ -792,6 +795,9 @@ to = ["team@example.com"]       # optional
 body_text = "Notes from the weekly sync."   # optional
 body_html = "<p>Notes.</p>"     # optional; wins over body_text on GetItem
 received_at = "2026-02-01T09:00:00Z"
+is_read = false                 # optional; EWS IsRead, default false
+flagged = false                 # optional; EWS Flag, default false
+categories = ["Blue"]           # optional; EWS Categories, default empty
 
 # Optional; same shape as `[[email.attachment]]`.
 [[public_item.attachment]]
@@ -821,9 +827,20 @@ Validation:
   attachment by id alone, with no item context.
 - A public attachment's `data_path` must exist and be readable.
 
-Read-only in v0 (the rights are reported, not enforced - there is no
-EWS write surface). No Lua builders yet - TOML-only. See
-`reference/ratatoskr-ews-surface.md`.
+Lua authoring: `public_folder({ id, display_name, parent_id?,
+folder_class?, effective_rights? = { ... } })` and `public_item({ id,
+folder_id, subject, from, to?, body_text?, body_html?, attachments?,
+received_at, is_read?, flagged?, categories? })`, the same fields with
+the `email` builder's address and attachment shapes; both feed the
+same validation. `fixtures/ews-public-writes.toml` and its `.lua` twin
+are asserted to load identically.
+
+The tables are the authored baseline: EWS `UpdateItem` / `DeleteItem` /
+`MoveItem` edit `is_read` / `flagged` / `categories`, retire items and
+mint moved ids at runtime, with `effective_rights` enforced, and
+`POST /test/fixture/reset` rewinds them. An authored id may take any
+form, including the `pubitem-N` shape moves mint; allocation skips
+every id already present. See `reference/ratatoskr-ews-surface.md`.
 
 ## OAuth (optional)
 
@@ -1095,9 +1112,10 @@ change({
 Op contracts:
 
 - **`email_create`**: array of email tables. Same field set as the
-  top-level `email` builder, minus `attachments` (rejected at
-  script load - revisit when a fixture wants delta-time
-  attachment scenarios). Mailbox ids are validated against the
+  top-level `email` builder, `attachments` included (TOML
+  `[[change.email_create.attachment]]`), under the same rules as a
+  baseline email's attachments (`data_path` relative to the fixture,
+  never together with `body_raw_bytes`). Mailbox ids are validated against the
   fixture state at apply time, so a step that creates a mailbox
   earlier in its op list can then create an email into it.
   Lua-only ergonomics note: when authoring in Lua, place every
@@ -1340,4 +1358,3 @@ prefer `POST /test/latency` (per-protocol or `global` knob) over an
 - Multipart MIME via `body_path` (multipart/alternative HTML+text).
 - Failure injection: `[fault]` blocks scoped to method calls (slow
   responses, retryable errors, `cannotCalculateChanges`).
-- Attachments inside change-script `email_create` ops.

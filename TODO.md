@@ -54,17 +54,20 @@ From the ratatoskr A5 / B8-groups gap report:
   personal ones. `fixtures/push-namespaces.toml` stages personal +
   shared + public together.
 
-The A5 / B8 report is now cleared. EWS follow-ups (only when
-forced): EWS write ops (CreateItem / UpdateItem / DeleteItem),
-SyncFolderHierarchy / SyncFolderItems delta, a held-open long-poll
-`GetStreamingEvents`, the POX discovery cascade (SRV / CNAME /
-redirect responses - only the direct POST is served), enforcement of
-`EffectiveRights` (reported, not enforced - there is no write
-surface), and Lua builders for the
-public-folder tables (TOML-only today). Tighten
-`reference/ratatoskr-ews-surface.md` against the real ratatoskr EWS
-client when that integration lands (the doc was authored from the
-EWS schemas + gap report, not a client citation).
+The A5 / B8 report is now cleared. EWS residue, both parts bifrost
+drives that the mock does not serve:
+
+- Autodiscover redirect answers. bifrost follows SOAP
+  `RedirectAddress` / `RedirectUrl` and POX `redirectAddr` /
+  `redirectUrl` with loop detection and a five-hop cap
+  (`crates/graph/src/autodiscover.rs`); the mock only ever answers with
+  settings. Needs a fixture switch that stages a redirect chain.
+- `MoveItem` between a public folder and a mailbox folder (either
+  direction). bifrost translates the mailbox side through Graph
+  `translateExchangeIds` (`account/public_write.rs`); the mock answers
+  `ErrorFolderNotFound` for a non-public destination. Needs a Graph
+  `translateExchangeIds` route (src/graph/) plus a hand-off between
+  `public_items` and the mailbox store.
 
 ## From the Gmail bulk-mutation slice
 
@@ -85,31 +88,42 @@ reconciliation, and coverage of the previously-untested `batchModify`
   documented at both decision sites plus in the two surface notes;
   IMAP (`EXPUNGE` destroys) and Graph (always one non-empty parent)
   were already correct.
-- **`apply_gmail_label` silently ignores unknown label ids.**
-  `src/gmail/mail.rs`. Anything without a `Label_` prefix that is not
-  a known system label is dropped on the floor; real Gmail 400s on an
-  invalid label id. The `INBOX` / `TRASH` / `SPAM` add case is now
-  refused (a fixture gap that would silently misplace a message), but
-  a typo'd `Labl_work` or a Gmail category label
-  (`CATEGORY_PERSONAL`, which the mock does not model) is still a
-  silent no-op. Tighten once a fixture cares, or once a consumer
-  starts driving category labels.
-- **`fixtures/gmail-threads.lua` declares no junk mailbox.** Any
-  future exclusive-container gate pointed at it would see `remove
-  SPAM` as a no-op that passes for the wrong reason.
-  `fixtures/gmail-bulk-move.lua` exists partly to avoid that; fold
-  the two if the thread fixture ever needs spam coverage.
+- **Gmail user labels have no durable catalog.** Writes now refuse
+  every id `writable_label` rejects (`src/gmail/mail.rs`), but a
+  `Label_<x>` that names no roleless mailbox still lands as a user
+  keyword, so a misspelt suffix (`Label_wrok`) mints a new label rather
+  than 400ing. Keyword labels exist only while some message carries
+  them, and a roleless mailbox `foo` plus a keyword `foo` list as two
+  `Label_foo` entries; modify then picks the mailbox while the keyword
+  keeps the label visible. `labels.create`'s id allocator checks
+  mailbox ids only, so it can mint that collision, and keyword labels
+  cannot be patched or deleted through the mailbox-backed handlers.
+  Fix by giving user labels one identity used by list, modify, patch
+  and delete alike. `CATEGORY_*` labels are unmodelled (refused on
+  write, never listed).
+- **Gmail thread / batch modify can apply part of a request.** The
+  label-id and container checks run once per request, but the
+  missing-archive refusal (`NoArchiveMailbox`) is found per message
+  inside the loop, so the messages before it are already committed when
+  the request 400s. Preflight every target's resulting membership
+  before the first per-message transition.
 
 Defects surfaced while landing earlier slices, none in their scope:
 
-- **IMAP cross-owner COPY / MOVE is `NO [CANNOT]`.** A target owned by
-  another account than the selection's owner is refused because a
-  fixture `Email` belongs to one account; serving it needs COPY to
-  mint a new target-owned email (fresh id, copied bytes and keywords).
-- **IMAP COPY keeps every flag regardless of target rights.** RFC 4314
-  has COPY drop the flags the caller may not set on the destination;
-  the fixture models a copy as a mailbox-membership add on one
-  `Email`, whose single keyword set cannot differ per mailbox.
+- **A copied message's multipart boundary follows its new id.** The
+  IMAP renderer (`src/imap.rs::multipart_boundary`) and the Gmail one
+  (`src/gmail/mail.rs`) both derive the boundary from `Email.id`, so an
+  IMAP cross-owner COPY / MOVE (which mints a new id) re-renders a
+  structured-attachment message with a different boundary token and
+  so different `BODY[]` bytes and size. A content-stable boundary seed
+  on `Email`, read by both renderers, would make the copy byte-equal.
+- **IMAP `APPEND` cannot file a non-UTF-8 or large message.** The
+  command reader refuses a non-UTF-8 literal and caps a command at
+  `MAX_COMMAND_OCTETS`, and raw message slots are `String`. bifrost's
+  rendered drafts and sends fit, but its `send_raw_message` files
+  caller bytes into Sent verbatim, and a message with sizeable
+  attachments passes the cap. Needs byte-safe framing, raw storage and
+  `BODY[]` emission, and a cap sized for mail (or `APPENDLIMIT`).
 
 ## From the 2026-05-10 multi-agent review (today's slice)
 
@@ -148,23 +162,43 @@ Google Calendar). Only items that need work end up here.
   it. JSCalendar permits arbitrary participant ids; key on a
   stable hash of email instead. Same shape as the `loc1`
   hardcode for locations (latent because we only ever emit one).
-- **[bugs] gcal POST/PATCH/DELETE accept mutations regardless of
-  `accessRole`.** `src/gcal/events.rs:269-405`. Hidden today
-  because `serialize_calendar` hardcodes `accessRole: "owner"`
-  on every calendar. Once the fixture format grows a per-calendar
-  role, mutations on `reader` / `freeBusyReader` calendars will
-  silently succeed. Pair the unhide-fix with the schema change.
-- **[bugs] People `serialize_person` hardcodes
-  `metadata.deleted: false`.** `src/people/contacts.rs:232`.
-  Becomes wrong the moment any tombstone path lands; harmless
-  until then.
-- **[security] People `_person_fields` / `_read_mask` silently
-  ignored.** `src/people/contacts.rs:55-60`. Real Google enforces
-  field-mask; the mock always emits the full Person shape. Mock
-  is more permissive than reality, which can hide a
-  client-side bug where an over-broad request passes mock CI but
-  fails in prod. Document in the People surface notes; reject
-  unknown fields if a fixture cares.
+- **[bugs] gcal POST/PATCH/DELETE/move accept mutations regardless
+  of `accessRole`.** `src/gcal/events.rs` (`create_event`,
+  `patch_event`, `delete_event`, `move_event`). Hidden today because
+  `serialize_calendar` hardcodes `accessRole: "owner"` on every
+  calendar. bifrost derives `can_create_events` / `can_update_events`
+  / `can_delete_events` from that role (owner and writer write), so
+  the role is capability-bearing. Pair the gate with the schema change
+  below: a mutation on a `reader` / `freeBusyReader` calendar is 403,
+  and `move` needs write on both ends. Adding the field to
+  `fixture::Calendar` also touches the struct literal in the CalDAV
+  `MKCALENDAR` handler (`src/caldav/mod.rs`).
+- **[bugs] gcal PATCH ignores `If-Match`.** bifrost sends one on
+  event updates, but `patch_event` neither checks it nor serves an
+  ETag that moves with the event (it derives from the event id), so a
+  stale-version write is never refused with 412.
+- **[gaps] People writes refuse what the fixture `Contact` cannot
+  hold.** `createContact` / `updateContact` answer 400 for an email
+  label (`type`), a `sourcePrimary` preference, postal addresses and
+  a second organization, and `updateContactPhoto` /
+  `deleteContactPhoto` are refused outright. So an ordinary bifrost
+  create carrying a labelled email, or any photo upload, cannot be
+  exercised against the mock. The fix is model growth, not a People
+  side table that would shadow the shared email and phone lists:
+  `ContactEmail` gains a label, `ContactEmail` / `ContactPhone` a
+  preference flag, `Contact` addresses, a list of organizations and a
+  photo (bytes plus a served URL). `Fixture` and `Contact` are built by
+  exhaustive struct literals in `src/jmap.rs`, `src/imap.rs`,
+  `src/jmap_contacts.rs`, `src/graph/contacts.rs` and `src/carddav/`,
+  so the change spans every contact projection; each one then decides
+  whether to project the new fields. See
+  `reference/ratatoskr-people-surface.md` § "Writes: store or refuse"
+  and § "Photos".
+- **[gaps] No fixture spelling for a permitted but empty directory.**
+  An account with zero `[[directory_person]]` rows answers
+  `listDirectoryPeople` / `searchDirectoryPeople` with 403, which
+  current bifrost reports as a terminal authorization refusal, so a
+  corporate account whose GAL is simply empty cannot be staged.
 
 ## From the 2026-05-10 multi-agent review (earlier slice)
 
@@ -178,32 +212,6 @@ escape hatch).
 
 ### Eventually (only when something forces it)
 
-- **[security] CalDAV iCal / XML parsers are O(n·m) on
-  adversarial input.** `caldav/xml.rs::find_tag_open` /
-  `find_tag_close` advance one byte per `<` and re-scan the
-  suffix. Not exploitable for ReDoS (no backtracking) but a
-  single PROPFIND can pin one core for tens of ms on a 2MB
-  body. Acceptable for a loopback test mock.
-- **[perf] `RequestLog` retains rich `serde_json::Value` per
-  entry with cap = 100_000.** Multi-hundred-MB steady-state
-  heap even when no test reads it. Drop cap to 10_000 or let
-  fixtures override.
-- **[perf] `LatencyKnob::sleep_for` is `async` even on the
-  empty-knob path.** Saves the `tokio::time::sleep` call but
-  not the await-state-machine churn. Marginal.
-- **[perf] CalDAV `xml::escape` and `ical::escape_text` build
-  a fresh `String` char-by-char.** Fine for fixture-sized
-  bodies; swap to a byte-find fast path that pushes
-  unescaped runs in slices once 10MB CalDAV bodies show up.
-- **[perf] `caldav::dispatch` clones the path string at
-  entry.** `src/caldav/mod.rs:106`. One allocation per
-  request; trivial.
-- **[perf] `caldav::wrap_responses` builds parallel
-  `event_hrefs` / `event_props` / `entries` Vecs**
-  (`src/caldav/mod.rs:331-344`) where one streaming push into
-  the output buffer would suffice.
-- **[perf] `imap::mailbox_counts` builds a `Vec<&Email>`** to
-  count exists / unseen; could be two iterator counts.
 - **[arch] `shared::SharedHandles::for_test` builds its own
   `baseline` from a read of the live fixture.** A test that
   hits `/test/fixture/reset` rewinds to whatever the fixture
@@ -218,71 +226,61 @@ escape hatch).
   constructor taking the loaded `Fixture`, returning the
   `SharedHandles` every router reuses) and move every
   `AppState::for_test` caller onto it.
-- **[arch] `body_raw_bytes` doc lives in three places**
-  (`reference/fixture-format.md`, the `Email::raw_bytes` field
-  doc, the IMAP render doc). Consolidate onto the field
-  doc-comment when next touched.
 
-## From the 2026-05-09 multi-agent review
+## Auth and request-log follow-ups
 
-Findings from `de89827..3b87085`. Walk-backs, verified-correct
-invariants, and accepted trade-offs are recorded as inline
-comments at the relevant code sites; only items that need work
-end up here.
-
-### Eventually (only when something forces it)
-
-- **[security] WWW-Authenticate header is bare `"Bearer"`.**
-  Documented in `src/oauth.rs::unauthorized`. Lift to the full
-  RFC 6750 form when an interop test or pedantic OAuth client
-  points at the mock.
-- **[security] FNV-1a body fingerprint in OAuth tokens is
-  reversible.** Documented in `src/oauth.rs::fnv1a64`.
-  Acceptable for a loopback-bound mock; revisit if the listener
-  ever binds non-loopback.
-- **[security] All `/test/*` routes are unauthenticated.**
-  Documented in `src/routes.rs::router`. Acceptable while
-  `main.rs` only binds 127.0.0.1; gate behind `--enable-admin`
-  or a Unix socket if a non-loopback bind ever lands.
-- **[security] All `Mutex::lock().expect("...poisoned")`
-  panics.** Documented in `src/request_log.rs`. Acceptable
-  today (no panic-prone code under any of the locks); revisit
-  if a panic-under-the-lock path appears.
-- **[arch] Bespoke `urldecode` in `src/oauth.rs` could be
-  `form_urlencoded::parse`.** Documented in
-  `src/oauth.rs::parse_token_body`. Replace if the OAuth module
-  grows beyond its current scope.
-- **[bugs] Refresh tokens reuse the `mock-access-` prefix.**
-  Documented in `src/oauth.rs::TokenStore::mint`. Take a
-  `prefix: &str` argument if any code ever filters by prefix.
-- **[perf] IMAP per-line `json!` allocation + mutex acquire on
-  every dispatched line.** Documented in
-  `src/imap.rs::dispatch`. Folds into the RequestLog cap fix;
-  not a standalone item.
-- **[perf] `log_request` middleware records 404s through
-  `not_implemented`.** `src/graph/mod.rs::log_request`,
-  `src/gmail/mod.rs::log_request`. Folds into the RequestLog
-  cap fix.
+- **[security] Listener 401s do not classify the bearer failure.**
+  `GET /oauth/userinfo` answers per RFC 6750 section 3: no
+  credentials -> 401 bare `WWW-Authenticate: Bearer`, malformed
+  Bearer header -> 400 `Bearer error="invalid_request"`, rejected
+  token -> 401 `Bearer error="invalid_token"`. The bearer-enforced
+  listeners do not: JMAP (`routes::enforce_bearer`), CalDAV,
+  CardDAV and EWS send the same bare `Bearer` challenge for a
+  missing and a rejected credential, and Graph, Gmail, gcal and
+  People send no challenge at all. Fix: let `oauth::check_bearer`
+  return the failure class (absent / malformed / invalid) and have
+  each listener keep its own body envelope while emitting
+  userinfo's challenge for the class. The CalDAV and EWS tests that
+  pin `Some("Bearer")` on a credential-free request stay correct;
+  the EWS invalid-token case leaves its challenge untested.
+- **[test] `GET /test/requests` hides eviction.** The ring drops
+  its oldest rows past `REQUEST_LOG_CAP` with nothing in the
+  readout saying so, so a whole-run assertion can read an
+  incomplete tail as proof a call never happened. Expose a
+  dropped-row count alongside the rows (`src/test_admin.rs`
+  readout). The count must be captured under the same lock as the
+  rows it describes and reset by `clear`, or a concurrent append
+  mislabels the snapshot.
+- **[housekeeping] `TokenStore::mint` carries an ignored third
+  argument** (`_legacy_seed`, the body fingerprint tokens no longer
+  carry). Drop it once the test call sites in `tests/api.rs`,
+  `tests/gmail.rs`, `tests/gcal.rs`, `tests/people.rs`,
+  `tests/smtp.rs`, `tests/imap.rs`, `tests/ews.rs`,
+  `tests/caldav.rs` and `tests/change_routing.rs` stop passing it.
+- **[docs] `src/shared.rs` names `POST /test/set-latency`;** the
+  route is `POST /test/latency`.
 
 ## Fixture format growth
 
 Remaining items are unblocked-but-unneeded.
 
-- Future growth on the change-script surface: attachments inside
-  `email_create` ops (currently rejected at load). For a mid-run
-  message with attachments, `POST /test/email` carries them inside
-  its raw RFC 822 bytes.
 - Raw deliveries (`Email::from_raw_rfc822`: `POST /test/email`, JMAP
   `Email/import`, Gmail `messages.send`, Graph raw-MIME create) keep
-  `attachments` empty and parse only first From / first To / subject /
-  Message-ID / text body. A multipart message's parts are therefore
+  `attachments` empty. A multipart message's parts are therefore
   invisible to JMAP `attachments` / `hasAttachment`, Graph
   `hasAttachments` and attachment downloads, and IMAP `BODY[N]` for
-  N > 1 (NIL). Projecting MIME parts into `Attachment` rows would
-  close all of these at once.
+  N > 1 (NIL). Projecting the parts into `Attachment` rows in
+  `from_raw_rfc822` alone is NOT the fix: the IMAP (`BODYSTRUCTURE`,
+  `BODY[N]`) and Gmail (payload) raw paths serve `raw_bytes` as one
+  text leaf and ignore `attachments`, so JMAP and Graph would report
+  parts those two deny. It needs those raw paths to project the same
+  part list, in the same change.
 - `body_html` parallel to `body_text`. Reserved in
-  `reference/fixture-format.md`; not implemented. Pressing once IMAP
-  needs to render an HTML wire body or Graph wants HTML rendering.
+  `reference/fixture-format.md`; not implemented. Needs a second
+  `Body` variant (or an HTML slot) that the IMAP, Gmail and Graph
+  projections render; the same model is what an `Email/set` create's
+  text/html leaf needs to be stored (see notes/gaps.md, "`Email/set`
+  create drops the HTML body part").
 - Multipart MIME via `body_path` for fixtures that want to round-trip
   a real `.eml` rather than authoring per-protocol projections from
   the canonical fields. Attachments are already wired via
@@ -292,20 +290,11 @@ Remaining items are unblocked-but-unneeded.
   `bulk_emails` / `bulk_threads` / `bulk_mailboxes` builders make
   medium (~1k), huge-thread, and many-folders fixtures one-liners.
   Author them as M9 sync benchmarks need them.
-- People API `[other_contact]` table for adversarial coverage of
-  `/v1/otherContacts`. Currently the route always returns an
-  empty list. Wire a parallel table when a fixture needs it.
 - Per-calendar `accessRole` so gcal can refuse mutations on
   read-only calendars (today every calendar serializes as
-  `owner`).
+  `owner`). Lands with the gcal `accessRole` gate above, in both
+  loaders and `reference/fixture-format.md`.
 
-## IMAP (lower-priority follow-ups)
-
-- 200-message FETCH batching boundary. The current handler emits
-  all matched FETCH responses in one go. Ratatoskr's client
-  batches client-side (`CHUNK_SIZE = 200`), so the wire boundary
-  is invisible to it; flagged as a v1 thing if we ever want to
-  test the batch boundary explicitly.
 ## Microsoft Graph (other future work)
 
 v0 mail, calendar, contacts, categories, and `/v1.0/users/{id}/...`
@@ -313,13 +302,17 @@ per-account routing across all four resource families are complete.
 Group enumeration is tracked under "Priority" above. Remaining
 future Graph work:
 
-- OneDrive resumable upload sessions (`onedrive.rs`) - needed once
-  the SMTP / Graph submit paths grow attachments.
-- Webhooks / change notifications (`webhooks.rs`).
+- OneDrive attachment hosting. bifrost drives it today, not someday:
+  an over-limit attachment goes through `host_attachment`
+  (`crates/graph/src/account/cloud.rs`), which POSTs
+  `{prefix}/drive/root:/Attachments/{name}:/createUploadSession`,
+  PUTs the bytes in ranges to the returned `uploadUrl`, then POSTs
+  `/drive/items/{id}/createLink`. The mock serves none of it (Graph
+  catchall 404). Lives in src/graph/.
 
-EWS SOAP + Autodiscover (public folders + EWS-streaming push) is
-landed as its own listener (`src/ews/`); see the Priority section
-for the remaining EWS follow-ups.
+EWS SOAP + Autodiscover (public folders, the public-mail write set,
+EWS-streaming push) is landed as its own listener (`src/ews/`); see
+the Priority section for the remaining EWS residue.
 
 ## Gmail (future work)
 
@@ -328,22 +321,38 @@ bidirectional sync (list + per-address GET + PATCH on
 `/gmail/v1/users/me/settings/sendAs`) is landed with the
 `[[send_as]]` fixture table. Remaining future Gmail work:
 
-- Google Drive resumable uploads
-  (`<ratatoskr>/crates/gmail/src/gdrive.rs`). Needed once the
-  submission paths grow attachments large enough to spill out of
-  inline.
+- Google Drive resumable uploads. bifrost drives them
+  (`crates/google/src/drive/api.rs`: `POST
+  {drive_base}/upload/drive/v3/files?uploadType=resumable`, the session
+  `Location` it must admit under the same upload subtree, then
+  `drive/v3/files/{id}/permissions` and `?fields=webViewLink`) from its
+  cloud-attachment path. A separate Google host, so a listener of its
+  own with a configurable drive base on the bifrost side.
+- Gmail drafts (`/drafts` create / get / update / delete and
+  `/drafts/send`), settings filters (list / create / delete) and
+  `settings/vacation` (get / update). All driven by bifrost's
+  `crates/google/src/gmail/api.rs`, all 404 today.
+- Gmail push and history fidelity against the shared change log. A
+  change step publishes a Pub/Sub notification for every touched
+  account even when the transition carries no mail change (published
+  from `src/test_admin.rs`), so the follow-up `history.list` returns
+  no records; non-mail transitions also fill the history ring, so they
+  can evict a Gmail cursor that saw no mail change. And every message
+  body is stamped with the account head `historyId`, which bifrost
+  reads as the message `ServerVersion`, so an edit to one message
+  moves every message's version.
 
 ## CalDAV (future work)
 
-v0 surface is complete (see `AGENTS.md` "Status"). Recurrence
-read and write paths are implemented across the calendar protocols,
-and `MKCALENDAR` creates new calendar collections (records a
-`calendar_created` transition observable by Graph `/me/calendars`
-and JMAP `Calendar/changes`). Beyond RFC 6638 RSVP discovery and outbox
-reply logging, the scheduling gaps are the inbox, schedule-response XML,
-and delivery to the organizer. Also out of scope until a fixture needs them are PROPPATCH,
-ACLs, delegation, free-busy, VALARM, attachments, and per-event
-VTIMEZONE.
+v0 surface is complete (see `AGENTS.md` "Status" and
+`reference/ratatoskr-caldav-surface.md`). Beyond RFC 6638 RSVP
+discovery and outbox reply logging, the scheduling gaps are the inbox,
+schedule-response XML, and delivery to the organizer. Also out of
+scope until a fixture needs them: PROPPATCH, ACLs, delegation,
+free-busy, a PUT body's VALARMs and TZID (reads serve fixture
+reminders and zones; a PUT drops both), structured attachments,
+per-event VTIMEZONE blocks, and calendar-query `param-filter` /
+property `time-range` (refused 403 `supported-filter`).
 
 ## Lua dynamic surface
 
@@ -354,12 +363,14 @@ The Gmail `send_as` hook is wired alongside the SendAs handlers
 `maybe_override` with command `"send_as"`). The Gmail
 `get_attachment` hook is wired too (`maybe_override` with command
 `"get_attachment"`, surfacing `req.message_id` + `req.attachment_id`).
+The gcal mutating verbs are hooked too (`create_event`, `patch_event`,
+`delete_event`, `move_event`; see `reference/ratatoskr-gcal-surface.md`).
 What's left:
 
-- Per-protocol callbacks for the new gcal and People listeners
-  (`list_events`, `calendar_list`, `list_connections`,
-  `list_other_contacts` already accept overrides; mutating verbs
-  on gcal don't yet).
+- The Gmail mutating verbs (modify, thread modify / delete,
+  batchModify / batchDelete, send, label CRUD, watch / stop) consult no
+  callback, so a script cannot stage a failure on the consumer's own
+  write.
 
 ## Cross-project follow-ups (ratatoskr-side)
 
