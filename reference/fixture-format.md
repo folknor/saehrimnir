@@ -35,6 +35,8 @@ is_personal = true
 # primary = true     # optional for single-account fixtures (the lone
                      # entry is auto-promoted); required when more than
                      # one account is declared
+# directory = true   # optional Google directory (GAL) access; see
+                     # [[directory_person]] below
 ```
 
 Multi-account fixtures repeat the `[[account]]` block. Exactly one
@@ -120,10 +122,9 @@ has_attachment = false           # optional; auto-derived if attachments present
 # derived at read time. Authoring one is a load error, since it could
 # only contradict the bytes served.
 
-# Body. Exactly one of:
+# Body. At least one of:
 body_text = "First message body."
-# or
-body_path = "messages/email-002.eml"
+body_html = "<p>First message body.</p>"
 
 # Optional attachments. Each entry references a blob stored under the
 # fixture file's parent directory; the loader reads the bytes at
@@ -153,23 +154,27 @@ data_path = "blobs/report.pdf"  # required; resolved relative to the
 
 ### Body sources
 
-Two mutually exclusive options:
+An email declares `body_text`, `body_html`, or both (neither is a
+load error). They are the plain-text and HTML representations of one
+body, and every protocol renders them through the one MIME tree in
+`src/mime.rs`:
 
-- `body_text` - inline string. Becomes a single `text/plain` body
-  part with a synthetic `partId`. Cheap, deterministic, hand-editable.
-  **Default for v0.** Most fixtures will use this.
+- `body_text` alone - a single `text/plain` part.
+- `body_html` alone - a single `text/html` part.
+- both - `multipart/alternative`, plain first, then HTML.
+- with `[[email.attachment]]` entries, that body is the first child of
+  `multipart/mixed`, each attachment a following part.
 
-- `body_path` - relative path to an `.eml` file under the fixture
-  directory. The mock parses the MIME tree to extract `text/plain`,
-  `text/html`, attachments, headers. Useful for round-tripping real
-  messages. **Implementation deferred until a fixture needs it** - v0
-  can ship with `body_text` only and add `body_path` when the first
-  test actually requires real MIME.
+JMAP serves the plain part in `textBody` and the HTML part in
+`htmlBody`; Gmail's payload is the same tree; Graph's single `body` is
+the HTML when one is stored, else the text. The Lua `email({...})`
+builder takes the same two keys. Multipart boundaries derive from the
+content, never the email id (`reference/ratatoskr-imap-surface.md`
+"Message bodies").
 
-Open question: HTML-only bodies. Add `body_html` as a third option,
-or require `.eml`? Lean toward adding `body_html` as a parallel field -
-many fixture cases will be "single text/html part" with no need for
-full MIME.
+A real `.eml` cannot be authored as a structured body yet (`body_path`
+is not a recognised key). The verbatim route for real MIME is
+`body_raw_bytes`, below.
 
 ### Cross-protocol raw-bytes escape hatch
 
@@ -181,7 +186,8 @@ the canonical `body_text` + `attachments`:
 - IMAP: `BODY[]` / `RFC822.SIZE` / `BODY[HEADER]` / `BODY[TEXT]` /
   `BODY[1]` / `BODY[1.MIME]` all read from the raw block. The
   bytes are split at the first `\r\n\r\n` to derive the header /
-  text sub-fetches. Sub-parts (`BODY[N]` for N > 1) return NIL -
+  text sub-fetches. Any other section (`BODY[2]`, `BODY[1.1]`, ...)
+  returns NIL -
   the mock does not parse the raw block. `BODYSTRUCTURE` projects
   a single `text/plain` leaf reporting the raw octet count, which
   is a deliberate lie when the bytes claim multipart but is the
@@ -436,18 +442,22 @@ caldav_empty_report = true   # optional; the CalDAV calendar-query
                              # the snapshot path the guard lives on.
 
 [[event]]
-time_zone = "Europe/Oslo"    # optional; timed values project as a
-                             # TZID-bearing wall-clock: CalDAV emits
-                             # DTSTART;TZID=<zone>:<local> and JMAP a
-                             # bare `start` + `timeZone`. The stored
-                             # UTC clock-face digits become the local
-                             # wall-clock under the zone (projected
-                             # verbatim; range filters - JMAP
-                             # CalendarEvent/query, CalDAV time-range -
-                             # read them in the zone to compare). Must
-                             # be a known IANA id, else a load error.
-                             # Ignored for all-day and by Graph /
-                             # Google (which keep UTC).
+time_zone = "Europe/Oslo"    # optional; the zone a timed event is
+                             # anchored to. Its `start` / `end` are
+                             # AUTHORED as that zone's wall clock: the
+                             # UTC clock digits of the written value
+                             # ("2026-06-02T09:00:00Z" = 09:00 Oslo,
+                             # 07:00Z), converted once at load (and at
+                             # apply time for a change-script
+                             # event_update, in the live event's zone).
+                             # A wall clock inside a DST gap is a load
+                             # / step error. Projections: CalDAV
+                             # DTSTART;TZID=<zone>:<local>, JMAP a bare
+                             # `start` + `timeZone`, Graph UTC times +
+                             # originalStartTimeZone / recurrence
+                             # recurrenceTimeZone, Google UTC dateTime +
+                             # `timeZone`. Must be a known IANA id, else
+                             # a load error. Ignored for all-day.
 reminders = [                # optional; VALARM (CalDAV) + JSCalendar
                              # `alerts` (JMAP). Graph / Google omit.
     { trigger = "-PT15M" },                       # relative-to-start
@@ -516,22 +526,50 @@ id = "contact-001"
 folder_id = "cf-default"      # required; must reference a declared folder
 display_name = "Alice Anderson"  # optional
 emails = [
-    { name = "Alice", address = "alice@example.com" },
-    "alice.anderson@example.org",  # bare-string sugar - same as
-                                   # { address = "...", name = nil }
+    # name: per-address display name (Graph emailAddress.name).
+    # label: type label (People type, JSContact contexts / label,
+    #   vCard TYPE); Graph cannot carry it.
+    # primary: the preferred address (People sourcePrimary, JSContact
+    #   pref 1, vCard TYPE=PREF); at most one per list.
+    { name = "Alice", address = "alice@example.com", label = "work", primary = true },
+    "alice.anderson@example.org",  # bare-string sugar - no name, label
+                                   # or preference
 ]
 # Enriched columns (all optional). These thread through EVERY provider
 # projection (JMAP JSContact, Graph Outlook contact, People Person,
 # CardDAV vCard) and each provider's write-back, so a written value
-# round-trips on the next read.
+# round-trips on the next read. A part one provider's wire cannot
+# express is kept across that provider's writes (matched by identity:
+# address, number, structured address) rather than dropped.
 phones = [
-    { number = "+15551234", kind = "mobile" },  # kind: mobile/home/work/...
+    { number = "+15551234", kind = "mobile", primary = true },  # kind: mobile/home/work/...
     "+15559999",                                # bare-string sugar (no kind)
 ]
-company = "Analytical Engines"
-job_title = "Programmer"
-department = "R&D"            # note: no vCard slot, so it does NOT
-                             # round-trip through CardDAV write-back
+# Organizations, in order. Graph serves only the first (companyName /
+# jobTitle / department); department rides the vCard ORG unit
+# component and has no JSContact slot.
+organizations = [
+    { name = "Analytical Engines", title = "Programmer", department = "R&D" },
+    { title = "Volunteer" },     # a title-only organization
+]
+# Or, for one organization, the sugar (not together with organizations):
+# company = "Analytical Engines"
+# job_title = "Programmer"
+# department = "R&D"
+addresses = [
+    # street: every street line, newline-joined. formatted: display
+    # text (People formattedValue, JSContact full); vCard and Graph
+    # carry none, so their writes keep it only while the structured
+    # parts are unchanged. Graph maps label home / work (or business) /
+    # other (or none) to homeAddress / businessAddress / otherAddress.
+    { label = "home", street = "1 Example St\nUnit 2", locality = "Springfield",
+      region = "IL", postal_code = "62701", country = "US", primary = true },
+]
+# A picture: a URI, or standard-base64 bytes with their media type. A
+# base64 data: URI is read as inline bytes. People serves inline bytes
+# as a data: URI photo url; Graph serves no photo.
+photo = { data = "iVBORw0KGgo=", media_type = "image/png" }
+# photo = { uri = "https://example.test/alice.jpg" }
 notes = "auto-collected note"
 groups = ["contactGroups/friends"]  # Google contactGroup membership
 malformed_vcard = false      # when true, the CardDAV mock serves an
@@ -547,6 +585,18 @@ Validation:
   previously-declared folder (no forward references).
 - `contact.id` is unique across contacts.
 - `contact.folder_id` references a declared folder.
+- At most one email, one phone and one address of a contact is
+  `primary` (the same rule every provider write is held to).
+- `organizations` and the `company` / `job_title` / `department`
+  sugar are not given together.
+- `photo` is either `uri`, or `data` (non-empty standard base64) with
+  `media_type`; a base64 `data:` URI must decode.
+
+The change-script `contact_create` takes the same keys, and
+`contact_update` takes each as a full replacement (`emails`, `phones`,
+`organizations`, `addresses`, `photo`, plus `clear_photo = true`); its
+`company` / `job_title` / `department` set the first organization's
+fields, creating it when the contact has none.
 
 Contacts and folders project over the Graph
 `/v1.0/me/contactFolders/...` + `/v1.0/me/contacts/...`, the JMAP
@@ -577,16 +627,19 @@ emails = ["auto@example.test"]
 phones = [{ number = "+15550000", kind = "work" }]  # optional
 
 # Directory (GAL) people - people:listDirectoryPeople /
-# searchDirectoryPeople. An account with ZERO directory_person rows
-# answers 403 (models an account refused directory access; bifrost
-# reports it as a terminal authorization refusal, not an empty page).
-# Declare rows to make a GAL fetch return results.
+# searchDirectoryPeople. Whether an account may read its directory is
+# its `[[account]] directory` key: true = permitted (with no rows, an
+# empty page), false = refused (403, which bifrost reports as a
+# terminal authorization refusal; declaring rows too is a load error),
+# absent = permitted exactly when the account has directory_person
+# rows. The gate is judged before search and paging, so a permitted
+# search with no matches is an empty page, never a 403.
 [[directory_person]]
 id = "people/dir1"             # People resource name
 display_name = "Directory Person"
 emails = ["dir@corp.test"]
 phones = [{ number = "+15551111", kind = "work" }]
-company = "Corp"
+company = "Corp"               # or organizations = [ ... ] as on contact
 job_title = "Engineer"
 department = "Platform"
 ```
@@ -850,15 +903,15 @@ enforce = false                          # default; existing v0 "no auth" baseli
 issuer = "https://saehrimnir.test/oauth" # default; echoed in /oauth/userinfo
 ```
 
-When `enforce = false` (default), the JMAP / Graph / Gmail / CalDAV
-HTTP listeners accept any (or no) `Authorization: Bearer` header,
-matching the v0 "no auth" rule. When `enforce = true`, those
-listeners reject requests whose bearer is not in the active token
-set (managed by `crate::oauth::TokenStore`); IMAP and SMTP have
-their own auth surfaces and are unaffected. CalDAV's rejection is
-a bare `401` with `WWW-Authenticate: Bearer` (no shared error
-envelope; the JMAP / Graph / Gmail listeners each return their own
-protocol-shaped rejection body). See
+When `enforce = false` (default), every HTTP listener (JMAP, Graph,
+Gmail, Google Calendar, People, CalDAV, CardDAV, EWS) accepts any
+(or no) `Authorization: Bearer` header, matching the v0 "no auth"
+rule. When `enforce = true`, those listeners reject requests whose
+bearer is not an active access token (managed by
+`crate::oauth::TokenStore`); IMAP and SMTP have their own auth
+surfaces and are unaffected. Each listener answers in its own body
+envelope (the DAV and EWS listeners with an empty body) under the
+RFC 6750 status and challenge of the refusal class. See
 `reference/ratatoskr-oauth-surface.md` for the full token-issuance /
 userinfo / invalidation contract.
 
@@ -1007,9 +1060,7 @@ The mock refuses to start (non-zero exit, stderr message) if:
 - Two declared accounts share an `id`.
 - More than one account is declared and either none or more than
   one is flagged `primary = true`.
-- An email has neither `body_text` nor `body_path` (nor `body_html`
-  once added).
-- A `body_path` does not exist or is not readable.
+- An email has neither `body_text` nor `body_html`.
 - `received_at` cannot be parsed.
 - An `[[announce]]` trigger has an empty `step` or `before`, an `nth`
   of `0`, or names a `step` no `change` step declares.
@@ -1199,18 +1250,22 @@ Op contracts:
   (forces the script author to destroy the contained contacts
   first).
 - **`contact_create`**: array of `{ id, folder_id, display_name?,
-  emails, phones?, company?, job_title?, department?, notes?,
-  groups?, malformed_vcard? }`. Same field shapes as the static
+  emails, phones?, organizations? or company? / job_title? /
+  department?, addresses?, notes?, photo?, groups?, malformed_vcard?
+  }`. Same field shapes and validation as the static
   `contact` builder. Folder reference is validated at apply time so
   a step can create the folder earlier in its op list and a contact
   later.
 - **`contact_update`**: array of `{ id, display_name?,
-  folder_id?, emails?, phones?, company?, job_title?, department?,
-  notes? }`. `emails` / `phones`, when present, are full-replaces;
-  the scalar enriched fields set the column. `folder_id` validates
-  against the current fixture's folders at apply time (lets a step
-  move a contact to a folder created by an earlier op in the same
-  step).
+  folder_id?, emails?, phones?, organizations?, company?,
+  job_title?, department?, addresses?, notes?, photo?, clear_photo?
+  }`. `emails` / `phones` / `organizations` / `addresses`, when
+  present, are full-replaces; `company` / `job_title` /
+  `department` set the first organization's fields (not together
+  with `organizations`); `photo` replaces and `clear_photo = true`
+  removes. The result is held to the one-primary-per-list rule.
+  `folder_id` must name a declared folder and equal the current one:
+  a move is a `contact_destroy` plus a `contact_create`.
 - **`contact_destroy`**: array of contact-id strings.
 - **`acl_grant`**: array of `{ mailbox_id, identifier, rights? }` -
   the same fields a static `[[acl]]` row carries, `rights`
@@ -1355,6 +1410,6 @@ prefer `POST /test/latency` (per-protocol or `global` knob) over an
 ## Reserved for v1+
 
 - Per-mailbox `rights` overrides.
-- Multipart MIME via `body_path` (multipart/alternative HTML+text).
+- A parsed `.eml` as a structured body (`body_path`).
 - Failure injection: `[fault]` blocks scoped to method calls (slow
   responses, retryable errors, `cannotCalculateChanges`).

@@ -64,7 +64,8 @@ foreign mailbox's owner email resolves; served by
 | Method | bifrost evidence | sæhrimnir status | Effort |
 |---|---|---|---|
 | Whole-message blob download (`blob-{id}` / `blob-{id}-text`) | `sync/blob.rs:55-113` (`Email/get` BlobId -> `download(blob-{id})`); cap `open_raw_rfc822` unconditional | **DONE** - `download` (`src/routes.rs`) now serves the assembled RFC822 (`crate::imap::assembled_rfc822`) for `blob-{id}` and the body text for `blob-{id}-text`, before the `attachments[].blob_id` scan. Unblocks the JMAP MDN read-receipt detect path (`Disposition-Notification-To` scan over the whole raw) | S (shipped) |
-| `Email/set` create drops the HTML body part | `sync/pim/body.rs` sends a text/html leaf (under `multipart/alternative` beside text/plain) on a rich send | Attachments from `Blob/upload` are now stored, but the text/html leaf is accepted and not stored: the fixture `Body` has one variant, `Text`, matched exhaustively by the IMAP, Gmail and Graph projections, so an HTML part needs a body model those three render (multipart/alternative on IMAP `BODY[]` / `BODYSTRUCTURE`, a Gmail `text/html` payload leaf, Graph `body.contentType`). The same model is what TODO.md's `body_html` fixture field needs. An HTML-only create stores an empty text body | M |
+| JMAP draft edit round trip (`bodyStructure` + `headers` on `Email/get`, blob-carried body leaves on create) | `sync/pim/draft_update.rs::read_stored` asks for top-level `headers` and a `bodyStructure` whose parts carry `headers` / `blobId` / `subParts`; `write_rebuilt` refuses the edit when either is missing. `draft_edit.rs::carry` then re-creates the draft carrying the untouched leaf (the HTML of an alternative, attachments) as `blobId` plus raw `header:Content-Type` and no `type` | `Email/get` emits neither `bodyStructure` nor `headers` for any message, so every bifrost draft edit stops at its own refusal, text-only drafts included. Closing it needs both halves together: emit the tree (the shared MIME tree in `src/mime.rs` already holds it; body leaves have blobs `blob-<id>-text` / `-html`) and the message header list, AND accept on `Email/set` create a body leaf given by `blobId` (resolving the body blobs) with its carried `header:Content-Type` / `charset`, refusing what the stored plain + HTML pair cannot hold. Emitting the read half alone would let `write_rebuilt` proceed into a create the mock refuses | M |
+| Generated blob ids can alias each other | - | Body-part blobs are `blob-<id>-text` / `blob-<id>-html` and the whole message `blob-<id>`; an email whose id is `x-html` owns `blob-x-html` as its whole-message blob, which is also email `x`'s HTML blob, and an authored attachment may carry either spelling. `download` (`src/routes.rs`) serves the first match of one scan, so one advertised id serves the wrong bytes. Needs a generated-id namespace no email id or authored blob id can enter (a reserved prefix the loader refuses for ids and blob ids) | S |
 | Structured `from` / `to` hold one address | - | `Email.from` is a single `Address` and a raw delivery's `to` keeps only the first To mailbox, so a create with two From mailboxes is refused, and IMAP `ENVELOPE` (built from `email.from` / `email.to`) and every other projection reading the structured slots rather than the header block serve only the first for a raw message. JMAP `Email/get` now reads `from` / `to` of a raw message from its header block (every mailbox). Widening the canonical slots touches the IMAP, Graph and Gmail projections | M |
 
 ### Driven-but-unused note (not gaps)
@@ -229,9 +230,7 @@ Gmail drafts (`POST /drafts`, `GET` / `PUT` / `DELETE /drafts/{id}`,
 `POST /drafts/send`), settings filters (`GET` / `POST /settings/filters`,
 `DELETE /settings/filters/{id}`) and `GET` / `PUT /settings/vacation` -
 all driven by bifrost's `gmail/api.rs`, all still falling to the Gmail
-404 catchall. People photo verbs are refused (no photo slot on the
-fixture `Contact`); tracked in TODO.md with the rest of the Contact
-model growth.
+404 catchall.
 
 ### Confirmed safe / dead mock surface
 People `syncToken`/410 machinery (bifrost full-pages connections and
@@ -250,22 +249,6 @@ bifrost drives; see `reference/ratatoskr-caldav-surface.md`.
 ### P2
 Beyond RFC 6638 RSVP discovery and outbox reply logging, the scheduling
 gaps are the inbox, schedule-response XML, and delivery to the organizer.
-
-**OPEN: an event ETag (and calendar CTag) can revert to an earlier
-value after change-log eviction.** `event_etag` / `calendar_ctag`
-(`src/caldav/mod.rs`) are the newest RETAINED transition touching the
-resource, falling back to the change-log seed when none is retained.
-Once an account's bounded ring (256 transitions) drops the transition
-that last touched an event, its ETag goes back to `"{seed}/{id}"` -
-the value it had at load - while its bytes differ from the load-time
-event. A client holding the load-time ETag (offline across the update
-and the eviction) sees an unchanged validator and keeps stale data;
-an `If-Match` with that old tag also matches again. The reference doc
-promises the value changes when the resource changes. Needs a durable
-per-record revision (kept outside the bounded ring, rewound with
-`/test/fixture/reset`) or a validator derived from the served
-representation. CardDAV's contact ETag / address-book CTag derive the
-same way and share the hole.
 
 ### Confirmed safe
 PROPPATCH (never sent), ACLs, MKCALENDAR (we implement it; bifrost
@@ -297,13 +280,13 @@ shipped commits):
   listener (`src/ews/`), reads and the public-mail write set.
 - **Google:** People single-GET, `GET /v1/contactGroups`
   (address-book enumeration), fixture-backed `otherContacts`, and
-  `people:listDirectoryPeople` / `searchDirectoryPeople` (GAL, with
-  personal-account 403 -> empty) all shipped. Contact write-back now
-  durably stores phone / org / notes.
+  `people:listDirectoryPeople` / `searchDirectoryPeople` (GAL; an
+  account refused directory access answers 403, a permitted one with
+  no people an empty page) all shipped. Contact write-back stores
+  labels, preferences, addresses, organizations and photos.
 - **SMTP** is clean, including `FUTURERELEASE` advertisement.
 - **CalDAV** discovery, write-back, RFC 6578 sync and calendar-query
-  text filtering are served; what remains is scheduling delivery and
-  the validator-after-eviction hole in the CalDAV section.
+  text filtering are served; what remains is scheduling delivery.
 - **CardDAV** shipped (`src/carddav/`): the PROPFIND discovery chain,
   addressbook collection listing with CS:getctag, Depth:0 ctag
   short-circuit, `addressbook-multiget` + `addressbook-query` REPORTs,

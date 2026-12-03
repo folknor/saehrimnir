@@ -22,8 +22,8 @@ use rand::SeedableRng;
 use rand::rngs::SmallRng;
 
 use crate::fixture::{
-    self, ChangeOp, ChangeStep, ContactEmail, Fixture, FixtureIdentity, RawAccount, RawAddress,
-    RawAttachment, RawEmail, RawEventAttendee, RawFixture, RawMailbox, RawOAuth,
+    self, ChangeOp, ChangeStep, Fixture, FixtureIdentity, RawAccount, RawAddress, RawAttachment,
+    RawEmail, RawEventAttendee, RawFixture, RawMailbox, RawOAuth,
 };
 use crate::templates;
 
@@ -469,6 +469,9 @@ fn builder_account(state: &mut State) -> dellingr::Result<u8> {
     let name = read_string(state, 1, "name")?;
     let is_personal = read_bool_opt(state, 1, "is_personal")?.unwrap_or(true);
     let primary = read_bool_opt(state, 1, "primary")?.unwrap_or(false);
+    // Kept as an Option: an explicit `false` (directory refused) differs
+    // from omission (inferred from the account's directory people).
+    let directory = read_bool_opt(state, 1, "directory")?;
     let builder = builder_mut(state)?;
     if builder.accounts.iter().any(|a| a.id == id) {
         return fail(state, "account { ... } called with a duplicate id");
@@ -478,6 +481,7 @@ fn builder_account(state: &mut State) -> dellingr::Result<u8> {
         name,
         is_personal,
         primary,
+        directory,
     });
     Ok(0)
 }
@@ -599,10 +603,13 @@ fn builder_contact(state: &mut State) -> dellingr::Result<u8> {
     let display_name = read_string_opt(state, 1, "display_name")?;
     let emails = read_contact_email_array_opt(state, 1, "emails")?;
     let phones = read_contact_phone_array_opt(state, 1, "phones")?;
+    let organizations = read_organizations_present(state, 1)?;
     let company = read_string_opt(state, 1, "company")?;
     let job_title = read_string_opt(state, 1, "job_title")?;
     let department = read_string_opt(state, 1, "department")?;
+    let addresses = read_addresses_present(state, 1)?.unwrap_or_default();
     let notes = read_string_opt(state, 1, "notes")?;
+    let photo = read_photo_opt(state, 1)?;
     let groups = read_string_array_opt(state, 1, "groups")?;
     let malformed_vcard = read_bool_opt(state, 1, "malformed_vcard")?.unwrap_or(false);
     let account_id = read_string_opt(state, 1, "account_id")?;
@@ -614,10 +621,13 @@ fn builder_contact(state: &mut State) -> dellingr::Result<u8> {
             display_name,
             emails,
             phones,
+            organizations,
             company,
             job_title,
             department,
+            addresses,
             notes,
+            photo,
             groups,
             malformed_vcard,
             account_id,
@@ -663,6 +673,7 @@ fn builder_directory_person(state: &mut State) -> dellingr::Result<u8> {
         display_name: read_string_opt(state, 1, "display_name")?,
         emails: read_contact_email_array_opt(state, 1, "emails")?,
         phones: read_contact_phone_array_opt(state, 1, "phones")?,
+        organizations: read_organizations_present(state, 1)?,
         company: read_string_opt(state, 1, "company")?,
         job_title: read_string_opt(state, 1, "job_title")?,
         department: read_string_opt(state, 1, "department")?,
@@ -793,6 +804,97 @@ fn builder_discovery(state: &mut State) -> dellingr::Result<u8> {
 /// If table `t.key` is a Lua table, push it on the stack, call
 /// `f` with the inner table at the top, pop, and return its
 /// result wrapped in `Some`. Nil = None.
+/// Read an array of tables (`{ {...}, {...} }`), each entry through `f`
+/// with the entry table at the stack top. `None` when the key is nil,
+/// so a `contact_update` can tell "untouched" from "replace with empty".
+#[allow(clippy::cast_possible_wrap, clippy::cast_precision_loss)]
+fn read_table_array_present<T>(
+    state: &mut State,
+    t: isize,
+    key: &str,
+    f: impl Fn(&mut State, isize) -> dellingr::Result<T>,
+) -> dellingr::Result<Option<Vec<T>>> {
+    let typ = lookup(state, t, key)?;
+    let result = match typ {
+        LuaType::Nil => Ok(None),
+        LuaType::Table => {
+            let arr = state.get_top() as isize;
+            let len = state.raw_len(arr)?;
+            let mut out = Vec::with_capacity(len);
+            for i in 1..=len {
+                state.push_number(i as f64)?;
+                state.get_table_raw(arr)?;
+                if state.typ(-1) != LuaType::Table {
+                    state.pop(2)?;
+                    return fail(state, format!("field {key:?} entry {i} must be a table"));
+                }
+                let entry = state.get_top() as isize;
+                let v = f(state, entry)?;
+                state.pop(1)?;
+                out.push(v);
+            }
+            Ok(Some(out))
+        }
+        _ => {
+            state.pop(1)?;
+            return fail(state, format!("field {key:?} must be an array"));
+        }
+    };
+    state.pop(1)?;
+    result
+}
+
+/// `organizations = { { name?, title?, department? }, ... }`.
+fn read_organizations_present(
+    state: &mut State,
+    t: isize,
+) -> dellingr::Result<Option<Vec<crate::fixture::ContactOrganization>>> {
+    read_table_array_present(state, t, "organizations", |state, e| {
+        Ok(crate::fixture::ContactOrganization {
+            name: read_string_opt(state, e, "name")?,
+            title: read_string_opt(state, e, "title")?,
+            department: read_string_opt(state, e, "department")?,
+        })
+    })
+}
+
+/// `addresses = { { label?, formatted?, street?, locality?, region?,
+/// postal_code?, country?, primary? }, ... }`.
+fn read_addresses_present(
+    state: &mut State,
+    t: isize,
+) -> dellingr::Result<Option<Vec<crate::fixture::ContactAddress>>> {
+    read_table_array_present(state, t, "addresses", |state, e| {
+        Ok(crate::fixture::ContactAddress {
+            label: read_string_opt(state, e, "label")?,
+            formatted: read_string_opt(state, e, "formatted")?,
+            street: read_string_opt(state, e, "street")?,
+            locality: read_string_opt(state, e, "locality")?,
+            region: read_string_opt(state, e, "region")?,
+            postal_code: read_string_opt(state, e, "postal_code")?,
+            country: read_string_opt(state, e, "country")?,
+            primary: read_bool_opt(state, e, "primary")?.unwrap_or(false),
+        })
+    })
+}
+
+/// `photo = { uri }` or `photo = { data, media_type }`; see
+/// `fixture::RawContactPhoto`.
+#[allow(clippy::cast_possible_wrap)]
+fn read_photo_opt(
+    state: &mut State,
+    t: isize,
+) -> dellingr::Result<Option<crate::fixture::RawContactPhoto>> {
+    read_table_opt(state, t, "photo", |state| {
+        let e = state.get_top() as isize;
+        Ok(crate::fixture::RawContactPhoto {
+            uri: read_string_opt(state, e, "uri")?,
+            data: read_string_opt(state, e, "data")?,
+            media_type: read_string_opt(state, e, "media_type")?,
+        })
+    })
+}
+
 fn read_table_opt<T>(
     state: &mut State,
     t: isize,
@@ -910,8 +1012,15 @@ fn read_contact_email_array_opt_present(
                         let entry_idx = state.get_top() as isize;
                         let address = read_string(state, entry_idx, "address")?;
                         let name = read_string_opt(state, entry_idx, "name")?;
+                        let label = read_string_opt(state, entry_idx, "label")?;
+                        let primary = read_bool_opt(state, entry_idx, "primary")?.unwrap_or(false);
                         state.pop(1)?;
-                        out.push(crate::fixture::RawContactEmail::Full { address, name });
+                        out.push(crate::fixture::RawContactEmail::Full {
+                            address,
+                            name,
+                            label,
+                            primary,
+                        });
                     }
                     _ => {
                         state.pop(1)?;
@@ -960,8 +1069,13 @@ fn read_contact_phone_array_opt(
                         let entry_idx = state.get_top() as isize;
                         let number = read_string(state, entry_idx, "number")?;
                         let kind = read_string_opt(state, entry_idx, "kind")?;
+                        let primary = read_bool_opt(state, entry_idx, "primary")?.unwrap_or(false);
                         state.pop(1)?;
-                        out.push(crate::fixture::RawContactPhone::Full { number, kind });
+                        out.push(crate::fixture::RawContactPhone::Full {
+                            number,
+                            kind,
+                            primary,
+                        });
                     }
                     _ => {
                         state.pop(1)?;
@@ -1026,8 +1140,15 @@ fn read_contact_email_array_opt(
                         let entry_idx = state.get_top() as isize;
                         let address = read_string(state, entry_idx, "address")?;
                         let name = read_string_opt(state, entry_idx, "name")?;
+                        let label = read_string_opt(state, entry_idx, "label")?;
+                        let primary = read_bool_opt(state, entry_idx, "primary")?.unwrap_or(false);
                         state.pop(1)?;
-                        out.push(crate::fixture::RawContactEmail::Full { address, name });
+                        out.push(crate::fixture::RawContactEmail::Full {
+                            address,
+                            name,
+                            label,
+                            primary,
+                        });
                     }
                     _ => {
                         state.pop(1)?;
@@ -1810,16 +1931,21 @@ fn read_contact_create(
             display_name: read_string_opt(state, entry_idx, "display_name")?,
             emails: read_contact_email_array_opt(state, entry_idx, "emails")?,
             phones: read_contact_phone_array_opt(state, entry_idx, "phones")?,
+            organizations: read_organizations_present(state, entry_idx)?,
             company: read_string_opt(state, entry_idx, "company")?,
             job_title: read_string_opt(state, entry_idx, "job_title")?,
             department: read_string_opt(state, entry_idx, "department")?,
+            addresses: read_addresses_present(state, entry_idx)?.unwrap_or_default(),
             notes: read_string_opt(state, entry_idx, "notes")?,
+            photo: read_photo_opt(state, entry_idx)?,
             groups: read_string_array_opt(state, entry_idx, "groups")?,
             malformed_vcard: read_bool_opt(state, entry_idx, "malformed_vcard")?.unwrap_or(false),
             account_id: read_string_opt(state, entry_idx, "account_id")?,
         };
         state.pop(1)?;
-        ops.push(crate::fixture::contact_create_op(raw));
+        let op = crate::fixture::contact_create_op(raw)
+            .map_err(|e| state.error(host_error(format!("contact_create entry {i}: {e}"))))?;
+        ops.push(op);
     }
     state.pop(1)?;
     Ok(())
@@ -1856,30 +1982,24 @@ fn read_contact_update(
         let id = read_string(state, entry_idx, "id")?;
         let display_name = read_string_opt(state, entry_idx, "display_name")?;
         let folder_id = read_string_opt(state, entry_idx, "folder_id")?;
-        let emails = read_contact_email_array_opt_present(state, entry_idx, "emails")?
-            .map(|raws| raws.into_iter().map(ContactEmail::from).collect());
-        let phones =
-            read_contact_phone_array_opt_present(state, entry_idx, "phones")?.map(|raws| {
-                raws.into_iter()
-                    .map(crate::fixture::ContactPhone::from)
-                    .collect()
-            });
-        let company = read_string_opt(state, entry_idx, "company")?;
-        let job_title = read_string_opt(state, entry_idx, "job_title")?;
-        let department = read_string_opt(state, entry_idx, "department")?;
-        let notes = read_string_opt(state, entry_idx, "notes")?;
-        state.pop(1)?;
-        let fields = crate::fixture::ContactUpdateFields {
+        let raw = crate::fixture::RawContactUpdate {
+            id: id.clone(),
             display_name,
             folder_id,
-            emails,
-            phones,
-            company,
-            job_title,
-            department,
-            notes,
+            emails: read_contact_email_array_opt_present(state, entry_idx, "emails")?,
+            phones: read_contact_phone_array_opt_present(state, entry_idx, "phones")?,
+            organizations: read_organizations_present(state, entry_idx)?,
+            company: read_string_opt(state, entry_idx, "company")?,
+            job_title: read_string_opt(state, entry_idx, "job_title")?,
+            department: read_string_opt(state, entry_idx, "department")?,
+            addresses: read_addresses_present(state, entry_idx)?,
+            notes: read_string_opt(state, entry_idx, "notes")?,
+            photo: read_photo_opt(state, entry_idx)?,
+            clear_photo: read_bool_opt(state, entry_idx, "clear_photo")?.unwrap_or(false),
         };
-        let op = crate::fixture::contact_update_op(id, fields)
+        state.pop(1)?;
+        let op = crate::fixture::ContactUpdateFields::from_raw(raw)
+            .and_then(|fields| crate::fixture::contact_update_op(id, fields))
             .map_err(|e| state.error(host_error(format!("contact_update entry {i}: {e}"))))?;
         ops.push(op);
     }
@@ -2423,6 +2543,7 @@ fn read_raw_email_at(state: &mut State, t: isize) -> dellingr::Result<RawEmail> 
         references: read_string_array_opt(state, t, "references")?,
         has_attachment: read_bool_opt(state, t, "has_attachment")?,
         body_text: read_string_opt(state, t, "body_text")?,
+        body_html: read_string_opt(state, t, "body_html")?,
         body_raw_bytes: read_string_opt(state, t, "body_raw_bytes")?,
         attachments: read_attachment_array_opt(state, t, "attachments")?,
         account_id: read_string_opt(state, t, "account_id")?,

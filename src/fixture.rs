@@ -205,10 +205,11 @@ pub struct Fixture {
     /// default.
     pub other_contacts: Vec<OtherContact>,
     /// Google directory (GAL) people. Served by
-    /// `people:listDirectoryPeople` / `searchDirectoryPeople`. Empty
-    /// by default (models a personal account with no directory: the
-    /// endpoint answers 403).
-    pub directory_people: Vec<DirectoryPerson>,
+    /// `people:listDirectoryPeople` / `searchDirectoryPeople`, together
+    /// with each account's explicit directory-access declaration (see
+    /// [`DirectoryEntry`]). Empty by default: no account may read a
+    /// directory, and the endpoints answer 403.
+    pub directory_people: Vec<DirectoryEntry>,
     /// Per-account mutation logs, keyed by `account_id`. Each log
     /// tracks its own monotonic counter / current state token and its
     /// own bounded ring of transitions, all sharing
@@ -443,6 +444,30 @@ pub struct ChangeLog {
     /// transition's derived [`Presence`] ends, not the producer id lists,
     /// so a reissued id and a create-then-destroy resolve correctly.
     email_modseqs: BTreeMap<String, u64>,
+    /// Counter of the last transition that left each live record of
+    /// this account present, keyed by kind and id; absent = untouched
+    /// since load. The same outside-the-ring rule as `email_modseqs`,
+    /// for the CalDAV / CardDAV ETags (a record) and the own-lifecycle
+    /// half of their CTags (a calendar / contact folder): a validator
+    /// recovered from the ring would fall back to its load-time value
+    /// once the touching transition was evicted, while the bytes it
+    /// validates had moved on.
+    record_touches: BTreeMap<(RecordKind, String), u64>,
+    /// Counter of the last transition that had a record of the kind
+    /// sitting in the container at either end (created, updated,
+    /// destroyed in it, or moved in or out), keyed by member kind and
+    /// container id. The member half of a CalDAV / CardDAV CTag; never
+    /// removed, since a container's history outlives its members.
+    container_touches: BTreeMap<(RecordKind, String), u64>,
+    /// `to` counter of the newest EVICTED transition that carried Gmail
+    /// history content ([`Transition::carries_gmail_history`]), or `0`
+    /// when none has been evicted. A Gmail `startHistoryId` whose counter
+    /// is at or above this floor is still answerable after eviction: every
+    /// transition lost between it and the ring front was mail-free, so it
+    /// would have produced no history record. Without it, calendar,
+    /// contact or identity churn alone could push a Gmail cursor that saw
+    /// no mail change into a full resync.
+    gmail_evicted_through: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -907,7 +932,26 @@ impl ChangeLog {
             seed: seed_state.to_string(),
             state: seed_state.to_string(),
             email_modseqs: BTreeMap::new(),
+            record_touches: BTreeMap::new(),
+            container_touches: BTreeMap::new(),
+            gmail_evicted_through: 0,
         }
+    }
+
+    /// See `record_touches`; `0` = untouched since load.
+    fn record_touch(&self, kind: RecordKind, id: &str) -> u64 {
+        self.record_touches
+            .get(&(kind, id.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// See `container_touches`; `0` = untouched since load.
+    fn container_touch(&self, member: RecordKind, container: &str) -> u64 {
+        self.container_touches
+            .get(&(member, container.to_string()))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Advance this account's state token by one and return the
@@ -937,8 +981,25 @@ impl ChangeLog {
                 self.email_modseqs.remove(&p.id);
             }
         }
-        if self.transitions.len() >= ChangeLog::MAX_TRANSITIONS {
-            self.transitions.pop_front();
+        for p in &trans.presence {
+            let key = (p.kind, p.id.clone());
+            if p.after.is_some() {
+                self.record_touches.insert(key, counter);
+            } else {
+                self.record_touches.remove(&key);
+            }
+            for end in [&p.before, &p.after].into_iter().flatten() {
+                if !end.container.is_empty() {
+                    self.container_touches
+                        .insert((p.kind, end.container.clone()), counter);
+                }
+            }
+        }
+        if self.transitions.len() >= ChangeLog::MAX_TRANSITIONS
+            && let Some(evicted) = self.transitions.pop_front()
+            && evicted.carries_gmail_history()
+        {
+            self.gmail_evicted_through = counter_of_state(&evicted.to_state);
         }
         self.transitions.push_back(trans);
     }
@@ -1143,6 +1204,49 @@ impl Fixture {
             .get(account_id)
             .map(|l| l.modseq_for_email(email_id))
             .unwrap_or(1)
+    }
+
+    /// The opaque, header-safe DAV validator for a live record (CalDAV
+    /// event / CardDAV contact ETag body) owned by `account_id`: the
+    /// reset epoch, the counter of the last transition that touched it,
+    /// and the account. Read from the log's durable touch map, never
+    /// from the bounded ring, so it cannot fall back to its load-time
+    /// value after eviction; monotone per account, so it never repeats
+    /// for different bytes; carrying the epoch, so a fixture reset (which
+    /// rewinds the logs to baseline) cannot reissue a pre-reset tag; and
+    /// carrying the account, because counters are per account and a
+    /// record that moved accounts must not collide. It names no record:
+    /// a tag is only ever compared with the same resource's current tag.
+    pub fn dav_record_tag(&self, account_id: &str, kind: RecordKind, id: &str) -> String {
+        let n = self
+            .account_logs
+            .get(account_id)
+            .map_or(0, |l| l.record_touch(kind, id));
+        self.dav_tag(account_id, n)
+    }
+
+    /// The DAV collection validator (CalDAV calendar / CardDAV address
+    /// book CTag): as [`Self::dav_record_tag`], over the later of the
+    /// collection's own last touch (created, recreated, properties
+    /// changed) and the last transition that had a `member` record in it
+    /// at either end. Both halves are durable, so a collection that went
+    /// A -> B -> A between a client's two reads still reports a new tag.
+    pub fn dav_collection_tag(
+        &self,
+        account_id: &str,
+        own: RecordKind,
+        member: RecordKind,
+        id: &str,
+    ) -> String {
+        let n = self.account_logs.get(account_id).map_or(0, |l| {
+            l.record_touch(own, id).max(l.container_touch(member, id))
+        });
+        self.dav_tag(account_id, n)
+    }
+
+    fn dav_tag(&self, account_id: &str, counter: u64) -> String {
+        let hex: String = account_id.bytes().map(|b| format!("{b:02x}")).collect();
+        format!("{}-{counter}-{hex}", self.reset_epoch)
     }
 
     /// The single account v0 protocol surfaces serve. Multi-account
@@ -1411,9 +1515,27 @@ impl Fixture {
         &'a self,
         account_id: &'a str,
     ) -> impl Iterator<Item = &'a DirectoryPerson> + 'a {
+        self.directory_people.iter().filter_map(move |d| match d {
+            DirectoryEntry::Person(p) if p.account_id == account_id => Some(p),
+            _ => None,
+        })
+    }
+
+    /// Whether `account_id` may read its Google directory: its explicit
+    /// `[[account]] directory` declaration, else whether it has any
+    /// directory people at all (judged on the unfiltered rows, so a
+    /// permitted search with no matches is an empty page, not a 403).
+    pub fn directory_permitted(&self, account_id: &str) -> bool {
         self.directory_people
             .iter()
-            .filter(move |p| p.account_id == account_id)
+            .find_map(|d| match d {
+                DirectoryEntry::Access {
+                    account_id: a,
+                    permitted,
+                } if a == account_id => Some(*permitted),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.directory_people_for(account_id).next().is_some())
     }
 
     /// Categories scoped to one account.
@@ -3140,12 +3262,29 @@ impl Fixture {
             + 1
     }
 
+    /// Whether `account_id`'s log advanced past `before_counter` (the
+    /// value [`Self::gmail_history_id`] reported, minus one, before a
+    /// commit) with a Gmail-bearing transition. Used by the push fan-out
+    /// right after `record_transition`, under the same guard, so the
+    /// newest transition is the one this commit appended and not an
+    /// older one that happens to end at the current state.
+    pub fn gmail_history_advanced(&self, account_id: &str, before_counter: u64) -> bool {
+        self.account_logs.get(account_id).is_some_and(|log| {
+            log.counter > before_counter
+                && log
+                    .transitions
+                    .back()
+                    .is_some_and(Transition::carries_gmail_history)
+        })
+    }
+
     /// Walk `account_id`'s change log for the Gmail `history.list`
     /// projection: one [`GmailHistoryRecord`] per transition newer than
     /// `start` (the client's `startHistoryId`, in the reported
     /// `counter + 1` space). Returns [`GmailHistory::Unknown`] when
-    /// `start` predates the oldest retained transition (the bounded
-    /// ring evicted it) so the caller can 404 and trigger a full
+    /// the bounded ring evicted a Gmail-bearing transition newer than
+    /// `start` (evicted mail-free transitions lose nothing and do not
+    /// count) so the caller can 404 and trigger a full
     /// re-sync, matching real Gmail, and likewise when `start` is past
     /// the current id (never issued). `start` equal to the current id
     /// yields an empty delta paired with the current id. Records are one
@@ -3184,9 +3323,13 @@ impl Fixture {
             };
         }
         // `front_from` is the `from` counter of the oldest retained
-        // transition; a `start` below it fell off the ring.
+        // transition. A `start` below it is answerable only if every
+        // transition evicted after it was mail-free: one at or above the
+        // newest evicted Gmail-bearing transition's `to` counter lost
+        // nothing it would have been shown (history is exclusive of the
+        // start, hence the inclusive floor).
         let front_from = current - log.transitions.len() as u64;
-        if start < front_from {
+        if start < front_from && start < log.gmail_evicted_through {
             return GmailHistory::Unknown;
         }
         let mut records = Vec::new();
@@ -3283,6 +3426,21 @@ fn gmail_label_change(
             added,
             removed,
         })
+    }
+}
+
+impl Transition {
+    /// Whether this transition produces Gmail `history.list` content: a
+    /// message lifetime that began or ended, or a label-set change. The
+    /// one predicate behind both the Gmail cursor eviction floor
+    /// (`ChangeLog::gmail_evicted_through`) and the Pub/Sub publish gate,
+    /// so a notification is sent exactly when its follow-up history read
+    /// can find a record. Call it on a PER-ACCOUNT transition; the
+    /// aggregate `record_transition` returns mixes accounts.
+    pub fn carries_gmail_history(&self) -> bool {
+        !self.gmail_added.is_empty()
+            || !self.gmail_deleted.is_empty()
+            || !self.email_label_changes.is_empty()
     }
 }
 
@@ -3815,17 +3973,20 @@ pub struct Event {
     /// schemas want a per-date override object the v0 fixture
     /// can't author yet). Empty by default.
     pub recurrence_exdates: Vec<Timestamp>,
-    /// Optional IANA/named timezone for the event's timed values. When
-    /// set, CalDAV emits `DTSTART;TZID=<zone>:<wall-clock>` and JMAP
-    /// emits `timeZone: "<zone>"` with a bare local `start`, so the
-    /// event carries a TZID-bearing wall-clock rather than a UTC `Z`
-    /// instant. The stored `start` / `end` clock-face digits are used
-    /// verbatim as the local wall-clock under the zone; the
-    /// projections do no conversion. Range filters do: they compare by
-    /// [`Event::real_span`], the digits read in the zone. Must be a
-    /// known IANA id (checked at load). Ignored for all-day events and
-    /// by Graph / Google (which keep UTC). None keeps the pre-existing
-    /// UTC projection.
+    /// The IANA zone a timed event was written in: the zone its wall
+    /// clock and its recurrence are anchored to. `start` / `end` are
+    /// real instants whatever this holds; the zone is what each
+    /// projection renders them in (CalDAV `DTSTART;TZID=<zone>:<local>`,
+    /// JMAP a bare local `start` plus `timeZone`, Graph
+    /// `originalStartTimeZone` and `recurrenceTimeZone`, Google
+    /// `timeZone`) and what a client expands a recurring series in, so
+    /// a weekly 09:00 Oslo series stays at 09:00 across DST. Authored
+    /// fixtures write a zoned event's times as the zone's wall clock;
+    /// the loader converts them once (see
+    /// [`authored_event_instant`]). Graph, Google and JMAP writes store
+    /// the zone the client named. `None` is a UTC event. Never `"UTC"`
+    /// (see [`crate::timeutil::stored_zone_name`]). Ignored for all-day
+    /// events, whose `start` / `end` are date labels at UTC midnight.
     pub time_zone: Option<String>,
     /// Reminders / alarms. Projected as `VALARM` on CalDAV and JMAP
     /// `alerts`. Empty by default.
@@ -3849,28 +4010,82 @@ pub struct Event {
 }
 
 impl Event {
-    /// The real instants `start` / `end` stand for. Equal to the stored
-    /// values, except for a timed event whose `time_zone` resolves
-    /// (IANA, bundled tzdb): its stored digits are that zone's
-    /// wall-clock (see `time_zone`), so the real instant is those digits
-    /// read in the zone. Every range filter that compares an event with
-    /// a client-sent instant (JMAP `CalendarEvent/query`, the CalDAV
-    /// `time-range` REPORT - the two surfaces that project the zone)
-    /// goes through this, so the bound and the event are compared in
-    /// the same terms.
+    /// The instants `start` / `end` stand for: the stored values, which
+    /// are real instants for every event (see `time_zone`). Kept as a
+    /// named accessor for the CalDAV `time-range` REPORT, which still
+    /// calls it; new code compares `start` / `end` directly.
     pub fn real_span(&self) -> (Timestamp, Timestamp) {
-        let zone = (!self.is_all_day)
+        (self.start, self.end)
+    }
+
+    /// The resolved zone a timed event's wall clock renders in; `None`
+    /// for a UTC or all-day event.
+    pub fn zone(&self) -> Option<jiff::tz::TimeZone> {
+        (!self.is_all_day)
             .then_some(self.time_zone.as_deref())
             .flatten()
-            .and_then(|z| crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana));
-        let Some(tz) = zone else {
-            return (self.start, self.end);
-        };
-        let real = |ts| {
-            crate::timeutil::local_to_instant(crate::timeutil::civil_utc(ts), &tz).unwrap_or(ts)
-        };
-        (real(self.start), real(self.end))
+            .and_then(|z| crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana))
     }
+
+    /// The date labels this TIMED event becomes when a write flips it to
+    /// all-day: its local start date, and the exclusive day after its
+    /// local end (the end date itself when the end falls on local
+    /// midnight), at least one day past the start - both at UTC midnight,
+    /// the all-day storage form.
+    pub fn all_day_labels(&self) -> (Timestamp, Timestamp) {
+        let start = self.local(self.start);
+        let end = self.local(self.end);
+        let start_date = start.date();
+        let mut end_date = end.date();
+        if end.time() != jiff::civil::Time::midnight() {
+            end_date = end_date.tomorrow().unwrap_or(end_date);
+        }
+        if end_date <= start_date {
+            end_date = start_date.tomorrow().unwrap_or(start_date);
+        }
+        let label = |d| crate::timeutil::utc_midnight(d).unwrap_or(self.start);
+        (label(start_date), label(end_date))
+    }
+
+    /// The wall clock this event's zone shows at `ts` (UTC digits for a
+    /// UTC or all-day event).
+    pub fn local(&self, ts: Timestamp) -> jiff::civil::DateTime {
+        match self.zone() {
+            Some(tz) => crate::timeutil::instant_to_local(ts, &tz),
+            None => crate::timeutil::civil_utc(ts),
+        }
+    }
+}
+
+/// Convert an AUTHORED event time to the instant `Event::start` /
+/// `end` store. Fixtures (TOML, Lua, change-script `event_create` and
+/// `event_update`) write a zoned timed event's time as the zone's wall
+/// clock, spelled through the usual offset-bearing timestamp syntax: the
+/// UTC clock digits of the parsed value ARE the wall clock (so
+/// `"2026-06-02T09:00:00Z"` with `time_zone = "Europe/Oslo"` is 09:00 in
+/// Oslo, 07:00Z). A reading inside a DST gap is refused
+/// ([`crate::timeutil::authored_local_to_instant`]). UTC and all-day
+/// events pass through unchanged.
+pub(crate) fn authored_event_instant(
+    ts: Timestamp,
+    time_zone: Option<&str>,
+    is_all_day: bool,
+) -> Result<Timestamp, String> {
+    let Some(z) = time_zone.filter(|_| !is_all_day) else {
+        return Ok(ts);
+    };
+    let tz = crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana)
+        .ok_or_else(|| format!("time_zone {z:?} is not a known IANA time zone id"))?;
+    crate::timeutil::authored_local_to_instant(crate::timeutil::civil_utc(ts), &tz)
+}
+
+/// Validate and normalise an authored `time_zone`: a known IANA id, with
+/// UTC spellings collapsing to `None` (see `Event::time_zone`).
+fn authored_zone(time_zone: Option<String>) -> Result<Option<String>, String> {
+    let Some(z) = time_zone else { return Ok(None) };
+    let tz = crate::timeutil::resolve_zone(&z, crate::timeutil::ZoneIds::Iana)
+        .ok_or_else(|| format!("time_zone {z:?} is not a known IANA time zone id"))?;
+    Ok(crate::timeutil::stored_zone_name(&tz).map(|_| z))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3906,18 +4121,20 @@ pub struct Contact {
     /// CardDAV `TEL`) so the enriched contact columns populate
     /// rather than stay NULL.
     pub phones: Vec<ContactPhone>,
-    /// Organization / company name (Graph `companyName`, People /
-    /// JSContact organization `name`, vCard `ORG`).
-    pub company: Option<String>,
-    /// Job title (Graph `jobTitle`, People / JSContact organization
-    /// `title`, vCard `TITLE`).
-    pub job_title: Option<String>,
-    /// Department (Graph `department`, People organization
-    /// `department`).
-    pub department: Option<String>,
+    /// Organizations, in order (People `organizations`, JSContact
+    /// `organizations` + `titles`, vCard `ORG` / `TITLE`). Graph has one
+    /// slot (`companyName` / `jobTitle` / `department`), the first.
+    pub organizations: Vec<ContactOrganization>,
+    /// Postal addresses, in order (People `addresses`, JSContact
+    /// `addresses`, vCard `ADR`, Graph `homeAddress` /
+    /// `businessAddress` / `otherAddress` by label).
+    pub addresses: Vec<ContactAddress>,
     /// Freeform notes (Graph `personalNotes`, People `biographies`,
     /// JSContact `notes`, vCard `NOTE`).
     pub notes: Option<String>,
+    /// The contact's picture (People `photos`, JSContact `media`, vCard
+    /// `PHOTO`). Graph serves none.
+    pub photo: Option<ContactPhoto>,
     /// Google People `contactGroups/*` resource names this contact
     /// is a member of. Projected into a Person's `memberships` so a
     /// group-scoped `contacts_list` filters correctly; empty for
@@ -3931,21 +4148,269 @@ pub struct Contact {
     pub malformed_vcard: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A contact email address. `name` is the per-address display name
+/// (Graph `emailAddress.name`); `label` the address's type label
+/// (People `type`, JSContact `contexts` / `label`, vCard `TYPE`), which
+/// Graph cannot carry. `primary` is the contact's explicit preferred
+/// address (People `sourcePrimary`, JSContact `pref: 1`, vCard
+/// `TYPE=PREF`); at most one entry of a list holds it
+/// ([`Contact::check_preferences`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default)]
 pub struct ContactEmail {
     pub address: String,
     pub name: Option<String>,
+    pub label: Option<String>,
+    pub primary: bool,
 }
 
 /// A contact phone number plus an optional wire kind
 /// (`mobile` / `home` / `work` / ...). The kind maps per protocol:
 /// Graph splits by kind into `homePhones` / `businessPhones` /
 /// `mobilePhone`; People / vCard / JSContact carry it as a type
-/// label.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// label. `primary` as on [`ContactEmail`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default)]
 pub struct ContactPhone {
     pub number: String,
     pub kind: Option<String>,
+    pub primary: bool,
+}
+
+/// One organization of a contact. `department` is People
+/// `organizations[].department`, Graph `department` and the vCard `ORG`
+/// unit component; JSContact has no slot for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContactOrganization {
+    pub name: Option<String>,
+    pub title: Option<String>,
+    pub department: Option<String>,
+}
+
+/// One postal address of a contact. `street` holds every street line,
+/// newline-joined (People `streetAddress`). `formatted` is the
+/// display text a writer supplied (People `formattedValue`, JSContact
+/// `full`); vCard and Graph carry none, so their writers keep it only
+/// while the structured parts are unchanged. A post-office box or
+/// extended-address component has no slot and is refused on write.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContactAddress {
+    pub label: Option<String>,
+    pub formatted: Option<String>,
+    pub street: Option<String>,
+    pub locality: Option<String>,
+    pub region: Option<String>,
+    pub postal_code: Option<String>,
+    pub country: Option<String>,
+    pub primary: bool,
+}
+
+impl ContactAddress {
+    /// No structured component, only (at most) formatted text.
+    pub fn is_formatted_only(&self) -> bool {
+        self.street.is_none()
+            && self.locality.is_none()
+            && self.region.is_none()
+            && self.postal_code.is_none()
+            && self.country.is_none()
+    }
+
+    /// The structured components, the identity a vCard / Graph writer
+    /// can see.
+    pub fn structure(&self) -> [Option<&str>; 5] {
+        [
+            self.street.as_deref(),
+            self.locality.as_deref(),
+            self.region.as_deref(),
+            self.postal_code.as_deref(),
+            self.country.as_deref(),
+        ]
+    }
+}
+
+/// A contact picture: inline bytes (People `updateContactPhoto`,
+/// vCard `PHOTO;ENCODING=b`, a base64 `data:` URI) or a URI the
+/// picture lives at (vCard `PHOTO;VALUE=uri`, JSContact `media.uri`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContactPhoto {
+    Inline { data: Vec<u8>, media_type: String },
+    Uri(String),
+}
+
+impl ContactPhoto {
+    /// The URI form every reader that wants a URL serves: the URI, or
+    /// the inline bytes as a base64 `data:` URI (deterministic, and no
+    /// route is needed to serve it).
+    pub fn uri(&self) -> String {
+        match self {
+            Self::Uri(u) => u.clone(),
+            Self::Inline { data, media_type } => {
+                format!(
+                    "data:{media_type};base64,{}",
+                    crate::ews::xml::base64_standard(data)
+                )
+            }
+        }
+    }
+
+    /// The one rule every codec reads a photo URI with: a `data:` URI
+    /// that declares `;base64` is inline and must decode (a corrupt one
+    /// is refused, never kept as an opaque URI); any other URI is kept
+    /// as a URI.
+    pub fn from_uri(uri: &str) -> Result<Self, String> {
+        let Some(rest) = uri.strip_prefix("data:") else {
+            return Ok(Self::Uri(uri.to_string()));
+        };
+        let Some((meta, payload)) = rest.split_once(',') else {
+            return Err("photo data: URI has no ',' separator".into());
+        };
+        let Some(media_type) = meta.strip_suffix(";base64") else {
+            return Ok(Self::Uri(uri.to_string()));
+        };
+        let data = base64_decode_standard(payload)
+            .ok_or_else(|| "photo data: URI is not valid base64".to_string())?;
+        if data.is_empty() {
+            return Err("photo data: URI carries no bytes".into());
+        }
+        Ok(Self::Inline {
+            data,
+            media_type: if media_type.is_empty() {
+                "application/octet-stream".into()
+            } else {
+                media_type.to_ascii_lowercase()
+            },
+        })
+    }
+
+    /// Classify uploaded image bytes by their signature: the mock's
+    /// format rule for a photo upload that names no media type (People
+    /// `photoBytes`). Anything not a JPEG, PNG, GIF or WebP is refused.
+    pub fn sniff(data: &[u8]) -> Option<&'static str> {
+        if data.starts_with(&[0xff, 0xd8, 0xff]) {
+            Some("image/jpeg")
+        } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+            Some("image/png")
+        } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+            Some("image/gif")
+        } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+            Some("image/webp")
+        } else {
+            None
+        }
+    }
+}
+
+/// Standard base64 decode (padding optional, ASCII whitespace ignored,
+/// so a folded vCard value decodes). `None` on any other character.
+pub fn base64_decode_standard(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    let mut ended = false;
+    for c in s.bytes() {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        if c == b'=' {
+            ended = true;
+            continue;
+        }
+        if ended {
+            return None;
+        }
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    // A lone trailing character carries six bits, which no byte count
+    // encodes to: truncated input, not a shorter value.
+    if bits >= 6 {
+        return None;
+    }
+    Some(out)
+}
+
+impl Contact {
+    /// The preference invariant every loader and writer holds a contact
+    /// to: at most one primary email, one primary phone and one primary
+    /// address. People always marks exactly one entry of a non-empty
+    /// list primary on read, which needs a single stored preference to
+    /// project from.
+    pub fn check_preferences(&self) -> Result<(), String> {
+        check_single_primary("emails", self.emails.iter().map(|e| e.primary))?;
+        check_single_primary("phones", self.phones.iter().map(|p| p.primary))?;
+        check_single_primary("addresses", self.addresses.iter().map(|a| a.primary))
+    }
+}
+
+/// At most one `true` in a list's primary flags.
+pub fn check_single_primary(field: &str, flags: impl Iterator<Item = bool>) -> Result<(), String> {
+    if flags.filter(|p| *p).count() > 1 {
+        return Err(format!("{field}: more than one entry is marked primary"));
+    }
+    Ok(())
+}
+
+/// The index a reader that must name exactly one preferred entry (People
+/// `metadata.primary`) marks: the stored primary, else the first entry.
+pub fn effective_primary(flags: impl Iterator<Item = bool>) -> Option<usize> {
+    let flags: Vec<bool> = flags.collect();
+    if flags.is_empty() {
+        return None;
+    }
+    Some(flags.iter().position(|p| *p).unwrap_or(0))
+}
+
+/// The carry rule a protocol writer uses for the parts of a list its
+/// wire cannot express. Each `incoming` entry is matched to the stored
+/// entry with the same identity (`key`), one-to-one in order, and
+/// `carry` copies the hidden parts across. A changed identity is a
+/// removal plus an addition: nothing carries to it. When the stored
+/// list holds an identity more than once with differing hidden parts,
+/// which entry an incoming one continues is ambiguous, and the write is
+/// refused rather than guessed.
+pub fn carry_hidden<T, K: PartialEq>(
+    stored: &[T],
+    incoming: &mut [T],
+    key: impl Fn(&T) -> K,
+    hidden_eq: impl Fn(&T, &T) -> bool,
+    carry: impl Fn(&T, &mut T),
+    field: &str,
+) -> Result<(), String> {
+    let mut used = vec![false; stored.len()];
+    for item in incoming.iter_mut() {
+        let k = key(item);
+        let candidates: Vec<usize> = (0..stored.len())
+            .filter(|&i| key(&stored[i]) == k)
+            .collect();
+        if candidates.len() > 1
+            && candidates
+                .iter()
+                .any(|&i| !hidden_eq(&stored[i], &stored[candidates[0]]))
+        {
+            return Err(format!(
+                "{field}: the stored list holds this entry more than once with different values this protocol cannot see, so the write is ambiguous"
+            ));
+        }
+        if let Some(&i) = candidates.iter().find(|&&i| !used[i]) {
+            used[i] = true;
+            carry(&stored[i], item);
+        }
+    }
+    Ok(())
 }
 
 /// A Google People contact group (`contactGroups/{id}`). Surfaced by
@@ -3980,10 +4445,8 @@ pub struct OtherContact {
 /// `people:listDirectoryPeople` / `people:searchDirectoryPeople`.
 /// Distinct from personal contacts: these are the organization
 /// directory bifrost-google's `directory_search` enumerates. Scoped
-/// to the account whose directory surfaces them; an account that
-/// declares zero directory people models a personal Gmail account
-/// with no directory (the endpoint answers 403 -> bifrost swallows to
-/// an empty page).
+/// to the account whose directory surfaces them. Whether an account
+/// may read its directory at all is [`Fixture::directory_permitted`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryPerson {
     /// People resource name, e.g. `people/dir-1`.
@@ -3992,9 +4455,18 @@ pub struct DirectoryPerson {
     pub display_name: Option<String>,
     pub emails: Vec<ContactEmail>,
     pub phones: Vec<ContactPhone>,
-    pub company: Option<String>,
-    pub job_title: Option<String>,
-    pub department: Option<String>,
+    pub organizations: Vec<ContactOrganization>,
+}
+
+/// One entry of [`Fixture::directory_people`]: a directory person, or
+/// an account's explicit `[[account]] directory = true | false`
+/// declaration. The two share one list so the directory is one
+/// collection; read it through [`Fixture::directory_people_for`] and
+/// [`Fixture::directory_permitted`], never directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectoryEntry {
+    Person(DirectoryPerson),
+    Access { account_id: String, permitted: bool },
 }
 
 /// Outlook master category. Real Graph stores these flat on the
@@ -4376,7 +4848,7 @@ impl Email {
             in_reply_to: parsed.in_reply_to,
             references: parsed.references,
             has_attachment: false,
-            body: Body::Text(parsed.body_text.unwrap_or_default()),
+            body: Body::text(parsed.body_text.unwrap_or_default()),
             attachments: vec![],
             raw_bytes: Some(String::from_utf8_lossy(raw).into_owned()),
             extra_headers: Vec::new(),
@@ -4538,10 +5010,37 @@ impl EventAttendee {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Body {
-    /// Inline plain-text body. The default for v0 fixtures.
-    Text(String),
+/// The body representations a structured email stores: a plain-text
+/// and / or an HTML version of the same content. Every protocol renders
+/// the pair through the one MIME tree in `src/mime.rs` (plain alone,
+/// HTML alone, or `multipart/alternative` of plain then HTML when both
+/// are present). Authored mail declares at least one; a raw delivery
+/// stores the parsed plain text only (its bytes are served verbatim).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Body {
+    pub text: Option<String>,
+    pub html: Option<String>,
+}
+
+impl Body {
+    /// A plain-text-only body.
+    pub fn text(text: String) -> Self {
+        Self {
+            text: Some(text),
+            html: None,
+        }
+    }
+
+    /// The plain text, or the empty string when only HTML is stored.
+    pub fn plain(&self) -> &str {
+        self.text.as_deref().unwrap_or("")
+    }
+
+    /// The text a preview / snippet is cut from: the plain text when
+    /// stored, else the HTML source.
+    pub fn display(&self) -> &str {
+        self.text.as_deref().or(self.html.as_deref()).unwrap_or("")
+    }
 }
 
 /// Structured fields projected from an uploaded / sent RFC 822 message.
@@ -4841,14 +5340,27 @@ pub(crate) struct RawContactUpdate {
     /// Full-replace phone list when present.
     #[serde(default)]
     pub(crate) phones: Option<Vec<RawContactPhone>>,
+    /// Full-replace organization list when present (an empty list
+    /// clears). The `company` / `job_title` / `department` sugar sets
+    /// the fields of the FIRST organization, creating it if none.
+    #[serde(default)]
+    pub(crate) organizations: Option<Vec<ContactOrganization>>,
     #[serde(default)]
     pub(crate) company: Option<String>,
     #[serde(default)]
     pub(crate) job_title: Option<String>,
     #[serde(default)]
     pub(crate) department: Option<String>,
+    /// Full-replace address list when present.
+    #[serde(default)]
+    pub(crate) addresses: Option<Vec<ContactAddress>>,
     #[serde(default)]
     pub(crate) notes: Option<String>,
+    #[serde(default)]
+    pub(crate) photo: Option<RawContactPhoto>,
+    /// `true` removes the photo; refused together with `photo`.
+    #[serde(default)]
+    pub(crate) clear_photo: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -4874,13 +5386,19 @@ pub(crate) struct RawContact {
     #[serde(default)]
     pub(crate) phones: Vec<RawContactPhone>,
     #[serde(default)]
+    pub(crate) organizations: Option<Vec<ContactOrganization>>,
+    #[serde(default)]
     pub(crate) company: Option<String>,
     #[serde(default)]
     pub(crate) job_title: Option<String>,
     #[serde(default)]
     pub(crate) department: Option<String>,
     #[serde(default)]
+    pub(crate) addresses: Vec<ContactAddress>,
+    #[serde(default)]
     pub(crate) notes: Option<String>,
+    #[serde(default)]
+    pub(crate) photo: Option<RawContactPhoto>,
     /// Google `contactGroups/*` resource names this contact joins.
     #[serde(default)]
     pub(crate) groups: Vec<String>,
@@ -4924,6 +5442,8 @@ pub(crate) struct RawDirectoryPerson {
     pub(crate) emails: Vec<RawContactEmail>,
     #[serde(default)]
     pub(crate) phones: Vec<RawContactPhone>,
+    #[serde(default)]
+    pub(crate) organizations: Option<Vec<ContactOrganization>>,
     #[serde(default)]
     pub(crate) company: Option<String>,
     #[serde(default)]
@@ -5098,6 +5618,10 @@ pub(crate) enum RawContactEmail {
         address: String,
         #[serde(default)]
         name: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        primary: bool,
     },
 }
 
@@ -5106,10 +5630,73 @@ impl From<RawContactEmail> for ContactEmail {
         match raw {
             RawContactEmail::Bare(address) => Self {
                 address,
-                name: None,
+                ..Self::default()
             },
-            RawContactEmail::Full { address, name } => Self { address, name },
+            RawContactEmail::Full {
+                address,
+                name,
+                label,
+                primary,
+            } => Self {
+                address,
+                name,
+                label,
+                primary,
+            },
         }
+    }
+}
+
+/// Authoring form for [`ContactPhoto`]: a `uri` (a base64 `data:` URI
+/// is inline bytes, see [`ContactPhoto::from_uri`]), or standard-base64
+/// `data` with its `media_type`.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct RawContactPhoto {
+    #[serde(default)]
+    pub(crate) uri: Option<String>,
+    #[serde(default)]
+    pub(crate) data: Option<String>,
+    #[serde(default)]
+    pub(crate) media_type: Option<String>,
+}
+
+impl RawContactPhoto {
+    pub(crate) fn resolve(self) -> Result<ContactPhoto, String> {
+        match (self.uri, self.data, self.media_type) {
+            (Some(uri), None, None) => ContactPhoto::from_uri(&uri),
+            (None, Some(data), Some(media_type)) => {
+                let data = base64_decode_standard(&data)
+                    .filter(|d| !d.is_empty())
+                    .ok_or("photo.data is not non-empty standard base64")?;
+                Ok(ContactPhoto::Inline { data, media_type })
+            }
+            _ => Err("photo takes either `uri`, or `data` with `media_type`".into()),
+        }
+    }
+}
+
+/// The organization list a contact authors: the `organizations` list,
+/// or the one-organization `company` / `job_title` / `department`
+/// sugar. Both at once is ambiguous and refused.
+pub(crate) fn resolve_organizations(
+    list: Option<Vec<ContactOrganization>>,
+    company: Option<String>,
+    job_title: Option<String>,
+    department: Option<String>,
+) -> Result<Option<Vec<ContactOrganization>>, String> {
+    let sugar = company.is_some() || job_title.is_some() || department.is_some();
+    match (list, sugar) {
+        (Some(_), true) => Err(
+            "give either `organizations` or `company` / `job_title` / `department`, not both"
+                .into(),
+        ),
+        (Some(list), false) => Ok(Some(list)),
+        (None, true) => Ok(Some(vec![ContactOrganization {
+            name: company,
+            title: job_title,
+            department,
+        }])),
+        (None, false) => Ok(None),
     }
 }
 
@@ -5123,14 +5710,27 @@ pub(crate) enum RawContactPhone {
         number: String,
         #[serde(default)]
         kind: Option<String>,
+        #[serde(default)]
+        primary: bool,
     },
 }
 
 impl From<RawContactPhone> for ContactPhone {
     fn from(raw: RawContactPhone) -> Self {
         match raw {
-            RawContactPhone::Bare(number) => Self { number, kind: None },
-            RawContactPhone::Full { number, kind } => Self { number, kind },
+            RawContactPhone::Bare(number) => Self {
+                number,
+                ..Self::default()
+            },
+            RawContactPhone::Full {
+                number,
+                kind,
+                primary,
+            } => Self {
+                number,
+                kind,
+                primary,
+            },
         }
     }
 }
@@ -5329,6 +5929,12 @@ pub(crate) struct RawAccount {
     /// automatically. Exactly one declared account may be primary.
     #[serde(default)]
     pub(crate) primary: bool,
+    /// Google directory (GAL) access: `true` = permitted (an account
+    /// with no `[[directory_person]]` rows then answers an empty page),
+    /// `false` = refused (403; declaring rows too is a load error),
+    /// absent = inferred from whether the account has rows.
+    #[serde(default)]
+    pub(crate) directory: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -5386,6 +5992,9 @@ pub(crate) struct RawEmail {
     pub(crate) has_attachment: Option<bool>,
     #[serde(default)]
     pub(crate) body_text: Option<String>,
+    /// HTML version of the body. See [`Body`].
+    #[serde(default)]
+    pub(crate) body_html: Option<String>,
     /// IMAP-wire raw-bytes override. See [`Email::raw_bytes`].
     #[serde(default)]
     pub(crate) body_raw_bytes: Option<String>,
@@ -5619,12 +6228,21 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     // personal one - so the relaxation cannot regress an existing
     // fixture, which by construction sets it true.
     let mut accounts: Vec<Account> = Vec::with_capacity(accounts_raw.len());
+    // Explicit `[[account]] directory = ...` declarations; joined with
+    // the `[[directory_person]]` rows below.
+    let mut directory_access: Vec<DirectoryEntry> = Vec::new();
     for raw_acct in accounts_raw {
         if !is_email_shaped(&raw_acct.name) {
             return Err(format!(
                 "account {:?}: name must be email-shaped (got {:?}); the OAuth userinfo endpoint exposes it as the `email` claim",
                 raw_acct.id, raw_acct.name
             ));
+        }
+        if let Some(permitted) = raw_acct.directory {
+            directory_access.push(DirectoryEntry::Access {
+                account_id: raw_acct.id.clone(),
+                permitted,
+            });
         }
         accounts.push(Account {
             id: raw_acct.id,
@@ -5836,25 +6454,23 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
                 ));
             }
         }
-        let start = parse_ts(&ev.start).map_err(|e| format!("event {:?} start: {e}", ev.id))?;
-        let end = parse_ts(&ev.end).map_err(|e| format!("event {:?} end: {e}", ev.id))?;
+        // The zone anchors every projection and the authored times are
+        // its wall clock, converted once here (`authored_event_instant`).
+        let time_zone =
+            authored_zone(ev.time_zone).map_err(|e| format!("event {:?}: {e}", ev.id))?;
+        let instant = |s: &str, what: &str| {
+            parse_ts(s)
+                .and_then(|ts| authored_event_instant(ts, time_zone.as_deref(), ev.is_all_day))
+                .map_err(|e| format!("event {:?} {what}: {e}", ev.id))
+        };
+        let start = instant(&ev.start, "start")?;
+        let end = instant(&ev.end, "end")?;
         let mut recurrence_exdates: Vec<Timestamp> =
             Vec::with_capacity(ev.recurrence_exdates.len());
         for s in &ev.recurrence_exdates {
             recurrence_exdates.push(
                 parse_ts(s).map_err(|e| format!("event {:?} recurrence_exdates: {e}", ev.id))?,
             );
-        }
-        // The zone is projected verbatim (CalDAV TZID, JMAP timeZone) and
-        // read by `Event::real_span`; an id the bundled tzdb does not know
-        // would make those two disagree, so it is refused here.
-        if let Some(z) = &ev.time_zone
-            && crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana).is_none()
-        {
-            return Err(format!(
-                "event {:?}: time_zone {z:?} is not a known IANA time zone id",
-                ev.id
-            ));
         }
         events.push(Event {
             id: ev.id,
@@ -5871,7 +6487,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
             is_all_day: ev.is_all_day,
             recurrence_rule: ev.recurrence_rule,
             recurrence_exdates,
-            time_zone: ev.time_zone,
+            time_zone,
             reminders: ev.reminders.into_iter().map(Reminder::from).collect(),
             raw_ical: ev.raw_ical,
         });
@@ -5956,20 +6572,8 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
                 ));
             }
         }
-        contacts.push(Contact {
-            id: c.id,
-            account_id: parent_acct,
-            folder_id: c.folder_id,
-            display_name: c.display_name,
-            emails: c.emails.into_iter().map(ContactEmail::from).collect(),
-            phones: c.phones.into_iter().map(ContactPhone::from).collect(),
-            company: c.company,
-            job_title: c.job_title,
-            department: c.department,
-            notes: c.notes,
-            groups: c.groups,
-            malformed_vcard: c.malformed_vcard,
-        });
+        let id = c.id.clone();
+        contacts.push(build_contact(c, parent_acct).map_err(|e| format!("contact {id:?}: {e}"))?);
     }
 
     // Google People contact groups (`contactGroups/*`). Cross-account
@@ -5998,34 +6602,56 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
             return Err(format!("duplicate other_contact id {:?}", c.id));
         }
         let acct = resolve_account(c.account_id.as_ref(), "other_contact", &c.id)?;
+        let emails: Vec<ContactEmail> = c.emails.into_iter().map(ContactEmail::from).collect();
+        let phones: Vec<ContactPhone> = c.phones.into_iter().map(ContactPhone::from).collect();
+        check_single_primary("emails", emails.iter().map(|e| e.primary))
+            .and_then(|()| check_single_primary("phones", phones.iter().map(|p| p.primary)))
+            .map_err(|e| format!("other_contact {:?}: {e}", c.id))?;
         other_contacts.push(OtherContact {
             id: c.id,
             account_id: acct,
             display_name: c.display_name,
-            emails: c.emails.into_iter().map(ContactEmail::from).collect(),
-            phones: c.phones.into_iter().map(ContactPhone::from).collect(),
+            emails,
+            phones,
         });
     }
 
     // Google directory (GAL) people. Own id namespace
     // (`people/*` resource names).
     let mut directory_person_ids: HashMap<String, ()> = HashMap::new();
-    let mut directory_people = Vec::with_capacity(raw.directory_people.len());
+    let mut directory_people = directory_access;
     for p in raw.directory_people {
         if directory_person_ids.insert(p.id.clone(), ()).is_some() {
             return Err(format!("duplicate directory_person id {:?}", p.id));
         }
         let acct = resolve_account(p.account_id.as_ref(), "directory_person", &p.id)?;
-        directory_people.push(DirectoryPerson {
+        let refused = directory_people.iter().any(|d| {
+            matches!(d, DirectoryEntry::Access { account_id, permitted: false } if *account_id == acct)
+        });
+        if refused {
+            return Err(format!(
+                "directory_person {:?}: account {acct:?} declares directory = false, so it can hold no directory people",
+                p.id
+            ));
+        }
+        let emails: Vec<ContactEmail> = p.emails.into_iter().map(ContactEmail::from).collect();
+        let phones: Vec<ContactPhone> = p.phones.into_iter().map(ContactPhone::from).collect();
+        let organizations =
+            resolve_organizations(p.organizations, p.company, p.job_title, p.department)
+                .and_then(|o| {
+                    check_single_primary("emails", emails.iter().map(|e| e.primary))?;
+                    check_single_primary("phones", phones.iter().map(|p| p.primary))?;
+                    Ok(o.unwrap_or_default())
+                })
+                .map_err(|e| format!("directory_person {:?}: {e}", p.id))?;
+        directory_people.push(DirectoryEntry::Person(DirectoryPerson {
             id: p.id,
             account_id: acct,
             display_name: p.display_name,
-            emails: p.emails.into_iter().map(ContactEmail::from).collect(),
-            phones: p.phones.into_iter().map(ContactPhone::from).collect(),
-            company: p.company,
-            job_title: p.job_title,
-            department: p.department,
-        });
+            emails,
+            phones,
+            organizations,
+        }));
     }
 
     // Microsoft Graph groups. Cross-account: members reference
@@ -6549,20 +7175,20 @@ pub(crate) fn mailbox_update_op(
 /// attendee / location semantics.
 pub(crate) fn event_create_op(raw: RawEvent) -> Result<ChangeOp, String> {
     let id_for_msg = raw.id.clone();
-    let start = parse_ts(&raw.start).map_err(|e| format!("{id_for_msg:?} start: {e}"))?;
-    let end = parse_ts(&raw.end).map_err(|e| format!("{id_for_msg:?} end: {e}"))?;
+    // Same rule as the static `[[event]]` path: authored times are the
+    // zone's wall clock (`authored_event_instant`).
+    let time_zone = authored_zone(raw.time_zone).map_err(|e| format!("{id_for_msg:?}: {e}"))?;
+    let instant = |s: &str, what: &str| {
+        parse_ts(s)
+            .and_then(|ts| authored_event_instant(ts, time_zone.as_deref(), raw.is_all_day))
+            .map_err(|e| format!("{id_for_msg:?} {what}: {e}"))
+    };
+    let start = instant(&raw.start, "start")?;
+    let end = instant(&raw.end, "end")?;
     let mut recurrence_exdates: Vec<Timestamp> = Vec::with_capacity(raw.recurrence_exdates.len());
     for s in &raw.recurrence_exdates {
         recurrence_exdates
             .push(parse_ts(s).map_err(|e| format!("{id_for_msg:?} recurrence_exdates: {e}"))?);
-    }
-    // Same rule as the static `[[event]]` path: see `Event::real_span`.
-    if let Some(z) = &raw.time_zone
-        && crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana).is_none()
-    {
-        return Err(format!(
-            "{id_for_msg:?}: time_zone {z:?} is not a known IANA time zone id"
-        ));
     }
     Ok(ChangeOp::EventCreate(Box::new(Event {
         id: raw.id,
@@ -6580,7 +7206,7 @@ pub(crate) fn event_create_op(raw: RawEvent) -> Result<ChangeOp, String> {
         is_all_day: raw.is_all_day,
         recurrence_rule: raw.recurrence_rule,
         recurrence_exdates,
-        time_zone: raw.time_zone,
+        time_zone,
         reminders: raw.reminders.into_iter().map(Reminder::from).collect(),
         raw_ical: raw.raw_ical,
     })))
@@ -6699,102 +7325,155 @@ pub(crate) fn contact_folder_update_op(
     })
 }
 
-/// Build a `ContactCreate` op.
-pub(crate) fn contact_create_op(raw: RawContact) -> ChangeOp {
-    ChangeOp::ContactCreate(Box::new(Contact {
+/// Build a canonical [`Contact`] from its authoring form: the
+/// organization sugar resolved, the photo decoded, the preference
+/// invariant checked. Shared by the fixture loader and the change-script
+/// `contact_create` op, so both accept and refuse the same contacts.
+pub(crate) fn build_contact(raw: RawContact, account_id: String) -> Result<Contact, String> {
+    let organizations = resolve_organizations(
+        raw.organizations,
+        raw.company,
+        raw.job_title,
+        raw.department,
+    )?
+    .unwrap_or_default();
+    let photo = raw.photo.map(RawContactPhoto::resolve).transpose()?;
+    let contact = Contact {
         id: raw.id,
-        account_id: raw.account_id.unwrap_or_default(),
+        account_id,
         folder_id: raw.folder_id,
         display_name: raw.display_name,
         emails: raw.emails.into_iter().map(ContactEmail::from).collect(),
         phones: raw.phones.into_iter().map(ContactPhone::from).collect(),
-        company: raw.company,
-        job_title: raw.job_title,
-        department: raw.department,
+        organizations,
+        addresses: raw.addresses,
         notes: raw.notes,
+        photo,
         groups: raw.groups,
         malformed_vcard: raw.malformed_vcard,
-    }))
+    };
+    contact.check_preferences()?;
+    Ok(contact)
+}
+
+/// Build a `ContactCreate` op. The account stays empty (resolved from
+/// the folder at apply time) unless the script names one.
+pub(crate) fn contact_create_op(raw: RawContact) -> Result<ChangeOp, String> {
+    let account = raw.account_id.clone().unwrap_or_default();
+    let id = raw.id.clone();
+    build_contact(raw, account)
+        .map(|c| ChangeOp::ContactCreate(Box::new(c)))
+        .map_err(|e| format!("contact_create {id:?}: {e}"))
 }
 
 /// Full-replace / set fields for a change-script `contact_update`.
 /// Every field is optional: `None` leaves the target untouched;
-/// `Some` sets (or replaces) it. All the enriched columns thread
-/// through here so a change-script mutation can populate them.
+/// `Some` sets (or replaces) it. `company` / `job_title` /
+/// `department` set the first organization's fields (creating it when
+/// the contact has none) and may not ride with `organizations`.
 #[derive(Debug, Default)]
 pub(crate) struct ContactUpdateFields {
     pub display_name: Option<String>,
     pub folder_id: Option<String>,
     pub emails: Option<Vec<ContactEmail>>,
     pub phones: Option<Vec<ContactPhone>>,
+    pub organizations: Option<Vec<ContactOrganization>>,
     pub company: Option<String>,
     pub job_title: Option<String>,
     pub department: Option<String>,
+    pub addresses: Option<Vec<ContactAddress>>,
     pub notes: Option<String>,
+    /// `Some(None)` removes the photo.
+    pub photo: Option<Option<ContactPhoto>>,
+}
+
+impl ContactUpdateFields {
+    /// Lift the authoring form (TOML `contact_update`, Lua) into the
+    /// typed update.
+    pub(crate) fn from_raw(u: RawContactUpdate) -> Result<Self, String> {
+        let photo = match (u.photo, u.clear_photo) {
+            (Some(_), true) => return Err("give either `photo` or `clear_photo`, not both".into()),
+            (Some(p), false) => Some(Some(p.resolve()?)),
+            (None, true) => Some(None),
+            (None, false) => None,
+        };
+        Ok(Self {
+            display_name: u.display_name,
+            folder_id: u.folder_id,
+            emails: u
+                .emails
+                .map(|v| v.into_iter().map(ContactEmail::from).collect()),
+            phones: u
+                .phones
+                .map(|v| v.into_iter().map(ContactPhone::from).collect()),
+            organizations: u.organizations,
+            company: u.company,
+            job_title: u.job_title,
+            department: u.department,
+            addresses: u.addresses,
+            notes: u.notes,
+            photo,
+        })
+    }
 }
 
 /// Build a `ContactUpdate` op. Each `Some` field is a full-replace /
 /// set projection carried in the snake_case patch shape
 /// [`apply_contact_patch`] consumes.
-pub(crate) fn contact_update_op(
-    id: String,
-    fields: ContactUpdateFields,
-) -> Result<ChangeOp, &'static str> {
+pub(crate) fn contact_update_op(id: String, f: ContactUpdateFields) -> Result<ChangeOp, String> {
+    use serde_json::{Value, json};
+    if f.organizations.is_some()
+        && (f.company.is_some() || f.job_title.is_some() || f.department.is_some())
+    {
+        return Err(
+            "give either `organizations` or `company` / `job_title` / `department`, not both"
+                .into(),
+        );
+    }
     let mut patch = serde_json::Map::new();
-    if let Some(n) = fields.display_name {
-        patch.insert("display_name".into(), serde_json::Value::String(n));
+    let mut put = |k: &str, v: Value| {
+        patch.insert(k.into(), v);
+    };
+    if let Some(v) = f.display_name {
+        put("display_name", Value::String(v));
     }
-    if let Some(f) = fields.folder_id {
-        patch.insert("folder_id".into(), serde_json::Value::String(f));
+    if let Some(v) = f.folder_id {
+        put("folder_id", Value::String(v));
     }
-    if let Some(emails) = fields.emails {
-        let arr: Vec<serde_json::Value> = emails
-            .into_iter()
-            .map(|e| {
-                let ContactEmail { address, name } = e;
-                let mut obj = serde_json::Map::new();
-                obj.insert("address".into(), serde_json::Value::String(address));
-                if let Some(n) = name {
-                    obj.insert("name".into(), serde_json::Value::String(n));
-                }
-                serde_json::Value::Object(obj)
-            })
-            .collect();
-        patch.insert("emails".into(), serde_json::Value::Array(arr));
+    if let Some(v) = f.emails {
+        put("emails", json!(v));
     }
-    if let Some(phones) = fields.phones {
-        let arr: Vec<serde_json::Value> = phones
-            .into_iter()
-            .map(|p| {
-                let ContactPhone { number, kind } = p;
-                let mut obj = serde_json::Map::new();
-                obj.insert("number".into(), serde_json::Value::String(number));
-                if let Some(k) = kind {
-                    obj.insert("kind".into(), serde_json::Value::String(k));
-                }
-                serde_json::Value::Object(obj)
-            })
-            .collect();
-        patch.insert("phones".into(), serde_json::Value::Array(arr));
+    if let Some(v) = f.phones {
+        put("phones", json!(v));
     }
-    if let Some(c) = fields.company {
-        patch.insert("company".into(), serde_json::Value::String(c));
+    if let Some(v) = f.organizations {
+        put("organizations", json!(v));
     }
-    if let Some(t) = fields.job_title {
-        patch.insert("job_title".into(), serde_json::Value::String(t));
+    for (k, v) in [
+        ("company", f.company),
+        ("job_title", f.job_title),
+        ("department", f.department),
+        ("notes", f.notes),
+    ] {
+        if let Some(v) = v {
+            put(k, Value::String(v));
+        }
     }
-    if let Some(d) = fields.department {
-        patch.insert("department".into(), serde_json::Value::String(d));
+    if let Some(v) = f.addresses {
+        put("addresses", json!(v));
     }
-    if let Some(n) = fields.notes {
-        patch.insert("notes".into(), serde_json::Value::String(n));
+    if let Some(p) = f.photo {
+        put(
+            "photo",
+            p.map_or(Value::Null, |p| json!({ "uri": p.uri() })),
+        );
     }
     if patch.is_empty() {
-        return Err("at least one field must be set");
+        return Err("at least one field must be set".into());
     }
     Ok(ChangeOp::ContactUpdate {
         id,
-        patch: serde_json::Value::Object(patch),
+        patch: Value::Object(patch),
     })
 }
 
@@ -6874,18 +7553,18 @@ pub(crate) fn apply_contact_patch(
     patch: &serde_json::Value,
     folders: &[ContactFolder],
 ) -> Result<(), String> {
+    fn list<T: serde::de::DeserializeOwned>(
+        v: &serde_json::Value,
+        field: &str,
+    ) -> Result<T, String> {
+        serde_json::from_value(v.clone()).map_err(|e| format!("{field}: {e}"))
+    }
     let obj = patch
         .as_object()
         .ok_or_else(|| "patch must be an object".to_string())?;
     for (k, v) in obj {
         match k.as_str() {
-            "display_name" => {
-                contact.display_name = match v {
-                    serde_json::Value::Null => None,
-                    serde_json::Value::String(s) => Some(s.clone()),
-                    _ => return Err("display_name must be a string or null".to_string()),
-                };
-            }
+            "display_name" => contact.display_name = string_or_null(v, "display_name")?,
             "folder_id" => {
                 let id = v
                     .as_str()
@@ -6900,62 +7579,38 @@ pub(crate) fn apply_contact_patch(
                         new = id,
                     ));
                 }
-                contact.folder_id = id.to_string();
             }
-            "emails" => {
-                let arr = v
-                    .as_array()
-                    .ok_or_else(|| "emails must be an array".to_string())?;
-                let mut out = Vec::with_capacity(arr.len());
-                for e in arr {
-                    let address = e
-                        .get("address")
-                        .and_then(serde_json::Value::as_str)
-                        .ok_or_else(|| "emails entry missing address".to_string())?
-                        .to_string();
-                    let name = e
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string);
-                    out.push(ContactEmail { address, name });
+            "emails" => contact.emails = list(v, "emails")?,
+            "phones" => contact.phones = list(v, "phones")?,
+            "organizations" => contact.organizations = list(v, "organizations")?,
+            "addresses" => contact.addresses = list(v, "addresses")?,
+            "company" | "job_title" | "department" => {
+                let value = string_or_null(v, k)?;
+                if contact.organizations.is_empty() {
+                    contact.organizations.push(ContactOrganization::default());
                 }
-                contact.emails = out;
-            }
-            "phones" => {
-                let arr = v
-                    .as_array()
-                    .ok_or_else(|| "phones must be an array".to_string())?;
-                let mut out = Vec::with_capacity(arr.len());
-                for p in arr {
-                    let number = p
-                        .get("number")
-                        .and_then(serde_json::Value::as_str)
-                        .ok_or_else(|| "phones entry missing number".to_string())?
-                        .to_string();
-                    let kind = p
-                        .get("kind")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string);
-                    out.push(ContactPhone { number, kind });
+                let org = &mut contact.organizations[0];
+                match k.as_str() {
+                    "company" => org.name = value,
+                    "job_title" => org.title = value,
+                    _ => org.department = value,
                 }
-                contact.phones = out;
             }
-            "company" => {
-                contact.company = string_or_null(v, "company")?;
-            }
-            "job_title" => {
-                contact.job_title = string_or_null(v, "job_title")?;
-            }
-            "department" => {
-                contact.department = string_or_null(v, "department")?;
-            }
-            "notes" => {
-                contact.notes = string_or_null(v, "notes")?;
+            "notes" => contact.notes = string_or_null(v, "notes")?,
+            "photo" => {
+                contact.photo = match v {
+                    serde_json::Value::Null => None,
+                    _ => Some(ContactPhoto::from_uri(
+                        v.get("uri")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or("photo must be { uri } or null")?,
+                    )?),
+                };
             }
             other => return Err(format!("unknown patch field {other:?}")),
         }
     }
-    Ok(())
+    contact.check_preferences()
 }
 
 /// Apply a flat-RFC3339 patch (`subject`, `start`, `end`,
@@ -6982,13 +7637,22 @@ pub(crate) fn apply_change_event_patch(
                 let s = v
                     .as_str()
                     .ok_or_else(|| "start must be an RFC3339 string".to_string())?;
-                event.start = parse_ts(s)?;
+                // Authored in the LIVE event's zone, read at apply time.
+                event.start = authored_event_instant(
+                    parse_ts(s)?,
+                    event.time_zone.as_deref(),
+                    event.is_all_day,
+                )?;
             }
             "end" => {
                 let s = v
                     .as_str()
                     .ok_or_else(|| "end must be an RFC3339 string".to_string())?;
-                event.end = parse_ts(s)?;
+                event.end = authored_event_instant(
+                    parse_ts(s)?,
+                    event.time_zone.as_deref(),
+                    event.is_all_day,
+                )?;
             }
             "location" => {
                 event.location = match v {
@@ -7132,29 +7796,15 @@ fn normalize_change_step(
     }
 
     for c in raw.contact_create {
-        ops.push(contact_create_op(c));
+        ops.push(contact_create_op(c).map_err(|e| format!("change step {id:?}: {e}"))?);
     }
     for u in raw.contact_update {
         let entry_id = u.id.clone();
-        let fields = ContactUpdateFields {
-            display_name: u.display_name,
-            folder_id: u.folder_id,
-            emails: u
-                .emails
-                .map(|v| v.into_iter().map(ContactEmail::from).collect()),
-            phones: u
-                .phones
-                .map(|v| v.into_iter().map(ContactPhone::from).collect()),
-            company: u.company,
-            job_title: u.job_title,
-            department: u.department,
-            notes: u.notes,
-        };
-        ops.push(
-            contact_update_op(u.id, fields).map_err(|e| {
-                format!("change step {id:?}: contact_update entry {entry_id:?}: {e}")
-            })?,
-        );
+        let target = u.id.clone();
+        let op = ContactUpdateFields::from_raw(u)
+            .and_then(|fields| contact_update_op(target, fields))
+            .map_err(|e| format!("change step {id:?}: contact_update entry {entry_id:?}: {e}"))?;
+        ops.push(op);
     }
     for d in raw.contact_destroy {
         ops.push(ChangeOp::ContactDestroy { id: d });
@@ -7344,14 +7994,15 @@ pub(crate) fn normalize_email(
         }
     }
 
-    let body = match em.body_text {
-        Some(t) => Body::Text(t),
-        None => {
-            return Err(format!(
-                "email {:?}: must declare body_text (body_path/body_html not yet implemented)",
-                em.id
-            ));
-        }
+    if em.body_text.is_none() && em.body_html.is_none() {
+        return Err(format!(
+            "email {:?}: must declare body_text, body_html or both",
+            em.id
+        ));
+    }
+    let body = Body {
+        text: em.body_text,
+        html: em.body_html,
     };
 
     let received_at =
@@ -7782,7 +8433,7 @@ mod tests {
         assert_eq!(fix.emails[0].thread_id, "e1");
         assert_eq!(fix.emails[0].mailbox_ids, vec!["mb-inbox".to_string()]);
         assert_eq!(fix.emails[0].sent_at, fix.emails[0].received_at);
-        assert!(matches!(&fix.emails[0].body, Body::Text(t) if t == "hello"));
+        assert_eq!(fix.emails[0].body, Body::text("hello".into()));
         assert_eq!(
             fix.emails[0].from.as_ref().unwrap().email,
             "alice@example.com"

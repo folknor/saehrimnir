@@ -110,13 +110,6 @@ reconciliation, and coverage of the previously-untested `batchModify`
 
 Defects surfaced while landing earlier slices, none in their scope:
 
-- **A copied message's multipart boundary follows its new id.** The
-  IMAP renderer (`src/imap.rs::multipart_boundary`) and the Gmail one
-  (`src/gmail/mail.rs`) both derive the boundary from `Email.id`, so an
-  IMAP cross-owner COPY / MOVE (which mints a new id) re-renders a
-  structured-attachment message with a different boundary token and
-  so different `BODY[]` bytes and size. A content-stable boundary seed
-  on `Email`, read by both renderers, would make the copy byte-equal.
 - **IMAP `APPEND` cannot file a non-UTF-8 or large message.** The
   command reader refuses a non-UTF-8 literal and caps a command at
   `MAX_COMMAND_OCTETS`, and raw message slots are `String`. bifrost's
@@ -134,34 +127,6 @@ Google Calendar). Only items that need work end up here.
 
 ### Eventually (only when something forces it)
 
-- **[perf] `CalendarEvent/changes` re-walks the change_log per
-  calendar.** `src/jmap_calendar.rs:279-304`. O(C*T) where
-  C = calendar count and T ≤ 256. Fixtures have ≤ ~10 calendars
-  today; ~2,560 string compares per request is fine. Worth a
-  `delta_since_any` helper if a fixture grows >50 calendars.
-- **[arch] Three near-identical `mod.rs` files for the
-  Google-family listeners.** `src/{gmail,gcal,people}/mod.rs`
-  duplicate ~70 lines each (bearer middleware, `log_request`,
-  `serve`, Google-shape `error`, `not_implemented`, `ok_json`).
-  Threshold of three is met. Extract a
-  `crate::http_listener::serve_with_shutdown` +
-  `bearer_middleware<F>` + `google_error` once a fourth
-  Google-shape listener appears (Drive resumable uploads is the
-  next candidate).
-- **[arch] `main.rs` listener wiring is 8x repetitive.**
-  `src/main.rs:34-289`. Each new listener edits bind + sentinel
-  entry + spawn + drain. Past the tipping point. Build a
-  `Listener { name, port, factory }` table once Drive / EWS land.
-- **[arch] `src/jmap_calendar.rs` is a flat 800-line file.**
-  Defensible at v0 (single resource family); split into
-  `src/jmap/calendar/{mod,jscalendar,set,changes}.rs` if it grows
-  another resource (e.g. `Calendar/set`, `ParticipantIdentity`).
-- **[arch] JSCalendar participant id scheme is positional
-  (`org`, `att1`, `att2`, ...).** `src/jmap_calendar.rs:225`.
-  Removing one attendee from a fixture renumbers everyone after
-  it. JSCalendar permits arbitrary participant ids; key on a
-  stable hash of email instead. Same shape as the `loc1`
-  hardcode for locations (latent because we only ever emit one).
 - **[bugs] gcal POST/PATCH/DELETE/move accept mutations regardless
   of `accessRole`.** `src/gcal/events.rs` (`create_event`,
   `patch_event`, `delete_event`, `move_event`). Hidden today because
@@ -177,28 +142,40 @@ Google Calendar). Only items that need work end up here.
   event updates, but `patch_event` neither checks it nor serves an
   ETag that moves with the event (it derives from the event id), so a
   stale-version write is never refused with 412.
-- **[gaps] People writes refuse what the fixture `Contact` cannot
-  hold.** `createContact` / `updateContact` answer 400 for an email
-  label (`type`), a `sourcePrimary` preference, postal addresses and
-  a second organization, and `updateContactPhoto` /
-  `deleteContactPhoto` are refused outright. So an ordinary bifrost
-  create carrying a labelled email, or any photo upload, cannot be
-  exercised against the mock. The fix is model growth, not a People
-  side table that would shadow the shared email and phone lists:
-  `ContactEmail` gains a label, `ContactEmail` / `ContactPhone` a
-  preference flag, `Contact` addresses, a list of organizations and a
-  photo (bytes plus a served URL). `Fixture` and `Contact` are built by
-  exhaustive struct literals in `src/jmap.rs`, `src/imap.rs`,
-  `src/jmap_contacts.rs`, `src/graph/contacts.rs` and `src/carddav/`,
-  so the change spans every contact projection; each one then decides
-  whether to project the new fields. See
-  `reference/ratatoskr-people-surface.md` § "Writes: store or refuse"
-  and § "Photos".
-- **[gaps] No fixture spelling for a permitted but empty directory.**
-  An account with zero `[[directory_person]]` rows answers
-  `listDirectoryPeople` / `searchDirectoryPeople` with 403, which
-  current bifrost reports as a terminal authorization refusal, so a
-  corporate account whose GAL is simply empty cannot be staged.
+- **[gaps] Graph serves and stores no contact photo.** The fixture
+  `Contact` holds one (People, JMAP and CardDAV read and write it), but
+  bifrost's Graph photo upload (`PUT .../contacts/{id}/photo/$value`
+  in `crates/graph/src/account/contacts.rs`) and photo read have no
+  route; they belong in the `src/graph/contacts.rs` router.
+- **[gaps] CardDAV PUT silently drops vCard properties the model has
+  no slot for** (`BDAY`, `URL`, `NICKNAME`, Apple `itemN.X-ABLabel`,
+  ...), against the store-or-refuse rule every other contact writer
+  follows. An Apple-style `item1.EMAIL` + `item1.X-ABLabel:Work` loses
+  its label. Refusing them outright would 400 ordinary third-party
+  cards, so the choice (refuse, store, or map `X-ABLabel` onto the
+  label) needs a ruling.
+- **[gaps] People `createContact` still ignores output-only Person
+  fields that carry values** (`coverPhotos` and kin). `photos` is
+  refused; the rest are accepted and dropped.
+- **[bugs] CalDAV / CardDAV PUT return an ETag for a body the mock
+  re-serialized.** Both parse the request and store the canonical
+  record, so the GET bytes can differ from the PUT bytes, yet the
+  response carries the new strong ETag (RFC 4791 section 5.3.4 and
+  RFC 6352 section 6.3.2.3: a server that does not store the body
+  octet for octet must not return one). Omit it when the served bytes
+  differ from the received ones.
+- **[bugs] Graph contact list `$filter` reads any quoted filter as an
+  email filter** (`parse_contact_email_filter` in
+  `src/graph/contacts.rs`), so a different quoted filter shape is
+  answered as an email match instead of falling through or refusing.
+- **[housekeeping] Stale People module docs.** `src/people/mod.rs`
+  still says the photo verbs are refused and that an account with no
+  directory people answers 403; the photo verbs now store and clear,
+  and directory access is `[[account]] directory` (see
+  `reference/ratatoskr-people-surface.md`).
+- **[housekeeping] Standard base64 is hand-rolled four times**
+  (`src/push.rs`, `src/graph/mail.rs`, `src/ews/xml.rs`, and the
+  decoder `fixture::base64_decode_standard`). One module would do.
 
 ## From the 2026-05-10 multi-agent review (earlier slice)
 
@@ -229,36 +206,27 @@ escape hatch).
 
 ## Auth and request-log follow-ups
 
-- **[security] Listener 401s do not classify the bearer failure.**
-  `GET /oauth/userinfo` answers per RFC 6750 section 3: no
-  credentials -> 401 bare `WWW-Authenticate: Bearer`, malformed
-  Bearer header -> 400 `Bearer error="invalid_request"`, rejected
-  token -> 401 `Bearer error="invalid_token"`. The bearer-enforced
-  listeners do not: JMAP (`routes::enforce_bearer`), CalDAV,
-  CardDAV and EWS send the same bare `Bearer` challenge for a
-  missing and a rejected credential, and Graph, Gmail, gcal and
-  People send no challenge at all. Fix: let `oauth::check_bearer`
-  return the failure class (absent / malformed / invalid) and have
-  each listener keep its own body envelope while emitting
-  userinfo's challenge for the class. The CalDAV and EWS tests that
-  pin `Some("Bearer")` on a credential-free request stay correct;
-  the EWS invalid-token case leaves its challenge untested.
-- **[test] `GET /test/requests` hides eviction.** The ring drops
-  its oldest rows past `REQUEST_LOG_CAP` with nothing in the
-  readout saying so, so a whole-run assertion can read an
-  incomplete tail as proof a call never happened. Expose a
-  dropped-row count alongside the rows (`src/test_admin.rs`
-  readout). The count must be captured under the same lock as the
-  rows it describes and reset by `clear`, or a concurrent append
-  mislabels the snapshot.
+- **[security] JMAP bearer refusals are not classified.** Every
+  other bearer-enforced listener answers per RFC 6750 section 3
+  through `oauth::BearerFailure` (401 bare `Bearer`, 400
+  `invalid_request`, 401 `invalid_token`); `routes::enforce_bearer`
+  still answers every class 401 with a bare `Bearer` challenge.
+  `BearerFailure` serializes as its message, so the call site compiles
+  unchanged; it should wrap its JMAP problem body in
+  `failure.apply(...)` and carry the class status in `"status"`.
 - **[housekeeping] `TokenStore::mint` carries an ignored third
   argument** (`_legacy_seed`, the body fingerprint tokens no longer
-  carry). Drop it once the test call sites in `tests/api.rs`,
-  `tests/gmail.rs`, `tests/gcal.rs`, `tests/people.rs`,
-  `tests/smtp.rs`, `tests/imap.rs`, `tests/ews.rs`,
-  `tests/caldav.rs` and `tests/change_routing.rs` stop passing it.
-- **[docs] `src/shared.rs` names `POST /test/set-latency`;** the
-  route is `POST /test/latency`.
+  carry). Drop it once every test call site stops passing it
+  (`rg "\.mint\(" tests`).
+- **[gaps] Same-transition delete and recreate of one Gmail message
+  id orders wrong for bifrost.** A step that destroys a message and
+  recreates the same id lands both in one history record
+  (`messagesDeleted` and `messagesAdded`); bifrost emits every create
+  of a record before every destroy, so its batch ends `Destroyed`
+  while the replacement is live. Separate transitions order
+  correctly. Fix belongs in the record projection
+  (`Fixture::gmail_history_since`) or by splitting such a step's
+  Gmail record.
 
 ## Fixture format growth
 
@@ -275,17 +243,15 @@ Remaining items are unblocked-but-unneeded.
   text leaf and ignore `attachments`, so JMAP and Graph would report
   parts those two deny. It needs those raw paths to project the same
   part list, in the same change.
-- `body_html` parallel to `body_text`. Reserved in
-  `reference/fixture-format.md`; not implemented. Needs a second
-  `Body` variant (or an HTML slot) that the IMAP, Gmail and Graph
-  projections render; the same model is what an `Email/set` create's
-  text/html leaf needs to be stored (see notes/gaps.md, "`Email/set`
-  create drops the HTML body part").
 - Multipart MIME via `body_path` for fixtures that want to round-trip
   a real `.eml` rather than authoring per-protocol projections from
   the canonical fields. Attachments are already wired via
   `[[email.attachment]]`; this item is specifically about replacing
-  the canonical body+attachments shape with a parsed `.eml`.
+  the canonical body+attachments shape with a parsed `.eml`. It rides
+  the same parse as the raw-delivery entry above: a raw message's
+  parts projected into the shared MIME tree (`src/mime.rs`), which
+  IMAP and Gmail already walk for structured mail, and into the
+  `Body` / `attachments` slots JMAP and Graph read.
 - Per-calendar `accessRole` so gcal can refuse mutations on
   read-only calendars (today every calendar serializes as
   `owner`). Lands with the gcal `accessRole` gate above, in both
@@ -328,15 +294,13 @@ bidirectional sync (list + per-address GET + PATCH on
   `/drafts/send`), settings filters (list / create / delete) and
   `settings/vacation` (get / update). All driven by bifrost's
   `crates/google/src/gmail/api.rs`, all 404 today.
-- Gmail push and history fidelity against the shared change log. A
-  change step publishes a Pub/Sub notification for every touched
-  account even when the transition carries no mail change (published
-  from `src/test_admin.rs`), so the follow-up `history.list` returns
-  no records; non-mail transitions also fill the history ring, so they
-  can evict a Gmail cursor that saw no mail change. And every message
-  body is stamped with the account head `historyId`, which bifrost
-  reads as the message `ServerVersion`, so an edit to one message
-  moves every message's version.
+- Gmail per-message `historyId`. Every message body is stamped with
+  the account head `historyId`, which bifrost reads as the message
+  `ServerVersion`, so an edit to one message moves every message's
+  version. `Fixture::email_modseq` is the right counter space but
+  misses label changes derived from a mailbox role change; needs a
+  per-email Gmail version kept outside the ring, read at the
+  `message_value` call site in `src/gmail/mail.rs`.
 
 ## CalDAV (future work)
 
@@ -379,18 +343,54 @@ What's left:
 
 ## Calendar time zones and durations
 
-- **Graph and Google event writes drop the zone they were written
-  in.** `parse_graph_datetime` / gcal `parse_date_time` resolve an
-  offsetless `dateTime` through its `timeZone` to a real instant, but
-  the stored `Event.time_zone` stays `None` (the fixture model keeps
-  Graph / Google on UTC, `reference/fixture-format.md` `[[event]]
-  time_zone`). For a single event that is exact. For a RECURRING one
-  it is not: the series is anchored to a fixed UTC time, so across a
-  DST change its occurrences drift an hour off the wall time the
-  client wrote, where the real servers expand in the named zone.
-  Closing it means storing the zone on those writes and teaching the
-  Graph / gcal read projections (which emit UTC today) and the
-  recurrence expander about it.
+Stored event times are real instants and `Event::time_zone` is the
+written zone every projection anchors to (Graph, Google and JMAP
+writes store it). What is left:
+
+- **No occurrence expansion.** bifrost asks Google for
+  `singleEvents=true&showDeleted=true` and reads `originalStartTime`
+  per instance; the mock deserializes `singleEvents` and ignores it,
+  serving masters. Graph `calendarView` admits a master through the
+  coarse `recurrence::event_matches_range` heuristic. So a range read
+  across DST cannot show a series keeping its wall clock: that needs
+  expansion in the anchor zone with stable occurrence ids, occurrence
+  overlap and ordering, and EXDATE / cancelled-instance handling.
+- **CalDAV PUT drops the zone.** The PUT handler in
+  `src/caldav/mod.rs` builds the event with `time_zone: None` and
+  `ical::parse_vevent` reads `DTSTART;TZID=...` digits as UTC, so a
+  GET -> summary edit -> PUT round trip of a zoned event moves its
+  instant by the zone offset and loses the anchor.
+- **EXDATE value kinds.** gcal `parse_gcal_recurrence` only enters
+  the exclusion branch for a literal `EXDATE:` prefix, so the
+  `EXDATE;TZID=...:` form its comment claims to strip never reaches
+  it, and DATE values do not parse. CalDAV drops EXDATE parameters
+  and emits every exclusion in UTC. JMAP emits no exclusions though
+  bifrost reads `recurrenceOverrides` / `excludedDates`.
+- **UNTIL value kinds.** `recurrence::ParsedRule` collapses DATE,
+  floating and UTC `UNTIL` into one timestamp. Graph `endDate` is
+  written as `T235959Z` and read back as the UTC date; JMAP reads a
+  LocalDateTime `until` as UTC and emits UTC digits as a
+  LocalDateTime. For a zoned series each can move the last
+  occurrence by a day.
+- **JMAP `duration` is elapsed time.** A duration spanning a DST
+  change is emitted as elapsed hours; bifrost adds it to the local
+  start, so its local end is an hour off. RFC 8984 durations of whole
+  days are nominal (civil) days.
+- **Graph `relativeYearly` is not parsed** by
+  `parse_graph_recurrence`, which bifrost can write; the series is
+  dropped.
+- **Graph and gcal timed output drops fractional seconds**
+  (`format!("{:.0}")`) that the write paths accept and store.
+- **`Event::real_span` is now the identity.** Its one remaining
+  caller is the CalDAV time-range REPORT in `src/caldav/mod.rs`;
+  inline `start` / `end` there and delete it.
+- **JMAP RSVP cannot find its participant.** bifrost's RSVP first
+  calls `ParticipantIdentity/get` (JMAP Calendars draft) for the
+  account's scheduling addresses and then matches participants'
+  `calendarAddress` against them. The participant projection now
+  emits `calendarAddress`, but `ParticipantIdentity/get` is not
+  dispatched (`src/jmap.rs` method table), so the RSVP still fails
+  with no identity to answer as.
 
 ## Cosmetic and housekeeping
 

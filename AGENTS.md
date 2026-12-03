@@ -67,10 +67,11 @@ there.
   for stable key ordering.
 - Auth is opt-in: every protocol accepts any credential by default
   (basic, LOGIN, XOAUTH2, OAUTHBEARER all return success without
-  validating). The HTTP-based listeners (JMAP, Graph, Gmail) can
-  switch to bearer enforcement by setting `[oauth] enforce = true`
-  in the fixture; tokens come from the mock OAuth provider on the
-  JMAP listener (`/oauth/token`). IMAP and SMTP keep their own
+  validating). Every HTTP listener (JMAP, Graph, Gmail, gcal,
+  People, CalDAV, CardDAV, EWS) switches to bearer enforcement when
+  the fixture sets `[oauth] enforce = true`, refusing per RFC 6750
+  through `oauth::BearerFailure`; tokens come from the mock OAuth
+  provider on the JMAP listener (`/oauth/token`). IMAP and SMTP keep their own
   always-accept auth surfaces. See
   `reference/ratatoskr-oauth-surface.md`.
 - Multi-account fixtures: every resource type carries an
@@ -255,6 +256,13 @@ there.
   `bulk_emails`. Lifted from `<ratatoskr>/crates/dev-seed/src/
   templates.rs` and pruned.
 - `src/sentinel.rs` - atomic readiness-file write (temp + rename).
+- `src/mime.rs` - the one MIME tree of a structured email (plain /
+  HTML leaf, `multipart/alternative`, `multipart/mixed` with
+  attachments), with content-derived boundaries. IMAP `BODY[]` /
+  `BODY[section]` / `BODYSTRUCTURE` and the Gmail payload walk it;
+  Graph `$value` and the JMAP whole-message blob reach it through
+  IMAP's `assembled_rfc822`. See `reference/ratatoskr-imap-surface.md`
+  § "Message bodies".
 - `src/timeutil.rs` - UTC helpers over `jiff`, and the one timestamp
   syntax check. Timestamps are `jiff::Timestamp` everywhere (fixture,
   wire, request log); the UTC civil <-> instant conversions go
@@ -285,6 +293,14 @@ there.
   cert PEM beside the readiness file before the sentinel so a client
   can trust it as a root (`reference/orchestration.md`).
 - `src/shutdown.rs` - SIGTERM/SIGINT handler.
+- `src/listener.rs` - what every HTTP listener shares: `serve_http`,
+  the bearer layer (`with_bearer`, taking the protocol's deny body;
+  status and challenge come from `oauth::BearerFailure`), the request
+  tap the REST listeners run (`with_request_tap`: announce trigger,
+  request-log row, latency), and the Google-family error envelope.
+  Bearer wraps the tap, so a denied request is never logged to the
+  ring nor fires an announce. `main.rs` binds every listener from one
+  table in readiness-sentinel order and drains one task list.
 - `src/lib.rs` - library surface; `main.rs` keeps just the runtime.
 - `src/request_log.rs` - cross-protocol request log. `RequestLog`
   is a cheap-to-clone `Arc<Mutex<Vec<RequestEntry>>>` threaded into
@@ -347,7 +363,7 @@ there.
   it fires once before serving attachment bytes on JMAP
   `/jmap/download/...`, Gmail `/messages/{id}/attachments/{aid}`,
   Graph `/messages/{id}/attachments/{aid}` (JSON + `/$value`), and
-  IMAP `FETCH BODY[N]` for `N >= 2` - the per-protocol fetch path
+  IMAP `FETCH BODY[section]` resolving to an attachment part - the per-protocol fetch path
   ratatoskr's prefetch hits across all four backends. Per-attachment
   overrides keyed by blob_id stack on top: `attachment:<blob_id>`
   adds to the base `attachment` value when that specific blob is
@@ -365,14 +381,20 @@ there.
   record to exist in that account. `mailbox_parent_cycles` judges a
   `parentId` forest. See `reference/ratatoskr-jmap-surface.md`
   § "Account scoping" / "Creation references".
-- `src/jmap_calendar.rs` - JMAP calendar surface (`Calendar/get`
-  + `Calendar/changes` + `CalendarEvent/get` + `CalendarEvent/
-  changes` + `CalendarEvent/set`). Projects fixture `Calendar` /
-  `Event` to JSCalendar (RFC 8984) objects; mutations land via
-  `Fixture::mutate` and append the same `event_*` transitions
-  Graph and CalDAV write. `CalendarEvent/changes` unions
-  `event_delta_since` across every fixture calendar since JMAP
-  carries no per-calendar filter on `/changes`.
+- `src/jmap_calendar/` - JMAP calendar surface. `mod.rs` holds the
+  method handlers (`Calendar/get`, `CalendarEvent/get` / `query` /
+  `set`) with account scoping, state guards and the create / patch
+  rules that depend on the event being written; `jscalendar.rs` is
+  the RFC 8984 wire codec both ways (start / duration / timeZone,
+  recurrence rules, alerts, the address-derived participant ids).
+  Mutations land via `Fixture::mutate` and append the same
+  `event_*` transitions Graph and CalDAV write. `Calendar/changes`
+  and `CalendarEvent/changes` are the shared `/changes` handler.
+- Calendar time zones: every stored `Event` time is a real instant;
+  `Event::time_zone` is the zone the event was written in, the anchor
+  each projection renders it in and a client expands its recurrence
+  in. Fixtures author a zoned time as the zone's wall clock, converted
+  once at load. Graph, Google and JMAP writes store the zone they name.
 - `src/jmap_contacts.rs` - JMAP contacts surface (`AddressBook/get`
   + `ContactCard/get` + `ContactCard/query` + `ContactCard/changes`
   + `ContactCard/set`). Projects fixture `ContactFolder` / `Contact`
@@ -595,6 +617,12 @@ there.
   fixture. Its module docs state the ceiling explicitly: the mock
   places the change in the request sequence, it does not schedule what
   the consumer's tasks do with it.
+- `tests/listeners.rs` - the shared listener plumbing: the three
+  RFC 6750 bearer refusal classes on every enforcing listener with
+  each protocol's envelope kept, denied requests left untapped, the
+  `/test/requests` eviction header, Gmail Pub/Sub only on
+  mail-bearing steps, and a Gmail cursor surviving eviction of
+  mail-free transitions.
 - `tests/lifecycle.rs` - subprocess test that spawns the actual
   binary, polls for the readiness sentinel, hits a real network
   endpoint, sends SIGTERM, asserts a clean exit. Closes the
@@ -634,9 +662,18 @@ there.
   contract, the unknown-token 410 recovery, the `/v1/otherContacts`
   list and single read, field-mask enforcement, `searchContacts`,
   `createContact`, the selected-field and etag-guarded
-  `updateContact`, the store-or-refuse write rule and the photo-verb
-  refusal (the last group against `fixtures/people-small.toml`, which
-  adds a contact group and an other contact).
+  `updateContact`, the store-or-refuse write rule (labels,
+  preferences, addresses, organizations), the photo verbs (against
+  `fixtures/people-small.toml`, which adds a contact group and an
+  other contact), and directory access permitted-empty vs refused
+  (`fixtures/people-directory-empty.toml`).
+- `tests/jmap_contacts.rs` - the JSContact projection of every stored
+  contact field and the `ContactCard/set` store-or-refuse and carry
+  rules, against `fixtures/jmap-contacts-model.toml`.
+- `tests/graph_contacts_model.rs` - Graph contact projection of the
+  contact model (organizations[0], address slots, phone buckets) and
+  the carry rule for what Graph cannot see, against
+  `fixtures/graph-contacts-model.toml`.
 - `tests/caldav.rs` - CalDAV integration tests via
   `tower::ServiceExt::oneshot`. Covers OPTIONS, the discovery
   walk (root + well-known + principal + home + Depth 0/1),
@@ -654,11 +691,19 @@ there.
 - `tests/carddav.rs` - CardDAV relocation and identity tests via
   `tower::ServiceExt::oneshot`: `MOVE` between address books, its
   refusals, percent-decoded `Destination`, the PUT 409 for an id live
-  at another resource, the body-`UID` 400, and 405 for unmodelled
-  verbs.
+  at another resource, the body-`UID` 400, 405 for unmodelled
+  verbs, the vCard projection of labels, PREF, organizations, ADR and
+  PHOTO with its refusals and the PUT carry rules, and that a card's
+  ETag and its book's CTag never return to an earlier value across
+  change-log eviction and reset.
 - `fixtures/jmap-small.toml` and `fixtures/jmap-small.lua` - the
   canonical v0 scenario in both authoring formats. Asserted
   equivalent by `tests/lua_fixture.rs`.
+- `fixtures/body-html.toml` and `fixtures/body-html.lua` - one email
+  per HTML body shape (plain + HTML, HTML only, plain + HTML with an
+  attachment). Drive the body tests in `tests/imap.rs`,
+  `tests/gmail.rs` and `tests/graph.rs`; asserted equivalent in
+  `tests/lua_fixture.rs`.
 - `fixtures/jmap-bulk.lua` - 10k-email scale fixture demonstrating
   `bulk_emails`.
 - `fixtures/jmap-medium.lua` - 1,000 generated emails in Inbox.
@@ -910,11 +955,13 @@ of the per-folder walks would report a moved card destroyed), and `ContactCard/s
 update / destroy through `Fixture::mutate`. Each `Contact` projects
 to a JSContact Card - `@type` / `version` / `uid` / `kind`, `id`,
 `addressBookIds` (the contact's folder maps to its AddressBook),
-`name.full`, and `emails` (1-based `e<n>` keys, `{ @type:
-EmailAddress, address }`); the fixture `Contact` has no phones /
-organizations / addresses / notes / media, so those JSContact maps
-are omitted on read and accepted-but-not-stored on `ContactCard/set`
-(mirroring the People-API write-back). Mutations record the same
+`name.full`, `emails` / `phones` (contexts or label, `pref: 1`),
+`addresses`, `organizations` + `titles`, `notes` and a photo
+`media` entry; `ContactCard/set` stores or refuses every one
+(`invalidProperties`), carrying what JSContact cannot express (an
+email's display name, an organization's department) from the stored
+entry with the same identity. See
+`reference/ratatoskr-jmap-surface.md` contacts section. Mutations record the same
 `contact_*` transitions Graph `contacts/delta` and the People
 listener observe, so a JMAP write surfaces cross-protocol.
 `ContactCard/set` create mints `mock-contact-<n>` ids. All reads
@@ -929,21 +976,23 @@ state); it drives bifrost's contacts sync flow (`AddressBook/get`
 JMAP calendars: complete for v0. Session advertises
 `urn:ietf:params:jmap:calendars` whenever the fixture has any
 `[[calendar]]` entry. Surface: `Calendar/get` (no-ids list +
-filtered + notFound), `Calendar/changes` (seed-or-current),
-`CalendarEvent/get` projecting fixture `Event` to RFC 8984
+filtered + notFound), `Calendar/changes` (the shared `/changes`
+walk), `CalendarEvent/get` projecting fixture `Event` to RFC 8984
 JSCalendar (`@type: Event`, `id` / `uid`, `calendarIds`,
-`title`, `description`, `start` LocalDateTime, `duration` ISO
-8601, `timeZone: UTC`, `showWithoutTime` for all-day,
-`locations` with `loc1` named entry, `participants` with owner
-+ attendee roles + `sendTo: {imip: mailto:...}`),
+`title`, `description`, `start` LocalDateTime in the event's zone,
+`duration` ISO 8601, `timeZone` the written zone (UTC for none),
+`showWithoutTime` for all-day, `locations` with `loc1` named entry,
+`participants` with owner + attendee roles + `sendTo: {imip:
+mailto:...}`, attendee ids derived from the address so they survive
+a list rewrite),
 `CalendarEvent/query` (the read path bifrost actually drives -
 `Email/query`-shaped envelope with an AND FilterOperator of
 `inCalendar` + `after` + `before` plus `text`, `position` /
 `limit` / `calculateTotal` paging, start-sorted; bifrost
 re-filters the time range client-side so the mock's overlap
-test stays coarse), `CalendarEvent/changes` unioning
-`event_delta_since` across every declared calendar (JMAP carries
-no per-calendar filter on `/changes`), and `CalendarEvent/set`
+test stays coarse), `CalendarEvent/changes` (the shared account-wide
+`/changes` walk; JMAP carries no per-calendar filter on `/changes`),
+and `CalendarEvent/set`
 create / update / destroy through `Fixture::mutate`. Mutations
 record the same
 `event_*` transitions Graph and CalDAV write, so a JMAP
@@ -994,10 +1043,12 @@ bifrost's inventory FETCH is `(UID FLAGS ENVELOPE RFC822.SIZE
 MODSEQ)` - it always requests `ENVELOPE` and appends `MODSEQ`
 because we advertise `CONDSTORE QRESYNC`, so without those two the
 attr list parsed to nothing and the whole `UID FETCH` replied `BAD`,
-breaking initial mail sync. Single-part text emails stay byte-
-identical to the pre-attachment wire format; multipart kicks in only
-when `email.attachments` is non-empty (boundary is
-`=_saehrimnir_<email-id>_=`). Plus a persistent mutation surface:
+breaking initial mail sync. Message bytes come from the shared MIME
+tree in `src/mime.rs`: a single text/plain or text/html leaf,
+`multipart/alternative` (plain then HTML) when both are stored, inside
+`multipart/mixed` when the email has attachments; boundaries are
+content-derived, never the id; `BODY[section]` takes dotted paths.
+Plus a persistent mutation surface:
 `UID STORE`, `UID COPY`, `UID EXPUNGE`, and the mailbox-CRUD commands `CREATE` / `RENAME` / `DELETE` (`RENAME` re-parents to serve bifrost's container move; `DELETE` removes the mailbox with its messages - each loses the membership and one left in no mailbox is destroyed - refusing only `INBOX` and a mailbox with inferiors; the Graph and Gmail deletes share the same `Fixture::destroy_mailbox_cascade`, so no delete leaves an email naming a gone mailbox, and every protocol's create mints through `Fixture::mint_mailbox_id`, which never reissues a destroyed id). Each takes a brief
 write guard, mutates the shared `Fixture`, bumps `state`, and
 records a transition so the change surfaces in the next JMAP
@@ -1349,16 +1400,22 @@ in either form. Every Person-emitting route enforces its
 validated against the endpoint's vocabulary, 400 `INVALID_ARGUMENT`
 otherwise), and the Google error envelope carries `error.status`.
 `people:searchContacts` does phrase-prefix search at word boundaries,
-cursorless. Writes store or refuse every field (`decode_write`): a
-value the fixture `Contact` cannot hold (email label, preference,
-addresses, a second organization) is a 400, never a silent drop.
+cursorless. Writes store or refuse every field (`decode_write`):
+labels (`type`), preferences (`sourcePrimary`, at most one per
+field), addresses and every organization are stored, and a value the
+fixture `Contact` cannot hold is a 400, never a silent drop.
 `POST /v1/people:createContact` mints `mock-contact-<n>` in the
 default contact folder and records `contact_created`;
 `PATCH /v1/people/{id}:updateContact` writes only the
 `updatePersonFields` selection, behind the CONTACT source etag (a
 content hash, so it moves with any protocol's write; a mismatch is
-400 `failedPrecondition`), and records `contact_updated`; the photo
-verbs are refused 400 (no photo slot). See
+400 `failedPrecondition`), and records `contact_updated`;
+`:updateContactPhoto` stores the sniffed image bytes and
+`:deleteContactPhoto` clears them (no etag precondition), the photo
+read back as a `data:` URI `photos[].url`. Directory access is
+`Fixture::directory_permitted` (`[[account]] directory`, else
+whether the account has directory people): refused is 403, permitted
+with no people an empty page. See
 `reference/ratatoskr-people-surface.md`.
 `DELETE /v1/people/{id}:deleteContact` (removes the contact and
 records `contact_destroyed` so the next delta emits a
@@ -1463,7 +1520,9 @@ Per protocol:
 - Gmail: `POST /gmail/v1/users/me/watch` registers a Cloud Pub/Sub
   watch (topicName / labelIds) for the bearer's account and returns
   `{ historyId, expiration }`; `POST .../stop` cancels it (204). On
-  state advance, an account with an active watch gets a Pub/Sub push
+  a state advance whose per-account transition carries Gmail history
+  (`Transition::carries_gmail_history`: a message added or deleted, or
+  a label change), an account with an active watch gets a Pub/Sub push
   envelope (`message.data` = standard-base64 of `{ emailAddress,
   historyId }`) published onto the in-memory Pub/Sub sink and, if a
   push endpoint is registered, POSTed there.
@@ -1588,8 +1647,12 @@ applies the same three rules to contacts. See
 the event with the same If-Match semantics. Mutations land on
 the change_log so a subsequent Graph `calendarView/delta`
 observes the CalDAV write through the same `event_*` id sets.
-ETags and CTags derive deterministically from the newest retained
-change-log transition touching the resource, plus its id. `MKCALENDAR` on
+ETags and CTags (CalDAV and CardDAV alike) are
+`Fixture::dav_record_tag` / `dav_collection_tag`: reset epoch,
+account, and the counter of the last transition touching the record
+(or the collection or any member at either end), read from per-account
+touch maps kept outside the bounded ring, so a validator never falls
+back to an earlier value after eviction. `MKCALENDAR` on
 `/calendars/{user}/{cal}/` parses optional `displayname` /
 `calendar-color` props from the request body, creates the
 fixture `Calendar` bound to the principal's account, and records
