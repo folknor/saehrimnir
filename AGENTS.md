@@ -675,6 +675,15 @@ there.
   (`myRights`, `forbidden` per item), JMAP `isOrigin`, and the
   MKCALENDAR `calendar-timezone` round trip, against
   `fixtures/gcal-roles.toml`.
+- `tests/calendar_exceptions.rs` - edited single occurrences against
+  `fixtures/calendar-occurrences.toml`: Graph time move keeping the
+  instance id, the adjacent-day boundary, live inheritance of unset
+  fields, per-occurrence RSVP (an answer equal to the inherited one
+  kept), delete turning an edit into an exclusion, a reshaped series
+  dropping orphaned edits and exclusions, Google instance PATCH, the
+  CalDAV detached VEVENT and same-VEVENT query pairing, the JMAP
+  `recurrenceOverrides` patch and `text`, and one changed
+  `calendarView/delta` row.
 - `tests/calendar_occurrences.rs` - occurrence expansion on every
   calendar listener against `fixtures/calendar-occurrences.toml` (an
   Oslo weekly series across DST with an excluded last occurrence, an
@@ -1552,10 +1561,13 @@ envelope. Mounted on `--people-port`; sentinel grows a
 
 Gmail: complete for v0's mail-sync path. `/gmail/v1/users/me/profile`
 + `/labels` (list, plus `create` / `patch` / `delete` for user-label CRUD, the created label's `color` stored and echoed back in `labels.list` for the color round-trip) + `/threads` (list paginated by `nextPageToken`, with
-`q=after:YYYY/M/D` filtering) + `/threads/{id}` (full MIME payload
+`q` search evaluated by `src/gmail/search.rs` - the Gmail operators
+bifrost's search encoder builds, Gmail precedence, a thread matching
+through any one message, anything unmodelled a 400 `invalidQuery`
+naming the piece) + `/threads/{id}` (full MIME payload
 projection of fixture emails into Gmail's nested mimePart shape) +
 `/messages` (message-centric list - bifrost's `GoogleAccount`
-backfills via `messages.list`, not `threads`; same `q=after:` /
+backfills via `messages.list`, not `threads`; same `q` search and
 `t.<offset>` paging contract, `{id, threadId}` entries) +
 `/messages/{id}?format=metadata|full|minimal|raw` (per-message
 hydration; `metadata`/`full`/`minimal` reuse the thread surface's
@@ -1721,16 +1733,28 @@ write symmetric):
   an unmodelled property is refused). `CalendarEvent/set` create
   + update accept the structured form; `recurrenceRules: null`
   on update clears. Exclusions ride `recurrenceOverrides`
-  (`{"excluded": true}` only).
+  (`{"excluded": true}` written; edited instances read back as
+  patches).
 `src/recurrence.rs` houses the shared `ParsedRule` plus
 `format_rrule` (the write-side inverse) and the occurrence
 expander every range read uses (Google `singleEvents=true`
 instances, Graph `calendarView` occurrences, the JMAP and CalDAV
 range matches). Google and Graph address an occurrence by the
-instance id `{master}_{YYYYMMDDTHHMMSSZ}`: GET serves it, DELETE
-adds an exclusion to the master, a single-occurrence PATCH is 400
-(no exception events are modelled). Graph projects a stored rule
-only when a pattern says the same series.
+instance id `{master}_{YYYYMMDDTHHMMSSZ}` of its generated slot:
+GET serves it, DELETE adds an exclusion to the master, and a
+PATCH (Graph also an RSVP) edits that occurrence alone.
+Edited occurrences (`Event::overrides`, rules in
+`src/recurrence/overrides.rs`) are sparse per-slot patches on the
+master: a property the edit names is the occurrence's own, every
+other one follows the master live. The expander serves an edited
+occurrence at its effective time and never at its slot; Graph
+projects it `type: exception`, Google with `originalStartTime` the
+slot, CalDAV as a detached `RECURRENCE-ID` VEVENT, JMAP as a
+`recurrenceOverrides` patch. `Event::settle_overrides` runs on every
+event write and drops the edits and exclusions of slots a reshaped
+series no longer generates. CalDAV PUT and JMAP `/set` do not write
+edits yet (TODO.md). Graph projects a stored rule only when a pattern
+says the same series.
 
 CalDAV: complete for v0's calendar-sync path. Discovery
 (`PROPFIND /` -> principal -> calendar-home-set -> calendar

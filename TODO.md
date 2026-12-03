@@ -57,6 +57,16 @@ From the ratatoskr A5 / B8-groups gap report:
 
 The A5 / B8 report is now cleared.
 
+## Gmail list `includeSpamTrash`
+
+- [ ] The Gmail list routes validate `includeSpamTrash` but list Spam
+  and Trash whatever its value. Real Gmail leaves them out when it is
+  absent or `false`, unless the query names them (`in:spam`,
+  `in:trash`, `in:anywhere`). bifrost always sends `true`, so no
+  consumer path differs today; honouring it moves the base set every
+  sync-path list reads, so it needs its own pass over the tests that
+  list without the parameter.
+
 ## From the Gmail bulk-mutation slice
 
 Landed: the fixture identity digest
@@ -105,14 +115,9 @@ Google Calendar). Only items that need work end up here.
 
 ### Eventually (only when something forces it)
 
-- **[gaps] Calendar `access_role` is projected by gcal only.** The
-  fixture `Calendar::access_role` gates the gcal write verbs, but JMAP
-  `Calendar/get` still serves an all-true `myRights`, Graph serves no
-  `canEdit`, CalDAV PROPFIND an unconditional privilege set, and their
-  writes are never refused on a reader calendar. Project and enforce
-  the one role on every calendar listener. The Lua loader also builds
-  no calendars at all (`calendars: vec![]` in `src/lua.rs`), so roles
-  (like every calendar) are TOML-only.
+- **[gaps] The Lua loader builds no calendars.** `src/lua.rs` sets
+  `calendars: vec![]` and has no `calendar` builder, so calendars, and
+  with them roles and calendar zones, are TOML-only.
 
 ## Auth and request-log follow-ups
 
@@ -186,31 +191,48 @@ kinds, a written duration and a gap-written start clock are kept, and
 every range read (Graph `calendarView/delta` included) expands
 occurrences. What is left:
 
-- **Graph exception events.** The model keeps no exception (moved or
-  edited) occurrence: an occurrence PATCH is 400 and `originalStart`
-  is always the occurrence's own start. Graph `calendarView/delta`
-  also reports only the net difference between two snapshots of its
-  window, never Graph's extra tombstones for activity outside the
-  window nor replays of intermediate changes. Build both if a consumer
-  flow comes to depend on them.
-- **CalDAV collection zone.** `[[calendar]] time_zone` frames all-day
-  dates for Google and Graph only. CalDAV range reads use the REPORT's
-  `C:timezone` then UTC, and neither serve the fixture zone as
-  `calendar-timezone` nor read it from MKCALENDAR. bifrost's REPORTs
-  send no `C:timezone`, so the collection default is what would frame
-  them.
-- **JMAP organizer-copy RSVP.** `CalendarEvent/get` omits `isOrigin`.
-  Bifrost reads an absent value as false, so it requests
-  `sendSchedulingMessages` for an organizer's copy when answering with
-  a status other than needs-action. Project the scheduling origin when
-  modeling organizer-copy RSVP.
-
-## Cosmetic and housekeeping
-
-- Plan-3 / ratatoskr wiring. From saehrimnir's side this just needs
-  bifrost's JMAP/IMAP/Graph/Gmail/SMTP clients to talk
-  to us cleanly. Behaviours worth re-verifying when plan-3 lights
-  up: whether the JMAP client follows a relative `apiUrl`, whether
-  ratatoskr's IMAP client tolerates our exact greeting/CAPABILITY
-  ordering, whether Gmail's q-parser mismatch (we only honour
-  `after:YYYY/M/D`) trips any internal-sync code path.
+- **[gaps] Edited occurrences: the remaining writers.** Graph and
+  Google write per-slot edits (`Event::overrides`, rules in
+  `src/recurrence/overrides.rs`) and every listener reads them. Still
+  missing:
+  - CalDAV PUT ingest of detached `RECURRENCE-ID` VEVENTs. bifrost's
+    CalDAV writer edits detached VEVENTs, and a multi-VEVENT PUT is
+    400 today. Diff each detached VEVENT against its GENERATED slot (not
+    the master's DTSTART) and against the stored edit, so a value equal
+    to what it was keeps its inherit or explicit state; resolve the
+    RECURRENCE-ID through the slot's civil aliases, refuse two claiming
+    one slot, and treat an absent property the master has as an
+    explicit clear. Decide detached-only resources and `RANGE`.
+  - JMAP `recurrenceOverrides` patch writes (create, update, whole-map
+    and `recurrenceOverrides/<key>` paths), with keys resolved through
+    slot lookup. The zone / kind exclusion re-keying in
+    `jmap_calendar::apply_event_update` should go through the same
+    lookup.
+  - TOML / Lua authoring of edits, including change-script ops, with an
+    inherit-vs-clear spelling that does not lean on Lua `nil` or TOML
+    absence.
+  - Google's unexpanded (no `singleEvents`) list serves masters only,
+    so an edit reaches an unexpanded sync client as nothing but a moved
+    `etag`. Serving exception rows needs a per-sync history of which
+    rows a client saw, to withdraw one whose edit was dropped without
+    suppressing the restored instance. bifrost reads Google only through
+    `singleEvents=true`.
+- **[gaps] A start on the second side of a DST fold is served as the
+  first.** CalDAV `DTSTART;TZID=` and JMAP `start` spell an instant by
+  its wall clock in the event's zone, and a later-fold instant reads
+  back as the earlier one an hour off. It applies to single events
+  today and to a Google-moved edited occurrence. Emit such a time in
+  UTC (CalDAV) or keep the written side (JMAP has no offset slot).
+- **Graph `calendarView/delta` replay.** A round reports only the net
+  difference between two snapshots of its window, never Graph's extra
+  tombstones for activity outside the window nor replays of
+  intermediate changes. No consumer flow is known to depend on either.
+- **[gaps] Floating CalDAV date-times are read as UTC.** A floating
+  DTSTART / DTEND (no TZID, no `Z`) on PUT is stored as a UTC instant,
+  and an authored `raw_ical` master or override with floating times is
+  timed as UTC by the REPORT evaluator (`vevent_timings` in
+  `src/caldav/ical.rs`). RFC 4791 reads floating times in the
+  collection zone (`Calendar::time_zone`, now the REPORT fallback for
+  DATE values). Needs a floating value kind on the stored event (it
+  must stay floating on read back, not turn into a zoned event).
+  bifrost writes TZID or DATE values, never floating ones.
