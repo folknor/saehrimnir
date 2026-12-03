@@ -20,6 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 use tower::ServiceExt;
 
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, imap, routes};
 
 const FIXTURE: &str = "fixtures/imap-uid-reset.toml";
@@ -35,8 +36,9 @@ struct Harness {
 /// (including an IDLE wake).
 fn harness() -> Harness {
     let fix = fixture::load(std::path::Path::new(FIXTURE)).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let state = routes::AppState::for_test(std::sync::Arc::clone(&handle));
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let state = routes::AppState::for_test(handles);
     let push = state.shared.push.clone();
     let router = routes::router(state);
     Harness {

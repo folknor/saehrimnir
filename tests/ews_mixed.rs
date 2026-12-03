@@ -16,21 +16,18 @@ use tower::ServiceExt;
 
 use saehrimnir::ews;
 use saehrimnir::graph::exchange_ids::{decode, encode};
+use saehrimnir::shared::SharedHandles;
 
-fn handle() -> saehrimnir::shared::FixtureHandle {
-    saehrimnir::shared::handle(
+fn handle() -> SharedHandles {
+    SharedHandles::for_test(
         saehrimnir::fixture::load(std::path::Path::new("fixtures/ews-mixed-moves.toml")).unwrap(),
     )
 }
 
 /// Graph with EWS co-mounted, as `main.rs` serves it.
-fn app(h: &saehrimnir::shared::FixtureHandle) -> axum::Router {
-    saehrimnir::graph::router(saehrimnir::graph::AppState::for_test(
-        std::sync::Arc::clone(h),
-    ))
-    .merge(ews::router(ews::AppState::for_test(std::sync::Arc::clone(
-        h,
-    ))))
+fn app(h: &SharedHandles) -> axum::Router {
+    saehrimnir::graph::router(saehrimnir::graph::AppState::for_test(h.clone()))
+        .merge(ews::router(ews::AppState::for_test(h.clone())))
 }
 
 async fn send(
@@ -167,14 +164,19 @@ async fn translate_exchange_ids_is_per_input_and_account_scoped() {
 async fn a_round_trip_through_a_public_folder_is_lossless() {
     let h = handle();
     let app = app(&h);
-    let before_state = h.read().unwrap().state_for("account-primary").to_string();
+    let before_state = h
+        .fixture
+        .read()
+        .unwrap()
+        .state_for("account-primary")
+        .to_string();
 
     let out = ews_op(&app, &move_body(&encode("m-rich"), "pf-mail")).await;
     assert_eq!(code(&out), "NoError", "{out}");
     let pub_id = new_item_id(&out);
     assert!(pub_id.starts_with("pubitem-"), "{pub_id}");
     {
-        let f = h.read().unwrap();
+        let f = h.fixture.read().unwrap();
         assert!(f.emails.iter().all(|e| e.id != "m-rich"));
         assert_ne!(f.state_for("account-primary"), before_state);
         let item = f.public_item(&pub_id).unwrap();
@@ -204,7 +206,7 @@ async fn a_round_trip_through_a_public_folder_is_lossless() {
     let out = ews_op(&app, &move_body(&pub_id, &encode("archive"))).await;
     assert_eq!(code(&out), "NoError", "{out}");
     let rest = decode(&new_item_id(&out)).unwrap();
-    let f = h.read().unwrap();
+    let f = h.fixture.read().unwrap();
     assert!(f.public_item(&pub_id).is_none());
     let e = f.emails.iter().find(|e| e.id == rest).unwrap();
     assert_eq!(e.account_id, "account-primary");
@@ -228,7 +230,7 @@ async fn an_authored_public_item_lands_in_the_destination_account() {
     let out = ews_op(&app, &move_body("pi-1", &encode("shared-inbox"))).await;
     assert_eq!(code(&out), "NoError", "{out}");
     let rest = decode(&new_item_id(&out)).unwrap();
-    let f = h.read().unwrap();
+    let f = h.fixture.read().unwrap();
     let e = f.emails.iter().find(|e| e.id == rest).unwrap();
     assert_eq!(e.account_id, "account-shared");
     assert_eq!(e.subject.as_deref(), Some("Public notice"));
@@ -243,7 +245,7 @@ async fn mixed_moves_refuse_without_changing_anything() {
     let h = handle();
     let app = app(&h);
     let snapshot = || {
-        let f = h.read().unwrap();
+        let f = h.fixture.read().unwrap();
         (f.public_items.clone(), f.emails.clone())
     };
     let start = snapshot();

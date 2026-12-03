@@ -12,6 +12,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{lua, routes};
 
 fn router() -> axum::Router {
@@ -19,8 +20,8 @@ fn router() -> axum::Router {
     let source = std::fs::read_to_string(path).unwrap();
     let chunk = format!("@{}", path.display());
     let fix = lua::load_source_with_dir(&source, &chunk, path.parent().unwrap()).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    routes::router(routes::AppState::for_test(handle))
+    let handles = SharedHandles::for_test(fix);
+    routes::router(routes::AppState::for_test(handles))
 }
 
 async fn post(router: &axum::Router, uri: &str, body: &Value) -> (StatusCode, Value) {

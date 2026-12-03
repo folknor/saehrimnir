@@ -76,9 +76,9 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn for_test(fixture: crate::shared::FixtureHandle) -> Self {
+    pub fn for_test(shared: SharedHandles) -> Self {
         Self {
-            shared: SharedHandles::for_test(fixture),
+            shared,
             base_url: "http://127.0.0.1:0".to_string(),
         }
     }

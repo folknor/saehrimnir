@@ -19,11 +19,12 @@ use tower::ServiceExt;
 
 use std::sync::Arc;
 
-use saehrimnir::{fixture, lua, people, routes, shared, smtp};
+use saehrimnir::shared::SharedHandles;
+use saehrimnir::{fixture, lua, people, routes, smtp};
 
 fn router() -> axum::Router {
     let fix = fixture::load(Path::new("fixtures/graph-contacts-small.toml")).unwrap();
-    people::router(people::AppState::for_test(shared::handle(fix)))
+    people::router(people::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// Two routers (people + routes) sharing one fixture handle. Used
@@ -34,7 +35,7 @@ fn cross_protocol_routers(scenario_path: &str) -> (axum::Router, axum::Router) {
     let (fix, dispatcher) =
         lua::load_source_with_dispatcher(&std::fs::read_to_string(scenario_path).unwrap(), "@fxt")
             .unwrap();
-    let mut shared_handles = shared::SharedHandles::for_test(shared::handle(fix));
+    let mut shared_handles = SharedHandles::for_test(fix);
     shared_handles.dispatcher = Some(Arc::new(dispatcher));
     let people_state = people::AppState {
         shared: shared_handles.clone(),
@@ -495,7 +496,7 @@ async fn unknown_path_falls_back_to_404_envelope() {
 
 fn multi_account_people_router(store: saehrimnir::oauth::TokenStore) -> axum::Router {
     let fix = fixture::load(Path::new("fixtures/multi-account-small.toml")).unwrap();
-    let shared = shared::SharedHandles::for_test(shared::handle(fix)).with_token_store(store);
+    let shared = SharedHandles::for_test(fix).with_token_store(store);
     people::router(people::AppState { shared })
 }
 
@@ -519,8 +520,8 @@ async fn get_with_bearer(router: &axum::Router, uri: &str, token: &str) -> (Stat
 #[tokio::test]
 async fn people_connections_scope_by_bearer_token() {
     let store = saehrimnir::oauth::TokenStore::default();
-    let primary_token = store.mint("authorization_code", "account-primary", 1);
-    let secondary_token = store.mint("authorization_code", "account-secondary", 2);
+    let primary_token = store.mint("authorization_code", "account-primary");
+    let secondary_token = store.mint("authorization_code", "account-secondary");
 
     let r = multi_account_people_router(store.clone());
     let (_, v) = get_with_bearer(
@@ -549,7 +550,7 @@ async fn people_connections_scope_by_bearer_token() {
 async fn people_update_cross_account_returns_404() {
     // A token bound to secondary cannot update primary's contact.
     let store = saehrimnir::oauth::TokenStore::default();
-    let secondary_token = store.mint("authorization_code", "account-secondary", 1);
+    let secondary_token = store.mint("authorization_code", "account-secondary");
     let r = multi_account_people_router(store);
     let resp = r
         .oneshot(
@@ -578,7 +579,7 @@ const BIFROST_OTHER_CONTACTS_MASK: &str = "names,emailAddresses,phoneNumbers,met
 
 fn people_router() -> axum::Router {
     let fix = fixture::load(Path::new("fixtures/people-small.toml")).unwrap();
-    people::router(people::AppState::for_test(shared::handle(fix)))
+    people::router(people::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 async fn send_json(
@@ -1220,7 +1221,7 @@ async fn photo_upload_refuses_non_image_and_bad_base64() {
 #[tokio::test]
 async fn directory_permitted_empty_is_200_refused_is_403() {
     let fix = fixture::load(Path::new("fixtures/people-directory-empty.toml")).unwrap();
-    let permitted = people::router(people::AppState::for_test(shared::handle(fix)));
+    let permitted = people::router(people::AppState::for_test(SharedHandles::for_test(fix)));
     for uri in [
         "/v1/people:listDirectoryPeople?readMask=names,emailAddresses",
         "/v1/people:searchDirectoryPeople?query=&readMask=names,emailAddresses",

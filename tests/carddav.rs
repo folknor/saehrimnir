@@ -15,17 +15,18 @@ use axum::{
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{carddav, fixture};
 
-fn shared_router() -> (axum::Router, saehrimnir::shared::FixtureHandle) {
+fn shared_router() -> (axum::Router, SharedHandles) {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-contacts-small.toml")).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
+    let handle = SharedHandles::for_test(fix);
     (router(&handle), handle)
 }
 
-fn router(handle: &saehrimnir::shared::FixtureHandle) -> axum::Router {
+fn router(handle: &SharedHandles) -> axum::Router {
     carddav::router(carddav::AppState {
-        shared: saehrimnir::shared::SharedHandles::for_test(std::sync::Arc::clone(handle)),
+        shared: handle.clone(),
     })
 }
 
@@ -57,7 +58,7 @@ fn vcard(uid: &str) -> String {
 #[tokio::test]
 async fn principal_discovery_reports_the_requested_accounts_name() {
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
-    let app = router(&saehrimnir::shared::handle(fix));
+    let app = router(&SharedHandles::for_test(fix));
     let props = r#"<D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
         <D:prop><D:displayname/><C:addressbook-home-set/></D:prop>
     </D:propfind>"#;
@@ -91,7 +92,12 @@ async fn principal_discovery_reports_the_requested_accounts_name() {
 #[tokio::test]
 async fn conditional_card_writes_require_strong_tags() {
     let (app, handle) = shared_router();
-    let initial_state = handle.read().unwrap().state_for("account-1").to_string();
+    let initial_state = handle
+        .fixture
+        .read()
+        .unwrap()
+        .state_for("account-1")
+        .to_string();
     let src = "/addressbooks/account-1/cf-default/contact-001.vcf";
     let dst = "/addressbooks/account-1/cf-vendors/contact-001.vcf";
     let resp = app
@@ -121,7 +127,10 @@ async fn conditional_card_writes_require_strong_tags() {
             );
         }
     }
-    assert_eq!(handle.read().unwrap().state_for("account-1"), initial_state);
+    assert_eq!(
+        handle.fixture.read().unwrap().state_for("account-1"),
+        initial_state
+    );
 
     assert_eq!(
         call(
@@ -143,7 +152,12 @@ async fn conditional_card_writes_require_strong_tags() {
 #[tokio::test]
 async fn move_relocates_a_card_between_address_books() {
     let (app, handle) = shared_router();
-    let s0 = handle.read().unwrap().state_for("account-1").to_string();
+    let s0 = handle
+        .fixture
+        .read()
+        .unwrap()
+        .state_for("account-1")
+        .to_string();
     let src = "/addressbooks/account-1/cf-default/contact-001.vcf";
     let dst = "/addressbooks/account-1/cf-vendors/contact-001.vcf";
     let status = call(
@@ -163,7 +177,7 @@ async fn move_relocates_a_card_between_address_books() {
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(call(&app, "GET", src, &[], "").await, StatusCode::NOT_FOUND);
     assert_eq!(call(&app, "GET", dst, &[], "").await, StatusCode::OK);
-    let f = handle.read().unwrap();
+    let f = handle.fixture.read().unwrap();
     assert_eq!(
         f.contacts.iter().filter(|c| c.id == "contact-001").count(),
         1
@@ -184,7 +198,12 @@ async fn move_relocates_a_card_between_address_books() {
 #[tokio::test]
 async fn move_refusals_leave_the_card_in_place() {
     let (app, handle) = shared_router();
-    let s0 = handle.read().unwrap().state_for("account-1").to_string();
+    let s0 = handle
+        .fixture
+        .read()
+        .unwrap()
+        .state_for("account-1")
+        .to_string();
     let src = "/addressbooks/account-1/cf-default/contact-001.vcf";
     let cases: &[(&str, StatusCode)] = &[
         (
@@ -208,7 +227,7 @@ async fn move_refusals_leave_the_card_in_place() {
             "{dest}"
         );
     }
-    assert_eq!(handle.read().unwrap().state_for("account-1"), s0);
+    assert_eq!(handle.fixture.read().unwrap().state_for("account-1"), s0);
 }
 
 /// A percent-encoded Destination resolves like the plain one, as on the
@@ -233,13 +252,18 @@ async fn move_destination_is_percent_decoded() {
 #[tokio::test]
 async fn put_of_an_id_live_in_another_address_book_is_refused() {
     let (app, handle) = shared_router();
-    let s0 = handle.read().unwrap().state_for("account-1").to_string();
+    let s0 = handle
+        .fixture
+        .read()
+        .unwrap()
+        .state_for("account-1")
+        .to_string();
     let other = "/addressbooks/account-1/cf-vendors/contact-001.vcf";
     assert_eq!(
         call(&app, "PUT", other, &[], &vcard("contact-001")).await,
         StatusCode::CONFLICT
     );
-    let f = handle.read().unwrap();
+    let f = handle.fixture.read().unwrap();
     assert_eq!(
         f.contacts.iter().filter(|c| c.id == "contact-001").count(),
         1
@@ -321,7 +345,7 @@ async fn put_stores_labels_preference_organizations_addresses_and_photo() {
         StatusCode::NO_CONTENT
     );
     {
-        let f = handle.read().unwrap();
+        let f = handle.fixture.read().unwrap();
         let c = f.contacts.iter().find(|c| c.id == "contact-001").unwrap();
         assert_eq!(c.emails[0].label.as_deref(), Some("work"));
         assert!(c.emails[0].primary);
@@ -365,7 +389,7 @@ async fn put_stores_labels_preference_organizations_addresses_and_photo() {
         call(&app, "PUT", C1, &[], &vcard("contact-001")).await,
         StatusCode::NO_CONTENT
     );
-    let f = handle.read().unwrap();
+    let f = handle.fixture.read().unwrap();
     let c = f.contacts.iter().find(|c| c.id == "contact-001").unwrap();
     assert!(c.photo.is_none() && c.organizations.is_empty() && c.emails.is_empty());
 }
@@ -384,7 +408,7 @@ async fn photo_round_trip_preserves_non_image_media_type() {
     let (status, etag) = put(&app, C1, &body).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(etag.is_some());
-    let fixture = handle.read().unwrap();
+    let fixture = handle.fixture.read().unwrap();
     let contact = fixture
         .contacts
         .iter()
@@ -410,6 +434,7 @@ async fn put_serves_and_parses_a_photo_uri() {
     );
     assert_eq!(
         handle
+            .fixture
             .read()
             .unwrap()
             .contacts
@@ -435,7 +460,7 @@ async fn put_serves_and_parses_a_photo_uri() {
 async fn put_preserves_what_vcard_cannot_carry_on_addresses() {
     let (app, handle) = shared_router();
     {
-        let mut f = handle.write().unwrap();
+        let mut f = handle.fixture.write().unwrap();
         let c = f
             .contacts
             .iter_mut()
@@ -469,7 +494,7 @@ async fn put_preserves_what_vcard_cannot_carry_on_addresses() {
         call(&app, "PUT", C1, &[], card).await,
         StatusCode::NO_CONTENT
     );
-    let f = handle.read().unwrap();
+    let f = handle.fixture.read().unwrap();
     let a = &f
         .contacts
         .iter()
@@ -488,7 +513,12 @@ async fn put_preserves_what_vcard_cannot_carry_on_addresses() {
 #[tokio::test]
 async fn put_refuses_values_the_model_cannot_store() {
     let (app, handle) = shared_router();
-    let s0 = handle.read().unwrap().state_for("account-1").to_string();
+    let s0 = handle
+        .fixture
+        .read()
+        .unwrap()
+        .state_for("account-1")
+        .to_string();
     for line in [
         "ADR:PO Box 1;;1 Main St;;;;",
         "ADR:;Suite 5;1 Main St;;;;",
@@ -507,7 +537,7 @@ async fn put_refuses_values_the_model_cannot_store() {
             "{line}"
         );
     }
-    assert_eq!(handle.read().unwrap().state_for("account-1"), s0);
+    assert_eq!(handle.fixture.read().unwrap().state_for("account-1"), s0);
 }
 
 /// A stored formatted-only primary address is kept across a PUT, so a
@@ -517,6 +547,7 @@ async fn put_refuses_values_the_model_cannot_store() {
 async fn put_refuses_a_merge_with_two_preferred_addresses() {
     let (app, handle) = shared_router();
     handle
+        .fixture
         .write()
         .unwrap()
         .contacts
@@ -543,7 +574,7 @@ async fn put_refuses_a_merge_with_two_preferred_addresses() {
 #[tokio::test]
 async fn etag_and_ctag_never_repeat_across_eviction_and_reset() {
     let (app, handle) = shared_router();
-    let baseline = handle.read().unwrap().clone();
+    let baseline = handle.fixture.read().unwrap().clone();
     let c100 = "/addressbooks/account-1/cf-vendors/contact-100.vcf";
     let mut etags = std::collections::HashSet::new();
     let mut ctags = std::collections::HashSet::new();
@@ -601,7 +632,7 @@ async fn etag_and_ctag_never_repeat_across_eviction_and_reset() {
     // Reset, the way `POST /test/fixture/reset` rewinds: baseline image,
     // epoch moved. Every tag moves too, to a value never served.
     {
-        let mut f = handle.write().unwrap();
+        let mut f = handle.fixture.write().unwrap();
         let epoch = f.reset_epoch + 1;
         *f = baseline;
         f.reset_epoch = epoch;
@@ -653,8 +684,9 @@ async fn put(app: &axum::Router, uri: &str, body: &str) -> (StatusCode, Option<S
     (resp.status(), etag)
 }
 
-fn stored(handle: &saehrimnir::shared::FixtureHandle) -> fixture::Contact {
+fn stored(handle: &SharedHandles) -> fixture::Contact {
     handle
+        .fixture
         .read()
         .unwrap()
         .contacts
@@ -791,13 +823,8 @@ async fn structured_name_follows_its_display_name() {
 }
 
 /// PATCH contact-001 through the Graph listener sharing the fixture.
-async fn graph_patch(
-    handle: &saehrimnir::shared::FixtureHandle,
-    body: serde_json::Value,
-) -> StatusCode {
-    let app = saehrimnir::graph::router(saehrimnir::graph::AppState::for_test(
-        std::sync::Arc::clone(handle),
-    ));
+async fn graph_patch(handle: &SharedHandles, body: serde_json::Value) -> StatusCode {
+    let app = saehrimnir::graph::router(saehrimnir::graph::AppState::for_test(handle.clone()));
     app.oneshot(
         Request::builder()
             .method("PATCH")
@@ -815,7 +842,12 @@ async fn graph_patch(
 #[tokio::test]
 async fn put_refuses_what_neither_the_model_nor_the_residue_can_hold() {
     let (app, handle) = shared_router();
-    let s0 = handle.read().unwrap().state_for("account-1").to_string();
+    let s0 = handle
+        .fixture
+        .read()
+        .unwrap()
+        .state_for("account-1")
+        .to_string();
     let wrap = |extra: &str| {
         format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:contact-001\r\nFN:A\r\n{extra}END:VCARD\r\n")
     };
@@ -860,7 +892,7 @@ async fn put_refuses_what_neither_the_model_nor_the_residue_can_hold() {
             "{card}"
         );
     }
-    assert_eq!(handle.read().unwrap().state_for("account-1"), s0);
+    assert_eq!(handle.fixture.read().unwrap().state_for("account-1"), s0);
 
     // A 4.0 card of modelled properties is fine, with RFC 6868 escapes
     // decoded before the label is judged.

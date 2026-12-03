@@ -16,7 +16,8 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use saehrimnir::{caldav, fixture, gcal, graph, routes, shared, smtp};
+use saehrimnir::shared::SharedHandles;
+use saehrimnir::{caldav, fixture, gcal, graph, routes, smtp};
 
 const FIXTURE: &str = "fixtures/calendar-occurrences.toml";
 
@@ -27,7 +28,7 @@ fn routers() -> (axum::Router, axum::Router, axum::Router) {
 
 fn routers_for(path: &str) -> (axum::Router, axum::Router, axum::Router) {
     let fix = fixture::load(Path::new(path)).unwrap();
-    let handles = shared::SharedHandles::for_test(shared::handle(fix));
+    let handles = SharedHandles::for_test(fix);
     (
         gcal::router(gcal::AppState {
             shared: handles.clone(),
@@ -362,7 +363,7 @@ async fn jmap_query_matches_by_occurrence() {
 
 async fn caldav_report(fixture_path: &str, uri: &str, body: &str) -> (StatusCode, String) {
     let fix = fixture::load(Path::new(fixture_path)).unwrap();
-    let app = caldav::router(caldav::AppState::for_test(shared::handle(fix)));
+    let app = caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)));
     let req = Request::builder()
         .method(Method::from_bytes(b"REPORT").unwrap())
         .uri(uri)
@@ -491,7 +492,7 @@ async fn caldav_dates_read_in_the_report_zone() {
 #[tokio::test]
 async fn graph_occurrence_routes_respect_the_calendar_segment() {
     let fix = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
-    let gr = graph::router(graph::AppState::for_test(shared::handle(fix)));
+    let gr = graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)));
     // ev-001 lives in cal-work, not cal-personal.
     let (status, _) = http(
         &gr,
@@ -559,7 +560,7 @@ async fn writes_refuse_reserved_ids_and_unexpandable_rules() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let fix = fixture::load(Path::new(FIXTURE)).unwrap();
-    let app = caldav::router(caldav::AppState::for_test(shared::handle(fix)));
+    let app = caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)));
     let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nDTSTART:20260301T090000Z\r\n\
 DTEND:20260301T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     let req = Request::builder()
@@ -771,7 +772,7 @@ async fn a_written_duration_ends_each_occurrence_by_its_day() {
 
 async fn caldav_get(fixture_path: &str, uri: &str) -> String {
     let fix = fixture::load(Path::new(fixture_path)).unwrap();
-    let app = caldav::router(caldav::AppState::for_test(shared::handle(fix)));
+    let app = caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)));
     let req = Request::builder()
         .method("GET")
         .uri(uri)

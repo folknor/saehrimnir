@@ -124,39 +124,8 @@ Google Calendar). Only items that need work end up here.
   accepts the standard one and serves the Graph raw-MIME draft path,
   a cross-protocol coupling worth undoing while there.
 
-## From the 2026-05-10 multi-agent review (earlier slice)
-
-Findings from a four-agent sweep of `8f7798c..7602fdb` (RwLock +
-change_log, JMAP `Email/set` + `Mailbox/set`, IMAP `UID STORE` /
-`COPY` / `EXPUNGE`, Graph calendar mutations + delta, Graph
-contacts + delta, change-script pipeline + `/test/fixture/{step,
-reset}`, latency knob, stable request log, OAuth-enforced fixture,
-CalDAV listener, TOML `[[change]]` projection, `body_raw_bytes`
-escape hatch).
-
-### Eventually (only when something forces it)
-
-- **[arch] `shared::SharedHandles::for_test` builds its own
-  `baseline` from a read of the live fixture.** A test that
-  hits `/test/fixture/reset` rewinds to whatever the fixture
-  looked like at handle construction, not the post-load
-  image, and each router's `AppState::for_test` over a shared
-  handle takes its own snapshot (`tests/identity.rs` builds
-  JMAP and Gmail routers over a handle already mutated by
-  `Identity/set`). A pristine-check assert in `for_test` was
-  rejected: it panics on those tests and cannot see writes
-  that record no transition (`Blob/upload`). The fix is
-  structural: capture the baseline once at load (one
-  constructor taking the loaded `Fixture`, returning the
-  `SharedHandles` every router reuses) and move every
-  `AppState::for_test` caller onto it.
-
 ## Auth and request-log follow-ups
 
-- **[housekeeping] `TokenStore::mint` carries an ignored third
-  argument** (`_legacy_seed`, the body fingerprint tokens no longer
-  carry). Drop it once every test call site stops passing it
-  (`rg "\.mint\(" tests`).
 - **[gaps] Same-transition delete and recreate of one Gmail message
   id orders wrong for bifrost.** A step that destroys a message and
   recreates the same id lands both in one history record

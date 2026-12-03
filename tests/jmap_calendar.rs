@@ -19,18 +19,19 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use saehrimnir::{fixture, graph, routes, shared, smtp};
+use saehrimnir::shared::SharedHandles;
+use saehrimnir::{fixture, graph, routes, smtp};
 
 fn router() -> axum::Router {
     let fix = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
-    routes::router(routes::AppState::for_test(shared::handle(fix)))
+    routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// Two routers (JMAP + Graph) sharing one fixture handle. Used to
 /// assert that a JMAP mutation surfaces in a Graph delta call.
 fn cross_protocol_routers() -> (axum::Router, axum::Router) {
     let fix = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
-    let shared_handles = shared::SharedHandles::for_test(shared::handle(fix));
+    let shared_handles = SharedHandles::for_test(fix);
     let jmap_state = routes::AppState {
         shared: shared_handles.clone(),
         submission_log: smtp::SubmissionLog::default(),
@@ -979,7 +980,7 @@ async fn jmap_event_move_tombstones_the_calendar_it_left() {
 
 fn recurrence_router() -> axum::Router {
     let fix = fixture::load(Path::new("fixtures/calendar-recurrence-small.toml")).unwrap();
-    routes::router(routes::AppState::for_test(shared::handle(fix)))
+    routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 #[tokio::test]
@@ -1290,7 +1291,7 @@ async fn calendar_event_set_stores_the_written_time_zone() {
 #[tokio::test]
 async fn calendar_event_query_compares_a_zoned_event_by_its_real_instants() {
     let fix = fixture::load(Path::new("fixtures/calendar-pull-small.toml")).unwrap();
-    let r = routes::router(routes::AppState::for_test(shared::handle(fix)));
+    let r = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
     let query = |after: &str, before: &str| {
         json!({
             "accountId": "account-1",

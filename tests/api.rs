@@ -15,11 +15,12 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, lua, routes};
 
 fn router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
-    routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)))
+    routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 async fn body_json(resp: axum::response::Response) -> Value {
@@ -51,7 +52,7 @@ async fn jmap_call(method: &str, args: Value, call_id: &str) -> Value {
 async fn participant_identity_get_returns_the_rsvp_address() {
     let fix = fixture::load(std::path::Path::new("fixtures/calendar-rsvp-small.toml")).unwrap();
     let state = fix.state_for("self").to_owned();
-    let app = routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
     let request = json!({
         "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:calendars"],
         "methodCalls": [["ParticipantIdentity/get", {"accountId": "self"}, "rsvp"]],
@@ -87,7 +88,7 @@ async fn participant_identity_get_returns_the_rsvp_address() {
 
 fn send_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
-    routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)))
+    routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// `is_personal = false` used to be a hard load-time rejection, so a
@@ -98,7 +99,7 @@ fn send_router() -> axum::Router {
 #[tokio::test]
 async fn session_reports_a_non_personal_account_as_non_personal() {
     let fix = fixture::load(std::path::Path::new("fixtures/shared-rights.toml")).unwrap();
-    let app = routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
     let resp = app
         .oneshot(
             Request::builder()
@@ -558,7 +559,7 @@ async fn session_resource_advertises_core_mail_and_principals() {
 
 fn shared_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/shared-rights.toml")).unwrap();
-    routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)))
+    routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 async fn post_jmap_to(app: axum::Router, envelope: Value) -> Value {
@@ -1165,7 +1166,7 @@ async fn thread_changes_projects_email_delta_onto_threads() {
 
 fn contacts_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-contacts-small.toml")).unwrap();
-    routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)))
+    routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 async fn contacts_jmap_call(method: &str, args: Value, call_id: &str) -> Value {
@@ -1452,7 +1453,7 @@ async fn contact_card_set_and_changes_round_trip() {
 
 fn attach_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-attach.toml")).unwrap();
-    routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)))
+    routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 async fn attach_jmap_call(method: &str, args: Value, call_id: &str) -> Value {
@@ -1873,7 +1874,7 @@ async fn responses_are_byte_identical_across_runs() {
 fn router_with_lua_scenario(scenario: &str) -> axum::Router {
     let (fixture, dispatcher) = lua::load_source_with_dispatcher(scenario, "@cb-test").unwrap();
     routes::router(
-        routes::AppState::for_test(saehrimnir::shared::handle(fixture))
+        routes::AppState::for_test(SharedHandles::for_test(fixture))
             .with_dispatcher(Arc::new(dispatcher)),
     )
 }
@@ -2068,7 +2069,7 @@ async fn jmap_callback_ids_absent_when_request_omits_them() {
 fn router_with_smtp_log(log: saehrimnir::smtp::SubmissionLog) -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
     routes::router(
-        routes::AppState::for_test(saehrimnir::shared::handle(fix)).with_submission_log(log),
+        routes::AppState::for_test(SharedHandles::for_test(fix)).with_submission_log(log),
     )
 }
 
@@ -2203,7 +2204,7 @@ fn router_with_logs(
 ) -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
     routes::router(
-        routes::AppState::for_test(saehrimnir::shared::handle(fix))
+        routes::AppState::for_test(SharedHandles::for_test(fix))
             .with_submission_log(smtp_log)
             .with_request_log(request_log),
     )
@@ -2677,9 +2678,7 @@ async fn test_requests_stable_strips_received_at() {
 
 fn router_with_token_store(store: saehrimnir::oauth::TokenStore) -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
-    routes::router(
-        routes::AppState::for_test(saehrimnir::shared::handle(fix)).with_token_store(store),
-    )
+    routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)).with_token_store(store))
 }
 
 #[tokio::test]
@@ -2762,7 +2761,7 @@ async fn oauth_refresh_grant_resolves_account_from_refresh_token() {
     let store = saehrimnir::oauth::TokenStore::default();
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
     let app = routes::router(
-        routes::AppState::for_test(saehrimnir::shared::handle(fix)).with_token_store(store.clone()),
+        routes::AppState::for_test(SharedHandles::for_test(fix)).with_token_store(store.clone()),
     );
 
     // Mint the initial token pair bound to the secondary account (the
@@ -2940,7 +2939,7 @@ async fn oauth_token_rejects_unsupported_grant_type() {
 #[tokio::test]
 async fn oauth_userinfo_returns_account_claims_with_active_token() {
     let store = saehrimnir::oauth::TokenStore::default();
-    let token = store.mint("authorization_code", "account-1", 0xdead_beef);
+    let token = store.mint("authorization_code", "account-1");
 
     let app = router_with_token_store(store);
     let resp = app
@@ -2983,7 +2982,7 @@ async fn oauth_userinfo_rejects_unknown_token() {
 #[tokio::test]
 async fn test_oauth_invalidate_drops_token_from_store() {
     let store = saehrimnir::oauth::TokenStore::default();
-    let token = store.mint("authorization_code", "account-1", 1);
+    let token = store.mint("authorization_code", "account-1");
     assert!(store.is_active(&token));
 
     let app = router_with_token_store(store.clone());
@@ -3022,7 +3021,7 @@ async fn test_oauth_invalidate_unknown_token_is_404() {
 #[tokio::test]
 async fn fixture_reset_clears_token_store_too() {
     let store = saehrimnir::oauth::TokenStore::default();
-    let _ = store.mint("authorization_code", "account-1", 1);
+    let _ = store.mint("authorization_code", "account-1");
     assert_eq!(store.active_count(), 1);
 
     let app = router_with_token_store(store.clone());
@@ -3049,9 +3048,7 @@ fn router_with_enforce(store: saehrimnir::oauth::TokenStore) -> axum::Router {
         enforce: true,
         issuer: "https://saehrimnir.test/oauth".to_string(),
     };
-    routes::router(
-        routes::AppState::for_test(saehrimnir::shared::handle(fix)).with_token_store(store),
-    )
+    routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)).with_token_store(store))
 }
 
 #[tokio::test]
@@ -3076,7 +3073,7 @@ async fn jmap_session_enforces_bearer_when_fixture_oauth_enforce_is_true() {
     assert_eq!(v["type"], "urn:ietf:params:jmap:error:forbidden");
 
     // With a valid token.
-    let token = store.mint("authorization_code", "account-1", 1);
+    let token = store.mint("authorization_code", "account-1");
     let resp = app
         .oneshot(
             Request::builder()
@@ -3104,7 +3101,7 @@ async fn jmap_oauth_fixture_drives_revoked_token_recovery_flow() {
 
     let store = saehrimnir::oauth::TokenStore::default();
     let app = routes::router(
-        routes::AppState::for_test(saehrimnir::shared::handle(fix)).with_token_store(store.clone()),
+        routes::AppState::for_test(SharedHandles::for_test(fix)).with_token_store(store.clone()),
     );
 
     // Step 1: client mints a token via the OAuth provider.
@@ -3839,7 +3836,7 @@ async fn email_set_if_in_state_mismatch_rejects_envelope() {
 
 fn multi_account_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
-    routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)))
+    routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 #[tokio::test]
@@ -4273,7 +4270,7 @@ async fn oauth_token_endpoint_accepts_account_id_form_field() {
     // declared account. Real OAuth providers don't expose this knob;
     // the wire shape is invisible to clients that don't set it.
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
-    let app = routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
 
     let resp = app
         .clone()
@@ -4321,7 +4318,7 @@ async fn jmap_session_primary_accounts_follow_bearer_token() {
     // the caller. No-bearer / unknown-token requests still fall back
     // to primary - see the no-bearer test above.
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
-    let app = routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
 
     // Mint a token bound to the secondary account via the same
     // form-field path harness scripts use.
@@ -4376,7 +4373,7 @@ async fn jmap_session_primary_accounts_follow_bearer_token() {
 #[tokio::test]
 async fn oauth_token_endpoint_rejects_unknown_account_id() {
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
-    let app = routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
     let resp = app
         .oneshot(
             Request::builder()
@@ -4398,10 +4395,10 @@ async fn oauth_token_endpoint_rejects_unknown_account_id() {
 #[tokio::test]
 async fn multi_account_oauth_userinfo_returns_primary_claims() {
     let store = saehrimnir::oauth::TokenStore::default();
-    let token = store.mint("authorization_code", "account-primary", 0xdead_beef);
+    let token = store.mint("authorization_code", "account-primary");
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
     let app = routes::router(
-        routes::AppState::for_test(saehrimnir::shared::handle(fix)).with_token_store(store),
+        routes::AppState::for_test(SharedHandles::for_test(fix)).with_token_store(store),
     );
 
     let resp = app
@@ -4636,7 +4633,7 @@ fn reference_sha256(bytes: &[u8]) -> String {
 
 async fn identity_of(fixture_path: &str) -> Value {
     let fix = fixture::load(std::path::Path::new(fixture_path)).unwrap();
-    let app = routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
     let resp = app
         .oneshot(
             Request::builder()
@@ -4716,7 +4713,7 @@ async fn fixture_identity_from_a_source_string_has_no_path() {
         mailbox({ id = "mb", name = "Inbox", role = "inbox" })
     "#;
     let fix = lua::load_source(source, "@inline").unwrap();
-    let app = routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
     let resp = app
         .oneshot(
             Request::builder()
@@ -4739,7 +4736,7 @@ async fn fixture_identity_from_a_source_string_has_no_path() {
 #[tokio::test]
 async fn fixture_identity_survives_reset() {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
-    let app = routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
 
     let before = body_json(
         app.clone()
@@ -6195,8 +6192,9 @@ async fn email_submission_checks_from_and_mail_from_against_the_identity() {
 #[tokio::test]
 async fn imap_deleted_messages_are_invisible_to_jmap() {
     let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let app = routes::router(routes::AppState::for_test(Arc::clone(&handle)));
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let app = routes::router(routes::AppState::for_test(handles));
     let set_deleted = |on: bool| {
         handle.write().unwrap().mutate(|f| {
             let e = f.emails.iter_mut().find(|e| e.id == "email-001").unwrap();
@@ -6608,7 +6606,7 @@ async fn jmap_header_only_draft_replacement_keeps_the_upload_identity() {
 #[tokio::test]
 async fn jmap_raw_mime_has_matching_body_structure_values_and_blobs() {
     let fix = fixture::load(std::path::Path::new("fixtures/body-raw.toml")).unwrap();
-    let app = routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
     let got = post_jmap(app.clone(), json!({
         "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
         "methodCalls": [["Email/get", {

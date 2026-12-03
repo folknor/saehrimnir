@@ -14,13 +14,14 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, routes};
 
 const BASE: &str = "http://localhost";
 
 fn router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/discovery-small.toml")).unwrap();
-    routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)))
+    routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 async fn get(path: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
@@ -209,7 +210,7 @@ async fn discovery_requests_land_in_the_request_log() {
     let fix = fixture::load(std::path::Path::new("fixtures/discovery-small.toml")).unwrap();
     let log = saehrimnir::request_log::RequestLog::default();
     let state =
-        routes::AppState::for_test(saehrimnir::shared::handle(fix)).with_request_log(log.clone());
+        routes::AppState::for_test(SharedHandles::for_test(fix)).with_request_log(log.clone());
     let r = routes::router(state);
 
     let _ = r

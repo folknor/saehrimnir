@@ -24,6 +24,7 @@ use tokio::sync::watch;
 use tower::ServiceExt;
 
 use saehrimnir::fixture::{self, Fixture, Mailbox, MutationDiff};
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::shared::{self, FixtureHandle};
 use saehrimnir::{gmail, graph, imap};
 
@@ -214,8 +215,9 @@ async fn send(app: &axum::Router, method: &str, uri: &str) -> (StatusCode, Value
 
 #[tokio::test]
 async fn graph_delete_moves_to_deleted_items_then_deletes_permanently() {
-    let fix = handle();
-    let app = graph::router(graph::AppState::for_test(Arc::clone(&fix)));
+    let handles = SharedHandles::for_test(fixture::load(std::path::Path::new(FIXTURE)).unwrap());
+    let fix = std::sync::Arc::clone(&handles.fixture);
+    let app = graph::router(graph::AppState::for_test(handles));
 
     // Default folders, and a folder holding one, cannot be deleted.
     let (status, v) = send(&app, "DELETE", "/v1.0/me/mailFolders/inbox").await;
@@ -257,8 +259,9 @@ async fn graph_delete_moves_to_deleted_items_then_deletes_permanently() {
 async fn graph_delete_without_deleted_items_is_refused_not_made_permanent() {
     let mut raw = fixture::load(std::path::Path::new(FIXTURE)).unwrap();
     raw.mailboxes.retain(|m| m.id != "mbx-trash");
-    let fix = shared::handle(raw);
-    let app = graph::router(graph::AppState::for_test(Arc::clone(&fix)));
+    let handles = SharedHandles::for_test(raw);
+    let fix = std::sync::Arc::clone(&handles.fixture);
+    let app = graph::router(graph::AppState::for_test(handles));
     let (status, v) = send(&app, "DELETE", "/v1.0/me/mailFolders/mbx-tag").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
     assert!(mailbox(&fix.read().unwrap(), "mbx-tag").is_some());
@@ -268,8 +271,9 @@ async fn graph_delete_without_deleted_items_is_refused_not_made_permanent() {
 
 #[tokio::test]
 async fn gmail_label_delete_strips_the_label_and_keeps_every_message() {
-    let fix = handle();
-    let app = gmail::router(gmail::AppState::for_test(Arc::clone(&fix)));
+    let handles = SharedHandles::for_test(fixture::load(std::path::Path::new(FIXTURE)).unwrap());
+    let fix = std::sync::Arc::clone(&handles.fixture);
+    let app = gmail::router(gmail::AppState::for_test(handles));
     let (_, profile) = send(&app, "GET", "/gmail/v1/users/me/profile").await;
     let history_id = profile["historyId"]
         .as_str()
@@ -346,8 +350,9 @@ async fn gmail_label_delete_strips_the_label_and_keeps_every_message() {
 async fn gmail_label_delete_without_all_mail_is_refused_before_any_change() {
     let mut raw = fixture::load(std::path::Path::new(FIXTURE)).unwrap();
     raw.mailboxes.retain(|m| m.id != "mbx-archive");
-    let fix = shared::handle(raw);
-    let app = gmail::router(gmail::AppState::for_test(Arc::clone(&fix)));
+    let handles = SharedHandles::for_test(raw);
+    let fix = std::sync::Arc::clone(&handles.fixture);
+    let app = gmail::router(gmail::AppState::for_test(handles));
     let before = fix.read().unwrap().state_for("account-1").to_string();
     let (status, v) = send(&app, "DELETE", "/gmail/v1/users/me/labels/Label_mbx-work").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
@@ -361,8 +366,8 @@ async fn gmail_label_delete_without_all_mail_is_refused_before_any_change() {
 
 #[tokio::test]
 async fn jmap_create_after_destroy_gets_a_fresh_id() {
-    let fix = handle();
-    let app = saehrimnir::routes::router(saehrimnir::routes::AppState::for_test(Arc::clone(&fix)));
+    let handles = SharedHandles::for_test(fixture::load(std::path::Path::new(FIXTURE)).unwrap());
+    let app = saehrimnir::routes::router(saehrimnir::routes::AppState::for_test(handles));
     let call = |args: Value| {
         let app = app.clone();
         async move {

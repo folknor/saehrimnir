@@ -15,18 +15,19 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use saehrimnir::{fixture, gcal, graph, shared, smtp};
+use saehrimnir::shared::SharedHandles;
+use saehrimnir::{fixture, gcal, graph, smtp};
 
 fn router() -> axum::Router {
     let fix = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
-    gcal::router(gcal::AppState::for_test(shared::handle(fix)))
+    gcal::router(gcal::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// Two routers (gcal + graph) sharing one fixture handle. Used for
 /// the cross-protocol delta visibility test.
 fn cross_protocol_routers() -> (axum::Router, axum::Router) {
     let fix = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
-    let shared_handles = shared::SharedHandles::for_test(shared::handle(fix));
+    let shared_handles = SharedHandles::for_test(fix);
     let gcal_state = gcal::AppState {
         shared: shared_handles.clone(),
     };
@@ -64,7 +65,7 @@ async fn http(
 
 fn rsvp_router() -> axum::Router {
     let fix = fixture::load(Path::new("fixtures/calendar-rsvp-small.toml")).unwrap();
-    gcal::router(gcal::AppState::for_test(shared::handle(fix)))
+    gcal::router(gcal::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// Find an attendee's `responseStatus` in a serialized gcal event.
@@ -534,7 +535,7 @@ async fn gcal_create_surfaces_in_graph_calendar_view_delta() {
 
 fn recurrence_router() -> axum::Router {
     let fix = fixture::load(Path::new("fixtures/calendar-recurrence-small.toml")).unwrap();
-    gcal::router(gcal::AppState::for_test(shared::handle(fix)))
+    gcal::router(gcal::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 #[tokio::test]
@@ -570,8 +571,7 @@ async fn gcal_recurring_event_emits_rrule_array() {
 
 fn multi_account_gcal_router(store: saehrimnir::oauth::TokenStore) -> axum::Router {
     let fix = fixture::load(Path::new("fixtures/multi-account-small.toml")).unwrap();
-    let shared = saehrimnir::shared::SharedHandles::for_test(saehrimnir::shared::handle(fix))
-        .with_token_store(store);
+    let shared = SharedHandles::for_test(fix).with_token_store(store);
     gcal::router(gcal::AppState { shared })
 }
 
@@ -595,8 +595,8 @@ async fn get_with_bearer(router: axum::Router, uri: &str, token: &str) -> (Statu
 #[tokio::test]
 async fn gcal_calendar_list_scopes_by_bearer() {
     let store = saehrimnir::oauth::TokenStore::default();
-    let primary_token = store.mint("authorization_code", "account-primary", 1);
-    let secondary_token = store.mint("authorization_code", "account-secondary", 2);
+    let primary_token = store.mint("authorization_code", "account-primary");
+    let secondary_token = store.mint("authorization_code", "account-secondary");
 
     let (_, v) = get_with_bearer(
         multi_account_gcal_router(store.clone()),
@@ -622,7 +622,7 @@ async fn gcal_calendar_list_scopes_by_bearer() {
 #[tokio::test]
 async fn gcal_events_scope_by_bearer() {
     let store = saehrimnir::oauth::TokenStore::default();
-    let secondary_token = store.mint("authorization_code", "account-secondary", 1);
+    let secondary_token = store.mint("authorization_code", "account-secondary");
 
     let (_, v) = get_with_bearer(
         multi_account_gcal_router(store),
@@ -639,7 +639,7 @@ async fn gcal_events_scope_by_bearer() {
 async fn gcal_cross_account_calendar_returns_404() {
     // A token bound to secondary can't see primary's calendar.
     let store = saehrimnir::oauth::TokenStore::default();
-    let secondary_token = store.mint("authorization_code", "account-secondary", 1);
+    let secondary_token = store.mint("authorization_code", "account-secondary");
     let (status, _) = get_with_bearer(
         multi_account_gcal_router(store),
         "/calendar/v3/calendars/cal-primary/events",
@@ -903,7 +903,7 @@ fn router_with_lua_scenario(scenario: &str) -> axum::Router {
     let (fixture, dispatcher) =
         saehrimnir::lua::load_source_with_dispatcher(scenario, "@cb").unwrap();
     gcal::router(
-        gcal::AppState::for_test(shared::handle(fixture))
+        gcal::AppState::for_test(SharedHandles::for_test(fixture))
             .with_dispatcher(std::sync::Arc::new(dispatcher)),
     )
 }
@@ -977,7 +977,7 @@ async fn mutating_verbs_consult_lua_callbacks() {
 
 fn roles_router() -> axum::Router {
     let fix = fixture::load(Path::new("fixtures/gcal-roles.toml")).unwrap();
-    gcal::router(gcal::AppState::for_test(shared::handle(fix)))
+    gcal::router(gcal::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// `http` with an `If-Match` header.

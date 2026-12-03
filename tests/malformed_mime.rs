@@ -22,7 +22,8 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use saehrimnir::{fixture, gmail, lua, routes, shared};
+use saehrimnir::shared::SharedHandles;
+use saehrimnir::{fixture, gmail, lua, routes};
 
 const MALFORMED_BODY: &str =
     "line1-LF-only\nline2-CR-only\rline3-mixed\r\nbroken=??=encoded-word\r\n";
@@ -50,16 +51,16 @@ fn scenario_with_malformed(body_text: &str, raw: &str) -> String {
 
 fn jmap_router_from_scenario(scenario: &str) -> axum::Router {
     let (fix, dispatcher) = lua::load_source_with_dispatcher(scenario, "@malformed").unwrap();
-    let handle = shared::handle(fix);
-    let mut state = routes::AppState::for_test(handle);
+    let handles = SharedHandles::for_test(fix);
+    let mut state = routes::AppState::for_test(handles);
     state.shared.dispatcher = Some(Arc::new(dispatcher));
     routes::router(state)
 }
 
 fn gmail_router_from_scenario(scenario: &str) -> axum::Router {
     let (fix, dispatcher) = lua::load_source_with_dispatcher(scenario, "@malformed").unwrap();
-    let handle = shared::handle(fix);
-    let mut state = gmail::AppState::for_test(handle);
+    let handles = SharedHandles::for_test(fix);
+    let mut state = gmail::AppState::for_test(handles);
     state.shared.dispatcher = Some(Arc::new(dispatcher));
     gmail::router(state)
 }

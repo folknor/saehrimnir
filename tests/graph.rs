@@ -13,11 +13,12 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, graph, lua};
 
 fn router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
-    graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)))
+    graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 async fn get_json(uri: &str) -> (StatusCode, Value) {
@@ -64,7 +65,7 @@ async fn get_raw(router: axum::Router, uri: &str) -> (StatusCode, Vec<u8>, axum:
 
 fn attach_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-attach.toml")).unwrap();
-    graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)))
+    graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// Send a request with an optional JSON body and return (status, body).
@@ -146,7 +147,7 @@ async fn graph_create_draft_then_send() {
 #[tokio::test]
 async fn graph_body_prefers_html_and_draft_create_stores_it() {
     let fix = fixture::load(std::path::Path::new("fixtures/body-html.toml")).unwrap();
-    let app = graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)));
     for (id, ct, content) in [
         ("email-alt", "html", "<p>HTML version.</p>"),
         ("email-html", "html", "<p>Only HTML.</p>"),
@@ -187,8 +188,9 @@ async fn graph_body_prefers_html_and_draft_create_stores_it() {
 #[tokio::test]
 async fn graph_send_records_the_draft_drop_in_its_transition() {
     let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let app = graph::router(graph::AppState::for_test(Arc::clone(&handle)));
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let app = graph::router(graph::AppState::for_test(handles));
 
     let (status, _) = send_json(&app, "POST", "/v1.0/me/messages/draft-001/send", None).await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -346,7 +348,7 @@ async fn graph_settings_stubs() {
 /// an account without one refuses the delete as a fixture gap.
 fn router_with_deleted_items() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/mailbox-delete.toml")).unwrap();
-    graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)))
+    graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 #[tokio::test]
@@ -1020,7 +1022,7 @@ async fn child_folders_for_top_level_folder() {
 fn router_with_lua_scenario(scenario: &str) -> axum::Router {
     let (fixture, dispatcher) = lua::load_source_with_dispatcher(scenario, "@cb").unwrap();
     graph::router(
-        graph::AppState::for_test(saehrimnir::shared::handle(fixture))
+        graph::AppState::for_test(SharedHandles::for_test(fixture))
             .with_dispatcher(Arc::new(dispatcher)),
     )
 }
@@ -1092,7 +1094,7 @@ async fn graph_middleware_records_request_log_entries() {
     let request_log = RequestLog::default();
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
     let app = graph::router(
-        graph::AppState::for_test(saehrimnir::shared::handle(fix))
+        graph::AppState::for_test(SharedHandles::for_test(fix))
             .with_request_log(request_log.clone()),
     );
 
@@ -1112,7 +1114,7 @@ async fn graph_middleware_records_request_log_entries() {
 
 fn calendar_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
-    graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)))
+    graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// Router over the RSVP fixture (`calendar-rsvp-small.toml`), whose
@@ -1120,7 +1122,7 @@ fn calendar_router() -> axum::Router {
 /// `ev-rsvp`. Optionally wires a shared request log.
 fn rsvp_router_with_log(log: Option<saehrimnir::request_log::RequestLog>) -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/calendar-rsvp-small.toml")).unwrap();
-    let state = graph::AppState::for_test(saehrimnir::shared::handle(fix));
+    let state = graph::AppState::for_test(SharedHandles::for_test(fix));
     let state = match log {
         Some(l) => state.with_request_log(l),
         None => state,
@@ -1505,7 +1507,7 @@ async fn graph_create_event_echoes_body_and_logs_request() {
     let log = saehrimnir::request_log::RequestLog::default();
     let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
     let app = graph::router(
-        graph::AppState::for_test(saehrimnir::shared::handle(fix)).with_request_log(log.clone()),
+        graph::AppState::for_test(SharedHandles::for_test(fix)).with_request_log(log.clone()),
     );
 
     let body = serde_json::json!({
@@ -1548,7 +1550,7 @@ async fn graph_patch_event_echoes_body_and_logs_request() {
     let log = saehrimnir::request_log::RequestLog::default();
     let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
     let app = graph::router(
-        graph::AppState::for_test(saehrimnir::shared::handle(fix)).with_request_log(log.clone()),
+        graph::AppState::for_test(SharedHandles::for_test(fix)).with_request_log(log.clone()),
     );
     let body = serde_json::json!({ "subject": "Renamed" });
     let (status, v) = json_request(app, "PATCH", "/v1.0/me/events/ev-001", Some(body)).await;
@@ -1572,7 +1574,7 @@ async fn graph_delete_event_returns_204_and_logs_request() {
     let log = saehrimnir::request_log::RequestLog::default();
     let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
     let app = graph::router(
-        graph::AppState::for_test(saehrimnir::shared::handle(fix)).with_request_log(log.clone()),
+        graph::AppState::for_test(SharedHandles::for_test(fix)).with_request_log(log.clone()),
     );
 
     let resp = app
@@ -1599,7 +1601,7 @@ async fn graph_patch_event_404s_unknown_id() {
     let log = saehrimnir::request_log::RequestLog::default();
     let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
     let app = graph::router(
-        graph::AppState::for_test(saehrimnir::shared::handle(fix)).with_request_log(log.clone()),
+        graph::AppState::for_test(SharedHandles::for_test(fix)).with_request_log(log.clone()),
     );
     let body = serde_json::json!({ "subject": "Renamed" });
     let (status, v) = json_request(app, "PATCH", "/v1.0/me/events/ev-missing", Some(body)).await;
@@ -1617,7 +1619,7 @@ async fn graph_delete_event_404s_unknown_id() {
     let log = saehrimnir::request_log::RequestLog::default();
     let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
     let app = graph::router(
-        graph::AppState::for_test(saehrimnir::shared::handle(fix)).with_request_log(log.clone()),
+        graph::AppState::for_test(SharedHandles::for_test(fix)).with_request_log(log.clone()),
     );
     let resp = app
         .oneshot(
@@ -1957,7 +1959,7 @@ async fn graph_event_write_stores_its_zone_as_the_recurrence_anchor() {
 #[tokio::test]
 async fn graph_serves_a_zoned_fixture_event_at_its_real_instant() {
     let fix = fixture::load(std::path::Path::new("fixtures/calendar-pull-small.toml")).unwrap();
-    let app = graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)));
     let (status, v) = get_json_with(app, "/v1.0/me/events/ev-tzid").await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["start"]["dateTime"], "2026-06-02T07:00:00Z");
@@ -2088,7 +2090,7 @@ async fn graph_calendar_mutations_round_trip_through_delta() {
 
 fn router_contacts() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-contacts-small.toml")).unwrap();
-    graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)))
+    graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// Real Graph's `/contactFolders` lists only the children of the
@@ -2133,7 +2135,7 @@ async fn graph_contact_folder_discovery_walk_sees_each_folder_once() {
             parent_folder_id: Some("cf-vendors".to_string()),
             is_default: false,
         });
-    let app = graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)));
 
     let select = "$select=id,displayName,parentFolderId&$top=250";
     let mut seen: Vec<String> = Vec::new();
@@ -2473,7 +2475,7 @@ async fn graph_contact_child_folders_in_bifrost_shape() {
 
 fn categories_router_with_log(log: saehrimnir::request_log::RequestLog) -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-categories-small.toml")).unwrap();
-    graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)).with_request_log(log))
+    graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)).with_request_log(log))
 }
 
 fn categories_router() -> axum::Router {
@@ -2697,9 +2699,10 @@ async fn graph_category_mutation_records_change_log_transition() {
     // POST -> PATCH -> DELETE should bump fixture.state three times
     // and append three transitions tagged with the right ids.
     let fix = fixture::load(std::path::Path::new("fixtures/graph-categories-small.toml")).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
     let initial_state = handle.read().unwrap().primary_state().to_string();
-    let app = graph::router(graph::AppState::for_test(Arc::clone(&handle)));
+    let app = graph::router(graph::AppState::for_test(handles));
 
     let body = serde_json::json!({ "id": "cat-new", "displayName": "New" });
     let (s1, _) = json_request(
@@ -2753,7 +2756,7 @@ fn recurrence_calendar_router() -> axum::Router {
         "fixtures/calendar-recurrence-small.toml",
     ))
     .unwrap();
-    graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)))
+    graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 #[tokio::test]
@@ -2812,7 +2815,7 @@ async fn graph_single_instance_event_omits_recurrence() {
 
 fn multi_account_graph_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
-    graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)))
+    graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 #[tokio::test]
@@ -3191,10 +3194,10 @@ async fn graph_users_segment_accepts_the_account_name() {
     assert_eq!(v["responses"][0]["status"], 200, "{v}");
     assert_eq!(v["responses"][0]["body"]["id"], "email-secondary-001");
 
-    let handle = saehrimnir::shared::handle(
+    let handles = SharedHandles::for_test(
         fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap(),
     );
-    let state = graph::AppState::for_test(handle);
+    let state = graph::AppState::for_test(handles);
     let push = state.shared.push.clone();
     let app = graph::router(state);
     let (status, v) = send_json(
@@ -3676,7 +3679,7 @@ async fn folder_move_reparent_round_trips_through_list() {
 
 fn reactions_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-reactions.toml")).unwrap();
-    graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)))
+    graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// The GUID-qualified property ids real Graph uses for Exchange
@@ -4164,7 +4167,7 @@ const RESERVED_MESSAGE_ID_ENC: &str = "AAMkAGI2%2B9%2FxZ0%3D";
 
 fn reserved_ids_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-reserved-ids.toml")).unwrap();
-    graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)))
+    graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 async fn post_batch(app: axum::Router, body: &Value) -> (StatusCode, Value) {
@@ -4310,7 +4313,7 @@ async fn graph_batch_writes_route_through_percent_encoded_ids() {
 
 fn search_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-search.toml")).unwrap();
-    graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)))
+    graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// Percent-encode everything but RFC 3986 unreserved characters, the
@@ -4540,7 +4543,7 @@ async fn graph_list_refuses_what_it_does_not_model() {
 #[tokio::test]
 async fn graph_search_stops_at_the_result_ceiling() {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-bulk.lua")).unwrap();
-    let app = graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)));
     let uri = format!(
         "/v1.0/me/messages?$search={}&$count=true&$top=10",
         enc("\"hasattachment:false\"")
@@ -4560,7 +4563,7 @@ async fn graph_search_stops_at_the_result_ceiling() {
 #[tokio::test]
 async fn graph_raw_mime_projects_html_and_serves_decoded_attachment() {
     let fix = fixture::load(std::path::Path::new("fixtures/body-raw.toml")).unwrap();
-    let app = graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)));
     let (status, message) = get_json_with(
         app.clone(),
         "/v1.0/me/messages/raw-message?$expand=attachments",

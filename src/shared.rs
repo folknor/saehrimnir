@@ -49,16 +49,7 @@ pub struct SharedHandles {
     /// startup and held behind an `Arc` so cloning the handle bag
     /// is still a pointer bump. `POST /test/fixture/reset` rewinds
     /// `fixture` to this image so a harness can re-run the same
-    /// `[[change]]` script in one process. `main.rs` clones it from
-    /// the post-load fixture before any listener runs. `for_test`
-    /// instead snapshots whatever the handle holds when it is
-    /// called, so a test that mutates before building handles (or
-    /// builds a second router over an already-mutated handle, as
-    /// the cross-protocol identity tests do) gets a reset image
-    /// that is not the load image. No fixture field can tell the
-    /// two apart: an empty `account_logs` does not mean pristine,
-    /// since some writes (`Blob/upload`, direct test edits) record
-    /// no transition.
+    /// `[[change]]` script in one process.
     pub baseline: Arc<Fixture>,
     /// Cursor over `Fixture::change_script`. Advanced by
     /// `POST /test/fixture/step`; reset to 0 by
@@ -102,15 +93,12 @@ pub struct SharedHandles {
 }
 
 impl SharedHandles {
-    /// Build a SharedHandles around `fixture` with fresh, default
-    /// log and token-store handles and no dispatcher attached.
-    /// Used by tests that don't need to drive a specific log; the
-    /// per-router `AppState::for_test` helpers funnel through
-    /// here.
-    pub fn for_test(fixture: FixtureHandle) -> Self {
-        let baseline = Arc::new(fixture.read().expect("fixture lock poisoned").clone());
+    /// Capture the loaded fixture as the reset baseline and create its live handle.
+    /// Clone these handles for every router serving the same fixture.
+    pub fn for_test(fixture: Fixture) -> Self {
+        let baseline = Arc::new(fixture.clone());
         Self {
-            fixture,
+            fixture: handle(fixture),
             baseline,
             change_cursor: Arc::new(Mutex::new(0)),
             dispatcher: None,
@@ -127,7 +115,7 @@ impl SharedHandles {
 
     /// Builder helper: replace the request log handle and return
     /// `self`. Lets a test do
-    /// `AppState::for_test(fix).with_request_log(log.clone())`.
+    /// `SharedHandles::for_test(fix).with_request_log(log.clone())`.
     pub fn with_request_log(mut self, log: RequestLog) -> Self {
         self.request_log = log;
         self

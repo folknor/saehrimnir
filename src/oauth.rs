@@ -161,12 +161,7 @@ impl TokenStore {
     /// refresh token. Registered as active before this returns. The
     /// direct entry point tests use to stage a bearer without going
     /// through `/oauth/token`.
-    ///
-    /// `_legacy_seed` is ignored. It is the body fingerprint the token
-    /// string used to carry; it stays in the signature only because
-    /// test call sites across the protocol suites still pass it, and
-    /// goes once they stop.
-    pub fn mint(&self, grant_type: &str, account_id: &str, _legacy_seed: u64) -> String {
+    pub fn mint(&self, grant_type: &str, account_id: &str) -> String {
         let mut inner = self.0.lock().expect("oauth token store poisoned");
         inner.register(TokenKind::Access, grant_type, account_id)
     }
@@ -876,10 +871,7 @@ mod tests {
             pair(&store),
             ("mock-access-1".to_string(), "mock-refresh-2".to_string())
         );
-        assert_eq!(
-            store.mint("authorization_code", "acct", 99),
-            "mock-access-3"
-        );
+        assert_eq!(store.mint("authorization_code", "acct"), "mock-access-3");
     }
 
     /// A refresh token never authenticates; an access token never

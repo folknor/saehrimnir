@@ -14,6 +14,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{gmail, imap, lua, routes};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
@@ -26,8 +27,9 @@ fn router() -> (axum::Router, saehrimnir::shared::FixtureHandle) {
     let source = std::fs::read_to_string(path).unwrap();
     let chunk = format!("@{}", path.display());
     let fix = lua::load_source_with_dir(&source, &chunk, path.parent().unwrap()).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let router = routes::router(routes::AppState::for_test(std::sync::Arc::clone(&handle)));
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let router = routes::router(routes::AppState::for_test(handles));
     (router, handle)
 }
 
@@ -236,8 +238,8 @@ async fn fixture_step_rewind_covers_contacts_and_contact_folders() {
         })
     "#;
     let fix = lua::load_source(scenario, "@rewind").unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let app = routes::router(routes::AppState::for_test(std::sync::Arc::clone(&handle)));
+    let handles = SharedHandles::for_test(fix);
+    let app = routes::router(routes::AppState::for_test(handles));
 
     let (status, _v) = step(&app, json!({})).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -386,8 +388,8 @@ async fn change_script_contact_folder_id_move_is_rejected() {
         })
     "#;
     let fix = lua::load_source(scenario, "@contact-move").unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let app = routes::router(routes::AppState::for_test(std::sync::Arc::clone(&handle)));
+    let handles = SharedHandles::for_test(fix);
+    let app = routes::router(routes::AppState::for_test(handles));
 
     let (status, v) = step(&app, json!({ "expect": "move-via-update" })).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -461,8 +463,9 @@ async fn change_script_destroy_then_create_does_not_reuse_imap_uid() {
         })
     "#;
     let fix = lua::load_source(scenario, "@uid-stability").unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let app = routes::router(routes::AppState::for_test(std::sync::Arc::clone(&handle)));
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let app = routes::router(routes::AppState::for_test(handles));
 
     // Baseline: UIDs 1 and 2 belong to email-001 and email-002.
     // STATUS UIDNEXT = 3.
@@ -546,8 +549,8 @@ async fn change_script_email_update_to_empty_mailbox_ids_is_rejected() {
         })
     "#;
     let fix = lua::load_source(scenario, "@empty-mailbox-update").unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let app = routes::router(routes::AppState::for_test(std::sync::Arc::clone(&handle)));
+    let handles = SharedHandles::for_test(fix);
+    let app = routes::router(routes::AppState::for_test(handles));
 
     let before = current_state(&app).await;
 
@@ -603,8 +606,8 @@ async fn fixture_step_mutations_visible_through_graph_contacts_delta() {
     let source = std::fs::read_to_string(path).unwrap();
     let chunk = format!("@{}", path.display());
     let fix = lua::load_source_with_dir(&source, &chunk, path.parent().unwrap()).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let route_state = routes::AppState::for_test(std::sync::Arc::clone(&handle));
+    let handles = SharedHandles::for_test(fix);
+    let route_state = routes::AppState::for_test(handles);
     let graph_state = graph::AppState {
         shared: route_state.shared.clone(),
     };
@@ -668,8 +671,8 @@ async fn fixture_step_mutations_visible_through_graph_messages_delta() {
     let source = std::fs::read_to_string(path).unwrap();
     let chunk = format!("@{}", path.display());
     let fix = lua::load_source_with_dir(&source, &chunk, path.parent().unwrap()).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let route_state = routes::AppState::for_test(std::sync::Arc::clone(&handle));
+    let handles = SharedHandles::for_test(fix);
+    let route_state = routes::AppState::for_test(handles);
     let graph_state = graph::AppState {
         shared: route_state.shared.clone(),
     };
@@ -749,8 +752,8 @@ async fn fixture_step_drives_reaction_add_change_and_clear() {
     let source = std::fs::read_to_string(path).unwrap();
     let chunk = format!("@{}", path.display());
     let fix = lua::load_source_with_dir(&source, &chunk, path.parent().unwrap()).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let route_state = routes::AppState::for_test(std::sync::Arc::clone(&handle));
+    let handles = SharedHandles::for_test(fix);
+    let route_state = routes::AppState::for_test(handles);
     let graph_state = graph::AppState {
         shared: route_state.shared.clone(),
     };
@@ -921,9 +924,9 @@ fn gmail_routers() -> (axum::Router, axum::Router) {
     let source = std::fs::read_to_string(path).unwrap();
     let chunk = format!("@{}", path.display());
     let fix = lua::load_source_with_dir(&source, &chunk, path.parent().unwrap()).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let admin = routes::router(routes::AppState::for_test(std::sync::Arc::clone(&handle)));
-    let mail = gmail::router(gmail::AppState::for_test(std::sync::Arc::clone(&handle)));
+    let handles = SharedHandles::for_test(fix);
+    let admin = routes::router(routes::AppState::for_test(handles.clone()));
+    let mail = gmail::router(gmail::AppState::for_test(handles));
     (admin, mail)
 }
 

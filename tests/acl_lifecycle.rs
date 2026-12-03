@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 use tower::ServiceExt;
 
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, imap, routes};
 
 const FIXTURE: &str = "fixtures/imap-acl-lifecycle.toml";
@@ -35,8 +36,9 @@ const FIXTURE: &str = "fixtures/imap-acl-lifecycle.toml";
 /// to, so a step driven over HTTP is observable on the IMAP wire.
 fn harness() -> (axum::Router, saehrimnir::shared::FixtureHandle) {
     let fix = fixture::load(std::path::Path::new(FIXTURE)).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let router = routes::router(routes::AppState::for_test(std::sync::Arc::clone(&handle)));
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let router = routes::router(routes::AppState::for_test(handles));
     (router, handle)
 }
 

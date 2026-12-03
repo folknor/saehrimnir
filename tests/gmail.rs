@@ -13,11 +13,12 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, gmail, lua};
 
 fn router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
-    gmail::router(gmail::AppState::for_test(saehrimnir::shared::handle(fix)))
+    gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 async fn get_json(uri: &str) -> (StatusCode, Value) {
@@ -44,12 +45,12 @@ async fn get_json_with(router: axum::Router, uri: &str) -> (StatusCode, Value) {
 
 fn attach_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-attach.toml")).unwrap();
-    gmail::router(gmail::AppState::for_test(saehrimnir::shared::handle(fix)))
+    gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 fn send_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
-    gmail::router(gmail::AppState::for_test(saehrimnir::shared::handle(fix)))
+    gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 async fn post_json(router: axum::Router, uri: &str, body: Value) -> (StatusCode, Value) {
@@ -493,7 +494,7 @@ async fn send_as_without_rows_lists_the_implicit_primary() {
 
 fn multi_account_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
-    gmail::router(gmail::AppState::for_test(saehrimnir::shared::handle(fix)))
+    gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 async fn get_json_with_bearer(
@@ -630,15 +631,14 @@ async fn send_as_with_bearer_scoping_returns_each_accounts_identity() {
     // sendAs list contains only secondary's identity.
     use saehrimnir::oauth::TokenStore;
     let store = TokenStore::default();
-    let token_secondary = store.mint("authorization_code", "account-secondary", 1);
+    let token_secondary = store.mint("authorization_code", "account-secondary");
 
     let mut fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
     fix.oauth = saehrimnir::fixture::OAuthConfig {
         enforce: false,
         issuer: "https://saehrimnir.test/oauth".to_string(),
     };
-    let handle = saehrimnir::shared::handle(fix);
-    let shared = saehrimnir::shared::SharedHandles::for_test(handle).with_token_store(store);
+    let shared = SharedHandles::for_test(fix).with_token_store(store);
     let app = gmail::router(gmail::AppState { shared });
 
     let (status, v) =
@@ -660,12 +660,11 @@ async fn send_as_patch_records_account_and_body_in_request_log() {
     use saehrimnir::request_log::RequestLog;
 
     let store = TokenStore::default();
-    let token_secondary = store.mint("authorization_code", "account-secondary", 1);
+    let token_secondary = store.mint("authorization_code", "account-secondary");
 
     let request_log = RequestLog::default();
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
-    let shared = saehrimnir::shared::SharedHandles::for_test(saehrimnir::shared::handle(fix))
-        .with_token_store(store);
+    let shared = SharedHandles::for_test(fix).with_token_store(store);
     let app = gmail::router(gmail::AppState { shared }.with_request_log(request_log.clone()));
 
     let patch = serde_json::json!({ "signature": "<p>secondary sig</p>" });
@@ -715,7 +714,7 @@ async fn unimplemented_paths_return_gmail_shaped_404() {
 fn router_with_lua_scenario(scenario: &str) -> axum::Router {
     let (fixture, dispatcher) = lua::load_source_with_dispatcher(scenario, "@cb").unwrap();
     gmail::router(
-        gmail::AppState::for_test(saehrimnir::shared::handle(fixture))
+        gmail::AppState::for_test(SharedHandles::for_test(fixture))
             .with_dispatcher(Arc::new(dispatcher)),
     )
 }
@@ -820,7 +819,7 @@ async fn gmail_middleware_records_request_log_entries() {
     let request_log = RequestLog::default();
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
     let app = gmail::router(
-        gmail::AppState::for_test(saehrimnir::shared::handle(fix))
+        gmail::AppState::for_test(SharedHandles::for_test(fix))
             .with_request_log(request_log.clone()),
     );
 
@@ -845,8 +844,7 @@ async fn gmail_middleware_records_request_log_entries() {
 
 fn multi_account_gmail_router(store: saehrimnir::oauth::TokenStore) -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
-    let shared = saehrimnir::shared::SharedHandles::for_test(saehrimnir::shared::handle(fix))
-        .with_token_store(store);
+    let shared = SharedHandles::for_test(fix).with_token_store(store);
     gmail::router(gmail::AppState { shared })
 }
 
@@ -871,8 +869,8 @@ async fn get_with_bearer(router: axum::Router, uri: &str, token: &str) -> (Statu
 #[tokio::test]
 async fn gmail_profile_uses_bearer_token_account() {
     let store = saehrimnir::oauth::TokenStore::default();
-    let primary_token = store.mint("authorization_code", "account-primary", 1);
-    let secondary_token = store.mint("authorization_code", "account-secondary", 2);
+    let primary_token = store.mint("authorization_code", "account-primary");
+    let secondary_token = store.mint("authorization_code", "account-secondary");
 
     let (_, v) = get_with_bearer(
         multi_account_gmail_router(store.clone()),
@@ -894,7 +892,7 @@ async fn gmail_profile_uses_bearer_token_account() {
 #[tokio::test]
 async fn gmail_threads_scope_by_bearer_token_account() {
     let store = saehrimnir::oauth::TokenStore::default();
-    let secondary_token = store.mint("authorization_code", "account-secondary", 1);
+    let secondary_token = store.mint("authorization_code", "account-secondary");
 
     let (_, v) = get_with_bearer(
         multi_account_gmail_router(store),
@@ -1044,7 +1042,7 @@ async fn label_create_rename_recolor_delete_round_trips_through_list() {
 
 fn repro_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/gmail-initial-repro.toml")).unwrap();
-    gmail::router(gmail::AppState::for_test(saehrimnir::shared::handle(fix)))
+    gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// Replays bifrost's exact Gmail initial-sync endpoint sequence against
@@ -1166,7 +1164,7 @@ fn threads_router() -> axum::Router {
     let source = std::fs::read_to_string(path).unwrap();
     let chunk = format!("@{}", path.display());
     let fix = lua::load_source_with_dir(&source, &chunk, path.parent().unwrap()).unwrap();
-    gmail::router(gmail::AppState::for_test(saehrimnir::shared::handle(fix)))
+    gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// The Gmail label set of `message_id` inside a `threads.get` body.
@@ -1379,13 +1377,13 @@ async fn gmail_thread_delete_destroys_every_message_and_reports_tombstones() {
 // wrong-shape trap - the mock could have served any shape and every
 // gate would still have passed.
 
-fn bulk_fixture() -> saehrimnir::shared::FixtureHandle {
+fn bulk_fixture() -> SharedHandles {
     let path = std::path::Path::new("fixtures/gmail-bulk-move.lua");
-    saehrimnir::shared::handle(fixture::load(path).unwrap())
+    SharedHandles::for_test(fixture::load(path).unwrap())
 }
 
-fn bulk_router(handle: &saehrimnir::shared::FixtureHandle) -> axum::Router {
-    gmail::router(gmail::AppState::for_test(Arc::clone(handle)))
+fn bulk_router(handle: &SharedHandles) -> axum::Router {
+    gmail::router(gmail::AppState::for_test(handle.clone()))
 }
 
 /// Gmail `labelIds` of one message, sorted, read straight off
@@ -1454,12 +1452,15 @@ async fn gmail_batch_modify_applies_add_and_remove_in_one_request() {
         // Both halves landed on the same message in the same request -
         // an add-only mock would keep INBOX, a remove-only mock would
         // drop the message into All Mail.
-        assert_eq!(mailbox_ids(&handle, id), vec!["mb-work".to_string()]);
+        assert_eq!(
+            mailbox_ids(&handle.fixture, id),
+            vec!["mb-work".to_string()]
+        );
     }
 
     // Untouched ids stay untouched: a bulk patch is not a broadcast.
     assert_eq!(
-        mailbox_ids(&handle, "msg-spam"),
+        mailbox_ids(&handle.fixture, "msg-spam"),
         vec!["mb-spam".to_string()]
     );
 
@@ -1516,7 +1517,10 @@ async fn gmail_batch_modify_move_to_inbox_strips_spam_and_trash() {
         assert!(!labels.iter().any(|l| l == "TRASH"), "{id}: {labels:?}");
         // Exactly the inbox, not the inbox alongside the container it
         // was supposed to leave.
-        assert_eq!(mailbox_ids(&handle, id), vec!["mb-inbox".to_string()]);
+        assert_eq!(
+            mailbox_ids(&handle.fixture, id),
+            vec!["mb-inbox".to_string()]
+        );
     }
 }
 
@@ -1550,7 +1554,7 @@ async fn gmail_message_modify_honours_combined_add_and_remove() {
     assert!(labels.contains(&"INBOX"), "{labels:?}");
     assert!(!labels.contains(&"SPAM"), "{labels:?}");
     assert_eq!(
-        mailbox_ids(&handle, "msg-spam"),
+        mailbox_ids(&handle.fixture, "msg-spam"),
         vec!["mb-inbox".to_string()]
     );
 }
@@ -1575,7 +1579,10 @@ async fn gmail_modify_add_then_remove_ordering_leaves_the_destination_on() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(mailbox_ids(&handle, "msg-3"), vec!["mb-work".to_string()]);
+    assert_eq!(
+        mailbox_ids(&handle.fixture, "msg-3"),
+        vec!["mb-work".to_string()]
+    );
     let labels = message_labels(app, "msg-3").await;
     assert!(labels.iter().any(|l| l == "Label_mb-work"), "{labels:?}");
     assert!(!labels.iter().any(|l| l == "INBOX"), "{labels:?}");
@@ -1623,7 +1630,7 @@ async fn gmail_archive_lands_the_message_in_all_mail() {
     // The canonical state is the archive mailbox, never empty - which
     // is what keeps the served fixture loadable by its own loader.
     assert_eq!(
-        mailbox_ids(&handle, "msg-1"),
+        mailbox_ids(&handle.fixture, "msg-1"),
         vec!["mb-archive".to_string()]
     );
 
@@ -1649,7 +1656,10 @@ async fn gmail_batch_modify_archive_lands_every_message_in_all_mail() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     for id in ["msg-1", "msg-2"] {
-        assert_eq!(mailbox_ids(&handle, id), vec!["mb-archive".to_string()]);
+        assert_eq!(
+            mailbox_ids(&handle.fixture, id),
+            vec!["mb-archive".to_string()]
+        );
         assert!(
             !message_labels(app.clone(), id)
                 .await
@@ -1682,7 +1692,7 @@ async fn gmail_archive_without_an_archive_mailbox_is_refused_and_changes_nothing
             message_id = { "<only@example.com>" },
         })
     "#;
-    let handle = saehrimnir::shared::handle(lua::load_source(scenario, "@no-archive").unwrap());
+    let handle = SharedHandles::for_test(lua::load_source(scenario, "@no-archive").unwrap());
     let app = bulk_router(&handle);
 
     let (status, v) = post_json(
@@ -1701,7 +1711,10 @@ async fn gmail_archive_without_an_archive_mailbox_is_refused_and_changes_nothing
     // Rolled back whole: membership intact, and no state advance (an
     // empty MutationDiff records no transition), so a consumer polling
     // history does not see a phantom change.
-    assert_eq!(mailbox_ids(&handle, "only"), vec!["mb-inbox".to_string()]);
+    assert_eq!(
+        mailbox_ids(&handle.fixture, "only"),
+        vec!["mb-inbox".to_string()]
+    );
     let (_, history) = get_json_with(app, "/gmail/v1/users/me/history?startHistoryId=1").await;
     assert!(
         history["history"]
@@ -1735,7 +1748,7 @@ async fn gmail_add_of_an_undeclared_system_container_is_refused() {
             message_id = { "<only@example.com>" },
         })
     "#;
-    let handle = saehrimnir::shared::handle(lua::load_source(scenario, "@no-trash").unwrap());
+    let handle = SharedHandles::for_test(lua::load_source(scenario, "@no-trash").unwrap());
     let app = bulk_router(&handle);
 
     let (status, v) = post_json(
@@ -1752,7 +1765,10 @@ async fn gmail_add_of_an_undeclared_system_container_is_refused() {
     assert_eq!(v["error"]["errors"][0]["reason"], "invalidArgument");
     assert!(v["error"]["message"].as_str().unwrap().contains("TRASH"));
     // Refused before anything moved: no archive fallback, no detach.
-    assert_eq!(mailbox_ids(&handle, "only"), vec!["mb-inbox".to_string()]);
+    assert_eq!(
+        mailbox_ids(&handle.fixture, "only"),
+        vec!["mb-inbox".to_string()]
+    );
 }
 
 /// `batchDelete` had no coverage either. It is the other bulk verb
@@ -2067,7 +2083,7 @@ async fn un_spam_moves_a_message_out_of_junk() {
 #[tokio::test]
 async fn gmail_payload_projects_html_bodies_through_the_mime_tree() {
     let fix = fixture::load(std::path::Path::new("fixtures/body-html.toml")).unwrap();
-    let app = gmail::router(gmail::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)));
     let get = |id: &str| {
         let app = app.clone();
         let uri = format!("/gmail/v1/users/me/messages/{id}?format=full");
@@ -2122,7 +2138,7 @@ async fn gmail_payload_projects_html_bodies_through_the_mime_tree() {
 #[tokio::test]
 async fn gmail_raw_mime_projects_decoded_body_and_attachment() {
     let fix = fixture::load(std::path::Path::new("fixtures/body-raw.toml")).unwrap();
-    let app = gmail::router(gmail::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)));
     let (status, message) =
         get_json_with(app.clone(), "/gmail/v1/users/me/messages/raw-message").await;
     assert_eq!(status, StatusCode::OK);
@@ -2268,7 +2284,7 @@ async fn gmail_settings_round_trip_refuse_invalid_writes_and_reset() {
     use serde_json::json;
 
     let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
-    let shared = saehrimnir::shared::SharedHandles::for_test(saehrimnir::shared::handle(fix));
+    let shared = SharedHandles::for_test(fix);
     let app = gmail::router(gmail::AppState {
         shared: shared.clone(),
     });

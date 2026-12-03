@@ -4,8 +4,6 @@
 //! `organizations[0]` as companyName / jobTitle / department, the three
 //! address slots, and the carry rule for every part Graph cannot see.
 
-use std::sync::Arc;
-
 use axum::{
     body::Body,
     http::{Request, StatusCode, header},
@@ -14,12 +12,14 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, graph, shared::FixtureHandle};
 
 fn app() -> (axum::Router, FixtureHandle) {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-contacts-model.toml")).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let app = graph::router(graph::AppState::for_test(Arc::clone(&handle)));
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let app = graph::router(graph::AppState::for_test(handles));
     (app, handle)
 }
 

@@ -12,14 +12,15 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use saehrimnir::{fixture, gmail, routes, shared};
+use saehrimnir::shared::SharedHandles;
+use saehrimnir::{fixture, gmail, routes};
 
-fn handle(path: &str) -> shared::FixtureHandle {
-    shared::handle(fixture::load(std::path::Path::new(path)).unwrap())
+fn handle(path: &str) -> SharedHandles {
+    SharedHandles::for_test(fixture::load(std::path::Path::new(path)).unwrap())
 }
 
-fn jmap(h: &shared::FixtureHandle) -> axum::Router {
-    routes::router(routes::AppState::for_test(std::sync::Arc::clone(h)))
+fn jmap(h: &SharedHandles) -> axum::Router {
+    routes::router(routes::AppState::for_test(h.clone()))
 }
 
 async fn call(app: axum::Router, calls: Value) -> Value {
@@ -176,21 +177,38 @@ async fn identity_set_update_round_trips_across_protocols() {
         "no-op must not advance"
     );
 
-    let resp = gmail::router(gmail::AppState::for_test(std::sync::Arc::clone(&h)))
+    let gmail_app = gmail::router(gmail::AppState::for_test(h.clone()));
+    let get_send_as = || async {
+        let resp = gmail_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/gmail/v1/users/me/settings/sendAs/primary@example.com")
+                    .header(header::AUTHORIZATION, "Bearer x")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let g = get_send_as().await;
+    assert_eq!(g["displayName"], "Renamed");
+    assert_eq!(g["signature"], "<p>renamed</p>");
+    assert_eq!(g["replyToAddress"], "desk@example.com");
+
+    let reset = jmap(&h)
         .oneshot(
-            Request::builder()
-                .uri("/gmail/v1/users/me/settings/sendAs/primary@example.com")
-                .header(header::AUTHORIZATION, "Bearer x")
+            Request::post("/test/fixture/reset")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let g: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(g["displayName"], "Renamed");
-    assert_eq!(g["signature"], "<p>renamed</p>");
-    assert_eq!(g["replyToAddress"], "desk@example.com");
+    assert!(reset.status().is_success());
+    assert_eq!(get_send_as().await["signature"], "<p>Sent from primary</p>");
 }
 
 /// Rows are fixed by the fixture: create and destroy are refused per
@@ -271,8 +289,8 @@ async fn identity_set_refusals() {
     assert_eq!(v["methodResponses"][2][1]["notFound"], json!(["x"]));
 }
 
-async fn gmail_patch(h: &shared::FixtureHandle, body: Value) {
-    let resp = gmail::router(gmail::AppState::for_test(std::sync::Arc::clone(h)))
+async fn gmail_patch(h: &SharedHandles, body: Value) {
+    let resp = gmail::router(gmail::AppState::for_test(h.clone()))
         .oneshot(
             Request::builder()
                 .method("PATCH")
@@ -297,7 +315,7 @@ async fn gmail_patch_refuses_wrong_field_types() {
         json!({ "replyToAddress": 42 }),
         json!([]),
     ] {
-        let resp = gmail::router(gmail::AppState::for_test(std::sync::Arc::clone(&h)))
+        let resp = gmail::router(gmail::AppState::for_test(h.clone()))
             .oneshot(
                 Request::builder()
                     .method("PATCH")

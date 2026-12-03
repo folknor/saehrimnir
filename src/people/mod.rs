@@ -59,10 +59,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn for_test(fixture: crate::shared::FixtureHandle) -> Self {
-        Self {
-            shared: SharedHandles::for_test(fixture),
-        }
+    pub fn for_test(shared: SharedHandles) -> Self {
+        Self { shared }
     }
 
     pub(crate) fn fixture(&self) -> std::sync::RwLockReadGuard<'_, crate::fixture::Fixture> {

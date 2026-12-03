@@ -11,11 +11,12 @@ use axum::{
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{caldav, fixture};
 
 fn router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
-    caldav::router(caldav::AppState::for_test(saehrimnir::shared::handle(fix)))
+    caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 fn router_with_enforce(store: saehrimnir::oauth::TokenStore) -> axum::Router {
@@ -26,8 +27,7 @@ fn router_with_enforce(store: saehrimnir::oauth::TokenStore) -> axum::Router {
         enforce: true,
         issuer: "https://saehrimnir.test/oauth".to_string(),
     };
-    let handle = saehrimnir::shared::handle(fix);
-    let shared = saehrimnir::shared::SharedHandles::for_test(handle).with_token_store(store);
+    let shared = SharedHandles::for_test(fix).with_token_store(store);
     caldav::router(caldav::AppState { shared })
 }
 
@@ -848,10 +848,9 @@ async fn delete_with_if_match_mismatch_returns_412() {
 #[tokio::test]
 async fn delete_then_put_same_href_reads_as_an_update() {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let app = caldav::router(caldav::AppState {
-        shared: saehrimnir::shared::SharedHandles::for_test(std::sync::Arc::clone(&handle)),
-    });
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let app = caldav::router(caldav::AppState { shared: handles });
     let s0 = handle.read().unwrap().state_for("account-1").to_string();
     let call = |method: &'static str, uri: &'static str, body: &'static str| {
         let app = app.clone();
@@ -921,10 +920,9 @@ async fn call_with(
 
 fn shared_router() -> (axum::Router, saehrimnir::shared::FixtureHandle) {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let app = caldav::router(caldav::AppState {
-        shared: saehrimnir::shared::SharedHandles::for_test(std::sync::Arc::clone(&handle)),
-    });
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let app = caldav::router(caldav::AppState { shared: handles });
     (app, handle)
 }
 
@@ -1122,13 +1120,11 @@ async fn caldav_put_visible_through_graph_calendar_view_delta() {
     // must surface in the next Graph calendarView/delta walk.
     use saehrimnir::graph;
     let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
+    let handles = SharedHandles::for_test(fix);
     let caldav_app = caldav::router(caldav::AppState {
-        shared: saehrimnir::shared::SharedHandles::for_test(std::sync::Arc::clone(&handle)),
+        shared: handles.clone(),
     });
-    let graph_state = graph::AppState {
-        shared: saehrimnir::shared::SharedHandles::for_test(std::sync::Arc::clone(&handle)),
-    };
+    let graph_state = graph::AppState { shared: handles };
     let graph_app = graph::router(graph_state);
 
     // Bootstrap delta token.
@@ -1404,7 +1400,7 @@ async fn caldav_enforces_bearer_when_oauth_enforce_is_true() {
     }
 
     // With a valid token, the same OPTIONS request succeeds.
-    let token = store.mint("authorization_code", "account-1", 1);
+    let token = store.mint("authorization_code", "account-1");
     let req = Request::builder()
         .method("OPTIONS")
         .uri("/calendars/account-1/cal-work/")
@@ -1423,7 +1419,7 @@ fn recurrence_router() -> axum::Router {
         "fixtures/calendar-recurrence-small.toml",
     ))
     .unwrap();
-    caldav::router(caldav::AppState::for_test(saehrimnir::shared::handle(fix)))
+    caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 #[tokio::test]
@@ -1586,7 +1582,7 @@ END:VCALENDAR\r\n";
 
 fn multi_account_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
-    caldav::router(caldav::AppState::for_test(saehrimnir::shared::handle(fix)))
+    caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 #[tokio::test]
@@ -1818,11 +1814,11 @@ async fn mkcalendar_visible_through_jmap_calendar_changes() {
     // primary's token is the right sinceState for the principal's
     // Calendar/changes call regardless of which account it resolves to.
     let seed_state = fix.primary_state().to_string();
-    let handle = saehrimnir::shared::handle(fix);
+    let handles = SharedHandles::for_test(fix);
     let caldav_app = caldav::router(caldav::AppState {
-        shared: saehrimnir::shared::SharedHandles::for_test(std::sync::Arc::clone(&handle)),
+        shared: handles.clone(),
     });
-    let jmap_app = routes::router(routes::AppState::for_test(std::sync::Arc::clone(&handle)));
+    let jmap_app = routes::router(routes::AppState::for_test(handles));
 
     // MKCALENDAR through CalDAV.
     let body = r#"<?xml version="1.0" encoding="utf-8"?>
@@ -1948,13 +1944,12 @@ const PROPFIND_SCHEDULING: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 
 fn rsvp_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/calendar-rsvp-small.toml")).unwrap();
-    caldav::router(caldav::AppState::for_test(saehrimnir::shared::handle(fix)))
+    caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 fn rsvp_router_with_log(log: saehrimnir::request_log::RequestLog) -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/calendar-rsvp-small.toml")).unwrap();
-    let shared = saehrimnir::shared::SharedHandles::for_test(saehrimnir::shared::handle(fix))
-        .with_request_log(log);
+    let shared = SharedHandles::for_test(fix).with_request_log(log);
     caldav::router(caldav::AppState { shared })
 }
 
@@ -2084,7 +2079,7 @@ async fn scheduling_discovery_walk_matches_bifrost_single_prop_propfinds() {
 
 fn no_scheduling_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/calendar-no-scheduling.toml")).unwrap();
-    caldav::router(caldav::AppState::for_test(saehrimnir::shared::handle(fix)))
+    caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// `[caldav] scheduling = false` stages a plain RFC 4791 store: the
@@ -2711,7 +2706,7 @@ async fn empty_report_calendar_advertises_no_sync_token() {
         .find(|c| c.caldav_empty_report)
         .expect("fixture stages an empty-report calendar")
         .clone();
-    let app = caldav::router(caldav::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)));
     let url = format!("/calendars/{}/{}/", empty_cal.account_id, empty_cal.id);
     let (status, body) = send_with(
         app.clone(),

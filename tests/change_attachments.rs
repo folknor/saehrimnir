@@ -12,6 +12,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, routes};
 
 async fn post(app: &axum::Router, uri: &str, body: Value) -> Value {
@@ -35,7 +36,7 @@ async fn post(app: &axum::Router, uri: &str, body: Value) -> Value {
 #[tokio::test]
 async fn change_script_email_create_delivers_its_attachment() {
     let fix = fixture::load(std::path::Path::new("fixtures/change-attachment.toml")).unwrap();
-    let app = routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
     post(&app, "/test/fixture/step", json!({ "expect": "attached" })).await;
     let got = post(
         &app,

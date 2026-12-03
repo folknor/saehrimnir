@@ -8,11 +8,12 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{
     fixture::{self, Body as EmailBody, ChangeOp, ChangeStep, Email},
     gmail,
     push::GraphSubscription,
-    routes, shared,
+    routes,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -72,7 +73,7 @@ async fn graph_push_classifies_message_presence_per_account() {
             ChangeOp::EmailCreate(Box::new(bob)),
         ],
     }];
-    let state = routes::AppState::for_test(shared::handle(fixture));
+    let state = routes::AppState::for_test(SharedHandles::for_test(fixture));
     let push = state.shared.push.clone();
     for account in ["account-alice", "account-bob"] {
         push.graph_create_subscription(GraphSubscription {
@@ -134,17 +135,17 @@ async fn history_adds_project_each_lifetimes_own_body_and_account() {
             ChangeOp::EmailCreate(Box::new(bob)),
         ],
     }];
-    let handle = shared::handle(fixture);
-    let mail = gmail::AppState::for_test(std::sync::Arc::clone(&handle));
+    let handles = SharedHandles::for_test(fixture);
+    let mail = gmail::AppState::for_test(handles.clone());
     let tokens = mail.shared.token_store.clone();
     let mail = gmail::router(mail);
-    step(&routes::router(routes::AppState::for_test(handle))).await;
+    step(&routes::router(routes::AppState::for_test(handles))).await;
 
     for (account, snippet) in [
         ("account-alice", "Alice lifetime"),
         ("account-bob", "Bob lifetime"),
     ] {
-        let token = tokens.mint("authorization_code", account, 0);
+        let token = tokens.mint("authorization_code", account);
         let history = gmail_history(&mail, &token).await;
         let record = &history["history"][0];
         let adds = record["messagesAdded"].as_array().unwrap();
@@ -194,13 +195,13 @@ async fn gmail_history_preserves_threads_after_later_replacement() {
             ops: vec![ChangeOp::EmailCreate(Box::new(replacement))],
         },
     ];
-    let handle = shared::handle(fixture);
-    let mail = gmail::AppState::for_test(std::sync::Arc::clone(&handle));
+    let handles = SharedHandles::for_test(fixture);
+    let mail = gmail::AppState::for_test(handles.clone());
     let token = mail
         .shared
         .token_store
-        .mint("authorization_code", "account-alice", 0);
-    let admin = routes::router(routes::AppState::for_test(handle));
+        .mint("authorization_code", "account-alice");
+    let admin = routes::router(routes::AppState::for_test(handles));
     for id in ["first", "relabel", "retire", "replace"] {
         post(
             &admin,
@@ -265,13 +266,13 @@ async fn gmail_labels_compare_only_within_the_same_lifetime() {
             ChangeOp::EmailCreate(Box::new(replacement)),
         ],
     }];
-    let handle = shared::handle(fixture);
-    let mail = gmail::AppState::for_test(std::sync::Arc::clone(&handle));
+    let handles = SharedHandles::for_test(fixture);
+    let mail = gmail::AppState::for_test(handles.clone());
     let token = mail
         .shared
         .token_store
-        .mint("authorization_code", "account-alice", 0);
-    step(&routes::router(routes::AppState::for_test(handle))).await;
+        .mint("authorization_code", "account-alice");
+    step(&routes::router(routes::AppState::for_test(handles))).await;
 
     let history = gmail_history(&gmail::router(mail), &token).await;
     let record = &history["history"][0];
@@ -292,7 +293,7 @@ async fn gmail_labels_compare_only_within_the_same_lifetime() {
 async fn jmap_import_projects_recipient_headers_and_sent_date() {
     let fixture = fixture::load(Path::new("fixtures/send-small.toml")).unwrap();
     let received_at = fixture.delivery_anchor();
-    let router = routes::router(routes::AppState::for_test(shared::handle(fixture)));
+    let router = routes::router(routes::AppState::for_test(SharedHandles::for_test(fixture)));
     let raw = concat!(
         "From: sender@example.com\r\n",
         "Cc: Team: Alice <alice@example.com>, bob@example.com;\r\n",

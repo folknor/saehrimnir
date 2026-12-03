@@ -18,14 +18,15 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, gmail, graph, routes};
 
 /// Total emails in fixtures/jmap-bulk.lua = 10000 bulk + 1 marker.
 const BULK_TOTAL: u64 = 10_000;
 
-fn bulk_fixture() -> saehrimnir::shared::FixtureHandle {
+fn bulk_fixture() -> SharedHandles {
     let f = fixture::load(std::path::Path::new("fixtures/jmap-bulk.lua")).unwrap();
-    saehrimnir::shared::handle(f)
+    SharedHandles::for_test(f)
 }
 
 #[test]

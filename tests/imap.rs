@@ -1307,7 +1307,7 @@ async fn imap_login_unrecognised_user_stays_on_primary() {
 #[tokio::test]
 async fn imap_authenticate_xoauth2_resolves_via_token_store() {
     let store = saehrimnir::oauth::TokenStore::default();
-    let token = store.mint("authorization_code", "account-secondary", 1);
+    let token = store.mint("authorization_code", "account-secondary");
     // The `user=` field names the PRIMARY account while the bearer was
     // minted for the secondary, so only a bearer-first binding reads
     // the secondary's mail: the `user=` fallback would bind primary,
@@ -1335,7 +1335,7 @@ async fn imap_authenticate_xoauth2_resolves_via_token_store() {
 #[tokio::test]
 async fn imap_authenticate_xoauth2_ignores_token_for_undeclared_account() {
     let store = saehrimnir::oauth::TokenStore::default();
-    let token = store.mint("authorization_code", "account-undeclared", 1);
+    let token = store.mint("authorization_code", "account-undeclared");
     let payload = format!("user=secondary@example.com\x01auth=Bearer {token}\x01\x01");
     let encoded = base64_encode(payload.as_bytes());
     let script = format!(

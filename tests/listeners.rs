@@ -7,8 +7,6 @@
 //! only for mail-bearing steps, a Gmail cursor surviving eviction of
 //! mail-free transitions).
 
-use std::sync::Arc;
-
 use axum::{
     body::Body,
     http::{Request, StatusCode, header},
@@ -18,7 +16,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
-use saehrimnir::{caldav, carddav, ews, gcal, gmail, graph, lua, people, routes, shared, smtp};
+use saehrimnir::{caldav, carddav, ews, gcal, gmail, graph, lua, people, routes, smtp};
 
 async fn body_json(resp: axum::response::Response) -> Value {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -59,7 +57,7 @@ fn enforcing_listeners() -> (
     SharedHandles,
 ) {
     let fix = saehrimnir::fixture::load(std::path::Path::new("fixtures/jmap-oauth.toml")).unwrap();
-    let shared = SharedHandles::for_test(shared::handle(fix));
+    let shared = SharedHandles::for_test(fix);
     let s = || shared.clone();
     let apps = vec![
         ("jmap", jmap_router(&shared), "GET", "/jmap/session"),
@@ -119,9 +117,7 @@ fn enforcing_listeners() -> (
 #[tokio::test]
 async fn bearer_refusals_are_classified_on_every_listener() {
     let (apps, shared) = enforcing_listeners();
-    let token = shared
-        .token_store
-        .mint("authorization_code", "account-1", 0);
+    let token = shared.token_store.mint("authorization_code", "account-1");
     let refresh_like = "mock-refresh-999";
     for (name, app, method, uri) in &apps {
         let cases: [(Option<String>, StatusCode, &str); 5] = [
@@ -221,7 +217,7 @@ fn jmap_router(shared: &SharedHandles) -> axum::Router {
 #[tokio::test]
 async fn request_readout_carries_the_eviction_count() {
     let fix = saehrimnir::fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
-    let shared = SharedHandles::for_test(shared::handle(fix));
+    let shared = SharedHandles::for_test(fix);
     let jmap = jmap_router(&shared);
     for uri in ["/test/requests", "/test/requests?stable=true"] {
         let resp = send(&jmap, "GET", uri, None, None).await;
@@ -281,7 +277,7 @@ end
 
 fn churn() -> (axum::Router, axum::Router, SharedHandles) {
     let fix = lua::load_source_with_dir(CHURN, "=churn", std::path::Path::new("fixtures")).unwrap();
-    let shared = SharedHandles::for_test(Arc::new(std::sync::RwLock::new(fix)));
+    let shared = SharedHandles::for_test(fix);
     let jmap = jmap_router(&shared);
     let gmail_app = gmail::router(gmail::AppState {
         shared: shared.clone(),

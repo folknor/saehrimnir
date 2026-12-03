@@ -11,8 +11,6 @@
 //! existing `/test/fixture/step` path, and asserts the push fired with
 //! the real wire shape. Mirrors the `tests/step.rs` style.
 
-use std::sync::Arc;
-
 use axum::{
     body::Body,
     http::{Request, StatusCode, header},
@@ -23,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
-use saehrimnir::{gmail, graph, imap, lua, routes, shared, smtp};
+use saehrimnir::{gmail, graph, imap, lua, routes, smtp};
 use tokio::sync::watch;
 
 /// Build the JMAP / Gmail / Graph routers over one shared handle bag so
@@ -45,8 +43,7 @@ fn routers_toml(path: &str) -> (axum::Router, axum::Router, axum::Router, Shared
 fn routers_for(
     fix: saehrimnir::fixture::Fixture,
 ) -> (axum::Router, axum::Router, axum::Router, SharedHandles) {
-    let handle = shared::handle(fix);
-    let shared = SharedHandles::for_test(Arc::clone(&handle));
+    let shared = SharedHandles::for_test(fix);
     let jmap = routes::router(routes::AppState {
         shared: shared.clone(),
         submission_log: smtp::SubmissionLog::default(),

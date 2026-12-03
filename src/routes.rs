@@ -49,13 +49,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Build an `AppState` around `fixture` with fresh, default
-    /// shared handles, an empty SMTP submission log, and a
-    /// `"http://localhost"` base URL. Tests that need to drive a
-    /// specific log clone the field after construction.
-    pub fn for_test(fixture: crate::shared::FixtureHandle) -> Self {
+    /// Use the test scenario's shared handles, an empty SMTP submission
+    /// log, and an `http://localhost` base URL.
+    pub fn for_test(shared: SharedHandles) -> Self {
         Self {
-            shared: SharedHandles::for_test(fixture),
+            shared,
             submission_log: smtp::SubmissionLog::default(),
             base_url: "http://localhost".into(),
         }

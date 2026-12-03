@@ -16,13 +16,14 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use saehrimnir::cloud::MountBase;
+use saehrimnir::shared::SharedHandles;
 
 const BASE: &str = "http://127.0.0.1:8181";
 
 fn handles() -> saehrimnir::shared::SharedHandles {
-    saehrimnir::shared::SharedHandles::for_test(saehrimnir::shared::handle(
+    SharedHandles::for_test(
         saehrimnir::fixture::load(std::path::Path::new("fixtures/ews-mixed-moves.toml")).unwrap(),
-    ))
+    )
 }
 
 fn graph(shared: &saehrimnir::shared::SharedHandles) -> axum::Router {

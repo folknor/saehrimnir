@@ -35,7 +35,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use saehrimnir::{fixture, gmail, graph, routes, shared, shared::SharedHandles, smtp};
+use saehrimnir::{fixture, gmail, graph, routes, shared::SharedHandles, smtp};
 
 /// JMAP/admin router (for `/test/...`) plus the Gmail router, over one
 /// shared handle bag so a watch registered on one and a trigger fired
@@ -47,7 +47,7 @@ fn routers(fixture_path: &str) -> (axum::Router, axum::Router) {
 
 fn load_shared(path: &str) -> SharedHandles {
     let fixture = fixture::load(std::path::Path::new(path)).unwrap();
-    SharedHandles::for_test(shared::handle(fixture))
+    SharedHandles::for_test(fixture)
 }
 
 fn admin_router(shared: &SharedHandles) -> axum::Router {
@@ -479,9 +479,7 @@ fn ids<'a>(response: &'a Value, container: &str) -> Vec<&'a str> {
 async fn gmail_history_releases_page_only_when_it_serves_the_announced_tombstones() {
     let shared = load_shared(STALE_FIXTURE);
     let gmail_app = gmail_router(&shared);
-    let other_token = shared
-        .token_store
-        .mint("authorization_code", "account-2", 0);
+    let other_token = shared.token_store.mint("authorization_code", "account-2");
     let page_uri = next_gmail_page(&gmail_app).await;
     let page = get(&gmail_app, &page_uri);
     tokio::pin!(page);

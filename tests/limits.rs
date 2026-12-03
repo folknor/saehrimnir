@@ -11,6 +11,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{lua, routes};
 
 fn router(path: &str) -> axum::Router {
@@ -18,7 +19,7 @@ fn router(path: &str) -> axum::Router {
     let source = std::fs::read_to_string(path).unwrap();
     let chunk = format!("@{}", path.display());
     let fix = lua::load_source_with_dir(&source, &chunk, path.parent().unwrap()).unwrap();
-    routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)))
+    routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 async fn post(router: &axum::Router, uri: &str, body: &Value) -> (StatusCode, Value) {
@@ -144,7 +145,7 @@ async fn concurrent_requests_are_capped_independently_for_api_and_upload() {
 
     let fixture =
         saehrimnir::fixture::load(std::path::Path::new("fixtures/jmap-incremental.lua")).unwrap();
-    let state = routes::AppState::for_test(saehrimnir::shared::handle(fixture));
+    let state = routes::AppState::for_test(SharedHandles::for_test(fixture));
     let latency = state.shared.latency.clone();
     let app = routes::router(state);
     let core = session_core(&app).await;

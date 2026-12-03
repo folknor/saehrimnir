@@ -16,24 +16,23 @@ use tower::ServiceExt;
 
 use saehrimnir::ews;
 use saehrimnir::push::{AccountPush, PushHub};
+use saehrimnir::shared::SharedHandles;
 
-fn fixture() -> saehrimnir::shared::FixtureHandle {
+fn fixture() -> SharedHandles {
     handle_for("fixtures/ews-public.toml")
 }
 
-fn handle_for(path: &str) -> saehrimnir::shared::FixtureHandle {
-    saehrimnir::shared::handle(saehrimnir::fixture::load(std::path::Path::new(path)).unwrap())
+fn handle_for(path: &str) -> SharedHandles {
+    SharedHandles::for_test(saehrimnir::fixture::load(std::path::Path::new(path)).unwrap())
 }
 
 /// The EWS router as it is mounted on the Graph listener: merged into
 /// the Graph router over the same shared handles. `main.rs` does the
 /// same thing, because the harness driving this mock has no EWS
 /// endpoint variable and can only reach the surface through Graph.
-fn graph_mounted_router(fixture: saehrimnir::shared::FixtureHandle) -> axum::Router {
-    saehrimnir::graph::router(saehrimnir::graph::AppState::for_test(
-        std::sync::Arc::clone(&fixture),
-    ))
-    .merge(ews::router(ews::AppState::for_test(fixture)))
+fn graph_mounted_router(fixture: SharedHandles) -> axum::Router {
+    saehrimnir::graph::router(saehrimnir::graph::AppState::for_test(fixture.clone()))
+        .merge(ews::router(ews::AppState::for_test(fixture)))
 }
 
 async fn post(router: axum::Router, path: &str, soap_body: &str) -> (StatusCode, String) {
@@ -563,7 +562,8 @@ async fn change_key_snapshot(app: &axum::Router) -> Vec<(String, String)> {
 #[tokio::test]
 async fn change_keys_are_per_item_and_ignore_primary_mutations() {
     let handle = fixture();
-    let app = ews::router(ews::AppState::for_test(std::sync::Arc::clone(&handle)));
+    let app = ews::router(ews::AppState::for_test(handle.clone()));
+    let handle = handle.fixture;
 
     let before = change_key_snapshot(&app).await;
     assert!(before.len() >= 6, "{before:?}");
@@ -862,8 +862,7 @@ fn enforcing_handles(store: saehrimnir::oauth::TokenStore) -> saehrimnir::shared
         enforce: true,
         issuer: "https://saehrimnir.test/oauth".to_string(),
     };
-    saehrimnir::shared::SharedHandles::for_test(saehrimnir::shared::handle(fix))
-        .with_token_store(store)
+    SharedHandles::for_test(fix).with_token_store(store)
 }
 
 /// Both mounts over one set of enforcing handles: the dedicated EWS
@@ -944,7 +943,7 @@ async fn bearer_enforcement_covers_both_ews_mounts() {
         ("/EWS/Exchange.asmx", &find_folder),
     ];
 
-    let token = store.mint("authorization_code", "account-primary", 1);
+    let token = store.mint("authorization_code", "account-primary");
     for (mount, app) in [("dedicated", &dedicated), ("graph", &graph_mounted)] {
         for (path, body) in routes {
             let (status, www, _) = post_as(app.clone(), path, body, None).await;
@@ -985,8 +984,8 @@ async fn streaming_subscription_is_owner_only_under_enforcement() {
     let store = saehrimnir::oauth::TokenStore::default();
     let shared = enforcing_handles(store.clone());
     let (app, _) = enforcing_mounts(&shared);
-    let owner = store.mint("authorization_code", "account-primary", 1);
-    let other = store.mint("authorization_code", "account-shared", 2);
+    let owner = store.mint("authorization_code", "account-primary");
+    let other = store.mint("authorization_code", "account-shared");
 
     let subscribe = envelope(
         "<m:Subscribe><m:StreamingSubscriptionRequest>\
@@ -1050,8 +1049,8 @@ async fn streaming_subscription_is_owner_only_under_enforcement() {
 
 fn writes_app() -> (saehrimnir::shared::FixtureHandle, axum::Router) {
     let handle = handle_for("fixtures/ews-public-writes.toml");
-    let app = ews::router(ews::AppState::for_test(std::sync::Arc::clone(&handle)));
-    (handle, app)
+    let app = ews::router(ews::AppState::for_test(handle.clone()));
+    (handle.fixture, app)
 }
 
 async fn ews(app: &axum::Router, inner: &str) -> String {

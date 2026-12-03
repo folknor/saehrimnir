@@ -44,12 +44,9 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Build an `AppState` around `fixture` with fresh, default
-    /// shared handles.
-    pub fn for_test(fixture: crate::shared::FixtureHandle) -> Self {
-        Self {
-            shared: SharedHandles::for_test(fixture),
-        }
+    /// Build an `AppState` using the test scenario's shared handles.
+    pub fn for_test(shared: SharedHandles) -> Self {
+        Self { shared }
     }
 
     /// Acquire a brief read guard on the shared fixture. Caller-side

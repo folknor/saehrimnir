@@ -14,13 +14,14 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, routes};
 
 const IDENTITY: &str = "identity-account-1-test_example_com";
 
 fn app() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
-    routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)))
+    routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 async fn body_json(resp: axum::response::Response) -> Value {
@@ -598,7 +599,7 @@ async fn email_set_create_stores_uploaded_attachments_and_generates_message_id()
 #[tokio::test]
 async fn email_set_create_refuses_unknown_and_foreign_blobs() {
     let fix = fixture::load(std::path::Path::new("fixtures/push-namespaces.toml")).unwrap();
-    let app = routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let app = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
     let (status, _) = upload_status(&app, "account-nobody", "text/plain", b"x").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let foreign = upload(&app, "account-shared", "text/plain", b"x").await;

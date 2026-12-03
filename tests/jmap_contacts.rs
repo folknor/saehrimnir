@@ -13,14 +13,16 @@ use tower::ServiceExt;
 
 use saehrimnir::fixture::{ContactPhoto, Fixture};
 use saehrimnir::shared::FixtureHandle;
+use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, routes};
 
 const ACCOUNT: &str = "account-1";
 
 fn app() -> (axum::Router, FixtureHandle) {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-contacts-model.toml")).unwrap();
-    let handle = saehrimnir::shared::handle(fix);
-    let router = routes::router(routes::AppState::for_test(std::sync::Arc::clone(&handle)));
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let router = routes::router(routes::AppState::for_test(handles));
     (router, handle)
 }
 
