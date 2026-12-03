@@ -521,10 +521,11 @@ feature gate guards these. All routes are scoped under `/test/`.
   ```
   `raw` is a JSON string, so it carries text: binary parts must be
   MIME-encoded (base64 / quoted-printable), as they are on the wire
-  anyway. The bytes are stored verbatim as the email's raw-bytes slot
-  and the structured fields (from, first to, subject, Message-ID, text
-  body) are parsed from them, exactly as the protocol raw-delivery
-  paths (JMAP `Email/import`, Gmail `messages.send`, Graph raw-MIME
+  anyway. The bytes are stored verbatim in the email's raw-bytes slot.
+  The structured fields follow the shared raw-delivery projection in
+  `reference/fixture-format.md`, including Cc, Bcc, Reply-To and the
+  sent timestamp from Date when valid, exactly as the protocol
+  raw-delivery paths (JMAP `Email/import`, Gmail `messages.send`, Graph raw-MIME
   create) do; what each protocol then shows of the raw bytes is the
   raw-bytes section of `reference/fixture-format.md` (MIME parts are
   not projected into structured attachments). With no `received_at`

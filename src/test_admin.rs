@@ -1064,25 +1064,7 @@ fn commit_step(
     let diff_for_push = diff.clone();
     let trans = fix.record_transition(diff);
 
-    // Build the per-account push snapshots while we still hold the
-    // fixture guard (the push hub never re-locks the fixture). The
-    // Graph `changeType` and `resourceData` id derive from the
-    // aggregate transition: dominant kind (created > deleted >
-    // updated) and the first touched message id.
-    let push_change_type = if !trans.email_created.is_empty() {
-        "created"
-    } else if !trans.email_destroyed.is_empty() {
-        "deleted"
-    } else {
-        "updated"
-    }
-    .to_string();
-    let push_resource_id = trans
-        .email_created
-        .first()
-        .or_else(|| trans.email_updated.first())
-        .or_else(|| trans.email_destroyed.first())
-        .cloned();
+    // Build the push snapshots while the fixture guard is held.
     let pushes: Vec<crate::push::AccountPush> = fix
         .accounts_touched(&diff_for_push)
         .into_iter()
@@ -1099,13 +1081,14 @@ fn commit_step(
             let history_id = fix.gmail_history_id(&acct_id);
             let has_calendars = fix.calendars_for(&acct_id).next().is_some();
             let has_contacts = fix.contact_folders_for(&acct_id).next().is_some();
+            let (change_type, resource_id) = crate::push::graph_message_change(&trans, &acct_id);
             crate::push::AccountPush {
                 state,
                 history_id,
                 has_calendars,
                 has_contacts,
-                change_type: push_change_type.clone(),
-                resource_id: push_resource_id.clone(),
+                change_type,
+                resource_id,
                 email_address,
                 account_id: acct_id,
             }
@@ -1403,7 +1386,7 @@ fn apply_change_step(
     diff: &mut crate::fixture::MutationDiff,
     moved: &mut Vec<String>,
 ) -> Result<(), (StatusCode, Value)> {
-    use crate::fixture::ChangeOp;
+    use crate::fixture::{ChangeOp, RawMutation, RecordKind};
     for (i, op) in step.ops.iter().enumerate() {
         match op {
             ChangeOp::EmailCreate(email) => {
@@ -1468,6 +1451,14 @@ fn apply_change_step(
                 }
                 let id = email.id.clone();
                 let mailboxes = email.mailbox_ids.clone();
+                diff.raw_accounts.insert(
+                    (
+                        RecordKind::Email,
+                        RawMutation::Created,
+                        diff.email_created.len(),
+                    ),
+                    email.account_id.clone(),
+                );
                 fix.emails.push(email);
                 for mb in &mailboxes {
                     fix.assign_uid(mb, id.clone());
@@ -1505,6 +1496,14 @@ fn apply_change_step(
                 let new_mailboxes = clone.mailbox_ids.clone();
                 fix.emails[idx] = clone;
                 fix.sync_mailbox_uids(id, &old_mailboxes, &new_mailboxes);
+                diff.raw_accounts.insert(
+                    (
+                        RecordKind::Email,
+                        RawMutation::Updated,
+                        diff.email_updated.len(),
+                    ),
+                    fix.emails[idx].account_id.clone(),
+                );
                 diff.email_updated.push(id.clone());
             }
             ChangeOp::EmailReaction {
@@ -1536,6 +1535,14 @@ fn apply_change_step(
                 // UID sync and no Gmail label change - just the update
                 // marker, which is what makes the next Graph delta /
                 // JMAP Email/changes cycle re-hydrate the message.
+                diff.raw_accounts.insert(
+                    (
+                        RecordKind::Email,
+                        RawMutation::Updated,
+                        diff.email_updated.len(),
+                    ),
+                    fix.emails[idx].account_id.clone(),
+                );
                 diff.email_updated.push(id.clone());
             }
             ChangeOp::EmailMove { id, mailbox_ids } => {
@@ -1584,6 +1591,14 @@ fn apply_change_step(
                 let old_mailboxes = fix.emails[idx].mailbox_ids.clone();
                 fix.emails[idx].mailbox_ids = mailbox_ids.clone();
                 fix.sync_mailbox_uids(id, &old_mailboxes, mailbox_ids);
+                diff.raw_accounts.insert(
+                    (
+                        RecordKind::Email,
+                        RawMutation::Updated,
+                        diff.email_updated.len(),
+                    ),
+                    fix.emails[idx].account_id.clone(),
+                );
                 diff.email_updated.push(id.clone());
                 moved.push(id.clone());
             }
@@ -1652,6 +1667,14 @@ fn apply_change_step(
                     ));
                 }
                 let id = mailbox.id.clone();
+                diff.raw_accounts.insert(
+                    (
+                        RecordKind::Mailbox,
+                        RawMutation::Created,
+                        diff.mailbox_created.len(),
+                    ),
+                    mailbox.account_id.clone(),
+                );
                 fix.mailboxes.push(mailbox);
                 diff.mailbox_created.push(id);
             }
@@ -1690,17 +1713,25 @@ fn apply_change_step(
                     ));
                 }
                 fix.mailboxes[idx] = clone;
+                diff.raw_accounts.insert(
+                    (
+                        RecordKind::Mailbox,
+                        RawMutation::Updated,
+                        diff.mailbox_updated.len(),
+                    ),
+                    fix.mailboxes[idx].account_id.clone(),
+                );
                 diff.mailbox_updated.push(id.clone());
             }
             ChangeOp::MailboxResetUids { id } => {
-                if !fix.mailboxes.iter().any(|m| &m.id == id) {
+                let Some(mailbox) = fix.mailboxes.iter().find(|m| &m.id == id) else {
                     return Err(step_apply_error(
                         &step.id,
                         i,
                         "notFound",
                         &format!("mailbox_reset_uids {id:?}: no such mailbox"),
                     ));
-                }
+                };
                 if diff.mailbox_uids_reset.contains(id) {
                     return Err(step_apply_error(
                         &step.id,
@@ -1717,6 +1748,14 @@ fn apply_change_step(
                         &format!("mailbox_reset_uids {id:?}: UIDVALIDITY is exhausted"),
                     ));
                 }
+                diff.raw_accounts.insert(
+                    (
+                        RecordKind::Mailbox,
+                        RawMutation::Updated,
+                        diff.mailbox_updated.len(),
+                    ),
+                    mailbox.account_id.clone(),
+                );
                 diff.reset_mailbox_uids(id);
             }
             ChangeOp::MailboxDestroy { id } => {
@@ -1806,6 +1845,14 @@ fn apply_change_step(
                     ));
                 }
                 let id = event.id.clone();
+                diff.raw_accounts.insert(
+                    (
+                        RecordKind::Event,
+                        RawMutation::Created,
+                        diff.event_created.len(),
+                    ),
+                    event.account_id.clone(),
+                );
                 fix.events.push(event);
                 diff.event_created.push(id);
             }
@@ -1831,30 +1878,36 @@ fn apply_change_step(
                         &format!("event_update {id:?}: {err}"),
                     ));
                 }
+                diff.raw_accounts.insert(
+                    (
+                        RecordKind::Event,
+                        RawMutation::Updated,
+                        diff.event_updated.len(),
+                    ),
+                    fix.events[idx].account_id.clone(),
+                );
                 diff.event_updated.push(id.clone());
             }
             ChangeOp::EventDestroy { id } => {
-                // Snapshot the parent calendar BEFORE the retain
-                // (the event is gone afterwards) so the tombstone
-                // carries the right calendar_id for delta filtering.
-                let parent = fix
-                    .events
-                    .iter()
-                    .find(|e| &e.id == id)
-                    .map(|e| e.calendar_id.clone());
-                let len_before = fix.events.len();
-                fix.events.retain(|e| &e.id != id);
-                if fix.events.len() == len_before {
+                let Some(idx) = fix.events.iter().position(|record| &record.id == id) else {
                     return Err(step_apply_error(
                         &step.id,
                         i,
                         "notFound",
                         &format!("event_destroy {id:?}: no such event"),
                     ));
-                }
+                };
+                let record = fix.events.remove(idx);
+                diff.raw_accounts.insert(
+                    (
+                        RecordKind::Event,
+                        RawMutation::Destroyed,
+                        diff.event_destroyed.len(),
+                    ),
+                    record.account_id,
+                );
                 diff.event_destroyed.push(id.clone());
-                diff.event_destroyed_parents
-                    .push(parent.expect("event existed before retain"));
+                diff.event_destroyed_parents.push(record.calendar_id);
             }
             ChangeOp::ContactFolderCreate(folder) => {
                 let mut folder = (**folder).clone();
@@ -1898,6 +1951,14 @@ fn apply_change_step(
                     ));
                 }
                 let id = folder.id.clone();
+                diff.raw_accounts.insert(
+                    (
+                        RecordKind::ContactFolder,
+                        RawMutation::Created,
+                        diff.contact_folder_created.len(),
+                    ),
+                    folder.account_id.clone(),
+                );
                 fix.contact_folders.push(folder);
                 diff.contact_folder_created.push(id);
             }
@@ -1923,6 +1984,14 @@ fn apply_change_step(
                     ));
                 }
                 fix.contact_folders[idx] = clone;
+                diff.raw_accounts.insert(
+                    (
+                        RecordKind::ContactFolder,
+                        RawMutation::Updated,
+                        diff.contact_folder_updated.len(),
+                    ),
+                    fix.contact_folders[idx].account_id.clone(),
+                );
                 diff.contact_folder_updated.push(id.clone());
             }
             ChangeOp::ContactFolderDestroy { id } => {
@@ -2004,6 +2073,14 @@ fn apply_change_step(
                     ));
                 }
                 let id = contact.id.clone();
+                diff.raw_accounts.insert(
+                    (
+                        RecordKind::Contact,
+                        RawMutation::Created,
+                        diff.contact_created.len(),
+                    ),
+                    contact.account_id.clone(),
+                );
                 fix.contacts.push(contact);
                 diff.contact_created.push(id);
             }
@@ -2031,30 +2108,36 @@ fn apply_change_step(
                     ));
                 }
                 fix.contacts[idx] = clone;
+                diff.raw_accounts.insert(
+                    (
+                        RecordKind::Contact,
+                        RawMutation::Updated,
+                        diff.contact_updated.len(),
+                    ),
+                    fix.contacts[idx].account_id.clone(),
+                );
                 diff.contact_updated.push(id.clone());
             }
             ChangeOp::ContactDestroy { id } => {
-                // Snapshot the parent folder BEFORE retain so the
-                // tombstone the change_log records carries the right
-                // folder_id for per-folder contacts/delta filtering.
-                let parent = fix
-                    .contacts
-                    .iter()
-                    .find(|c| &c.id == id)
-                    .map(|c| c.folder_id.clone());
-                let len_before = fix.contacts.len();
-                fix.contacts.retain(|c| &c.id != id);
-                if fix.contacts.len() == len_before {
+                let Some(idx) = fix.contacts.iter().position(|record| &record.id == id) else {
                     return Err(step_apply_error(
                         &step.id,
                         i,
                         "notFound",
                         &format!("contact_destroy {id:?}: no such contact"),
                     ));
-                }
+                };
+                let record = fix.contacts.remove(idx);
+                diff.raw_accounts.insert(
+                    (
+                        RecordKind::Contact,
+                        RawMutation::Destroyed,
+                        diff.contact_destroyed.len(),
+                    ),
+                    record.account_id,
+                );
                 diff.contact_destroyed.push(id.clone());
-                diff.contact_destroyed_parents
-                    .push(parent.expect("contact existed before retain"));
+                diff.contact_destroyed_parents.push(record.folder_id);
             }
             ChangeOp::GroupCreate(group) => {
                 if fix.groups.iter().any(|existing| existing.id == group.id) {

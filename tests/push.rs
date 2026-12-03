@@ -645,7 +645,7 @@ async fn imap_idle_observes_exists_and_expunge_on_step() {
     assert!(pre.contains("* 2 EXISTS"), "baseline INBOX has 2: {pre:?}");
 
     // Step "new" creates email-003 in INBOX -> the idler reports the
-    // new total via EXISTS and a RECENT count for the arrival.
+    // new total via EXISTS. Arrivals never gain the \Recent flag.
     step(&jmap, "new").await;
     let after_new = read_until(&mut client, "RECENT").await;
     assert!(
@@ -653,19 +653,20 @@ async fn imap_idle_observes_exists_and_expunge_on_step() {
         "expected EXISTS 3: {after_new:?}"
     );
     assert!(
-        after_new.contains("* 1 RECENT"),
-        "expected RECENT 1: {after_new:?}"
+        after_new.contains("* 0 RECENT"),
+        "expected RECENT 0: {after_new:?}"
     );
 
     // Step "change" (flag-only, no membership change -> no EXISTS /
     // EXPUNGE) then "delete" (removes email-001, UID 1 / seq 1).
     step(&jmap, "change").await;
     step(&jmap, "delete").await;
-    let after_delete = read_until(&mut client, "EXPUNGE").await;
+    let after_delete = read_until(&mut client, "RECENT").await;
     assert!(
         after_delete.contains("* 1 EXPUNGE"),
         "expected EXPUNGE 1: {after_delete:?}"
     );
+    assert!(after_delete.contains("* 0 RECENT"), "{after_delete:?}");
 
     // DONE ends the idle with a tagged OK.
     client.write_all(b"DONE\r\n").await.unwrap();

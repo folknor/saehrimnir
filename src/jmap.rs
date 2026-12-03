@@ -1983,19 +1983,7 @@ fn email_set(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    // An invalid array member has no Id to key a notDestroyed error by.
-    let destroys: Option<Vec<String>> = args
-        .get("destroy")
-        .filter(|value| !value.is_null())
-        .map(|value| serde_json::from_value(value.clone()))
-        .transpose()
-        .map_err(|_| {
-            json!({
-                "type": "invalidArguments",
-                "description": "destroy must be an array of ids or null",
-            })
-        })?;
-    let destroys = destroys.unwrap_or_default();
+    let destroys = destroy_ids(args)?;
 
     let mut created_out = Map::new();
     let mut not_created = Map::new();
@@ -2288,6 +2276,22 @@ fn build_email_from_create(
         reaction_count: None,
     };
     Ok((server_id, with_reply_thread(fix, email)))
+}
+
+/// Parse the nullable destroy list before any writes in a set call.
+pub(crate) fn destroy_ids(args: &Value) -> Result<Vec<String>, Value> {
+    // An invalid array member has no Id to key a notDestroyed error by.
+    args.get("destroy")
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(|_| {
+            json!({
+                "type": "invalidArguments",
+                "description": "destroy must be an array of ids or null",
+            })
+        })
 }
 
 /// `threadId` is server-set (RFC 8621 section 4.1.1): a created or
@@ -3228,15 +3232,7 @@ fn mailbox_set(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let destroys: Vec<String> = args
-        .get("destroy")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let destroys = destroy_ids(args)?;
 
     let mut created_out = Map::new();
     let mut not_created = Map::new();

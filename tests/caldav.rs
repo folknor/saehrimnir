@@ -665,11 +665,7 @@ async fn put_with_multi_vevent_body_returns_400() {
 }
 
 #[tokio::test]
-async fn put_if_match_accepts_quoted_wildcard_and_weak_validator() {
-    // Regression: pre-fix the wildcard branch only matched the
-    // literal three bytes `*`. Quoted `"*"`, weak `W/*`, and
-    // weak-quoted `W/"current-etag"` must all parse as RFC 7232
-    // intends.
+async fn put_if_match_accepts_quoted_wildcard_and_requires_strong_tags() {
     let app = router();
 
     // Get baseline ETag for ev-001.
@@ -735,22 +731,39 @@ async fn put_if_match_accepts_quoted_wildcard_and_weak_validator() {
     assert_ne!(etag2, etag);
 
     let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-001\r\nSUMMARY:V2\r\nDTSTART:20260115T090000Z\r\nDTEND:20260115T091500Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let weak = format!("W/{etag2}");
+    for condition in [weak.as_str(), "W/*", "W/\"*\""] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/calendars/account-1/cal-work/ev-001.ics")
+                    .header("If-Match", condition)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::PRECONDITION_FAILED,
+            "{condition}"
+        );
+    }
+
     let resp = app
         .oneshot(
             Request::builder()
                 .method("PUT")
                 .uri("/calendars/account-1/cal-work/ev-001.ics")
-                .header("If-Match", format!("W/{etag2}"))
+                .header("If-Match", format!("{weak}, {etag2}"))
                 .body(Body::from(body))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::NO_CONTENT,
-        "W/<etag> should match when the unweak comparison equals current"
-    );
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]

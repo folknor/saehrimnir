@@ -19,7 +19,12 @@ old post-walk live-account retain. Two new parallel destroyed-account
 vectors (`contact_folder_destroyed_accounts`,
 `category_destroyed_accounts`) carry the account for the two resource
 families with no surviving parent at retire time. The wire token format
-is unchanged (`{seed}.{N}`, per-account `N`).
+is unchanged (`{seed}.{N}`, per-account `N`). Ordered change steps
+capture the account of each raw create and update entry as it happens.
+Destroys capture their account directly, or alongside the parent for
+events and contacts. This keeps raw entries for successive lifetimes
+of one id in their respective accounts. Lifecycle walks still use
+the derived placement at the two ends of the window.
 
 The text below is the original design + assessment, retained for
 rationale.

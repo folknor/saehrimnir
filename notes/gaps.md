@@ -70,9 +70,7 @@ foreign mailbox's owner email resolves; served by
 | `Email/set` create keeps only the plain-text body | `sync/pim/body.rs` sends `bodyStructure` + `bodyValues` on every create, with HTML parts and uploaded attachments on a rich send | found while landing strict `Email/set` create (2026-12-02): `bodyStructure` / `htmlBody` / `attachments` are accepted (refusing them would fail every bifrost create) but only the first text value is stored, so an HTML or attachment send succeeds while losing content. Needs a body-part model on create (HTML part, attachment blobs from `Blob/upload`) | M |
 | No server-generated `Message-ID` on create | bifrost's create builder sets no `messageId` | found while landing strict `Email/set` create (2026-12-02): a create without `messageId` stores and renders none, where RFC 8621 §4.6 has the server generate one. A deterministic `<id@host>` from the minted email id would do | S |
 | `from` holds one address | - | found while landing strict `Email/set` create (2026-12-02): `Email.from` is a single `Address`, so a create with two From mailboxes is refused and a raw / imported message with several serves only the first on `from` (the header block keeps them all, and the submission From check reads the block). Widening it touches every protocol's projection | M |
-| `Email/import` projects few headers | - | found while landing strict `Email/set` create (2026-12-02): `Email::from_raw_rfc822` fills only subject, first From, To, Message-ID, In-Reply-To, References and the text body; `cc` / `bcc` / `replyTo` / `sentAt` (it uses `receivedAt`) stay empty on the convenience properties while the raw block carries them | S-M |
-| Advertised JMAP size / concurrency limits not the served ones | found while landing JMAP limit enforcement (2026-12-03) | `maxSizeRequest` (10 MB) and `maxSizeUpload` (50 MB) are advertised, but `/jmap/api` (`Json`) and `/jmap/upload` (`Bytes`) read bodies through axum extractors carrying axum's default body limit, which is lower, so a client trusting the session gets an HTTP 413 well below the advertised size instead of `urn:ietf:params:jmap:error:limit`. `maxConcurrentRequests` / `maxConcurrentUpload` (4) are not enforced at all. Fix: raise the extractor limit to the advertised value and answer the RFC 8620 §3.6.1 limit problem above it, with the constants in `src/jmap_limits.rs` | S |
-| `Mailbox/set`, `CalendarEvent/set`, and `ContactCard/set` drop malformed `destroy` values | comparison of the set handlers | Each parser discards non-string array members and treats a non-array value as omitted. Reject malformed input before applying writes | S |
+| `EmailSubmission/set` drops malformed `onSuccessDestroyEmail` | found while rejecting malformed `/set` `destroy` values (2026-12-03) | non-string members are silently dropped and a non-array value is treated as omitted, where the `/set` `destroy` parsers now refuse both with `invalidArguments` before any write | S |
 | Gmail `historyId` moves on non-mailbox changes | found while landing JMAP Identity (2026-12-02) | the per-account change log is also Gmail's history counter, so a Graph category write or a sending-identity change (JMAP `Identity/set`, Gmail `sendAs` PATCH) emits an empty `history.list` record. Real Gmail history covers mailbox changes only. bifrost tolerates empty records; a fix decouples Gmail history from non-mail transitions | M |
 | `Email/queryChanges` | `sync/changes.rs:298-308`, only for `CursorScope::Query` which JMAP inventory never registers | MISSING (catchall) - not driven in v0 | - |
 
@@ -114,28 +112,13 @@ gated on our own advertisement - ENVELOPE breaks it regardless.
 |---|---|---|---|
 | `SELECT (QRESYNC ...)` + `VANISHED` responses | ENABLEs QRESYNC, then QRESYNC SELECT reads `VANISHED` and the changed-message FETCHes for delta | **DONE** - `VANISHED (EARLIER)` and the changed-message `FETCH (UID FLAGS MODSEQ)` | M (shipped) |
 
-**OPEN: only IDLE announces mailbox changes.** The session view
-(`Selection::view`) is synced by IDLE alone. Between commands a
-change landing from elsewhere is not announced (no EXISTS / EXPUNGE /
-FETCH on NOOP or before a command), yet `UID FETCH`, `UID SEARCH`,
-`UID STORE`, `UID EXPUNGE` and `UID MOVE` number their responses from
-the live mailbox, so their sequence numbers can disagree with the
-client's map. Announcing at every command boundary was weighed and
-rejected for now: bifrost's FETCH and STORE consumers collect
-unrelated unsolicited FETCHes and drop them, its CONDSTORE walk would
-publish a CHANGEDSINCE update twice, and RFC 7162 forbids VANISHED
-during a `UID SEARCH` naming sequence numbers. The fix is the command
-response computing from the same snapshot as the announcement, or
-NOOP-only announcement.
-
-**OPEN: IDLE `RECENT` is the arrival count of one burst.** RFC 3501
-7.3.2 makes `RECENT` the number of messages carrying `\Recent`; the
-mock reports no `\Recent` anywhere (SELECT says `* 0 RECENT`, SEARCH
-`NEW` / `RECENT` match nothing) but IDLE sends `* <arrivals> RECENT`.
-
-**OPEN: `RENAME INBOX` renames the record.** RFC 3501 6.3.5 has it move
-INBOX's messages to the new name and leave INBOX empty; `cmd_rename`
-only renames the mailbox.
+**ACCEPTED: only IDLE announces external mailbox changes.** IDLE diffs
+the session's announced view on entry and on wake. NOOP and other
+command boundaries emit no catch-up notifications. UID command
+responses use live sequence numbers, which can disagree with the
+client's last announced map. Command-boundary announcements were
+deferred because bifrost's FETCH and STORE consumers drop unrelated
+unsolicited FETCH responses (bifrost#9).
 
 ### Intentional omissions confirmed safe
 `APPEND`, plain `MOVE`, `NOTIFY`, and `COMPRESS` return `BAD` and
@@ -196,33 +179,6 @@ id. The raw-MIME draft threads by its headers
 (`Fixture::reply_thread`); the JSON one would need the reply actions
 or the header list modelled first. Found while landing reply threading
 (2026-12-03).
-
-**OPEN: DAV `If-Match` accepts weak validators.** Both DAV listeners'
-`if_match_matches` strip `W/` before comparing, so `If-Match:
-W/"<tag>"` passes against the strong ETag the server emitted; RFC 9110
-section 13.1.1 requires strong comparison. A CalDAV test pins the
-tolerance for PUT, and `MOVE` shares the helper. Found while landing
-DAV `MOVE` (2026-12-03).
-
-**OPEN: one id created in two accounts inside one step routes by its
-last destroy.** `split_diff_by_account` resolves a created id that is
-no longer live through the diff's destroy sidecars, which are keyed by
-id, so a step that creates `X` in account A, destroys it, and creates a
-new `X` in account B sends both raw `*_created` entries to B (Gmail
-history in A loses the add, B gets two). The presence-based delta walks
-are unaffected; only the raw-list readers (Gmail history, ETag touch
-checks, MODSEQ) see it. No fixture does this. The fix routes each raw
-entry by the lifetime it belongs to, which needs op order the diff does
-not carry.
-
-**OPEN: Graph push `changeType` reads the raw id lists.** The
-change-notification `changeType` picked in `src/test_admin.rs` (step
-fan-out) classifies from the transition's `email_created` /
-`email_destroyed` lists, so a step that destroys an email and creates a
-new one under the same id notifies `created`, where the change log's
-own net result (`Transition::presence`) is an update. Harmless for
-bifrost, which refetches on any notification; the fix reads the
-transition's presence ends.
 
 **DONE:** message writeback - `PATCH /me/messages/{id}` (`isRead` /
 `flag.flagStatus` / `categories` mapped to fixture keywords;
@@ -319,6 +275,19 @@ connections and never calls otherContacts); Calendar `syncToken`
 Note: gcal list should tolerate (ignore) bifrost's `singleEvents` /
 `orderBy` params.
 
+**OPEN: Gmail `messagesAdded` hydrates by id alone.** The history wire
+serializer looks each added message up by its id at render time, so
+when one step reissues an id (create in account A, destroy, create in
+account B), the earlier lifetime's history entry renders the final
+lifetime's body, from another account. Found while routing raw change
+entries per lifetime (2026-12-03).
+
+**OPEN: Gmail derived label comparison spans id lifetimes.** The
+`email_label_changes` diff compares an email's labels at the previous
+transition with now by id, so a reissued id can compare labels across
+two lifetimes (possibly two accounts) of the same id. Found alongside
+the entry above.
+
 ---
 
 ## CalDAV (`src/caldav/`)
@@ -347,15 +316,12 @@ never sends it), If-Match/If-None-Match on PUT/DELETE (fully covered),
 OPTIONS (bifrost never sends), calendar-color namespace (bifrost parses
 namespace-agnostically).
 
----
-
-## CardDAV (`src/carddav/`)
-
-**OPEN: secondary principals report the primary display name.**
-`propfind_principal` resolves `addressbook-home-set` under the requested
-account id but uses `fixture.primary_account().name` for `displayname`.
-A multi-account discovery response can therefore identify the wrong user
-by name even when the home URL is correct.
+**OPEN: secondary principals report the primary display name.** CalDAV
+principal discovery answers `displayname` with the primary account's
+name even when the principal URL names a secondary account, so a
+multi-account discovery response identifies the wrong user by name.
+CardDAV had the same bug and now uses the URL principal's account.
+Found while fixing the CardDAV twin (2026-12-03).
 
 ---
 

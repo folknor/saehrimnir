@@ -207,10 +207,12 @@ the canonical `body_text` + `attachments`:
 The same slot is what every raw delivery fills (JMAP
 `Email/import`, Gmail `messages.send`, Graph raw-MIME create, and
 the `POST /test/email` admin route in `reference/orchestration.md`):
-those paths store the delivered bytes here and parse from / to /
-subject / Message-ID / text body out of them, and they too leave
-`attachments` empty, so a multipart delivery's parts are visible
-only through the raw surfaces above.
+those paths store the delivered bytes here and project the first
+From and To mailboxes, all Cc, Bcc and Reply-To mailboxes, Subject,
+Message-ID, In-Reply-To, References and the text body. The Date header
+sets the sent timestamp when valid, with the received timestamp as the
+fallback. These paths leave `attachments` empty, so a multipart
+delivery's parts are visible only through the raw surfaces above.
 
 ```toml
 [[email]]
@@ -1043,7 +1045,9 @@ JMAP visibility there), so `event_destroy` of `ev-1` followed by
 or the same one) reads as an update, a re-create in another calendar
 as a tombstone in the first and a create in the second, and a create
 plus destroy of one id as nothing. Re-authoring a destroyed id is
-allowed; only an id that is live at the op is refused.
+allowed; only an id that is live at the op is refused. For raw lists
+such as the inputs to Gmail history, each entry follows the account
+that owned that lifetime when the op ran.
 
 `fixtures/jmap-incremental.lua` and `fixtures/jmap-incremental.toml`
 are equivalent fixtures asserted byte-identical by

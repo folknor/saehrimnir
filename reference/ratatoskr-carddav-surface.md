@@ -35,6 +35,7 @@ with or without it. Books and cards resolve within the named account.
    selects that principal. Otherwise discovery uses the primary account.
 2. PROPFIND on that principal returns the requested
    `addressbook-home-set` pointing to `/addressbooks/{user}/`.
+   The requested `displayname` is the URL principal's account name.
    The CardDAV XML namespace is `urn:ietf:params:xml:ns:carddav`.
 3. PROPFIND on the home with Depth 1 returns the home and its books.
    Each book can expose `resourcetype` (collection and addressbook),
@@ -85,7 +86,9 @@ A live id at another resource returns 409 before evaluating
 preconditions. The fixture stores one live contact per id.
 
 PUT supports create-only `If-None-Match: *`. PUT, DELETE, and MOVE
-check `If-Match` on the current card and return 412 on a mismatch.
+check `If-Match` on the current card using strong ETag comparison
+(RFC 9110 section 13.1.1). Weak validators never match. The wildcard
+matches any existing card. A failed comparison returns 412.
 PUT with `If-Match` also returns 412 if the card is absent. DELETE
 returns 204 on success or 404 for a missing card.
 

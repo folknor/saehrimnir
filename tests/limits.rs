@@ -1,8 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 //! The JMAP core limits the session advertises are the ones enforced
-//! (`src/jmap_limits.rs`): `maxCallsInRequest`, `maxObjectsInGet`,
-//! `maxObjectsInSet`, and `/changes` paging by `maxChanges`.
+//! (`src/jmap_limits.rs`). Also covers `/changes` paging by `maxChanges`.
 
 use axum::{
     body::Body,
@@ -23,21 +22,25 @@ fn router(path: &str) -> axum::Router {
 }
 
 async fn post(router: &axum::Router, uri: &str, body: &Value) -> (StatusCode, Value) {
-    let resp = router
+    let response = post_body(router, uri, Body::from(serde_json::to_vec(body).unwrap())).await;
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn post_body(router: &axum::Router, uri: &str, body: Body) -> axum::response::Response {
+    router
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri(uri)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(serde_json::to_vec(body).unwrap()))
+                .body(body)
                 .unwrap(),
         )
         .await
-        .unwrap();
-    let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap())
+        .unwrap()
 }
 
 /// One method call; returns `(name, args)` of its response.
@@ -77,9 +80,109 @@ async fn advertised_values_are_the_enforced_ones() {
     let app = router("fixtures/jmap-incremental.lua");
     let core = session_core(&app).await;
     use saehrimnir::jmap_limits as l;
+    assert_eq!(core["maxSizeRequest"], json!(l::MAX_SIZE_REQUEST));
+    assert_eq!(core["maxSizeUpload"], json!(l::MAX_SIZE_UPLOAD));
+    assert_eq!(
+        core["maxConcurrentRequests"],
+        json!(l::MAX_CONCURRENT_REQUESTS)
+    );
+    assert_eq!(core["maxConcurrentUpload"], json!(l::MAX_CONCURRENT_UPLOAD));
     assert_eq!(core["maxCallsInRequest"], json!(l::MAX_CALLS_IN_REQUEST));
     assert_eq!(core["maxObjectsInGet"], json!(l::MAX_OBJECTS_IN_GET));
     assert_eq!(core["maxObjectsInSet"], json!(l::MAX_OBJECTS_IN_SET));
+}
+
+const API: &str = "/jmap/api";
+const UPLOAD: &str = "/jmap/upload/account-1";
+const EMPTY_ENVELOPE: &str = r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[]}"#;
+
+async fn assert_limit_problem(response: axum::response::Response, status: StatusCode, limit: &str) {
+    assert_eq!(response.status(), status);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/problem+json"
+    );
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let problem: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(problem["type"], "urn:ietf:params:jmap:error:limit");
+    assert_eq!(problem["status"], status.as_u16());
+    assert_eq!(problem["limit"], limit);
+}
+
+#[tokio::test]
+async fn body_size_limits_match_the_session() {
+    let app = router("fixtures/jmap-incremental.lua");
+    let core = session_core(&app).await;
+    let api_limit = usize::try_from(core["maxSizeRequest"].as_u64().unwrap()).unwrap();
+    let upload_limit = usize::try_from(core["maxSizeUpload"].as_u64().unwrap()).unwrap();
+    let envelope_with_size = |size| {
+        let mut bytes = EMPTY_ENVELOPE.as_bytes().to_vec();
+        bytes.resize(size, b' ');
+        Body::from(bytes)
+    };
+
+    let response = post_body(&app, API, envelope_with_size(api_limit)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = post_body(&app, API, envelope_with_size(api_limit + 1)).await;
+    assert_limit_problem(response, StatusCode::BAD_REQUEST, "maxSizeRequest").await;
+
+    let response = post_body(&app, UPLOAD, Body::from(vec![b'a'; upload_limit + 1])).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let response = post_body(&app, UPLOAD, Body::from(vec![b'a'; upload_limit])).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let upload: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(upload["size"], upload_limit);
+}
+
+#[tokio::test]
+async fn concurrent_requests_are_capped_independently_for_api_and_upload() {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    let fixture =
+        saehrimnir::fixture::load(std::path::Path::new("fixtures/jmap-incremental.lua")).unwrap();
+    let state = routes::AppState::for_test(saehrimnir::shared::handle(fixture));
+    let latency = state.shared.latency.clone();
+    let app = routes::router(state);
+    let core = session_core(&app).await;
+    latency.set("jmap", 60_000);
+
+    let mut pending = Vec::new();
+    for (uri, body, limit) in [
+        (API, EMPTY_ENVELOPE, "maxConcurrentRequests"),
+        (UPLOAD, "blob", "maxConcurrentUpload"),
+    ] {
+        for _ in 0..core[limit].as_u64().unwrap() {
+            let mut request = Box::pin(post_body(&app, uri, Body::from(body)));
+            // Each request reaches the latency knob while holding its slot.
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(request.as_mut().poll(&mut context).is_pending());
+            pending.push(request);
+        }
+        let mut excess = std::pin::pin!(post_body(&app, uri, Body::from(body)));
+        let Poll::Ready(response) = excess
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("{limit} did not reject the excess request immediately");
+        };
+        assert_limit_problem(response, StatusCode::TOO_MANY_REQUESTS, limit).await;
+    }
+    drop(pending);
+    latency.set("jmap", 0);
+    assert_eq!(
+        post_body(&app, API, Body::from(EMPTY_ENVELOPE))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_body(&app, UPLOAD, Body::from("blob")).await.status(),
+        StatusCode::CREATED
+    );
 }
 
 #[tokio::test]

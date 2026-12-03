@@ -77,12 +77,40 @@ pub struct AccountPush {
     pub has_calendars: bool,
     /// Whether the account owns contact folders (gates `ContactCard`).
     pub has_contacts: bool,
-    /// Dominant change kind for the Graph notification `changeType`
-    /// (`created` / `updated` / `deleted`).
+    /// Dominant net message change for the Graph notification, or
+    /// `updated` for an account wake without a net message change.
     pub change_type: String,
     /// A representative changed message id for the Graph notification's
-    /// `resourceData`, when the mutation touched a message.
+    /// `resourceData`, when at least one message has a net change.
     pub resource_id: Option<String>,
+}
+
+/// Select the dominant net message change as seen by this account.
+pub(crate) fn graph_message_change(
+    transition: &crate::fixture::Transition,
+    account_id: &str,
+) -> (String, Option<String>) {
+    let present = |placement: &crate::fixture::Placement| placement.account_id == account_id;
+    transition
+        .presence
+        .iter()
+        .filter(|p| p.kind == crate::fixture::RecordKind::Email)
+        .filter_map(|p| {
+            let before = p.before.as_ref().is_some_and(present);
+            let after = p.after.as_ref().is_some_and(present);
+            let (priority, kind) = match (before, after) {
+                (false, true) => (0, "created"),
+                (true, false) => (1, "deleted"),
+                (true, true) => (2, "updated"),
+                (false, false) => return None,
+            };
+            Some((priority, kind, &p.id))
+        })
+        .min_by_key(|(priority, _, _)| *priority)
+        .map_or_else(
+            || ("updated".to_string(), None),
+            |(_, kind, id)| (kind.to_string(), Some(id.clone())),
+        )
 }
 
 /// A live JMAP WebSocket push registration.

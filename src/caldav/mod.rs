@@ -775,21 +775,18 @@ enum IfMatchOutcome {
     NoMatch,
 }
 
-/// Evaluate an `If-Match` header value against the current ETag.
-/// RFC 7232 §3.1: the value is a comma-separated list of opaque
-/// tags, optionally prefixed with `W/` (weak validators), each
-/// surrounded by double quotes; or the wildcard `*`. Real clients
-/// vary on the exact framing - some quote the wildcard, some emit
-/// `W/"..."`, some emit a single bare token. This helper tolerates
-/// the lot. The bare-quote-strip on both sides keeps the
-/// comparison body-equality even when one side is quoted and the
-/// other isn't.
+/// RFC 9110 section 13.1.1 requires strong comparison for If-Match.
+/// Preserve support for bare strong tags and the quoted wildcard.
 fn if_match_matches(header_value: &str, current_etag: Option<&str>) -> IfMatchOutcome {
-    let cur_unquoted = current_etag.map(unquote_etag);
+    let cur_unquoted = current_etag
+        .filter(|etag| !etag.starts_with("W/"))
+        .map(unquote_etag);
     for tag in header_value.split(',') {
         let trimmed = tag.trim();
-        let unweak = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim();
-        let unquoted = unquote_etag(unweak);
+        if trimmed.starts_with("W/") {
+            continue;
+        }
+        let unquoted = unquote_etag(trimmed);
         if unquoted == "*" {
             return if current_etag.is_some() {
                 IfMatchOutcome::Match

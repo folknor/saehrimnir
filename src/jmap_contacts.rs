@@ -414,15 +414,7 @@ pub(crate) fn contact_card_set(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let destroys: Vec<String> = args
-        .get("destroy")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let destroys = crate::jmap::destroy_ids(args)?;
 
     let mut created_out = Map::new();
     let mut not_created = Map::new();

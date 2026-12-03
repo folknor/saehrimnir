@@ -117,8 +117,9 @@ Advertised in v0:
   and earlier IDLE reports told it) and emits, in this order: removals
   as `* VANISHED <uids>` once the connection has `ENABLE QRESYNC`d
   (RFC 7162 3.2.10.2, no `EARLIER`) and as `* n EXPUNGE` (highest
-  sequence first) otherwise; arrivals as `* n EXISTS` + `* n RECENT`;
-  then `* n FETCH (UID u FLAGS (...))` for each known message whose
+  sequence first) otherwise; arrivals as `* n EXISTS`; `* 0 RECENT`
+  after membership changes; then `* n FETCH (UID u FLAGS (...))`
+  for each known message whose
   modseq moved past what the session was last told, with `MODSEQ` once
   CONDSTORE is enabled. The same diff runs once on IDLE entry, so a
   change between SELECT and IDLE is reported at once rather than lost
@@ -129,6 +130,10 @@ Advertised in v0:
   overwrite still reaches the idler. Commands other than IDLE announce
   nothing unsolicited; their sequence numbers come from the live
   mailbox. See `src/imap.rs::cmd_idle`.
+
+  The session model never assigns the `\Recent` flag, so the count
+  is always zero on SELECT, EXAMINE, STATUS and IDLE. RFC 3501 7.3.2
+  counts flagged messages. RFC 9051 deprecates the flag and response.
 
 NOT advertised in v0:
 
@@ -457,8 +462,13 @@ and the Graph / Gmail folder CRUD alike.
   destroyed and recreated inside ONE transition keeps its history (its
   new UIDs continue past the old ones - still never a reuse); the
   UIDVALIDITY moves regardless.
-- A RENAME keeps the moving mailbox's UIDVALIDITY: its UIDs move with
-  it. Renaming onto a vacated path does not bump it.
+- An ordinary RENAME keeps the moving mailbox's UIDVALIDITY and UIDs.
+  Renaming onto a vacated path does not bump UIDVALIDITY.
+- RENAME INBOX creates a mailbox at the destination and moves the
+  INBOX messages there in source UID order, with new destination UID
+  assignments. INBOX retains its identity, UIDVALIDITY, UIDNEXT and
+  children. Its old message UIDs are retired, and each moved message
+  keeps its memberships in any other mailbox.
 - `STATUS ... (UIDVALIDITY)`, the SELECT / EXAMINE `[UIDVALIDITY]`
   code and `UID MOVE`'s `COPYUID` (destination incarnation) all read
   the ledger.

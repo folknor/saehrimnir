@@ -662,10 +662,10 @@ attachments, this is the moment to fill it in.
 - 401 triggers token refresh; v0 never returns 401.
 - 429 triggers exponential-backoff retry; v0 never emits.
 
-## Account settings + opt-in (accept-and-ignore, `src/graph/settings.rs`)
+## Account settings and webhook subscriptions (`src/graph/settings.rs`)
 
-These have no fixture slot, so v0 serves shaped-but-non-durable
-responses (no change-log transitions):
+These routes do not advance the fixture change log. Mailbox settings
+and message rules return shaped responses without storing writes.
 
 - `GET /v1.0/me/mailboxSettings` (+ `/users/{u}`) -> a disabled
   `automaticRepliesSetting` (bifrost reads it as "vacation off").
@@ -677,7 +677,13 @@ responses (no change-log transitions):
 - `POST /v1.0/subscriptions` -> 201 with a minted id + echoed
   `expirationDateTime` / `resource`; PATCH renew echoes the new
   expiration; DELETE 204. Only driven in
-  `PushMode::GraphSubscriptions`; the mock delivers no notifications.
+  `PushMode::GraphSubscriptions`. A committed change step fans out
+  notifications to the touched accounts. Each account's `changeType`
+  and representative `resourceData.id` use net message presence at the
+  two ends of the transition. Precedence is `created`, `deleted`, then
+  `updated`. A message reissued in the same account is an update. An
+  account advance with no net message change emits a generic `updated`
+  notification without a message id.
 
 ## Constants worth knowing
 

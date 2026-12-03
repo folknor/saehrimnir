@@ -234,6 +234,10 @@ record per transition newer than `startHistoryId`:
   `labelsRemoved` with the precise `labelIds` that moved (bifrost
   applies each as a `ScopeChange::Added` / `Removed`).
 
+Each raw add or delete from a change step is logged under the account
+that owned the message when the operation ran, even when the step
+reuses the id in another account.
+
 The label delta (the change log's `email_label_changes`) is derived
 by `record_transition`, not supplied by the writer: it compares each
 email's label set at the previous transition (`Observed::emails`) with

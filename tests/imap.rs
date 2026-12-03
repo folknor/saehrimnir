@@ -1439,6 +1439,42 @@ async fn create_rename_delete_round_trips_through_list() {
     );
 }
 
+#[tokio::test]
+async fn rename_inbox_moves_messages_and_keeps_inbox_and_its_children() {
+    let script = b"\
+        a1 LOGIN \"test@example.com\" \"p\"\r\n\
+        a2 CREATE \"INBOX/Child\"\r\n\
+        a3 RENAME INBOX Work\r\n\
+        a4 STATUS INBOX (MESSAGES UIDNEXT UIDVALIDITY)\r\n\
+        a5 RENAME inbox Work/OldInbox\r\n\
+        a6 LIST \"\" \"*\"\r\n\
+        a7 STATUS INBOX (MESSAGES UIDNEXT UIDVALIDITY)\r\n\
+        a8 STATUS Work (MESSAGES)\r\n\
+        a9 STATUS Tag (MESSAGES)\r\n\
+        a10 SELECT Work/OldInbox\r\n\
+        a11 UID SEARCH ALL\r\n\
+        a12 UID COPY 1 INBOX\r\n\
+        a13 SELECT INBOX\r\n\
+        a14 UID SEARCH ALL\r\n\
+        a15 LOGOUT\r\n";
+    let out = run_with_fixture_path("fixtures/mailbox-delete.toml", script).await;
+    for expected in [
+        "a2 OK CREATE completed",
+        "a3 NO RENAME target",
+        "* STATUS \"INBOX\" (MESSAGES 2 UIDNEXT 3 UIDVALIDITY 1)",
+        "a5 OK RENAME completed",
+        "\"/\" \"Inbox/Child\"\r\n",
+        "* STATUS \"INBOX\" (MESSAGES 0 UIDNEXT 3 UIDVALIDITY 1)",
+        "* STATUS \"Work\" (MESSAGES 2)",
+        "* STATUS \"Tag\" (MESSAGES 1)",
+        "* SEARCH 1 2\r\na11 OK",
+        "[COPYUID 1 1 3]",
+        "* SEARCH 3\r\na14 OK",
+    ] {
+        assert!(out.contains(expected), "missing {expected:?}: {out}");
+    }
+}
+
 /// IMAP RENAME doubles as a re-parent (a move under a new parent), the
 /// path bifrost's `container_move` drives. Create a parent and a child
 /// at top level, then RENAME the child to `Parent/Child` and assert the

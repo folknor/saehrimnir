@@ -1,6 +1,6 @@
 //! The JMAP core limits the session advertises (RFC 8620 section 2), and
 //! the one place each is enforced. `routes.rs` advertises these constants
-//! and `jmap.rs` enforces them through the functions here, so the
+//! and enforces the HTTP limits. `jmap.rs` applies the method limits, so the
 //! advertised value and the enforced one cannot drift apart.
 //!
 //! - `maxCallsInRequest`: a request-level `urn:ietf:params:jmap:error:limit`
@@ -27,6 +27,10 @@
 
 use serde_json::{Value, json};
 
+pub const MAX_SIZE_REQUEST: usize = 10_000_000;
+pub const MAX_SIZE_UPLOAD: usize = 50_000_000;
+pub const MAX_CONCURRENT_REQUESTS: usize = 4;
+pub const MAX_CONCURRENT_UPLOAD: usize = 4;
 pub const MAX_CALLS_IN_REQUEST: usize = 16;
 pub const MAX_OBJECTS_IN_GET: usize = 500;
 pub const MAX_OBJECTS_IN_SET: usize = 500;
@@ -120,13 +124,19 @@ pub fn max_changes(args: &Value) -> Result<Option<usize>, Value> {
 /// or `None` when it fits.
 pub fn calls_problem(calls: usize) -> Option<Value> {
     (calls > MAX_CALLS_IN_REQUEST).then(|| {
-        json!({
-            "type": "urn:ietf:params:jmap:error:limit",
-            "limit": "maxCallsInRequest",
-            "status": 400,
-            "detail": format!(
-                "{calls} method calls exceed the limit of {MAX_CALLS_IN_REQUEST}"
-            ),
-        })
+        limit_problem(
+            "maxCallsInRequest",
+            400,
+            &format!("{calls} method calls exceed the limit of {MAX_CALLS_IN_REQUEST}"),
+        )
+    })
+}
+
+pub(crate) fn limit_problem(limit: &str, status: u16, detail: &str) -> Value {
+    json!({
+        "type": "urn:ietf:params:jmap:error:limit",
+        "limit": limit,
+        "status": status,
+        "detail": detail,
     })
 }

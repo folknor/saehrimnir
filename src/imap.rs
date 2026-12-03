@@ -1735,6 +1735,8 @@ impl Conn {
     /// path under a new parent). Children follow automatically since
     /// they reference the parent by id, not by path. Persisted into the
     /// fixture so a subsequent `LIST` reflects the change.
+    /// INBOX keeps its identity and children. Its messages move to a
+    /// new mailbox with its own UIDs.
     async fn cmd_rename(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
         if !self.is_authenticated() {
             return self
@@ -1757,7 +1759,9 @@ impl Conn {
             match target {
                 None => Err(format!("RENAME unknown mailbox {old_name:?}")),
                 Some(id) => {
-                    if entries
+                    if new_name.is_empty() {
+                        Err("RENAME empty mailbox name".to_string())
+                    } else if entries
                         .iter()
                         .any(|e| e.path.eq_ignore_ascii_case(&new_name))
                     {
@@ -1776,16 +1780,20 @@ impl Conn {
                             Err(e) => Err(e),
                             Ok(parent_id) => {
                                 let leaf = leaf.to_string();
-                                let updated_id = id.clone();
-                                let _ = fix.mutate(move |f| {
-                                    let mut diff = crate::fixture::MutationDiff::default();
-                                    if let Some(m) = f.mailboxes.iter_mut().find(|m| m.id == id) {
-                                        m.name = leaf;
-                                        m.parent_id = parent_id;
-                                        diff.mailbox_updated.push(updated_id);
-                                    }
-                                    diff
-                                });
+                                if old_name.eq_ignore_ascii_case("INBOX") {
+                                    rename_inbox(&mut fix, &self.account_id, &id, leaf, parent_id);
+                                } else {
+                                    let _ = fix.mutate(move |f| {
+                                        let mut diff = crate::fixture::MutationDiff::default();
+                                        if let Some(m) = f.mailboxes.iter_mut().find(|m| m.id == id)
+                                        {
+                                            m.name = leaf;
+                                            m.parent_id = parent_id;
+                                            diff.mailbox_updated.push(id);
+                                        }
+                                        diff
+                                    });
+                                }
                                 Ok(())
                             }
                         }
@@ -1873,9 +1881,10 @@ impl Conn {
     /// the session's view and emit the unsolicited untagged responses a
     /// real server sends - `* VANISHED <uids>` (QRESYNC enabled) or
     /// `* n EXPUNGE` (highest sequence first) for removed messages,
-    /// `* n EXISTS` + `* n RECENT` when messages arrive, and
-    /// `* n FETCH (UID FLAGS [MODSEQ])` for a flag change. The same diff
-    /// runs once on entry, for changes since the view was last synced.
+    /// `* n EXISTS` when messages arrive, `* 0 RECENT` after membership
+    /// changes, and `* n FETCH (UID FLAGS [MODSEQ])` for a flag change.
+    /// The same diff runs once on entry, for changes since the view was
+    /// last synced.
     /// `DONE` ends the
     /// idle with a tagged OK; a SIGTERM-driven shutdown emits `* BYE`
     /// and closes.
@@ -1989,13 +1998,14 @@ impl Conn {
                 self.write_line(&format!("* {seq} EXPUNGE")).await?;
             }
         }
-        // Arrivals: the new mailbox total via EXISTS plus a RECENT count
-        // for the freshly-arrived messages.
+        // Arrivals report the new mailbox total. RECENT counts flags
+        // (RFC 3501 7.3.2), and this mock never sets \Recent.
         if sync.arrivals > 0 {
             self.write_line(&format!("* {} EXISTS", sync.exists))
                 .await?;
-            self.write_line(&format!("* {} RECENT", sync.arrivals))
-                .await?;
+        }
+        if sync.arrivals > 0 || !sync.removed.is_empty() {
+            self.write_line("* 0 RECENT").await?;
         }
         // Flag changes on messages the session already knew.
         for line in &sync.changed {
@@ -3027,6 +3037,51 @@ fn list_mailboxes(fixture: &Fixture, account_id: &str) -> Vec<ListEntry> {
             }
         })
         .collect()
+}
+
+/// Move INBOX memberships in source UID order so the new mailbox
+/// preserves message sequence order and allocates its own UID slots.
+fn rename_inbox(
+    fixture: &mut Fixture,
+    account_id: &str,
+    inbox_id: &str,
+    name: String,
+    parent_id: Option<String>,
+) {
+    let moved_ids: Vec<String> = mailbox_messages(fixture, account_id, inbox_id)
+        .into_iter()
+        .map(|(_, email)| email.id.clone())
+        .collect();
+    let new_id = fixture.mint_mailbox_id();
+    let _ = fixture.mutate(|f| {
+        f.mailboxes.push(Mailbox {
+            id: new_id.clone(),
+            account_id: account_id.to_string(),
+            name,
+            role: None,
+            parent_id,
+            sort_order: None,
+            is_subscribed: true,
+        });
+        for email in f.emails.iter_mut().filter(|e| e.account_id == account_id) {
+            if let Some(membership) = email
+                .mailbox_ids
+                .iter_mut()
+                .find(|id| id.as_str() == inbox_id)
+            {
+                membership.clone_from(&new_id);
+            }
+        }
+        for id in &moved_ids {
+            f.assign_uid(&new_id, id.clone());
+            f.retire_uid(inbox_id, id);
+        }
+        crate::fixture::MutationDiff {
+            mailbox_created: vec![new_id],
+            email_updated: moved_ids,
+            ..Default::default()
+        }
+    });
 }
 
 /// Split a `/`-delimited mailbox path into `(parent_path, leaf)`. A
@@ -5005,6 +5060,9 @@ fn flags_for(email: &Email) -> String {
     let mut tokens: Vec<String> = email
         .keywords
         .iter()
+        // The fixture can contain arbitrary keywords. \Recent is an
+        // IMAP session flag and cannot be supplied via a fixture keyword.
+        .filter(|k| !k.eq_ignore_ascii_case("\\Recent"))
         .map(|k| match k.as_str() {
             "$seen" => "\\Seen".to_string(),
             "$flagged" => "\\Flagged".to_string(),
@@ -6260,9 +6318,13 @@ mod tests {
 
     #[tokio::test]
     async fn uid_fetch_emits_uid_flags_internaldate_and_body() {
+        let fixture = fixture_with_folders();
+        fixture.write().expect("fixture lock poisoned").emails[0]
+            .keywords
+            .push("\\rEcEnT".to_string());
         let out = run_script_with(
             b"a LOGIN \"u\" \"p\"\r\nb SELECT \"INBOX\"\r\nc UID FETCH 1:* (UID FLAGS INTERNALDATE BODY.PEEK[])\r\n",
-            fixture_with_folders(),
+            fixture,
         )
         .await;
         // Each FETCH response starts with "* <seq> FETCH (".
@@ -6274,6 +6336,7 @@ mod tests {
         // e1 has $seen; e2 doesn't.
         assert!(out.contains("FLAGS (\\Seen)"));
         assert!(out.contains("FLAGS ()"));
+        assert!(!out.to_ascii_lowercase().contains("\\recent"));
         // INTERNALDATE quoted in IMAP date-time format.
         assert!(out.contains("INTERNALDATE \"15-Jan-2026 10:00:00 +0000\""));
         // BODY[] payload is wrapped in a literal {N}\r\n<bytes>.

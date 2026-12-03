@@ -10,15 +10,18 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use crate::jmap::{self, JmapRequest, JmapResponse};
+use crate::jmap_limits;
 use crate::oauth::{self, BearerDecision};
 use crate::request_log::RequestEntry;
 use crate::shared::SharedHandles;
@@ -133,8 +136,30 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(root))
         .route("/.well-known/jmap", get(session))
         .route("/jmap/session", get(session))
-        .route("/jmap/api", post(api))
-        .route("/jmap/upload/{account_id}", post(upload))
+        .route(
+            "/jmap/api",
+            post(api)
+                .layer(DefaultBodyLimit::max(jmap_limits::MAX_SIZE_REQUEST))
+                .layer(middleware::from_fn_with_state(
+                    (
+                        Arc::new(Semaphore::new(jmap_limits::MAX_CONCURRENT_REQUESTS)),
+                        "maxConcurrentRequests",
+                    ),
+                    limit_concurrency,
+                )),
+        )
+        .route(
+            "/jmap/upload/{account_id}",
+            post(upload)
+                .layer(DefaultBodyLimit::max(jmap_limits::MAX_SIZE_UPLOAD))
+                .layer(middleware::from_fn_with_state(
+                    (
+                        Arc::new(Semaphore::new(jmap_limits::MAX_CONCURRENT_UPLOAD)),
+                        "maxConcurrentUpload",
+                    ),
+                    limit_concurrency,
+                )),
+        )
         .route("/jmap/ws", get(jmap_ws))
         .route(
             "/jmap/download/{account_id}/{blob_id}/{name}",
@@ -385,13 +410,13 @@ fn session_document(
     top_caps.insert(
         "urn:ietf:params:jmap:core".to_string(),
         json!({
-            "maxSizeUpload": 50_000_000_u64,
-            "maxConcurrentUpload": 4,
-            "maxSizeRequest": 10_000_000_u64,
-            "maxConcurrentRequests": 4,
-            "maxCallsInRequest": crate::jmap_limits::MAX_CALLS_IN_REQUEST,
-            "maxObjectsInGet": crate::jmap_limits::MAX_OBJECTS_IN_GET,
-            "maxObjectsInSet": crate::jmap_limits::MAX_OBJECTS_IN_SET,
+            "maxSizeUpload": jmap_limits::MAX_SIZE_UPLOAD,
+            "maxConcurrentUpload": jmap_limits::MAX_CONCURRENT_UPLOAD,
+            "maxSizeRequest": jmap_limits::MAX_SIZE_REQUEST,
+            "maxConcurrentRequests": jmap_limits::MAX_CONCURRENT_REQUESTS,
+            "maxCallsInRequest": jmap_limits::MAX_CALLS_IN_REQUEST,
+            "maxObjectsInGet": jmap_limits::MAX_OBJECTS_IN_GET,
+            "maxObjectsInSet": jmap_limits::MAX_OBJECTS_IN_SET,
             "collationAlgorithms": [],
         }),
     );
@@ -465,30 +490,67 @@ fn session_document(
     doc
 }
 
-/// JMAP method-call endpoint. 200 for every envelope that runs;
-/// per-call errors land in its `methodResponses`. Request-level
-/// failures are 4xx (RFC 8620 §3.6.1): JSON parse failures via axum's
-/// `Json` extractor, and an envelope over `maxCallsInRequest` as the
-/// `urn:ietf:params:jmap:error:limit` problem.
-// Err is an axum `Response` (large); boxing breaks `IntoResponse`. See
-// the note on `session`.
+fn problem_response(status: StatusCode, problem: &Value) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/problem+json")],
+        problem.to_string(),
+    )
+        .into_response()
+}
+
+async fn limit_concurrency(
+    State((slots, limit)): State<(Arc<Semaphore>, &'static str)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    // Hold a slot through body extraction and handler execution.
+    let Ok(_permit) = slots.try_acquire() else {
+        let status = StatusCode::TOO_MANY_REQUESTS;
+        return problem_response(
+            status,
+            &jmap_limits::limit_problem(
+                limit,
+                status.as_u16(),
+                "Too many concurrent requests",
+            ),
+        );
+    };
+    next.run(request).await
+}
+
+/// JMAP method-call endpoint. Envelopes that run return HTTP 200 with
+/// per-call errors in `methodResponses`. Envelope size and call count
+/// violations return a request-level JMAP limit problem.
 #[allow(clippy::result_large_err)]
 async fn api(
     State(state): State<AppState>,
     headers: HeaderMap,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    Json(req): Json<JmapRequest>,
+    request: Result<Json<JmapRequest>, JsonRejection>,
 ) -> Result<Json<JmapResponse>, Response> {
+    let Json(req) = request.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            let status = StatusCode::BAD_REQUEST;
+            problem_response(
+                status,
+                &jmap_limits::limit_problem(
+                    "maxSizeRequest",
+                    status.as_u16(),
+                    &format!(
+                        "The request exceeds {} bytes",
+                        jmap_limits::MAX_SIZE_REQUEST
+                    ),
+                ),
+            )
+        } else {
+            rejection.into_response()
+        }
+    })?;
     enforce_bearer(&state, &headers).map_err(|b| *b)?;
-    // RFC 8620 section 3.6.1: a request-level limit problem, before any
-    // call runs (and before it is logged: none of its calls executed).
-    if let Some(problem) = crate::jmap_limits::calls_problem(req.method_calls.len()) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            [(header::CONTENT_TYPE, "application/problem+json")],
-            problem.to_string(),
-        )
-            .into_response());
+    // Reject the envelope before any method call runs or is logged.
+    if let Some(problem) = jmap_limits::calls_problem(req.method_calls.len()) {
+        return Err(problem_response(StatusCode::BAD_REQUEST, &problem));
     }
     state.shared.latency.sleep_for("jmap").await;
     // Record one request-log entry per method-call in the envelope so

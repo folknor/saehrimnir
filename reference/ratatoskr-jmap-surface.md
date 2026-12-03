@@ -164,6 +164,10 @@ derived at read time; a fixture cannot author it. The `created`
 entries of `Email/set` and `Email/import` (`id`, `blobId`, `threadId`,
 `size`) are read off the stored email, so they agree with `Email/get`.
 
+`Email/import` projects Cc, Bcc and Reply-To mailbox lists from the
+uploaded message. A valid Date header supplies `sentAt`. A missing or
+invalid Date falls back to `receivedAt`.
+
 `fetchTextBodyValues` / `fetchHtmlBodyValues` are sent as arguments
 on the `Email/get` call (see RFC 8621 §4.2.2). Both are `true` for
 ratatoskr's path.
@@ -534,11 +538,16 @@ below holds for all seven.
 - `*/queryChanges` is a separate contract (`tooManyChanges`) and does
   not page; `Mailbox/queryChanges` is always `cannotCalculateChanges`.
 
+`Email/set`, `Mailbox/set`, `CalendarEvent/set`, and `ContactCard/set`
+accept an omitted or null `destroy` or an array of string ids. Other
+values, including arrays with non-string members, produce a method-level
+`invalidArguments` before any create, update, or destroy in the call
+is applied.
+
 ## Advertised limits
 
-The core capability's `maxCallsInRequest`, `maxObjectsInGet` and
-`maxObjectsInSet` come from the constants in `src/jmap_limits.rs`,
-which is also the one place each is enforced:
+The core capability uses the constants in `src/jmap_limits.rs` for
+the HTTP and method limits.
 
 - More than `maxCallsInRequest` method calls: request-level HTTP 400,
   `application/problem+json`, `type`
@@ -560,11 +569,16 @@ which is also the one place each is enforced:
   before a Lua `on("jmap", ...)` override, so a script cannot mask
   them; the `ids: null` check needs the handler's result, so a
   scripted override, which replaces the response whole, wins over it.
-- `maxConcurrentRequests` and `maxConcurrentUpload` are advertised
-  but not enforced. `maxSizeRequest` and `maxSizeUpload` are not
-  enforced by the mock either; the API and upload routes read their
-  bodies through axum extractors, which carry axum's own default body
-  limit, below both advertised values.
+- `POST /jmap/api` accepts bodies through `maxSizeRequest`
+  (10,000,000 bytes). A JSON request above the cap receives HTTP 400
+  with an `application/problem+json` JMAP limit problem naming
+  `maxSizeRequest`. The upload endpoint accepts bodies through
+  `maxSizeUpload` (50,000,000 bytes) and returns HTTP 413 above it.
+- The API and upload endpoints each admit four concurrent requests
+  across all accounts, using independent pools. A slot covers body
+  extraction and handler execution. An excess request receives HTTP
+  429 with an `application/problem+json` JMAP limit problem naming
+  `maxConcurrentRequests` or `maxConcurrentUpload`.
 
 A fixture with no recorded mutations (the post-load steady state)
 hits the first branch: any `sinceState == seed` returns empty.

@@ -551,6 +551,12 @@ there.
   message semantics: IMAP unlinks and destroys orphans, Graph moves to
   Deleted Items before a permanent subtree delete, Gmail strips the
   label and keeps every message.
+- `tests/change_routing.rs` - per-lifetime change routing: an id
+  reissued across accounts inside one step lands each raw create in
+  its own account's Gmail history exactly once, Graph push
+  `changeType` follows each account's presence ends (a same-account
+  reissue notifies `updated`), and `Email/import` projects Cc, Bcc,
+  Reply-To and the Date-derived `sentAt`.
 - `tests/inject.rs` - `POST /test/email` on-demand raw delivery:
   one transition visible through `Email/changes`, raw headers and
   MIME parts reaching `bodyValues`, the script cursor left alone,

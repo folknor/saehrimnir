@@ -308,6 +308,9 @@ fn propfind_root(
 }
 
 fn propfind_principal(fixture: &crate::fixture::Fixture, user: &str, body: &str) -> Response {
+    let account = fixture
+        .account(user)
+        .expect("principal account validated by parse_path");
     let requested = xml::requested_props(body);
     let home_url = format!("/addressbooks/{user}/");
     let mut props = String::new();
@@ -326,7 +329,7 @@ fn propfind_principal(fixture: &crate::fixture::Fixture, user: &str, body: &str)
     if requested.contains("displayname") {
         props.push_str(&format!(
             "<D:displayname>{}</D:displayname>",
-            xml::escape(&fixture.primary_account().name),
+            xml::escape(&account.name),
         ));
     }
     multistatus(wrap_responses(&[Response207 {
@@ -939,15 +942,17 @@ async fn handle_delete(state: &AppState, path: &str, headers: &HeaderMap) -> Res
         .expect("static DELETE response builds")
 }
 
-/// RFC 7232 If-Match against the current ETag. Tolerates the `W/`
-/// weak prefix, surrounding quotes, comma lists, and the wildcard.
+/// RFC 9110 section 13.1.1 requires strong comparison for If-Match.
+/// Preserve support for bare strong tags and the quoted wildcard.
 fn if_match_matches(header_value: &str, current_etag: &str) -> bool {
     let cur = unquote(current_etag);
     for tag in header_value.split(',') {
         let trimmed = tag.trim();
-        let unweak = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim();
-        let unquoted = unquote(unweak);
-        if unquoted == "*" || unquoted == cur {
+        if trimmed.starts_with("W/") {
+            continue;
+        }
+        let unquoted = unquote(trimmed);
+        if unquoted == "*" || (!current_etag.starts_with("W/") && unquoted == cur) {
             return true;
         }
     }

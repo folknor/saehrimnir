@@ -151,11 +151,12 @@ change_log. Subsequent Graph `calendarView/delta` walks
 observe the same mutation - the fixture image is the single
 source of truth across both surfaces.
 
-PUT honours `If-Match`: when the header is present and its
-ETag does not match the current event's ETag (or the event
-doesn't exist, `If-Match: *` included), v0 returns
-`412 Precondition Failed`. `If-None-Match: *` is create-only: an
-existing event at the URL returns 412.
+PUT, DELETE, and MOVE check `If-Match` using strong ETag comparison
+(RFC 9110 section 13.1.1). Weak validators never match. The wildcard
+matches any existing event. A failed comparison returns
+`412 Precondition Failed`. PUT with `If-Match` also returns 412 if
+the event is absent. `If-None-Match: *` is create-only: an existing
+event at the URL returns 412.
 
 **One live record per id.** A PUT whose URL id is live at another
 resource - another calendar, or another account's - is refused with

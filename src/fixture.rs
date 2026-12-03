@@ -719,6 +719,14 @@ pub struct MailboxCounts {
     pub unread_threads: u64,
 }
 
+/// Identifies a producer's raw id list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RawMutation {
+    Created,
+    Updated,
+    Destroyed,
+}
+
 /// Resource-id deltas a single mutator pass produced. Returned by the
 /// closure passed to [`Fixture::mutate`]; the caller never constructs
 /// transitions directly. An all-empty `MutationDiff` is treated as a
@@ -730,6 +738,11 @@ pub struct MailboxCounts {
 /// Producers must push to both vectors at the same time.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MutationDiff {
+    /// Apply-time account keyed by record kind, raw list, and entry index.
+    /// Ordered steps capture this because a single id can name successive
+    /// lifetimes. Single-lifetime producers can use the live fixture and
+    /// destroy sidecars for routing.
+    pub raw_accounts: BTreeMap<(RecordKind, RawMutation, usize), String>,
     pub email_created: Vec<String>,
     pub email_updated: Vec<String>,
     pub email_destroyed: Vec<String>,
@@ -1870,10 +1883,8 @@ impl Fixture {
         diff.email_jmap = email_jmap;
         diff.email_label_changes = label_changes;
         diff.presence = self.observe_presence(&diff);
-        // Partition the diff per owning account (lookups run against
-        // the just-mutated fixture, so created/updated resources are
-        // live; destroyed ids resolve through the parallel
-        // account/parent vectors captured at retire time).
+        // Route raw entries by owning account and project each derived
+        // presence into the accounts at its two ends.
         let touches_mail = !(diff.email_created.is_empty()
             && diff.email_updated.is_empty()
             && diff.email_destroyed.is_empty()
@@ -2408,10 +2419,8 @@ impl Fixture {
     /// state-mutation path learn exactly which accounts' state advanced
     /// so it can fire push notifications for those accounts only (a
     /// mutation on account B must not push account A). Call after the
-    /// mutation has been applied to the live fixture (created / updated
-    /// resources resolve through the live fixture; destroyed resources
-    /// through the diff's parallel `*_destroyed_accounts` / `*_parents`
-    /// vectors). An empty diff yields an empty set.
+    /// mutation has been applied to the live fixture. An empty diff
+    /// yields an empty set.
     pub fn accounts_touched(&self, diff: &MutationDiff) -> std::collections::BTreeSet<String> {
         if diff.is_empty() {
             return std::collections::BTreeSet::new();
@@ -2421,15 +2430,10 @@ impl Fixture {
             .collect()
     }
 
-    /// Split a `MutationDiff` into per-account sub-diffs. Each id is
-    /// routed to its owning account: created/updated resources resolve
-    /// through the live fixture (the closure has already applied the
-    /// mutation); destroyed resources resolve through the parallel
-    /// account vectors (`*_destroyed_accounts`) or, for events /
-    /// contacts whose parent still lives, the parent's account. An id
-    /// whose account cannot be resolved falls back to the primary
-    /// account (defensive: every destroy path records the sidecar, and a
-    /// created-then-destroyed id resolves through it).
+    /// Route each raw entry by its apply-time owner when supplied.
+    /// Otherwise resolve creates and updates through the live fixture or
+    /// destroy sidecars, and destroys through the parallel account or
+    /// parent vectors. Unresolved accounts fall back to the primary.
     fn split_diff_by_account(&self, diff: MutationDiff) -> BTreeMap<String, MutationDiff> {
         let primary = self.primary_account().id.clone();
         let email_acct: HashMap<&str, &str> = self
@@ -2468,12 +2472,9 @@ impl Fixture {
             .map(|c| (c.id.as_str(), c.account_id.as_str()))
             .collect();
 
-        // A record created and destroyed inside one diff (a change step's
-        // ordered ops can do that) is no longer live, so its created /
-        // updated entries resolve through the destroy's account sidecar;
-        // otherwise a secondary account's create would land in the
-        // primary's log while its destroy lands in the secondary's, and
-        // neither log could cancel the pair.
+        // A retired record can still carry raw entries requiring
+        // routing. Use the destroy sidecar when there is no live owner
+        // or apply-time account for that entry.
         let email_gone: HashMap<String, String> = diff
             .email_destroyed
             .iter()
@@ -2550,13 +2551,18 @@ impl Fixture {
         };
 
         let mut out: BTreeMap<String, MutationDiff> = BTreeMap::new();
+        let raw_accounts = diff.raw_accounts;
+        let raw_account =
+            |kind, mutation, index| raw_accounts.get(&(kind, mutation, index)).cloned();
 
-        for id in diff.email_created {
-            let a = resolve_email(&id);
+        for (index, id) in diff.email_created.into_iter().enumerate() {
+            let a = raw_account(RecordKind::Email, RawMutation::Created, index)
+                .unwrap_or_else(|| resolve_email(&id));
             out.entry(a).or_default().email_created.push(id);
         }
-        for id in diff.email_updated {
-            let a = resolve_email(&id);
+        for (index, id) in diff.email_updated.into_iter().enumerate() {
+            let a = raw_account(RecordKind::Email, RawMutation::Updated, index)
+                .unwrap_or_else(|| resolve_email(&id));
             out.entry(a).or_default().email_updated.push(id);
         }
         for change in diff.email_label_changes {
@@ -2578,12 +2584,14 @@ impl Fixture {
             sub.email_destroyed.push(id);
             sub.email_destroyed_accounts.push(acct);
         }
-        for id in diff.mailbox_created {
-            let a = resolve_mailbox(&id);
+        for (index, id) in diff.mailbox_created.into_iter().enumerate() {
+            let a = raw_account(RecordKind::Mailbox, RawMutation::Created, index)
+                .unwrap_or_else(|| resolve_mailbox(&id));
             out.entry(a).or_default().mailbox_created.push(id);
         }
-        for id in diff.mailbox_updated {
-            let a = resolve_mailbox(&id);
+        for (index, id) in diff.mailbox_updated.into_iter().enumerate() {
+            let a = raw_account(RecordKind::Mailbox, RawMutation::Updated, index)
+                .unwrap_or_else(|| resolve_mailbox(&id));
             out.entry(a).or_default().mailbox_updated.push(id);
         }
         for (id, acct) in diff
@@ -2595,20 +2603,24 @@ impl Fixture {
             sub.mailbox_destroyed.push(id);
             sub.mailbox_destroyed_accounts.push(acct);
         }
-        for id in diff.event_created {
-            let a = resolve_event(&id);
+        for (index, id) in diff.event_created.into_iter().enumerate() {
+            let a = raw_account(RecordKind::Event, RawMutation::Created, index)
+                .unwrap_or_else(|| resolve_event(&id));
             out.entry(a).or_default().event_created.push(id);
         }
-        for id in diff.event_updated {
-            let a = resolve_event(&id);
+        for (index, id) in diff.event_updated.into_iter().enumerate() {
+            let a = raw_account(RecordKind::Event, RawMutation::Updated, index)
+                .unwrap_or_else(|| resolve_event(&id));
             out.entry(a).or_default().event_updated.push(id);
         }
-        for (id, parent) in diff
+        for (index, (id, parent)) in diff
             .event_destroyed
             .into_iter()
             .zip(diff.event_destroyed_parents)
+            .enumerate()
         {
-            let a = cal_to_acct(&parent);
+            let a = raw_account(RecordKind::Event, RawMutation::Destroyed, index)
+                .unwrap_or_else(|| cal_to_acct(&parent));
             let sub = out.entry(a).or_default();
             sub.event_destroyed.push(id);
             sub.event_destroyed_parents.push(parent);
@@ -2630,30 +2642,36 @@ impl Fixture {
             sub.calendar_destroyed.push(id);
             sub.calendar_destroyed_accounts.push(acct);
         }
-        for id in diff.contact_created {
-            let a = resolve_contact(&id);
+        for (index, id) in diff.contact_created.into_iter().enumerate() {
+            let a = raw_account(RecordKind::Contact, RawMutation::Created, index)
+                .unwrap_or_else(|| resolve_contact(&id));
             out.entry(a).or_default().contact_created.push(id);
         }
-        for id in diff.contact_updated {
-            let a = resolve_contact(&id);
+        for (index, id) in diff.contact_updated.into_iter().enumerate() {
+            let a = raw_account(RecordKind::Contact, RawMutation::Updated, index)
+                .unwrap_or_else(|| resolve_contact(&id));
             out.entry(a).or_default().contact_updated.push(id);
         }
-        for (id, parent) in diff
+        for (index, (id, parent)) in diff
             .contact_destroyed
             .into_iter()
             .zip(diff.contact_destroyed_parents)
+            .enumerate()
         {
-            let a = folder_to_acct(&parent);
+            let a = raw_account(RecordKind::Contact, RawMutation::Destroyed, index)
+                .unwrap_or_else(|| folder_to_acct(&parent));
             let sub = out.entry(a).or_default();
             sub.contact_destroyed.push(id);
             sub.contact_destroyed_parents.push(parent);
         }
-        for id in diff.contact_folder_created {
-            let a = resolve_folder(&id);
+        for (index, id) in diff.contact_folder_created.into_iter().enumerate() {
+            let a = raw_account(RecordKind::ContactFolder, RawMutation::Created, index)
+                .unwrap_or_else(|| resolve_folder(&id));
             out.entry(a).or_default().contact_folder_created.push(id);
         }
-        for id in diff.contact_folder_updated {
-            let a = resolve_folder(&id);
+        for (index, id) in diff.contact_folder_updated.into_iter().enumerate() {
+            let a = raw_account(RecordKind::ContactFolder, RawMutation::Updated, index)
+                .unwrap_or_else(|| resolve_folder(&id));
             out.entry(a).or_default().contact_folder_updated.push(id);
         }
         for (id, acct) in diff
@@ -4099,12 +4117,12 @@ impl Email {
             mailbox_ids,
             keywords,
             received_at,
-            sent_at: received_at,
+            sent_at: parsed.sent_at.unwrap_or(received_at),
             from: parsed.from,
             to: parsed.to,
-            cc: vec![],
-            bcc: vec![],
-            reply_to: vec![],
+            cc: parsed.cc,
+            bcc: parsed.bcc,
+            reply_to: parsed.reply_to,
             subject: parsed.subject,
             preview: None,
             message_id: parsed.message_id,
@@ -4287,6 +4305,10 @@ pub struct ParsedRfc822 {
     pub subject: Option<String>,
     pub from: Option<Address>,
     pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
+    pub reply_to: Vec<Address>,
+    pub sent_at: Option<Timestamp>,
     pub message_id: Vec<String>,
     /// `In-Reply-To` / `References` msg-ids, bracketed.
     pub in_reply_to: Vec<String>,
@@ -4297,8 +4319,8 @@ pub struct ParsedRfc822 {
 /// Project an RFC 822 message into [`ParsedRfc822`]. Best-effort:
 /// anything `mail-parser` can't read is left empty, so a delivery path
 /// stays total (a malformed message still lands, just sparser). Only
-/// the first `From` / `To` address is captured (the fixture `Email`'s
-/// envelope fidelity is coarse in v0).
+/// the first `From` / `To` address is captured. The other address
+/// lists retain their mailbox entries in header order.
 pub fn parse_rfc822_email(raw: &[u8]) -> ParsedRfc822 {
     let parser = mail_parser::MessageParser::default();
     let Some(msg) = parser.parse(raw) else {
@@ -4314,6 +4336,13 @@ pub fn parse_rfc822_email(raw: &[u8]) -> ParsedRfc822 {
         .and_then(|a| a.first())
         .map(|a| vec![address_of(a)])
         .unwrap_or_default();
+    let address_list = |list: Option<mail_parser::AddressList<'_>>| {
+        list.map(|addresses| addresses.mailboxes().map(address_of).collect())
+            .unwrap_or_default()
+    };
+    let sent_at = msg
+        .date()
+        .and_then(|date| crate::timeutil::parse_wire_instant(&date.to_rfc3339()).ok());
     // Msg-ids are stored bracketed, the spelling authored fixtures and
     // `Email/set` create store (mail-parser hands them back bare).
     let message_id = msg
@@ -4328,6 +4357,10 @@ pub fn parse_rfc822_email(raw: &[u8]) -> ParsedRfc822 {
         subject: msg.subject().map(std::string::ToString::to_string),
         from,
         to,
+        cc: address_list(msg.cc()),
+        bcc: address_list(msg.bcc()),
+        reply_to: address_list(msg.reply_to()),
+        sent_at,
         message_id,
         in_reply_to: msg_ids(msg.in_reply_to()),
         references: msg_ids(msg.references()),

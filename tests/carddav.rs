@@ -10,6 +10,7 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
+use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use saehrimnir::{carddav, fixture};
@@ -17,10 +18,13 @@ use saehrimnir::{carddav, fixture};
 fn shared_router() -> (axum::Router, saehrimnir::shared::FixtureHandle) {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-contacts-small.toml")).unwrap();
     let handle = saehrimnir::shared::handle(fix);
-    let app = carddav::router(carddav::AppState {
-        shared: saehrimnir::shared::SharedHandles::for_test(std::sync::Arc::clone(&handle)),
-    });
-    (app, handle)
+    (router(&handle), handle)
+}
+
+fn router(handle: &saehrimnir::shared::FixtureHandle) -> axum::Router {
+    carddav::router(carddav::AppState {
+        shared: saehrimnir::shared::SharedHandles::for_test(std::sync::Arc::clone(handle)),
+    })
 }
 
 async fn call(
@@ -46,6 +50,83 @@ async fn call(
 
 fn vcard(uid: &str) -> String {
     format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nFN:Someone\r\nEND:VCARD\r\n")
+}
+
+#[tokio::test]
+async fn principal_discovery_reports_the_requested_accounts_name() {
+    let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
+    let app = router(&saehrimnir::shared::handle(fix));
+    let props = r#"<D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+        <D:prop><D:displayname/><C:addressbook-home-set/></D:prop>
+    </D:propfind>"#;
+
+    for (id, name) in [
+        ("account-primary", "primary@example.com"),
+        ("account-secondary", "secondary@example.com"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PROPFIND")
+                    .uri(format!("/principals/{id}/"))
+                    .header("Depth", "0")
+                    .body(Body::from(props))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        assert!(body.contains(&format!("<D:displayname>{name}</D:displayname>")));
+        assert!(body.contains(&format!(
+            "<C:addressbook-home-set><D:href>/addressbooks/{id}/</D:href></C:addressbook-home-set>"
+        )));
+    }
+}
+
+#[tokio::test]
+async fn conditional_card_writes_require_strong_tags() {
+    let (app, handle) = shared_router();
+    let initial_state = handle.read().unwrap().state_for("account-1").to_string();
+    let src = "/addressbooks/account-1/cf-default/contact-001.vcf";
+    let dst = "/addressbooks/account-1/cf-vendors/contact-001.vcf";
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri(src).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let etag = resp.headers().get(header::ETAG).unwrap().to_str().unwrap();
+    let weak = format!("W/{etag}");
+    let card = vcard("contact-001");
+
+    for (method, body) in [("PUT", card.as_str()), ("DELETE", ""), ("MOVE", "")] {
+        let status = call(
+            &app,
+            method,
+            src,
+            &[("If-Match", weak.as_str()), ("Destination", dst)],
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{method}");
+    }
+    assert_eq!(handle.read().unwrap().state_for("account-1"), initial_state);
+
+    let mixed = format!("{weak}, {etag}");
+    assert_eq!(
+        call(
+            &app,
+            "MOVE",
+            src,
+            &[("If-Match", mixed.as_str()), ("Destination", dst)],
+            "",
+        )
+        .await,
+        StatusCode::CREATED
+    );
 }
 
 #[tokio::test]

@@ -5447,6 +5447,50 @@ async fn email_set_is_scoped_to_the_request_account() {
 }
 
 #[tokio::test]
+async fn malformed_destroy_refuses_the_entire_set_call() {
+    let app = multi_account_router();
+    for (kind, id, patch) in [
+        ("Mailbox", "mbx-primary-inbox", json!({ "name": "Renamed" })),
+        (
+            "CalendarEvent",
+            "ev-primary-001",
+            json!({ "title": "Renamed" }),
+        ),
+        (
+            "ContactCard",
+            "contact-primary-001",
+            json!({ "name": { "full": "Renamed" } }),
+        ),
+    ] {
+        let get = format!("{kind}/get");
+        let set = format!("{kind}/set");
+        let get_args = json!({ "accountId": "account-primary", "ids": [id] });
+        let before = jmap_call_on(&app, &get, get_args.clone(), "get").await;
+        assert_eq!(before["methodResponses"][0][1]["list"][0]["id"], id);
+        for destroy in [json!(id), json!([id, 7])] {
+            let response = jmap_call_on(
+                &app,
+                &set,
+                json!({
+                    "accountId": "account-primary",
+                    "update": { (id): patch },
+                    "destroy": destroy,
+                }),
+                "set",
+            )
+            .await;
+            let reply = &response["methodResponses"][0];
+            assert_eq!(reply[0], "error", "{kind}: {reply}");
+            assert_eq!(reply[1]["type"], "invalidArguments", "{kind}: {reply}");
+            assert_eq!(
+                jmap_call_on(&app, &get, get_args.clone(), "get").await,
+                before
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn mailbox_and_event_set_are_scoped_to_the_request_account() {
     let app = multi_account_router();
     let v = jmap_call_on(
