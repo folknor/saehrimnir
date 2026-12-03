@@ -3110,6 +3110,34 @@ async fn jmap_oauth_fixture_drives_revoked_token_recovery_flow() {
 
 /// Helper for multi-call round-trip tests: pin a single router so
 /// every method-call hits the same fixture handle.
+#[tokio::test]
+async fn email_set_rejects_malformed_destroy_without_applying_it() {
+    let app = router();
+    for destroy in [json!([1, "email-001"]), json!("email-001")] {
+        let result = jmap_call_on(
+            &app,
+            "Email/set",
+            json!({ "accountId": "account-1", "destroy": destroy }),
+            "set",
+        )
+        .await;
+        assert_eq!(result["methodResponses"][0][0], "error");
+        assert_eq!(result["methodResponses"][0][1]["type"], "invalidArguments");
+    }
+
+    let result = jmap_call_on(
+        &app,
+        "Email/get",
+        json!({ "accountId": "account-1", "ids": ["email-001"] }),
+        "get",
+    )
+    .await;
+    assert_eq!(
+        result["methodResponses"][0][1]["list"][0]["id"],
+        "email-001"
+    );
+}
+
 async fn jmap_call_on(router: &axum::Router, method: &str, args: Value, call_id: &str) -> Value {
     let req_body = json!({
         "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],

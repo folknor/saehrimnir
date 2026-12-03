@@ -102,25 +102,44 @@ the `ETag` header set.
 
 ## iCalendar projection
 
-Each fixture event projects as a single VCALENDAR with one
-VEVENT. v0 emits:
+The structured projection emits one VCALENDAR with one VEVENT:
 
 - `UID` - the fixture's `event.id`.
 - `SUMMARY` - `event.subject`.
 - `DESCRIPTION` - `event.body_text` if set.
 - `LOCATION` - `event.location` if set.
-- `DTSTART` / `DTEND` - UTC formatted as
-  `YYYYMMDDTHHMMSSZ`.
-- `ORGANIZER` - `mailto:{email}` plus `CN` parameter if the
-  fixture's `organizer` carries a name.
-- `ATTENDEE` - one line per attendee; `mailto:{email}` plus
-  `CN` parameter for the name. v0 does not yet emit
-  `PARTSTAT` / `ROLE` (ratatoskr's parser is tolerant of their
-  absence).
+- `DTSTART` / `DTEND` - UTC timestamps, TZID wall-clock times,
+  or DATE values for all-day events.
+- `ORGANIZER` - `mailto:{email}` with optional `CN`.
+- `ATTENDEE` - one line per attendee with `mailto:{email}`, optional
+  `CN`, and `PARTSTAT`. PUT reads back the attendee participation status.
+- `RRULE` - the stored rule value is emitted verbatim.
+- `EXDATE` - stored exclusion dates are emitted as UTC timestamps. PUT
+  accepts comma-separated values and multiple lines.
+- `VALARM` - fixture reminders are emitted on reads.
 
-Recurrence, alarms, and per-event timezones are not in scope
-for v0; the fixture types don't carry them, and ratatoskr's
-parser handles their absence cleanly.
+An authored raw iCalendar body overrides the structured projection.
+PUT stores the modeled VEVENT fields, including recurrence and attendee
+status. TZID, VALARM, and raw multi-VEVENT bodies are fixture read
+affordances.
+
+A time-range query can include the recurring master when the first
+instance ends before the range starts. The mock checks the series'
+start and RRULE UNTIL boundary and returns the master without
+expanding instances or applying EXDATEs to the filter.
+
+## Scheduling
+
+With `[caldav] scheduling = true` (the default), principal PROPFIND
+returns the requested `calendar-user-address-set` (the account's
+`mailto:` address) and `schedule-outbox-URL`
+(`/calendars/{user}/outbox/`). With scheduling disabled, both
+properties are omitted and the outbox POST returns 404.
+
+The outbox accepts the client's iTIP REPLY and returns an empty
+HTTP 200. The request log captures the Originator and Recipient
+headers and the iTIP body. The subsequent event PUT persists the
+attendee's PARTSTAT.
 
 ## Mutations
 
@@ -173,24 +192,12 @@ a second live record.
 DELETE removes the event from the fixture and records
 `event_destroyed`. `If-Match` is checked the same way.
 
-The mutating verbs return the freshly computed ETag in the
-response headers so the client can update its local cache
-without an extra GET.
+PUT and MOVE return the freshly computed ETag in the response
+headers so the client can update its local cache without another GET.
 
 An unmodelled verb answers `405 Method Not Allowed` with the
 listener's `Allow` list, the status bifrost reads as "the server
 does not implement this"; a 404 would read as a missing resource.
-
-### CardDAV twin
-
-The CardDAV listener (`src/carddav/`, no surface document of its own
-yet) follows the same rules for contacts under
-`/addressbooks/{user}/{book}/{contact}.vcf`: the PUT 409 for an id
-live at another resource, the body-`UID` 400, `MOVE` between address
-books of one principal with the same refusals and results (recording
-`contact_updated`), and 405 with `Allow` for unmodelled verbs. Its
-path segments are percent-decoded like CalDAV's, so a `Destination`
-resolves the same on both listeners.
 
 ## ETag / CTag derivation
 
@@ -206,11 +213,10 @@ as it cycles correctly.
 
 ## Authentication
 
-v0 accepts any `Authorization` header (Basic or Bearer) and
-also accepts requests without one. Matches the JMAP / Graph /
-Gmail "no auth in v0" baseline. The fixture-level `[oauth]`
-block does not gate this listener; bearer enforcement will land
-when a fixture forces it (mirrors the JMAP path).
+By default, the listener accepts requests with any credentials or
+without credentials. With `[oauth] enforce = true`, requests
+require a valid bearer token. Failures return 401 with
+`WWW-Authenticate: Bearer`.
 
 ## Out of scope for v0
 
@@ -220,14 +226,6 @@ when a fixture forces it (mirrors the JMAP path).
 - Calendar color / display name updates via `PROPPATCH`.
 - Delegation (`calendar-proxy-read-for` / `-write-for`).
 - Free-busy queries.
-- VEVENT alarms (VALARM), attachments, scheduling (iTIP / iMIP),
-  per-event VTIMEZONE blocks.
-- VEVENT recurrence beyond simple RRULE / EXDATE round-trip: the
-  v0 parser captures RRULE values verbatim and EXDATE dates per
-  RFC 5545 §3.8.5.1, and writes them back on PUT, but RDATE,
-  recurrence-id overrides (REID), and per-instance overrides are
-  out of scope.
-
-These all wait on a fixture that needs them. The module
-structure is flat enough to grow them in place without a
-re-organisation.
+- Scheduling inbox, scheduling delivery, and iMIP.
+- Recurrence expansion, RDATE, and RECURRENCE-ID overrides.
+- Structured VEVENT attachments and per-event VTIMEZONE blocks.

@@ -47,6 +47,8 @@ resource modules), and `reference/` for the per-protocol surface docs.
   routes (WebFinger / OIDC discovery / Mozilla autoconfig XML)
   mounted on the JMAP HTTP listener. Drives ratatoskr's
   multi-stage discovery cascade.
+- `reference/ratatoskr-carddav-surface.md` - CardDAV discovery,
+  address book listing, vCard reports and writes, and authentication.
 - `reference/request-log.md` - cross-protocol request log
   (`/test/requests`): per-protocol command / detail-key
   contract harness scripts can rely on.

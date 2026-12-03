@@ -6,7 +6,7 @@ dispatches commands. The log is exposed to harness scripts over
 the JMAP HTTP listener:
 
 - `GET /test/requests` returns a JSON array of every entry the
-  harness has driven across all five protocols, oldest first.
+  harness has driven across the enabled listeners, oldest first.
 - `DELETE /test/requests` clears the log.
 - `POST /test/fixture/reset` also clears the log alongside the
   SMTP submission log, OAuth token store, and Lua dispatcher
@@ -45,8 +45,7 @@ every line it got to. Two kinds:
   `GET /test/requests`.
 - `{"kind": "response", "protocol", "method", "path", "query",
   "status", "received_at", "connection_id"}` - one per HTTP request
-  on every HTTP listener (JMAP incl. `/test/*`, Graph incl. the EWS
-  co-mount, Gmail, CalDAV, CardDAV, People, gcal, EWS), written
+  on every HTTP listener, including admin routes and co-mounts, written
   after the handler returns. It is the OUTERMOST layer, so it also
   sees bearer-denied requests and fallback / catchall 404s that the
   per-protocol logging middleware never records. `protocol` names
@@ -64,7 +63,7 @@ Each row carries:
 
 ```
 {
-  "protocol":     "jmap" | "imap" | "smtp" | "graph" | "gmail" | "caldav" | "people",
+  "protocol":     string  (tag used by the request producer),
   "command":      string  (protocol-native verb)
   "received_at":  RFC 3339 UTC timestamp, exactly nine fractional
                   digits, e.g. 2026-01-15T10:00:00.100000000Z
@@ -282,6 +281,19 @@ during an RSVP) additionally appends a second row:
 
 The durable per-attendee `PARTSTAT` change lands via the follow-up
 PUT (a normal event write), not the outbox POST.
+
+### CardDAV, Google Calendar, and People
+
+`carddav`, `gcal`, and `people` record `command` as
+`"<METHOD> <path>"` and `detail.query` as the raw query string or
+`null`. Google Calendar and People also support the announce rows
+described above.
+
+### EWS
+
+`ews` request rows use the dispatched operation as `command` and
+carry an empty `detail` object, including on the Graph co-mount.
+An on-disk response row uses the listener's tag.
 
 ## Adding a new protocol or detail key
 

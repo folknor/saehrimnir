@@ -1485,8 +1485,30 @@ async fn myrights_and_getacl_report_shared_grants() {
     );
     // The owner holds `a` on its own mailbox.
     assert!(
-        out.contains("* ACL \"INBOX\" alice@example.com lrswipkxtea\r\na5 OK GETACL completed"),
+        out.contains("* ACL \"INBOX\" \"alice@example.com\" lrswipkxtea\r\na5 OK GETACL completed"),
         "owner acl: {out}"
+    );
+}
+
+#[tokio::test]
+async fn getacl_escapes_the_mailbox_and_identifiers() {
+    let out = run_with_lua_scenario(
+        r#"
+        fixture({ name = "acl-astrings" })
+        account({ id = "owner", name = 'owner"one"\\test@example.com', primary = true })
+        account({ id = "reader", name = 'reader"two"\\test@example.com' })
+        mailbox({ id = "shared", name = 'Shared "notes"\\here', account_id = "owner" })
+        acl({ mailbox_id = "shared", identifier = "reader" })
+        "#,
+        b"a1 LOGIN ignored ignored\r\na2 GETACL \"Shared \\\"notes\\\"\\\\here\"\r\na3 LOGOUT\r\n",
+    )
+    .await;
+    assert!(
+        out.contains(concat!(
+            r#"* ACL "Shared \"notes\"\\here" "owner\"one\"\\test@example.com" lrswipkxtea "reader\"two\"\\test@example.com" lr"#,
+            "\r\na2 OK GETACL completed"
+        )),
+        "{out}"
     );
 }
 
@@ -1524,7 +1546,7 @@ async fn getacl_needs_administer_and_hides_unlistable_mailboxes() {
     let out = run("lra").await;
     assert!(
         out.contains(
-            "* ACL \"#user/bob@example.com/INBOX\" bob@example.com lrswipkxtea alice@example.com lra\r\na2 OK GETACL completed"
+            "* ACL \"#user/bob@example.com/INBOX\" \"bob@example.com\" lrswipkxtea \"alice@example.com\" lra\r\na2 OK GETACL completed"
         ),
         "administer grant: {out}"
     );

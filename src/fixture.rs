@@ -5790,12 +5790,12 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
                 a.mailbox_id, a.identifier
             ));
         }
+        let rights = acl_rights(a.rights)
+            .map_err(|e| format!("acl on {:?} for {:?}: {e}", a.mailbox_id, a.identifier))?;
         acls.push(AclGrant {
             mailbox_id: a.mailbox_id,
             identifier: a.identifier,
-            rights: a
-                .rights
-                .unwrap_or_else(|| DEFAULT_SHARED_RIGHTS.to_string()),
+            rights,
         });
     }
 
@@ -6316,17 +6316,20 @@ pub(crate) fn acl_grant_op(raw: RawAcl) -> Result<ChangeOp, &'static str> {
     if raw.identifier.is_empty() {
         return Err("identifier must be non-empty");
     }
-    let rights = raw
-        .rights
-        .unwrap_or_else(|| DEFAULT_SHARED_RIGHTS.to_string());
-    if rights.is_empty() {
-        return Err("rights, when given, must be non-empty");
-    }
+    let rights = acl_rights(raw.rights)?;
     Ok(ChangeOp::AclGrant {
         mailbox_id: raw.mailbox_id,
         identifier: raw.identifier,
         rights,
     })
+}
+
+fn acl_rights(rights: Option<String>) -> Result<String, &'static str> {
+    let rights = rights.unwrap_or_else(|| DEFAULT_SHARED_RIGHTS.to_string());
+    if rights.is_empty() || !rights.chars().all(|right| OWNER_RIGHTS.contains(right)) {
+        return Err("rights must be non-empty and contain only lrswipkxtea");
+    }
+    Ok(rights)
 }
 
 /// Build an `AclRevoke` op.
@@ -7350,6 +7353,25 @@ fn detect_cycles(mailboxes: &[Mailbox]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_unimplemented_acl_rights_at_load() {
+        let source = include_str!("../fixtures/imap-shared.toml");
+        for invalid in ["x1", "z", "LR", ""] {
+            let static_grant = source.replace("rights = \"lr\"", &format!("rights = {invalid:?}"));
+            let scripted_grant = format!(
+                "{source}\n[[change]]\nid = \"grant\"\nacl_grant = [{{ mailbox_id = \"mbx-bob-inbox\", identifier = \"account-alice\", rights = {invalid:?} }}]\n"
+            );
+            for input in [static_grant, scripted_grant] {
+                let raw = toml::from_str(&input).expect("valid test TOML");
+                let error = normalize(raw).expect_err("invalid ACL rights");
+                assert!(
+                    error.contains("rights must be non-empty and contain only"),
+                    "{error}"
+                );
+            }
+        }
+    }
 
     const MINIMAL: &str = r#"
         name = "test"

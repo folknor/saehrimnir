@@ -72,7 +72,7 @@ foreign mailbox's owner email resolves; served by
 | `from` holds one address | - | found while landing strict `Email/set` create (2026-12-02): `Email.from` is a single `Address`, so a create with two From mailboxes is refused and a raw / imported message with several serves only the first on `from` (the header block keeps them all, and the submission From check reads the block). Widening it touches every protocol's projection | M |
 | `Email/import` projects few headers | - | found while landing strict `Email/set` create (2026-12-02): `Email::from_raw_rfc822` fills only subject, first From, To, Message-ID, In-Reply-To, References and the text body; `cc` / `bcc` / `replyTo` / `sentAt` (it uses `receivedAt`) stay empty on the convenience properties while the raw block carries them | S-M |
 | Advertised JMAP size / concurrency limits not the served ones | found while landing JMAP limit enforcement (2026-12-03) | `maxSizeRequest` (10 MB) and `maxSizeUpload` (50 MB) are advertised, but `/jmap/api` (`Json`) and `/jmap/upload` (`Bytes`) read bodies through axum extractors carrying axum's default body limit, which is lower, so a client trusting the session gets an HTTP 413 well below the advertised size instead of `urn:ietf:params:jmap:error:limit`. `maxConcurrentRequests` / `maxConcurrentUpload` (4) are not enforced at all. Fix: raise the extractor limit to the advertised value and answer the RFC 8620 §3.6.1 limit problem above it, with the constants in `src/jmap_limits.rs` | S |
-| `Email/set` drops non-string `destroy` entries | found while landing JMAP limit enforcement (2026-12-03) | `email_set` `filter_map`s `destroy` to strings, so `destroy: [1, "e"]` silently ignores the `1`, where `Identity/set` refuses a wrongly-typed argument as `invalidArguments`. Check the other `/set` destroy parsers for the same shape | S |
+| `Mailbox/set`, `CalendarEvent/set`, and `ContactCard/set` drop malformed `destroy` values | comparison of the set handlers | Each parser discards non-string array members and treats a non-array value as omitted. Reject malformed input before applying writes | S |
 | Gmail `historyId` moves on non-mailbox changes | found while landing JMAP Identity (2026-12-02) | the per-account change log is also Gmail's history counter, so a Graph category write or a sending-identity change (JMAP `Identity/set`, Gmail `sendAs` PATCH) emits an empty `history.list` record. Real Gmail history covers mailbox changes only. bifrost tolerates empty records; a fix decouples Gmail history from non-mail transitions | M |
 | `Email/queryChanges` | `sync/changes.rs:298-308`, only for `CursorScope::Query` which JMAP inventory never registers | MISSING (catchall) - not driven in v0 | - |
 
@@ -146,24 +146,6 @@ lookup in `cmd_authenticate` were removed. The fix sends a `user=` that
 resolves to a different account (or none) than the bearer, and asserts
 the bearer's account wins.
 
-**OPEN: ACL rights letters are not validated.** The `[[acl]]` loader
-and the `acl_grant` change op accept any non-empty `rights` string
-(`"x1"` loads), and `reference/fixture-format.md` does not say the
-letters go unchecked. An unknown letter is then echoed verbatim by
-`MYRIGHTS` / `GETACL`, which RFC 4314 section 2.1 does not allow a
-server to report. The fix refuses letters outside the RFC 4314 set at
-both ingress points and states the rule in the fixture-format doc.
-
-**OPEN: `GETACL` renders identifiers as bare atoms.** `cmd_getacl`
-writes each owner / grantee identifier (the account `name`, or the raw
-id when no account matches) unquoted. RFC 4314 makes the identifier an
-`astring`, so a name holding a space, a quote or another non-atom
-character yields a malformed `* ACL` line. Fixture names are
-address-shaped today, so nothing breaks. The mailbox name on the same
-line is wrapped in quotes but not escaped, so a path holding `"` or
-`\` breaks it the same way; the fix emits both as escaped quoted
-strings.
-
 ### Intentional omissions confirmed safe
 `APPEND`, plain `MOVE`, `NOTIFY`, and `COMPRESS` return `BAD` and
 are outside bifrost's open/sync path. SASL mechanism ladder order is
@@ -224,28 +206,12 @@ id. The raw-MIME draft threads by its headers
 or the header list modelled first. Found while landing reply threading
 (2026-12-03).
 
-**OPEN: no CardDAV surface document, and `reference/request-log.md`
-omits `carddav`.** The CardDAV listener's contract lives as a "CardDAV
-twin" subsection of `reference/ratatoskr-caldav-surface.md`; it has no
-discovery / REPORT / vCard projection reference of its own, and the
-request-log `protocol` enumeration lists `caldav` but not `carddav`
-(nor `gcal` / `ews`), though each records rows. This file's own
-"CardDAV - whole protocol MISSING" section is stale the same way (the
-module exists; the Summary says so). Found while landing DAV `MOVE`
-(2026-12-03).
-
 **OPEN: DAV `If-Match` accepts weak validators.** Both DAV listeners'
 `if_match_matches` strip `W/` before comparing, so `If-Match:
 W/"<tag>"` passes against the strong ETag the server emitted; RFC 9110
 section 13.1.1 requires strong comparison. A CalDAV test pins the
 tolerance for PUT, and `MOVE` shares the helper. Found while landing
 DAV `MOVE` (2026-12-03).
-
-**OPEN: `reference/ratatoskr-caldav-surface.md` still calls recurrence
-and scheduling out of scope** although RRULE / EXDATE round-trip and
-the RFC 6638 outbox slice are implemented (AGENTS.md CalDAV
-paragraphs). The `MKCALENDAR` half of this drift was fixed with DAV
-`MOVE` (2026-12-03).
 
 **OPEN: one id created in two accounts inside one step routes by its
 last destroy.** `split_diff_by_account` resolves a created id that is
@@ -392,57 +358,13 @@ namespace-agnostically).
 
 ---
 
-## CardDAV - whole protocol MISSING (latent)
+## CardDAV (`src/carddav/`)
 
-bifrost has a full `carddav` client crate; sæhrimnir has **no carddav
-module** (only `caldav/`), and zero mention in `reference/` or `TODO.md`.
-
-**Urgency: latent, not urgent.** There is no standalone CardDAV sync
-entry. `CardDavAccountFactory` is invoked only from the IMAP factory's
-`open_carddav` when an `ImapAccountConfig` carries `carddav:
-Some(CardDavConfig)` (`research/bifrost/.../imap/src/account/factory.rs:163,278-283`),
-and DAV open is fail-soft (missing/failed CardDAV degrades to
-IMAP-only). Nothing breaks until a fixture configures an IMAP account
-with a CardDAV base URL - at which point `discover_addressbook_home` +
-`list_addressbooks` run at open and hit a listener that does not exist.
-
-**Surface bifrost drives** (mirrors CalDAV structurally; uses a
-snapshot+`getctag` diff model, NOT RFC 6578 sync-collection):
-
-- P0 discovery: PROPFIND `current-user-principal` -> `addressbook-home-set`
-  -> Depth:1 home listing (resourcetype `<C:addressbook/>`, displayname,
-  `CS:getctag`). `client.rs:52-130`.
-- P1 list+fetch: PROPFIND Depth:1 addressbook (`getetag` +
-  `getcontenttype`), `REPORT addressbook-multiget` (`getetag` +
-  `address-data` = raw vCard), Depth:0 `getctag` short-circuit.
-  `client.rs:143-212`.
-- P2 write-back: PUT (If-None-Match `*` create / If-Match update),
-  DELETE, `REPORT addressbook-query` (text-match over FN/N/EMAIL/TEL/
-  ADR/ORG/TITLE/NOTE). No MKCOL, no PROPPATCH, no sync-collection.
-
-**Sketch of `src/carddav/`** (effort: M for v0 read-path, +S for
-write-back): mirror `src/caldav/` 1:1 - `mod.rs` dispatch on
-OPTIONS/PROPFIND/REPORT/GET/PUT/DELETE (drop MKCALENDAR); reuse
-`caldav/xml.rs` verbatim (protocol-agnostic); new `vcard.rs` analogous
-to `caldav/ical.rs` emitting `BEGIN:VCARD`/`VERSION:3.0`/`UID`/`FN`/`N`/
-`EMAIL` from the fixture `Contact`. Project `ContactFolder` ->
-addressbook collection and `Contact`/`ContactEmail` -> vCard resource
-(the same types JMAP/Graph/People already project). Route writes
-through `Fixture::mutate` so a CardDAV PUT surfaces in Graph
-`contacts/delta` / People delta / JMAP contacts (exactly as CalDAV PUT
-already feeds Graph `calendarView/delta`). New `--carddav-port` +
-`CARDDAV <port>` sentinel line.
-
-**Fidelity caveat (RESOLVED):** the fixture `Contact` now carries
-`phones` / `company` / `job_title` / `department` / `notes` (plus a
-`groups` list and a `malformed_vcard` affordance) alongside
-`display_name` + `emails`. These thread through every provider
-projection (JMAP JSContact, Graph Outlook contact, People Person,
-CardDAV vCard) AND each provider's write-back verbs, so an enriched
-phone / org / notes round-trips on the next read. Addresses / photos
-remain unmodeled (a future `Contact` growth). ORG department does not
-round-trip through the CardDAV vCard projection (no dedicated vCard
-slot in the mock's serializer).
+**OPEN: secondary principals report the primary display name.**
+`propfind_principal` resolves `addressbook-home-set` under the requested
+account id but uses `fixture.primary_account().name` for `displayname`.
+A multi-account discovery response can therefore identify the wrong user
+by name even when the home URL is correct.
 
 ---
 

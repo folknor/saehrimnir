@@ -1020,10 +1020,10 @@ impl Conn {
         };
         let rendered: String = pairs
             .iter()
-            .map(|(id, rights)| format!("{id} {rights}"))
+            .map(|(id, rights)| format!("{} {rights}", imap_astring(id)))
             .collect::<Vec<_>>()
             .join(" ");
-        self.write_line(&format!("* ACL \"{path}\" {rendered}"))
+        self.write_line(&format!("* ACL {} {rendered}", imap_astring(&path)))
             .await?;
         self.write_line(&format!("{tag} OK GETACL completed")).await
     }
@@ -3293,18 +3293,25 @@ impl<'a> AstringParser<'a> {
         let bytes = self.s.as_bytes();
         if bytes[self.i] == b'"' {
             self.i += 1;
-            let start = self.i;
-            while self.i < bytes.len() && bytes[self.i] != b'"' {
-                // No escape handling in v0; ratatoskr never sends
-                // backslashes inside quoted folder names.
-                self.i += 1;
+            let mut start = self.i;
+            let mut value = String::new();
+            while let Some(&byte) = bytes.get(self.i) {
+                match byte {
+                    b'"' => {
+                        value.push_str(&self.s[start..self.i]);
+                        self.i += 1;
+                        return Some(value);
+                    }
+                    b'\\' if matches!(bytes.get(self.i + 1), Some(b'\\' | b'"')) => {
+                        value.push_str(&self.s[start..self.i]);
+                        value.push(char::from(bytes[self.i + 1]));
+                        self.i += 2;
+                        start = self.i;
+                    }
+                    _ => self.i += 1,
+                }
             }
-            if self.i >= bytes.len() {
-                return None;
-            }
-            let s = self.s[start..self.i].to_string();
-            self.i += 1; // closing quote
-            Some(s)
+            None
         } else {
             self.next_atom()
         }
@@ -4250,6 +4257,15 @@ fn render_envelope(email: &Email) -> String {
     format!(
         "({date} {subject} {from} {sender} {reply_to} {to} {cc} {bcc} {in_reply_to} {message_id})"
     )
+}
+
+/// Quote an astring, using a literal when quoted syntax cannot carry it.
+fn imap_astring(s: &str) -> String {
+    if !s.is_ascii() || s.contains(['\r', '\n']) {
+        format!("{{{}}}\r\n{s}", s.len())
+    } else {
+        imap_nstring(Some(s))
+    }
 }
 
 /// IMAP `nstring`: a quoted string, or the bare atom `NIL` for the

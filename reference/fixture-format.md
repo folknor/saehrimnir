@@ -723,6 +723,10 @@ Validation:
 - `identifier` must match a declared `[[account]]`.
 - `identifier` must not be the mailbox's own account (the owner
   holds full `lrswipkxtea` rights implicitly).
+- When supplied, `rights` must be non-empty and contain only
+  `lrswipkxtea`, the RFC 4314 rights implemented by the mock.
+  Omission defaults to `lr`. The same rule applies to change-script
+  `acl_grant` entries at load time.
 - `(mailbox_id, identifier)` pairs are unique.
 
 Drives IMAP `NAMESPACE` / `LIST "" "#user/*"` / `MYRIGHTS` /
