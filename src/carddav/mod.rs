@@ -40,6 +40,7 @@ use axum::{
 };
 use serde_json::json;
 
+use crate::caldav::etag::{IfMatchOutcome, if_match, if_match_field};
 use crate::caldav::xml;
 use crate::caldav::{bad_request, body_to_str, depth_header, multistatus};
 use crate::shared::SharedHandles;
@@ -718,10 +719,8 @@ async fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u
         .get("if-none-match")
         .and_then(|v| v.to_str().ok())
         .map(str::trim);
-    let if_match = headers
-        .get("if-match")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
+    let if_match_field = if_match_field(headers);
+    let condition = if_match_field.as_deref();
 
     let mut fixture = state.shared.fixture.write().expect("fixture lock poisoned");
     let (user, book, contact_id) = match parse_path(&fixture, path) {
@@ -772,11 +771,11 @@ async fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u
     {
         return precondition_failed("If-None-Match: * but resource exists");
     }
-    if let Some(im) = if_match {
+    if let Some(im) = condition {
         match existing_idx {
             Some(idx) => {
                 let current = contact_etag(&fixture, &fixture.contacts[idx].id);
-                if !if_match_matches(im, &current) {
+                if if_match(im, Some(&current)) != IfMatchOutcome::Match {
                     return precondition_failed("If-Match did not match current ETag");
                 }
             }
@@ -912,10 +911,8 @@ fn merge_put(
 }
 
 async fn handle_delete(state: &AppState, path: &str, headers: &HeaderMap) -> Response {
-    let if_match = headers
-        .get("if-match")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
+    let if_match_field = if_match_field(headers);
+    let condition = if_match_field.as_deref();
     let mut fixture = state.shared.fixture.write().expect("fixture lock poisoned");
     let (user, book, contact_id) = match parse_path(&fixture, path) {
         ResourcePath::Contact {
@@ -935,9 +932,9 @@ async fn handle_delete(state: &AppState, path: &str, headers: &HeaderMap) -> Res
     let Some(idx) = idx else {
         return not_found(path);
     };
-    if let Some(im) = if_match {
+    if let Some(im) = condition {
         let current = contact_etag(&fixture, &fixture.contacts[idx].id);
-        if !if_match_matches(im, &current) {
+        if if_match(im, Some(&current)) != IfMatchOutcome::Match {
             return precondition_failed("If-Match did not match current ETag");
         }
     }
@@ -955,29 +952,6 @@ async fn handle_delete(state: &AppState, path: &str, headers: &HeaderMap) -> Res
         .status(StatusCode::NO_CONTENT)
         .body(Body::empty())
         .expect("static DELETE response builds")
-}
-
-/// RFC 9110 section 13.1.1 requires strong comparison for If-Match.
-/// Preserve support for bare strong tags and the quoted wildcard.
-fn if_match_matches(header_value: &str, current_etag: &str) -> bool {
-    let cur = unquote(current_etag);
-    for tag in header_value.split(',') {
-        let trimmed = tag.trim();
-        if trimmed.starts_with("W/") {
-            continue;
-        }
-        let unquoted = unquote(trimmed);
-        if unquoted == "*" || (!current_etag.starts_with("W/") && unquoted == cur) {
-            return true;
-        }
-    }
-    false
-}
-
-fn unquote(s: &str) -> &str {
-    s.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(s)
 }
 
 fn handle_options() -> Response {
@@ -1001,10 +975,8 @@ async fn handle_move(state: &AppState, path: &str, headers: &HeaderMap) -> Respo
         Ok(d) => d,
         Err(r) => return r,
     };
-    let if_match = headers
-        .get("if-match")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
+    let if_match_field = if_match_field(headers);
+    let condition = if_match_field.as_deref();
     let mut fixture = state.shared.fixture.write().expect("fixture lock poisoned");
     let ResourcePath::Contact {
         user,
@@ -1052,8 +1024,8 @@ async fn handle_move(state: &AppState, path: &str, headers: &HeaderMap) -> Respo
             .into_response();
     }
     // Last, as in `caldav::handle_move` (RFC 9110 13.2.1).
-    if let Some(im) = if_match
-        && !if_match_matches(im, &contact_etag(&fixture, &contact_id))
+    if let Some(im) = condition
+        && if_match(im, Some(&contact_etag(&fixture, &contact_id))) != IfMatchOutcome::Match
     {
         return precondition_failed("If-Match did not match current ETag");
     }

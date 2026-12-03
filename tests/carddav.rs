@@ -105,25 +105,34 @@ async fn conditional_card_writes_require_strong_tags() {
     let card = vcard("contact-001");
 
     for (method, body) in [("PUT", card.as_str()), ("DELETE", ""), ("MOVE", "")] {
-        let status = call(
-            &app,
-            method,
-            src,
-            &[("If-Match", weak.as_str()), ("Destination", dst)],
-            body,
-        )
-        .await;
-        assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{method}");
+        for rejected in [weak.as_str(), r#""*""#, etag.trim_matches('"')] {
+            let status = call(
+                &app,
+                method,
+                src,
+                &[("If-Match", rejected), ("Destination", dst)],
+                body,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::PRECONDITION_FAILED,
+                "{method}: {rejected}"
+            );
+        }
     }
     assert_eq!(handle.read().unwrap().state_for("account-1"), initial_state);
 
-    let mixed = format!("{weak}, {etag}");
     assert_eq!(
         call(
             &app,
             "MOVE",
             src,
-            &[("If-Match", mixed.as_str()), ("Destination", dst)],
+            &[
+                ("If-Match", &weak),
+                ("If-Match", etag),
+                ("Destination", dst)
+            ],
             "",
         )
         .await,
@@ -359,6 +368,35 @@ async fn put_stores_labels_preference_organizations_addresses_and_photo() {
     let f = handle.read().unwrap();
     let c = f.contacts.iter().find(|c| c.id == "contact-001").unwrap();
     assert!(c.photo.is_none() && c.organizations.is_empty() && c.emails.is_empty());
+}
+
+#[tokio::test]
+async fn photo_round_trip_preserves_non_image_media_type() {
+    let (app, handle) = shared_router();
+    let card = vcard("contact-001").replace("END:VCARD", "PHOTO;ENCODING=b:AAEC\r\nEND:VCARD");
+    assert_eq!(put(&app, C1, &card).await.0, StatusCode::NO_CONTENT);
+    let (status, _, body) = get(&app, C1).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("PHOTO;VALUE=uri:data:application/octet-stream;base64,AAEC\r\n"),
+        "{body}"
+    );
+    let (status, etag) = put(&app, C1, &body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(etag.is_some());
+    let fixture = handle.read().unwrap();
+    let contact = fixture
+        .contacts
+        .iter()
+        .find(|c| c.id == "contact-001")
+        .unwrap();
+    assert_eq!(
+        contact.photo,
+        Some(fixture::ContactPhoto::Inline {
+            data: vec![0, 1, 2],
+            media_type: "application/octet-stream".into(),
+        })
+    );
 }
 
 #[tokio::test]

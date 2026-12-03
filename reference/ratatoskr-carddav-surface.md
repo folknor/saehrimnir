@@ -104,10 +104,13 @@ ADR, NOTE and PHOTO when present, then the stored residue.
   in stored order). A parsed address takes the stored `formatted` text
   of the stored address with the same structured components, else
   none.
-- PHOTO: inline bytes as `PHOTO;ENCODING=b;TYPE=<SUBTYPE>:` (e.g.
-  `JPEG`), a URI as `PHOTO;VALUE=uri:`. PUT reads both, plus a `data:`
-  URI value; base64 that does not decode is 400. An inline photo with
-  no TYPE takes the sniffed image type. Inline is `ENCODING=b` /
+- PHOTO: inline images with a supported subtype use
+  `PHOTO;ENCODING=b;TYPE=<SUBTYPE>:` (e.g. `JPEG`). Other inline photos
+  use `PHOTO;VALUE=uri:` with a base64 `data:` URI preserving the stored
+  media type. URI photos also use `PHOTO;VALUE=uri:`. PUT reads both
+  forms and returns 400 for base64 that does not decode. Inline binary
+  with no hint takes the sniffed image type or `application/octet-stream`
+  if the bytes are unrecognized. Inline is `ENCODING=b` /
   `base64` or `VALUE=binary`, with at most one media-type hint (`TYPE`
   or `MEDIATYPE`); any other encoding or value type, two hints, or a
   hint on a URI photo is 400.
@@ -188,8 +191,11 @@ preconditions. The fixture stores one live contact per id.
 
 PUT supports create-only `If-None-Match: *`. PUT, DELETE, and MOVE
 check `If-Match` on the current card using strong ETag comparison
-(RFC 9110 section 13.1.1). Weak validators never match. The wildcard
-matches any existing card. A failed comparison returns 412.
+(RFC 9110 section 13.1.1). The bare wildcard `*` matches any existing
+card. A quoted `"*"` is an ordinary tag. Tag lists require quoted tags,
+and weak tags never match. Multiple field lines are combined into one
+list. A field line with bytes outside visible ASCII fails the entire
+precondition. A failed comparison returns 412.
 PUT with `If-Match` also returns 412 if the card is absent. DELETE
 returns 204 on success or 404 for a missing card.
 

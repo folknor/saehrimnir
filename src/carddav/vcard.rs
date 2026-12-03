@@ -18,7 +18,8 @@
 //!   several are adjacent `itemN.ORG` / `itemN.TITLE` pairs.
 //! - `ADR` is `;;street;locality;region;postal;country`; post-office box
 //!   and extended components have no model slot and are refused.
-//! - `PHOTO` is `ENCODING=b;TYPE=<SUBTYPE>` inline, or `VALUE=uri`.
+//! - `PHOTO` uses `ENCODING=b;TYPE=<SUBTYPE>` for supported image subtypes,
+//!   or `VALUE=uri` (including data URIs for other inline media types).
 //! - What the model has no slot for (`BDAY`, `URL`, `X-...`, a
 //!   structured `N` the display name cannot restate) is kept on the
 //!   contact as CardDAV-only residue and re-emitted after the modelled
@@ -202,21 +203,21 @@ fn adr_line(a: &ContactAddress) -> String {
 }
 
 fn photo_line(photo: &ContactPhoto) -> String {
-    match photo {
-        ContactPhoto::Inline { data, media_type } => {
-            let subtype = media_type
-                .rsplit_once('/')
-                .map_or(media_type.as_str(), |(_, s)| s)
-                .to_ascii_uppercase();
-            format!(
-                "PHOTO;ENCODING=b;TYPE={}:{}",
-                escape_param(&subtype),
-                crate::b64::encode(data)
-            )
-        }
-        // A URI value is not TEXT: no escaping.
-        ContactPhoto::Uri(uri) => format!("PHOTO;VALUE=uri:{uri}"),
+    if let ContactPhoto::Inline { data, media_type } = photo
+        && let Some(subtype) = media_type.strip_prefix("image/")
+        && !subtype.is_empty()
+        && subtype
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    {
+        return format!(
+            "PHOTO;ENCODING=b;TYPE={}:{}",
+            subtype.to_ascii_uppercase(),
+            crate::b64::encode(data)
+        );
     }
+    // A URI value is not TEXT: no escaping.
+    format!("PHOTO;VALUE=uri:{}", photo.uri())
 }
 
 /// Append one content line, folded at 75 octets (RFC 2425 5.8.1) on a
