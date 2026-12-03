@@ -1,0 +1,74 @@
+name = "calendar-occurrences"
+
+# Occurrence expansion across every calendar listener: Google
+# `singleEvents=true`, Graph `calendarView`, JMAP `CalendarEvent/query`
+# and the CalDAV `time-range` REPORT all read these series through the
+# one expander in `src/recurrence.rs`. Drives tests/calendar_occurrences.rs.
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "mbx-inbox"
+name = "Inbox"
+role = "inbox"
+sort_order = 0
+
+[[calendar]]
+id = "cal-1"
+name = "Work"
+is_default = true
+
+# The acceptance case: an Oslo weekly series that starts before the
+# 2026-03-29 spring transition. Each occurrence runs 23:00 to 07:00
+# local (8 exact hours), so the third one (Saturday 28 March) crosses the
+# transition and ends 08:00 CEST; the fourth and last (4 April, 23:00
+# CEST = 21:00Z) is excluded. `start` / `end` are the Oslo wall clock;
+# the exclusion is an instant.
+[[event]]
+id = "ev-night"
+calendar_id = "cal-1"
+subject = "Night shift"
+start = "2026-03-14T23:00:00Z"
+end = "2026-03-15T07:00:00Z"
+time_zone = "Europe/Oslo"
+attendees = []
+recurrence_rule = "FREQ=WEEKLY;COUNT=4"
+recurrence_exdates = ["2026-04-04T21:00:00Z"]
+
+# An endless daily all-day series (date labels).
+[[event]]
+id = "ev-daily"
+calendar_id = "cal-1"
+subject = "Daily note"
+start = "2026-03-01T00:00:00Z"
+end = "2026-03-02T00:00:00Z"
+is_all_day = true
+attendees = []
+recurrence_rule = "FREQ=DAILY"
+
+# A lone all-day event in its own calendar: the CalDAV REPORT reads its
+# date in the request's C:timezone.
+[[calendar]]
+id = "cal-2"
+name = "Days"
+
+[[event]]
+id = "ev-allday"
+calendar_id = "cal-2"
+subject = "Holiday"
+start = "2026-05-10T00:00:00Z"
+end = "2026-05-11T00:00:00Z"
+is_all_day = true
+attendees = []
+
+# A one-off event between the shifts.
+[[event]]
+id = "ev-single"
+calendar_id = "cal-1"
+subject = "One-off"
+start = "2026-03-18T12:00:00Z"
+end = "2026-03-18T13:00:00Z"
+attendees = []

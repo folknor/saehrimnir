@@ -530,14 +530,16 @@ there.
   and `date` for all-day; mutations write through
   `Fixture::mutate` and record `event_*` transitions parallel
   to Graph / CalDAV / JMAP).
-- `src/recurrence.rs` - RFC 5545 RRULE parser shared by the
-  Graph and JMAP calendar serializers. Covers FREQ, INTERVAL,
-  COUNT, UNTIL, BYDAY (with optional ordinal), BYMONTHDAY,
-  BYMONTH; unknown keys are dropped quietly so unsupported
-  rules round-trip raw through CalDAV / gcal without breaking
-  the structured projections. Exposes `Frequency` and
-  `Weekday` helpers that pre-compute the Graph
-  (`"monday"`, ...) and JSCalendar (`"mo"`, ...) strings.
+- `src/recurrence.rs` - RFC 5545 RRULE parser (the whole DAILY ..
+  YEARLY vocabulary; anything else is listed in
+  `ParsedRule::unmodelled` and refused by every write), the write
+  checks (`check_written_rule`, `check_series`), and in
+  `src/recurrence/expand.rs` the one occurrence expander every
+  calendar range read uses: Google `singleEvents`, Graph
+  `calendarView`, the JMAP `CalendarEvent/query` and CalDAV
+  `time-range` matches. Its module docs hold the rules (gap / fold
+  resolution, COUNT, EXDATE, instance ids
+  `{master}_{YYYYMMDDTHHMMSSZ}` as a reserved namespace).
 - `src/people/` - Google People API mock (sibling listener to
   Gmail; real People API lives on a separate host). `mod.rs`
   (router, AppState, bearer middleware, `serve` entry,
@@ -647,6 +649,14 @@ there.
   binary, polls for the readiness sentinel, hits a real network
   endpoint, sends SIGTERM, asserts a clean exit. Closes the
   coverage gap that `scripts/smoke.sh` covers manually.
+- `tests/calendar_occurrences.rs` - occurrence expansion on every
+  calendar listener against `fixtures/calendar-occurrences.toml` (an
+  Oslo weekly series across DST with an excluded last occurrence, an
+  endless all-day daily, a one-off): Google instances and instance-id
+  GET / DELETE / PATCH refusal, Graph `calendarView` occurrences and
+  calendar-scoped routes, JMAP query by occurrence, CalDAV time-range
+  over raw RECURRENCE-ID overrides and in the REPORT's zone, uncapped
+  bounded windows, reserved ids and unexpandable rules refused.
 - `tests/gcal.rs` - Google Calendar integration tests via
   `tower::ServiceExt::oneshot`. Covers calendarList, events
   listing with paging + syncToken + 410 recovery, create /
@@ -1666,16 +1676,20 @@ write symmetric):
   RRULE via the inverse translator; `recurrence: null` on PATCH
   clears the rule.
 - JMAP JSCalendar: emit / parse a `recurrenceRules` array of
-  `RecurrenceRule` objects (frequency, interval, byDay,
-  byMonthDay, byMonth, count, until). `CalendarEvent/set` create
+  `RecurrenceRule` objects (every RFC 5545 part the model holds;
+  an unmodelled property is refused). `CalendarEvent/set` create
   + update accept the structured form; `recurrenceRules: null`
-  on update clears.
+  on update clears. Exclusions ride `recurrenceOverrides`
+  (`{"excluded": true}` only).
 `src/recurrence.rs` houses the shared `ParsedRule` plus
-`format_rrule` (the write-side inverse). Graph models exceptions
-as separate exception-event resources (not EXDATE arrays) and
-JSCalendar via `recurrenceOverrides`; v0 ignores both on write
-- the static `[[event]]` shape remains the way to author
-fixture-side EXDATEs.
+`format_rrule` (the write-side inverse) and the occurrence
+expander every range read uses (Google `singleEvents=true`
+instances, Graph `calendarView` occurrences, the JMAP and CalDAV
+range matches). Google and Graph address an occurrence by the
+instance id `{master}_{YYYYMMDDTHHMMSSZ}`: GET serves it, DELETE
+adds an exclusion to the master, a single-occurrence PATCH is 400
+(no exception events are modelled). Graph projects a stored rule
+only when a pattern says the same series.
 
 CalDAV: complete for v0's calendar-sync path. Discovery
 (`PROPFIND /` -> principal -> calendar-home-set -> calendar

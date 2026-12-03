@@ -1,0 +1,570 @@
+#![allow(clippy::unwrap_used)]
+
+//! Occurrence expansion on every calendar listener, against
+//! `fixtures/calendar-occurrences.toml` (an Oslo weekly series across
+//! the 2026 spring transition with an excluded last occurrence, an
+//! endless all-day daily series, a one-off) and, for the raw CalDAV
+//! override path, `fixtures/calendar-pull-small.toml`'s `ev-series`.
+
+use std::path::Path;
+
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use saehrimnir::{caldav, fixture, gcal, graph, routes, shared, smtp};
+
+const FIXTURE: &str = "fixtures/calendar-occurrences.toml";
+
+/// gcal, Graph and JMAP routers over one fixture handle.
+fn routers() -> (axum::Router, axum::Router, axum::Router) {
+    let fix = fixture::load(Path::new(FIXTURE)).unwrap();
+    let handles = shared::SharedHandles::for_test(shared::handle(fix));
+    (
+        gcal::router(gcal::AppState {
+            shared: handles.clone(),
+        }),
+        graph::router(graph::AppState {
+            shared: handles.clone(),
+        }),
+        routes::router(routes::AppState {
+            shared: handles,
+            submission_log: smtp::SubmissionLog::default(),
+            base_url: "http://localhost".into(),
+        }),
+    )
+}
+
+async fn http(
+    r: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    let body = body.map_or_else(Body::empty, |v| Body::from(serde_json::to_vec(&v).unwrap()));
+    let resp = r.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, v)
+}
+
+fn ids(v: &Value, key: &str) -> Vec<String> {
+    v[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+const GCAL_RANGE: &str = "/calendar/v3/calendars/cal-1/events?singleEvents=true&orderBy=startTime\
+&timeMin=2026-03-10T00:00:00Z&timeMax=2026-04-10T00:00:00Z";
+
+#[tokio::test]
+async fn google_single_events_lists_instances_keeping_the_wall_clock() {
+    let (g, _, _) = routers();
+    let (status, v) = http(&g, "GET", &format!("{GCAL_RANGE}&showDeleted=true"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let night: Vec<&Value> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["recurringEventId"] == "ev-night")
+        .collect();
+    let got: Vec<(&str, &str, &str)> = night
+        .iter()
+        .map(|e| {
+            (
+                e["id"].as_str().unwrap(),
+                e["start"]["dateTime"].as_str().unwrap_or(""),
+                e["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (
+                "ev-night_20260314T220000Z",
+                "2026-03-14T22:00:00Z",
+                "confirmed"
+            ),
+            (
+                "ev-night_20260321T220000Z",
+                "2026-03-21T22:00:00Z",
+                "confirmed"
+            ),
+            (
+                "ev-night_20260328T220000Z",
+                "2026-03-28T22:00:00Z",
+                "confirmed"
+            ),
+            // The excluded last one: a cancelled stub with only its
+            // original start (23:00 CEST = 21:00Z).
+            ("ev-night_20260404T210000Z", "", "cancelled"),
+        ]
+    );
+    // The DST-crossing occurrence ends after the exact 8-hour span.
+    assert_eq!(night[2]["end"]["dateTime"], "2026-03-29T06:00:00Z");
+    assert_eq!(
+        night[2]["originalStartTime"]["dateTime"],
+        "2026-03-28T22:00:00Z"
+    );
+    assert_eq!(night[2]["originalStartTime"]["timeZone"], "Europe/Oslo");
+    assert!(night[2].get("recurrence").is_none());
+    assert_eq!(
+        night[3]["originalStartTime"]["dateTime"],
+        "2026-04-04T21:00:00Z"
+    );
+    // The endless all-day series: one date-labelled instance per day.
+    let daily = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["recurringEventId"] == "ev-daily")
+        .count();
+    assert_eq!(daily, 31);
+    assert!(v.get("nextSyncToken").is_none());
+
+    // Without showDeleted the cancelled instance is absent.
+    let (_, v) = http(&g, "GET", GCAL_RANGE, None).await;
+    let got = ids(&v, "items");
+    assert!(!got.iter().any(|i| i == "ev-night_20260404T210000Z"));
+    assert!(got.iter().any(|i| i == "ev-single"));
+
+    // Without singleEvents the master is listed once.
+    let (_, v) = http(
+        &g,
+        "GET",
+        "/calendar/v3/calendars/cal-1/events?timeMin=2026-03-29T00:00:00Z&timeMax=2026-03-30T00:00:00Z",
+        None,
+    )
+    .await;
+    assert_eq!(ids(&v, "items"), vec!["ev-daily", "ev-night"]);
+
+    // An expanded incremental sync is refused.
+    let (status, _) = http(
+        &g,
+        "GET",
+        "/calendar/v3/calendars/cal-1/events?singleEvents=true&syncToken=x",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn google_instance_ids_read_delete_and_refuse_patch() {
+    let (g, _, _) = routers();
+    let base = "/calendar/v3/calendars/cal-1/events";
+    let (status, v) = http(
+        &g,
+        "GET",
+        &format!("{base}/ev-night_20260321T220000Z"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["recurringEventId"], "ev-night");
+    assert_eq!(v["start"]["dateTime"], "2026-03-21T22:00:00Z");
+    // A stamp the series does not generate is no instance.
+    let (status, _) = http(
+        &g,
+        "GET",
+        &format!("{base}/ev-night_20260322T220000Z"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // A single-instance PATCH has no slot to land in.
+    let (status, _) = http(
+        &g,
+        "PATCH",
+        &format!("{base}/ev-night_20260321T220000Z"),
+        Some(json!({"summary": "moved"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // DELETE cancels it: the master gains the exclusion.
+    let (status, _) = http(
+        &g,
+        "DELETE",
+        &format!("{base}/ev-night_20260321T220000Z"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, v) = http(
+        &g,
+        "GET",
+        &format!("{base}/ev-night_20260321T220000Z"),
+        None,
+    )
+    .await;
+    assert_eq!(v["status"], "cancelled");
+    let (status, _) = http(
+        &g,
+        "DELETE",
+        &format!("{base}/ev-night_20260321T220000Z"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE);
+    let (_, master) = http(&g, "GET", &format!("{base}/ev-night"), None).await;
+    assert!(
+        master["recurrence"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("EXDATE:20260321T220000Z"))
+    );
+}
+
+#[tokio::test]
+async fn graph_calendar_view_serves_occurrences() {
+    let (_, gr, _) = routers();
+    let uri = "/v1.0/me/calendars/cal-1/calendarView?startDateTime=2026-03-28T00:00:00Z\
+&endDateTime=2026-04-06T00:00:00Z&$top=4";
+    let (status, v) = http(&gr, "GET", uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let page = v["value"].as_array().unwrap();
+    assert_eq!(page.len(), 4);
+    let night = page
+        .iter()
+        .find(|e| e["seriesMasterId"] == "ev-night")
+        .unwrap();
+    assert_eq!(night["id"], "ev-night_20260328T220000Z");
+    assert_eq!(night["type"], "occurrence");
+    assert_eq!(night["originalStart"], "2026-03-28T22:00:00Z");
+    assert_eq!(night["end"]["dateTime"], "2026-03-29T06:00:00Z");
+    assert!(night.get("recurrence").is_none());
+    // The continuation replays the window.
+    let next = v["@odata.nextLink"].as_str().unwrap();
+    assert!(
+        next.contains("startDateTime=2026-03-28T00:00:00Z"),
+        "{next}"
+    );
+    assert!(next.contains("endDateTime=2026-04-06T00:00:00Z"), "{next}");
+    assert!(next.contains("$skiptoken=s.4"), "{next}");
+    // The excluded occurrence is absent across the whole window.
+    let all = "/v1.0/me/calendars/cal-1/calendarView?startDateTime=2026-03-28T00:00:00Z\
+&endDateTime=2026-04-06T00:00:00Z&$top=100";
+    let (_, v) = http(&gr, "GET", all, None).await;
+    let got = ids(&v, "value");
+    assert!(!got.iter().any(|i| i == "ev-night_20260404T210000Z"));
+    assert!(!got.iter().any(|i| i == "ev-night"));
+    // Occurrence reads and writes route through the instance id.
+    let (status, v) = http(
+        &gr,
+        "GET",
+        "/v1.0/me/events/ev-night_20260328T220000Z",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["type"], "occurrence");
+    let (status, _) = http(
+        &gr,
+        "PATCH",
+        "/v1.0/me/calendars/cal-1/events/ev-night_20260328T220000Z",
+        Some(json!({"subject": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = http(
+        &gr,
+        "DELETE",
+        "/v1.0/me/calendars/cal-1/events/ev-night_20260328T220000Z",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = http(
+        &gr,
+        "GET",
+        "/v1.0/me/events/ev-night_20260328T220000Z",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, master) = http(&gr, "GET", "/v1.0/me/events/ev-night", None).await;
+    assert_eq!(master["type"], "seriesMaster");
+}
+
+#[tokio::test]
+async fn jmap_query_matches_by_occurrence() {
+    let (_, _, j) = routers();
+    let query = |after: &str, before: &str| {
+        json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:calendars"],
+            "methodCalls": [["CalendarEvent/query", {
+                "accountId": "account-1",
+                "filter": {"operator": "AND", "conditions": [
+                    {"inCalendar": "cal-1"}, {"after": after}, {"before": before}
+                ]},
+            }, "c0"]],
+        })
+    };
+    let ids_of = |v: &Value| -> Vec<String> {
+        v["methodResponses"][0][1]["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i.as_str().unwrap().to_string())
+            .collect()
+    };
+    // 05:30Z on 29 March is inside the DST-crossing night only by its
+    // exact span (it ends 06:00Z). The daily all-day series matches
+    // every day; results sort by stored start.
+    let (_, v) = http(
+        &j,
+        "POST",
+        "/jmap/api",
+        Some(query("2026-03-29T05:30:00", "2026-03-29T05:40:00")),
+    )
+    .await;
+    assert_eq!(ids_of(&v), vec!["ev-daily", "ev-night"]);
+    // The excluded night of 4 April does not match.
+    let (_, v) = http(
+        &j,
+        "POST",
+        "/jmap/api",
+        Some(query("2026-04-04T22:00:00", "2026-04-04T23:00:00")),
+    )
+    .await;
+    assert_eq!(ids_of(&v), vec!["ev-daily"]);
+    // A window after COUNT ran out matches nothing but the daily series.
+    let (_, v) = http(
+        &j,
+        "POST",
+        "/jmap/api",
+        Some(query("2026-05-02T00:00:00", "2026-05-03T00:00:00")),
+    )
+    .await;
+    assert_eq!(ids_of(&v), vec!["ev-daily"]);
+}
+
+async fn caldav_report(fixture_path: &str, uri: &str, body: &str) -> (StatusCode, String) {
+    let fix = fixture::load(Path::new(fixture_path)).unwrap();
+    let app = caldav::router(caldav::AppState::for_test(shared::handle(fix)));
+    let req = Request::builder()
+        .method(Method::from_bytes(b"REPORT").unwrap())
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:0")
+        .header("Depth", "1")
+        .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+fn time_range_query(start: &str, end: &str, prop: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:prop><D:getetag/></D:prop>
+  <C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT">
+    <C:time-range start="{start}" end="{end}"/>{prop}
+  </C:comp-filter></C:comp-filter></C:filter>
+</C:calendar-query>"#
+    )
+}
+
+/// The raw `ev-series` body moves its 8 June occurrence from 09:00 to
+/// 10:00 (an override) and cancels 15 June: the moved time matches, the
+/// vacated one does not, later Mondays do, and a prop-filter must hold
+/// on the same VEVENT the time-range matched.
+#[tokio::test]
+async fn caldav_time_range_reads_raw_overrides() {
+    let uri = "/calendars/account-1/cal-work/";
+    let fx = "fixtures/calendar-pull-small.toml";
+    let hit = |s: &str| s.contains("ev-series");
+    let (status, s) = caldav_report(
+        fx,
+        uri,
+        &time_range_query("20260608T101500Z", "20260608T102000Z", ""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(hit(&s), "moved override time matches");
+    let (_, s) = caldav_report(
+        fx,
+        uri,
+        &time_range_query("20260608T091000Z", "20260608T092000Z", ""),
+    )
+    .await;
+    assert!(!hit(&s), "the vacated master slot does not match");
+    let (_, s) = caldav_report(
+        fx,
+        uri,
+        &time_range_query("20260706T091000Z", "20260706T092000Z", ""),
+    )
+    .await;
+    assert!(hit(&s), "a later Monday of the endless master matches");
+    let moved_summary =
+        r#"<C:prop-filter name="SUMMARY"><C:text-match>moved</C:text-match></C:prop-filter>"#;
+    let (_, s) = caldav_report(
+        fx,
+        uri,
+        &time_range_query("20260706T091000Z", "20260706T092000Z", moved_summary),
+    )
+    .await;
+    assert!(
+        !hit(&s),
+        "the override's SUMMARY does not lend itself to the master's instance"
+    );
+    let (_, s) = caldav_report(
+        fx,
+        uri,
+        &time_range_query("20260608T101500Z", "20260608T102000Z", moved_summary),
+    )
+    .await;
+    assert!(hit(&s));
+    // An empty window is malformed.
+    let (status, _) = caldav_report(
+        fx,
+        uri,
+        &time_range_query("20260608T101500Z", "20260608T101500Z", ""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn caldav_time_range_expands_structured_series() {
+    let uri = "/calendars/account-1/cal-1/";
+    let (_, s) = caldav_report(
+        FIXTURE,
+        uri,
+        &time_range_query("20260329T053000Z", "20260329T054000Z", ""),
+    )
+    .await;
+    assert!(s.contains("ev-night"));
+    let (_, s) = caldav_report(
+        FIXTURE,
+        uri,
+        &time_range_query("20260404T220000Z", "20260404T230000Z", ""),
+    )
+    .await;
+    assert!(!s.contains("ev-night"));
+}
+
+/// A DATE event is read in the REPORT's `C:timezone`: 10 May starts at
+/// 22:00Z on the 9th in Oslo, and at midnight UTC by default.
+#[tokio::test]
+async fn caldav_dates_read_in_the_report_zone() {
+    let uri = "/calendars/account-1/cal-2/";
+    let range = time_range_query("20260509T223000Z", "20260509T224500Z", "");
+    let (_, s) = caldav_report(FIXTURE, uri, &range).await;
+    assert!(
+        !s.contains("ev-allday"),
+        "UTC frame: the 10th has not begun"
+    );
+    let oslo = range.replace(
+        "<C:filter>",
+        "<C:timezone>BEGIN:VCALENDAR\nBEGIN:VTIMEZONE\nTZID:Europe/Oslo\nEND:VTIMEZONE\nEND:VCALENDAR\n</C:timezone><C:filter>",
+    );
+    let (status, s) = caldav_report(FIXTURE, uri, &oslo).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{s}");
+    assert!(s.contains("ev-allday"), "Oslo frame: the 10th has begun");
+}
+
+#[tokio::test]
+async fn graph_occurrence_routes_respect_the_calendar_segment() {
+    let fix = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+    let gr = graph::router(graph::AppState::for_test(shared::handle(fix)));
+    // ev-001 lives in cal-work, not cal-personal.
+    let (status, _) = http(
+        &gr,
+        "DELETE",
+        "/v1.0/me/calendars/cal-personal/events/ev-001",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = http(
+        &gr,
+        "GET",
+        "/v1.0/me/calendars/cal-work/events/ev-001",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// A bounded window is served whole however many instances it holds.
+#[tokio::test]
+async fn bounded_windows_are_not_capped() {
+    let (g, gr, _) = routers();
+    let (status, v) = http(
+        &g,
+        "GET",
+        "/calendar/v3/calendars/cal-1/events?singleEvents=true&maxResults=2500\
+&timeMin=2026-03-01T00:00:00Z&timeMax=2029-03-01T00:00:00Z",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let daily = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["recurringEventId"] == "ev-daily")
+        .count();
+    assert_eq!(daily, 1096);
+    let (_, v) = http(
+        &gr,
+        "GET",
+        "/v1.0/me/calendars/cal-1/calendarView?startDateTime=2026-03-01T00:00:00Z\
+&endDateTime=2029-03-01T00:00:00Z&$top=10&$skiptoken=s.1095",
+        None,
+    )
+    .await;
+    assert_eq!(v["value"].as_array().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn writes_refuse_reserved_ids_and_unexpandable_rules() {
+    let (g, _, _) = routers();
+    let (status, _) = http(
+        &g,
+        "POST",
+        "/calendar/v3/calendars/cal-1/events",
+        Some(json!({
+            "summary": "hourly",
+            "start": {"dateTime": "2026-03-01T09:00:00Z"},
+            "end": {"dateTime": "2026-03-01T10:00:00Z"},
+            "recurrence": ["RRULE:FREQ=HOURLY"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let fix = fixture::load(Path::new(FIXTURE)).unwrap();
+    let app = caldav::router(caldav::AppState::for_test(shared::handle(fix)));
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nDTSTART:20260301T090000Z\r\n\
+DTEND:20260301T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/calendars/account-1/cal-1/ev-night_20260301T090000Z.ics")
+        .header(header::HOST, "127.0.0.1:0")
+        .header(header::CONTENT_TYPE, "text/calendar")
+        .body(Body::from(ics))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}

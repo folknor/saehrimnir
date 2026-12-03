@@ -41,6 +41,10 @@ use crate::fixture::{
     Address, Calendar, Event, EventAttendee, Fixture, MutationDiff, ParticipationStatus,
 };
 
+/// How many occurrences one series contributes to a `calendarView`
+/// whose window is open on the right (a bounded one is never capped).
+const MAX_OCCURRENCES_PER_SERIES: usize = 1000;
+
 const EVENTS_DEFAULT_TOP: u32 = 50;
 const EVENTS_MAX_TOP: u32 = 256;
 
@@ -174,7 +178,16 @@ async fn rsvp_me(
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    rsvp_impl(state, &account_id, &event, &action, true, connection_id).await
+    rsvp_impl(
+        state,
+        &account_id,
+        None,
+        &event,
+        &action,
+        true,
+        connection_id,
+    )
+    .await
 }
 
 async fn rsvp_user(
@@ -186,34 +199,59 @@ async fn rsvp_user(
         Ok(id) => id,
         Err(r) => return r,
     };
-    rsvp_impl(state, &account_id, &event, &action, false, connection_id).await
+    rsvp_impl(
+        state,
+        &account_id,
+        None,
+        &event,
+        &action,
+        false,
+        connection_id,
+    )
+    .await
 }
 
 /// Calendar-scoped RSVP wrapper. bifrost's Graph client addresses
 /// event actions at the calendar-scoped URL
 /// (`/calendars/{cal}/events/{id}/{action}`), not the mailbox-scoped
-/// one. The `{calendar}` segment is validated against the event's
-/// membership only implicitly (the inner handler resolves the event
-/// by id within the account); it is otherwise informational.
+/// one. The event must live in that calendar (`resolve_target`).
 async fn rsvp_cal_me(
     State(state): State<AppState>,
-    Path((_calendar, event, action)): Path<(String, String, String)>,
+    Path((calendar, event, action)): Path<(String, String, String)>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    rsvp_impl(state, &account_id, &event, &action, true, connection_id).await
+    rsvp_impl(
+        state,
+        &account_id,
+        Some(&calendar),
+        &event,
+        &action,
+        true,
+        connection_id,
+    )
+    .await
 }
 
 async fn rsvp_cal_user(
     State(state): State<AppState>,
-    Path((user, _calendar, event, action)): Path<(String, String, String, String)>,
+    Path((user, calendar, event, action)): Path<(String, String, String, String)>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
         Ok(id) => id,
         Err(r) => return r,
     };
-    rsvp_impl(state, &account_id, &event, &action, false, connection_id).await
+    rsvp_impl(
+        state,
+        &account_id,
+        Some(&calendar),
+        &event,
+        &action,
+        false,
+        connection_id,
+    )
+    .await
 }
 
 /// `POST /v1.0/me/events/{id}/{accept|decline|tentativelyAccept}` (and
@@ -228,6 +266,7 @@ async fn rsvp_cal_user(
 async fn rsvp_impl(
     state: AppState,
     account_id: &str,
+    calendar: Option<&str>,
     event: &str,
     action: &str,
     me_path: bool,
@@ -271,16 +310,12 @@ async fn rsvp_impl(
         .unwrap_or_default();
 
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-    let Some(idx) = fix
-        .events
-        .iter()
-        .position(|e| e.account_id == account_id && e.id == event)
-    else {
-        return error(
-            StatusCode::NOT_FOUND,
-            "ResourceNotFound",
-            &format!("event {event:?} not declared in fixture"),
-        );
+    let idx = match resolve_target(&fix, account_id, calendar, event) {
+        Ok(Target::Stored(i)) => i,
+        // Answering one occurrence makes an exception event on Graph,
+        // which the model does not keep.
+        Ok(Target::Instance { .. }) => return occurrence_write_refused(),
+        Err(resp) => return resp,
     };
     // Set the authenticated user's own attendee status. Real Graph
     // applies the action to the caller's attendee record; the mock
@@ -311,7 +346,7 @@ async fn rsvp_impl(
 
 async fn get_event_me(State(state): State<AppState>, Path(event): Path<String>) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    get_event_impl(state, &account_id, &event).await
+    get_event_impl(state, &account_id, None, &event).await
 }
 
 async fn create_event_me(
@@ -331,7 +366,7 @@ async fn patch_event_me(
     body: AxumBody,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    patch_event_impl(state, &account_id, &event, body, true, connection_id).await
+    patch_event_impl(state, &account_id, None, &event, body, true, connection_id).await
 }
 
 async fn delete_event_me(
@@ -340,42 +375,59 @@ async fn delete_event_me(
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    delete_event_impl(state, &account_id, &event, true, connection_id).await
+    delete_event_impl(state, &account_id, None, &event, true, connection_id).await
 }
 
 // ── Calendar-scoped /me/ wrappers ───────────────────────────────────
 //
-// The `{calendar}` path segment is accepted (bifrost addresses events
-// this way) but not otherwise used: the inner handlers resolve the
-// event by id within the account. The calendar-scoped GET serves the
-// same body the mailbox-scoped GET does, which is what the
-// update/delete pre-read (etag) expects.
+// bifrost addresses events this way. The `{calendar}` segment scopes
+// the lookup (`resolve_target`): an event, or an occurrence, of another
+// calendar is 404 here. The calendar-scoped GET serves the same body
+// the mailbox-scoped GET does, which is what the update/delete
+// pre-read (etag) expects.
 
 async fn get_event_cal_me(
     State(state): State<AppState>,
-    Path((_calendar, event)): Path<(String, String)>,
+    Path((calendar, event)): Path<(String, String)>,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    get_event_impl(state, &account_id, &event).await
+    get_event_impl(state, &account_id, Some(&calendar), &event).await
 }
 
 async fn patch_event_cal_me(
     State(state): State<AppState>,
-    Path((_calendar, event)): Path<(String, String)>,
+    Path((calendar, event)): Path<(String, String)>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     body: AxumBody,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    patch_event_impl(state, &account_id, &event, body, true, connection_id).await
+    patch_event_impl(
+        state,
+        &account_id,
+        Some(&calendar),
+        &event,
+        body,
+        true,
+        connection_id,
+    )
+    .await
 }
 
 async fn delete_event_cal_me(
     State(state): State<AppState>,
-    Path((_calendar, event)): Path<(String, String)>,
+    Path((calendar, event)): Path<(String, String)>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    delete_event_impl(state, &account_id, &event, true, connection_id).await
+    delete_event_impl(
+        state,
+        &account_id,
+        Some(&calendar),
+        &event,
+        true,
+        connection_id,
+    )
+    .await
 }
 
 // ── /users/{user}/ wrappers ─────────────────────────────────────────
@@ -449,7 +501,7 @@ async fn get_event_user(
         Ok(id) => id,
         Err(r) => return r,
     };
-    get_event_impl(state, &account_id, &event).await
+    get_event_impl(state, &account_id, None, &event).await
 }
 
 async fn create_event_user(
@@ -475,7 +527,7 @@ async fn patch_event_user(
         Ok(id) => id,
         Err(r) => return r,
     };
-    patch_event_impl(state, &account_id, &event, body, false, connection_id).await
+    patch_event_impl(state, &account_id, None, &event, body, false, connection_id).await
 }
 
 async fn delete_event_user(
@@ -487,25 +539,25 @@ async fn delete_event_user(
         Ok(id) => id,
         Err(r) => return r,
     };
-    delete_event_impl(state, &account_id, &event, false, connection_id).await
+    delete_event_impl(state, &account_id, None, &event, false, connection_id).await
 }
 
 // ── Calendar-scoped /users/{user}/ wrappers ─────────────────────────
 
 async fn get_event_cal_user(
     State(state): State<AppState>,
-    Path((user, _calendar, event)): Path<(String, String, String)>,
+    Path((user, calendar, event)): Path<(String, String, String)>,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
         Ok(id) => id,
         Err(r) => return r,
     };
-    get_event_impl(state, &account_id, &event).await
+    get_event_impl(state, &account_id, Some(&calendar), &event).await
 }
 
 async fn patch_event_cal_user(
     State(state): State<AppState>,
-    Path((user, _calendar, event)): Path<(String, String, String)>,
+    Path((user, calendar, event)): Path<(String, String, String)>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     body: AxumBody,
 ) -> Response {
@@ -513,19 +565,36 @@ async fn patch_event_cal_user(
         Ok(id) => id,
         Err(r) => return r,
     };
-    patch_event_impl(state, &account_id, &event, body, false, connection_id).await
+    patch_event_impl(
+        state,
+        &account_id,
+        Some(&calendar),
+        &event,
+        body,
+        false,
+        connection_id,
+    )
+    .await
 }
 
 async fn delete_event_cal_user(
     State(state): State<AppState>,
-    Path((user, _calendar, event)): Path<(String, String, String)>,
+    Path((user, calendar, event)): Path<(String, String, String)>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
         Ok(id) => id,
         Err(r) => return r,
     };
-    delete_event_impl(state, &account_id, &event, false, connection_id).await
+    delete_event_impl(
+        state,
+        &account_id,
+        Some(&calendar),
+        &event,
+        false,
+        connection_id,
+    )
+    .await
 }
 
 // ── Inner handlers ──────────────────────────────────────────────────
@@ -583,13 +652,16 @@ async fn list_events_impl(
         return o;
     }
     let fixture = state.fixture();
-    if resolve_calendar(&fixture, calendar, account_id).is_none() {
+    // The `default` alias resolves to the calendar it names before the
+    // events are filtered by it.
+    let Some(calendar_id) = resolve_calendar(&fixture, calendar, account_id).map(|c| c.id.clone())
+    else {
         return error(
             StatusCode::NOT_FOUND,
             "ResourceNotFound",
             &format!("calendar {calendar:?} not declared in fixture"),
         );
-    }
+    };
     let q = odata::OdataQuery::parse(raw_query.as_deref());
     let top = q.top.unwrap_or(EVENTS_DEFAULT_TOP).clamp(1, EVENTS_MAX_TOP);
     let skip = parse_skiptoken(q.skiptoken.as_deref())
@@ -598,7 +670,7 @@ async fn list_events_impl(
 
     let page: Vec<Value> = fixture
         .events_for(account_id)
-        .filter(|e| e.calendar_id == calendar)
+        .filter(|e| e.calendar_id == calendar_id)
         .skip(skip as usize)
         .take(top as usize)
         .map(|e| serialize_event(&fixture, e))
@@ -606,7 +678,7 @@ async fn list_events_impl(
     let next_skip = (skip as usize) + page.len();
     let has_more = fixture
         .events_for(account_id)
-        .filter(|e| e.calendar_id == calendar)
+        .filter(|e| e.calendar_id == calendar_id)
         .nth(next_skip)
         .is_some();
     let next_link = if has_more {
@@ -638,11 +710,11 @@ async fn list_events_impl(
 
 /// `GET /v1.0/me/calendars/{id}/calendarView` with `startDateTime` /
 /// `endDateTime` - the non-delta time-range read bifrost drives via
-/// `events_in_range`. Mirrors `list_events_impl` but filters the
-/// calendar's events to those overlapping `[startDateTime,
-/// endDateTime)`. The two bounds are non-`$` query params; an absent
-/// bound is open on that side. bifrost re-checks the range
-/// client-side, so the overlap test stays coarse.
+/// `events_in_range`. Serves every single
+/// event and every live OCCURRENCE of every series that ends after
+/// `startDateTime` and starts before `endDateTime`, start-ordered and
+/// offset-paged; series masters themselves are not listed, as on Graph
+/// (`serialize_occurrence` for the occurrence shape).
 async fn calendar_view_impl(
     state: AppState,
     account_id: &str,
@@ -657,17 +729,20 @@ async fn calendar_view_impl(
         return o;
     }
     let fixture = state.fixture();
-    if resolve_calendar(&fixture, calendar, account_id).is_none() {
+    let Some(calendar_id) = resolve_calendar(&fixture, calendar, account_id).map(|c| c.id.clone())
+    else {
         return error(
             StatusCode::NOT_FOUND,
             "ResourceNotFound",
             &format!("calendar {calendar:?} not declared in fixture"),
         );
-    }
+    };
     let q = odata::OdataQuery::parse(raw_query.as_deref());
-    // An absent bound is open; a present but malformed one is a 400, as
-    // real Graph answers, rather than an open bound that would hide
-    // the client's bad timestamp behind a wider result.
+    // A malformed bound or an empty window is a 400, as real Graph
+    // answers, rather than an open or widened result that would hide the
+    // client's bad request. An ABSENT bound is open here, where real
+    // Graph requires both (bifrost always sends both); each series then
+    // yields at most `MAX_OCCURRENCES_PER_SERIES` occurrences.
     let mut bounds = [None, None];
     for (slot, name) in bounds.iter_mut().zip(["startDateTime", "endDateTime"]) {
         if let Some(s) = odata::query_param(raw_query.as_deref(), name) {
@@ -682,21 +757,67 @@ async fn calendar_view_impl(
         }
     }
     let [start, end] = bounds;
+    if let (Some(s), Some(e)) = (start, end)
+        && e <= s
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "ErrorInvalidParameter",
+            "endDateTime must be later than startDateTime",
+        );
+    }
     let top = q.top.unwrap_or(EVENTS_DEFAULT_TOP).clamp(1, EVENTS_MAX_TOP);
     let skip = parse_skiptoken(q.skiptoken.as_deref())
         .or(q.skip)
         .unwrap_or(0);
 
-    let matching: Vec<&Event> = fixture
+    // Single events, and every occurrence of every series, overlapping
+    // the window; series masters themselves never appear (as on Graph).
+    // Deleted (excluded) occurrences are absent.
+    let mut matching: Vec<(jiff::Timestamp, String, Value)> = Vec::new();
+    for e in fixture
         .events_for(account_id)
-        .filter(|e| e.calendar_id == calendar)
-        .filter(|e| event_overlaps_range(e, start, end))
-        .collect();
+        .filter(|e| e.calendar_id == calendar_id)
+    {
+        // A stored id in the instance namespace would be published here
+        // and then routed as an occurrence on lookup: refuse loudly.
+        if crate::recurrence::is_reserved_instance_id(&e.id) {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ErrorInternalServerError",
+                &format!(
+                    "fixture event {:?} sits in the recurrence instance namespace",
+                    e.id
+                ),
+            );
+        }
+        let series = crate::recurrence::Series::of(e);
+        let from = start.and_then(|s| s.checked_sub(e.end.duration_since(e.start)).ok());
+        let mut taken = 0usize;
+        for occ in series.occurrences(from) {
+            if end.is_some_and(|end| occ.start >= end)
+                || (end.is_none() && taken >= MAX_OCCURRENCES_PER_SERIES)
+            {
+                break;
+            }
+            if occ.excluded || !crate::recurrence::overlaps((occ.start, occ.end), start, end) {
+                continue;
+            }
+            taken += 1;
+            if e.recurrence_rule.is_none() {
+                matching.push((e.start, e.id.clone(), serialize_event(&fixture, e)));
+                continue;
+            }
+            let id = crate::recurrence::instance_id(&e.id, &occ, e.is_all_day);
+            matching.push((occ.start, id, serialize_occurrence(&fixture, e, &occ)));
+        }
+    }
+    matching.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let page: Vec<Value> = matching
         .iter()
         .skip(skip as usize)
         .take(top as usize)
-        .map(|e| serialize_event(&fixture, e))
+        .map(|(_, _, v)| v.clone())
         .collect();
     let next_skip = (skip as usize) + page.len();
     let next_link = if matching.len() > next_skip {
@@ -707,7 +828,23 @@ async fn calendar_view_impl(
                 "https://graph.microsoft.com/v1.0/users/{account_id}/calendars/{calendar}/calendarView"
             )
         };
-        Some(format!("{base}?$skiptoken=s.{next_skip}"))
+        // The continuation replays the same query (bounds, page size,
+        // projection) at the next offset against the current fixture:
+        // every request parameter is kept as sent except the offset.
+        let mut parts: Vec<&str> = raw_query
+            .as_deref()
+            .unwrap_or("")
+            .split('&')
+            .filter(|seg| {
+                !seg.is_empty()
+                    && !odata::parse_query_pairs(seg)
+                        .iter()
+                        .any(|(k, _)| k == "$skip" || k == "$skiptoken")
+            })
+            .collect();
+        let skiptoken = format!("$skiptoken=s.{next_skip}");
+        parts.push(&skiptoken);
+        Some(format!("{base}?{}", parts.join("&")))
     } else {
         None
     };
@@ -735,28 +872,6 @@ async fn calendar_view_impl(
 fn parse_view_dt(s: &str) -> Option<jiff::Timestamp> {
     let p = crate::timeutil::parse_wire_parts(s).ok()?;
     p.instant().or_else(|| crate::timeutil::utc(p.civil))
-}
-
-/// Recurrence-aware range match. A non-recurring event overlaps
-/// `[start, end)` when it ends after `start` and begins before `end`;
-/// a recurring event (one carrying a structured `recurrence_rule`)
-/// matches when its DTSTART falls before `end` and its RRULE `UNTIL`
-/// (when present) does not end the series before `start`. An absent
-/// bound is open on that side. See
-/// [`crate::recurrence::event_matches_range`].
-fn event_overlaps_range(
-    e: &Event,
-    start: Option<jiff::Timestamp>,
-    end: Option<jiff::Timestamp>,
-) -> bool {
-    crate::recurrence::event_matches_range(
-        e.start,
-        e.end,
-        e.recurrence_rule.as_deref(),
-        e.zone().as_ref(),
-        start,
-        end,
-    )
 }
 
 async fn delta_events_impl(
@@ -890,7 +1005,142 @@ async fn delta_events_impl(
     ok_json(Value::Object(envelope))
 }
 
-async fn get_event_impl(state: AppState, account_id: &str, event: &str) -> Response {
+/// What an event id addresses: a stored event, or a live occurrence of
+/// a stored recurring event (`recurrence::instance_id`).
+enum Target {
+    Stored(usize),
+    Instance {
+        master: usize,
+        occ: crate::recurrence::Occurrence,
+    },
+}
+
+fn event_not_found(event: &str) -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        "ResourceNotFound",
+        &format!("event {event:?} not declared in fixture"),
+    )
+}
+
+/// Resolve `event` in `account_id`. A reserved-shape id routes ONLY
+/// through instance lookup, so a stale occurrence id never reaches a
+/// stored record; a stored record holding such an id is an inconsistent
+/// fixture (a loud 500). An excluded (deleted) occurrence is gone: Graph
+/// models a deleted occurrence as absent.
+fn resolve_target(
+    fix: &Fixture,
+    account_id: &str,
+    calendar: Option<&str>,
+    event: &str,
+) -> Result<Target, Response> {
+    // A calendar-scoped route (`/calendars/{cal}/events/{id}`) addresses
+    // the event only inside that calendar (the `default` alias resolved).
+    let calendar_id = match calendar {
+        None => None,
+        Some(c) => Some(
+            resolve_calendar(fix, c, account_id)
+                .map(|c| c.id.clone())
+                .ok_or_else(|| event_not_found(event))?,
+        ),
+    };
+    let placed = |e: &Event| calendar_id.as_ref().is_none_or(|c| &e.calendar_id == c);
+    let stored = || {
+        fix.events
+            .iter()
+            .position(|e| e.account_id == account_id && e.id == event)
+    };
+    let Some((master_id, stamp)) = crate::recurrence::split_instance_id(event) else {
+        return stored()
+            .filter(|i| placed(&fix.events[*i]))
+            .map(Target::Stored)
+            .ok_or_else(|| event_not_found(event));
+    };
+    if stored().is_some() {
+        return Err(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ErrorInternalServerError",
+            &format!("fixture event {event:?} sits in the recurrence instance namespace"),
+        ));
+    }
+    let master = fix
+        .events
+        .iter()
+        .position(|e| {
+            e.account_id == account_id
+                && e.id == master_id
+                && e.recurrence_rule.is_some()
+                && placed(e)
+        })
+        .ok_or_else(|| event_not_found(event))?;
+    let occ = crate::recurrence::Series::of(&fix.events[master])
+        .occurrence_at(&stamp)
+        .filter(|o| !o.excluded)
+        .ok_or_else(|| event_not_found(event))?;
+    Ok(Target::Instance { master, occ })
+}
+
+/// A write aimed at one occurrence: the model keeps no exception events,
+/// so it is refused rather than applied to the whole series.
+fn occurrence_write_refused() -> Response {
+    error(
+        StatusCode::BAD_REQUEST,
+        "ErrorInvalidRequest",
+        "changing a single occurrence of a series is not supported by this server",
+    )
+}
+
+/// The merged-record series checks every Graph event write runs: the
+/// shared ones (`recurrence::check_series`), a flip between timed and
+/// all-day that would carry exclusions into the other kind, and a series
+/// whose start is not an occurrence of its pattern (Graph would move the
+/// first occurrence; the mock refuses instead of injecting the start).
+fn check_graph_series(before: Option<&Event>, after: &Event) -> Result<(), Response> {
+    let bad = |m: &str| error(StatusCode::BAD_REQUEST, "ErrorInvalidRequest", m);
+    if let Some(b) = before
+        && b.is_all_day != after.is_all_day
+        && !after.recurrence_exdates.is_empty()
+    {
+        return Err(bad(
+            "a series with deleted occurrences cannot switch between timed and all-day",
+        ));
+    }
+    crate::recurrence::check_series(
+        after.recurrence_rule.as_deref(),
+        after.start,
+        after.is_all_day,
+        &after.recurrence_exdates,
+    )
+    .map_err(|m| bad(&m))?;
+    // Judged only when the write shapes the series, so an unrelated edit
+    // to an authored series is not refused for its authoring.
+    let reshaped = before.is_none_or(|b| {
+        b.recurrence_rule != after.recurrence_rule
+            || b.start != after.start
+            || b.time_zone != after.time_zone
+            || b.is_all_day != after.is_all_day
+    });
+    if reshaped
+        && let Some(rule) = after.recurrence_rule.as_deref()
+        && !crate::recurrence::rule_generates_start(
+            rule,
+            after.local(after.start),
+            after.is_all_day,
+        )
+    {
+        return Err(bad(
+            "the series start is not an occurrence of its recurrence pattern",
+        ));
+    }
+    Ok(())
+}
+
+async fn get_event_impl(
+    state: AppState,
+    account_id: &str,
+    calendar: Option<&str>,
+    event: &str,
+) -> Response {
     let event_owned = event.to_string();
     if let Some(o) = super::maybe_override(&state, "get_event", move |s| {
         crate::lua::req_set_str(s, "event", &event_owned)
@@ -898,13 +1148,14 @@ async fn get_event_impl(state: AppState, account_id: &str, event: &str) -> Respo
         return o;
     }
     let fixture = state.fixture();
-    match fixture.events_for(account_id).find(|e| e.id == event) {
-        Some(e) => ok_json(serialize_event(&fixture, e)),
-        None => error(
-            StatusCode::NOT_FOUND,
-            "ResourceNotFound",
-            &format!("event {event:?} not declared in fixture"),
-        ),
+    match resolve_target(&fixture, account_id, calendar, event) {
+        Ok(Target::Stored(i)) => ok_json(serialize_event(&fixture, &fixture.events[i])),
+        Ok(Target::Instance { master, occ }) => ok_json(serialize_occurrence(
+            &fixture,
+            &fixture.events[master],
+            &occ,
+        )),
+        Err(resp) => resp,
     }
 }
 
@@ -959,6 +1210,9 @@ async fn create_event_impl(
             Ok(e) => e,
             Err(resp) => return *resp,
         };
+        if let Err(resp) = check_graph_series(None, &event) {
+            return resp;
+        }
         let server_id = event.id.clone();
         let event_for_serialize = event.clone();
         let _ = fix.mutate(|f| {
@@ -979,21 +1233,16 @@ async fn create_event_impl(
 async fn patch_event_impl(
     state: AppState,
     account_id: &str,
+    calendar: Option<&str>,
     event: &str,
     body: AxumBody,
     me_path: bool,
     connection_id: Option<u64>,
 ) -> Response {
-    let event_known = {
-        let fixture = state.fixture();
-        fixture.events_for(account_id).any(|e| e.id == event)
-    };
-    if !event_known {
-        return error(
-            StatusCode::NOT_FOUND,
-            "ResourceNotFound",
-            &format!("event {event:?} not declared in fixture"),
-        );
+    match resolve_target(&state.fixture(), account_id, calendar, event) {
+        Ok(Target::Stored(_)) => {}
+        Ok(Target::Instance { .. }) => return occurrence_write_refused(),
+        Err(resp) => return resp,
     }
     let parsed = match parse_json_body(body).await {
         Ok(v) => v,
@@ -1013,23 +1262,17 @@ async fn patch_event_impl(
 
     let result: Result<Value, Response> = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        let idx = match fix
-            .events
-            .iter()
-            .position(|e| e.account_id == account_id && e.id == event)
-        {
-            Some(i) => i,
-            None => {
-                return error(
-                    StatusCode::NOT_FOUND,
-                    "ResourceNotFound",
-                    &format!("event {event:?} not declared in fixture"),
-                );
-            }
+        let idx = match resolve_target(&fix, account_id, calendar, event) {
+            Ok(Target::Stored(i)) => i,
+            Ok(Target::Instance { .. }) => return occurrence_write_refused(),
+            Err(resp) => return resp,
         };
         let mut clone = fix.events[idx].clone();
         if let Err(resp) = apply_event_patch(&mut clone, &parsed) {
             return *resp;
+        }
+        if let Err(resp) = check_graph_series(Some(&fix.events[idx]), &clone) {
+            return resp;
         }
         let updated_id = clone.id.clone();
         let view = clone.clone();
@@ -1051,20 +1294,13 @@ async fn patch_event_impl(
 async fn delete_event_impl(
     state: AppState,
     account_id: &str,
+    calendar: Option<&str>,
     event: &str,
     me_path: bool,
     connection_id: Option<u64>,
 ) -> Response {
-    let event_known = {
-        let fixture = state.fixture();
-        fixture.events_for(account_id).any(|e| e.id == event)
-    };
-    if !event_known {
-        return error(
-            StatusCode::NOT_FOUND,
-            "ResourceNotFound",
-            &format!("event {event:?} not declared in fixture"),
-        );
+    if let Err(resp) = resolve_target(&state.fixture(), account_id, calendar, event) {
+        return resp;
     }
     let log_path = if me_path {
         format!("DELETE /v1.0/me/events/{event}")
@@ -1080,6 +1316,26 @@ async fn delete_event_impl(
 
     {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+        // Deleting an occurrence removes it from the series (an exclusion
+        // on the master, one `event_updated`), Graph's only way to drop
+        // one; a second delete finds nothing.
+        match resolve_target(&fix, account_id, calendar, event) {
+            Ok(Target::Stored(_)) => {}
+            Ok(Target::Instance { master, occ }) => {
+                let master_id = fix.events[master].id.clone();
+                let _ = fix.mutate(|f| {
+                    let ex = &mut f.events[master].recurrence_exdates;
+                    ex.push(occ.start);
+                    ex.sort();
+                    MutationDiff {
+                        event_updated: vec![master_id.clone()],
+                        ..Default::default()
+                    }
+                });
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            Err(resp) => return resp,
+        }
         let event_id = event.to_string();
         let acct = account_id.to_string();
         // Snapshot the parent calendar BEFORE retain, so the
@@ -1619,7 +1875,45 @@ fn serialize_event(_fixture: &Fixture, e: &Event) -> Value {
             out.insert("recurrence".to_string(), recurrence);
         }
     }
+    let kind = if e.recurrence_rule.is_some() {
+        "seriesMaster"
+    } else {
+        "singleInstance"
+    };
+    out.insert("type".to_string(), Value::String(kind.to_string()));
     Value::Object(out)
+}
+
+/// One occurrence of the series `e` as `calendarView` and a GET of its
+/// id serve it: the master's projection with the occurrence's id and
+/// times, `type: occurrence`, `seriesMasterId`, `originalStart` (its own
+/// start in UTC: the mock stores no moved occurrences, which bifrost
+/// reads as the recurrence id) and no `recurrence`, which bifrost would
+/// otherwise attach to every occurrence.
+fn serialize_occurrence(fix: &Fixture, e: &Event, occ: &crate::recurrence::Occurrence) -> Value {
+    let mut v = serialize_event(fix, e);
+    if let Value::Object(out) = &mut v {
+        out.remove("recurrence");
+        out.insert(
+            "id".to_string(),
+            Value::String(crate::recurrence::instance_id(&e.id, occ, e.is_all_day)),
+        );
+        out.insert(
+            "start".to_string(),
+            json!({ "dateTime": occ.start.to_string(), "timeZone": "UTC" }),
+        );
+        out.insert(
+            "end".to_string(),
+            json!({ "dateTime": occ.end.to_string(), "timeZone": "UTC" }),
+        );
+        out.insert("type".to_string(), Value::String("occurrence".into()));
+        out.insert("seriesMasterId".to_string(), Value::String(e.id.clone()));
+        out.insert(
+            "originalStart".to_string(),
+            Value::String(occ.start.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        );
+    }
+    v
 }
 
 /// Translate a parsed RRULE into Graph's structured `recurrence`
@@ -1636,6 +1930,7 @@ fn graph_recurrence(
     tz: Option<&jiff::tz::TimeZone>,
 ) -> Option<Value> {
     use crate::recurrence::Frequency;
+    let rule = &graph_shape(rule)?;
     let freq = rule.freq?;
     let interval = rule.interval.unwrap_or(1);
 
@@ -1644,6 +1939,9 @@ fn graph_recurrence(
             "type": "daily",
             "interval": interval,
         }),
+        // Weekdays-only daily (`FREQ=DAILY;BYDAY=MO,...`) is a weekly
+        // pattern on those days (`graph_shape` admits it only at
+        // interval 1, where the two are the same series).
         Frequency::Weekly => {
             let days = if rule.by_day.is_empty() {
                 vec![weekday_of(start).graph().to_string()]
@@ -1657,7 +1955,8 @@ fn graph_recurrence(
                 "type": "weekly",
                 "interval": interval,
                 "daysOfWeek": days,
-                "firstDayOfWeek": "sunday",
+                // RFC 5545's default week start is Monday.
+                "firstDayOfWeek": rule.wkst.unwrap_or(crate::recurrence::Weekday::Mo).graph(),
             })
         }
         // A BYDAY rule projects only as the relative pattern Graph has:
@@ -1753,6 +2052,95 @@ fn graph_recurrence(
     Some(json!({ "pattern": pattern, "range": range }))
 }
 
+/// The rule in the shape a Graph `patternedRecurrence` can say, or
+/// `None` when no pattern describes the same series (the master is then
+/// served with no `recurrence`; its occurrences on `calendarView` are
+/// still right). Two rewrites are equivalent and taken: a DAILY rule
+/// limited by weekdays at interval 1 is the weekly pattern on those days,
+/// and a single plain weekday with one BYSETPOS (1..4 or -1) in a
+/// MONTHLY or YEARLY rule is that ordinal weekday. Everything Graph has
+/// no field for (BYYEARDAY, BYWEEKNO, times of day, several month days
+/// or months, a negative month day, other set positions) is refused.
+fn graph_shape(rule: &crate::recurrence::ParsedRule) -> Option<crate::recurrence::ParsedRule> {
+    use crate::recurrence::{ByDay, Frequency};
+    let mut r = rule.clone();
+    if !r.unmodelled.is_empty()
+        || !r.by_year_day.is_empty()
+        || !r.by_week_no.is_empty()
+        || !r.by_hour.is_empty()
+        || !r.by_minute.is_empty()
+        || !r.by_second.is_empty()
+        || r.by_month_day.len() > 1
+        || r.by_month_day.iter().any(|d| *d < 0)
+        || r.by_month.len() > 1
+    {
+        return None;
+    }
+    if !r.by_set_pos.is_empty() {
+        let (
+            [pos],
+            [
+                ByDay {
+                    ordinal: None,
+                    weekday,
+                },
+            ],
+        ) = (r.by_set_pos.as_slice(), r.by_day.as_slice())
+        else {
+            return None;
+        };
+        if !matches!(r.freq, Some(Frequency::Monthly | Frequency::Yearly))
+            || graph_week_index(i32::from(*pos)).is_none()
+        {
+            return None;
+        }
+        r.by_day = vec![ByDay {
+            ordinal: Some(i32::from(*pos)),
+            weekday: *weekday,
+        }];
+        r.by_set_pos.clear();
+    }
+    match r.freq? {
+        Frequency::Daily => {
+            if !r.by_month_day.is_empty() || !r.by_month.is_empty() {
+                return None;
+            }
+            if !r.by_day.is_empty() {
+                if r.interval.unwrap_or(1) != 1 {
+                    return None;
+                }
+                r.freq = Some(Frequency::Weekly);
+            }
+        }
+        Frequency::Weekly => {
+            if !r.by_month_day.is_empty() || !r.by_month.is_empty() {
+                return None;
+            }
+        }
+        Frequency::Monthly => {
+            if !r.by_month.is_empty() || (!r.by_day.is_empty() && relative_day(&r).is_none()) {
+                return None;
+            }
+        }
+        Frequency::Yearly => {
+            if !r.by_day.is_empty() && relative_day(&r).is_none() {
+                return None;
+            }
+            // A yearly month day with no month recurs every month (no
+            // DTSTART default applies once a day part is given).
+            if !r.by_month_day.is_empty() && r.by_month.is_empty() {
+                return None;
+            }
+        }
+    }
+    if r.by_day.iter().any(|d| d.ordinal.is_some())
+        && !matches!(r.freq, Some(Frequency::Monthly | Frequency::Yearly))
+    {
+        return None;
+    }
+    Some(r)
+}
+
 /// Graph `range.endDate` (an inclusive LOCAL date in the series zone)
 /// for a stored `UNTIL`. A DATE bound is that date. A UTC or floating
 /// cutoff names the last local day whose series start is not past it:
@@ -1772,7 +2160,9 @@ fn graph_end_date(
     };
     let (cutoff, local) = match until {
         Until::Date(d) => return d,
-        Until::Floating(dt) => (place(dt), dt),
+        // The last instant the bound admits, as the expander reads it (a
+        // fold's second reading included), not one resolution of it.
+        Until::Floating(dt) => (until.last_instant(tz), dt),
         Until::Utc(t) => (
             Some(t),
             match tz {
@@ -1929,6 +2319,16 @@ fn parse_graph_recurrence(v: &Value) -> Result<Option<String>, String> {
                     weekday: w,
                 })
                 .collect();
+            // The week start decides which weeks an interval skips; it is
+            // stored as written (Graph's own default is Sunday) so the
+            // pattern reads back as it was sent.
+            rule.wkst = Some(match pattern.get("firstDayOfWeek") {
+                None => Weekday::Su,
+                Some(v) => v
+                    .as_str()
+                    .and_then(Weekday::parse_long)
+                    .ok_or_else(|| refuse(&format!("firstDayOfWeek {v} is not a day name")))?,
+            });
         }
         "absolutemonthly" => {
             rule.freq = Some(Frequency::Monthly);

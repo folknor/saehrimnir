@@ -1030,10 +1030,30 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
         if !fixture.calendars_for(&user).any(|c| c.id == cal) {
             return not_found(path);
         }
+        // `{id}_YYYYMMDD` / `{id}_YYYYMMDDTHHMMSSZ` names an occurrence
+        // of the series `{id}` on the Google and Graph listeners
+        // (`recurrence::instance_id`); a stored record of that name would
+        // let a stale occurrence id address it.
+        if crate::recurrence::is_reserved_instance_id(&event_id) {
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Body::from(format!(
+                    "resource name {event_id:?} is reserved for recurrence instance ids"
+                )))
+                .expect("static PUT refusal builds");
+        }
         let parsed = match ical::parse_vevent(body_str) {
             Ok(p) => p,
             Err(msg) => return bad_request(&format!("PUT body: {msg}")),
         };
+        if let Err(msg) = crate::recurrence::check_series(
+            parsed.recurrence_rule.as_deref(),
+            parsed.start,
+            parsed.is_all_day,
+            &parsed.recurrence_exdates,
+        ) {
+            return bad_request(&format!("PUT body: {msg}"));
+        }
         // The URL identifies the resource; the body's UID must
         // either be absent (caller expects us to use the URL id) or
         // match the URL's id exactly. A mismatch would orphan the

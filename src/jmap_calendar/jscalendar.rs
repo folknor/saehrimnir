@@ -147,16 +147,20 @@ pub(super) fn ical_utc_to_rfc3339(value: &str) -> String {
 }
 
 /// Translate a parsed RRULE into a single JSCalendar
-/// `RecurrenceRule` object. JSCalendar (RFC 8984 §4.3.3) shape:
-/// `{ @type: RecurrenceRule, frequency, interval?, byDay?,
-///    byMonthDay?, byMonth?, count?, until? }`. `byDay` is an
-/// array of `NDay` objects (`{@type: NDay, day, nthOfPeriod?}`).
-/// Returns None when FREQ is missing.
+/// `RecurrenceRule` object (RFC 8984 4.3.3): `frequency`, `interval`,
+/// `firstDayOfWeek`, `byDay` (`NDay` objects), `byMonthDay`, `byMonth`,
+/// `byYearDay`, `byWeekNo`, `byHour`, `byMinute`, `bySecond`,
+/// `bySetPosition`, `count`, `until`. Returns None when FREQ is missing
+/// or the rule holds a part the parse does not model (only an authored
+/// fixture can): emitting the rest would describe another series.
 pub(super) fn jscalendar_recurrence_rule(
     rule: &crate::recurrence::ParsedRule,
     e: &Event,
 ) -> Option<Value> {
     let freq = rule.freq?;
+    if !rule.unmodelled.is_empty() {
+        return None;
+    }
     let mut obj = Map::new();
     obj.insert("@type".into(), Value::String("RecurrenceRule".into()));
     obj.insert("frequency".into(), Value::String(freq.jscalendar().into()));
@@ -199,6 +203,29 @@ pub(super) fn jscalendar_recurrence_rule(
             .map(|m| Value::String(m.to_string()))
             .collect();
         obj.insert("byMonth".into(), Value::Array(by_m));
+    }
+    fn numbers<T: Copy + Into<i64>>(obj: &mut Map<String, Value>, key: &str, v: &[T]) {
+        if !v.is_empty() {
+            let arr = v
+                .iter()
+                .map(|n| Value::Number((*n).into().into()))
+                .collect();
+            obj.insert(key.into(), Value::Array(arr));
+        }
+    }
+    numbers(&mut obj, "byYearDay", &rule.by_year_day);
+    numbers(&mut obj, "byWeekNo", &rule.by_week_no);
+    numbers(&mut obj, "byHour", &rule.by_hour);
+    numbers(&mut obj, "byMinute", &rule.by_minute);
+    numbers(&mut obj, "bySecond", &rule.by_second);
+    numbers(&mut obj, "bySetPosition", &rule.by_set_pos);
+    if let Some(w) = rule.wkst
+        && w != crate::recurrence::Weekday::Mo
+    {
+        obj.insert(
+            "firstDayOfWeek".into(),
+            Value::String(w.jscalendar().into()),
+        );
     }
     if let Some(c) = rule.count {
         obj.insert("count".into(), Value::Number(c.into()));
@@ -276,7 +303,7 @@ pub(super) fn parse_jscalendar_recurrence_rules(
     if until.is_some() && first.and_then(|f| f.get("count")).is_some() {
         return Err(refuse("recurrenceRules cannot carry both count and until"));
     }
-    Ok(rrule_from_jscalendar(v, until))
+    rrule_from_jscalendar(v, until, all_day)
 }
 
 /// The excluded occurrences a `recurrenceOverrides` value names, for a
@@ -347,72 +374,160 @@ pub(super) fn serialize_recurrence_overrides(e: &Event) -> Option<Value> {
     Some(Value::Object(map))
 }
 
+/// Read the first `RecurrenceRule` of a `recurrenceRules` array into the
+/// stored RRULE. Every property is stored or refused: an unknown one, a
+/// wrongly typed or out-of-range value, a sub-daily `frequency` (the
+/// expander serves none), a non-Gregorian `rscale`, a `skip` other than
+/// `omit` or a leap month (`"3L"`) is `invalidProperties`, never dropped,
+/// and the result passes the same RFC 5545 checks every other write does
+/// ([`crate::recurrence::check_written_rule`], against a LocalDateTime
+/// start). An empty array is no rule; a second rule is refused (the
+/// model holds one).
 pub(super) fn rrule_from_jscalendar(
     v: &Value,
     until: Option<crate::recurrence::Until>,
-) -> Option<String> {
-    use crate::recurrence::{ByDay, Frequency, ParsedRule, Weekday};
-    let arr = v.as_array()?;
-    let first = arr.first()?.as_object()?;
-    let freq = match first.get("frequency")?.as_str()? {
-        "daily" => Frequency::Daily,
-        "weekly" => Frequency::Weekly,
-        "monthly" => Frequency::Monthly,
-        "yearly" => Frequency::Yearly,
-        _ => return None,
+    all_day: bool,
+) -> Result<Option<String>, Value> {
+    use crate::recurrence::{ByDay, Frequency, ParsedRule, StartKind, Weekday};
+    let refuse = |m: &str| set_error_with_properties("invalidProperties", m, &["recurrenceRules"]);
+    let arr = v
+        .as_array()
+        .ok_or_else(|| refuse("recurrenceRules must be an array"))?;
+    let Some(first) = arr.first() else {
+        return Ok(None);
     };
-    let mut rule = ParsedRule {
-        freq: Some(freq),
-        ..Default::default()
-    };
-    if let Some(n) = first
-        .get("interval")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-    {
-        rule.interval = Some(n);
+    if arr.len() > 1 {
+        return Err(refuse("only one recurrence rule is stored"));
     }
-    if let Some(by_day) = first.get("byDay").and_then(Value::as_array) {
-        rule.by_day = by_day
+    let first = first
+        .as_object()
+        .ok_or_else(|| refuse("a recurrence rule must be an object"))?;
+    let ints = |key: &str, lo: i64, hi: i64, zero: bool| -> Result<Vec<i64>, Value> {
+        let Some(v) = first.get(key) else {
+            return Ok(Vec::new());
+        };
+        v.as_array()
+            .ok_or_else(|| refuse(&format!("recurrenceRules {key} must be an array")))?
             .iter()
-            .filter_map(|d| {
-                let o = d.as_object()?;
-                let weekday = Weekday::parse_short(o.get("day")?.as_str()?)?;
-                let ordinal = o
-                    .get("nthOfPeriod")
-                    .and_then(Value::as_i64)
-                    .and_then(|n| i32::try_from(n).ok());
-                Some(ByDay { ordinal, weekday })
+            .map(|n| {
+                n.as_i64()
+                    .filter(|n| (lo..=hi).contains(n) && (zero || *n != 0))
+                    .ok_or_else(|| refuse(&format!("recurrenceRules {key} value out of range")))
             })
-            .collect();
+            .collect()
+    };
+    let mut rule = ParsedRule::default();
+    for (key, val) in first {
+        match key.as_str() {
+            "@type" if val == "RecurrenceRule" => {}
+            "frequency" => {
+                rule.freq = Some(match val.as_str() {
+                    Some("daily") => Frequency::Daily,
+                    Some("weekly") => Frequency::Weekly,
+                    Some("monthly") => Frequency::Monthly,
+                    Some("yearly") => Frequency::Yearly,
+                    _ => return Err(refuse("frequency must be daily, weekly, monthly or yearly")),
+                });
+            }
+            "interval" => {
+                rule.interval = Some(
+                    val.as_u64()
+                        .filter(|n| *n >= 1)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| refuse("interval must be a positive integer"))?,
+                );
+            }
+            "count" => {
+                rule.count = Some(
+                    val.as_u64()
+                        .filter(|n| *n >= 1)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| refuse("count must be a positive integer"))?,
+                );
+            }
+            "rscale" if val == "gregorian" => {}
+            "skip" if val == "omit" => {}
+            "firstDayOfWeek" => {
+                rule.wkst = Some(
+                    val.as_str()
+                        .and_then(Weekday::parse_short)
+                        .ok_or_else(|| refuse("firstDayOfWeek must be a day"))?,
+                );
+            }
+            "byDay" => {
+                let days = val
+                    .as_array()
+                    .ok_or_else(|| refuse("byDay must be an array"))?;
+                for d in days {
+                    let o = d
+                        .as_object()
+                        .ok_or_else(|| refuse("byDay entries must be NDay objects"))?;
+                    let mut weekday = None;
+                    let mut ordinal = None;
+                    for (k, v) in o {
+                        match k.as_str() {
+                            "@type" if v == "NDay" => {}
+                            "day" => weekday = v.as_str().and_then(Weekday::parse_short),
+                            "nthOfPeriod" => {
+                                ordinal = Some(
+                                    v.as_i64()
+                                        .filter(|n| *n != 0 && (-53..=53).contains(n))
+                                        .and_then(|n| i32::try_from(n).ok())
+                                        .ok_or_else(|| refuse("nthOfPeriod out of range"))?,
+                                );
+                            }
+                            other => {
+                                return Err(refuse(&format!("NDay {other} is not stored")));
+                            }
+                        }
+                    }
+                    let weekday = weekday.ok_or_else(|| refuse("an NDay needs a day"))?;
+                    rule.by_day.push(ByDay { ordinal, weekday });
+                }
+            }
+            "byMonth" => {
+                let months = val
+                    .as_array()
+                    .ok_or_else(|| refuse("byMonth must be an array"))?;
+                for m in months {
+                    rule.by_month.push(
+                        m.as_str()
+                            .and_then(|s| s.parse::<u8>().ok())
+                            .filter(|n| (1..=12).contains(n))
+                            .ok_or_else(|| refuse("byMonth values are \"1\" to \"12\""))?,
+                    );
+                }
+            }
+            "byMonthDay" | "byYearDay" | "byWeekNo" | "byHour" | "byMinute" | "bySecond"
+            | "bySetPosition" => {}
+            "until" => {}
+            other => return Err(refuse(&format!("recurrence rule {other} is not stored"))),
+        }
     }
-    if let Some(by_md) = first.get("byMonthDay").and_then(Value::as_array) {
-        rule.by_month_day = by_md
-            .iter()
-            .filter_map(|v| v.as_i64().and_then(|n| i8::try_from(n).ok()))
-            .collect();
+    // Every value was range-checked by `ints`, so each conversion holds.
+    fn conv<T: TryFrom<i64>>(v: Vec<i64>) -> Vec<T> {
+        v.into_iter().filter_map(|n| T::try_from(n).ok()).collect()
     }
-    if let Some(by_m) = first.get("byMonth").and_then(Value::as_array) {
-        // RFC 8984 emits month strings (`"1"`, ..., `"12"`,
-        // optional `"L"` suffix). The L suffix is rare and v0
-        // doesn't model leap months; strip it and parse the
-        // numeric portion.
-        rule.by_month = by_m
-            .iter()
-            .filter_map(|v| v.as_str())
-            .map(|s| s.trim_end_matches('L'))
-            .filter_map(|s| s.parse::<u8>().ok())
-            .collect();
-    }
-    if let Some(c) = first
-        .get("count")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-    {
-        rule.count = Some(c);
+    rule.by_month_day = conv(ints("byMonthDay", -31, 31, false)?);
+    rule.by_year_day = conv(ints("byYearDay", -366, 366, false)?);
+    rule.by_week_no = conv(ints("byWeekNo", -53, 53, false)?);
+    rule.by_hour = conv(ints("byHour", 0, 23, true)?);
+    rule.by_minute = conv(ints("byMinute", 0, 59, true)?);
+    rule.by_second = conv(ints("bySecond", 0, 60, true)?);
+    rule.by_set_pos = conv(ints("bySetPosition", -366, 366, false)?);
+    if rule.freq.is_none() {
+        return Err(refuse("a recurrence rule needs a frequency"));
     }
     rule.until = until;
-    crate::recurrence::format_rrule(&rule)
+    let raw = crate::recurrence::format_rrule(&rule)
+        .ok_or_else(|| refuse("a recurrence rule needs a frequency"))?;
+    let kind = if all_day {
+        StartKind::Date
+    } else {
+        StartKind::Floating
+    };
+    crate::recurrence::check_written_rule(&raw, kind).map_err(|m| refuse(&m))?;
+    Ok(Some(raw))
 }
 
 pub(super) fn serialize_participant(

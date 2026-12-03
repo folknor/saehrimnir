@@ -2,9 +2,9 @@
 //! evaluates, read from the strictly parsed request body.
 //!
 //! What is modelled, under `VCALENDAR` > `VEVENT`:
-//! - `time-range` on the VEVENT, judged per resource against the
-//!   fixture's structured event (its stored instants plus the
-//!   recurrence approximation in `recurrence::event_matches_range`);
+//! - `time-range` on the VEVENT, judged per instance (RFC 4791 9.9)
+//!   through the shared expander in `crate::recurrence`, on the same
+//!   VEVENT as the prop-filters (see [`selects`] for raw bodies);
 //! - `prop-filter` with no test (property defined), `is-not-defined`,
 //!   or `text-match` (`collation`, `negate-condition`), judged per
 //!   VEVENT of the SERVED iCalendar body: every prop-filter must hold
@@ -130,6 +130,11 @@ fn parse_range(el: &xml::Element) -> Result<TimeRange, Response> {
                 ))
             })?);
         }
+    }
+    if let (Some(s), Some(e)) = range
+        && e <= s
+    {
+        return Err(super::bad_request("time-range end must follow its start"));
     }
     Ok(range)
 }
@@ -271,36 +276,154 @@ fn parse_selection(root: &xml::Element) -> Result<Selection, Response> {
     })
 }
 
-/// Recurrence-aware time-range overlap test. A non-recurring event
-/// overlaps `[range_start, range_end)` iff `ev.start < range_end &&
-/// ev.end > range_start`; a recurring event (one carrying a structured
-/// `recurrence_rule`) matches iff its DTSTART falls before the window
-/// closes and its RRULE `UNTIL` (when present) does not end the series
-/// before the window opens. See [`crate::recurrence::event_matches_range`].
-/// The time-range and the stored `start` / `end` are both real instants.
-fn overlaps(ev: &crate::fixture::Event, (range_start, range_end): TimeRange) -> bool {
-    crate::recurrence::event_matches_range(
-        ev.start,
-        ev.end,
-        ev.recurrence_rule.as_deref(),
-        ev.zone().as_ref(),
-        range_start,
-        range_end,
-    )
+/// The zone DATE values are read in for this REPORT (RFC 4791 9.9): the
+/// TZID of the request's `C:timezone` VTIMEZONE, resolved against the
+/// bundled tzdb (the body's own rules are not evaluated, as on PUT), or
+/// UTC, the server's default, when the request names none. An unknown
+/// TZID is 403 `CALDAV:valid-calendar-data`.
+fn report_frame(root: &xml::Element) -> Result<jiff::tz::TimeZone, Response> {
+    let el = match root.sole_child(xml::CALDAV, "timezone") {
+        Ok(Some(el)) => el,
+        Ok(None) => return Ok(jiff::tz::TimeZone::UTC),
+        Err(m) => return Err(malformed(&m)),
+    };
+    let text = el.pcdata().map_err(|m| malformed(&m))?;
+    let tzid = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("TZID:"))
+        .map(str::trim)
+        .ok_or_else(|| dav_error(StatusCode::FORBIDDEN, "<C:valid-calendar-data/>"))?;
+    crate::timeutil::resolve_zone(tzid, crate::timeutil::ZoneIds::IanaAndWindows)
+        .ok_or_else(|| dav_error(StatusCode::FORBIDDEN, "<C:valid-calendar-data/>"))
 }
 
-fn selects(selection: &Selection, ev: &crate::fixture::Event) -> bool {
-    match selection {
-        Selection::All => true,
-        Selection::Nothing => false,
-        Selection::Vevent { range, props } => {
-            range.is_none_or(|r| overlaps(ev, r))
-                && (props.is_empty()
-                    || ical::vevent_properties(&event_body(ev))
-                        .iter()
-                        .any(|vevent| props.iter().all(|p| p.holds(vevent))))
+/// Whether any instance of the series overlaps the range (RFC 4791 9.9,
+/// the zero-length point rule included), skipping excluded occurrences
+/// and those an override claims. All-day dates are made concrete in
+/// `frame` ([`report_frame`]).
+fn series_hits(
+    series: &crate::recurrence::Series<'_>,
+    claimed: &[&ical::RecurrenceId],
+    frame: &jiff::tz::TimeZone,
+    (lo, hi): TimeRange,
+) -> bool {
+    let day = jiff::SignedDuration::from_hours(48);
+    let from = lo.and_then(|l| l.checked_sub(day).ok());
+    for occ in series.occurrences(from) {
+        if let Some(h) = hi
+            && occ.start.checked_sub(day).is_ok_and(|s| s >= h)
+        {
+            return false;
+        }
+        let taken = claimed.iter().any(|id| match id {
+            ical::RecurrenceId::Civil(c) => occ.civil.contains(c),
+            ical::RecurrenceId::Instant(t) | ical::RecurrenceId::Date(t) => *t == occ.start,
+        });
+        let span = crate::recurrence::framed(&occ, series.all_day, frame);
+        if !occ.excluded && !taken && crate::recurrence::overlaps_caldav(span, lo, hi) {
+            return true;
         }
     }
+    false
+}
+
+/// Judge a resource component by component: one VEVENT must satisfy the
+/// time-range AND every prop-filter. A structured event is its one
+/// VEVENT, timed by its stored series. A `raw_ical` body is timed by its
+/// own VEVENTs: the master's occurrences minus those its
+/// `RECURRENCE-ID` overrides claim, each override by its own interval
+/// (its `STATUS` is not consulted - the time-range tests instances).
+/// A raw body the evaluator cannot read (malformed, or a construct it
+/// does not model: RDATE, EXRULE, a `RANGE` override, several RRULEs,
+/// two overrides claiming one occurrence) is timed by the event's
+/// structured fields instead, the documented fixture contract for such
+/// bodies.
+fn selects(selection: &Selection, frame: &jiff::tz::TimeZone, ev: &crate::fixture::Event) -> bool {
+    let (range, props) = match selection {
+        Selection::All => return true,
+        Selection::Nothing => return false,
+        Selection::Vevent { range, props } => (range, props),
+    };
+    let body = event_body(ev);
+    let all_props = ical::vevent_properties(&body);
+    let props_hold = |i: usize| {
+        props.is_empty()
+            || all_props
+                .get(i)
+                .is_some_and(|vevent| props.iter().all(|p| p.holds(vevent)))
+    };
+    let structured = || {
+        let series = crate::recurrence::Series::of(ev);
+        (0..all_props.len().max(1))
+            .any(|i| props_hold(i) && range.is_none_or(|r| series_hits(&series, &[], frame, r)))
+    };
+    if ev.raw_ical.is_none() {
+        return structured();
+    }
+    let Ok(timings) = ical::vevent_timings(&body) else {
+        return structured();
+    };
+    let claimed: Vec<&ical::RecurrenceId> = timings
+        .iter()
+        .filter_map(|t| t.recurrence_id.as_ref())
+        .collect();
+    if let Some(master) = timings.iter().find(|t| t.recurrence_id.is_none())
+        && claims_collide(master, &claimed)
+    {
+        return structured();
+    }
+    timings.iter().enumerate().any(|(i, t)| {
+        props_hold(i)
+            && range.is_none_or(|r| match t.recurrence_id {
+                Some(_) => {
+                    let own = crate::recurrence::Occurrence {
+                        start: t.start,
+                        end: t.end,
+                        civil: Vec::new(),
+                        excluded: false,
+                    };
+                    let span = crate::recurrence::framed(&own, t.all_day, frame);
+                    crate::recurrence::overlaps_caldav(span, r.0, r.1)
+                }
+                None => series_hits(&t.series(), &claimed, frame, r),
+            })
+    })
+}
+
+/// Whether two overrides claim the same occurrence of the master (two
+/// civil keys a DST gap collapsed into one instant, say): which one
+/// wins is not modelled.
+fn claims_collide(master: &ical::VeventTiming, claimed: &[&ical::RecurrenceId]) -> bool {
+    if claimed.len() < 2 {
+        return false;
+    }
+    let series = master.series();
+    let mut seen: Vec<jiff::Timestamp> = Vec::new();
+    for id in claimed {
+        let key = match id {
+            ical::RecurrenceId::Instant(t) | ical::RecurrenceId::Date(t) => Some(*t),
+            ical::RecurrenceId::Civil(c) => {
+                let at = match &master.zone {
+                    Some(tz) => crate::timeutil::local_to_instant(*c, tz),
+                    None => crate::timeutil::utc(*c),
+                };
+                at.and_then(|at| {
+                    series
+                        .occurrences(at.checked_sub(jiff::SignedDuration::from_hours(48)).ok())
+                        .take_while(|o| o.start <= at)
+                        .find(|o| o.civil.contains(c))
+                        .map(|o| o.start)
+                })
+            }
+        };
+        if let Some(k) = key {
+            if seen.contains(&k) {
+                return true;
+            }
+            seen.push(k);
+        }
+    }
+    false
 }
 
 /// Serve `calendar-query` on `{user}`'s calendar `cal`. Rows carry only
@@ -316,6 +439,10 @@ pub(super) fn report(
         Ok(s) => s,
         Err(r) => return r,
     };
+    let frame = match report_frame(root) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
     let props = match ReportProps::from_root(root) {
         Ok(p) => p.unwrap_or_else(ReportProps::etag_and_data),
         Err(m) => return malformed(&m),
@@ -327,7 +454,9 @@ pub(super) fn report(
     // empty-pull deletion guard (a populated previous snapshot diffed
     // against an empty current one must not mass-delete).
     if !cal.caldav_empty_report {
-        for ev in calendar_events(fixture, user, &cal.id).filter(|ev| selects(&selection, ev)) {
+        for ev in
+            calendar_events(fixture, user, &cal.id).filter(|ev| selects(&selection, &frame, ev))
+        {
             props.write_row(&mut ms, fixture, &event_href(user, &cal.id, &ev.id), ev);
         }
     }

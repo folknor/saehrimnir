@@ -33,54 +33,98 @@ Rulings link 2 must not reopen:
 - Link 1 is lossy on authored duration kind (P1D vs PT24H, CalDAV
   DURATION vs DTEND): the event stores two instants.
 
-## Link 2: occurrence expansion (open)
+## Link 2 (landed)
 
-What bifrost drives (research/bifrost):
+Sparred with codex (session 01a23dba-f56b-7470-b4e8-6b124b147706).
+What bifrost drives, traced in research/bifrost: Google range reads
+`singleEvents=true&showDeleted=true&orderBy=startTime&timeMin&timeMax`
+and reads instance `id`, times, `status` and `originalStartTime` (never
+`recurringEventId`, never a syncToken on calendars); Graph reads
+`originalStart` as the recurrence id (never `seriesMasterId` / `type`,
+never `calendarView/delta`); JMAP never sets `expandRecurrences`,
+CalDAV never sends `<C:expand>`.
 
-- Google: `events?singleEvents=true&showDeleted=true&orderBy=startTime
-  &timeMin&timeMax` on every range read (`crates/google/src/account/
-  calendar.rs` `events_in_range`), reading each instance's
-  `originalStartTime` and treating a cancelled instance (only
-  `originalStartTime`) as a deletion notice. The mock ignores both
-  params today and serves masters.
-- Graph: `calendarView?startDateTime&endDateTime` (`crates/graph/src/
-  account/calendar.rs`). Which occurrence fields bifrost reads
-  (`type`, `seriesMasterId`, occurrence ids) is NOT yet traced; trace it
-  before designing the Graph projection.
-- JMAP `CalendarEvent/query` and CalDAV `calendar-query` time-range
-  return the stored resource, so they need a correct MATCH, not rows.
+Built: one expander (`src/recurrence/expand.rs`, `Series::occurrences`)
+over a `ParsedRule` grown to the whole RFC 5545 DAILY..YEARLY
+vocabulary, with `unmodelled` listing the rest; Google `singleEvents`
+instance rows and instance-id GET / DELETE; Graph `calendarView`
+occurrences and occurrence routes (calendar segment now scopes every
+event route); JMAP `CalendarEvent/query` and CalDAV `time-range`
+matching by occurrence (CalDAV per VEVENT, raw bodies by their own
+master plus RECURRENCE-ID overrides, DATE values in the REPORT's
+`C:timezone`); `event_matches_range` deleted; JMAP rule codec stores or
+refuses every JSCalendar rule field; Graph projects a rule only when a
+pattern says the same series (`graph_shape`), reads and writes
+`firstDayOfWeek`, and refuses a series start its pattern does not
+generate.
 
-Shape agreed in the spar: one expander in `src/recurrence.rs` yielding
-original recurrence keys with resolved start, computed end and
-exclusion state, evaluated in the anchor zone. JMAP query and CalDAV
-time-range use it as the match (replacing `event_matches_range`);
-Google and Graph build instance rows from it.
+Rulings later links must not reopen:
 
-Decisions link 2 must make (each to be sparred):
+- Generation per FREQ period in the anchor civil frame (dateutil
+  semantics; YEARLY BYWEEKNO partitions by calendar year), BYSETPOS
+  over the whole period before the DTSTART clip, BYSECOND=60 as 59.
+- Invalid dates are never generated and never count. A gap wall clock
+  resolves by RFC 5545 3.3.5 (jiff compatible); a fold takes its first
+  side. Resolved instants leave through an ordered buffer bounded by
+  the 26-hour civil-to-instant offset.
+- Coincident instants are one occurrence, counted once; COUNT counts
+  distinct instants and is decided before EXDATE, overrides and
+  windows. All-day series key by date and never collapse.
+- DTSTART is always the first occurrence at its stored instant (a
+  later-fold start keeps its side); resolved instants before it are
+  dropped. An unsynchronized DTSTART is a mock policy for raw
+  iCalendar and fixtures; Graph writes refuse it.
+- Occurrence end = start + exact stored span (the DTEND rule).
+- Instance ids `{master}_{YYYYMMDDTHHMMSSZ}` / `{master}_{YYYYMMDD}`;
+  the shape is a reserved namespace, routed only through instance
+  lookup; a stored reserved-shape id is a loud 500 on list and lookup.
+  DELETE of an instance adds an exclusion to the master; PATCH, RSVP
+  and move of an instance are 400.
+- Every write keeps a recurring series on a whole-second start and
+  whole-second exclusions; gcal and Graph refuse a timed/all-day flip
+  that would carry exclusions (JMAP re-keys them by local key, the
+  link 1 policy, documented as lossy at its code site).
+- Writes refuse rules the expander does not model (sub-daily FREQ,
+  RSCALE, extension parts) and RFC 5545 MUST-NOT combinations.
+- syncToken + singleEvents=true is 400 and an expanded list carries no
+  nextSyncToken; Graph calendarView/delta stays master-shaped.
+- Per-endpoint predicates: Google, Graph, JMAP `end > lo && start < hi`;
+  CalDAV the RFC 4791 9.9 table (zero-length point rule).
+- Open windows cap each series at 1000 occurrences after filters;
+  bounded windows are never capped. Graph calendarView keeps absent
+  bounds open (real Graph requires both): tightening it needs
+  tests/graph.rs, which another agent owned when this landed.
+- Search is finite: seek when no COUNT, a 400-year Gregorian cycle
+  (`C / gcd(C, INTERVAL)` periods) proves a candidate-free rule empty,
+  and the date domain ends generation.
 
-1. Instance ids: stable from master id + original key (Google's
-   `{id}_{YYYYMMDDTHHMMSSZ}` / `_{YYYYMMDD}` convention), and how a
-   write to an instance id is answered (refuse, or route to the master).
-2. Gap and invalid-date generation: RFC 5545 skips invalid dates (Feb
-   30) and they do not count toward COUNT; verify what it says for a
-   generated wall clock in a DST gap before deciding (codex claimed
-   skip; RFC 5545 3.3.5 may say resolve forward).
-3. EXDATE filters the generated set and does not replenish COUNT.
-4. Occurrence ends: whether `Event` grows a duration-kind slot so an
-   occurrence across DST ends by the authored semantics (CalDAV
-   `DTEND` = same exact duration, `DURATION`/JMAP `P1D` = nominal).
-   Link 1 already collapses existing writes to two instants, so the
-   slot only helps writes made after it lands.
-5. Bound unwindowed expansion (an absent `timeMax` or an endless rule).
-6. Delta interaction: a master-only sync-token delta cannot reconcile
-   instance ids a client got from an expanded read after a rule edit or
-   delete. Decide what `syncToken` + `singleEvents=true` serves.
-7. Unmodelled RRULE parts (BYSETPOS, WKST with INTERVAL, BYWEEKNO ...)
-   the expander meets: refuse to expand (serve the master) or extend
-   `ParsedRule`.
+## Link 3 (open): what needs `src/fixture.rs`
 
-Acceptance case: an Oslo weekly series whose master starts before a
-DST transition, whose duration crosses it on a later instance, and
-whose final eligible instance is excluded - every endpoint gives the
-right instances without inferring anything from the master's elapsed
-span or another protocol's response.
+Each of these needs a field or a check in the shared fixture module:
+
+1. Authored duration kind on `Event` (nominal `P1D` / CalDAV
+   `DURATION` vs exact `DTEND`), so an occurrence crossing DST ends by
+   the authored semantics. Link 2 uses the exact span for every event.
+2. The written civil anchor: a wire write in a DST gap stores the
+   resolved instant, so `local(start)` is the anchor and later
+   occurrences repeat the resolved clock (an authored Oslo 02:30 on
+   2026-03-29 recurs at 03:30). Link 2's correctness claim excludes
+   such series.
+3. A calendar zone (`[[calendar]] time_zone`): Google reads all-day
+   dates in the calendar zone; link 2 reads them in UTC on Google and
+   Graph.
+4. Fixture-load and change-script refusal of reserved instance-id
+   shapes, of rules the expander does not model, and of fractional
+   recurring starts / exclusions (writes already refuse them; until
+   then a fixture can author them and gets the loud 500 or DTSTART-only
+   expansion).
+5. `Event::raw_ical`'s doc in `src/fixture.rs` still says the
+   structured start / end drive the CalDAV time-range; a readable raw
+   body is now evaluated by its own VEVENTs (the fixture-format
+   reference already says so).
+6. Graph `calendarView` with an absent bound is still served (open,
+   capped); real Graph requires both. Make it 400 and update
+   tests/graph.rs `graph_calendar_view_filters_by_range`, which pins
+   the open form.
+7. Graph `calendarView/delta` serves masters where real Graph serves
+   occurrences (no consumer: bifrost never calls it).

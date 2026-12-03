@@ -8,14 +8,21 @@
 //! parse the RRULE into a [`ParsedRule`] and project each layer
 //! accordingly.
 //!
-//! Scope of the parser is limited to what ratatoskr's recurrence
-//! sync code actually exercises: FREQ (DAILY/WEEKLY/MONTHLY/YEARLY),
-//! INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY, BYMONTH. Anything else
-//! (BYSETPOS, BYHOUR, BYMINUTE, BYWEEKNO, WKST, ...) is parsed but
-//! silently dropped from the structured translations; the raw
-//! string keeps the data on CalDAV / gcal so a fixture can still
-//! author them for those paths. Stage 2 of CalDAV recurrence (when
-//! a fixture forces it) extends the structured translators.
+//! The parser models the whole RFC 5545 RRULE vocabulary for the
+//! DAILY / WEEKLY / MONTHLY / YEARLY frequencies (INTERVAL, COUNT,
+//! UNTIL, BYMONTH, BYWEEKNO, BYYEARDAY, BYMONTHDAY, BYDAY with
+//! ordinals, BYHOUR, BYMINUTE, BYSECOND, BYSETPOS, WKST). Anything else
+//! (a sub-daily FREQ, RSCALE, an extension part, a malformed value) is
+//! listed in [`ParsedRule::unmodelled`]: every write refuses such a rule
+//! ([`check_written_rule`]) and the expander ([`Series::occurrences`])
+//! serves it as its DTSTART alone. Each structured projection (Graph, JSCalendar)
+//! emits a rule only where it can say the same series.
+
+mod expand;
+pub use expand::{
+    Occurrence, Occurrences, Series, Stamp, any_occurrence, framed, instance_id,
+    is_reserved_instance_id, overlaps, overlaps_caldav, rule_generates_start, split_instance_id,
+};
 
 use jiff::Timestamp;
 
@@ -91,6 +98,32 @@ impl Weekday {
             "SA" => Some(Self::Sa),
             "SU" => Some(Self::Su),
             _ => None,
+        }
+    }
+
+    pub fn to_jiff(self) -> jiff::civil::Weekday {
+        use jiff::civil::Weekday as W;
+        match self {
+            Self::Mo => W::Monday,
+            Self::Tu => W::Tuesday,
+            Self::We => W::Wednesday,
+            Self::Th => W::Thursday,
+            Self::Fr => W::Friday,
+            Self::Sa => W::Saturday,
+            Self::Su => W::Sunday,
+        }
+    }
+
+    pub fn from_jiff(w: jiff::civil::Weekday) -> Self {
+        use jiff::civil::Weekday as W;
+        match w {
+            W::Monday => Self::Mo,
+            W::Tuesday => Self::Tu,
+            W::Wednesday => Self::We,
+            W::Thursday => Self::Th,
+            W::Friday => Self::Fr,
+            W::Saturday => Self::Sa,
+            W::Sunday => Self::Su,
         }
     }
 
@@ -452,25 +485,18 @@ pub fn parse_exdate(
 /// (MUST NOT). A malformed bound read as absent would store an endless
 /// series.
 pub fn check_written_rule(raw: &str, start: StartKind) -> Result<(), String> {
-    let mut until = None;
-    let mut count = false;
-    for part in raw.split(';') {
-        let Some((key, val)) = part.split_once('=') else {
-            continue;
-        };
-        match key.trim().to_ascii_uppercase().as_str() {
-            "UNTIL" => {
-                until =
-                    Some(Until::parse(val.trim()).ok_or_else(|| {
-                        format!("RRULE UNTIL {val:?} is not a DATE or DATE-TIME")
-                    })?);
-            }
-            "COUNT" => count = true,
-            _ => {}
-        }
+    let rule = ParsedRule::parse(raw);
+    if let Some(part) = rule.unmodelled.first() {
+        return Err(format!(
+            "RRULE part {part:?} is not expanded by this server (a sub-daily FREQ, \
+             RSCALE, an extension part or a malformed value)"
+        ));
     }
-    if let Some(u) = until {
-        if count {
+    let Some(freq) = rule.freq else {
+        return Err("RRULE carries no FREQ".into());
+    };
+    if let Some(u) = rule.until {
+        if rule.count.is_some() {
             return Err("RRULE carries both COUNT and UNTIL".into());
         }
         if u.kind() != start {
@@ -479,6 +505,63 @@ pub fn check_written_rule(raw: &str, start: StartKind) -> Result<(), String> {
                 u.token()
             ));
         }
+    }
+    // RFC 5545 3.3.10 MUST NOTs.
+    let ordinal = rule.by_day.iter().any(|d| d.ordinal.is_some());
+    if ordinal && !matches!(freq, Frequency::Monthly | Frequency::Yearly) {
+        return Err("BYDAY carries an ordinal outside a MONTHLY or YEARLY rule".into());
+    }
+    if ordinal && !rule.by_week_no.is_empty() {
+        return Err("BYDAY carries an ordinal beside BYWEEKNO".into());
+    }
+    if !rule.by_week_no.is_empty() && freq != Frequency::Yearly {
+        return Err("BYWEEKNO is only valid in a YEARLY rule".into());
+    }
+    if !rule.by_year_day.is_empty() && freq != Frequency::Yearly {
+        return Err("BYYEARDAY is only valid in a YEARLY rule".into());
+    }
+    if !rule.by_month_day.is_empty() && freq == Frequency::Weekly {
+        return Err("BYMONTHDAY is not valid in a WEEKLY rule".into());
+    }
+    if !rule.by_set_pos.is_empty()
+        && rule.by_day.is_empty()
+        && rule.by_month_day.is_empty()
+        && rule.by_month.is_empty()
+        && rule.by_year_day.is_empty()
+        && rule.by_week_no.is_empty()
+        && rule.by_hour.is_empty()
+        && rule.by_minute.is_empty()
+        && rule.by_second.is_empty()
+    {
+        return Err("BYSETPOS needs another BYxxx part".into());
+    }
+    Ok(())
+}
+
+/// Check the series a write leaves behind (the MERGED record, so a patch
+/// that only moves the start is checked too): a recurring series starts
+/// on a whole second and every exclusion names one, so its occurrences,
+/// its EXDATEs (which RFC 5545 cannot write with a fraction) and its
+/// instance ids all compare exactly; an all-day series' exclusions are
+/// dates (UTC midnight).
+pub fn check_series(
+    rule: Option<&str>,
+    start: Timestamp,
+    all_day: bool,
+    exdates: &[Timestamp],
+) -> Result<(), String> {
+    if rule.is_some() && start.subsec_nanosecond() != 0 {
+        return Err("a recurring event must start on a whole second".into());
+    }
+    if exdates.iter().any(|x| x.subsec_nanosecond() != 0) {
+        return Err("an exclusion must name a whole second".into());
+    }
+    if all_day
+        && exdates
+            .iter()
+            .any(|x| x.as_second().rem_euclid(86_400) != 0)
+    {
+        return Err("an all-day series cannot keep a timed exclusion".into());
     }
     Ok(())
 }
@@ -492,49 +575,109 @@ pub struct ParsedRule {
     pub by_day: Vec<ByDay>,
     pub by_month_day: Vec<i8>,
     pub by_month: Vec<u8>,
+    pub by_year_day: Vec<i16>,
+    pub by_week_no: Vec<i8>,
+    pub by_hour: Vec<u8>,
+    pub by_minute: Vec<u8>,
+    pub by_second: Vec<u8>,
+    pub by_set_pos: Vec<i16>,
+    pub wkst: Option<Weekday>,
+    /// Every part of the raw value this parse does not model or could
+    /// not read, as written (`"FREQ=HOURLY"`, `"RSCALE=..."`, a malformed
+    /// `"BYDAY=XX"`, a repeated key). Empty for a rule every projection
+    /// and the expander understand in full.
+    pub unmodelled: Vec<String>,
+}
+
+/// Parse a comma list whose every element passes `f`; `None` if any
+/// element does not (the whole part is then unmodelled).
+fn parse_list<T>(val: &str, f: impl Fn(&str) -> Option<T>) -> Option<Vec<T>> {
+    val.split(',').map(|v| f(v.trim())).collect()
+}
+
+fn ranged<T: std::str::FromStr + PartialOrd + Default>(lo: T, hi: T) -> impl Fn(&str) -> Option<T> {
+    move |s: &str| {
+        let n: T = s.parse().ok()?;
+        (n >= lo && n <= hi && n != T::default()).then_some(n)
+    }
 }
 
 impl ParsedRule {
-    /// Parse an RRULE value (without the leading `RRULE:`).
-    /// Tolerant: unknown keys are dropped, malformed values for a
-    /// known key drop just that key. Returns the empty parse if
-    /// `value` is empty or wholly unparseable.
+    /// Parse an RRULE value (without the leading `RRULE:`). Never fails:
+    /// whatever it cannot model goes to [`Self::unmodelled`].
     pub fn parse(value: &str) -> Self {
         let mut out = Self::default();
+        let mut seen: Vec<String> = Vec::new();
         for part in value.split(';') {
             let part = part.trim();
             if part.is_empty() {
                 continue;
             }
             let Some((key, val)) = part.split_once('=') else {
+                out.unmodelled.push(part.to_string());
                 continue;
             };
-            match key.trim().to_ascii_uppercase().as_str() {
-                "FREQ" => out.freq = Frequency::parse(val.trim()),
-                "INTERVAL" => out.interval = val.trim().parse().ok(),
-                "COUNT" => out.count = val.trim().parse().ok(),
-                "UNTIL" => out.until = Until::parse(val.trim()),
-                "BYDAY" => {
-                    out.by_day = val
-                        .split(',')
-                        .filter_map(|d| parse_by_day(d.trim()))
-                        .collect();
+            let key = key.trim().to_ascii_uppercase();
+            if seen.contains(&key) {
+                out.unmodelled.push(part.to_string());
+                continue;
+            }
+            seen.push(key.clone());
+            let val = val.trim();
+            let ok = match key.as_str() {
+                "FREQ" => {
+                    out.freq = Frequency::parse(val);
+                    out.freq.is_some()
                 }
-                "BYMONTHDAY" => {
-                    out.by_month_day = val
-                        .split(',')
-                        .filter_map(|d| d.trim().parse::<i8>().ok())
-                        .filter(|n| (-31..=31).contains(n) && *n != 0)
-                        .collect();
+                "INTERVAL" => {
+                    out.interval = val.parse().ok().filter(|n| *n >= 1);
+                    out.interval.is_some()
                 }
-                "BYMONTH" => {
-                    out.by_month = val
-                        .split(',')
-                        .filter_map(|d| d.trim().parse::<u8>().ok())
-                        .filter(|n| (1..=12).contains(n))
-                        .collect();
+                "COUNT" => {
+                    out.count = val.parse().ok().filter(|n| *n >= 1);
+                    out.count.is_some()
                 }
-                _ => {}
+                "UNTIL" => {
+                    out.until = Until::parse(val);
+                    out.until.is_some()
+                }
+                "WKST" => {
+                    out.wkst = Weekday::parse(val);
+                    out.wkst.is_some()
+                }
+                "BYDAY" => parse_list(val, parse_by_day)
+                    .map(|v| out.by_day = v)
+                    .is_some(),
+                "BYMONTHDAY" => parse_list(val, ranged(-31i8, 31))
+                    .map(|v| out.by_month_day = v)
+                    .is_some(),
+                "BYMONTH" => parse_list(val, ranged(1u8, 12))
+                    .map(|v| out.by_month = v)
+                    .is_some(),
+                "BYYEARDAY" => parse_list(val, ranged(-366i16, 366))
+                    .map(|v| out.by_year_day = v)
+                    .is_some(),
+                "BYWEEKNO" => parse_list(val, ranged(-53i8, 53))
+                    .map(|v| out.by_week_no = v)
+                    .is_some(),
+                "BYSETPOS" => parse_list(val, ranged(-366i16, 366))
+                    .map(|v| out.by_set_pos = v)
+                    .is_some(),
+                // Zero is a valid hour, minute and second, so these skip
+                // `ranged`'s non-zero rule.
+                "BYHOUR" => parse_list(val, |s| s.parse::<u8>().ok().filter(|n| *n <= 23))
+                    .map(|v| out.by_hour = v)
+                    .is_some(),
+                "BYMINUTE" => parse_list(val, |s| s.parse::<u8>().ok().filter(|n| *n <= 59))
+                    .map(|v| out.by_minute = v)
+                    .is_some(),
+                "BYSECOND" => parse_list(val, |s| s.parse::<u8>().ok().filter(|n| *n <= 60))
+                    .map(|v| out.by_second = v)
+                    .is_some(),
+                _ => false,
+            };
+            if !ok {
+                out.unmodelled.push(part.to_string());
             }
         }
         out
@@ -579,6 +722,21 @@ pub fn format_rrule(rule: &ParsedRule) -> Option<String> {
         let tokens: Vec<String> = rule.by_month.iter().map(u8::to_string).collect();
         parts.push(format!("BYMONTH={}", tokens.join(",")));
     }
+    fn list<T: ToString>(parts: &mut Vec<String>, key: &str, v: &[T]) {
+        if !v.is_empty() {
+            let tokens: Vec<String> = v.iter().map(T::to_string).collect();
+            parts.push(format!("{key}={}", tokens.join(",")));
+        }
+    }
+    list(&mut parts, "BYYEARDAY", &rule.by_year_day);
+    list(&mut parts, "BYWEEKNO", &rule.by_week_no);
+    list(&mut parts, "BYHOUR", &rule.by_hour);
+    list(&mut parts, "BYMINUTE", &rule.by_minute);
+    list(&mut parts, "BYSECOND", &rule.by_second);
+    list(&mut parts, "BYSETPOS", &rule.by_set_pos);
+    if let Some(w) = rule.wkst {
+        parts.push(format!("WKST={}", w.rrule_token()));
+    }
     if let Some(c) = rule.count {
         parts.push(format!("COUNT={c}"));
     }
@@ -600,74 +758,14 @@ fn parse_by_day(s: &str) -> Option<ByDay> {
     let ordinal = if ord.is_empty() {
         None
     } else {
-        ord.parse::<i32>().ok()
+        Some(
+            ord.parse::<i32>()
+                .ok()
+                .filter(|n| *n != 0 && (-53..=53).contains(n))?,
+        )
     };
     let weekday = Weekday::parse(day)?;
     Some(ByDay { ordinal, weekday })
-}
-
-/// Recurrence-aware time-range match, shared by all three calendar
-/// read surfaces: the CalDAV `time-range` REPORT filter, the JMAP
-/// `CalendarEvent/query` `after` / `before` filter, and the Graph
-/// `calendarView` range read. Real servers (JMAP, CalDAV RFC 4791,
-/// Graph) expand a recurring event's occurrences before testing a
-/// range; we approximate that expansion without materialising every
-/// instance:
-///
-/// - A NON-recurring event matches iff its own `[start, end)` interval
-///   overlaps `[range_start, range_end)` (half-open): `start < range_end
-///   && end > range_start`.
-/// - A RECURRING event (any non-`None` `recurrence_rule`) matches iff
-///   `start < range_end` (the series' DTSTART falls before the window
-///   closes) AND the recurrence is not terminated before `range_start`.
-///   Termination is read from the RRULE `UNTIL` (the series spans
-///   `[DTSTART, UNTIL]`): a rule with `UNTIL < range_start` has ended
-///   and does not match. COUNT-bounded and unbounded rules are treated
-///   as not-terminated (a documented approximation - we do not expand
-///   COUNT to find its true last occurrence).
-///
-/// An absent bound is open on that side. `zone` is the event's zone
-/// (`Event::zone`), the frame a DATE or floating `UNTIL` is read in.
-pub fn event_matches_range(
-    start: Timestamp,
-    end: Timestamp,
-    recurrence_rule: Option<&str>,
-    zone: Option<&jiff::tz::TimeZone>,
-    range_start: Option<Timestamp>,
-    range_end: Option<Timestamp>,
-) -> bool {
-    // DTSTART must fall before the window closes, for both recurring and
-    // non-recurring events (a series' first occurrence is its DTSTART).
-    if let Some(re) = range_end
-        && start >= re
-    {
-        return false;
-    }
-    match recurrence_rule {
-        // Single instance: its own interval must reach past the window's
-        // start.
-        None => {
-            if let Some(rs) = range_start
-                && end <= rs
-            {
-                return false;
-            }
-            true
-        }
-        // Recurring: matches unless an explicit UNTIL ends the series
-        // before the window opens. COUNT / unbounded rules never
-        // terminate for this test.
-        Some(rule) => {
-            if let Some(rs) = range_start
-                && let Some(until) = ParsedRule::parse(rule).until
-                && let Some(until) = until.last_instant(zone)
-                && until < rs
-            {
-                return false;
-            }
-            true
-        }
-    }
 }
 
 #[cfg(test)]
@@ -845,18 +943,26 @@ mod tests {
     }
 
     #[test]
-    fn drops_unknown_keys_quietly() {
-        // BYSETPOS / WKST not modeled; rule still parses the rest.
-        let r = ParsedRule::parse("FREQ=WEEKLY;BYSETPOS=2;WKST=MO;COUNT=5");
-        assert_eq!(r.freq, Some(Frequency::Weekly));
-        assert_eq!(r.count, Some(5));
-    }
-
-    #[test]
-    fn drops_malformed_count_but_keeps_rest() {
-        let r = ParsedRule::parse("FREQ=DAILY;COUNT=banana");
-        assert_eq!(r.freq, Some(Frequency::Daily));
-        assert_eq!(r.count, None);
+    fn models_the_whole_vocabulary_and_lists_the_rest() {
+        let raw = "FREQ=MONTHLY;BYDAY=MO,TU;BYSETPOS=-1;WKST=SU;BYHOUR=9,17;COUNT=5";
+        let r = ParsedRule::parse(raw);
+        assert!(r.unmodelled.is_empty(), "{:?}", r.unmodelled);
+        assert_eq!(r.by_set_pos, vec![-1]);
+        assert_eq!(r.wkst, Some(Weekday::Su));
+        assert_eq!(r.by_hour, vec![9, 17]);
+        assert_eq!(ParsedRule::parse(&format_rrule(&r).unwrap()), r);
+        let r = ParsedRule::parse("FREQ=HOURLY;COUNT=banana;X-NAME=1;BYDAY=MO,XX");
+        assert_eq!(r.freq, None);
+        assert_eq!(
+            r.unmodelled,
+            vec!["FREQ=HOURLY", "COUNT=banana", "X-NAME=1", "BYDAY=MO,XX"]
+        );
+        assert!(check_written_rule("FREQ=HOURLY", StartKind::Utc).is_err());
+        assert!(check_written_rule("FREQ=WEEKLY;BYDAY=2MO", StartKind::Utc).is_err());
+        assert!(check_written_rule("FREQ=MONTHLY;BYWEEKNO=2", StartKind::Utc).is_err());
+        assert!(check_written_rule("FREQ=WEEKLY;BYMONTHDAY=2", StartKind::Utc).is_err());
+        assert!(check_written_rule("FREQ=MONTHLY;BYSETPOS=1", StartKind::Utc).is_err());
+        assert!(check_written_rule("FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1", StartKind::Utc).is_ok());
     }
 
     #[test]
@@ -918,7 +1024,7 @@ mod tests {
         assert_eq!(format_rrule(&r), None);
     }
 
-    /// [`event_matches_range`] for a UTC event.
+    /// Whether a UTC event has a live occurrence overlapping the window.
     fn matches(
         s: Timestamp,
         e: Timestamp,
@@ -926,7 +1032,15 @@ mod tests {
         rs: Option<Timestamp>,
         re: Option<Timestamp>,
     ) -> bool {
-        event_matches_range(s, e, rule, None, rs, re)
+        let series = Series {
+            start: s,
+            end: e,
+            all_day: false,
+            zone: None,
+            rule,
+            exdates: &[],
+        };
+        any_occurrence(&series, &jiff::tz::TimeZone::UTC, rs, re, overlaps)
     }
 
     fn dt(y: i16, mo: i8, d: i8) -> Timestamp {
@@ -974,10 +1088,11 @@ mod tests {
     }
 
     #[test]
-    fn recurring_count_bounded_treated_as_not_terminated() {
+    fn recurring_count_bounded_ends_at_its_last_occurrence() {
+        // Ten Mondays from January 2024 end in March 2024.
         let s = utc_ymd_hms(2024, 1, 1, 9, 0, 0).unwrap();
         let e = utc_ymd_hms(2024, 1, 1, 9, 30, 0).unwrap();
-        assert!(matches(
+        assert!(!matches(
             s,
             e,
             Some("FREQ=WEEKLY;BYDAY=MO;COUNT=10"),
@@ -1041,5 +1156,283 @@ mod tests {
             None,
             None
         ));
+    }
+
+    fn at(y: i16, mo: i8, d: i8, h: i8, mi: i8) -> Timestamp {
+        utc_ymd_hms(y, mo, d, h, mi, 0).unwrap()
+    }
+
+    fn starts(series: &Series<'_>, n: usize) -> Vec<Timestamp> {
+        series.occurrences(None).take(n).map(|o| o.start).collect()
+    }
+
+    fn timed<'a>(start: Timestamp, end: Timestamp, zone: &str, rule: &'a str) -> Series<'a> {
+        Series {
+            start,
+            end,
+            all_day: false,
+            zone: Some(jiff::tz::TimeZone::get(zone).unwrap()),
+            rule: Some(rule),
+            exdates: &[],
+        }
+    }
+
+    /// The design's acceptance case: an Oslo weekly series starting
+    /// before the spring transition keeps its wall clock across it, an
+    /// occurrence whose exact span crosses the transition ends after that
+    /// span, and an excluded final occurrence is flagged, not replaced.
+    #[test]
+    fn oslo_weekly_series_across_dst_with_excluded_last_instance() {
+        // Saturdays 23:00 Oslo (CET, 22:00Z), 8 hours, four occurrences;
+        // the third (2026-03-28) runs across the 02:00 -> 03:00 gap.
+        let ex = [at(2026, 4, 4, 21, 0)];
+        let s = Series {
+            exdates: &ex,
+            ..timed(
+                at(2026, 3, 14, 22, 0),
+                at(2026, 3, 15, 6, 0),
+                "Europe/Oslo",
+                "FREQ=WEEKLY;COUNT=4",
+            )
+        };
+        let occ: Vec<Occurrence> = s.occurrences(None).collect();
+        let got: Vec<(Timestamp, Timestamp, bool)> =
+            occ.iter().map(|o| (o.start, o.end, o.excluded)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (at(2026, 3, 14, 22, 0), at(2026, 3, 15, 6, 0), false),
+                (at(2026, 3, 21, 22, 0), at(2026, 3, 22, 6, 0), false),
+                // 23:00 CET still; ends 8 exact hours later (08:00 CEST).
+                (at(2026, 3, 28, 22, 0), at(2026, 3, 29, 6, 0), false),
+                // 23:00 CEST is 21:00Z; the EXDATE names it.
+                (at(2026, 4, 4, 21, 0), at(2026, 4, 5, 5, 0), true),
+            ]
+        );
+        // A window around the excluded night matches nothing; one at
+        // 06:30 CEST on March 29 catches the crossing occurrence.
+        let oslo = jiff::tz::TimeZone::get("Europe/Oslo").unwrap();
+        assert!(!any_occurrence(
+            &s,
+            &oslo,
+            Some(at(2026, 4, 4, 20, 0)),
+            Some(at(2026, 4, 5, 6, 0)),
+            overlaps
+        ));
+        assert!(any_occurrence(
+            &s,
+            &oslo,
+            Some(at(2026, 3, 29, 4, 30)),
+            Some(at(2026, 3, 29, 4, 40)),
+            overlaps
+        ));
+    }
+
+    /// Gap resolution reorders civil readings; emission stays in instant
+    /// order, and two readings on one instant are one occurrence that
+    /// COUNT counts once.
+    #[test]
+    fn gap_readings_are_ordered_and_collapse() {
+        let s = timed(
+            at(2026, 3, 29, 0, 0),
+            at(2026, 3, 29, 0, 10),
+            "Europe/Oslo",
+            "FREQ=DAILY;BYHOUR=1,2,3;BYMINUTE=0,30;COUNT=5",
+        );
+        let occ: Vec<Occurrence> = s.occurrences(None).collect();
+        let got: Vec<Timestamp> = occ.iter().map(|o| o.start).collect();
+        // 01:00, 01:30, then 02:00 / 03:00 (one instant), then 02:30 /
+        // 03:30 (one instant), then the next day's 01:00.
+        assert_eq!(
+            got,
+            vec![
+                at(2026, 3, 29, 0, 0),
+                at(2026, 3, 29, 0, 30),
+                at(2026, 3, 29, 1, 0),
+                at(2026, 3, 29, 1, 30),
+                at(2026, 3, 29, 23, 0),
+            ]
+        );
+        assert_eq!(occ[2].civil.len(), 2);
+        assert!(got.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    /// A DTSTART on the second side of a fold keeps its instant and is
+    /// the first occurrence; no generated reading precedes it.
+    #[test]
+    fn later_fold_seed_is_kept() {
+        // 2026-10-25 02:30 CET (+01:00) is 01:30Z, the second 02:30.
+        let s = timed(
+            at(2026, 10, 25, 1, 30),
+            at(2026, 10, 25, 1, 45),
+            "Europe/Oslo",
+            "FREQ=DAILY;COUNT=2",
+        );
+        assert_eq!(
+            starts(&s, 5),
+            vec![at(2026, 10, 25, 1, 30), at(2026, 10, 26, 1, 30)]
+        );
+        let one = timed(
+            at(2026, 10, 25, 1, 30),
+            at(2026, 10, 25, 1, 45),
+            "Europe/Oslo",
+            "FREQ=DAILY;BYMINUTE=30,45;COUNT=1",
+        );
+        assert_eq!(starts(&one, 5), vec![at(2026, 10, 25, 1, 30)]);
+    }
+
+    /// Invalid dates are skipped and do not count; BYSETPOS selects over
+    /// the whole month before the DTSTART clip; BYSECOND=60 reads as 59.
+    #[test]
+    fn invalid_dates_setpos_and_leap_seconds() {
+        let utc = |rule| Series {
+            start: at(2026, 1, 30, 9, 0),
+            end: at(2026, 1, 30, 10, 0),
+            all_day: false,
+            zone: None,
+            rule: Some(rule),
+            exdates: &[],
+        };
+        assert_eq!(
+            starts(&utc("FREQ=MONTHLY;COUNT=3"), 5),
+            vec![
+                at(2026, 1, 30, 9, 0),
+                at(2026, 3, 30, 9, 0),
+                at(2026, 4, 30, 9, 0)
+            ]
+        );
+        // Last weekday of each month; January's is the 30th itself.
+        assert_eq!(
+            starts(
+                &utc("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=3"),
+                5
+            ),
+            vec![
+                at(2026, 1, 30, 9, 0),
+                at(2026, 2, 27, 9, 0),
+                at(2026, 3, 31, 9, 0)
+            ]
+        );
+        // First Monday: January's (the 5th) precedes DTSTART and is not
+        // replaced by a later January Monday.
+        let first_monday = Series {
+            start: at(2026, 1, 5, 9, 0),
+            ..utc("FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1;COUNT=2")
+        };
+        assert_eq!(
+            starts(&first_monday, 5),
+            vec![at(2026, 1, 5, 9, 0), at(2026, 2, 2, 9, 0)]
+        );
+        let leap = utc("FREQ=DAILY;BYSECOND=60;COUNT=2");
+        assert_eq!(
+            starts(&leap, 5),
+            vec![
+                at(2026, 1, 30, 9, 0),
+                at(2026, 1, 30, 9, 0) + jiff::SignedDuration::from_secs(59)
+            ]
+        );
+    }
+
+    /// YEARLY BYWEEKNO takes the days of the calendar year inside the
+    /// named weeks, pinned with BYSETPOS and INTERVAL.
+    #[test]
+    fn byweekno_partitions_by_calendar_year() {
+        let s = Series {
+            start: at(2024, 12, 30, 9, 0),
+            end: at(2024, 12, 30, 10, 0),
+            all_day: false,
+            zone: None,
+            rule: Some("FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=-1;COUNT=3"),
+            exdates: &[],
+        };
+        // Week 1 of 2025 is 2024-12-30 .. 2025-01-05; in calendar 2024 its
+        // last day there is the 31st, in 2025 the 5th; week 1 of 2026
+        // starts 2025-12-29, so 2025's last such day is the 31st.
+        assert_eq!(
+            starts(&s, 5),
+            vec![
+                at(2024, 12, 30, 9, 0),
+                at(2024, 12, 31, 9, 0),
+                at(2025, 12, 31, 9, 0)
+            ]
+        );
+        let every_other = Series {
+            rule: Some("FREQ=YEARLY;INTERVAL=2;BYWEEKNO=1;BYDAY=MO;COUNT=3"),
+            ..s
+        };
+        // Mondays of a week 1 inside 2024, 2026 (none: its week 1
+        // Monday is 2025-12-29, and 2026-12-28 is week 53), 2028, 2030
+        // (week 1 of 2031 starts Monday 2030-12-30).
+        assert_eq!(
+            starts(&every_other, 5),
+            vec![
+                at(2024, 12, 30, 9, 0),
+                at(2028, 1, 3, 9, 0),
+                at(2030, 12, 30, 9, 0)
+            ]
+        );
+    }
+
+    /// A rule whose filters never meet ends, with or without a window.
+    #[test]
+    fn empty_rules_terminate() {
+        let s = Series {
+            start: at(2026, 1, 5, 9, 0),
+            end: at(2026, 1, 5, 10, 0),
+            all_day: false,
+            zone: None,
+            rule: Some("FREQ=DAILY;INTERVAL=7;BYDAY=TU"),
+            exdates: &[],
+        };
+        assert_eq!(starts(&s, 5), vec![at(2026, 1, 5, 9, 0)]);
+        assert!(!matches(
+            s.start,
+            s.end,
+            s.rule,
+            Some(at(2030, 1, 1, 0, 0)),
+            None
+        ));
+    }
+
+    /// An endless series seeks straight to a far window.
+    #[test]
+    fn endless_series_seeks() {
+        assert!(matches(
+            at(2000, 1, 3, 9, 0),
+            at(2000, 1, 3, 9, 30),
+            Some("FREQ=DAILY"),
+            Some(at(9000, 6, 1, 0, 0)),
+            Some(at(9000, 6, 2, 0, 0))
+        ));
+    }
+
+    #[test]
+    fn instance_ids_round_trip_and_reserve_their_shape() {
+        let s = timed(
+            at(2026, 3, 14, 22, 0),
+            at(2026, 3, 15, 6, 0),
+            "Europe/Oslo",
+            "FREQ=WEEKLY",
+        );
+        let third = s.occurrences(None).nth(2).unwrap();
+        let id = instance_id("ev-1", &third, false);
+        assert_eq!(id, "ev-1_20260328T220000Z");
+        let (master, stamp) = split_instance_id(&id).unwrap();
+        assert_eq!(master, "ev-1");
+        assert_eq!(s.occurrence_at(&stamp), Some(third));
+        assert!(
+            s.occurrence_at(&Stamp::Utc(at(2026, 3, 28, 21, 0)))
+                .is_none()
+        );
+        assert!(is_reserved_instance_id("a_b_20260101"));
+        assert!(!is_reserved_instance_id("mock-event-3"));
+        assert!(!is_reserved_instance_id("_20260101"));
+    }
+
+    #[test]
+    fn caldav_point_rule_only_for_zero_length() {
+        let p = at(2026, 1, 1, 9, 0);
+        assert!(overlaps_caldav((p, p), Some(p), Some(at(2026, 1, 2, 0, 0))));
+        assert!(!overlaps((p, p), Some(p), Some(at(2026, 1, 2, 0, 0))));
     }
 }

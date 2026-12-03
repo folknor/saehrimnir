@@ -81,7 +81,9 @@ struct ListParams {
     #[serde(default, rename = "timeMax")]
     time_max: Option<String>,
     #[serde(default, rename = "singleEvents")]
-    _single_events: Option<bool>,
+    single_events: Option<bool>,
+    #[serde(default, rename = "showDeleted")]
+    show_deleted: Option<bool>,
     #[serde(default, rename = "maxResults")]
     max_results: Option<usize>,
     #[serde(default, rename = "orderBy")]
@@ -216,6 +218,19 @@ async fn list_events(
     //   `fullSyncRequired`. ratatoskr's recovery path matches on
     //   `"410"` or `"sync token"` substrings to drop the saved
     //   token and retry without it.
+    // An incremental sync of EXPANDED instances is not modelled: the
+    // change log records masters, and a master-only delta would hand out
+    // ids a client holding instance ids cannot reconcile after a rule
+    // edit. bifrost never sends a syncToken here, so the combination is
+    // refused rather than answered with masters.
+    let single_events = params.single_events == Some(true);
+    if single_events && params.sync_token.is_some() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "syncToken with singleEvents=true is not supported by this server",
+            "badRequest",
+        );
+    }
     if params.sync_token.as_deref() == Some(fixture.state_for(&account_id)) {
         return ok_json(json!({
             "kind": "calendar#events",
@@ -255,14 +270,15 @@ async fn list_events(
     }
 
     // Non-delta windowed pull (bifrost's `events_in_range`): no
-    // syncToken, `timeMin` / `timeMax` bound the window and
-    // `orderBy=startTime` requests start-ordered results. Keep events
-    // overlapping `[timeMin, timeMax)`; an absent bound is open on that
-    // side. The overlap stays coarse (bifrost re-filters client-side),
-    // matching the Graph / JMAP calendar mocks. A supplied bound that
-    // is not RFC 3339 with an offset is a 400, as Google answers -
-    // reading it as open would widen the result and hide the client's
-    // bad timestamp.
+    // syncToken, `timeMin` / `timeMax` bound the window (Google: an
+    // event's END is after `timeMin` and its start before `timeMax`; an
+    // absent bound is open) and `orderBy=startTime` requests
+    // start-ordered results. With `singleEvents=true` each recurring
+    // series is replaced by its instances (`expanded_rows`); otherwise a
+    // master is listed when one of its live occurrences overlaps. A
+    // supplied bound that is not RFC 3339 with an offset is a 400, as
+    // Google answers - reading it as open would widen the result and
+    // hide the client's bad timestamp.
     let mut bounds = [None, None];
     for (slot, (name, raw)) in bounds
         .iter_mut()
@@ -289,15 +305,40 @@ async fn list_events(
             "badRequest",
         );
     }
-    let mut all: Vec<&Event> = fixture
+    let events = fixture
         .events_for(&account_id)
-        .filter(|e| e.calendar_id == calendar)
-        .filter(|e| event_in_window(e, time_min, time_max))
-        .collect();
+        .filter(|e| e.calendar_id == calendar);
+    // Each row: its sort start, its id, its body.
+    let mut all: Vec<(jiff::Timestamp, String, Value)> = Vec::new();
+    for e in events {
+        // A stored id in the instance namespace would be published here
+        // and then routed as an occurrence on lookup: refuse loudly.
+        if crate::recurrence::is_reserved_instance_id(&e.id) {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!(
+                    "fixture event {:?} sits in the recurrence instance namespace",
+                    e.id
+                ),
+                "backendError",
+            );
+        }
+        if single_events && e.recurrence_rule.is_some() {
+            all.extend(expanded_rows(
+                &fixture,
+                e,
+                time_min,
+                time_max,
+                params.show_deleted == Some(true),
+            ));
+        } else if event_in_window(e, time_min, time_max) {
+            all.push((e.start, e.id.clone(), serialize_event(&fixture, e)));
+        }
+    }
     if params.order_by.as_deref() == Some("startTime") {
-        all.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
+        all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     } else {
-        all.sort_by(|a, b| a.id.cmp(&b.id));
+        all.sort_by(|a, b| a.1.cmp(&b.1));
     }
     let total = all.len();
     let page_size = params
@@ -313,10 +354,7 @@ async fn list_events(
         );
     }
     let end = (offset + page_size).min(total);
-    let items: Vec<Value> = all[offset..end]
-        .iter()
-        .map(|e| serialize_event(&fixture, e))
-        .collect();
+    let items: Vec<Value> = all.drain(offset..end).map(|(_, _, v)| v).collect();
 
     let mut body = Map::new();
     body.insert("kind".into(), Value::String("calendar#events".into()));
@@ -327,7 +365,10 @@ async fn list_events(
             "nextPageToken".into(),
             Value::String(encode_page_token(end)),
         );
-    } else {
+    } else if !single_events {
+        // No sync token for an expanded list: an incremental sync of
+        // instances is refused above, so one would be a promise the
+        // server cannot keep.
         body.insert(
             "nextSyncToken".into(),
             Value::String(fixture.state_for(&account_id).to_string()),
@@ -431,9 +472,15 @@ fn serialize_event(fix: &Fixture, e: &Event) -> Value {
 }
 
 fn serialize_event_times(e: &Event) -> (Value, Value) {
+    serialize_times(e, e.start, e.end)
+}
+
+/// `start` / `end` for `e`'s shape, at the given instants (the event's
+/// own, or one occurrence's).
+fn serialize_times(e: &Event, start: jiff::Timestamp, end: jiff::Timestamp) -> (Value, Value) {
     if e.is_all_day {
-        let start = json!({"date": e.start.strftime("%Y-%m-%d").to_string()});
-        let end = json!({"date": e.end.strftime("%Y-%m-%d").to_string()});
+        let start = json!({"date": start.strftime("%Y-%m-%d").to_string()});
+        let end = json!({"date": end.strftime("%Y-%m-%d").to_string()});
         (start, end)
     } else {
         // `dateTime` is an absolute RFC 3339 instant; `timeZone` is the
@@ -443,11 +490,11 @@ fn serialize_event_times(e: &Event) -> (Value, Value) {
         let zone = e.time_zone.as_deref().unwrap_or("UTC");
         // A stored fraction is printed (the write paths keep it).
         let start = json!({
-            "dateTime": e.start.to_string(),
+            "dateTime": start.to_string(),
             "timeZone": zone,
         });
         let end = json!({
-            "dateTime": e.end.to_string(),
+            "dateTime": end.to_string(),
             "timeZone": zone,
         });
         (start, end)
@@ -466,20 +513,155 @@ fn parse_range_bound(s: &str) -> Option<jiff::Timestamp> {
     jiff::Timestamp::from_second(ts.as_second()).ok()
 }
 
-/// Half-open overlap test against `[min, max)`; an absent bound is open
-/// on that side.
+/// Whether an event (a single event, or a master listed without
+/// expansion) has a live occurrence ending after `min` and starting
+/// before `max`. All-day dates read in UTC: the mock's calendars carry
+/// no zone of their own.
 fn event_in_window(e: &Event, min: Option<jiff::Timestamp>, max: Option<jiff::Timestamp>) -> bool {
-    if let Some(m) = min
-        && e.end <= m
-    {
-        return false;
+    crate::recurrence::any_occurrence(
+        &crate::recurrence::Series::of(e),
+        &jiff::tz::TimeZone::UTC,
+        min,
+        max,
+        crate::recurrence::overlaps,
+    )
+}
+
+/// How many instances one series contributes to a `singleEvents=true`
+/// list with no `timeMax`, counted after the window and `showDeleted`
+/// filters: an endless series still yields a finite list. A bounded
+/// window is never capped.
+const MAX_INSTANCES_PER_SERIES: usize = 1000;
+
+/// The `singleEvents=true` rows of the recurring event `e`: one instance
+/// per live occurrence overlapping the window, plus a cancelled stub per
+/// excluded one when `show_deleted` (the deletion notice bifrost reads
+/// off `originalStartTime`).
+fn expanded_rows(
+    fix: &Fixture,
+    e: &Event,
+    min: Option<jiff::Timestamp>,
+    max: Option<jiff::Timestamp>,
+    show_deleted: bool,
+) -> Vec<(jiff::Timestamp, String, Value)> {
+    let series = crate::recurrence::Series::of(e);
+    let span = e.end.duration_since(e.start);
+    let from = min.and_then(|m| m.checked_sub(span).ok());
+    let mut rows = Vec::new();
+    for occ in series.occurrences(from) {
+        // A bounded window is served whole; only an open one is capped.
+        if max.is_some_and(|m| occ.start >= m)
+            || (max.is_none() && rows.len() >= MAX_INSTANCES_PER_SERIES)
+        {
+            break;
+        }
+        if !crate::recurrence::overlaps((occ.start, occ.end), min, max) {
+            continue;
+        }
+        if occ.excluded && !show_deleted {
+            continue;
+        }
+        let id = crate::recurrence::instance_id(&e.id, &occ, e.is_all_day);
+        let row = if occ.excluded {
+            cancelled_instance(e, &occ, &id)
+        } else {
+            serialize_instance(fix, e, &occ, &id)
+        };
+        rows.push((occ.start, id, row));
     }
-    if let Some(m) = max
-        && e.start >= m
-    {
-        return false;
+    rows
+}
+
+/// One instance of the series `e`: the master's projection with the
+/// occurrence's id and times, `recurringEventId`, `originalStartTime`
+/// (the occurrence's own start: the mock stores no moved instances), the
+/// master's `iCalUID` and etag, and no `recurrence`.
+fn serialize_instance(
+    fix: &Fixture,
+    e: &Event,
+    occ: &crate::recurrence::Occurrence,
+    id: &str,
+) -> Value {
+    let mut v = serialize_event(fix, e);
+    let (start, end) = serialize_times(e, occ.start, occ.end);
+    if let Value::Object(obj) = &mut v {
+        obj.remove("recurrence");
+        obj.insert("id".into(), Value::String(id.to_string()));
+        obj.insert("recurringEventId".into(), Value::String(e.id.clone()));
+        obj.insert("originalStartTime".into(), start.clone());
+        obj.insert("start".into(), start);
+        obj.insert("end".into(), end);
     }
-    true
+    v
+}
+
+/// The cancelled instance Google lists under `showDeleted=true` (and
+/// serves on a GET of a deleted instance): id, status, the series and
+/// the original start, nothing else.
+fn cancelled_instance(e: &Event, occ: &crate::recurrence::Occurrence, id: &str) -> Value {
+    json!({
+        "kind": "calendar#event",
+        "id": id,
+        "status": "cancelled",
+        "recurringEventId": e.id,
+        "originalStartTime": serialize_times(e, occ.start, occ.end).0,
+    })
+}
+
+/// What an event id addresses: a stored event, or an occurrence of a
+/// stored recurring event (`recurrence::instance_id`).
+enum Target {
+    Stored(usize),
+    Instance {
+        master: usize,
+        occ: crate::recurrence::Occurrence,
+    },
+}
+
+/// Resolve `event_id` in `calendar` of `account_id`. A reserved-shape id
+/// routes ONLY through instance lookup (a stale occurrence id must never
+/// reach a stored record); a stored record holding such an id is an
+/// inconsistent fixture and answers a loud 500.
+fn resolve_target(
+    fix: &Fixture,
+    account_id: &str,
+    calendar: &str,
+    event_id: &str,
+) -> Result<Target, Box<Response>> {
+    let Some((master_id, stamp)) = crate::recurrence::split_instance_id(event_id) else {
+        return event_index(fix, account_id, calendar, event_id)
+            .map(Target::Stored)
+            .ok_or_else(|| Box::new(event_not_found(calendar, event_id)));
+    };
+    if fix
+        .events
+        .iter()
+        .any(|e| e.account_id == account_id && e.id == event_id)
+    {
+        return Err(Box::new(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("fixture event {event_id:?} sits in the recurrence instance namespace"),
+            "backendError",
+        )));
+    }
+    let master = event_index(fix, account_id, calendar, master_id)
+        .filter(|i| fix.events[*i].recurrence_rule.is_some())
+        .ok_or_else(|| Box::new(event_not_found(calendar, event_id)))?;
+    let occ = crate::recurrence::Series::of(&fix.events[master])
+        .occurrence_at(&stamp)
+        .ok_or_else(|| Box::new(event_not_found(calendar, event_id)))?;
+    Ok(Target::Instance { master, occ })
+}
+
+/// The refusal for a write aimed at one instance of a series: the model
+/// keeps no per-instance overrides, so storing it is impossible and
+/// applying it to the whole series would be a different write.
+fn instance_write_refused() -> Response {
+    error(
+        StatusCode::BAD_REQUEST,
+        "changing a single instance of a recurring event is not supported by this server",
+        "invalid",
+    )
 }
 
 // ── single-event get ────────────────────────────────────────────────
@@ -497,16 +679,19 @@ async fn get_event(
     }
     let account_id = bearer_account(&state, &headers);
     let fixture = state.fixture();
-    match fixture
-        .events_for(&account_id)
-        .find(|e| e.id == event_id && e.calendar_id == calendar)
-    {
-        Some(e) => ok_json(serialize_event(&fixture, e)),
-        None => error(
-            StatusCode::NOT_FOUND,
-            &format!("event {event_id:?} not in calendar {calendar:?}"),
-            "notFound",
-        ),
+    // An instance id serves that instance; a deleted (excluded) one the
+    // cancelled stub, as Google does.
+    match resolve_target(&fixture, &account_id, &calendar, &event_id) {
+        Ok(Target::Stored(i)) => ok_json(serialize_event(&fixture, &fixture.events[i])),
+        Ok(Target::Instance { master, occ }) => {
+            let e = &fixture.events[master];
+            ok_json(if occ.excluded {
+                cancelled_instance(e, &occ, &event_id)
+            } else {
+                serialize_instance(&fixture, e, &occ, &event_id)
+            })
+        }
+        Err(resp) => *resp,
     }
 }
 
@@ -551,6 +736,14 @@ async fn create_event(
         Ok(e) => e,
         Err(resp) => return *resp,
     };
+    if let Err(m) = crate::recurrence::check_series(
+        event.recurrence_rule.as_deref(),
+        event.start,
+        event.is_all_day,
+        &event.recurrence_exdates,
+    ) {
+        return error(StatusCode::BAD_REQUEST, &m, "invalid");
+    }
     let server_id = event.id.clone();
     let view = event.clone();
     let _ = fix.mutate(|f| {
@@ -592,8 +785,10 @@ async fn patch_event(
     // a concurrent `move` cannot let a PATCH addressed to the source
     // calendar land on the event after it left.
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-    let Some(idx) = event_index(&fix, &account_id, &calendar, &event_id) else {
-        return event_not_found(&calendar, &event_id);
+    let idx = match resolve_target(&fix, &account_id, &calendar, &event_id) {
+        Ok(Target::Stored(i)) => i,
+        Ok(Target::Instance { .. }) => return instance_write_refused(),
+        Err(resp) => return *resp,
     };
     // Role, then version, under the guard that commits (bifrost's field
     // patch and its RSVP both send `If-Match`).
@@ -605,6 +800,28 @@ async fn patch_event(
     let mut clone = fix.events[idx].clone();
     if let Err(resp) = apply_event_patch(&mut clone, &parsed) {
         return *resp;
+    }
+    // A flip between timed and all-day that keeps the exclusions would
+    // carry them into the other value kind; the write must restate them.
+    if clone.is_all_day != fix.events[idx].is_all_day
+        && !clone.recurrence_exdates.is_empty()
+        && !parsed
+            .as_object()
+            .is_some_and(|o| o.contains_key("recurrence"))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "switching a series between timed and all-day must restate its recurrence",
+            "invalid",
+        );
+    }
+    if let Err(m) = crate::recurrence::check_series(
+        clone.recurrence_rule.as_deref(),
+        clone.start,
+        clone.is_all_day,
+        &clone.recurrence_exdates,
+    ) {
+        return error(StatusCode::BAD_REQUEST, &m, "invalid");
     }
     let view = clone.clone();
     let id_for_diff = event_id.clone();
@@ -639,13 +856,34 @@ async fn delete_event(
     let account_id = bearer_account(&state, &headers);
 
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-    let Some(idx) = event_index(&fix, &account_id, &calendar, &event_id) else {
-        return event_not_found(&calendar, &event_id);
+    let (idx, occ) = match resolve_target(&fix, &account_id, &calendar, &event_id) {
+        Ok(Target::Stored(i)) => (i, None),
+        Ok(Target::Instance { master, occ }) => (master, Some(occ)),
+        Err(resp) => return *resp,
     };
+    // An instance's version is its series' (the etag it is served with).
     if let Err(resp) = require_writable(&fix, &account_id, &calendar)
         .and_then(|()| check_if_match(&headers, &fix, &fix.events[idx]))
     {
         return resp;
+    }
+    // Deleting one instance cancels it: an exclusion on the series, one
+    // `event_updated` on the master. A second delete finds it gone.
+    if let Some(occ) = occ {
+        if occ.excluded {
+            return error(StatusCode::GONE, "Resource has been deleted", "deleted");
+        }
+        let master_id = fix.events[idx].id.clone();
+        let _ = fix.mutate(|f| {
+            let ex = &mut f.events[idx].recurrence_exdates;
+            ex.push(occ.start);
+            ex.sort();
+            MutationDiff {
+                event_updated: vec![master_id.clone()],
+                ..Default::default()
+            }
+        });
+        return StatusCode::NO_CONTENT.into_response();
     }
     let _ = fix.mutate(|f| {
         f.events.remove(idx);
@@ -714,8 +952,10 @@ async fn move_event(
     let account_id = bearer_account(&state, &headers);
 
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-    let Some(idx) = event_index(&fix, &account_id, &calendar, &event_id) else {
-        return event_not_found(&calendar, &event_id);
+    let idx = match resolve_target(&fix, &account_id, &calendar, &event_id) {
+        Ok(Target::Stored(i)) => i,
+        Ok(Target::Instance { .. }) => return instance_write_refused(),
+        Err(resp) => return *resp,
     };
     if !fix.calendars_for(&account_id).any(|c| c.id == destination) {
         return error(

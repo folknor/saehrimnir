@@ -116,12 +116,27 @@ href naming no member of the calendar is a status-only 404 row.
 - `<C:time-range start="20260101T000000Z" end="20260131T235959Z"/>`
   on the VEVENT. v0 honours UTC-shaped RFC 5545 timestamps
   (`YYYYMMDDTHHMMSSZ`; a strict RFC 3339 instant with an offset is
-  accepted as a fallback, fraction kept) and returns events whose
-  `[start, end)` overlaps the query range. Either attribute may be
-  absent (that side is open, RFC 4791 9.9); a present one that does
-  not parse is a 400 rather than a dropped range. Every stored event
-  time is a real instant, so a zoned event (projected as a TZID wall
-  clock, the zone's local time at that instant) is compared as one.
+  accepted as a fallback, fraction kept) and returns events with an
+  INSTANCE overlapping the range under RFC 4791 9.9 (a zero-length
+  instance matches when its start lies in `[start, end)`). Either
+  attribute may be absent (that side is open); a present one that does
+  not parse, or an end not after the start, is 400. A recurring event
+  is expanded by the shared expander in `src/recurrence.rs` (wall
+  clock kept in its zone across DST, COUNT, UNTIL, excluded
+  occurrences skipped). DATE values are read in the zone the request's
+  `<C:timezone>` names by TZID (resolved against the bundled tzdb; the
+  VTIMEZONE's own rules are not evaluated; an unknown TZID is 403
+  `<C:valid-calendar-data/>`), else UTC.
+- The time-range and the prop-filters are judged on the same VEVENT.
+  An authored raw body is timed by its own VEVENTs: the master's
+  instances minus those its `RECURRENCE-ID` overrides claim (a TZID
+  or floating id by wall clock, a UTC one by instant, a DATE by date),
+  each override by its own interval; `STATUS` is not consulted (the
+  time-range tests instances). A raw body the evaluator cannot read -
+  malformed, or holding RDATE, EXRULE, a `RANGE` override, several
+  RRULEs or masters, an RRULE the expander does not model, or two
+  overrides claiming one instance - is timed by the event's
+  structured `start` / `end` / rule instead.
 - `<C:prop-filter name="...">` with no test (the property is
   defined), `<C:is-not-defined/>`, or `<C:text-match>` with
   `collation` and `negate-condition` - the four legs bifrost's event
@@ -272,10 +287,13 @@ body (which would otherwise go on serving the bytes it replaced).
 - Components must nest properly (each END closing the innermost
   BEGIN, the VEVENT at top level).
 
-A time-range query can include the recurring master when the first
-instance ends before the range starts. The mock checks the series'
-start and RRULE UNTIL boundary and returns the master without
-expanding instances or applying EXDATEs to the filter.
+- `RDATE` and `EXRULE` have no slot and are 400. An RRULE the expander
+  does not model (a sub-daily `FREQ`, `RSCALE`, an extension part, an
+  RFC 5545 MUST-NOT combination) is 400. A recurring event must start
+  on a whole second and its exclusions name whole seconds.
+- The resource name `{x}_{YYYYMMDD}` / `{x}_{YYYYMMDDTHHMMSSZ}` is
+  reserved for recurrence instance ids (the Google and Graph listeners
+  address occurrences by it): a PUT to such a name is 403.
 
 ## Scheduling
 

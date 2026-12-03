@@ -453,9 +453,19 @@ Recurrence per protocol:
   relativeYearly patterns with `noEnd` / `endDate` / `numbered`
   range types; a rule outside them projects no `recurrence`.
 - JMAP JSCalendar: emits a `recurrenceRules: [{ ... }]` array
-  with `frequency` / `interval` / `byDay` / `byMonthDay` /
-  `byMonth` / `count` / `until`, and the exclusions as
-  `recurrenceOverrides`.
+  with every modelled rule part (`frequency`, `interval`,
+  `firstDayOfWeek`, the `by*` lists, `bySetPosition`, `count`,
+  `until`), and the exclusions as `recurrenceOverrides`.
+
+Every listener's range read expands occurrences through the one
+expander in `src/recurrence.rs` (Google `singleEvents`, Graph
+`calendarView`, the JMAP query and CalDAV time-range matches). An
+authored rule it does not model (a sub-daily `FREQ`, `RSCALE`, an
+extension part) expands to its first occurrence only; every write
+path refuses such a rule. An event id shaped `{x}_{YYYYMMDD}` or
+`{x}_{YYYYMMDDTHHMMSSZ}` is reserved for recurrence instance ids: the
+loader does not refuse it yet, but the Google and Graph listings and
+lookups answer 500 for it.
 
 The four projections derive deterministically from the raw RRULE
 + EXDATE inputs in `src/recurrence.rs`. Every protocol's write path
@@ -513,9 +523,15 @@ raw_ical = """..."""         # optional; verbatim iCalendar body served
                              # in one .ics) or a deliberately malformed
                              # body (a per-resource parse failure the
                              # consumer surfaces in Page.failed_ids
-                             # rather than deleting). `start` / `end`
-                             # still drive the calendar-query time-range
-                             # overlap. Graph / JMAP / Google ignore it.
+                             # rather than deleting). The calendar-query
+                             # time-range reads a readable body's own
+                             # VEVENTs (master + RECURRENCE-ID
+                             # overrides); a malformed body, or one
+                             # using a construct the evaluator does not
+                             # model, falls back to the structured
+                             # start / end / rule (see
+                             # reference/ratatoskr-caldav-surface.md).
+                             # Graph / JMAP / Google ignore it.
 ```
 
 All-day events emit a `VALUE=DATE` DTSTART/DTEND on CalDAV (not a
@@ -537,8 +553,8 @@ Validation rules:
 - `event.id` is unique within the fixture.
 - `event.calendar_id` must reference a declared calendar.
 - `event.start` and `event.end` are RFC3339; sub-second precision is dropped.
-- `event.recurrence_exdates` entries are RFC3339 timestamps and parsed via
-  the same path as `start` / `end`.
+- `event.recurrence_exdates` entries are RFC3339 timestamps naming the
+  excluded occurrence's start INSTANT (not a zone wall clock).
 
 Calendars and events project over the Microsoft Graph
 `/v1.0/me/calendars/...` surface AND the CalDAV listener (same

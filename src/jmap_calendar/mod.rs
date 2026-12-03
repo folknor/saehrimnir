@@ -212,8 +212,10 @@ pub(crate) fn calendar_event_get(fixture: &Fixture, args: &Value) -> Result<Valu
 /// RFC 8621 (JMAP Calendars) `CalendarEvent/query`. Same envelope as
 /// `Email/query`. bifrost's calendar read (`sync/calendar_ops.rs`)
 /// sends an AND FilterOperator of `inCalendar` + `after` + `before`
-/// (and `text` for search), then re-filters client-side - so the
-/// mock's time filter only needs to be coarse. Results sort by
+/// (and `text` for search). The time filter matches a series when one
+/// of its live occurrences overlaps the window (the shared expander in
+/// `crate::recurrence`); the result is still the stored event, since
+/// bifrost never asks for `expandRecurrences`. Results sort by
 /// `start` ascending with `id` lexicographic as a deterministic
 /// tiebreak, for byte-stable paging.
 // `expect()` calls are bounds-checked one line above each use; they
@@ -294,12 +296,14 @@ pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Va
 
 /// v0 `CalendarEvent/query` filter. Supports the conditions bifrost
 /// sends: `inCalendar`, `after`, `before`, `text`.
-#[derive(Default)]
 struct EventFilter {
     in_calendar: Option<String>,
     after: Option<Timestamp>,
     before: Option<Timestamp>,
     text: Option<String>,
+    /// The query's `timeZone`, the frame floating (all-day) times are
+    /// read in.
+    frame: jiff::tz::TimeZone,
 }
 
 impl EventFilter {
@@ -309,19 +313,20 @@ impl EventFilter {
         {
             return false;
         }
-        // `after` is the range start, `before` the range end. Delegate
-        // to the shared recurrence-aware matcher so a recurring master
-        // whose DTSTART predates the window still matches when its rule
-        // recurs into it (and an UNTIL-ended series drops out).
-        // The bounds and the stored times are both real instants.
-        if !crate::recurrence::event_matches_range(
-            e.start,
-            e.end,
-            e.recurrence_rule.as_deref(),
-            e.zone().as_ref(),
-            self.after,
-            self.before,
-        ) {
+        // `after` is the range start, `before` the range end: the event
+        // matches when one of its live occurrences ends after `after` and
+        // starts before `before` (JMAP Calendars query filters). An
+        // all-day occurrence is a floating date, made concrete in the
+        // query's `timeZone`.
+        if (self.after.is_some() || self.before.is_some())
+            && !crate::recurrence::any_occurrence(
+                &crate::recurrence::Series::of(e),
+                &self.frame,
+                self.after,
+                self.before,
+                crate::recurrence::overlaps,
+            )
+        {
             return false;
         }
         if let Some(t) = &self.text {
@@ -340,7 +345,29 @@ impl EventFilter {
 }
 
 fn parse_event_filter(raw: Option<&Value>, tz: &jiff::tz::TimeZone) -> Result<EventFilter, Value> {
-    let mut f = EventFilter::default();
+    let mut f = parse_event_conditions(raw, tz)?;
+    if let (Some(a), Some(b)) = (f.after, f.before)
+        && b <= a
+    {
+        return Err(invalid_args(
+            "filter.before must be later than filter.after",
+        ));
+    }
+    f.frame = tz.clone();
+    Ok(f)
+}
+
+fn parse_event_conditions(
+    raw: Option<&Value>,
+    tz: &jiff::tz::TimeZone,
+) -> Result<EventFilter, Value> {
+    let mut f = EventFilter {
+        in_calendar: None,
+        after: None,
+        before: None,
+        text: None,
+        frame: jiff::tz::TimeZone::UTC,
+    };
     let Some(v) = raw else { return Ok(f) };
     if v.is_null() {
         return Ok(f);
@@ -618,33 +645,32 @@ fn build_event_from_create(
         Some(v) => parse_recurrence_overrides(v, is_all_day, tz.as_ref())?,
         None => Vec::new(),
     };
-    Ok((
-        server_id.clone(),
-        Event {
-            id: server_id,
-            account_id,
-            calendar_id,
-            subject: title,
-            body_preview: None,
-            body_text: description,
-            start,
-            end,
-            location,
-            organizer,
-            attendees,
-            is_all_day,
-            recurrence_rule,
-            // `recurrenceOverrides` entries of exactly `{excluded: true}`;
-            // any other override is refused (`parse_recurrence_overrides`).
-            recurrence_exdates,
-            // The written zone anchors the event (`Event::time_zone`).
-            // Reminders and a raw CalDAV body are not authored here; the
-            // static `[[event]]` fixture shape stages those for reads.
-            time_zone: time_zone.filter(|_| !is_all_day),
-            reminders: Vec::new(),
-            raw_ical: None,
-        },
-    ))
+    let event = Event {
+        id: server_id.clone(),
+        account_id,
+        calendar_id,
+        subject: title,
+        body_preview: None,
+        body_text: description,
+        start,
+        end,
+        location,
+        organizer,
+        attendees,
+        is_all_day,
+        recurrence_rule,
+        // `recurrenceOverrides` entries of exactly `{excluded: true}`;
+        // any other override is refused (`parse_recurrence_overrides`).
+        recurrence_exdates,
+        // The written zone anchors the event (`Event::time_zone`).
+        // Reminders and a raw CalDAV body are not authored here; the
+        // static `[[event]]` fixture shape stages those for reads.
+        time_zone: time_zone.filter(|_| !is_all_day),
+        reminders: Vec::new(),
+        raw_ical: None,
+    };
+    check_series(&event)?;
+    Ok((server_id, event))
 }
 
 fn apply_event_patch(
@@ -777,7 +803,11 @@ fn apply_event_patch(
     // or flipped it between timed and all-day, each exclusion keeps the
     // LOCAL key the client last read, as the start and a floating `until`
     // do: re-read in the new zone, or on its date for an all-day series,
-    // or on its date at the new start's clock for a timed one.
+    // or on its date at the new start's clock for a timed one. This
+    // re-keying is the mock's conversion policy, not something RFC 8984
+    // defines, and it is lossy: a series with two daily times that
+    // excludes only the 15:00 one, flipped to all-day and back with a
+    // 09:00 start, ends up excluding 09:00.
     if let Some(v) = obj.get("recurrenceRules") {
         if v.is_null() {
             event.recurrence_rule = None;
@@ -815,7 +845,19 @@ fn apply_event_patch(
         moved.sort();
         event.recurrence_exdates = moved;
     }
-    Ok(())
+    check_series(event)
+}
+
+/// The merged-record series check every write runs
+/// (`recurrence::check_series`).
+fn check_series(event: &Event) -> Result<(), Value> {
+    crate::recurrence::check_series(
+        event.recurrence_rule.as_deref(),
+        event.start,
+        event.is_all_day,
+        &event.recurrence_exdates,
+    )
+    .map_err(|m| set_error_with_properties("invalidProperties", &m, &["start", "recurrenceRules"]))
 }
 
 /// The `start` / `duration` / `showWithoutTime` / `timeZone` half of a

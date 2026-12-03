@@ -143,7 +143,7 @@ async fn list_events_returns_full_set_with_sync_token() {
     let (status, v) = http(
         &r,
         "GET",
-        "/calendar/v3/calendars/cal-work/events?maxResults=50&singleEvents=true",
+        "/calendar/v3/calendars/cal-work/events?maxResults=50",
         None,
     )
     .await;

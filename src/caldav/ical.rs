@@ -841,6 +841,11 @@ pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
             // structurally model.
             "RRULE" => rrule = Some(value.clone()),
             "EXDATE" => exdates.push((p.1.clone(), value.clone())),
+            // The model holds one rule and its exclusions; extra dates and
+            // an exclusion rule have no slot and would be lost on GET.
+            "RDATE" | "EXRULE" => {
+                return Err(format!("{name} is not stored by this server"));
+            }
             _ => {}
         }
     }
@@ -916,6 +921,225 @@ pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
         recurrence_exdates,
         reminders,
     })
+}
+
+/// The timing of one top-level VEVENT of a served (raw) body, as the
+/// calendar-query time-range reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct VeventTiming {
+    pub start: Timestamp,
+    pub end: Timestamp,
+    pub all_day: bool,
+    pub zone: Option<jiff::tz::TimeZone>,
+    pub rrule: Option<String>,
+    pub exdates: Vec<Timestamp>,
+    /// `Some` on an override: which occurrence of the master it replaces.
+    pub recurrence_id: Option<RecurrenceId>,
+}
+
+/// A `RECURRENCE-ID` value: a TZID or floating reading claims the
+/// master occurrence by its civil key, a UTC one by instant, a DATE by
+/// date label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RecurrenceId {
+    Civil(jiff::civil::DateTime),
+    Instant(Timestamp),
+    Date(Timestamp),
+}
+
+impl VeventTiming {
+    pub fn series(&self) -> crate::recurrence::Series<'_> {
+        crate::recurrence::Series {
+            start: self.start,
+            end: self.end,
+            all_day: self.all_day,
+            zone: self.zone.clone(),
+            rule: self.rrule.as_deref(),
+            exdates: &self.exdates,
+        }
+    }
+}
+
+/// Why [`vevent_timings`] cannot evaluate a body: it does not parse, or
+/// it parses but uses a construct the evaluator does not model. The
+/// caller falls back to the structured fields either way; the message
+/// is kept for `Debug` output when a test or a reader asks why.
+#[derive(Debug)]
+#[allow(
+    dead_code,
+    reason = "the messages are diagnostic, read only through Debug"
+)]
+pub(crate) enum TimingError {
+    Malformed(String),
+    Unsupported(String),
+}
+
+/// Read every top-level VEVENT's timing from an iCalendar body, in
+/// order (the order [`vevent_properties`] lists them). The evaluator
+/// models one master (DTSTART, DTEND or DURATION, one RRULE, EXDATEs)
+/// plus single-instance `RECURRENCE-ID` overrides; RDATE, EXRULE, a
+/// `RANGE` override, several RRULEs or masters, and a rule the expander
+/// does not model are [`TimingError::Unsupported`].
+pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingError> {
+    use TimingError::{Malformed, Unsupported};
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut current: Option<Vec<OwnedProperty>> = None;
+    for line in unfold_lines(body) {
+        let line = line.trim_end_matches(['\r', '\n']);
+        let Some(cl) = split_content_line(line) else {
+            continue;
+        };
+        match cl.name.as_str() {
+            "BEGIN" => {
+                depth += 1;
+                if cl.value.trim().eq_ignore_ascii_case("VEVENT") && current.is_none() {
+                    current = Some(Vec::new());
+                    depth = 1;
+                }
+            }
+            "END" => {
+                if current.is_some() {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0
+                        && let Some(props) = current.take()
+                    {
+                        out.push(timing_of(&props)?);
+                    }
+                }
+            }
+            _ => {
+                if depth == 1
+                    && let Some(props) = current.as_mut()
+                {
+                    props.push((
+                        cl.name.clone(),
+                        cl.params
+                            .iter()
+                            .map(|(p, v)| (p.clone(), (*v).to_string()))
+                            .collect(),
+                        cl.value.to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(Malformed("no VEVENT".into()));
+    }
+    if out.iter().filter(|t| t.recurrence_id.is_none()).count() > 1 {
+        return Err(Unsupported("more than one master VEVENT".into()));
+    }
+    return Ok(out);
+
+    fn view(p: &OwnedProperty) -> ContentLine<'_> {
+        ContentLine {
+            name: p.0.clone(),
+            params: p.1.iter().map(|(k, v)| (k.clone(), v.as_str())).collect(),
+            value: &p.2,
+        }
+    }
+
+    fn timing_of(props: &[OwnedProperty]) -> Result<VeventTiming, TimingError> {
+        let mut start = None;
+        let mut end = None;
+        let mut duration = None;
+        let mut rrule: Option<String> = None;
+        let mut exdates = Vec::new();
+        let mut recurrence_id = None;
+        for p in props {
+            let cl = view(p);
+            match p.0.as_str() {
+                "DTSTART" => {
+                    start = Some(parse_date_time("DTSTART", &cl).map_err(Malformed)?);
+                }
+                "DTEND" => end = Some(parse_date_time("DTEND", &cl).map_err(Malformed)?),
+                "DURATION" => {
+                    duration = Some(
+                        parse_ical_duration(&p.2)
+                            .ok_or_else(|| Malformed(format!("DURATION {:?}", p.2)))?,
+                    );
+                }
+                "RRULE" => {
+                    if rrule.is_some() {
+                        return Err(Unsupported("more than one RRULE".into()));
+                    }
+                    rrule = Some(p.2.trim().to_string());
+                }
+                "EXDATE" => exdates.push(p),
+                "RDATE" | "EXRULE" => return Err(Unsupported(p.0.clone())),
+                "RECURRENCE-ID" => {
+                    if cl.params.iter().any(|(k, _)| k == "RANGE") {
+                        return Err(Unsupported("RECURRENCE-ID with RANGE".into()));
+                    }
+                    let v = parse_date_time("RECURRENCE-ID", &cl).map_err(Malformed)?;
+                    recurrence_id = Some(match v.kind {
+                        crate::recurrence::StartKind::Date => RecurrenceId::Date(v.at),
+                        _ if cl.params.iter().any(|(k, _)| k == "TZID") => {
+                            let digits = cl.value.trim();
+                            RecurrenceId::Civil(
+                                jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", digits)
+                                    .map_err(|_| Malformed("RECURRENCE-ID".into()))?,
+                            )
+                        }
+                        crate::recurrence::StartKind::Floating => {
+                            RecurrenceId::Civil(crate::timeutil::civil_utc(v.at))
+                        }
+                        crate::recurrence::StartKind::Utc => RecurrenceId::Instant(v.at),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let start = start.ok_or_else(|| Malformed("VEVENT missing DTSTART".into()))?;
+        let all_day = start.kind == crate::recurrence::StartKind::Date;
+        let end_at = match (end, duration) {
+            (Some(e), None) => e.at,
+            (None, Some((days, secs))) => {
+                let zone = start.zone.clone().unwrap_or(jiff::tz::TimeZone::UTC);
+                let after = start
+                    .at
+                    .to_zoned_datetime(zone)
+                    .checked_add(
+                        jiff::Span::new()
+                            .try_days(days)
+                            .map_err(|e| Malformed(e.to_string()))?,
+                    )
+                    .map_err(|e| Malformed(e.to_string()))?
+                    .timestamp();
+                after
+                    .checked_add(jiff::SignedDuration::from_secs(secs))
+                    .map_err(|e| Malformed(e.to_string()))?
+            }
+            (None, None) if all_day => start
+                .at
+                .checked_add(jiff::SignedDuration::from_hours(24))
+                .map_err(|e| Malformed(e.to_string()))?,
+            (None, None) => start.at,
+            (Some(_), Some(_)) => return Err(Malformed("DTEND and DURATION".into())),
+        };
+        if let Some(r) = &rrule {
+            let parsed = crate::recurrence::ParsedRule::parse(r);
+            if parsed.freq.is_none() || !parsed.unmodelled.is_empty() {
+                return Err(Unsupported(format!("RRULE {r}")));
+            }
+        }
+        let mut ex = Vec::new();
+        for p in exdates {
+            let params: Vec<(String, &str)> =
+                p.1.iter().map(|(k, v)| (k.clone(), v.as_str())).collect();
+            ex.extend(crate::recurrence::parse_exdate(&params, &p.2, all_day).map_err(Malformed)?);
+        }
+        Ok(VeventTiming {
+            start: start.at,
+            end: end_at.max(start.at),
+            all_day,
+            zone: start.zone.filter(|_| !all_day),
+            rrule,
+            exdates: ex,
+            recurrence_id,
+        })
+    }
 }
 
 /// Unfold RFC 5545 line continuations: a line starting with a
