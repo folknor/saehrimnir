@@ -285,6 +285,12 @@ fn dispatch_unchecked(
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
         },
+        "ParticipantIdentity/get" => {
+            match crate::jmap_calendar::participant_identity_get(&fix, args) {
+                Ok(v) => (name.to_string(), v),
+                Err(err) => ("error".to_string(), err),
+            }
+        }
         "CalendarEvent/get" => match crate::jmap_calendar::calendar_event_get(&fix, args) {
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
@@ -2495,6 +2501,7 @@ fn build_email_from_create(
         import_blob_id: None,
         extra_headers,
         reaction_type: None,
+        graph_extended_properties: Vec::new(),
         reaction_count: None,
     };
     Ok((server_id, with_reply_thread(fix, email)))
@@ -4455,6 +4462,7 @@ mod tests {
                     import_blob_id: None,
                     extra_headers: Vec::new(),
                     reaction_type: None,
+                    graph_extended_properties: Vec::new(),
                     reaction_count: None,
                 },
                 Email {
@@ -4483,6 +4491,7 @@ mod tests {
                     import_blob_id: None,
                     extra_headers: Vec::new(),
                     reaction_type: None,
+                    graph_extended_properties: Vec::new(),
                     reaction_count: None,
                 },
             ],
@@ -4726,6 +4735,7 @@ mod tests {
             import_blob_id: None,
             extra_headers: Vec::new(),
             reaction_type: None,
+            graph_extended_properties: Vec::new(),
             reaction_count: None,
         }
     }
@@ -5182,6 +5192,7 @@ mod tests {
                 import_blob_id: None,
                 extra_headers: Vec::new(),
                 reaction_type: None,
+                graph_extended_properties: Vec::new(),
                 reaction_count: None,
             }],
             oauth: crate::fixture::OAuthConfig::default(),

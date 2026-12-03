@@ -53,10 +53,19 @@ fn send_router() -> axum::Router {
 }
 
 async fn post_json(router: axum::Router, uri: &str, body: Value) -> (StatusCode, Value) {
+    write_json(router, "POST", uri, body).await
+}
+
+async fn write_json(
+    router: axum::Router,
+    method: &str,
+    uri: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     let resp = router
         .oneshot(
             Request::builder()
-                .method("POST")
+                .method(method)
                 .uri(uri)
                 .header(header::AUTHORIZATION, "Bearer doesnt-matter")
                 .header(header::CONTENT_TYPE, "application/json")
@@ -696,7 +705,7 @@ async fn send_as_patch_records_account_and_body_in_request_log() {
 
 #[tokio::test]
 async fn unimplemented_paths_return_gmail_shaped_404() {
-    let (status, v) = get_json("/gmail/v1/users/me/drafts").await;
+    let (status, v) = get_json("/gmail/v1/users/me/unsupported").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(v["error"]["errors"][0]["reason"], "notFound");
 }
@@ -2138,4 +2147,273 @@ async fn gmail_raw_mime_projects_decoded_body_and_attachment() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(bytes["data"], b64url(&[0, 1, 255]));
+}
+
+#[tokio::test]
+async fn gmail_draft_replacement_and_send_use_one_stable_draft_handle() {
+    use serde_json::json;
+
+    let app = send_router();
+    let drafts = "/gmail/v1/users/me/drafts";
+    let raw = |subject| {
+        b64url(format!("From: test@example.com\r\nTo: bob@example.com\r\nSubject: {subject}\r\n\r\nBody.\r\n").as_bytes())
+    };
+    let (status, draft) = post_json(
+        app.clone(),
+        drafts,
+        json!({"message": {"raw": raw("Original"), "threadId": "thread-1"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let id = draft["id"].as_str().unwrap();
+    let original = draft["message"]["id"].as_str().unwrap();
+    assert_ne!(id, original);
+    assert!(
+        draft["message"]["labelIds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("DRAFT"))
+    );
+
+    let url = format!("{drafts}/{id}");
+    let (status, edited) = write_json(
+        app.clone(),
+        "PUT",
+        &url,
+        json!({"message": {"raw": raw("Edited")}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(edited["id"], id);
+    let edited_id = edited["message"]["id"].as_str().unwrap();
+    assert_ne!(edited_id, original);
+    assert_eq!(
+        get_json_with(
+            app.clone(),
+            &format!("/gmail/v1/users/me/messages/{original}")
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, full) = get_json_with(app.clone(), &format!("{url}?format=full")).await;
+    assert!(
+        full["message"]["payload"]["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["name"] == "Subject" && h["value"] == "Edited")
+    );
+    let (_, stored) = get_json_with(app.clone(), &format!("{url}?format=raw")).await;
+    assert_eq!(stored["message"]["raw"], raw("Edited"));
+    assert!(stored["message"].get("payload").is_none());
+
+    let send = format!("{drafts}/send");
+    let (status, _) = post_json(
+        app.clone(),
+        &send,
+        json!({"id": id, "message": {"raw": "a="}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        get_json_with(app.clone(), &url).await.1["message"]["id"],
+        edited_id
+    );
+
+    let (status, sent) = post_json(
+        app.clone(),
+        &send,
+        json!({"id": id, "message": {"raw": raw("Sent")}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(sent["id"], edited_id);
+    assert_eq!(sent["threadId"], "thread-1");
+    assert_eq!(sent["labelIds"], json!(["SENT"]));
+    assert_eq!(
+        get_json_with(app.clone(), &url).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let sent_id = sent["id"].as_str().unwrap();
+    let (_, stored_sent) = get_json_with(
+        app.clone(),
+        &format!("/gmail/v1/users/me/messages/{sent_id}?format=raw"),
+    )
+    .await;
+    assert_eq!(stored_sent["raw"], raw("Sent"));
+    let (_, history) =
+        get_json_with(app.clone(), "/gmail/v1/users/me/history?startHistoryId=1").await;
+    let last = history["history"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["messagesDeleted"][0]["message"]["id"], edited_id);
+    assert_eq!(last["messagesAdded"][0]["message"]["id"], sent_id);
+
+    let (_, draft) = post_json(
+        app.clone(),
+        drafts,
+        json!({"message": {"raw": raw("Discard")}}),
+    )
+    .await;
+    let url = format!("{drafts}/{}", draft["id"].as_str().unwrap());
+    assert_eq!(
+        write_json(app.clone(), "DELETE", &url, Value::Null).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(get_json_with(app, &url).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn gmail_settings_round_trip_refuse_invalid_writes_and_reset() {
+    use serde_json::json;
+
+    let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
+    let shared = saehrimnir::shared::SharedHandles::for_test(saehrimnir::shared::handle(fix));
+    let app = gmail::router(gmail::AppState {
+        shared: shared.clone(),
+    });
+    let filters = "/gmail/v1/users/me/settings/filters";
+    let vacation = "/gmail/v1/users/me/settings/vacation";
+    assert_eq!(
+        get_json_with(app.clone(), filters).await.1,
+        json!({"filter": []})
+    );
+    assert_eq!(
+        get_json_with(app.clone(), vacation).await.1,
+        json!({"enableAutoReply": false})
+    );
+    let filter = json!({"criteria": {"subject": "reports", "hasAttachment": true}, "action": {"removeLabelIds": ["INBOX"], "addLabelIds": ["Label_reports"]}});
+    let (status, created) = post_json(app.clone(), filters, filter).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        get_json_with(app.clone(), filters).await.1,
+        json!({"filter": [created]})
+    );
+    let (status, _) = post_json(
+        app.clone(),
+        filters,
+        json!({"criteria": {}, "action": {"addLabelIds": ["DRAFT"]}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(
+        write_json(
+            app.clone(),
+            "DELETE",
+            &format!("{filters}/{id}"),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        get_json_with(app.clone(), filters).await.1,
+        json!({"filter": []})
+    );
+
+    let setting =
+        json!({"enableAutoReply": true, "responseSubject": "Away", "startTime": "1700000000000"});
+    assert_eq!(
+        write_json(app.clone(), "PUT", vacation, setting.clone()).await,
+        (StatusCode::OK, setting.clone())
+    );
+    assert_eq!(
+        write_json(
+            app.clone(),
+            "PUT",
+            vacation,
+            json!({"enableAutoReply": "yes"})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(get_json_with(app.clone(), vacation).await.1, setting);
+    let (_, draft) = post_json(
+        app.clone(),
+        "/gmail/v1/users/me/drafts",
+        json!({
+            "message": {"raw": b64url(b"To: bob@example.com\r\n\r\nBody.")}
+        }),
+    )
+    .await;
+    let draft_url = format!(
+        "/gmail/v1/users/me/drafts/{}",
+        draft["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        post_json(app.clone(), filters, json!({"criteria": {}, "action": {}}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let admin = saehrimnir::routes::router(saehrimnir::routes::AppState {
+        shared,
+        submission_log: Default::default(),
+        base_url: "http://localhost".into(),
+    });
+    assert_eq!(
+        post_json(admin, "/test/fixture/reset", Value::Null).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        get_json_with(app.clone(), &draft_url).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get_json_with(app.clone(), filters).await.1,
+        json!({"filter": []})
+    );
+    assert_eq!(
+        get_json_with(app, vacation).await.1,
+        json!({"enableAutoReply": false})
+    );
+}
+
+#[tokio::test]
+async fn gmail_draft_send_override_preserves_draft_and_uses_quoted_http_status() {
+    use serde_json::json;
+
+    let app = router_with_lua_scenario(
+        r#"
+        fixture({ name = "draft-override" })
+        account({ id = "account-1", name = "test@example.com" })
+        mailbox({ id = "drafts", name = "Drafts", role = "drafts" })
+        mailbox({ id = "sent", name = "Sent", role = "sent" })
+        on("gmail", "send_draft", function(req)
+            if req.call_index == 1 then
+                return {status = 429, message = req.draft_id}
+            end
+            if req.call_index == 2 then
+                return {status = "429", message = req.draft_id}
+            end
+        end)
+    "#,
+    );
+    let (_, draft) = post_json(
+        app.clone(),
+        "/gmail/v1/users/me/drafts",
+        json!({
+            "message": {"raw": b64url(b"To: bob@example.com\r\n\r\nBody.")}
+        }),
+    )
+    .await;
+    let id = draft["id"].as_str().unwrap();
+    let send = "/gmail/v1/users/me/drafts/send";
+    for expected in [StatusCode::BAD_REQUEST, StatusCode::TOO_MANY_REQUESTS] {
+        let (status, body) = post_json(app.clone(), send, json!({"id": id})).await;
+        assert_eq!(status, expected);
+        assert_eq!(body["error"]["message"], id);
+        assert_eq!(
+            get_json_with(app.clone(), &format!("/gmail/v1/users/me/drafts/{id}"))
+                .await
+                .1,
+            draft
+        );
+    }
+    let (status, sent) = post_json(app, send, json!({"id": id})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sent["threadId"], draft["message"]["threadId"]);
 }

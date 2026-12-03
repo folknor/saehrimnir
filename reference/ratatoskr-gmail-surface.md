@@ -472,6 +472,51 @@ the account state (it is also a JMAP Identity change), which moves
 `history.list` record; `isDefault` / `treatAsAlias` alone record
 nothing.
 
+### Drafts
+
+Bifrost creates drafts with `POST /drafts` and a `message` containing
+base64url RFC 822 `raw` and an optional `threadId`. The response includes
+a stable draft `id` and its current `message`. Draft handles are scoped
+to the bearer account and are issued when the API creates a draft.
+
+- `GET /drafts/{id}?format=full` includes the structured MIME payload.
+  `format=raw` returns the original bytes as base64url.
+- `PUT /drafts/{id}` replaces the message under the same draft handle.
+  A replacement inherits the old thread when `threadId` is omitted.
+  Replaying the current bytes and thread in the Drafts mailbox returns
+  the existing message.
+- `DELETE /drafts/{id}` retires the draft and returns 204.
+- `POST /drafts/send` takes the draft `id` and optionally a replacement
+  `message`, which bifrost uses to restamp the Date header at send time.
+  It retires the draft and returns a new message filed in Sent. A
+  refused send leaves the draft readable under its original handle.
+
+Create and update require a Drafts-role mailbox. Send requires a
+Sent-role mailbox. Each replacement or send records the old message
+deletion and new message creation in one account transition. Drafts
+and sent copies use the shared fixture MIME and mailbox projections.
+
+### Filters and vacation
+
+`GET /settings/filters` returns the account's `filter` array.
+`POST /settings/filters` stores `criteria` and `action` and returns them
+with a deterministic id. Filter action label ids use the writable label
+rules above. `DELETE /settings/filters/{id}` returns 204 or 404 for an
+unknown id in that account.
+
+`GET /settings/vacation` starts with `enableAutoReply: false`.
+`PUT /settings/vacation` validates and replaces the settings object.
+Both surfaces model settings persistence. Applying delivery filters and
+sending automatic replies are outside this surface. Settings writes
+leave mail history unchanged. Reset restores draft handles, filters,
+and vacation settings to their initial state.
+
+Lua write hooks are `create_draft`, `update_draft`, `delete_draft`,
+`send_draft`, `create_filter`, `delete_filter`, and `update_vacation`.
+Draft operations with an id expose `req.draft_id` and filter deletion
+exposes `req.filter_id`. Quoted 4xx or 5xx status strings select the HTTP
+status. Symbolic status strings remain Gmail reasons on HTTP 400.
+
 ## Message model
 
 `types.rs`:

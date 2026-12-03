@@ -4395,6 +4395,59 @@ async fn graph_filter_evaluates_bifrost_search_shapes() {
 }
 
 #[tokio::test]
+async fn graph_recovers_a_json_draft_by_its_send_marker() {
+    let app = router();
+    let collection = "/v1.0/me/messages";
+    let marker = "String {d284110e-3aad-4110-a8c2-7d6bfe324147} Name BifrostSendDraft";
+    let other = "String {d284110e-3aad-4110-a8c2-7d6bfe324147} Name Other";
+    let token = "AAAAAAAAAAAAAAAAAAAAAA";
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        collection,
+        Some(json!({
+            "subject": "Decoy",
+            "singleValueExtendedProperties": [
+                {"id": marker, "value": "BBBBBBBBBBBBBBBBBBBBBA"},
+                {"id": other, "value": token},
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let filter = enc(&format!(
+        "singleValueExtendedProperties/any(ep:ep/id eq '{marker}' and ep/value eq '{token}')"
+    ));
+    let lookup = format!("{collection}?$filter={filter}&$select=id,isDraft&$top=2");
+    let (status, response) = get_json_with(app.clone(), &lookup).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["value"], json!([]));
+
+    let (status, created) = send_json(
+        &app,
+        "POST",
+        collection,
+        Some(json!({
+            "subject": "Original draft",
+            "singleValueExtendedProperties": [{"id": marker, "value": token}],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, response) = get_json_with(app, &lookup).await;
+    assert_eq!(status, StatusCode::OK);
+    let [draft] = response["value"].as_array().unwrap().as_slice() else {
+        panic!("expected exactly one matching draft: {response}");
+    };
+    assert!(draft["id"].as_str().is_some());
+    assert_eq!(draft["id"], created["id"]);
+    assert_eq!(draft["isDraft"], true);
+    assert!(response.get("@odata.nextLink").is_none());
+}
+
+#[tokio::test]
 async fn graph_list_refuses_what_it_does_not_model() {
     // Each would otherwise have listed the whole mailbox.
     for query in [
@@ -4415,7 +4468,7 @@ async fn graph_list_refuses_what_it_does_not_model() {
         ),
         format!(
             "$filter={}",
-            enc("singleValueExtendedProperties/any(ep:ep/id eq 'x' and ep/value eq 'y')")
+            enc("singleValueExtendedProperties/any(ep:ep/id eq 'x' or ep/value eq 'y')")
         ),
         format!("$filter={}", enc("importance eq 'high'")),
         format!("$search={}", enc("\"size>100\"")),

@@ -208,6 +208,7 @@ enum Pred {
     BoolEq(BoolField, bool),
     Contains(ContainsField, String),
     CategoryEq(String),
+    ExtendedPropertyEq { id: String, value: String },
     Words(Vec<KqlField>, Term),
 }
 
@@ -266,6 +267,10 @@ impl Pred {
                 }
             }
             Self::CategoryEq(c) => categories(e).any(|k| k == c),
+            Self::ExtendedPropertyEq { id, value } => e
+                .graph_extended_properties
+                .iter()
+                .any(|(entry_id, entry_value)| entry_id == id && entry_value == value),
             Self::Words(fields, term) => fields
                 .iter()
                 .any(|f| kql_values(e, *f).iter().any(|v| term_matches(term, v))),
@@ -515,6 +520,23 @@ impl OParser {
         }
     }
 
+    fn extended_property(&mut self) -> Result<Pred, String> {
+        self.expect(&OTok::LParen)?;
+        let Some(OTok::Word(var)) = self.next() else {
+            return Err("singleValueExtendedProperties/any needs a lambda variable".into());
+        };
+        self.expect(&OTok::Colon)?;
+        self.expect(&OTok::Word(format!("{var}/id")))?;
+        self.expect(&OTok::Word("eq".into()))?;
+        let id = self.string()?;
+        self.expect(&OTok::Word("and".into()))?;
+        self.expect(&OTok::Word(format!("{var}/value")))?;
+        self.expect(&OTok::Word("eq".into()))?;
+        let value = self.string()?;
+        self.expect(&OTok::RParen)?;
+        Ok(Pred::ExtendedPropertyEq { id, value })
+    }
+
     fn leaf(&mut self) -> Result<Pred, String> {
         let Some(OTok::Word(head)) = self.next() else {
             return Err("expected a property or function in $filter".into());
@@ -554,6 +576,9 @@ impl OParser {
             let value = self.string()?;
             self.expect(&OTok::RParen)?;
             return Ok(Pred::CategoryEq(value));
+        }
+        if head == "singleValueExtendedProperties/any" {
+            return self.extended_property();
         }
         if head.ends_with("/any") || head.ends_with("/all") {
             return Err(format!("mock subset: lambda {head:?} is not modelled"));
@@ -988,7 +1013,7 @@ mod tests {
     fn unmodelled_shapes_are_refused() {
         assert!(parse_odata("contains(from/emailAddress/address,'a')").is_err());
         assert!(
-            parse_odata("singleValueExtendedProperties/any(ep:ep/id eq 'x' and ep/value eq 'y')")
+            parse_odata("singleValueExtendedProperties/any(ep:ep/id eq 'x' or ep/value eq 'y')")
                 .is_err()
         );
         assert!(parse_kql("size>100").is_err());

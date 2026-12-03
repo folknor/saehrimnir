@@ -7,12 +7,20 @@
 //! harness rejects); everything else falls through to the Gmail error
 //! envelope on 404. See `reference/ratatoskr-gmail-surface.md`.
 
+mod drafts;
 pub mod drive;
 pub mod mail;
+pub(crate) mod settings;
 
 use std::sync::Arc;
 
-use axum::{Router, extract::Request, http::StatusCode, response::Response, routing::any};
+use axum::{
+    Router,
+    extract::Request,
+    http::StatusCode,
+    response::Response,
+    routing::{any, get, post},
+};
 
 use crate::oauth::BearerFailure;
 use crate::shared::SharedHandles;
@@ -53,7 +61,7 @@ impl AppState {
 }
 
 /// Consult the Lua dispatcher for `("gmail", command)` and convert
-/// any `Override::Tagged` into a Gmail 400 error response. Returns
+/// a tagged override into a Gmail error response. Returns
 /// `None` when no override fired.
 pub fn maybe_override(
     state: &AppState,
@@ -63,7 +71,26 @@ pub fn maybe_override(
     let d = state.shared.dispatcher.as_ref()?;
     match d.dispatch("gmail", command, build_req) {
         crate::lua::Override::Tagged { status, message } => {
-            Some(error(StatusCode::BAD_REQUEST, &message, &status))
+            let code = status
+                .parse::<u16>()
+                .ok()
+                .filter(|code| (400..=599).contains(code))
+                .and_then(|code| StatusCode::from_u16(code).ok());
+            let reason = match code.map(|code| code.as_u16()) {
+                Some(401) => "authError",
+                Some(403) => "forbidden",
+                Some(404) => "notFound",
+                Some(409) => "conflict",
+                Some(429) => "rateLimitExceeded",
+                Some(500..=599) => "backendError",
+                Some(_) => "badRequest",
+                None => &status,
+            };
+            Some(error(
+                code.unwrap_or(StatusCode::BAD_REQUEST),
+                &message,
+                reason,
+            ))
         }
         crate::lua::Override::None => None,
     }
@@ -78,6 +105,24 @@ pub fn router(state: AppState) -> Router {
     let inner = Router::new()
         .merge(mail::router())
         .merge(drive::router())
+        .route("/gmail/v1/users/me/drafts", post(drafts::create))
+        .route(
+            "/gmail/v1/users/me/drafts/{id}",
+            get(drafts::get).put(drafts::update).delete(drafts::delete),
+        )
+        .route("/gmail/v1/users/me/drafts/send", post(drafts::send))
+        .route(
+            "/gmail/v1/users/me/settings/filters",
+            get(settings::list_filters).post(settings::create_filter),
+        )
+        .route(
+            "/gmail/v1/users/me/settings/filters/{id}",
+            axum::routing::delete(settings::delete_filter),
+        )
+        .route(
+            "/gmail/v1/users/me/settings/vacation",
+            get(settings::get_vacation).put(settings::update_vacation),
+        )
         .fallback(any(not_implemented))
         .with_state(state.clone());
     // Drive session URIs are pre-authenticated: no bearer, still tapped.

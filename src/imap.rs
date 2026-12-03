@@ -5961,6 +5961,7 @@ mod tests {
             import_blob_id: None,
             extra_headers: Vec::new(),
             reaction_type: None,
+            graph_extended_properties: Vec::new(),
             reaction_count: None,
         };
         let mut fix = Fixture {
@@ -6978,6 +6979,7 @@ mod tests {
             import_blob_id: None,
             extra_headers: Vec::new(),
             reaction_type: None,
+            graph_extended_properties: Vec::new(),
             reaction_count: None,
         };
         let r = String::from_utf8(assembled_rfc822(&e)).unwrap();

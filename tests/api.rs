@@ -47,6 +47,44 @@ async fn jmap_call(method: &str, args: Value, call_id: &str) -> Value {
     body_json(resp).await
 }
 
+#[tokio::test]
+async fn participant_identity_get_returns_the_rsvp_address() {
+    let fix = fixture::load(std::path::Path::new("fixtures/calendar-rsvp-small.toml")).unwrap();
+    let state = fix.state_for("self").to_owned();
+    let app = routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let request = json!({
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:calendars"],
+        "methodCalls": [["ParticipantIdentity/get", {"accountId": "self"}, "rsvp"]],
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/jmap/api")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let response = body_json(resp).await;
+    assert_eq!(
+        response["methodResponses"],
+        json!([["ParticipantIdentity/get", {
+        "accountId": "self",
+        "state": state,
+        "list": [{
+            "id": "participant-self",
+            "name": "self@example.test",
+            "calendarAddress": "mailto:self@example.test",
+            "isDefault": true,
+        }],
+        "notFound": [],
+    }, "rsvp"]])
+    );
+}
+
 fn send_router() -> axum::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
     routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)))

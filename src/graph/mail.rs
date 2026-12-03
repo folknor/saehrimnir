@@ -2332,11 +2332,32 @@ async fn create_draft_impl(
             );
         }
     };
+    let properties: Vec<ExtendedProperty> = match body
+        .get(SVEP)
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+    {
+        Ok(properties) => properties.unwrap_or_default(),
+        Err(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "singleValueExtendedProperties must be an array of string id and value pairs",
+            );
+        }
+    };
     let projected = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        create_draft_core(&mut fix, account_id, &folder_id, &body)
+        create_draft_core(&mut fix, account_id, &folder_id, &body, properties)
     };
     (StatusCode::CREATED, axum::Json(projected)).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct ExtendedProperty {
+    id: String,
+    value: String,
 }
 
 /// Build a `$draft`-keyworded `Email` from raw RFC822 octets and file it
@@ -2453,7 +2474,13 @@ fn send_core(fix: &mut Fixture, account_id: &str, message_id: &str) -> bool {
 /// take the parent's Graph id. Inventing a reply-header field here
 /// would serve a shape no client sends. A consumer that needs a
 /// threaded Graph send uses the raw-MIME create.
-fn create_draft_core(fix: &mut Fixture, account_id: &str, folder_id: &str, body: &Value) -> Value {
+fn create_draft_core(
+    fix: &mut Fixture,
+    account_id: &str,
+    folder_id: &str,
+    body: &Value,
+    properties: Vec<ExtendedProperty>,
+) -> Value {
     let subject = body
         .get("subject")
         .and_then(Value::as_str)
@@ -2508,6 +2535,7 @@ fn create_draft_core(fix: &mut Fixture, account_id: &str, folder_id: &str, body:
             import_blob_id: None,
             extra_headers: Vec::new(),
             reaction_type: None,
+            graph_extended_properties: properties.into_iter().map(|p| (p.id, p.value)).collect(),
             reaction_count: None,
         };
         f.emails.push(email.clone());

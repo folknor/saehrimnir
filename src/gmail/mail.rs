@@ -23,7 +23,7 @@ use crate::fixture::{
 /// Falls back to the fixture's primary account when no bearer is
 /// presented or the token is unknown - matches the v0 no-auth
 /// baseline so single-account fixtures stay one-listener-friendly.
-fn bearer_account(state: &AppState, headers: &HeaderMap) -> String {
+pub(super) fn bearer_account(state: &AppState, headers: &HeaderMap) -> String {
     crate::oauth::account_from_bearer(&state.fixture(), &state.shared.token_store, headers)
 }
 
@@ -743,7 +743,7 @@ async fn get_thread(
     }))
 }
 
-fn message_value(e: &Email, fixture: &Fixture) -> Value {
+pub(super) fn message_value(e: &Email, fixture: &Fixture) -> Value {
     let labels = label_ids_for(e, fixture);
     project_message(e, &labels, fixture.gmail_history_id(&e.account_id))
 }
@@ -1031,28 +1031,19 @@ async fn get_message(
         );
     };
 
-    // `metadata` / `full` / `minimal` all share the structured
-    // `message_value` projection - bifrost reads the same camelCase
-    // shape for each (it parses leniently, ignoring the payload it
-    // doesn't need for the lighter formats). `raw` is the exception:
-    // bifrost's `raw_bytes()` reads a top-level base64url `raw` field
-    // and errors `ParseFailed` without it, so that format drops the
-    // structured `payload` and emits the assembled RFC 822 bytes
-    // instead - matching real Gmail's `format=raw` shape.
-    let format = q.format.as_deref().unwrap_or("full");
-    if format == "raw" {
-        let mut obj = match message_value(e, &fixture) {
-            Value::Object(m) => m,
-            // message_value always builds an object; the arm is
-            // structural, not reachable.
-            other => return ok_json(other),
-        };
+    ok_json(message_for_format(e, &fixture, q.format.as_deref()))
+}
+
+pub(super) fn message_for_format(e: &Email, fixture: &Fixture, format: Option<&str>) -> Value {
+    let mut message = message_value(e, fixture);
+    if format == Some("raw")
+        && let Some(obj) = message.as_object_mut()
+    {
         obj.remove("payload");
         let bytes = crate::imap::assembled_rfc822(e);
         obj.insert("raw".to_string(), Value::String(base64url_no_pad(&bytes)));
-        return ok_json(Value::Object(obj));
     }
-    ok_json(message_value(e, &fixture))
+    message
 }
 
 // ── History ─────────────────────────────────────────────────────────
@@ -1634,7 +1625,7 @@ fn check_containers(
 /// keeps working. So a misspelt system id or prefix (`Labl_work`) is
 /// refused, but a misspelt user label suffix (`Label_wrok`) still lands
 /// as a new keyword label.
-fn writable_label(fix: &Fixture, account_id: &str, label: &str) -> bool {
+pub(super) fn writable_label(fix: &Fixture, account_id: &str, label: &str) -> bool {
     match label {
         "INBOX" | "TRASH" | "SPAM" | "UNREAD" | "STARRED" | "IMPORTANT" => true,
         other => other.strip_prefix("Label_").is_some_and(|name| {

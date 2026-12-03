@@ -123,10 +123,6 @@ fn my_rights_all_true() -> Value {
 /// `mailto:<account name>` (the scheme the participant projection
 /// emits), `isDefault` true. Scoped to the request's `accountId`; read
 /// only (no `/set`, `/changes`).
-#[allow(
-    dead_code,
-    reason = "to be registered in the JMAP method table in src/jmap.rs, which another change owns"
-)]
 pub(crate) fn participant_identity_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
     let Some(account) = fixture.account(account_id) else {
