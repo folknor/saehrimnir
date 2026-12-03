@@ -276,25 +276,37 @@ fn parse_selection(root: &xml::Element) -> Result<Selection, Response> {
     })
 }
 
-/// The zone DATE values are read in for this REPORT (RFC 4791 9.9): the
-/// TZID of the request's `C:timezone` VTIMEZONE, resolved against the
-/// bundled tzdb (the body's own rules are not evaluated, as on PUT), or
-/// UTC, the server's default, when the request names none. An unknown
-/// TZID is 403 `CALDAV:valid-calendar-data`.
-fn report_frame(root: &xml::Element) -> Result<jiff::tz::TimeZone, Response> {
+/// The zone DATE values are read in for this REPORT (RFC 4791 7.3, 9.9):
+/// the request's `C:timezone` ([`vtimezone_zone`]), else the collection
+/// default (`Calendar::time_zone`, the zone RFC 4791 5.2.2
+/// `calendar-timezone` stands for), else UTC. bifrost's REPORTs name no
+/// `C:timezone`, so the collection default is what frames them. An
+/// unusable `C:timezone` is 403 `CALDAV:valid-calendar-data`.
+fn report_frame(
+    root: &xml::Element,
+    cal: &crate::fixture::Calendar,
+) -> Result<jiff::tz::TimeZone, Response> {
     let el = match root.sole_child(xml::CALDAV, "timezone") {
         Ok(Some(el)) => el,
-        Ok(None) => return Ok(jiff::tz::TimeZone::UTC),
+        Ok(None) => return Ok(cal.zone()),
         Err(m) => return Err(malformed(&m)),
     };
     let text = el.pcdata().map_err(|m| malformed(&m))?;
-    let tzid = text
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("TZID:"))
-        .map(str::trim)
-        .ok_or_else(|| dav_error(StatusCode::FORBIDDEN, "<C:valid-calendar-data/>"))?;
-    crate::timeutil::resolve_zone(tzid, crate::timeutil::ZoneIds::IanaAndWindows)
+    vtimezone_zone(text)
+        .map(|(_, zone)| zone)
         .ok_or_else(|| dav_error(StatusCode::FORBIDDEN, "<C:valid-calendar-data/>"))
+}
+
+/// Read a `C:timezone` / `C:calendar-timezone` value: a well-formed
+/// VTIMEZONE definition (`ical::vtimezone_tzid`) whose TZID the bundled
+/// tzdb holds. Returns the TZID and that tzdb zone: the definition's own
+/// observances are checked for shape, never evaluated (the rule CalDAV
+/// PUT applies to a body VTIMEZONE). `None` for a malformed definition
+/// or an unknown TZID.
+pub(super) fn vtimezone_zone(text: &str) -> Option<(String, jiff::tz::TimeZone)> {
+    let tzid = ical::vtimezone_tzid(text)?;
+    let zone = crate::timeutil::resolve_zone(&tzid, crate::timeutil::ZoneIds::IanaAndWindows)?;
+    Some((tzid, zone))
 }
 
 /// Whether any instance of the series overlaps the range (RFC 4791 9.9,
@@ -439,7 +451,7 @@ pub(super) fn report(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let frame = match report_frame(root) {
+    let frame = match report_frame(root, cal) {
         Ok(f) => f,
         Err(r) => return r,
     };

@@ -4122,8 +4122,16 @@ pub struct Calendar {
     /// The calendar's IANA zone (Google `calendarList.timeZone`): the
     /// zone whose midnights frame an all-day date on Google range reads,
     /// and on Graph ones for an all-day event that names no zone of its
-    /// own ([`Event::time_zone`]). `None` is UTC.
+    /// own ([`Event::time_zone`]), and on CalDAV range reads whose REPORT
+    /// names no `C:timezone` (RFC 4791 7.3). `None` is UTC.
     pub time_zone: Option<String>,
+    /// The `calendar-timezone` a CalDAV MKCALENDAR submitted (the
+    /// decoded iCalendar text), served back verbatim when the property
+    /// is requested. Its TZID set [`Self::time_zone`], and the bundled
+    /// tzdb zone of that name is what every read computes with, not the
+    /// submitted observances. Never authored: a fixture zone is a server
+    /// default, not the property. `None` for every authored calendar.
+    pub caldav_timezone: Option<String>,
 }
 
 impl Calendar {
@@ -4166,9 +4174,38 @@ impl CalendarRole {
         }
     }
 
-    /// Whether the role may create, change and delete events.
+    /// Whether the role may create, change and delete events. The one
+    /// event-write rule every calendar listener projects (Google
+    /// `accessRole`, Graph `canEdit`, the CalDAV privilege set, JMAP
+    /// `myRights`) and enforces on its writes. Reads are not gated by
+    /// role: the role is a write-capability simulation, not free/busy
+    /// isolation.
     pub fn can_write_events(self) -> bool {
         matches!(self, Self::Owner | Self::Writer)
+    }
+
+    /// Whether the role may delete the calendar itself (JMAP
+    /// `mayDelete`, a CalDAV collection DELETE): the owner only.
+    pub fn can_delete_calendar(self) -> bool {
+        matches!(self, Self::Owner)
+    }
+}
+
+impl Fixture {
+    /// The role `account_id` holds on `calendar_id`, `None` for a
+    /// calendar the account does not hold.
+    pub fn calendar_role(&self, account_id: &str, calendar_id: &str) -> Option<CalendarRole> {
+        self.calendars_for(account_id)
+            .find(|c| c.id == calendar_id)
+            .map(|c| c.access_role)
+    }
+
+    /// Whether `account_id` may write events in `calendar_id`. An unknown
+    /// calendar answers true: resolving it is the caller's 404, not a
+    /// role refusal.
+    pub fn calendar_writes_events(&self, account_id: &str, calendar_id: &str) -> bool {
+        self.calendar_role(account_id, calendar_id)
+            .is_none_or(CalendarRole::can_write_events)
     }
 }
 
@@ -4246,7 +4283,8 @@ pub struct Event {
     /// dates in (`"UTC"` kept when the write named UTC), and `None` means
     /// the calendar's zone ([`Calendar::time_zone`]). Only Graph range
     /// reads frame by it; Google frames every all-day date in the calendar
-    /// zone, and CalDAV / JMAP in the query's zone.
+    /// zone, CalDAV in the REPORT's `C:timezone` else the calendar zone,
+    /// and JMAP in the query's zone.
     pub time_zone: Option<String>,
     /// The end as written when it was written as a DURATION (JMAP
     /// `duration`, CalDAV `DURATION`, fixture `duration`): every
@@ -6891,6 +6929,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
             caldav_empty_report: cal.caldav_empty_report,
             access_role,
             time_zone: cal.time_zone,
+            caldav_timezone: None,
         });
     }
     let mut event_ids: HashMap<String, ()> = HashMap::new();

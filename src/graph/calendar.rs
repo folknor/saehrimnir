@@ -306,7 +306,7 @@ async fn rsvp_impl(
         .unwrap_or_default();
 
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-    let idx = match resolve_target(&fix, account_id, calendar, event) {
+    let idx = match resolve_write_target(&fix, account_id, calendar, event) {
         Ok(Target::Stored(i)) => i,
         // Answering one occurrence makes an exception event on Graph,
         // which the model does not keep.
@@ -1268,6 +1268,41 @@ fn resolve_target(
     Ok(Target::Instance { master, occ })
 }
 
+/// 403 for an event write in a calendar the account's role does not
+/// let it write (`CalendarRole::can_write_events`, the rule `canEdit`
+/// projects). bifrost reads `canEdit` as its write capability, so a mock
+/// that accepted the write would let a test pass the real server fails.
+fn deny_unwritable(fix: &Fixture, account_id: &str, calendar_id: &str) -> Result<(), Response> {
+    if fix.calendar_writes_events(account_id, calendar_id) {
+        Ok(())
+    } else {
+        Err(error(
+            StatusCode::FORBIDDEN,
+            "ErrorAccessDenied",
+            &format!("calendar {calendar_id:?} is read-only for this user"),
+        ))
+    }
+}
+
+/// [`resolve_target`] for a write: the target (a stored event, or an
+/// occurrence through its series) must sit in a calendar the account
+/// may write. Judged before any occurrence refusal, so a read-only
+/// calendar is denied for every target shape.
+fn resolve_write_target(
+    fix: &Fixture,
+    account_id: &str,
+    calendar: Option<&str>,
+    event: &str,
+) -> Result<Target, Response> {
+    let target = resolve_target(fix, account_id, calendar, event)?;
+    let idx = match &target {
+        Target::Stored(i) => *i,
+        Target::Instance { master, .. } => *master,
+    };
+    deny_unwritable(fix, account_id, &fix.events[idx].calendar_id)?;
+    Ok(target)
+}
+
 /// A write aimed at one occurrence: the model keeps no exception events,
 /// so it is refused rather than applied to the whole series.
 fn occurrence_write_refused() -> Response {
@@ -1393,6 +1428,9 @@ async fn create_event_impl(
                 );
             }
         };
+        if let Err(resp) = deny_unwritable(&fix, account_id, &calendar_id) {
+            return resp;
+        }
         let event = match build_event_from_create(&mut fix, account_id, &calendar_id, &parsed) {
             Ok(e) => e,
             Err(resp) => return *resp,
@@ -1426,7 +1464,7 @@ async fn patch_event_impl(
     me_path: bool,
     connection_id: Option<u64>,
 ) -> Response {
-    match resolve_target(&state.fixture(), account_id, calendar, event) {
+    match resolve_write_target(&state.fixture(), account_id, calendar, event) {
         Ok(Target::Stored(_)) => {}
         Ok(Target::Instance { .. }) => return occurrence_write_refused(),
         Err(resp) => return resp,
@@ -1449,7 +1487,7 @@ async fn patch_event_impl(
 
     let result: Result<Value, Response> = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        let idx = match resolve_target(&fix, account_id, calendar, event) {
+        let idx = match resolve_write_target(&fix, account_id, calendar, event) {
             Ok(Target::Stored(i)) => i,
             Ok(Target::Instance { .. }) => return occurrence_write_refused(),
             Err(resp) => return resp,
@@ -1491,7 +1529,7 @@ async fn delete_event_impl(
     me_path: bool,
     connection_id: Option<u64>,
 ) -> Response {
-    if let Err(resp) = resolve_target(&state.fixture(), account_id, calendar, event) {
+    if let Err(resp) = resolve_write_target(&state.fixture(), account_id, calendar, event) {
         return resp;
     }
     let log_path = if me_path {
@@ -1511,7 +1549,7 @@ async fn delete_event_impl(
         // Deleting an occurrence removes it from the series (an exclusion
         // on the master, one `event_updated`), Graph's only way to drop
         // one; a second delete finds nothing.
-        match resolve_target(&fix, account_id, calendar, event) {
+        match resolve_write_target(&fix, account_id, calendar, event) {
             Ok(Target::Stored(_)) => {}
             Ok(Target::Instance { master, occ }) => {
                 let master_id = fix.events[master].id.clone();
@@ -2087,7 +2125,9 @@ fn serialize_calendar(_fixture: &Fixture, c: &Calendar) -> Value {
         "name": c.name,
         "color": c.color,
         "isDefaultCalendar": c.is_default,
-        "canEdit": true,
+        // The fixture role's event-write rule; every event write in the
+        // calendar is refused 403 when it is false (`deny_unwritable`).
+        "canEdit": c.access_role.can_write_events(),
         "canShare": false,
         "canViewPrivateItems": true,
     })

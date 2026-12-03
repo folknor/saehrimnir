@@ -3,8 +3,12 @@ name = "gcal-roles"
 # One calendar per Google `accessRole` the account can hold, each with an
 # event, so every write verb can be driven against a calendar the role
 # allows and one it does not. bifrost reads the role as its write
-# capability (owner and writer write), and the gcal listener refuses a
-# write the role does not allow with 403 `requiredAccessLevel`.
+# capability on every calendar protocol (Google `accessRole`, Graph
+# `canEdit`, the CalDAV privilege set, JMAP `myRights`), and every
+# calendar listener refuses a write the role does not allow. Drives
+# tests/gcal.rs and tests/calendar_roles.rs. The `ev-hosted` /
+# `ev-invite` pair (organized by the account, and by someone else) drives
+# the JMAP `isOrigin` projection there.
 
 [[account]]
 id = "account-1"
@@ -50,6 +54,24 @@ calendar_id = "cal-team"
 subject = "Retro"
 start = "2026-03-03T09:00:00Z"
 end = "2026-03-03T10:00:00Z"
+
+[[event]]
+id = "ev-hosted"
+calendar_id = "cal-own"
+subject = "Planning"
+start = "2026-03-05T09:00:00Z"
+end = "2026-03-05T10:00:00Z"
+organizer = { name = "Test", email = "TEST@example.com" }
+attendees = [{ name = "Bob", email = "bob@example.com" }]
+
+[[event]]
+id = "ev-invite"
+calendar_id = "cal-own"
+subject = "Review"
+start = "2026-03-06T09:00:00Z"
+end = "2026-03-06T10:00:00Z"
+organizer = { name = "Alice", email = "alice@example.com" }
+attendees = [{ name = "Test", email = "test@example.com" }]
 
 [[event]]
 id = "ev-holiday"

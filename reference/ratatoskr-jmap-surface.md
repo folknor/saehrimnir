@@ -1363,10 +1363,24 @@ of the JMAP Calendars spec backed by JSCalendar (RFC 8984) event
 objects. The wire shape needs:
 
 - `Calendar/get` - no ids = list all. Reads `id`, `name`, `color`,
-  `isDefault` per entry; ignores `myRights` / `isVisible` /
+  `isDefault` and `myRights` per entry; ignores `isVisible` /
   `isSubscribed` / `sortOrder` but they must serialize cleanly.
-  `state` is read for the calendar-list state token; we reuse the
-  fixture-level `state` here.
+  `timeZone` is the fixture calendar zone (UTC for none). `state` is
+  read for the calendar-list state token; we reuse the fixture-level
+  `state` here.
+- `myRights` projects the fixture calendar role (`[[calendar]]
+  access_role`, Google's vocabulary): an owner holds every right; a
+  writer every one but `mayShare` and `mayDelete` (rights over the
+  calendar itself); a reader `mayReadFreeBusy` and `mayReadItems`; a
+  free/busy reader `mayReadFreeBusy` only. bifrost derives event
+  create / update from `mayWriteAll` or `mayWriteOwn`, but event
+  DELETE from `mayDelete`, so it reads a writer as unable to delete
+  events; that reading is bifrost's, and the mock serves the draft's
+  meaning. `CalendarEvent/set` refuses, per item with `forbidden`, a
+  create in, an update of, a move out of or into, and a destroy in a
+  calendar whose role writes no events (`CalendarRole::can_write_events`,
+  the rule every calendar listener enforces). Reads are not gated:
+  the role simulates write capability, not free/busy isolation.
 - `Calendar/changes` - the shared `/changes` handler over
   `Fixture::jmap_changes` (see § "`/changes` paging"), an
   account-wide walk of the requesting account's change log.
@@ -1394,7 +1408,13 @@ objects. The wire shape needs:
   too long for the 255-octet `Id` is `atx-` + a 64-bit hash; rows
   sharing a base id get `-1`, `-2`, ... in list order), so an id
   keeps naming the same person when the list is reordered or another
-  attendee removed. A client reads ids back from `/get`.
+  attendee removed. A client reads ids back from `/get`. `isOrigin`
+  (server-set; a write naming it is ignored) is true when the event
+  has no organizer or the organizer's address is the account's own
+  (its `ParticipantIdentity` address, compared case-insensitively),
+  false for an invitation from anyone else. bifrost's RSVP sends
+  `sendSchedulingMessages` only when it reads false, so the organizer's
+  own copy must say true.
   ratatoskr reads back via
   `<ratatoskr>/crates/jmap/src/calendar_sync/payload.rs` -
   `extract_location`, `resolve_calendar_id`,

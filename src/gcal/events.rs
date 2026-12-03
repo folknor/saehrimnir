@@ -140,11 +140,7 @@ fn serialize_calendar(c: &Calendar) -> Value {
 /// capability from the role, so a mock that accepted the write would
 /// let a test pass that the real server fails.
 fn require_writable(fix: &Fixture, account_id: &str, calendar: &str) -> Result<(), Response> {
-    let writable = fix
-        .calendars_for(account_id)
-        .find(|c| c.id == calendar)
-        .is_none_or(|c| c.access_role.can_write_events());
-    if writable {
+    if fix.calendar_writes_events(account_id, calendar) {
         Ok(())
     } else {
         Err(error(

@@ -580,11 +580,42 @@ fn home_collection_props(requested: &std::collections::HashSet<String>) -> Strin
     props
 }
 
+/// The `current-user-privilege-set` a calendar role projects. bifrost
+/// reads `write` in it as its event-write capability, and every event
+/// write the set withholds is refused `need-privileges`. A reader keeps
+/// `read`; a free/busy reader holds only `C:read-free-busy` in the set,
+/// though reads are not gated by role (the role simulates write
+/// capability, not free/busy isolation).
+fn privilege_set(role: crate::fixture::CalendarRole) -> &'static str {
+    use crate::fixture::CalendarRole;
+    match role {
+        CalendarRole::Owner | CalendarRole::Writer => {
+            "<D:current-user-privilege-set>\
+                <D:privilege><D:read/></D:privilege>\
+                <D:privilege><D:write/></D:privilege>\
+                <D:privilege><D:write-properties/></D:privilege>\
+                <D:privilege><D:write-content/></D:privilege>\
+                <D:privilege><D:read-current-user-privilege-set/></D:privilege>\
+            </D:current-user-privilege-set>"
+        }
+        CalendarRole::Reader => {
+            "<D:current-user-privilege-set>\
+                <D:privilege><D:read/></D:privilege>\
+                <D:privilege><D:read-current-user-privilege-set/></D:privilege>\
+            </D:current-user-privilege-set>"
+        }
+        CalendarRole::FreeBusyReader => {
+            "<D:current-user-privilege-set>\
+                <D:privilege><C:read-free-busy/></D:privilege>\
+            </D:current-user-privilege-set>"
+        }
+    }
+}
+
 /// Properties for a calendar collection. Includes the Apple
-/// `calendar-color`, the CalendarServer `getctag`, and a
-/// permissive `current-user-privilege-set` (read + write +
-/// write-properties + write-content), since v0 has no
-/// permission model.
+/// `calendar-color`, the CalendarServer `getctag`, the role's
+/// `current-user-privilege-set` (`privilege_set`) and a
+/// MKCALENDAR-submitted `calendar-timezone`.
 fn calendar_props(
     fixture: &crate::fixture::Fixture,
     cal: &crate::fixture::Calendar,
@@ -615,15 +646,18 @@ fn calendar_props(
         ));
     }
     if requested.contains("current-user-privilege-set") {
-        props.push_str(
-            "<D:current-user-privilege-set>\
-                <D:privilege><D:read/></D:privilege>\
-                <D:privilege><D:write/></D:privilege>\
-                <D:privilege><D:write-properties/></D:privilege>\
-                <D:privilege><D:write-content/></D:privilege>\
-                <D:privilege><D:read-current-user-privilege-set/></D:privilege>\
-            </D:current-user-privilege-set>",
-        );
+        props.push_str(privilege_set(cal.access_role));
+    }
+    // RFC 4791 5.2.2: served only as a MKCALENDAR submitted it (the
+    // fixture zone of an authored calendar is a server default, not this
+    // property; the mock synthesizes no VTIMEZONE).
+    if let Some(tz) = &cal.caldav_timezone
+        && requested.contains("calendar-timezone")
+    {
+        props.push_str(&format!(
+            "<C:calendar-timezone>{}</C:calendar-timezone>",
+            xml::escape(tz),
+        ));
     }
     if requested.contains("supported-calendar-component-set") {
         props.push_str(
@@ -764,6 +798,57 @@ pub(crate) fn dav_error(status: StatusCode, condition: &str) -> Response {
 <D:error xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">{condition}</D:error>"#
         )))
         .expect("static DAV error response builds")
+}
+
+/// 403 `DAV:need-privileges` (RFC 3744 7.1.1) naming the resource and
+/// the privilege the account's calendar role lacks. Judged under the
+/// write guard after the target resolves and before the preconditions,
+/// which RFC 9110 13.2.1 evaluates only for a request that would
+/// otherwise succeed.
+fn need_privileges(href: &str, privilege: &str) -> Response {
+    dav_error(
+        StatusCode::FORBIDDEN,
+        &format!(
+            "<D:need-privileges><D:resource><D:href>{}</D:href>\
+             <D:privilege><D:{privilege}/></D:privilege></D:resource></D:need-privileges>",
+            xml::escape(href),
+        ),
+    )
+}
+
+/// What an event write does to the resource tree, which decides the
+/// privilege a refusal names (RFC 3744 3.3 / 3.9 / 3.10): changing an
+/// existing event's content is `write-content` on the event; adding a
+/// member (a PUT create, a MOVE's destination) is `bind` on its
+/// calendar; removing one (a DELETE, a MOVE's source) is `unbind` on its
+/// calendar.
+#[derive(Clone, Copy)]
+enum EventWrite {
+    Content,
+    Bind,
+    Unbind,
+}
+
+/// `need_privileges` for an event write in a calendar the role does not
+/// let the account write (`CalendarRole::can_write_events`, the one rule
+/// the privilege set projects; the set withholds all three privileges
+/// together).
+#[allow(clippy::result_large_err)]
+fn require_event_write(
+    fixture: &crate::fixture::Fixture,
+    user: &str,
+    calendar_id: &str,
+    event_path: &str,
+    write: EventWrite,
+) -> Result<(), Response> {
+    if fixture.calendar_writes_events(user, calendar_id) {
+        return Ok(());
+    }
+    Err(match write {
+        EventWrite::Content => need_privileges(event_path, "write-content"),
+        EventWrite::Bind => need_privileges(&calendar_href(user, calendar_id), "bind"),
+        EventWrite::Unbind => need_privileges(&calendar_href(user, calendar_id), "unbind"),
+    })
 }
 
 /// Deterministic CTag for a calendar: `Fixture::dav_collection_tag`
@@ -1087,6 +1172,14 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
     if existing_idx.is_none() && fixture.events.iter().any(|e| e.id == event_id) {
         return id_live_elsewhere(&event_id);
     }
+    let write = if existing_idx.is_some() {
+        EventWrite::Content
+    } else {
+        EventWrite::Bind
+    };
+    if let Err(r) = require_event_write(&fixture, &user, &calendar_id, path, write) {
+        return r;
+    }
     if let Some(im) = if_match {
         let current = existing_idx.map(|i| event_etag(&fixture, &fixture.events[i].id));
         match if_match_matches(im, current.as_deref()) {
@@ -1210,6 +1303,9 @@ fn handle_delete(state: &AppState, path: &str, headers: &HeaderMap) -> Response 
     let Some(idx) = idx else {
         return not_found(path);
     };
+    if let Err(r) = require_event_write(&fixture, &user, &calendar_id, path, EventWrite::Unbind) {
+        return r;
+    }
     if let Some(im) = if_match {
         let current = event_etag(&fixture, &fixture.events[idx].id);
         match if_match_matches(im, Some(&current)) {
@@ -1266,6 +1362,13 @@ fn delete_calendar(
     let Some(idx) = fixture.calendars.iter().position(|c| c.id == calendar_id) else {
         return not_found(path);
     };
+    // Deleting the collection is the owner's alone
+    // (`CalendarRole::can_delete_calendar`, JMAP `mayDelete`); a writer
+    // may change events but not remove the calendar. Removing a member of
+    // the calendar home is `unbind` on the home (RFC 3744 3.10).
+    if !fixture.calendars[idx].access_role.can_delete_calendar() {
+        return need_privileges(&format!("/calendars/{user}/"), "unbind");
+    }
     // Capture the owning account before removal. The change-log split
     // resolves a destroyed calendar's account from the parallel
     // `calendar_destroyed_accounts` vector (the calendar is gone from
@@ -1395,6 +1498,26 @@ fn handle_mkcalendar(state: &AppState, path: &str, body: &[u8]) -> Response {
     let display_name =
         xml::text_value(body_str, "displayname").unwrap_or_else(|| calendar_id.clone());
     let color = xml::text_value(body_str, "calendar-color");
+    // RFC 4791 5.3.1: a `calendar-timezone` that is not a usable
+    // definition fails the whole MKCALENDAR (`valid-calendar-data`).
+    // Its TZID must name an IANA zone in the bundled tzdb, which is what
+    // every read then computes with; the submitted text is kept to serve
+    // back as the property.
+    let caldav_timezone = match mkcalendar_timezone(body_str) {
+        Ok(tz) => tz,
+        Err(r) => return r,
+    };
+    let time_zone = match caldav_timezone.as_deref() {
+        None => None,
+        Some(text) => match query::vtimezone_zone(text).filter(|(tzid, _)| {
+            crate::timeutil::resolve_zone(tzid, crate::timeutil::ZoneIds::Iana).is_some()
+        }) {
+            Some((tzid, _)) => Some(tzid),
+            None => {
+                return dav_error(StatusCode::FORBIDDEN, "<C:valid-calendar-data/>");
+            }
+        },
+    };
 
     let mut fixture = state.shared.fixture.write().expect("fixture lock poisoned");
     if fixture.calendars.iter().any(|c| c.id == calendar_id) {
@@ -1428,9 +1551,11 @@ fn handle_mkcalendar(state: &AppState, path: &str, body: &[u8]) -> Response {
         account_id: user.clone(),
         caldav_empty_report: false,
         access_role: crate::fixture::CalendarRole::Owner,
-        // MKCALENDAR's `calendar-timezone` is not read; a created
-        // calendar frames all-day dates in UTC.
-        time_zone: None,
+        // The submitted `calendar-timezone`'s zone frames this
+        // calendar's all-day dates (CalDAV REPORTs naming no
+        // `C:timezone`, Google and Graph reads); none is UTC.
+        time_zone,
+        caldav_timezone,
     };
     let cal_id_for_diff = calendar_id.clone();
     fixture.mutate(|f| {
@@ -1444,6 +1569,40 @@ fn handle_mkcalendar(state: &AppState, path: &str, body: &[u8]) -> Response {
         .status(StatusCode::CREATED)
         .body(Body::empty())
         .expect("static MKCALENDAR response builds")
+}
+
+/// The `C:calendar-timezone` a MKCALENDAR body sets, read from the
+/// strictly parsed tree (`C:mkcalendar` > `D:set` > `D:prop`), its
+/// character data kept exactly as decoded. An element present but
+/// empty, given twice, or holding elements is a value that cannot be
+/// used, so it is the 403 `valid-calendar-data` the caller answers for
+/// a bad definition, never read as absent. A body that is not XML is
+/// 400; an empty body sets nothing.
+#[allow(clippy::result_large_err)]
+fn mkcalendar_timezone(body: &str) -> Result<Option<String>, Response> {
+    if body.trim().is_empty() {
+        return Ok(None);
+    }
+    let invalid = || dav_error(StatusCode::FORBIDDEN, "<C:valid-calendar-data/>");
+    let root = xml::parse_tree(body).map_err(|m| bad_request(&format!("MKCALENDAR body: {m}")))?;
+    if !root.is(xml::CALDAV, "mkcalendar") {
+        return Err(bad_request("MKCALENDAR body root must be C:mkcalendar"));
+    }
+    let mut found = root
+        .children_named(xml::DAV, "set")
+        .flat_map(|set| set.children_named(xml::DAV, "prop"))
+        .flat_map(|prop| prop.children_named(xml::CALDAV, "calendar-timezone"));
+    let Some(el) = found.next() else {
+        return Ok(None);
+    };
+    if found.next().is_some() {
+        return Err(invalid());
+    }
+    let text = el.pcdata().map_err(|_| invalid())?;
+    if text.trim().is_empty() {
+        return Err(invalid());
+    }
+    Ok(Some(text.to_string()))
 }
 
 /// `MOVE` of an event resource to another calendar of the same
@@ -1512,6 +1671,15 @@ fn handle_move(state: &AppState, path: &str, headers: &HeaderMap) -> Response {
             "MOVE destination calendar does not exist",
         )
             .into_response();
+    }
+    // A MOVE removes the event from its calendar and adds it to the
+    // destination: both must be writable for the role. (An occupied
+    // destination is refused below, so there is no overwrite to judge.)
+    if let Err(r) = require_event_write(&fixture, &user, &calendar_id, path, EventWrite::Unbind) {
+        return r;
+    }
+    if let Err(r) = require_event_write(&fixture, &user, &dest_calendar, &dest, EventWrite::Bind) {
+        return r;
     }
     // Preconditions are evaluated only once the request would otherwise
     // succeed (RFC 9110 13.2.1), so a refusal above is never masked by

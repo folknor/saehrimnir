@@ -90,26 +90,75 @@ fn serialize_calendar(c: &Calendar) -> Value {
     obj.insert("isVisible".into(), Value::Bool(true));
     obj.insert("isSubscribed".into(), Value::Bool(true));
     obj.insert("sortOrder".into(), Value::Number(0.into()));
-    obj.insert("timeZone".into(), Value::String("UTC".into()));
-    obj.insert("myRights".into(), my_rights_all_true());
+    // The calendar's zone (`Calendar::time_zone`), the one Google serves
+    // as `calendarList.timeZone`; UTC when it names none.
+    obj.insert(
+        "timeZone".into(),
+        Value::String(c.time_zone.clone().unwrap_or_else(|| "UTC".into())),
+    );
+    obj.insert("myRights".into(), my_rights(c.access_role));
     Value::Object(obj)
 }
 
-fn my_rights_all_true() -> Value {
-    let mut r = Map::new();
-    for k in [
-        "mayReadFreeBusy",
-        "mayReadItems",
-        "mayWriteAll",
-        "mayWriteOwn",
-        "mayUpdatePrivate",
-        "mayRSVP",
-        "mayShare",
-        "mayDelete",
-    ] {
-        r.insert(k.into(), Value::Bool(true));
+/// The JMAP Calendars `myRights` a fixture role projects. Event writes
+/// (`mayWriteAll` / `mayWriteOwn`, and with them `mayUpdatePrivate` and
+/// `mayRSVP`) follow `CalendarRole::can_write_events`, the rule
+/// `CalendarEvent/set` enforces; `mayDelete` and `mayShare` are rights
+/// over the calendar itself, the owner's alone. Reads are not gated by
+/// role: a free/busy reader's `mayReadItems: false` is projected, not
+/// enforced (the role simulates write capability, not free/busy
+/// isolation).
+fn my_rights(role: crate::fixture::CalendarRole) -> Value {
+    use crate::fixture::CalendarRole;
+    let write = role.can_write_events();
+    let own = role.can_delete_calendar();
+    let read_items = !matches!(role, CalendarRole::FreeBusyReader);
+    json!({
+        "mayReadFreeBusy": true,
+        "mayReadItems": read_items,
+        "mayWriteAll": write,
+        "mayWriteOwn": write,
+        "mayUpdatePrivate": write,
+        "mayRSVP": write,
+        "mayShare": own,
+        "mayDelete": own,
+    })
+}
+
+/// `forbidden` SetError for an event write in a calendar the account's
+/// role does not let it write (`myRights` withholds `mayWriteAll`).
+fn require_event_write(fix: &Fixture, account_id: &str, calendar_id: &str) -> Result<(), Value> {
+    if fix.calendar_writes_events(account_id, calendar_id) {
+        Ok(())
+    } else {
+        Err(set_error(
+            "forbidden",
+            &format!("calendar {calendar_id:?} is read-only for this account"),
+        ))
     }
-    Value::Object(r)
+}
+
+/// `CalendarEvent/get` projection: the JSCalendar codec plus the
+/// server-set `isOrigin` (JMAP Calendars): whether this account's server
+/// controls the event's scheduling. True when the event has no organizer
+/// (it came from no invitation) or the organizer the projection emits is
+/// the account's own address, its scheduling address
+/// (`ParticipantIdentity/get`); false for an invitation from elsewhere.
+/// bifrost sends `sendSchedulingMessages` on an RSVP only when it reads
+/// false, so an absent value made it reply to itself on the organizer's
+/// own copy. A write carrying `isOrigin` is ignored, as for every
+/// server-set property.
+fn serialize_event_for(fixture: &Fixture, e: &Event) -> Value {
+    let mut v = serialize_event(e);
+    let own = fixture.account(&e.account_id).map(|a| a.name.as_str());
+    let origin = e
+        .organizer
+        .as_ref()
+        .is_none_or(|o| own.is_some_and(|me| o.email.eq_ignore_ascii_case(me)));
+    if let Value::Object(m) = &mut v {
+        m.insert("isOrigin".into(), Value::Bool(origin));
+    }
+    v
 }
 
 // ── ParticipantIdentity/get ─────────────────────────────────────────
@@ -171,7 +220,7 @@ pub(crate) fn calendar_event_get(fixture: &Fixture, args: &Value) -> Result<Valu
         None | Some(Value::Null) => {
             let all = fixture
                 .events_for(account_id)
-                .map(serialize_event)
+                .map(|e| serialize_event_for(fixture, e))
                 .collect::<Vec<_>>();
             (Value::Array(all), Value::Array(vec![]))
         }
@@ -183,7 +232,7 @@ pub(crate) fn calendar_event_get(fixture: &Fixture, args: &Value) -> Result<Valu
                     return Err(invalid_args("ids must be an array of strings"));
                 };
                 match fixture.events_for(account_id).find(|e| e.id == id) {
-                    Some(e) => list.push(serialize_event(e)),
+                    Some(e) => list.push(serialize_event_for(fixture, e)),
                     None => not_found.push(Value::String(id.to_string())),
                 }
             }
@@ -526,7 +575,12 @@ pub(crate) fn calendar_event_set(
                 continue;
             };
             let mut clone = fix.events[idx].clone();
-            match apply_event_patch(fix, scope, &mut clone, patch) {
+            // The role is judged at both ends: the calendar the event
+            // sits in, and (for a move) the one the patch places it in.
+            let applied = require_event_write(fix, &account_id, &clone.calendar_id)
+                .and_then(|()| apply_event_patch(fix, scope, &mut clone, patch))
+                .and_then(|()| require_event_write(fix, &account_id, &clone.calendar_id));
+            match applied {
                 Ok(()) => {
                     // A calendar move needs nothing extra: the change log
                     // derives where the event sat at both ends.
@@ -546,6 +600,10 @@ pub(crate) fn calendar_event_set(
                 continue;
             };
             let parent = fix.events[idx].calendar_id.clone();
+            if let Err(err) = require_event_write(fix, &account_id, &parent) {
+                not_destroyed.insert(id, err);
+                continue;
+            }
             fix.events.remove(idx);
             diff.event_destroyed.push(id.clone());
             diff.event_destroyed_parents.push(parent);
@@ -585,6 +643,7 @@ fn build_event_from_create(
     // The calendar must exist in the request's account (a `#creationId`
     // resolves first); the event inherits that account.
     let calendar_id = scope.calendar(fix, &raw_calendar, "calendarIds")?;
+    require_event_write(fix, scope.account_id, &calendar_id)?;
 
     let title = obj
         .get("title")

@@ -405,8 +405,16 @@ there.
   DST gap keeps its written clock (`Event::written_start`, the series
   anchor). An all-day event's dates are placed in a frame per
   endpoint: Graph the zone its write named, else
-  `Calendar::time_zone`; Google the calendar zone; CalDAV and JMAP the
+  `Calendar::time_zone`; Google the calendar zone; CalDAV the REPORT's
+  `C:timezone`, else the calendar zone (RFC 4791 7.3); JMAP the
   query's zone; UTC otherwise.
+- Calendar roles: `Calendar::access_role` (Google's vocabulary) is the
+  one rule every calendar listener projects - gcal `accessRole`, Graph
+  `canEdit`, the CalDAV privilege set, JMAP `myRights` - and enforces
+  on its event writes through `CalendarRole::can_write_events`
+  (`Fixture::calendar_writes_events`); deleting the calendar itself is
+  the owner's alone. Reads are not gated: the role simulates write
+  capability, not free/busy isolation.
 - `src/jmap_contacts.rs` - JMAP contacts surface (`AddressBook/get`
   + `ContactCard/get` + `ContactCard/query` + `ContactCard/changes`
   + `ContactCard/set`). Projects fixture `ContactFolder` / `Contact`
@@ -661,6 +669,12 @@ there.
   binary, polls for the readiness sentinel, hits a real network
   endpoint, sends SIGTERM, asserts a clean exit. Closes the
   coverage gap that `scripts/smoke.sh` covers manually.
+- `tests/calendar_roles.rs` - the fixture calendar role on Graph
+  (`canEdit`, 403 writes), CalDAV (privilege set, `need-privileges` on
+  PUT / DELETE / MOVE, owner-only collection DELETE) and JMAP
+  (`myRights`, `forbidden` per item), JMAP `isOrigin`, and the
+  MKCALENDAR `calendar-timezone` round trip, against
+  `fixtures/gcal-roles.toml`.
 - `tests/calendar_occurrences.rs` - occurrence expansion on every
   calendar listener against `fixtures/calendar-occurrences.toml` (an
   Oslo weekly series across DST with an excluded last occurrence, an
@@ -878,9 +892,12 @@ there.
   bulk-mutation tests in `tests/gmail.rs`.
 - `fixtures/gcal-roles.toml` - one calendar per Google `accessRole`
   (owner, writer, reader, freeBusyReader), each with an event, so
-  every gcal write verb meets a calendar its role allows and one it
-  does not. Drives the role, etag / If-Match and recurrence-line tests
-  in `tests/gcal.rs`.
+  every calendar write verb meets a calendar its role allows and one it
+  does not, plus an event the account organizes and an invitation from
+  someone else. Drives the role, etag / If-Match and recurrence-line
+  tests in `tests/gcal.rs`, and `tests/calendar_roles.rs` (the role on
+  Graph, CalDAV and JMAP, JMAP `isOrigin`, the MKCALENDAR
+  `calendar-timezone` round trip).
 - `fixtures/calendar-no-scheduling.toml` - a plain RFC 4791 CalDAV
   store (`[caldav] scheduling = false`): the FALSE branch of a
   client's discovery-derived RSVP capability. Mirrors
@@ -1050,7 +1067,8 @@ state); it drives bifrost's contacts sync flow (`AddressBook/get`
 JMAP calendars: complete for v0. Session advertises
 `urn:ietf:params:jmap:calendars` whenever the fixture has any
 `[[calendar]]` entry. Surface: `Calendar/get` (no-ids list +
-filtered + notFound), `Calendar/changes` (the shared `/changes`
+filtered + notFound; `myRights` from the calendar role, enforced by
+`CalendarEvent/set`), `Calendar/changes` (the shared `/changes`
 walk), `CalendarEvent/get` projecting fixture `Event` to RFC 8984
 JSCalendar (`@type: Event`, `id` / `uid`, `calendarIds`,
 `title`, `description`, `start` LocalDateTime in the event's zone,
@@ -1717,8 +1735,12 @@ only when a pattern says the same series.
 CalDAV: complete for v0's calendar-sync path. Discovery
 (`PROPFIND /` -> principal -> calendar-home-set -> calendar
 listing) follows ratatoskr's RFC 6764 walk; calendar listing
-emits displayname / ctag / Apple calendar-color / privilege-set /
-supported-calendar-component-set. Event surface:
+emits displayname / ctag / Apple calendar-color / the role's
+privilege-set (event writes the role withholds are 403
+`need-privileges`) / supported-calendar-component-set, plus the
+`calendar-timezone` a MKCALENDAR submitted (its TZID becomes the
+calendar zone that frames DATE values on REPORTs naming no
+`C:timezone`). Event surface:
 `PROPFIND` Depth=1 lists VEVENT resources; `GET <event>.ics`
 returns the iCalendar body + ETag; `REPORT calendar-multiget`
 batch-fetches by href list (status-only 404 for unknown hrefs);

@@ -1194,6 +1194,136 @@ pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingErro
     }
 }
 
+/// The TZID of a `C:timezone` / `C:calendar-timezone` value (RFC 4791
+/// 5.2.2): an iCalendar object holding exactly one VTIMEZONE and no
+/// other component, the VTIMEZONE with exactly one TZID and at least one
+/// STANDARD / DAYLIGHT observance, each observance closed by its own
+/// name and carrying DTSTART, TZOFFSETFROM and TZOFFSETTO once (RFC 5545
+/// 3.6.5). Lines are unfolded and names compared case-insensitively.
+/// Checks shape only: the observances are never evaluated, the caller
+/// resolves the TZID against the bundled tzdb. `None` when malformed.
+pub(crate) fn vtimezone_tzid(text: &str) -> Option<String> {
+    let lines = unfold_lines(text);
+    let mut stack: Vec<String> = Vec::new();
+    let mut vtimezones = 0;
+    let mut tzid: Option<String> = None;
+    let mut tzid_count = 0;
+    let mut observances = 0;
+    // Required properties seen in the open observance: DTSTART,
+    // TZOFFSETFROM, TZOFFSETTO. A second one is refused on sight.
+    let mut required = [false; 3];
+    let see = |slot: usize, ok: bool, required: &mut [bool; 3]| {
+        if !ok || required[slot] {
+            return false;
+        }
+        required[slot] = true;
+        true
+    };
+    let mut closed_calendar = false;
+    for line in &lines {
+        if closed_calendar {
+            return None;
+        }
+        let cl = split_content_line(line)?;
+        let value = cl.value.trim().to_ascii_uppercase();
+        match cl.name.as_str() {
+            "BEGIN" => {
+                match (stack.len(), value.as_str()) {
+                    (0, "VCALENDAR") => {}
+                    (1, "VTIMEZONE") => vtimezones += 1,
+                    (2, "STANDARD" | "DAYLIGHT") => {
+                        observances += 1;
+                        required = [false; 3];
+                    }
+                    _ => return None,
+                }
+                stack.push(value);
+            }
+            "END" => {
+                if stack.pop()? != value {
+                    return None;
+                }
+                if matches!(value.as_str(), "STANDARD" | "DAYLIGHT") && required != [true; 3] {
+                    return None;
+                }
+                closed_calendar = stack.is_empty();
+            }
+            name => match (stack.last().map(String::as_str), name) {
+                (Some("VTIMEZONE"), "TZID") => {
+                    tzid_count += 1;
+                    tzid = Some(cl.value.trim().to_string());
+                }
+                (Some("STANDARD" | "DAYLIGHT"), "DTSTART") => {
+                    if !see(0, is_local_date_time(cl.value.trim()), &mut required) {
+                        return None;
+                    }
+                }
+                (Some("STANDARD" | "DAYLIGHT"), "TZOFFSETFROM") => {
+                    if !see(1, is_utc_offset(cl.value.trim()), &mut required) {
+                        return None;
+                    }
+                }
+                (Some("STANDARD" | "DAYLIGHT"), "TZOFFSETTO") => {
+                    if !see(2, is_utc_offset(cl.value.trim()), &mut required) {
+                        return None;
+                    }
+                }
+                (None, _) => return None,
+                _ => {}
+            },
+        }
+    }
+    let tzid = tzid.filter(|t| !t.is_empty())?;
+    (closed_calendar && vtimezones == 1 && tzid_count == 1 && observances > 0).then_some(tzid)
+}
+
+/// An observance DTSTART: a local DATE-TIME `YYYYMMDDTHHMMSS` naming a
+/// real calendar date and clock (RFC 5545 3.6.5 requires local time, so
+/// no `Z`).
+fn is_local_date_time(v: &str) -> bool {
+    let b = v.as_bytes();
+    if b.len() != 15
+        || b[8] != b'T'
+        || !b
+            .iter()
+            .enumerate()
+            .all(|(i, c)| i == 8 || c.is_ascii_digit())
+    {
+        return false;
+    }
+    let num = |r: std::ops::Range<usize>| v[r].parse::<i16>().ok();
+    let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(s)) = (
+        num(0..4),
+        num(4..6),
+        num(6..8),
+        num(9..11),
+        num(11..13),
+        num(13..15),
+    ) else {
+        return false;
+    };
+    let date_ok = i8::try_from(mo)
+        .ok()
+        .zip(i8::try_from(d).ok())
+        .is_some_and(|(mo, d)| jiff::civil::Date::new(y, mo, d).is_ok());
+    date_ok && h < 24 && mi < 60 && s < 61
+}
+
+/// A UTC-OFFSET value (RFC 5545 3.3.14): `+` or `-`, then `HHMM` and
+/// optional `SS`, with `-0000` forbidden.
+fn is_utc_offset(v: &str) -> bool {
+    let (sign, digits) = v.split_at(v.len().min(1));
+    if !matches!(sign, "+" | "-")
+        || !matches!(digits.len(), 4 | 6)
+        || !digits.bytes().all(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let part = |i: usize| digits[i..i + 2].parse::<u8>().unwrap_or(99);
+    let ok = part(0) < 24 && part(2) < 60 && (digits.len() == 4 || part(4) < 60);
+    ok && !(sign == "-" && digits.bytes().all(|c| c == b'0'))
+}
+
 /// Unfold RFC 5545 line continuations: a line starting with a
 /// space or tab is a continuation of the previous line. Returns
 /// owned strings since the unfold may need to concatenate.

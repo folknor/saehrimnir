@@ -480,13 +480,46 @@ async fn caldav_dates_read_in_the_report_zone() {
         !s.contains("ev-allday"),
         "UTC frame: the 10th has not begun"
     );
-    let oslo = range.replace(
-        "<C:filter>",
-        "<C:timezone>BEGIN:VCALENDAR\nBEGIN:VTIMEZONE\nTZID:Europe/Oslo\nEND:VTIMEZONE\nEND:VCALENDAR\n</C:timezone><C:filter>",
-    );
+    let oslo = range.replace("<C:filter>", &report_zone("Europe/Oslo"));
     let (status, s) = caldav_report(FIXTURE, uri, &oslo).await;
     assert_eq!(status, StatusCode::MULTI_STATUS, "{s}");
     assert!(s.contains("ev-allday"), "Oslo frame: the 10th has begun");
+    // A definition with no observance is no VTIMEZONE (RFC 5545 3.6.5),
+    // even when its TZID names a known zone.
+    let bare = range.replace(
+        "<C:filter>",
+        "<C:timezone>BEGIN:VCALENDAR\nBEGIN:VTIMEZONE\nTZID:Europe/Oslo\nEND:VTIMEZONE\nEND:VCALENDAR\n</C:timezone><C:filter>",
+    );
+    let (status, s) = caldav_report(FIXTURE, uri, &bare).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{s}");
+    assert!(s.contains("valid-calendar-data"), "{s}");
+}
+
+/// A `C:timezone` element (followed by `<C:filter>`) naming `tzid`, with
+/// one STANDARD observance: the shape RFC 4791 9.9 asks for.
+fn report_zone(tzid: &str) -> String {
+    format!(
+        "<C:timezone>BEGIN:VCALENDAR\nBEGIN:VTIMEZONE\nTZID:{tzid}\nBEGIN:STANDARD\n\
+         DTSTART:19700101T000000\nTZOFFSETFROM:+0000\nTZOFFSETTO:+0000\nEND:STANDARD\n\
+         END:VTIMEZONE\nEND:VCALENDAR\n</C:timezone><C:filter>"
+    )
+}
+
+/// A REPORT naming no `C:timezone` reads DATE values in the collection's
+/// zone (RFC 4791 7.3, `Calendar::time_zone`), as bifrost's REPORTs do:
+/// Tokyo's 10 May has begun at 9 May 15:30Z. An explicit `C:timezone`
+/// still wins.
+#[tokio::test]
+async fn caldav_dates_default_to_the_collection_zone() {
+    let fixture = "fixtures/calendar-frames.toml";
+    let uri = "/calendars/account-1/cal-tokyo/";
+    let range = time_range_query("20260509T153000Z", "20260509T154500Z", "");
+    let (status, s) = caldav_report(fixture, uri, &range).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{s}");
+    assert!(s.contains("ev-tokyo.ics"), "collection frame: {s}");
+    let utc = range.replace("<C:filter>", &report_zone("Etc/UTC"));
+    let (_, s) = caldav_report(fixture, uri, &utc).await;
+    assert!(!s.contains("ev-tokyo.ics"), "UTC frame: {s}");
 }
 
 #[tokio::test]

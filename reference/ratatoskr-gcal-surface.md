@@ -109,8 +109,11 @@ from it (owner and writer write). The mock enforces the same rule:
 create, PATCH and DELETE on a `reader` or `freeBusyReader` calendar
 are 403 `requiredAccessLevel`, and `move` needs write access at both
 ends. The role is checked under the write guard, after placement and
-before the version check below. Other listeners do not project the
-role.
+before the version check below. The same role is projected and
+enforced by every calendar listener (Graph `canEdit`, the CalDAV
+privilege set, JMAP `myRights`), all through
+`CalendarRole::can_write_events`. Reads are not gated by role: it
+simulates write capability, not free/busy isolation.
 
 ### Event etag and If-Match
 

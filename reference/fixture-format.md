@@ -382,16 +382,24 @@ is_default = true          # optional; defaults to false
 access_role = "writer"     # optional; the account's Google Calendar
                            # accessRole on this calendar: owner
                            # (default), writer, reader or
-                           # freeBusyReader. Served on gcal
-                           # calendarList; gcal refuses event writes
-                           # on reader / freeBusyReader (403). TOML only:
-                           # the Lua loader builds no calendars.
+                           # freeBusyReader. Projected by every
+                           # calendar listener (gcal accessRole, Graph
+                           # canEdit, the CalDAV privilege set, JMAP
+                           # myRights), and every one refuses event
+                           # writes on reader / freeBusyReader; only
+                           # the owner may delete the calendar. Reads
+                           # are not gated. TOML only: the Lua loader
+                           # builds no calendars.
 time_zone = "Asia/Tokyo"   # optional IANA id (else a load error); UTC
                            # when unset. Served as gcal calendarList
-                           # `timeZone`; the zone whose midnights place
-                           # an all-day date on Google range reads, and
-                           # on Graph ones for an all-day event naming
-                           # no zone of its own.
+                           # and JMAP Calendar `timeZone`; the zone
+                           # whose midnights place an all-day date on
+                           # Google range reads, on CalDAV REPORTs
+                           # naming no C:timezone, and on Graph ones
+                           # for an all-day event naming no zone of
+                           # its own. Not served as CalDAV
+                           # calendar-timezone (only a MKCALENDAR-
+                           # submitted value is).
 
 [[event]]
 id = "ev-001"
@@ -444,8 +452,6 @@ recurrence_exdates = [
                                                           # recurrence
                                                           # instances
 ```
-
-Recurrence per protocol:
 
 An `UNTIL` keeps the value kind it is written in (DATE `YYYYMMDD`,
 floating `YYYYMMDDTHHMMSS`, or UTC with `Z`); a DATE or floating bound

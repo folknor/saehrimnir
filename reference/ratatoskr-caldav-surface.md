@@ -83,10 +83,48 @@ events are not resources: `GET` on them is 404.
    flag). Each calendar response carries `resourcetype =
    "collection calendar"`, the configured `displayname`, a CTag (see
    "ETag / CTag" below), the collection's sync token (see
-   "Collection synchronization"), and a privilege-set of `read` /
-   `write` / `write-properties` / `write-content` /
-   `read-current-user-privilege-set`. Only requested properties are
-   emitted.
+   "Collection synchronization"), and the privilege-set the fixture
+   calendar role projects (see "Calendar roles"). Only requested
+   properties are emitted. `C:calendar-timezone` is served only for a
+   calendar a MKCALENDAR created with one, as submitted (see
+   "MKCALENDAR").
+
+## MKCALENDAR
+
+`MKCALENDAR` reads `displayname`, Apple `calendar-color` and
+`C:calendar-timezone` from its `<D:set><D:prop>` block and creates an
+owner calendar. The body is parsed strictly (not XML is 400) and
+`calendar-timezone` is read only from `C:mkcalendar` > `D:set` >
+`D:prop`. It must be a VTIMEZONE definition of the shape `<C:timezone>`
+takes (see the calendar-query time-range) whose TZID names an IANA zone
+in the bundled tzdb; an empty or repeated element, or anything else,
+fails the whole MKCALENDAR with 403 `<C:valid-calendar-data/>` and
+creates nothing. The TZID becomes the calendar's zone, framing its all-day
+dates on CalDAV REPORTs that name no `<C:timezone>` and on Google and
+Graph reads. The submitted text is served back as `calendar-timezone`
+when requested; reads compute with the tzdb zone, not its observances.
+
+## Calendar roles
+
+Each calendar's fixture `access_role` (`[[calendar]] access_role`, the
+Google `accessRole` vocabulary) is projected as its
+`current-user-privilege-set`: owner and writer hold `read` / `write` /
+`write-properties` / `write-content` /
+`read-current-user-privilege-set`, a reader `read` /
+`read-current-user-privilege-set`, a free/busy reader only
+`C:read-free-busy`. bifrost reads `write` in the set as its event-write
+capability. An event write the role withholds is 403 with
+`<D:need-privileges>` naming the privilege the write needs and the
+resource it needs it on (RFC 3744): a PUT update `write-content` on
+the event, a PUT create `bind` on the calendar, a DELETE `unbind` on
+the calendar, a MOVE `unbind` on the source calendar or `bind` on the
+destination one. A DELETE of the calendar collection is the owner's
+alone (403 naming `unbind` on the calendar home for a writer). The
+role is judged under the write guard once
+the target resolves, before If-Match / If-None-Match. Reads are not
+gated: the role simulates write capability, not free/busy isolation.
+Every calendar listener enforces the same rule
+(`CalendarRole::can_write_events`).
 
 ## Event listing and fetch
 
@@ -124,9 +162,18 @@ href naming no member of the calendar is a status-only 404 row.
   is expanded by the shared expander in `src/recurrence.rs` (wall
   clock kept in its zone across DST, COUNT, UNTIL, excluded
   occurrences skipped). DATE values are read in the zone the request's
-  `<C:timezone>` names by TZID (resolved against the bundled tzdb; the
-  VTIMEZONE's own rules are not evaluated; an unknown TZID is 403
-  `<C:valid-calendar-data/>`), else UTC.
+  `<C:timezone>` names by TZID, else the collection's zone (RFC 4791
+  7.3: the fixture `[[calendar]] time_zone`, or the zone a MKCALENDAR
+  `calendar-timezone` named), else UTC. bifrost's REPORTs carry no
+  `<C:timezone>`, so the collection zone is what frames them. A
+  `<C:timezone>` must be an iCalendar object holding exactly one
+  VTIMEZONE and no other component, with one TZID and at least one
+  STANDARD / DAYLIGHT observance, each closed by its own name and
+  carrying DTSTART, TZOFFSETFROM and TZOFFSETTO (lines unfolded, names
+  case-insensitive); its TZID is resolved against the bundled tzdb and
+  its own observances are not evaluated. A malformed definition or an unknown TZID is 403
+  `<C:valid-calendar-data/>`. A floating DATE-TIME (no TZID, no `Z`)
+  is still read as UTC, not in the collection zone.
 - The time-range and the prop-filters are judged on the same VEVENT.
   An authored raw body is timed by its own VEVENTs: the master's
   instances minus those its `RECURRENCE-ID` overrides claim (a TZID

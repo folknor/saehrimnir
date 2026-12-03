@@ -1,0 +1,528 @@
+#![allow(clippy::unwrap_used)]
+
+//! The one calendar role (`Calendar::access_role`) projected and
+//! enforced on every calendar listener, against
+//! `fixtures/gcal-roles.toml` (one calendar per Google `accessRole`):
+//! Graph `canEdit` and its 403 `ErrorAccessDenied` writes, the CalDAV
+//! `current-user-privilege-set` and its `need-privileges` refusals, JMAP
+//! `myRights` and its `forbidden` SetErrors. Google's own projection is
+//! pinned in `tests/gcal.rs`. Also the JMAP `isOrigin` projection, and
+//! the CalDAV MKCALENDAR `calendar-timezone` round trip.
+
+use std::path::Path;
+
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use saehrimnir::shared::SharedHandles;
+use saehrimnir::{caldav, fixture, graph, routes, smtp};
+
+const FIXTURE: &str = "fixtures/gcal-roles.toml";
+
+/// Graph, JMAP and CalDAV routers over one fixture handle.
+fn routers() -> (axum::Router, axum::Router, axum::Router) {
+    let fix = fixture::load(Path::new(FIXTURE)).unwrap();
+    let handles = SharedHandles::for_test(fix);
+    (
+        graph::router(graph::AppState {
+            shared: handles.clone(),
+        }),
+        routes::router(routes::AppState {
+            shared: handles.clone(),
+            submission_log: smtp::SubmissionLog::default(),
+            base_url: "http://localhost".into(),
+        }),
+        caldav::router(caldav::AppState::for_test(handles)),
+    )
+}
+
+async fn send(
+    r: &axum::Router,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: String,
+) -> (StatusCode, String) {
+    let mut req = Request::builder()
+        .method(Method::from_bytes(method.as_bytes()).unwrap())
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:0");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = r
+        .clone()
+        .oneshot(req.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+async fn json_call(r: &axum::Router, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    let (status, s) = send(
+        r,
+        method,
+        uri,
+        &[("content-type", "application/json")],
+        if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        },
+    )
+    .await;
+    let v = if s.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&s).unwrap()
+    };
+    (status, v)
+}
+
+async fn jmap(r: &axum::Router, call: Value) -> Value {
+    let (_, v) = json_call(
+        r,
+        "POST",
+        "/jmap/api",
+        json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:calendars"],
+            "methodCalls": [call],
+        }),
+    )
+    .await;
+    v["methodResponses"][0][1].clone()
+}
+
+#[tokio::test]
+async fn graph_projects_can_edit_and_refuses_writes_the_role_withholds() {
+    let (g, _, _) = routers();
+    let (_, v) = json_call(&g, "GET", "/v1.0/me/calendars", Value::Null).await;
+    let can_edit = |id: &str| {
+        v["value"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap()["canEdit"]
+            .clone()
+    };
+    assert_eq!(can_edit("cal-own"), true);
+    assert_eq!(can_edit("cal-team"), true);
+    assert_eq!(can_edit("cal-holidays"), false);
+    assert_eq!(can_edit("cal-boss"), false);
+
+    let body = json!({
+        "subject": "x",
+        "start": {"dateTime": "2026-03-10T09:00:00", "timeZone": "UTC"},
+        "end": {"dateTime": "2026-03-10T10:00:00", "timeZone": "UTC"},
+    });
+    let (s, v) = json_call(
+        &g,
+        "POST",
+        "/v1.0/me/calendars/cal-holidays/events",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["error"]["code"], "ErrorAccessDenied");
+    let (s, _) = json_call(&g, "POST", "/v1.0/me/calendars/cal-team/events", body).await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    let (s, _) = json_call(
+        &g,
+        "PATCH",
+        "/v1.0/me/events/ev-holiday",
+        json!({"subject": "y"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = json_call(&g, "DELETE", "/v1.0/me/events/ev-holiday", Value::Null).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = json_call(
+        &g,
+        "POST",
+        "/v1.0/me/events/ev-holiday/accept",
+        json!({"sendResponse": false}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    // Nothing was changed by the refusals.
+    let (_, v) = json_call(&g, "GET", "/v1.0/me/events/ev-holiday", Value::Null).await;
+    assert_eq!(v["subject"], "Holiday");
+    let (s, _) = json_call(
+        &g,
+        "PATCH",
+        "/v1.0/me/events/ev-team",
+        json!({"subject": "Retro 2"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+const PRIVS: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:"><D:prop><D:current-user-privilege-set/></D:prop></D:propfind>"#;
+
+fn ics(uid: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+         DTSTAMP:20260101T000000Z\r\nDTSTART:20260310T090000Z\r\nDTEND:20260310T100000Z\r\n\
+         SUMMARY:x\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+}
+
+#[tokio::test]
+async fn caldav_privilege_set_follows_the_role_and_gates_writes() {
+    let (_, _, c) = routers();
+    let privs = |cal: &'static str| {
+        let c = c.clone();
+        async move {
+            let (s, body) = send(
+                &c,
+                "PROPFIND",
+                &format!("/calendars/account-1/{cal}/"),
+                &[("Depth", "0")],
+                PRIVS.into(),
+            )
+            .await;
+            assert_eq!(s, StatusCode::MULTI_STATUS, "{body}");
+            body
+        }
+    };
+    let team = privs("cal-team").await;
+    assert!(team.contains("<D:write/>"), "{team}");
+    let holidays = privs("cal-holidays").await;
+    assert!(holidays.contains("<D:read/>"), "{holidays}");
+    assert!(!holidays.contains("<D:write"), "{holidays}");
+    let boss = privs("cal-boss").await;
+    assert!(boss.contains("<C:read-free-busy/>"), "{boss}");
+    assert!(!boss.contains("<D:write"), "{boss}");
+
+    // Each refusal names the privilege the write needs and the resource
+    // it needs it on (RFC 3744): write-content on the event for an
+    // update, bind / unbind on the calendar for adding / removing one.
+    let need = |body: &str, href: &str, privilege: &str| {
+        body.contains("need-privileges")
+            && body.contains(&format!("<D:href>{href}</D:href>"))
+            && body.contains(&format!("<D:{privilege}/>"))
+    };
+    let holidays_href = "/calendars/account-1/cal-holidays/";
+    let ev = "/calendars/account-1/cal-holidays/ev-holiday.ics";
+    let (s, b) = send(
+        &c,
+        "PUT",
+        ev,
+        &[("content-type", "text/calendar")],
+        ics("ev-holiday"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(need(&b, ev, "write-content"), "{b}");
+    let (s, b) = send(
+        &c,
+        "PUT",
+        "/calendars/account-1/cal-holidays/new-1.ics",
+        &[("content-type", "text/calendar")],
+        ics("new-1"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(need(&b, holidays_href, "bind"), "{b}");
+    let (s, b) = send(&c, "DELETE", ev, &[], String::new()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(need(&b, holidays_href, "unbind"), "{b}");
+    let (s, b) = send(
+        &c,
+        "MOVE",
+        ev,
+        &[("Destination", "/calendars/account-1/cal-own/ev-holiday.ics")],
+        String::new(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "source read-only");
+    assert!(need(&b, holidays_href, "unbind"), "{b}");
+    let (s, b) = send(
+        &c,
+        "MOVE",
+        "/calendars/account-1/cal-team/ev-team.ics",
+        &[(
+            "Destination",
+            "/calendars/account-1/cal-holidays/ev-team.ics",
+        )],
+        String::new(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "destination read-only");
+    assert!(need(&b, holidays_href, "bind"), "{b}");
+    // A writer writes events but may not delete the calendar itself.
+    let (s, _) = send(
+        &c,
+        "PUT",
+        "/calendars/account-1/cal-team/new-2.ics",
+        &[("content-type", "text/calendar")],
+        ics("new-2"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, b) = send(
+        &c,
+        "DELETE",
+        "/calendars/account-1/cal-team/",
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(need(&b, "/calendars/account-1/", "unbind"), "{b}");
+    let (s, _) = send(
+        &c,
+        "DELETE",
+        "/calendars/account-1/cal-own/",
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn jmap_my_rights_follow_the_role_and_gate_event_set() {
+    let (_, j, _) = routers();
+    let v = jmap(
+        &j,
+        json!(["Calendar/get", {"accountId": "account-1"}, "c0"]),
+    )
+    .await;
+    let rights = |id: &str| {
+        v["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap()["myRights"]
+            .clone()
+    };
+    let own = rights("cal-own");
+    assert!(
+        own.as_object().unwrap().values().all(|b| *b == true),
+        "{own}"
+    );
+    let team = rights("cal-team");
+    assert_eq!(team["mayWriteAll"], true);
+    assert_eq!(team["mayRSVP"], true);
+    assert_eq!(team["mayDelete"], false);
+    assert_eq!(team["mayShare"], false);
+    let holidays = rights("cal-holidays");
+    assert_eq!(holidays["mayReadItems"], true);
+    assert_eq!(holidays["mayWriteAll"], false);
+    assert_eq!(holidays["mayWriteOwn"], false);
+    assert_eq!(holidays["mayDelete"], false);
+    let boss = rights("cal-boss");
+    assert_eq!(boss["mayReadFreeBusy"], true);
+    assert_eq!(boss["mayReadItems"], false);
+
+    let v = jmap(
+        &j,
+        json!(["CalendarEvent/set", {
+            "accountId": "account-1",
+            "create": {
+                "ro": {"calendarIds": {"cal-holidays": true}, "title": "x",
+                       "start": "2026-03-10T09:00:00", "duration": "PT1H"},
+                "rw": {"calendarIds": {"cal-team": true}, "title": "x",
+                       "start": "2026-03-10T09:00:00", "duration": "PT1H"},
+            },
+            "update": {
+                "ev-holiday": {"title": "y"},
+                "ev-own": {"calendarIds": {"cal-holidays": true}},
+                "ev-team": {"title": "Retro 2"},
+            },
+            "destroy": ["ev-holiday"],
+        }, "c0"]),
+    )
+    .await;
+    assert_eq!(v["notCreated"]["ro"]["type"], "forbidden", "{v}");
+    assert!(v["created"]["rw"].is_object(), "{v}");
+    assert_eq!(v["notUpdated"]["ev-holiday"]["type"], "forbidden", "{v}");
+    assert_eq!(
+        v["notUpdated"]["ev-own"]["type"], "forbidden",
+        "move into read-only: {v}"
+    );
+    assert!(
+        v["updated"].as_object().unwrap().contains_key("ev-team"),
+        "{v}"
+    );
+    assert_eq!(v["notDestroyed"]["ev-holiday"]["type"], "forbidden", "{v}");
+    let v = jmap(
+        &j,
+        json!(["CalendarEvent/get", {"accountId": "account-1", "ids": ["ev-own", "ev-holiday"]}, "c0"]),
+    )
+    .await;
+    assert_eq!(v["list"][0]["calendarIds"], json!({"cal-own": true}));
+    assert_eq!(v["list"][1]["title"], "Holiday");
+}
+
+/// `isOrigin` is true for an event the account organizes (its address
+/// matched case-insensitively) or one with no organizer, false for an
+/// invitation from someone else: bifrost requests
+/// `sendSchedulingMessages` on an RSVP only when it reads false.
+#[tokio::test]
+async fn jmap_is_origin_follows_the_organizer() {
+    let (_, j, _) = routers();
+    let v = jmap(
+        &j,
+        json!(["CalendarEvent/get", {
+            "accountId": "account-1",
+            "ids": ["ev-hosted", "ev-invite", "ev-own"],
+        }, "c0"]),
+    )
+    .await;
+    let origin: Vec<Value> = v["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["isOrigin"].clone())
+        .collect();
+    assert_eq!(origin, vec![json!(true), json!(false), json!(true)], "{v}");
+}
+
+/// A MKCALENDAR `calendar-timezone` sets the collection zone (its TZID
+/// resolved in the bundled tzdb) and is served back as submitted; one
+/// that is no usable VTIMEZONE fails the whole MKCALENDAR.
+#[tokio::test]
+async fn caldav_mkcalendar_calendar_timezone_round_trips() {
+    let (_, _, c) = routers();
+    let vtz = |tzid: &str| {
+        format!(
+            "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VTIMEZONE\nTZID:{tzid}\nBEGIN:STANDARD\n\
+             DTSTART:19700101T000000\nTZOFFSETFROM:+0900\nTZOFFSETTO:+0900\nEND:STANDARD\n\
+             END:VTIMEZONE\nEND:VCALENDAR\n"
+        )
+    };
+    let mk = |tz: String| {
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<C:mkcalendar xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:set><D:prop>
+<D:displayname>Tokyo</D:displayname><C:calendar-timezone>{tz}</C:calendar-timezone>
+</D:prop></D:set></C:mkcalendar>"#
+        )
+    };
+    // An unknown TZID, an empty property, an observance closed by the
+    // wrong name, one missing TZOFFSETTO, one with DTSTART given twice,
+    // and unusable DTSTART / offset values all fail the MKCALENDAR.
+    let tokyo = vtz("Asia/Tokyo");
+    let bads = [
+        vtz("Mars/Olympus"),
+        String::new(),
+        tokyo.replace("END:STANDARD", "END:DAYLIGHT"),
+        tokyo.replace("TZOFFSETTO:+0900\n", ""),
+        tokyo.replace(
+            "DTSTART:19700101T000000\n",
+            "DTSTART:19700101T000000\n".repeat(2).as_str(),
+        ),
+        tokyo.replace("19700101T000000", "garbage"),
+        tokyo.replace("19700101T000000", "19700101T000000Z"),
+        tokyo.replace("TZOFFSETFROM:+0900", "TZOFFSETFROM:"),
+        tokyo.replace("TZOFFSETTO:+0900", "TZOFFSETTO:banana"),
+    ];
+    for bad in bads {
+        let (s, b) = send(
+            &c,
+            "MKCALENDAR",
+            "/calendars/account-1/cal-bad/",
+            &[],
+            mk(bad.clone()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{bad}");
+        assert!(b.contains("valid-calendar-data"), "{b}");
+    }
+    // Folded lines and lower-case names are well formed (RFC 5545 3.1).
+    let (s, _) = send(
+        &c,
+        "MKCALENDAR",
+        "/calendars/account-1/cal-folded/",
+        &[],
+        mk(vtz("Asia/Tokyo")
+            .replace("TZID:Asia/Tokyo", "TZID:Asia/\n To\n kyo")
+            .replace("BEGIN:STANDARD", "begin:standard")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, _) = send(
+        &c,
+        "PROPFIND",
+        "/calendars/account-1/cal-bad/",
+        &[("Depth", "0")],
+        PRIVS.into(),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "the refused MKCALENDAR created nothing"
+    );
+
+    let submitted = vtz("Asia/Tokyo");
+    let (s, _) = send(
+        &c,
+        "MKCALENDAR",
+        "/calendars/account-1/cal-tokyo/",
+        &[],
+        mk(submitted.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (_, b) = send(
+        &c,
+        "PROPFIND",
+        "/calendars/account-1/cal-tokyo/",
+        &[("Depth", "0")],
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><C:calendar-timezone/></D:prop></D:propfind>"#
+            .into(),
+    )
+    .await;
+    assert!(
+        b.contains(&format!(
+            "<C:calendar-timezone>{submitted}</C:calendar-timezone>"
+        )),
+        "{b}"
+    );
+    // The zone frames the new calendar's all-day dates: a DATE event on
+    // 10 May is under way at 9 May 15:30Z in Tokyo.
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\nBEGIN:VEVENT\r\n\
+               UID:ev-day\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260510\r\n\
+               DTEND;VALUE=DATE:20260511\r\nSUMMARY:Holiday\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let (s, _) = send(
+        &c,
+        "PUT",
+        "/calendars/account-1/cal-tokyo/ev-day.ics",
+        &[("content-type", "text/calendar")],
+        ics.into(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, b) = send(
+        &c,
+        "REPORT",
+        "/calendars/account-1/cal-tokyo/",
+        &[("Depth", "1"), ("content-type", "application/xml")],
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:prop><D:getetag/></D:prop>
+  <C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT">
+    <C:time-range start="20260509T153000Z" end="20260509T154500Z"/>
+  </C:comp-filter></C:comp-filter></C:filter>
+</C:calendar-query>"#
+            .into(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::MULTI_STATUS, "{b}");
+    assert!(b.contains("ev-day.ics"), "{b}");
+}
