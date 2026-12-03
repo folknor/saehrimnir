@@ -111,6 +111,12 @@ pub struct Fixture {
     /// is how a session notices a rewind that left the UIDVALIDITY where
     /// it was (see `imap::Conn::selection_is_stale`). Never on the wire.
     pub reset_epoch: u64,
+    /// Graph `calendarView/delta` sync state ([`crate::delta_rounds`]).
+    /// A shared handle, not data: every clone of a loaded fixture (the
+    /// live image, the reset baseline) holds the same store, so delta
+    /// tokens survive a reset; an independently loaded fixture gets its
+    /// own. Never compared.
+    pub calendar_delta: crate::delta_rounds::DeltaStore,
     /// Shared state-token seed (e.g. `"fixture-state"`). Every
     /// account's state string is `{seed}` at load and `{seed}.{N}`
     /// after its Nth mutation; the seed is the same value for every
@@ -346,6 +352,8 @@ pub struct UploadedBlob {
 pub struct AccountLogs {
     logs: BTreeMap<String, ChangeLog>,
     incarnations: MailboxIncarnations,
+    /// Retired email snapshots visible only to the opt-in inventory lists.
+    stale_inventory: BTreeMap<String, (std::sync::Arc<Email>, u64)>,
     /// JMAP EmailSubmission rows per account (`src/jmap_submission.rs`).
     /// Here for the same reason as the incarnations: part of the fixture
     /// image (so `POST /test/fixture/reset` rewinds it to the empty
@@ -446,6 +454,8 @@ pub struct ChangeLog {
     /// transition's derived [`Presence`] ends, not the producer id lists,
     /// so a reissued id and a create-then-destroy resolve correctly.
     email_modseqs: BTreeMap<String, u64>,
+    /// Last derived label change, including role changes with no email presence.
+    gmail_label_versions: BTreeMap<String, u64>,
     /// Counter of the last transition that left each live record of
     /// this account present, keyed by kind and id; absent = untouched
     /// since load. The same outside-the-ring rule as `email_modseqs`,
@@ -934,6 +944,7 @@ impl ChangeLog {
             seed: seed_state.to_string(),
             state: seed_state.to_string(),
             email_modseqs: BTreeMap::new(),
+            gmail_label_versions: BTreeMap::new(),
             record_touches: BTreeMap::new(),
             container_touches: BTreeMap::new(),
             gmail_evicted_through: 0,
@@ -981,7 +992,12 @@ impl ChangeLog {
                 self.email_modseqs.insert(p.id.clone(), counter);
             } else {
                 self.email_modseqs.remove(&p.id);
+                self.gmail_label_versions.remove(&p.id);
             }
+        }
+        for change in &trans.email_label_changes {
+            self.gmail_label_versions
+                .insert(change.message.id.clone(), counter);
         }
         for p in &trans.presence {
             let key = (p.kind, p.id.clone());
@@ -1453,6 +1469,31 @@ impl Fixture {
         self.emails
             .iter()
             .filter(move |e| e.account_id == account_id)
+    }
+
+    /// Inventory rows may include explicitly staged retired emails.
+    pub fn inventory_emails_for<'a>(
+        &'a self,
+        account_id: &'a str,
+    ) -> impl Iterator<Item = &'a Email> + 'a {
+        self.emails_for(account_id).chain(
+            self.account_logs
+                .stale_inventory
+                .values()
+                .map(|(email, _)| email.as_ref())
+                .filter(move |email| email.account_id == account_id),
+        )
+    }
+
+    /// Called after committing the retirement so the expiry is based on its
+    /// account's new counter. A live replacement takes precedence immediately.
+    pub(crate) fn retain_retired_inventory(&mut self, email: std::sync::Arc<Email>, window: u32) {
+        if !self.observed.emails.contains_key(&email.id) {
+            let expires_at = self.gmail_history_id(&email.account_id) - 1 + u64::from(window);
+            self.account_logs
+                .stale_inventory
+                .insert(email.id.clone(), (email, expires_at));
+        }
     }
 
     /// Calendars scoped to one account.
@@ -2073,6 +2114,12 @@ impl Fixture {
             return transition_from_diff(agg_from.clone(), agg_from, MutationDiff::default());
         }
         self.track_mailbox_incarnations(&diff);
+        // Reissuing the id ends the old inventory lifetime even if the
+        // replacement is also destroyed inside this transition.
+        for id in &diff.email_created {
+            self.account_logs.stale_inventory.remove(id);
+        }
+
         for (id, account) in diff
             .email_destroyed
             .iter()
@@ -2180,6 +2227,15 @@ impl Fixture {
             let trans = transition_from_diff(from, to, sub);
             log.push(trans);
         }
+        let logs = &self.account_logs.logs;
+        self.account_logs
+            .stale_inventory
+            .retain(|id, (email, expires_at)| {
+                !self.observed.emails.contains_key(id)
+                    && logs
+                        .get(&email.account_id)
+                        .is_some_and(|log| log.counter < *expires_at)
+            });
         let agg_to = self.primary_state().to_string();
         transition_from_diff(agg_from, agg_to, agg_diff)
     }
@@ -3261,9 +3317,8 @@ impl Fixture {
     /// from the per-account change-log counter as `counter + 1` so a
     /// freshly-loaded fixture reports `1` (never `0`; real Gmail
     /// history ids are never zero and several tests pin the load-time
-    /// value at `1`). Every `historyId` the Gmail listener emits
-    /// (profile, thread / message bodies, the `history.list` top-level
-    /// cursor) resolves through here, so a mutation on one account
+    /// value at `1`). The profile, thread and history cursor use this
+    /// account head, so a mutation on one account
     /// never moves a sibling account's Gmail cursor.
     pub fn gmail_history_id(&self, account_id: &str) -> u64 {
         self.account_logs
@@ -3271,6 +3326,17 @@ impl Fixture {
             .map(|l| l.counter)
             .unwrap_or(0)
             + 1
+    }
+
+    /// Message version in the account's history counter space.
+    pub fn gmail_message_history_id(&self, email: &Email) -> u64 {
+        self.account_logs.get(&email.account_id).map_or(1, |log| {
+            log.modseq_for_email(&email.id).max(
+                log.gmail_label_versions
+                    .get(&email.id)
+                    .map_or(1, |counter| counter + 1),
+            )
+        })
     }
 
     /// Whether `account_id`'s log advanced past `before_counter` (the
@@ -3612,6 +3678,11 @@ pub enum ChangeOp {
     EmailDestroy {
         id: String,
     },
+    /// A scripted destroy that leaves an inventory-only snapshot.
+    EmailDestroyStale {
+        id: String,
+        transitions: u32,
+    },
     /// Set or clear a message's Exchange reaction state mid-run. Does
     /// not route through `apply_email_patch`: reactions are not a JMAP
     /// `Email/set` property, they are Graph named extended properties
@@ -3773,6 +3844,8 @@ pub struct AnnounceTrigger {
     /// rather than equality so a fixture does not have to spell out
     /// paging parameters that live in the path.
     pub before: String,
+    /// Gmail history request-line prefix that can satisfy this hold.
+    pub hold_until: Option<String>,
     /// Fire before the `nth` matching request, 1-based. Counted per
     /// trigger and process-volatile (reset by
     /// `POST /test/fixture/reset`), never part of fixture state.
@@ -4046,6 +4119,21 @@ pub struct Calendar {
     /// gcal listener refuses a write the role does not allow. Owner by
     /// default, which is also what MKCALENDAR creates.
     pub access_role: CalendarRole,
+    /// The calendar's IANA zone (Google `calendarList.timeZone`): the
+    /// zone whose midnights frame an all-day date on Google range reads,
+    /// and on Graph ones for an all-day event that names no zone of its
+    /// own ([`Event::time_zone`]). `None` is UTC.
+    pub time_zone: Option<String>,
+}
+
+impl Calendar {
+    /// The resolved [`Self::time_zone`], UTC when absent.
+    pub fn zone(&self) -> jiff::tz::TimeZone {
+        self.time_zone
+            .as_deref()
+            .and_then(|z| crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana))
+            .unwrap_or(jiff::tz::TimeZone::UTC)
+    }
 }
 
 /// A calendar `accessRole` (Google Calendar v3 `calendarList`).
@@ -4151,9 +4239,33 @@ pub struct Event {
     /// the loader converts them once (see
     /// [`authored_event_instant`]). Graph, Google and JMAP writes store
     /// the zone the client named. `None` is a UTC event. Never `"UTC"`
-    /// (see [`crate::timeutil::stored_zone_name`]). Ignored for all-day
-    /// events, whose `start` / `end` are date labels at UTC midnight.
+    /// on a timed event (see [`crate::timeutil::stored_zone_name`]).
+    ///
+    /// On an ALL-DAY event, whose `start` / `end` are date labels at UTC
+    /// midnight, it is the zone whose midnights a Graph write framed the
+    /// dates in (`"UTC"` kept when the write named UTC), and `None` means
+    /// the calendar's zone ([`Calendar::time_zone`]). Only Graph range
+    /// reads frame by it; Google frames every all-day date in the calendar
+    /// zone, and CalDAV / JMAP in the query's zone.
     pub time_zone: Option<String>,
+    /// The end as written when it was written as a DURATION (JMAP
+    /// `duration`, CalDAV `DURATION`, fixture `duration`): every
+    /// occurrence ends by it, nominal days added to that occurrence's
+    /// wall clock ([`crate::recurrence::Nominal`]), and CalDAV / JMAP
+    /// serve it back as written. `None` is an end written as an instant
+    /// (Graph, Google, CalDAV `DTEND`, fixture `end`): every occurrence
+    /// lasts the exact stored span. `end` is always the first
+    /// occurrence's end either way.
+    pub duration: Option<crate::recurrence::Nominal>,
+    /// The wall clock a write named for a timed start, kept only when it
+    /// differs from the stored instant's reading in `time_zone` (the
+    /// write landed in a DST gap and resolved past it). It is the series
+    /// anchor: later occurrences repeat THIS clock (an Oslo 02:30 written
+    /// on the spring-forward day recurs at 02:30, not 03:30) and nominal
+    /// durations count from it. Authored fixtures refuse a gap reading,
+    /// so only wire writes set it; any write of the start or zone resets
+    /// it.
+    pub written_start: Option<jiff::civil::DateTime>,
     /// Reminders / alarms. Projected as `VALARM` on CalDAV and JMAP
     /// `alerts`. Empty by default.
     pub reminders: Vec<Reminder>,
@@ -4167,11 +4279,14 @@ pub struct Event {
     /// override instances + a `STATUS:CANCELLED` instance in one
     /// `.ics`), or a deliberately malformed body that bifrost fetches
     /// successfully but fails to parse (surfacing the resource in
-    /// `Page.failed_ids` rather than deleting it). The structured
-    /// `start` / `end` are still used for the calendar-query time-range
-    /// overlap test, so author them to match the master VEVENT. Graph /
-    /// JMAP / Google ignore this field and project structurally. None
-    /// keeps the structured projection.
+    /// `Page.failed_ids` rather than deleting it). The calendar-query
+    /// time-range evaluates a readable body by its own VEVENTs (the
+    /// master's occurrences, minus those its `RECURRENCE-ID` overrides
+    /// claim, plus each override's own interval); a body that does not
+    /// parse, or uses a construct the evaluator does not model, falls
+    /// back to the structured fields. Property filters always read the
+    /// served body. Graph / JMAP / Google ignore this field and project
+    /// structurally. None keeps the structured projection.
     pub raw_ical: Option<String>,
 }
 
@@ -4212,6 +4327,86 @@ impl Event {
             Some(tz) => crate::timeutil::instant_to_local(ts, &tz),
             None => crate::timeutil::civil_utc(ts),
         }
+    }
+
+    /// The start's wall clock as written: [`Self::written_start`] when
+    /// the write landed in a gap, else the zone's reading of `start`. The
+    /// recurrence anchor and the clock every start projection shows.
+    pub fn anchor_civil(&self) -> jiff::civil::DateTime {
+        self.written_start
+            .filter(|_| !self.is_all_day)
+            .unwrap_or_else(|| self.local(self.start))
+    }
+
+    /// Store a written start: the instant, and the written clock only
+    /// when it reads back differently (see [`Self::written_start`]).
+    pub fn set_written_start(&mut self, at: Timestamp, written: Option<jiff::civil::DateTime>) {
+        self.start = at;
+        self.written_start = written.filter(|w| !self.is_all_day && *w != self.local(at));
+    }
+
+    /// Re-derive `end` from a stored DURATION after the start, zone or
+    /// all-day kind moved; an end written as an instant stays put.
+    /// `None` when the duration reaches out of range.
+    pub fn recompute_end(&mut self) -> Option<()> {
+        if let Some(d) = self.duration {
+            let tz = self.zone();
+            self.end = d.end_from(self.start, self.anchor_civil(), tz.as_ref())?;
+        }
+        Some(())
+    }
+
+    /// The checks an authored event passes (fixture load and change-script
+    /// `event_create` / `event_update`, the latter on the patched record;
+    /// wire writes refuse the same shapes through their own protocol
+    /// errors): an id outside the
+    /// reserved instance namespace, a rule the expander models
+    /// ([`crate::recurrence::check_written_rule`]), a series on whole
+    /// seconds ([`crate::recurrence::check_series`]), an end not before
+    /// the start, and an all-day event on midnight labels spanning whole
+    /// days.
+    pub fn check_stored(&self) -> Result<(), String> {
+        if crate::recurrence::is_reserved_instance_id(&self.id) {
+            return Err(format!(
+                "event id {:?} has the reserved instance-id shape {{id}}_YYYYMMDD[THHMMSSZ]",
+                self.id
+            ));
+        }
+        if let Some(rule) = &self.recurrence_rule {
+            use crate::recurrence::StartKind;
+            // A timed series may bound itself by a UTC or a floating
+            // (local) UNTIL, the latter read in its zone (JMAP writes
+            // one); an all-day series by a DATE.
+            let kind = if self.is_all_day {
+                StartKind::Date
+            } else {
+                match crate::recurrence::ParsedRule::parse(rule)
+                    .until
+                    .map(|u| u.kind())
+                {
+                    Some(StartKind::Floating) => StartKind::Floating,
+                    _ => StartKind::Utc,
+                }
+            };
+            crate::recurrence::check_written_rule(rule, kind)?;
+        }
+        crate::recurrence::check_series(
+            self.recurrence_rule.as_deref(),
+            self.start,
+            self.is_all_day,
+            &self.recurrence_exdates,
+        )?;
+        if self.end < self.start {
+            return Err("the event ends before it starts".into());
+        }
+        if self.is_all_day {
+            let label =
+                |t: Timestamp| t.as_second().rem_euclid(86_400) == 0 && t.subsec_nanosecond() == 0;
+            if !label(self.start) || !label(self.end) || self.end == self.start {
+                return Err("an all-day event spans whole days from a date label".into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -5394,6 +5589,8 @@ pub(crate) struct RawFixture {
 pub(crate) struct RawChangeStep {
     pub(crate) id: String,
     #[serde(default)]
+    pub(crate) stale_inventory_transitions: u32,
+    #[serde(default)]
     pub(crate) email_create: Vec<RawEmail>,
     #[serde(default)]
     pub(crate) email_update: Vec<RawEmailUpdate>,
@@ -5950,6 +6147,9 @@ pub(crate) struct RawCalendar {
     /// `reader` or `freeBusyReader`.
     #[serde(default)]
     pub(crate) access_role: Option<String>,
+    /// See [`Calendar::time_zone`]: an IANA zone id.
+    #[serde(default)]
+    pub(crate) time_zone: Option<String>,
 }
 
 /// Authoring form for [`Reminder`]. `trigger` is required; the rest
@@ -5986,7 +6186,13 @@ pub(crate) struct RawEvent {
     #[serde(default)]
     pub(crate) body_text: Option<String>,
     pub(crate) start: String,
-    pub(crate) end: String,
+    /// The end as an instant; exactly one of `end` and `duration`.
+    #[serde(default)]
+    pub(crate) end: Option<String>,
+    /// The end as an RFC 5545 / ISO 8601 duration (`P1D`, `PT1H30M`).
+    /// See [`Event::duration`].
+    #[serde(default)]
+    pub(crate) duration: Option<String>,
     #[serde(default)]
     pub(crate) location: Option<String>,
     #[serde(default)]
@@ -6035,6 +6241,7 @@ pub(crate) struct RawOAuth {
 pub(crate) struct RawAnnounce {
     pub(crate) step: String,
     pub(crate) before: String,
+    pub(crate) hold_until: Option<String>,
     #[serde(default)]
     pub(crate) nth: Option<u32>,
 }
@@ -6613,9 +6820,22 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
                 raw_trigger.step
             ));
         }
+        if let Some(hold) = &raw_trigger.hold_until
+            && (!hold.starts_with("GET /")
+                || hold.contains('?')
+                || hold.chars().skip(4).any(char::is_whitespace)
+                || hold.starts_with(&raw_trigger.before)
+                || raw_trigger.before.starts_with(hold))
+        {
+            return Err(format!(
+                "announce trigger {:?}: `hold_until` must be a query-free GET path prefix that does not overlap `before`",
+                raw_trigger.step
+            ));
+        }
         announce.push(AnnounceTrigger {
             step: raw_trigger.step,
             before: raw_trigger.before,
+            hold_until: raw_trigger.hold_until,
             nth,
         });
     }
@@ -6654,6 +6874,14 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
                 )
             })?,
         };
+        if let Some(z) = &cal.time_zone
+            && crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana).is_none()
+        {
+            return Err(format!(
+                "calendar {:?}: time_zone {z:?} is not a known IANA time zone id",
+                cal.id
+            ));
+        }
         calendars.push(Calendar {
             id: cal.id,
             account_id: acct,
@@ -6662,6 +6890,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
             is_default: cal.is_default,
             caldav_empty_report: cal.caldav_empty_report,
             access_role,
+            time_zone: cal.time_zone,
         });
     }
     let mut event_ids: HashMap<String, ()> = HashMap::new();
@@ -6694,43 +6923,8 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
                 ));
             }
         }
-        // The zone anchors every projection and the authored times are
-        // its wall clock, converted once here (`authored_event_instant`).
-        let time_zone =
-            authored_zone(ev.time_zone).map_err(|e| format!("event {:?}: {e}", ev.id))?;
-        let instant = |s: &str, what: &str| {
-            parse_ts(s)
-                .and_then(|ts| authored_event_instant(ts, time_zone.as_deref(), ev.is_all_day))
-                .map_err(|e| format!("event {:?} {what}: {e}", ev.id))
-        };
-        let start = instant(&ev.start, "start")?;
-        let end = instant(&ev.end, "end")?;
-        let mut recurrence_exdates: Vec<Timestamp> =
-            Vec::with_capacity(ev.recurrence_exdates.len());
-        for s in &ev.recurrence_exdates {
-            recurrence_exdates.push(
-                parse_ts(s).map_err(|e| format!("event {:?} recurrence_exdates: {e}", ev.id))?,
-            );
-        }
-        events.push(Event {
-            id: ev.id,
-            account_id: parent_acct,
-            calendar_id: ev.calendar_id,
-            subject: ev.subject,
-            body_preview: ev.body_preview,
-            body_text: ev.body_text,
-            start,
-            end,
-            location: ev.location,
-            organizer: ev.organizer.map(Address::from),
-            attendees: ev.attendees.into_iter().map(EventAttendee::from).collect(),
-            is_all_day: ev.is_all_day,
-            recurrence_rule: ev.recurrence_rule,
-            recurrence_exdates,
-            time_zone,
-            reminders: ev.reminders.into_iter().map(Reminder::from).collect(),
-            raw_ical: ev.raw_ical,
-        });
+        let id = ev.id.clone();
+        events.push(authored_event(ev, parent_acct).map_err(|e| format!("event {id:?}: {e}"))?);
     }
 
     // Contact folders + contacts. Same shape as calendars + events:
@@ -7161,6 +7355,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         // only ever sees the parsed `RawFixture`.
         identity: FixtureIdentity::default(),
         reset_epoch: 0,
+        calendar_delta: crate::delta_rounds::DeltaStore::default(),
         state_seed,
         accounts,
         mailboxes,
@@ -7421,41 +7616,106 @@ pub(crate) fn mailbox_update_op(
 /// attendee / location semantics.
 pub(crate) fn event_create_op(raw: RawEvent) -> Result<ChangeOp, String> {
     let id_for_msg = raw.id.clone();
-    // Same rule as the static `[[event]]` path: authored times are the
-    // zone's wall clock (`authored_event_instant`).
-    let time_zone = authored_zone(raw.time_zone).map_err(|e| format!("{id_for_msg:?}: {e}"))?;
+    // See `mailbox_create_op` for the empty-string account semantics.
+    let account_id = raw.account_id.clone().unwrap_or_default();
+    let event = authored_event(raw, account_id).map_err(|e| format!("{id_for_msg:?}: {e}"))?;
+    Ok(ChangeOp::EventCreate(Box::new(event)))
+}
+
+/// Whether an authored timestamp's seconds carry a nonzero fraction, read
+/// from the written digits (every one of them: the parser keeps only
+/// nine, so `.0000000001` would otherwise pass as a whole second).
+fn authored_fraction(s: &str) -> bool {
+    let Some((_, time)) = s.split_once('T') else {
+        return false;
+    };
+    let Some((_, fraction)) = time.split_once('.') else {
+        return false;
+    };
+    fraction
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .any(|b| b != b'0')
+}
+
+/// Build one AUTHORED event (a static `[[event]]` or a change-script
+/// `event_create`): the zone anchors every projection and the authored
+/// times are its wall clock, converted once here
+/// ([`authored_event_instant`]); exactly one of `end` and `duration`; a
+/// recurring start and every exclusion written on a whole second BEFORE
+/// the authored parser drops the fraction (a dropped fraction would
+/// silently exclude a real whole-second occurrence); then
+/// [`Event::check_stored`].
+fn authored_event(raw: RawEvent, account_id: String) -> Result<Event, String> {
+    let time_zone = if raw.is_all_day {
+        // An all-day event's zone frames its dates for Graph
+        // (`Event::time_zone`); an explicit UTC is kept as written.
+        match raw.time_zone {
+            Some(z) => {
+                crate::timeutil::resolve_zone(&z, crate::timeutil::ZoneIds::Iana)
+                    .ok_or_else(|| format!("time_zone {z:?} is not a known IANA time zone id"))?;
+                Some(z)
+            }
+            None => None,
+        }
+    } else {
+        authored_zone(raw.time_zone)?
+    };
+    if raw.recurrence_rule.is_some() && authored_fraction(&raw.start) {
+        return Err("a recurring event must start on a whole second".into());
+    }
+    if raw.recurrence_exdates.iter().any(|s| authored_fraction(s)) {
+        return Err("an exclusion must name a whole second".into());
+    }
     let instant = |s: &str, what: &str| {
         parse_ts(s)
             .and_then(|ts| authored_event_instant(ts, time_zone.as_deref(), raw.is_all_day))
-            .map_err(|e| format!("{id_for_msg:?} {what}: {e}"))
+            .map_err(|e| format!("{what}: {e}"))
     };
     let start = instant(&raw.start, "start")?;
-    let end = instant(&raw.end, "end")?;
     let mut recurrence_exdates: Vec<Timestamp> = Vec::with_capacity(raw.recurrence_exdates.len());
     for s in &raw.recurrence_exdates {
-        recurrence_exdates
-            .push(parse_ts(s).map_err(|e| format!("{id_for_msg:?} recurrence_exdates: {e}"))?);
+        recurrence_exdates.push(parse_ts(s).map_err(|e| format!("recurrence_exdates: {e}"))?);
     }
-    Ok(ChangeOp::EventCreate(Box::new(Event {
+    let mut event = Event {
         id: raw.id,
-        // See `mailbox_create_op` for the empty-string semantics.
-        account_id: raw.account_id.unwrap_or_default(),
+        account_id,
         calendar_id: raw.calendar_id,
         subject: raw.subject,
         body_preview: raw.body_preview,
         body_text: raw.body_text,
         start,
-        end,
+        end: start,
         location: raw.location,
         organizer: raw.organizer.map(Address::from),
         attendees: raw.attendees.into_iter().map(EventAttendee::from).collect(),
         is_all_day: raw.is_all_day,
         recurrence_rule: raw.recurrence_rule,
         recurrence_exdates,
-        time_zone,
+        time_zone: time_zone.clone(),
+        duration: None,
+        written_start: None,
         reminders: raw.reminders.into_iter().map(Reminder::from).collect(),
         raw_ical: raw.raw_ical,
-    })))
+    };
+    match (raw.end, raw.duration) {
+        (Some(end), None) => event.end = instant(&end, "end")?,
+        (None, Some(d)) => {
+            let d = crate::recurrence::Nominal::parse(&d)
+                .ok_or_else(|| format!("duration {d:?} is not an RFC 5545 duration"))?;
+            if event.is_all_day && !d.is_whole_days() {
+                return Err("an all-day event's duration must be whole days".into());
+            }
+            event.duration = Some(d);
+            event
+                .recompute_end()
+                .ok_or("duration reaches out of range")?;
+        }
+        (Some(_), Some(_)) => return Err("give either end or duration, not both".into()),
+        (None, None) => return Err("missing end (or duration)".into()),
+    }
+    event.check_stored()?;
+    Ok(event)
 }
 
 /// Build an `EventUpdate` op. Field names follow the change-script
@@ -7872,6 +8132,8 @@ pub(crate) fn apply_change_event_patch(
     let obj = patch
         .as_object()
         .ok_or_else(|| "patch must be an object".to_string())?;
+    let mut start_moved = false;
+    let mut end_written = false;
     for (k, v) in obj {
         match k.as_str() {
             "subject" => {
@@ -7884,12 +8146,18 @@ pub(crate) fn apply_change_event_patch(
                 let s = v
                     .as_str()
                     .ok_or_else(|| "start must be an RFC3339 string".to_string())?;
-                // Authored in the LIVE event's zone, read at apply time.
-                event.start = authored_event_instant(
+                if event.recurrence_rule.is_some() && authored_fraction(s) {
+                    return Err("a recurring event must start on a whole second".into());
+                }
+                // Authored in the LIVE event's zone, read at apply time;
+                // an authored clock is never a gap, so no written clock.
+                let at = authored_event_instant(
                     parse_ts(s)?,
                     event.time_zone.as_deref(),
                     event.is_all_day,
                 )?;
+                event.set_written_start(at, None);
+                start_moved = true;
             }
             "end" => {
                 let s = v
@@ -7900,6 +8168,9 @@ pub(crate) fn apply_change_event_patch(
                     event.time_zone.as_deref(),
                     event.is_all_day,
                 )?;
+                // An end written as an instant replaces a written duration.
+                event.duration = None;
+                end_written = true;
             }
             "location" => {
                 event.location = match v {
@@ -7918,7 +8189,26 @@ pub(crate) fn apply_change_event_patch(
             other => return Err(format!("unknown patch field {other:?}")),
         }
     }
-    Ok(())
+    // A moved start keeps a written duration (the end follows it); an
+    // end in the same patch already replaced it.
+    if start_moved && !end_written {
+        event
+            .recompute_end()
+            .ok_or("duration reaches out of range")?;
+    }
+    // Judged on the record the patch leaves behind.
+    event.check_stored()
+}
+
+pub(crate) fn email_destroy_op(id: String, stale_inventory_transitions: u32) -> ChangeOp {
+    if stale_inventory_transitions == 0 {
+        ChangeOp::EmailDestroy { id }
+    } else {
+        ChangeOp::EmailDestroyStale {
+            id,
+            transitions: stale_inventory_transitions,
+        }
+    }
 }
 
 /// Project one [`RawChangeStep`] into a [`ChangeStep`]. Op order in
@@ -7982,7 +8272,7 @@ fn normalize_change_step(
         );
     }
     for d in raw.email_destroy {
-        ops.push(ChangeOp::EmailDestroy { id: d });
+        ops.push(email_destroy_op(d, raw.stale_inventory_transitions));
     }
 
     for mb in raw.mailbox_create {
@@ -8688,6 +8978,78 @@ mod tests {
     fn parse(s: &str) -> Result<Fixture, String> {
         let raw: RawFixture = toml::from_str(s).map_err(|e| e.to_string())?;
         normalize(raw)
+    }
+
+    /// `MINIMAL` plus one calendar and one event with `extra` lines.
+    fn with_event(id: &str, extra: &str) -> String {
+        format!(
+            "{MINIMAL}\n[[calendar]]\nid = \"cal\"\nname = \"C\"\ntime_zone = \"Europe/Oslo\"\n\
+             [[event]]\nid = \"{id}\"\ncalendar_id = \"cal\"\nsubject = \"s\"\n\
+             start = \"2026-03-21T12:00:00Z\"\n{extra}\n"
+        )
+    }
+
+    /// A fixture cannot author what every wire write refuses: an id in
+    /// the reserved instance namespace, a rule the expander does not
+    /// model, a fractional recurring start or exclusion (judged before
+    /// the authored parser drops the fraction), or an end given twice.
+    #[test]
+    fn authored_events_refuse_what_writes_refuse() {
+        let end = "end = \"2026-03-21T13:00:00Z\"";
+        assert!(parse(&with_event("ev", end)).is_ok());
+        for (id, extra) in [
+            ("ev_20260321T110000Z", end.to_string()),
+            ("ev_20260321", end.to_string()),
+            ("ev", format!("{end}\nrecurrence_rule = \"FREQ=HOURLY\"")),
+            (
+                "ev",
+                format!("{end}\nrecurrence_rule = \"FREQ=DAILY;COUNT=2;UNTIL=20260401T000000Z\""),
+            ),
+            (
+                "ev",
+                format!(
+                    "{end}\nrecurrence_rule = \"FREQ=DAILY\"\nrecurrence_exdates = [\"2026-03-22T11:00:00.5Z\"]"
+                ),
+            ),
+            (
+                "ev",
+                format!(
+                    "{end}\nrecurrence_rule = \"FREQ=DAILY\"\nrecurrence_exdates = [\"2026-03-22T11:00:00.0000000001Z\"]"
+                ),
+            ),
+            ("ev", format!("{end}\nduration = \"PT1H\"")),
+            ("ev", String::new()),
+            ("ev", "duration = \"P1X\"".to_string()),
+        ] {
+            assert!(parse(&with_event(id, &extra)).is_err(), "{id} {extra}");
+        }
+        let fractional = with_event("ev", &format!("{end}\nrecurrence_rule = \"FREQ=DAILY\""))
+            .replace("12:00:00Z", "12:00:00.25Z");
+        assert!(parse(&fractional).is_err());
+        let bad_zone = with_event("ev", end).replace("Europe/Oslo", "Mars/Olympus");
+        assert!(parse(&bad_zone).is_err());
+    }
+
+    /// An authored `duration` is stored as written and gives the first
+    /// end by its nominal days in the event's zone: P1D across the Oslo
+    /// spring-forward is 23 exact hours.
+    #[test]
+    fn authored_duration_is_nominal_in_the_event_zone() {
+        let fix = parse(&with_event(
+            "ev",
+            "time_zone = \"Europe/Oslo\"\nduration = \"P1D\"",
+        ))
+        .unwrap();
+        let ev = &fix.events[0];
+        assert_eq!(ev.duration.map(|d| d.days), Some(1));
+        let fix = parse(
+            &with_event("ev", "time_zone = \"Europe/Oslo\"\nduration = \"P1D\"")
+                .replace("2026-03-21", "2026-03-28"),
+        )
+        .unwrap();
+        let ev = &fix.events[0];
+        assert_eq!(ev.end.duration_since(ev.start).as_hours(), 23);
+        assert_eq!(fix.calendars[0].time_zone.as_deref(), Some("Europe/Oslo"));
     }
 
     /// Public ids may not take the EWS mailbox-handle shape, and an

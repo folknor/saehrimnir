@@ -1,107 +1,65 @@
-# How brokkr drives sæhrimnir
+# How the ratatoskr harness drives sæhrimnir
 
-Distilled from plan 1 (`ratatoskr-service-harness.md`) and plan 3
-(`ratatoskr-sync-orchestration.md`) in the brokkr repo. Source-of-truth
-lives there; this file is a cheat sheet so the next person doesn't
-have to read both ~800-line plans cold.
+Run fixture-backed sync scripts from ratatoskr with `brokkr run sync SCRIPT`.
+Brokkr runs ratatoskr's harness tool, which launches the app's Lua harness.
+The app harness starts sæhrimnir before starting its Service child. For
+benchmarks, `brokkr bench sync --script SCRIPT` launches the same app
+harness through ratatoskr's bench script.
 
-## Top-level shape
+## Spawn lifecycle
 
-For a sync test, brokkr spawns two children, in order:
+For a script with `-- fixture: NAME`, the harness tool reads
+`mock_server_binary` and `fixtures_dir` from ratatoskr's
+`[data.harness]` table in `brokkr.toml` and passes them to the app as
+`RATATOSKR_HARNESS_MOCK_BINARY` and `RATATOSKR_HARNESS_FIXTURES_DIR`.
 
-1. **sæhrimnir** (us) - the mock JMAP server. Writes a readiness
-   sentinel when bound. Serves JMAP from a fixture. Exits on SIGTERM.
-2. **harness binary** - `app --test-harness <script.lua>`, the
-   ratatoskr-side runtime that hosts the Lua VM + `ServiceClient`
-   userdata. Reads the mock's endpoint via env var, drives sync over
-   JSON-RPC against the Service it spawns internally.
-
-Brokkr never speaks JMAP or JSON-RPC. It only spawns, sets env,
-watches sentinels and exit codes, and aggregates artefacts.
-
-## Spawn lifecycle (`brokkr sync-smoke`)
-
-```
-brokkr sync-smoke <script.lua>
-    │
-    ├─ allocate .brokkr/ratatoskr/sync/<test>/run-N/
-    │
-    ├─ spawn sæhrimnir
-    │     args: --fixture <fixtures_dir>/<name>.{toml,lua}
-    │           --readiness-file <run_dir>/mock-ready
-    │           [--<proto>-port 0]   (default; ephemeral)
-    │           [--log-file ...]     (omitted - stderr is captured)
-    │
-    ├─ wait_for_sentinel(<run_dir>/mock-ready, backstop)
-    │     ↳ Appeared | BackstopExpired
-    │     on BackstopExpired: SIGKILL mock, preserve dir, fail
-    │
-    ├─ read sentinel content → parse per-protocol ports
-    │     (one `<NAME> <port>` line per announced protocol; see
-    │      "Readiness sentinel contract" for which names appear)
-    │
-    ├─ spawn harness binary
-    │     env: RATATOSKR_TEST_JMAP_ENDPOINT=http://127.0.0.1:<jmap-port>
-    │          RATATOSKR_TEST_IMAP_ENDPOINT=127.0.0.1:<imap-port>
-    │          RATATOSKR_TEST_SMTP_ENDPOINT=127.0.0.1:<smtp-port>
-    │          RATATOSKR_TEST_GRAPH_ENDPOINT=http://127.0.0.1:<graph-port>
-    │          RATATOSKR_TEST_GMAIL_ENDPOINT=http://127.0.0.1:<gmail-port>
-    │          RATATOSKR_TEST_CALDAV_ENDPOINT=http://127.0.0.1:<caldav-port>
-    │          RATATOSKR_TEST_PEOPLE_ENDPOINT=http://127.0.0.1:<people-port>
-    │          RATATOSKR_TEST_GCAL_ENDPOINT=http://127.0.0.1:<gcal-port>
-    │          BROKKR_HARNESS_ARTEFACT_DIR=<run_dir>/harness
-    │          BROKKR_TEST_BIN_DIR=<bin dir>
-    │          BROKKR_MARKER_FIFO=<fifo path>     (sync-bench only)
-    │
-    ├─ wait for harness exit (sync, std::process::Command-level)
-    │
-    ├─ SIGTERM sæhrimnir
-    ├─ wait for mock exit (~1s budget)
-    ├─ SIGKILL if not exited
-    │
-    ├─ collect: harness exit, mock exit, mock/stderr.log,
-    │           summary.json (sync-bench), marker FIFO spans
-    │
-    └─ on failure: snapshot_proc both PIDs (writes
-                   harness/proc-{status,wchan,syscall,stack}.txt and
-                   mock/proc-{status,wchan,syscall,stack}.txt),
-                   preserve run dir
+```text
+app --test-harness SCRIPT
+  Spawn sæhrimnir with --fixture PATH and --readiness-file ARTEFACT/mock/readiness
+  Capture mock stderr in ARTEFACT/mock/stderr.log
+  Wait for the sentinel and parse the announced ports
+  Export these endpoints so the Service child inherits them
+    RATATOSKR_TEST_JMAP_ENDPOINT=http://127.0.0.1:<jmap-port>
+    RATATOSKR_TEST_IMAP_ENDPOINT=127.0.0.1:<imap-port>
+    RATATOSKR_TEST_SMTP_ENDPOINT=127.0.0.1:<smtp-port>
+    RATATOSKR_TEST_GRAPH_ENDPOINT=http://127.0.0.1:<graph-port>
+    RATATOSKR_TEST_GMAIL_ENDPOINT=http://127.0.0.1:<gmail-port>
+    RATATOSKR_TEST_CALDAV_ENDPOINT=http://127.0.0.1:<caldav-port>
+    RATATOSKR_TEST_CARDDAV_ENDPOINT=http://127.0.0.1:<carddav-port>
+    RATATOSKR_TEST_PEOPLE_ENDPOINT=http://127.0.0.1:<people-port>
+    RATATOSKR_TEST_GCAL_ENDPOINT=http://127.0.0.1:<gcal-port>
+  Run the harness script
+  Send SIGTERM to the mock process group on exit
+  Escalate to SIGKILL if the mock outlives the harness shutdown budget
 ```
 
-The eight env-var names are each configurable via
-`[ratatoskr] test_endpoint_env_<proto>` in ratatoskr's brokkr.toml.
-Plan 3 wires whatever names are configured; we don't hardcode them.
+The endpoint names and URL formats are defined in ratatoskr's
+`crates/app/src/harness/mock.rs`. The harness resolves the named
+fixture under the configured directory. Use its `.toml` or `.lua`
+extension when both files share a stem.
 
 ## Readiness sentinel contract
 
-- **Path:** brokkr supplies via `--readiness-file <PATH>`. We don't
+- **Path:** the harness supplies via `--readiness-file <PATH>`. We don't
   pick the location.
-- **Trigger:** atomic write the moment the TCP listener is bound.
+- **Trigger:** atomic write after the listeners are bound.
   Write-temp-then-rename, so a reader can't catch us mid-write with
   an empty file.
 - **Content:** one line per protocol, each `<NAME> <port>\n`, with
   `<NAME>` upper-case: `JMAP`, `IMAP`, `SMTP`, `GRAPH`, `GMAIL`,
   `CALDAV`, `CARDDAV`, `PEOPLE`, `GCAL`. Each of those lines is
-  always present (we bind every listener, even when the test only
-  cares about one). Brokkr's
-  `wait_for_sentinel` doesn't parse the content (it's
-  presence-only); plan-3-side code reads the file and picks the
-  port for the protocol it cares about.
+  required by the harness parser, which rejects missing, duplicate,
+  or unknown names and invalid ports.
 
-  EWS is the one bound listener with NO sentinel line. The
-  harness-side reader maps each line onto a protocol it knows and
-  rejects a name it does not, so announcing `EWS` fails the whole
-  run before the test process starts. Harness runs reach the EWS
-  surface through its co-mount on the Graph listener instead; the
-  dedicated `--ews-port` listener is for direct/manual use. Restore
-  the line only in lockstep with brokkr learning the name.
+  Harness runs reach EWS through its co-mount on the Graph listener.
+  The dedicated `--ews-port` listener is for manual use and has no
+  sentinel entry.
 
-  `IMAPS <port>` is the one CONDITIONAL line: the implicit-TLS IMAP
-  listener is bound, and announced, only when the spawner passes
-  `--imaps-port <PORT>` (`0` = ephemeral). A spawner that does not
-  pass the flag never sees the name, so the reader's unknown-name
-  rejection cannot trip on it; a spawner that does must know the
-  name. The plain `IMAP` listener offers STARTTLS regardless.
+  Passing `--imaps-port <PORT>` also binds implicit-TLS IMAP and
+  announces `IMAPS <port>`. Use this option with a sentinel reader
+  that supports `IMAPS`. The ratatoskr harness parser currently
+  rejects it. The plain `IMAP` listener offers STARTTLS.
+
 - **TLS certificate:** every TLS-capable listener (SMTP and IMAP
   STARTTLS, the implicit-TLS IMAP port) serves one self-signed
   certificate generated fresh per process, with subject alt names
@@ -114,123 +72,26 @@ Plan 3 wires whatever names are configured; we don't hardcode them.
   rustls alike) and connecting to `127.0.0.1`; turning verification
   off also works. Cert generation or the write failing is fatal at
   startup.
-- **Brokkr's watcher:** polls the path until it appears or a backstop
-  fires. Returns `Appeared` or `BackstopExpired` as first-class
-  outcomes. No inotify; polling is fine.
-  Source: brokkr's `src/ratatoskr/process.rs`, `wait_for_sentinel`.
 
-## Env vars we are invoked with
+## Mock inputs and outputs
 
-**None mandated by brokkr.** All inputs come via CLI flags:
-`--fixture`, `--port`, `--readiness-file`, `--log-file`,
-`--request-log-file` / `--no-request-log`, `--imaps-port`,
-`--tls-cert-out` (`sæhrimnir --help` is the full list). We should not
-read environment for fixture data - keeps the CLI the single source
-of truth and makes manual `brokkr mock-serve` invocations debuggable.
+Sæhrimnir takes its inputs through CLI flags. Run `sæhrimnir --help`
+for the full list. The harness passes the fixture and readiness paths
+and lets the mock choose the listener ports.
 
-(The harness binary, separately, gets `RATATOSKR_TEST_*_ENDPOINT`
-env vars. That's plan 1's surface, not ours.)
+- `--readiness-file <PATH>` names the sentinel. The harness uses
+  `<artefact>/mock/readiness`.
+- Logs go to stderr by default. Use `--log-file <PATH>` to send them
+  to a file in a manual run.
+- `requests.jsonl` is streamed beside the readiness file by default.
+  It includes a status line per HTTP response. Use
+  `--request-log-file <PATH>` to move it or `--no-request-log` to
+  disable it. See `reference/request-log.md` for the format.
+- `tls-cert.pem` is written beside the sentinel by default. Use
+  `--tls-cert-out <PATH>` to move it.
 
-## Lifecycle / signals
-
-- **SIGTERM** on success → graceful shutdown within 1s.
-  Plan 2 acceptance #6 mandates this. In-flight requests should drain
-  if they fit in the budget; otherwise drop the listener and exit.
-- **SIGKILL** on backstop expiry → no cleanup possible; brokkr
-  preserves whatever artefacts already exist.
-- **No restart** within a run. One spawn, one teardown.
-
-## brokkr.toml fields plan 3 introduces
-
-Lives in **ratatoskr's** brokkr.toml, not ours:
-
-```toml
-[ratatoskr]
-mock_server_binary = "../sæhrimnir/target/release/sæhrimnir"
-fixtures_dir = "../sæhrimnir/fixtures"
-test_endpoint_env_jmap = "RATATOSKR_TEST_JMAP_ENDPOINT"
-test_endpoint_env_imap = "RATATOSKR_TEST_IMAP_ENDPOINT"   # v1+
-sync_script_dir = "crates/app/tests/sync-harness"
-```
-
-Implications for us:
-
-- Brokkr builds us on demand via `cargo_build` from our project root -
-  same model as `brokkr serve` for nidhogg.
-- Fixture file paths resolve at `<fixtures_dir>/<name>.toml`. The
-  fixture's `name = "..."` field is informational; the filename is
-  what brokkr passes to `--fixture`.
-- Endpoint env-var name is configurable; we don't bake one in.
-
-Our own `brokkr.toml` is a separate file: `project = "sæhrimnir"`
-plus a `[[check]]` sweep so `brokkr check` works inside this repo.
-
-## Artefacts brokkr collects from us
-
-Per-run, under `.brokkr/ratatoskr/sync/<test>/run-N/mock/`. Brokkr
-writes everything in this subdir; we don't see it. Plan 3 mirrors
-plan 1's `harness/` subdir for symmetry, so the four-file `/proc`
-snapshot from brokkr's `snapshot_proc` doesn't collide between the
-two children.
-
-- `mock/stderr.log` - our stderr, captured verbatim. Default log
-  channel.
-- `mock/proc-{status,wchan,syscall,stack}.txt` - `/proc/<our-pid>/`
-  snapshot taken at failure-declaration time by brokkr's
-  `snapshot_proc`. Same four-file shape the harness side uses.
-- `mock/outcome.toml` - our exit code, signal, wait time, fixture
-  name. Brokkr writes.
-
-Our own outputs go to wherever the CLI flags point:
-
-- `--readiness-file` → `<run_dir>/mock-ready`
-- `--log-file` → optional; if omitted, our stderr is what brokkr
-  captures into `mock/stderr.log`. If set explicitly, we write to
-  the configured path AND brokkr still captures stderr (which will
-  be empty or near-empty in that case).
-- `requests.jsonl` → written by default beside the readiness file,
-  so it lands in whatever artefact dir the spawner put the sentinel
-  in (ratatoskr's in-tree harness passes `<artefact>/mock/readiness`,
-  making it `<artefact>/mock/requests.jsonl`). The request log
-  streamed line by line, plus one status line per HTTP response, so
-  a failed or killed run shows which URL a protocol 404d.
-  `--request-log-file <PATH>` moves it, `--no-request-log` turns it
-  off. Shape in `reference/request-log.md`.
-- `tls-cert.pem` → the TLS certificate, beside the readiness file by
-  default (see "Readiness sentinel contract"); `--tls-cert-out
-  <PATH>` moves it.
-
-We do not write into the harness binary's artefact dir
-(`BROKKR_HARNESS_ARTEFACT_DIR`, which lives at
-`<run_dir>/harness/`); that's plan 1's surface.
-
-## What brokkr does NOT do
-
-- Speak JMAP. Doesn't know which method calls happen.
-- Speak JSON-RPC. Doesn't see the harness ↔ Service wire.
-- Validate fixture content. We do that at startup; brokkr just runs
-  us and reports our exit code.
-- Inject account credentials. The Lua script seeds the test account
-  via a `TestSeedAccount` RequestParams variant on the Service.
-- Restart us if we crash. One spawn per run.
-
-## Implications for sæhrimnir's design
-
-- **Atomic sentinel write.** A reader can `read()` the file the
-  moment we create it. Write to a temp file first, then rename.
-  `tokio::fs::rename` (or `std::fs::rename`) on the same filesystem
-  is atomic.
-- **Stderr is the log channel by default.** Brokkr captures it
-  verbatim. `--log-file` redirects only when the caller wants file
-  form.
-- **Fast SIGTERM handling.** `tokio::signal::ctrl_c` (which also
-  catches SIGTERM via `tokio::signal::unix`) plus a graceful drain
-  with a hard 1s budget. After the budget, drop the listener and
-  return.
-- **No state to preserve.** Stateless service; determinism comes
-  from the fixture, not from anything we write.
-- **Byte-stable responses.** Same fixture in → same bytes out. A
-  failure-triage tool should be able to diff two runs byte-for-byte.
+On SIGTERM, sæhrimnir gives in-flight requests up to one second to
+drain. Each run starts from the fixture with fresh process state.
 
 ## Test / admin control plane
 
@@ -387,7 +248,7 @@ feature gate guards these. All routes are scoped under `/test/`.
   plain `sha256sum <file>`, no shared code and no dependency on this
   crate. `path` is absolute, resolved against the SERVER process's
   cwd (never a compile-time manifest dir: sæhrimnir is a nested
-  workspace and brokkr spawns the binary from a parent checkout), and
+  workspace and the harness spawns the binary from a parent checkout), and
   is diagnostic only. `sha256` is the empty string for a fixture that
   never went through a loader, which a consumer should read as
   "cannot verify".
@@ -594,31 +455,3 @@ Full surface details in `reference/ratatoskr-oauth-surface.md`. Bearer
 enforcement on the HTTP protocol listeners is
 opt-in via `[oauth] enforce = true` in the fixture; default keeps
 the v0 "no auth" baseline.
-
-## Things plan 3 hasn't decided yet
-
-- **Mock build orchestration in brokkr.** Plan 3 says "same model as
-  `brokkr serve` for nidhogg" but defers the implementation. For us,
-  the practical effect: brokkr will run `cargo build --release` from
-  our project root before invoking us. No feature sweeps required.
-- **Per-protocol port flags in `brokkr mock-serve`.** We bind one
-  listener per protocol on its own port - `--jmap-port`,
-  `--imap-port`, `--smtp-port`, `--graph-port`, `--gmail-port` - and
-  the sentinel reports each one on its own line. `brokkr mock-serve`
-  just spawns us once with a fixture flag and reads whichever ports
-  it cares about out of the sentinel.
-- **Per-fixture run-dir keying.** Plan 3 currently keys on script
-  name; fixture-as-path-component is deferred. Not our concern.
-
-## What we should ignore
-
-- Marker FIFOs, `BROKKR_MARKER_FIFO`, brokkr's sidecar - all
-  unrelated to us. Those are concerns of the harness binary, not
-  ours.
-- Lua / dellingr / `ServiceClient`. Live entirely in ratatoskr's
-  `app` crate. We don't depend on or know about them.
-
-(Brokkr does take a one-shot `/proc` snapshot of us at failure time
-via its standalone `snapshot_proc` primitive - written into the
-`mock/proc-{status,wchan,syscall,stack}.txt` set - but it reads
-from outside; we don't participate.)

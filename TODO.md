@@ -2,7 +2,7 @@
 
 Running task list, ordered by what ratatoskr is actively waiting on.
 Per-protocol design notes live alongside in `reference/`; this file just
-tracks what's next. Landed work is described in `CLAUDE.md` "Status".
+tracks what's next. See [Status](AGENTS.md#status) in `AGENTS.md` for landed work.
 
 ## Priority (no particular order)
 
@@ -12,21 +12,22 @@ From the ratatoskr A5 / B8-groups gap report:
 
 - **[done] B8-groups OData type-cast twins.** `/groups/{id}/
   transitiveMembers[/microsoft.graph.user]` and
-  `/me`- / `/users/{id}`-`/memberOf/microsoft.graph.group`. All-pass
-  in v0 (no nested groups; single member type). See CLAUDE.md.
+  `/me`- / `/users/{id}`-`/memberOf/microsoft.graph.group`. See the
+  Graph notes under [Status](AGENTS.md#status).
 - **[done] Graph shared-mailbox `/users/{id}` per-message twins.**
   Already implemented; pinned with tests (single-message GET,
   `$value`, `$batch` sub-requests, calendarView).
 - **[done] IMAP NAMESPACE + MYRIGHTS/GETACL + `#user/` shared
   folders.** Fixture `[[acl]]` grants + other-users namespace read
-  path. See CLAUDE.md "IMAP" + `reference/ratatoskr-imap-surface.md`.
-- **[done] EWS SOAP + Autodiscover (A5b).** New listener
+  path. See the IMAP notes under [Status](AGENTS.md#status) and
+  `reference/ratatoskr-imap-surface.md`.
+- **[done] EWS SOAP + Autodiscover (A5b).** Dedicated listener
   (`src/ews/`, `--ews-port`): Autodiscover GetUserSettings,
   FindFolder / FindItem / GetItem over `[[public_folder]]` /
   `[[public_item]]`, and Subscribe / GetStreamingEvents /
-  Unsubscribe streaming push wired through `PushHub`. See
-  CLAUDE.md "EWS" + `reference/ratatoskr-ews-surface.md`. Follow-ups
-  below.
+  Unsubscribe streaming push wired through `PushHub`. See the EWS
+  notes under [Status](AGENTS.md#status) and
+  `reference/ratatoskr-ews-surface.md`. Follow-ups below.
 - **[done] Shared mailboxes / public folders, uniform surface.**
   POX Autodiscover (`AlternativeMailboxes` projection); the EWS
   router co-mounted on the Graph listener (the harness has no EWS
@@ -152,14 +153,6 @@ escape hatch).
 
 ## Auth and request-log follow-ups
 
-- **[security] JMAP bearer refusals are not classified.** Every
-  other bearer-enforced listener answers per RFC 6750 section 3
-  through `oauth::BearerFailure` (401 bare `Bearer`, 400
-  `invalid_request`, 401 `invalid_token`); `routes::enforce_bearer`
-  still answers every class 401 with a bare `Bearer` challenge.
-  `BearerFailure` serializes as its message, so the call site compiles
-  unchanged; it should wrap its JMAP problem body in
-  `failure.apply(...)` and carry the class status in `"status"`.
 - **[housekeeping] `TokenStore::mint` carries an ignored third
   argument** (`_legacy_seed`, the body fingerprint tokens no longer
   carry). Drop it once every test call site stops passing it
@@ -185,21 +178,6 @@ attachment hosting and `translateExchangeIds` are landed
 EWS SOAP + Autodiscover (public folders, the public-mail write set,
 mixed public / mailbox `MoveItem`, staged Autodiscover redirects,
 EWS-streaming push) is landed as its own listener (`src/ews/`).
-
-## Gmail (future work)
-
-v0 mail-sync surface is complete. SendAs / signatures
-bidirectional sync (list + per-address GET + PATCH on
-`/gmail/v1/users/me/settings/sendAs`) is landed with the
-`[[send_as]]` fixture table. Remaining future Gmail work:
-
-- Gmail per-message `historyId`. Every message body is stamped with
-  the account head `historyId`, which bifrost reads as the message
-  `ServerVersion`, so an edit to one message moves every message's
-  version. `Fixture::email_modseq` is the right counter space but
-  misses label changes derived from a mailbox role change; needs a
-  per-email Gmail version kept outside the ring, read at the
-  `message_value` call site in `src/gmail/mail.rs`.
 
 ## CalDAV (future work)
 
@@ -245,18 +223,23 @@ What's left:
 Stored event times are real instants and `Event::time_zone` is the
 written zone every projection anchors to (every protocol's write
 stores it, CalDAV PUT included). UNTIL and EXDATE keep their value
-kinds and JMAP durations are nominal. What is left:
+kinds, a written duration and a gap-written start clock are kept, and
+every range read (Graph `calendarView/delta` included) expands
+occurrences. What is left:
 
-- **Occurrence expansion residue (needs `src/fixture.rs`).** Every
-  range read expands occurrences, but an occurrence ends after the
-  stored exact span even where the event was written with a nominal
-  duration (JMAP `P1D`, CalDAV `DURATION`); a series written into a
-  DST gap recurs at the resolved clock; Google and Graph read all-day
-  dates in UTC for want of a calendar zone; the fixture loader and
-  change script do not refuse reserved instance-id shapes, unexpandable
-  rules or fractional recurring starts; Graph `calendarView` still
-  serves absent bounds (real Graph 400s); Graph `calendarView/delta`
-  serves masters. Planned as link 3 in `notes/CALRES-design.md`.
+- **Graph exception events.** The model keeps no exception (moved or
+  edited) occurrence: an occurrence PATCH is 400 and `originalStart`
+  is always the occurrence's own start. Graph `calendarView/delta`
+  also reports only the net difference between two snapshots of its
+  window, never Graph's extra tombstones for activity outside the
+  window nor replays of intermediate changes. Build both if a consumer
+  flow comes to depend on them.
+- **CalDAV collection zone.** `[[calendar]] time_zone` frames all-day
+  dates for Google and Graph only. CalDAV range reads use the REPORT's
+  `C:timezone` then UTC, and neither serve the fixture zone as
+  `calendar-timezone` nor read it from MKCALENDAR. bifrost's REPORTs
+  send no `C:timezone`, so the collection default is what would frame
+  them.
 - **JMAP organizer-copy RSVP.** `CalendarEvent/get` omits `isOrigin`.
   Bifrost reads an absent value as false, so it requests
   `sendSchedulingMessages` for an organizer's copy when answering with
@@ -265,13 +248,6 @@ kinds and JMAP durations are nominal. What is left:
 
 ## Cosmetic and housekeeping
 
-- This file points readers at `CLAUDE.md` for landed work ("Status",
-  "IMAP", "EWS"); those sections live in `AGENTS.md`.
-
-- A `brokkr.toml` with `project = "saehrimnir"` plus a `[[check]]`
-  sweep needs `Project::Saehrimnir` to land in brokkr's enum first,
-  or the file would fail brokkr's parse-time validation. Until then,
-  rely on `brokkr check`'s no-toml fallback.
 - Plan-3 / ratatoskr wiring. From saehrimnir's side this just needs
   bifrost's JMAP/IMAP/Graph/Gmail/SMTP clients to talk
   to us cleanly. Behaviours worth re-verifying when plan-3 lights
@@ -279,8 +255,3 @@ kinds and JMAP durations are nominal. What is left:
   ratatoskr's IMAP client tolerates our exact greeting/CAPABILITY
   ordering, whether Gmail's q-parser mismatch (we only honour
   `after:YYYY/M/D`) trips any internal-sync code path.
-- `reference/orchestration.md`'s harness env list names no
-  `RATATOSKR_TEST_CARDDAV_ENDPOINT` although CARDDAV has an announced
-  sentinel line and a listener. Check whether brokkr plumbs one and
-  make the diagram say so, or state that CardDAV is unreachable from a
-  harness run.

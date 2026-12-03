@@ -452,6 +452,7 @@ fn builder_announce(state: &mut State) -> dellingr::Result<u8> {
     require_one_table_arg(state, "announce")?;
     let step = read_string(state, 1, "step")?;
     let before = read_string(state, 1, "before")?;
+    let hold_until = read_string_opt(state, 1, "hold_until")?;
     let nth = read_int_opt(state, 1, "nth")?;
     let nth = match nth {
         None => None,
@@ -461,9 +462,12 @@ fn builder_announce(state: &mut State) -> dellingr::Result<u8> {
         },
     };
     let builder = builder_mut(state)?;
-    builder
-        .announce
-        .push(crate::fixture::RawAnnounce { step, before, nth });
+    builder.announce.push(crate::fixture::RawAnnounce {
+        step,
+        before,
+        hold_until,
+        nth,
+    });
     Ok(0)
 }
 
@@ -1659,8 +1663,15 @@ fn builder_change(state: &mut State) -> dellingr::Result<u8> {
     read_email_move(state, 1, &mut ops)?;
 
     // email_destroy: array of id strings.
+    let window = read_int_opt(state, 1, "stale_inventory_transitions")?.unwrap_or_default();
+    let Ok(window) = u32::try_from(window) else {
+        return fail(
+            state,
+            format!("change step {id:?}: stale_inventory_transitions must fit in u32"),
+        );
+    };
     read_id_destroy(state, 1, "email_destroy", &mut ops, |id| {
-        ChangeOp::EmailDestroy { id }
+        fixture::email_destroy_op(id, window)
     })?;
 
     // Mailbox ops.
@@ -2474,7 +2485,8 @@ fn read_event_create(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
             body_preview: read_string_opt(state, entry_idx, "body_preview")?,
             body_text: read_string_opt(state, entry_idx, "body_text")?,
             start: read_string(state, entry_idx, "start")?,
-            end: read_string(state, entry_idx, "end")?,
+            end: read_string_opt(state, entry_idx, "end")?,
+            duration: read_string_opt(state, entry_idx, "duration")?,
             location: read_string_opt(state, entry_idx, "location")?,
             organizer: read_address_opt(state, entry_idx, "organizer")?,
             attendees: read_event_attendee_array_opt(state, entry_idx, "attendees")?,

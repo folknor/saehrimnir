@@ -400,6 +400,13 @@ there.
   each projection renders it in and a client expands its recurrence
   in. Fixtures author a zoned time as the zone's wall clock, converted
   once at load. Graph, Google and JMAP writes store the zone they name.
+  An end written as a DURATION is kept (`Event::duration`: every
+  occurrence ends by its nominal days), and a wire start written in a
+  DST gap keeps its written clock (`Event::written_start`, the series
+  anchor). An all-day event's dates are placed in a frame per
+  endpoint: Graph the zone its write named, else
+  `Calendar::time_zone`; Google the calendar zone; CalDAV and JMAP the
+  query's zone; UTC otherwise.
 - `src/jmap_contacts.rs` - JMAP contacts surface (`AddressBook/get`
   + `ContactCard/get` + `ContactCard/query` + `ContactCard/changes`
   + `ContactCard/set`). Projects fixture `ContactFolder` / `Contact`
@@ -477,6 +484,11 @@ there.
   `createLink`), `exchange_ids.rs` (`translateExchangeIds` and the
   mock's EWS handle of a mailbox record, `ews.` + hex of the REST id,
   which `src/ews/` resolves in a mixed `MoveItem`).
+- `src/delta_rounds.rs` - server-side sync state for Graph
+  `calendarView/delta`: content-addressed snapshots (window plus each
+  row's digest) and frozen rounds, in a bounded per-server
+  `DeltaStore` handle on `Fixture` whose clones share it (so tokens
+  survive reset). Module docs hold the rules.
 - `src/cloud.rs` - the resumable-upload byte-state machine OneDrive
   (`src/graph/drive.rs`) and Google Drive (`src/gmail/drive.rs`)
   share, on `SharedHandles::cloud`: pinned total, gaps and differing
@@ -656,7 +668,13 @@ there.
   GET / DELETE / PATCH refusal, Graph `calendarView` occurrences and
   calendar-scoped routes, JMAP query by occurrence, CalDAV time-range
   over raw RECURRENCE-ID overrides and in the REPORT's zone, uncapped
-  bounded windows, reserved ids and unexpandable rules refused.
+  bounded windows, reserved ids and unexpandable rules refused, and
+  Graph `calendarView/delta` walking occurrences in frozen rounds. Over
+  `fixtures/calendar-frames.toml` (a `P1D` weekly series across the
+  Oslo spring-forward, a Tokyo-zoned calendar): a written duration
+  ending each occurrence by its day, a gap-written JMAP start recurring
+  at the written clock, and all-day dates in their Google / Graph
+  frame.
 - `tests/gcal.rs` - Google Calendar integration tests via
   `tower::ServiceExt::oneshot`. Covers calendarList, events
   listing with paging + syncToken + 410 recovery, create /
@@ -1306,7 +1324,8 @@ Sent-role mailbox and drops `$draft`, so a follow-up `messages/delta`
 returns the sent copy). Calendar: `/v1.0/me/calendars` (list + by-id + `default`
 alias + events list with `$top`/`$skiptoken` pagination + delta
 view + non-delta `calendarView?startDateTime=&endDateTime=` range
-read bifrost's `events_in_range` drives, coarse overlap filter),
+read bifrost's `events_in_range` drives, both bounds required,
+occurrences expanded),
 `/v1.0/me/events/{id}` GET / PATCH / DELETE, plus
 `POST /v1.0/me/calendars/{id}/events`, plus RSVP
 `POST /v1.0/me/events/{id}/{accept|decline|tentativelyAccept}`
@@ -1314,11 +1333,15 @@ read bifrost's `events_in_range` drives, coarse overlap filter),
 per-attendee status slot). Calendar mutations are
 persistent: POST/PATCH/DELETE on `/v1.0/me/events` mutate the
 shared fixture, bump `Fixture::state`, and record `event_created`
-/ `event_updated` / `event_destroyed` in the change log. The next
-`calendarView/delta` (or `events/delta`) walks the log between
-the client-supplied `$deltatoken` and the current state, returning
-created/updated events as full bodies and destroyed events as
-Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`).
+/ `event_updated` / `event_destroyed` in the change log.
+`calendarView/delta` is bifrost's event inventory and change lane
+(a bounded window): it serves the rows `calendarView` serves for its
+window (occurrences, never a master) out of frozen, window-scoped
+rounds of server-side sync state (`src/delta_rounds.rs`), each
+follow-up round the rows new or changed since the client's snapshot
+plus Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`)
+for every id that left the window; an unknown or evicted token is 410
+`syncStateNotFound`. See `reference/ratatoskr-graph-surface.md`.
 Contacts: `/v1.0/me/contactFolders` (paged list + by-id + `default`
 alias), `/v1.0/me/contactFolders/{id}/contacts` (paged list with
 `$top` / `$skiptoken`; `$select` parsed and ignored - we always

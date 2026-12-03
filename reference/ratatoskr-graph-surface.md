@@ -35,8 +35,8 @@ fixture.
 | `GET /v1.0/me/calendars` | OData-shaped envelope. Order = fixture declaration order. |
 | `GET /v1.0/me/calendars/{id}` | `id` accepts the literal id or the alias `default` (resolves to the first calendar with `is_default = true`, then the first declared calendar). |
 | `GET /v1.0/me/calendars/{id}/events` | `$top` / `$skiptoken` paginate; default top is 50, max 256. `@odata.nextLink` is emitted while a window remains. |
-| `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=` | The non-delta time-range read bifrost's `events_in_range` drives. Serves every single event (`type: singleInstance`) and every live OCCURRENCE of every series ending after `startDateTime` and starting before `endDateTime`, start-ordered; series masters are not listed. Occurrences come from the shared expander in `src/recurrence.rs` (wall clock kept in the series zone across DST, exact span per occurrence, deleted occurrences absent) and carry `type: occurrence`, id `{masterId}_{YYYYMMDDTHHMMSSZ}` (`_{YYYYMMDD}` all-day), `seriesMasterId`, `originalStart` (their own UTC start - the recurrence id bifrost reads; no moved occurrences are stored) and no `recurrence`. A present bound that is not a strict RFC 3339 date-time, or an end not after the start, is 400 `ErrorInvalidParameter`. An absent bound is open (real Graph requires both; bifrost sends both), each series then capped at 1000 occurrences; a bounded window is never capped. An offsetless bound is UTC; the fraction is kept. `$top` / `$skiptoken` paginate; the `@odata.nextLink` keeps every other request parameter. The `default` calendar alias resolves before filtering. |
-| `GET /v1.0/me/calendars/{id}/calendarView/delta` | First call (no `$deltatoken`) returns the full event list; follow-up calls walk `Fixture::change_log` between the supplied state and the current state, returning created/updated events as full bodies and destroyed events as Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`). An event that was in this calendar at the token's state and has since moved to another calendar is a tombstone here too (and a full body in the calendar it went to); one that only passed through is in neither end's view and is not reported. `@odata.deltaLink` carries the post-mutation fixture state. Unknown / evicted token falls back to a fresh bootstrap. |
+| `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=` | The non-delta time-range read bifrost's `events_in_range` drives. Serves every single event (`type: singleInstance`) and every live OCCURRENCE of every series ending after `startDateTime` and starting before `endDateTime`, start-ordered; series masters are not listed. Occurrences come from the shared expander in `src/recurrence.rs` (wall clock kept in the series zone across DST, exact span per occurrence, deleted occurrences absent) and carry `type: occurrence`, id `{masterId}_{YYYYMMDDTHHMMSSZ}` (`_{YYYYMMDD}` all-day), `seriesMasterId`, `originalStart` (their own UTC start - the recurrence id bifrost reads; no moved occurrences are stored) and no `recurrence`. Both bounds are required, as on real Graph: a missing bound, one that is not a strict RFC 3339 date-time, or an end not after the start is 400 `ErrorInvalidParameter`. A window is never capped. An offsetless bound is UTC; the fraction is kept. An all-day event's dates are placed at the midnights of the zone a Graph write named for it (`UTC` kept explicit), else its calendar's fixture `time_zone`, else UTC; the row still emits the date labels at UTC midnight, the dates bifrost reads. An occurrence ends after the exact stored span, or by the duration written for the event (nominal days counted from that occurrence's wall clock). `$top` / `$skiptoken` paginate; the `@odata.nextLink` keeps every other request parameter. The `default` calendar alias resolves before filtering. |
+| `GET /v1.0/me/calendars/{id}/calendarView/delta` | bifrost's event inventory and change lane (`GraphScope::Events`: a `now-90d` to `now+365d` window, `Prefer: odata.maxpagesize=50, outlook.timezone="UTC"`). Rows are exactly what `calendarView` serves for the window: one-offs and occurrences, never a series master. Served from server-side sync state (`src/delta_rounds.rs`): the initial request needs both bounds (400 otherwise) and pages out one FROZEN round, so a write during the walk lands in the next round rather than shifting rows across pages; `@odata.nextLink` is `$skiptoken=r.{round}.{position}.{tag}` (an unkeyed digest binding the position to the round, so a mangled or edited link is 410 rather than skipping rows; it is no proof against a caller recomputing it, which a deterministic mock cannot keep a secret for) and replays the page size fixed when the round was built (`Prefer: odata.maxpagesize`, else `$top`). A request carrying both `$skiptoken` and `$deltatoken` is 400. The final page's `@odata.deltaLink` is `$deltatoken=s.{snapshot}`, a content id of the window and every row's digest. A follow-up round serves each row that is new or changed since that snapshot, then a tombstone (`{ id, "@removed": { reason: "deleted" } }`) for every id that left the window - deleted, excluded, moved to another calendar, moved out of the window, or replaced by a different instance id after a rule or start change - and an unchanged state hands back the same delta link. A token is bound to its calendar and window; a request naming other bounds is 400. An unknown or evicted token or round is 410 `syncStateNotFound` (bifrost restarts the scope); `$deltatoken=latest` is not served here. A round larger than the server retains is 507. Tokens survive `POST /test/fixture/reset` and are then diffed against the rewound fixture. Not modelled: Graph's extra tombstones for activity outside the window, replays of intermediate changes (a round reports the net difference), exception events and moved occurrences. |
 | `GET /v1.0/me/events/{id}` | Single event (`type` `singleInstance` or `seriesMaster`). 404 if not declared. An occurrence id serves that occurrence; a deleted or never-generated one is 404. Occurrence ids are a reserved namespace: they route only through the series, and a fixture event stored under one is a 500 here and on `calendarView`. `DELETE` of an occurrence adds an exclusion to the master (`event_updated`); `PATCH` and the RSVP actions on one are 400 (the model keeps no exception events). Every calendar-scoped form (`/calendars/{cal}/events/{id}[/{action}]`, `me` and `users/{user}`) addresses the event only inside that calendar. |
 | `POST /v1.0/me/calendars/{id}/events` | 201 with the freshly created event projected via `serialize_event`. Server id is `mock-event-N` from `Fixture::mint_event_id`, never reissued within a run. Mutates the fixture under a write guard, bumps `Fixture::state`, records `event_created` in the change log. Logs `(graph, "POST /v1.0/me/calendars/{id}/events", { body })` to the request log. |
 | `PATCH /v1.0/me/events/{id}` | 200 with the post-patch event. Honours `subject`, `start`, `end`, `body.content`, `location.displayName`, `isAllDay`, `attendees`. Records `event_updated`. |
@@ -57,13 +57,22 @@ read as UTC. The fraction is kept on the stored instant.
 The start's zone is stored as the event's anchor (the fixture
 `Event.time_zone`; a Windows id is stored as the IANA zone it maps to,
 so `W. Europe Standard Time` reads back as `Europe/Berlin`, and UTC is
-stored as no zone). An event keeps ONE zone: an `end.timeZone` or a
-`recurrence.range.recurrenceTimeZone` naming a different zone is 400
-rather than stored half-way. A PATCH carrying `start` replaces the
-anchor; one without keeps it, and its `end` must name the same zone.
+stored as no zone). An event keeps ONE zone: a
+`recurrence.range.recurrenceTimeZone` wins, else the start's on create
+and on a patch of a one-off, while a patch of an existing series keeps
+the series zone (bifrost spells every patched start in UTC). An end
+naming another zone resolves to its own instant. A start written as an
+offsetless wall clock that falls in a DST gap of the kept zone is
+stored at the resolved instant with the written clock kept as the
+series anchor (`Event.written_start`), so later occurrences repeat the
+written clock. Graph ends are instants: an `end` replaces a duration
+another protocol wrote, and a start moved alone carries it along.
 `isAllDay` is applied before the times, and an all-day value is a date
 label read from the written `dateTime` digits, never from the instant
-(Oslo midnight is the previous day in UTC).
+(Oslo midnight is the previous day in UTC). Both all-day halves must be
+midnight in one zone (400 otherwise), and that zone is kept as the
+frame range reads place the dates in (`UTC` explicit); a flip to
+all-day keeps the timed event's zone as the frame.
 
 Event projection populates `subject`, `bodyPreview`, `body`
 (`contentType: "text"`), `start`/`end` (`{ dateTime, timeZone }`,
@@ -610,6 +619,13 @@ GET /v1.0/me/mailFolders/{folderId}/messages/delta?$deltatoken=latest
 
 Returns no messages, just a fresh `@odata.deltaLink`, from
 `sync/delta_tokens.rs`.
+
+For backfill tests, a scripted stale-inventory window adds retired
+messages to the folder's plain message list and its tokenless delta
+bootstrap. The saved rows participate in sorting and paging. Single
+message reads, writes and tokened delta resolve against live mail
+and the ordinary change log. See
+[fixture change scripts](fixture-format.md#incremental-change-scripts).
 
 ### Delta sync query
 

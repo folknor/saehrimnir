@@ -386,6 +386,12 @@ access_role = "writer"     # optional; the account's Google Calendar
                            # calendarList; gcal refuses event writes
                            # on reader / freeBusyReader (403). TOML only:
                            # the Lua loader builds no calendars.
+time_zone = "Asia/Tokyo"   # optional IANA id (else a load error); UTC
+                           # when unset. Served as gcal calendarList
+                           # `timeZone`; the zone whose midnights place
+                           # an all-day date on Google range reads, and
+                           # on Graph ones for an all-day event naming
+                           # no zone of its own.
 
 [[event]]
 id = "ev-001"
@@ -394,7 +400,17 @@ subject = "Standup"
 body_preview = "Daily ..." # optional
 body_text = "..."          # optional
 start = "2026-01-15T09:00:00Z"   # required, RFC3339
-end   = "2026-01-15T09:15:00Z"   # required, RFC3339
+end   = "2026-01-15T09:15:00Z"   # RFC3339; exactly one of `end` and
+                                 # `duration`
+# duration = "PT15M"             # the end as an RFC 5545 duration,
+                                 # kept as written: whole days are
+                                 # nominal (added to each occurrence's
+                                 # wall clock in the event's zone), so a
+                                 # P1D series lasts 23 hours across a
+                                 # spring-forward. CalDAV serves it as
+                                 # DURATION, JMAP as `duration`. With
+                                 # `end`, every occurrence lasts the
+                                 # exact first span.
 location = "Conf Room A"   # optional
 organizer = { name = "Alice", email = "alice@example.com" }   # optional, address-shaped
 attendees = [
@@ -460,12 +476,16 @@ Recurrence per protocol:
 Every listener's range read expands occurrences through the one
 expander in `src/recurrence.rs` (Google `singleEvents`, Graph
 `calendarView`, the JMAP query and CalDAV time-range matches). An
-authored rule it does not model (a sub-daily `FREQ`, `RSCALE`, an
-extension part) expands to its first occurrence only; every write
-path refuses such a rule. An event id shaped `{x}_{YYYYMMDD}` or
-`{x}_{YYYYMMDDTHHMMSSZ}` is reserved for recurrence instance ids: the
-loader does not refuse it yet, but the Google and Graph listings and
-lookups answer 500 for it.
+authored rule must be one it models: a sub-daily `FREQ`, `RSCALE`, an
+extension part, `COUNT` with `UNTIL`, an `UNTIL` of another value kind
+than the start (a DATE for all-day, UTC or floating for timed) or an RFC 5545
+MUST-NOT combination is a load error (and a step error for a change
+script), as every write path refuses it. An event id shaped
+`{x}_{YYYYMMDD}` or `{x}_{YYYYMMDDTHHMMSSZ}` is reserved for recurrence
+instance ids and is refused the same way. A recurring event's `start`
+and every `recurrence_exdates` entry must name a whole second: a
+fraction is refused before the authored parser would drop it (which
+would silently exclude a different, whole-second occurrence).
 
 The four projections derive deterministically from the raw RRULE
 + EXDATE inputs in `src/recurrence.rs`. Every protocol's write path
@@ -506,7 +526,11 @@ time_zone = "Europe/Oslo"    # optional; the zone a timed event is
                              # originalStartTimeZone / recurrence
                              # recurrenceTimeZone, Google UTC dateTime +
                              # `timeZone`. Must be a known IANA id, else
-                             # a load error. Ignored for all-day.
+                             # a load error. On an all-day event it is
+                             # the zone Graph range reads place its
+                             # dates in (`UTC` kept explicit), as a
+                             # Graph all-day write records; unset, the
+                             # calendar's `time_zone` applies.
 reminders = [                # optional; VALARM (CalDAV) + JSCalendar
                              # `alerts` (JMAP). Graph / Google omit.
     { trigger = "-PT15M" },                       # relative-to-start
@@ -543,8 +567,8 @@ matching the uniform exclusive all-day end contract.
 The Google `events.list` no-token path honours `timeMin` /
 `timeMax` (half-open overlap) and `orderBy=startTime`, and a
 per-event GET (`.../events/{id}`) serves the event-detail read.
-Graph `calendarView` accepts spans up to its ~1095-day maximum
-with no clamp. `fixtures/calendar-pull-small.toml` is a worked
+Graph `calendarView` requires both bounds and accepts spans up to
+its ~1095-day maximum with no clamp. `fixtures/calendar-pull-small.toml` is a worked
 example covering every affordance above.
 
 Validation rules:
@@ -552,9 +576,19 @@ Validation rules:
 - `calendar.id` is unique within the fixture.
 - `event.id` is unique within the fixture.
 - `event.calendar_id` must reference a declared calendar.
-- `event.start` and `event.end` are RFC3339; sub-second precision is dropped.
+- `event.start` and `event.end` are RFC3339; sub-second precision is
+  dropped (and refused on a recurring start).
+- Exactly one of `event.end` and `event.duration`; an all-day duration
+  is whole days. An all-day event spans whole days from a date label.
 - `event.recurrence_exdates` entries are RFC3339 timestamps naming the
-  excluded occurrence's start INSTANT (not a zone wall clock).
+  excluded occurrence's start INSTANT (not a zone wall clock), on a
+  whole second.
+- `calendar.time_zone` is a known IANA id.
+
+A change-script `event_create` takes the same keys (`duration`
+included) and passes the same checks; an `event_update` is judged on
+the record it leaves behind, a `start` there moving the end along with
+a written duration and an `end` replacing it.
 
 Calendars and events project over the Microsoft Graph
 `/v1.0/me/calendars/...` surface AND the CalDAV listener (same
@@ -1076,10 +1110,16 @@ it did before the block existed. Canonical fixture:
 step = "arrive-new"                            # a `[[change]]` step id
 before = "GET /gmail/v1/users/me/messages"     # request-line prefix
 nth = 2                                        # default 1, 1-based
+hold_until = "GET /gmail/v1/users/me/history"   # optional
 ```
 
 ```lua
-announce({ step = "arrive-new", before = "GET /gmail/v1/users/me/messages", nth = 2 })
+announce({
+    step = "arrive-new",
+    before = "GET /gmail/v1/users/me/messages",
+    nth = 2,
+    hold_until = "GET /gmail/v1/users/me/history",
+})
 ```
 
 Applies the named change step - and pushes it on the change feed -
@@ -1093,16 +1133,9 @@ one. The cold-start seam - an object announced by the live feed while
 the backfill walk is mid-flight, which the walk then also serves -
 lives exactly there.
 
-Request granularity is the ceiling, and it bounds what a fixture built
-on this can honestly claim. A window between two operations INSIDE a
-consumer, with no request in between, is not addressable however the
-trigger is keyed: there is no server interaction in that window to
-order against. What a trigger fixes is where the change lands in the
-REQUEST sequence; what the consumer's own tasks then do with it -
-including whether a push-driven read completes before the walk reaches
-the same id - is not the mock's to schedule. Say so in the fixture
-header when it matters. A fixture that overstates its interleaving is
-worse than no fixture, because it makes a race look covered.
+A history barrier orders response construction. A consumer-side
+acknowledgement is needed to order application of that response inside
+the consumer.
 
 - `before` matches a prefix of the request LINE, `"<METHOD> <path>"`
   with the query string excluded (the same string the request log
@@ -1120,16 +1153,21 @@ worse than no fixture, because it makes a race look covered.
 - Firing goes through the same apply path as
   `POST /test/fixture/step`, so the transition, the per-account state
   advance, and the push fan-out are identical.
-- Every fire appends a request-log row (`ANNOUNCE <step>`, protocol of
-  the listener, `detail.announce = true`) immediately ahead of the
-  request it preceded, so a harness can assert the interleaving really
-  happened.
-- Match counts are process-volatile and cleared by
-  `POST /test/fixture/reset` along with the fixture rewind, so a
-  replayed script fires at the same points on the second run.
-- Wired on the graph / gmail / gcal / people listeners. NOT on JMAP:
-  its request granularity is per method-call inside one POST envelope,
-  so a trigger there would need a different match key.
+- `hold_until` parks the matched request after a successful commit.
+  It is a query-free GET request-line prefix that must not overlap
+  `before`. Only a matching Gmail history response can release the
+  hold. The response must include the announced record after cursor
+  and `historyTypes` filtering, for each account whose transition
+  carries Gmail history. A step with no Gmail history cannot release
+  this way. A five-second timeout serves the held request and records
+  `timeout`.
+- Match counts are process-volatile. Reset rewinds the fixture and
+  cancels outstanding holds with a 409 response. An old history
+  request cannot release a hold from the replay.
+- Each fire and its barrier outcome appear in the
+  [request log](request-log.md#announce-triggers-srcannouncers).
+- Graph, Gmail, Google Calendar and People can fire triggers. Gmail
+  history supplies completion. JMAP, DAV and EWS do not fire triggers.
 
 Canonical fixtures: `fixtures/backfill-race-{created,updated}.lua` and
 `fixtures/backfill-late-tombstone.lua`.
@@ -1394,6 +1432,27 @@ Op contracts:
   effect is immediate and needs no reconnect: `LIST "" "#user/*"`,
   `SELECT`, `MYRIGHTS` and `GETACL` all re-resolve grants from the
   live fixture on every command.
+
+### Stale inventory after email destruction
+
+`stale_inventory_transitions` is an optional unsigned 32-bit integer
+on a change step, in both Lua and TOML. It applies to the step's
+`email_destroy` ids that existed before the step. The default, `0`,
+removes them from listings at commit. A value of `1` keeps their
+retirement snapshots through the deletion state and expires them on
+the next transition for the owning account. Other accounts' changes
+and listing retries leave the window alone.
+
+The saved rows join Gmail message and thread lists and Graph folder
+message lists, including tokenless folder delta bootstrap, before
+filtering, sorting and paging. Account and folder placement come from
+the retired email. A live reissue of an id supersedes its saved
+snapshot immediately. Single-object reads and writes use live mail.
+Gmail history and incremental Graph delta report the ordinary
+deletion. Reset clears the snapshots.
+
+See `fixtures/backfill-stale-inventory.lua` for an inventory page held
+until Gmail history serves its tombstones.
 
 ### TOML projection
 
