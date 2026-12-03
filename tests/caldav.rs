@@ -769,6 +769,63 @@ async fn delete_with_if_match_mismatch_returns_412() {
     assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
 }
 
+/// DELETE then PUT of the same href is ordinary CalDAV client traffic
+/// and reissues the event id. The record existed at both ends of the
+/// window, so every delta walk reports an update, not silence (an
+/// order-blind created-and-destroyed cancel used to drop it), and a
+/// re-PUT into ANOTHER calendar still tombstones the first one.
+#[tokio::test]
+async fn delete_then_put_same_href_reads_as_an_update() {
+    let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+    let handle = saehrimnir::shared::handle(fix);
+    let app = caldav::router(caldav::AppState {
+        shared: saehrimnir::shared::SharedHandles::for_test(std::sync::Arc::clone(&handle)),
+    });
+    let s0 = handle.read().unwrap().state_for("account-1").to_string();
+    let call = |method: &'static str, uri: &'static str, body: &'static str| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }
+    };
+    let ical = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-001\r\nSUMMARY:Again\r\nDTSTART:20260601T120000Z\r\nDTEND:20260601T130000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let href = "/calendars/account-1/cal-work/ev-001.ics";
+    assert_eq!(call("DELETE", href, "").await, StatusCode::NO_CONTENT);
+    assert_eq!(call("PUT", href, ical).await, StatusCode::CREATED);
+    {
+        let f = handle.read().unwrap();
+        let any = f.event_delta_since_any(&s0, "account-1").unwrap();
+        assert_eq!(any.updated, vec!["ev-001"]);
+        assert!(any.created.is_empty() && any.destroyed.is_empty());
+        assert_eq!(
+            f.event_delta_since(&s0, "cal-work").unwrap().updated,
+            vec!["ev-001"]
+        );
+    }
+    let s1 = handle.read().unwrap().state_for("account-1").to_string();
+    assert_eq!(call("DELETE", href, "").await, StatusCode::NO_CONTENT);
+    let other = "/calendars/account-1/cal-personal/ev-001.ics";
+    assert_eq!(call("PUT", other, ical).await, StatusCode::CREATED);
+    let f = handle.read().unwrap();
+    assert_eq!(
+        f.event_delta_since(&s1, "cal-work").unwrap().destroyed,
+        vec!["ev-001"]
+    );
+    assert_eq!(
+        f.event_delta_since(&s1, "cal-personal").unwrap().created,
+        vec!["ev-001"]
+    );
+}
+
 #[tokio::test]
 async fn caldav_put_visible_through_graph_calendar_view_delta() {
     // Both surfaces share the same fixture handle, so a CalDAV PUT

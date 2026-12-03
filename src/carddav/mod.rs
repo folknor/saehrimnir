@@ -548,24 +548,13 @@ fn last_state_touching_addressbook(fixture: &crate::fixture::Fixture, book: &str
     else {
         return fixture.change_log_seed().to_string();
     };
+    // A card that sat in the book at either end of a transition (see
+    // `fixture::Presence`): created, updated, destroyed in it, or moved
+    // into or out of it.
     for t in fixture.change_log_transitions_for(&account_id).rev() {
-        let touches_live = t
-            .contact_created
+        if t.presence
             .iter()
-            .chain(t.contact_updated.iter())
-            .any(|id| {
-                fixture
-                    .contacts
-                    .iter()
-                    .any(|c| &c.id == id && c.folder_id == book)
-            });
-        if touches_live {
-            return t.to_state.clone();
-        }
-        // A card leaving the book (destroyed, or moved to another book)
-        // changes this collection too.
-        if t.contact_destroyed_parents.iter().any(|p| p == book)
-            || t.contact_moved.iter().any(|m| m.from == book)
+            .any(|p| p.touches_container(crate::fixture::RecordKind::Contact, book))
         {
             return t.to_state.clone();
         }

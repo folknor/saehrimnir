@@ -137,6 +137,24 @@ EXPUNGE` does not.
 and a `*` in it (RFC 7162 section 7 forbids one) is accepted. The
 `known-uids` argument before it does refuse `*`.
 
+**OPEN: ACL rights letters are not validated.** The `[[acl]]` loader
+and the `acl_grant` change op accept any non-empty `rights` string
+(`"x1"` loads), and `reference/fixture-format.md` does not say the
+letters go unchecked. An unknown letter is then echoed verbatim by
+`MYRIGHTS` / `GETACL`, which RFC 4314 section 2.1 does not allow a
+server to report. The fix refuses letters outside the RFC 4314 set at
+both ingress points and states the rule in the fixture-format doc.
+
+**OPEN: `GETACL` renders identifiers as bare atoms.** `cmd_getacl`
+writes each owner / grantee identifier (the account `name`, or the raw
+id when no account matches) unquoted. RFC 4314 makes the identifier an
+`astring`, so a name holding a space, a quote or another non-atom
+character yields a malformed `* ACL` line. Fixture names are
+address-shaped today, so nothing breaks. The mailbox name on the same
+line is wrapped in quotes but not escaped, so a path holding `"` or
+`\` breaks it the same way; the fix emits both as escaped quoted
+strings.
+
 ### Intentional omissions confirmed safe
 `APPEND`, plain `MOVE`, `NOTIFY`, and `COMPRESS` return `BAD` and
 are outside bifrost's open/sync path. SASL mechanism ladder order is
@@ -197,20 +215,45 @@ id. The raw-MIME draft threads by its headers
 or the header list modelled first. Found while landing reply threading
 (2026-12-03).
 
-**OPEN: a change script can reissue a destroyed event or contact id.**
-The change-script `event_create` / `contact_create` ops
-(`src/test_admin.rs`) refuse only an id that is LIVE, so a script can
-destroy `ev-1` and later create a different `ev-1`. Every change-log
-walk assumes an id names one record lifetime: RFC 8620 dominance
-cancels or collapses the two lifetimes' entries into one, and the
-per-container walk (`ChangeLog::container_delta_since`) reads a moved
-record's starting calendar / folder off its first move in the window,
-which may belong to the earlier lifetime. Mailboxes have a
-never-reissue rule (`Fixture::mint_mailbox_id`); events and contacts
-need the same retired-id ledger, or the step applier should refuse a
-reuse.
-No fixture reuses an id today. JMAP, Graph, gcal, CalDAV and CardDAV
-creates mint fresh ids and are not affected.
+**OPEN: CalDAV / CardDAV PUT can make a second live record under one
+id, and DAV `MOVE` answers 404.** `handle_put` in `src/caldav/mod.rs`
+and `src/carddav/mod.rs` looks the target up by `(id, container)`, so a
+PUT into calendar B of a UID still live in calendar A pushes a second
+`Event` with the same id (CardDAV likewise across address books). Every
+other protocol, and the change log's placement ledger, address a record
+by bare id, so the two collapse: the delta walkers, ETags and CTags see
+whichever comes first. RFC 4791 / 6352 `no-uid-conflict` is scoped to
+one collection, so refusing the PUT account-wide would be wrong, and
+bifrost's relocation fallback copies by PUT then DELETEs the source
+(`dav-core collection_account.rs`). That fallback only triggers on
+405 / 501, while an unknown DAV verb here falls to 404, so relocation
+fails before it gets there. The fix serves an atomic `MOVE` (and
+answers 405 for verbs it does not model), which keeps ids unique
+without refusing a legal PUT; what a PUT does with a UID live in a
+different container still needs a ruling. Until then the change log's
+`Presence` derivation, which assumes one live record per id, reads the
+duplicate's transition as an update of the first record, so the target
+container's delta and CTag miss the create.
+
+**OPEN: one id created in two accounts inside one step routes by its
+last destroy.** `split_diff_by_account` resolves a created id that is
+no longer live through the diff's destroy sidecars, which are keyed by
+id, so a step that creates `X` in account A, destroys it, and creates a
+new `X` in account B sends both raw `*_created` entries to B (Gmail
+history in A loses the add, B gets two). The presence-based delta walks
+are unaffected; only the raw-list readers (Gmail history, ETag touch
+checks, MODSEQ) see it. No fixture does this. The fix routes each raw
+entry by the lifetime it belongs to, which needs op order the diff does
+not carry.
+
+**OPEN: Graph push `changeType` reads the raw id lists.** The
+change-notification `changeType` picked in `src/test_admin.rs` (step
+fan-out) classifies from the transition's `email_created` /
+`email_destroyed` lists, so a step that destroys an email and creates a
+new one under the same id notifies `created`, where the change log's
+own net result (`Transition::presence`) is an update. Harmless for
+bifrost, which refetches on any notification; the fix reads the
+transition's presence ends.
 
 **DONE:** message writeback - `PATCH /me/messages/{id}` (`isRead` /
 `flag.flagStatus` / `categories` mapped to fixture keywords;

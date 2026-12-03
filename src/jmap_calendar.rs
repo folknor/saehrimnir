@@ -25,8 +25,7 @@ use jiff::civil;
 use serde_json::{Map, Value, json};
 
 use crate::fixture::{
-    Address, Calendar, ContainerMove, Event, EventAttendee, Fixture, MutationDiff,
-    ParticipationStatus,
+    Address, Calendar, Event, EventAttendee, Fixture, MutationDiff, ParticipationStatus,
 };
 use crate::jmap::{invalid_property, set_error, set_error_with_properties};
 use crate::jmap_scope::{CreatedIds, SetScope};
@@ -522,9 +521,8 @@ pub(crate) fn calendar_event_changes(fixture: &Fixture, args: &Value) -> Result<
     let since_state = require_since_state(args)?;
 
     // JMAP `CalendarEvent/changes` carries no per-calendar filter,
-    // so use the cross-calendar walker. Per-calendar dominance
-    // (created+destroyed cancels) already applied by
-    // `apply_dominance_and_dedup` inside `delta_since`.
+    // so use the cross-calendar walker, which already nets each id to
+    // created / updated / destroyed by its ends in the window.
     let delta = fixture
         .event_delta_since_any(since_state, account_id)
         .ok_or_else(|| {
@@ -855,13 +853,9 @@ pub(crate) fn calendar_event_set(
             let mut clone = fix.events[idx].clone();
             match apply_event_patch(fix, scope, &mut clone, patch) {
                 Ok(()) => {
-                    let from = std::mem::replace(&mut fix.events[idx], clone).calendar_id;
-                    if from != fix.events[idx].calendar_id {
-                        diff.event_moved.push(ContainerMove {
-                            id: id.clone(),
-                            from,
-                        });
-                    }
+                    // A calendar move needs nothing extra: the change log
+                    // derives where the event sat at both ends.
+                    fix.events[idx] = clone;
                     diff.event_updated.push(id.clone());
                     updated_out.insert(id, Value::Null);
                 }

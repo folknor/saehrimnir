@@ -837,11 +837,10 @@ fn last_state_touching_event(fixture: &crate::fixture::Fixture, event_id: &str) 
     fixture.change_log_seed().to_string()
 }
 
-/// Most recent `to_state` from any transition that touched any
-/// event in `calendar_id`. For created / updated, the event is
-/// still in the fixture so we look up the parent there. For
-/// destroyed, the parent comes from `event_destroyed_parents`
-/// (parallel to `event_destroyed`).
+/// Most recent `to_state` from any transition that touched an event
+/// sitting in `calendar_id` at either of its ends (see
+/// `fixture::Presence`): an event created, updated, destroyed in it, or
+/// moved into or out of it.
 fn last_state_touching_calendar(fixture: &crate::fixture::Fixture, calendar_id: &str) -> String {
     // The calendar's own account owns the transitions that touch it.
     let Some(account_id) = fixture
@@ -853,23 +852,9 @@ fn last_state_touching_calendar(fixture: &crate::fixture::Fixture, calendar_id: 
         return fixture.change_log_seed().to_string();
     };
     for t in fixture.change_log_transitions_for(account_id).rev() {
-        let touches_live = t
-            .event_created
+        if t.presence
             .iter()
-            .chain(t.event_updated.iter())
-            .any(|id| {
-                fixture
-                    .events
-                    .iter()
-                    .any(|e| &e.id == id && e.calendar_id == calendar_id)
-            });
-        if touches_live {
-            return t.to_state.clone();
-        }
-        // An event leaving the calendar (destroyed, or moved to another
-        // calendar) changes this collection too.
-        if t.event_destroyed_parents.iter().any(|p| p == calendar_id)
-            || t.event_moved.iter().any(|m| m.from == calendar_id)
+            .any(|p| p.touches_container(crate::fixture::RecordKind::Event, calendar_id))
         {
             return t.to_state.clone();
         }

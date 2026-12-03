@@ -1031,8 +1031,15 @@ script. Each entry is a `ChangeStep` with an `id` plus zero-or-more
 op buckets. The harness drives steps via `POST /test/fixture/step`
 (see `reference/orchestration.md`); each step's ops accumulate into a
 single `Fixture::mutate` call so the change_log gains exactly one
-transition per step. RFC 8620 §5.2 dominance applies naturally on
-subsequent `Email/changes` walks.
+transition per step. Ops inside a step run in authored order, but the
+change log does not depend on it: every delta walk nets a touched id
+by where it was at the window's two ends (JMAP `Email/changes` by its
+JMAP visibility there), so `event_destroy` of `ev-1` followed by
+`event_create` of a new `ev-1` in the same calendar (in a later step
+or the same one) reads as an update, a re-create in another calendar
+as a tombstone in the first and a create in the second, and a create
+plus destroy of one id as nothing. Re-authoring a destroyed id is
+allowed; only an id that is live at the op is refused.
 
 `fixtures/jmap-incremental.lua` and `fixtures/jmap-incremental.toml`
 are equivalent fixtures asserted byte-identical by

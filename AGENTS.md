@@ -141,29 +141,41 @@ there.
   document that moves only when the session would (RFC 8620 §3.4);
   bifrost reopens the account on any mismatch.
   `Email/changes` / `Mailbox/changes` walk the requesting account's
-  log via `email_delta_since_account` / `mailbox_delta_since_account`;
+  log via `jmap_email_thread_delta_since` / `mailbox_delta_since_account`;
   since the log already holds only that account's ids, no post-walk
   live-account retain is needed. Destroyed-id account/parent
   resolution rides parallel vectors captured at retire time
   (`*_destroyed_accounts` for email / mailbox / calendar /
   contact_folder / category, `*_destroyed_parents` for event /
-  contact). A cross-container move of an event / contact stays an
-  update and also records `event_moved` / `contact_moved`
-  (`ContainerMove { id, from }`), which only the per-calendar /
-  per-folder walk (`ChangeLog::container_delta_since`, behind Graph
-  delta, gcal sync tokens and the CalDAV / CardDAV CTags) reads, to
-  tombstone the record in the container it left. Some entries are
+  contact). Some entries are
   derived, never produced: `record_transition` diffs the fixture
   against `Fixture::observed` (each email's account / thread / JMAP
-  visibility / Gmail labels and each mailbox's JMAP counts, as of the
+  visibility / Gmail labels, each mailbox's JMAP counts, and every
+  record's account / calendar / folder placement, as of the
   previous transition) to fill `email_jmap` (JMAP visibility),
-  `email_label_changes` (Gmail history labels) and
-  `mailbox_counts_moved` (count-only `Mailbox/changes` updates), then
+  `email_label_changes` (Gmail history labels),
+  `mailbox_counts_moved` (count-only `Mailbox/changes` updates) and
+  `presence` (each touched record's placement before and after), then
   moves the ledger forward. Every mutation must therefore land inside
   a transition: a write after `record_transition` is invisible to the
-  next diff. RFC 8620 §5.2
-  dominance applies after the walk
-  (created+destroyed cancels, created+updated collapses, etc.).
+  next diff. Every record-lifecycle walk (the `*_delta_since*` family
+  behind Graph / gcal / People / JMAP calendar, contact and mailbox
+  `/changes`, the per-calendar / per-folder
+  `ChangeLog::container_delta_since`, and the CalDAV / CardDAV CTags)
+  reads `presence`, never the producer id lists; JMAP `Email/changes`
+  and `Thread/changes` apply the same end-to-end rule to `email_jmap`
+  visibility instead (`jmap_email_thread_delta_since`), and a reissued
+  email that changes account or thread is recorded there as the old
+  message leaving and a new one arriving. An id is classified
+  by its placement at the window's two ends (both = updated, end only
+  = created, start only = destroyed, neither = omitted - the RFC 8620
+  §5.2 net result), with "present" meaning "in this container" for a
+  per-container walk. That is what makes a reissued id correct: a
+  change script or a CalDAV / CardDAV PUT may destroy `ev-1` and
+  create a new `ev-1`, in separate steps or in one, and the id lists
+  carry no cross-list order to tell that from create-then-destroy. A
+  cross-container move is an update account-wide, a tombstone in the
+  container it left and a create in the one it joined.
   Unknown / evicted `sinceState` returns `cannotCalculateChanges`;
   the seed counts as evicted once the ring has dropped anything.
   Out-of-scope JMAP methods (`Email/copy`, etc.) still return

@@ -26,9 +26,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::fixture::{
-    Contact, ContactEmail, ContactFolder, ContactPhone, ContainerMove, Fixture, MutationDiff,
-};
+use crate::fixture::{Contact, ContactEmail, ContactFolder, ContactPhone, Fixture, MutationDiff};
 use crate::jmap::{invalid_property, parse_patch, set_error};
 use crate::jmap_scope::{CreatedIds, SetScope};
 
@@ -505,13 +503,9 @@ pub(crate) fn contact_card_set(
             let mut clone = fix.contacts[idx].clone();
             match apply_contact_patch(fix, scope, &mut clone, patch) {
                 Ok(()) => {
-                    let from = std::mem::replace(&mut fix.contacts[idx], clone).folder_id;
-                    if from != fix.contacts[idx].folder_id {
-                        diff.contact_moved.push(ContainerMove {
-                            id: id.clone(),
-                            from,
-                        });
-                    }
+                    // A folder move needs nothing extra: the change log
+                    // derives where the contact sat at both ends.
+                    fix.contacts[idx] = clone;
                     diff.contact_updated.push(id.clone());
                     updated_out.insert(id, Value::Null);
                 }

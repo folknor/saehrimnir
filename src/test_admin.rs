@@ -1782,6 +1782,12 @@ fn apply_change_step(
                         ),
                     ));
                 }
+                // Only a LIVE id is refused. Re-authoring a destroyed id
+                // is deliberate fault injection (as for mailboxes), and
+                // CalDAV clients reissue ids by PUT after DELETE anyway;
+                // the change log nets a reissue by `Presence` ends, so it
+                // reads as an update. A retired-id ledger or refusal here
+                // was considered and rejected for that reason.
                 if fix.events.iter().any(|e| e.id == event.id) {
                     return Err(step_apply_error(
                         &step.id,
@@ -1978,6 +1984,8 @@ fn apply_change_step(
                         ),
                     ));
                 }
+                // Only a LIVE id is refused; see `event_create` above for
+                // why a destroyed id may be authored again.
                 if fix.contacts.iter().any(|c| c.id == contact.id) {
                     return Err(step_apply_error(
                         &step.id,

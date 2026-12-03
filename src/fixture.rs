@@ -475,11 +475,6 @@ pub struct Transition {
     /// doesn't surface tombstones for sibling calendars. Length
     /// must equal `event_destroyed`.
     pub event_destroyed_parents: Vec<String>,
-    /// Events this transition moved to another calendar, each with the
-    /// calendar it left. The id is also in `event_updated`. Lets the
-    /// per-calendar walk tombstone an event in the calendar it left
-    /// (see [`ContainerMove`]).
-    pub event_moved: Vec<ContainerMove>,
     pub calendar_created: Vec<String>,
     pub calendar_updated: Vec<String>,
     pub calendar_destroyed: Vec<String>,
@@ -494,9 +489,6 @@ pub struct Transition {
     /// `event_destroyed_parents`; lets folder-scoped
     /// `contacts/delta` filter tombstones.
     pub contact_destroyed_parents: Vec<String>,
-    /// Contacts this transition moved to another folder, each with the
-    /// folder it left. Same role as `event_moved`.
-    pub contact_moved: Vec<ContainerMove>,
     pub contact_folder_created: Vec<String>,
     pub contact_folder_updated: Vec<String>,
     pub contact_folder_destroyed: Vec<String>,
@@ -527,6 +519,10 @@ pub struct Transition {
     /// fields changed. Identities are fixed at load (never created or
     /// destroyed at runtime), so there is no created / destroyed list.
     pub identity_updated: Vec<String>,
+    /// Both ends of every record this transition touched (see
+    /// [`Presence`]). Filled by `record_transition`, never by a
+    /// producer. Every lifecycle delta walk reads this, not the id lists.
+    pub presence: Vec<Presence>,
 }
 
 /// One shared-folder ACL touch, as recorded in a [`MutationDiff`] /
@@ -543,19 +539,80 @@ pub struct AclRef {
     pub owner_account_id: String,
 }
 
-/// One record moved between two containers of its account (an event to
-/// another calendar, a contact to another folder) by an update. `from`
-/// is the container it left; where it went is its live parent. The move
-/// is still an update (the id rides `*_updated` too), so account-wide
-/// walks (JMAP `/changes`, People) see one update and nothing else; only
-/// a per-container walk reads this, to tombstone the record in the
-/// container it left. A move is deliberately not recorded as
-/// destroyed + created: RFC 8620 dominance would cancel that pair on
-/// every account-wide walk and lose the update.
+/// The record kinds whose lifetimes the change log tracks: each can be
+/// created and destroyed, and every delta walk over one of them
+/// classifies an id by [`Presence`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RecordKind {
+    Email,
+    Mailbox,
+    Calendar,
+    Event,
+    Contact,
+    ContactFolder,
+    Category,
+}
+
+/// Where a record sat at one end of a transition: its owning account and,
+/// for an event / contact, its calendar / contact folder (empty for every
+/// other kind).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContainerMove {
+pub struct Placement {
+    pub account_id: String,
+    pub container: String,
+}
+
+/// One touched record across one transition: where it was before (`None`
+/// = did not exist) and where it is after (`None` = gone). Derived by
+/// `record_transition` against [`Observed::records`] for every id the
+/// diff names, never supplied by a producer.
+///
+/// This is what makes the change log lifetime-aware. An id is NOT one
+/// record's lifetime: a change script may destroy `ev-1` and create a new
+/// `ev-1`, a CalDAV client may DELETE a resource and PUT the same href
+/// again, a step may create and destroy an id in either order. The
+/// producer lists (`*_created` / `*_updated` / `*_destroyed`) say only
+/// which ids were touched, not in what order across lists, so no fold
+/// over them can tell destroy-then-create (exists at both ends: an
+/// update) from create-then-destroy (exists at neither: nothing). The
+/// endpoints can, in one rule: a walk takes the window's first `before`
+/// and last `after` per id and reports present-at-both as updated,
+/// only-after as created, only-before as destroyed, neither as nothing.
+/// A per-container walk applies the same rule with "present" meaning
+/// "in this container", so a move out tombstones the record where it was
+/// and a move in creates it where it went.
+///
+/// Routed to the log of each end's account; in a log, an end whose
+/// account is another one reads as `None` (a record leaving the account
+/// is destroyed there).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Presence {
+    pub kind: RecordKind,
     pub id: String,
-    pub from: String,
+    pub before: Option<Placement>,
+    pub after: Option<Placement>,
+}
+
+impl Presence {
+    /// This presence as seen from `account_id`'s log.
+    fn relative_to(&self, account_id: &str) -> Self {
+        let keep = |p: &Option<Placement>| p.clone().filter(|p| p.account_id == account_id);
+        Self {
+            kind: self.kind,
+            id: self.id.clone(),
+            before: keep(&self.before),
+            after: keep(&self.after),
+        }
+    }
+
+    /// Whether either end sat in `container`.
+    pub fn touches_container(&self, kind: RecordKind, container: &str) -> bool {
+        self.kind == kind
+            && [&self.before, &self.after]
+                .into_iter()
+                .flatten()
+                .any(|p| p.container == container)
+    }
 }
 
 /// What [`Fixture::destroy_mailbox_cascade`] does with the messages in
@@ -621,6 +678,9 @@ pub struct Observed {
     pub emails: BTreeMap<String, EmailSeen>,
     /// Every live mailbox's JMAP counts as last served.
     pub counts: BTreeMap<String, MailboxCounts>,
+    /// Every live record of every [`RecordKind`] and where it sat: the
+    /// `before` side of each [`Presence`].
+    pub records: BTreeMap<(RecordKind, String), Placement>,
 }
 
 /// One email as of the last recorded transition.
@@ -683,9 +743,6 @@ pub struct MutationDiff {
     pub event_updated: Vec<String>,
     pub event_destroyed: Vec<String>,
     pub event_destroyed_parents: Vec<String>,
-    /// Cross-calendar moves (see [`ContainerMove`]). A producer that
-    /// pushes one also pushes the id to `event_updated`.
-    pub event_moved: Vec<ContainerMove>,
     pub calendar_created: Vec<String>,
     pub calendar_updated: Vec<String>,
     pub calendar_destroyed: Vec<String>,
@@ -694,8 +751,6 @@ pub struct MutationDiff {
     pub contact_updated: Vec<String>,
     pub contact_destroyed: Vec<String>,
     pub contact_destroyed_parents: Vec<String>,
-    /// Cross-folder moves, as `event_moved`.
-    pub contact_moved: Vec<ContainerMove>,
     pub contact_folder_created: Vec<String>,
     pub contact_folder_updated: Vec<String>,
     pub contact_folder_destroyed: Vec<String>,
@@ -726,6 +781,9 @@ pub struct MutationDiff {
     /// account's state and routes the transition; this field is not
     /// split per account and does not count toward `is_empty`.
     pub mailbox_uids_reset: Vec<String>,
+    /// Filled by `record_transition`; a producer leaves it empty. Not
+    /// counted by `is_empty`. See [`Transition::presence`].
+    pub presence: Vec<Presence>,
 }
 
 impl MutationDiff {
@@ -831,30 +889,14 @@ impl ChangeLog {
         best + 1
     }
 
-    /// Walk this account's log for the unfiltered delta between
-    /// `since` and the current state. See [`Fixture::delta_since`]
-    /// for the resolution rules (`since == state` -> empty, seed or
-    /// any retained `from_state` -> walk, otherwise -> `None`).
-    fn delta_since<'a, F>(&'a self, since: &str, project: F) -> Option<DeltaSet>
-    where
-        F: Fn(&'a Transition) -> (&'a Vec<String>, &'a Vec<String>, &'a Vec<String>),
-    {
-        let walked = self.window(since)?;
-        let mut created: Vec<String> = Vec::new();
-        let mut updated: Vec<String> = Vec::new();
-        let mut destroyed: Vec<String> = Vec::new();
-        for t in walked {
-            let (c, u, d) = project(t);
-            created.extend(c.iter().cloned());
-            updated.extend(u.iter().cloned());
-            destroyed.extend(d.iter().cloned());
-        }
-        apply_dominance_and_dedup(&mut created, &mut updated, &mut destroyed);
-        Some(DeltaSet {
-            created,
-            updated,
-            destroyed,
-        })
+    /// Walk this account's log for the unfiltered delta of one record
+    /// kind between `since` and the current state, by [`Presence`]: an
+    /// id present at both ends of the window is updated, at the end only
+    /// created, at the start only destroyed, at neither omitted. `None`
+    /// when the log cannot answer for `since` (see `window`).
+    fn delta_since(&self, since: &str, kind: RecordKind) -> Option<DeltaSet> {
+        let ends = presence_ends(self.window(since)?, kind);
+        Some(classify(ends, |p| p.is_some()))
     }
 
     /// The retained transitions after `since`, oldest first, or `None`
@@ -883,74 +925,65 @@ impl ChangeLog {
 
     /// Delta of ONE container (a calendar or a contact folder): the
     /// changes a client holding the container's contents at `since`
-    /// needs to reach its contents now.
-    ///
-    /// - Destroyed: ids destroyed while in the container (`parents` is
-    ///   parallel to the destroyed list), plus ids that were in it at
-    ///   `since` and are not in it now. The second set comes from the
-    ///   `moves` sidecar: a record's parent at `since` is the `from` of
-    ///   its FIRST move in the window (later moves only say where it
-    ///   went next, so an A -> B -> C walk tombstones it in A, never in
-    ///   B, which was empty at both ends), and it has left when
-    ///   `live_parent` now names another container or none. A record
-    ///   created in the window is in `created` too, so dominance cancels
-    ///   the pair.
-    /// - Created / updated: after dominance, only ids whose live parent
-    ///   is the container, since the account's log mixes every
-    ///   container it owns.
-    fn container_delta_since<'a, F, G, M, L>(
-        &'a self,
+    /// needs to reach its contents now. The [`Presence`] rule of
+    /// [`Self::delta_since`] with "present" meaning "in `container`": a
+    /// record that moved out is destroyed here, one that moved in is
+    /// created here, and one that left and came back (or was destroyed
+    /// and re-created here under the same id) is updated. Ends come only
+    /// from the window's first `before` and last `after`, so an
+    /// A -> B -> C walk tombstones in A and reports nothing in B.
+    fn container_delta_since(
+        &self,
         since: &str,
-        project: F,
-        parents: G,
-        moves: M,
+        kind: RecordKind,
         container: &str,
-        live_parent: L,
-    ) -> Option<DeltaSet>
-    where
-        F: Fn(&'a Transition) -> (&'a Vec<String>, &'a Vec<String>, &'a Vec<String>),
-        G: Fn(&'a Transition) -> &'a Vec<String>,
-        M: Fn(&'a Transition) -> &'a Vec<ContainerMove>,
-        L: Fn(&str) -> Option<&'a str>,
-    {
-        let walked = self.window(since)?;
-        let mut created: Vec<String> = Vec::new();
-        let mut updated: Vec<String> = Vec::new();
-        let mut destroyed: Vec<String> = Vec::new();
-        let mut start_parent: HashMap<&'a str, &'a str> = HashMap::new();
-        let mut moved_order: Vec<&'a str> = Vec::new();
-        for t in walked {
-            let (c, u, d) = project(t);
-            created.extend(c.iter().cloned());
-            updated.extend(u.iter().cloned());
-            let p = parents(t);
-            debug_assert_eq!(p.len(), d.len(), "destroyed parents must be parallel");
-            for (id, parent) in d.iter().zip(p.iter()) {
-                if parent == container {
-                    destroyed.push(id.clone());
-                }
-            }
-            for m in moves(t) {
-                if !start_parent.contains_key(m.id.as_str()) {
-                    start_parent.insert(m.id.as_str(), m.from.as_str());
-                    moved_order.push(m.id.as_str());
-                }
-            }
-        }
-        for id in moved_order {
-            if start_parent[id] == container && live_parent(id) != Some(container) {
-                destroyed.push(id.to_string());
-            }
-        }
-        apply_dominance_and_dedup(&mut created, &mut updated, &mut destroyed);
-        created.retain(|id| live_parent(id) == Some(container));
-        updated.retain(|id| live_parent(id) == Some(container));
-        Some(DeltaSet {
-            created,
-            updated,
-            destroyed,
-        })
+    ) -> Option<DeltaSet> {
+        let ends = presence_ends(self.window(since)?, kind);
+        Some(classify(ends, |p| {
+            p.is_some_and(|p| p.container == container)
+        }))
     }
+}
+
+/// One id's window ends: its first `before` and last `after`.
+type Ends<'a> = (&'a str, Option<&'a Placement>, Option<&'a Placement>);
+
+/// First `before` and last `after` per id of `kind` across `walked`, in
+/// first-touch order.
+fn presence_ends<'a, I>(walked: I, kind: RecordKind) -> Vec<Ends<'a>>
+where
+    I: Iterator<Item = &'a Transition>,
+{
+    let mut ends: Vec<Ends<'a>> = Vec::new();
+    let mut index: HashMap<&'a str, usize> = HashMap::new();
+    for p in walked.flat_map(|t| &t.presence).filter(|p| p.kind == kind) {
+        match index.get(p.id.as_str()) {
+            Some(&i) => ends[i].2 = p.after.as_ref(),
+            None => {
+                index.insert(p.id.as_str(), ends.len());
+                ends.push((p.id.as_str(), p.before.as_ref(), p.after.as_ref()));
+            }
+        }
+    }
+    ends
+}
+
+/// Classify per-id window ends: `present` decides what counts as being
+/// there.
+fn classify<F>(ends: Vec<Ends<'_>>, present: F) -> DeltaSet
+where
+    F: Fn(Option<&Placement>) -> bool,
+{
+    let mut out = DeltaSet::default();
+    for (id, before, after) in ends {
+        match (present(before), present(after)) {
+            (true, true) => out.updated.push(id.to_string()),
+            (false, true) => out.created.push(id.to_string()),
+            (true, false) => out.destroyed.push(id.to_string()),
+            (false, false) => {}
+        }
+    }
+    out
 }
 
 impl Fixture {
@@ -1537,12 +1570,12 @@ impl Fixture {
     }
 }
 
-/// Fold the per-transition diffs over the half-open range
-/// `(from, to]` (i.e. every transition whose `from_state == from` or
-/// later, up to `to`). Applies RFC 8620 §5.2 dominance: an id that
-/// was both created and destroyed in the window is omitted entirely
-/// (the caller never knew it existed); created+updated collapses to
-/// created; destroyed+updated collapses to destroyed.
+/// What changed for one record kind over the half-open range
+/// `(from, to]`, classified per id by its [`Presence`] at the window's
+/// two ends (the RFC 8620 section 5.2 net result): an id that did not
+/// exist at either end is omitted (the caller never knew it existed),
+/// one that existed at both is updated even if it was destroyed and
+/// re-created under the same id in between.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeltaSet {
     pub created: Vec<String>,
@@ -1551,15 +1584,21 @@ pub struct DeltaSet {
 }
 
 impl Fixture {
-    /// Mint a fresh synthesized event id of the form
-    /// `mock-event-N`. The counter advances monotonically across
-    /// the fixture lifetime; never reuses an id even after the
-    /// underlying event is destroyed. Reset only via
-    /// `/test/fixture/reset` (which restores the post-load
+    /// Mint a never-before-issued event id (`mock-event-<n>`). Same rule
+    /// as [`Self::mint_mailbox_id`]: the counter only grows,
+    /// `record_transition` teaches it every `mock-event-N` any path
+    /// created (a change script or a CalDAV PUT may author one), and the
+    /// live-id probe covers an authored id it has not seen yet. Reset
+    /// only via `/test/fixture/reset` (which restores the post-load
     /// baseline).
     pub fn mint_event_id(&mut self) -> String {
-        self.synthetic_event_seq += 1;
-        format!("mock-event-{}", self.synthetic_event_seq)
+        loop {
+            self.synthetic_event_seq += 1;
+            let candidate = format!("mock-event-{}", self.synthetic_event_seq);
+            if !self.events.iter().any(|e| e.id == candidate) {
+                return candidate;
+            }
+        }
     }
 
     /// Mint a never-before-issued email id (`mock-email-<n>`). Same rule
@@ -1595,19 +1634,29 @@ impl Fixture {
             })
     }
 
-    /// Category-side analogue. Drives
+    /// Category-side analogue of [`Self::mint_event_id`]. Drives
     /// `POST /v1.0/me/outlook/masterCategories` when the client
     /// posts a body without an `id` field.
     pub fn mint_category_id(&mut self) -> String {
-        self.synthetic_category_seq += 1;
-        format!("mock-category-{}", self.synthetic_category_seq)
+        loop {
+            self.synthetic_category_seq += 1;
+            let candidate = format!("mock-category-{}", self.synthetic_category_seq);
+            if !self.categories.iter().any(|c| c.id == candidate) {
+                return candidate;
+            }
+        }
     }
 
-    /// Contact-side analogue. Drives JMAP `ContactCard/set` create
-    /// when the client body omits an id.
+    /// Contact-side analogue of [`Self::mint_event_id`]. Drives every
+    /// server-side contact create that names no id.
     pub fn mint_contact_id(&mut self) -> String {
-        self.synthetic_contact_seq += 1;
-        format!("mock-contact-{}", self.synthetic_contact_seq)
+        loop {
+            self.synthetic_contact_seq += 1;
+            let candidate = format!("mock-contact-{}", self.synthetic_contact_seq);
+            if !self.contacts.iter().any(|c| c.id == candidate) {
+                return candidate;
+            }
+        }
     }
 
     /// Destroy mailbox `mailbox_id` together with everything that refers
@@ -1758,16 +1807,31 @@ impl Fixture {
         let created_email_max =
             max_mock_seq(diff.email_created.iter().map(String::as_str), "mock-email-");
         self.synthetic_email_seq = self.synthetic_email_seq.max(created_email_max);
+        let created_event_max =
+            max_mock_seq(diff.event_created.iter().map(String::as_str), "mock-event-");
+        self.synthetic_event_seq = self.synthetic_event_seq.max(created_event_max);
+        let created_contact_max = max_mock_seq(
+            diff.contact_created.iter().map(String::as_str),
+            "mock-contact-",
+        );
+        self.synthetic_contact_seq = self.synthetic_contact_seq.max(created_contact_max);
+        let created_category_max = max_mock_seq(
+            diff.category_created.iter().map(String::as_str),
+            "mock-category-",
+        );
+        self.synthetic_category_seq = self.synthetic_category_seq.max(created_category_max);
         let mut diff = diff;
         debug_assert!(
             diff.email_jmap.is_empty()
                 && diff.email_label_changes.is_empty()
-                && diff.mailbox_counts_moved.is_empty(),
+                && diff.mailbox_counts_moved.is_empty()
+                && diff.presence.is_empty(),
             "derived diff fields are filled by record_transition, not by a producer"
         );
         let (email_jmap, label_changes) = self.observe_emails(&diff);
         diff.email_jmap = email_jmap;
         diff.email_label_changes = label_changes;
+        diff.presence = self.observe_presence(&diff);
         // Partition the diff per owning account (lookups run against
         // the just-mutated fixture, so created/updated resources are
         // live; destroyed ids resolve through the parallel
@@ -1784,9 +1848,38 @@ impl Fixture {
                 sub.mailbox_counts_moved = self.observe_counts(account_id, sub);
                 diff.mailbox_counts_moved
                     .extend(sub.mailbox_counts_moved.iter().cloned());
+                // A count move is an update of a mailbox that lived across
+                // the transition; give it a presence so the lifecycle walk
+                // sees it, unless a producer already touched the mailbox.
+                for id in &sub.mailbox_counts_moved {
+                    let has = sub
+                        .presence
+                        .iter()
+                        .any(|p| p.kind == RecordKind::Mailbox && &p.id == id);
+                    if has {
+                        continue;
+                    }
+                    let place = Some(Placement {
+                        account_id: account_id.clone(),
+                        container: String::new(),
+                    });
+                    let p = Presence {
+                        kind: RecordKind::Mailbox,
+                        id: id.clone(),
+                        before: place.clone(),
+                        after: place,
+                    };
+                    diff.presence.push(p.clone());
+                    sub.presence.push(p);
+                }
             }
+            // A destroyed mailbox leaves the ledger, unless the same id was
+            // created again in this diff: then the counts just observed
+            // are the new mailbox's baseline.
             for id in &diff.mailbox_destroyed {
-                self.observed.counts.remove(id);
+                if !self.mailboxes.iter().any(|m| &m.id == id) {
+                    self.observed.counts.remove(id);
+                }
             }
         }
         let agg_diff = diff;
@@ -1845,6 +1938,31 @@ impl Fixture {
             }
             let now = live.get(id.as_str()).copied();
             let before = self.observed.emails.get(id.as_str());
+            // An id destroyed and created again (reissued) in this diff
+            // may land in another account or thread. Its two ends then
+            // belong to different change logs / threads, so it reports
+            // as the old message leaving and a new one arriving, with no
+            // label delta between two different messages.
+            if let (Some(e), Some(seen)) = (now, before)
+                && (e.account_id != seen.account_id || e.thread_id != seen.thread_id)
+            {
+                visibility.push(JmapVisibility {
+                    id: id.clone(),
+                    account_id: seen.account_id.clone(),
+                    thread_id: seen.thread_id.clone(),
+                    before: seen.visible,
+                    after: false,
+                });
+                visibility.push(JmapVisibility {
+                    id: id.clone(),
+                    account_id: e.account_id.clone(),
+                    thread_id: e.thread_id.clone(),
+                    before: false,
+                    after: e.jmap_visible(),
+                });
+                ledger.push((id.clone(), Some(EmailSeen::of(e, &roles))));
+                continue;
+            }
             let (account_id, thread_id) = match (now, before) {
                 (Some(e), _) => (e.account_id.clone(), e.thread_id.clone()),
                 (None, Some(seen)) => (seen.account_id.clone(), seen.thread_id.clone()),
@@ -1901,6 +2019,180 @@ impl Fixture {
         (visibility, labels)
     }
 
+    /// Where the live record `(kind, id)` sits, or `None` when there is
+    /// none.
+    fn placement_of(&self, kind: RecordKind, id: &str) -> Option<Placement> {
+        let at = |account_id: &str, container: &str| Placement {
+            account_id: account_id.to_string(),
+            container: container.to_string(),
+        };
+        match kind {
+            RecordKind::Email => self
+                .emails
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| at(&e.account_id, "")),
+            RecordKind::Mailbox => self
+                .mailboxes
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| at(&m.account_id, "")),
+            RecordKind::Calendar => self
+                .calendars
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| at(&c.account_id, "")),
+            RecordKind::Event => self
+                .events
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| at(&e.account_id, &e.calendar_id)),
+            RecordKind::Contact => self
+                .contacts
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| at(&c.account_id, &c.folder_id)),
+            RecordKind::ContactFolder => self
+                .contact_folders
+                .iter()
+                .find(|f| f.id == id)
+                .map(|f| at(&f.account_id, "")),
+            RecordKind::Category => self
+                .categories
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| at(&c.account_id, "")),
+        }
+    }
+
+    /// Every live record of every kind, for seeding [`Observed::records`].
+    fn all_placements(&self) -> BTreeMap<(RecordKind, String), Placement> {
+        let mut out = BTreeMap::new();
+        let mut put = |kind, id: &str, account_id: &str, container: &str| {
+            out.insert(
+                (kind, id.to_string()),
+                Placement {
+                    account_id: account_id.to_string(),
+                    container: container.to_string(),
+                },
+            );
+        };
+        for e in &self.emails {
+            put(RecordKind::Email, &e.id, &e.account_id, "");
+        }
+        for m in &self.mailboxes {
+            put(RecordKind::Mailbox, &m.id, &m.account_id, "");
+        }
+        for c in &self.calendars {
+            put(RecordKind::Calendar, &c.id, &c.account_id, "");
+        }
+        for e in &self.events {
+            put(RecordKind::Event, &e.id, &e.account_id, &e.calendar_id);
+        }
+        for c in &self.contacts {
+            put(RecordKind::Contact, &c.id, &c.account_id, &c.folder_id);
+        }
+        for f in &self.contact_folders {
+            put(RecordKind::ContactFolder, &f.id, &f.account_id, "");
+        }
+        for c in &self.categories {
+            put(RecordKind::Category, &c.id, &c.account_id, "");
+        }
+        out
+    }
+
+    /// Derive one [`Presence`] per record the diff names (created,
+    /// updated or destroyed, in any combination and order), from
+    /// [`Observed::records`] (before) and the live fixture (after), then
+    /// move the ledger forward for those records.
+    fn observe_presence(&mut self, diff: &MutationDiff) -> Vec<Presence> {
+        let kinds: [(RecordKind, [&Vec<String>; 3]); 7] = [
+            (
+                RecordKind::Email,
+                [
+                    &diff.email_created,
+                    &diff.email_updated,
+                    &diff.email_destroyed,
+                ],
+            ),
+            (
+                RecordKind::Mailbox,
+                [
+                    &diff.mailbox_created,
+                    &diff.mailbox_updated,
+                    &diff.mailbox_destroyed,
+                ],
+            ),
+            (
+                RecordKind::Calendar,
+                [
+                    &diff.calendar_created,
+                    &diff.calendar_updated,
+                    &diff.calendar_destroyed,
+                ],
+            ),
+            (
+                RecordKind::Event,
+                [
+                    &diff.event_created,
+                    &diff.event_updated,
+                    &diff.event_destroyed,
+                ],
+            ),
+            (
+                RecordKind::Contact,
+                [
+                    &diff.contact_created,
+                    &diff.contact_updated,
+                    &diff.contact_destroyed,
+                ],
+            ),
+            (
+                RecordKind::ContactFolder,
+                [
+                    &diff.contact_folder_created,
+                    &diff.contact_folder_updated,
+                    &diff.contact_folder_destroyed,
+                ],
+            ),
+            (
+                RecordKind::Category,
+                [
+                    &diff.category_created,
+                    &diff.category_updated,
+                    &diff.category_destroyed,
+                ],
+            ),
+        ];
+        let mut out = Vec::new();
+        for (kind, lists) in kinds {
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for id in lists.into_iter().flatten() {
+                if !seen.insert(id.as_str()) {
+                    continue;
+                }
+                let key = (kind, id.clone());
+                let before = self.observed.records.get(&key).cloned();
+                let after = self.placement_of(kind, id);
+                match &after {
+                    Some(p) => {
+                        self.observed.records.insert(key, p.clone());
+                    }
+                    None => {
+                        self.observed.records.remove(&key);
+                    }
+                }
+                out.push(Presence {
+                    kind,
+                    id: id.clone(),
+                    before,
+                    after,
+                });
+            }
+        }
+        out
+    }
+
     /// Recompute `account_id`'s mailbox counts, move
     /// [`Observed::counts`] to them, and return the mailboxes whose
     /// counts moved, in fixture order. A mailbox `sub` created has no
@@ -1941,6 +2233,7 @@ impl Fixture {
             .iter()
             .flat_map(|a| self.jmap_mailbox_counts(a))
             .collect();
+        self.observed.records = self.all_placements();
     }
 
     /// The thread a message the SERVER is creating joins, from its reply
@@ -2091,21 +2384,34 @@ impl Fixture {
         let Some(log) = self.account_logs.get(account_id) else {
             return self.seed_only_delta(since).map(|d| (d.clone(), d));
         };
+        // Window ends per email id (for Email/changes) and per
+        // (email id, thread) (for Thread/changes): a reissued id can
+        // leave one thread and join another, each with its own ends.
+        let mut email_ends: Vec<(&str, bool, bool)> = Vec::new();
+        let mut email_index: HashMap<&str, usize> = HashMap::new();
         let mut ends: Vec<(&str, &str, bool, bool)> = Vec::new();
-        let mut index: HashMap<&str, usize> = HashMap::new();
+        let mut index: HashMap<(&str, &str), usize> = HashMap::new();
         for t in log.window(since)? {
             for v in &t.email_jmap {
-                match index.get(v.id.as_str()) {
+                match email_index.get(v.id.as_str()) {
+                    Some(&i) => email_ends[i].2 = v.after,
+                    None => {
+                        email_index.insert(v.id.as_str(), email_ends.len());
+                        email_ends.push((v.id.as_str(), v.before, v.after));
+                    }
+                }
+                let key = (v.id.as_str(), v.thread_id.as_str());
+                match index.get(&key) {
                     Some(&i) => ends[i].3 = v.after,
                     None => {
-                        index.insert(v.id.as_str(), ends.len());
+                        index.insert(key, ends.len());
                         ends.push((v.id.as_str(), v.thread_id.as_str(), v.before, v.after));
                     }
                 }
             }
         }
         let mut emails = DeltaSet::default();
-        for (id, _, before, after) in &ends {
+        for (id, before, after) in &email_ends {
             match (before, after) {
                 (false, true) => emails.created.push((*id).to_string()),
                 (true, false) => emails.destroyed.push((*id).to_string()),
@@ -2127,7 +2433,7 @@ impl Fixture {
             let touched = ends.iter().filter(|e| e.1 == thread);
             let untouched_visible = self
                 .jmap_emails_for(account_id)
-                .any(|e| e.thread_id == thread && !index.contains_key(e.id.as_str()));
+                .any(|e| e.thread_id == thread && !email_index.contains_key(e.id.as_str()));
             let was = untouched_visible || touched.clone().any(|e| e.2);
             let is = untouched_visible || touched.clone().any(|e| e.3);
             // A Thread is only its `emailIds`, so it is updated when its
@@ -2241,50 +2547,53 @@ impl Fixture {
                 .or_else(|| mailbox_gone.get(id).cloned())
                 .unwrap_or_else(|| primary.clone())
         };
-        let resolve_calendar = |id: &str| {
-            calendar_acct
-                .get(id)
-                .copied()
-                .unwrap_or(primary.as_str())
-                .to_string()
+        let gone = |ids: &[String], accts: &[String]| -> HashMap<String, String> {
+            ids.iter().cloned().zip(accts.iter().cloned()).collect()
         };
-        // Calendar id -> account (used both for live calendars and as
-        // the destroyed-event parent resolver).
+        let calendar_gone = gone(&diff.calendar_destroyed, &diff.calendar_destroyed_accounts);
+        let folder_gone = gone(
+            &diff.contact_folder_destroyed,
+            &diff.contact_folder_destroyed_accounts,
+        );
+        let category_gone = gone(&diff.category_destroyed, &diff.category_destroyed_accounts);
+        let event_parent_gone = gone(&diff.event_destroyed, &diff.event_destroyed_parents);
+        let contact_parent_gone = gone(&diff.contact_destroyed, &diff.contact_destroyed_parents);
+        // Calendar id -> account, live or destroyed in this diff (used
+        // both for calendars and as the event parent resolver).
         let cal_to_acct = |cal: &str| {
             calendar_acct
                 .get(cal)
-                .copied()
-                .unwrap_or(primary.as_str())
-                .to_string()
+                .map(|a| (*a).to_string())
+                .or_else(|| calendar_gone.get(cal).cloned())
+                .unwrap_or_else(|| primary.clone())
         };
+        let resolve_calendar = |id: &str| cal_to_acct(id);
         let resolve_event = |id: &str| match event_cal.get(id) {
             Some(cal) => cal_to_acct(cal),
-            None => primary.clone(),
+            None => event_parent_gone
+                .get(id)
+                .map_or_else(|| primary.clone(), |cal| cal_to_acct(cal)),
         };
         let folder_to_acct = |folder: &str| {
             folder_acct
                 .get(folder)
-                .copied()
-                .unwrap_or(primary.as_str())
-                .to_string()
+                .map(|a| (*a).to_string())
+                .or_else(|| folder_gone.get(folder).cloned())
+                .unwrap_or_else(|| primary.clone())
         };
         let resolve_contact = |id: &str| match contact_folder_of.get(id) {
             Some(folder) => folder_to_acct(folder),
-            None => primary.clone(),
-        };
-        let resolve_folder = |id: &str| {
-            folder_acct
+            None => contact_parent_gone
                 .get(id)
-                .copied()
-                .unwrap_or(primary.as_str())
-                .to_string()
+                .map_or_else(|| primary.clone(), |f| folder_to_acct(f)),
         };
+        let resolve_folder = |id: &str| folder_to_acct(id);
         let resolve_category = |id: &str| {
             category_acct
                 .get(id)
-                .copied()
-                .unwrap_or(primary.as_str())
-                .to_string()
+                .map(|a| (*a).to_string())
+                .or_else(|| category_gone.get(id).cloned())
+                .unwrap_or_else(|| primary.clone())
         };
 
         let mut out: BTreeMap<String, MutationDiff> = BTreeMap::new();
@@ -2351,10 +2660,6 @@ impl Fixture {
             sub.event_destroyed.push(id);
             sub.event_destroyed_parents.push(parent);
         }
-        for m in diff.event_moved {
-            let a = resolve_event(&m.id);
-            out.entry(a).or_default().event_moved.push(m);
-        }
         for id in diff.calendar_created {
             let a = resolve_calendar(&id);
             out.entry(a).or_default().calendar_created.push(id);
@@ -2389,10 +2694,6 @@ impl Fixture {
             let sub = out.entry(a).or_default();
             sub.contact_destroyed.push(id);
             sub.contact_destroyed_parents.push(parent);
-        }
-        for m in diff.contact_moved {
-            let a = resolve_contact(&m.id);
-            out.entry(a).or_default().contact_moved.push(m);
         }
         for id in diff.contact_folder_created {
             let a = resolve_folder(&id);
@@ -2453,6 +2754,24 @@ impl Fixture {
                 .map_or_else(|| primary.clone(), |s| s.account_id.clone());
             out.entry(a).or_default().identity_updated.push(id);
         }
+        // Each end goes to its own account's log, seen from there: a
+        // record that changed account is destroyed in the one it left and
+        // created in the one it joined. A presence with neither end (made
+        // and unmade inside this diff) is nothing to any walk.
+        for p in diff.presence {
+            let mut accts: Vec<&str> = [&p.before, &p.after]
+                .into_iter()
+                .flatten()
+                .map(|e| e.account_id.as_str())
+                .collect();
+            accts.dedup();
+            for a in accts {
+                out.entry(a.to_string())
+                    .or_default()
+                    .presence
+                    .push(p.relative_to(a));
+            }
+        }
 
         out
     }
@@ -2461,12 +2780,25 @@ impl Fixture {
     /// "account never mutated" case (no log entry) into a seed-only
     /// resolution: `since == seed` is the empty delta, anything else
     /// is `cannotCalculateChanges`.
-    fn walk_account<'a, F>(&'a self, since: &str, account_id: &str, project: F) -> Option<DeltaSet>
-    where
-        F: Fn(&'a Transition) -> (&'a Vec<String>, &'a Vec<String>, &'a Vec<String>),
-    {
+    fn walk_account(&self, since: &str, account_id: &str, kind: RecordKind) -> Option<DeltaSet> {
         match self.account_logs.get(account_id) {
-            Some(log) => log.delta_since(since, project),
+            Some(log) => log.delta_since(since, kind),
+            None => self.seed_only_delta(since),
+        }
+    }
+
+    /// One container's delta (see `ChangeLog::container_delta_since`),
+    /// walking the log of `account_id`, the container's owner; `None`
+    /// owner means an unknown container, which has seed-only resolution.
+    fn walk_container(
+        &self,
+        since: &str,
+        account_id: Option<&str>,
+        kind: RecordKind,
+        container: &str,
+    ) -> Option<DeltaSet> {
+        match account_id.and_then(|a| self.account_logs.get(a)) {
+            Some(log) => log.container_delta_since(since, kind, container),
             None => self.seed_only_delta(since),
         }
     }
@@ -2491,9 +2823,7 @@ impl Fixture {
     /// `since` older than the seed (or evicted from the account's
     /// bounded ring) returns `None` -> `cannotCalculateChanges`.
     pub fn email_delta_since_account(&self, since: &str, account_id: &str) -> Option<DeltaSet> {
-        self.walk_account(since, account_id, |t| {
-            (&t.email_created, &t.email_updated, &t.email_destroyed)
-        })
+        self.walk_account(since, account_id, RecordKind::Email)
     }
 
     /// Per-account mailbox delta, as JMAP `Mailbox/changes` reports it:
@@ -2513,28 +2843,23 @@ impl Fixture {
         let Some(log) = self.account_logs.get(account_id) else {
             return self.seed_only_delta(since).map(|d| (d, false));
         };
-        let mut created: Vec<String> = Vec::new();
-        let mut updated: Vec<String> = Vec::new();
-        let mut destroyed: Vec<String> = Vec::new();
+        let delta = log.delta_since(since, RecordKind::Mailbox)?;
+        // A producer-touched mailbox (in any list: a destroyed and
+        // re-created one is an update whose every property may differ)
+        // is a full update; only a mailbox no producer touched in the
+        // window moved by its counts alone.
         let mut produced: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for t in log.window(since)? {
-            created.extend(t.mailbox_created.iter().cloned());
-            updated.extend(t.mailbox_updated.iter().cloned());
-            updated.extend(t.mailbox_counts_moved.iter().cloned());
-            destroyed.extend(t.mailbox_destroyed.iter().cloned());
-            produced.extend(t.mailbox_updated.iter().map(String::as_str));
+            for list in [&t.mailbox_created, &t.mailbox_updated, &t.mailbox_destroyed] {
+                produced.extend(list.iter().map(String::as_str));
+            }
         }
-        apply_dominance_and_dedup(&mut created, &mut updated, &mut destroyed);
-        let counts_only =
-            !updated.is_empty() && updated.iter().all(|id| !produced.contains(id.as_str()));
-        Some((
-            DeltaSet {
-                created,
-                updated,
-                destroyed,
-            },
-            counts_only,
-        ))
+        let counts_only = !delta.updated.is_empty()
+            && delta
+                .updated
+                .iter()
+                .all(|id| !produced.contains(id.as_str()));
+        Some((delta, counts_only))
     }
 
     /// Per-calendar event delta. Drives the Microsoft Graph
@@ -2546,58 +2871,45 @@ impl Fixture {
     /// re-bootstrap.
     ///
     /// All three sets are scoped to the named calendar, including an
-    /// event that moved out of it (a tombstone here, an update in the
+    /// event that moved out of it (a tombstone here, a create in the
     /// calendar it went to); see `ChangeLog::container_delta_since`.
     pub fn event_delta_since(&self, since: &str, calendar_id: &str) -> Option<DeltaSet> {
-        // Resolve the calendar's owning account so we walk the right
-        // per-account log. An unknown calendar has no transitions of
-        // its own; seed-only resolution applies.
-        let Some(account_id) = self
+        // The calendar's owning account holds the log. An unknown
+        // calendar has no transitions of its own; seed-only resolution
+        // applies.
+        let account_id = self
             .calendars
             .iter()
             .find(|c| c.id == calendar_id)
-            .map(|c| c.account_id.as_str())
-        else {
-            return self.seed_only_delta(since);
-        };
-        let Some(log) = self.account_logs.get(account_id) else {
-            return self.seed_only_delta(since);
-        };
-        let live: HashMap<&str, &str> = self
-            .events
-            .iter()
-            .map(|e| (e.id.as_str(), e.calendar_id.as_str()))
-            .collect();
-        log.container_delta_since(
-            since,
-            |t| (&t.event_created, &t.event_updated, &t.event_destroyed),
-            |t| &t.event_destroyed_parents,
-            |t| &t.event_moved,
-            calendar_id,
-            |id| live.get(id).copied(),
-        )
+            .map(|c| c.account_id.as_str());
+        self.walk_container(since, account_id, RecordKind::Event, calendar_id)
     }
 
     /// Per-account sending-identity delta. Drives JMAP
-    /// `Identity/changes`. Identities are fixed at load, so `created`
-    /// and `destroyed` are always empty.
+    /// `Identity/changes`. Identities are fixed at load (never created
+    /// or destroyed), so every touched identity is an update.
     pub fn identity_delta_since_account(&self, since: &str, account_id: &str) -> Option<DeltaSet> {
-        static NONE: Vec<String> = Vec::new();
-        self.walk_account(since, account_id, |t| (&NONE, &t.identity_updated, &NONE))
+        let Some(log) = self.account_logs.get(account_id) else {
+            return self.seed_only_delta(since);
+        };
+        let mut updated: Vec<String> = Vec::new();
+        for t in log.window(since)? {
+            for id in &t.identity_updated {
+                if !updated.contains(id) {
+                    updated.push(id.clone());
+                }
+            }
+        }
+        Some(DeltaSet {
+            updated,
+            ..DeltaSet::default()
+        })
     }
 
     /// Per-account calendar delta. Drives the JMAP `Calendar/changes`
     /// walker (and the CalDAV MKCALENDAR / DELETE writes that feed it).
-    /// Walks the account's own log, so every calendar id in it already
-    /// belongs to the account.
     pub fn calendar_delta_since_account(&self, since: &str, account_id: &str) -> Option<DeltaSet> {
-        self.walk_account(since, account_id, |t| {
-            (
-                &t.calendar_created,
-                &t.calendar_updated,
-                &t.calendar_destroyed,
-            )
-        })
+        self.walk_account(since, account_id, RecordKind::Calendar)
     }
 
     /// Cross-calendar event delta for one account. Returns every event
@@ -2607,9 +2919,7 @@ impl Fixture {
     /// `calendarIds` map on each event in the follow-up
     /// `CalendarEvent/get` is the per-resource scope).
     pub fn event_delta_since_any(&self, since: &str, account_id: &str) -> Option<DeltaSet> {
-        self.walk_account(since, account_id, |t| {
-            (&t.event_created, &t.event_updated, &t.event_destroyed)
-        })
+        self.walk_account(since, account_id, RecordKind::Event)
     }
 
     /// Contact-side analogue. Drives the Graph
@@ -2620,30 +2930,12 @@ impl Fixture {
     /// bounded ring) return `None`; the Graph layer falls back to a full
     /// dump.
     pub fn contact_delta_since(&self, since: &str, folder_id: &str) -> Option<DeltaSet> {
-        let Some(account_id) = self
+        let account_id = self
             .contact_folders
             .iter()
             .find(|f| f.id == folder_id)
-            .map(|f| f.account_id.as_str())
-        else {
-            return self.seed_only_delta(since);
-        };
-        let Some(log) = self.account_logs.get(account_id) else {
-            return self.seed_only_delta(since);
-        };
-        let live: HashMap<&str, &str> = self
-            .contacts
-            .iter()
-            .map(|c| (c.id.as_str(), c.folder_id.as_str()))
-            .collect();
-        log.container_delta_since(
-            since,
-            |t| (&t.contact_created, &t.contact_updated, &t.contact_destroyed),
-            |t| &t.contact_destroyed_parents,
-            |t| &t.contact_moved,
-            folder_id,
-            |id| live.get(id).copied(),
-        )
+            .map(|f| f.account_id.as_str());
+        self.walk_container(since, account_id, RecordKind::Contact, folder_id)
     }
 
     /// Cross-folder contact delta for one account. Returns every
@@ -2651,9 +2943,7 @@ impl Fixture {
     /// People API listener, which has no folder concept (Google
     /// flattens every account contact into one connections list).
     pub fn contact_delta_since_any(&self, since: &str, account_id: &str) -> Option<DeltaSet> {
-        self.walk_account(since, account_id, |t| {
-            (&t.contact_created, &t.contact_updated, &t.contact_destroyed)
-        })
+        self.walk_account(since, account_id, RecordKind::Contact)
     }
 
     /// Compute the full Gmail label set for an email: mailbox roles map
@@ -2909,7 +3199,6 @@ fn transition_from_diff(from_state: String, to_state: String, diff: MutationDiff
         event_updated: diff.event_updated,
         event_destroyed: diff.event_destroyed,
         event_destroyed_parents: diff.event_destroyed_parents,
-        event_moved: diff.event_moved,
         calendar_created: diff.calendar_created,
         calendar_updated: diff.calendar_updated,
         calendar_destroyed: diff.calendar_destroyed,
@@ -2918,7 +3207,6 @@ fn transition_from_diff(from_state: String, to_state: String, diff: MutationDiff
         contact_updated: diff.contact_updated,
         contact_destroyed: diff.contact_destroyed,
         contact_destroyed_parents: diff.contact_destroyed_parents,
-        contact_moved: diff.contact_moved,
         contact_folder_created: diff.contact_folder_created,
         contact_folder_updated: diff.contact_folder_updated,
         contact_folder_destroyed: diff.contact_folder_destroyed,
@@ -2930,6 +3218,7 @@ fn transition_from_diff(from_state: String, to_state: String, diff: MutationDiff
         acl_granted: diff.acl_granted,
         acl_revoked: diff.acl_revoked,
         identity_updated: diff.identity_updated,
+        presence: diff.presence,
     };
     debug_assert_eq!(
         trans.event_destroyed.len(),
@@ -2967,66 +3256,6 @@ fn transition_from_diff(from_state: String, to_state: String, diff: MutationDiff
         "category_destroyed_accounts must be parallel to category_destroyed"
     );
     trans
-}
-
-/// Apply RFC 8620 §5.2 dominance to a freshly-extended delta and
-/// dedup each list while preserving first-seen order (stable for
-/// byte-determinism). Shared by both delta walkers in `Fixture`.
-///
-/// Dominance rules (order matters):
-/// 1. `created ∩ destroyed` cancels (both removed).
-/// 2. `updated` is dropped where the id also appears in the
-///    surviving created or destroyed list.
-///
-/// Pre-fix the cancel filter scanned `destroyed` linearly per
-/// `created` id (`destroyed.contains(id)` over a `Vec`), going
-/// O(c·d) on a stale-client delta walk. Now the membership probes
-/// hash on `&str`.
-fn apply_dominance_and_dedup(
-    created: &mut Vec<String>,
-    updated: &mut Vec<String>,
-    destroyed: &mut Vec<String>,
-) {
-    use std::collections::HashSet;
-    // Cancel set: only need `&str` membership against destroyed,
-    // and the filtered ids land back in an owned `HashSet<String>`
-    // for the subsequent retain calls (which can't borrow from
-    // either vec while mutating).
-    let cancel: HashSet<String> = {
-        let destroyed_set: HashSet<&str> = destroyed.iter().map(String::as_str).collect();
-        created
-            .iter()
-            .filter(|id| destroyed_set.contains(id.as_str()))
-            .cloned()
-            .collect()
-    };
-    created.retain(|id| !cancel.contains(id));
-    destroyed.retain(|id| !cancel.contains(id));
-    // updated.retain reads `created` / `destroyed` immutably; safe
-    // to borrow them as `&str` here.
-    let in_created: HashSet<&str> = created.iter().map(String::as_str).collect();
-    let in_destroyed: HashSet<&str> = destroyed.iter().map(String::as_str).collect();
-    updated.retain(|id| !in_created.contains(id.as_str()) && !in_destroyed.contains(id.as_str()));
-    dedup_preserving_order(created);
-    dedup_preserving_order(updated);
-    dedup_preserving_order(destroyed);
-}
-
-fn dedup_preserving_order(v: &mut Vec<String>) {
-    if v.len() < 2 {
-        return;
-    }
-    // Two passes: first builds a keep-mask using `&str` membership
-    // (no clones); then `retain` drops dropped slots in O(n).
-    let mut seen: std::collections::HashSet<&str> =
-        std::collections::HashSet::with_capacity(v.len());
-    let keep: Vec<bool> = v.iter().map(|s| seen.insert(s.as_str())).collect();
-    let mut idx = 0;
-    v.retain(|_| {
-        let k = keep[idx];
-        idx += 1;
-        k
-    });
 }
 
 /// One named entry in the incremental-sync script. Authored via
@@ -7568,13 +7797,40 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
     fn move_event(fix: &mut Fixture, id: &str, to: &str) -> String {
         fix.mutate(|f| {
             let e = f.events.iter_mut().find(|e| e.id == id).unwrap();
-            let from = std::mem::replace(&mut e.calendar_id, to.to_string());
+            e.calendar_id = to.to_string();
             MutationDiff {
                 event_updated: vec![id.to_string()],
-                event_moved: vec![ContainerMove {
-                    id: id.to_string(),
-                    from,
-                }],
+                ..MutationDiff::default()
+            }
+        })
+        .to_state
+    }
+
+    fn destroy_event(fix: &mut Fixture, id: &str) -> String {
+        fix.mutate(|f| {
+            let i = f.events.iter().position(|e| e.id == id).unwrap();
+            let e = f.events.remove(i);
+            MutationDiff {
+                event_destroyed: vec![id.to_string()],
+                event_destroyed_parents: vec![e.calendar_id],
+                ..MutationDiff::default()
+            }
+        })
+        .to_state
+    }
+
+    fn create_event(fix: &mut Fixture, id: &str, cal: &str) -> String {
+        fix.mutate(|f| {
+            let mut e = f
+                .events
+                .first()
+                .cloned()
+                .unwrap_or_else(|| parse(THREE_CALENDARS).unwrap().events[0].clone());
+            e.id = id.to_string();
+            e.calendar_id = cal.to_string();
+            f.events.push(e);
+            MutationDiff {
+                event_created: vec![id.to_string()],
                 ..MutationDiff::default()
             }
         })
@@ -7583,8 +7839,9 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
 
     /// The per-calendar walk compares the calendar's contents at the two
     /// ends of the window: A -> B -> C tombstones in A only, since B was
-    /// empty at both ends; a later window starting while it sat in B
-    /// tombstones it in B.
+    /// empty at both ends, and creates it in C, which did not hold it at
+    /// the start; a later window starting while it sat in B tombstones it
+    /// in B.
     #[test]
     fn container_walk_tombstones_only_where_the_record_started() {
         let mut fix = parse(THREE_CALENDARS).unwrap();
@@ -7595,8 +7852,12 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
         assert_eq!(d(&fix, &s0, "A").destroyed, vec!["ev"]);
         assert!(d(&fix, &s0, "A").updated.is_empty());
         assert_eq!(d(&fix, &s0, "B"), DeltaSet::default());
-        assert_eq!(d(&fix, &s0, "C").updated, vec!["ev"]);
+        assert_eq!(d(&fix, &s0, "C").created, vec!["ev"]);
         assert!(d(&fix, &s0, "C").destroyed.is_empty());
+        assert_eq!(
+            fix.event_delta_since_any(&s0, "a1").unwrap().updated,
+            vec!["ev"]
+        );
         assert_eq!(d(&fix, &s1, "B").destroyed, vec!["ev"]);
         assert!(d(&fix, &s1, "A").destroyed.is_empty());
         // Out and back again: an update where it started, no tombstone.
@@ -7631,6 +7892,118 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
             fix.event_delta_since(&s0, "B").unwrap().created,
             vec!["ev2"]
         );
+    }
+
+    /// An id is not one record's lifetime: destroyed and created again
+    /// inside the window, the record existed at both ends, so a client
+    /// holding the old one gets an update rather than silence.
+    #[test]
+    fn destroy_then_recreate_same_id_is_an_update() {
+        let mut fix = parse(THREE_CALENDARS).unwrap();
+        let s0 = fix.state_for("a1").to_string();
+        destroy_event(&mut fix, "ev");
+        create_event(&mut fix, "ev", "A");
+        let any = fix.event_delta_since_any(&s0, "a1").unwrap();
+        assert_eq!(any.updated, vec!["ev"]);
+        assert!(any.created.is_empty() && any.destroyed.is_empty());
+        assert_eq!(fix.event_delta_since(&s0, "A").unwrap().updated, vec!["ev"]);
+    }
+
+    /// Re-created under the same id in ANOTHER calendar: the calendar it
+    /// was destroyed in still gets its tombstone, the other a create.
+    #[test]
+    fn recreate_in_another_calendar_tombstones_the_first() {
+        let mut fix = parse(THREE_CALENDARS).unwrap();
+        let s0 = fix.state_for("a1").to_string();
+        destroy_event(&mut fix, "ev");
+        create_event(&mut fix, "ev", "B");
+        let a = fix.event_delta_since(&s0, "A").unwrap();
+        assert_eq!(a.destroyed, vec!["ev"]);
+        assert!(a.created.is_empty() && a.updated.is_empty());
+        assert_eq!(fix.event_delta_since(&s0, "B").unwrap().created, vec!["ev"]);
+    }
+
+    /// Ops inside one transition have no order the id lists record, so
+    /// the presence ends decide: destroy + create of one id in one diff
+    /// is an update, create + destroy of a new id is nothing.
+    #[test]
+    fn one_transition_create_and_destroy_of_one_id_reads_by_its_ends() {
+        let mut fix = parse(THREE_CALENDARS).unwrap();
+        let s0 = fix.state_for("a1").to_string();
+        fix.mutate(|f| {
+            let old = f.events.remove(0);
+            let mut new = old.clone();
+            new.subject = "replacement".into();
+            f.events.push(new);
+            MutationDiff {
+                event_created: vec!["ev".into()],
+                event_destroyed: vec!["ev".into()],
+                event_destroyed_parents: vec![old.calendar_id],
+                ..MutationDiff::default()
+            }
+        });
+        assert_eq!(
+            fix.event_delta_since_any(&s0, "a1").unwrap().updated,
+            vec!["ev"]
+        );
+        let s1 = fix.state_for("a1").to_string();
+        fix.mutate(|_| MutationDiff {
+            event_created: vec!["ghost".into()],
+            event_destroyed: vec!["ghost".into()],
+            event_destroyed_parents: vec!["A".into()],
+            ..MutationDiff::default()
+        });
+        assert_eq!(
+            fix.event_delta_since_any(&s1, "a1").unwrap(),
+            DeltaSet::default()
+        );
+    }
+
+    /// An email id reissued into ANOTHER thread: the email is an update
+    /// (it existed at both ends), but its old thread lost its member and
+    /// the new one gained it.
+    #[test]
+    fn email_reissued_into_another_thread_moves_the_threads() {
+        let mut fix = load(Path::new("fixtures/jmap-small.toml")).unwrap();
+        let seed = fix.state_for("account-1").to_string();
+        let old_thread = fix
+            .emails
+            .iter()
+            .find(|e| e.id == "email-001")
+            .unwrap()
+            .thread_id
+            .clone();
+        fix.mutate(|f| {
+            let i = f.emails.iter().position(|e| e.id == "email-001").unwrap();
+            let mut e = f.emails.remove(i);
+            let acct = e.account_id.clone();
+            e.thread_id = "t-new".into();
+            f.emails.push(e);
+            MutationDiff {
+                email_destroyed: vec!["email-001".into()],
+                email_destroyed_accounts: vec![acct],
+                email_created: vec!["email-001".into()],
+                ..MutationDiff::default()
+            }
+        });
+        let (emails, threads) = fix
+            .jmap_email_thread_delta_since(&seed, "account-1")
+            .unwrap();
+        assert_eq!(emails.updated, vec!["email-001"]);
+        assert!(emails.created.is_empty() && emails.destroyed.is_empty());
+        assert_eq!(threads.destroyed, vec![old_thread]);
+        assert_eq!(threads.created, vec!["t-new"]);
+    }
+
+    /// A change script may author `mock-event-N` ids; the mint learns
+    /// them, and never hands out a live one.
+    #[test]
+    fn mint_event_id_skips_authored_and_live_ids() {
+        let mut fix = parse(THREE_CALENDARS).unwrap();
+        create_event(&mut fix, "mock-event-5", "A");
+        assert_eq!(fix.mint_event_id(), "mock-event-6");
+        fix.events[0].id = "mock-event-7".into();
+        assert_eq!(fix.mint_event_id(), "mock-event-8");
     }
 
     /// Once the ring has evicted a transition, the seed no longer sits

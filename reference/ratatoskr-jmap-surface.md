@@ -459,11 +459,18 @@ monotonic). Semantics:
   §2.2, below); `Email/changes` is the plain RFC 8620 §5.2 method
   (RFC 8621 §4.3) and carries none.
 - `sinceState` matches any retained transition's `from_state`, or
-  the seed while the ring has evicted nothing -> walk forward, union the per-resource ids with
-  RFC 8620 §5.2 dominance: created+destroyed cancels, created+
-  updated collapses to created, destroyed+updated collapses to
-  destroyed. Per-list dedup preserves first-seen order so the
-  byte-stable invariant holds. `Email/changes` reaches the same
+  the seed while the ring has evicted nothing -> walk forward and net
+  each touched id by whether the record existed at the window's two
+  ends (`Transition::presence`, derived by the change log, not by the
+  writer): both = updated, end only = created, start only =
+  destroyed, neither = omitted. That is the RFC 8620 §5.2 result
+  (created+destroyed cancels, created+updated is created, updated+
+  destroyed is destroyed) and also covers a REISSUED id, which the
+  order-blind list union got wrong: destroyed and re-created under the
+  same id (a change script, a CalDAV PUT after DELETE, or both inside
+  one step) is an update, because the client's copy is stale, not
+  gone. Lists keep first-touch order so the byte-stable invariant
+  holds. `Email/changes` reaches the same
   result through each email's JMAP visibility at both ends of the
   window, which also turns a message hidden or revealed by IMAP
   `\Deleted` into a destroy or a create (see "IMAP `\Deleted` is
@@ -481,9 +488,10 @@ monotonic). Semantics:
   not reported (a `$flagged` toggle reports nothing).
 - `updatedProperties` is the four count names (`totalEmails`,
   `unreadEmails`, `totalThreads`, `unreadThreads`) when every surviving
-  update in the window, after dominance, came only from a count move,
-  and `null` otherwise: a window that also renamed, re-parented or
-  re-roled any of those mailboxes, or that has no updates at all.
+  update in the window came only from a count move, and `null`
+  otherwise: a window that also renamed, re-parented or re-roled any
+  of those mailboxes, destroyed and re-created one under the same id,
+  or that has no updates at all.
 - `sinceState` is unknown (older than seed, or evicted from the
   bounded ring at `ChangeLog::MAX_TRANSITIONS`, the seed included
   once anything has been evicted, since a walk from it would omit the
@@ -703,15 +711,20 @@ parent changes that would really sit on a cycle are refused
 affected.
 
 Server-assigned ids are deterministic for byte-stable transcripts:
-created emails come back as `mock-email-<n>` and created mailboxes as
-`mock-mailbox-<n>`. Counter values reset across fixture loads (and on
+created emails come back as `mock-email-<n>`, mailboxes as
+`mock-mailbox-<n>`, events as `mock-event-<n>`, contacts as
+`mock-contact-<n>` (and Graph categories as `mock-category-<n>`).
+Counter values reset across fixture loads (and on
 `POST /test/fixture/reset`). Within a run a minted id is never issued
-again, even after its record is destroyed: a reissued mailbox id would
-alias a client's stale references (a `createdIds` map, a cached
-mailbox) and fold a destroy and a create into one `Mailbox/changes`
-entry. The mailbox counter also learns every `mock-mailbox-<n>` a
-change script authors. A change script that authors a destroyed id
-again on purpose is fault injection; the mint paths never do it.
+again, even after its record is destroyed: a reissued id would alias a
+client's stale references (a `createdIds` map, a cached record). Each
+counter also learns every id of its own shape any path creates (a
+change script authoring one), and skips an id that is live. A change
+script that authors a destroyed id again on purpose is fault
+injection, and so is a CalDAV / CardDAV client PUTting a deleted href
+again (ordinary client traffic there); the mint paths never do it, and
+the change log reports such a reissue correctly - an update, not a
+cancelled create and destroy.
 
 ### Account scoping
 
