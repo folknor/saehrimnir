@@ -113,16 +113,6 @@ Google Calendar). Only items that need work end up here.
   the one role on every calendar listener. The Lua loader also builds
   no calendars at all (`calendars: vec![]` in `src/lua.rs`), so roles
   (like every calendar) are TOML-only.
-- **[housekeeping] Standard base64 still hand-rolled outside
-  `src/b64.rs`.** The encoders in `src/ews/xml.rs` (`base64_standard`,
-  also called from `src/jmap_headers.rs` and `tests/ews.rs`) and
-  `src/graph/mail.rs` (attachment `contentBytes`), `base64_wrapped` in
-  `src/mime.rs` (76-column CRLF), and the SASL decoder in
-  `src/imap.rs` can move onto `crate::b64` (the wrapped one as a
-  chunking of `b64::encode`). Gmail's base64url pair in
-  `src/gmail/mail.rs` is a different alphabet, but its decoder also
-  accepts the standard one and serves the Graph raw-MIME draft path,
-  a cross-protocol coupling worth undoing while there.
 
 ## Auth and request-log follow-ups
 

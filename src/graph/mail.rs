@@ -2308,10 +2308,7 @@ async fn create_draft_impl(
                 "raw MIME draft body is not UTF-8",
             );
         };
-        // `decode_base64url_no_pad` accepts the standard alphabet
-        // (`+`/`/`) and stops at `=` padding, so it round-trips Graph's
-        // STANDARD base64 as well as Gmail's base64url.
-        let Some(raw) = crate::gmail::mail::decode_base64url_no_pad(b64) else {
+        let Some(raw) = crate::b64::decode_raw_mail(b64) else {
             return error(
                 StatusCode::BAD_REQUEST,
                 "InvalidRequest",
@@ -3319,7 +3316,7 @@ fn graph_attachment_value(message_id: &str, a: &Attachment, include_bytes: bool)
     if include_bytes {
         obj.insert(
             "contentBytes".to_string(),
-            Value::String(base64_standard(&a.data)),
+            Value::String(crate::b64::encode(&a.data)),
         );
     }
     Value::Object(obj)
@@ -3339,37 +3336,4 @@ fn find_email_with_attachment<'a>(
         .iter()
         .find(|a| a.blob_id == attachment_id)?;
     Some((email, att))
-}
-
-/// Standard (`+`/`/`) base64 with padding. Avoids pulling in the
-/// `base64` crate for one call site.
-fn base64_standard(input: &[u8]) -> String {
-    const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let (chunks, rem) = input.as_chunks::<3>();
-    for &[c0, c1, c2] in chunks {
-        let n = (u32::from(c0) << 16) | (u32::from(c1) << 8) | u32::from(c2);
-        out.push(ALPHA[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPHA[((n >> 12) & 0x3f) as usize] as char);
-        out.push(ALPHA[((n >> 6) & 0x3f) as usize] as char);
-        out.push(ALPHA[(n & 0x3f) as usize] as char);
-    }
-    match rem.len() {
-        1 => {
-            let n = u32::from(rem[0]) << 16;
-            out.push(ALPHA[((n >> 18) & 0x3f) as usize] as char);
-            out.push(ALPHA[((n >> 12) & 0x3f) as usize] as char);
-            out.push('=');
-            out.push('=');
-        }
-        2 => {
-            let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
-            out.push(ALPHA[((n >> 18) & 0x3f) as usize] as char);
-            out.push(ALPHA[((n >> 12) & 0x3f) as usize] as char);
-            out.push(ALPHA[((n >> 6) & 0x3f) as usize] as char);
-            out.push('=');
-        }
-        _ => {}
-    }
-    out
 }

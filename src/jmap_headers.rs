@@ -315,10 +315,7 @@ fn encode_text(s: &str) -> String {
     if s.is_ascii() {
         s.to_string()
     } else {
-        format!(
-            "=?UTF-8?B?{}?=",
-            crate::ews::xml::base64_standard(s.as_bytes())
-        )
+        format!("=?UTF-8?B?{}?=", crate::b64::encode(s.as_bytes()))
     }
 }
 

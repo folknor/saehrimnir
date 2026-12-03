@@ -242,10 +242,21 @@ async fn graph_raw_mime_draft_create_then_send() {
                Message-ID: <mdn-1@example.com>\r\n\
                Content-Type: text/plain\r\n\r\n\
                Your message was displayed.\r\n";
-    // The server's base64 decoder accepts both the standard alphabet
-    // (what bifrost emits) and base64url, so encoding either way drives
-    // the same code path.
-    let b64 = saehrimnir::gmail::mail::base64url_no_pad(raw.as_bytes());
+    let b64 = saehrimnir::b64::encode(raw.as_bytes());
+    let malformed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1.0/me/messages")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from(format!("{b64}=!")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+
     let resp = app
         .clone()
         .oneshot(

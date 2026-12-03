@@ -3797,43 +3797,7 @@ fn parse_status_args(args: &str) -> Option<StatusArgs> {
 
 // ── SASL helpers (AUTHENTICATE / account binding) ────────────────────
 
-/// Decode a SASL response (base64-encoded, standard alphabet). The
-/// IMAP client always sends standard base64 with `=` padding here -
-/// not the URL-safe Gmail variant. Lenient: ignores stray padding
-/// and silently drops on unrecognised chars (the SASL spec allows
-/// either strict or lenient decoders).
-///
-/// Shared with `src/smtp.rs` (which uses the same SASL response
-/// shape for `AUTH PLAIN` / `LOGIN` / `XOAUTH2` / `OAUTHBEARER`).
-pub(crate) fn sasl_decode_b64(s: &str) -> Option<Vec<u8>> {
-    let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut val: [i8; 256] = [-1; 256];
-    for (i, &c) in alpha.iter().enumerate() {
-        // alpha has 64 entries; i fits in i8.
-        val[c as usize] = i8::try_from(i).expect("alpha index < 128");
-    }
-    let mut out: Vec<u8> = Vec::with_capacity((s.len() * 3) / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u32 = 0;
-    for c in s.bytes() {
-        if c == b'=' || c == b'\r' || c == b'\n' || c == b' ' {
-            continue;
-        }
-        let v = val[c as usize];
-        if v < 0 {
-            return None;
-        }
-        // v is in [0, 63] after the negativity check above.
-        let v_u: u8 = u8::try_from(v).expect("non-negative base64 nibble");
-        buf = (buf << 6) | u32::from(v_u);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xff) as u8);
-        }
-    }
-    Some(out)
-}
+pub(crate) use crate::b64::decode_sasl as sasl_decode_b64;
 
 /// Extract a bearer token from a SASL XOAUTH2 / OAUTHBEARER blob.
 /// Both shapes use `\x01`-separated key=value pairs; we look for the

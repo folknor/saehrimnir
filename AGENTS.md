@@ -292,11 +292,11 @@ there.
   TLS mid-session, and the bounded handshake. `main.rs` writes the
   cert PEM beside the readiness file before the sentinel so a client
   can trust it as a root (`reference/orchestration.md`).
-- `src/b64.rs` - standard base64 over the `base64` crate: the padded
-  encoder and the lenient decoder (whitespace ignored, padding
-  optional) every contact photo path, fixture inline bytes and the
-  Pub/Sub envelope share. EWS, Graph mail attachments, the MIME tree,
-  Gmail's base64url and the IMAP SASL decoder still carry their own.
+- `src/b64.rs` - padded standard and unpadded URL-safe base64 over
+  the `base64` crate. The shared decoder accepts optional padding,
+  with protocol-specific rules for whitespace and alphabets. Gmail
+  and Graph raw mail accept both alphabets. SASL uses the standard
+  alphabet. The MIME tree wraps the padded output at 76 columns.
 - `src/shutdown.rs` - SIGTERM/SIGINT handler.
 - `src/listener.rs` - what every HTTP listener shares: `serve_http`,
   the bearer layer (`with_bearer`, taking the protocol's deny body;
@@ -562,7 +562,7 @@ there.
   across all folders (People API has no folder concept).
 - `src/gmail/` - Gmail REST mock. `mod.rs` (router, AppState,
   catchall 404), `mail.rs` (profile, labels, threads, history,
-  attachments stub, MIME payload builder, hand-rolled base64url),
+  attachments stub, MIME payload builder, base64url),
   `drive.rs` (Google Drive attachment hosting co-mounted on this
   listener: resumable session POST, anonymous session PUT / DELETE
   under `/upload/drive/v3/files/session/`, permissions, `webViewLink`;
@@ -581,7 +581,7 @@ there.
   Subscribe / GetStreamingEvents / Unsubscribe streaming push
   wired through `PushHub`), `xml.rs`
   (hand-rolled XML - escape, has_element, element_attr /
-  all_element_attr, element_text, base64_standard - caldav-style,
+  all_element_attr, element_text - caldav-style,
   no XML crate).
 - `tests/api.rs` - JMAP integration tests via
   `tower::ServiceExt::oneshot`.

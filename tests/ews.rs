@@ -441,7 +441,7 @@ async fn get_folder_replica_list_resolves_to_a_content_mailbox() {
         .unwrap();
     let mut raw = format!("{{{}}}", ews::PUBLIC_FOLDER_MAILBOX_GUID).into_bytes();
     raw.push(0);
-    assert_eq!(value, ews::xml::base64_standard(&raw));
+    assert_eq!(value, saehrimnir::b64::encode(&raw));
     // Schema order: ExtendedProperty precedes EffectiveRights.
     assert!(out.find("<t:ExtendedProperty>") < out.find("<t:EffectiveRights>"));
 
@@ -759,7 +759,7 @@ async fn get_attachment_returns_the_bytes_and_a_per_item_error() {
     let (status, out) = post(app, "/EWS/Exchange.asmx", &body).await;
     assert_eq!(status, StatusCode::OK);
 
-    let expected = ews::xml::base64_standard(&std::fs::read("fixtures/blobs/sample.txt").unwrap());
+    let expected = saehrimnir::b64::encode(&std::fs::read("fixtures/blobs/sample.txt").unwrap());
     assert!(
         out.contains(&format!("<t:Content>{expected}</t:Content>")),
         "attachment bytes missing: {out}"

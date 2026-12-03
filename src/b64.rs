@@ -1,7 +1,4 @@
-//! Standard (RFC 4648 section 4) base64, the one codec every surface
-//! that speaks the standard alphabet goes through: contact photos (vCard
-//! `PHOTO`, `data:` URIs, People `photoBytes`, Graph contact photos),
-//! fixture-authored inline bytes and the Gmail Pub/Sub envelope.
+//! Standard and URL-safe base64 for fixture data and protocol payloads.
 //!
 //! The encoder is padded and unwrapped. The decoder is deliberately
 //! lenient in the ways a written value is in the wild, and strict
@@ -39,6 +36,38 @@ pub fn encode(data: &[u8]) -> String {
 /// `=`, or truncated input.
 pub fn decode(s: &str) -> Option<Vec<u8>> {
     let compact: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    decode_compact(&compact)
+}
+
+/// Unpadded URL-safe base64 for Gmail payloads.
+pub fn encode_url(data: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+}
+
+/// Decode raw mail for Gmail and Graph, accepting both alphabets and CRLF folding.
+pub fn decode_raw_mail(s: &str) -> Option<Vec<u8>> {
+    let compact: Vec<u8> = s
+        .bytes()
+        .filter_map(|b| match b {
+            b'\r' | b'\n' => None,
+            b'-' => Some(b'+'),
+            b'_' => Some(b'/'),
+            _ => Some(b),
+        })
+        .collect();
+    decode_compact(&compact)
+}
+
+/// Decode a SASL response with the standard alphabet and optional padding.
+pub(crate) fn decode_sasl(s: &str) -> Option<Vec<u8>> {
+    let compact: Vec<u8> = s
+        .bytes()
+        .filter(|b| !matches!(b, b' ' | b'\r' | b'\n'))
+        .collect();
+    decode_compact(&compact)
+}
+
+fn decode_compact(compact: &[u8]) -> Option<Vec<u8>> {
     let data_len = compact
         .iter()
         .position(|&b| b == b'=')
@@ -78,6 +107,25 @@ mod tests {
         assert_eq!(decode("Zh").as_deref(), Some(&b"f"[..]));
         assert_eq!(decode("Zm9v\r\n YmFy").as_deref(), Some(&b"foobar"[..]));
         assert_eq!(decode("=").as_deref(), Some(&b""[..]));
+    }
+
+    #[test]
+    fn raw_mail_accepts_both_alphabets_and_folding() {
+        for encoded in ["+/8=", "-_8", "+_\r\n8=="] {
+            assert_eq!(decode_raw_mail(encoded).as_deref(), Some(&[0xfb, 0xff][..]));
+        }
+        assert!(decode_raw_mail("Z g==").is_none());
+    }
+
+    #[test]
+    fn raw_mail_and_sasl_reject_truncated_quanta_and_embedded_padding() {
+        for decode in [decode_raw_mail, decode_sasl] {
+            for bad in ["Z", "Zm9vY", "Z=g=", "Zg==!"] {
+                assert!(decode(bad).is_none(), "{bad}");
+            }
+        }
+        assert_eq!(decode_sasl("Z g=\r\n=").as_deref(), Some(&b"f"[..]));
+        assert!(decode_sasl("-_8").is_none());
     }
 
     #[test]

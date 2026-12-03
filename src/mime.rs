@@ -598,32 +598,7 @@ pub(crate) fn normalize_crlf(s: &str) -> String {
 /// separated. Final line gets a trailing CRLF so the next boundary sits
 /// on its own line.
 pub(crate) fn base64_wrapped(input: &[u8]) -> String {
-    const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut encoded = String::with_capacity(input.len().div_ceil(3) * 4);
-    let (chunks, rem) = input.as_chunks::<3>();
-    for &[c0, c1, c2] in chunks {
-        let n = (u32::from(c0) << 16) | (u32::from(c1) << 8) | u32::from(c2);
-        encoded.push(ALPHA[((n >> 18) & 0x3f) as usize] as char);
-        encoded.push(ALPHA[((n >> 12) & 0x3f) as usize] as char);
-        encoded.push(ALPHA[((n >> 6) & 0x3f) as usize] as char);
-        encoded.push(ALPHA[(n & 0x3f) as usize] as char);
-    }
-    match rem.len() {
-        1 => {
-            let n = u32::from(rem[0]) << 16;
-            encoded.push(ALPHA[((n >> 18) & 0x3f) as usize] as char);
-            encoded.push(ALPHA[((n >> 12) & 0x3f) as usize] as char);
-            encoded.push_str("==");
-        }
-        2 => {
-            let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
-            encoded.push(ALPHA[((n >> 18) & 0x3f) as usize] as char);
-            encoded.push(ALPHA[((n >> 12) & 0x3f) as usize] as char);
-            encoded.push(ALPHA[((n >> 6) & 0x3f) as usize] as char);
-            encoded.push('=');
-        }
-        _ => {}
-    }
+    let encoded = crate::b64::encode(input);
     let mut out = String::with_capacity(encoded.len() + encoded.len() / 76 * 2);
     let mut i = 0;
     while i < encoded.len() {
