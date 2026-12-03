@@ -23,8 +23,13 @@ backends.
 | `PROPFIND` | `/calendars/{user}/{cal}/` (Depth=1)            | List event resources (getetag, getcontenttype). |
 | `REPORT`   | `/calendars/{user}/{cal}/`                      | `calendar-multiget` (fetch by hrefs) or `calendar-query` (time-range filter). |
 | `GET`      | `/calendars/{user}/{cal}/{event}.ics`           | Single iCalendar body + ETag. |
-| `PUT`      | `/calendars/{user}/{cal}/{event}.ics`           | Create/update; honours `If-Match` for ETag conflict. |
+| `PUT`      | `/calendars/{user}/{cal}/{event}.ics`           | Create/update; honours `If-Match` / `If-None-Match: *`; 409 when the id is live at another resource. |
 | `DELETE`   | `/calendars/{user}/{cal}/{event}.ics`           | Remove; honours `If-Match`. |
+| `DELETE`   | `/calendars/{user}/{cal}/`                      | Unlist the calendar collection (its events stay; `MKCALENDAR` restores it). |
+| `MOVE`     | `/calendars/{user}/{cal}/{event}.ics`           | Relocate the event to another calendar of the same principal (see "Mutations"). |
+| `MKCALENDAR` | `/calendars/{user}/{cal}/`                    | Create a calendar collection; 405 when it exists. |
+| `POST`     | `/calendars/{user}/outbox/`                     | RFC 6638 iTIP REPLY (only while `[caldav] scheduling` is on). |
+| other      | any                                             | `405 Method Not Allowed` with `Allow`. |
 
 `{user}` is the fixture's `account.id`. `{cal}` is the
 `Calendar::id` from `[[calendar]]`. `{event}` is the `Event::id`;
@@ -129,16 +134,63 @@ source of truth across both surfaces.
 
 PUT honours `If-Match`: when the header is present and its
 ETag does not match the current event's ETag (or the event
-doesn't exist), v0 returns `412 Precondition Failed`. New
-events sent with `If-Match: *` must not exist (POST-style
-"create-or-fail"); a mismatch returns 412.
+doesn't exist, `If-Match: *` included), v0 returns
+`412 Precondition Failed`. `If-None-Match: *` is create-only: an
+existing event at the URL returns 412.
+
+**One live record per id.** A PUT whose URL id is live at another
+resource - another calendar, or another account's - is refused with
+`409 Conflict`, before any precondition is evaluated (RFC 9110
+13.2.1 evaluates them only for a request that would otherwise
+succeed). This is a limit of the mock's model, not an RFC rule:
+RFC 4791 `no-uid-conflict` is scoped to one collection, so a real
+server may hold one UID in two calendars. Here the resource name is
+the record id, the loader declares `event.id` unique fixture-wide,
+and every other protocol and the change log address a record by bare
+id, so a second live record would collapse into the first. The
+response names no foreign href and is not dressed as a DAV
+precondition. Relocation goes through `MOVE`. The CalDAV PUT also
+refuses a body `UID` other than the URL id (400).
+
+`MOVE` relocates an event between two calendars of one principal
+(RFC 4918 section 9.9), which is how bifrost moves an event; it only
+falls back to PUT-then-DELETE on 405 / 501, and that PUT would meet
+the 409 above. The move is one in-place calendar change recording
+`event_updated`, so the change log reports an update account-wide, a
+tombstone in the calendar it left and a create in the one it joined.
+`Destination` may be path-absolute or an absolute `http` URI on the
+request's own origin (scheme and host compared case-insensitively,
+port defaulting to 80); another origin is 502, a query or fragment
+400, a missing header 400. Refusals: a destination that is not an
+event resource, under another principal, under a different resource
+name than the source id (the name IS the id), or equal to the source,
+403; a destination calendar that does not exist, 409; then a source
+`If-Match` mismatch, 412. Success is `201 Created` with the new
+`ETag` and `Location` naming the destination. `Overwrite` is not
+consulted: the destination can never be occupied while PUT refuses
+a second live record.
 
 DELETE removes the event from the fixture and records
 `event_destroyed`. `If-Match` is checked the same way.
 
-Both mutating verbs return the freshly computed ETag in the
+The mutating verbs return the freshly computed ETag in the
 response headers so the client can update its local cache
 without an extra GET.
+
+An unmodelled verb answers `405 Method Not Allowed` with the
+listener's `Allow` list, the status bifrost reads as "the server
+does not implement this"; a 404 would read as a missing resource.
+
+### CardDAV twin
+
+The CardDAV listener (`src/carddav/`, no surface document of its own
+yet) follows the same rules for contacts under
+`/addressbooks/{user}/{book}/{contact}.vcf`: the PUT 409 for an id
+live at another resource, the body-`UID` 400, `MOVE` between address
+books of one principal with the same refusals and results (recording
+`contact_updated`), and 405 with `Allow` for unmodelled verbs. Its
+path segments are percent-decoded like CalDAV's, so a `Destination`
+resolves the same on both listeners.
 
 ## ETag / CTag derivation
 
@@ -162,8 +214,7 @@ when a fixture forces it (mirrors the JMAP path).
 
 ## Out of scope for v0
 
-- `MKCALENDAR` (creating new calendar collections from the
-  client). ratatoskr never sends one.
+- `COPY`, and a `MOVE` of a collection or across principals.
 - `MKCOL` (creating calendar home, principal, etc).
 - `ACL` modifications.
 - Calendar color / display name updates via `PROPPATCH`.

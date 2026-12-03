@@ -826,6 +826,225 @@ async fn delete_then_put_same_href_reads_as_an_update() {
     );
 }
 
+/// One request against a shared fixture handle, with extra headers.
+async fn call_with(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> StatusCode {
+    let mut req = Request::builder()
+        .method(Method::from_bytes(method.as_bytes()).unwrap())
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:8080");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    app.clone()
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+        .status()
+}
+
+fn shared_router() -> (axum::Router, saehrimnir::shared::FixtureHandle) {
+    let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+    let handle = saehrimnir::shared::handle(fix);
+    let app = caldav::router(caldav::AppState {
+        shared: saehrimnir::shared::SharedHandles::for_test(std::sync::Arc::clone(&handle)),
+    });
+    (app, handle)
+}
+
+const EV_001_ICAL: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-001\r\nSUMMARY:Again\r\nDTSTART:20260601T120000Z\r\nDTEND:20260601T130000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+/// bifrost relocates an event by MOVE (absolute-URI Destination,
+/// `Overwrite: F`, same resource name). The move is one record changing
+/// calendar: an update account-wide, a tombstone in the calendar it
+/// left, a create in the one it joined, and the event is readable at
+/// the new href only.
+#[tokio::test]
+async fn move_relocates_an_event_between_calendars() {
+    let (app, handle) = shared_router();
+    let s0 = handle.read().unwrap().state_for("account-1").to_string();
+    let src = "/calendars/account-1/cal-work/ev-001.ics";
+    let dst = "/calendars/account-1/cal-personal/ev-001.ics";
+    let status = call_with(
+        &app,
+        "MOVE",
+        src,
+        &[
+            (
+                "Destination",
+                // Scheme and host compare case-insensitively.
+                "HTTP://127.0.0.1:8080/calendars/account-1/cal-personal/ev-001.ics",
+            ),
+            ("Overwrite", "F"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        call_with(&app, "GET", src, &[], "").await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(call_with(&app, "GET", dst, &[], "").await, StatusCode::OK);
+    let f = handle.read().unwrap();
+    assert_eq!(f.events.iter().filter(|e| e.id == "ev-001").count(), 1);
+    let any = f.event_delta_since_any(&s0, "account-1").unwrap();
+    assert_eq!(any.updated, vec!["ev-001"]);
+    assert!(any.created.is_empty() && any.destroyed.is_empty());
+    assert_eq!(
+        f.event_delta_since(&s0, "cal-work").unwrap().destroyed,
+        vec!["ev-001"]
+    );
+    assert_eq!(
+        f.event_delta_since(&s0, "cal-personal").unwrap().created,
+        vec!["ev-001"]
+    );
+}
+
+/// What MOVE refuses, each with the status bifrost reads as a real
+/// error rather than a fallback trigger, and none of them moving state.
+#[tokio::test]
+async fn move_refusals_leave_the_event_in_place() {
+    let (app, handle) = shared_router();
+    let src = "/calendars/account-1/cal-work/ev-001.ics";
+    let cases: &[(&[(&str, &str)], StatusCode)] = &[
+        (&[], StatusCode::BAD_REQUEST),
+        (
+            &[(
+                "Destination",
+                "http://elsewhere:9/calendars/account-1/cal-personal/ev-001.ics",
+            )],
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            &[(
+                "Destination",
+                "https://127.0.0.1:8080/calendars/account-1/cal-personal/ev-001.ics",
+            )],
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            &[(
+                "Destination",
+                "/calendars/account-1/cal-personal/renamed.ics",
+            )],
+            StatusCode::FORBIDDEN,
+        ),
+        (&[("Destination", src)], StatusCode::FORBIDDEN),
+        (
+            &[("Destination", "/calendars/account-1/cal-missing/ev-001.ics")],
+            StatusCode::CONFLICT,
+        ),
+        (
+            &[
+                (
+                    "Destination",
+                    "/calendars/account-1/cal-personal/ev-001.ics",
+                ),
+                ("If-Match", "\"stale\""),
+            ],
+            StatusCode::PRECONDITION_FAILED,
+        ),
+        // A refusal is not masked by a stale If-Match (RFC 9110 13.2.1).
+        (
+            &[
+                ("Destination", "/calendars/account-1/cal-missing/ev-001.ics"),
+                ("If-Match", "\"stale\""),
+            ],
+            StatusCode::CONFLICT,
+        ),
+        (
+            &[(
+                "Destination",
+                "/calendars/account-1/cal-personal/ev-001.ics?x=1",
+            )],
+            StatusCode::BAD_REQUEST,
+        ),
+    ];
+    let s0 = handle.read().unwrap().state_for("account-1").to_string();
+    for (headers, want) in cases {
+        assert_eq!(
+            call_with(&app, "MOVE", src, headers, "").await,
+            *want,
+            "{headers:?}"
+        );
+    }
+    assert_eq!(
+        call_with(
+            &app,
+            "MOVE",
+            "/calendars/account-1/cal-work/no-such.ics",
+            &[(
+                "Destination",
+                "/calendars/account-1/cal-personal/no-such.ics"
+            )],
+            "",
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(handle.read().unwrap().state_for("account-1"), s0);
+}
+
+/// A PUT of an id live at another resource would make a second live
+/// record under one id, which every other protocol and the change log
+/// would collapse into the first. The mock refuses it with 409 (a model
+/// limit, not an RFC no-uid-conflict) and moves no state. The refusal
+/// outranks the request's preconditions, which RFC 9110 13.2.1
+/// evaluates only for a request that would otherwise succeed.
+#[tokio::test]
+async fn put_of_an_id_live_in_another_calendar_is_refused() {
+    let (app, handle) = shared_router();
+    let s0 = handle.read().unwrap().state_for("account-1").to_string();
+    let other = "/calendars/account-1/cal-personal/ev-001.ics";
+    assert_eq!(
+        call_with(&app, "PUT", other, &[], EV_001_ICAL).await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        call_with(&app, "PUT", other, &[("If-Match", "*")], EV_001_ICAL).await,
+        StatusCode::CONFLICT
+    );
+    let f = handle.read().unwrap();
+    assert_eq!(f.events.iter().filter(|e| e.id == "ev-001").count(), 1);
+    assert_eq!(f.state_for("account-1"), s0);
+}
+
+/// `If-None-Match: *` is create-only, which bifrost's event create sends.
+#[tokio::test]
+async fn put_if_none_match_star_refuses_an_existing_event() {
+    let (app, _handle) = shared_router();
+    let href = "/calendars/account-1/cal-work/ev-001.ics";
+    assert_eq!(
+        call_with(&app, "PUT", href, &[("If-None-Match", "*")], EV_001_ICAL).await,
+        StatusCode::PRECONDITION_FAILED
+    );
+}
+
+/// An unmodelled verb is 405 with `Allow`, the status bifrost reads as
+/// "not implemented"; a 404 would read as a missing resource.
+#[tokio::test]
+async fn unmodelled_verb_answers_405_with_allow() {
+    let resp = router()
+        .oneshot(
+            Request::builder()
+                .method(Method::from_bytes(b"COPY").unwrap())
+                .uri("/calendars/account-1/cal-work/ev-001.ics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let allow = resp.headers().get("allow").unwrap().to_str().unwrap();
+    assert!(allow.contains("MOVE"), "{allow}");
+}
+
 #[tokio::test]
 async fn caldav_put_visible_through_graph_calendar_view_delta() {
     // Both surfaces share the same fixture handle, so a CalDAV PUT

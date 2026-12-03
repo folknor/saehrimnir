@@ -171,8 +171,10 @@ there.
   = created, start only = destroyed, neither = omitted - the RFC 8620
   §5.2 net result), with "present" meaning "in this container" for a
   per-container walk. That is what makes a reissued id correct: a
-  change script or a CalDAV / CardDAV PUT may destroy `ev-1` and
-  create a new `ev-1`, in separate steps or in one, and the id lists
+  change script may destroy `ev-1` and create a new `ev-1`, in
+  separate steps or in one (a CalDAV / CardDAV client does it by
+  DELETE then PUT; a PUT of an id still live elsewhere is refused),
+  and the id lists
   carry no cross-list order to tell that from create-then-destroy. A
   cross-container move is an update account-wide, a tombstone in the
   container it left and a create in the one it joined.
@@ -589,7 +591,14 @@ there.
   PROPFIND on a calendar, GET event ical, REPORT
   calendar-multiget + calendar-query (time-range filter),
   PUT/DELETE with If-Match, and a cross-protocol assertion that
-  a CalDAV PUT surfaces in Graph `calendarView/delta`.
+  a CalDAV PUT surfaces in Graph `calendarView/delta`. Also `MOVE`
+  between calendars, its refusals, the PUT 409 for an id live at
+  another resource, and 405 for unmodelled verbs.
+- `tests/carddav.rs` - CardDAV relocation and identity tests via
+  `tower::ServiceExt::oneshot`: `MOVE` between address books, its
+  refusals, percent-decoded `Destination`, the PUT 409 for an id live
+  at another resource, the body-`UID` 400, and 405 for unmodelled
+  verbs.
 - `fixtures/jmap-small.toml` and `fixtures/jmap-small.lua` - the
   canonical v0 scenario in both authoring formats. Asserted
   equivalent by `tests/lua_fixture.rs`.
@@ -1464,7 +1473,19 @@ batch-fetches by href list (404 propstat for unknown hrefs);
 Mutating verbs: `PUT` parses the VEVENT body and either creates
 or updates the matching fixture event under `Fixture::mutate`,
 honouring `If-Match` (`*` requires existence; specific ETag
-requires byte-equality; mismatches return 412). `DELETE` removes
+requires byte-equality; mismatches return 412) and
+`If-None-Match: *` (create-only). A PUT whose id is live at another
+resource (another calendar or account) is refused 409, ahead of the
+preconditions: a model limit, not RFC `no-uid-conflict` (which is
+per collection) - the record id is the resource name and every
+other surface and the change log address records by bare id, so a
+second live record would collapse into the first. `MOVE` relocates
+an event between two calendars of one principal (bifrost's
+relocation; it falls back to PUT-then-DELETE only on 405 / 501) as
+one in-place calendar change recording `event_updated`, and an
+unmodelled verb answers 405 with `Allow`. The CardDAV listener
+applies the same three rules to contacts. See
+`reference/ratatoskr-caldav-surface.md` § "Mutations". `DELETE` removes
 the event with the same If-Match semantics. Mutations land on
 the change_log so a subsequent Graph `calendarView/delta`
 observes the CalDAV write through the same `event_*` id sets.

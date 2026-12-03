@@ -215,25 +215,28 @@ id. The raw-MIME draft threads by its headers
 or the header list modelled first. Found while landing reply threading
 (2026-12-03).
 
-**OPEN: CalDAV / CardDAV PUT can make a second live record under one
-id, and DAV `MOVE` answers 404.** `handle_put` in `src/caldav/mod.rs`
-and `src/carddav/mod.rs` looks the target up by `(id, container)`, so a
-PUT into calendar B of a UID still live in calendar A pushes a second
-`Event` with the same id (CardDAV likewise across address books). Every
-other protocol, and the change log's placement ledger, address a record
-by bare id, so the two collapse: the delta walkers, ETags and CTags see
-whichever comes first. RFC 4791 / 6352 `no-uid-conflict` is scoped to
-one collection, so refusing the PUT account-wide would be wrong, and
-bifrost's relocation fallback copies by PUT then DELETEs the source
-(`dav-core collection_account.rs`). That fallback only triggers on
-405 / 501, while an unknown DAV verb here falls to 404, so relocation
-fails before it gets there. The fix serves an atomic `MOVE` (and
-answers 405 for verbs it does not model), which keeps ids unique
-without refusing a legal PUT; what a PUT does with a UID live in a
-different container still needs a ruling. Until then the change log's
-`Presence` derivation, which assumes one live record per id, reads the
-duplicate's transition as an update of the first record, so the target
-container's delta and CTag miss the create.
+**OPEN: no CardDAV surface document, and `reference/request-log.md`
+omits `carddav`.** The CardDAV listener's contract lives as a "CardDAV
+twin" subsection of `reference/ratatoskr-caldav-surface.md`; it has no
+discovery / REPORT / vCard projection reference of its own, and the
+request-log `protocol` enumeration lists `caldav` but not `carddav`
+(nor `gcal` / `ews`), though each records rows. This file's own
+"CardDAV - whole protocol MISSING" section is stale the same way (the
+module exists; the Summary says so). Found while landing DAV `MOVE`
+(2026-12-03).
+
+**OPEN: DAV `If-Match` accepts weak validators.** Both DAV listeners'
+`if_match_matches` strip `W/` before comparing, so `If-Match:
+W/"<tag>"` passes against the strong ETag the server emitted; RFC 9110
+section 13.1.1 requires strong comparison. A CalDAV test pins the
+tolerance for PUT, and `MOVE` shares the helper. Found while landing
+DAV `MOVE` (2026-12-03).
+
+**OPEN: `reference/ratatoskr-caldav-surface.md` still calls recurrence
+and scheduling out of scope** although RRULE / EXDATE round-trip and
+the RFC 6638 outbox slice are implemented (AGENTS.md CalDAV
+paragraphs). The `MKCALENDAR` half of this drift was fixed with DAV
+`MOVE` (2026-12-03).
 
 **OPEN: one id created in two accounts inside one step routes by its
 last destroy.** `split_diff_by_account` resolves a created id that is

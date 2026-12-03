@@ -138,6 +138,11 @@ pub async fn serve(
 const PROPFIND: &str = "PROPFIND";
 const REPORT: &str = "REPORT";
 const MKCALENDAR: &str = "MKCALENDAR";
+const MOVE: &str = "MOVE";
+
+/// Every verb the listener models: the `OPTIONS` `Allow` value and the
+/// `Allow` on a 405 for any other verb.
+const ALLOW: &str = "OPTIONS, PROPFIND, REPORT, GET, PUT, POST, DELETE, MKCALENDAR, MOVE";
 
 /// Resolve the requesting principal from an `Authorization: Basic`
 /// header. Returns `Some(account_id)` when the decoded username matches
@@ -197,7 +202,8 @@ async fn dispatch(
         Method::DELETE => handle_delete(&state, &path, &headers).await,
         Method::POST => handle_post(&state, &path, &headers, &body, connection_id).await,
         Method::OPTIONS => handle_options(),
-        _ => not_found(&format!("{method} {path}")),
+        _ if m == MOVE => handle_move(&state, &path, &headers).await,
+        _ => method_not_allowed(ALLOW),
     }
 }
 
@@ -346,7 +352,7 @@ fn parse_path(fixture: &crate::fixture::Fixture, path: &str) -> ResourcePath {
 /// split that produced this segment already happened. Malformed
 /// escapes (`%X`, `%`, non-hex) pass through verbatim so a
 /// deliberately-broken path still routes deterministically.
-fn percent_decode(segment: &str) -> String {
+pub(crate) fn percent_decode(segment: &str) -> String {
     let bytes = segment.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1137,6 +1143,10 @@ async fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u
         .get("if-match")
         .and_then(|v| v.to_str().ok())
         .map(str::trim);
+    let if_none_match = headers
+        .get("if-none-match")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
 
     // Read-only resolution first so we can early-return without
     // taking the write guard. The fixture image stays read-locked
@@ -1188,6 +1198,12 @@ async fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u
         .events
         .iter()
         .position(|e| e.id == event_id && e.calendar_id == calendar_id);
+    // Checked under the write guard, and before the preconditions:
+    // RFC 9110 13.2.1 evaluates them only when the request would
+    // otherwise succeed, and this one would not.
+    if existing_idx.is_none() && fixture.events.iter().any(|e| e.id == event_id) {
+        return id_live_elsewhere(&event_id);
+    }
     if let Some(im) = if_match {
         let current = existing_idx.map(|i| event_etag(&fixture, &fixture.events[i].id));
         match if_match_matches(im, current.as_deref()) {
@@ -1199,6 +1215,11 @@ async fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u
                 return precondition_failed("If-Match did not match the current ETag");
             }
         }
+    }
+    // `If-None-Match: *` is create-only (RFC 9110 13.1.2); bifrost's
+    // event create sends it.
+    if if_none_match == Some("*") && existing_idx.is_some() {
+        return precondition_failed("If-None-Match: * but event exists");
     }
 
     // Build the new Event from the parsed VEVENT. Preserve any
@@ -1465,10 +1486,7 @@ fn handle_options() -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header("DAV", "1, calendar-access")
-        .header(
-            "Allow",
-            "OPTIONS, PROPFIND, REPORT, GET, PUT, POST, DELETE, MKCALENDAR",
-        )
+        .header("Allow", ALLOW)
         .body(Body::empty())
         .expect("static OPTIONS response builds")
 }
@@ -1537,9 +1555,203 @@ async fn handle_mkcalendar(state: &AppState, path: &str, body: &[u8]) -> Respons
         .expect("static MKCALENDAR response builds")
 }
 
-fn not_implemented(verb: &str) -> Response {
-    let body = format!("CalDAV {verb} not implemented in v0");
-    (StatusCode::NOT_IMPLEMENTED, body).into_response()
+/// `MOVE` of an event resource to another calendar of the same
+/// principal (RFC 4918 section 9.9). This is how bifrost relocates an
+/// event between calendars; it only falls back to PUT-then-DELETE on a
+/// 405 / 501, and the mock refuses that PUT anyway (see `handle_put`:
+/// the model holds one live record per id), so MOVE is the one
+/// relocation path.
+///
+/// The move is one in-place `calendar_id` change inside one
+/// `Fixture::mutate` recording `event_updated`; the change log derives
+/// the rest from placement (an update account-wide, a tombstone in the
+/// calendar it left, a create in the one it joined). What it refuses,
+/// and why: a destination under another principal (403 - an account
+/// change is a different lifecycle and no consumer drives it), a
+/// destination resource name other than the source id (403 - the href
+/// name IS the record id here, so a rename would change identity), the
+/// source calendar as destination (403, RFC 4918 9.9.4), and a missing
+/// destination calendar (409, the RFC's missing-intermediate status).
+async fn handle_move(state: &AppState, path: &str, headers: &HeaderMap) -> Response {
+    let dest = match destination_path(headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let if_match = headers
+        .get("if-match")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let mut fixture = state.shared.fixture.write().expect("fixture lock poisoned");
+    let ResourcePath::Event {
+        user,
+        calendar_id,
+        event_id,
+    } = parse_path(&fixture, path)
+    else {
+        return not_found(path);
+    };
+    if !fixture.calendars_for(&user).any(|c| c.id == calendar_id) {
+        return not_found(path);
+    }
+    let Some(idx) = fixture
+        .events
+        .iter()
+        .position(|e| e.id == event_id && e.calendar_id == calendar_id)
+    else {
+        return not_found(path);
+    };
+    let ResourcePath::Event {
+        user: dest_user,
+        calendar_id: dest_calendar,
+        event_id: dest_id,
+    } = parse_path(&fixture, &dest)
+    else {
+        return forbidden("MOVE destination is not an event resource");
+    };
+    if dest_user != user {
+        return forbidden("MOVE across principals is not modelled");
+    }
+    if dest_id != event_id {
+        return forbidden("MOVE destination name must equal the source event id");
+    }
+    if dest_calendar == calendar_id {
+        return forbidden("MOVE source and destination are the same resource");
+    }
+    if !fixture.calendars_for(&user).any(|c| c.id == dest_calendar) {
+        return (
+            StatusCode::CONFLICT,
+            "MOVE destination calendar does not exist",
+        )
+            .into_response();
+    }
+    // Preconditions are evaluated only once the request would otherwise
+    // succeed (RFC 9110 13.2.1), so a refusal above is never masked by
+    // a stale If-Match.
+    if let Some(im) = if_match {
+        let current = event_etag(&fixture, &event_id);
+        if !matches!(if_match_matches(im, Some(&current)), IfMatchOutcome::Match) {
+            return precondition_failed("If-Match did not match the current ETag");
+        }
+    }
+    // An occupied destination would be a second live record under this
+    // id, which nothing can create (PUT refuses it), so this is a
+    // defensive guard rather than an Overwrite: T replace.
+    if fixture
+        .events
+        .iter()
+        .any(|e| e.id == event_id && e.calendar_id == dest_calendar)
+    {
+        return precondition_failed("MOVE destination exists");
+    }
+    fixture.mutate(|f| {
+        f.events[idx].calendar_id = dest_calendar.clone();
+        crate::fixture::MutationDiff {
+            event_updated: vec![event_id.clone()],
+            ..Default::default()
+        }
+    });
+    let etag = event_etag(&fixture, &event_id);
+    Response::builder()
+        .status(StatusCode::CREATED)
+        .header("ETag", etag)
+        // A 201 without Location identifies the request target, which
+        // is the source the record just left (RFC 9110 15.3.2).
+        .header("Location", dest)
+        .body(Body::empty())
+        .expect("static MOVE response builds")
+}
+
+/// Resolve a WebDAV `Destination` header (RFC 4918 section 10.3) to the
+/// local path it names, shared by the CalDAV and CardDAV `MOVE`. A
+/// path-absolute value is taken as is; an absolute URI must be `http`
+/// on this request's own `Host`, since the listeners serve plain HTTP
+/// and a destination on another origin is another server (502, RFC 4918
+/// 9.9.4). Matching the origin matters: stripping it unchecked would
+/// let a foreign destination with a matching path move a local record.
+#[allow(clippy::result_large_err)]
+pub(crate) fn destination_path(headers: &HeaderMap) -> Result<String, Response> {
+    let Some(raw) = headers.get("destination").and_then(|v| v.to_str().ok()) else {
+        return Err(bad_request("MOVE needs a Destination header"));
+    };
+    let raw = raw.trim();
+    let other_server = || {
+        (
+            StatusCode::BAD_GATEWAY,
+            "MOVE Destination names another server",
+        )
+            .into_response()
+    };
+    let path = if raw.starts_with('/') {
+        raw
+    } else {
+        // Scheme and host compare case-insensitively (RFC 9110 4.3.1);
+        // an omitted port is http's 80.
+        let Some((scheme, rest)) = raw.split_once("://") else {
+            return Err(bad_request("MOVE Destination is not a URI"));
+        };
+        if !scheme.eq_ignore_ascii_case("http") {
+            return Err(other_server());
+        }
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let with_port = |a: &str| {
+            let a = a.to_ascii_lowercase();
+            if a.rsplit_once(':')
+                .is_some_and(|(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
+            {
+                a
+            } else {
+                format!("{a}:80")
+            }
+        };
+        let host = headers.get("host").and_then(|v| v.to_str().ok());
+        if host.map(with_port) != Some(with_port(&rest[..authority_end])) {
+            return Err(other_server());
+        }
+        xml::href_path(raw)
+    };
+    // The listeners address resources by path alone; a query or
+    // fragment would be dropped silently, so it is refused instead.
+    if path.contains(['?', '#']) {
+        return Err(bad_request("MOVE Destination must not carry a query"));
+    }
+    Ok(path.to_string())
+}
+
+/// 405 for a verb the listener does not model, naming the ones it does
+/// (RFC 9110 section 15.5.6 requires `Allow`). bifrost reads 405 / 501
+/// as "the server does not implement this" and takes its fallback; a
+/// 404 would read as a missing resource and fail the operation instead.
+pub(crate) fn method_not_allowed(allow: &'static str) -> Response {
+    Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header("Allow", allow)
+        .body(Body::empty())
+        .expect("static 405 response builds")
+}
+
+pub(crate) fn forbidden(msg: &str) -> Response {
+    (StatusCode::FORBIDDEN, msg.to_string()).into_response()
+}
+
+/// Refuse a PUT whose id is live at another resource (another calendar
+/// or address book, possibly another account's). This is a limit of
+/// the mock's model, not an RFC rule: RFC 4791 / 6352 `no-uid-conflict`
+/// is scoped to the target collection, so a real server may hold one
+/// UID in two collections. Here the record id IS the resource name and
+/// the loader, every other protocol and the change log's placement
+/// ledger address a record by bare id, so a second live record would
+/// collapse into the first. The body names no foreign href on purpose
+/// (it may belong to another account), and the response is not
+/// dressed as a DAV precondition that the request did not violate.
+/// Relocation goes through `MOVE`.
+pub(crate) fn id_live_elsewhere(id: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        format!(
+            "id {id:?} is live at another resource; the mock holds one record per id - use MOVE to relocate"
+        ),
+    )
+        .into_response()
 }
 
 fn not_found(what: &str) -> Response {

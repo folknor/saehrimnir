@@ -165,9 +165,16 @@ async fn dispatch(
         Method::PUT => handle_put(&state, &path, &headers, &body).await,
         Method::DELETE => handle_delete(&state, &path, &headers).await,
         Method::OPTIONS => handle_options(),
-        _ => not_found(&format!("{method} {path}")),
+        _ if m == MOVE => handle_move(&state, &path, &headers).await,
+        _ => crate::caldav::method_not_allowed(ALLOW),
     }
 }
+
+const MOVE: &str = "MOVE";
+
+/// Every verb the listener models: the `OPTIONS` `Allow` value and the
+/// `Allow` on a 405 for any other verb.
+const ALLOW: &str = "OPTIONS, PROPFIND, REPORT, GET, PUT, DELETE, MOVE";
 
 // ── Path parsing ────────────────────────────────────────────────────
 
@@ -204,7 +211,15 @@ fn parse_path(fixture: &crate::fixture::Fixture, path: &str) -> ResourcePath {
     if trimmed.split('/').skip(1).any(str::is_empty) {
         return ResourcePath::Unknown;
     }
-    let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    // Percent-decode each segment, as the CalDAV parser does, so a
+    // request path and a `MOVE` `Destination` carrying the same id
+    // encoded differently resolve to the same record.
+    let decoded: Vec<String> = trimmed
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(crate::caldav::percent_decode)
+        .collect();
+    let segments: Vec<&str> = decoded.iter().map(String::as_str).collect();
     match segments.as_slice() {
         ["principals", u] if fixture.account(u).is_some() => ResourcePath::Principal {
             user: (*u).to_string(),
@@ -783,6 +798,24 @@ async fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u
         .iter()
         .position(|c| c.id == contact_id && c.folder_id == book);
 
+    let parsed = vcard::parse_vcard(body_str);
+    // The resource name is the contact id; a body UID naming another
+    // would be silently rewritten to the URL's, so refuse it as the
+    // CalDAV PUT does.
+    if let Some(body_uid) = parsed.uid.as_deref()
+        && body_uid != contact_id
+    {
+        return bad_request(&format!(
+            "PUT body UID {body_uid:?} does not match URL contact id {contact_id:?}"
+        ));
+    }
+    // See `caldav::id_live_elsewhere`. Both refusals come before the
+    // preconditions, which RFC 9110 13.2.1 evaluates only when the
+    // request would otherwise succeed.
+    if existing_idx.is_none() && fixture.contacts.iter().any(|c| c.id == contact_id) {
+        return crate::caldav::id_live_elsewhere(&contact_id);
+    }
+
     // Preconditions. If-None-Match:* means "create only"; If-Match
     // means "update only, matching etag".
     if let Some(inm) = if_none_match
@@ -803,7 +836,6 @@ async fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u
         }
     }
 
-    let parsed = vcard::parse_vcard(body_str);
     let display_name = parsed.display_name;
     let emails = parsed.emails;
     let phones = parsed.phones;
@@ -932,9 +964,101 @@ fn handle_options() -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header("DAV", "1, 3, addressbook")
-        .header("Allow", "OPTIONS, PROPFIND, REPORT, GET, PUT, DELETE")
+        .header("Allow", ALLOW)
         .body(Body::empty())
         .expect("static OPTIONS response builds")
+}
+
+/// `MOVE` of a contact resource to another address book of the same
+/// principal: the CardDAV twin of `caldav::handle_move`, with the same
+/// refusals for the same reasons (the href name is the contact id, and
+/// the model holds one live record per id). One in-place `folder_id`
+/// change recording `contact_updated`; the change log derives the
+/// tombstone in the book it left and the create in the one it joined.
+async fn handle_move(state: &AppState, path: &str, headers: &HeaderMap) -> Response {
+    use crate::caldav::forbidden;
+    let dest = match crate::caldav::destination_path(headers) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let if_match = headers
+        .get("if-match")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let mut fixture = state.shared.fixture.write().expect("fixture lock poisoned");
+    let ResourcePath::Contact {
+        user,
+        book,
+        contact_id,
+    } = parse_path(&fixture, path)
+    else {
+        return not_found(path);
+    };
+    if !fixture.contact_folders_for(&user).any(|f| f.id == book) {
+        return not_found(path);
+    }
+    let Some(idx) = fixture
+        .contacts
+        .iter()
+        .position(|c| c.id == contact_id && c.folder_id == book && c.account_id == user)
+    else {
+        return not_found(path);
+    };
+    let ResourcePath::Contact {
+        user: dest_user,
+        book: dest_book,
+        contact_id: dest_id,
+    } = parse_path(&fixture, &dest)
+    else {
+        return forbidden("MOVE destination is not a contact resource");
+    };
+    if dest_user != user {
+        return forbidden("MOVE across principals is not modelled");
+    }
+    if dest_id != contact_id {
+        return forbidden("MOVE destination name must equal the source contact id");
+    }
+    if dest_book == book {
+        return forbidden("MOVE source and destination are the same resource");
+    }
+    if !fixture
+        .contact_folders_for(&user)
+        .any(|f| f.id == dest_book)
+    {
+        return (
+            StatusCode::CONFLICT,
+            "MOVE destination address book does not exist",
+        )
+            .into_response();
+    }
+    // Last, as in `caldav::handle_move` (RFC 9110 13.2.1).
+    if let Some(im) = if_match
+        && !if_match_matches(im, &contact_etag(&fixture, &contact_id))
+    {
+        return precondition_failed("If-Match did not match current ETag");
+    }
+    // Unreachable while PUT refuses a second live record; defensive.
+    if fixture
+        .contacts
+        .iter()
+        .any(|c| c.id == contact_id && c.folder_id == dest_book)
+    {
+        return precondition_failed("MOVE destination exists");
+    }
+    fixture.mutate(|f| {
+        f.contacts[idx].folder_id = dest_book.clone();
+        crate::fixture::MutationDiff {
+            contact_updated: vec![contact_id.clone()],
+            ..Default::default()
+        }
+    });
+    let etag = contact_etag(&fixture, &contact_id);
+    Response::builder()
+        .status(StatusCode::CREATED)
+        .header("ETag", etag)
+        .header("Location", dest)
+        .body(Body::empty())
+        .expect("static MOVE response builds")
 }
 
 fn precondition_failed(msg: &str) -> Response {

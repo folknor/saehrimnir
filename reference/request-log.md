@@ -266,7 +266,9 @@ GET /gmail/v1/users/me/messages     <- page 2
 Every CalDAV request records a middleware-style row:
 
 - `command`: `"<METHOD> <path>"` (the extension verbs `PROPFIND` /
-  `REPORT` / `MKCALENDAR` included).
+  `REPORT` / `MKCALENDAR` / `MOVE` included, and an unmodelled verb
+  the listener answers 405). `path` is the request path; a `MOVE`'s
+  `Destination` is not recorded.
 - `detail.query`: the raw query string (or `null`).
 
 The RFC 6638 scheduling-outbox POST
