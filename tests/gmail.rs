@@ -274,6 +274,171 @@ async fn list_threads_filter_after_drops_older() {
     assert_eq!(v["threads"].as_array().unwrap().len(), 2);
 }
 
+// ── q search (fixtures/gmail-search.toml) ───────────────────────────
+
+fn search_router() -> axum::Router {
+    let fix = fixture::load(std::path::Path::new("fixtures/gmail-search.toml")).unwrap();
+    gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)))
+}
+
+/// Percent-encode a `q` value the way bifrost does: everything but
+/// unreserved characters.
+fn enc(q: &str) -> String {
+    q.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// Ids a bifrost-shaped search (`includeSpamTrash=true`, then `q`)
+/// returns on `kind` (`messages` / `threads`), sorted.
+async fn search(kind: &str, q: &str) -> Vec<String> {
+    let uri = format!(
+        "/gmail/v1/users/me/{kind}?includeSpamTrash=true&q={}&maxResults=500",
+        enc(q)
+    );
+    let (status, v) = get_json_with(search_router(), &uri).await;
+    assert_eq!(status, StatusCode::OK, "{q}: {v}");
+    let mut ids: Vec<String> = v[kind]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(v["resultSizeEstimate"], ids.len(), "{q}");
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn search_evaluates_the_operators_bifrost_encodes() {
+    let cases: &[(&str, &[&str])] = &[
+        // Address equality: the plus address is a different mailbox.
+        ("from:ada@example.com", &["m1"]),
+        ("from:ada+work@example.com", &["m3"]),
+        ("from:\"Ada Example\"", &["m1"]),
+        // to: covers Cc.
+        ("to:carol@example.com", &["m1"]),
+        // Whole words: `plan` is not a prefix of `planet`.
+        ("subject:plan", &["m1", "m2"]),
+        ("planet", &["m1"]),
+        ("plane", &[]),
+        // HTML text: inline tags join, block tags separate.
+        ("hello", &["m2"]),
+        ("helloworld", &[]),
+        ("has:attachment", &["m3"]),
+        ("filename:pdf", &["m3"]),
+        ("filename:\"q3 report\"", &["m3"]),
+        ("in:trash", &["m4"]),
+        // bifrost's archive container query.
+        (
+            "-in:inbox -in:sent -in:drafts -in:trash -in:spam",
+            &["m3", "m5"],
+        ),
+        // Label by id, by display name, and a keyword label.
+        ("label:Label_mb-work", &["m3"]),
+        ("label:work-projects", &["m3"]),
+        ("label:urgent", &["m3"]),
+        ("label:nothing-here", &[]),
+        // Unix-second bounds: after inclusive, before exclusive.
+        ("after:1768089600 before:1768262400", &["m2"]),
+        ("after:1768176000", &["m2", "m3"]),
+        ("after:2026/1/12", &["m2", "m3"]),
+        ("-(from:ada@example.com)", &["m2", "m3", "m4", "m5"]),
+        ("from:\"Ada Example\" larger:5M", &[]),
+        ("smaller:1M", &["m1", "m2", "m3", "m4", "m5"]),
+        // bifrost's folded constants.
+        (
+            "(has:attachment OR -has:attachment)",
+            &["m1", "m2", "m3", "m4", "m5"],
+        ),
+        ("has:attachment -has:attachment", &[]),
+        ("in:anywhere", &["m1", "m2", "m3", "m4", "m5"]),
+        // A quoted body term is text, not syntax.
+        ("\"in:trash\"", &["m4"]),
+    ];
+    for (q, want) in cases {
+        assert_eq!(search("messages", q).await, *want, "{q}");
+    }
+}
+
+#[tokio::test]
+async fn search_or_binds_tighter_than_juxtaposition() {
+    // Gmail reads `a b OR c` as `a AND (b OR c)`: only m2 has both
+    // `budget` and `re`; reading `(a b) OR c` would add m3.
+    assert_eq!(
+        search("messages", "subject:budget subject:re OR subject:q3").await,
+        ["m2"]
+    );
+}
+
+#[tokio::test]
+async fn thread_search_needs_one_message_to_match_the_whole_query() {
+    assert_eq!(search("threads", "from:bob@example.com").await, ["t1"]);
+    // m1 is from Ada and m2 says Re, but no single message does both.
+    assert!(
+        search("threads", "from:ada@example.com subject:re")
+            .await
+            .is_empty()
+    );
+    // A negation admits t1 through m2 even though m1 fails it.
+    assert!(
+        search("threads", "-(from:ada@example.com)")
+            .await
+            .iter()
+            .any(|t| t == "t1")
+    );
+}
+
+#[tokio::test]
+async fn search_totals_and_pages_count_matches_only() {
+    let uri = format!(
+        "/gmail/v1/users/me/messages?includeSpamTrash=true&q={}&maxResults=2",
+        enc("-has:attachment")
+    );
+    let (_, v) = get_json_with(search_router(), &uri).await;
+    assert_eq!(v["resultSizeEstimate"], 4);
+    assert_eq!(v["messages"].as_array().unwrap().len(), 2);
+    let next = v["nextPageToken"].as_str().unwrap().to_string();
+    let (_, v) = get_json_with(search_router(), &format!("{uri}&pageToken={next}")).await;
+    assert_eq!(v["messages"].as_array().unwrap().len(), 2);
+    assert!(v.get("nextPageToken").is_none());
+}
+
+#[tokio::test]
+async fn search_refuses_unmodelled_pieces_naming_them() {
+    for (q, piece) in [
+        ("is:unread", "is:unread"),
+        ("a AND b", "AND"),
+        ("subject:(a b)", "subject:(...)"),
+        ("in:chats", "in:chats"),
+        ("{a b}", "{...}"),
+    ] {
+        for kind in ["messages", "threads"] {
+            let uri = format!("/gmail/v1/users/me/{kind}?q={}", enc(q));
+            let (status, v) = get_json_with(search_router(), &uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{q}");
+            assert_eq!(v["error"]["errors"][0]["reason"], "invalidQuery");
+            // The reason, ahead of the echoed query, names the piece.
+            let msg = v["error"]["message"].as_str().unwrap();
+            let reason = msg.split(" (q = ").next().unwrap();
+            assert!(reason.contains(piece), "{q}: {msg}");
+        }
+    }
+    let (status, v) = get_json_with(
+        search_router(),
+        "/gmail/v1/users/me/messages?includeSpamTrash=maybe",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["errors"][0]["reason"], "invalidArgument");
+}
+
 #[tokio::test]
 async fn list_threads_unparseable_q_returns_400_not_unfiltered_dump() {
     // Regression: the buggy code silently ignored unparseable `q=`

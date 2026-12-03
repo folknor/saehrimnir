@@ -1,0 +1,98 @@
+name = "gmail-search"
+
+# Gmail `q` search over both list routes (`tests/gmail.rs`, the
+# `search_*` tests). Each message is shaped so one operator can tell it
+# apart: a display-named sender and a Cc recipient (m1), an HTML-only
+# body whose words cross inline tags and block tags (m2), a plus-address
+# sender, an attachment, a roleless-mailbox label and a keyword label
+# (m3), a Trash message whose body reads like query syntax (m4), and an
+# archived message (m5). m1 and m2 share a thread.
+
+[[account]]
+id = "account-1"
+name = "bob@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "mbx-inbox"
+name = "Inbox"
+role = "inbox"
+
+[[mailbox]]
+id = "mbx-sent"
+name = "Sent"
+role = "sent"
+
+[[mailbox]]
+id = "mbx-trash"
+name = "Trash"
+role = "trash"
+
+[[mailbox]]
+id = "mbx-spam"
+name = "Spam"
+role = "junk"
+
+[[mailbox]]
+id = "mbx-archive"
+name = "All Mail"
+role = "archive"
+
+[[mailbox]]
+id = "mb-work"
+name = "Work Projects"
+
+[[email]]
+id = "m1"
+thread_id = "t1"
+mailbox_ids = ["mbx-inbox"]
+from = { name = "Ada Example", email = "ada@example.com" }
+to = ["bob@example.com"]
+cc = ["carol@example.com"]
+subject = "Budget plan"
+received_at = "2026-01-10T00:00:00Z"
+body_text = "Quarterly planet numbers."
+
+[[email]]
+id = "m2"
+thread_id = "t1"
+mailbox_ids = ["mbx-inbox"]
+from = "bob@example.com"
+to = ["ada@example.com"]
+subject = "Re: Budget plan"
+received_at = "2026-01-12T00:00:00Z"
+body_html = "<p>hel<b>lo</b></p><p>world</p>"
+
+[[email]]
+id = "m3"
+mailbox_ids = ["mb-work"]
+keywords = ["$seen", "urgent"]
+from = "ada+work@example.com"
+to = ["bob@example.com"]
+subject = "Q3 report"
+received_at = "2026-01-14T00:00:00Z"
+body_text = "See attached."
+
+[[email.attachment]]
+blob_id = "blob-q3"
+name = "q3 report.pdf"
+content_type = "application/pdf"
+data_path = "blobs/sample.txt"
+
+[[email]]
+id = "m4"
+mailbox_ids = ["mbx-trash"]
+from = "dave@example.com"
+to = ["bob@example.com"]
+subject = "Old junk"
+received_at = "2026-01-05T00:00:00Z"
+body_text = "OR in:trash"
+
+[[email]]
+id = "m5"
+mailbox_ids = ["mbx-archive"]
+from = "eve@example.com"
+to = ["bob@example.com"]
+subject = "Archived note"
+received_at = "2026-01-08T00:00:00Z"
+body_text = "Kept for later."

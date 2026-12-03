@@ -10,6 +10,7 @@
 mod drafts;
 pub mod drive;
 pub mod mail;
+pub mod search;
 pub(crate) mod settings;
 
 use std::sync::Arc;

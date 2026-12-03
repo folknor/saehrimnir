@@ -88,16 +88,21 @@ tag.
 
 ```
 GET /gmail/v1/users/me/threads
-    ?q=after:YYYY/M/D
+    ?includeSpamTrash=true
+    &q=<gmail query>
     &maxResults=100
     &pageToken=<token>
 ```
 
-Query (`sync/mod.rs`):
+Query:
 
-- `q`: free-form Gmail search query. The mail-sync code only ever
-  emits `after:YYYY/M/D` (no quoting; the date comes from the
-  account's `days_back` config).
+- `includeSpamTrash`: bifrost sends `true` on every list. Must be
+  `true` or `false` (else 400 `invalidArgument`); the mock lists Spam
+  and Trash whatever its value.
+- `q`: Gmail search query. bifrost's inventory and history send none;
+  its search (thread-shaped on this route, message-shaped on the
+  message list) sends the query its encoder builds plus any raw
+  provider query. See "Search (`q`)" below.
 - `maxResults`: page size, default 100.
 - `pageToken`: opaque continuation cursor.
 
@@ -130,7 +135,8 @@ the wire shape described under "Message model" below
 
 ```
 GET /gmail/v1/users/me/messages
-    ?q=after:YYYY/M/D
+    ?includeSpamTrash=true
+    &q=<gmail query>
     &maxResults=100
     &pageToken=<token>
 ```
@@ -153,10 +159,45 @@ Response:
 }
 ```
 
-Same `q=after:YYYY/M/D`-only / `t.<offset>` paging contract as the
-thread list. Most-recent message first, id-lex tiebreak. An
-unsupported `q=` shape is a hard 400 (`reason: invalidQuery`), never
-a silent full-list dump.
+Same parameters and `t.<offset>` paging contract as the thread list.
+Most-recent message first, id-lex tiebreak.
+
+### Search (`q`)
+
+Both list routes evaluate `q` through `src/gmail/search.rs`, whose
+module docs are the full rule set. The query is parsed and validated
+whole before any message is read; an unmodelled piece is a hard 400
+(`reason: invalidQuery`) whose message names it, never a silent
+full-list dump. `resultSizeEstimate` and paging count matches only.
+
+- Grammar: juxtaposition is AND; upper-case `OR` binds tighter than
+  juxtaposition, as in Gmail (`a b OR c` is `a AND (b OR c)`);
+  parentheses; a leading `-` negates a term or group; quoted values
+  with `\"` / `\\` escapes. Refused: `AND`, `{...}`, `+word`,
+  `field:(...)` groups, every other operator.
+- Operators: `from:` / `to:` (`to:` covers To, Cc and Bcc; a bare
+  mailbox address compares equal, anything else is a word phrase),
+  `subject:`, `filename:`, a bare term (senders, recipients, subject,
+  body text and HTML text, attachment names), `has:attachment`,
+  `in:inbox|sent|drafts|trash|spam|anywhere`, `label:` (an exact label
+  id first, then a display name with spaces and `/` as `-`),
+  `after:` (inclusive) / `before:` (exclusive) as Unix seconds or
+  `YYYY/M/D` at UTC midnight against `internalDate`, and
+  `larger:` / `smaller:` (`K` / `M`, 1024-based) against
+  `sizeEstimate`.
+- Text matches whole words, case-insensitively, within one field
+  value, quoted or not: no prefix matching.
+- A thread is listed when one of its messages matches the whole query.
+
+`label:<id>` is a compatibility extension: Gmail documents display
+names for `label:`, while bifrost sends container ids there.
+
+bifrost encoder shapes this grammar reads differently from their
+structured intent: an `Or` whose operand is a multi-term `And` (or a
+two-sided date range, or the archive expansion) is emitted ungrouped,
+so `(a b OR c)` means `a AND (b OR c)`; and a `Body` value is emitted
+bare, so a body search for `in:trash` is a folder filter. The mock
+evaluates the query as Gmail would, which is what exposes both.
 
 ### Message fetch (per-message hydration)
 

@@ -331,22 +331,27 @@ fn kql_values(e: &Email, f: KqlField) -> Vec<String> {
     out
 }
 
-fn words(s: &str) -> Vec<String> {
+/// The words a text value is compared by: split on every
+/// non-alphanumeric character, lower-cased. Shared with the Gmail `q`
+/// evaluator (`src/gmail/search.rs`), which applies the same word rule.
+pub(crate) fn words(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect()
 }
 
-fn term_matches(term: &Term, value: &str) -> bool {
+/// Whether `want` (already split by [`words`]) occurs in `value` as
+/// whole words, adjacent and in order. An empty phrase matches nothing.
+pub(crate) fn phrase_in(want: &[String], value: &str) -> bool {
     let have = words(value);
+    !want.is_empty() && have.len() >= want.len() && have.windows(want.len()).any(|w| w == want)
+}
+
+fn term_matches(term: &Term, value: &str) -> bool {
     match term {
-        Term::Prefix(p) => have.iter().any(|w| w.starts_with(p.as_str())),
-        Term::Phrase(want) => {
-            !want.is_empty()
-                && have.len() >= want.len()
-                && have.windows(want.len()).any(|w| w == want.as_slice())
-        }
+        Term::Prefix(p) => words(value).iter().any(|w| w.starts_with(p.as_str())),
+        Term::Phrase(want) => phrase_in(want, value),
     }
 }
 

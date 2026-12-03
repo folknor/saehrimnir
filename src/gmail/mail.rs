@@ -237,7 +237,7 @@ async fn list_labels(State(state): State<AppState>, headers: HeaderMap) -> Respo
     ok_json(json!({"labels": labels}))
 }
 
-const SYSTEM_LABELS: &[&str] = &[
+pub(super) const SYSTEM_LABELS: &[&str] = &[
     "INBOX",
     "SENT",
     "DRAFT",
@@ -601,24 +601,28 @@ async fn list_threads(
         .clamp(1, THREADS_HARD_MAX);
     let offset = q.offset();
 
+    let search = match parse_search(&q) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     let fixture = state.fixture();
     let history_id = fixture.gmail_history_id(&account_id).to_string();
     let mut threads = thread_summaries(&fixture, &account_id);
-    if let Some(after_q) = &q.q {
-        // v0 only knows the `after:YYYY/M/D` shape ratatoskr's
-        // initial-sync code emits. Anything else - typo, drift, or
-        // a Gmail query operator like `is:unread` - returns BAD
-        // rather than silently dropping the filter and bleeding all
-        // threads through (which the buggy fall-through used to do).
-        let Some(date) = parse_after_query(after_q) else {
-            return error(
-                StatusCode::BAD_REQUEST,
-                &format!("v0 mock only supports q=after:YYYY/M/D (got {after_q:?})"),
-                "invalidQuery",
-            );
-        };
-        let cutoff = crate::timeutil::utc_midnight(date).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
-        threads.retain(|t| t.received_at >= cutoff);
+    if let Some(search) = search {
+        // A thread is listed when one of its messages matches the
+        // whole query; its summary (snippet, sort key) stays the
+        // whole thread's.
+        let search = search.bind(
+            &fixture,
+            &account_id,
+            fixture.inventory_emails_for(&account_id),
+        );
+        let hits: std::collections::BTreeSet<&str> = fixture
+            .inventory_emails_for(&account_id)
+            .filter(|e| search.matches(&fixture, e))
+            .map(|e| e.thread_id.as_str())
+            .collect();
+        threads.retain(|t| hits.contains(t.id.as_str()));
     }
 
     let total = threads.len();
@@ -744,6 +748,18 @@ async fn get_thread(
     }))
 }
 
+/// The message's `sizeEstimate`, which `q` `larger:` / `smaller:`
+/// compare against too.
+pub(super) fn size_estimate(e: &Email) -> u64 {
+    match e.raw_bytes.as_deref() {
+        Some(raw) => raw.len() as u64,
+        None => {
+            (e.body.text.as_deref().map_or(0, str::len)
+                + e.body.html.as_deref().map_or(0, str::len)) as u64
+        }
+    }
+}
+
 pub(super) fn message_value(e: &Email, fixture: &Fixture) -> Value {
     let labels = label_ids_for(e, fixture);
     project_message(e, &labels, fixture.gmail_message_history_id(e))
@@ -751,13 +767,7 @@ pub(super) fn message_value(e: &Email, fixture: &Fixture) -> Value {
 
 fn project_message(e: &Email, labels: &[String], history_id: u64) -> Value {
     let payload = build_payload(e);
-    let body_size: u64 = match e.raw_bytes.as_deref() {
-        Some(raw) => raw.len() as u64,
-        None => {
-            (e.body.text.as_deref().map_or(0, str::len)
-                + e.body.html.as_deref().map_or(0, str::len)) as u64
-        }
-    };
+    let body_size = size_estimate(e);
     let snippet = match e.raw_bytes.as_deref() {
         Some(raw) if e.raw_mime.is_none() => String::from_utf8_lossy(raw)
             .chars()
@@ -955,21 +965,15 @@ async fn list_messages(
         .clamp(1, THREADS_HARD_MAX);
     let offset = q.offset();
 
+    let search = match parse_search(&q) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     let fixture = state.fixture();
     let mut messages: Vec<&Email> = fixture.inventory_emails_for(&account_id).collect();
-    if let Some(after_q) = &q.q {
-        // Same `after:YYYY/M/D`-only contract as `list_threads`: any
-        // other query shape is a hard 400 rather than a silent
-        // full-list bleed-through. See `list_threads` for the rationale.
-        let Some(date) = parse_after_query(after_q) else {
-            return error(
-                StatusCode::BAD_REQUEST,
-                &format!("v0 mock only supports q=after:YYYY/M/D (got {after_q:?})"),
-                "invalidQuery",
-            );
-        };
-        let cutoff = crate::timeutil::utc_midnight(date).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
-        messages.retain(|e| e.received_at >= cutoff);
+    if let Some(search) = search {
+        let search = search.bind(&fixture, &account_id, messages.iter().copied());
+        messages.retain(|e| search.matches(&fixture, e));
     }
     // Most-recent message first; id-lex tiebreak for byte determinism.
     messages.sort_by(|a, b| {
@@ -2287,6 +2291,8 @@ struct GmailQuery {
     /// Every `historyTypes` value on `history.list`, in request order
     /// (the parameter repeats). Empty means the parameter was omitted.
     history_types: Vec<String>,
+    /// `includeSpamTrash` on the list routes, kept raw for validation.
+    include_spam_trash: Option<String>,
 }
 
 impl GmailQuery {
@@ -2314,6 +2320,7 @@ fn parse_query(raw: Option<&str>) -> GmailQuery {
             "format" => out.format = Some(v),
             "startHistoryId" => out.start_history_id = Some(v),
             "historyTypes" => out.history_types.push(v),
+            "includeSpamTrash" => out.include_spam_trash = Some(v),
             _ => {}
         }
     }
@@ -2352,13 +2359,34 @@ fn hex(b: u8) -> Option<u8> {
     }
 }
 
-/// The Gmail listener's only client date input: a `q=after:YYYY/M/D`
-/// search date, not an RFC 3339 timestamp, so it is not one of the
-/// `timeutil::parse_parts` wire timestamps. (Gmail parses no client
-/// RFC 3339 timestamp anywhere; message dates come from the fixture.)
-fn parse_after_query(q: &str) -> Option<jiff::civil::Date> {
-    let rest = q.trim().strip_prefix("after:")?.trim();
-    jiff::civil::Date::strptime("%Y/%m/%d", rest).ok()
+/// The list routes' selection parameters: `q` parsed and validated in
+/// full before any message is read (`src/gmail/search.rs`; an
+/// unmodelled piece is 400 `invalidQuery` naming it), and
+/// `includeSpamTrash` checked as a boolean. The list base always holds
+/// Spam and Trash, which is what `includeSpamTrash=true` (bifrost sends
+/// it on every list) asks for; `false` and omission are accepted and
+/// list the same set.
+fn parse_search(q: &GmailQuery) -> Result<Option<super::search::Query>, Response> {
+    if let Some(v) = q.include_spam_trash.as_deref()
+        && v != "true"
+        && v != "false"
+    {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            &format!("includeSpamTrash must be true or false (got {v:?})"),
+            "invalidArgument",
+        ));
+    }
+    let Some(raw) = q.q.as_deref() else {
+        return Ok(None);
+    };
+    super::search::Query::parse(raw).map(Some).map_err(|msg| {
+        error(
+            StatusCode::BAD_REQUEST,
+            &format!("{msg} (q = {raw:?})"),
+            "invalidQuery",
+        )
+    })
 }
 
 fn encode_token(offset: usize) -> String {
@@ -2412,12 +2440,6 @@ mod tests {
         // Bytes 0xFB 0xFF should produce `+` in standard base64 and
         // `-` in URL-safe.
         assert_eq!(base64url_no_pad(&[0xFB, 0xFF]), "-_8");
-    }
-
-    #[test]
-    fn parse_after_query_accepts_yyyy_m_d() {
-        let d = parse_after_query("after:2026/1/15").unwrap();
-        assert_eq!(d, jiff::civil::date(2026, 1, 15));
     }
 
     #[test]
