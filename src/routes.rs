@@ -177,8 +177,10 @@ pub fn router(state: AppState) -> Router {
 /// (seconds). Non-zero so bifrost enables `scheduled_send`; generous
 /// (365 days) so a harness can stage a hold-until well into the future
 /// without tripping bifrost's `validate_scheduled` window check. The
-/// mock has no clock, so it never actually defers delivery.
-const SUBMISSION_MAX_DELAYED_SEND: u64 = 31_536_000;
+/// mock has no clock: a held submission stays `pending` until canceled
+/// (`src/jmap_submission.rs`), and a `holdfor` above this value is
+/// refused.
+pub(crate) const SUBMISSION_MAX_DELAYED_SEND: u64 = 31_536_000;
 
 async fn root() -> &'static str {
     "saehrimnir\n"
@@ -783,7 +785,21 @@ async fn upload(
     let size = body.len();
     let blob_id = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        fix.store_uploaded_blob(content_type.clone(), body.to_vec())
+        // A blob belongs to the account it was uploaded to (RFC 8620
+        // section 6.1), so the path must name a declared account; a
+        // blob no account could ever consume is refused, not stored.
+        if fix.account(&account_id).is_none() {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "type": "urn:ietf:params:jmap:error:notFound",
+                    "status": 404,
+                    "detail": format!("account {account_id} not found"),
+                })),
+            )
+                .into_response();
+        }
+        fix.store_uploaded_blob(account_id.clone(), content_type.clone(), body.to_vec())
     };
     (
         StatusCode::CREATED,

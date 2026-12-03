@@ -30,6 +30,7 @@ pub mod jmap_identity;
 pub mod jmap_limits;
 pub mod jmap_principals;
 pub mod jmap_scope;
+pub mod jmap_submission;
 pub mod latency;
 pub mod lua;
 pub mod oauth;

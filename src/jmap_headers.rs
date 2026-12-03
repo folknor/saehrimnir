@@ -431,6 +431,26 @@ pub(crate) fn sender(block: &str) -> Value {
         .map_or(Value::Null, |(_, raw)| addresses(raw))
 }
 
+/// Every mailbox of every `name` field in the block, in order, as a JMAP
+/// `EmailAddress[]` (`{ name, email }`), `null` when there is none: the
+/// `Email/get` `from` / `to` of a raw message, whose structured slots keep
+/// only the first mailbox.
+pub(crate) fn field_mailboxes(block: &str, name: &str) -> Value {
+    let list: Vec<Value> = split_fields(block)
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .flat_map(|(_, raw)| match addresses(raw) {
+            Value::Array(list) => list,
+            _ => vec![],
+        })
+        .collect();
+    if list.is_empty() {
+        Value::Null
+    } else {
+        Value::Array(list)
+    }
+}
+
 /// Every mailbox address of every `name` field in the block, in order.
 pub(crate) fn field_addresses(block: &str, name: &str) -> Vec<String> {
     split_fields(block)

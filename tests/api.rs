@@ -187,10 +187,9 @@ async fn jmap_raw_send_uploads_imports_and_submits_into_sent() {
     // The imported message is the uploaded bytes verbatim.
     assert_eq!(mr[0][1]["created"]["i0"]["size"], raw.len());
     assert_eq!(mr[1][0], "EmailSubmission/set");
-    assert_eq!(
-        mr[1][1]["created"]["submit0"]["id"],
-        format!("submission-{imported_id}")
-    );
+    // Ids are minted per account, never derived from the email (one
+    // email can be submitted twice: a reschedule does exactly that).
+    assert_eq!(mr[1][1]["created"]["submit0"]["id"], "submission-1");
     // RFC 8621 §7.5: onSuccessUpdateEmail is an implicit Email/set whose
     // response follows the submission's under the same callId.
     assert_eq!(mr.len(), 3, "{mr:?}");
@@ -275,8 +274,9 @@ async fn email_submission_resolves_identity_id_against_the_account() {
     )
     .await;
     let mr = v["methodResponses"].as_array().unwrap();
+    // The refused creates minted nothing.
     assert_eq!(
-        mr[0][1]["created"]["submit0"]["id"], "submission-draft-001",
+        mr[0][1]["created"]["submit0"]["id"], "submission-1",
         "{mr:?}"
     );
     assert_eq!(mr[1][1]["destroyed"], json!(["draft-001"]));
@@ -323,7 +323,7 @@ async fn email_submission_rejected_on_success_update_surfaces_in_implicit_email_
 
     assert_eq!(mr[0][0], "EmailSubmission/set");
     assert_eq!(
-        mr[0][1]["created"]["submit0"]["id"], "submission-draft-001",
+        mr[0][1]["created"]["submit0"]["id"], "submission-1",
         "the submission itself succeeded"
     );
     assert!(mr[0][1]["notCreated"].is_null());
@@ -336,7 +336,7 @@ async fn email_submission_rejected_on_success_update_surfaces_in_implicit_email_
     assert_eq!(err["properties"], json!(["mailboxIds"]));
 
     assert_eq!(mr[2][0], "EmailSubmission/set");
-    assert_eq!(mr[2][1]["created"]["submit1"]["id"], "submission-draft-001");
+    assert_eq!(mr[2][1]["created"]["submit1"]["id"], "submission-2");
     assert_eq!(mr[3][0], "Email/set");
     assert_eq!(mr[3][2], "c1");
     assert_eq!(mr[3][1]["notUpdated"]["draft-001"]["type"], "invalidPatch");
@@ -6119,15 +6119,18 @@ async fn email_submission_checks_from_and_mail_from_against_the_identity() {
         json!(["envelope"])
     );
 
-    for env in [
+    for (n, env) in [
         None,
         Some(json!({ "mailFrom": { "email": "test@example.com" }, "rcptTo": rcpt })),
         Some(json!({ "mailFrom": { "email": "" }, "rcptTo": rcpt })),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let v = post_jmap(app.clone(), submission("draft-001", env.clone())).await;
         assert_eq!(
             outcome(&v)["created"]["s"]["id"],
-            "submission-draft-001",
+            format!("submission-{}", n + 1),
             "{env:?}: {v:?}"
         );
     }

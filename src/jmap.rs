@@ -210,14 +210,15 @@ fn dispatch_unchecked(
             }
             "ContactCard/set" => crate::jmap_contacts::contact_card_set(&mut fix, args, created),
             "Email/import" => email_import(&mut fix, args, created),
-            "EmailSubmission/set" => {
-                email_submission_set(&mut fix, args, prior, created).map(|(response, email_set)| {
-                    if let Some(email_set) = email_set {
-                        implicit.push(("Email/set".to_string(), email_set));
-                    }
-                    response
-                })
-            }
+            "EmailSubmission/set" => crate::jmap_submission::email_submission_set(
+                &mut fix, args, prior, created,
+            )
+            .map(|(response, email_set)| {
+                if let Some(email_set) = email_set {
+                    implicit.push(("Email/set".to_string(), email_set));
+                }
+                response
+            }),
             _ => unreachable!(),
         };
         return match res {
@@ -235,7 +236,11 @@ fn dispatch_unchecked(
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
         },
-        "Mailbox/queryChanges" => match mailbox_query_changes(&fix, args) {
+        "EmailSubmission/get" => match crate::jmap_submission::email_submission_get(&fix, args) {
+            Ok(v) => (name.to_string(), v),
+            Err(err) => ("error".to_string(), err),
+        },
+        "Mailbox/queryChanges" | "Email/queryChanges" => match query_changes(&fix, name, args) {
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
         },
@@ -809,13 +814,19 @@ fn mailbox_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     Ok(Value::Object(out))
 }
 
-/// RFC 8620 §5.6. `Mailbox/query` reports `canCalculateChanges: false`,
-/// so every call is `cannotCalculateChanges` (after the account check).
-fn mailbox_query_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
+/// `Mailbox/queryChanges` and `Email/queryChanges`: no query history is
+/// kept, so both are always `cannotCalculateChanges` (RFC 8620 section
+/// 5.6), the answer that tells a client to re-run the query. Both
+/// `/query` responses advertise `canCalculateChanges: false` to match.
+/// bifrost never sends `Email/queryChanges` (its sync refuses a query
+/// scope before the wire); the RFC-shaped refusal beats `unknownMethod`,
+/// which bifrost reads as a capability change.
+fn query_changes(fixture: &Fixture, name: &str, args: &Value) -> Result<Value, Value> {
     require_account(fixture, args)?;
+    let query = name.trim_end_matches("Changes");
     Err(json!({
         "type": "cannotCalculateChanges",
-        "description": "Mailbox/query does not support queryChanges",
+        "description": format!("{query} does not support queryChanges"),
     }))
 }
 
@@ -921,7 +932,7 @@ fn cannot_calculate_changes(since_state: &str) -> Value {
     })
 }
 
-fn require_account<'a>(fixture: &'a Fixture, args: &'a Value) -> Result<&'a str, Value> {
+pub(crate) fn require_account<'a>(fixture: &'a Fixture, args: &'a Value) -> Result<&'a str, Value> {
     let account_id = args
         .get("accountId")
         .and_then(Value::as_str)
@@ -1588,14 +1599,29 @@ fn serialize_email(e: &Email, fetch_text: bool, fetch_html: bool, fetch_all: boo
     obj.insert("inReplyTo".to_string(), message_ids_or_null(&e.in_reply_to));
     obj.insert("references".to_string(), message_ids_or_null(&e.references));
 
-    obj.insert(
-        "from".to_string(),
-        match &e.from {
-            Some(a) => Value::Array(vec![serialize_address(a)]),
-            None => Value::Null,
-        },
-    );
-    obj.insert("to".to_string(), serialize_address_list(&e.to));
+    // A raw message (raw delivery or `body_raw_bytes`) keeps only its
+    // first From / To mailbox in the structured slots, so `from` / `to`
+    // are read from its own header block - every field, every mailbox -
+    // the way `sender` is. A structured message's block is rendered from
+    // those slots, so reading them directly is the same answer.
+    let headers = crate::imap::assembled_rfc822_headers(e);
+    if e.raw_bytes.is_some() {
+        for (prop, field) in [("from", "From"), ("to", "To")] {
+            obj.insert(
+                prop.to_string(),
+                crate::jmap_headers::field_mailboxes(&headers, field),
+            );
+        }
+    } else {
+        obj.insert(
+            "from".to_string(),
+            match &e.from {
+                Some(a) => Value::Array(vec![serialize_address(a)]),
+                None => Value::Null,
+            },
+        );
+        obj.insert("to".to_string(), serialize_address_list(&e.to));
+    }
     obj.insert("cc".to_string(), serialize_address_list(&e.cc));
     obj.insert("bcc".to_string(), serialize_address_list(&e.bcc));
     obj.insert("replyTo".to_string(), serialize_address_list(&e.reply_to));
@@ -1603,10 +1629,7 @@ fn serialize_email(e: &Email, fetch_text: bool, fetch_html: bool, fetch_all: boo
     // The Email has no Sender slot, so it is read from the assembled
     // header block, where a created email's `sender` and a raw message's
     // own Sender field both live.
-    obj.insert(
-        "sender".to_string(),
-        crate::jmap_headers::sender(&crate::imap::assembled_rfc822_headers(e)),
-    );
+    obj.insert("sender".to_string(), crate::jmap_headers::sender(&headers));
 
     obj.insert(
         "subject".to_string(),
@@ -2246,8 +2269,18 @@ fn build_email_from_create(
         header_names.push(name.clone());
         extra_headers.extend(raws.into_iter().map(|r| (name.clone(), r)));
     }
-    let body_text = jmap_text_body(body);
+    let (body_text, attachments) = create_body(fix, scope.account_id, body)?;
     let server_id = fix.mint_email_id();
+    // RFC 8621 section 4.6: a create that gives no Message-ID gets one
+    // from the server. Derived from the minted id, which is never
+    // reissued within a fixture lifetime, so it is unique among
+    // generated ids and byte-stable across runs; `.invalid` (RFC 2606)
+    // keeps it from naming a real host.
+    let message_id = if message_id.is_empty() {
+        vec![format!("<{server_id}@saehrimnir.invalid>")]
+    } else {
+        message_id
+    };
 
     let email = Email {
         id: server_id.clone(),
@@ -2267,9 +2300,9 @@ fn build_email_from_create(
         message_id,
         in_reply_to,
         references,
-        has_attachment: false,
+        has_attachment: !attachments.is_empty(),
         body: crate::fixture::Body::Text(body_text),
-        attachments: vec![],
+        attachments,
         raw_bytes: None,
         extra_headers,
         reaction_type: None,
@@ -2283,7 +2316,7 @@ pub(crate) fn destroy_ids(args: &Value) -> Result<Vec<String>, Value> {
     parse_destroy_ids(args, "destroy")
 }
 
-fn parse_destroy_ids(args: &Value, argument: &str) -> Result<Vec<String>, Value> {
+pub(crate) fn parse_destroy_ids(args: &Value, argument: &str) -> Result<Vec<String>, Value> {
     // An invalid array member has no Id to key a notDestroyed error by.
     args.get(argument)
         .filter(|value| !value.is_null())
@@ -2308,8 +2341,8 @@ fn with_reply_thread(fix: &Fixture, mut email: Email) -> Email {
 }
 
 /// The non-`header:*` properties an `Email/set` create accepts. The body
-/// properties are all accepted, though only the plain-text body is kept:
-/// bifrost sends `bodyStructure` and `bodyValues` on every create.
+/// properties are read by [`create_body`]: bifrost sends `bodyStructure`
+/// and `bodyValues` on every create.
 const EMAIL_CREATE_PROPERTIES: &[&str] = &[
     "mailboxIds",
     "keywords",
@@ -2472,7 +2505,7 @@ pub(crate) fn is_imap_deleted_keyword(keyword: &str) -> bool {
     keyword.eq_ignore_ascii_case(crate::fixture::IMAP_DELETED_KEYWORD)
 }
 
-fn deleted_keyword_refusal() -> Value {
+pub(crate) fn deleted_keyword_refusal() -> Value {
     invalid_property(
         "keywords",
         "$deleted is IMAP \\Deleted here, which JMAP does not expose (RFC 8621 section 4.1.1)",
@@ -2481,7 +2514,7 @@ fn deleted_keyword_refusal() -> Value {
 
 /// Whether an `Email/set` update patch sets the `\Deleted` keyword,
 /// through the whole `keywords` map or a `keywords/<name>` path.
-fn patch_sets_deleted_keyword(patch: &Value) -> bool {
+pub(crate) fn patch_sets_deleted_keyword(patch: &Value) -> bool {
     let Some(patch) = patch.as_object() else {
         return false;
     };
@@ -2500,26 +2533,289 @@ fn patch_sets_deleted_keyword(patch: &Value) -> bool {
     })
 }
 
-/// Resolve the plain-text body of an `Email/set` create. The compose path
-/// carries `bodyValues` keyed by partId plus a `textBody` part list; prefer
-/// the part `textBody[0]` references, else the first available value.
-fn jmap_text_body(body: &Map<String, Value>) -> String {
-    let Some(values) = body.get("bodyValues").and_then(Value::as_object) else {
-        return String::new();
+/// One leaf of an `Email/set` create's body (RFC 8621 section 4.1.4
+/// `EmailBodyPart`), as far as the create path reads it.
+struct CreateLeaf<'a> {
+    part_id: Option<&'a str>,
+    blob_id: Option<&'a str>,
+    content_type: Option<&'a str>,
+    disposition: Option<&'a str>,
+    name: Option<&'a str>,
+    cid: Option<&'a str>,
+}
+
+impl<'a> CreateLeaf<'a> {
+    fn read(part: &'a Value, prop: &str) -> Result<Self, Value> {
+        let obj = part
+            .as_object()
+            .ok_or_else(|| invalid_property(prop, &format!("{prop} parts must be objects")))?;
+        let s = |k: &str| -> Result<Option<&'a str>, Value> {
+            match obj.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                // Every one of these is rendered into a MIME header.
+                Some(Value::String(v)) if !v.contains(['\r', '\n', '\0']) => Ok(Some(v.as_str())),
+                Some(_) => Err(invalid_property(
+                    prop,
+                    &format!("{prop} part {k} must be a single-line string or null"),
+                )),
+            }
+        };
+        let leaf = Self {
+            part_id: s("partId")?,
+            blob_id: s("blobId")?,
+            content_type: s("type")?,
+            disposition: s("disposition")?,
+            name: s("name")?,
+            cid: s("cid")?,
+        };
+        // RFC 8621 section 4.6: a leaf's content is given by exactly one of
+        // `partId` (a `bodyValues` entry) and `blobId`.
+        if leaf.part_id.is_some() == leaf.blob_id.is_some() {
+            return Err(invalid_property(
+                prop,
+                &format!("{prop} leaf parts need exactly one of partId and blobId"),
+            ));
+        }
+        Ok(leaf)
+    }
+
+    fn is_type(&self, mime: &str) -> bool {
+        self.content_type
+            .unwrap_or("text/plain")
+            .split(';')
+            .next()
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case(mime))
+    }
+}
+
+/// Collect the leaves of a `bodyStructure` tree in document order. A
+/// multipart node carries its children only: content (`partId` /
+/// `blobId`) on it is refused rather than skipped.
+fn create_leaves<'a>(part: &'a Value, out: &mut Vec<CreateLeaf<'a>>) -> Result<(), Value> {
+    match part.get("subParts") {
+        None | Some(Value::Null) => {
+            out.push(CreateLeaf::read(part, "bodyStructure")?);
+            Ok(())
+        }
+        Some(Value::Array(subs)) => {
+            if ["partId", "blobId"]
+                .iter()
+                .any(|k| part.get(*k).is_some_and(|v| !v.is_null()))
+            {
+                return Err(invalid_property(
+                    "bodyStructure",
+                    "a bodyStructure part with subParts may not carry partId or blobId",
+                ));
+            }
+            for sub in subs {
+                create_leaves(sub, out)?;
+            }
+            Ok(())
+        }
+        Some(_) => Err(invalid_property(
+            "bodyStructure",
+            "bodyStructure subParts must be an array",
+        )),
+    }
+}
+
+/// The body of an `Email/set` create: the stored plain text and the
+/// attachments.
+///
+/// RFC 8621 section 4.6: the body comes either as `bodyStructure` (what
+/// bifrost sends: a text/plain and / or text/html leaf under
+/// `multipart/alternative`, inside `multipart/mixed` with one `blobId`
+/// leaf per attachment) or as the flat `textBody` / `htmlBody` /
+/// `attachments` lists, never both. The text is the first text/plain
+/// leaf's `bodyValues` value (never another type's value), empty when
+/// there is none. A text/html leaf is accepted but NOT stored: the
+/// fixture `Email` has one plain-text body, and every protocol projects
+/// that; a create cannot be refused for carrying HTML without failing
+/// every rich-text send. Every `blobId` leaf becomes an [`Attachment`],
+/// its bytes resolved from this account's `Blob/upload` store or an
+/// attachment of one of its emails JMAP can see; every unresolvable id is
+/// named in one `blobNotFound` (`notFound`) before anything is written.
+fn create_body(
+    fix: &Fixture,
+    account_id: &str,
+    body: &Map<String, Value>,
+) -> Result<(String, Vec<Attachment>), Value> {
+    let given = |k: &str| body.get(k).is_some_and(|v| !v.is_null());
+    // `partId` leaves, each with whether it is the plain-text body
+    // candidate; `blobId` leaves become attachments.
+    let mut text_leaves: Vec<(CreateLeaf<'_>, bool)> = Vec::new();
+    let mut blob_leaves: Vec<CreateLeaf<'_>> = Vec::new();
+    if given("bodyStructure") {
+        if let Some(flat) = ["textBody", "htmlBody", "attachments"]
+            .into_iter()
+            .find(|k| given(k))
+        {
+            return Err(invalid_property(
+                flat,
+                &format!("{flat} may not be given alongside bodyStructure"),
+            ));
+        }
+        let mut leaves = Vec::new();
+        create_leaves(&body["bodyStructure"], &mut leaves)?;
+        for leaf in leaves {
+            if leaf.blob_id.is_some() {
+                blob_leaves.push(leaf);
+            } else {
+                // `bodyValues` hold text only (RFC 8621 section 4.1.4).
+                if !leaf
+                    .content_type
+                    .unwrap_or("text/plain")
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("text/")
+                {
+                    return Err(invalid_property(
+                        "bodyStructure",
+                        "a partId leaf must be a text/* part",
+                    ));
+                }
+                let plain = leaf.is_type("text/plain");
+                text_leaves.push((leaf, plain));
+            }
+        }
+    } else {
+        // Each flat list keeps its role: `textBody` / `htmlBody` parts
+        // reference `bodyValues` by `partId` (the first `textBody` part
+        // is the stored text), `attachments` parts are `blobId`s.
+        for key in ["textBody", "htmlBody", "attachments"] {
+            let parts = match body.get(key) {
+                None | Some(Value::Null) => continue,
+                Some(Value::Array(parts)) => parts,
+                Some(_) => return Err(invalid_property(key, &format!("{key} must be an array"))),
+            };
+            for part in parts {
+                let leaf = CreateLeaf::read(part, key)?;
+                match (key, leaf.blob_id.is_some()) {
+                    ("attachments", true) => blob_leaves.push(leaf),
+                    ("attachments", false) => {
+                        return Err(invalid_property(
+                            key,
+                            "attachments parts must carry a blobId",
+                        ));
+                    }
+                    (_, true) => {
+                        return Err(invalid_property(
+                            key,
+                            &format!("{key} parts must reference bodyValues by partId"),
+                        ));
+                    }
+                    (_, false) => {
+                        // An explicit type must agree with the list's
+                        // role, or the content would be relabelled
+                        // (HTML served as the text body, or plain text
+                        // dropped as HTML).
+                        let role = if key == "textBody" {
+                            "text/plain"
+                        } else {
+                            "text/html"
+                        };
+                        if leaf.content_type.is_some() && !leaf.is_type(role) {
+                            return Err(invalid_property(
+                                key,
+                                &format!("{key} parts must be {role}"),
+                            ));
+                        }
+                        text_leaves.push((leaf, key == "textBody"));
+                    }
+                }
+            }
+        }
+    }
+    let values = match body.get("bodyValues") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(values)) => Some(values),
+        Some(_) => {
+            return Err(invalid_property(
+                "bodyValues",
+                "bodyValues must be an object",
+            ));
+        }
     };
-    let part_id = body
-        .get("textBody")
-        .and_then(Value::as_array)
-        .and_then(|parts| parts.first())
-        .and_then(|part| part.get("partId"))
-        .and_then(Value::as_str);
-    part_id
-        .and_then(|pid| values.get(pid))
-        .or_else(|| values.values().next())
-        .and_then(|value| value.get("value"))
-        .and_then(Value::as_str)
-        .map(std::string::ToString::to_string)
-        .unwrap_or_default()
+    let mut text: Option<String> = None;
+    for (leaf, candidate) in &text_leaves {
+        let part_id = leaf.part_id.expect("a non-blob leaf carries a partId");
+        let value = values
+            .and_then(|v| v.get(part_id))
+            .and_then(|v| v.get("value"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                invalid_property(
+                    "bodyValues",
+                    &format!("partId {part_id:?} has no bodyValues entry"),
+                )
+            })?;
+        if *candidate && text.is_none() {
+            text = Some(value.to_string());
+        }
+    }
+    let text = text.unwrap_or_default();
+    let mut attachments = Vec::with_capacity(blob_leaves.len());
+    let mut not_found: Vec<String> = Vec::new();
+    for leaf in &blob_leaves {
+        let blob_id = leaf.blob_id.expect("a blob leaf carries a blobId");
+        let uploaded = fix.uploaded_blob(account_id, blob_id);
+        let stored = fix
+            .jmap_emails_for(account_id)
+            .flat_map(|e| e.attachments.iter())
+            .find(|a| a.blob_id == blob_id);
+        // The download route resolves an attachment id by scanning the
+        // account's emails, so an upload id that an authored attachment
+        // already uses for other bytes (a fixture may author
+        // `uploadblob-1`) would store one content and serve another.
+        if let (Some(u), Some(a)) = (uploaded, stored)
+            && u.data != a.data
+        {
+            return Err(invalid_property(
+                "bodyStructure",
+                &format!(
+                    "blobId {blob_id:?} names both an upload and a different stored attachment"
+                ),
+            ));
+        }
+        let resolved = uploaded
+            .map(|b| (b.data.clone(), Some(b.content_type.clone())))
+            .or_else(|| stored.map(|a| (a.data.clone(), Some(a.content_type.clone()))));
+        let Some((data, stored_type)) = resolved else {
+            if !not_found.iter().any(|id| id == blob_id) {
+                not_found.push(blob_id.to_string());
+            }
+            continue;
+        };
+        let disposition = match leaf.disposition {
+            Some(d) if d.eq_ignore_ascii_case("inline") => Disposition::Inline,
+            // A cid with no disposition is an inline part (bifrost sends
+            // CID-bearing parts without one).
+            None if leaf.cid.is_some() => Disposition::Inline,
+            _ => Disposition::Attachment,
+        };
+        attachments.push(Attachment {
+            blob_id: blob_id.to_string(),
+            name: leaf.name.unwrap_or("attachment").to_string(),
+            content_type: leaf
+                .content_type
+                .map(str::to_string)
+                .or(stored_type)
+                .unwrap_or_else(|| "application/octet-stream".to_string()),
+            size: i64::try_from(data.len()).unwrap_or(i64::MAX),
+            disposition,
+            cid: leaf.cid.map(str::to_string),
+            data,
+        });
+    }
+    if !not_found.is_empty() {
+        let mut err = set_error(
+            "blobNotFound",
+            &format!("blobIds not found: {}", not_found.join(", ")),
+        );
+        err["notFound"] = json!(not_found);
+        return Err(err);
+    }
+    Ok((text, attachments))
 }
 
 /// Apply an `Email/set` update patch to `email`.
@@ -2825,8 +3121,7 @@ fn build_email_from_import(
         .and_then(Value::as_str)
         .ok_or_else(|| invalid_property("blobId", "missing blobId"))?;
     let raw = fix
-        .uploaded_blobs
-        .get(blob_id)
+        .uploaded_blob(scope.account_id, blob_id)
         .map(|b| b.data.clone())
         .ok_or_else(|| set_error("blobNotFound", &format!("unknown blobId {blob_id:?}")))?;
     // Same membership rule as `Email/set` create (RFC 8621 §4.8 imports
@@ -2849,28 +3144,6 @@ fn build_email_from_import(
     Ok((server_id, with_reply_thread(fix, email)))
 }
 
-// ── EmailSubmission/set ─────────────────────────────────────────────
-//
-// RFC 8621 §7. The submission-capable surface bifrost's B5 send cut
-// drives. A `create` marks a referenced `Email` submitted and delivers
-// it: the server-side `onSuccessUpdateEmail` patch files the message in
-// Sent (move out of Drafts), or `onSuccessDestroyEmail` discards it
-// when the caller opted out of saving. The `emailId` is either explicit
-// (draft-send) or an RFC 8620 §3.7 back-reference (`#emailId`) resolved
-// against the preceding `Email/set` (compose) / `Email/import` (raw)
-// response in the same envelope.
-//
-// Scheduled send (`scheduled_send`): the envelope's
-// `mailFrom.parameters.holduntil` (SMTP FUTURERELEASE) is accepted and
-// acknowledged - the mock has no clock, so delivery is immediate, but
-// the submission succeeds rather than erroring so the delegated
-// scheduled path is gateable. `update` (cancel / reschedule via
-// `undoStatus`) is accepted and echoed.
-//
-// The created submission id is deterministic (`submission-<emailId>`)
-// so a follow-up cancel/reschedule can address it. bifrost reads
-// `created.<createId>.id` (and, for a scheduled send, returns it as the
-// undo handle).
 /// Whether `address` may be sent from by an identity whose address is
 /// `identity`. RFC 8621 section 6: an identity address may be a
 /// wildcard `*@domain`, matching any local part at that domain. Domains
@@ -2883,321 +3156,6 @@ pub(crate) fn identity_permits(identity: &str, address: &str) -> bool {
         return false;
     };
     id_domain.eq_ignore_ascii_case(domain) && (id_local == "*" || id_local == local)
-}
-
-/// A submission's `envelope.mailFrom.email`: `Ok(None)` for an omitted
-/// or `null` envelope (the server then derives MAIL FROM, RFC 8621
-/// section 7), the address otherwise. A malformed envelope is
-/// `invalidProperties` naming `envelope`.
-fn parse_envelope_mail_from(sub: &Value) -> Result<Option<String>, Value> {
-    let envelope = match sub.get("envelope") {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::Object(env)) => env,
-        Some(_) => {
-            return Err(invalid_property(
-                "envelope",
-                "envelope must be an object or null",
-            ));
-        }
-    };
-    let bad = |why: &str| invalid_property("envelope", why);
-    let mail_from = envelope
-        .get("mailFrom")
-        .and_then(Value::as_object)
-        .ok_or_else(|| bad("envelope.mailFrom must be an Address object"))?;
-    let email = mail_from
-        .get("email")
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad("envelope.mailFrom.email must be a string"))?;
-    if !envelope.get("rcptTo").is_some_and(Value::is_array) {
-        return Err(bad("envelope.rcptTo must be an Address array"));
-    }
-    Ok(Some(email.to_string()))
-}
-
-/// RFC 8621 section 7.5 / 9.6 sender checks for a submission naming an
-/// identity whose address is `identity`: every From mailbox of the
-/// message must be one the identity may send as (`forbiddenFrom`; a
-/// message with no From has nothing it may send as), and an explicit
-/// envelope MAIL FROM must be too (`forbiddenMailFrom`; the empty
-/// reverse-path is allowed). The From is read from the ASSEMBLED header
-/// block, every instance and every mailbox, so a raw message is judged
-/// by the bytes it will actually send. An omitted envelope is never an
-/// error: the server derives MAIL FROM, falling back to the identity's
-/// own address. The Sender field is not consulted - From names the
-/// author, which is what the identity has to cover.
-fn submission_sender_refusal(email: &Email, sub: &Value, identity: &str) -> Result<(), Value> {
-    let block = crate::imap::assembled_rfc822_headers(email);
-    let from = crate::jmap_headers::field_addresses(&block, "From");
-    if from.is_empty() || !from.iter().all(|a| identity_permits(identity, a)) {
-        return Err(set_error(
-            "forbiddenFrom",
-            &format!(
-                "the message From {from:?} is not permitted for the identity address {identity:?}"
-            ),
-        ));
-    }
-    if let Some(mail_from) = parse_envelope_mail_from(sub)?
-        && !mail_from.is_empty()
-        && !identity_permits(identity, &mail_from)
-    {
-        return Err(set_error(
-            "forbiddenMailFrom",
-            &format!(
-                "envelope mailFrom {mail_from:?} is not permitted for the identity address {identity:?}"
-            ),
-        ));
-    }
-    Ok(())
-}
-
-fn email_submission_set(
-    fixture: &mut Fixture,
-    args: &Value,
-    prior: &[(String, Value)],
-    created: &mut CreatedIds,
-) -> Result<(Value, Option<Value>), Value> {
-    let account_id = require_account(fixture, args)?.to_string();
-    let creates = args
-        .get("create")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let updates = args
-        .get("update")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let on_success_update = match args.get("onSuccessUpdateEmail") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(patches)) => patches.clone(),
-        Some(_) => {
-            return Err(json!({
-                "type": "invalidArguments",
-                "description": "onSuccessUpdateEmail must be an object or null",
-            }));
-        }
-    };
-    let on_success_destroy = parse_destroy_ids(args, "onSuccessDestroyEmail")?;
-
-    let mut created_out = Map::new();
-    let mut not_created = Map::new();
-    let mut updated_out = Map::new();
-    // The implicit Email/set's result maps (RFC 8621 §7.5).
-    let mut implicit_updated = Map::new();
-    let mut implicit_not_updated = Map::new();
-    let mut implicit_destroyed: Vec<String> = Vec::new();
-    // Whether the client asked for any implicit Email/set at all; a
-    // plain submission with neither argument gets no extra response.
-    let wants_implicit_email_set = args
-        .get("onSuccessUpdateEmail")
-        .is_some_and(|v| !v.is_null())
-        || args
-            .get("onSuccessDestroyEmail")
-            .is_some_and(|v| !v.is_null());
-
-    // An `onSuccess*` key that names no create in this call can never
-    // fire. A real server ignores it silently; flag it so a typo'd
-    // fixture or client key does not pass green with nothing moved.
-    for key in on_success_update.keys().chain(on_success_destroy.iter()) {
-        let names_a_create = key
-            .strip_prefix('#')
-            .is_some_and(|create_id| creates.contains_key(create_id));
-        if !names_a_create {
-            eprintln!(
-                "saehrimnir: EmailSubmission/set onSuccess key {key:?} names no \
-                 submission created in this call; ignored"
-            );
-        }
-    }
-
-    let old_state = fixture.state_for(&account_id).to_string();
-    fixture.mutate(|fix| {
-        let mut diff = crate::fixture::MutationDiff::default();
-        for (create_id, sub) in &creates {
-            // Two distinct reference mechanisms reach `emailId`: the
-            // RFC 8620 §3.7 result reference `#emailId` (resolved against
-            // `prior`), and a plain `emailId` string that may itself be a
-            // §5.3 `#creationId` (resolved through `created`).
-            let Some(email_id) =
-                resolve_submission_email_id(sub, prior).and_then(|id| created.resolve(&id))
-            else {
-                not_created.insert(
-                    create_id.clone(),
-                    invalid_property("emailId", "missing or unresolvable emailId"),
-                );
-                continue;
-            };
-            // Scoped to the request's account like every other `/set` id.
-            let Some(email_idx) = fix
-                .emails
-                .iter()
-                .position(|e| e.id == email_id && e.account_id == account_id && e.jmap_visible())
-            else {
-                not_created.insert(
-                    create_id.clone(),
-                    invalid_property("emailId", &format!("emailId {email_id:?} not found")),
-                );
-                continue;
-            };
-            // RFC 8621 §7.5: an `identityId` the account does not hold is
-            // `invalidProperties`, refused before any onSuccess action
-            // can file or destroy the email. Identities are the account's
-            // `[[send_as]]` rows, the set `Identity/get` returns. An
-            // OMITTED `identityId` is accepted although §7 requires it:
-            // bifrost's raw-MIME send (the read-receipt path) creates its
-            // submission without one, and refusing it would fail that
-            // consumer flow on a client gap this mock cannot fix. A
-            // present-but-null or non-string value is refused.
-            if let Some(identity) = sub.get("identityId") {
-                let Some(address) = identity.as_str().and_then(|id| {
-                    fix.send_as_for(&account_id)
-                        .find(|s| s.id == id)
-                        .map(|s| s.send_as_email.clone())
-                }) else {
-                    not_created.insert(
-                        create_id.clone(),
-                        invalid_property(
-                            "identityId",
-                            &format!("identityId {identity} is not an identity of this account"),
-                        ),
-                    );
-                    continue;
-                };
-                if let Err(err) = submission_sender_refusal(&fix.emails[email_idx], sub, &address) {
-                    not_created.insert(create_id.clone(), err);
-                    continue;
-                }
-            } else if let Err(err) = parse_envelope_mail_from(sub) {
-                not_created.insert(create_id.clone(), err);
-                continue;
-            }
-            // Server-side onSuccess action, keyed by this submission's
-            // create-id with the RFC 8621 `#` create-reference prefix.
-            let key = format!("#{create_id}");
-            let idx = email_idx;
-            if let Some(patch) = on_success_update.get(&key) {
-                if patch_sets_deleted_keyword(patch) {
-                    implicit_not_updated.insert(email_id.clone(), deleted_keyword_refusal());
-                } else {
-                    let old_mailboxes = fix.emails[idx].mailbox_ids.clone();
-                    let mut clone = fix.emails[idx].clone();
-                    match apply_email_patch(
-                        fix,
-                        SetScope::new(&account_id, created),
-                        &mut clone,
-                        patch,
-                    ) {
-                        Ok(()) => {
-                            let new_mailboxes = clone.mailbox_ids.clone();
-                            fix.emails[idx] = clone;
-                            fix.sync_mailbox_uids(&email_id, &old_mailboxes, &new_mailboxes);
-                            diff.email_updated.push(email_id.clone());
-                            implicit_updated.insert(email_id.clone(), Value::Null);
-                        }
-                        Err(err) => {
-                            // RFC 8621 §7.5: the submission itself has
-                            // succeeded; only the implicit Email/set
-                            // failed, so the rejection rides that
-                            // response's `notUpdated`, not `notCreated`.
-                            eprintln!(
-                                "saehrimnir: EmailSubmission/set onSuccessUpdateEmail \
-                                 {key:?} rejected for email {email_id:?}: {err}"
-                            );
-                            implicit_not_updated.insert(email_id.clone(), err);
-                        }
-                    }
-                }
-            } else if on_success_destroy.contains(&key) {
-                let mailboxes = fix.emails[idx].mailbox_ids.clone();
-                let owner = fix.emails[idx].account_id.clone();
-                let retired = fix.emails.remove(idx);
-                fix.observe_email_retirement(retired, &mut diff);
-                for mb in &mailboxes {
-                    fix.retire_uid(mb, &email_id);
-                }
-                diff.email_destroyed.push(email_id.clone());
-                diff.email_destroyed_accounts.push(owner);
-                implicit_destroyed.push(email_id.clone());
-            }
-            let undo_status = sub
-                .get("undoStatus")
-                .and_then(Value::as_str)
-                .unwrap_or("final");
-            created.insert(create_id, &format!("submission-{email_id}"));
-            created_out.insert(
-                create_id.clone(),
-                json!({
-                    "id": format!("submission-{email_id}"),
-                    "emailId": email_id,
-                    "undoStatus": undo_status,
-                }),
-            );
-        }
-        diff
-    });
-    let new_state = fixture.state_for(&account_id).to_string();
-
-    // Cancel / reschedule come through as `update` blocks patching
-    // `undoStatus`; the mock has no real queue, so it acknowledges them
-    // without further state change.
-    for id in updates.keys() {
-        updated_out.insert(id.clone(), Value::Null);
-    }
-
-    // RFC 8621 §7.5: `onSuccessUpdateEmail` / `onSuccessDestroyEmail`
-    // are an implicit `Email/set` whose response is returned right after
-    // this one under the same callId. The mock keeps one state token per
-    // account for every type, so old/new state are the same pair.
-    let implicit_email_set = wants_implicit_email_set.then(|| {
-        set_response(
-            &account_id,
-            &old_state,
-            &new_state,
-            Map::new(),
-            Map::new(),
-            implicit_updated,
-            implicit_not_updated,
-            implicit_destroyed,
-            Map::new(),
-        )
-    });
-
-    Ok((
-        set_response(
-            &account_id,
-            &old_state,
-            &new_state,
-            created_out,
-            not_created,
-            updated_out,
-            Map::new(),
-            vec![],
-            Map::new(),
-        ),
-        implicit_email_set,
-    ))
-}
-
-/// Resolve an `EmailSubmission` create's target email id: an explicit
-/// `emailId`, else the RFC 8620 §3.7 back-reference `#emailId`
-/// (`{ resultOf, name, path }`) evaluated as a JSON pointer against the
-/// referenced earlier response in this envelope.
-fn resolve_submission_email_id(sub: &Value, prior: &[(String, Value)]) -> Option<String> {
-    if let Some(id) = sub.get("emailId").and_then(Value::as_str) {
-        return Some(id.to_string());
-    }
-    let reference = sub.get("#emailId")?;
-    let result_of = reference.get("resultOf").and_then(Value::as_str)?;
-    let path = reference.get("path").and_then(Value::as_str)?;
-    let result = prior
-        .iter()
-        .find(|(call_id, _)| call_id == result_of)
-        .map(|(_, value)| value)?;
-    result
-        .pointer(path)
-        .and_then(Value::as_str)
-        .map(str::to_string)
 }
 
 // ── Mailbox/set ─────────────────────────────────────────────────────
@@ -3865,7 +3823,7 @@ const MAILBOX_SERVER_SET: &[&str] = &[
 ];
 
 #[allow(clippy::too_many_arguments)]
-fn set_response(
+pub(crate) fn set_response(
     account_id: &str,
     old_state: &str,
     new_state: &str,

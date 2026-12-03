@@ -1,0 +1,36 @@
+name = "change-attachment"
+
+# A change step that delivers a message carrying an attachment mid-run.
+# The `email_create` op accepts `[[change.email_create.attachment]]`
+# under the same rules as a baseline `[[email.attachment]]`. Drives
+# tests/change_attachments.rs.
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "mbx-inbox"
+name = "Inbox"
+role = "inbox"
+
+[[change]]
+id = "attached"
+
+[[change.email_create]]
+id = "email-att"
+mailbox_ids = ["mbx-inbox"]
+received_at = "2026-01-15T12:00:00Z"
+from = "carol@example.com"
+to = ["test@example.com"]
+subject = "Report"
+body_text = "Attached."
+message_id = ["<att@example.com>"]
+
+[[change.email_create.attachment]]
+blob_id = "blob-change-att"
+name = "sample.txt"
+content_type = "text/plain"
+disposition = "attachment"
+data_path = "blobs/sample.txt"

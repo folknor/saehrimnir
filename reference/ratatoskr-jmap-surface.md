@@ -324,8 +324,11 @@ What the mock serves (RFC 8621 section 2.3 over RFC 8620 section 5.5):
 - Response: `accountId`, `queryState` (the account's state token),
   `canCalculateChanges: false`, `position` (resolved start), `ids`,
   `total` only when asked.
-- `Mailbox/queryChanges` always answers `cannotCalculateChanges`.
-  bifrost defines the method but no sync path calls it.
+- `Mailbox/queryChanges` and `Email/queryChanges` always answer
+  `cannotCalculateChanges` (no query history is kept, and both `/query`
+  responses say `canCalculateChanges: false`). bifrost defines both but
+  no sync path calls either: its sync refuses a query scope before the
+  wire.
 
 ## Identities
 
@@ -401,16 +404,82 @@ Mock contract:
   - an explicit `envelope.mailFrom.email` must be one the identity may
     send as, else `forbiddenMailFrom`; the empty reverse-path is
     allowed. An omitted or `null` envelope is never an error (the
-    server derives MAIL FROM, falling back to the identity's own
-    address). A malformed envelope - not an object, `mailFrom` not an
-    Address with a string `email`, `rcptTo` not an array - is
-    `invalidProperties` naming `envelope`, with or without an
-    `identityId`.
+    server derives it, see "Submissions"). A malformed envelope - not
+    an object, an Address without a single-line string `email`,
+    `parameters` not an object of string-or-null values, `rcptTo` not
+    an array - is `invalidProperties` naming `envelope`, with or
+    without an `identityId`.
   - An identity address may be a wildcard `*@domain` (RFC 8621 §6): it
     permits any local part at that domain. Domains compare
     case-insensitively, local parts exactly.
   With no `identityId` neither check runs (see the omitted-identity
   rule above).
+
+## Submissions
+
+`EmailSubmission/get` and `EmailSubmission/set` (RFC 8621 §7), served
+by `src/jmap_submission.rs`. The consumer flow that needs records is
+bifrost's scheduled-send reschedule (`pim/submission.rs`
+`reschedule_send`): `EmailSubmission/get` by id, require the row
+`pending` with a non-empty `identityId`, an `emailId`, an envelope and
+recipients, then cancel it with an `update` of `undoStatus: canceled`
+guarded by `ifInState` (the read's `state`), then create a replacement
+with the same identity and envelope and a new `holduntil`. Two
+reschedulers race on that guard; the loser gets `stateMismatch`,
+re-reads, sees `canceled` and stops.
+
+Mock contract:
+
+- Every created submission is a row of its account, kept in the fixture
+  image (so `POST /test/fixture/reset` empties it). Ids are
+  `submission-<n>`, minted per account and never reissued within a
+  fixture lifetime; one email can be submitted more than once.
+- The EmailSubmission state is its own per-account token
+  (`<seed>.sub<n>`), moved by exactly the `/set` calls that change a row.
+  It is the `state` of `/get` and the `oldState` / `newState` of `/set`;
+  a stale `ifInState` is a method-level `stateMismatch` that changes
+  nothing. The implicit `Email/set` carries the Email state pair.
+- A row holds `id`, `identityId` (`null` when the create omitted it -
+  such a row can be canceled, but bifrost's reschedule refuses it before
+  writing), `emailId`, `threadId`, `envelope` (with every parameter as
+  given), `sendAt` and `undoStatus`. `deliveryStatus` is `null` and
+  `dsnBlobIds` / `mdnBlobIds` are empty: no delivery is simulated.
+- An omitted envelope is derived from the assembled header block: MAIL
+  FROM is the identity's address, else the Sender, else the first From
+  mailbox; RCPT TO is every To, Cc and Bcc mailbox, deduplicated
+  case-insensitively. An envelope with no recipients is `noRecipients`.
+- FUTURERELEASE (RFC 4865) on MAIL FROM, keyword case-insensitive:
+  `holduntil` must be an RFC 3339 instant, `holdfor` whole seconds no
+  larger than the advertised `maxDelayedSend`, never both, and neither
+  given twice under two spellings; anything else is
+  `invalidProperties` naming `envelope`. A hold (or a non-zero
+  `holdfor`) makes the submission `pending`, else it is `final`. There
+  is no clock: a pending row stays pending until canceled or destroyed,
+  even past its release time. `sendAt` is the `holduntil` instant (at
+  the precision given), else the email's `receivedAt` plus any
+  `holdfor`.
+- `update` may patch only `undoStatus`, and only to the string
+  `canceled` (a `null` or other value is `invalidProperties`):
+  `pending` becomes `canceled`, `canceled` is an unchanged success,
+  `final` is `cannotUnsend`. Any other property is `invalidProperties`
+  naming it; an unknown id is `notFound`. `destroy` removes a row (an
+  unknown id is `notFound`) and touches no email.
+- Every create, update and destroy is judged against the fixture as it
+  stood when the call began; the `onSuccessUpdateEmail` /
+  `onSuccessDestroyEmail` implicit `Email/set` then runs once, keyed by
+  `#<creationId>` for a create or the submission id for an update or
+  destroy. So an `onSuccessDestroyEmail` on one create cannot remove the
+  email another create of the same call still has to validate. The
+  implicit `Email/set` acts only on the request account's JMAP-visible
+  emails and gives each email ONE outcome: a destroy wins over patches;
+  otherwise every patch aimed at it applies in key order, all or none
+  (`notUpdated` with the first refusal). A target gone missing is
+  `notFound` in `notUpdated` / `notDestroyed`. RFC 8621 §7.5 fires those
+  actions when the submission operation succeeds, so a held send is
+  filed in Sent at create time, and a cancel does not undo that.
+- The `created` entry is `{ id, threadId, sendAt, undoStatus }`.
+- `EmailSubmission/changes` and `/query` stay `unknownMethod`; no flow
+  issues them.
 
 ## Methods bifrost-jmap can issue that the mock does not serve
 
@@ -423,13 +492,12 @@ method never reaches the wire against this mock.
 
 | Method | Reached by (bifrost `sync/`) |
 |---|---|
-| `EmailSubmission/get` | reschedule of a scheduled send (`pim/submission.rs` `reschedule_send`) |
 | `VacationResponse/get`, `/set` | settings; gated on `urn:ietf:params:jmap:vacationresponse`, not advertised |
 | `Quota/get` | settings; gated on `urn:ietf:params:jmap:quota`, not advertised |
 | `SieveScript/query`, `/get`, `/set`, `/validate` | server-side filters (`filters.rs`) |
 | `Thread/changes` | served, but no current sync path calls it |
 | `Email/query` with search filters (`text`, `from`, `to`, `subject`, `body`, `hasAttachment`, `hasKeyword`, `sentBefore/After`, FilterOperator) and `collapseThreads` | server search (`pim/search.rs`) - the mock's `Email/query` answers `unsupportedFilter` |
-| `Email/copy`, `Email/parse`, `SearchSnippet/get`, `Blob/copy`, `Blob/get`, `Blob/lookup`, `Principal/getAvailability`, `CalendarEvent/parse`, `ContactCard/parse`, `Core/echo`, every `*/queryChanges` but Mailbox's, `AddressBook/set`, `Calendar/set`, `ShareNotification/*` | no sync path |
+| `Email/copy`, `Email/parse`, `SearchSnippet/get`, `Blob/copy`, `Blob/get`, `Blob/lookup`, `Principal/getAvailability`, `CalendarEvent/parse`, `ContactCard/parse`, `Core/echo`, every `*/queryChanges` but Mailbox's and Email's, `AddressBook/set`, `Calendar/set`, `ShareNotification/*` | no sync path |
 
 The WebSocket upgrade sends `Sec-WebSocket-Protocol: jmap`
 (`client_ws.rs`) and rejects a response without it, so the mock's
@@ -536,7 +604,8 @@ below holds for all seven.
   visibility at that boundary from the change log (its first later
   record's `before`), not from the live fixture.
 - `*/queryChanges` is a separate contract (`tooManyChanges`) and does
-  not page; `Mailbox/queryChanges` is always `cannotCalculateChanges`.
+  not page; `Mailbox/queryChanges` and `Email/queryChanges` are always
+  `cannotCalculateChanges`.
 
 `Email/set`, `Mailbox/set`, `CalendarEvent/set`, and `ContactCard/set`
 accept an omitted or null `destroy` or an array of string ids. Other
@@ -599,17 +668,47 @@ before any mutation; mismatch returns `stateMismatch`.
 ### `Email/set` create
 
 Every property a create names is either stored or refused; none is
-dropped (RFC 8620 §5.3). Accepted: `mailboxIds`, `keywords`,
+dropped (RFC 8620 §5.3), with one exception: an HTML body part (below).
+Accepted: `mailboxIds`, `keywords`,
 `receivedAt` (a `UTCDate`; omitted, the deterministic anchor - the
 latest `receivedAt` in the fixture, or a fixed epoch), `sentAt` (a
 `Date`, the `Date` header; omitted, `receivedAt`), `messageId` /
-`inReplyTo` / `references` (bare ids, stored bracketed), `from` (one
+`inReplyTo` / `references` (bare ids, stored bracketed; a create that
+gives no `messageId`, or an empty one, gets
+`<emailId@saehrimnir.invalid>`, unique among generated ids since email
+ids are never reissued), `from` (one
 address: the Email model holds a single From), `to`, `cc`, `bcc`,
-`replyTo`, `sender`, `subject`, the body properties (`bodyStructure`,
-`bodyValues`, `textBody`, `htmlBody`, `attachments` - bifrost sends
-`bodyStructure` + `bodyValues` on every create; only the plain-text
-value is kept, HTML parts and attachments are not modelled) and
-`header:*` properties. Any other property, a server-set one (`id`,
+`replyTo`, `sender`, `subject`, the body properties and
+`header:*` properties.
+
+The body comes either as `bodyStructure` (what bifrost sends: a
+text/plain and / or text/html leaf, under `multipart/alternative` when
+both, inside `multipart/mixed` with one `blobId` leaf per attachment)
+or as the flat `textBody` / `htmlBody` / `attachments` lists; giving
+both is `invalidProperties` naming the flat one. Each leaf carries
+exactly one of `partId` (a `bodyValues` entry, which must exist) and
+`blobId`; `type`, `name`, `disposition` and `cid` must be single-line
+strings. A multipart node (one with `subParts`) may carry neither, and
+a `partId` leaf in the tree must be `text/*`. The flat lists keep their
+roles: `textBody` / `htmlBody` parts are `partId`s whose explicit
+`type`, if any, is text/plain / text/html respectively, and
+`attachments` parts are `blobId`s; anything else is
+`invalidProperties` naming the list. The stored text is the first text/plain leaf's value (the first
+`textBody` part's in the flat form), even when that value is empty;
+empty when there is none. A text/html leaf is accepted and NOT stored: the
+Email has one plain-text body that every protocol projects, and
+refusing HTML would fail every rich-text send. Every `blobId` leaf
+becomes an attachment (`hasAttachment` true), its bytes resolved from
+this account's `Blob/upload` store, else from an attachment of one of
+its JMAP-visible emails; a `cid` with no disposition is inline. An id
+naming both an upload and a stored attachment with different bytes is
+`invalidProperties` (the download route would serve the stored one).
+Every unresolvable id, including one uploaded to another account, is
+named in one `blobNotFound` (`notFound`) and nothing is created. There
+is no `Blob/copy`, so a cross-account attachment handle cannot be
+reused. `Blob/upload` to an undeclared account is a 404 problem.
+
+Any other property, a server-set one (`id`,
 `blobId`, `threadId`, `size`, `preview`, `hasAttachment`) and
 `headers` are `invalidProperties` naming them. A subject, address or
 message id containing a line break is refused, so no value can start
@@ -851,10 +950,9 @@ submits must be a JMAP-visible email of the request's account
 (`notCreated` otherwise), a present `identityId` must be one of that
 account's identities whose address covers the message From and any
 explicit envelope MAIL FROM (see "Identities"), and the implicit
-`Email/set` acts on
-that email. Its
-`update` map (cancel / reschedule) is acknowledged without lookup, as
-the mock keeps no submission records.
+`Email/set` acts on that email. Its `update` and `destroy` maps resolve
+submission ids among the request account's own rows (see
+"Submissions"); another account's submission is `notFound`.
 
 The rule is one function per container kind (`jmap_scope::SetScope`),
 shared by every create and update path. The test-admin change script's
