@@ -428,6 +428,28 @@ feature gate guards these. All routes are scoped under `/test/`.
   reconnecting client can detect: quiesce the consumer, clear its
   sync state, reset, then resume it. See
   `reference/ratatoskr-imap-surface.md` § "UID-space reset".
+
+  Push state: reset drops every push registration except live
+  connections - Gmail watches and push endpoints, the Pub/Sub sink,
+  Graph and EWS subscriptions (with queued EWS events) and the
+  `/test/push/*` logs all go; connected JMAP WebSockets and IMAP
+  IDLE waiters stay registered. Reset itself pushes nothing (no
+  JMAP `StateChange`, Pub/Sub message, Graph notification or EWS
+  event): per-account state tokens rewind with the image to their
+  baseline values, which a consumer may already have seen, so any
+  push would name a token that no longer means what it did.
+  Reset also does not cancel or fence a push already emitted or in
+  flight. Quiescing therefore means: no step, `/test/email`,
+  `/test/gmail/pubsub/*` or other admin request and no consumer
+  request in flight, and pending push deliveries landed or
+  discarded, before the reset.
+
+  A connection that authenticated before the reset keeps the
+  account it bound, including an IMAP or SMTP session bound through
+  an XOAUTH2 / OAUTHBEARER bearer the reset then dropped. Those
+  listeners never enforce credentials, and the baseline declares
+  the same accounts, so the binding stays valid; a selected IMAP
+  session is closed by the `* BYE` above regardless.
 - `POST /test/fixture/step` -> apply the cursor's current step
   from the Lua-authored change script. Body is JSON; both `{}`
   and an empty body are valid. An optional `{"expect": "step-id"}`

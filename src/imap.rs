@@ -776,6 +776,11 @@ impl Conn {
                             ))
                             .await;
                     }
+                    // Resolved once, at AUTH: the binding is the session's
+                    // identity, not a live token check. A later
+                    // `POST /test/fixture/reset` or token invalidation
+                    // leaves it bound, by design - IMAP never enforces
+                    // credentials and the account survives the rewind.
                     if let Some(token) = sasl_extract_bearer(&decoded)
                         && let Some(id) = self.account_id_for_bearer(&token)
                     {

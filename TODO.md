@@ -298,16 +298,6 @@ Remaining items are unblocked-but-unneeded.
   batches client-side (`CHUNK_SIZE = 200`), so the wire boundary
   is invisible to it; flagged as a v1 thing if we ever want to
   test the batch boundary explicitly.
-- `POST /test/fixture/reset` pushes nothing outside IMAP. It swaps
-  the image without `record_transition`, so per-account state tokens
-  return to their baseline values (possibly ones a consumer already
-  saw) and no JMAP WebSocket `StateChange`, Gmail Pub/Sub message or
-  EWS event fires. The documented harness discipline (quiesce the
-  consumer, clear its sync state, reset, resume) covers it today;
-  revisit if a test wants a live consumer to ride a reset. Related:
-  an IMAP connection bound through XOAUTH2 / OAUTHBEARER stays bound
-  after reset clears the token store.
-
 ## Microsoft Graph (other future work)
 
 v0 mail, calendar, contacts, categories, and `/v1.0/users/{id}/...`

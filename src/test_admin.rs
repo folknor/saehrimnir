@@ -413,6 +413,15 @@ async fn reset_fixture(State(state): State<AppState>) -> StatusCode {
     // Only after the new image is installed and the guard released: a
     // woken idler re-reads the fixture, sees its stale selection and
     // ends with `* BYE`. Earlier, it would diff the old image and park.
+    //
+    // Deliberately no `emit_state_advance`: the rewind lands no
+    // transition and every per-account state token returns to its
+    // baseline value, one a consumer may already hold, so a push here
+    // would announce a token whose history has changed under it. Nor
+    // does reset fence pushes already emitted or in flight (a step
+    // emits after releasing its guard; Gmail / Graph deliveries are
+    // spawned). The harness quiesces around a reset instead; see the
+    // reset bullet in `reference/orchestration.md`.
     state.shared.push.wake_all_imap();
     StatusCode::NO_CONTENT
 }
