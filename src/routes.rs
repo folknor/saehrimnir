@@ -612,8 +612,7 @@ async fn api(
 /// the three HTTP-based protocols.
 ///
 /// Why this is a per-handler helper rather than a tower middleware
-/// (cf. `graph/mod.rs::enforce_bearer_middleware`,
-/// `gmail/mod.rs::enforce_bearer_middleware`): the OAuth sub-
+/// (see `listener::with_bearer`): the OAuth sub-
 /// routers (`/oauth/token`, `/oauth/userinfo`,
 /// `/test/oauth/invalidate`) are merged into this same router and
 /// must NOT be bearer-gated - they're how the client mints a
@@ -632,16 +631,14 @@ fn enforce_bearer(state: &AppState, headers: &HeaderMap) -> Result<(), Box<Respo
     match crate::oauth::check_bearer(&fix, &state.shared.token_store, headers) {
         BearerDecision::Allow => Ok(()),
         BearerDecision::Deny(reason) => Err(Box::new(
-            (
-                StatusCode::UNAUTHORIZED,
-                [(header::WWW_AUTHENTICATE, "Bearer")],
+            reason.apply(
                 Json(json!({
                     "type": "urn:ietf:params:jmap:error:forbidden",
-                    "status": 401,
+                    "status": reason.status().as_u16(),
                     "detail": reason,
-                })),
-            )
+                }))
                 .into_response(),
+            ),
         )),
     }
 }

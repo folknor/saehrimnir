@@ -92,6 +92,8 @@ pub struct SharedHandles {
     /// Process-volatile; cleared by `POST /test/fixture/reset`. See
     /// `crate::announce`.
     pub announce_counts: crate::announce::AnnounceCounters,
+    /// Pending request holds and process-wide correlation ids.
+    pub announce_barriers: crate::announce::Barriers,
     /// Cloud attachment uploads (OneDrive on Graph, Google Drive on the
     /// Gmail listener). Process-volatile; entries cleared by
     /// `POST /test/fixture/reset`, id counters never rewound. See
@@ -118,6 +120,7 @@ impl SharedHandles {
             push: PushHub::new(),
             open_fault: OpenFault::default(),
             announce_counts: crate::announce::AnnounceCounters::default(),
+            announce_barriers: crate::announce::Barriers::default(),
             cloud: crate::cloud::CloudStore::default(),
         }
     }

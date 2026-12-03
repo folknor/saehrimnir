@@ -7,7 +7,7 @@
 
 use axum::{
     Router,
-    extract::{Path, RawQuery, State},
+    extract::{Extension, OriginalUri, Path, RawQuery, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
@@ -601,8 +601,9 @@ async fn list_threads(
         .clamp(1, THREADS_HARD_MAX);
     let offset = q.offset();
 
-    let history_id = state.fixture().gmail_history_id(&account_id).to_string();
-    let mut threads = thread_summaries(&state.fixture(), &account_id);
+    let fixture = state.fixture();
+    let history_id = fixture.gmail_history_id(&account_id).to_string();
+    let mut threads = thread_summaries(&fixture, &account_id);
     if let Some(after_q) = &q.q {
         // v0 only knows the `after:YYYY/M/D` shape ratatoskr's
         // initial-sync code emits. Anything else - typo, drift, or
@@ -661,7 +662,7 @@ struct ThreadSummary {
 
 fn thread_summaries(fixture: &Fixture, account_id: &str) -> Vec<ThreadSummary> {
     let mut by_thread: std::collections::BTreeMap<String, Vec<&Email>> = Default::default();
-    for e in fixture.emails_for(account_id) {
+    for e in fixture.inventory_emails_for(account_id) {
         by_thread.entry(e.thread_id.clone()).or_default().push(e);
     }
     let mut out: Vec<ThreadSummary> = by_thread
@@ -745,7 +746,7 @@ async fn get_thread(
 
 pub(super) fn message_value(e: &Email, fixture: &Fixture) -> Value {
     let labels = label_ids_for(e, fixture);
-    project_message(e, &labels, fixture.gmail_history_id(&e.account_id))
+    project_message(e, &labels, fixture.gmail_message_history_id(e))
 }
 
 fn project_message(e: &Email, labels: &[String], history_id: u64) -> Value {
@@ -955,7 +956,7 @@ async fn list_messages(
     let offset = q.offset();
 
     let fixture = state.fixture();
-    let mut messages: Vec<&Email> = fixture.emails_for(&account_id).collect();
+    let mut messages: Vec<&Email> = fixture.inventory_emails_for(&account_id).collect();
     if let Some(after_q) = &q.q {
         // Same `after:YYYY/M/D`-only contract as `list_threads`: any
         // other query shape is a hard 400 rather than a silent
@@ -1052,11 +1053,12 @@ async fn history(
     State(state): State<AppState>,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
+    Extension(epoch): Extension<crate::announce::RequestEpoch>,
+    OriginalUri(uri): OriginalUri,
 ) -> Response {
     if let Some(r) = super::maybe_override(&state, "history", |_s| Ok(())) {
         return r;
     }
-    let account_id = bearer_account(&state, &headers);
     let q = parse_query(raw.as_deref());
     // `startHistoryId` is the client's cursor. Absent (or 0) means
     // "from the seed", same as the load-time historyId of 1. A value
@@ -1087,6 +1089,8 @@ async fn history(
         }
     };
     let fixture = state.fixture();
+    let account_id =
+        crate::oauth::account_from_bearer(&fixture, &state.shared.token_store, &headers);
     match fixture.gmail_history_since(&account_id, start) {
         crate::fixture::GmailHistory::Unknown => {
             // The cursor predates the retained change log. Real Gmail
@@ -1107,15 +1111,21 @@ async fn history(
             // account head either way. Real Gmail's `historyId` is
             // monotonic but not dense, so a watermark that moved with no
             // matching record is a legal (and consumer-tolerated) answer.
-            let history: Vec<Value> = records
-                .into_iter()
-                .filter_map(|r| types.keep(r))
-                .map(|r| history_record_json(&r))
-                .collect();
-            ok_json(json!({
+            let records: Vec<_> = records.into_iter().filter_map(|r| types.keep(r)).collect();
+            let history: Vec<_> = records.iter().map(history_record_json).collect();
+            let response = ok_json(json!({
                 "history": history,
                 "historyId": history_id.to_string(),
-            }))
+            }));
+            if epoch.0 == fixture.reset_epoch {
+                state.shared.announce_barriers.history_served(
+                    epoch.0,
+                    &format!("GET {}", uri.path()),
+                    &account_id,
+                    &records,
+                );
+            }
+            response
         }
     }
 }

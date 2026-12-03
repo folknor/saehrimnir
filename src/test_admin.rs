@@ -418,28 +418,6 @@ async fn clear_requests(State(state): State<AppState>) -> StatusCode {
 /// `POST /test/fixture/step` applies step-1 against a pristine
 /// image. The fixture's read lock is held only briefly.
 async fn reset_fixture(State(state): State<AppState>) -> StatusCode {
-    state.submission_log.clear();
-    state.shared.request_log.clear();
-    state.shared.token_store.clear();
-    state.shared.latency.clear();
-    state.shared.push.clear();
-    state.shared.open_fault.clear();
-    // Uploaded cloud files and open upload sessions. Their id counters
-    // keep counting, so an upload URL from before the reset 404s rather
-    // than reaching a session minted after it.
-    state.shared.cloud.clear();
-    // Announce-trigger match counts are per-run, not fixture state, so
-    // a reset must zero them or a replayed script's `nth = 2` trigger
-    // would fire on the first request of the second run.
-    state
-        .shared
-        .announce_counts
-        .lock()
-        .expect("announce counter lock poisoned")
-        .clear();
-    if let Some(d) = &state.shared.dispatcher {
-        d.reset_counts();
-    }
     // Lock-ordering convention: when both the cursor mutex and the
     // fixture rwlock are needed, acquire the cursor first. Matches
     // `step_fixture`'s order so a future change that holds both
@@ -449,6 +427,27 @@ async fn reset_fixture(State(state): State<AppState>) -> StatusCode {
         .change_cursor
         .lock()
         .expect("cursor lock poisoned");
+    // Announce-trigger match counts are per-run, not fixture state, so
+    // a reset must zero them or a replayed script's `nth = 2` trigger
+    // would fire on the first request of the second run.
+    state
+        .shared
+        .announce_counts
+        .lock()
+        .expect("announce counter lock poisoned")
+        .clear();
+    state.submission_log.clear();
+    state.shared.request_log.clear();
+    state.shared.latency.clear();
+    state.shared.push.clear();
+    state.shared.open_fault.clear();
+    // Uploaded cloud files and open upload sessions. Their id counters
+    // keep counting, so an upload URL from before the reset 404s rather
+    // than reaching a session minted after it.
+    state.shared.cloud.clear();
+    if let Some(d) = &state.shared.dispatcher {
+        d.reset_counts();
+    }
     {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
         // The epoch survives the rewind and moves, under the same guard
@@ -457,6 +456,8 @@ async fn reset_fixture(State(state): State<AppState>) -> StatusCode {
         let epoch = fix.reset_epoch + 1;
         *fix = (*state.shared.baseline).clone();
         fix.reset_epoch = epoch;
+        state.shared.token_store.clear();
+        state.shared.announce_barriers.reset();
     }
     *cursor = 0;
     // Only after the new image is installed and the guard released: a
@@ -979,6 +980,17 @@ pub(crate) fn advance_change_cursor(
         .change_cursor
         .lock()
         .map_err(|_| lock_poisoned("cursor"))?;
+    advance_change_cursor_locked(shared, &mut cursor, expect, |_, _| {})
+}
+
+/// Apply a step while the caller owns the cursor. Announce can register a
+/// hold under the same fixture guard that committed the advertised history.
+pub(crate) fn advance_change_cursor_locked(
+    shared: &crate::shared::SharedHandles,
+    cursor: &mut usize,
+    expect: Option<&str>,
+    on_commit: impl FnOnce(u64, &[crate::push::AccountPush]),
+) -> Result<StepResult, (StatusCode, Value)> {
     let mut fix = shared
         .fixture
         .write()
@@ -1010,7 +1022,7 @@ pub(crate) fn advance_change_cursor(
 
     *cursor += 1;
     let cursor_after = *cursor;
-    drop(cursor);
+    on_commit(fix.reset_epoch, &committed.pushes);
 
     let new_state = fix.primary_state().to_string();
     let fixture_name = fix.name.clone();
@@ -1122,7 +1134,30 @@ fn commit_step(
             (a, before)
         })
         .collect();
+    let mut stale_windows: std::collections::HashMap<_, _> = step
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            crate::fixture::ChangeOp::EmailDestroyStale { id, transitions } => {
+                Some((id, *transitions))
+            }
+            _ => None,
+        })
+        .collect();
+    let stale = diff
+        .gmail_retired
+        .iter()
+        .filter_map(|snapshot| {
+            let window = stale_windows.remove(&snapshot.email.id)?;
+            (fix.observed.emails.contains_key(&snapshot.email.id)
+                && !diff.email_created.contains(&snapshot.email.id))
+            .then(|| (std::sync::Arc::clone(&snapshot.email), window))
+        })
+        .collect::<Vec<_>>();
     let trans = fix.record_transition(diff);
+    for (email, window) in stale {
+        fix.retain_retired_inventory(email, window);
+    }
 
     // Build the push snapshots while the fixture guard is held.
     let pushes: Vec<crate::push::AccountPush> = fix
@@ -1409,7 +1444,8 @@ impl StepTouches {
                 | ChangeOp::EmailUpdate { .. }
                 | ChangeOp::EmailReaction { .. }
                 | ChangeOp::EmailMove { .. }
-                | ChangeOp::EmailDestroy { .. } => t.emails = true,
+                | ChangeOp::EmailDestroy { .. }
+                | ChangeOp::EmailDestroyStale { .. } => t.emails = true,
                 ChangeOp::MailboxCreate(_)
                 | ChangeOp::MailboxUpdate { .. }
                 | ChangeOp::MailboxDestroy { .. } => t.mailboxes = true,
@@ -1666,7 +1702,7 @@ fn apply_change_step(
                 diff.email_updated.push(id.clone());
                 moved.push(id.clone());
             }
-            ChangeOp::EmailDestroy { id } => {
+            ChangeOp::EmailDestroy { id } | ChangeOp::EmailDestroyStale { id, .. } => {
                 let Some(idx) = fix.emails.iter().position(|e| &e.id == id) else {
                     return Err(step_apply_error(
                         &step.id,

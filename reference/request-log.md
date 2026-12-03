@@ -261,21 +261,16 @@ record only the middleware row.
 ### Announce triggers (`src/announce.rs`)
 
 A fixture `[[announce]]` trigger applies a change step before a
-nominated request is served (see `reference/fixture-format.md`). Each fire
-appends one row under the LISTENER's protocol tag, positioned
-immediately AHEAD of the row for the request it preceded - so the log
-itself shows the interleaving:
-
-```
-GET /gmail/v1/users/me/messages     <- page 1
-ANNOUNCE arrive-new                 <- the change landed here
-GET /gmail/v1/users/me/messages     <- page 2
-```
+nominated request is served (see
+[fixture change triggers](fixture-format.md#request-ordered-change-triggers-optional)).
+Each fire appends a row under the held request's protocol tag before
+that request's own log row. Other requests can log in between.
 
 - `command`: `"ANNOUNCE <step id>"`.
 - `detail.announce`: always `true` - the key to filter on.
 - `detail.step` / `detail.nth`: the step id and which matching request
   it fired before.
+- `detail.request`: the request line without its query string.
 - `detail.applied`: `true` on success, with `detail.state` carrying
   the post-mutation primary state token.
 - On failure `applied` is `false` and `detail.error` explains why
@@ -283,6 +278,14 @@ GET /gmail/v1/users/me/messages     <- page 2
   Both are authoring faults; they are recorded rather than swallowed
   because a trigger that quietly did nothing leaves a race gate
   passing while proving nothing.
+
+For `hold_until`, the ANNOUNCE row also carries an integer
+`detail.barrier_id`. The request row lists its ids in
+`detail.barrier_ids` before waiting. An `ANNOUNCE BARRIER <step id>` row
+uses the held request's protocol and connection id and reports
+`detail.barrier_id`, `detail.request`, and `detail.outcome`
+(`released`, `timeout`, or `reset`). Look up the outcome by id.
+Reset outcomes can appear in the freshly cleared request log.
 
 ### CalDAV (`src/caldav/mod.rs::dispatch`)
 

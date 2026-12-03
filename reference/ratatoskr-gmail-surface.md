@@ -299,10 +299,20 @@ follow-up `history.list` finds a record. The watch's `labelIds` filter
 is stored but not applied. `POST /test/gmail/pubsub/publish` is an
 explicit publish and is not gated.
 
-Every message and thread body carries the account head as its
-`historyId`, not the id of the last record that touched it. bifrost
-reads a message's `historyId` as its `ServerVersion`, so against the
-mock an edit to one message moves every message's version.
+A message body carries the history counter of its last email or
+Gmail label change, with `1` for an untouched fixture message.
+Bifrost uses this value as the message's `ServerVersion`. A mailbox
+role change can advance the version of a message whose Gmail labels
+changed. The version survives change-log eviction. Messages embedded
+in `messagesAdded` carry the record's history id. The profile and thread
+envelopes report the account head.
+
+An opted-in stale-inventory window can surface a retired message id
+in `messages.list` and its contribution to `threads.list`. Single
+message and thread reads resolve live mail. A held inventory request
+can depend on this history handler building the response with the
+announced record after `historyTypes` filtering. See
+[fixture change triggers](fixture-format.md#request-ordered-change-triggers-optional).
 
 ### Mutations
 

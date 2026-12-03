@@ -1,0 +1,51 @@
+name = "backfill-message-versions"
+state = "version"
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "inbox"
+name = "Inbox"
+role = "inbox"
+
+[[mailbox]]
+id = "custom"
+name = "Custom"
+
+[[email]]
+id = "inbox-message"
+mailbox_ids = ["inbox"]
+received_at = "2026-04-01T10:00:00Z"
+from = "sender@example.com"
+to = ["test@example.com"]
+subject = "Inbox message"
+body_text = "The mailbox role will change."
+
+[[email]]
+id = "control"
+mailbox_ids = ["custom"]
+received_at = "2026-04-01T09:00:00Z"
+from = "sender@example.com"
+to = ["test@example.com"]
+subject = "Control"
+body_text = "This message's server version stays at the seed."
+
+[[change]]
+id = "replace-role"
+
+[[change.mailbox_update]]
+id = "inbox"
+role = "trash"
+
+[[change]]
+id = "delete"
+email_destroy = ["inbox-message"]
+stale_inventory_transitions = 1
+
+[[announce]]
+step = "delete"
+before = "GET /gmail/v1/users/me/threads"
+hold_until = "GET /gmail/v1/users/me/history"

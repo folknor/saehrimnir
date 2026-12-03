@@ -101,3 +101,49 @@ message, so the call site compiles unchanged; it should apply
 TODO.md entry stands: one constructor capturing the baseline at load,
 every router reusing it, every `AppState::for_test` caller moved. Needs
 the test files that are other agents' this round.
+
+## Link 2 implementation
+
+Built both halves of bz saehrimnir issue 7, JMAP bearer classification,
+and Gmail per-message historyId. The integration tests exercise both
+fixture formats, positive and negative history releases, reset and
+replay, Graph tombstones and tokenless inventory, Gmail hydration,
+snapshot expiry and id reuse, and a derived Gmail label version.
+
+Decisions made in this link:
+
+- A hold requires a response containing the committed record for
+  every account with Gmail history from that step. A step with no
+  Gmail history can only time out or be reset. This keeps one
+  account's history response from proving another account saw its
+  record. The failsafe is five seconds. Reset cancels a held request
+  with a protocol-shaped 409 so its handler cannot act on the replay.
+- Correlate barrier outcomes and held requests by process-monotonic id
+  because concurrent requests can log between the ANNOUNCE and HTTP
+  rows. The log keeps the outcome as its own row.
+- A change step's optional stale_inventory_transitions counts account
+  transitions starting at the retirement. This gives the harness a
+  deterministic expiry without page retries consuming the window.
+  Snapshot rows use the retired lifetime's placement. They expire
+  when the owning account reaches the cutoff or a live reissue
+  supersedes the id. Reset restores the baseline.
+- Tokenless Graph folder delta is a listing for this purpose. Bifrost's
+  Graph inventory lane in crates/graph/src/account/inventory.rs
+  enumerates that route. Latest and tokened delta still exclude stale
+  rows, including the fallback after an unrecognized cursor. Gmail
+  inventory in crates/google/src/account/inventory.rs hydrates listed
+  ids individually, so its subsequent GET can already return 404.
+
+No open design decision was handed back. The implementation is
+uncommitted: the full shared gate stopped on a non-ASCII en dash in
+the CALRES design note. Cargo tests and all-target Clippy passed.
+The two completed TODO entries were removed in the mixed working
+copy of TODO.md.
+
+## Next link
+
+Move the for_test baseline to the shared construction point and
+migrate the router test callers together. Drop the unused third
+TokenStore::mint argument and migrate its test call sites in the same
+wide-footprint cleanup, when the test files are free. These two items
+remain in TODO.md. Delete this plan when that last link lands.

@@ -52,7 +52,7 @@ fn challenge(resp: &axum::response::Response) -> Option<String> {
         .map(|v| v.to_str().unwrap().to_string())
 }
 
-/// Every bearer-enforcing listener built from `src/listener.rs`, over
+/// Every HTTP bearer-enforcing listener, over
 /// one handle bag, each with a request it would otherwise serve.
 fn enforcing_listeners() -> (
     Vec<(&'static str, axum::Router, &'static str, &'static str)>,
@@ -62,6 +62,7 @@ fn enforcing_listeners() -> (
     let shared = SharedHandles::for_test(shared::handle(fix));
     let s = || shared.clone();
     let apps = vec![
+        ("jmap", jmap_router(&shared), "GET", "/jmap/session"),
         (
             "graph",
             graph::router(graph::AppState { shared: s() }),
@@ -173,6 +174,11 @@ async fn bearer_refusals_keep_each_protocol_envelope() {
             .map(|(_, app, m, u)| (app.clone(), *m, *u))
             .unwrap()
     };
+
+    let (app, m, u) = get("jmap");
+    let body = body_json(send(&app, m, u, Some("Bearer"), None).await).await;
+    assert_eq!(body["type"], "urn:ietf:params:jmap:error:forbidden");
+    assert_eq!(body["status"], 400);
 
     let (app, m, u) = get("graph");
     let body = body_json(send(&app, m, u, Some("Bearer"), None).await).await;

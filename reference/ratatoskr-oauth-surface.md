@@ -168,11 +168,10 @@ it where the envelope carries one:
   co-mount on the Graph listener (the EWS router carries its own
   layer, because it is merged into the Graph router after Graph's
   layers wrap it).
-- JMAP `/jmap/session`, `/jmap/api`, `/jmap/download/*` -> 401 with
+- JMAP `/jmap/session`, `/jmap/api`, and `/jmap/download/*` use
+  `routes::enforce_bearer` and return the JMAP problem body
   `{"type": "urn:ietf:params:jmap:error:forbidden", "status": 401,
-  "detail": "..."}` and a bare `Bearer` challenge for every class:
-  JMAP checks the bearer per handler (`routes::enforce_bearer`) and
-  does not yet apply the class status and challenge.
+  "detail": "..."}`, with `status` and the challenge set by the class.
 - IMAP and SMTP are unaffected; they have their own auth surfaces.
 
 The bearer must be an active access token in the `TokenStore`.

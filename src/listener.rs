@@ -113,21 +113,34 @@ pub fn with_request_tap(router: Router, shared: &SharedHandles, protocol: &'stat
     ))
 }
 
-async fn tap_request(State(tap): State<RequestTap>, req: Request, next: Next) -> Response {
+async fn tap_request(State(tap): State<RequestTap>, mut req: Request, next: Next) -> Response {
     let line = format!("{} {}", req.method(), req.uri().path());
     let query = req.uri().query().map(str::to_string);
     let conn_id = req
         .extensions()
         .get::<axum::extract::ConnectInfo<crate::connection_id::ConnInfo>>()
         .map(|c| c.id);
-    // Announce triggers fire HERE, before the handler, so the change and
-    // its push are strictly ordered ahead of this request's response and
-    // the trigger's own log row lands ahead of this request's row. See
-    // `crate::announce`.
-    crate::announce::fire_for_request(&tap.shared, tap.protocol, &line);
-    tap.shared
-        .request_log
-        .record_with_conn(tap.protocol, line, json!({ "query": query }), conn_id);
+    let epoch = crate::announce::RequestEpoch(
+        tap.shared
+            .fixture
+            .read()
+            .expect("fixture lock poisoned")
+            .reset_epoch,
+    );
+    req.extensions_mut().insert(epoch);
+    if crate::announce::tap(&tap.shared, tap.protocol, &line, query, conn_id, epoch).await {
+        let message = "Fixture reset while request was held";
+        return if tap.protocol == "graph" {
+            crate::graph::error(StatusCode::CONFLICT, "Conflict", message)
+        } else {
+            google_error(
+                StatusCode::CONFLICT,
+                message,
+                "conflict",
+                tap.protocol == "people",
+            )
+        };
+    }
     tap.shared.latency.sleep_for(tap.protocol).await;
     next.run(req).await
 }

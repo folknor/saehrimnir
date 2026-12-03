@@ -746,8 +746,10 @@ async fn list_messages_impl(
         Ok(l) => l,
         Err(e) => return error(StatusCode::BAD_REQUEST, "BadRequest", &e),
     };
-    let mut messages = sorted_messages_in(&fixture, account_id, &m.id);
-    messages.retain(|e| list.matches(e, &m.id));
+    let mut messages = fixture
+        .inventory_emails_for(account_id)
+        .filter(|e| e.mailbox_ids.contains(&m.id) && list.matches(e, &m.id))
+        .collect();
     list.finish(&mut messages);
     let total = messages.len() as u64;
     let top = q.page_size(MESSAGES_DEFAULT_TOP, MESSAGES_MAX_TOP);
@@ -955,7 +957,18 @@ async fn delta_messages_impl(
         }
     }
 
-    let messages = sorted_messages_in(&fixture, account_id, &m.id);
+    // Tokenless delta is also bifrost's inventory walk. Tokened
+    // delta (including its bootstrap fallback) uses live rows only.
+    let mut messages = if q.deltatoken.is_none() {
+        folder_messages(fixture.inventory_emails_for(account_id), &m.id)
+    } else {
+        folder_messages(fixture.emails_for(account_id), &m.id)
+    };
+    messages.sort_by(|a, b| {
+        b.received_at
+            .cmp(&a.received_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     let total = messages.len() as u64;
     let top = q.page_size(MESSAGES_DEFAULT_TOP, MESSAGES_MAX_TOP);
     let offset = match q.offset() {
@@ -1623,23 +1636,13 @@ fn graph_message_tombstone(id: &str) -> Value {
     })
 }
 
-fn sorted_messages_in<'a>(
-    fixture: &'a Fixture,
-    account_id: &'a str,
+fn folder_messages<'a>(
+    emails: impl Iterator<Item = &'a Email>,
     mailbox_id: &str,
 ) -> Vec<&'a Email> {
-    let mut v: Vec<&Email> = fixture
-        .emails_for(account_id)
-        .filter(|e| e.mailbox_ids.iter().any(|id| id == mailbox_id))
-        .collect();
-    // Same determinism contract as JMAP's Email/query: receivedAt
-    // descending with id-lexicographic tiebreak.
-    v.sort_by(|a, b| {
-        b.received_at
-            .cmp(&a.received_at)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    v
+    emails
+        .filter(|email| email.mailbox_ids.iter().any(|id| id == mailbox_id))
+        .collect()
 }
 
 /// `GET /v1.0/me/messages/{id}` (and the `/users/{user}` twin).

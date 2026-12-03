@@ -227,6 +227,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         push: saehrimnir::push::PushHub::new(),
         open_fault: saehrimnir::open_fault::OpenFault::new(),
         announce_counts: saehrimnir::announce::AnnounceCounters::default(),
+        announce_barriers: saehrimnir::announce::Barriers::default(),
         cloud: saehrimnir::cloud::CloudStore::default(),
     };
     let app = with_response_sink(

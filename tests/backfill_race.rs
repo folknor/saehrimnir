@@ -17,43 +17,15 @@
 //!
 //! ## What the mock can and cannot guarantee
 //!
-//! The mock's determinism ends at the socket. It can place the push
-//! at a chosen point in the walk; it cannot schedule what the
-//! consumer does with it. A consumer learning of the change has its
-//! own round trip to make (a Gmail push carries only
-//! `{emailAddress, historyId}`, so the ids arrive via a follow-up
-//! `history.list`), and whether that completes before the backfill
-//! reaches the page carrying the same id is decided by the consumer's
-//! task scheduling, not here. These fixtures make the interleaving
-//! reachable and reproducible; they do not make it certain.
-//!
-//! Making it certain would need a request-dependency barrier the mock
-//! does not have - "hold the page-N request until `history.list` has
-//! been served at least once since the announcement". That is
-//! buildable on top of the same trigger machinery. It is deliberately
-//! not built: no consumer gate is consuming these yet, and an
-//! affordance shaped by guesswork about what a gate will need is how
-//! a mock ends up serving the wrong shape convincingly.
-//!
-//! ## What is NOT staged here
-//!
-//! The resurrection race - backfill selects an id and finds nothing
-//! recorded, the live feed then records and broadcasts `Destroyed`,
-//! and the backfill then broadcasts its already-decided synthetic
-//! `Created` - is not reachable from a mock at all. That window sits
-//! between two operations inside one consumer function with no
-//! intervening I/O and no await point, so there is no request for a
-//! trigger to key on and nothing for the server to interleave with.
-//! Reaching it needs a seam on the consumer side, not an affordance
-//! here.
-//!
-//! The related but distinct case that IS a server behaviour - a
-//! destroyed object still appearing in listings after the feed
-//! retracted it, because the listing is an eventually-consistent
-//! snapshot - would need a stale-inventory affordance this mock does
-//! not have. See `fixtures/backfill-late-tombstone.lua`.
+//! Gmail history can release a held inventory page once it builds the
+//! response carrying the announced record. Consumer-side application
+//! is outside the mock's control. The stale-inventory window stages a
+//! retired id on a later page while single-message hydration stays
+//! authoritative.
 
-use std::sync::Arc;
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::task::Poll;
 
 use axum::{
     body::Body,
@@ -63,27 +35,33 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use saehrimnir::{gmail, lua, routes, shared, shared::SharedHandles, smtp};
+use saehrimnir::{fixture, gmail, graph, routes, shared, shared::SharedHandles, smtp};
 
 /// JMAP/admin router (for `/test/...`) plus the Gmail router, over one
 /// shared handle bag so a watch registered on one and a trigger fired
 /// on the other reach the same `PushHub` and the same request log.
 fn routers(fixture_path: &str) -> (axum::Router, axum::Router) {
-    let path = std::path::Path::new(fixture_path);
-    let source = std::fs::read_to_string(path).unwrap();
-    let chunk = format!("@{}", path.display());
-    let fix = lua::load_source_with_dir(&source, &chunk, path.parent().unwrap()).unwrap();
-    let handle = shared::handle(fix);
-    let shared = SharedHandles::for_test(Arc::clone(&handle));
-    let jmap = routes::router(routes::AppState {
+    let shared = load_shared(fixture_path);
+    (admin_router(&shared), gmail_router(&shared))
+}
+
+fn load_shared(path: &str) -> SharedHandles {
+    let fixture = fixture::load(std::path::Path::new(path)).unwrap();
+    SharedHandles::for_test(shared::handle(fixture))
+}
+
+fn admin_router(shared: &SharedHandles) -> axum::Router {
+    routes::router(routes::AppState {
         shared: shared.clone(),
         submission_log: smtp::SubmissionLog::default(),
         base_url: "http://localhost".into(),
-    });
-    let gmail_app = gmail::router(gmail::AppState {
+    })
+}
+
+fn gmail_router(shared: &SharedHandles) -> axum::Router {
+    gmail::router(gmail::AppState {
         shared: shared.clone(),
-    });
-    (jmap, gmail_app)
+    })
 }
 
 async fn body_json(resp: axum::response::Response) -> Value {
@@ -445,4 +423,297 @@ async fn reset_rewinds_the_trigger_counter_with_the_fixture() {
         requests[0] < announce && announce < requests[1],
         "replayed trigger must fire between page 1 and page 2: {commands:?}"
     );
+}
+
+const STALE_FIXTURE: &str = "fixtures/backfill-stale-inventory.lua";
+const FIRST_PAGE: &str = "/gmail/v1/users/me/messages?maxResults=2";
+const FOLDER: &str = "/v1.0/me/mailFolders/mb-inbox/messages";
+const DELTA: &str = "/v1.0/me/mailFolders/mb-inbox/messages/delta";
+
+async fn assert_held(mut page: Pin<&mut impl Future>) {
+    poll_fn(|cx| {
+        assert!(page.as_mut().poll(cx).is_pending(), "page should be held");
+        Poll::Ready(())
+    })
+    .await;
+}
+
+async fn request(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    auth: &str,
+) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn next_gmail_page(gmail_app: &axum::Router) -> String {
+    let first = get(gmail_app, FIRST_PAGE).await;
+    assert_eq!(ids(&first, "messages"), ["msg-3", "msg-2"]);
+    format!(
+        "{FIRST_PAGE}&pageToken={}",
+        first["nextPageToken"].as_str().unwrap()
+    )
+}
+
+fn ids<'a>(response: &'a Value, container: &str) -> Vec<&'a str> {
+    response[container]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn gmail_history_releases_page_only_when_it_serves_the_announced_tombstones() {
+    let shared = load_shared(STALE_FIXTURE);
+    let gmail_app = gmail_router(&shared);
+    let other_token = shared
+        .token_store
+        .mint("authorization_code", "account-2", 0);
+    let page_uri = next_gmail_page(&gmail_app).await;
+    let page = get(&gmail_app, &page_uri);
+    tokio::pin!(page);
+    assert_held(page.as_mut()).await;
+
+    let history_path = "/gmail/v1/users/me/history";
+    let wrong_account = request(
+        &gmail_app,
+        "GET",
+        history_path,
+        &format!("Bearer {other_token}"),
+    )
+    .await;
+    assert_eq!(wrong_account.status(), StatusCode::OK);
+    assert_eq!(body_json(wrong_account).await["history"], json!([]));
+    assert_held(page.as_mut()).await;
+
+    for query in [
+        "startHistoryId=2",
+        "startHistoryId=1&historyTypes=messageAdded",
+    ] {
+        let filtered = get(&gmail_app, &format!("{history_path}?{query}")).await;
+        assert_eq!(filtered["history"], json!([]));
+        assert_held(page.as_mut()).await;
+    }
+    let unknown = request(
+        &gmail_app,
+        "GET",
+        &format!("{history_path}?startHistoryId=99"),
+        "",
+    )
+    .await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert_held(page.as_mut()).await;
+
+    let history = get(
+        &gmail_app,
+        &format!("{history_path}?startHistoryId=1&historyTypes=messageDeleted"),
+    )
+    .await;
+    assert_eq!(
+        history["history"][0]["messagesDeleted"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let second = tokio::time::timeout(std::time::Duration::from_secs(1), page)
+        .await
+        .unwrap();
+    assert_eq!(ids(&second, "messages"), ["msg-1", "msg-0"]);
+    assert_eq!(
+        ids(
+            &get(&gmail_app, "/gmail/v1/users/me/threads").await,
+            "threads"
+        ),
+        ["msg-3", "msg-2", "msg-1", "msg-0"]
+    );
+    let log = shared.request_log.snapshot();
+    let announce = log
+        .iter()
+        .find(|row| row.command == "ANNOUNCE retract")
+        .unwrap();
+    let barrier_id = &announce.detail["barrier_id"];
+    assert!(barrier_id.is_number());
+    assert!(
+        log.iter()
+            .any(|row| row.detail["barrier_ids"] == json!([barrier_id]))
+    );
+    let released = log
+        .iter()
+        .find(|row| row.command == "ANNOUNCE BARRIER retract")
+        .unwrap();
+    assert_eq!(released.detail["outcome"], "released");
+    assert_eq!(&released.detail["barrier_id"], barrier_id);
+    assert_eq!(
+        released.detail["request"],
+        "GET /gmail/v1/users/me/messages"
+    );
+}
+
+#[tokio::test]
+async fn reset_releases_a_held_page_and_rearms_the_fixture() {
+    let shared = load_shared(STALE_FIXTURE);
+    let admin = admin_router(&shared);
+    let gmail_app = gmail_router(&shared);
+    let uri = next_gmail_page(&gmail_app).await;
+    let held = request(&gmail_app, "GET", &uri, "");
+    tokio::pin!(held);
+    assert_held(held.as_mut()).await;
+
+    // This history request enters before reset but only reads the replay.
+    shared.latency.set("gmail", 50);
+    let previous_history = history(&gmail_app);
+    tokio::pin!(previous_history);
+    assert_held(previous_history.as_mut()).await;
+
+    let reset = request(&admin, "POST", "/test/fixture/reset", "").await;
+    assert_eq!(reset.status(), StatusCode::NO_CONTENT);
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(1), held)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status(), StatusCode::CONFLICT);
+    let log = get(&admin, "/test/requests").await;
+    assert_eq!(log[0]["detail"]["outcome"], "reset");
+    assert_eq!(
+        get(&gmail_app, "/gmail/v1/users/me/profile").await["historyId"],
+        "1"
+    );
+
+    let uri = next_gmail_page(&gmail_app).await;
+    let replay = get(&gmail_app, &uri);
+    tokio::pin!(replay);
+    assert_held(replay.as_mut()).await;
+    assert_eq!(previous_history.await["history"][0]["id"], "2");
+    assert_held(replay.as_mut()).await;
+    history(&gmail_app).await;
+    tokio::time::timeout(std::time::Duration::from_secs(1), replay)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stale_inventory_is_scoped_to_listing_and_expires_without_reviving_an_old_lifetime() {
+    let shared = load_shared(STALE_FIXTURE);
+    let admin = admin_router(&shared);
+    let gmail_app = gmail_router(&shared);
+    let graph_app = graph::router(graph::AppState {
+        shared: shared.clone(),
+    });
+    let latest = get(&graph_app, &format!("{DELTA}?$deltatoken=latest")).await;
+    let delta_link = latest["@odata.deltaLink"].as_str().unwrap();
+
+    let step = request(&admin, "POST", "/test/fixture/step", "").await;
+    assert_eq!(step.status(), StatusCode::OK);
+    let delta = get(&graph_app, delta_link).await;
+    assert_eq!(ids(&delta, "value"), ["msg-1", "msg-0"]);
+    assert_eq!(delta["value"][0]["@removed"]["reason"], "deleted");
+
+    for inventory in [FOLDER, DELTA] {
+        let first = get(&graph_app, &format!("{inventory}?$top=2")).await;
+        assert_eq!(ids(&first, "value"), ["msg-3", "msg-2"]);
+        let second = get(&graph_app, first["@odata.nextLink"].as_str().unwrap()).await;
+        assert_eq!(ids(&second, "value"), ["msg-1", "msg-0"]);
+    }
+    for (app, uri) in [
+        (&graph_app, "/v1.0/me/messages/msg-1"),
+        (&gmail_app, "/gmail/v1/users/me/messages/msg-1"),
+        (&gmail_app, "/gmail/v1/users/me/threads/msg-1"),
+    ] {
+        assert_eq!(
+            request(app, "GET", uri, "").await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    assert_eq!(
+        request(&admin, "POST", "/test/fixture/step", "")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let graph_list = get(&graph_app, FOLDER).await;
+    assert_eq!(
+        ids(&graph_list, "value"),
+        ["msg-1", "msg-3", "msg-2", "msg-0"]
+    );
+    assert_eq!(graph_list["value"][0]["subject"], "Replacement");
+    let threads = get(&gmail_app, "/gmail/v1/users/me/threads").await;
+    assert_eq!(
+        ids(&threads, "threads"),
+        ["replacement", "msg-3", "msg-2", "msg-0"]
+    );
+
+    assert_eq!(
+        request(&admin, "POST", "/test/fixture/step", "")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        ids(&get(&graph_app, FOLDER).await, "value"),
+        ["msg-1", "msg-3", "msg-2"]
+    );
+    // A list request is the first matching request here, so nth=2
+    // leaves the already-applied script alone.
+    let messages = get(&gmail_app, "/gmail/v1/users/me/messages").await;
+    assert_eq!(ids(&messages, "messages"), ["msg-1", "msg-3", "msg-2"]);
+}
+
+#[tokio::test]
+async fn gmail_message_version_tracks_derived_label_changes_without_moving_other_messages() {
+    let (admin, gmail_app) = routers("fixtures/backfill-message-versions.toml");
+    let affected = "/gmail/v1/users/me/messages/inbox-message";
+    let control = "/gmail/v1/users/me/messages/control";
+    assert_eq!(get(&gmail_app, affected).await["historyId"], "1");
+    assert_eq!(get(&gmail_app, control).await["historyId"], "1");
+
+    let role_change = request(&admin, "POST", "/test/fixture/step", "").await;
+    assert_eq!(role_change.status(), StatusCode::OK);
+    let changed = get(&gmail_app, affected).await;
+    assert_eq!(changed["historyId"], "2");
+    assert!(
+        changed["labelIds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("TRASH"))
+    );
+    assert_eq!(get(&gmail_app, control).await["historyId"], "1");
+
+    // The TOML spelling stages both the hold and the stale thread.
+    let threads = get(&gmail_app, "/gmail/v1/users/me/threads");
+    tokio::pin!(threads);
+    assert_held(threads.as_mut()).await;
+    history(&gmail_app).await;
+    assert_eq!(ids(&threads.await, "threads"), ["inbox-message", "control"]);
+}
+
+#[tokio::test]
+async fn gmail_history_hold_times_out_and_serves_inventory() {
+    let (admin, gmail_app) = routers(STALE_FIXTURE);
+    let uri = next_gmail_page(&gmail_app).await;
+    let page = tokio::time::timeout(std::time::Duration::from_secs(10), get(&gmail_app, &uri))
+        .await
+        .unwrap();
+    assert_eq!(ids(&page, "messages"), ["msg-1", "msg-0"]);
+    let log = get(&admin, "/test/requests").await;
+    let outcome = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["command"] == "ANNOUNCE BARRIER retract")
+        .unwrap();
+    assert_eq!(outcome["detail"]["outcome"], "timeout");
 }
