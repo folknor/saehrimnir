@@ -813,15 +813,26 @@ async fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u
             }
         }
     });
-    let etag = contact_etag(&fixture, &contact_id);
     let status = if was_create {
         StatusCode::CREATED
     } else {
         StatusCode::NO_CONTENT
     };
-    Response::builder()
-        .status(status)
-        .header("ETag", etag)
+    // RFC 6352 6.3.2.3: a strong ETag on a PUT response promises that a
+    // GET returns the octets just sent. The mock stores its own
+    // canonical card, so it may promise that only when the card it now
+    // serves IS the request body; otherwise the client learns the new
+    // validator from GET / PROPFIND / REPORT.
+    let mut response = Response::builder().status(status);
+    if fixture
+        .contacts
+        .iter()
+        .find(|c| c.id == contact_id && c.folder_id == book)
+        .is_some_and(|c| vcard::contact_to_vcard(c) == body_str)
+    {
+        response = response.header("ETag", contact_etag(&fixture, &contact_id));
+    }
+    response
         .body(Body::empty())
         .expect("static PUT response builds")
 }
@@ -870,6 +881,17 @@ fn merge_put(
                 .cloned(),
         );
     }
+    let mut residue = parsed.residue;
+    // A rename that echoes back the N this server served for the old
+    // name (bifrost's patch rewrites FN and keeps every other line) is
+    // not a structured name for the new one: binding it would reattach
+    // the old name's components.
+    if let (Some(stored), Some(name)) = (existing, residue.name.as_ref())
+        && stored.display_name.as_deref() != Some(name.display_name.as_str())
+        && name.value == vcard::served_n(stored)
+    {
+        residue.name = None;
+    }
     let contact = crate::fixture::Contact {
         id: contact_id.to_string(),
         account_id: account_id.to_string(),
@@ -883,6 +905,7 @@ fn merge_put(
         photo: parsed.photo,
         groups: existing.map(|c| c.groups.clone()).unwrap_or_default(),
         malformed_vcard: false,
+        vcard: residue,
     };
     contact.check_preferences()?;
     Ok(contact)

@@ -68,9 +68,16 @@ and an ETag.
 ## vCard projection
 
 GET and REPORT emit vCard 3.0 with CRLF line endings, folded at 75
-octets. UID is the contact id. FN holds the display name and N
-repeats it in the family-name slot. The projection emits EMAIL, TEL,
-ORG, TITLE, ADR, NOTE and PHOTO when present.
+octets. The card served is always the mock's own canonical
+interpretation of the contact, not a stored copy of the bytes a client
+PUT (they coincide only when the client sent that canonical card): every
+protocol then reads the same contact, including bifrost, whose vCard
+reader interprets some shapes (Apple labels, ORG / TITLE pairing, an
+FN-less N) differently from the mock. UID is the contact id. FN holds
+the display name; N is the stored structured name (below) while it
+still belongs to that display name, else the display name repeated in
+the family-name slot. The projection emits EMAIL, TEL, ORG, TITLE,
+ADR, NOTE and PHOTO when present, then the stored residue.
 
 - EMAIL / TEL / ADR: the stored label (TEL: the kind) as TYPE values
   and `PREF` for the stored primary, comma-joined in one TYPE
@@ -100,22 +107,82 @@ ORG, TITLE, ADR, NOTE and PHOTO when present.
 - PHOTO: inline bytes as `PHOTO;ENCODING=b;TYPE=<SUBTYPE>:` (e.g.
   `JPEG`), a URI as `PHOTO;VALUE=uri:`. PUT reads both, plus a `data:`
   URI value; base64 that does not decode is 400. An inline photo with
-  no TYPE takes the sniffed image type.
+  no TYPE takes the sniffed image type. Inline is `ENCODING=b` /
+  `base64` or `VALUE=binary`, with at most one media-type hint (`TYPE`
+  or `MEDIATYPE`); any other encoding or value type, two hints, or a
+  hint on a URI photo is 400.
 
 A PUT is a full representation: a property the card omits is
-cleared, PHOTO included. It accepts folded lines, escaped `\,` `\;`
-`\n` `\\`, quoted parameter values and `itemN.` group prefixes. N
-supplies the family-name fallback if FN is absent. What vCard cannot
-carry is preserved on update: email display names (by address) and
-groups. The merged contact must hold at most one primary per list,
-else 400. Setting `malformed_vcard = true` serves a card with an
-unterminated quoted EMAIL parameter to exercise the client's
-`failed_ids` path.
+cleared, PHOTO and residue included. It accepts folded lines, escaped
+`\,` `\;` `\n` `\\`, quoted parameter values and `itemN.` group
+prefixes. What vCard cannot carry is preserved on update: email
+display names (by address) and groups. The merged contact must hold at
+most one primary per list, else 400. Setting `malformed_vcard = true`
+serves a card with an unterminated quoted EMAIL parameter to exercise
+the client's `failed_ids` path.
+
+### Names
+
+An explicit empty `FN:` clears the display name (bifrost clears a name
+that way, echoing the old N). A card with no FN takes its display name
+from N the way bifrost composes one: prefix, given, additional,
+family, suffix, the non-empty ones space-joined. A non-empty N that is
+not the derived form (the display name in the family slot) is stored
+verbatim, bound to the display name the card produced, and served in
+place of the derived N while the contact carries that name. A rename
+through any protocol therefore stops it being served; it serves again
+if the name returns, since it is retained source data for that name. A
+cleared name binds no N, and neither does a PUT that changes FN while
+echoing the N this server served for the old name (bifrost's rename
+keeps every line it did not edit).
+
+### Properties the model has no slot for
+
+The model stores UID, FN, N, EMAIL, TEL, ORG, TITLE, ADR, NOTE and
+PHOTO. Every other property a PUT carries (`BDAY`, `URL`, `NICKNAME`,
+`X-...`) is stored or refused, never dropped:
+
+- Stored as CardDAV-only residue (`Contact::vcard`), each unfolded
+  line verbatim, and re-emitted after the modelled lines on every
+  read. Graph, People and JMAP cannot see it and carry it through
+  their writes; CardDAV MOVE keeps it; the next PUT replaces it. bifrost
+  relies on this: its update re-sends the card it read with every
+  property it does not model untouched.
+- A group of only residue lines (Apple's `item1.URL` +
+  `item1.X-ABLabel`) stays together, re-emitted under a fresh `itemK`
+  numbered past the groups the ORG / TITLE pairing uses.
+- An Apple `X-ABLabel` grouped with exactly one EMAIL, TEL or ADR is
+  that entry's label: `_$!<Work>!$_` unwraps to `work`, lowercased like
+  a TYPE label, and is served as TYPE (no sidecar). It must agree with
+  any TYPE label on the entry, the entry must carry a value, and the
+  label must read back unchanged (non-empty, no surrounding space, no
+  `,` or `"`, not `pref` / `internet`); otherwise 400.
+
+Refused with 400, since the stored contact could not keep the meaning:
+
+- a residue line grouped with a modelled property (other than the
+  `X-ABLabel` case), whose binding a regrouped re-emission would lose;
+- a residue line in a vCard 4.0 card (the mock serves 3.0 and cannot
+  carry 4.0 semantics); a 4.0 card of modelled properties is accepted,
+  its RFC 6868 parameter escapes decoded first;
+- a parameter on a modelled property outside its slot (EMAIL / TEL /
+  ADR: TYPE, PREF; PHOTO: ENCODING, TYPE, VALUE, MEDIATYPE; the rest:
+  none), and a TYPE label carrying `"` or a control character;
+- two differing values for UID, FN, N or NOTE;
+- anything but exactly one `BEGIN:VCARD` ... `END:VCARD` card, a
+  second VERSION, or a VERSION other than 3.0 / 4.0 (none reads as
+  3.0);
+- a character XML 1.0 cannot carry (control characters other than tab,
+  CR and LF; U+FFFE; U+FFFF), since a multiget embeds the card.
 
 ## Mutations
 
-PUT returns 201 on create or 204 on update, with the resulting
-ETag. A supplied UID that differs from the URL id returns 400.
+PUT returns 201 on create or 204 on update. It carries the resulting
+strong ETag only when the card the mock now serves is byte for byte
+the request body (RFC 6352 section 6.3.2.3: a strong ETag on a PUT
+response promises a GET returns the octets sent). Otherwise there is
+no ETag header and the client reads the new one from GET, PROPFIND or
+REPORT; bifrost takes the PUT ETag as optional. A supplied UID that differs from the URL id returns 400.
 A live id at another resource returns 409 before evaluating
 preconditions. The fixture stores one live contact per id.
 
@@ -161,6 +228,4 @@ scope of resource lookups.
 
 ## Out of scope
 
-Collection creation and mutation, COPY, sync-collection, and vCard
-properties outside the projection above (BDAY, URL, X-ABLabel and
-the like), which a PUT ignores.
+Collection creation and mutation, COPY and sync-collection.

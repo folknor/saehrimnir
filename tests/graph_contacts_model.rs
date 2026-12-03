@@ -377,3 +377,218 @@ async fn create_stores_every_graph_field_and_refuses_unknown_properties() {
         "nothing minted"
     );
 }
+
+fn ids(v: &Value) -> Vec<String> {
+    v["value"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The contact list `$filter` is exactly bifrost's exact-address shape,
+/// OData-unescaped (a doubled `'` is one); any other filter is refused,
+/// never answered as the full list or a prefix match. The filter holds
+/// across pages.
+#[tokio::test]
+async fn contact_filter_is_the_exact_address_shape_or_refused() {
+    let (app, handle) = app();
+    {
+        let mut f = handle.write().unwrap();
+        for c in &mut f.contacts {
+            if c.id != "contact-rich" {
+                c.emails = vec![fixture::ContactEmail {
+                    address: "o'hara+x@example.test".into(),
+                    ..Default::default()
+                }];
+            }
+        }
+    }
+    // As bifrost encodes it: quote doubled, then percent-encoded.
+    let filter =
+        "emailAddresses%2Fany%28a%3Aa%2Faddress%20eq%20%27O%27%27Hara%2Bx%40example.test%27%29";
+    for base in [
+        "/v1.0/me/contacts",
+        "/v1.0/me/contactFolders/cf-default/contacts",
+    ] {
+        let (status, page1) = send(
+            &app,
+            "GET",
+            &format!("{base}?$top=1&$filter={filter}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page1}");
+        let next = page1["@odata.nextLink"].as_str().expect("a second page");
+        let next = &next[next.find("/v1.0").unwrap()..];
+        let (status, page2) = send(&app, "GET", next, None).await;
+        assert_eq!(status, StatusCode::OK, "{page2}");
+        let mut all = ids(&page1);
+        all.extend(ids(&page2));
+        all.sort();
+        assert_eq!(all, ["contact-bare", "contact-two-other"], "{base}");
+        assert!(page2.get("@odata.nextLink").is_none());
+
+        // The truncation the old first-quote scan read is not a match.
+        let (_, v) = send(
+            &app,
+            "GET",
+            &format!("{base}?$filter=emailAddresses/any(a:a/address%20eq%20%27o%27)"),
+            None,
+        )
+        .await;
+        assert_eq!(ids(&v), Vec::<String>::new());
+
+        for bad in [
+            "startswith(displayName,%27Ada%27)",
+            "emailAddresses/any(a:b/address%20eq%20%27x%27)",
+            "emailAddresses/any(a:a/address%20eq%20%27x%27)%20or%20true",
+            "emailAddresses/any(a:a/address%20eq%20%27x)",
+            "",
+        ] {
+            let (status, v) = send(&app, "GET", &format!("{base}?$filter={bad}"), None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+            assert_eq!(v["error"]["code"], "BadRequest");
+        }
+        let twice = format!("{base}?$filter={filter}&$filter={filter}");
+        assert_eq!(
+            send(&app, "GET", &twice, None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+}
+
+async fn put_photo(
+    app: &axum::Router,
+    uri: &str,
+    content_type: &str,
+    bytes: Vec<u8>,
+) -> (StatusCode, Value) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:9999")
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, v)
+}
+
+/// bifrost's contact photo upload: `PUT .../contacts/{id}/photo/$value`
+/// with JPEG bytes stores the photo every other protocol reads; a repeat
+/// of the same bytes is a no-op; what Graph would reject is refused with
+/// the photo untouched; the bytes read back from `$value`.
+#[tokio::test]
+async fn contact_photo_upload_stores_reads_back_and_refuses() {
+    let (app, handle) = app();
+    let uri = "/v1.0/me/contacts/contact-bare/photo/$value";
+    let (status, v) = send(&app, "GET", uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(v["error"]["code"], "ImageNotFound");
+
+    let jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 1, 2, 3];
+    let s0 = state(&handle);
+    assert_eq!(
+        put_photo(&app, uri, "image/jpeg", jpeg.clone()).await.0,
+        StatusCode::OK
+    );
+    let s1 = state(&handle);
+    assert_ne!(s0, s1, "an upload is a contact update");
+    assert_eq!(
+        stored(&handle, "contact-bare").photo,
+        Some(fixture::ContactPhoto::Inline {
+            data: jpeg.clone(),
+            media_type: "image/jpeg".into()
+        })
+    );
+    // Replaying the same bytes leaves the same photo and records nothing.
+    assert_eq!(
+        put_photo(&app, uri, "image/jpeg", jpeg.clone()).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(state(&handle), s1);
+
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/jpeg");
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(bytes.to_vec(), jpeg);
+
+    // The /users/{id} form addresses the same contact.
+    let png_signature = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (ct, body) in [
+        ("image/png", jpeg.clone()),
+        ("image/jpeg", png_signature),
+        ("image/jpeg", Vec::new()),
+        ("image/jpeg", {
+            let mut big = jpeg.clone();
+            big.resize(4 * 1024 * 1024 + 1, 0);
+            big
+        }),
+    ] {
+        let (status, v) = put_photo(
+            &app,
+            "/v1.0/users/account-1/contacts/contact-bare/photo/$value",
+            ct,
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{ct}");
+        assert_eq!(v["error"]["code"], "ErrorInvalidImage");
+    }
+    assert_eq!(state(&handle), s1, "refusals leave the photo untouched");
+
+    // The full 4 MB is accepted (no smaller extractor limit in the
+    // way), through the /users/{id} form, on that account's contact.
+    let mut max = jpeg.clone();
+    max.resize(4 * 1024 * 1024, 7);
+    assert_eq!(
+        put_photo(
+            &app,
+            "/v1.0/users/account-1/contacts/contact-rich/photo/$value",
+            "image/jpeg; charset=binary",
+            max.clone(),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert!(matches!(
+        stored(&handle, "contact-rich").photo,
+        Some(fixture::ContactPhoto::Inline { ref data, .. }) if *data == max
+    ));
+    assert_eq!(
+        put_photo(
+            &app,
+            "/v1.0/users/no-such-user/contacts/contact-rich/photo/$value",
+            "image/jpeg",
+            jpeg.clone(),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    let (status, _) = put_photo(
+        &app,
+        "/v1.0/me/contacts/no-such-contact/photo/$value",
+        "image/jpeg",
+        jpeg,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

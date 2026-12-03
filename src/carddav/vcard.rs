@@ -19,6 +19,12 @@
 //! - `ADR` is `;;street;locality;region;postal;country`; post-office box
 //!   and extended components have no model slot and are refused.
 //! - `PHOTO` is `ENCODING=b;TYPE=<SUBTYPE>` inline, or `VALUE=uri`.
+//! - What the model has no slot for (`BDAY`, `URL`, `X-...`, a
+//!   structured `N` the display name cannot restate) is kept on the
+//!   contact as CardDAV-only residue and re-emitted after the modelled
+//!   lines; an Apple `itemN.X-ABLabel` on an `EMAIL` / `TEL` / `ADR` is
+//!   read as that entry's label. Anything a written card carries that
+//!   neither the model nor the residue can hold is refused.
 //!
 //! Deliberate malformed affordance: a contact flagged
 //! `malformed_vcard` serializes to a body carrying an unterminated
@@ -26,8 +32,11 @@
 //! quote). bifrost then records the resource id in `Page::failed_ids`
 //! rather than treating the absence as a deletion.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::fixture::{
     Contact, ContactAddress, ContactEmail, ContactOrganization, ContactPhone, ContactPhoto,
+    VCardLine, VCardName, VCardResidue,
 };
 
 /// Serialize a fixture [`Contact`] into a vCard 3.0 body (CRLF line
@@ -45,9 +54,10 @@ pub(crate) fn contact_to_vcard(contact: &Contact) -> String {
     push_line(&mut out, &format!("UID:{}", escape_text(&contact.id)));
     let display = contact.display_name.as_deref().unwrap_or("");
     push_line(&mut out, &format!("FN:{}", escape_text(display)));
-    // N is mandatory in vCard 3.0; put the whole display name in the
-    // family-name slot so a 3.0-strict parser accepts the card.
-    push_line(&mut out, &format!("N:{};;;;", escape_text(display)));
+    // N is mandatory in vCard 3.0: the stored structured name while it
+    // still belongs to this display name, else the whole display name in
+    // the family-name slot so a 3.0-strict parser accepts the card.
+    push_line(&mut out, &format!("N:{}", served_n(contact)));
     for email in &contact.emails {
         push_line(
             &mut out,
@@ -78,8 +88,39 @@ pub(crate) fn contact_to_vcard(contact: &Contact) -> String {
     if let Some(photo) = &contact.photo {
         push_line(&mut out, &photo_line(photo));
     }
+    push_residue(&mut out, contact);
     push_line(&mut out, "END:VCARD");
     out
+}
+
+/// The stored unmodelled lines, verbatim. A grouped line is regrouped as
+/// `itemK`, K counting on from the groups the organization pairing uses,
+/// one fresh name per stored group in first-appearance order: the group
+/// still binds its own members and can never collide with a group the
+/// serializer emits.
+fn push_residue(out: &mut String, contact: &Contact) {
+    let taken = if contact.organizations.len() > 1 {
+        contact.organizations.len()
+    } else {
+        0
+    };
+    let mut seen: Vec<String> = Vec::new();
+    for line in &contact.vcard.lines {
+        match &line.group {
+            None => push_line(out, &line.text),
+            Some(g) => {
+                let key = g.to_ascii_lowercase();
+                let n = match seen.iter().position(|s| *s == key) {
+                    Some(p) => p,
+                    None => {
+                        seen.push(key);
+                        seen.len() - 1
+                    }
+                };
+                push_line(out, &format!("item{}.{}", taken + n + 1, line.text));
+            }
+        }
+    }
 }
 
 /// A body bifrost cannot tokenize: the EMAIL parameter opens a quoted
@@ -170,7 +211,7 @@ fn photo_line(photo: &ContactPhoto) -> String {
             format!(
                 "PHOTO;ENCODING=b;TYPE={}:{}",
                 escape_param(&subtype),
-                crate::ews::xml::base64_standard(data)
+                crate::b64::encode(data)
             )
         }
         // A URI value is not TEXT: no escaping.
@@ -244,10 +285,16 @@ pub(crate) struct ParsedVCard {
     /// `None` when the body has no `PHOTO`: the vCard is a full
     /// representation, so that clears a stored photo.
     pub(crate) photo: Option<ContactPhoto>,
+    /// What the model has no slot for, to be kept on the contact
+    /// (`Contact::vcard`): the unmodelled lines and the structured `N`
+    /// the canonical one would lose.
+    pub(crate) residue: VCardResidue,
 }
 
 /// One unfolded content line.
 struct ContentLine {
+    /// The whole unfolded line as received.
+    raw: String,
     group: Option<String>,
     /// Upper-cased property name, group stripped.
     name: String,
@@ -270,45 +317,70 @@ impl ContentLine {
 /// Parse a written vCard body. `Err` names the value the model cannot
 /// store (the PUT answers 400 with it).
 pub(crate) fn parse_vcard(body: &str) -> Result<ParsedVCard, String> {
+    let (lines, v4) = frame(body)?;
+    let (label_for, consumed) = classify_groups(&lines)?;
+    for (i, line) in lines.iter().enumerate() {
+        if MODELLED.contains(&line.name.as_str()) {
+            check_params(line)?;
+        } else if v4 && !consumed.contains(&i) {
+            return Err(format!(
+                "{}: an unmodelled property in a vCard 4.0 body; the mock serves vCard 3.0 \
+                 and cannot carry 4.0 semantics, so only modelled properties are accepted there",
+                line.name
+            ));
+        }
+    }
+    check_singletons(&lines)?;
+
     let mut parsed = ParsedVCard::default();
     let mut structured_name: Option<String> = None;
+    let mut fn_seen = false;
+    let mut n_value: Option<String> = None;
     // Organization pairing state: the group each organization came
     // from, and the index of the last ungrouped ORG.
     let mut org_groups: Vec<Option<String>> = Vec::new();
     let mut last_ungrouped_org: Option<usize> = None;
 
-    for line in unfold(body) {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let content = split_content_line(&line)?;
+    for (i, content) in lines.iter().enumerate() {
         let text = unescape_text(&content.value);
+        // The Apple label grouped with this line, if any; it must land
+        // on the entry this line produces.
+        let apple = label_for
+            .get(&i)
+            .map(|&l| apple_label(&lines[l]))
+            .transpose()?;
+        let produced_before = parsed.emails.len() + parsed.phones.len() + parsed.addresses.len();
         match content.name.as_str() {
             "UID" if !text.is_empty() => parsed.uid = Some(text),
-            "FN" if !text.is_empty() => parsed.display_name = Some(text),
-            "N" if !content.value.is_empty() => {
-                let family = split_components(&content.value)
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default();
-                if !family.is_empty() {
-                    structured_name = Some(family);
+            "FN" => {
+                fn_seen = true;
+                if !text.is_empty() {
+                    parsed.display_name = Some(text);
                 }
             }
+            "N" if !content.value.is_empty() => {
+                // bifrost's own fallback composition, so an FN-less card
+                // reads the same in the mock and in the consumer.
+                let name = display_name_from_n(&content.value);
+                if !name.is_empty() {
+                    structured_name = Some(name);
+                }
+                n_value = Some(content.value.clone());
+            }
             "EMAIL" if !text.is_empty() => {
-                let (label, primary) = label_and_pref(&content, "EMAIL")?;
+                let (label, primary) = label_and_pref(content, "EMAIL")?;
                 parsed.emails.push(ContactEmail {
                     address: text,
-                    label,
+                    label: merge_label(label, apple.clone(), "EMAIL")?,
                     primary,
                     ..Default::default()
                 });
             }
             "TEL" if !text.is_empty() => {
-                let (kind, primary) = label_and_pref(&content, "TEL")?;
+                let (kind, primary) = label_and_pref(content, "TEL")?;
                 parsed.phones.push(ContactPhone {
                     number: text,
-                    kind,
+                    kind: merge_label(kind, apple.clone(), "TEL")?,
                     primary,
                 });
             }
@@ -382,7 +454,8 @@ pub(crate) fn parse_vcard(body: &str) -> Result<ParsedVCard, String> {
                 }
             }
             "ADR" if !content.value.is_empty() => {
-                if let Some(address) = parse_adr(&content)? {
+                if let Some(mut address) = parse_adr(content)? {
+                    address.label = merge_label(address.label.take(), apple.clone(), "ADR")?;
                     parsed.addresses.push(address);
                 }
             }
@@ -391,18 +464,302 @@ pub(crate) fn parse_vcard(body: &str) -> Result<ParsedVCard, String> {
                 if parsed.photo.is_some() {
                     return Err("PHOTO: the contact holds one photo; the card carries more".into());
                 }
-                parsed.photo = Some(parse_photo(&content)?);
+                parsed.photo = Some(parse_photo(content)?);
+            }
+            name if !MODELLED.contains(&name) && !consumed.contains(&i) => {
+                let text = match &content.group {
+                    Some(g) => content.raw[g.len() + 1..].to_string(),
+                    None => content.raw.clone(),
+                };
+                parsed.residue.lines.push(VCardLine {
+                    group: content.group.clone(),
+                    text,
+                });
             }
             _ => {}
         }
+        let produced_after = parsed.emails.len() + parsed.phones.len() + parsed.addresses.len();
+        if apple.is_some() && produced_after == produced_before {
+            return Err(format!(
+                "X-ABLabel labels a {} that carries no value, so the label has nothing to stay on",
+                content.name
+            ));
+        }
     }
-    if parsed.display_name.is_none() {
+    // An explicit empty FN clears the name (bifrost clears a name that
+    // way); only a card with no FN at all falls back to N.
+    if !fn_seen {
         parsed.display_name = structured_name;
+    }
+    // A structured N the canonical serialization (the display name in
+    // the family slot) would lose is kept, bound to the name it arrived
+    // with. A cleared name binds nothing.
+    if let (Some(value), Some(display)) = (n_value, parsed.display_name.as_ref())
+        && value != derived_n(display)
+    {
+        parsed.residue.name = Some(VCardName {
+            display_name: display.clone(),
+            value,
+        });
     }
     crate::fixture::check_single_primary("EMAIL", parsed.emails.iter().map(|e| e.primary))?;
     crate::fixture::check_single_primary("TEL", parsed.phones.iter().map(|p| p.primary))?;
     crate::fixture::check_single_primary("ADR", parsed.addresses.iter().map(|a| a.primary))?;
     Ok(parsed)
+}
+
+/// The properties the model stores. Everything else (bar the framing
+/// lines) is residue.
+const MODELLED: &[&str] = &[
+    "UID", "FN", "N", "EMAIL", "TEL", "ORG", "TITLE", "ADR", "NOTE", "PHOTO",
+];
+
+/// Validate the framing and split the content lines. A resource holds
+/// exactly one card: `BEGIN:VCARD` first, `END:VCARD` last, nothing
+/// outside them, at most one `VERSION` (3.0 or 4.0; none reads as 3.0).
+/// The body is also checked for characters XML 1.0 cannot carry, since
+/// a multiget embeds the served card in a multistatus. Returns the
+/// lines and whether the card is vCard 4.0, whose RFC 6868 parameter
+/// escapes (`^n`, `^^`, `^'`) are decoded here.
+fn frame(body: &str) -> Result<(Vec<ContentLine>, bool), String> {
+    if let Some(c) = body.chars().find(|&c| {
+        (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{fffe}' | '\u{ffff}')
+    }) {
+        return Err(format!(
+            "the card carries {c:?}, which no XML multistatus can embed"
+        ));
+    }
+    let mut lines = Vec::new();
+    let mut version: Option<String> = None;
+    let mut opened = false;
+    let mut closed = false;
+    for raw in unfold(body) {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let line = split_content_line(&raw)?;
+        let bare = |v: &str| {
+            line.group.is_none()
+                && line.params.is_empty()
+                && line.value.trim().eq_ignore_ascii_case(v)
+        };
+        if closed {
+            return Err("content after END:VCARD; a resource holds one card".into());
+        }
+        match line.name.as_str() {
+            "BEGIN" if !opened && bare("VCARD") => opened = true,
+            "BEGIN" => {
+                return Err("a second BEGIN; a resource holds exactly one card".into());
+            }
+            _ if !opened => return Err("the body must open with BEGIN:VCARD".into()),
+            "END" if bare("VCARD") => closed = true,
+            "END" => return Err(format!("END:{} does not close the card", line.value)),
+            "VERSION" => {
+                if line.group.is_some() || !line.params.is_empty() {
+                    return Err("VERSION carries a group or parameter the card cannot keep".into());
+                }
+                let v = line.value.trim();
+                if version.is_some() {
+                    return Err("VERSION appears more than once".into());
+                }
+                if v != "3.0" && v != "4.0" {
+                    return Err(format!("VERSION:{v} is not a vCard version the mock reads"));
+                }
+                version = Some(v.to_string());
+            }
+            _ => lines.push(line),
+        }
+    }
+    if !closed {
+        return Err("the card has no END:VCARD".into());
+    }
+    let v4 = version.as_deref() == Some("4.0");
+    if v4 {
+        for line in &mut lines {
+            for (_, values) in &mut line.params {
+                for v in values.iter_mut() {
+                    *v = decode_caret(v);
+                }
+            }
+        }
+    }
+    Ok((lines, v4))
+}
+
+/// RFC 6868 parameter value decoding (vCard 4.0).
+fn decode_caret(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c != '^' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('^') => out.push('^'),
+            Some('\'') => out.push('"'),
+            Some(other) => {
+                out.push('^');
+                out.push(other);
+            }
+            None => out.push('^'),
+        }
+    }
+    out
+}
+
+/// Classify every group (case-insensitively). A group of only modelled
+/// properties (the `itemN.ORG` / `itemN.TITLE` pairing) or of only
+/// unmodelled ones (Apple's `item1.URL` + `item1.X-ABLabel`, kept
+/// together as residue) is fine. Mixing the two is refused - the
+/// residue is re-emitted under a group of its own, so its binding to a
+/// modelled property could not survive - with one exception: an
+/// `X-ABLabel` whose group holds exactly one `EMAIL` / `TEL` / `ADR` is
+/// that entry's label. Returns target line -> label line, and the set
+/// of label lines consumed that way.
+fn classify_groups(
+    lines: &[ContentLine],
+) -> Result<(BTreeMap<usize, usize>, BTreeSet<usize>), String> {
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(g) = &line.group {
+            groups.entry(g.to_ascii_lowercase()).or_default().push(i);
+        }
+    }
+    let mut label_for = BTreeMap::new();
+    let mut consumed = BTreeSet::new();
+    for (group, members) in &groups {
+        let (modelled, unmodelled): (Vec<usize>, Vec<usize>) = members
+            .iter()
+            .partition(|&&i| MODELLED.contains(&lines[i].name.as_str()));
+        if modelled.is_empty() || unmodelled.is_empty() {
+            continue;
+        }
+        // A parameter on the label line would be lost with it.
+        if let ([target], [label]) = (modelled.as_slice(), unmodelled.as_slice())
+            && matches!(lines[*target].name.as_str(), "EMAIL" | "TEL" | "ADR")
+            && lines[*label].name == "X-ABLABEL"
+            && lines[*label].params.is_empty()
+        {
+            label_for.insert(*target, *label);
+            consumed.insert(*label);
+            continue;
+        }
+        return Err(format!(
+            "group {group}: {} is grouped with {}, a binding the stored contact cannot keep",
+            lines[unmodelled[0]].name, lines[modelled[0]].name
+        ));
+    }
+    Ok((label_for, consumed))
+}
+
+/// Parameters a modelled property may carry; any other has no slot to
+/// be stored in, so it is refused rather than dropped.
+fn check_params(line: &ContentLine) -> Result<(), String> {
+    let allowed: &[&str] = match line.name.as_str() {
+        "EMAIL" | "TEL" | "ADR" => &["TYPE", "PREF"],
+        "PHOTO" => &["ENCODING", "TYPE", "VALUE", "MEDIATYPE"],
+        _ => &[],
+    };
+    match line
+        .params
+        .iter()
+        .find(|(k, _)| !allowed.contains(&k.as_str()))
+    {
+        Some((k, _)) => Err(format!(
+            "{};{k}: the stored contact has no slot for this parameter",
+            line.name
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The single-valued properties: a card carrying two that differ would
+/// keep only one, so it is refused.
+fn check_singletons(lines: &[ContentLine]) -> Result<(), String> {
+    let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+    for line in lines {
+        if matches!(line.name.as_str(), "UID" | "FN" | "N" | "NOTE")
+            && let Some(prev) = seen.insert(&line.name, &line.value)
+            && prev != line.value
+        {
+            return Err(format!(
+                "{} appears twice with different values; the contact holds one",
+                line.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// An Apple `X-ABLabel` value as a label: `_$!<Work>!$_` unwraps to
+/// `work`, lowercased like a TYPE label. Refused when the canonical TYPE
+/// serialization could not carry it back unchanged.
+fn apple_label(line: &ContentLine) -> Result<String, String> {
+    let text = unescape_text(&line.value);
+    let inner = text
+        .strip_prefix("_$!<")
+        .and_then(|t| t.strip_suffix(">!$_"))
+        .unwrap_or(&text);
+    let label = inner.to_ascii_lowercase();
+    if label.is_empty()
+        || label != label.trim()
+        || label.contains([',', '"'])
+        || label.chars().any(char::is_control)
+        || label == "pref"
+        || label == "internet"
+    {
+        return Err(format!(
+            "X-ABLabel {:?} cannot be stored as a label that reads back the same",
+            line.value
+        ));
+    }
+    Ok(label)
+}
+
+/// Combine an entry's TYPE label with its Apple label: they must agree
+/// when both are present (one slot cannot hold two labels).
+fn merge_label(
+    label: Option<String>,
+    apple: Option<String>,
+    prop: &str,
+) -> Result<Option<String>, String> {
+    match (label, apple) {
+        (Some(t), Some(a)) if t != a => Err(format!(
+            "{prop}: TYPE label {t:?} and X-ABLabel {a:?} disagree; the entry holds one label"
+        )),
+        (t, a) => Ok(a.or(t)),
+    }
+}
+
+/// bifrost's display name for an FN-less card: prefix, given,
+/// additional, family, suffix, non-empty components space-joined.
+fn display_name_from_n(value: &str) -> String {
+    let parts = split_components(value);
+    let get = |i: usize| parts.get(i).map(String::as_str).unwrap_or_default();
+    [get(3), get(1), get(2), get(0), get(4)]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The `N` value the serializer derives from a display name.
+fn derived_n(display: &str) -> String {
+    format!("{};;;;", escape_text(display))
+}
+
+/// The `N` value a GET serves for `contact`: the stored structured name
+/// while the contact still carries the display name it arrived with,
+/// else the derived one.
+pub(crate) fn served_n(contact: &Contact) -> String {
+    match &contact.vcard.name {
+        Some(n) if contact.display_name.as_deref() == Some(n.display_name.as_str()) => {
+            n.value.clone()
+        }
+        _ => derived_n(contact.display_name.as_deref().unwrap_or("")),
+    }
 }
 
 /// The label (TYPE values other than `PREF` / `INTERNET`, lowercased,
@@ -420,6 +777,13 @@ fn label_and_pref(line: &ContentLine, prop: &str) -> Result<(Option<String>, boo
     }
     let mut labels: Vec<String> = Vec::new();
     for value in line.param_values("TYPE") {
+        // A comma inside one TYPE token (`TYPE="work,PREF"`) would be
+        // served as two tokens and read back differently.
+        if value.contains(['"', ',']) || value.chars().any(char::is_control) {
+            return Err(format!(
+                "{prop};TYPE={value:?}: a label the stored card could not serve back unchanged"
+            ));
+        }
         let lower = value.trim().to_ascii_lowercase();
         if lower == "pref" {
             primary = true;
@@ -458,21 +822,58 @@ fn parse_adr(line: &ContentLine) -> Result<Option<ContactAddress>, String> {
     Ok((!address.is_formatted_only()).then_some(address))
 }
 
+/// A `PHOTO` line. Inline is `ENCODING=b` (or `base64`, or
+/// `VALUE=binary`) with at most one media-type hint (`TYPE` or
+/// `MEDIATYPE`, not both); a URI carries no hint (the stored URI has no
+/// slot for one). Any other encoding or value type is refused.
 fn parse_photo(line: &ContentLine) -> Result<ContactPhoto, String> {
-    let inline = line
+    if let Some(enc) = line
         .param_values("ENCODING")
-        .any(|v| v.eq_ignore_ascii_case("b") || v.eq_ignore_ascii_case("base64"))
+        .find(|v| !(v.eq_ignore_ascii_case("b") || v.eq_ignore_ascii_case("base64")))
+    {
+        return Err(format!("PHOTO;ENCODING={enc}: only base64 is stored"));
+    }
+    if let Some(value) = line
+        .param_values("VALUE")
+        .find(|v| !(v.eq_ignore_ascii_case("binary") || v.eq_ignore_ascii_case("uri")))
+    {
+        return Err(format!("PHOTO;VALUE={value}: only uri or binary is stored"));
+    }
+    let hints: Vec<&String> = line
+        .param_values("TYPE")
+        .chain(line.param_values("MEDIATYPE"))
+        .collect();
+    let encoded = line.param_values("ENCODING").next().is_some();
+    let uri = line
+        .param_values("VALUE")
+        .any(|v| v.eq_ignore_ascii_case("uri"));
+    if encoded && uri {
+        return Err("PHOTO: VALUE=uri with an ENCODING is contradictory".into());
+    }
+    let inline = encoded
         || line
             .param_values("VALUE")
             .any(|v| v.eq_ignore_ascii_case("binary"));
     if inline {
-        let data = crate::fixture::base64_decode_standard(&line.value)
+        if hints.len() > 1 {
+            return Err("PHOTO: more than one media type; the photo holds one".into());
+        }
+        // The hint becomes the stored media type, served as a TYPE
+        // parameter, a `data:` URI and Graph's Content-Type: only a
+        // media-type token survives all three.
+        if let Some(h) = hints.first()
+            && (h.is_empty()
+                || !h
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "/+-.".contains(c)))
+        {
+            return Err(format!("PHOTO: media type {h:?} is not a media-type token"));
+        }
+        let data = crate::b64::decode(&line.value)
             .filter(|d| !d.is_empty())
             .ok_or_else(|| "PHOTO: inline value is not valid base64".to_string())?;
-        let media_type = line
-            .param_values("TYPE")
-            .chain(line.param_values("MEDIATYPE"))
-            .next()
+        let media_type = hints
+            .first()
             .map(|t| {
                 let t = t.to_ascii_lowercase();
                 if t.contains('/') {
@@ -484,6 +885,9 @@ fn parse_photo(line: &ContentLine) -> Result<ContactPhoto, String> {
             .or_else(|| ContactPhoto::sniff(&data).map(str::to_string))
             .unwrap_or_else(|| "application/octet-stream".to_string());
         return Ok(ContactPhoto::Inline { data, media_type });
+    }
+    if !hints.is_empty() {
+        return Err("PHOTO: a media-type hint on a URI photo has no slot to be stored in".into());
     }
     // A URI value carries no escapes; unescaping tolerates writers that
     // TEXT-escaped it anyway (a literal backslash is not a URI char).
@@ -564,6 +968,7 @@ fn split_content_line(line: &str) -> Result<ContentLine, String> {
         .strip_prefix(':')
         .ok_or_else(|| format!("vCard line {line:?} has no value"))?;
     Ok(ContentLine {
+        raw: line.to_string(),
         group,
         name: name.to_ascii_uppercase(),
         params,
@@ -652,6 +1057,7 @@ mod tests {
             photo: None,
             groups: Vec::new(),
             malformed_vcard: false,
+            vcard: VCardResidue::default(),
         }
     }
 

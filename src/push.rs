@@ -797,7 +797,10 @@ impl PushHub {
 
     fn pubsub_envelope(&self, email: &str, history_id: u64, subscription: &str) -> Value {
         let data = json!({ "emailAddress": email, "historyId": history_id });
-        let encoded = base64_standard(serde_json::to_string(&data).unwrap_or_default().as_bytes());
+        // Cloud Pub/Sub carries message.data as padded standard base64
+        // (not the Gmail REST surface base64url).
+        let encoded =
+            crate::b64::encode(serde_json::to_string(&data).unwrap_or_default().as_bytes());
         let seq = self.next_seq();
         json!({
             "message": {
@@ -925,48 +928,9 @@ async fn deliver_post(url: &str, content_type: &str, body: Vec<u8>) -> Result<()
     Ok(())
 }
 
-/// Standard (RFC 4648 §4) base64 with padding - the encoding Cloud
-/// Pub/Sub uses for the `message.data` field. Distinct from the Gmail
-/// REST surface's base64*url* (used for raw message bytes); a Pub/Sub
-/// consumer decodes this with a standard-alphabet decoder.
-fn base64_standard(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
-        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(ALPHABET[((n >> 6) & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(ALPHABET[(n & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn base64_standard_matches_known_vectors() {
-        assert_eq!(base64_standard(b""), "");
-        assert_eq!(base64_standard(b"f"), "Zg==");
-        assert_eq!(base64_standard(b"fo"), "Zm8=");
-        assert_eq!(base64_standard(b"foo"), "Zm9v");
-        assert_eq!(base64_standard(b"foob"), "Zm9vYg==");
-        assert_eq!(base64_standard(b"fooba"), "Zm9vYmE=");
-        assert_eq!(base64_standard(b"foobar"), "Zm9vYmFy");
-    }
 
     #[test]
     fn resource_namespaces_classify_the_three_shapes() {

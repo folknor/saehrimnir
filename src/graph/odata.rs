@@ -93,7 +93,7 @@ pub fn query_param(raw: Option<&str>, key: &str) -> Option<String> {
 
 /// URL-decode a query string into `(key, value)` pairs without
 /// pulling in `url::form_urlencoded` for one call site.
-fn parse_query_pairs(s: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_query_pairs(s: &str) -> Vec<(String, String)> {
     s.split('&')
         .filter(|p| !p.is_empty())
         .map(|p| match p.split_once('=') {

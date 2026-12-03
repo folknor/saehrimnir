@@ -826,6 +826,14 @@ async fn writes_refuse_what_the_fixture_cannot_store() {
         serde_json::json!({ "organizations": [{ "name": "A", "location": "B" }] }),
         // Photos are written as bytes, never on create.
         serde_json::json!({ "photos": [{ "url": "https://example.test/a.jpg" }] }),
+        // Every other output-only content field carrying anything,
+        // including shapes that are not an empty list.
+        serde_json::json!({ "coverPhotos": [{ "url": "https://example.test/c.jpg" }] }),
+        serde_json::json!({ "ageRanges": [{ "ageRange": "TWENTY_ONE_OR_OLDER" }] }),
+        serde_json::json!({ "skills": [{ "value": "Rust" }] }),
+        serde_json::json!({ "coverPhotos": [{}] }),
+        serde_json::json!({ "coverPhotos": {} }),
+        serde_json::json!({ "coverPhotos": "" }),
         serde_json::json!({ "names": [{ "givenName": "A", "middleName": "B" }] }),
         serde_json::json!({ "memberships": [{ "contactGroupMembership": {
             "contactGroupResourceName": "contactGroups/nope"
@@ -847,6 +855,15 @@ async fn writes_refuse_what_the_fixture_cannot_store() {
     // Nothing was minted by a refusal.
     let (_, v) = get(&r, "/v1/people/me/connections?personFields=names").await;
     assert_eq!(v["connections"].as_array().unwrap().len(), 2);
+
+    // Absent, null and [] say nothing; echoed bookkeeping is ignored.
+    let quiet = serde_json::json!({
+        "names": [{ "givenName": "Quiet" }],
+        "coverPhotos": [], "ageRanges": null, "photos": [],
+        "metadata": { "sources": [] }, "etag": "x", "resourceName": "people/x",
+    });
+    let (status, v) = send_json(&r, "POST", "/v1/people:createContact", &quiet).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
 }
 
 #[tokio::test]

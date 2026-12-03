@@ -23,16 +23,22 @@
 //!   `GET /v1/otherContacts/{id}` (one of them).
 //! - `people:listDirectoryPeople` / `people:searchDirectoryPeople`
 //!   (organization directory / GAL search over the fixture's
-//!   `[[directory_person]]` rows; an account with no directory
-//!   people answers 403, a terminal refusal in bifrost).
+//!   `[[directory_person]]` rows). Access is
+//!   `Fixture::directory_permitted` (`[[account]] directory`, else
+//!   whether the account has directory people): a refused account
+//!   answers 403, a terminal refusal in bifrost; a permitted one with
+//!   no people answers an empty page.
 //! - `people:searchContacts` (phrase-prefix search of the personal
 //!   contacts) and `POST /v1/people:createContact`.
 //! - `PATCH /v1/people/{id}:updateContact?updatePersonFields=...`
 //!   (write-back of the selected fields behind an etag precondition,
 //!   plus records `contact_updated`).
 //! - Every Person-emitting route enforces its `personFields` /
-//!   `readMask`; writes store or refuse each field. The photo verbs
-//!   are refused (the fixture has no photo to store).
+//!   `readMask`; writes store or refuse each field.
+//! - `PATCH /v1/people/{id}:updateContactPhoto` stores the sniffed
+//!   image bytes on the contact and `DELETE
+//!   /v1/people/{id}:deleteContactPhoto` clears them; the photo reads
+//!   back as a `data:` URI `photos[].url`.
 //! - `DELETE /v1/people/{id}:deleteContact` (write-back delete;
 //!   removes the contact and records a `contact_destroyed`
 //!   transition so the next delta emits a `metadata.deleted`

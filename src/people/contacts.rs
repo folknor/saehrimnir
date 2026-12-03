@@ -47,8 +47,7 @@ use serde_json::{Map, Value, json};
 use super::{AppState, error, ok_json};
 use crate::fixture::{
     Contact, ContactAddress, ContactEmail, ContactOrganization, ContactPhone, ContactPhoto,
-    Fixture, MutationDiff, OtherContact, base64_decode_standard, carry_hidden,
-    check_single_primary, effective_primary,
+    Fixture, MutationDiff, OtherContact, carry_hidden, check_single_primary, effective_primary,
 };
 
 /// Resolve the request's bearer to the account it authorizes,
@@ -111,6 +110,16 @@ const OTHER_CONTACTS_LIST_FIELDS: &[&str] = &[
     "phoneNumbers",
     "photos",
 ];
+
+/// Whether `key` is an output-only Person field that carries content:
+/// in `PERSON_FIELDS`, not writable (`UPDATABLE_FIELDS`), and not
+/// `metadata` (`ageRanges`, `coverPhotos`, `photos`, `skills`). A
+/// `createContact` body carrying one with a value is refused.
+/// `metadata`, `resourceName` and `etag` are bookkeeping a client
+/// echoes from a read, so they are ignored instead.
+fn is_output_only_content(key: &str) -> bool {
+    key != "metadata" && PERSON_FIELDS.contains(&key) && !UPDATABLE_FIELDS.contains(&key)
+}
 
 /// Fields `updatePersonFields` may name (the writable Person fields).
 const UPDATABLE_FIELDS: &[&str] = &[
@@ -1365,15 +1374,19 @@ async fn create_contact(
             && !PERSON_FIELDS.contains(&key.as_str())
         {
             return invalid_argument(&format!("unknown Person field {key:?}"));
-        } else if key == "photos"
+        } else if is_output_only_content(key)
             && !matches!(value, Value::Null)
             && value.as_array().is_none_or(|a| !a.is_empty())
         {
-            // Output-only on create; a photo is written as bytes through
-            // `updateContactPhoto`. Refused rather than dropped.
-            return invalid_argument(
-                "photos is output-only; upload photo bytes with updateContactPhoto",
-            );
+            // Output-only content carrying a value: the create would
+            // acknowledge data it never stores, so it is refused. Absent,
+            // `null` and `[]` say nothing; any other shape (`[{}]`, `{}`,
+            // `""`, `false`) is refused too rather than read as empty.
+            return invalid_argument(&if key == "photos" {
+                "photos is output-only; upload photo bytes with updateContactPhoto".to_string()
+            } else {
+                format!("{key} is output-only and cannot be written")
+            });
         }
     }
 
@@ -1412,6 +1425,7 @@ async fn create_contact(
         photo: None,
         groups: Vec::new(),
         malformed_vcard: false,
+        vcard: crate::fixture::VCardResidue::default(),
     };
     if let Err(msg) = write.apply(&mut contact) {
         return invalid_argument(&msg);
@@ -1652,7 +1666,7 @@ async fn update_contact_photo(
     let Some(encoded) = obj.get("photoBytes").and_then(Value::as_str) else {
         return invalid_argument("photoBytes is required");
     };
-    let Some(data) = base64_decode_standard(encoded).filter(|d| !d.is_empty()) else {
+    let Some(data) = crate::b64::decode(encoded).filter(|d| !d.is_empty()) else {
         return invalid_argument("photoBytes is not valid non-empty base64");
     };
     let Some(media_type) = ContactPhoto::sniff(&data) else {

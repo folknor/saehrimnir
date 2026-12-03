@@ -648,6 +648,7 @@ fn build_contact_from_create(
         photo: None,
         groups: Vec::new(),
         malformed_vcard: false,
+        vcard: crate::fixture::VCardResidue::default(),
     };
     fields.apply(&mut contact);
     check_preferences(&contact)?;

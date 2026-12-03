@@ -22,6 +22,7 @@
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Path, RawQuery, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -32,7 +33,7 @@ use serde_json::{Map, Value, json};
 use super::{AppState, error, odata, ok_json};
 use crate::fixture::{
     Contact, ContactAddress, ContactEmail, ContactFolder, ContactOrganization, ContactPhone,
-    Fixture, MutationDiff, carry_hidden,
+    ContactPhoto, Fixture, MutationDiff, carry_hidden,
 };
 
 const CONTACTS_DEFAULT_TOP: u32 = 50;
@@ -110,6 +111,16 @@ pub fn router() -> Router<AppState> {
         .route(
             "/v1.0/users/{user}/contacts",
             get(list_all_contacts_user).post(create_contact_default_user),
+        )
+        // Contact photo. bifrost uploads through the two folder-agnostic
+        // forms only (`put_photo` in its Graph contacts module).
+        .route(
+            "/v1.0/me/contacts/{contact}/photo/$value",
+            get(get_photo_me).put(put_photo_me),
+        )
+        .route(
+            "/v1.0/users/{user}/contacts/{contact}/photo/$value",
+            get(get_photo_user).put(put_photo_user),
         )
 }
 
@@ -301,6 +312,155 @@ async fn get_contact_user(
         Err(r) => return r,
     };
     get_contact_impl(state, &account_id, &contact).await
+}
+
+// ── Contact photo ───────────────────────────────────────────────────
+
+/// Graph documents contact photo uploads as JPEG of at most 4 MB;
+/// bifrost enforces the same bound client-side (`GRAPH_PHOTO_MAX_BYTES`).
+const PHOTO_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+async fn get_photo_me(State(state): State<AppState>, Path(contact): Path<String>) -> Response {
+    let account_id = state.fixture().primary_account().id.clone();
+    get_photo_impl(&state, &account_id, &contact)
+}
+
+async fn get_photo_user(
+    State(state): State<AppState>,
+    Path((user, contact)): Path<(String, String)>,
+) -> Response {
+    let account_id = match super::resolve_user_account(&state.fixture(), &user) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    get_photo_impl(&state, &account_id, &contact)
+}
+
+async fn put_photo_me(
+    State(state): State<AppState>,
+    Path(contact): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let account_id = state.fixture().primary_account().id.clone();
+    put_photo_impl(&state, &account_id, &contact, &headers, body).await
+}
+
+async fn put_photo_user(
+    State(state): State<AppState>,
+    Path((user, contact)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let account_id = match super::resolve_user_account(&state.fixture(), &user) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    put_photo_impl(&state, &account_id, &contact, &headers, body).await
+}
+
+/// `GET .../contacts/{id}/photo/$value`: the stored inline bytes with
+/// their media type. A contact with no photo, or whose photo is only a
+/// URI (stored through vCard or JSContact; Graph has no URI carrier), is
+/// 404 `ImageNotFound`, as Graph answers for a contact without one.
+fn get_photo_impl(state: &AppState, account_id: &str, contact: &str) -> Response {
+    let fixture = state.fixture();
+    let Some(c) = fixture.contacts_for(account_id).find(|c| c.id == contact) else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "ResourceNotFound",
+            &format!("contact {contact:?} not found"),
+        );
+    };
+    match &c.photo {
+        Some(ContactPhoto::Inline { data, media_type }) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, media_type.clone())],
+            data.clone(),
+        )
+            .into_response(),
+        _ => error(
+            StatusCode::NOT_FOUND,
+            "ImageNotFound",
+            "The photo wasn't found.",
+        ),
+    }
+}
+
+/// `PUT .../contacts/{id}/photo/$value`: store the JPEG body as the
+/// contact's photo. The body is read here, bounded, so an oversize
+/// upload answers the Graph error envelope rather than the extractor's
+/// own rejection. Refused (400, photo untouched): a Content-Type other
+/// than `image/jpeg`, an empty body, bytes without the JPEG
+/// start-of-image signature (the mock's sniffing rule), or more than
+/// 4 MB. Re-uploading the stored JPEG is a no-op (no transition), which
+/// is what makes bifrost's replay of the PUT idempotent; any other
+/// accepted upload records `contact_updated`.
+async fn put_photo_impl(
+    state: &AppState,
+    account_id: &str,
+    contact: &str,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
+    if let Some(o) = super::maybe_override(state, "update_contact_photo", |s| {
+        crate::lua::req_set_str(s, "contact_id", contact)
+    }) {
+        return o;
+    }
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|v| v.trim().to_ascii_lowercase());
+    if content_type.as_deref() != Some("image/jpeg") {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "ErrorInvalidImage",
+            "a contact photo must be uploaded as image/jpeg",
+        );
+    }
+    let Ok(data) = axum::body::to_bytes(body, PHOTO_MAX_BYTES).await else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "ErrorInvalidImage",
+            "a contact photo is at most 4 MB",
+        );
+    };
+    if ContactPhoto::sniff(&data) != Some("image/jpeg") {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "ErrorInvalidImage",
+            "the body is not a JPEG image",
+        );
+    }
+    let photo = ContactPhoto::Inline {
+        data: data.to_vec(),
+        media_type: "image/jpeg".to_string(),
+    };
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    let Some(idx) = fix
+        .contacts
+        .iter()
+        .position(|c| c.id == contact && c.account_id == account_id)
+    else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "ResourceNotFound",
+            &format!("contact {contact:?} not found"),
+        );
+    };
+    if fix.contacts[idx].photo.as_ref() != Some(&photo) {
+        let id = contact.to_string();
+        let _ = fix.mutate(|f| {
+            f.contacts[idx].photo = Some(photo);
+            MutationDiff {
+                contact_updated: vec![id],
+                ..Default::default()
+            }
+        });
+    }
+    StatusCode::OK.into_response()
 }
 
 // ── Inner handlers ──────────────────────────────────────────────────
@@ -518,7 +678,10 @@ async fn list_contacts_impl(
     } else {
         format!("/v1.0/users/{account_id}/contactFolders/{folder}/contacts")
     };
-    let email = q.filter.as_deref().and_then(parse_contact_email_filter);
+    let email = match contact_email_filter(raw_query.as_deref()) {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
 
     let value: Vec<Value> = fixture
         .contacts_for(account_id)
@@ -564,9 +727,9 @@ async fn list_contacts_impl(
 /// address book is named (the mock only had the folder-scoped
 /// `/contactFolders/{id}/contacts` and the single `/contacts/{id}`).
 /// Lists every contact in the account across folders, `$top` /
-/// `$skiptoken` paginated; `$select` / `$filter` are parsed and
-/// ignored (we always emit the full projection, matching the
-/// folder-scoped handler).
+/// `$skiptoken` paginated; `$select` is parsed and ignored (we always
+/// emit the full projection, matching the folder-scoped handler) and
+/// `$filter` goes through `contact_email_filter`.
 async fn list_all_contacts_impl(
     state: AppState,
     account_id: &str,
@@ -596,7 +759,10 @@ async fn list_all_contacts_impl(
     } else {
         format!("/v1.0/users/{account_id}/contacts")
     };
-    let email = q.filter.as_deref().and_then(parse_contact_email_filter);
+    let email = match contact_email_filter(raw_query.as_deref()) {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
 
     let value: Vec<Value> = fixture
         .contacts_for(account_id)
@@ -1088,6 +1254,7 @@ fn create_contact_core(
         photo: None,
         groups: Vec::new(),
         malformed_vcard: false,
+        vcard: crate::fixture::VCardResidue::default(),
     };
     let mut contact = apply_graph_body(&base, body)?;
     let mut projected = Value::Null;
@@ -1527,14 +1694,86 @@ fn parse_graph_emails(v: &Value) -> Result<Vec<ContactEmail>, String> {
         .collect()
 }
 
-/// Extract the address from a Graph contact `$filter` of the form
-/// `emailAddresses/any(a:a/address eq 'X')`. Returns `None` for any
-/// other shape (caller then lists unfiltered).
+/// The contact list `$filter`: absent is unfiltered; present, it must
+/// be exactly `emailAddresses/any(v:v/address eq '<address>')` - the
+/// one shape bifrost sends (`contact_search_path`, for an exact-address
+/// query, with `'` doubled per OData). Whitespace outside the literal is
+/// free, the lambda variable any identifier but the same on both sides.
+/// Anything else - another shape, an empty value, a repeated `$filter`
+/// (which last-wins decoding would otherwise hide) - is 400
+/// `BadRequest`, matching the message lists: an unmodelled filter is
+/// refused, never answered as the full list or as a different match.
+fn contact_email_filter(raw_query: Option<&str>) -> Result<Option<String>, Box<Response>> {
+    let filters: Vec<String> = raw_query
+        .map(odata::parse_query_pairs)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(k, _)| k == "$filter")
+        .map(|(_, v)| v)
+        .collect();
+    match filters.as_slice() {
+        [] => Ok(None),
+        [one] => parse_contact_email_filter(one).map(Some).ok_or_else(|| {
+            Box::new(error(
+                StatusCode::BAD_REQUEST,
+                "BadRequest",
+                &format!(
+                    "unsupported contact $filter {one:?}: only emailAddresses/any(a:a/address eq '...') is modelled"
+                ),
+            ))
+        }),
+        _ => Err(Box::new(error(
+            StatusCode::BAD_REQUEST,
+            "BadRequest",
+            "$filter given more than once",
+        ))),
+    }
+}
+
+/// Parse `emailAddresses/any(v:v/address eq '<lit>')` to the decoded
+/// address (`''` is one `'`); `None` for any other text.
 fn parse_contact_email_filter(filter: &str) -> Option<String> {
-    let start = filter.find('\'')?;
-    let rest = &filter[start + 1..];
-    let end = rest.find('\'')?;
-    Some(rest[..end].to_string())
+    fn ident(s: &str) -> Option<(&str, &str)> {
+        let first = s.chars().next()?;
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return None;
+        }
+        let end = s
+            .char_indices()
+            .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(s.len(), |(i, _)| i);
+        Some(s.split_at(end))
+    }
+    let rest = filter.trim_start().strip_prefix("emailAddresses/any")?;
+    let rest = rest.trim_start().strip_prefix('(')?.trim_start();
+    let (var, rest) = ident(rest)?;
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let (var2, rest) = ident(rest)?;
+    if var != var2 {
+        return None;
+    }
+    let rest = rest.strip_prefix("/address")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after_eq = rest.trim_start().strip_prefix("eq")?;
+    if !after_eq.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut chars = after_eq.trim_start().strip_prefix('\'')?.chars();
+    let mut address = String::new();
+    loop {
+        match chars.next()? {
+            '\'' if chars.as_str().starts_with('\'') => {
+                chars.next();
+                address.push('\'');
+            }
+            '\'' => break,
+            c => address.push(c),
+        }
+    }
+    let tail = chars.as_str().trim_start().strip_prefix(')')?;
+    tail.trim().is_empty().then_some(address)
 }
 
 /// `true` when the contact matches the parsed email `$filter` (`None`

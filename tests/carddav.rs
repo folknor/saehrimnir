@@ -595,3 +595,245 @@ async fn unmodelled_verb_answers_405_with_allow() {
         StatusCode::METHOD_NOT_ALLOWED
     );
 }
+
+async fn put(app: &axum::Router, uri: &str, body: &str) -> (StatusCode, Option<String>) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(uri)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let etag = resp
+        .headers()
+        .get(header::ETAG)
+        .map(|v| v.to_str().unwrap().to_string());
+    (resp.status(), etag)
+}
+
+fn stored(handle: &saehrimnir::shared::FixtureHandle) -> fixture::Contact {
+    handle
+        .read()
+        .unwrap()
+        .contacts
+        .iter()
+        .find(|c| c.id == "contact-001")
+        .unwrap()
+        .clone()
+}
+
+/// Properties the model has no slot for are kept and served back, an
+/// all-unmodelled group stays together under a group name of its own,
+/// and an Apple label on an EMAIL becomes that address's label. Every
+/// other protocol carries the residue; the next PUT replaces it.
+#[tokio::test]
+async fn put_keeps_unmodelled_properties_and_reads_apple_labels() {
+    let (app, handle) = shared_router();
+    let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:contact-001\r\nFN:Ada\r\n\
+        BDAY:18151210\r\nX-CUSTOM;X-P=1:value\\, kept\r\n\
+        item1.EMAIL;TYPE=INTERNET:ada@example.test\r\n\
+        item1.X-ABLabel:_$!<Work>!$_\r\n\
+        ORG:A\r\nitem2.ORG:B\r\n\
+        item7.URL:https://example.test\r\nITEM7.X-ABLabel:Homepage\r\n\
+        END:VCARD\r\n";
+    let (status, etag) = put(&app, C1, card).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // The served card is not the body sent: no strong ETag on the PUT.
+    assert_eq!(etag, None);
+    let c = stored(&handle);
+    assert_eq!(c.emails[0].label.as_deref(), Some("work"));
+    assert_eq!(c.vcard.lines.len(), 4);
+
+    let (_, get_etag, body) = get(&app, C1).await;
+    for line in [
+        "EMAIL;TYPE=work:ada@example.test\r\n",
+        "item1.ORG:A\r\n",
+        "item2.ORG:B\r\n",
+        "BDAY:18151210\r\n",
+        "X-CUSTOM;X-P=1:value\\, kept\r\n",
+        "item3.URL:https://example.test\r\n",
+        "item3.X-ABLabel:Homepage\r\n",
+    ] {
+        assert!(body.contains(line), "missing {line:?} in {body}");
+    }
+    assert!(!body.contains("_$!<Work>"), "{body}");
+
+    // Sending back exactly what GET served is stored octet for octet:
+    // the PUT may then return the strong ETag, and it is the new one.
+    let (status, etag) = put(&app, C1, &body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let etag = etag.expect("a byte-identical PUT returns its ETag");
+    assert_ne!(Some(&etag), get_etag.as_ref());
+    let (_, after, again) = get(&app, C1).await;
+    assert_eq!(after.as_ref(), Some(&etag));
+    assert_eq!(again, body);
+
+    // A foreign write (a note through Graph's own PATCH) keeps it all.
+    assert_eq!(
+        graph_patch(&handle, serde_json::json!({ "personalNotes": "via Graph" })).await,
+        StatusCode::OK
+    );
+    let (_, _, body) = get(&app, C1).await;
+    assert!(
+        body.contains("BDAY:18151210\r\n")
+            && body.contains("item3.URL:https://example.test\r\n")
+            && body.contains("NOTE:via Graph\r\n"),
+        "{body}"
+    );
+
+    // The next PUT is the full representation: residue it omits is gone.
+    assert_eq!(
+        put(&app, C1, &vcard("contact-001")).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(stored(&handle).vcard, fixture::VCardResidue::default());
+}
+
+/// A structured N the canonical one would lose is kept while the name it
+/// came with stands; a rename elsewhere retires it, a rename echoing the
+/// served N does not bind it, and an explicit empty FN clears the name.
+#[tokio::test]
+async fn structured_name_follows_its_display_name() {
+    let (app, handle) = shared_router();
+    let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:contact-001\r\n\
+        N:Lovelace;Ada;;Countess;\r\nEND:VCARD\r\n";
+    assert_eq!(put(&app, C1, card).await.0, StatusCode::NO_CONTENT);
+    // No FN: the display name is composed as bifrost composes it.
+    assert_eq!(
+        stored(&handle).display_name.as_deref(),
+        Some("Countess Ada Lovelace")
+    );
+    let (_, _, body) = get(&app, C1).await;
+    assert!(body.contains("FN:Countess Ada Lovelace\r\n"), "{body}");
+    assert!(body.contains("N:Lovelace;Ada;;Countess;\r\n"), "{body}");
+
+    // bifrost's rename: new FN, every other line (the served N) echoed.
+    let renamed = body.replace("FN:Countess Ada Lovelace", "FN:Grace");
+    assert_eq!(put(&app, C1, &renamed).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(stored(&handle).vcard.name, None);
+    let (_, _, body) = get(&app, C1).await;
+    assert!(body.contains("N:Grace;;;;\r\n"), "{body}");
+
+    // A clear: empty FN with the old N echoed reads back as no name.
+    assert_eq!(put(&app, C1, card).await.0, StatusCode::NO_CONTENT);
+    let cleared = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:contact-001\r\nFN:\r\n\
+        N:Lovelace;Ada;;Countess;\r\nEND:VCARD\r\n";
+    assert_eq!(put(&app, C1, cleared).await.0, StatusCode::NO_CONTENT);
+    let c = stored(&handle);
+    assert_eq!(c.display_name, None);
+    assert_eq!(c.vcard.name, None);
+
+    // A rename through Graph stops the stored N being served; renaming
+    // back serves it again (it is source data bound to that name).
+    assert_eq!(put(&app, C1, card).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        graph_patch(
+            &handle,
+            serde_json::json!({ "displayName": "Someone Else" })
+        )
+        .await,
+        StatusCode::OK
+    );
+    let (_, _, body) = get(&app, C1).await;
+    assert!(body.contains("N:Someone Else;;;;\r\n"), "{body}");
+    assert_eq!(
+        graph_patch(
+            &handle,
+            serde_json::json!({ "displayName": "Countess Ada Lovelace" })
+        )
+        .await,
+        StatusCode::OK
+    );
+    let (_, _, body) = get(&app, C1).await;
+    assert!(body.contains("N:Lovelace;Ada;;Countess;\r\n"), "{body}");
+}
+
+/// PATCH contact-001 through the Graph listener sharing the fixture.
+async fn graph_patch(
+    handle: &saehrimnir::shared::FixtureHandle,
+    body: serde_json::Value,
+) -> StatusCode {
+    let app = saehrimnir::graph::router(saehrimnir::graph::AppState::for_test(
+        std::sync::Arc::clone(handle),
+    ));
+    app.oneshot(
+        Request::builder()
+            .method("PATCH")
+            .uri("/v1.0/users/account-1/contacts/contact-001")
+            .header(header::HOST, "127.0.0.1:9999")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .status()
+}
+
+#[tokio::test]
+async fn put_refuses_what_neither_the_model_nor_the_residue_can_hold() {
+    let (app, handle) = shared_router();
+    let s0 = handle.read().unwrap().state_for("account-1").to_string();
+    let wrap = |extra: &str| {
+        format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:contact-001\r\nFN:A\r\n{extra}END:VCARD\r\n")
+    };
+    for card in [
+        // A residue line bound by group to a modelled property.
+        wrap("item1.EMAIL:a@example.test\r\nitem1.X-ABRelatedNames:B\r\n"),
+        // Apple label and TYPE label disagree.
+        wrap("item1.EMAIL;TYPE=home:a@example.test\r\nitem1.X-ABLabel:Work\r\n"),
+        // Apple label on a property that produced no entry.
+        wrap("item1.EMAIL:\r\nitem1.X-ABLabel:Work\r\n"),
+        // A label that would read back differently.
+        wrap("item1.TEL:+1\r\nitem1.X-ABLabel:pref\r\n"),
+        // A parameter a modelled property has no slot for.
+        wrap("EMAIL;X-META=1:a@example.test\r\n"),
+        wrap("NOTE;LANGUAGE=en:hi\r\n"),
+        // Photo encodings and hints the stored photo cannot keep.
+        wrap("PHOTO;ENCODING=quoted-printable:abc\r\n"),
+        wrap("PHOTO;VALUE=uri;TYPE=JPEG:https://example.test/a.jpg\r\n"),
+        wrap("PHOTO;VALUE=uri;ENCODING=b:/9j/\r\n"),
+        // A comma inside one quoted TYPE token would read back as two.
+        wrap("EMAIL;TYPE=\"work,PREF\":a@example.test\r\n"),
+        // A parameter on a consumed Apple label would be lost with it.
+        wrap("item1.EMAIL:a@example.test\r\nitem1.X-ABLabel;LANGUAGE=en:Work\r\n"),
+        // VERSION is framing: no group, no parameter.
+        "BEGIN:VCARD\r\nitem1.VERSION:3.0\r\nUID:contact-001\r\nFN:A\r\nEND:VCARD\r\n".to_string(),
+        // Two values for a single-valued property.
+        wrap("FN:B\r\n"),
+        // Framing.
+        "BEGIN:VCARD\r\nUID:contact-001\r\nFN:A\r\n".to_string(),
+        format!("{}BEGIN:VCARD\r\nFN:B\r\nEND:VCARD\r\n", wrap("")),
+        "UID:contact-001\r\nFN:A\r\n".to_string(),
+        "BEGIN:VCARD\r\nVERSION:2.1\r\nUID:contact-001\r\nFN:A\r\nEND:VCARD\r\n".to_string(),
+        // Unmodelled properties in a 4.0 card (served as 3.0).
+        "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:contact-001\r\nFN:A\r\nBDAY:--1210\r\nEND:VCARD\r\n"
+            .to_string(),
+        // Characters no XML multistatus can embed.
+        wrap("X-NOTE:a\u{1}b\r\n"),
+    ] {
+        assert_eq!(
+            put(&app, C1, &card).await.0,
+            StatusCode::BAD_REQUEST,
+            "{card}"
+        );
+    }
+    assert_eq!(handle.read().unwrap().state_for("account-1"), s0);
+
+    // A 4.0 card of modelled properties is fine, with RFC 6868 escapes
+    // decoded before the label is judged.
+    let v4 = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:contact-001\r\nFN:A\r\n\
+        EMAIL;TYPE=work;PREF=1:a@example.test\r\nEND:VCARD\r\n";
+    assert_eq!(put(&app, C1, v4).await.0, StatusCode::NO_CONTENT);
+    let ctrl = v4.replace("TYPE=work", "TYPE=wo^nrk");
+    assert_eq!(put(&app, C1, &ctrl).await.0, StatusCode::BAD_REQUEST);
+    let photo = v4.replace(
+        "EMAIL;TYPE=work;PREF=1:a@example.test",
+        "PHOTO;ENCODING=b;TYPE=JP^nEG:/9j/",
+    );
+    assert_eq!(put(&app, C1, &photo).await.0, StatusCode::BAD_REQUEST);
+}

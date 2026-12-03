@@ -148,8 +148,14 @@ Refused:
 - a name part beyond `givenName` / `familyName` / `displayName`, an
   organization key beyond `name` / `title` / `department`, a biography
   `contentType` other than `TEXT_PLAIN`;
-- a non-empty `photos` on create (photos are output-only; bytes go
-  through `updateContactPhoto`);
+- on create, any output-only content field carrying something: the
+  Person fields a read can return but `updatePersonFields` cannot name,
+  other than `metadata` (`photos`, `coverPhotos`, `ageRanges`,
+  `skills`). Missing, `null` and `[]` say nothing; every other shape
+  (`[{}]`, `{}`, `""`, `false`) is refused rather than read as empty.
+  Photo bytes go through `updateContactPhoto`. `metadata`,
+  `resourceName` and `etag` are bookkeeping a client echoes from a
+  read, and are ignored;
 - a membership naming a contact group the account does not declare;
 - any other writable Person field (`birthdays`, `urls`, ...) carrying
   a value.
