@@ -286,10 +286,6 @@ Remaining items are unblocked-but-unneeded.
   the canonical fields. Attachments are already wired via
   `[[email.attachment]]`; this item is specifically about replacing
   the canonical body+attachments shape with a parsed `.eml`.
-- Larger named fixtures beyond `fixtures/jmap-bulk.lua`. The
-  `bulk_emails` / `bulk_threads` / `bulk_mailboxes` builders make
-  medium (~1k), huge-thread, and many-folders fixtures one-liners.
-  Author them as M9 sync benchmarks need them.
 - Per-calendar `accessRole` so gcal can refuse mutations on
   read-only calendars (today every calendar serializes as
   `owner`). Lands with the gcal `accessRole` gate above, in both

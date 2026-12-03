@@ -2,7 +2,7 @@
 
 //! Scale-correctness tests against `fixtures/jmap-bulk.lua` (10k
 //! emails in a single inbox plus a hand-authored marker email in
-//! Archive).
+//! Archive), plus fixture shape checks for the named scale scenarios.
 //!
 //! These don't measure performance - we have the smoke script and
 //! release profile for that. The point is to surface pagination
@@ -26,6 +26,48 @@ const BULK_TOTAL: u64 = 10_000;
 fn bulk_fixture() -> saehrimnir::shared::FixtureHandle {
     let f = fixture::load(std::path::Path::new("fixtures/jmap-bulk.lua")).unwrap();
     saehrimnir::shared::handle(f)
+}
+
+#[test]
+fn named_scale_fixtures_load_with_expected_shapes() {
+    let medium = fixture::load(std::path::Path::new("fixtures/jmap-medium.lua")).unwrap();
+    assert_eq!(medium.emails.len(), 1_000);
+    assert!(
+        medium
+            .emails
+            .iter()
+            .all(|email| email.mailbox_ids == ["mbx-inbox"])
+    );
+
+    let huge_thread = fixture::load(std::path::Path::new("fixtures/jmap-huge-thread.lua")).unwrap();
+    assert_eq!(huge_thread.emails.len(), 500);
+    let thread_id = &huge_thread.emails[0].thread_id;
+    assert!(
+        huge_thread
+            .emails
+            .iter()
+            .all(|email| &email.thread_id == thread_id)
+    );
+    assert_eq!(
+        huge_thread
+            .emails
+            .iter()
+            .map(|email| email.references.len())
+            .max(),
+        Some(499)
+    );
+
+    let many_folders =
+        fixture::load(std::path::Path::new("fixtures/jmap-many-folders.lua")).unwrap();
+    assert_eq!(many_folders.mailboxes.len(), 1_001);
+    assert_eq!(
+        many_folders
+            .mailboxes
+            .iter()
+            .filter(|mailbox| mailbox.parent_id.is_none())
+            .count(),
+        2
+    );
 }
 
 fn jmap_router() -> axum::Router {

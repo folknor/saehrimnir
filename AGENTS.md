@@ -661,6 +661,11 @@ there.
   equivalent by `tests/lua_fixture.rs`.
 - `fixtures/jmap-bulk.lua` - 10k-email scale fixture demonstrating
   `bulk_emails`.
+- `fixtures/jmap-medium.lua` - 1,000 generated emails in Inbox.
+- `fixtures/jmap-huge-thread.lua` - one Inbox thread with 500 messages
+  and chained References headers.
+- `fixtures/jmap-many-folders.lua` - 1,000 generated folders in a
+  four-way tree, plus Inbox.
 - `fixtures/jmap-oauth.toml` - bearer-enforced
   (`[oauth] enforce = true`) variant of jmap-small. Drives the
   revoked-token-recovery flow asserted in `tests/api.rs`.
