@@ -6230,8 +6230,15 @@ fn unread_threads_follow_the_whole_thread_and_the_trash_rules() {
     let counts = fix.jmap_mailbox_counts("account-1");
     assert_eq!(counts["mbx-inbox"].unread_threads, 0);
     assert_eq!(counts["mbx-archive"].unread_threads, 1);
-    let (delta, counts_only) = fix
-        .mailbox_changes_since("fixture-state", "account-1")
+    let saehrimnir::fixture::ChangesPage {
+        delta, counts_only, ..
+    } = fix
+        .jmap_changes(
+            saehrimnir::fixture::JmapChangesKind::Mailbox,
+            "fixture-state",
+            "account-1",
+            None,
+        )
         .unwrap();
     assert!(
         delta.updated.iter().any(|id| id == "mbx-inbox"),

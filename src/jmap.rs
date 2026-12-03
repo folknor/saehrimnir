@@ -56,8 +56,8 @@ pub fn handle(
     // method can resolve an RFC 8620 §3.7 back-reference against an
     // earlier response (e.g. `EmailSubmission/set`'s `#emailId`
     // resolving `/created/<id>/id` from the preceding `Email/set` or
-    // `Email/import`). Cloned per call; envelopes are bounded at
-    // `maxCallsInRequest` (16) so this stays cheap.
+    // `Email/import`). Cloned per call; the route refuses an envelope
+    // over `maxCallsInRequest` (`jmap_limits`) so this stays cheap.
     let mut prior: Vec<(String, Value)> = Vec::with_capacity(req.method_calls.len());
     // RFC 8620 §3.3: one creation-id map for the whole request, kept even
     // when the request sent no `createdIds` (references within this
@@ -120,6 +120,30 @@ fn dispatch(
 /// implicit method calls the handler made (RFC 8620 §5.3), which the
 /// envelope loop appends directly after this call's own response.
 fn dispatch_with_implicit(
+    fixture: &FixtureHandle,
+    dispatcher: Option<&std::sync::Arc<crate::lua::Dispatcher>>,
+    name: &str,
+    args: &Value,
+    prior: &[(String, Value)],
+    created: &mut CreatedIds,
+    implicit: &mut Vec<(String, Value)>,
+) -> (String, Value) {
+    // Advertised limits (see `jmap_limits`): checked before the Lua
+    // override so a script cannot mask them.
+    if let Err(err) = crate::jmap_limits::preflight(name, args) {
+        return ("error".to_string(), err);
+    }
+    let (out_name, out_args) =
+        dispatch_unchecked(fixture, dispatcher, name, args, prior, created, implicit);
+    if out_name == name
+        && let Err(err) = crate::jmap_limits::check_get_all(name, args, &out_args)
+    {
+        return ("error".to_string(), err);
+    }
+    (out_name, out_args)
+}
+
+fn dispatch_unchecked(
     fixture: &FixtureHandle,
     dispatcher: Option<&std::sync::Arc<crate::lua::Dispatcher>>,
     name: &str,
@@ -227,10 +251,6 @@ fn dispatch_with_implicit(
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
         },
-        "Thread/changes" => match thread_changes(&fix, args) {
-            Ok(v) => (name.to_string(), v),
-            Err(err) => ("error".to_string(), err),
-        },
         "AddressBook/get" => match crate::jmap_contacts::address_book_get(&fix, args) {
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
@@ -243,10 +263,6 @@ fn dispatch_with_implicit(
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
         },
-        "ContactCard/changes" => match crate::jmap_contacts::contact_card_changes(&fix, args) {
-            Ok(v) => (name.to_string(), v),
-            Err(err) => ("error".to_string(), err),
-        },
         "Principal/get" => match crate::jmap_principals::principal_get(&fix, args) {
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
@@ -255,23 +271,7 @@ fn dispatch_with_implicit(
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
         },
-        "Identity/changes" => match crate::jmap_identity::identity_changes(&fix, args) {
-            Ok(v) => (name.to_string(), v),
-            Err(err) => ("error".to_string(), err),
-        },
-        "Mailbox/changes" => match mailbox_changes(&fix, args) {
-            Ok(v) => (name.to_string(), v),
-            Err(err) => ("error".to_string(), err),
-        },
-        "Email/changes" => match email_changes(&fix, args) {
-            Ok(v) => (name.to_string(), v),
-            Err(err) => ("error".to_string(), err),
-        },
         "Calendar/get" => match crate::jmap_calendar::calendar_get(&fix, args) {
-            Ok(v) => (name.to_string(), v),
-            Err(err) => ("error".to_string(), err),
-        },
-        "Calendar/changes" => match crate::jmap_calendar::calendar_changes(&fix, args) {
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
         },
@@ -283,7 +283,13 @@ fn dispatch_with_implicit(
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
         },
-        "CalendarEvent/changes" => match crate::jmap_calendar::calendar_event_changes(&fix, args) {
+        "Email/changes"
+        | "Thread/changes"
+        | "Mailbox/changes"
+        | "Calendar/changes"
+        | "CalendarEvent/changes"
+        | "ContactCard/changes"
+        | "Identity/changes" => match changes(&fix, name, args) {
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
         },
@@ -835,88 +841,74 @@ fn my_rights_all_true() -> Value {
 
 /// Server-side cap on `limit`. Above this we silently truncate.
 const QUERY_LIMIT_CAP: u64 = 256;
-// ── Mailbox/changes + Email/changes ─────────────────────────────────
+// ── /changes ────────────────────────────────────────────────────────
 //
-// RFC 8621 §2.2 (`Mailbox/changes`) and §4.2 (`Email/changes`).
+// RFC 8620 section 5.2, for every JMAP type the mock tracks: Email and
+// Thread (RFC 8621 sections 4.3 / 3.2, by JMAP visibility: a message
+// gaining IMAP `\Deleted` is a destroy), Mailbox (section 2.2, plus
+// `updatedProperties`), Calendar, CalendarEvent, ContactCard and
+// Identity. One handler: the walk and the `maxChanges` paging live in
+// `Fixture::jmap_changes` (`src/fixture/jmap_changes.rs`).
 //
-// v0 fixture state is constant across a process lifetime: there are
-// no `[[change]]` scripts yet (see `TODO.md`, fixture-format growth).
-// That gives us exactly two server-side cases:
-//
-//   1. `sinceState == fixture.state` -> no changes happened in this
-//      window. Echo it as `newState`, return empty arrays,
-//      `hasMoreChanges = false`. This is the steady-state response a
-//      polling client sees.
-//
-//   2. `sinceState != fixture.state` -> the mock has no recorded
-//      history to project, so per the RFC we return
-//      `cannotCalculateChanges`. The client falls back to a fresh
-//      `Email/query` + `Email/get` round.
-//
-// When `[[change]]` scripts ship, this dispatch grows a state machine
-// that walks an ordered list of `(state, created, updated,
-// destroyed)` deltas. The RFC-shaped envelope below stays the same.
-//
-// RFC conformance points verified during the 2026-05-09 review and
-// preserved here so a regression trips a known assertion:
-//
-//   - `Mailbox/changes` always carries `updatedProperties` (RFC 8621
-//     §2.2): the four count names when every update in the window is
-//     a count move the change log derived, else `null`.
-//   - `Email/changes` is the plain RFC 8620 §5.2 method (RFC 8621
-//     §4.3) and carries no `updatedProperties`.
-//   - Missing `sinceState` returns `invalidArguments` per RFC
-//     §3.2 (required-arg violation).
-//   - Mismatched `sinceState` returns `cannotCalculateChanges`
-//     per RFC §3.2 (the canonical "client must full-resync"
-//     signal).
-//   - Unknown `accountId` returns `accountNotFound`.
+//   - Missing `sinceState` is `invalidArguments`; unknown `accountId`
+//     is `accountNotFound`.
+//   - An unknown or evicted `sinceState` is `cannotCalculateChanges`,
+//     and so is a `maxChanges` no intermediate state can honour.
+//   - `newState` is the current state, or the intermediate state a
+//     capped page stopped at, with `hasMoreChanges: true`.
+//   - `Mailbox/changes` always carries `updatedProperties`: the four
+//     count names when every update on the page is a count move the
+//     change log derived, else `null`.
 
-fn mailbox_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
-    let account_id = require_account(fixture, args)?;
-    let since_state = require_since_state(args)?;
-    let (delta, counts_only) = fixture
-        .mailbox_changes_since(since_state, account_id)
-        .ok_or_else(|| cannot_calculate_changes(since_state))?;
-    let mut out = changes_response(
-        account_id,
-        since_state,
-        fixture.state_for(account_id),
-        delta,
-    );
-    // RFC 8621 section 2.2: the count names when only counts changed,
-    // else null (the server cannot narrow it).
-    let updated_properties = if counts_only {
-        json!([
-            "totalEmails",
-            "unreadEmails",
-            "totalThreads",
-            "unreadThreads"
-        ])
-    } else {
-        Value::Null
+fn changes(fixture: &Fixture, name: &str, args: &Value) -> Result<Value, Value> {
+    use crate::fixture::{ChangesRefusal, JmapChangesKind as K};
+    let kind = match name {
+        "Email/changes" => K::Email,
+        "Thread/changes" => K::Thread,
+        "Mailbox/changes" => K::Mailbox,
+        "Calendar/changes" => K::Calendar,
+        "CalendarEvent/changes" => K::CalendarEvent,
+        "ContactCard/changes" => K::ContactCard,
+        "Identity/changes" => K::Identity,
+        _ => unreachable!("not a /changes method: {name}"),
     };
-    out.as_object_mut()
-        .expect("changes_response builds an object")
-        .insert("updatedProperties".to_string(), updated_properties);
-    Ok(out)
-}
-
-fn email_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
     let since_state = require_since_state(args)?;
-    // The JMAP view of the account's change log: a message that gained or
-    // lost IMAP `\Deleted` left or entered JMAP, so it is reported as a
-    // destroy or a create, not an update (RFC 8621 section 4.1.1).
-    let (delta, _) = fixture
-        .jmap_email_thread_delta_since(since_state, account_id)
-        .ok_or_else(|| cannot_calculate_changes(since_state))?;
-    Ok(changes_response(
-        account_id,
-        since_state,
-        fixture.state_for(account_id),
-        delta,
-    ))
+    let max = crate::jmap_limits::max_changes(args)?;
+    let page = fixture
+        .jmap_changes(kind, since_state, account_id, max)
+        .map_err(|refusal| match refusal {
+            ChangesRefusal::UnknownState => cannot_calculate_changes(since_state),
+            ChangesRefusal::NoValidCut => json!({
+                "type": "cannotCalculateChanges",
+                "description": format!(
+                    "no intermediate state since {since_state:?} fits maxChanges \
+                     without reporting a record destroyed that a later page creates"
+                ),
+            }),
+        })?;
+    let mut out = Map::new();
+    out.insert("accountId".to_string(), json!(account_id));
+    out.insert("oldState".to_string(), json!(since_state));
+    out.insert("newState".to_string(), json!(page.new_state));
+    out.insert("hasMoreChanges".to_string(), json!(page.has_more));
+    out.insert("created".to_string(), json!(page.delta.created));
+    out.insert("updated".to_string(), json!(page.delta.updated));
+    out.insert("destroyed".to_string(), json!(page.delta.destroyed));
+    if kind == K::Mailbox {
+        let updated_properties = if page.counts_only {
+            json!([
+                "totalEmails",
+                "unreadEmails",
+                "totalThreads",
+                "unreadThreads"
+            ])
+        } else {
+            Value::Null
+        };
+        out.insert("updatedProperties".to_string(), updated_properties);
+    }
+    Ok(Value::Object(out))
 }
 
 fn cannot_calculate_changes(since_state: &str) -> Value {
@@ -957,39 +949,6 @@ fn require_since_state(args: &Value) -> Result<&str, Value> {
                 "description": "missing sinceState",
             })
         })
-}
-
-/// Build the RFC 8620 section 5.2 standard `/changes` response envelope
-/// shared by `Mailbox/changes` and `Email/changes`. `Mailbox/changes`
-/// adds RFC 8621 section 2.2 `updatedProperties` on top; `Email/changes`
-/// (section 4.3) is the standard method with nothing added.
-fn changes_response(
-    account_id: &str,
-    old_state: &str,
-    new_state: &str,
-    delta: crate::fixture::DeltaSet,
-) -> Value {
-    let mut out = Map::new();
-    out.insert(
-        "accountId".to_string(),
-        Value::String(account_id.to_string()),
-    );
-    out.insert("oldState".to_string(), Value::String(old_state.to_string()));
-    out.insert("newState".to_string(), Value::String(new_state.to_string()));
-    out.insert("hasMoreChanges".to_string(), Value::Bool(false));
-    out.insert(
-        "created".to_string(),
-        Value::Array(delta.created.into_iter().map(Value::String).collect()),
-    );
-    out.insert(
-        "updated".to_string(),
-        Value::Array(delta.updated.into_iter().map(Value::String).collect()),
-    );
-    out.insert(
-        "destroyed".to_string(),
-        Value::Array(delta.destroyed.into_iter().map(Value::String).collect()),
-    );
-    Value::Object(out)
 }
 
 /// Default page size when the client omits `limit`.
@@ -1567,9 +1526,10 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
             (Value::Array(list), Value::Array(not_found))
         }
         None | Some(Value::Null) => {
-            // RFC: null = "all emails". Bound by maxObjectsInGet (500 in
-            // our session capabilities). v0 fixtures stay well under
-            // that, so no truncation logic.
+            // RFC: null = "all emails", served only within
+            // maxObjectsInGet; the dispatcher turns a larger result into
+            // `requestTooLarge` (`jmap_limits::check_get_all`), never a
+            // truncated list.
             let all = fixture
                 .jmap_emails_for(account_id)
                 .map(serialize)
@@ -1958,25 +1918,10 @@ fn serialize_thread(fixture: &Fixture, account_id: &str, thread_id: &str) -> Val
 // The mock has no thread-specific change log - threads are derived from
 // each email's `thread_id` - so the thread delta is projected from the
 // JMAP email visibility each touched email had at both ends of the
-// window (`Fixture::jmap_email_thread_delta_since`): a thread whose
-// visible membership appeared is created, one that emptied (its last
-// visible email destroyed, or hidden by IMAP `\Deleted`) is destroyed,
-// and one that kept a visible member while one changed is updated.
-// Unknown / evicted `sinceState` returns `cannotCalculateChanges`, same
-// as `Email/changes`.
-fn thread_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
-    let account_id = require_account(fixture, args)?;
-    let since_state = require_since_state(args)?;
-    let (_, threads) = fixture
-        .jmap_email_thread_delta_since(since_state, account_id)
-        .ok_or_else(|| cannot_calculate_changes(since_state))?;
-    Ok(changes_response(
-        account_id,
-        since_state,
-        fixture.state_for(account_id),
-        threads,
-    ))
-}
+// window: a thread whose visible membership appeared is created, one
+// that emptied (its last visible email destroyed, or hidden by IMAP
+// `\Deleted`) is destroyed, and one that kept a visible member while one
+// changed is updated. Served by the shared `changes` handler.
 
 // ── Email/set ───────────────────────────────────────────────────────
 //

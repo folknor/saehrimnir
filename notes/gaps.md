@@ -58,7 +58,7 @@ foreign mailbox's owner email resolves; served by
 
 | Method | bifrost evidence | sæhrimnir status | Effort |
 |---|---|---|---|
-| `Thread/changes` | `sync/changes.rs:239-253`, driven for the Thread cursor scope seeded at `factory.rs:214-221`; fires unconditionally on the first delta cycle after open | **DONE** - `src/jmap.rs::thread_changes` projects each touched email's JMAP visibility at both ends of the window onto its thread (created / destroyed / membership-updated), tombstones included | S (shipped) |
+| `Thread/changes` | `sync/changes.rs:239-253`, driven for the Thread cursor scope seeded at `factory.rs:214-221`; fires unconditionally on the first delta cycle after open | **DONE** - the shared JMAP `/changes` handler (`Fixture::jmap_changes`) projects each touched email's JMAP visibility at both ends of the window onto its thread (created / destroyed / membership-updated), tombstones included | S (shipped) |
 | `CalendarEvent/query` | `sync/calendar_ops.rs:52-60` (`events_in_range`), the core calendar read; gated on `calendars` capability | **DONE** - `src/jmap_calendar.rs::calendar_event_query`: AND FilterOperator of `inCalendar`/`after`/`before`/`text`, `position`/`limit`/`calculateTotal`, start-sorted | M (shipped) |
 
 ### P2
@@ -71,7 +71,8 @@ foreign mailbox's owner email resolves; served by
 | No server-generated `Message-ID` on create | bifrost's create builder sets no `messageId` | found while landing strict `Email/set` create (2026-12-02): a create without `messageId` stores and renders none, where RFC 8621 §4.6 has the server generate one. A deterministic `<id@host>` from the minted email id would do | S |
 | `from` holds one address | - | found while landing strict `Email/set` create (2026-12-02): `Email.from` is a single `Address`, so a create with two From mailboxes is refused and a raw / imported message with several serves only the first on `from` (the header block keeps them all, and the submission From check reads the block). Widening it touches every protocol's projection | M |
 | `Email/import` projects few headers | - | found while landing strict `Email/set` create (2026-12-02): `Email::from_raw_rfc822` fills only subject, first From, To, Message-ID, In-Reply-To, References and the text body; `cc` / `bcc` / `replyTo` / `sentAt` (it uses `receivedAt`) stay empty on the convenience properties while the raw block carries them | S-M |
-| Advertised JMAP limits not enforced | found while landing JMAP Identity (2026-12-02) | the session advertises `maxObjectsInGet` / `maxObjectsInSet` (500) but no `/get` or `/set` handler answers `requestTooLarge`, and no `/changes` handler honours `maxChanges` (always `hasMoreChanges: false`). Repo-wide, so not fixed per method | S-M |
+| Advertised JMAP size / concurrency limits not the served ones | found while landing JMAP limit enforcement (2026-12-03) | `maxSizeRequest` (10 MB) and `maxSizeUpload` (50 MB) are advertised, but `/jmap/api` (`Json`) and `/jmap/upload` (`Bytes`) read bodies through axum extractors carrying axum's default body limit, which is lower, so a client trusting the session gets an HTTP 413 well below the advertised size instead of `urn:ietf:params:jmap:error:limit`. `maxConcurrentRequests` / `maxConcurrentUpload` (4) are not enforced at all. Fix: raise the extractor limit to the advertised value and answer the RFC 8620 §3.6.1 limit problem above it, with the constants in `src/jmap_limits.rs` | S |
+| `Email/set` drops non-string `destroy` entries | found while landing JMAP limit enforcement (2026-12-03) | `email_set` `filter_map`s `destroy` to strings, so `destroy: [1, "e"]` silently ignores the `1`, where `Identity/set` refuses a wrongly-typed argument as `invalidArguments`. Check the other `/set` destroy parsers for the same shape | S |
 | Gmail `historyId` moves on non-mailbox changes | found while landing JMAP Identity (2026-12-02) | the per-account change log is also Gmail's history counter, so a Graph category write or a sending-identity change (JMAP `Identity/set`, Gmail `sendAs` PATCH) emits an empty `history.list` record. Real Gmail history covers mailbox changes only. bifrost tolerates empty records; a fix decouples Gmail history from non-mail transitions | M |
 | `Email/queryChanges` | `sync/changes.rs:298-308`, only for `CursorScope::Query` which JMAP inventory never registers | MISSING (catchall) - not driven in v0 | - |
 
@@ -136,6 +137,14 @@ EXPUNGE` does not.
 ...)` is skipped as balanced parens, so neither set is syntax-checked
 and a `*` in it (RFC 7162 section 7 forbids one) is accepted. The
 `known-uids` argument before it does refuse `*`.
+
+**OPEN: the XOAUTH2 test cannot tell bearer binding from `user=`
+fallback.** `imap_authenticate_xoauth2_resolves_via_token_store`
+(tests/imap.rs) sends a SASL blob whose `user=` field names the same
+account the bearer was minted for, so it passes even if the token-store
+lookup in `cmd_authenticate` were removed. The fix sends a `user=` that
+resolves to a different account (or none) than the bearer, and asserts
+the bearer's account wins.
 
 **OPEN: ACL rights letters are not validated.** The `[[acl]]` loader
 and the `acl_grant` change op accept any non-empty `rights` string

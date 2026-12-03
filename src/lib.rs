@@ -27,6 +27,7 @@ pub mod jmap_calendar;
 pub mod jmap_contacts;
 pub mod jmap_headers;
 pub mod jmap_identity;
+pub mod jmap_limits;
 pub mod jmap_principals;
 pub mod jmap_scope;
 pub mod latency;

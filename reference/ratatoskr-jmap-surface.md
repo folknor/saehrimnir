@@ -369,9 +369,8 @@ Mock contract:
   nothing is still reported in `updated` but leaves
   `oldState == newState`. An empty string and an absent value are one
   state.
-- Not enforced here (nor by any other JMAP method in the mock): the
-  session's `maxObjectsInGet` / `maxObjectsInSet`, and `maxChanges`
-  on `Identity/changes`.
+- The session limits and `maxChanges` apply here as on every other
+  method (see "Advertised limits").
 - `Identity/changes` reports only `updated` (rows are never created or
   destroyed at runtime); unknown / evicted `sinceState` is
   `cannotCalculateChanges`.
@@ -497,6 +496,75 @@ monotonic). Semantics:
   once anything has been evicted, since a walk from it would omit the
   dropped changes) -> `cannotCalculateChanges`. The client falls back to a fresh
   `Email/query` + `Email/get` round.
+- `maxChanges` pages the walk (below).
+
+## `/changes` paging (`maxChanges`)
+
+Every JMAP `/changes` method (Email, Thread, Mailbox, Calendar,
+CalendarEvent, ContactCard, Identity) is one handler over
+`Fixture::jmap_changes` (`src/fixture/jmap_changes.rs`), so the rule
+below holds for all seven.
+
+- `maxChanges` absent or `null`: no cap, one page to the current
+  state. Zero, negative or non-integer: `invalidArguments`.
+- Capped: the page is the LONGEST prefix of the window, ending at a
+  retained transition's `to_state`, whose net `created` + `updated` +
+  `destroyed` fits the cap and which reports no id destroyed that is
+  present at any later boundary of the window. `newState` is that
+  `to_state` (a valid `sinceState` for the next call) and
+  `hasMoreChanges` is `true` when the page stops short of the current
+  state. The second condition is RFC 8620 §5.2's ban on reporting a
+  record created after a response deemed it destroyed: without it a
+  reissued id pages as destroyed, then created. Checking only the net
+  delta of the rest of the window is not enough; a later page can
+  expose a transient reappearance the rest nets away.
+- Longest, not first: net counts are not monotonic (create then
+  destroy nets to nothing), so an oversized first transition does not
+  by itself refuse the call.
+- No boundary satisfies both -> `cannotCalculateChanges` (§5.2 requires
+  it when no intermediate state can be calculated).
+- Safety is judged against the log as it stands when the page is
+  served. A reissue landing between two pages can still read as
+  destroyed then created - exactly as it does across two unpaged polls.
+- `Mailbox/changes` `updatedProperties` is computed over the page's
+  transitions only.
+- `Thread/changes` at an intermediate boundary takes each member's
+  visibility at that boundary from the change log (its first later
+  record's `before`), not from the live fixture.
+- `*/queryChanges` is a separate contract (`tooManyChanges`) and does
+  not page; `Mailbox/queryChanges` is always `cannotCalculateChanges`.
+
+## Advertised limits
+
+The core capability's `maxCallsInRequest`, `maxObjectsInGet` and
+`maxObjectsInSet` come from the constants in `src/jmap_limits.rs`,
+which is also the one place each is enforced:
+
+- More than `maxCallsInRequest` method calls: request-level HTTP 400,
+  `application/problem+json`, `type`
+  `urn:ietf:params:jmap:error:limit`, `limit: "maxCallsInRequest"`
+  (RFC 8620 §3.6.1). No call runs and none is logged. Implicit
+  responses (`EmailSubmission/set`'s `Email/set`) are not calls.
+- A `/get` with an explicit `ids` array longer than `maxObjectsInGet`:
+  `requestTooLarge` before the handler runs. With `ids` null or absent,
+  `requestTooLarge` when the full result would exceed it (§5.1); never
+  a truncated list.
+- A `/set` (Email, Mailbox, CalendarEvent, ContactCard, Identity,
+  EmailSubmission) whose `create` + `update` + `destroy` entries
+  together exceed `maxObjectsInSet`: `requestTooLarge`, nothing
+  applied. `EmailSubmission/set` counts its own maps, not the implicit
+  `Email/set` its `onSuccess*` arguments cause. `Email/import` is not
+  capped: it is not a `/set`, and RFC 8621 §4.8 lists no
+  `requestTooLarge`.
+- The argument checks (explicit ids, `/set` counts, `maxChanges`) run
+  before a Lua `on("jmap", ...)` override, so a script cannot mask
+  them; the `ids: null` check needs the handler's result, so a
+  scripted override, which replaces the response whole, wins over it.
+- `maxConcurrentRequests` and `maxConcurrentUpload` are advertised
+  but not enforced. `maxSizeRequest` and `maxSizeUpload` are not
+  enforced by the mock either; the API and upload routes read their
+  bodies through axum extractors, which carry axum's own default body
+  limit, below both advertised values.
 
 A fixture with no recorded mutations (the post-load steady state)
 hits the first branch: any `sinceState == seed` returns empty.

@@ -11,10 +11,10 @@ process-wide admin sites `/test/snapshot-state` and
 `/test/fixture/step`). JMAP `sessionState` is NOT a data state: it is
 `routes::session_state`, a hash of the session document that moves only
 when the session resource would. The walkers
-(`email_delta_since_account`, `mailbox_delta_since_account`,
-`calendar_delta_since_account`, `event_delta_since`,
+(`email_delta_since_account`, `event_delta_since`,
 `event_delta_since_any`, `contact_delta_since`,
-`contact_delta_since_any`) resolve to one account's log and drop the
+`contact_delta_since_any`, and `jmap_changes` behind every JMAP
+`/changes`) resolve to one account's log and drop the
 old post-walk live-account retain. Two new parallel destroyed-account
 vectors (`contact_folder_destroyed_accounts`,
 `category_destroyed_accounts`) carry the account for the two resource
@@ -114,8 +114,9 @@ token + eviction isolation, not content isolation.
    correct in one move and is less code than special-casing JMAP.
 
    Note: **Thread carries no independent state.** `Thread/get` /
-   `Thread/changes` (`thread_get` and `thread_changes` in
-   `src/jmap.rs`) report `Fixture::state` and derive the delta from
+   `Thread/changes` (`thread_get` in `src/jmap.rs`, and the shared
+   `/changes` handler over `Fixture::jmap_changes`) report the
+   account's state and derive the delta from
    the email log. "Thread state" rides email state; it is not a
    separate changelog. Same for the JMAP session resource's `state`.
 

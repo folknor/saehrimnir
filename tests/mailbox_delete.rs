@@ -124,8 +124,14 @@ fn transient_secondary_mailbox_does_not_touch_primary_log() {
     assert_eq!(fix.state_for("account-1"), primary_before);
     assert_ne!(fix.state_for("account-2"), secondary_before);
     let delta = fix
-        .mailbox_delta_since_account(&secondary_before, "account-2")
-        .unwrap();
+        .jmap_changes(
+            saehrimnir::fixture::JmapChangesKind::Mailbox,
+            &secondary_before,
+            "account-2",
+            None,
+        )
+        .unwrap()
+        .delta;
     assert!(delta.created.is_empty(), "{delta:?}");
     assert!(delta.destroyed.is_empty(), "{delta:?}");
 }

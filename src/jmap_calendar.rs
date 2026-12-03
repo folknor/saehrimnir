@@ -12,13 +12,10 @@
 //! `calendarView/delta` and a CalDAV CTag bumps the next time the
 //! caller polls.
 //!
-//! `Calendar/changes` uses the raw seed-or-current state machine
-//! (calendars are a near-static fixture surface; mutating them
-//! through JMAP is tracked separately). `CalendarEvent/changes`
-//! walks the account's change log via `Fixture::event_delta_since_any`:
-//! JMAP carries no calendar filter on `/changes`, and a move between
-//! calendars must stay one update there (the per-calendar walk would
-//! make it a tombstone in the calendar it left).
+//! `Calendar/changes` and `CalendarEvent/changes` are served by the
+//! shared JMAP `/changes` handler over `Fixture::jmap_changes`, an
+//! account-wide walk: JMAP carries no calendar filter on `/changes`,
+//! and a move between calendars must stay one update there.
 
 use jiff::Timestamp;
 use jiff::civil;
@@ -103,37 +100,6 @@ fn my_rights_all_true() -> Value {
         r.insert(k.into(), Value::Bool(true));
     }
     Value::Object(r)
-}
-
-// ── Calendar/changes ────────────────────────────────────────────────
-
-pub(crate) fn calendar_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
-    let account_id = require_account(fixture, args)?;
-    let since_state = require_since_state(args)?;
-    // Walk the per-account calendar delta. MKCALENDAR / DELETE on a
-    // collection record `calendar_*` transitions; on a fixture that
-    // hasn't seen any of those, every retained state yields the
-    // empty delta.
-    let delta = fixture
-        .calendar_delta_since_account(since_state, account_id)
-        .ok_or_else(|| {
-            json!({
-                "type": "cannotCalculateChanges",
-                "description": format!(
-                    "sinceState {since_state:?} is not a known fixture state \
-                     (older than the seed or evicted from the bounded change log)"
-                ),
-            })
-        })?;
-    Ok(json!({
-        "accountId": account_id,
-        "oldState": since_state,
-        "newState": fixture.state_for(account_id),
-        "hasMoreChanges": false,
-        "created": delta.created,
-        "updated": delta.updated,
-        "destroyed": delta.destroyed,
-    }))
 }
 
 // ── CalendarEvent/get ───────────────────────────────────────────────
@@ -512,38 +478,6 @@ fn serialize_participant(addr: &Address, is_owner: bool, status: ParticipationSt
         Value::String(status.as_jscalendar().into()),
     );
     Value::Object(p)
-}
-
-// ── CalendarEvent/changes ───────────────────────────────────────────
-
-pub(crate) fn calendar_event_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
-    let account_id = require_account(fixture, args)?;
-    let since_state = require_since_state(args)?;
-
-    // JMAP `CalendarEvent/changes` carries no per-calendar filter,
-    // so use the cross-calendar walker, which already nets each id to
-    // created / updated / destroyed by its ends in the window.
-    let delta = fixture
-        .event_delta_since_any(since_state, account_id)
-        .ok_or_else(|| {
-            json!({
-                "type": "cannotCalculateChanges",
-                "description": format!(
-                    "sinceState {since_state:?} is not a known fixture state \
-                     (older than the seed or evicted from the bounded change log)"
-                ),
-            })
-        })?;
-
-    Ok(json!({
-        "accountId": account_id,
-        "oldState": since_state,
-        "newState": fixture.state_for(account_id),
-        "hasMoreChanges": false,
-        "created": delta.created,
-        "updated": delta.updated,
-        "destroyed": delta.destroyed,
-    }))
 }
 
 // ── CalendarEvent/query ─────────────────────────────────────────────
@@ -1341,12 +1275,6 @@ fn require_account<'a>(fixture: &'a Fixture, args: &'a Value) -> Result<&'a str,
         }));
     }
     Ok(account_id)
-}
-
-fn require_since_state(args: &Value) -> Result<&str, Value> {
-    args.get("sinceState")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid_args("missing sinceState"))
 }
 
 fn invalid_args(description: &str) -> Value {

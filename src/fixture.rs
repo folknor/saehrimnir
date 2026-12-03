@@ -12,6 +12,9 @@ use std::path::Path;
 use jiff::Timestamp;
 use serde::Deserialize;
 
+mod jmap_changes;
+pub use jmap_changes::{ChangesPage, ChangesRefusal, JmapChangesKind};
+
 /// Identity of the fixture *source* this process was loaded from.
 ///
 /// Published verbatim on `GET /test/fixture/identity` so a consumer
@@ -909,6 +912,13 @@ impl ChangeLog {
     /// a walk from it would silently omit whatever was dropped, so it
     /// resolves to `None` like any other evicted token.
     fn window(&self, since: &str) -> Option<impl Iterator<Item = &Transition>> {
+        let skip = self.window_start(since)?;
+        Some(self.transitions.iter().skip(skip))
+    }
+
+    /// Index of the first transition of [`Self::window`]; the window is
+    /// every retained transition from there on.
+    fn window_start(&self, since: &str) -> Option<usize> {
         let skip = if since == self.state {
             self.transitions.len()
         } else if since == self.seed
@@ -920,7 +930,7 @@ impl ChangeLog {
                 .iter()
                 .position(|t| t.from_state == since)?
         };
-        Some(self.transitions.iter().skip(skip))
+        Some(skip)
     }
 
     /// Delta of ONE container (a calendar or a contact folder): the
@@ -2364,91 +2374,6 @@ impl Fixture {
         self.emails_for(account_id).filter(|e| e.jmap_visible())
     }
 
-    /// The JMAP email and thread deltas of one account since `since`,
-    /// from the visibility each touched email had at both ends of the
-    /// window (its first entry's `before`, its last entry's `after`):
-    /// hidden -> visible is created, visible -> hidden destroyed,
-    /// visible -> visible updated, hidden -> hidden nothing. A message
-    /// gaining IMAP `\Deleted` thus leaves JMAP as a destroy and comes
-    /// back as a create, and one that was invisible throughout never
-    /// shows up. Threads follow the same rule over "has a visible
-    /// member": a touched email's thread is created / destroyed as its
-    /// visible membership appears or empties, and updated only when that
-    /// membership changed while it persisted.
-    /// `None` when the log cannot answer for `since`.
-    pub fn jmap_email_thread_delta_since(
-        &self,
-        since: &str,
-        account_id: &str,
-    ) -> Option<(DeltaSet, DeltaSet)> {
-        let Some(log) = self.account_logs.get(account_id) else {
-            return self.seed_only_delta(since).map(|d| (d.clone(), d));
-        };
-        // Window ends per email id (for Email/changes) and per
-        // (email id, thread) (for Thread/changes): a reissued id can
-        // leave one thread and join another, each with its own ends.
-        let mut email_ends: Vec<(&str, bool, bool)> = Vec::new();
-        let mut email_index: HashMap<&str, usize> = HashMap::new();
-        let mut ends: Vec<(&str, &str, bool, bool)> = Vec::new();
-        let mut index: HashMap<(&str, &str), usize> = HashMap::new();
-        for t in log.window(since)? {
-            for v in &t.email_jmap {
-                match email_index.get(v.id.as_str()) {
-                    Some(&i) => email_ends[i].2 = v.after,
-                    None => {
-                        email_index.insert(v.id.as_str(), email_ends.len());
-                        email_ends.push((v.id.as_str(), v.before, v.after));
-                    }
-                }
-                let key = (v.id.as_str(), v.thread_id.as_str());
-                match index.get(&key) {
-                    Some(&i) => ends[i].3 = v.after,
-                    None => {
-                        index.insert(key, ends.len());
-                        ends.push((v.id.as_str(), v.thread_id.as_str(), v.before, v.after));
-                    }
-                }
-            }
-        }
-        let mut emails = DeltaSet::default();
-        for (id, before, after) in &email_ends {
-            match (before, after) {
-                (false, true) => emails.created.push((*id).to_string()),
-                (true, false) => emails.destroyed.push((*id).to_string()),
-                (true, true) => emails.updated.push((*id).to_string()),
-                (false, false) => {}
-            }
-        }
-        // A thread is visible at `since` when any member was: a touched
-        // member by its window-start visibility, an untouched one by its
-        // current visibility (untouched means unchanged).
-        let mut threads = DeltaSet::default();
-        let mut thread_order: Vec<&str> = Vec::new();
-        for (_, thread, _, _) in &ends {
-            if !thread_order.contains(thread) {
-                thread_order.push(thread);
-            }
-        }
-        for thread in thread_order {
-            let touched = ends.iter().filter(|e| e.1 == thread);
-            let untouched_visible = self
-                .jmap_emails_for(account_id)
-                .any(|e| e.thread_id == thread && !email_index.contains_key(e.id.as_str()));
-            let was = untouched_visible || touched.clone().any(|e| e.2);
-            let is = untouched_visible || touched.clone().any(|e| e.3);
-            // A Thread is only its `emailIds`, so it is updated when its
-            // visible membership moved, not when a member's keywords did.
-            let membership_moved = touched.clone().any(|e| e.2 != e.3);
-            match (was, is) {
-                (false, true) => threads.created.push(thread.to_string()),
-                (true, false) => threads.destroyed.push(thread.to_string()),
-                (true, true) if membership_moved => threads.updated.push(thread.to_string()),
-                _ => {}
-            }
-        }
-        Some((emails, threads))
-    }
-
     /// The set of `account_id`s a `MutationDiff` touches, resolved with
     /// the same per-resource ownership logic [`Self::record_transition`]
     /// uses to advance each account's log. Lets the test-admin
@@ -2816,50 +2741,15 @@ impl Fixture {
     /// Per-account email delta. Walks the requesting account's own
     /// log (created during its first mutation), so created / updated /
     /// destroyed ids already belong to that account - no live-account
-    /// retain pass is needed. Drives the JMAP `Email/changes` handler.
-    /// A mutation on a multi-account fixture's secondary never touches
+    /// retain pass is needed. Drives Graph `messages/delta` (JMAP
+    /// `Email/changes` walks JMAP visibility instead; see
+    /// [`Self::jmap_changes`]). A mutation on a multi-account fixture's secondary never touches
     /// the primary's log, so the primary's walk returns the empty
     /// delta and its state token does not move (RFC 8620 §1.5.2).
     /// `since` older than the seed (or evicted from the account's
     /// bounded ring) returns `None` -> `cannotCalculateChanges`.
     pub fn email_delta_since_account(&self, since: &str, account_id: &str) -> Option<DeltaSet> {
         self.walk_account(since, account_id, RecordKind::Email)
-    }
-
-    /// Per-account mailbox delta, as JMAP `Mailbox/changes` reports it:
-    /// a mailbox whose counts moved is updated even when no producer
-    /// touched it ([`Transition::mailbox_counts_moved`]). Same shape as
-    /// [`Self::email_delta_since_account`] otherwise.
-    pub fn mailbox_delta_since_account(&self, since: &str, account_id: &str) -> Option<DeltaSet> {
-        self.mailbox_changes_since(since, account_id)
-            .map(|(d, _)| d)
-    }
-
-    /// [`Self::mailbox_delta_since_account`] plus whether every
-    /// surviving update in the window is count-only (RFC 8621 section
-    /// 2.2 `updatedProperties`). `false` on an empty `updated`: there is
-    /// nothing to narrow.
-    pub fn mailbox_changes_since(&self, since: &str, account_id: &str) -> Option<(DeltaSet, bool)> {
-        let Some(log) = self.account_logs.get(account_id) else {
-            return self.seed_only_delta(since).map(|d| (d, false));
-        };
-        let delta = log.delta_since(since, RecordKind::Mailbox)?;
-        // A producer-touched mailbox (in any list: a destroyed and
-        // re-created one is an update whose every property may differ)
-        // is a full update; only a mailbox no producer touched in the
-        // window moved by its counts alone.
-        let mut produced: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for t in log.window(since)? {
-            for list in [&t.mailbox_created, &t.mailbox_updated, &t.mailbox_destroyed] {
-                produced.extend(list.iter().map(String::as_str));
-            }
-        }
-        let counts_only = !delta.updated.is_empty()
-            && delta
-                .updated
-                .iter()
-                .all(|id| !produced.contains(id.as_str()));
-        Some((delta, counts_only))
     }
 
     /// Per-calendar event delta. Drives the Microsoft Graph
@@ -2885,39 +2775,10 @@ impl Fixture {
         self.walk_container(since, account_id, RecordKind::Event, calendar_id)
     }
 
-    /// Per-account sending-identity delta. Drives JMAP
-    /// `Identity/changes`. Identities are fixed at load (never created
-    /// or destroyed), so every touched identity is an update.
-    pub fn identity_delta_since_account(&self, since: &str, account_id: &str) -> Option<DeltaSet> {
-        let Some(log) = self.account_logs.get(account_id) else {
-            return self.seed_only_delta(since);
-        };
-        let mut updated: Vec<String> = Vec::new();
-        for t in log.window(since)? {
-            for id in &t.identity_updated {
-                if !updated.contains(id) {
-                    updated.push(id.clone());
-                }
-            }
-        }
-        Some(DeltaSet {
-            updated,
-            ..DeltaSet::default()
-        })
-    }
-
-    /// Per-account calendar delta. Drives the JMAP `Calendar/changes`
-    /// walker (and the CalDAV MKCALENDAR / DELETE writes that feed it).
-    pub fn calendar_delta_since_account(&self, since: &str, account_id: &str) -> Option<DeltaSet> {
-        self.walk_account(since, account_id, RecordKind::Calendar)
-    }
-
     /// Cross-calendar event delta for one account. Returns every event
     /// change since `since` regardless of which of the account's
-    /// calendars it lives in. Drives JMAP `CalendarEvent/changes`,
-    /// which carries no per-calendar filter on the wire (the
-    /// `calendarIds` map on each event in the follow-up
-    /// `CalendarEvent/get` is the per-resource scope).
+    /// calendars it lives in (the walk JMAP `CalendarEvent/changes`
+    /// pages through [`Self::jmap_changes`]).
     pub fn event_delta_since_any(&self, since: &str, account_id: &str) -> Option<DeltaSet> {
         self.walk_account(since, account_id, RecordKind::Event)
     }
@@ -7986,9 +7847,13 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
                 ..MutationDiff::default()
             }
         });
-        let (emails, threads) = fix
-            .jmap_email_thread_delta_since(&seed, "account-1")
-            .unwrap();
+        let walk = |kind| {
+            fix.jmap_changes(kind, &seed, "account-1", None)
+                .unwrap()
+                .delta
+        };
+        let emails = walk(JmapChangesKind::Email);
+        let threads = walk(JmapChangesKind::Thread);
         assert_eq!(emails.updated, vec!["email-001"]);
         assert!(emails.created.is_empty() && emails.destroyed.is_empty());
         assert_eq!(threads.destroyed, vec![old_thread]);

@@ -389,9 +389,9 @@ fn session_document(
             "maxConcurrentUpload": 4,
             "maxSizeRequest": 10_000_000_u64,
             "maxConcurrentRequests": 4,
-            "maxCallsInRequest": 16,
-            "maxObjectsInGet": 500,
-            "maxObjectsInSet": 500,
+            "maxCallsInRequest": crate::jmap_limits::MAX_CALLS_IN_REQUEST,
+            "maxObjectsInGet": crate::jmap_limits::MAX_OBJECTS_IN_GET,
+            "maxObjectsInSet": crate::jmap_limits::MAX_OBJECTS_IN_SET,
             "collationAlgorithms": [],
         }),
     );
@@ -465,10 +465,11 @@ fn session_document(
     doc
 }
 
-/// JMAP method-call endpoint. Always 200; per-call errors land in the
-/// envelope's `methodResponses`. JSON parse failures bubble up as 400
-/// via axum's `Json` extractor, which is the right behaviour per RFC
-/// 8620 §3.6.1.
+/// JMAP method-call endpoint. 200 for every envelope that runs;
+/// per-call errors land in its `methodResponses`. Request-level
+/// failures are 4xx (RFC 8620 §3.6.1): JSON parse failures via axum's
+/// `Json` extractor, and an envelope over `maxCallsInRequest` as the
+/// `urn:ietf:params:jmap:error:limit` problem.
 // Err is an axum `Response` (large); boxing breaks `IntoResponse`. See
 // the note on `session`.
 #[allow(clippy::result_large_err)]
@@ -479,6 +480,16 @@ async fn api(
     Json(req): Json<JmapRequest>,
 ) -> Result<Json<JmapResponse>, Response> {
     enforce_bearer(&state, &headers).map_err(|b| *b)?;
+    // RFC 8620 section 3.6.1: a request-level limit problem, before any
+    // call runs (and before it is logged: none of its calls executed).
+    if let Some(problem) = crate::jmap_limits::calls_problem(req.method_calls.len()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            [(header::CONTENT_TYPE, "application/problem+json")],
+            problem.to_string(),
+        )
+            .into_response());
+    }
     state.shared.latency.sleep_for("jmap").await;
     // Record one request-log entry per method-call in the envelope so
     // `GET /test/requests` reflects the granularity ratatoskr cares

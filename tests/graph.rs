@@ -170,8 +170,15 @@ async fn graph_send_records_the_draft_drop_in_its_transition() {
         records[0].labels_added,
         vec![("draft-001".to_string(), vec!["SENT".to_string()])]
     );
-    let (delta, counts_only) = fix
-        .mailbox_changes_since("fixture-state", "account-1")
+    let saehrimnir::fixture::ChangesPage {
+        delta, counts_only, ..
+    } = fix
+        .jmap_changes(
+            saehrimnir::fixture::JmapChangesKind::Mailbox,
+            "fixture-state",
+            "account-1",
+            None,
+        )
         .unwrap();
     assert_eq!(delta.updated, vec!["mbx-drafts", "mbx-sent"]);
     assert!(counts_only);

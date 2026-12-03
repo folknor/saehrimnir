@@ -27,7 +27,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::fixture::{Address, DeltaSet, Fixture, MutationDiff, SendAs};
+use crate::fixture::{Address, Fixture, MutationDiff, SendAs};
 use crate::jmap::{invalid_patch, invalid_property, parse_patch, set_error};
 
 /// Every property `Identity/get` can return, in RFC 8621 §6 order.
@@ -173,39 +173,6 @@ fn addresses(list: &[Address]) -> Value {
             })
             .collect(),
     )
-}
-
-/// `Identity/changes` (RFC 8620 §5.2). Identities are fixed at load,
-/// so only `updated` can be non-empty.
-pub fn identity_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
-    let account_id = require_account(fixture, args)?;
-    let since = args.get("sinceState").and_then(Value::as_str).ok_or_else(
-        || json!({ "type": "invalidArguments", "description": "missing sinceState" }),
-    )?;
-    let DeltaSet {
-        created,
-        updated,
-        destroyed,
-    } = fixture
-        .identity_delta_since_account(since, account_id)
-        .ok_or_else(|| {
-            json!({
-                "type": "cannotCalculateChanges",
-                "description": format!(
-                    "sinceState {since:?} is not a known fixture state \
-                     (older than the seed or evicted from the bounded change log)"
-                ),
-            })
-        })?;
-    Ok(json!({
-        "accountId": account_id,
-        "oldState": since,
-        "newState": fixture.state_for(account_id),
-        "hasMoreChanges": false,
-        "created": created,
-        "updated": updated,
-        "destroyed": destroyed,
-    }))
 }
 
 /// `Identity/set` (RFC 8620 §5.3). Update only; see the module docs.

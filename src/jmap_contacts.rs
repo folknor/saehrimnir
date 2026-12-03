@@ -8,10 +8,11 @@
 //! - `AddressBook/get` projects each `ContactFolder` to an AddressBook.
 //! - `ContactCard/get` / `ContactCard/query` project each `Contact` to
 //!   a JSContact Card.
-//! - `ContactCard/changes` walks the account's change log via
-//!   `Fixture::contact_delta_since_any` (JMAP carries no address-book
-//!   filter on `/changes`, and the per-account log already keeps a
-//!   multi-account fixture's secondary cards out of the primary's walk).
+//! - `ContactCard/changes` is the shared JMAP `/changes` handler over
+//!   `Fixture::jmap_changes`, an account-wide walk (JMAP carries no
+//!   address-book filter on `/changes`, and the per-account log already
+//!   keeps a multi-account fixture's secondary cards out of the
+//!   primary's walk).
 //! - `ContactCard/set` create / update / destroy mutate the shared
 //!   fixture and record the same `contact_*` transitions Graph
 //!   `contacts/delta` and the People listener observe, so a JMAP write
@@ -373,40 +374,8 @@ fn parse_filter(raw: Option<&Value>) -> Result<Filter, Value> {
     Ok(f)
 }
 
-// ── ContactCard/changes ─────────────────────────────────────────────
-
-/// RFC 9610 §2.5 (a JMAP `/changes`). JMAP carries no address-book
-/// filter on `/changes`, so this is the account-wide walk, as
-/// `CalendarEvent/changes` is. NOT a union of the per-folder walks: a
-/// card moved between address books is a tombstone in the book it left,
-/// so the union would report a moved card destroyed, and it would drop
-/// the tombstones of cards whose address book is itself gone.
-pub(crate) fn contact_card_changes(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
-    let account_id = require_account(fixture, args)?;
-    let since_state = require_since_state(args)?;
-
-    let delta = fixture
-        .contact_delta_since_any(since_state, account_id)
-        .ok_or_else(|| {
-            json!({
-                "type": "cannotCalculateChanges",
-                "description": format!(
-                    "sinceState {since_state:?} is not a known fixture state \
-                     (older than the seed or evicted from the bounded change log)"
-                ),
-            })
-        })?;
-
-    Ok(json!({
-        "accountId": account_id,
-        "oldState": since_state,
-        "newState": fixture.state_for(account_id),
-        "hasMoreChanges": false,
-        "created": delta.created,
-        "updated": delta.updated,
-        "destroyed": delta.destroyed,
-    }))
-}
+// `ContactCard/changes` (RFC 9610 section 2.5) is served by the shared
+// JMAP `/changes` handler in `jmap.rs`.
 
 // ── ContactCard/set ─────────────────────────────────────────────────
 
@@ -770,12 +739,6 @@ fn require_account<'a>(fixture: &'a Fixture, args: &'a Value) -> Result<&'a str,
         }));
     }
     Ok(account_id)
-}
-
-fn require_since_state(args: &Value) -> Result<&str, Value> {
-    args.get("sinceState")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid_args("missing sinceState"))
 }
 
 fn invalid_args(description: &str) -> Value {

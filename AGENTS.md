@@ -140,9 +140,12 @@ there.
   state: both read `routes::session_state`, a hash of the session
   document that moves only when the session would (RFC 8620 §3.4);
   bifrost reopens the account on any mismatch.
-  `Email/changes` / `Mailbox/changes` walk the requesting account's
-  log via `jmap_email_thread_delta_since` / `mailbox_delta_since_account`;
-  since the log already holds only that account's ids, no post-walk
+  Every JMAP `/changes` walks the requesting account's log via
+  `Fixture::jmap_changes` (`src/fixture/jmap_changes.rs`), which also
+  pages by `maxChanges`: the longest prefix ending at a transition
+  boundary that fits the cap and reports no id destroyed that a later
+  boundary shows present (RFC 8620 §5.2 ordering), else
+  `cannotCalculateChanges`; since the log already holds only that account's ids, no post-walk
   live-account retain is needed. Destroyed-id account/parent
   resolution rides parallel vectors captured at retire time
   (`*_destroyed_accounts` for email / mailbox / calendar /
@@ -159,12 +162,12 @@ there.
   moves the ledger forward. Every mutation must therefore land inside
   a transition: a write after `record_transition` is invisible to the
   next diff. Every record-lifecycle walk (the `*_delta_since*` family
-  behind Graph / gcal / People / JMAP calendar, contact and mailbox
-  `/changes`, the per-calendar / per-folder
+  behind Graph / gcal / People, the JMAP calendar, contact and mailbox
+  `/changes` walks, the per-calendar / per-folder
   `ChangeLog::container_delta_since`, and the CalDAV / CardDAV CTags)
   reads `presence`, never the producer id lists; JMAP `Email/changes`
   and `Thread/changes` apply the same end-to-end rule to `email_jmap`
-  visibility instead (`jmap_email_thread_delta_since`), and a reissued
+  visibility instead, and a reissued
   email that changes account or thread is recorded there as the old
   message leaving and a new one arriving. An id is classified
   by its placement at the window's two ends (both = updated, end only
@@ -386,6 +389,15 @@ there.
   encoded back to field text by its form) and the block readers
   `sender` / `field_addresses` behind `Email/get` `sender` and the
   submission From check.
+- `src/jmap_limits.rs` - the core limits the session advertises
+  (`maxCallsInRequest`, `maxObjectsInGet`, `maxObjectsInSet`) as
+  constants `routes.rs` advertises from, and the one place each is
+  enforced (request-level `limit` problem, `requestTooLarge`), plus
+  `maxChanges` validation. See `reference/ratatoskr-jmap-surface.md`
+  § "Advertised limits".
+- `src/fixture/jmap_changes.rs` - `Fixture::jmap_changes`, the walk
+  behind every JMAP `/changes` and its `maxChanges` paging. See
+  `reference/ratatoskr-jmap-surface.md` § "`/changes` paging".
 - `src/jmap_identity.rs` - JMAP Identity surface (RFC 8621 §6):
   `Identity/get` / `Identity/changes` / `Identity/set` (update only)
   over the fixture's `[[send_as]]` sending identities, scoped to the
@@ -505,6 +517,10 @@ there.
   `tls::make_identity` returns (the bytes `main.rs` publishes) and
   verifying it against `127.0.0.1` rather than skipping verification.
 - `tests/smtp.rs` - SMTP integration tests over a duplex stream.
+- `tests/limits.rs` - the advertised JMAP limits: advertised equals
+  enforced, `maxCallsInRequest`, `requestTooLarge` on `/get` (explicit
+  and `ids: null`) and `/set`, `maxChanges` validation and paging
+  through intermediate states.
 - `tests/identity.rs` - JMAP Identity tests: implicit primary,
   account scoping, update round trip through `Identity/changes` and
   the Gmail `sendAs` projection, and the refusal set.
@@ -1496,7 +1512,7 @@ plus the resource id. `MKCALENDAR` on
 fixture `Calendar` bound to the principal's account, and records
 a `calendar_created` transition; Graph `/v1.0/me/calendars`
 (live read) and JMAP `Calendar/changes` (delta walk via
-`calendar_delta_since_account`) both observe the write. Returns
+`Fixture::jmap_changes`) both observe the write. Returns
 405 on an existing calendar id and 404 under an unknown
 principal. v0 explicitly does not implement PROPPATCH or ACLs.
 
