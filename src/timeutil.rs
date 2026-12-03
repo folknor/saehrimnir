@@ -301,6 +301,45 @@ pub fn local_to_instant(dt: civil::DateTime, tz: &jiff::tz::TimeZone) -> Option<
     tz.to_ambiguous_timestamp(dt).compatible().ok()
 }
 
+/// The instant an AUTHORED wall-clock reading names in `tz`, refusing a
+/// reading that falls in a DST gap. Fixtures write a zoned event's time
+/// as that zone's wall clock; a gap reading names no wall time the zone
+/// ever shows, and resolving it (as [`local_to_instant`] does for wire
+/// input) would silently author a different clock time than the one
+/// written, which a recurring series then repeats every week. A fold
+/// reading resolves to the earlier occurrence, as on the wire.
+pub fn authored_local_to_instant(
+    dt: civil::DateTime,
+    tz: &jiff::tz::TimeZone,
+) -> Result<Timestamp, String> {
+    let ambiguous = tz.to_ambiguous_timestamp(dt);
+    if matches!(ambiguous.offset(), jiff::tz::AmbiguousOffset::Gap { .. }) {
+        return Err(format!(
+            "{dt} does not exist in {} (a daylight-saving gap)",
+            tz.iana_name().unwrap_or("its zone")
+        ));
+    }
+    ambiguous.compatible().map_err(|e| e.to_string())
+}
+
+/// The wall clock `tz` shows at `ts`: the inverse of
+/// [`local_to_instant`] for every instant (a fold's second occurrence
+/// shows the same digits as its first, so a bare local reading cannot
+/// tell them apart).
+pub fn instant_to_local(ts: Timestamp, tz: &jiff::tz::TimeZone) -> civil::DateTime {
+    tz.to_datetime(ts)
+}
+
+/// The IANA name an event stores for a resolved client zone, or `None`
+/// for UTC (an event with no zone is a UTC event, so storing `"UTC"`
+/// would make two spellings of one state).
+pub fn stored_zone_name(tz: &jiff::tz::TimeZone) -> Option<String> {
+    match tz.iana_name() {
+        None | Some("UTC" | "Etc/UTC") => None,
+        Some(name) => Some(name.to_string()),
+    }
+}
+
 /// A UTC instant from its calendar/clock components. `None` on an
 /// invalid date (e.g. February 30) or an out-of-range instant.
 pub fn ymd_hms(year: i16, month: i8, day: i8, hour: i8, min: i8, sec: i8) -> Option<Timestamp> {
@@ -441,6 +480,30 @@ mod tests {
             resolve_zone("UTC", ZoneIds::Iana).map(|tz| local_to_instant(winter, &tz)),
             Some(ymd_hms(2026, 1, 15, 10, 0, 0))
         );
+    }
+
+    /// An authored wall clock in a DST gap is refused (02:30 on the
+    /// spring-forward night never shows in Oslo); a fold reading takes the
+    /// earlier occurrence; the inverse renders the wall clock back. The
+    /// stored name of a UTC zone is none, of a Windows id its IANA zone.
+    #[test]
+    fn authored_wall_clocks_and_stored_zone_names() {
+        let oslo = resolve_zone("Europe/Oslo", ZoneIds::Iana).unwrap();
+        let gap = civil::date(2026, 3, 29).at(2, 30, 0, 0);
+        assert!(authored_local_to_instant(gap, &oslo).is_err());
+        let fold = civil::date(2026, 10, 25).at(2, 30, 0, 0);
+        assert_eq!(
+            authored_local_to_instant(fold, &oslo).ok(),
+            ymd_hms(2026, 10, 25, 0, 30, 0)
+        );
+        let summer = civil::date(2026, 6, 2).at(9, 0, 0, 0);
+        let at = authored_local_to_instant(summer, &oslo).unwrap();
+        assert_eq!(Some(at), ymd_hms(2026, 6, 2, 7, 0, 0));
+        assert_eq!(instant_to_local(at, &oslo), summer);
+        assert_eq!(stored_zone_name(&oslo).as_deref(), Some("Europe/Oslo"));
+        assert_eq!(stored_zone_name(&jiff::tz::TimeZone::UTC), None);
+        let w = resolve_zone("W. Europe Standard Time", ZoneIds::IanaAndWindows).unwrap();
+        assert_eq!(stored_zone_name(&w).as_deref(), Some("Europe/Berlin"));
     }
 
     /// The generated table is sorted, which `resolve_zone`'s binary

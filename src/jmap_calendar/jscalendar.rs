@@ -1,0 +1,943 @@
+//! The JSCalendar (RFC 8984) wire codec for the JMAP calendar surface:
+//! a fixture `Event` to a JSCalendar object and back - start / duration
+//! / timeZone, ISO 8601 durations, recurrence rules, alerts, and the
+//! participant map with its address-derived id scheme.
+
+use jiff::Timestamp;
+use jiff::civil;
+use serde_json::{Map, Value, json};
+
+use crate::fixture::{Address, Event, EventAttendee, ParticipationStatus};
+use crate::jmap::{invalid_property, set_error_with_properties};
+
+/// Project a fixture `Event` to a JSCalendar object.
+///
+/// Field set covers what `crates/jmap/src/calendar_sync/payload.rs`
+/// in ratatoskr reads back: `id`, `uid`, `calendarIds`, `title`,
+/// `description`, `start`, `duration`, `showWithoutTime`, `timeZone`,
+/// `status`, `locations`, `participants`, `recurrenceRules`, `alerts`.
+/// `recurrenceOverrides` and `virtualLocations` are omitted in v0;
+/// ratatoskr's persist path tolerates absence on every field.
+pub(super) fn serialize_event(e: &Event) -> Value {
+    let mut out = Map::new();
+    out.insert("@type".into(), Value::String("Event".into()));
+    out.insert("id".into(), Value::String(e.id.clone()));
+    out.insert("uid".into(), Value::String(e.id.clone()));
+
+    let mut calendar_ids = Map::new();
+    calendar_ids.insert(e.calendar_id.clone(), Value::Bool(true));
+    out.insert("calendarIds".into(), Value::Object(calendar_ids));
+
+    out.insert("title".into(), Value::String(e.subject.clone()));
+    if let Some(d) = &e.body_text {
+        out.insert("description".into(), Value::String(d.clone()));
+    }
+
+    let (start_str, duration_str) = format_jscalendar_times(e);
+    out.insert("start".into(), Value::String(start_str));
+    out.insert("duration".into(), Value::String(duration_str));
+    // `start` above is the LocalDateTime the event's zone shows at its
+    // stored instant, and `timeZone` names that zone, so a client reads
+    // the right instant and expands any recurrence in the written zone.
+    // UTC when the event has none.
+    out.insert(
+        "timeZone".into(),
+        Value::String(e.time_zone.clone().unwrap_or_else(|| "UTC".into())),
+    );
+    if e.is_all_day {
+        out.insert("showWithoutTime".into(), Value::Bool(true));
+    }
+    out.insert("status".into(), Value::String("confirmed".into()));
+
+    if let Some(loc) = &e.location {
+        let mut locs = Map::new();
+        locs.insert("loc1".into(), json!({"@type": "Location", "name": loc}));
+        out.insert("locations".into(), Value::Object(locs));
+    }
+
+    let mut participants = Map::new();
+    if let Some(org) = &e.organizer {
+        // The organizer is implicitly accepted; JSCalendar carries no
+        // separate organizer-status slot on the fixture side.
+        participants.insert(
+            "org".into(),
+            serialize_participant(org, true, ParticipationStatus::Accepted),
+        );
+    }
+    for (id, att) in attendee_ids(&e.attendees).into_iter().zip(&e.attendees) {
+        participants.insert(id, serialize_participant(&att.address, false, att.status));
+    }
+    if !participants.is_empty() {
+        out.insert("participants".into(), Value::Object(participants));
+    }
+
+    if let Some(rrule) = &e.recurrence_rule {
+        let parsed = crate::recurrence::ParsedRule::parse(rrule);
+        if let Some(rule_obj) = jscalendar_recurrence_rule(&parsed) {
+            out.insert("recurrenceRules".into(), Value::Array(vec![rule_obj]));
+        }
+    }
+
+    if !e.reminders.is_empty() {
+        let mut alerts = Map::new();
+        for (idx, r) in e.reminders.iter().enumerate() {
+            alerts.insert(format!("alert{}", idx + 1), serialize_alert(r));
+        }
+        out.insert("alerts".into(), Value::Object(alerts));
+    }
+
+    Value::Object(out)
+}
+
+/// Project a fixture [`crate::fixture::Reminder`] into a JSCalendar
+/// `Alert` (RFC 8984 sec 4.5.2): an `OffsetTrigger` (relative
+/// duration plus `relativeTo` start/end) or an `AbsoluteTrigger`
+/// (`when` UTCDate). `action` is emitted only when it maps to the
+/// JSCalendar-modelled set (`display` / `email`); an unmodelled
+/// action (e.g. `AUDIO`) is omitted rather than emitted, since a
+/// JSCalendar reader that only knows `display` / `email` would
+/// reject an unknown action value.
+pub(super) fn serialize_alert(r: &crate::fixture::Reminder) -> Value {
+    let trigger = if r.absolute {
+        json!({
+            "@type": "AbsoluteTrigger",
+            "when": ical_utc_to_rfc3339(&r.trigger),
+        })
+    } else {
+        json!({
+            "@type": "OffsetTrigger",
+            "offset": r.trigger,
+            "relativeTo": if r.related_end { "end" } else { "start" },
+        })
+    };
+    let mut alert = Map::new();
+    alert.insert("@type".into(), Value::String("Alert".into()));
+    alert.insert("trigger".into(), trigger);
+    if let Some(action) = jscalendar_alert_action(r.action.as_deref()) {
+        alert.insert("action".into(), Value::String(action.into()));
+    }
+    Value::Object(alert)
+}
+
+/// Map an iCalendar-style action to the JSCalendar `Alert.action`
+/// enum. Absent defaults to `display`; anything outside
+/// `display` / `email` returns None (omit the field).
+pub(super) fn jscalendar_alert_action(action: Option<&str>) -> Option<&'static str> {
+    match action {
+        None => Some("display"),
+        Some(a) if a.eq_ignore_ascii_case("display") => Some("display"),
+        Some(a) if a.eq_ignore_ascii_case("email") => Some("email"),
+        Some(_) => None,
+    }
+}
+
+/// Reformat an iCalendar UTC date-time (`YYYYMMDDTHHMMSSZ`) as an RFC
+/// 3339 UTCDate (`YYYY-MM-DDTHH:MM:SSZ`) for a JSCalendar
+/// `AbsoluteTrigger.when`. Passes an unrecognised value through
+/// verbatim.
+pub(super) fn ical_utc_to_rfc3339(value: &str) -> String {
+    let trimmed = value.trim_end_matches('Z');
+    match civil::DateTime::strptime("%Y%m%dT%H%M%S", trimmed) {
+        Ok(dt) => dt.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        Err(_) => value.to_string(),
+    }
+}
+
+/// Translate a parsed RRULE into a single JSCalendar
+/// `RecurrenceRule` object. JSCalendar (RFC 8984 §4.3.3) shape:
+/// `{ @type: RecurrenceRule, frequency, interval?, byDay?,
+///    byMonthDay?, byMonth?, count?, until? }`. `byDay` is an
+/// array of `NDay` objects (`{@type: NDay, day, nthOfPeriod?}`).
+/// Returns None when FREQ is missing.
+pub(super) fn jscalendar_recurrence_rule(rule: &crate::recurrence::ParsedRule) -> Option<Value> {
+    let freq = rule.freq?;
+    let mut obj = Map::new();
+    obj.insert("@type".into(), Value::String("RecurrenceRule".into()));
+    obj.insert("frequency".into(), Value::String(freq.jscalendar().into()));
+    if let Some(n) = rule.interval
+        && n > 1
+    {
+        obj.insert("interval".into(), Value::Number(n.into()));
+    }
+    if !rule.by_day.is_empty() {
+        let by_day: Vec<Value> = rule
+            .by_day
+            .iter()
+            .map(|d| {
+                let mut nd = Map::new();
+                nd.insert("@type".into(), Value::String("NDay".into()));
+                nd.insert("day".into(), Value::String(d.weekday.jscalendar().into()));
+                if let Some(ord) = d.ordinal {
+                    nd.insert("nthOfPeriod".into(), Value::Number(ord.into()));
+                }
+                Value::Object(nd)
+            })
+            .collect();
+        obj.insert("byDay".into(), Value::Array(by_day));
+    }
+    if !rule.by_month_day.is_empty() {
+        let by_md: Vec<Value> = rule
+            .by_month_day
+            .iter()
+            .map(|d| Value::Number((*d).into()))
+            .collect();
+        obj.insert("byMonthDay".into(), Value::Array(by_md));
+    }
+    if !rule.by_month.is_empty() {
+        // RFC 8984 expects month strings (`"1"`, ..., `"12"`,
+        // optionally suffixed with `"L"` for leap). v0 emits the
+        // numeric form as a string per spec.
+        let by_m: Vec<Value> = rule
+            .by_month
+            .iter()
+            .map(|m| Value::String(m.to_string()))
+            .collect();
+        obj.insert("byMonth".into(), Value::Array(by_m));
+    }
+    if let Some(c) = rule.count {
+        obj.insert("count".into(), Value::Number(c.into()));
+    }
+    if let Some(u) = rule.until {
+        // JSCalendar `until` is a LocalDateTime (no Z suffix).
+        // Drop the trailing Z; the canonical timeZone for our
+        // events is UTC anyway.
+        obj.insert(
+            "until".into(),
+            Value::String(u.strftime("%Y-%m-%dT%H:%M:%S").to_string()),
+        );
+    }
+    Some(Value::Object(obj))
+}
+
+/// Inverse of [`jscalendar_recurrence_rule`]. Read JSCalendar's
+/// `recurrenceRules: [{...}]` array, take the first rule (v0
+/// authors at most one), and synthesise an RRULE string. Returns
+/// None when the array is empty, the first rule lacks `frequency`,
+/// or `frequency` is outside the daily / weekly / monthly / yearly
+/// set v0 models.
+///
+/// JSCalendar `recurrenceOverrides` are out of scope on the write
+/// path (Stage 1 of recurrence read-side already documents the
+/// omission); EXDATEs the fixture wants to author go through the
+/// static `[[event]]` shape.
+///
+/// A present `until` that is not a whole-second LocalDateTime is a
+/// per-item `invalidProperties` rather than a rule silently stored
+/// without its end (which turned a bounded series into an endless
+/// one). A fractional `until` is refused because the stored RRULE
+/// `UNTIL` has no fraction, so keeping it would move the boundary.
+pub(super) fn parse_jscalendar_recurrence_rules(v: &Value) -> Result<Option<String>, Value> {
+    let until = match v
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|f| f.get("until"))
+    {
+        // An explicit `until: null` is not a LocalDateTime either; reading
+        // it as "absent" would store an unbounded series.
+        None => None,
+        Some(u) => Some(
+            u.as_str()
+                .and_then(|s| crate::timeutil::parse_local_date_time(s).ok())
+                .filter(|dt| dt.subsec_nanosecond() == 0)
+                .and_then(crate::timeutil::utc)
+                .ok_or_else(|| {
+                    set_error_with_properties(
+                        "invalidProperties",
+                        "recurrenceRules until must be a whole-second LocalDateTime",
+                        &["recurrenceRules"],
+                    )
+                })?,
+        ),
+    };
+    Ok(rrule_from_jscalendar(v, until))
+}
+
+pub(super) fn rrule_from_jscalendar(v: &Value, until: Option<Timestamp>) -> Option<String> {
+    use crate::recurrence::{ByDay, Frequency, ParsedRule, Weekday};
+    let arr = v.as_array()?;
+    let first = arr.first()?.as_object()?;
+    let freq = match first.get("frequency")?.as_str()? {
+        "daily" => Frequency::Daily,
+        "weekly" => Frequency::Weekly,
+        "monthly" => Frequency::Monthly,
+        "yearly" => Frequency::Yearly,
+        _ => return None,
+    };
+    let mut rule = ParsedRule {
+        freq: Some(freq),
+        ..Default::default()
+    };
+    if let Some(n) = first
+        .get("interval")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+    {
+        rule.interval = Some(n);
+    }
+    if let Some(by_day) = first.get("byDay").and_then(Value::as_array) {
+        rule.by_day = by_day
+            .iter()
+            .filter_map(|d| {
+                let o = d.as_object()?;
+                let weekday = Weekday::parse_short(o.get("day")?.as_str()?)?;
+                let ordinal = o
+                    .get("nthOfPeriod")
+                    .and_then(Value::as_i64)
+                    .and_then(|n| i32::try_from(n).ok());
+                Some(ByDay { ordinal, weekday })
+            })
+            .collect();
+    }
+    if let Some(by_md) = first.get("byMonthDay").and_then(Value::as_array) {
+        rule.by_month_day = by_md
+            .iter()
+            .filter_map(|v| v.as_i64().and_then(|n| i8::try_from(n).ok()))
+            .collect();
+    }
+    if let Some(by_m) = first.get("byMonth").and_then(Value::as_array) {
+        // RFC 8984 emits month strings (`"1"`, ..., `"12"`,
+        // optional `"L"` suffix). The L suffix is rare and v0
+        // doesn't model leap months; strip it and parse the
+        // numeric portion.
+        rule.by_month = by_m
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim_end_matches('L'))
+            .filter_map(|s| s.parse::<u8>().ok())
+            .collect();
+    }
+    if let Some(c) = first
+        .get("count")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+    {
+        rule.count = Some(c);
+    }
+    rule.until = until;
+    crate::recurrence::format_rrule(&rule)
+}
+
+pub(super) fn serialize_participant(
+    addr: &Address,
+    is_owner: bool,
+    status: ParticipationStatus,
+) -> Value {
+    let mut p = Map::new();
+    p.insert("@type".into(), Value::String("Participant".into()));
+    if let Some(n) = &addr.name {
+        p.insert("name".into(), Value::String(n.clone()));
+    }
+    p.insert("email".into(), Value::String(addr.email.clone()));
+    // RFC 8984 `sendTo`, and the JMAP Calendars draft's
+    // `calendarAddress` (the URI bifrost's RSVP matches the account's
+    // scheduling identities against; without it no participant is ever
+    // recognised as the account's own).
+    p.insert(
+        "sendTo".into(),
+        json!({"imip": format!("mailto:{}", addr.email)}),
+    );
+    p.insert(
+        "calendarAddress".into(),
+        Value::String(format!("mailto:{}", addr.email)),
+    );
+    let mut roles = Map::new();
+    if is_owner {
+        roles.insert("owner".into(), Value::Bool(true));
+        roles.insert("attendee".into(), Value::Bool(true));
+    } else {
+        roles.insert("attendee".into(), Value::Bool(true));
+    }
+    p.insert("roles".into(), Value::Object(roles));
+    p.insert(
+        "participationStatus".into(),
+        Value::String(status.as_jscalendar().into()),
+    );
+    Value::Object(p)
+}
+
+pub(super) fn parse_participants(v: Option<&Value>) -> (Option<Address>, Vec<EventAttendee>) {
+    let Some(obj) = v.and_then(Value::as_object) else {
+        return (None, vec![]);
+    };
+    let mut organizer: Option<Address> = None;
+    let mut attendees: Vec<EventAttendee> = Vec::new();
+    for (_id, p) in obj {
+        let Some(p_obj) = p.as_object() else { continue };
+        let email = p_obj
+            .get("calendarAddress")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                p_obj
+                    .get("sendTo")
+                    .and_then(|s| s.as_object())
+                    .and_then(|s| s.get("imip"))
+                    .and_then(Value::as_str)
+            })
+            .map(|e| e.strip_prefix("mailto:").unwrap_or(e).to_string())
+            .or_else(|| {
+                p_obj
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        let Some(email) = email else { continue };
+        let name = p_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let is_owner = p_obj
+            .get("roles")
+            .and_then(Value::as_object)
+            .is_some_and(|r| r.contains_key("owner"));
+        let addr = Address { email, name };
+        if is_owner && organizer.is_none() {
+            organizer = Some(addr);
+        } else {
+            let status = p_obj
+                .get("participationStatus")
+                .and_then(Value::as_str)
+                .and_then(ParticipationStatus::parse)
+                .unwrap_or_default();
+            attendees.push(EventAttendee {
+                address: addr,
+                status,
+            });
+        }
+    }
+    (organizer, attendees)
+}
+
+/// Apply a JMAP path-based participant patch of the exact shape
+/// bifrost's RSVP sends: decoded path `{id}` / `participationStatus`,
+/// value a JSCalendar status string. `{id}` is resolved through the same
+/// [`attendee_ids`] the read projection keys participants by. Refused
+/// (`invalidProperties`) when it would store nothing: an id naming no
+/// attendee, the organizer (`org`, which has no fixture-side status
+/// slot), an id shared by several rows of one address (ambiguous, as
+/// bifrost's own match treats it), any other sub-property, or a status
+/// value JSCalendar does not define.
+pub(super) fn apply_participant_path_patch(
+    event: &mut Event,
+    path: &[String],
+    value: &Value,
+) -> Result<(), Value> {
+    let refuse = |why: &str| Err(invalid_property("participants", why));
+    let [pid, field] = path else {
+        return refuse("only participants/{id}/participationStatus is writable by path");
+    };
+    if field != "participationStatus" {
+        return refuse("only participants/{id}/participationStatus is writable by path");
+    }
+    let Some(status) = value.as_str().and_then(ParticipationStatus::parse) else {
+        return refuse("participationStatus must be a JSCalendar participation status");
+    };
+    let ids = attendee_ids(&event.attendees);
+    // Ids are unique per event (`attendee_ids` suffixes repeats).
+    let Some(idx) = ids.iter().position(|id| id == pid) else {
+        return refuse("participant id names no attendee whose status can be written");
+    };
+    let key = scheduling_key(&event.attendees[idx].address.email);
+    if event
+        .attendees
+        .iter()
+        .filter(|a| scheduling_key(&a.address.email) == key)
+        .count()
+        > 1
+    {
+        return refuse("participant address appears on several attendees");
+    }
+    event.attendees[idx].status = status;
+    Ok(())
+}
+
+/// The scheduling-address identity of an attendee, the URI equality
+/// bifrost matches participants by (RFC 3986 6.2.2 over the `mailto:`
+/// form): a `%XX` escape of an unreserved character decoded, every
+/// other escape's hex upper-cased, the domain compared
+/// case-insensitively, the local part as written (RFC 5321 leaves its
+/// case to the receiving host).
+pub(super) fn scheduling_key(email: &str) -> String {
+    let bytes = email.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escape = (bytes[i] == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escape {
+            Some(b) if b.is_ascii_alphanumeric() || b"-._~".contains(&b) => {
+                out.push(char::from(b));
+                i += 3;
+            }
+            Some(b) => {
+                out.push_str(&format!("%{b:02X}"));
+                i += 3;
+            }
+            None => {
+                let ch = email[i..].chars().next().unwrap_or('%');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    match out.rsplit_once('@') {
+        Some((local, domain)) => format!("{local}@{}", domain.to_ascii_lowercase()),
+        None => out,
+    }
+}
+
+/// The JSCalendar participant id of each attendee, in list order.
+///
+/// Derived from the attendee's scheduling address, so an id keeps naming
+/// the same person when the list is reordered or another attendee is
+/// added or removed (a positional `att{N}` re-pointed every id after the
+/// change, so an RSVP read before it patched someone else). The
+/// encoding is injective into the RFC 8984 `Id` alphabet (ALPHA, DIGIT,
+/// `-`, `_`): `att-`, then each byte of [`scheduling_key`] kept when
+/// alphanumeric and otherwise written `_XX` (upper hex). `-` is always
+/// escaped, so the only bare `-` after the prefix is a duplicate suffix:
+/// every row whose base id appears more than once gets `-1`, `-2`, ...
+/// in list order, so every row stays visible in the participant map.
+/// The `Id` type caps ids at 255 octets; an address whose escaped form
+/// would exceed that is keyed `atx-` + the 64-bit FNV-1a hash of its key
+/// in hex instead (a prefix the escaped form never produces; stable, but
+/// no longer injective, so two such addresses that collide share a base
+/// and take suffixes).
+pub(super) fn attendee_ids(attendees: &[EventAttendee]) -> Vec<String> {
+    let bases: Vec<String> = attendees
+        .iter()
+        .map(|a| {
+            let key = scheduling_key(&a.address.email);
+            let mut id = String::from("att-");
+            for b in key.bytes() {
+                if b.is_ascii_alphanumeric() {
+                    id.push(char::from(b));
+                } else {
+                    id.push_str(&format!("_{b:02X}"));
+                }
+            }
+            // Leave room for a duplicate suffix within the 255 cap.
+            if id.len() > 240 {
+                let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+                    (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+                });
+                id = format!("atx-{hash:016x}");
+            }
+            id
+        })
+        .collect();
+    let mut seen: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    bases
+        .iter()
+        .map(|base| {
+            if bases.iter().filter(|b| *b == base).count() > 1 {
+                let n = seen.entry(base).or_insert(0);
+                *n += 1;
+                format!("{base}-{n}")
+            } else {
+                base.clone()
+            }
+        })
+        .collect()
+}
+
+/// JSCalendar `start` (the LocalDateTime the event's zone shows at its
+/// stored instant; a date for all-day) and `duration` (elapsed time).
+pub(super) fn format_jscalendar_times(e: &Event) -> (String, String) {
+    format_times(e.start, e.end, e.is_all_day, e.zone().as_ref())
+}
+
+/// [`format_jscalendar_times`] over the parts; the inverse of
+/// [`parse_jscalendar_times`].
+pub(super) fn format_times(
+    start: Timestamp,
+    end: Timestamp,
+    is_all_day: bool,
+    tz: Option<&jiff::tz::TimeZone>,
+) -> (String, String) {
+    let span = end.duration_since(start);
+    if is_all_day {
+        let start_str = start.strftime("%Y-%m-%d").to_string();
+        let days = (span.as_secs() / 86400).max(1);
+        (start_str, format!("P{days}D"))
+    } else {
+        let local = match tz {
+            Some(tz) => crate::timeutil::instant_to_local(start, tz),
+            None => crate::timeutil::civil_utc(start),
+        };
+        (local.to_string(), format_duration_iso8601(span))
+    }
+}
+
+pub(super) fn format_duration_iso8601(duration: jiff::SignedDuration) -> String {
+    if duration <= jiff::SignedDuration::ZERO {
+        return "PT0S".into();
+    }
+    let mut secs = duration.as_secs();
+    let nanos = duration.subsec_nanos();
+    let mut out = String::from("P");
+    let days = secs / 86400;
+    if days > 0 {
+        out.push_str(&format!("{days}D"));
+        secs %= 86400;
+    }
+    if secs > 0 || nanos > 0 {
+        out.push('T');
+        let hours = secs / 3600;
+        if hours > 0 {
+            out.push_str(&format!("{hours}H"));
+            secs %= 3600;
+        }
+        let minutes = secs / 60;
+        if minutes > 0 || (hours > 0 && (secs % 60 > 0 || nanos > 0)) {
+            out.push_str(&format!("{minutes}M"));
+            secs %= 60;
+        }
+        if nanos > 0 {
+            let fraction = format!("{nanos:09}");
+            let fraction = fraction.trim_end_matches('0');
+            out.push_str(&format!("{secs}.{fraction}S"));
+        } else if secs > 0 {
+            out.push_str(&format!("{secs}S"));
+        }
+    }
+    out
+}
+
+/// The instants a JSCalendar `start` + `duration` name. A timed `start`
+/// is a LocalDateTime read in the event's `timeZone` (`None` = UTC); a
+/// gap reading resolves to the later side and a fold reading to the
+/// earlier occurrence, as on every other wire write.
+pub(super) fn parse_jscalendar_times(
+    start: &str,
+    duration: &str,
+    is_all_day: bool,
+    tz: Option<&jiff::tz::TimeZone>,
+) -> Option<(Timestamp, Timestamp)> {
+    let start_dt = if is_all_day {
+        // RFC 8984 `start` is a LocalDateTime even under
+        // `showWithoutTime` (bifrost sends midnight that way); the bare
+        // date the read projection emits is accepted too. A time other
+        // than midnight is not an all-day start.
+        let date = match civil::Date::strptime("%Y-%m-%d", start) {
+            Ok(d) => d,
+            Err(_) => {
+                let dt = crate::timeutil::parse_local_date_time(start).ok()?;
+                (dt.time() == civil::Time::midnight()).then_some(dt.date())?
+            }
+        };
+        crate::timeutil::utc_midnight(date)?
+    } else {
+        // RFC 8984 `start` is a LocalDateTime only; the RFC 3339
+        // fallback the mock used to take is refused, as a real server
+        // refuses it. The fraction is kept.
+        let local = crate::timeutil::parse_local_date_time(start).ok()?;
+        match tz {
+            Some(tz) => crate::timeutil::local_to_instant(local, tz)?,
+            None => crate::timeutil::utc(local)?,
+        }
+    };
+    let duration = parse_iso8601_duration(duration)?;
+    // An all-day end is an exclusive date label like its start; a
+    // part-day duration would store an instant every other projection
+    // reads as a date.
+    if is_all_day && !is_whole_days(duration) {
+        return None;
+    }
+    Some((start_dt, start_dt.checked_add(duration).ok()?))
+}
+
+/// Whether `d` is a positive whole number of days.
+pub(super) fn is_whole_days(d: jiff::SignedDuration) -> bool {
+    d.is_positive() && d.subsec_nanos() == 0 && d.as_secs() % 86400 == 0
+}
+
+/// A `CalendarEvent/set` `timeZone` value: the stored zone name (`None`
+/// for UTC) and its rules. `null` is a floating time in JSCalendar; the
+/// fixture has no floating events, so it reads as UTC, the zone the
+/// read projection then reports. Anything but a known IANA id string is
+/// `invalidProperties`.
+pub(super) type WrittenZone = (Option<String>, Option<jiff::tz::TimeZone>);
+
+pub(super) fn parse_written_zone(v: &Value) -> Result<WrittenZone, Value> {
+    match v {
+        Value::Null => Ok((None, None)),
+        Value::String(z) => {
+            let tz = crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana).ok_or_else(
+                || invalid_property("timeZone", "timeZone must be a known IANA time zone id"),
+            )?;
+            Ok(match crate::timeutil::stored_zone_name(&tz) {
+                Some(_) => (Some(z.clone()), Some(tz)),
+                None => (None, None),
+            })
+        }
+        _ => Err(invalid_property(
+            "timeZone",
+            "timeZone must be a string or null",
+        )),
+    }
+}
+
+pub(super) fn parse_iso8601_duration(s: &str) -> Option<jiff::SignedDuration> {
+    let components = s.strip_prefix('P')?;
+    let (date, time) = match components.split_once('T') {
+        Some((date, time)) if !time.is_empty() => (date, time),
+        Some(_) => return None,
+        None if !components.is_empty() => (components, ""),
+        None => return None,
+    };
+    // JSCalendar has weeks and days, but no years or calendar months.
+    let (weeks, date) = duration_component(date, 'W')?;
+    let (days, date) = duration_component(date, 'D')?;
+    if !date.is_empty() {
+        return None;
+    }
+    let (hours, time) = duration_component(time, 'H')?;
+    let (minutes, time) = duration_component(time, 'M')?;
+    let (seconds, nanos) = if time.is_empty() {
+        (0, 0)
+    } else {
+        let seconds = time.strip_suffix('S')?;
+        if let Some((whole, fraction)) = seconds.split_once('.') {
+            if fraction.len() > 9 || fraction.ends_with('0') {
+                return None;
+            }
+            let nanos = i32::try_from(duration_digits(fraction)?).ok()?
+                * 10_i32.pow(9 - u32::try_from(fraction.len()).ok()?);
+            (duration_digits(whole)?, nanos)
+        } else {
+            (duration_digits(seconds)?, 0)
+        }
+    };
+    let total = weeks
+        .checked_mul(604800)?
+        .checked_add(days.checked_mul(86400)?)?
+        .checked_add(hours.checked_mul(3600)?)?
+        .checked_add(minutes.checked_mul(60)?)?
+        .checked_add(seconds)?;
+    Some(jiff::SignedDuration::new(total, nanos))
+}
+
+pub(super) fn duration_component(s: &str, suffix: char) -> Option<(i64, &str)> {
+    match s.split_once(suffix) {
+        Some((digits, rest)) => Some((duration_digits(digits)?, rest)),
+        None => Some((0, s)),
+    }
+}
+
+pub(super) fn duration_digits(s: &str) -> Option<i64> {
+    if s.bytes().all(|byte| byte.is_ascii_digit()) {
+        s.parse().ok()
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Test-local stand-in for the old `Utc.with_ymd_and_hms`.
+    fn utc_ymd_hms(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> Option<Timestamp> {
+        crate::timeutil::ymd_hms(y, mo, d, h, mi, s)
+    }
+
+    #[test]
+    fn iso8601_duration_round_trips() {
+        assert_eq!(
+            parse_iso8601_duration("PT1H"),
+            Some(jiff::SignedDuration::from_secs(3600))
+        );
+        assert_eq!(
+            parse_iso8601_duration("PT1H30M"),
+            Some(jiff::SignedDuration::from_secs(5400))
+        );
+        assert_eq!(
+            parse_iso8601_duration("P1D"),
+            Some(jiff::SignedDuration::from_secs(86400))
+        );
+        assert_eq!(
+            parse_iso8601_duration("P1DT2H"),
+            Some(jiff::SignedDuration::from_secs(93600))
+        );
+        assert_eq!(
+            format_duration_iso8601(jiff::SignedDuration::from_secs(3600)),
+            "PT1H"
+        );
+        assert_eq!(
+            format_duration_iso8601(jiff::SignedDuration::from_secs(5400)),
+            "PT1H30M"
+        );
+        assert_eq!(
+            format_duration_iso8601(jiff::SignedDuration::from_secs(86400)),
+            "P1D"
+        );
+    }
+
+    #[test]
+    fn jscalendar_duration_preserves_fractions_and_rejects_bad_components() {
+        for duration in ["PT1.5S", "PT0.25S", "P1DT1H0M0.000000001S"] {
+            let start = "2026-01-15T09:00:00.75";
+            let (begin, end) = parse_jscalendar_times(start, duration, false, None).unwrap();
+            assert_eq!(
+                format_times(begin, end, false, None),
+                (start.into(), duration.into())
+            );
+        }
+        for invalid in [
+            "P1Y2M3D",
+            "P1M",
+            "P1Y",
+            "PT",
+            "PT1.S",
+            "PT1.50S",
+            "PT0.0000000001S",
+            "PT1M2H",
+            "PT1S2S",
+            "PT9223372036854775807H",
+        ] {
+            assert!(parse_iso8601_duration(invalid).is_none(), "{invalid}");
+        }
+        assert_eq!(
+            parse_iso8601_duration("PT1.5S"),
+            Some(jiff::SignedDuration::new(1, 500_000_000))
+        );
+    }
+
+    #[test]
+    fn jscalendar_times_round_trip_timed() {
+        let start = utc_ymd_hms(2026, 1, 15, 9, 0, 0).unwrap();
+        let end = utc_ymd_hms(2026, 1, 15, 9, 15, 0).unwrap();
+        let (s, d) = format_times(start, end, false, None);
+        assert_eq!(s, "2026-01-15T09:00:00");
+        assert_eq!(d, "PT15M");
+        let (s2, e2) = parse_jscalendar_times(&s, &d, false, None).unwrap();
+        assert_eq!(s2, start);
+        assert_eq!(e2, end);
+    }
+
+    /// A zoned `start` is the zone's wall clock: Oslo 09:00 is 08:00Z in
+    /// winter and 07:00Z in summer, and the read renders it back as 09:00.
+    #[test]
+    fn jscalendar_times_round_trip_in_a_zone() {
+        let oslo = crate::timeutil::resolve_zone("Europe/Oslo", crate::timeutil::ZoneIds::Iana);
+        let oslo = oslo.as_ref();
+        for (local, utc_hour) in [("2026-01-15T09:00:00", 8), ("2026-06-15T09:00:00", 7)] {
+            let (s, e) = parse_jscalendar_times(local, "PT1H", false, oslo).unwrap();
+            assert_eq!(crate::timeutil::civil_utc(s).hour(), utc_hour, "{local}");
+            assert_eq!(
+                format_times(s, e, false, oslo),
+                (local.into(), "PT1H".into())
+            );
+        }
+    }
+
+    /// `start` is an RFC 8984 LocalDateTime and nothing else: the
+    /// RFC 3339 / jiff-superset forms a real server refuses are refused,
+    /// and a normalised fraction is kept rather than truncated.
+    #[test]
+    fn jscalendar_start_is_strict_local_date_time() {
+        for bad in [
+            "2026-01-15T09:00:00Z",
+            "2026-01-15T09:00:00+01:00",
+            "2026-01-15 09:00:00",
+            "2026-01-15T09:00",
+            "2026-01-15t09:00:00",
+            "2026-01-15T09:00:00.50",
+        ] {
+            assert!(
+                parse_jscalendar_times(bad, "PT1H", false, None).is_none(),
+                "{bad}"
+            );
+        }
+        let (s, _) = parse_jscalendar_times("2026-01-15T09:00:00.5", "PT1H", false, None).unwrap();
+        let want = utc_ymd_hms(2026, 1, 15, 9, 0, 0)
+            .unwrap()
+            .checked_add(jiff::SignedDuration::from_millis(500))
+            .unwrap();
+        assert_eq!(s, want);
+    }
+
+    #[test]
+    fn recurrence_until_refuses_what_it_used_to_drop() {
+        let ok = json!([{ "frequency": "daily", "until": "2026-02-01T00:00:00" }]);
+        assert!(
+            parse_jscalendar_recurrence_rules(&ok)
+                .unwrap()
+                .unwrap()
+                .contains("UNTIL=")
+        );
+        for bad in [
+            json!("2026-02-01T00:00:00Z"),
+            json!("2026-02-01T00:00:00.5"),
+            json!("2026-02-01"),
+            json!(null),
+        ] {
+            let v = json!([{ "frequency": "daily", "until": bad }]);
+            assert!(parse_jscalendar_recurrence_rules(&v).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn serialize_event_emits_alerts_and_timezone() {
+        let event = Event {
+            id: "ev1".into(),
+            account_id: "acct".into(),
+            calendar_id: "cal".into(),
+            subject: "Sync".into(),
+            body_preview: None,
+            body_text: None,
+            // 09:00 Oslo summer time, stored as the instant.
+            start: utc_ymd_hms(2026, 6, 2, 7, 0, 0).unwrap(),
+            end: utc_ymd_hms(2026, 6, 2, 7, 30, 0).unwrap(),
+            location: None,
+            organizer: None,
+            attendees: vec![],
+            is_all_day: false,
+            recurrence_rule: None,
+            recurrence_exdates: vec![],
+            time_zone: Some("Europe/Oslo".into()),
+            reminders: vec![
+                crate::fixture::Reminder {
+                    trigger: "-PT15M".into(),
+                    absolute: false,
+                    related_end: false,
+                    action: Some("DISPLAY".into()),
+                },
+                crate::fixture::Reminder {
+                    trigger: "20260602T083000Z".into(),
+                    absolute: true,
+                    related_end: false,
+                    action: None,
+                },
+            ],
+            raw_ical: None,
+        };
+        let v = serialize_event(&event);
+        assert_eq!(v["timeZone"], "Europe/Oslo");
+        // TZID-bearing start is a bare LocalDateTime (no Z).
+        assert_eq!(v["start"], "2026-06-02T09:00:00");
+        let alerts = v["alerts"].as_object().expect("alerts object");
+        assert_eq!(alerts.len(), 2);
+        assert_eq!(alerts["alert1"]["trigger"]["@type"], "OffsetTrigger");
+        assert_eq!(alerts["alert1"]["trigger"]["offset"], "-PT15M");
+        assert_eq!(alerts["alert1"]["trigger"]["relativeTo"], "start");
+        assert_eq!(alerts["alert1"]["action"], "display");
+        assert_eq!(alerts["alert2"]["trigger"]["@type"], "AbsoluteTrigger");
+        assert_eq!(alerts["alert2"]["trigger"]["when"], "2026-06-02T08:30:00Z");
+    }
+
+    #[test]
+    fn jscalendar_times_round_trip_all_day() {
+        let start = utc_ymd_hms(2026, 1, 15, 0, 0, 0).unwrap();
+        let end = utc_ymd_hms(2026, 1, 16, 0, 0, 0).unwrap();
+        let (s, d) = format_times(start, end, true, None);
+        assert_eq!(s, "2026-01-15");
+        assert_eq!(d, "P1D");
+        let (s2, e2) = parse_jscalendar_times(&s, &d, true, None).unwrap();
+        assert_eq!(s2, start);
+        assert_eq!(e2, end);
+    }
+}

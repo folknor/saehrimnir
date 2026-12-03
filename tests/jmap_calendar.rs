@@ -262,18 +262,20 @@ async fn calendar_event_get_emits_jscalendar_shape() {
 /// `participants` key and silently ignore unknown keys - returning
 /// `updated` success while recording nothing (a false success). This
 /// pins that the path patch is applied and round-trips: the addressed
-/// participant's status moves, and the untouched one does not.
+/// participant's status moves, and the untouched one does not. The id
+/// is read back from `/get`, as bifrost does, never assumed.
 #[tokio::test]
 async fn calendar_event_set_applies_participant_path_patch() {
     let r = router();
-    // ev-001 has att1 = bob (needs-action), att2 = carol (needs-action).
+    // ev-001 has bob and carol as attendees, both needs-action.
+    let bob = participant_id(&r, "bob@example.com").await;
     let updated = jmap_call(
         &r,
         "CalendarEvent/set",
         json!({
             "accountId": "account-1",
             "update": {
-                "ev-001": { "participants/att1/participationStatus": "accepted" }
+                "ev-001": { format!("participants/{bob}/participationStatus"): "accepted" }
             }
         }),
     )
@@ -286,17 +288,113 @@ async fn calendar_event_set_applies_participant_path_patch() {
         updated[1]
     );
 
-    // The addressed participant (att1) is now accepted; att2 is not.
+    // The addressed participant is now accepted; carol is not.
+    let parts = participants(&r).await;
+    assert_eq!(parts[&bob]["participationStatus"], "accepted");
+    assert_eq!(parts[&bob]["email"], "bob@example.com");
+    let carol = participant_id(&r, "carol@example.com").await;
+    assert_eq!(parts[&carol]["participationStatus"], "needs-action");
+}
+
+async fn participants(r: &axum::Router) -> serde_json::Map<String, Value> {
     let resp = jmap_call(
-        &r,
+        r,
         "CalendarEvent/get",
         json!({"accountId": "account-1", "ids": ["ev-001"]}),
     )
     .await;
-    let parts = resp[1]["list"][0]["participants"].as_object().unwrap();
-    assert_eq!(parts["att1"]["participationStatus"], "accepted");
-    assert_eq!(parts["att1"]["email"], "bob@example.com");
-    assert_eq!(parts["att2"]["participationStatus"], "needs-action");
+    resp[1]["list"][0]["participants"]
+        .as_object()
+        .unwrap()
+        .clone()
+}
+
+async fn participant_id(r: &axum::Router, email: &str) -> String {
+    participants(r)
+        .await
+        .into_iter()
+        .find(|(_, p)| p["email"] == email)
+        .map(|(id, _)| id)
+        .unwrap_or_else(|| panic!("no participant {email}"))
+}
+
+/// A participant id names the same attendee across a list rewrite: once
+/// an earlier attendee is removed, the id bifrost read before still
+/// addresses carol, not whoever moved into carol's position. Ids are in
+/// the RFC 8984 `Id` alphabet.
+#[tokio::test]
+async fn participant_ids_survive_an_attendee_list_rewrite() {
+    let r = router();
+    let carol = participant_id(&r, "carol@example.com").await;
+    assert!(
+        carol
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "{carol}"
+    );
+    // Drop bob by rewriting the whole map with carol alone.
+    let resp = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1",
+            "update": { "ev-001": { "participants": {
+                "x": { "@type": "Participant", "email": "carol@example.com",
+                       "roles": { "attendee": true } }
+            } } }
+        }),
+    )
+    .await;
+    assert!(resp[1]["updated"].get("ev-001").is_some(), "{resp}");
+    assert_eq!(participant_id(&r, "carol@example.com").await, carol);
+    let resp = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1",
+            "update": {
+                "ev-001": { format!("participants/{carol}/participationStatus"): "declined" }
+            }
+        }),
+    )
+    .await;
+    assert!(resp[1]["updated"].get("ev-001").is_some(), "{resp}");
+    assert_eq!(
+        participants(&r).await[&carol]["participationStatus"],
+        "declined"
+    );
+}
+
+/// A status write that would store nothing is refused, not reported
+/// `updated`: an id naming no attendee (a stale positional `att1`), the
+/// organizer (no status slot), and an unknown status value.
+#[tokio::test]
+async fn participant_path_patch_refuses_what_it_cannot_store() {
+    let r = router();
+    let bob = participant_id(&r, "bob@example.com").await;
+    for (path, value) in [
+        (
+            "participants/att1/participationStatus".to_string(),
+            "accepted",
+        ),
+        (
+            "participants/org/participationStatus".to_string(),
+            "accepted",
+        ),
+        (format!("participants/{bob}/participationStatus"), "maybe"),
+        (format!("participants/{bob}/name"), "Robert"),
+    ] {
+        let resp = jmap_call(
+            &r,
+            "CalendarEvent/set",
+            json!({ "accountId": "account-1", "update": { "ev-001": { path.clone(): value } } }),
+        )
+        .await;
+        assert_eq!(
+            resp[1]["notUpdated"]["ev-001"]["type"], "invalidProperties",
+            "{path}: {resp}"
+        );
+    }
 }
 
 /// A move sends `calendarIds` as member paths, `calendarIds/<old>: null`
@@ -1102,10 +1200,93 @@ async fn jmap_calendar_event_set_update_clears_recurrence() {
     );
 }
 
-/// A fixture event with a `time_zone` stores its wall-clock digits as
-/// if UTC. `ev-tzid` is 09:00-09:30 Europe/Oslo on 2026-06-02 (UTC+2),
-/// i.e. 07:00-07:30Z, and the range filter must compare THAT against a
-/// UTC query, not the stored 09:00Z digits.
+/// `CalendarEvent/set` stores the `timeZone` it is sent and reads the
+/// LocalDateTime `start` in it: 09:00 Oslo in March is 08:00Z, and the
+/// read renders 09:00 + Europe/Oslo back. A zone-only patch keeps the
+/// wall clock (JSCalendar `start` is local) and moves the instant; a
+/// duration-only patch keeps the start exactly. An unknown zone is
+/// `invalidProperties`.
+#[tokio::test]
+async fn calendar_event_set_stores_the_written_time_zone() {
+    let r = router();
+    let resp = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1",
+            "create": {
+                "z": { "calendarIds": { "cal-work": true }, "title": "Zoned",
+                       "start": "2026-03-02T09:00:00", "duration": "PT1H",
+                       "timeZone": "Europe/Oslo" },
+                "bad": { "calendarIds": { "cal-work": true }, "title": "Bad",
+                         "start": "2026-03-02T09:00:00", "timeZone": "Mars/Olympus" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp[1]["notCreated"]["bad"]["type"], "invalidProperties",
+        "{resp}"
+    );
+    let id = resp[1]["created"]["z"]["id"].as_str().unwrap().to_string();
+    let get = |r: axum::Router, id: String| async move {
+        let resp = jmap_call(
+            &r,
+            "CalendarEvent/get",
+            json!({"accountId": "account-1", "ids": [id]}),
+        )
+        .await;
+        resp[1]["list"][0].clone()
+    };
+    let ev = get(r.clone(), id.clone()).await;
+    assert_eq!(ev["start"], "2026-03-02T09:00:00", "{ev}");
+    assert_eq!(ev["timeZone"], "Europe/Oslo");
+    // The instant is 08:00Z: a UTC query window around it finds it.
+    let resp = jmap_call(
+        &r,
+        "CalendarEvent/query",
+        json!({ "accountId": "account-1", "filter": {
+            "inCalendar": "cal-work",
+            "after": "2026-03-02T07:50:00", "before": "2026-03-02T08:10:00" } }),
+    )
+    .await;
+    assert!(
+        resp[1]["ids"].as_array().unwrap().contains(&json!(id)),
+        "{resp}"
+    );
+
+    // Zone-only patch: still 09:00, now in New York.
+    let resp = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({ "accountId": "account-1",
+                "update": { id.clone(): { "timeZone": "America/New_York" } } }),
+    )
+    .await;
+    assert!(resp[1]["updated"].get(&id).is_some(), "{resp}");
+    let ev = get(r.clone(), id.clone()).await;
+    assert_eq!(ev["start"], "2026-03-02T09:00:00", "{ev}");
+    assert_eq!(ev["timeZone"], "America/New_York");
+
+    // Duration-only patch: start untouched.
+    let resp = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({ "accountId": "account-1",
+                "update": { id.clone(): { "duration": "PT2H" } } }),
+    )
+    .await;
+    assert!(resp[1]["updated"].get(&id).is_some(), "{resp}");
+    let ev = get(r.clone(), id.clone()).await;
+    assert_eq!(ev["start"], "2026-03-02T09:00:00", "{ev}");
+    assert_eq!(ev["duration"], "PT2H");
+}
+
+/// A fixture event with a `time_zone` is AUTHORED as that zone's wall
+/// clock and stored as the instant. `ev-tzid` is 09:00-09:30
+/// Europe/Oslo on 2026-06-02 (UTC+2), i.e. 07:00-07:30Z, and the range
+/// filter must compare THAT against a UTC query, not the authored 09:00
+/// digits.
 #[tokio::test]
 async fn calendar_event_query_compares_a_zoned_event_by_its_real_instants() {
     let fix = fixture::load(Path::new("fixtures/calendar-pull-small.toml")).unwrap();

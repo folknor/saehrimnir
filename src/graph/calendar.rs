@@ -1121,10 +1121,26 @@ fn build_event_from_create(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let start = parse_graph_datetime(obj.get("start"), "start")
-        .map_err(|e| Box::new(error(StatusCode::BAD_REQUEST, "BadRequest", &e)))?;
-    let end = parse_graph_datetime(obj.get("end"), "end")
-        .map_err(|e| Box::new(error(StatusCode::BAD_REQUEST, "BadRequest", &e)))?;
+    let bad = |e: String| Box::new(error(StatusCode::BAD_REQUEST, "BadRequest", &e));
+    let is_all_day = obj
+        .get("isAllDay")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let start = parse_graph_datetime(obj.get("start"), "start").map_err(bad)?;
+    let end = parse_graph_datetime(obj.get("end"), "end").map_err(bad)?;
+    let recurrence_zone = graph_recurrence_zone(obj.get("recurrence")).map_err(bad)?;
+    let (start, end, time_zone) = resolve_graph_times(GraphTimeWrite {
+        start: Some(start),
+        end: Some(end),
+        recurrence_zone,
+        is_all_day,
+        prior_zone: None,
+        recurs: false,
+    })
+    .map_err(bad)?;
+    let (Some(start), Some(end)) = (start, end) else {
+        return Err(bad("start / end missing".into()));
+    };
     let body_text = obj
         .get("body")
         .and_then(|v| v.get("content"))
@@ -1135,10 +1151,6 @@ fn build_event_from_create(
         .and_then(|v| v.get("displayName"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    let is_all_day = obj
-        .get("isAllDay")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let attendees = obj
         .get("attendees")
         .and_then(Value::as_array)
@@ -1165,10 +1177,10 @@ fn build_event_from_create(
         // place to author EXDATEs. The fixture's static authoring
         // shape keeps the field accessible if needed.
         recurrence_exdates: vec![],
-        // Graph keeps UTC on the shared read surface and carries no
-        // reminders / raw-ical; the static `[[event]]` shape stages
-        // those for the CalDAV / JMAP projections.
-        time_zone: None,
+        // The written zone anchors the event (`Event::time_zone`).
+        // Graph carries no reminders / raw-ical; the static `[[event]]`
+        // shape stages those for the CalDAV / JMAP projections.
+        time_zone,
         reminders: Vec::new(),
         raw_ical: None,
     })
@@ -1182,18 +1194,69 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
             "patch body must be a JSON object",
         ))
     })?;
+    let bad = |e: String| Box::new(error(StatusCode::BAD_REQUEST, "BadRequest", &e));
+    // Times resolve as one unit, after `isAllDay` (which decides whether
+    // they are instants or date labels) and against the zone the event
+    // already has (`resolve_graph_times`). A flip to all-day first turns
+    // the stored instants into the date labels they fall on locally, so a
+    // side the patch leaves alone is never an instant beside a label; a
+    // flip back keeps the UTC-midnight values as instants.
+    if let Some(v) = obj.get("isAllDay") {
+        let all_day = v.as_bool().unwrap_or(false);
+        if all_day && !event.is_all_day {
+            (event.start, event.end) = event.all_day_labels();
+            event.time_zone = None;
+        }
+        event.is_all_day = all_day;
+    }
+    // Whether the event is ALREADY a series: an existing series keeps its
+    // anchor on a UTC-spelled start, a one-off (or one becoming a series
+    // in this patch) takes the supplied start's zone.
+    let recurs = event.recurrence_rule.is_some();
+    let start = obj
+        .get("start")
+        .map(|v| parse_graph_datetime(Some(v), "start"))
+        .transpose()
+        .map_err(bad)?;
+    let end = obj
+        .get("end")
+        .map(|v| parse_graph_datetime(Some(v), "end"))
+        .transpose()
+        .map_err(bad)?;
+    let recurrence_zone = graph_recurrence_zone(obj.get("recurrence")).map_err(bad)?;
+    if start.is_some() || end.is_some() || recurrence_zone.is_some() {
+        let (s, e, zone) = resolve_graph_times(GraphTimeWrite {
+            start,
+            end,
+            recurrence_zone,
+            is_all_day: event.is_all_day,
+            prior_zone: Some(event.time_zone.clone()),
+            recurs,
+        })
+        .map_err(bad)?;
+        if let Some(s) = s {
+            event.start = s;
+        }
+        if let Some(e) = e {
+            event.end = e;
+        }
+        event.time_zone = zone;
+    }
+    // An all-day event spans at least one day: a supplied start label on
+    // or past the kept end moves the end to the day after it.
+    if event.is_all_day && event.end <= event.start {
+        event.end = event
+            .start
+            .checked_add(jiff::SignedDuration::from_hours(24))
+            .unwrap_or(event.start);
+    }
     for (k, v) in obj {
         match k.as_str() {
             "subject" => {
                 event.subject = v.as_str().unwrap_or("").to_string();
             }
-            "start" => {
-                event.start = parse_graph_datetime(Some(v), "start")
-                    .map_err(|e| Box::new(error(StatusCode::BAD_REQUEST, "BadRequest", &e)))?;
-            }
-            "end" => {
-                event.end = parse_graph_datetime(Some(v), "end")
-                    .map_err(|e| Box::new(error(StatusCode::BAD_REQUEST, "BadRequest", &e)))?;
+            "start" | "end" | "isAllDay" => {
+                // Applied above.
             }
             "body" => {
                 event.body_text = v.get("content").and_then(Value::as_str).map(str::to_string);
@@ -1203,9 +1266,6 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
                     .get("displayName")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-            }
-            "isAllDay" => {
-                event.is_all_day = v.as_bool().unwrap_or(false);
             }
             "attendees" => {
                 event.attendees = v
@@ -1245,7 +1305,106 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
 /// the bundled tzdb. A zone neither vocabulary knows is refused rather
 /// than read as UTC, which would store a wrong instant. The fraction
 /// is kept. `field` names the property for the error text.
-fn parse_graph_datetime(v: Option<&Value>, field: &str) -> Result<jiff::Timestamp, String> {
+/// One parsed Graph `dateTimeTimeZone`.
+struct GraphWhen {
+    /// The instant it names.
+    at: jiff::Timestamp,
+    /// The `dateTime` digits as written: an all-day value's date label
+    /// is read from these, never from the instant (Oslo midnight is the
+    /// previous day in UTC).
+    civil: jiff::civil::DateTime,
+    /// The zone `timeZone` names, as the event stores it (a Windows id
+    /// mapped to its IANA zone; `None` for absent or UTC).
+    zone: Option<String>,
+}
+
+/// A create or patch's resolved times and the zone the event keeps.
+/// `start` / `end` are `None` when the body leaves that half alone.
+///
+/// The fixture keeps ONE zone per event (`Event::time_zone`), where
+/// Graph has `originalStartTimeZone`, `originalEndTimeZone` and the
+/// series' `recurrence.range.recurrenceTimeZone`. The one kept is the
+/// zone a client expands the event in:
+///
+/// - a `recurrenceTimeZone` the body names wins (it is the series
+///   anchor);
+/// - else on create, the start's zone;
+/// - else on a patch, a supplied start's zone when the event is not
+///   already a series, and the prior zone when it is. bifrost
+///   reads Graph in UTC (`Prefer: outlook.timezone="UTC"`), so every
+///   start it patches is spelled in UTC; taking that as the new zone of
+///   a recurring event would re-anchor the series to UTC behind the
+///   client's back, which real Graph does not do (the series keeps its
+///   `recurrenceTimeZone`).
+///
+/// An end in another zone still resolves to its own instant; only the
+/// kept zone is single. All-day values become UTC-midnight date labels
+/// read from the written digits, and an all-day event keeps no zone.
+type ResolvedTimes = (
+    Option<jiff::Timestamp>,
+    Option<jiff::Timestamp>,
+    Option<String>,
+);
+
+struct GraphTimeWrite {
+    start: Option<GraphWhen>,
+    end: Option<GraphWhen>,
+    recurrence_zone: Option<Option<String>>,
+    is_all_day: bool,
+    /// The event's zone before the write; `None` on create.
+    prior_zone: Option<Option<String>>,
+    /// Whether the event was already a series before the write.
+    recurs: bool,
+}
+
+fn resolve_graph_times(w: GraphTimeWrite) -> Result<ResolvedTimes, String> {
+    let GraphTimeWrite {
+        start,
+        end,
+        recurrence_zone,
+        is_all_day,
+        prior_zone,
+        recurs,
+    } = w;
+    let zone = match (recurrence_zone, prior_zone, &start) {
+        (Some(rz), _, _) => rz,
+        (None, None, Some(s)) => s.zone.clone(),
+        (None, Some(_), Some(s)) if !recurs => s.zone.clone(),
+        (None, Some(prior), _) => prior,
+        (None, None, None) => None,
+    };
+    let place = |w: GraphWhen| -> Result<jiff::Timestamp, String> {
+        if is_all_day {
+            crate::timeutil::utc_midnight(w.civil.date())
+                .ok_or_else(|| "all-day date out of range".to_string())
+        } else {
+            Ok(w.at)
+        }
+    };
+    let start = start.map(place).transpose()?;
+    let end = end.map(place).transpose()?;
+    Ok((start, end, zone.filter(|_| !is_all_day)))
+}
+
+/// `recurrence.range.recurrenceTimeZone` as the event would store it:
+/// `None` when absent, `Some(None)` for UTC.
+fn graph_recurrence_zone(recurrence: Option<&Value>) -> Result<Option<Option<String>>, String> {
+    let Some(z) = recurrence
+        .and_then(|r| r.get("range"))
+        .and_then(|r| r.get("recurrenceTimeZone"))
+        .filter(|z| !z.is_null())
+    else {
+        return Ok(None);
+    };
+    let z = z
+        .as_str()
+        .ok_or("recurrence.range.recurrenceTimeZone must be a string")?;
+    let tz = crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::IanaAndWindows)
+        .ok_or_else(|| format!("unknown recurrence.range.recurrenceTimeZone '{z}'"))?;
+    Ok(Some(crate::timeutil::stored_zone_name(&tz)))
+}
+
+fn parse_graph_datetime(v: Option<&Value>, field: &str) -> Result<GraphWhen, String> {
     let s = v
         .and_then(|v| v.get("dateTime"))
         .and_then(Value::as_str)
@@ -1263,11 +1422,16 @@ fn parse_graph_datetime(v: Option<&Value>, field: &str) -> Result<jiff::Timestam
     };
     let tz = crate::timeutil::resolve_zone(zone, crate::timeutil::ZoneIds::IanaAndWindows)
         .ok_or_else(|| format!("unknown {field}.timeZone '{zone}'"))?;
-    if let Some(ts) = parts.instant() {
-        return Ok(ts);
-    }
-    crate::timeutil::local_to_instant(parts.civil, &tz)
-        .ok_or_else(|| format!("{field}.dateTime out of range"))
+    let at = match parts.instant() {
+        Some(ts) => ts,
+        None => crate::timeutil::local_to_instant(parts.civil, &tz)
+            .ok_or_else(|| format!("{field}.dateTime out of range"))?,
+    };
+    Ok(GraphWhen {
+        at,
+        civil: parts.civil,
+        zone: crate::timeutil::stored_zone_name(&tz),
+    })
 }
 
 fn parse_graph_attendee(v: &Value) -> Option<EventAttendee> {
@@ -1392,6 +1556,20 @@ fn serialize_event(_fixture: &Fixture, e: &Event) -> Value {
             "timeZone": "UTC",
         }),
     );
+    // `start` / `end` are UTC (the `Prefer: outlook.timezone="UTC"` read
+    // bifrost makes); the zone the event was written in rides
+    // `originalStartTimeZone` / `originalEndTimeZone` and the recurrence
+    // range, which is what bifrost anchors a recurrence patch on. The
+    // IANA name is emitted (bifrost resolves IANA as well as Windows).
+    let zone = e.time_zone.as_deref().unwrap_or("UTC");
+    out.insert(
+        "originalStartTimeZone".to_string(),
+        Value::String(zone.to_string()),
+    );
+    out.insert(
+        "originalEndTimeZone".to_string(),
+        Value::String(zone.to_string()),
+    );
     out.insert("isAllDay".to_string(), Value::Bool(e.is_all_day));
     if let Some(loc) = &e.location {
         out.insert("location".to_string(), json!({ "displayName": loc }));
@@ -1427,7 +1605,7 @@ fn serialize_event(_fixture: &Fixture, e: &Event) -> Value {
     out.insert("attendees".to_string(), Value::Array(attendees));
     if let Some(rrule) = &e.recurrence_rule {
         let parsed = crate::recurrence::ParsedRule::parse(rrule);
-        if let Some(recurrence) = graph_recurrence(&parsed, e.start) {
+        if let Some(recurrence) = graph_recurrence(&parsed, e.local(e.start), zone) {
             out.insert("recurrence".to_string(), recurrence);
         }
     }
@@ -1436,8 +1614,16 @@ fn serialize_event(_fixture: &Fixture, e: &Event) -> Value {
 
 /// Translate a parsed RRULE into Graph's structured `recurrence`
 /// object. See `reference/ratatoskr-graph-surface.md` for the schema
-/// reference and Stage-1 scope.
-fn graph_recurrence(rule: &crate::recurrence::ParsedRule, start: jiff::Timestamp) -> Option<Value> {
+/// reference and Stage-1 scope. `start` is the series' LOCAL start in
+/// `zone` (the event's own zone): Graph reads `range.startDate` and
+/// every implicit weekday / day-of-month / month default as local
+/// values, so an Oslo Monday 00:30 series is a Monday series even
+/// though it starts on Sunday in UTC.
+fn graph_recurrence(
+    rule: &crate::recurrence::ParsedRule,
+    start: jiff::civil::DateTime,
+    zone: &str,
+) -> Option<Value> {
     use crate::recurrence::Frequency;
     let freq = rule.freq?;
     let interval = rule.interval.unwrap_or(1);
@@ -1482,14 +1668,16 @@ fn graph_recurrence(rule: &crate::recurrence::ParsedRule, start: jiff::Timestamp
                 json!({
                     "type": "absoluteMonthly",
                     "interval": interval,
-                    "dayOfMonth": u32::try_from(crate::timeutil::civil_utc(start).day()).unwrap_or(1),
+                    "dayOfMonth": u32::try_from(start.day()).unwrap_or(1),
                 })
             }
         }
         Frequency::Yearly => {
-            let month = rule.by_month.first().copied().unwrap_or_else(|| {
-                u8::try_from(crate::timeutil::civil_utc(start).month()).unwrap_or(1)
-            });
+            let month = rule
+                .by_month
+                .first()
+                .copied()
+                .unwrap_or_else(|| u8::try_from(start.month()).unwrap_or(1));
             if let Some(&day) = rule.by_month_day.first().filter(|d| **d > 0) {
                 json!({
                     "type": "absoluteYearly",
@@ -1501,7 +1689,7 @@ fn graph_recurrence(rule: &crate::recurrence::ParsedRule, start: jiff::Timestamp
                 json!({
                     "type": "absoluteYearly",
                     "interval": interval,
-                    "dayOfMonth": u32::try_from(crate::timeutil::civil_utc(start).day()).unwrap_or(1),
+                    "dayOfMonth": u32::try_from(start.day()).unwrap_or(1),
                     "month": month,
                 })
             }
@@ -1514,26 +1702,29 @@ fn graph_recurrence(rule: &crate::recurrence::ParsedRule, start: jiff::Timestamp
             "type": "numbered",
             "startDate": start_date,
             "numberOfOccurrences": count,
+            "recurrenceTimeZone": zone,
         })
     } else if let Some(until) = rule.until {
         json!({
             "type": "endDate",
             "startDate": start_date,
             "endDate": until.strftime("%Y-%m-%d").to_string(),
+            "recurrenceTimeZone": zone,
         })
     } else {
         json!({
             "type": "noEnd",
             "startDate": start_date,
+            "recurrenceTimeZone": zone,
         })
     };
 
     Some(json!({ "pattern": pattern, "range": range }))
 }
 
-fn weekday_of(dt: jiff::Timestamp) -> crate::recurrence::Weekday {
+fn weekday_of(dt: jiff::civil::DateTime) -> crate::recurrence::Weekday {
     use crate::recurrence::Weekday;
-    match crate::timeutil::civil_utc(dt).weekday() {
+    match dt.weekday() {
         jiff::civil::Weekday::Monday => Weekday::Mo,
         jiff::civil::Weekday::Tuesday => Weekday::Tu,
         jiff::civil::Weekday::Wednesday => Weekday::We,

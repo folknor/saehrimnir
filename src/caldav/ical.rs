@@ -55,9 +55,8 @@ pub(crate) fn event_to_ical(event: &Event) -> String {
     if let Some(loc) = &event.location {
         write_line(&mut out, "LOCATION", loc);
     }
-    let tzid = event.time_zone.as_deref();
-    write_datetime(&mut out, "DTSTART", event.start, event.is_all_day, tzid);
-    write_datetime(&mut out, "DTEND", event.end, event.is_all_day, tzid);
+    write_datetime(&mut out, "DTSTART", event, event.start);
+    write_datetime(&mut out, "DTEND", event, event.end);
     if let Some(rrule) = &event.recurrence_rule {
         // RRULE values are emitted unescaped: RFC 5545 §3.3.10 says
         // the value is a structured RECUR (semicolon-separated
@@ -96,29 +95,22 @@ pub(crate) fn event_to_ical(event: &Event) -> String {
 ///   date serializes verbatim (no decrement). This is the shape a
 ///   consumer needs to detect an all-day event (a `VALUE=DATE` DTSTART),
 ///   not a bare `X-MICROSOFT-CDO-ALLDAYEVENT` hint.
-/// - TZID-bearing timed: `NAME;TZID=<zone>:YYYYMMDDTHHMMSS`. The stored
-///   UTC clock-face digits become the local wall-clock under the zone
-///   (no trailing `Z`), so the value is a wall-clock the reader resolves
-///   against `<zone>` rather than a UTC instant.
+/// - Zoned timed: `NAME;TZID=<zone>:YYYYMMDDTHHMMSS`, the wall clock the
+///   zone shows at the stored instant (no trailing `Z`), so the reader
+///   resolves it against `<zone>` and expands a recurrence there.
 /// - Plain timed: `NAME:YYYYMMDDTHHMMSSZ` (UTC).
-fn write_datetime(
-    out: &mut String,
-    name: &str,
-    dt: Timestamp,
-    is_all_day: bool,
-    tzid: Option<&str>,
-) {
-    if is_all_day {
+fn write_datetime(out: &mut String, name: &str, event: &Event, dt: Timestamp) {
+    if event.is_all_day {
         out.push_str(name);
         out.push_str(";VALUE=DATE:");
         out.push_str(&dt.strftime("%Y%m%d").to_string());
         out.push_str("\r\n");
-    } else if let Some(tz) = tzid {
+    } else if let (Some(tz), Some(_)) = (event.time_zone.as_deref(), event.zone()) {
         out.push_str(name);
         out.push_str(";TZID=");
         out.push_str(&tzid_param(tz));
         out.push(':');
-        out.push_str(&dt.strftime("%Y%m%dT%H%M%S").to_string());
+        out.push_str(&event.local(dt).strftime("%Y%m%dT%H%M%S").to_string());
         out.push_str("\r\n");
     } else {
         write_line(out, name, &format_dt(dt));
@@ -672,6 +664,11 @@ mod tests {
     fn tzid_event_emits_tzid_wall_clock_not_utc() {
         let event = Event {
             time_zone: Some("Europe/Oslo".into()),
+            // The base event's 12:00Z / 13:00Z, moved to the instants
+            // 12:00 / 13:00 Oslo (CEST, UTC+2) name: stored times are
+            // instants, the TZID line renders their wall clock.
+            start: dt(2026, 6, 2, 10, 0, 0),
+            end: dt(2026, 6, 2, 11, 0, 0),
             ..base_event()
         };
         let ical = event_to_ical(&event);

@@ -50,12 +50,18 @@ In order:
    `timeZone` (bundled tzdb). No offset and no zone, a `timeZone`
    that is not a string or not a known IANA id (checked even when
    the offset wins), or a non-RFC 3339 shape: 400. The fraction is
-   kept; the zone is not stored (reads emit UTC), so a recurring
-   series does not follow the written zone across DST.
+   kept. The start's `timeZone` is stored as the event's zone (UTC
+   as none) and read back on both halves' `timeZone` - the zone
+   Google expands a recurrence in, so a weekly 09:00 Oslo series
+   keeps 09:00 across DST - while `dateTime` stays the absolute UTC
+   instant. An event keeps ONE zone: an `end.timeZone` naming a
+   different one is 400.
 4. `PATCH /calendar/v3/calendars/{id}/events/{eid}` - update. Each
    supplied `start` / `end` half replaces its side under the same
    rules (an absent half keeps the stored one); a malformed half, or
-   halves mixing timed and all-day, is 400.
+   halves mixing timed and all-day, is 400. A supplied `start`
+   replaces the stored zone with its own `timeZone` (absent = none,
+   as on create); an `end` naming a zone must name the event's.
 5. `DELETE /calendar/v3/calendars/{id}/events/{eid}` - 204 / no
    body.
 6. `POST /calendar/v3/calendars/{id}/events/{eid}/move?destination=<cal>`

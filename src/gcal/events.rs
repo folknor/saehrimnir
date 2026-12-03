@@ -374,13 +374,18 @@ fn serialize_event_times(e: &Event) -> (Value, Value) {
         let end = json!({"date": e.end.strftime("%Y-%m-%d").to_string()});
         (start, end)
     } else {
+        // `dateTime` is an absolute RFC 3339 instant; `timeZone` is the
+        // zone the event was written in, the one Google expands a
+        // recurrence in (so a weekly 09:00 Oslo series keeps 09:00
+        // across DST). UTC for an event that has none.
+        let zone = e.time_zone.as_deref().unwrap_or("UTC");
         let start = json!({
             "dateTime": format!("{:.0}", e.start),
-            "timeZone": "UTC",
+            "timeZone": zone,
         });
         let end = json!({
             "dateTime": format!("{:.0}", e.end),
-            "timeZone": "UTC",
+            "timeZone": zone,
         });
         (start, end)
     }
@@ -710,14 +715,14 @@ fn build_event_from_create(
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let (start, end, is_all_day) =
-        parse_event_times(obj.get("start"), obj.get("end")).ok_or_else(|| {
-            Box::new(error(
-                StatusCode::BAD_REQUEST,
-                "start / end missing or malformed",
-                "badRequest",
-            ))
-        })?;
+    let (start, end, is_all_day, time_zone) = parse_event_times(obj.get("start"), obj.get("end"))
+        .ok_or_else(|| {
+        Box::new(error(
+            StatusCode::BAD_REQUEST,
+            "start / end missing, malformed or in different time zones",
+            "badRequest",
+        ))
+    })?;
 
     let organizer = obj.get("organizer").and_then(parse_address);
     let attendees: Vec<EventAttendee> = obj
@@ -752,10 +757,10 @@ fn build_event_from_create(
         is_all_day,
         recurrence_rule,
         recurrence_exdates,
-        // Google Calendar create carries no timezone / reminder /
-        // raw-ical authoring on this path; the static `[[event]]`
-        // fixture shape is the way to stage those.
-        time_zone: None,
+        // The written zone anchors the event (`Event::time_zone`). No
+        // reminder / raw-ical authoring on this path; the static
+        // `[[event]]` fixture shape is the way to stage those.
+        time_zone,
         reminders: Vec::new(),
         raw_ical: None,
     })
@@ -841,20 +846,33 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
             Some(v) => Some(parse_when(v).ok_or_else(|| bad("end"))?),
             None => None,
         };
-        let all_day = start.or(end).map_or(event.is_all_day, |(_, d)| d);
-        if start.is_some_and(|(_, d)| d != all_day)
-            || end.is_some_and(|(_, d)| d != all_day)
+        let all_day = start
+            .as_ref()
+            .or(end.as_ref())
+            .map_or(event.is_all_day, |w| w.all_day);
+        if start.as_ref().is_some_and(|w| w.all_day != all_day)
+            || end.as_ref().is_some_and(|w| w.all_day != all_day)
             || (start.is_none() || end.is_none()) && all_day != event.is_all_day
         {
             return Err(bad("start / end (mixed timed and all-day)"));
         }
-        if let Some((s, _)) = start {
-            event.start = s;
+        // The event keeps one zone (`Event::time_zone`). A supplied start
+        // that names a `timeZone` replaces it (`UTC` = none); one spelled
+        // with only an offset keeps it, since an absolute instant says
+        // nothing about the zone a series recurs in. An end in another
+        // zone resolves to its own instant.
+        let zone = match &start {
+            Some(w) if w.named => w.zone.clone(),
+            _ => event.time_zone.clone(),
+        };
+        if let Some(w) = start {
+            event.start = w.at;
         }
-        if let Some((e, _)) = end {
-            event.end = e;
+        if let Some(w) = end {
+            event.end = w.at;
         }
         event.is_all_day = all_day;
+        event.time_zone = zone.filter(|_| !all_day);
     }
     if let Some(arr) = obj.get("attendees").and_then(Value::as_array) {
         event.attendees = arr.iter().filter_map(parse_attendee).collect();
@@ -886,24 +904,56 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
     Ok(())
 }
 
-fn parse_event_times(
-    start: Option<&Value>,
-    end: Option<&Value>,
-) -> Option<(jiff::Timestamp, jiff::Timestamp, bool)> {
-    let (sdt, s_all_day) = parse_when(start?)?;
-    let (edt, e_all_day) = parse_when(end?)?;
-    (s_all_day == e_all_day).then_some((sdt, edt, s_all_day))
+/// A create's `start` / `end`: both instants, the all-day flag, and the
+/// zone the event stores (`Event::time_zone`). The fixture keeps one
+/// zone per event where Google has one per half; the start's is the one
+/// Google expands a recurrence in, so it is the one kept, and an end in
+/// another zone still resolves to its own instant. `None` when either
+/// half is missing or malformed or the halves disagree on timed vs
+/// all-day.
+type ParsedTimes = (jiff::Timestamp, jiff::Timestamp, bool, Option<String>);
+
+fn parse_event_times(start: Option<&Value>, end: Option<&Value>) -> Option<ParsedTimes> {
+    let s = parse_when(start?)?;
+    let e = parse_when(end?)?;
+    if s.all_day != e.all_day {
+        return None;
+    }
+    let zone = s.zone.filter(|_| !s.all_day);
+    Some((s.at, e.at, s.all_day, zone))
+}
+
+/// One parsed `EventDateTime`.
+struct When {
+    at: jiff::Timestamp,
+    all_day: bool,
+    /// The stored zone name its `timeZone` names (`None`: absent or UTC).
+    zone: Option<String>,
+    /// Whether it carried a `timeZone` at all.
+    named: bool,
 }
 
 /// One `EventDateTime`: a timed `dateTime` (see [`parse_date_time`])
 /// or an all-day `date` (midnight UTC), with the all-day flag.
-fn parse_when(v: &Value) -> Option<(jiff::Timestamp, bool)> {
+fn parse_when(v: &Value) -> Option<When> {
     if v.get("dateTime").is_some() {
-        return Some((parse_date_time(v)?, false));
+        let (at, tz) = parse_date_time(v)?;
+        let zone = tz.as_ref().and_then(crate::timeutil::stored_zone_name);
+        return Some(When {
+            at,
+            all_day: false,
+            zone,
+            named: tz.is_some(),
+        });
     }
     let d = v.get("date").and_then(Value::as_str)?;
-    let ts = crate::timeutil::utc_midnight(jiff::civil::Date::strptime("%Y-%m-%d", d).ok()?)?;
-    Some((ts, true))
+    let at = crate::timeutil::utc_midnight(jiff::civil::Date::strptime("%Y-%m-%d", d).ok()?)?;
+    Some(When {
+        at,
+        all_day: true,
+        zone: None,
+        named: false,
+    })
 }
 
 /// A Google `EventDateTime`'s instant. Per the Calendar v3 contract
@@ -912,8 +962,8 @@ fn parse_when(v: &Value) -> Option<(jiff::Timestamp, bool)> {
 /// `dateTime` wins, else the wall-clock reading is placed in the IANA
 /// `timeZone` (resolved through the bundled tzdb). Neither, or an
 /// unknown zone, is `None` - never a silent UTC reading. The fraction
-/// is kept.
-fn parse_date_time(v: &Value) -> Option<jiff::Timestamp> {
+/// is kept. Returns the named zone alongside, for the event to store.
+fn parse_date_time(v: &Value) -> Option<(jiff::Timestamp, Option<jiff::tz::TimeZone>)> {
     let s = v.get("dateTime")?.as_str()?;
     let p = crate::timeutil::parse_wire_parts(s).ok()?;
     // A present `timeZone` must be a known IANA id string even when the
@@ -926,9 +976,10 @@ fn parse_date_time(v: &Value) -> Option<jiff::Timestamp> {
         )?),
     };
     if let Some(ts) = p.instant() {
-        return Some(ts);
+        return Some((ts, tz));
     }
-    crate::timeutil::local_to_instant(p.civil, &tz?)
+    let at = crate::timeutil::local_to_instant(p.civil, tz.as_ref()?)?;
+    Some((at, tz))
 }
 
 fn parse_address(v: &Value) -> Option<Address> {

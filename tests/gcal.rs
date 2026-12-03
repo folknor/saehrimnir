@@ -246,6 +246,28 @@ async fn event_write_reads_offsetless_date_time_in_its_time_zone() {
     assert_eq!(status, StatusCode::OK, "{created}");
     assert_eq!(created["start"]["dateTime"], "2026-03-01T11:00:00Z");
     assert_eq!(created["end"]["dateTime"], "2026-03-01T12:00:00Z");
+    // The written zone is stored and read back: it is the zone Google
+    // expands a recurrence in, so a weekly series keeps its wall clock
+    // across DST.
+    assert_eq!(created["start"]["timeZone"], "Europe/Oslo");
+    assert_eq!(created["end"]["timeZone"], "Europe/Oslo");
+
+    // The event keeps the start's zone; an end in another zone resolves
+    // to its own instant.
+    let (status, split) = http(
+        &r,
+        "POST",
+        "/calendar/v3/calendars/cal-personal/events",
+        Some(json!({
+            "summary": "Split",
+            "start": {"dateTime": "2026-03-01T12:00:00", "timeZone": "Europe/Oslo"},
+            "end": {"dateTime": "2026-03-01T13:00:00", "timeZone": "America/New_York"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{split}");
+    assert_eq!(split["start"]["timeZone"], "Europe/Oslo");
+    assert_eq!(split["end"]["dateTime"], "2026-03-01T18:00:00Z");
 
     for (dt, tz) in [
         (json!("2026-03-01T12:00:00"), json!(null)),
@@ -285,6 +307,8 @@ async fn event_write_reads_offsetless_date_time_in_its_time_zone() {
     assert_eq!(status, StatusCode::OK, "{patched}");
     assert_eq!(patched["start"]["dateTime"], "2026-03-01T10:30:00Z");
     assert_eq!(patched["end"]["dateTime"], "2026-03-01T12:00:00Z");
+    // A start spelled with only an offset keeps the event's zone.
+    assert_eq!(patched["start"]["timeZone"], "Europe/Oslo");
     let (status, _) = http(
         &r,
         "PATCH",
