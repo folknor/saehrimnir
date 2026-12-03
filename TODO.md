@@ -106,19 +106,6 @@ reconciliation, and coverage of the previously-untested `batchModify`
   the request 400s. Preflight every target's resulting membership
   before the first per-message transition.
 
-## From the 2026-05-10 multi-agent review (today's slice)
-
-Findings from a four-agent (bugs / security / perf / arch) sweep of
-the four commits in today's slice (`2aff7e6..bb2ecef`: JMAP
-calendar, cross-protocol raw_bytes + slow-paging, People API,
-Google Calendar). Only items that need work end up here.
-
-### Eventually (only when something forces it)
-
-- **[gaps] The Lua loader builds no calendars.** `src/lua.rs` sets
-  `calendars: vec![]` and has no `calendar` builder, so calendars, and
-  with them roles and calendar zones, are TOML-only.
-
 ## Auth and request-log follow-ups
 
 - **[gaps] Same-transition delete and recreate of one Gmail message
@@ -191,32 +178,12 @@ kinds, a written duration and a gap-written start clock are kept, and
 every range read (Graph `calendarView/delta` included) expands
 occurrences. What is left:
 
-- **[gaps] Edited occurrences: the remaining writers.** Graph and
-  Google write per-slot edits (`Event::overrides`, rules in
-  `src/recurrence/overrides.rs`) and every listener reads them. Still
-  missing:
-  - CalDAV PUT ingest of detached `RECURRENCE-ID` VEVENTs. bifrost's
-    CalDAV writer edits detached VEVENTs, and a multi-VEVENT PUT is
-    400 today. Diff each detached VEVENT against its GENERATED slot (not
-    the master's DTSTART) and against the stored edit, so a value equal
-    to what it was keeps its inherit or explicit state; resolve the
-    RECURRENCE-ID through the slot's civil aliases, refuse two claiming
-    one slot, and treat an absent property the master has as an
-    explicit clear. Decide detached-only resources and `RANGE`.
-  - JMAP `recurrenceOverrides` patch writes (create, update, whole-map
-    and `recurrenceOverrides/<key>` paths), with keys resolved through
-    slot lookup. The zone / kind exclusion re-keying in
-    `jmap_calendar::apply_event_update` should go through the same
-    lookup.
-  - TOML / Lua authoring of edits, including change-script ops, with an
-    inherit-vs-clear spelling that does not lean on Lua `nil` or TOML
-    absence.
-  - Google's unexpanded (no `singleEvents`) list serves masters only,
-    so an edit reaches an unexpanded sync client as nothing but a moved
-    `etag`. Serving exception rows needs a per-sync history of which
-    rows a client saw, to withdraw one whose edit was dropped without
-    suppressing the restored instance. bifrost reads Google only through
-    `singleEvents=true`.
+- **[gaps] Google unexpanded exception rows.** The unexpanded event
+  list serves masters only, so an occurrence edit advances the
+  master's ETag without serving a separate exception row. Exception
+  rows need per-sync withdrawal history to remove an old exception
+  row without suppressing the restored occurrence. Bifrost reads
+  Google with `singleEvents=true`.
 - **[gaps] A start on the second side of a DST fold is served as the
   first.** CalDAV `DTSTART;TZID=` and JMAP `start` spell an instant by
   its wall clock in the event's zone, and a later-fold instant reads

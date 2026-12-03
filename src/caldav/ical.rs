@@ -52,7 +52,15 @@ pub(crate) fn event_to_ical(event: &Event) -> String {
     out.push_str("PRODID:-//saehrimnir//mock CalDAV//EN\r\n");
     write_vevent(&mut out, event, None);
     for occ in crate::recurrence::Series::of(event).live_overrides() {
-        write_vevent(&mut out, &event.materialize(&occ), Some((event, &occ)));
+        let mut instance = event.materialize(&occ);
+        if let Some(crate::recurrence::OverrideEnd::Duration(duration)) = event
+            .overrides
+            .get(&occ.stamp(event.is_all_day))
+            .and_then(|edit| edit.end)
+        {
+            instance.duration = Some(duration);
+        }
+        write_vevent(&mut out, &instance, Some((event, &occ)));
     }
     out.push_str("END:VCALENDAR\r\n");
     out
@@ -528,6 +536,8 @@ pub(crate) fn vevent_properties(body: &str) -> Vec<Vec<(String, String)>> {
 #[derive(Debug)]
 pub(crate) struct ParsedEvent {
     pub uid: Option<String>,
+    pub recurrence_id: Option<RecurrenceId>,
+    cancelled: bool,
     pub summary: Option<String>,
     pub description: Option<String>,
     pub location: Option<String>,
@@ -785,25 +795,20 @@ fn parse_valarm(props: &[OwnedProperty]) -> Result<crate::fixture::Reminder, Str
     })
 }
 
-/// Parse a VCALENDAR body, returning its one VEVENT's fields.
-/// Returns `Err` if no VEVENT is present, or if more than one is
-/// present. v0 only models one event per body; silently dropping
-/// the second VEVENT would let a hostile / broken client supply
-/// two with different UIDs and we'd take whichever the parser saw
-/// first - particularly bad given the URL/UID divergence concern
-/// where the URL says one id but the body could ship another.
-///
-/// Time values resolve against their own parameters
-/// (`parse_date_time`); the DTSTART zone is the one the event stores.
-/// An absent end follows RFC 5545 3.6.1: `DURATION` when present (whole
-/// days are nominal, added in the start's zone), else one day for a
-/// DATE start and zero for a DATE-TIME start. A `DURATION` is stored as
-/// the end it reaches; the nominal-vs-exact distinction is not kept.
-/// The RRULE is checked against the DTSTART kind
-/// (`recurrence::check_written_rule`).
-pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
+#[cfg(test)]
+fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
+    let (master, detached) = parse_resource(body)?;
+    if !detached.is_empty() {
+        return Err("expected a single master VEVENT".into());
+    }
+    Ok(master)
+}
+
+/// Read one master and its detached VEVENTs from a calendar resource.
+pub(crate) fn parse_resource(body: &str) -> Result<(ParsedEvent, Vec<ParsedEvent>), String> {
     type Props = Vec<OwnedProperty>;
-    let mut found = 0usize;
+    let mut master = None;
+    let mut detached = Vec::new();
     // Every open component, outermost first. Each END must close the
     // innermost one by name, and nothing may be left open.
     let mut stack: Vec<String> = Vec::new();
@@ -826,10 +831,6 @@ pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
                     if !(stack.is_empty() || stack == ["VCALENDAR"]) {
                         return Err(format!("VEVENT nested inside {}", stack.join(" > ")));
                     }
-                    found += 1;
-                    if found > 1 {
-                        return Err("body contains multiple VEVENTs; v0 accepts at most one".into());
-                    }
                 } else if inside(&stack, "VALARM") {
                     return Err(format!("{component} nested inside a VALARM is not stored"));
                 } else if inside(&stack, "VEVENT") && component == "VALARM" {
@@ -850,6 +851,14 @@ pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
                     && let Some(a) = alarm.take()
                 {
                     reminders.push(parse_valarm(&a)?);
+                } else if component == "VEVENT" {
+                    let event = parse_component(&props, std::mem::take(&mut reminders))?;
+                    props.clear();
+                    if event.recurrence_id.is_some() {
+                        detached.push(event);
+                    } else if master.replace(event).is_some() {
+                        return Err("body contains more than one master VEVENT".into());
+                    }
                 }
             }
             _ => {
@@ -874,10 +883,15 @@ pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
     if let Some(open) = stack.last() {
         return Err(format!("BEGIN:{open} is never closed"));
     }
-    if found == 0 {
-        return Err("body must contain a VEVENT".into());
-    }
+    Ok((master.ok_or("body must contain a master VEVENT")?, detached))
+}
 
+fn parse_component(
+    props: &[OwnedProperty],
+    reminders: Vec<crate::fixture::Reminder>,
+) -> Result<ParsedEvent, String> {
+    let mut recurrence_id = None;
+    let mut cancelled = false;
     let mut uid = None;
     let mut summary = None;
     let mut description = None;
@@ -890,7 +904,7 @@ pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
     let mut attendees = Vec::new();
     let mut rrule = None;
     let mut exdates: Vec<(Vec<(String, String)>, String)> = Vec::new();
-    for p in &props {
+    for p in props {
         // A ContentLine view of the stored property.
         let (name, value) = (p.0.clone(), p.2.clone());
         let cl = ContentLine {
@@ -900,6 +914,7 @@ pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
         };
         match name.as_str() {
             "UID" => uid = Some(unescape_text(&value)),
+            "STATUS" => cancelled = value.eq_ignore_ascii_case("CANCELLED"),
             "SUMMARY" => summary = Some(unescape_text(&value)),
             "DESCRIPTION" => description = Some(unescape_text(&value)),
             "LOCATION" => location = Some(unescape_text(&value)),
@@ -931,13 +946,10 @@ pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
             "RDATE" | "EXRULE" => {
                 return Err(format!("{name} is not stored by this server"));
             }
-            // A lone detached occurrence names no master to replace the
-            // resource with; storing it as one would turn an instance
-            // edit into a whole-series overwrite.
             "RECURRENCE-ID" => {
-                return Err(
-                    "a VEVENT with RECURRENCE-ID needs its master in the same resource".into(),
-                );
+                if recurrence_id.replace(parse_recurrence_id(&cl)?).is_some() {
+                    return Err("VEVENT has more than one RECURRENCE-ID".into());
+                }
             }
             _ => {}
         }
@@ -994,6 +1006,8 @@ pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
         .and_then(crate::timeutil::stored_zone_name);
     Ok(ParsedEvent {
         uid,
+        recurrence_id,
+        cancelled,
         summary,
         description,
         location,
@@ -1037,6 +1051,176 @@ pub(crate) enum RecurrenceId {
     Civil(jiff::civil::DateTime),
     Instant(Timestamp),
     Date(Timestamp),
+}
+
+pub(crate) fn apply_detached(
+    master: &mut Event,
+    prior: Option<&Event>,
+    detached: Vec<ParsedEvent>,
+) -> Result<(), String> {
+    use crate::recurrence::{EventOverride, OverrideEnd, Series, Stamp};
+    let series = Series::of(master).slots_only();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut overrides = std::collections::BTreeMap::new();
+    for edit in detached {
+        if edit.uid.as_deref() != Some(master.id.as_str())
+            || edit.is_all_day != master.is_all_day
+            || edit.recurrence_rule.is_some()
+            || !edit.recurrence_exdates.is_empty()
+            || edit
+                .organizer
+                .as_ref()
+                .is_some_and(|organizer| Some(organizer) != master.organizer.as_ref())
+        {
+            return Err("detached VEVENT must share the master's UID, time kind and organizer and carry no recurrence rule or exclusions".into());
+        }
+        if edit.is_all_day
+            && [edit.start, edit.end]
+                .iter()
+                .any(|at| at.subsec_nanosecond() != 0 || at.as_second().rem_euclid(86_400) != 0)
+        {
+            return Err("all-day detached VEVENT times must be midnight labels".into());
+        }
+        if edit.cancelled {
+            return Err("use an EXDATE to exclude an occurrence".into());
+        }
+        if !series.recurs() {
+            return Err("detached VEVENT requires a recurring master".into());
+        }
+        let slot = match edit.recurrence_id.ok_or("missing RECURRENCE-ID")? {
+            RecurrenceId::Civil(civil) if !master.is_all_day => series.slot_at_civil(civil),
+            RecurrenceId::Instant(at) => series.slot_at(&Stamp::Utc(at)),
+            RecurrenceId::Date(at) => {
+                series.slot_at(&Stamp::Date(crate::timeutil::civil_utc(at).date()))
+            }
+            RecurrenceId::Civil(_) => None,
+        }
+        .filter(|slot| !slot.excluded)
+        .ok_or("RECURRENCE-ID must name a generated, non-excluded slot")?;
+        let stamp = slot.stamp(master.is_all_day);
+        if !seen.insert(stamp) {
+            return Err("two detached VEVENTs claim the same slot".into());
+        }
+        let base = master.materialize(&slot);
+        let previous = prior.and_then(|event| {
+            let occurrence = Series::of(event).occurrence_at(&stamp)?;
+            (!occurrence.excluded).then(|| event.materialize(&occurrence))
+        });
+        let stored = prior.and_then(|event| event.overrides.get(&stamp));
+        let empty = EventOverride::default();
+        let stored = stored.unwrap_or(&empty);
+        let mut result = stored.clone();
+        macro_rules! diff {
+            ($field:ident, $incoming:expr) => {
+                if !previous
+                    .as_ref()
+                    .is_some_and(|event| event.$field == $incoming)
+                {
+                    result.$field =
+                        (stored.$field.is_some() || $incoming != base.$field).then_some($incoming);
+                }
+            };
+        }
+        let subject = edit.summary.unwrap_or_default();
+        diff!(subject, subject);
+        diff!(body_text, edit.description);
+        diff!(location, edit.location);
+        diff!(reminders, edit.reminders);
+        if !previous
+            .as_ref()
+            .is_some_and(|event| event.attendees == edit.attendees)
+        {
+            result.statuses.clear();
+            if stored.attendees.is_none()
+                && edit
+                    .attendees
+                    .iter()
+                    .map(|a| &a.address)
+                    .eq(base.attendees.iter().map(|a| &a.address))
+            {
+                result.attendees = None;
+                for (incoming, base) in edit.attendees.iter().zip(&base.attendees) {
+                    let key = incoming.email().to_ascii_lowercase();
+                    let carried = previous
+                        .as_ref()
+                        .and_then(|event| {
+                            event
+                                .attendees
+                                .iter()
+                                .find(|attendee| attendee.address == incoming.address)
+                        })
+                        .is_some_and(|attendee| attendee.status == incoming.status);
+                    if stored.statuses.contains_key(&key)
+                        || (!carried && incoming.status != base.status)
+                    {
+                        result.statuses.insert(key, incoming.status);
+                    }
+                }
+            } else {
+                result.attendees = Some(edit.attendees);
+            }
+        }
+        let written = edit
+            .written_start
+            .filter(|_| edit.time_zone == master.time_zone);
+        let slot_clock = slot
+            .civil
+            .first()
+            .copied()
+            .filter(|c| *c != master.local(slot.start));
+        if !previous
+            .as_ref()
+            .is_some_and(|event| event.start == edit.start && event.written_start == written)
+        {
+            result.start = (stored.start.is_some()
+                || (edit.start, written) != (slot.start, slot_clock))
+                .then_some(edit.start);
+            result.written_start = result.start.and(written);
+        }
+        let prior_end = result.end.take();
+        let (_, inherited_end) = series.override_interval(&slot, &result);
+        result.end = prior_end;
+        if !previous.as_ref().is_some_and(|event| {
+            event.end == edit.end
+                && (stored.end.is_some() || event.start == edit.start)
+                && edit
+                    .duration
+                    .is_none_or(|d| stored.end == Some(OverrideEnd::Duration(d)))
+        }) {
+            result.end = match edit.duration {
+                Some(duration) if edit.time_zone == master.time_zone => {
+                    Some(OverrideEnd::Duration(duration))
+                }
+                _ if stored.end.is_some()
+                    || slot.end != edit.end
+                    || inherited_end != Some(edit.end) =>
+                {
+                    Some(OverrideEnd::Instant(edit.end))
+                }
+                _ => None,
+            };
+        }
+        if !result.is_empty() {
+            overrides.insert(stamp, result);
+        }
+    }
+    master.overrides = overrides;
+    let snapshot = master.clone();
+    master.settle_overrides(&snapshot)
+}
+
+fn parse_recurrence_id(cl: &ContentLine<'_>) -> Result<RecurrenceId, String> {
+    use crate::recurrence::StartKind;
+    if cl.params.iter().any(|(k, _)| k == "RANGE") {
+        return Err("RECURRENCE-ID with RANGE is not supported".into());
+    }
+    let value = parse_date_time("RECURRENCE-ID", cl)?;
+    Ok(match value.kind {
+        StartKind::Date => RecurrenceId::Date(value.at),
+        _ if cl.params.iter().any(|(k, _)| k == "TZID") => RecurrenceId::Civil(value.civil()),
+        StartKind::Floating => RecurrenceId::Civil(crate::timeutil::civil_utc(value.at)),
+        StartKind::Utc => RecurrenceId::Instant(value.at),
+    })
 }
 
 impl VeventTiming {
@@ -1167,21 +1351,7 @@ pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingErro
                     if cl.params.iter().any(|(k, _)| k == "RANGE") {
                         return Err(Unsupported("RECURRENCE-ID with RANGE".into()));
                     }
-                    let v = parse_date_time("RECURRENCE-ID", &cl).map_err(Malformed)?;
-                    recurrence_id = Some(match v.kind {
-                        crate::recurrence::StartKind::Date => RecurrenceId::Date(v.at),
-                        _ if cl.params.iter().any(|(k, _)| k == "TZID") => {
-                            let digits = cl.value.trim();
-                            RecurrenceId::Civil(
-                                jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", digits)
-                                    .map_err(|_| Malformed("RECURRENCE-ID".into()))?,
-                            )
-                        }
-                        crate::recurrence::StartKind::Floating => {
-                            RecurrenceId::Civil(crate::timeutil::civil_utc(v.at))
-                        }
-                        crate::recurrence::StartKind::Utc => RecurrenceId::Instant(v.at),
-                    });
+                    recurrence_id = Some(parse_recurrence_id(&cl).map_err(Malformed)?);
                 }
                 _ => {}
             }
@@ -1792,13 +1962,19 @@ mod tests {
                     BEGIN:VEVENT\r\nUID:b\r\nSUMMARY:Y\r\nDTSTART:20260115T100000Z\r\nDTEND:20260115T110000Z\r\nEND:VEVENT\r\n\
                     END:VCALENDAR\r\n";
         let err = parse_vevent(body).unwrap_err();
-        assert!(err.contains("multiple VEVENT"), "wrong error: {err}");
+        assert!(
+            err.contains("more than one master VEVENT"),
+            "wrong error: {err}"
+        );
     }
 
     #[test]
     fn parse_vevent_rejects_empty_body() {
         let err = parse_vevent("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n").unwrap_err();
-        assert!(err.contains("must contain a VEVENT"), "wrong error: {err}");
+        assert!(
+            err.contains("must contain a master VEVENT"),
+            "wrong error: {err}"
+        );
     }
 
     #[test]

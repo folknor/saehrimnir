@@ -270,7 +270,7 @@ the `ETag` header set.
 
 ## iCalendar projection
 
-The structured projection emits one VCALENDAR with one VEVENT:
+The structured projection emits one VCALENDAR with a master VEVENT:
 
 - `UID` - the fixture's `event.id`.
 - `SUMMARY` - `event.subject`.
@@ -471,12 +471,20 @@ comparison use the same serialization, so an edit moves the resource's
 ETag and its collection's CTag. A deleted instance is an EXDATE on the
 master and never a detached VEVENT.
 
-PUT does not ingest detached VEVENTs yet: a body with more than one
-VEVENT is 400 as before, and a body whose only VEVENT carries
-`RECURRENCE-ID` is 400 (it names no master; storing it as one would
-overwrite the series). A single-VEVENT PUT replaces the whole
-resource, so it drops every edited instance, as replacing a resource
-without its detached components does.
+PUT accepts one master and any detached VEVENTs with its UID. Each
+`RECURRENCE-ID` must name a generated, non-excluded slot. A DATE names an
+all-day slot, a UTC value names an instant, and local values match the
+series' civil keys, including aliases at a DST gap. Two detached
+components claiming one slot, a resource with no master, and
+`RECURRENCE-ID;RANGE=THISANDFUTURE` return 400. Use an EXDATE on the
+master for a cancelled instance.
+
+A detached component is compared with the original slot and the
+prior effective instance. Values carried over from the prior resource
+keep their existing inheritance or explicit assignment. Omitting a
+description or location clears a value that would otherwise
+inherit. A PUT replaces the whole resource, so omitting a detached
+component removes its edit.
 
 ## Authentication
 

@@ -1361,7 +1361,10 @@ async fn zoned_series_until_overrides_and_duration_round_trip() {
                     "frequency": "weekly",
                     "until": "2026-04-25T08:00:00"
                 }],
-                "recurrenceOverrides": { "2026-04-04T12:00:00": { "excluded": true } }
+                "recurrenceOverrides": {
+                    "2026-03-28T12:00:00": { "title": "Series" },
+                    "2026-04-04T12:00:00": { "excluded": true }
+                }
             }}
         }),
     )
@@ -1381,7 +1384,10 @@ async fn zoned_series_until_overrides_and_duration_round_trip() {
     assert_eq!(event["recurrenceRules"][0]["until"], "2026-04-25T08:00:00");
     assert_eq!(
         event["recurrenceOverrides"],
-        json!({ "2026-04-04T12:00:00": { "excluded": true } })
+        json!({
+            "2026-03-28T12:00:00": { "title": "Series" },
+            "2026-04-04T12:00:00": { "excluded": true }
+        })
     );
     // Graph: the 12:00 start on 2026-04-25 is past the 08:00 cutoff, so
     // the last day the series reaches is the day before.
@@ -1419,7 +1425,7 @@ async fn zoned_series_until_overrides_and_duration_round_trip() {
         event["recurrenceOverrides"],
         json!({ "2026-04-04T12:00:00": { "excluded": true } })
     );
-    // Overrides other than exclusions are refused, not dropped.
+    // A whole-map replacement writes an edited instance and clears the old exclusion.
     let resp = jmap_call(
         &jmap,
         "CalendarEvent/set",
@@ -1428,10 +1434,37 @@ async fn zoned_series_until_overrides_and_duration_round_trip() {
         } } }),
     )
     .await;
+    assert!(resp[1]["updated"].get(&id).is_some(), "{resp}");
+    assert_eq!(
+        get().await["recurrenceOverrides"],
+        json!({ "2026-04-11T12:00:00": { "title": "moved" } })
+    );
+    let resp = jmap_call(
+        &jmap,
+        "CalendarEvent/set",
+        json!({ "accountId": "account-1", "update": { id.clone(): {
+            "recurrenceOverrides/2026-04-11T12:00:00": null,
+            "recurrenceOverrides/2026-04-18T12:00:00": { "start": "2026-04-19T09:00:00", "description": null, "duration": "P1D" }
+        } } }),
+    ).await;
+    assert!(resp[1]["updated"].get(&id).is_some(), "{resp}");
+    let expected = json!({ "2026-04-18T12:00:00": {
+        "start": "2026-04-19T09:00:00", "description": null, "duration": "P1D"
+    } });
+    assert_eq!(get().await["recurrenceOverrides"], expected);
+    let resp = jmap_call(
+        &jmap,
+        "CalendarEvent/set",
+        json!({ "accountId": "account-1", "update": { id.clone(): {
+            "recurrenceOverrides/2026-04-19T09:00:00": { "title": "wrong slot" }
+        } } }),
+    )
+    .await;
     assert_eq!(
         resp[1]["notUpdated"][&id]["type"], "invalidProperties",
         "{resp}"
     );
+    assert_eq!(get().await["recurrenceOverrides"], expected);
 }
 
 /// Graph `relativeYearly` (the nth weekday of a month) is stored and

@@ -3001,3 +3001,55 @@ async fn quoted_parameter_colons_do_not_split_the_content_line() {
     .await;
     assert!(response.contains("ev-raw.ics"), "{response}");
 }
+
+#[tokio::test]
+async fn detached_put_keeps_inherited_fields_and_replaces_the_resource() {
+    let app = recurrence_router();
+    let uri = "/calendars/account-1/cal-work/ev-detached.ics";
+    let master = concat!(
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:ev-detached\r\n",
+        "SUMMARY:Inherited\r\nDESCRIPTION:Master text\r\nLOCATION:Office\r\n",
+        "DTSTART;TZID=Europe/Oslo:20260322T023000\r\n",
+        "DTEND;TZID=Europe/Oslo:20260322T043000\r\n",
+        "RRULE:FREQ=WEEKLY;COUNT=3\r\nEND:VEVENT\r\n",
+    );
+    let detached = concat!(
+        "BEGIN:VEVENT\r\nUID:ev-detached\r\n",
+        "RECURRENCE-ID;TZID=Europe/Oslo:20260329T023000\r\n",
+        "SUMMARY:Inherited\r\n",
+        "DTSTART;TZID=Europe/Oslo:20260329T060000\r\n",
+        "DTEND;TZID=Europe/Oslo:20260329T080000\r\nEND:VEVENT\r\n",
+    );
+    let body = format!("{master}{detached}END:VCALENDAR\r\n");
+    let (status, error) = send_with(app.clone(), "PUT", uri, None, &body).await;
+    assert_eq!(status, StatusCode::CREATED, "{error}");
+
+    let (_, rendered) = send_with(app.clone(), "GET", uri, None, "").await;
+    let patch = rendered.replacen("SUMMARY:Inherited", "SUMMARY:New title", 1);
+    let (status, error) = send_with(app.clone(), "PUT", uri, None, &patch).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
+    let (_, rendered) = send_with(app.clone(), "GET", uri, None, "").await;
+    assert_eq!(rendered.matches("SUMMARY:New title").count(), 2);
+    assert_eq!(rendered.matches("DESCRIPTION:Master text").count(), 1);
+    assert_eq!(rendered.matches("LOCATION:Office").count(), 1);
+    assert!(rendered.contains("DTSTART;TZID=Europe/Oslo:20260329T060000"));
+
+    let duplicate = detached.replace(
+        "RECURRENCE-ID;TZID=Europe/Oslo:20260329T023000",
+        "RECURRENCE-ID:20260329T013000Z",
+    );
+    for invalid in [
+        format!("BEGIN:VCALENDAR\r\n{detached}END:VCALENDAR\r\n"),
+        format!("{master}{detached}{duplicate}END:VCALENDAR\r\n"),
+        body.replace("RECURRENCE-ID;", "RECURRENCE-ID;RANGE=THISANDFUTURE;"),
+    ] {
+        let (status, error) = send_with(app.clone(), "PUT", uri, None, &invalid).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    }
+
+    let master_only = format!("{master}END:VCALENDAR\r\n");
+    let (status, error) = send_with(app.clone(), "PUT", uri, None, &master_only).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
+    let (_, rendered) = send_with(app, "GET", uri, None, "").await;
+    assert!(!rendered.contains("RECURRENCE-ID"));
+}

@@ -33,8 +33,7 @@ use crate::jmap::{invalid_property, set_error, set_error_with_properties};
 use crate::jmap_scope::{CreatedIds, SetScope};
 use jscalendar::{
     Nominal, apply_participant_path_patch, parse_jscalendar_recurrence_rules,
-    parse_jscalendar_times, parse_participants, parse_recurrence_overrides, parse_written_zone,
-    serialize_event,
+    parse_jscalendar_times, parse_participants, parse_written_zone, serialize_event,
 };
 
 // ── Calendar/get ────────────────────────────────────────────────────
@@ -704,11 +703,7 @@ fn build_event_from_create(
         Some(v) => parse_jscalendar_recurrence_rules(v, is_all_day)?,
         None => None,
     };
-    let recurrence_exdates = match obj.get("recurrenceOverrides") {
-        Some(v) => parse_recurrence_overrides(v, is_all_day, tz.as_ref())?,
-        None => Vec::new(),
-    };
-    let event = Event {
+    let mut event = Event {
         id: server_id.clone(),
         account_id,
         calendar_id,
@@ -722,9 +717,7 @@ fn build_event_from_create(
         attendees,
         is_all_day,
         recurrence_rule,
-        // `recurrenceOverrides` entries of exactly `{excluded: true}`;
-        // any other override is refused (`parse_recurrence_overrides`).
-        recurrence_exdates,
+        recurrence_exdates: Vec::new(),
         // The written zone anchors the event (`Event::time_zone`).
         // Reminders and a raw CalDAV body are not authored here; the
         // static `[[event]]` fixture shape stages those for reads.
@@ -736,6 +729,11 @@ fn build_event_from_create(
         raw_ical: None,
         overrides: Default::default(),
     };
+    if let Some(value) = obj.get("recurrenceOverrides") {
+        jscalendar::replace_overrides(&mut event, value)?;
+    }
+    let before = event.clone();
+    settle_overrides(&mut event, &before)?;
     check_series(&event)?;
     Ok((server_id, event))
 }
@@ -774,7 +772,7 @@ fn apply_event_patch(
     let prior_keys: Vec<jiff::civil::DateTime> = event
         .recurrence_exdates
         .iter()
-        .map(|ex| event.local(*ex))
+        .map(|ex| jscalendar::slot_key(event, *ex))
         .collect();
     // What a flag-only flip to all-day lands on: the local dates the
     // timed event covers, the same labels a Graph flip produces.
@@ -816,12 +814,7 @@ fn apply_event_patch(
                 // override key are local date-times read against the
                 // series as the patch leaves it.
             }
-            key if key.starts_with("recurrenceOverrides/") => {
-                return Err(invalid_property(
-                    "recurrenceOverrides",
-                    "patch recurrenceOverrides as a whole",
-                ));
-            }
+            key if key.starts_with("recurrenceOverrides/") => {}
             _ => {
                 // Quietly ignore properties v0 doesn't model. Real
                 // JMAP servers tolerate extension keys; rejecting
@@ -884,41 +877,62 @@ fn apply_event_patch(
             event.recurrence_rule = parse_jscalendar_recurrence_rules(v, event.is_all_day)?;
         }
     }
-    let tz = event.zone();
-    if let Some(v) = obj.get("recurrenceOverrides") {
-        event.recurrence_exdates = parse_recurrence_overrides(v, event.is_all_day, tz.as_ref())?;
-        // A whole-map replacement: the edited occurrences it does not
-        // restate are gone (it can restate only exclusions so far).
-        event.overrides.clear();
-    } else if (prior_zone != event.time_zone || prior_all_day != event.is_all_day)
-        && !event.recurrence_exdates.is_empty()
-    {
-        let start_clock = event.local(event.start).time();
-        let mut moved = Vec::with_capacity(prior_keys.len());
-        for key in &prior_keys {
-            let at = if event.is_all_day {
-                crate::timeutil::utc_midnight(key.date())
-            } else {
-                let local = if prior_all_day {
-                    key.date().to_datetime(start_clock)
-                } else {
-                    *key
-                };
-                match &tz {
-                    Some(tz) => crate::timeutil::local_to_instant(local, tz),
-                    None => crate::timeutil::utc(local),
-                }
-            };
-            moved.push(at.ok_or_else(|| {
-                invalid_property("recurrenceOverrides", "an exclusion moved out of range")
-            })?);
+    crate::recurrence::check_series(
+        event.recurrence_rule.as_deref(),
+        event.start,
+        event.is_all_day,
+        &[],
+    )
+    .map_err(|m| invalid_property("start", &m))?;
+    if let Some(value) = obj.get("recurrenceOverrides") {
+        jscalendar::replace_overrides(event, value)?;
+    } else {
+        if prior_zone != event.time_zone || prior_all_day != event.is_all_day {
+            let clock = event.anchor_civil().time();
+            event.recurrence_exdates = prior_keys
+                .into_iter()
+                .filter_map(|key| {
+                    let local = if event.is_all_day {
+                        key.date().at(0, 0, 0, 0)
+                    } else if prior_all_day {
+                        key.date().to_datetime(clock)
+                    } else {
+                        key
+                    };
+                    jscalendar::override_slot(event, local).map(|slot| slot.slot)
+                })
+                .collect();
+            event.recurrence_exdates.sort_unstable();
+            event.recurrence_exdates.dedup();
         }
-        moved.sort();
-        event.recurrence_exdates = moved;
+        let mut edits = Vec::new();
+        for entry in &entries {
+            if entry
+                .path
+                .first()
+                .is_some_and(|part| part == "recurrenceOverrides")
+            {
+                let [_, key] = entry.path.as_slice() else {
+                    return Err(crate::jmap::invalid_patch(
+                        "expected recurrenceOverrides/<key>",
+                    ));
+                };
+                edits.push((key, (!entry.value.is_null()).then_some(entry.value)));
+            }
+        }
+        jscalendar::write_overrides(event, edits)?;
     }
     check_series(event)?;
-    event.settle_overrides(&before).map_err(|m| {
-        set_error_with_properties("invalidProperties", &m, &["start", "recurrenceRules"])
+    settle_overrides(event, &before)
+}
+
+fn settle_overrides(event: &mut Event, before: &Event) -> Result<(), Value> {
+    event.settle_overrides(before).map_err(|m| {
+        set_error_with_properties(
+            "invalidProperties",
+            &m,
+            &["start", "recurrenceRules", "recurrenceOverrides"],
+        )
     })
 }
 

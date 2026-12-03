@@ -233,7 +233,7 @@ there.
   TOML otherwise.
 - `src/lua.rs` - dellingr-backed Lua scenario loader and reactive-
   callback dispatcher. Exposes the `fixture` / `account` / `mailbox`
-  / `email` builder `RustFunc`s plus `bulk_emails`, `bulk_threads`,
+  / `email` / `calendar` / `event` builder `RustFunc`s plus `bulk_emails`, `bulk_threads`,
   and `bulk_mailboxes` for synthetic-data scale testing, and the
   control helpers `wait`,
   `mock_done`, `mock_fail`. `on(protocol, command, fn)` is also a
@@ -1732,9 +1732,8 @@ write symmetric):
   `RecurrenceRule` objects (every RFC 5545 part the model holds;
   an unmodelled property is refused). `CalendarEvent/set` create
   + update accept the structured form; `recurrenceRules: null`
-  on update clears. Exclusions ride `recurrenceOverrides`
-  (`{"excluded": true}` written; edited instances read back as
-  patches).
+  on update clears. `recurrenceOverrides` carries exclusions
+  (`{"excluded": true}`) and patches for edited instances.
 `src/recurrence.rs` houses the shared `ParsedRule` plus
 `format_rrule` (the write-side inverse) and the occurrence
 expander every range read uses (Google `singleEvents=true`
@@ -1752,9 +1751,11 @@ projects it `type: exception`, Google with `originalStartTime` the
 slot, CalDAV as a detached `RECURRENCE-ID` VEVENT, JMAP as a
 `recurrenceOverrides` patch. `Event::settle_overrides` runs on every
 event write and drops the edits and exclusions of slots a reshaped
-series no longer generates. CalDAV PUT and JMAP `/set` do not write
-edits yet (TODO.md). Graph projects a stored rule only when a pattern
-says the same series.
+series no longer generates. CalDAV PUT accepts a master with its
+detached components. JMAP `CalendarEvent/set` accepts whole-map and
+individual override entry writes. TOML and Lua can author edits at
+fixture load and in change-script event creates and updates. Graph
+projects a stored rule only when a pattern says the same series.
 
 CalDAV: complete for v0's calendar-sync path. Discovery
 (`PROPFIND /` -> principal -> calendar-home-set -> calendar

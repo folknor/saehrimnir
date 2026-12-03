@@ -19,7 +19,7 @@ use crate::recurrence::parse_iso8601_duration;
 /// in ratatoskr reads back: `id`, `uid`, `calendarIds`, `title`,
 /// `description`, `start`, `duration`, `showWithoutTime`, `timeZone`,
 /// `status`, `locations`, `participants`, `recurrenceRules`,
-/// `recurrenceOverrides` (exclusions only), `alerts`. `virtualLocations`
+/// `recurrenceOverrides`, `alerts`. `virtualLocations`
 /// is omitted; bifrost tolerates absence on every field.
 pub(super) fn serialize_event(e: &Event) -> Value {
     let mut out = Map::new();
@@ -262,11 +262,6 @@ pub(super) fn jscalendar_recurrence_rule(
 /// or `frequency` is outside the daily / weekly / monthly / yearly
 /// set v0 models.
 ///
-/// JSCalendar `recurrenceOverrides` are out of scope on the write
-/// path (Stage 1 of recurrence read-side already documents the
-/// omission); EXDATEs the fixture wants to author go through the
-/// static `[[event]]` shape.
-///
 /// A present `until` that is not a whole-second LocalDateTime is a
 /// per-item `invalidProperties` rather than a rule silently stored
 /// without its end (which turned a bounded series into an endless
@@ -311,51 +306,217 @@ pub(super) fn parse_jscalendar_recurrence_rules(
     rrule_from_jscalendar(v, until, all_day)
 }
 
-/// The excluded occurrences a `recurrenceOverrides` value names, for a
-/// series that is `all_day` or timed in `tz` (`None`: UTC). Each key is
-/// the occurrence's LocalDateTime start; each value must be exactly
-/// `{"excluded": true}`, the one override the fixture stores (as an
-/// EXDATE). Any other override - an added occurrence (`{}`, an RDATE) or
-/// a patched instance - has no slot and is `invalidProperties`. `null`
-/// is no exclusions.
-pub(super) fn parse_recurrence_overrides(
-    v: &Value,
-    all_day: bool,
-    tz: Option<&jiff::tz::TimeZone>,
-) -> Result<Vec<Timestamp>, Value> {
-    let bad = |m: &str| invalid_property("recurrenceOverrides", m);
-    let map = match v {
-        Value::Null => return Ok(Vec::new()),
-        Value::Object(m) => m,
-        _ => return Err(bad("recurrenceOverrides must be an object or null")),
+pub(super) fn slot_key(event: &Event, at: Timestamp) -> civil::DateTime {
+    use crate::recurrence::{Series, Stamp};
+    let stamp = if event.is_all_day {
+        Stamp::Date(crate::timeutil::civil_utc(at).date())
+    } else {
+        Stamp::Utc(at)
     };
-    let mut out = Vec::with_capacity(map.len());
-    for (key, value) in map {
-        let excluded_only = value
-            .as_object()
-            .is_some_and(|o| o.len() == 1 && o.get("excluded") == Some(&Value::Bool(true)));
-        if !excluded_only {
-            return Err(bad(
-                "only exclusions ({\"excluded\": true}) are stored; other overrides are not",
-            ));
-        }
-        let local = crate::timeutil::parse_local_date_time(key)
+    Series::of(event)
+        .slot_at(&stamp)
+        .and_then(|slot| slot.civil.first().copied())
+        .unwrap_or_else(|| event.local(at))
+}
+
+pub(super) fn override_slot(
+    event: &Event,
+    key: civil::DateTime,
+) -> Option<crate::recurrence::Occurrence> {
+    let series = crate::recurrence::Series::of(event);
+    series.recurs().then(|| series.slot_at_civil(key)).flatten()
+}
+
+pub(super) fn write_overrides<'a>(
+    event: &mut Event,
+    edits: impl IntoIterator<Item = (impl AsRef<str>, Option<&'a Value>)>,
+) -> Result<(), Value> {
+    let bad = |message: &str| invalid_property("recurrenceOverrides", message);
+    let mut seen = std::collections::BTreeSet::new();
+    for (key, patch) in edits {
+        let local = crate::timeutil::parse_local_date_time(key.as_ref())
             .map_err(|_| bad("an override key must be a LocalDateTime"))?;
-        let at = if all_day {
-            if local.time() != civil::Time::midnight() {
-                return Err(bad("an all-day override key must be at midnight"));
-            }
-            crate::timeutil::utc_midnight(local.date())
+        let slot = override_slot(event, local)
+            .ok_or_else(|| bad("override key does not name a generated slot"))?;
+        let stamp = slot.stamp(event.is_all_day);
+        if !seen.insert(stamp) {
+            return Err(bad("two override keys name the same slot"));
+        }
+        event.recurrence_exdates.retain(|&at| at != slot.slot);
+        event.overrides.remove(&stamp);
+        let Some(patch) = patch else { continue };
+        if patch == &json!({"excluded": true}) {
+            event.recurrence_exdates.push(slot.slot);
         } else {
-            match tz {
-                Some(tz) => crate::timeutil::local_to_instant(local, tz),
-                None => crate::timeutil::utc(local),
+            let edit = parse_occurrence_patch(event, &slot, patch)?;
+            if edit.is_empty() {
+                return Err(bad("an occurrence patch must assign a field"));
+            }
+            event.overrides.insert(stamp, edit);
+        }
+    }
+    event.recurrence_exdates.sort_unstable();
+    Ok(())
+}
+
+pub(super) fn replace_overrides(event: &mut Event, value: &Value) -> Result<(), Value> {
+    event.recurrence_exdates.clear();
+    event.overrides.clear();
+    match value {
+        Value::Null => Ok(()),
+        Value::Object(map) => {
+            write_overrides(event, map.iter().map(|(key, value)| (key, Some(value))))
+        }
+        _ => Err(invalid_property(
+            "recurrenceOverrides",
+            "must be an object or null",
+        )),
+    }
+}
+
+fn parse_occurrence_patch(
+    event: &Event,
+    slot: &crate::recurrence::Occurrence,
+    patch: &Value,
+) -> Result<crate::recurrence::EventOverride, Value> {
+    use crate::recurrence::{EventOverride, OverrideEnd};
+    let bad = |message: &str| invalid_property("recurrenceOverrides", message);
+    let entries = crate::jmap::parse_patch(patch)?;
+    let mut edit = EventOverride::default();
+    let mut participant_paths = Vec::new();
+    for entry in entries {
+        let value = entry.value;
+        let text = || value.as_str().ok_or_else(|| bad("expected a string"));
+        let optional_text = || {
+            if value.is_null() {
+                Ok(None)
+            } else {
+                text().map(|s| Some(s.to_owned()))
             }
         };
-        out.push(at.ok_or_else(|| bad("override key out of range"))?);
+        match entry.path.as_slice() {
+            [name] => match name.as_str() {
+                "start" => {
+                    let times = parse_jscalendar_times(
+                        text()?,
+                        "P0D",
+                        event.is_all_day,
+                        event.zone().as_ref(),
+                    )
+                    .ok_or_else(|| bad("invalid occurrence start"))?;
+                    edit.start = Some(times.start);
+                    edit.written_start = times.written;
+                }
+                "duration" => {
+                    let duration = Nominal::parse(text()?)
+                        .filter(|d| !event.is_all_day || d.is_whole_days())
+                        .ok_or_else(|| bad("invalid occurrence duration"))?;
+                    edit.end = Some(OverrideEnd::Duration(duration));
+                }
+                "title" => edit.subject = Some(text()?.to_owned()),
+                "description" => edit.body_text = Some(optional_text()?),
+                "locations" => {
+                    edit.location = Some(if value.is_null() {
+                        None
+                    } else {
+                        let map = value
+                            .as_object()
+                            .filter(|m| m.len() == 1)
+                            .ok_or_else(|| bad("expected one location or null"))?;
+                        Some(
+                            map.values()
+                                .next()
+                                .and_then(|v| v.get("name"))
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| bad("expected a location name"))?
+                                .to_owned(),
+                        )
+                    });
+                }
+                "participants" => {
+                    if !value.is_null() && !value.is_object() {
+                        return Err(bad("participants must be an object or null"));
+                    }
+                    let (organizer, attendees) = parse_participants(Some(value));
+                    if organizer
+                        .as_ref()
+                        .is_some_and(|org| Some(org) != event.organizer.as_ref())
+                        || value.as_object().is_some_and(|m| {
+                            m.len() != attendees.len() + usize::from(organizer.is_some())
+                        })
+                    {
+                        return Err(bad("invalid participants or changed organizer"));
+                    }
+                    edit.attendees = Some(attendees);
+                }
+                "alerts" => edit.reminders = Some(parse_override_alerts(value)?),
+                _ => return Err(bad("unsupported occurrence patch property")),
+            },
+            [name, ..] if name == "participants" => participant_paths.push(entry),
+            _ => return Err(bad("unsupported occurrence patch path")),
+        }
     }
-    out.sort();
-    Ok(out)
+    let mut instance = event.materialize(slot);
+    instance.attendees.clone_from(&event.attendees);
+    for entry in participant_paths {
+        apply_participant_path_patch(&mut instance, &entry.path[1..], entry.value)?;
+        let id = &entry.path[1];
+        let ids = attendee_ids(&instance.attendees);
+        if let Some(index) = ids.iter().position(|candidate| candidate == id) {
+            let attendee = &instance.attendees[index];
+            edit.statuses
+                .insert(attendee.email().to_ascii_lowercase(), attendee.status);
+        }
+    }
+    Ok(edit)
+}
+
+fn parse_override_alerts(value: &Value) -> Result<Vec<crate::fixture::Reminder>, Value> {
+    let bad = || invalid_property("recurrenceOverrides", "invalid occurrence alert");
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let map = value.as_object().ok_or_else(bad)?;
+    map.values()
+        .map(|alert| {
+            let trigger = alert.get("trigger").ok_or_else(bad)?;
+            let string = |key| trigger.get(key).and_then(Value::as_str).ok_or_else(bad);
+            let (trigger, absolute, related_end) = match string("@type")? {
+                "OffsetTrigger" => {
+                    let offset = string("offset")?;
+                    Nominal::parse(offset.strip_prefix('-').unwrap_or(offset)).ok_or_else(bad)?;
+                    let related_end = match trigger.get("relativeTo").and_then(Value::as_str) {
+                        None | Some("start") => false,
+                        Some("end") => true,
+                        _ => return Err(bad()),
+                    };
+                    (offset.to_owned(), false, related_end)
+                }
+                "AbsoluteTrigger" => {
+                    let at = crate::timeutil::parse_utc_date(string("when")?).map_err(|_| bad())?;
+                    if at.subsec_nanosecond() != 0 {
+                        return Err(bad());
+                    }
+                    (at.strftime("%Y%m%dT%H%M%SZ").to_string(), true, false)
+                }
+                _ => return Err(bad()),
+            };
+            let action = match alert.get("action") {
+                None => None,
+                Some(value) => match value.as_str() {
+                    Some("display") => None,
+                    Some("email") => Some("EMAIL".to_owned()),
+                    _ => return Err(bad()),
+                },
+            };
+            Ok(crate::fixture::Reminder {
+                trigger,
+                absolute,
+                related_end,
+                action,
+            })
+        })
+        .collect()
 }
 
 /// The `recurrenceOverrides` projection of an event's exclusions and
@@ -385,7 +546,10 @@ pub(super) fn serialize_recurrence_overrides(e: &Event) -> Option<Value> {
                 .copied()
                 .unwrap_or_else(|| e.local(occ.slot))
         };
-        let eff = e.materialize(occ);
+        let mut eff = e.materialize(occ);
+        if let Some(crate::recurrence::OverrideEnd::Duration(duration)) = ov.end {
+            eff.duration = Some(duration);
+        }
         let full = serialize_event(&eff);
         let mut patch = Map::new();
         let mut take = |name: &str| {
@@ -433,13 +597,7 @@ pub(super) fn serialize_recurrence_overrides(e: &Event) -> Option<Value> {
         map.insert(key.to_string(), Value::Object(patch));
     }
     for ex in &e.recurrence_exdates {
-        let key = if e.is_all_day {
-            crate::timeutil::civil_utc(*ex)
-                .date()
-                .to_datetime(civil::Time::midnight())
-        } else {
-            e.local(*ex)
-        };
+        let key = slot_key(e, *ex);
         map.insert(key.to_string(), json!({ "excluded": true }));
     }
     Some(Value::Object(map))
@@ -1191,33 +1349,6 @@ mod tests {
         let start = utc_ymd_hms(2026, 10, 24, 22, 0, 0).unwrap();
         let end = utc_ymd_hms(2026, 10, 26, 0, 0, 0).unwrap();
         assert_eq!(format_times(start, end, false, Some(&oslo)).1, "PT26H");
-    }
-
-    #[test]
-    fn overrides_take_exclusions_only() {
-        let oslo = jiff::tz::TimeZone::get("Europe/Oslo").unwrap();
-        let v = json!({ "2026-06-04T12:00:00": { "excluded": true } });
-        assert_eq!(
-            parse_recurrence_overrides(&v, false, Some(&oslo)).unwrap(),
-            vec![utc_ymd_hms(2026, 6, 4, 10, 0, 0).unwrap()]
-        );
-        assert!(
-            parse_recurrence_overrides(&Value::Null, false, None)
-                .unwrap()
-                .is_empty()
-        );
-        for bad in [
-            json!({ "2026-06-04T12:00:00": {} }),
-            json!({ "2026-06-04T12:00:00": { "excluded": true, "title": "x" } }),
-            json!({ "2026-06-04T12:00:00": { "title": "moved" } }),
-            json!({ "2026-06-04": { "excluded": true } }),
-            json!([]),
-        ] {
-            assert!(
-                parse_recurrence_overrides(&bad, false, None).is_err(),
-                "{bad}"
-            );
-        }
     }
 
     #[test]

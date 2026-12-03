@@ -145,10 +145,27 @@ impl<'a> Series<'a> {
             return occ;
         };
         occ.overridden = true;
+        let (start, end) = self.override_interval(&occ, ov);
+        occ.start = start;
+        occ.end = end.unwrap_or(start);
+        occ
+    }
+
+    pub(crate) fn override_interval(
+        &self,
+        occ: &Occurrence,
+        ov: &super::EventOverride,
+    ) -> (Timestamp, Option<Timestamp>) {
         let start = ov.start.unwrap_or(occ.slot);
         let civil = ov
             .written_start
             .filter(|_| ov.start.is_some() && !self.all_day)
+            .or_else(|| {
+                ov.start
+                    .is_none()
+                    .then(|| occ.civil.first().copied())
+                    .flatten()
+            })
             .unwrap_or_else(|| self.civil(start));
         let end = match ov.end {
             Some(OverrideEnd::Instant(t)) => Some(t),
@@ -159,11 +176,7 @@ impl<'a> Series<'a> {
                 _ => start.checked_add(self.end.duration_since(self.start)).ok(),
             },
         };
-        // Not clamped: an inverted interval is refused by every write
-        // (`Event::settle_overrides`), never silently repaired.
-        occ.start = start;
-        occ.end = end.unwrap_or(start);
-        occ
+        (start, end)
     }
 
     /// Whether the series recurs at all (a rule the engine expands).
@@ -234,6 +247,24 @@ impl<'a> Series<'a> {
         Slots::new(self, from)
             .take_while(|o| o.slot <= key)
             .find(|o| o.slot == key)
+    }
+
+    /// Resolve a key in the series frame, including written gap aliases.
+    pub fn slot_at_civil(&self, civil: DateTime) -> Option<Occurrence> {
+        let stamp = if self.all_day {
+            if civil.time() != jiff::civil::Time::midnight() {
+                return None;
+            }
+            Stamp::Date(civil.date())
+        } else {
+            let at = match &self.zone {
+                Some(zone) => crate::timeutil::local_to_instant(civil, zone),
+                None => crate::timeutil::utc(civil),
+            }?;
+            Stamp::Utc(at)
+        };
+        self.slot_at(&stamp)
+            .filter(|occ| occ.civil.contains(&civil))
     }
 
     /// The live (non-excluded) slots immediately before and after the

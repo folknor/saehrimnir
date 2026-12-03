@@ -1476,8 +1476,7 @@ objects. The wire shape needs:
 - `recurrenceOverrides` - exclusions and edited instances. `/get`
   emits one `{ "<LocalDateTime>": { "excluded": true } }` per stored
   exclusion, keyed in the event's zone (midnight for all-day), which is
-  what bifrost reads, and one PatchObject per instance edited through
-  Graph or Google (the per-slot override every calendar listener
+  what bifrost reads, and one PatchObject per edited instance (the per-slot override every calendar listener
   shares, `src/recurrence/overrides.rs`), keyed by the slot's generated
   wall clock and naming only what the edit set, each with its
   effective value: `start`, `duration` (only when the edit pinned the
@@ -1485,11 +1484,13 @@ objects. The wire shape needs:
   `participants` for a replaced list, or
   `participants/<id>/participationStatus` for one answer. Every
   property the patch does not name follows the master, as the store
-  does. `/set` stores entries that are exactly `{"excluded": true}`;
-  any other override (an added occurrence `{}`, a patched instance) is
-  `invalidProperties`, as is a `recurrenceOverrides/<key>` path patch;
-  `null` clears. A supplied `recurrenceOverrides` replaces the whole
-  map, so it drops every edited instance it cannot restate. A
+  does. `/set` accepts exclusions and nonempty PatchObjects with those
+  same properties. The key must resolve to a generated slot. A supplied
+  `recurrenceOverrides` object replaces the whole map, and `null`
+  clears it. On update, a `recurrenceOverrides/<key>` path replaces one
+  entry and a null path value removes that entry. Within the entry,
+  null descriptions, locations, participants and alerts explicitly
+  clear the occurrence's corresponding value. A
   `recurrenceRules` patch keeps the exclusions (a rule cleared to
   `null` takes them with it), and a patch that moves the zone or
   flips all-day re-reads each exclusion by the local key the client

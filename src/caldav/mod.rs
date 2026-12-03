@@ -1100,7 +1100,7 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
     // taking the write guard. The fixture image stays read-locked
     // for the duration of the parse + validate; we drop it before
     // re-acquiring as a write.
-    let (user, calendar_id, event_id, parsed) = {
+    let (user, calendar_id, event_id, parsed, detached) = {
         let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
         let (user, cal, event_id) = match parse_path(&fixture, path) {
             ResourcePath::Event {
@@ -1125,7 +1125,7 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
                 )))
                 .expect("static PUT refusal builds");
         }
-        let parsed = match ical::parse_vevent(body_str) {
+        let (parsed, detached) = match ical::parse_resource(body_str) {
             Ok(p) => p,
             Err(msg) => return bad_request(&format!("PUT body: {msg}")),
         };
@@ -1150,7 +1150,7 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
                 "PUT body UID {body_uid:?} does not match URL event id {event_id:?}"
             ));
         }
-        (user, cal, event_id, parsed)
+        (user, cal, event_id, parsed, detached)
     };
 
     // Now acquire write. Re-validate the calendar (it might have
@@ -1207,7 +1207,7 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
     // URL. The calendar exists in this principal's space (we already
     // checked `calendars_for(&user)` above), so `user` is the
     // authoritative source.
-    let new_event = crate::fixture::Event {
+    let mut new_event = crate::fixture::Event {
         id: id.clone(),
         account_id: user.clone(),
         calendar_id: calendar_id.clone(),
@@ -1222,10 +1222,6 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
         is_all_day: parsed.is_all_day,
         recurrence_rule: parsed.recurrence_rule,
         recurrence_exdates: parsed.recurrence_exdates,
-        // The DTSTART zone and the VALARM subset are stored
-        // (`ical::parse_vevent`). A raw multi-VEVENT body is refused by
-        // the parser; the PUT replaces any authored `raw_ical`, which
-        // would otherwise go on serving the bytes this write replaced.
         time_zone: parsed.time_zone,
         // A DURATION stays a duration and a gap DTSTART keeps its
         // written clock, so occurrences follow what was written.
@@ -1235,6 +1231,13 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
         raw_ical: None,
         overrides: Default::default(),
     };
+    if let Err(msg) = ical::apply_detached(
+        &mut new_event,
+        existing_idx.map(|idx| &fixture.events[idx]),
+        detached,
+    ) {
+        return bad_request(&format!("PUT body: {msg}"));
+    }
     // RFC 4791 5.3.4: a strong ETag in the PUT response promises that a
     // GET serves the octets just written. The mock stores the parsed
     // record and serves its own projection, so the tag is returned only

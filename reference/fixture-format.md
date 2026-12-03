@@ -596,6 +596,34 @@ included) and passes the same checks; an `event_update` is judged on
 the record it leaves behind, a `start` there moving the end along with
 a written duration and an `end` replacing it.
 
+Use `occurrence_edits` to author a list of edits on a recurring event.
+Each `slot` is an RFC 3339 timestamp naming the generated start instant
+(or UTC midnight of the original date for an all-day slot). Duplicate,
+excluded and nonexistent slots are refused.
+
+```toml
+[[event.occurrence_edits]]
+slot = "2026-06-09T09:00:00Z"
+subject = "Off-site"
+clear_location = true
+```
+
+An edit can assign `start`, `end` or `duration` for the end, `subject`,
+`body_text`, `location`, `attendees` and `reminders`. Written times use
+the event's authored time convention. Unassigned fields inherit from
+the series, including the end rule for a moved start. Use
+`clear_body_text = true` or `clear_location = true` to keep a field
+empty even when the master has a value. Empty attendee and reminder
+arrays explicitly replace those lists.
+
+Lua's `calendar({...})` and `event({...})` builders accept the same
+fields. For example, an event can declare
+`occurrence_edits = { { slot = "2026-06-09T09:00:00Z", clear_location = true } }`.
+In TOML and Lua, `event_create` accepts the same list and
+`event_update` can replace it after applying the series patch. Omit
+the list to keep surviving edits, or supply an empty list to clear
+all edits. Exclusions are separate.
+
 Calendars and events project over the Microsoft Graph
 `/v1.0/me/calendars/...` surface AND the CalDAV listener (same
 canonical `Calendar` / `Event` types feed both backends). Graph

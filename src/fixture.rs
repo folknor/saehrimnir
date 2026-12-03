@@ -3725,6 +3725,7 @@ pub enum ChangeOp {
     EventUpdate {
         id: String,
         patch: serde_json::Value,
+        occurrence_edits: Option<Vec<RawOccurrenceEdit>>,
     },
     EventDestroy {
         id: String,
@@ -4349,7 +4350,10 @@ impl Event {
         e.start = occ.start;
         e.end = occ.end;
         e.duration = None;
-        e.written_start = None;
+        e.written_start =
+            occ.civil.first().copied().filter(|civil| {
+                occ.start == occ.slot && !e.is_all_day && *civil != e.local(e.start)
+            });
         let Some(ov) = self.overrides.get(&occ.stamp(self.is_all_day)) else {
             return e;
         };
@@ -4444,9 +4448,13 @@ impl Event {
             }
         }
         let series = crate::recurrence::Series::of(self);
-        for occ in series.live_overrides() {
-            if occ.end < occ.start {
-                return Err("an edited occurrence would end before it starts".into());
+        for (stamp, edit) in &self.overrides {
+            if let Some(slot) = series.slot_at(stamp) {
+                let (start, end) = series.override_interval(&slot, edit);
+                let end = end.ok_or("an edited occurrence ends out of range")?;
+                if end < start {
+                    return Err("an edited occurrence would end before it starts".into());
+                }
             }
         }
         Ok(())
@@ -5871,6 +5879,8 @@ pub(crate) struct RawEventUpdate {
     pub(crate) location: Option<String>,
     #[serde(default)]
     pub(crate) body_text: Option<String>,
+    #[serde(default)]
+    pub(crate) occurrence_edits: Option<Vec<RawOccurrenceEdit>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -6314,7 +6324,7 @@ pub(crate) struct RawCalendar {
 
 /// Authoring form for [`Reminder`]. `trigger` is required; the rest
 /// default (relative offset, related-to-start, `DISPLAY` action).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Clone, PartialEq, Eq)]
 pub(crate) struct RawReminder {
     pub(crate) trigger: String,
     #[serde(default)]
@@ -6334,6 +6344,25 @@ impl From<RawReminder> for Reminder {
             action: raw.action,
         }
     }
+}
+
+/// Authored sparse edit of one generated occurrence.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawOccurrenceEdit {
+    pub(crate) slot: String,
+    pub(crate) start: Option<String>,
+    pub(crate) end: Option<String>,
+    pub(crate) duration: Option<String>,
+    pub(crate) subject: Option<String>,
+    pub(crate) location: Option<String>,
+    pub(crate) body_text: Option<String>,
+    #[serde(default)]
+    pub(crate) clear_location: bool,
+    #[serde(default)]
+    pub(crate) clear_body_text: bool,
+    pub(crate) attendees: Option<Vec<RawEventAttendee>>,
+    pub(crate) reminders: Option<Vec<RawReminder>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -6368,6 +6397,8 @@ pub(crate) struct RawEvent {
     /// timestamp; parsed via `parse_ts` at normalize time.
     #[serde(default)]
     pub(crate) recurrence_exdates: Vec<String>,
+    #[serde(default)]
+    pub(crate) occurrence_edits: Vec<RawOccurrenceEdit>,
     /// Optional named timezone for timed values. See
     /// [`Event::time_zone`].
     #[serde(default)]
@@ -6661,7 +6692,7 @@ impl From<RawAddress> for Address {
 /// ```
 /// Lua: `attendees = { "carol@example.com", { name = "Bob", email =
 /// "bob@example.com", status = "accepted" } }`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(untagged)]
 pub(crate) enum RawEventAttendee {
     Bare(String),
@@ -7877,7 +7908,96 @@ fn authored_event(raw: RawEvent, account_id: String) -> Result<Event, String> {
         (None, None) => return Err("missing end (or duration)".into()),
     }
     event.check_stored()?;
+    replace_authored_occurrence_edits(&mut event, &raw.occurrence_edits)?;
     Ok(event)
+}
+
+/// A supplied list replaces the authored edits. Existing exclusions
+/// remain unless the series itself changes.
+pub(crate) fn replace_authored_occurrence_edits(
+    event: &mut Event,
+    edits: &[RawOccurrenceEdit],
+) -> Result<(), String> {
+    use crate::recurrence::{EventOverride, Nominal, OverrideEnd, Series, Stamp};
+    let series = Series::of(event).slots_only();
+    let mut overrides = BTreeMap::new();
+    let nullable = |value: &Option<String>, clear: bool, field: &str| match (value, clear) {
+        (Some(_), true) => Err(format!(
+            "cannot set and clear {field} in one occurrence edit"
+        )),
+        (_, true) => Ok(Some(None)),
+        _ => Ok(value.clone().map(Some)),
+    };
+    for raw in edits {
+        if !series.recurs() || authored_fraction(&raw.slot) {
+            return Err(format!(
+                "occurrence edit slot {:?} needs a recurring event and a whole second",
+                raw.slot
+            ));
+        }
+        let at = parse_ts(&raw.slot)?;
+        let stamp = if event.is_all_day
+            && crate::timeutil::civil_utc(at).time() == jiff::civil::Time::midnight()
+        {
+            Stamp::Date(crate::timeutil::civil_utc(at).date())
+        } else {
+            Stamp::Utc(at)
+        };
+        if !series.slot_at(&stamp).is_some_and(|slot| !slot.excluded) {
+            return Err(format!(
+                "occurrence edit slot {:?} is absent or excluded",
+                raw.slot
+            ));
+        }
+        let instant = |value: &str| -> Result<Timestamp, String> {
+            let at = authored_event_instant(
+                parse_ts(value)?,
+                event.time_zone.as_deref(),
+                event.is_all_day,
+            )?;
+            if event.is_all_day && at.as_second().rem_euclid(86_400) != 0 {
+                return Err("all-day occurrence times must be midnight labels".into());
+            }
+            Ok(at)
+        };
+        let end = match (&raw.end, &raw.duration) {
+            (Some(_), Some(_)) => {
+                return Err("give either end or duration for the occurrence edit".into());
+            }
+            (Some(value), None) => Some(OverrideEnd::Instant(instant(value)?)),
+            (None, Some(value)) => Some(OverrideEnd::Duration(
+                Nominal::parse(value)
+                    .filter(|d| !event.is_all_day || d.is_whole_days())
+                    .ok_or("invalid occurrence edit duration")?,
+            )),
+            (None, None) => None,
+        };
+        let edit = EventOverride {
+            start: raw.start.as_deref().map(instant).transpose()?,
+            end,
+            subject: raw.subject.clone(),
+            location: nullable(&raw.location, raw.clear_location, "location")?,
+            body_text: nullable(&raw.body_text, raw.clear_body_text, "body_text")?,
+            attendees: raw
+                .attendees
+                .clone()
+                .map(|rows| rows.into_iter().map(EventAttendee::from).collect()),
+            reminders: raw
+                .reminders
+                .clone()
+                .map(|rows| rows.into_iter().map(Reminder::from).collect()),
+            ..Default::default()
+        };
+        if edit.is_empty() || overrides.insert(stamp, edit).is_some() {
+            return Err(format!(
+                "empty or duplicate occurrence edit for {:?}",
+                raw.slot
+            ));
+        }
+    }
+    event.overrides = overrides;
+    let before = event.clone();
+    event.settle_overrides(&before)
 }
 
 /// Build an `EventUpdate` op. Field names follow the change-script
@@ -7890,6 +8010,7 @@ pub(crate) fn event_update_op(
     end: Option<String>,
     location: Option<String>,
     body_text: Option<String>,
+    occurrence_edits: Option<Vec<RawOccurrenceEdit>>,
 ) -> Result<ChangeOp, &'static str> {
     let mut patch = serde_json::Map::new();
     if let Some(s) = subject {
@@ -7907,12 +8028,13 @@ pub(crate) fn event_update_op(
     if let Some(s) = body_text {
         patch.insert("body_text".into(), serde_json::Value::String(s));
     }
-    if patch.is_empty() {
+    if patch.is_empty() && occurrence_edits.is_none() {
         return Err("at least one field must be set");
     }
     Ok(ChangeOp::EventUpdate {
         id,
         patch: serde_json::Value::Object(patch),
+        occurrence_edits,
     })
 }
 
@@ -8473,8 +8595,16 @@ fn normalize_change_step(
     for u in raw.event_update {
         let entry_id = u.id.clone();
         ops.push(
-            event_update_op(u.id, u.subject, u.start, u.end, u.location, u.body_text)
-                .map_err(|e| format!("change step {id:?}: event_update entry {entry_id:?}: {e}"))?,
+            event_update_op(
+                u.id,
+                u.subject,
+                u.start,
+                u.end,
+                u.location,
+                u.body_text,
+                u.occurrence_edits,
+            )
+            .map_err(|e| format!("change step {id:?}: event_update entry {entry_id:?}: {e}"))?,
         );
     }
     for d in raw.event_destroy {
@@ -9151,6 +9281,61 @@ mod tests {
              [[event]]\nid = \"{id}\"\ncalendar_id = \"cal\"\nsubject = \"s\"\n\
              start = \"2026-03-21T12:00:00Z\"\n{extra}\n"
         )
+    }
+
+    #[test]
+    fn occurrence_edits_match_between_toml_and_lua_and_validate_the_original_slot() {
+        let toml = with_event(
+            "series",
+            r#"
+            end = "2026-03-21T13:00:00Z"
+            recurrence_rule = "FREQ=DAILY;COUNT=2"
+            location = "Office"
+            [[event.occurrence_edits]]
+            slot = "2026-03-22T12:00:00Z"
+            subject = "Edited"
+            clear_location = true
+            attendees = []
+        "#,
+        );
+        let lua = crate::lua::load_source(r#"
+            fixture { name = "occurrence-edits" }
+            account { id = "a", name = "a@example.test" }
+            calendar { id = "cal", name = "C", time_zone = "Europe/Oslo" }
+            event {
+                id = "series", calendar_id = "cal", subject = "s", location = "Office",
+                start = "2026-03-21T12:00:00Z", ["end"] = "2026-03-21T13:00:00Z",
+                recurrence_rule = "FREQ=DAILY;COUNT=2",
+                occurrence_edits = {
+                    { slot = "2026-03-22T12:00:00Z", subject = "Edited", clear_location = true, attendees = {} }
+                },
+            }
+            change { id = "clear", event_update = { { id = "series", occurrence_edits = {} } } }
+        "#, "@occurrence-edits").expect("Lua scenario");
+        let mut from_toml = parse(&toml).expect("TOML scenario").events.remove(0);
+        from_toml.account_id.clone_from(&lua.events[0].account_id);
+        assert_eq!(from_toml, lua.events[0]);
+        let edit = from_toml.overrides.values().next().expect("authored edit");
+        assert_eq!(edit.location, Some(None));
+        assert_eq!(edit.attendees, Some(Vec::new()));
+        assert!(parse(&toml.replace("2026-03-22T12:00:00Z", "2026-03-22T13:00:00Z")).is_err());
+        assert!(
+            parse(&toml.replace(
+                "clear_location = true",
+                "clear_location = true\nlocation = 'Elsewhere'"
+            ))
+            .is_err()
+        );
+
+        let ChangeOp::EventUpdate {
+            occurrence_edits: Some(edits),
+            ..
+        } = &lua.change_script[0].ops[0]
+        else {
+            panic!("expected explicit replacement");
+        };
+        replace_authored_occurrence_edits(&mut from_toml, edits).expect("empty replacement");
+        assert!(from_toml.overrides.is_empty());
     }
 
     /// A fixture cannot author what every wire write refuses: an id in

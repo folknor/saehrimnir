@@ -171,6 +171,8 @@ struct Builder {
     accounts: Vec<RawAccount>,
     mailboxes: Vec<RawMailbox>,
     emails: Vec<RawEmail>,
+    calendars: Vec<crate::fixture::RawCalendar>,
+    events: Vec<crate::fixture::RawEvent>,
     oauth: Option<RawOAuth>,
     /// CalDAV server-capability block set via `caldav({...})`.
     caldav: Option<crate::fixture::RawCalDav>,
@@ -235,8 +237,8 @@ impl Builder {
             announce: self.announce,
             discovery: self.discovery,
             autodiscover_redirects: self.autodiscover_redirects,
-            calendars: vec![],
-            events: vec![],
+            calendars: self.calendars,
+            events: self.events,
             contact_folders: self.contact_folders,
             contacts: self.contacts,
             contact_groups: self.contact_groups,
@@ -274,6 +276,8 @@ fn install_builders(state: &mut State) -> dellingr::Result<()> {
         ("bulk_mailboxes", builder_bulk_mailboxes),
         ("on", builder_on),
         ("change", builder_change),
+        ("calendar", builder_calendar),
+        ("event", builder_event),
         ("contact_folder", builder_contact_folder),
         ("contact", builder_contact),
         ("contact_group", builder_contact_group),
@@ -2454,6 +2458,91 @@ fn read_mailbox_update(
     Ok(())
 }
 
+fn builder_calendar(state: &mut State) -> dellingr::Result<u8> {
+    require_one_table_arg(state, "calendar")?;
+    let calendar = crate::fixture::RawCalendar {
+        id: read_string(state, 1, "id")?,
+        name: read_string(state, 1, "name")?,
+        color: read_string_opt(state, 1, "color")?,
+        is_default: read_bool_opt(state, 1, "is_default")?.unwrap_or(false),
+        account_id: read_string_opt(state, 1, "account_id")?,
+        caldav_empty_report: read_bool_opt(state, 1, "caldav_empty_report")?.unwrap_or(false),
+        access_role: read_string_opt(state, 1, "access_role")?,
+        time_zone: read_string_opt(state, 1, "time_zone")?,
+    };
+    builder_mut(state)?.calendars.push(calendar);
+    Ok(0)
+}
+
+fn builder_event(state: &mut State) -> dellingr::Result<u8> {
+    require_one_table_arg(state, "event")?;
+    let event = read_raw_event(state, 1)?;
+    builder_mut(state)?.events.push(event);
+    Ok(0)
+}
+
+fn read_raw_event(state: &mut State, t: isize) -> dellingr::Result<crate::fixture::RawEvent> {
+    Ok(crate::fixture::RawEvent {
+        id: read_string(state, t, "id")?,
+        calendar_id: read_string(state, t, "calendar_id")?,
+        subject: read_string(state, t, "subject")?,
+        body_preview: read_string_opt(state, t, "body_preview")?,
+        body_text: read_string_opt(state, t, "body_text")?,
+        start: read_string(state, t, "start")?,
+        end: read_string_opt(state, t, "end")?,
+        duration: read_string_opt(state, t, "duration")?,
+        location: read_string_opt(state, t, "location")?,
+        organizer: read_address_opt(state, t, "organizer")?,
+        attendees: read_event_attendee_array_opt(state, t, "attendees")?,
+        is_all_day: read_bool_opt(state, t, "is_all_day")?.unwrap_or(false),
+        recurrence_rule: read_string_opt(state, t, "recurrence_rule")?,
+        recurrence_exdates: read_string_array_opt(state, t, "recurrence_exdates")?,
+        time_zone: read_string_opt(state, t, "time_zone")?,
+        reminders: read_reminders(state, t)?.unwrap_or_default(),
+        occurrence_edits: read_occurrence_edits(state, t)?.unwrap_or_default(),
+        raw_ical: read_string_opt(state, t, "raw_ical")?,
+        account_id: read_string_opt(state, t, "account_id")?,
+    })
+}
+
+fn read_reminders(
+    state: &mut State,
+    t: isize,
+) -> dellingr::Result<Option<Vec<crate::fixture::RawReminder>>> {
+    read_table_array_present(state, t, "reminders", |state, entry| {
+        Ok(crate::fixture::RawReminder {
+            trigger: read_string(state, entry, "trigger")?,
+            action: read_string_opt(state, entry, "action")?,
+            absolute: read_bool_opt(state, entry, "absolute")?.unwrap_or(false),
+            related_end: read_bool_opt(state, entry, "related_end")?.unwrap_or(false),
+        })
+    })
+}
+
+fn read_occurrence_edits(
+    state: &mut State,
+    t: isize,
+) -> dellingr::Result<Option<Vec<crate::fixture::RawOccurrenceEdit>>> {
+    read_table_array_present(state, t, "occurrence_edits", |state, entry| {
+        let attendees = read_table_opt(state, entry, "attendees", |state| {
+            read_event_attendee_array_at_top(state, "attendees")
+        })?;
+        Ok(crate::fixture::RawOccurrenceEdit {
+            slot: read_string(state, entry, "slot")?,
+            start: read_string_opt(state, entry, "start")?,
+            end: read_string_opt(state, entry, "end")?,
+            duration: read_string_opt(state, entry, "duration")?,
+            subject: read_string_opt(state, entry, "subject")?,
+            location: read_string_opt(state, entry, "location")?,
+            body_text: read_string_opt(state, entry, "body_text")?,
+            clear_location: read_bool_opt(state, entry, "clear_location")?.unwrap_or(false),
+            clear_body_text: read_bool_opt(state, entry, "clear_body_text")?.unwrap_or(false),
+            attendees,
+            reminders: read_reminders(state, entry)?,
+        })
+    })
+}
+
 #[allow(clippy::cast_possible_wrap)]
 fn read_event_create(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> dellingr::Result<()> {
     let typ = lookup(state, t, "event_create")?;
@@ -2478,29 +2567,7 @@ fn read_event_create(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
             return fail(state, format!("event_create entry {i} must be a table"));
         }
         let entry_idx = state.get_top() as isize;
-        let raw = crate::fixture::RawEvent {
-            id: read_string(state, entry_idx, "id")?,
-            calendar_id: read_string(state, entry_idx, "calendar_id")?,
-            subject: read_string(state, entry_idx, "subject")?,
-            body_preview: read_string_opt(state, entry_idx, "body_preview")?,
-            body_text: read_string_opt(state, entry_idx, "body_text")?,
-            start: read_string(state, entry_idx, "start")?,
-            end: read_string_opt(state, entry_idx, "end")?,
-            duration: read_string_opt(state, entry_idx, "duration")?,
-            location: read_string_opt(state, entry_idx, "location")?,
-            organizer: read_address_opt(state, entry_idx, "organizer")?,
-            attendees: read_event_attendee_array_opt(state, entry_idx, "attendees")?,
-            is_all_day: read_bool_opt(state, entry_idx, "is_all_day")?.unwrap_or(false),
-            recurrence_rule: read_string_opt(state, entry_idx, "recurrence_rule")?,
-            recurrence_exdates: read_string_array_opt(state, entry_idx, "recurrence_exdates")?,
-            time_zone: read_string_opt(state, entry_idx, "time_zone")?,
-            // Reminders are a static-fixture ([[event]]) authoring
-            // affordance in v0; the Lua change-script create path
-            // leaves them empty rather than parsing a table-of-tables.
-            reminders: Vec::new(),
-            raw_ical: read_string_opt(state, entry_idx, "raw_ical")?,
-            account_id: read_string_opt(state, entry_idx, "account_id")?,
-        };
+        let raw = read_raw_event(state, entry_idx)?;
         state.pop(1)?;
         let op = crate::fixture::event_create_op(raw)
             .map_err(|e| state.error(host_error(format!("event_create entry {i} {e}"))))?;
@@ -2540,9 +2607,18 @@ fn read_event_update(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
         let end = read_string_opt(state, entry_idx, "end")?;
         let location = read_string_opt(state, entry_idx, "location")?;
         let body_text = read_string_opt(state, entry_idx, "body_text")?;
+        let occurrence_edits = read_occurrence_edits(state, entry_idx)?;
         state.pop(1)?;
-        let op = crate::fixture::event_update_op(id, subject, start, end, location, body_text)
-            .map_err(|e| state.error(host_error(format!("event_update entry {i}: {e}"))))?;
+        let op = crate::fixture::event_update_op(
+            id,
+            subject,
+            start,
+            end,
+            location,
+            body_text,
+            occurrence_edits,
+        )
+        .map_err(|e| state.error(host_error(format!("event_update entry {i}: {e}"))))?;
         ops.push(op);
     }
     state.pop(1)?;

@@ -1957,7 +1957,11 @@ fn apply_change_step(
                 fix.events.push(event);
                 diff.event_created.push(id);
             }
-            ChangeOp::EventUpdate { id, patch } => {
+            ChangeOp::EventUpdate {
+                id,
+                patch,
+                occurrence_edits,
+            } => {
                 let idx = match fix.events.iter().position(|e| &e.id == id) {
                     Some(i) => i,
                     None => {
@@ -1969,9 +1973,18 @@ fn apply_change_step(
                         ));
                     }
                 };
-                if let Err(err) =
-                    crate::fixture::apply_change_event_patch(&mut fix.events[idx], patch)
-                {
+                let event = &mut fix.events[idx];
+                if occurrence_edits.is_some() {
+                    event.overrides.clear();
+                }
+                let result =
+                    crate::fixture::apply_change_event_patch(event, patch).and_then(|()| {
+                        if let Some(edits) = occurrence_edits {
+                            crate::fixture::replace_authored_occurrence_edits(event, edits)?;
+                        }
+                        Ok(())
+                    });
+                if let Err(err) = result {
                     return Err(step_apply_error(
                         &step.id,
                         i,
