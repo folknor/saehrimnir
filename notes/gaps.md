@@ -274,13 +274,6 @@ connections and never calls otherContacts); Calendar `syncToken`
 Note: gcal list should tolerate (ignore) bifrost's `singleEvents` /
 `orderBy` params.
 
-**OPEN: historical Gmail label wrappers resolve `threadId` from the
-live id.** A `labelsAdded` / `labelsRemoved` history record looks its
-`threadId` up from the current email at render time, so a label event
-recorded before a later reissue of the id can name the replacement's
-thread. Found while snapshotting `messagesAdded` per lifetime
-(2026-12-03).
-
 ---
 
 ## CalDAV (`src/caldav/`)

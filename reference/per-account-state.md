@@ -28,7 +28,8 @@ derived placement at the two ends of the window. Gmail history instead
 keeps individual adds and deletes. It derives them from that placement
 and ordered retirement observations, and stores each added message's
 body and labels in the owning account's transition. Label diffs compare
-observations of a single surviving lifetime.
+observations of a single surviving lifetime. Delete and label records
+carry the thread id observed for their own lifetime.
 
 The text below is the original design + assessment, retained for
 rationale.

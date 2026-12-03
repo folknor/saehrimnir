@@ -227,12 +227,12 @@ record per transition newer than `startHistoryId`:
 - A newly observed lifetime -> `messagesAdded` (full `message` body, so
   bifrost's `changes_from_history` reads `labelIds` and emits a
   `ScopeChange::Added` per label).
-- A retired lifetime -> `messagesDeleted` (keyed on `message.id`;
-  the email is gone so `threadId` echoes the id as a placeholder -
-  bifrost ignores it on a tombstone).
-- a label-set delta on an updated email -> `labelsAdded` /
+- A retired lifetime -> `messagesDeleted` with the message id and
+  the thread id observed for that lifetime.
+- A label-set delta on an updated email -> `labelsAdded` /
   `labelsRemoved` with the precise `labelIds` that moved (bifrost
-  applies each as a `ScopeChange::Added` / `Removed`).
+  applies each as a `ScopeChange::Added` / `Removed`). Each wrapper
+  carries the thread id observed when the label set changed.
 
 Each add or delete from a change step is logged under the account
 that owned that lifetime, even when the step reuses the id in another

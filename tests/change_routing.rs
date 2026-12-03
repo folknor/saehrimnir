@@ -160,18 +160,30 @@ async fn history_adds_project_each_lifetimes_own_body_and_account() {
 }
 
 #[tokio::test]
-async fn gmail_history_preserves_adds_after_later_replacement() {
+async fn gmail_history_preserves_threads_after_later_replacement() {
     let mut fixture = fixture::load(Path::new("fixtures/shared-rights.toml")).unwrap();
     let mut alice = fixture.emails_for("account-alice").next().unwrap().clone();
     let id = "reused";
     alice.id = id.into();
+    alice.thread_id = "original-thread".into();
+    alice
+        .keywords
+        .retain(|keyword| keyword != "$seen" && keyword != "$flagged");
     alice.body = EmailBody::Text("Original lifetime".into());
     let mut replacement = alice.clone();
+    replacement.thread_id = "replacement-thread".into();
     replacement.body = EmailBody::Text("Replacement lifetime".into());
     fixture.change_script = vec![
         ChangeStep {
             id: "first".into(),
             ops: vec![ChangeOp::EmailCreate(Box::new(alice))],
+        },
+        ChangeStep {
+            id: "relabel".into(),
+            ops: vec![ChangeOp::EmailUpdate {
+                id: id.into(),
+                patch: json!({"keywords/$seen": true, "keywords/$flagged": true}),
+            }],
         },
         ChangeStep {
             id: "retire".into(),
@@ -189,7 +201,7 @@ async fn gmail_history_preserves_adds_after_later_replacement() {
         .token_store
         .mint("authorization_code", "account-alice", 0);
     let admin = routes::router(routes::AppState::for_test(handle));
-    for id in ["first", "retire", "replace"] {
+    for id in ["first", "relabel", "retire", "replace"] {
         post(
             &admin,
             "/test/fixture/step",
@@ -202,14 +214,30 @@ async fn gmail_history_preserves_adds_after_later_replacement() {
 
     let history = gmail_history(&gmail::router(mail), &token).await;
     let records = history["history"].as_array().unwrap();
-    assert_eq!(records.len(), 3);
+    assert_eq!(records.len(), 4);
     assert_eq!(
         records[0]["messagesAdded"][0]["message"]["snippet"],
         "Original lifetime"
     );
-    assert_eq!(records[1]["messagesDeleted"][0]["message"]["id"], id);
+    let original = json!({"id": id, "threadId": "original-thread"});
     assert_eq!(
-        records[2]["messagesAdded"][0]["message"]["snippet"],
+        records[1]["labelsAdded"],
+        json!([{"message": original, "labelIds": ["STARRED"]}])
+    );
+    assert_eq!(
+        records[1]["labelsRemoved"],
+        json!([{"message": original, "labelIds": ["UNREAD"]}])
+    );
+    assert_eq!(
+        records[2]["messagesDeleted"],
+        json!([{"message": original}])
+    );
+    assert_eq!(
+        records[3]["messagesAdded"][0]["message"]["threadId"],
+        "replacement-thread"
+    );
+    assert_eq!(
+        records[3]["messagesAdded"][0]["message"]["snippet"],
         "Replacement lifetime"
     );
 }

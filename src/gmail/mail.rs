@@ -1089,10 +1089,7 @@ async fn history(
             records,
             history_id,
         } => {
-            let history: Vec<Value> = records
-                .iter()
-                .map(|r| history_record_json(r, &fixture))
-                .collect();
+            let history: Vec<Value> = records.iter().map(history_record_json).collect();
             ok_json(json!({
                 "history": history,
                 "historyId": history_id.to_string(),
@@ -1104,7 +1101,7 @@ async fn history(
 /// Project one [`crate::fixture::GmailHistoryRecord`] into the Gmail
 /// `history.list` wire shape. Keys are omitted when empty so a record
 /// carries only the change types it actually represents.
-fn history_record_json(r: &crate::fixture::GmailHistoryRecord, fixture: &Fixture) -> Value {
+fn history_record_json(r: &crate::fixture::GmailHistoryRecord) -> Value {
     let mut obj = Map::new();
     obj.insert("id".to_string(), Value::String(r.id.to_string()));
     if !r.messages_added.is_empty() {
@@ -1118,47 +1115,43 @@ fn history_record_json(r: &crate::fixture::GmailHistoryRecord, fixture: &Fixture
         obj.insert("messagesAdded".to_string(), Value::Array(arr));
     }
     if !r.messages_deleted.is_empty() {
-        // The email is gone by now, so only its id is recoverable.
-        // `threadId` is required for the wire shape to deserialize but
-        // ratatoskr ignores it on a tombstone (it keys the delete on
-        // the message id alone), so the id stands in as a stable
-        // placeholder.
         let arr: Vec<Value> = r
             .messages_deleted
             .iter()
-            .map(|id| json!({ "message": { "id": id, "threadId": id } }))
+            .map(|message| {
+                json!({
+                    "message": { "id": message.id, "threadId": message.thread_id },
+                })
+            })
             .collect();
         obj.insert("messagesDeleted".to_string(), Value::Array(arr));
     }
     if !r.labels_added.is_empty() {
         obj.insert(
             "labelsAdded".to_string(),
-            Value::Array(label_wrappers(&r.labels_added, fixture)),
+            Value::Array(label_wrappers(&r.labels_added, &r.label_threads)),
         );
     }
     if !r.labels_removed.is_empty() {
         obj.insert(
             "labelsRemoved".to_string(),
-            Value::Array(label_wrappers(&r.labels_removed, fixture)),
+            Value::Array(label_wrappers(&r.labels_removed, &r.label_threads)),
         );
     }
     Value::Object(obj)
 }
 
 /// Build the `{ message: { id, threadId }, labelIds }` wrappers for a
-/// `labelsAdded` / `labelsRemoved` array. The email is still live (a
-/// label change, not a delete), so its real `threadId` is available.
-fn label_wrappers(items: &[(String, Vec<String>)], fixture: &Fixture) -> Vec<Value> {
+/// `labelsAdded` / `labelsRemoved` array from the recorded message ids.
+fn label_wrappers(
+    items: &[(String, Vec<String>)],
+    threads: &std::collections::BTreeMap<String, String>,
+) -> Vec<Value> {
     items
         .iter()
         .map(|(id, labels)| {
-            let thread_id = fixture
-                .emails
-                .iter()
-                .find(|e| &e.id == id)
-                .map_or_else(|| id.clone(), |e| e.thread_id.clone());
             json!({
-                "message": { "id": id, "threadId": thread_id },
+                "message": { "id": id, "threadId": threads[id] },
                 "labelIds": labels,
             })
         })
