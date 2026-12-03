@@ -13,7 +13,7 @@
 //! `BAD`. See `reference/ratatoskr-imap-surface.md` for what the client
 //! expects on the wire.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -252,6 +252,15 @@ async fn run_connection(
     loop {
         let line = match conn.read_command_line(shutdown).await? {
             ReadOutcome::Line(l) => l,
+            ReadOutcome::Refused { tag, reason } => {
+                let tag = if tag.is_empty() { "*" } else { tag.as_str() };
+                conn.write_line(&format!("{tag} BAD {reason}")).await?;
+                continue;
+            }
+            ReadOutcome::Unframeable => {
+                let _ = conn.write_line("* BYE command too long").await;
+                return Ok(());
+            }
             ReadOutcome::PeerClosed => return Ok(()),
             ReadOutcome::Shutdown => {
                 let _ = conn.write_line("* BYE saehrimnir shutting down").await;
@@ -315,6 +324,19 @@ struct Selection {
     /// are read live per command, so when they move mid-session the
     /// difference is announced untagged (`Conn::refresh_selection_status`).
     announced: SelectionStatus,
+    /// The session's message view: every UID the session has been told
+    /// exists (by SELECT / EXAMINE or an IDLE `EXISTS`), in sequence
+    /// order, each with the modseq at which its flags were last
+    /// reported to this session (or established by SELECT; the client
+    /// must FETCH an arrival before relying on its flags). IDLE diffs
+    /// the live mailbox against it ([`sync_view`]): a UID never
+    /// announced is never reported gone (RFC 7162 3.2.10.2), and a flag
+    /// change already reported is not repeated. A baseline moves only
+    /// when FLAGS were actually sent for the UID: a `.SILENT` STORE
+    /// leaves it, so an external change it overwrote stays reportable.
+    /// Commands other than IDLE do not announce changes; their
+    /// sequence numbers come from the live mailbox.
+    view: BTreeMap<u32, u64>,
 }
 
 /// What the rights on a selection let the client do, in the two shapes
@@ -398,9 +420,49 @@ struct Conn {
 }
 
 enum ReadOutcome {
+    /// One whole command: its lines joined, each client literal spliced
+    /// in as `{n}\r\n<payload>` (what [`take_literal`] reads back).
     Line(String),
+    /// A command refused while framing it, with its tag (empty when none
+    /// could be read). By the time this is returned the reader stands
+    /// at the start of the next command.
+    Refused {
+        tag: String,
+        reason: &'static str,
+    },
+    /// The command cannot be framed, so the stream cannot be resynced:
+    /// answer `* BYE` and close.
+    Unframeable,
     PeerClosed,
     Shutdown,
+}
+
+/// Octets one command may occupy, lines and literals together. A
+/// synchronizing literal that would pass it is refused before the
+/// client sends it; a line or non-synchronizing literal that passes it
+/// cannot be skipped reliably and closes the connection.
+const MAX_COMMAND_OCTETS: usize = 1 << 20;
+
+/// A trailing literal marker on a command line segment (RFC 3501 4.3,
+/// `{n}`; RFC 7888 `{n+}`): the text before it, the octet count, and
+/// whether it is the non-synchronizing form. `None` when the segment
+/// does not end in one.
+fn literal_marker(segment: &[u8]) -> Option<(&[u8], usize, bool)> {
+    let body = segment.strip_suffix(b"}")?;
+    let open = body.iter().rposition(|&b| b == b'{')?;
+    let (digits, plus) = match body[open + 1..].strip_suffix(b"+") {
+        Some(d) => (d, true),
+        None => (&body[open + 1..], false),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    // An absurd count does not parse; treat it as over budget.
+    let n = std::str::from_utf8(digits)
+        .ok()?
+        .parse()
+        .unwrap_or(usize::MAX);
+    Some((&body[..open], n, plus))
 }
 
 impl Conn {
@@ -441,19 +503,127 @@ impl Conn {
         &mut self,
         shutdown: &mut watch::Receiver<bool>,
     ) -> std::io::Result<ReadOutcome> {
-        let mut buf = String::new();
         tokio::select! {
             biased;
             _ = crate::shutdown::requested(shutdown) => Ok(ReadOutcome::Shutdown),
-            r = self.io.read_line(&mut buf) => {
-                let n = r?;
-                Ok(if n == 0 {
-                    ReadOutcome::PeerClosed
+            r = self.read_framed_command() => r,
+        }
+    }
+
+    /// Frame one command off the wire (RFC 3501 4.3): read a line; while
+    /// it ends in a literal marker, read that many octets and the line
+    /// that follows. A synchronizing `{n}` is answered `+` before its
+    /// octets are read, or refused with a tagged BAD instead (the client
+    /// then abandons the command and sends no octets). `{n+}` is
+    /// LITERAL+, which is not advertised: its octets are already on the
+    /// way, so they are consumed and the command refused once framed.
+    /// Framing counts octets first and checks UTF-8 after, per line and
+    /// per literal, so a non-UTF-8 command is a tagged BAD that leaves
+    /// the stream in step, and every splice point is a char boundary.
+    async fn read_framed_command(&mut self) -> std::io::Result<ReadOutcome> {
+        use tokio::io::AsyncReadExt;
+        let mut command = String::new();
+        let mut budget = MAX_COMMAND_OCTETS;
+        let mut tag: Option<String> = None;
+        let mut refusal: Option<&'static str> = None;
+        loop {
+            // Bounded read: a line longer than what is left of the
+            // budget is not buffered whole.
+            let mut raw = Vec::new();
+            let limit = u64::try_from(budget).expect("budget fits in u64") + 2;
+            let n = (&mut self.io)
+                .take(limit)
+                .read_until(b'\n', &mut raw)
+                .await?;
+            if n == 0 {
+                return Ok(ReadOutcome::PeerClosed);
+            }
+            if raw.last() != Some(&b'\n') {
+                return Ok(if n as u64 == limit {
+                    ReadOutcome::Unframeable
                 } else {
-                    ReadOutcome::Line(strip_crlf(&buf).to_string())
-                })
+                    // EOF inside a line.
+                    ReadOutcome::PeerClosed
+                });
+            }
+            budget = budget.saturating_sub(n);
+            let segment = raw
+                .strip_suffix(b"\r\n")
+                .or_else(|| raw.strip_suffix(b"\n"))
+                .unwrap_or(&raw);
+            if tag.is_none() {
+                let end = segment.iter().position(|&b| b == b' ').unwrap_or(0);
+                tag = Some(String::from_utf8_lossy(&segment[..end]).into_owned());
+            }
+            let Some((text, len, plus)) = literal_marker(segment) else {
+                // The final segment. Trailing spaces are trimmed here,
+                // not by the command parser, so a literal ending the
+                // command keeps its payload whole.
+                let mut end = segment.len();
+                while end > 0 && segment[end - 1] == b' ' {
+                    end -= 1;
+                }
+                match std::str::from_utf8(&segment[..end]) {
+                    Ok(s) => command.push_str(s),
+                    Err(_) => {
+                        refusal.get_or_insert("command is not valid UTF-8");
+                    }
+                }
+                break;
+            };
+            match std::str::from_utf8(text) {
+                Ok(s) => command.push_str(s),
+                Err(_) => {
+                    refusal.get_or_insert("command is not valid UTF-8");
+                }
+            }
+            if len > budget {
+                if plus {
+                    // Its octets are already in flight and too many to
+                    // skip: the stream cannot be resynced.
+                    return Ok(ReadOutcome::Unframeable);
+                }
+                refusal.get_or_insert("literal too large");
+            }
+            if !plus {
+                if let Some(reason) = refusal {
+                    // Refused before `+`: the client sends no octets and
+                    // abandons the command.
+                    return Ok(ReadOutcome::Refused {
+                        tag: tag.unwrap_or_default(),
+                        reason,
+                    });
+                }
+                self.write_line("+ Ready for literal data").await?;
+            } else {
+                refusal.get_or_insert("LITERAL+ is not advertised");
+            }
+            let mut payload = vec![0u8; len];
+            match self.io.read_exact(&mut payload).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Ok(ReadOutcome::PeerClosed);
+                }
+                Err(e) => return Err(e),
+            }
+            budget -= len;
+            match String::from_utf8(payload) {
+                Ok(s) => {
+                    command.push_str(&format!("{{{len}}}\r\n"));
+                    command.push_str(&s);
+                }
+                Err(_) => {
+                    refusal.get_or_insert("literal is not valid UTF-8");
+                }
             }
         }
+        Ok(match refusal {
+            Some(reason) => ReadOutcome::Refused {
+                tag: tag.unwrap_or_default(),
+                reason,
+            },
+            None => ReadOutcome::Line(command),
+        })
     }
 
     async fn dispatch(
@@ -1048,6 +1218,31 @@ impl Conn {
             .expect("Selected state requires selected mailbox")
     }
 
+    /// A command reported FLAGS for these `(uid, modseq)` pairs: move
+    /// each known UID's baseline in the session view up to it, so IDLE
+    /// does not repeat the report. A UID the view does not hold is left
+    /// out; only an IDLE `EXISTS` announces membership.
+    fn note_flags_reported(&mut self, reported: &[(u32, u64)]) {
+        let Some(sel) = self.selection.as_mut() else {
+            return;
+        };
+        for (uid, modseq) in reported {
+            if let Some(known) = sel.view.get_mut(uid) {
+                *known = (*known).max(*modseq);
+            }
+        }
+    }
+
+    /// A command reported these UIDs expunged (UID EXPUNGE, UID MOVE):
+    /// the session no longer holds them.
+    fn note_removed(&mut self, uids: &[u32]) {
+        if let Some(sel) = self.selection.as_mut() {
+            for uid in uids {
+                sel.view.remove(uid);
+            }
+        }
+    }
+
     /// The rights the authenticated account holds on the selected
     /// mailbox right now: read LIVE from the fixture, never from a
     /// SELECT-time snapshot, so a change-script `acl_grant` /
@@ -1238,7 +1433,14 @@ impl Conn {
         // selection first; a failed one - malformed arguments included -
         // leaves the connection with none.
         self.state = State::Authenticated;
-        self.selection = None;
+        // RFC 7162 3.2.11: a server advertising CONDSTORE / QRESYNC tells
+        // the client when a SELECT / EXAMINE implicitly closes the previous
+        // mailbox, whether or not the new one then opens, so untagged data
+        // before it is not read as the new mailbox's.
+        if self.selection.take().is_some() {
+            self.write_line("* OK [CLOSED] previous mailbox closed")
+                .await?;
+        }
         // RFC 7162 select-parameters ride after the mailbox name:
         // bifrost sends `SELECT INBOX (CONDSTORE)`, and a QRESYNC-capable
         // client may send `SELECT INBOX (QRESYNC (<uidvalidity> <modseq>
@@ -1302,12 +1504,38 @@ impl Conn {
                     // UID-space reset); RFC 7162 3.2.5.1 has the server ignore
                     // it, so no VANISHED is reported against UIDs that never
                     // belonged to this one.
-                    let gone = select
+                    let qresync = select
                         .qresync
                         .as_ref()
-                        .filter(|qr| qr.uidvalidity == uidvalidity)
+                        .filter(|qr| qr.uidvalidity == uidvalidity);
+                    let gone = qresync
                         .map(|qr| expunged_uids(&fix, &entry_id, qr.known_uids.as_ref()))
                         .unwrap_or_default();
+                    // RFC 7162 3.2.5.1: after the VANISHED (EARLIER), one
+                    // `FETCH (UID FLAGS MODSEQ)` per message whose modseq
+                    // is above the client's, numbered in the mailbox as it
+                    // is now, bounded to the known-UID set when the client
+                    // sent one (a SHOULD; bifrost always sends it). The
+                    // filter is the one `UID FETCH (CHANGEDSINCE)` applies.
+                    let changed: Vec<String> = qresync
+                        .map(|qr| {
+                            mailbox_messages(&fix, &owner, &entry_id)
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, (uid, _))| {
+                                    qr.known_uids.as_ref().is_none_or(|k| k.matches(*uid))
+                                })
+                                .filter_map(|(i, (uid, email))| {
+                                    let modseq = fix.email_modseq(&owner, &email.id);
+                                    (modseq > qr.modseq).then(|| {
+                                        let seq = u32::try_from(i + 1).expect("seq fits in u32");
+                                        flags_fetch_line(seq, *uid, modseq, email, true)
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let view = live_view(&fix, &owner, &entry_id);
                     // Captured under this guard, not re-read when the
                     // selection is recorded below: a reset landing while the
                     // response is written must leave this session holding the
@@ -1322,6 +1550,8 @@ impl Conn {
                         uidvalidity,
                         highestmodseq,
                         gone,
+                        changed,
+                        view,
                         reset_epoch,
                     ))
                 }
@@ -1336,6 +1566,8 @@ impl Conn {
             uidvalidity,
             highestmodseq,
             gone,
+            changed,
+            view,
             reset_epoch,
         ) = match snapshot {
             Ok(s) => s,
@@ -1381,6 +1613,9 @@ impl Conn {
             ))
             .await?;
         }
+        for line in &changed {
+            self.write_response(line).await?;
+        }
 
         // A SELECT the account holds no write-shaped right on opens
         // READ-ONLY, which is how a client learns a shared folder is
@@ -1403,6 +1638,7 @@ impl Conn {
             },
             examined,
             announced: status,
+            view,
         });
         self.write_line(&format!("{tag} OK [{access}] {verb} completed"))
             .await
@@ -1633,11 +1869,14 @@ impl Conn {
     /// the shared push hub (driven
     /// by the test-admin state-mutation trigger, the same path that
     /// fires the JMAP WebSocket / Gmail Pub/Sub / Graph webhook
-    /// surfaces) makes the connection recompute the selected mailbox's
-    /// live message set and emit the unsolicited untagged responses a
-    /// real server sends - `* n EXPUNGE` for vanished messages (highest
-    /// sequence first per RFC 3501 so no renumbering is needed) and
-    /// `* n EXISTS` + `* n RECENT` when messages arrive. `DONE` ends the
+    /// surfaces) makes the connection diff the selected mailbox against
+    /// the session's view and emit the unsolicited untagged responses a
+    /// real server sends - `* VANISHED <uids>` (QRESYNC enabled) or
+    /// `* n EXPUNGE` (highest sequence first) for removed messages,
+    /// `* n EXISTS` + `* n RECENT` when messages arrive, and
+    /// `* n FETCH (UID FLAGS [MODSEQ])` for a flag change. The same diff
+    /// runs once on entry, for changes since the view was last synced.
+    /// `DONE` ends the
     /// idle with a tagged OK; a SIGTERM-driven shutdown emits `* BYE`
     /// and closes.
     async fn cmd_idle(
@@ -1650,10 +1889,9 @@ impl Conn {
                 .write_line(&format!("{tag} BAD IDLE requires SELECT first"))
                 .await;
         }
-        let selected_id = self.selected_id();
         // Register a waiter on the shared push hub for this connection's
-        // account, and snapshot the mailbox's current live-UID view so
-        // the first wake diffs against the pre-IDLE state. The receiver
+        // account BEFORE the first sync, so a change landing after it is
+        // seen either by that sync or by the wake it sends. The receiver
         // drops when this method returns (DONE / shutdown / peer close);
         // the hub prunes the stale registration on its next emit.
         // Wake on the *owning* account's state advance (the shared
@@ -1661,19 +1899,18 @@ impl Conn {
         let mut idle_rx = self
             .push
             .register_imap_idle(self.effective_account().to_string());
-        let last_uids: Option<Vec<u32>> = {
-            let fix = self.fix_read();
-            (!self.selection_is_stale(&fix))
-                .then(|| live_uids(&fix, self.effective_account(), &selected_id))
-        };
-        let Some(mut last_uids) = last_uids else {
-            return self.bye_stale_selection().await;
-        };
         // Re-read the rights AFTER the waiter is registered: an ACL change
         // landing between the pre-command refresh and the registration
         // would otherwise go unannounced until some later wake.
         self.refresh_selection_status().await?;
         self.write_line("+ idling").await?;
+        // Anything that changed since the session's view was last synced
+        // (between SELECT and IDLE, or a previous IDLE) is reported now
+        // rather than waiting for the next wake.
+        self.emit_idle_updates().await?;
+        if self.state == State::Logout {
+            return Ok(());
+        }
         loop {
             let mut line = String::new();
             tokio::select! {
@@ -1700,7 +1937,7 @@ impl Conn {
                     // desynchronising the connection.
                 }
                 _ = idle_rx.recv() => {
-                    self.emit_idle_updates(&selected_id, &mut last_uids).await?;
+                    self.emit_idle_updates().await?;
                     if self.state == State::Logout {
                         return Ok(());
                     }
@@ -1709,54 +1946,64 @@ impl Conn {
         }
     }
 
-    /// Recompute the selected mailbox's live message set and emit the
-    /// untagged responses for whatever changed since `last_uids`, then
-    /// update `last_uids`. Diffing against the last-emitted view (rather
-    /// than acting on a wake payload) keeps the output correct even if
-    /// several mutations coalesced into one wake.
-    async fn emit_idle_updates(
-        &mut self,
-        selected_id: &str,
-        last_uids: &mut Vec<u32>,
-    ) -> std::io::Result<()> {
+    /// Diff the selected mailbox against the session's view
+    /// ([`sync_view`], one guard) and emit what changed, then adopt the
+    /// live mailbox as the view. Diffing against what the session was
+    /// told (rather than acting on a wake payload) keeps the output
+    /// correct when several mutations coalesce into one wake. Order:
+    /// removals, then arrivals, then flag changes numbered in the
+    /// resulting view.
+    async fn emit_idle_updates(&mut self) -> std::io::Result<()> {
         // Epoch first: a UID-space reset can renumber messages without
         // changing the set of live UID numbers, so the numeric diff below
         // would report nothing at all.
-        let new_uids: Option<Vec<u32>> = {
+        let sync: Option<ViewSync> = {
             let fix = self.fix_read();
-            (!self.selection_is_stale(&fix))
-                .then(|| live_uids(&fix, self.effective_account(), selected_id))
+            match &self.selection {
+                Some(sel) if !self.selection_is_stale(&fix) => Some(sync_view(
+                    &fix,
+                    &sel.owner,
+                    &sel.mailbox_id,
+                    &sel.view,
+                    self.condstore_enabled,
+                )),
+                _ => None,
+            }
         };
-        let Some(new_uids) = new_uids else {
+        let Some(sync) = sync else {
             return self.bye_stale_selection().await;
         };
-        // Expunged: UIDs present before but gone now. The IMAP sequence
-        // number is the 1-based position in the *old* live view; emit
-        // highest-first so earlier emissions don't renumber later ones
-        // (matches `cmd_uid_expunge`).
-        let mut expunged_seqs: Vec<u32> = last_uids
-            .iter()
-            .enumerate()
-            .filter(|(_, uid)| !new_uids.contains(uid))
-            .map(|(i, _)| u32::try_from(i + 1).expect("seq fits in u32"))
-            .collect();
-        expunged_seqs.sort_unstable_by_key(|s| std::cmp::Reverse(*s));
-        for seq in &expunged_seqs {
-            self.write_line(&format!("* {seq} EXPUNGE")).await?;
+        // Removals. Once QRESYNC is enabled every expunge report is
+        // `* VANISHED <uids>`, IDLE included (RFC 7162 3.2.10.2: no
+        // EARLIER, these are live expunges); otherwise `* n EXPUNGE`
+        // with the view's sequence numbers, highest first so earlier
+        // emissions don't renumber later ones (as `cmd_uid_expunge`).
+        if self.qresync_enabled {
+            let uids: Vec<u32> = sync.removed.iter().map(|(_, uid)| *uid).collect();
+            if !uids.is_empty() {
+                self.write_line(&format!("* VANISHED {}", format_uid_ranges(&uids)))
+                    .await?;
+            }
+        } else {
+            for (seq, _) in sync.removed.iter().rev() {
+                self.write_line(&format!("* {seq} EXPUNGE")).await?;
+            }
         }
-        // Arrivals: UIDs new since the last view. A real server reports
-        // the new mailbox total via EXISTS plus a RECENT count for the
-        // freshly-arrived messages.
-        let arrivals = new_uids
-            .iter()
-            .filter(|uid| !last_uids.contains(uid))
-            .count();
-        if arrivals > 0 {
-            self.write_line(&format!("* {} EXISTS", new_uids.len()))
+        // Arrivals: the new mailbox total via EXISTS plus a RECENT count
+        // for the freshly-arrived messages.
+        if sync.arrivals > 0 {
+            self.write_line(&format!("* {} EXISTS", sync.exists))
                 .await?;
-            self.write_line(&format!("* {arrivals} RECENT")).await?;
+            self.write_line(&format!("* {} RECENT", sync.arrivals))
+                .await?;
         }
-        *last_uids = new_uids;
+        // Flag changes on messages the session already knew.
+        for line in &sync.changed {
+            self.write_response(line).await?;
+        }
+        if let Some(sel) = self.selection.as_mut() {
+            sel.view = sync.view;
+        }
         // An ACL grant / revoke advances the owner's state too, so it
         // wakes this idler; announce what it changed.
         self.refresh_selection_status().await
@@ -1770,7 +2017,9 @@ impl Conn {
         }
         let mut parts = args.splitn(2, ' ');
         let sub = parts.next().unwrap_or("").to_ascii_uppercase();
-        let rest = parts.next().unwrap_or("").trim();
+        // Leading spaces only: the tail may end inside a literal whose
+        // payload ends in spaces.
+        let rest = parts.next().unwrap_or("").trim_start_matches(' ');
         match sub.as_str() {
             "SEARCH" => self.cmd_uid_search(tag, rest).await,
             "FETCH" => self.cmd_uid_fetch(tag, rest).await,
@@ -1969,6 +2218,15 @@ impl Conn {
         let Some(snapshot) = snapshot else {
             return self.bye_stale_selection().await;
         };
+        // FLAGS reported here are flags the session now knows, so a
+        // CHANGEDSINCE result is not repeated by the next IDLE.
+        if attrs.contains(&FetchAttr::Flags) {
+            let reported: Vec<(u32, u64)> = snapshot
+                .iter()
+                .map(|(_, uid, modseq, _)| (*uid, *modseq))
+                .collect();
+            self.note_flags_reported(&reported);
+        }
 
         // Per-attachment-byte sleep. Walk requested BODY[N] attrs
         // (N>=2 is the attachment-part path; N=1 is the text body
@@ -2059,6 +2317,7 @@ impl Conn {
             self.condstore_enabled = true;
         }
         let report_modseq = self.condstore_enabled;
+        let mut flags_reported: Vec<(u32, u64)> = Vec::new();
         // Mutate under a write guard, collect the per-message FETCH
         // lines for emission *after* the guard drops. Every matched
         // message contributes one transition entry under
@@ -2125,12 +2384,14 @@ impl Conn {
                 let Some(email) = fix.emails.iter().find(|e| e.id == id) else {
                     continue;
                 };
+                let modseq = fix.email_modseq(&acct, &id);
                 let mut items = vec![format!("UID {uid}")];
                 if !store_op.silent {
                     items.push(format!("FLAGS ({})", flags_for(email)));
+                    flags_reported.push((uid, modseq));
                 }
                 if report_modseq {
-                    items.push(format!("MODSEQ ({})", fix.email_modseq(&acct, &id)));
+                    items.push(format!("MODSEQ ({modseq})"));
                 }
                 if items.len() > 1 {
                     emitted.push(format!("* {seq} FETCH ({})\r\n", items.join(" ")));
@@ -2138,6 +2399,11 @@ impl Conn {
             }
             (emitted, modified, stale, refused)
         };
+        // The session now knows these messages' flags as of the modseq
+        // just reported. A `.SILENT` store reports no FLAGS, so it moves
+        // no baseline: an external change it did not overwrite must still
+        // reach an idler.
+        self.note_flags_reported(&flags_reported);
         if stale {
             return self.bye_stale_selection().await;
         }
@@ -2411,6 +2677,7 @@ impl Conn {
         // carries it. Destination incarnation's UIDVALIDITY; none when
         // nothing moved or the target is not selectable by the viewer.
         let moved = !src_uids.is_empty();
+        self.note_removed(&src_uids);
         let pairs: Vec<(u32, u32)> = src_uids.iter().copied().zip(dst_uids).collect();
         let code = copyuid_code(dst_uidvalidity, &pairs, &target_rights);
         if !code.is_empty() {
@@ -2533,6 +2800,8 @@ impl Conn {
         if let Some(tail) = refused {
             return self.write_line(&format!("{tag} {tail}")).await;
         }
+        let removed: Vec<u32> = expunged_seqs.iter().map(|(_, uid)| *uid).collect();
+        self.note_removed(&removed);
 
         if self.qresync_enabled {
             // RFC 7162 3.2.10: once QRESYNC is enabled the server MUST
@@ -3054,14 +3323,87 @@ fn matched_messages(
         .collect()
 }
 
-/// Live IMAP UIDs for `mailbox_id`, in sequence order. A thin wrapper
-/// over [`mailbox_messages`] that drops the email payload - the IDLE
-/// diff only needs the UID set to detect arrivals and expunges.
-fn live_uids(fixture: &Fixture, account_id: &str, mailbox_id: &str) -> Vec<u32> {
+/// The live mailbox as a session view: every live UID with its current
+/// modseq. What SELECT / EXAMINE establishes.
+fn live_view(fixture: &Fixture, account_id: &str, mailbox_id: &str) -> BTreeMap<u32, u64> {
     mailbox_messages(fixture, account_id, mailbox_id)
         .iter()
-        .map(|(uid, _)| *uid)
+        .map(|(uid, email)| (*uid, fixture.email_modseq(account_id, &email.id)))
         .collect()
+}
+
+/// One `* <seq> FETCH (UID u FLAGS (..)[ MODSEQ (m)])` line reporting a
+/// message's flags, the shape every unsolicited flag report takes
+/// (QRESYNC SELECT, IDLE). MODSEQ rides along once CONDSTORE is enabled
+/// (RFC 7162 3.2.4).
+fn flags_fetch_line(seq: u32, uid: u32, modseq: u64, email: &Email, with_modseq: bool) -> String {
+    let attrs: &[FetchAttr] = if with_modseq {
+        &[FetchAttr::Uid, FetchAttr::Flags, FetchAttr::ModSeq]
+    } else {
+        &[FetchAttr::Uid, FetchAttr::Flags]
+    };
+    fetch_response_line(seq, uid, modseq, email, attrs)
+}
+
+/// What the live mailbox holds that a session view does not know, as
+/// [`sync_view`] computes it under one guard.
+struct ViewSync {
+    /// UIDs in the view that are no longer live, with their 1-based
+    /// position in the view (the sequence number the client holds).
+    removed: Vec<(u32, u32)>,
+    /// Live UIDs the view does not hold.
+    arrivals: usize,
+    /// Live message count after the sync.
+    exists: usize,
+    /// Rendered FETCH lines for messages in both whose modseq moved past
+    /// the view's baseline, numbered in the live view.
+    changed: Vec<String>,
+    /// The live mailbox as the new view.
+    view: BTreeMap<u32, u64>,
+}
+
+/// Diff the live mailbox against a session `view`. UIDs only grow within
+/// one incarnation, so arrivals sort after every kept message and the
+/// live position of a kept message is its position once the removals
+/// and the EXISTS are applied: the FETCH numbering below is the one the
+/// client holds at the point the lines are read.
+fn sync_view(
+    fixture: &Fixture,
+    account_id: &str,
+    mailbox_id: &str,
+    view: &BTreeMap<u32, u64>,
+    with_modseq: bool,
+) -> ViewSync {
+    let live = mailbox_messages(fixture, account_id, mailbox_id);
+    let live_set: HashSet<u32> = live.iter().map(|(uid, _)| *uid).collect();
+    let removed = view
+        .keys()
+        .enumerate()
+        .filter(|(_, uid)| !live_set.contains(uid))
+        .map(|(i, uid)| (u32::try_from(i + 1).expect("seq fits in u32"), *uid))
+        .collect();
+    let mut arrivals = 0;
+    let mut changed = Vec::new();
+    let mut new_view = BTreeMap::new();
+    for (i, (uid, email)) in live.iter().enumerate() {
+        let modseq = fixture.email_modseq(account_id, &email.id);
+        new_view.insert(*uid, modseq);
+        match view.get(uid) {
+            None => arrivals += 1,
+            Some(&known) if modseq > known => {
+                let seq = u32::try_from(i + 1).expect("seq fits in u32");
+                changed.push(flags_fetch_line(seq, *uid, modseq, email, with_modseq));
+            }
+            Some(_) => {}
+        }
+    }
+    ViewSync {
+        removed,
+        arrivals,
+        exists: live.len(),
+        changed,
+        view: new_view,
+    }
 }
 
 fn mailbox_counts(fixture: &Fixture, account_id: &str, mailbox_id: &str) -> Counts {
@@ -3273,6 +3615,28 @@ pub(crate) fn sasl_extract_password(mech: &str, decoded: &[u8]) -> Option<String
     }
 }
 
+/// Read a literal the command reader spliced in (`{n}\r\n` then exactly
+/// `n` octets, see [`Conn::read_framed_command`]) starting at byte `at`
+/// of `s`. Returns the payload and the index just past it. The reader
+/// validated each payload as UTF-8 on its own, so both ends fall on char
+/// boundaries; `get` still refuses rather than panics if they do not.
+fn take_literal(s: &str, at: usize) -> Option<(&str, usize)> {
+    let rest = s.get(at..)?.strip_prefix('{')?;
+    let close = rest.find('}')?;
+    let digits = &rest[..close];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: usize = digits.parse().ok()?;
+    let marker_end = at + 1 + close + 1;
+    if !s.get(marker_end..)?.starts_with("\r\n") {
+        return None;
+    }
+    let start = marker_end + 2;
+    let end = start.checked_add(n)?;
+    Some((s.get(start..end)?, end))
+}
+
 struct AstringParser<'a> {
     s: &'a str,
     i: usize,
@@ -3307,6 +3671,11 @@ impl<'a> AstringParser<'a> {
             return None;
         }
         let bytes = self.s.as_bytes();
+        if bytes[self.i] == b'{' {
+            let (value, next) = take_literal(self.s, self.i)?;
+            self.i = next;
+            return Some(value.to_string());
+        }
         if bytes[self.i] == b'"' {
             self.i += 1;
             let mut start = self.i;
@@ -3560,9 +3929,9 @@ enum SearchRefusal {
     BadCharset,
 }
 
-/// One lexical item of a search program. Client-sent literals
-/// (`{n}`) are not read by the mock's line reader, so a `{` is a
-/// refusal rather than a token.
+/// One lexical item of a search program. A client-sent literal
+/// (spliced in by the command reader) lexes as `Quoted`: both are
+/// strings, and neither may stand where an atom is required.
 #[derive(Debug, PartialEq, Eq)]
 enum SearchToken {
     Atom(String),
@@ -3573,43 +3942,54 @@ enum SearchToken {
 
 fn tokenize_search(args: &str) -> Option<Vec<SearchToken>> {
     let mut out = Vec::new();
-    let mut chars = args.chars().peekable();
-    while let Some(&c) = chars.peek() {
+    let mut i = 0;
+    let next_char = |i: usize| args[i..].chars().next();
+    while let Some(c) = next_char(i) {
         match c {
-            ' ' | '\t' => {
-                chars.next();
-            }
+            ' ' | '\t' => i += 1,
             '(' => {
-                chars.next();
+                i += 1;
                 out.push(SearchToken::Open);
             }
             ')' => {
-                chars.next();
+                i += 1;
                 out.push(SearchToken::Close);
             }
+            // A literal operand: its payload is taken by octet count, so
+            // spaces, quotes, parens and CRLF inside it are data. It is a
+            // string like a quoted one.
+            '{' => {
+                let (value, next) = take_literal(args, i)?;
+                out.push(SearchToken::Quoted(value.to_string()));
+                i = next;
+            }
             '"' => {
-                chars.next();
+                i += 1;
                 let mut s = String::new();
                 loop {
-                    match chars.next()? {
+                    let ch = next_char(i)?;
+                    i += ch.len_utf8();
+                    match ch {
                         '"' => break,
-                        '\\' => s.push(chars.next()?),
+                        '\\' => {
+                            let escaped = next_char(i)?;
+                            i += escaped.len_utf8();
+                            s.push(escaped);
+                        }
                         ch => s.push(ch),
                     }
                 }
                 out.push(SearchToken::Quoted(s));
             }
-            '{' => return None,
             _ => {
-                let mut s = String::new();
-                while let Some(&ch) = chars.peek() {
+                let start = i;
+                while let Some(ch) = next_char(i) {
                     if matches!(ch, ' ' | '\t' | '(' | ')' | '"' | '{') {
                         break;
                     }
-                    s.push(ch);
-                    chars.next();
+                    i += ch.len_utf8();
                 }
-                out.push(SearchToken::Atom(s));
+                out.push(SearchToken::Atom(args[start..i].to_string()));
             }
         }
     }
@@ -4311,6 +4691,9 @@ struct QResync {
     /// the rest of the parameter is ignored (no VANISHED): the client's
     /// UIDs name a previous incarnation.
     uidvalidity: u32,
+    /// 2nd element: the last modseq the client's cache is synchronised
+    /// to. Every message above it is reported by an untagged FETCH.
+    modseq: u64,
     /// 3rd element (optional): the UID set the client still believes is
     /// live. When present, `VANISHED (EARLIER)` is bounded to it; when
     /// absent the mock reports every expunged slot.
@@ -4345,10 +4728,11 @@ fn parse_seq_match_set(s: &str) -> Option<u64> {
 /// Parse `SELECT`/`EXAMINE` arguments: a mailbox astring optionally
 /// followed by a `(select-param ...)` group. Recognised params are
 /// `CONDSTORE` and `QRESYNC (<uidvalidity> <modseq> [<known-uids>
-/// [<seq-match-data>]])`. The `modseq` / seq-match elements are
-/// validated but not acted on - the mock resolves VANISHED straight
-/// from UID history - while the `uidvalidity` gates VANISHED and the
-/// optional known-UID set bounds it.
+/// [<seq-match-data>]])`. The `uidvalidity` gates the whole parameter,
+/// the `modseq` selects the changed messages SELECT reports, and the
+/// optional known-UID set bounds both those and VANISHED. Seq-match data
+/// is validated but not acted on: the mock resolves VANISHED straight
+/// from UID history.
 /// Returns `None` on any syntax error so the caller replies `BAD`.
 fn parse_select_args(args: &str) -> Option<SelectArgs> {
     let mut p = AstringParser { s: args, i: 0 };
@@ -4376,8 +4760,7 @@ fn parse_select_args(args: &str) -> Option<SelectArgs> {
                 return None;
             }
             // uidvalidity (nz-number) + modseq (mod-sequence-value,
-            // 1..=2^63-1, RFC 7162 section 7): required; modseq is
-            // validated but not acted on.
+            // 1..=2^63-1, RFC 7162 section 7): both required.
             let uidvalidity: u32 = p.next_atom()?.parse().ok()?;
             let modseq: u64 = p.next_atom()?.parse().ok()?;
             if uidvalidity == 0 || modseq == 0 || modseq > i64::MAX as u64 {
@@ -4415,6 +4798,7 @@ fn parse_select_args(args: &str) -> Option<SelectArgs> {
             }
             out.qresync = Some(QResync {
                 uidvalidity,
+                modseq,
                 known_uids,
             });
         } else {
@@ -5157,8 +5541,9 @@ struct Parsed<'a> {
 
 /// Split a command line into tag / command / rest. Returns `None` if
 /// the line is empty or has no command word.
+/// The command reader already trimmed the final line's trailing spaces;
+/// trimming here would cut into a literal that ends the command.
 fn parse_command_line(line: &str) -> Option<Parsed<'_>> {
-    let line = line.trim_end_matches(' ');
     if line.is_empty() {
         return None;
     }

@@ -161,11 +161,15 @@ contract harness scripts can rely on.
   (`"UID FETCH"`); a bare `UID` with no sub-command records as
   `"UID"`.
 - `detail.tag`: the IMAP tag (`a1`, `a2`, ...).
-- `detail.args`: the rest of the line, with one carve-out:
+- `detail.args`: the rest of the command, with one carve-out:
   `LOGIN` records `""` and `AUTHENTICATE` records only the
   mechanism token, never the credential payload. The `+`
   continuation line for SASL is read inside the AUTH handler
-  and never reaches the recorder.
+  and never reaches the recorder. A command carrying client
+  literals is recorded once, whole, each literal in its wire form
+  `{n}\r\n<payload>`. A command refused while it is being framed
+  (oversized literal, `{n+}`, non-UTF-8 bytes) is answered `BAD`
+  and not recorded.
 - `detail.attrs` (UID FETCH only): the parsed FETCH item list as a
   JSON array of stable string labels (`"UID"`, `"FLAGS"`,
   `"INTERNALDATE"`, `"RFC822.SIZE"`, `"BODY[]"`, `"BODY[HEADER]"`,

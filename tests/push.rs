@@ -678,3 +678,120 @@ async fn imap_idle_observes_exists_and_expunge_on_step() {
     drop(client);
     let _ = task.await;
 }
+
+/// IDLE diffs against what the session was told, not against the mailbox
+/// at IDLE entry: an arrival between SELECT and IDLE is announced as soon
+/// as the idle starts. A flag change reaches the idler as an untagged
+/// FETCH carrying MODSEQ (QRESYNC enables CONDSTORE), and once QRESYNC is
+/// enabled an expunge is `* VANISHED <uid>`, never `* n EXPUNGE`
+/// (RFC 7162 3.2.10.2).
+#[tokio::test]
+async fn imap_idle_under_qresync_reports_vanished_flags_and_pre_idle_arrivals() {
+    let (jmap, _gmail, _graph, shared) = routers();
+
+    let (server, mut client) = tokio::io::duplex(32 * 1024);
+    let (_tx, rx) = watch::channel(false);
+    let fix = std::sync::Arc::clone(&shared.fixture);
+    let push = shared.push.clone();
+    let task = tokio::spawn(async move {
+        let mut rx = rx;
+        imap::serve_connection(
+            server,
+            imap::Handles {
+                push,
+                ..imap::Handles::new(fix)
+            },
+            &mut rx,
+        )
+        .await
+    });
+
+    client
+        .write_all(b"a1 LOGIN \"u\" \"p\"\r\na2 ENABLE QRESYNC\r\na3 SELECT \"INBOX\"\r\n")
+        .await
+        .unwrap();
+    let pre = read_until(&mut client, "a3 OK").await;
+    assert!(pre.contains("* 2 EXISTS"), "baseline INBOX has 2: {pre:?}");
+
+    // Lands while no IDLE is running: nothing is sent yet.
+    step(&jmap, "new").await;
+    client.write_all(b"a4 IDLE\r\n").await.unwrap();
+    let entry = read_until(&mut client, "RECENT").await;
+    assert!(entry.contains("+ idling"), "idle started: {entry:?}");
+    assert!(
+        entry.contains("* 3 EXISTS"),
+        "the pre-IDLE arrival is announced on entry: {entry:?}"
+    );
+
+    step(&jmap, "change").await;
+    let flags = read_until(&mut client, "MODSEQ").await;
+    assert!(
+        flags.contains("* 2 FETCH (UID 2 FLAGS (") && flags.contains("\\Flagged"),
+        "flag change reported as FETCH: {flags:?}"
+    );
+
+    step(&jmap, "delete").await;
+    let gone = read_until(&mut client, "VANISHED").await;
+    assert!(gone.contains("* VANISHED 1\r\n"), "VANISHED: {gone:?}");
+    assert!(
+        !gone.contains("EXPUNGE"),
+        "no EXPUNGE under QRESYNC: {gone:?}"
+    );
+
+    client.write_all(b"DONE\r\n").await.unwrap();
+    let done = read_until(&mut client, "a4 OK").await;
+    assert!(done.contains("a4 OK IDLE terminated"), "{done:?}");
+
+    drop(client);
+    let _ = task.await;
+}
+
+/// A `.SILENT` STORE reports no FLAGS, so it must not count as telling
+/// the session a message's flags: an external change to the same message
+/// before it still reaches the next IDLE.
+#[tokio::test]
+async fn imap_silent_store_does_not_hide_an_external_flag_change_from_idle() {
+    let (jmap, _gmail, _graph, shared) = routers();
+
+    let (server, mut client) = tokio::io::duplex(32 * 1024);
+    let (_tx, rx) = watch::channel(false);
+    let fix = std::sync::Arc::clone(&shared.fixture);
+    let push = shared.push.clone();
+    let task = tokio::spawn(async move {
+        let mut rx = rx;
+        imap::serve_connection(
+            server,
+            imap::Handles {
+                push,
+                ..imap::Handles::new(fix)
+            },
+            &mut rx,
+        )
+        .await
+    });
+
+    client
+        .write_all(b"a1 LOGIN \"u\" \"p\"\r\na2 SELECT \"INBOX\"\r\n")
+        .await
+        .unwrap();
+    read_until(&mut client, "a2 OK").await;
+    // Another party flags email-002 (UID 2); this session then stores on
+    // it silently and learns nothing of the \Flagged it did not set. The
+    // script is a cursor, so "new" runs first.
+    step(&jmap, "new").await;
+    step(&jmap, "change").await;
+    client
+        .write_all(b"a3 UID STORE 2 +FLAGS.SILENT (\\Answered)\r\na4 IDLE\r\n")
+        .await
+        .unwrap();
+    let entry = read_until(&mut client, "FETCH").await;
+    assert!(
+        entry.contains("* 2 FETCH (UID 2 FLAGS (") && entry.contains("\\Flagged"),
+        "the external change is reported on IDLE entry: {entry:?}"
+    );
+
+    client.write_all(b"DONE\r\n").await.unwrap();
+    read_until(&mut client, "a4 OK").await;
+    drop(client);
+    let _ = task.await;
+}

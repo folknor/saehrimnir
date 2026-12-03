@@ -936,8 +936,12 @@ advancing on every mutation); per-message `MODSEQ`
 modseq (and auto-appends `MODSEQ` to the response per RFC 7162
 3.1.4.1) so a mutated message surfaces in the next delta FETCH while
 untouched ones are skipped; and a `(QRESYNC ...)` `SELECT` emits
-`* VANISHED (EARLIER) <uids>` for expunged UID-history slots, bounded
-to the client's known-UID set. A never-mutated fixture still reports
+`* VANISHED (EARLIER) <uids>` for expunged UID-history slots, then a
+`FETCH (UID FLAGS MODSEQ)` per message changed since the parameter's
+modseq, both bounded to the client's known-UID set; a SELECT that
+replaces a selection first sends `* OK [CLOSED]`. Client literals
+(`{n}`) are framed by octet count in the command reader and read by
+every astring and SEARCH string argument. A never-mutated fixture still reports
 `HIGHESTMODSEQ 1` / `MODSEQ (1)`, so baseline snapshots stay
 byte-stable. This closed the gap that made bifrost's real
 `SELECT INBOX (CONDSTORE)` reply `BAD` (the reason an MITM proxy was
@@ -1422,12 +1426,16 @@ Per protocol:
 - IMAP IDLE: `IDLE` is advertised in CAPABILITY and implemented
   (`src/imap.rs::cmd_idle`). A connection in the Selected state parks
   on `IDLE` and registers a waiter on the shared `PushHub`. On state
-  advance, every idling connection on the touched account recomputes
-  its selected mailbox's live message set and emits the unsolicited
-  untagged responses (`* n EXPUNGE` highest-seq-first, `* n EXISTS` +
-  `* n RECENT` for arrivals). `DONE` ends the idle. The waiter carries
-  no payload - the connection diffs against its own last-emitted view,
-  so coalesced wakes still produce one correct diff. No observability
+  advance, every idling connection on the touched account diffs its
+  selected mailbox against the session's view (`Selection::view`: the
+  UIDs it was told of, each with the modseq its flags were last
+  reported at) and emits the unsolicited untagged responses (removals
+  as `* VANISHED <uids>` once QRESYNC is enabled, else `* n EXPUNGE`
+  highest-seq-first; `* n EXISTS` + `* n RECENT` for arrivals;
+  `* n FETCH (UID FLAGS [MODSEQ])` for flag changes). The same diff
+  runs once on IDLE entry, so a change between SELECT and IDLE is not
+  lost. `DONE` ends the idle. The waiter carries no payload, so
+  coalesced wakes still produce one correct diff. No observability
   log of its own (it is live wire transport only); assert via a live
   IMAP connection in tests.
 - EWS streaming: `Subscribe` (StreamingSubscription) registers a

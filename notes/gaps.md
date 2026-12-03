@@ -106,33 +106,36 @@ gated on our own advertisement - ENVELOPE breaks it regardless.
 | Item | bifrost evidence | sæhrimnir status | Effort |
 |---|---|---|---|
 | `FETCH ENVELOPE` | `inventory.rs:227`, `get.rs:215` (every full projection) | **DONE** - `parse_fetch_attrs` parses `ENVELOPE`; `render_envelope` emits the RFC 3501 7.4.2 structure (date/subject/from/sender/reply-to/to/cc/bcc/in-reply-to/message-id) from fixture `Email` | M (shipped) |
-| `FETCH MODSEQ` (CONDSTORE) | `inventory.rs:231`, `get.rs:207/219`; `folder_registry.rs` requires a real per-message MODSEQ (errors on "FETCH returned MODSEQ 0") | **DONE** - emits `MODSEQ (1)` per message (non-zero, consistent with pinned `HIGHESTMODSEQ 1`) | M (shipped) |
+| `FETCH MODSEQ` (CONDSTORE) | `inventory.rs:231`, `get.rs:207/219`; `folder_registry.rs` requires a real per-message MODSEQ (errors on "FETCH returned MODSEQ 0") | **DONE** - emits the real per-message modseq (`1` on a never-mutated fixture) | M (shipped) |
 
 ### P1
 
 | Item | bifrost evidence | sæhrimnir status | Effort |
 |---|---|---|---|
-| `SELECT (QRESYNC ...)` + `VANISHED` responses | ENABLEs QRESYNC, then QRESYNC SELECT reads `VANISHED` and the changed-message FETCHes for delta | `VANISHED (EARLIER)` emitted; changed-message FETCHes are not (below) | M |
+| `SELECT (QRESYNC ...)` + `VANISHED` responses | ENABLEs QRESYNC, then QRESYNC SELECT reads `VANISHED` and the changed-message FETCHes for delta | **DONE** - `VANISHED (EARLIER)` and the changed-message `FETCH (UID FLAGS MODSEQ)` | M (shipped) |
 
-**OPEN: a QRESYNC SELECT reports no changed messages.** RFC 7162
-3.2.5.1 has the server answer a `(QRESYNC (<uidvalidity> <modseq>
-...))` SELECT with an untagged `FETCH (UID FLAGS MODSEQ)` for every
-message changed since `<modseq>`; `cmd_select` parses `modseq` and
-discards it. bifrost's QRESYNC walk reads `changed_messages` from the
-SELECT, so a flag-only change on a known UID is not surfaced through
-that path against the mock (bifrost otherwise only reconciles
-`EXISTS` against its UID count). Read on both sides, not run.
+**OPEN: only IDLE announces mailbox changes.** The session view
+(`Selection::view`) is synced by IDLE alone. Between commands a
+change landing from elsewhere is not announced (no EXISTS / EXPUNGE /
+FETCH on NOOP or before a command), yet `UID FETCH`, `UID SEARCH`,
+`UID STORE`, `UID EXPUNGE` and `UID MOVE` number their responses from
+the live mailbox, so their sequence numbers can disagree with the
+client's map. Announcing at every command boundary was weighed and
+rejected for now: bifrost's FETCH and STORE consumers collect
+unrelated unsolicited FETCHes and drop them, its CONDSTORE walk would
+publish a CHANGEDSINCE update twice, and RFC 7162 forbids VANISHED
+during a `UID SEARCH` naming sequence numbers. The fix is the command
+response computing from the same snapshot as the announcement, or
+NOOP-only announcement.
 
-**OPEN: IDLE reports `* n EXPUNGE` under QRESYNC.** `emit_idle_updates`
-always sends `* n EXPUNGE`; RFC 7162 3.2.10 requires `VANISHED` once
-QRESYNC is enabled, as `UID EXPUNGE` and `UID MOVE` already do.
+**OPEN: IDLE `RECENT` is the arrival count of one burst.** RFC 3501
+7.3.2 makes `RECENT` the number of messages carrying `\Recent`; the
+mock reports no `\Recent` anywhere (SELECT says `* 0 RECENT`, SEARCH
+`NEW` / `RECENT` match nothing) but IDLE sends `* <arrivals> RECENT`.
 
-**OPEN: client-sent literals are not read.** The command reader has no
-`{n}` literal support, so `UID SEARCH` refuses one with `BAD`. bifrost
-sends search strings carrying control characters, and (without UTF8
-mode, which the mock does not advertise) non-ASCII search strings, as
-synchronizing literals, so such a `SearchMessages` call fails against
-the mock. ASCII printable criteria work.
+**OPEN: `RENAME INBOX` renames the record.** RFC 3501 6.3.5 has it move
+INBOX's messages to the new name and leave INBOX empty; `cmd_rename`
+only renames the mailbox.
 
 ### Intentional omissions confirmed safe
 `APPEND`, plain `MOVE`, `NOTIFY`, and `COMPRESS` return `BAD` and

@@ -1009,6 +1009,95 @@ async fn qresync_select_emits_vanished_for_expunged_uid() {
     );
 }
 
+/// RFC 7162 3.2.5.1: a QRESYNC SELECT reports every message whose modseq
+/// is above the client's with `FETCH (UID FLAGS MODSEQ)` after any
+/// VANISHED (EARLIER), bounded to the known-UID set when one is given,
+/// and nothing for a UIDVALIDITY that is not the mailbox's. The second
+/// SELECT on the connection implicitly closes the first, announced with
+/// `OK [CLOSED]` (RFC 7162 3.2.11).
+#[tokio::test]
+async fn qresync_select_reports_messages_changed_since_the_client_modseq() {
+    let script = b"\
+        a LOGIN \"u\" \"p\"\r\n\
+        b SELECT \"INBOX\"\r\n\
+        c UID STORE 2 +FLAGS (\\Answered)\r\n\
+        d ENABLE QRESYNC\r\n\
+        e SELECT \"INBOX\" (QRESYNC (1 1 1:2))\r\n\
+        f SELECT \"INBOX\" (QRESYNC (1 1 1))\r\n\
+        g SELECT \"INBOX\" (QRESYNC (9 1))\r\n\
+        h LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+    let section = |from: &str, to: &str| -> String {
+        let after = out.split(from).nth(1).expect(from);
+        after.split(to).next().expect(to).to_string()
+    };
+    let e = section("d OK ENABLE completed", "e OK");
+    assert!(
+        e.starts_with("\r\n* OK [CLOSED]"),
+        "implicit close announced first: {e}"
+    );
+    assert!(
+        e.contains("* 2 FETCH (UID 2 FLAGS (")
+            && e.contains("\\Answered")
+            && e.contains("MODSEQ (2))"),
+        "changed UID 2 reported: {e}"
+    );
+    assert!(!e.contains("UID 1 FLAGS"), "unchanged UID 1 is not: {e}");
+    let f = section("e OK", "f OK");
+    assert!(!f.contains("FETCH"), "UID 2 outside the known set: {f}");
+    let g = section("f OK", "g OK");
+    assert!(!g.contains("FETCH"), "another UIDVALIDITY is ignored: {g}");
+}
+
+/// Client-sent synchronizing literals (RFC 3501 4.3) frame by octet
+/// count: the server answers `+` and the payload's spaces, quotes and
+/// parens are data. An astring argument (LOGIN, SELECT) and a SEARCH
+/// operand both accept one. A literal larger than the command budget is
+/// refused before `+`, and LITERAL+ (not advertised) is consumed and
+/// refused, leaving the next command in step.
+#[tokio::test]
+async fn client_literals_are_read_by_octet_count() {
+    let script = b"\
+        a LOGIN {1}\r\nu {1}\r\np\r\n\
+        b SELECT {5}\r\nINBOX\r\n\
+        c UID SEARCH SUBJECT {5}\r\nre: H\r\n\
+        d UID SEARCH SUBJECT {3}\r\n\"( \r\n\
+        e UID SEARCH SUBJECT {99999999}\r\n\
+        f UID SEARCH SUBJECT {2+}\r\nre\r\n\
+        g NOOP\r\n\
+        h LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+    assert!(out.contains("+ Ready for literal data\r\n"), "{out}");
+    assert!(out.contains("a OK"), "LOGIN via literals: {out}");
+    assert!(
+        out.contains("b OK [READ-WRITE] SELECT"),
+        "SELECT via literal: {out}"
+    );
+    assert!(
+        out.contains("* SEARCH 2\r\nc OK"),
+        "SEARCH literal operand: {out}"
+    );
+    assert!(
+        out.contains("* SEARCH\r\nd OK"),
+        "payload syntax is data: {out}"
+    );
+    assert!(out.contains("e BAD literal too large"), "{out}");
+    assert!(out.contains("f BAD LITERAL+ is not advertised"), "{out}");
+    assert!(out.contains("g OK"), "stream stays in step: {out}");
+}
+
+/// Command bytes that are not UTF-8 are a tagged BAD after the command is
+/// framed, not a dropped connection.
+#[tokio::test]
+async fn non_utf8_command_is_a_tagged_bad() {
+    let script =
+        b"a LOGIN \"u\" \"p\"\r\nb NOOP \xff\r\nc SELECT {2}\r\n\xff\xfe\r\nd NOOP\r\ne LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+    assert!(out.contains("b BAD command is not valid UTF-8"), "{out}");
+    assert!(out.contains("c BAD literal is not valid UTF-8"), "{out}");
+    assert!(out.contains("d OK"), "stream stays in step: {out}");
+}
+
 /// The criteria bifrost's `SearchMessages` compiles, against the
 /// imap-small pair (UID 1: alice, "Hello", \Seen, sent 09:59:50Z;
 /// UID 2: carol, "Re: Hello", \Flagged, sent 10:59:55Z, both

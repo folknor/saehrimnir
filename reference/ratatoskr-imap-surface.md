@@ -112,9 +112,23 @@ Advertised in v0:
 
 - `IDLE` (RFC 2177) - advertised in CAPABILITY and implemented. The
   test-admin state-mutation trigger (`POST /test/fixture/step` ->
-  `PushHub::emit_state_advance`) wakes an idling connection so it emits
-  the unsolicited `* n EXISTS` / `* n EXPUNGE` / `* n RECENT` for the
-  selected mailbox. See "IDLE" below and `src/imap.rs::cmd_idle`.
+  `PushHub::emit_state_advance`) wakes an idling connection, which
+  diffs the selected mailbox against the session's view (what SELECT
+  and earlier IDLE reports told it) and emits, in this order: removals
+  as `* VANISHED <uids>` once the connection has `ENABLE QRESYNC`d
+  (RFC 7162 3.2.10.2, no `EARLIER`) and as `* n EXPUNGE` (highest
+  sequence first) otherwise; arrivals as `* n EXISTS` + `* n RECENT`;
+  then `* n FETCH (UID u FLAGS (...))` for each known message whose
+  modseq moved past what the session was last told, with `MODSEQ` once
+  CONDSTORE is enabled. The same diff runs once on IDLE entry, so a
+  change between SELECT and IDLE is reported at once rather than lost
+  to the next wake; a UID the session was never told of is never
+  reported gone. A message's flag baseline moves only when FLAGS are
+  sent for it (SELECT, `UID FETCH ... FLAGS`, a non-silent `UID STORE`,
+  IDLE): a `.SILENT` STORE leaves it, so an external change it did not
+  overwrite still reaches the idler. Commands other than IDLE announce
+  nothing unsolicited; their sequence numbers come from the live
+  mailbox. See `src/imap.rs::cmd_idle`.
 
 NOT advertised in v0:
 
@@ -159,8 +173,9 @@ NOT advertised in v0:
   is accepted too, but only on a connection that has issued
   `ENABLE QRESYNC`: before that it is `BAD` (RFC 7162 3.2.3), and the
   refused parameter does not enable QRESYNC. bifrost ENABLEs before
-  any QRESYNC SELECT. The `modseq` / seq-match elements are validated
-  but not acted on (VANISHED is resolved from UID history):
+  any QRESYNC SELECT. The seq-match element is validated but not acted
+  on (VANISHED is resolved from UID history); `modseq` selects the
+  changed messages the SELECT reports (below).
   `uidvalidity` and `modseq` must be non-zero and `modseq` at most
   2^63-1 (RFC 7162 section 7), and seq-match-data must be a
   `(<known-seqs> <known-uids>)` pair with no `*`, each set written as
@@ -168,12 +183,18 @@ NOT advertised in v0:
   naming the same number of messages (RFC 7162 3.2.5.2 pairs them by
   their Nth members). That canonical form is the mock's accepted
   subset; anything else is `BAD`. The optional
-  known-UID set bounds VANISHED output; and a `uidvalidity` other than
-  the mailbox's current one suppresses VANISHED entirely (RFC 7162
-  3.2.5.1: the client's UIDs belong to a previous incarnation).
+  known-UID set bounds both VANISHED and the changed-message FETCHes;
+  and a `uidvalidity` other than the mailbox's current one suppresses
+  both entirely (RFC 7162 3.2.5.1: the client's UIDs belong to a
+  previous incarnation).
   An unknown select-param or any trailing junk replies `BAD`. Before
   this, the name-only astring parser rejected the trailing parens and
   replied `BAD` to bifrost's real SELECT.
+- A SELECT / EXAMINE issued while a mailbox is selected closes it
+  first and says so with `* OK [CLOSED] previous mailbox closed`
+  before anything else it sends, even when the new mailbox then fails
+  to open (RFC 7162 3.2.11), so the client does not read what follows
+  as the old mailbox's.
 - Untagged responses parsed, in any order, until the tagged OK:
   - `* <n> EXISTS` - total messages.
   - `* OK [UIDVALIDITY <u32>]` - folder identity. Cached per-folder;
@@ -201,6 +222,16 @@ NOT advertised in v0:
     Lets a QRESYNC client prune expunged messages without the
     `UID SEARCH ALL` diff. bifrost's QRESYNC walk reads it (it
     downgrades to CONDSTORE when QRESYNC cannot be negotiated).
+  - `* <seq> FETCH (UID <u> FLAGS (...) MODSEQ (<m>))` - after the
+    VANISHED, one per live message whose `MODSEQ` is above the
+    parameter's `modseq` (the filter `UID FETCH (CHANGEDSINCE)`
+    applies), numbered in the mailbox as it now is (RFC 7162 3.2.5.1).
+    bifrost's QRESYNC walk reads these as `changed_messages`; without
+    them a flag-only change on a UID it already holds is never seen on
+    that path (arrivals reconcile through EXISTS and `UID SEARCH ALL`,
+    expunges through VANISHED). Modseq is kept per email, not per
+    mailbox copy, so a change to one mailbox's copy also reports the
+    others: an over-report, never a miss.
   - `* FLAGS (\Seen \Flagged \Draft ...)` - supported flags.
   - `* OK [PERMANENTFLAGS (\Seen \Flagged \* ...)]` - flags clients
     can set/create. The `\*` token signals custom-keyword support
@@ -333,8 +364,10 @@ forms, `KEYWORD` / `UNKEYWORD`, `FROM` / `TO` / `CC` / `BCC` /
 `SUBJECT` / `HEADER <field> <string>`, `BODY`, `TEXT`, `BEFORE` /
 `ON` / `SINCE`, `SENTBEFORE` / `SENTON` / `SENTSINCE`, `LARGER` /
 `SMALLER`, `UID <set>` and a bare `<sequence-set>`. Unknown keys, a
-missing operand, an empty criteria list and client-sent literals
-(`{n}`) are `BAD`. Every content key reads the assembled RFC 822
+missing operand and an empty criteria list are `BAD`. A string operand
+may be a client literal (`{n}`, see "Wire format strictness"); bifrost
+sends one for an operand it cannot quote (control characters). Every
+content key reads the assembled RFC 822
 bytes `UID FETCH BODY[]` serves (raw-bytes fixtures included): header
 keys match a case-insensitive substring of the unfolded field value
 (an empty string matches any message carrying the field), `BODY` the
@@ -513,13 +546,29 @@ has no `MODSEQ` criterion in the mock, so it is not an enabler here.
   capabilities, flags) are case-insensitive. `connection.rs`.
 - Untagged responses can arrive in any order between command tag and
   tagged OK.
-- Both quoted-string and literal-string forms are accepted on the
-  wire; the mock will use quoted strings for everything that fits and
-  literals only when forced (CR/LF, NUL, > 1024 bytes).
+- The client parser accepts both quoted-string and literal-string
+  forms in server responses. The mock writes an astring as a quoted
+  string unless it is non-ASCII or holds CR / LF, which go out as
+  literals (`imap_astring`); message bodies go out as literals.
+- Client-sent literals (RFC 3501 4.3) are read by octet count wherever
+  the grammar takes a string: every astring argument (LOGIN, SELECT,
+  LIST, CREATE, RENAME, DELETE, STATUS, MYRIGHTS, GETACL, the COPY /
+  MOVE target) and every SEARCH string operand. A synchronizing `{n}`
+  is answered `+ Ready for literal data` before its octets are read.
+  bifrost's command writer sends a literal for any string it cannot
+  quote. One command may occupy at most 1 MiB, lines and literals
+  together: a `{n}` past that is refused with a tagged `BAD` instead
+  of `+`, so the client sends nothing; a line past it closes the
+  connection with `* BYE`, since it cannot be skipped. `{n+}`
+  (LITERAL+) is not advertised: its octets are consumed and the
+  command refused `BAD`. The mock reads commands as UTF-8 (a
+  supported-subset choice, not byte-faithful literal support): a line
+  or literal that is not is a tagged `BAD` after the command is framed,
+  so the next command is read in step.
 - All lines end `\r\n`.
 - NAMESPACE is not parsed by imap_proto; the client extracts the raw
-  line and walks it manually (`connection.rs`). Not relevant
-  in v0 because we do not advertise NAMESPACE.
+  line and walks it manually (`connection.rs`). The mock advertises
+  NAMESPACE (see "Shared folders").
 
 ## Mutation surface (v0)
 
