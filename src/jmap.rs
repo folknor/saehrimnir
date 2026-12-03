@@ -240,6 +240,11 @@ fn dispatch_unchecked(
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
         },
+        "EmailSubmission/query" => match crate::jmap_submission::email_submission_query(&fix, args)
+        {
+            Ok(v) => (name.to_string(), v),
+            Err(err) => ("error".to_string(), err),
+        },
         "Mailbox/queryChanges" | "Email/queryChanges" => match query_changes(&fix, name, args) {
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
@@ -1471,12 +1476,9 @@ fn parse_filter(raw: Option<&Value>) -> Result<Filter, Value> {
 // ── Email/get ───────────────────────────────────────────────────────
 
 /// RFC 8621 §4.2. Always returns the full standard RFC 8621 §4.1
-/// property set; the request's `properties` / `bodyProperties` lists
-/// are not projected (the client ignores extra keys). The one thing
-/// read from `properties` is its `header:*` entries, which are
-/// validated before any id is looked at and served from the assembled
-/// header block (`crate::jmap_headers`); no header property is emitted
-/// unrequested.
+/// default property set, plus explicitly requested `headers`,
+/// `bodyStructure`, and validated `header:*` properties. Body parts
+/// always carry the fields bifrost requests for draft editing.
 fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = args
         .get("accountId")
@@ -1494,6 +1496,11 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         }));
     }
     let headers = crate::jmap_headers::requested(args)?;
+    let requested = |name: &str| {
+        args.get("properties")
+            .and_then(Value::as_array)
+            .is_some_and(|props| props.iter().any(|p| p == name))
+    };
 
     let fetch_text = args
         .get("fetchTextBodyValues")
@@ -1510,9 +1517,26 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let serialize = |e: &Email| {
-        let mut v = serialize_email(e, fetch_text, fetch_html, fetch_all);
+        let block = crate::imap::assembled_rfc822_headers(e);
+        let mut v = serialize_email(e, &block, fetch_text, fetch_html, fetch_all);
         if let Value::Object(obj) = &mut v {
-            crate::jmap_headers::project(&crate::imap::assembled_rfc822_headers(e), &headers, obj);
+            crate::jmap_headers::project(&block, &headers, obj);
+            if requested("headers") {
+                obj.insert(
+                    "headers".into(),
+                    header_list(crate::jmap_headers::split_fields(&block)),
+                );
+            }
+            if requested("bodyStructure") {
+                let structure = if e.raw_bytes.is_some() {
+                    Value::Null
+                } else {
+                    let mut root = serialize_body_structure(e, &crate::mime::tree(e));
+                    root["headers"] = header_list(crate::jmap_headers::split_fields(&block));
+                    root
+                };
+                obj.insert("bodyStructure".into(), structure);
+            }
         }
         v
     };
@@ -1571,7 +1595,13 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     Ok(Value::Object(out))
 }
 
-fn serialize_email(e: &Email, fetch_text: bool, fetch_html: bool, fetch_all: bool) -> Value {
+fn serialize_email(
+    e: &Email,
+    headers: &str,
+    fetch_text: bool,
+    fetch_html: bool,
+    fetch_all: bool,
+) -> Value {
     let mut obj = Map::new();
     obj.insert("id".to_string(), Value::String(e.id.clone()));
     obj.insert(
@@ -1606,12 +1636,11 @@ fn serialize_email(e: &Email, fetch_text: bool, fetch_html: bool, fetch_all: boo
     // are read from its own header block - every field, every mailbox -
     // the way `sender` is. A structured message's block is rendered from
     // those slots, so reading them directly is the same answer.
-    let headers = crate::imap::assembled_rfc822_headers(e);
     if e.raw_bytes.is_some() {
         for (prop, field) in [("from", "From"), ("to", "To")] {
             obj.insert(
                 prop.to_string(),
-                crate::jmap_headers::field_mailboxes(&headers, field),
+                crate::jmap_headers::field_mailboxes(headers, field),
             );
         }
     } else {
@@ -1631,7 +1660,7 @@ fn serialize_email(e: &Email, fetch_text: bool, fetch_html: bool, fetch_all: boo
     // The Email has no Sender slot, so it is read from the assembled
     // header block, where a created email's `sender` and a raw message's
     // own Sender field both live.
-    obj.insert("sender".to_string(), crate::jmap_headers::sender(&headers));
+    obj.insert("sender".to_string(), crate::jmap_headers::sender(headers));
 
     obj.insert(
         "subject".to_string(),
@@ -1720,24 +1749,53 @@ fn serialize_attachment(e: &Email, index: usize, a: &Attachment) -> Value {
     Value::Object(obj)
 }
 
-fn body_parts_and_values(
-    e: &Email,
-    fetch_text: bool,
-    fetch_html: bool,
-    fetch_all: bool,
-) -> (Value, Value, Option<Value>) {
-    // The two body slots, each `(slot, type, value)`. A raw email serves
-    // its whole raw block as the plain value (the raw override preserves
-    // authored content such as unusual line endings). `textBody` lists
-    // only the plain leaf and `htmlBody` only the HTML leaf: bifrost's
-    // reader (`collect_body_values`) takes each list's values without
-    // checking the type, so the RFC 8621 section 4.1.4 fallback of
-    // listing a lone leaf in both would hand it HTML as plain text.
-    let (text, html): (Option<&str>, Option<&str>) = match e.raw_bytes.as_deref() {
+fn header_list<'a>(fields: impl IntoIterator<Item = (&'a str, &'a str)>) -> Value {
+    Value::Array(
+        fields
+            .into_iter()
+            .map(|(name, value)| json!({ "name": name, "value": value }))
+            .collect(),
+    )
+}
+
+fn serialize_body_structure(e: &Email, entity: &crate::mime::Entity) -> Value {
+    use crate::mime::{Kind, Role};
+
+    let mut part = match &entity.kind {
+        Kind::Multipart { children, .. } => json!({
+            "type": entity.mime_type(),
+            "size": entity.body().len(),
+            "partId": null,
+            "blobId": null,
+            "subParts": children.iter().map(|child| serialize_body_structure(e, child)).collect::<Vec<_>>(),
+        }),
+        Kind::Leaf(leaf) => match leaf.role {
+            Role::Attachment(index) => {
+                let mut part = serialize_attachment(e, index, &e.attachments[index]);
+                part["type"] = json!(entity.mime_type());
+                part
+            }
+            role => {
+                let (slot, mime, value) = jmap_body_slots(e)[usize::from(role == Role::Html)];
+                body_part_leaf(
+                    &format!("{}:{slot}", e.id),
+                    &format!("blob-{}-{slot}", e.id),
+                    mime,
+                    i64::try_from(value.map_or(0, str::len)).unwrap_or(i64::MAX),
+                )
+            }
+        },
+    };
+    part["headers"] = header_list(crate::jmap_headers::split_fields(
+        &entity.mime_header_block(),
+    ));
+    part
+}
+
+fn jmap_body_slots(e: &Email) -> [(&'static str, &'static str, Option<&str>); 2] {
+    let (text, html) = match e.raw_bytes.as_deref() {
         Some(raw) => (Some(raw), None),
         None => (
-            // A message with neither slot serves an empty plain leaf,
-            // as the MIME tree does.
             e.body
                 .text
                 .as_deref()
@@ -1745,6 +1803,27 @@ fn body_parts_and_values(
             e.body.html.as_deref(),
         ),
     };
+    [("text", "text/plain", text), ("html", "text/html", html)]
+}
+
+pub(crate) fn body_blob<'a>(e: &'a Email, id: &str) -> Option<(&'static str, &'a str)> {
+    let slot = id
+        .strip_prefix("blob-")?
+        .strip_prefix(&e.id)?
+        .strip_prefix('-')?;
+    jmap_body_slots(e)
+        .into_iter()
+        .find_map(|(name, mime, value)| value.filter(|_| name == slot).map(|value| (mime, value)))
+}
+
+fn body_parts_and_values(
+    e: &Email,
+    fetch_text: bool,
+    fetch_html: bool,
+    fetch_all: bool,
+) -> (Value, Value, Option<Value>) {
+    // Bifrost collects each list independently, so each lists only its own type.
+    let [(text_slot, text_type, text), (html_slot, html_type, html)] = jmap_body_slots(e);
     let mut body_values = Map::new();
     let mut list = |slot: &str, mime: &str, value: Option<&str>, fetch: bool| -> Value {
         let Some(value) = value else {
@@ -1765,8 +1844,8 @@ fn body_parts_and_values(
         }
         Value::Array(vec![body_part_leaf(&part_id, &blob_id, mime, size)])
     };
-    let text_body = list("text", "text/plain", text, fetch_text || fetch_all);
-    let html_body = list("html", "text/html", html, fetch_html || fetch_all);
+    let text_body = list(text_slot, text_type, text, fetch_text || fetch_all);
+    let html_body = list(html_slot, html_type, html, fetch_html || fetch_all);
     let body_values = (fetch_text || fetch_html || fetch_all).then_some(Value::Object(body_values));
     (text_body, html_body, body_values)
 }
@@ -2192,6 +2271,27 @@ fn build_email_from_create(
             &unknown,
         ));
     }
+    let mut projected = None;
+    let mut extra_headers = Vec::new();
+    for (prop, value) in body {
+        if let Some((key, decode)) = crate::jmap_headers::carried_property(prop) {
+            let raw = value
+                .as_str()
+                .filter(|raw| crate::jmap_headers::safe_raw_value(raw))
+                .ok_or_else(|| invalid_property(prop, "expected one safe raw field value"))?;
+            let projected = projected.get_or_insert_with(|| body.clone());
+            if projected.insert(key.to_string(), decode(raw)).is_some() {
+                return Err(invalid_property(
+                    prop,
+                    "header given by more than one property",
+                ));
+            }
+            projected.remove(prop);
+            let name = prop.trim_start_matches("header:");
+            extra_headers.push((name.to_string(), raw.to_string()));
+        }
+    }
+    let body = projected.as_ref().unwrap_or(body);
     let mailbox_ids = create_mailbox_ids(fix, scope, body)?;
     let keywords = create_keywords(body)?;
     // Determinism: a create-into-empty-fixture must produce the
@@ -2256,8 +2356,11 @@ fn build_email_from_create(
     let message_id = create_message_ids(body, "messageId")?;
     let in_reply_to = create_message_ids(body, "inReplyTo")?;
     let references = create_message_ids(body, "references")?;
-    let mut extra_headers: Vec<(String, String)> = Vec::new();
-    if !sender.is_empty() {
+    if !sender.is_empty()
+        && !extra_headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("Sender"))
+    {
         let raw = sender
             .iter()
             .map(|a| json!({ "name": a.name, "email": a.email }))
@@ -2270,7 +2373,8 @@ fn build_email_from_create(
     }
     // RFC 8621 section 4.6: one header field may not be given by two
     // properties (two forms of one name, or `:all` plus a single form).
-    let mut header_names: Vec<String> = Vec::new();
+    let mut header_names: Vec<String> =
+        extra_headers.iter().map(|(name, _)| name.clone()).collect();
     for (prop, value) in body.iter().filter(|(k, _)| k.starts_with("header:")) {
         let (name, raws) = crate::jmap_headers::encode_create(prop, value)
             .expect("starts with header:")
@@ -2551,6 +2655,8 @@ pub(crate) fn patch_sets_deleted_keyword(patch: &Value) -> bool {
 /// One leaf of an `Email/set` create's body (RFC 8621 section 4.1.4
 /// `EmailBodyPart`), as far as the create path reads it.
 struct CreateLeaf<'a> {
+    raw_headers: Vec<(&'a str, &'a str)>,
+    charset: Option<&'a str>,
     part_id: Option<&'a str>,
     blob_id: Option<&'a str>,
     content_type: Option<&'a str>,
@@ -2564,17 +2670,39 @@ impl<'a> CreateLeaf<'a> {
         let obj = part
             .as_object()
             .ok_or_else(|| invalid_property(prop, &format!("{prop} parts must be objects")))?;
-        // Store or refuse: a leaf property the mock does not store
-        // (`header:*`, `charset`, `language`, `location`, a stray
-        // `subParts` on a partId / blobId leaf, ...) is refused rather
-        // than dropped.
-        if let Some(k) = obj.keys().find(|k| {
-            !["partId", "blobId", "type", "disposition", "name", "cid"].contains(&k.as_str())
-        }) {
-            return Err(invalid_property(
-                prop,
-                &format!("{prop} leaf property {k:?} cannot be stored"),
-            ));
+        let mut raw_headers: Vec<(&str, &str)> = Vec::new();
+        for (key, value) in obj {
+            if [
+                "partId",
+                "blobId",
+                "type",
+                "disposition",
+                "name",
+                "cid",
+                "charset",
+            ]
+            .contains(&key.as_str())
+            {
+                continue;
+            }
+            let header = key.strip_prefix("header:").filter(|name| {
+                ["Content-Type", "Content-Disposition", "Content-ID"]
+                    .iter()
+                    .any(|known| name.eq_ignore_ascii_case(known))
+            });
+            if let (Some(name), Some(raw)) = (header, value.as_str())
+                && crate::jmap_headers::safe_raw_value(raw)
+                && !raw_headers
+                    .iter()
+                    .any(|(seen, _)| seen.eq_ignore_ascii_case(name))
+            {
+                raw_headers.push((name, raw.trim()));
+            } else {
+                return Err(invalid_property(
+                    prop,
+                    &format!("{prop} leaf property {key:?} cannot be stored"),
+                ));
+            }
         }
         let s = |k: &str| -> Result<Option<&'a str>, Value> {
             match obj.get(k) {
@@ -2588,6 +2716,8 @@ impl<'a> CreateLeaf<'a> {
             }
         };
         let leaf = Self {
+            raw_headers,
+            charset: s("charset")?,
             part_id: s("partId")?,
             blob_id: s("blobId")?,
             content_type: s("type")?,
@@ -2604,6 +2734,53 @@ impl<'a> CreateLeaf<'a> {
             ));
         }
         Ok(leaf)
+    }
+
+    fn content_type_header(&self) -> Option<&'a str> {
+        self.raw_headers
+            .iter()
+            .find_map(|(name, value)| name.eq_ignore_ascii_case("Content-Type").then_some(*value))
+    }
+
+    fn is_mixed_attachment(&self) -> bool {
+        self.blob_id.is_some()
+            && (self.disposition.is_some()
+                || self.name.is_some()
+                || self.cid.is_some()
+                || self.raw_headers.iter().any(|(name, _)| {
+                    name.eq_ignore_ascii_case("Content-Disposition")
+                        || name.eq_ignore_ascii_case("Content-ID")
+                })
+                || self
+                    .content_type_header()
+                    .or(self.content_type)
+                    .is_none_or(|ty| {
+                        let media = ty.split(';').next().unwrap_or("").trim();
+                        !["text/plain", "text/html"]
+                            .iter()
+                            .any(|text| media.eq_ignore_ascii_case(text))
+                    }))
+    }
+
+    fn carries_attachment(&self, source: &Attachment) -> bool {
+        if self.content_type.is_some()
+            || self.name.is_some()
+            || self.disposition.is_some()
+            || self.cid.is_some()
+            || self.charset.is_some()
+        {
+            return false;
+        }
+        let headers = crate::mime::attachment_headers(source);
+        let expected = headers
+            .iter()
+            .filter(|(name, _)| name != "Content-Transfer-Encoding");
+        expected.clone().count() == self.raw_headers.len()
+            && expected.into_iter().all(|(name, value)| {
+                self.raw_headers.iter().any(|(raw_name, raw)| {
+                    raw_name.eq_ignore_ascii_case(name) && *raw == value.trim()
+                })
+            })
     }
 }
 
@@ -2672,18 +2849,23 @@ fn create_multipart_is(part: &Value, subtype: &str) -> bool {
 /// or `text/html` (an omitted `type` is `default`), with no parameter
 /// but `charset=utf-8`: anything else could not be served back as it
 /// came.
-fn create_body_slot<'a>(
-    leaf: &CreateLeaf<'a>,
-    prop: &str,
-    default: &str,
-) -> Result<(bool, &'a str), Value> {
-    let Some(part_id) = leaf.part_id else {
+fn create_body_slot(leaf: &CreateLeaf<'_>, prop: &str, default: &str) -> Result<bool, Value> {
+    let header = leaf.content_type_header();
+    if leaf.raw_headers.len() > usize::from(header.is_some())
+        || (header.is_some() && leaf.content_type.is_some())
+        || leaf
+            .charset
+            .is_some_and(|charset| !charset.eq_ignore_ascii_case("utf-8"))
+        || leaf.disposition.is_some()
+        || leaf.name.is_some()
+        || leaf.cid.is_some()
+    {
         return Err(invalid_property(
             prop,
-            "a body text leaf must be given by partId; the mock stores no blob-backed body",
+            "body leaf metadata cannot be stored",
         ));
-    };
-    let ct = leaf.content_type.unwrap_or(default);
+    }
+    let ct = header.or(leaf.content_type).unwrap_or(default);
     let mut pieces = ct.split(';');
     let main = pieces.next().unwrap_or("").trim();
     let plain = if main.eq_ignore_ascii_case("text/plain") {
@@ -2710,42 +2892,35 @@ fn create_body_slot<'a>(
             ));
         }
     }
-    Ok((plain, part_id))
+    Ok(plain)
 }
 
-/// The body core of a `bodyStructure`: one plain or HTML leaf, or a
-/// `multipart/alternative` of a plain leaf then an HTML leaf - the
-/// three shapes the stored `Body` renders back (`src/mime.rs`). Returns
-/// the `(plain, html)` partIds.
-fn create_core(part: &Value) -> Result<(Option<&str>, Option<&str>), Value> {
+/// The body core is a plain or HTML leaf, or an alternative of plain then HTML.
+fn create_core(part: &Value) -> Result<[Option<CreateLeaf<'_>>; 2], Value> {
     match create_sub_parts(part)? {
         None => {
             let leaf = CreateLeaf::read(part, BS)?;
-            let (plain, id) = create_body_slot(&leaf, BS, "text/plain")?;
+            let plain = create_body_slot(&leaf, BS, "text/plain")?;
             Ok(if plain {
-                (Some(id), None)
+                [Some(leaf), None]
             } else {
-                (None, Some(id))
+                [None, Some(leaf)]
             })
         }
         Some(subs) if create_multipart_is(part, "alternative") => {
-            let [p, h] = subs.as_slice() else {
-                return Err(invalid_property(
-                    BS,
-                    "multipart/alternative must hold a text/plain leaf then a text/html leaf",
-                ));
-            };
-            let (p, h) = (CreateLeaf::read(p, BS)?, CreateLeaf::read(h, BS)?);
-            match (
-                create_body_slot(&p, BS, "text/plain")?,
-                create_body_slot(&h, BS, "text/plain")?,
-            ) {
-                ((true, p), (false, h)) => Ok((Some(p), Some(h))),
-                _ => Err(invalid_property(
-                    BS,
-                    "multipart/alternative must hold a text/plain leaf then a text/html leaf",
-                )),
+            if let [p, h] = subs.as_slice() {
+                let plain = CreateLeaf::read(p, BS)?;
+                let html = CreateLeaf::read(h, BS)?;
+                if create_body_slot(&plain, BS, "text/plain")?
+                    && !create_body_slot(&html, BS, "text/plain")?
+                {
+                    return Ok([Some(plain), Some(html)]);
+                }
             }
+            Err(invalid_property(
+                BS,
+                "multipart/alternative must hold a text/plain leaf then a text/html leaf",
+            ))
         }
         Some(_) => Err(invalid_property(
             BS,
@@ -2767,7 +2942,7 @@ fn create_core(part: &Value) -> Result<(Option<&str>, Option<&str>), Value> {
 ///   `multipart/alternative` of plain then HTML), or a
 ///   `multipart/mixed` whose first child is that core and whose
 ///   remaining children are `blobId` attachment leaves (a mixed whose
-///   first child is already a `blobId` leaf has no body). The role of a
+///   first child is an attachment has no body). The role of a
 ///   leaf comes from its place in that tree, not its type, so a
 ///   `text/html` attachment stays an attachment.
 /// - the flat form takes at most one `textBody` part (text/plain) and
@@ -2783,7 +2958,7 @@ fn create_body(
     body: &Map<String, Value>,
 ) -> Result<(Body, Vec<Attachment>), Value> {
     let given = |k: &str| body.get(k).is_some_and(|v| !v.is_null());
-    let (plain_id, html_id): (Option<&str>, Option<&str>);
+    let slots;
     let mut blob_leaves: Vec<CreateLeaf<'_>> = Vec::new();
     if given(BS) {
         if let Some(flat) = ["textBody", "htmlBody", "attachments"]
@@ -2799,16 +2974,15 @@ fn create_body(
         match create_sub_parts(root)? {
             Some(subs) if create_multipart_is(root, "mixed") => {
                 let mut rest = subs.iter();
-                let first_is_attachment = subs.first().is_some_and(|f| {
-                    f.get("subParts").is_none_or(Value::is_null)
-                        && f.get("blobId").is_some_and(|b| !b.is_null())
-                });
-                (plain_id, html_id) = match subs.first() {
-                    Some(core) if !first_is_attachment => {
+                slots = match subs.first() {
+                    Some(core)
+                        if create_sub_parts(core)?.is_some()
+                            || !CreateLeaf::read(core, BS)?.is_mixed_attachment() =>
+                    {
                         rest.next();
                         create_core(core)?
                     }
-                    _ => (None, None),
+                    _ => [None, None],
                 };
                 for sub in rest {
                     if create_sub_parts(sub)?.is_some() {
@@ -2827,10 +3001,10 @@ fn create_body(
                     blob_leaves.push(leaf);
                 }
             }
-            _ => (plain_id, html_id) = create_core(root)?,
+            _ => slots = create_core(root)?,
         }
     } else {
-        let mut slots: [Option<&str>; 2] = [None, None];
+        let mut flat_slots = [None, None];
         for (i, key) in ["textBody", "htmlBody"].into_iter().enumerate() {
             let parts = match body.get(key) {
                 None | Some(Value::Null) => continue,
@@ -2854,17 +3028,17 @@ fn create_body(
                 // An explicit type must agree with the list's role, or
                 // the content would be relabelled.
                 let role = if i == 0 { "text/plain" } else { "text/html" };
-                let (plain, id) = create_body_slot(&leaf, key, role)?;
+                let plain = create_body_slot(&leaf, key, role)?;
                 if plain != (i == 0) {
                     return Err(invalid_property(
                         key,
                         &format!("{key} parts must be {role}"),
                     ));
                 }
-                slots[i] = Some(id);
+                flat_slots[i] = Some(leaf);
             }
         }
-        [plain_id, html_id] = slots;
+        slots = flat_slots;
         match body.get("attachments") {
             None | Some(Value::Null) => {}
             Some(Value::Array(parts)) => {
@@ -2897,35 +3071,72 @@ fn create_body(
             ));
         }
     };
-    let value_of = |part_id: Option<&str>| -> Result<Option<String>, Value> {
-        let Some(part_id) = part_id else {
-            return Ok(None);
+    let mut not_found = Vec::new();
+    let mut value_of =
+        |leaf: Option<CreateLeaf<'_>>, expected_type: &str| -> Result<Option<String>, Value> {
+            let Some(leaf) = leaf else {
+                return Ok(None);
+            };
+            if let Some(blob_id) = leaf.blob_id {
+                let mut emails = fix.jmap_emails_for(account_id);
+                let resolved = emails.find_map(|email| {
+                    let (mime, value) = body_blob(email, blob_id)?;
+                    Some((email, mime, value))
+                });
+                let Some((email, mime, value)) = resolved else {
+                    remember_missing_blob(&mut not_found, blob_id);
+                    return Ok(None);
+                };
+                if email.raw_bytes.is_some() || mime != expected_type {
+                    return Err(invalid_property(
+                        BS,
+                        "blob must be a structured body leaf of the requested type",
+                    ));
+                }
+                if emails.any(|email| body_blob(email, blob_id).is_some())
+                    || fix.uploaded_blob(account_id, blob_id).is_some()
+                    || fix.jmap_emails_for(account_id).any(|email| {
+                        blob_id == format!("blob-{}", email.id)
+                            || email
+                                .attachments
+                                .iter()
+                                .any(|attachment| attachment.blob_id == blob_id)
+                    })
+                {
+                    return Err(invalid_property(
+                        BS,
+                        "body blobId is ambiguous in this account",
+                    ));
+                }
+                return Ok(Some(value.to_string()));
+            }
+            let part_id = leaf.part_id.expect("a non-blob leaf carries a partId");
+            values
+                .and_then(|v| v.get(part_id))
+                .and_then(|v| v.get("value"))
+                .and_then(Value::as_str)
+                .map(|s| Some(s.to_string()))
+                .ok_or_else(|| {
+                    invalid_property(
+                        "bodyValues",
+                        &format!("partId {part_id:?} has no bodyValues entry"),
+                    )
+                })
         };
-        values
-            .and_then(|v| v.get(part_id))
-            .and_then(|v| v.get("value"))
-            .and_then(Value::as_str)
-            .map(|s| Some(s.to_string()))
-            .ok_or_else(|| {
-                invalid_property(
-                    "bodyValues",
-                    &format!("partId {part_id:?} has no bodyValues entry"),
-                )
-            })
-    };
+    let [plain, html] = slots;
     let stored_body = Body {
-        text: value_of(plain_id)?,
-        html: value_of(html_id)?,
+        text: value_of(plain, "text/plain")?,
+        html: value_of(html, "text/html")?,
     };
     let mut attachments = Vec::with_capacity(blob_leaves.len());
-    let mut not_found: Vec<String> = Vec::new();
     for leaf in &blob_leaves {
         let blob_id = leaf.blob_id.expect("a blob leaf carries a blobId");
         let uploaded = fix.uploaded_blob(account_id, blob_id);
-        let stored = fix
+        let mut candidates = fix
             .jmap_emails_for(account_id)
             .flat_map(|e| e.attachments.iter())
-            .find(|a| a.blob_id == blob_id);
+            .filter(|a| a.blob_id == blob_id);
+        let stored = candidates.next();
         // The download route resolves an attachment id by scanning the
         // account's emails, so an upload id that an authored attachment
         // already uses for other bytes (a fixture may author
@@ -2940,13 +3151,42 @@ fn create_body(
                 ),
             ));
         }
+        if !leaf.raw_headers.is_empty() {
+            let Some(source) = stored else {
+                if uploaded.is_some() {
+                    return Err(invalid_property(
+                        BS,
+                        "raw attachment headers require a stored attachment",
+                    ));
+                }
+                remember_missing_blob(&mut not_found, blob_id);
+                continue;
+            };
+            let carried = std::iter::once(source)
+                .chain(candidates)
+                .find(|candidate| {
+                    candidate.data == source.data && leaf.carries_attachment(candidate)
+                })
+                .ok_or_else(|| {
+                    invalid_property(
+                        BS,
+                        "raw attachment headers must match the stored attachment",
+                    )
+                })?;
+            attachments.push(carried.clone());
+            continue;
+        }
+        if leaf.charset.is_some() {
+            return Err(invalid_property(
+                BS,
+                "attachment charset belongs in its content type",
+            ));
+        }
         let resolved = uploaded
             .map(|b| (b.data.clone(), Some(b.content_type.clone())))
             .or_else(|| stored.map(|a| (a.data.clone(), Some(a.content_type.clone()))));
         let Some((data, stored_type)) = resolved else {
-            if !not_found.iter().any(|id| id == blob_id) {
-                not_found.push(blob_id.to_string());
-            }
+            remember_missing_blob(&mut not_found, blob_id);
             continue;
         };
         let disposition = match leaf.disposition {
@@ -2979,6 +3219,12 @@ fn create_body(
         return Err(err);
     }
     Ok((stored_body, attachments))
+}
+
+fn remember_missing_blob(not_found: &mut Vec<String>, id: &str) {
+    if !not_found.iter().any(|blob| blob == id) {
+        not_found.push(id.to_string());
+    }
 }
 
 /// Apply an `Email/set` update patch to `email`.

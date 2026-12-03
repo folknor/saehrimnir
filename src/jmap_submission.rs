@@ -36,6 +36,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::fixture::{Email, Fixture, MutationDiff};
@@ -69,7 +70,8 @@ pub struct Submission {
     pub undo_status: UndoStatus,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum UndoStatus {
     Pending,
     Final,
@@ -150,6 +152,96 @@ fn state(fix: &Fixture, account_id: &str) -> String {
         .get(account_id)
         .map_or(0, |l| l.revision);
     format!("{}.sub{revision}", fix.state_seed)
+}
+
+/// The filter subset bifrost uses to check draft editability.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
+enum SubmissionFilter {
+    Operator {
+        operator: FilterOperator,
+        conditions: Vec<Self>,
+    },
+    Email {
+        email_ids: Vec<String>,
+    },
+    Status {
+        undo_status: UndoStatus,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum FilterOperator {
+    And,
+    Or,
+}
+
+impl SubmissionFilter {
+    fn matches(&self, row: &Submission) -> bool {
+        match self {
+            Self::Operator {
+                operator: FilterOperator::And,
+                conditions,
+            } => conditions.iter().all(|filter| filter.matches(row)),
+            Self::Operator {
+                operator: FilterOperator::Or,
+                conditions,
+            } => conditions.iter().any(|filter| filter.matches(row)),
+            Self::Email { email_ids } => email_ids.contains(&row.email_id),
+            Self::Status { undo_status } => *undo_status == row.undo_status,
+        }
+    }
+}
+
+pub(crate) fn email_submission_query(fix: &Fixture, args: &Value) -> Result<Value, Value> {
+    let account_id = require_account(fix, args)?;
+    for key in ["sort", "anchor", "anchorOffset"] {
+        if args.get(key).is_some_and(|value| !value.is_null()) {
+            return Err(
+                json!({ "type": "invalidArguments", "description": format!("{key} is unsupported") }),
+            );
+        }
+    }
+    let filter: Option<SubmissionFilter> = serde_json::from_value(args["filter"].clone())
+        .map_err(|_| json!({ "type": "unsupportedFilter" }))?;
+    let limit: Option<usize> = serde_json::from_value(args["limit"].clone())
+        .map_err(|_| json!({ "type": "invalidArguments", "description": "limit must be an unsigned integer" }))?;
+    let position: Option<i64> = serde_json::from_value(args["position"].clone()).map_err(
+        |_| json!({ "type": "invalidArguments", "description": "position must be an integer" }),
+    )?;
+    let calculate_total: Option<bool> = serde_json::from_value(args["calculateTotal"].clone())
+        .map_err(|_| json!({ "type": "invalidArguments", "description": "calculateTotal must be a boolean" }))?;
+    let matches: Vec<_> = fix
+        .account_logs
+        .submissions
+        .get(account_id)
+        .into_iter()
+        .flat_map(|ledger| &ledger.rows)
+        .filter(|row| filter.as_ref().is_none_or(|filter| filter.matches(row)))
+        .collect();
+    let total = matches.len();
+    let position = match position.unwrap_or(0) {
+        n if n < 0 => total.saturating_sub(usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX)),
+        n => usize::try_from(n).unwrap_or(usize::MAX).min(total),
+    };
+    let ids: Vec<_> = matches
+        .iter()
+        .skip(position)
+        .take(limit.unwrap_or(total))
+        .map(|row| &row.id)
+        .collect();
+    let mut result = json!({
+        "accountId": account_id,
+        "queryState": state(fix, account_id),
+        "canCalculateChanges": false,
+        "ids": ids,
+        "position": position,
+    });
+    if calculate_total == Some(true) {
+        result["total"] = json!(total);
+    }
+    Ok(result)
 }
 
 /// Every property `EmailSubmission/get` returns, RFC 8621 section 7 order.

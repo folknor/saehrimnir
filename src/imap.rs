@@ -5557,33 +5557,42 @@ fn render_rfc822_headers(email: &Email) -> String {
 /// The header block of a structured email whose MIME tree is `root`.
 fn canonical_headers(email: &Email, root: &crate::mime::Entity) -> String {
     let mut out = String::new();
+    let mut push = |name: &str, value: &str| {
+        if !email
+            .extra_headers
+            .iter()
+            .any(|(raw, _)| raw.eq_ignore_ascii_case(name))
+        {
+            push_header(&mut out, name, value);
+        }
+    };
     if let Some(from) = &email.from {
-        push_header(&mut out, "From", &format_address(from));
+        push("From", &format_address(from));
     }
     if !email.to.is_empty() {
-        push_header(&mut out, "To", &format_address_list(&email.to));
+        push("To", &format_address_list(&email.to));
     }
     if !email.cc.is_empty() {
-        push_header(&mut out, "Cc", &format_address_list(&email.cc));
+        push("Cc", &format_address_list(&email.cc));
     }
     if !email.bcc.is_empty() {
-        push_header(&mut out, "Bcc", &format_address_list(&email.bcc));
+        push("Bcc", &format_address_list(&email.bcc));
     }
     if !email.reply_to.is_empty() {
-        push_header(&mut out, "Reply-To", &format_address_list(&email.reply_to));
+        push("Reply-To", &format_address_list(&email.reply_to));
     }
-    push_header(&mut out, "Date", &crate::timeutil::rfc2822(email.sent_at));
+    push("Date", &crate::timeutil::rfc2822(email.sent_at));
     if let Some(subject) = &email.subject {
-        push_header(&mut out, "Subject", subject);
+        push("Subject", subject);
     }
     if !email.message_id.is_empty() {
-        push_header(&mut out, "Message-ID", &email.message_id.join(" "));
+        push("Message-ID", &email.message_id.join(" "));
     }
     if !email.in_reply_to.is_empty() {
-        push_header(&mut out, "In-Reply-To", &email.in_reply_to.join(" "));
+        push("In-Reply-To", &email.in_reply_to.join(" "));
     }
     if !email.references.is_empty() {
-        push_header(&mut out, "References", &email.references.join(" "));
+        push("References", &email.references.join(" "));
     }
     // Raw values carry their own leading whitespace and folds (RFC 8621
     // section 4.1.2.1), so they follow the colon with nothing added.

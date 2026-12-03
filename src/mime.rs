@@ -254,7 +254,7 @@ fn text_leaf(role: Role, subtype: &str, text: &str) -> Entity {
     }
 }
 
-fn attachment_leaf(index: usize, a: &Attachment) -> Entity {
+pub(crate) fn attachment_headers(a: &Attachment) -> Vec<(String, String)> {
     let name = quoted(&a.name);
     let mut headers = vec![
         (
@@ -273,6 +273,11 @@ fn attachment_leaf(index: usize, a: &Attachment) -> Entity {
     if let Some(cid) = &a.cid {
         headers.push(("Content-ID".to_string(), format!("<{cid}>")));
     }
+    headers
+}
+
+fn attachment_leaf(index: usize, a: &Attachment) -> Entity {
+    let headers = attachment_headers(a);
     let main = a.content_type.split(';').next().unwrap_or("").trim();
     let (typ, sub) = main.split_once('/').unwrap_or((main, "PLAIN"));
     Entity {

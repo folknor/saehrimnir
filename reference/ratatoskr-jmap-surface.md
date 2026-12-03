@@ -126,6 +126,16 @@ form RFC 8621 §4.1.2.2 forbids on an RFC 2369 list header). Its only
 header use is writing `header:Disposition-Notification-To:asAddresses`
 on an `Email/set` create (see "`Email/set` create" below).
 
+For a structured draft replacement, bifrost requests `headers` and
+`bodyStructure`. The first is the ordered message header list, with raw
+values including leading whitespace and folds. The second walks the
+shared MIME tree. Its root carries the message headers, nested parts
+carry their MIME headers, and the leaves use the same part and blob ids
+as `textBody`, `htmlBody`, and `attachments`. Multipart nodes have null
+part and blob ids. The mock emits both properties on request. Raw
+overrides return null for `bodyStructure` until raw MIME projection
+lands.
+
 A message carrying IMAP `\Deleted` (the fixture keyword `$deleted`) is
 not visible over JMAP at all (RFC 8621 §4.1.1, a MUST): see
 "IMAP `\Deleted` is invisible to JMAP" below.
@@ -440,6 +450,13 @@ with the same identity and envelope and a new `holduntil`. Two
 reschedulers race on that guard; the loser gets `stateMismatch`,
 re-reads, sees `canceled` and stops.
 
+Before replacing a draft, bifrost also calls `EmailSubmission/query`
+with `limit: 1` and a filter matching the draft's `emailIds` and either
+`pending` or `final` `undoStatus`. The query walks the account's
+submission ledger in creation order and supports `AND` and `OR` over
+those two conditions. Its query state is the submission revision and
+`canCalculateChanges` is false.
+
 Mock contract:
 
 - Every created submission is a row of its account, kept in the fixture
@@ -699,30 +716,32 @@ with one `blobId` leaf per attachment) or as the flat `textBody` /
 `htmlBody` / `attachments` lists; giving both is `invalidProperties`
 naming the flat one. Each leaf carries exactly one of `partId` (a
 `bodyValues` entry, which must exist) and `blobId`; `type`, `name`,
-`disposition` and `cid` must be single-line strings, and a leaf may
-carry no other property (`header:*`, `charset`, `language`,
-`location`, ...: none is stored). A multipart node (one with
+`disposition` and `cid` must be single-line strings. The structured
+replacement forms for carried MIME headers are described below. Other
+leaf properties such as `language` and `location` are refused. A multipart node (one with
 `subParts`) carries only `type`, with no parameter, and `subParts`.
 
 The Email stores a plain-text and an HTML representation (either or
 both) and every protocol renders them through one MIME tree, so a body
 is stored whole or refused, never flattened. `bodyStructure` must be a
-body core - one text/plain or text/html `partId` leaf, or
-`multipart/alternative` of exactly a text/plain leaf then a text/html
-leaf - or a `multipart/mixed` whose first child is that core (or is
-already a `blobId` leaf, for a message with no body) and whose other
-children are `blobId` attachment leaves. A leaf's role comes from its
-place in that tree, not its type, so a text/html attachment after the
-body stays an attachment. A body leaf's `type` carries no parameter but
-`charset=utf-8`. Anything else - two plain siblings, an HTML-first
-alternative, `multipart/related`, a nested multipart among the
-attachments, a blob-backed body leaf, a `format=flowed` or non-text
-body - is `invalidProperties` naming `bodyStructure`. The flat lists
+body core, either one text/plain or text/html leaf or a
+`multipart/alternative` with plain text followed by HTML. A
+`multipart/mixed` starts with that core and then holds its `blobId`
+attachments. For an attachment-only mixed, the first leaf is identified
+by attachment metadata, a non-body media type, or an untyped blob.
+A text/html leaf after the body stays an attachment. Other shapes and
+unrepresentable body metadata are `invalidProperties` naming
+`bodyStructure`. The flat lists
 keep their roles: at most one `textBody` part (`partId`, text/plain),
 at most one `htmlBody` part (`partId`, text/html), and `attachments`
 parts are `blobId`s; anything else is `invalidProperties` naming the
-list. Each stored value is its leaf's `bodyValues` value, empty
-included. Every `blobId` attachment leaf
+list. A body leaf stores either its `bodyValues` value or the value from
+a same-type, structured body blob on a JMAP-visible email in the request
+account. The body type can be given by `type` or `header:Content-Type`.
+UTF-8 is the only supported charset. A carried attachment with raw
+`Content-Type`, `Content-Disposition`, and optional `Content-ID`
+must match an existing attachment's headers and blob.
+Every `blobId` attachment leaf
 becomes an attachment (`hasAttachment` true), its bytes resolved from
 this account's `Blob/upload` store, else from an attachment of one of
 its JMAP-visible emails; a `cid` with no disposition is inline. An id
@@ -753,15 +772,15 @@ send):
 - Stored as ordered extra fields on the Email and rendered after the
   canonical header block, so `Email/get` `header:*`, IMAP `BODY[]`, the
   blob download and Graph `internetMessageHeaders` all carry them.
-- Refused (`invalidProperties` naming the property): a form §4.1.2
-  forbids on that header; `Content-*` (§4.6: body-part fields, not the
-  Email's); `MIME-Version` (the server writes it); and, as a mock
-  limit, every header with a convenience property - `From`, `Sender`,
-  `To`, `Cc`, `Bcc`, `Reply-To`, `Subject`, `Date`, `Message-ID`,
-  `In-Reply-To`, `References`. RFC 8621 lets `header:From` stand in for
-  `from`, but the mock stores those in structured slots, and a second
-  store could disagree with the first; the convenience property is the
-  supported spelling. Names compare case-insensitively.
+- Draft replacements may supply one raw `header:{name}` for `From`,
+  `Sender`, `To`, `Cc`, `Bcc`, `Reply-To`, `Subject`, `In-Reply-To`, or
+  `References`. The mock keeps the raw field for rendering and decodes it
+  into the corresponding convenience property. The ordinary constraints
+  on the decoded value still apply.
+- `Content-*` belongs on body parts. At message level, the mock also
+  refuses `MIME-Version`, raw `Date` and `Message-ID`, and unsupported
+  forms of convenience headers. Use `sentAt` and `messageId` for those
+  two fields.
 - One header field named by two properties (two forms of one name,
   in any case) is `invalidProperties`.
 

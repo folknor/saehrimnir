@@ -170,7 +170,8 @@ pub(crate) fn requested(args: &Value) -> Result<Vec<HeaderProperty>, Value> {
 /// in a structured slot (`sender` included: it is kept as a field but
 /// spelled through its convenience property), so accepting the header
 /// form as well would give one header two stores that could disagree;
-/// the convenience property is the supported spelling. `MIME-Version` is
+/// raw carried fields are handled by the draft replacement path before
+/// this encoder. `MIME-Version` is
 /// emitted by the message assembler. `Content-*` is refused by RFC 8621
 /// section 4.6 on the top-level Email.
 const CREATE_REFUSED: &[&str] = &[
@@ -187,6 +188,35 @@ const CREATE_REFUSED: &[&str] = &[
     "References",
     "MIME-Version",
 ];
+
+/// Draft replacements carry these message fields in raw form. Decode
+/// into the same slots used by the corresponding compose properties.
+type CarriedProperty = (&'static str, fn(&str) -> Value);
+
+pub(crate) fn carried_property(prop: &str) -> Option<CarriedProperty> {
+    let name = prop.strip_prefix("header:")?;
+    let (_, key, form) = [
+        ("From", "from", Form::Addresses),
+        ("Sender", "sender", Form::Addresses),
+        ("To", "to", Form::Addresses),
+        ("Cc", "cc", Form::Addresses),
+        ("Bcc", "bcc", Form::Addresses),
+        ("Reply-To", "replyTo", Form::Addresses),
+        ("Subject", "subject", Form::Text),
+        ("In-Reply-To", "inReplyTo", Form::MessageIds),
+        ("References", "references", Form::MessageIds),
+    ]
+    .into_iter()
+    .find(|(field, _, _)| name.eq_ignore_ascii_case(field))?;
+    Some((
+        key,
+        match form {
+            Form::Addresses => addresses,
+            Form::Text => |raw| Value::String(text(raw)),
+            _ => message_ids,
+        },
+    ))
+}
 
 /// One `header:*` property of an `Email/set` create, encoded into the
 /// field instances it stands for: `(name, raw value)`, the raw value
@@ -480,7 +510,7 @@ pub(crate) fn unfolded_fields(block: &str) -> Vec<(&str, String)> {
 /// value runs from the octet after the colon up to, not including, the
 /// field's terminating CRLF: leading whitespace and internal folds are
 /// kept (RFC 8621 §4.1.2.1).
-fn split_fields(block: &str) -> Vec<(&str, &str)> {
+pub(crate) fn split_fields(block: &str) -> Vec<(&str, &str)> {
     // Field spans: a field starts on a line that does not begin with
     // whitespace and ends just before the CRLF that precedes the next
     // field start (or the end of the block).

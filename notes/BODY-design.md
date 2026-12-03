@@ -64,11 +64,26 @@ field, and a hash cannot collide with content in practice.
    `body_html` in TOML + Lua, content-hash boundary. Closes gaps.md
    "Email/set create drops the HTML body part", TODO `body_html`, TODO
    boundary entry.
-1b. JMAP draft edit round trip (notes/gaps.md JMAP P2 row).
+1b. Built the JMAP structured draft replacement. Requested `headers`
+    and `bodyStructure` expose the shared tree and its account-scoped
+    body blobs. Create carries existing UTF-8 body values and matching
+    attachment MIME headers. Unedited convenience headers are decoded
+    into their existing fixture fields and kept raw for wire rendering.
+    Added the `EmailSubmission/query` filter subset the client uses to
+    find pending or final submissions before editing. Closed the JMAP
+    P2 structured-replacement row in notes/gaps.md.
+    The header-only branch uses raw download, upload and import. Carry
+    its import blob identity forward in link 2: bifrost only retires the
+    old draft if `Email/import` reports the uploaded blob id. The mock
+    currently reports the generated message blob id and bifrost treats
+    that response as server-modified.
 2. Raw deliveries: parse raw_bytes into the same tree (mail-parser),
    attachments + has_attachment from it; IMAP BODYSTRUCTURE/BODY[N],
    Gmail payload, JMAP attachments, Graph hasAttachments all agree.
-   `body_path` lands here (load .eml into raw_bytes).
+   `body_path` lands here (load .eml into raw_bytes). Preserve the upload
+   blob id for unchanged imports so header-only replacements can retire
+   the original and the replacement can be downloaded by its returned id.
+   Honor the import's `receivedAt` so the spliced draft sorts by save time.
 3. Multi-address `from` (`Vec<Address>`), raw `to` keeps all.
 4. IMAP APPEND byte-safe framing (raw slot `Vec<u8>`), APPENDLIMIT.
 5. Graph single-value extended properties slot + `$filter` lambda.

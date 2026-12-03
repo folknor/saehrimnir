@@ -98,6 +98,18 @@ async fn submission_get(app: &axum::Router, ids: Value) -> Value {
         .clone()
 }
 
+async fn draft_guard(app: &axum::Router, id: &str) -> Value {
+    let response = call(app, "EmailSubmission/query", json!({
+        "accountId": "account-1", "limit": 1,
+        "filter": { "operator": "AND", "conditions": [
+            { "emailIds": [id] },
+            { "operator": "OR", "conditions": [{ "undoStatus": "pending" }, { "undoStatus": "final" }] }
+        ] }
+    })).await;
+    assert_eq!(response[0][0], "EmailSubmission/query", "{response}");
+    response[0][1]["ids"].clone()
+}
+
 /// The reschedule preflight in bifrost reads the row by id and requires
 /// it pending, with an identity, the email, an envelope and recipients;
 /// it then cancels with `ifInState` set to the read's state. A stale
@@ -124,6 +136,11 @@ async fn scheduled_submission_is_pending_readable_and_cancelable_once() {
     assert_eq!(set["created"]["s"]["undoStatus"], "pending");
     assert_eq!(set["created"]["s"]["sendAt"], "2026-03-01T09:00:00Z");
     assert_ne!(set["oldState"], set["newState"]);
+    assert_eq!(
+        draft_guard(&app, "draft-001").await,
+        json!(["submission-1"])
+    );
+    assert_eq!(draft_guard(&app, "some-other-draft").await, json!([]));
 
     let got = submission_get(&app, json!(["submission-1", "submission-9"])).await;
     assert_eq!(got["notFound"], json!(["submission-9"]));
@@ -166,6 +183,7 @@ async fn scheduled_submission_is_pending_readable_and_cancelable_once() {
     );
     assert_eq!(ok[0][1]["oldState"], state.as_str());
     assert_ne!(ok[0][1]["newState"], state.as_str());
+    assert_eq!(draft_guard(&app, "draft-001").await, json!([]));
     // The loser of a race re-reads, sees canceled, and stops; a guard on
     // the old state is now refused.
     let again = call(&app, "EmailSubmission/set", cancel(&state)).await;
@@ -312,6 +330,154 @@ async fn malformed_holds_and_empty_envelopes_are_refused() {
     )
     .await;
     assert_eq!(held_for[0][1]["created"]["s"]["undoStatus"], "pending");
+}
+
+/// Bifrost rebuilds a draft with fresh bodyValues for edited leaves and
+/// the old blob id plus raw Content-* fields for every untouched leaf.
+#[tokio::test]
+async fn structured_draft_replacement_carries_body_attachments_and_headers() {
+    let app = app();
+    let bytes = b"%PDF-1.4 tiny";
+    let blob = upload(&app, "account-1", "application/pdf", bytes).await;
+    let created = call(&app, "Email/set", json!({
+        "accountId": "account-1",
+        "create": { "source": {
+            "mailboxIds": { "mbx-drafts": true },
+            "keywords": { "$draft": true },
+            "from": [{ "email": "test@example.com" }],
+            "to": [{ "email": "bob@example.com" }],
+            "subject": "Keep subject",
+            "header:X-Trace": "  raw\r\n folded",
+            "bodyStructure": { "type": "multipart/mixed", "subParts": [
+                { "type": "multipart/alternative", "subParts": [
+                    { "type": "text/plain", "partId": "plain" },
+                    { "type": "text/html", "partId": "html" }
+                ] },
+                { "blobId": blob, "type": "application/pdf", "name": "a; \"b.pdf", "cid": "pdf" }
+            ] },
+            "bodyValues": { "plain": { "value": "old" }, "html": { "value": "<p>keep λ</p>\n" } }
+        } }
+    })).await;
+    let id = created[0][1]["created"]["source"]["id"].as_str().unwrap();
+    assert_eq!(draft_guard(&app, id).await, json!([]));
+    let fetched = call(&app, "Email/get", json!({
+        "accountId": "account-1", "ids": [id],
+        "properties": ["id", "from", "mailboxIds", "keywords", "headers", "bodyStructure"],
+        "bodyProperties": ["partId", "blobId", "type", "name", "disposition", "cid", "headers", "subParts"]
+    })).await;
+    let source = &fetched[0][1]["list"][0];
+    let root = &source["bodyStructure"];
+    assert_eq!(root["type"], "multipart/mixed");
+    assert!(root["blobId"].is_null());
+    let old_html = &root["subParts"][0]["subParts"][1];
+    assert_eq!(old_html["type"], "text/html");
+    assert_eq!(old_html["blobId"], format!("blob-{id}-html"));
+
+    let carry = |leaf: &Value| {
+        let mut part = json!({ "blobId": leaf["blobId"] });
+        for header in leaf["headers"].as_array().unwrap() {
+            let name = header["name"].as_str().unwrap();
+            if !name.eq_ignore_ascii_case("Content-Transfer-Encoding") {
+                part[format!("header:{name}")] = header["value"].clone();
+            }
+        }
+        part
+    };
+    let mut replacement = json!({
+        "mailboxIds": source["mailboxIds"], "keywords": source["keywords"],
+        "messageId": ["replacement@example.com"],
+        "bodyStructure": { "type": "multipart/mixed", "subParts": [
+            { "type": "multipart/alternative", "subParts": [
+                { "type": "text/plain", "partId": "edited" },
+                carry(old_html)
+            ] },
+            carry(&root["subParts"][1])
+        ] },
+        "bodyValues": { "edited": { "value": "new" } }
+    });
+    for field in source["headers"].as_array().unwrap() {
+        let name = field["name"].as_str().unwrap();
+        if ["From", "To", "Subject", "X-Trace"].contains(&name) {
+            replacement[format!("header:{name}")] = field["value"].clone();
+        }
+    }
+    let mut bad = replacement.clone();
+    bad["bodyStructure"]["subParts"][0]["subParts"][1]["blobId"] = json!("private-or-missing");
+    let rejected = call(
+        &app,
+        "Email/set",
+        json!({
+            "accountId": "account-1", "create": { "bad": bad }
+        }),
+    )
+    .await;
+    assert_eq!(rejected[0][1]["notCreated"]["bad"]["type"], "blobNotFound");
+    assert_eq!(
+        rejected[0][1]["notCreated"]["bad"]["notFound"],
+        json!(["private-or-missing"])
+    );
+
+    let written = call(
+        &app,
+        "Email/set",
+        json!({
+            "accountId": "account-1", "ifInState": fetched[0][1]["state"],
+            "create": { "edited": replacement }
+        }),
+    )
+    .await;
+    let edited = written[0][1]["created"]["edited"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{written}"));
+    let retired = call(
+        &app,
+        "Email/set",
+        json!({
+            "accountId": "account-1", "ifInState": written[0][1]["newState"], "destroy": [id]
+        }),
+    )
+    .await;
+    assert_eq!(retired[0][1]["destroyed"], json!([id]));
+    let reread = call(
+        &app,
+        "Email/get",
+        json!({
+            "accountId": "account-1", "ids": [edited], "fetchAllBodyValues": true,
+            "properties": ["headers", "bodyStructure", "header:X-Trace"]
+        }),
+    )
+    .await;
+    let email = &reread[0][1]["list"][0];
+    for (list, expected) in [("textBody", "new"), ("htmlBody", "<p>keep λ</p>\n")] {
+        let part = email[list][0]["partId"].as_str().unwrap();
+        assert_eq!(email["bodyValues"][part]["value"], expected);
+    }
+    assert_eq!(email["header:X-Trace"], "  raw\r\n folded");
+    assert_eq!(email["subject"], "Keep subject");
+    assert_eq!(email["from"][0]["email"], "test@example.com");
+    assert_eq!(email["messageId"], json!(["replacement@example.com"]));
+    let attachment = &email["bodyStructure"]["subParts"][1];
+    assert_eq!(attachment["headers"], root["subParts"][1]["headers"]);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/jmap/download/account-1/{blob}/attachment"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        bytes
+    );
 }
 
 /// Two submissions of one email in one call, the first destroying it on
@@ -501,8 +667,8 @@ async fn email_set_create_refuses_unknown_and_foreign_blobs() {
 /// The create body is stored whole or refused, never flattened: shapes
 /// the stored plain + HTML pair cannot serve back are `invalidProperties`
 /// on `bodyStructure` (two plain siblings, HTML-first alternative, a
-/// `multipart/related`, a parameter beyond `charset=utf-8`, a blob-backed
-/// body leaf); a leaf's role comes from its place in the tree, so a
+/// `multipart/related`, a parameter beyond `charset=utf-8`); a leaf's
+/// role comes from its place in the tree, so a
 /// `text/html` attachment after the body stays an attachment.
 #[tokio::test]
 async fn email_set_create_body_is_stored_whole_or_refused() {
@@ -514,7 +680,6 @@ async fn email_set_create_body_is_stored_whole_or_refused() {
         json!({ "type": "multipart/related", "subParts": [leaf("a", "text/plain")] }),
         leaf("a", "text/plain; format=flowed"),
         leaf("a", "text/calendar"),
-        json!({ "blobId": "b", "type": "text/plain" }),
     ] {
         let res = call(
             &app,
