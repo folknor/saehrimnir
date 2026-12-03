@@ -66,7 +66,6 @@ foreign mailbox's owner email resolves; served by
 | Whole-message blob download (`blob-{id}` / `blob-{id}-text`) | `sync/blob.rs:55-113` (`Email/get` BlobId -> `download(blob-{id})`); cap `open_raw_rfc822` unconditional | **DONE** - `download` (`src/routes.rs`) now serves the assembled RFC822 (`crate::imap::assembled_rfc822`) for `blob-{id}` and the body text for `blob-{id}-text`, before the `attachments[].blob_id` scan. Unblocks the JMAP MDN read-receipt detect path (`Disposition-Notification-To` scan over the whole raw) | S (shipped) |
 | JMAP header-only draft replacement | `sync/pim/draft_update.rs::write_spliced` uploads the message with rewritten headers and imports it, passing `receivedAt`. It only retires the previous draft when the import returns the uploaded blob id | The mock import reports a generated message blob id and anchors `receivedAt` to the fixture. Bifrost treats the replacement as server-modified and retains the original. Tracked in BODY link 2 | M |
 | Generated blob ids can alias each other | - | Body-part blobs are `blob-<id>-text` / `blob-<id>-html` and the whole message `blob-<id>`; an email whose id is `x-html` owns `blob-x-html` as its whole-message blob, which is also email `x`'s HTML blob, and an authored attachment may carry either spelling. `download` (`src/routes.rs`) serves the first match of one scan, so one advertised id serves the wrong bytes. Needs a generated-id namespace no email id or authored blob id can enter (a reserved prefix the loader refuses for ids and blob ids) | S |
-| Structured `from` / `to` hold one address | - | `Email.from` is a single `Address` and a raw delivery's `to` keeps only the first To mailbox, so a create with two From mailboxes is refused, and IMAP `ENVELOPE` (built from `email.from` / `email.to`) and every other projection reading the structured slots rather than the header block serve only the first for a raw message. JMAP `Email/get` now reads `from` / `to` of a raw message from its header block (every mailbox). Widening the canonical slots touches the IMAP, Graph and Gmail projections | M |
 
 ### Driven-but-unused note (not gaps)
 bifrost's NEW client does **not** drive `Calendar/changes`,
@@ -81,7 +80,7 @@ now that bifrost has taken over they are dead weight from its POV.
 
 Open/sync, compose (`APPEND`) and shared-folder writes (including
 cross-owner `UID COPY` / `UID MOVE`) are served; what remains is the
-accepted residual below and the APPEND byte limits in `TODO.md`.
+accepted residual below.
 
 **ACCEPTED: only IDLE announces external mailbox changes.** IDLE diffs
 the session's announced view on entry and on wake. NOOP and other
@@ -132,7 +131,7 @@ client-side pre-wire.
 | `GET /v1.0/me/contacts?$select=...&$top=N` (folder-agnostic list) | `contacts.rs:351,396` (`contacts_path` with no/`default` book) | **DONE** - `src/graph/contacts.rs::list_all_contacts_impl` (+ `/users/{u}` twin); account-wide across folders, `$top`/`$skiptoken` paging | S (shipped) |
 
 ### P2
-**OPEN: ambiguous-create draft recovery.** When bifrost's Graph send
+**BLOCKED (BODY link 5): ambiguous-create draft recovery.** When bifrost's Graph send
 cannot tell whether its draft create landed, it looks the draft up by
 a marker it stamped on the create (`pim/send.rs::resolve_send_draft`:
 `GET .../messages?$filter=singleValueExtendedProperties/any(ep:ep/id
@@ -144,7 +143,9 @@ answered 400 as an unmodelled lambda: recovery fails loudly instead of
 resolving an unrelated draft. Closing it needs a generic
 extended-property slot on `Email` filled by the create, and the
 `$filter` evaluator matching both comparisons against the SAME
-property entry. Found while landing message search (2026-12-03).
+property entry. Adding the field also requires updating the EWS
+public-item-to-mailbox `Email` constructor in `src/ews/mod.rs`, which
+ONEDRIVE currently owns.
 
 **DONE:** message writeback - `PATCH /me/messages/{id}` (`isRead` /
 `flag.flagStatus` / `categories` mapped to fixture keywords;
@@ -201,14 +202,6 @@ wire), `/groups` +
 `/me/memberOf` (implemented and not even required), `masterCategories`
 (implemented; bifrost sets categories via `$batch` PATCH, not this
 endpoint).
-
-### P2: OneDrive attachment hosting (`host_attachment`)
-Previously listed as safe; it is driven. An over-limit attachment goes
-through bifrost's `host_attachment` (`crates/graph/src/account/cloud.rs`):
-`POST {prefix}/drive/root:/Attachments/{name}:/createUploadSession`,
-ranged PUTs to the returned `uploadUrl`, then
-`POST {prefix}/drive/items/{id}/createLink`. All three fall to the Graph
-404 catchall. Fix lives in `src/graph/`.
 
 ---
 
@@ -275,9 +268,11 @@ shipped commits):
   PATCH/DELETE/move (direct + `$batch`), mailFolder CRUD, contact
   CRUD + email `$filter`, event RSVP, draft create + send, and the
   accept-and-ignore stubs (mailboxSettings, messageRules,
-  `/subscriptions`). OneDrive attachment hosting is still missing (see
-  the Graph P2 entry); EWS public folders are served on their own
-  listener (`src/ews/`), reads and the public-mail write set.
+  `/subscriptions`), OneDrive attachment hosting and
+  `translateExchangeIds`. EWS public folders are served on their own
+  listener (`src/ews/`): reads, the public-mail write set, public /
+  mailbox `MoveItem` and staged Autodiscover redirects. Google Drive
+  attachment hosting rides the Gmail listener.
 - **Google:** People single-GET, `GET /v1/contactGroups`
   (address-book enumeration), fixture-backed `otherContacts`, and
   `people:listDirectoryPeople` / `searchDirectoryPeople` (GAL; an

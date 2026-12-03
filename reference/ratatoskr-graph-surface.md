@@ -5,11 +5,8 @@ What the v0 Graph mock has to satisfy. Distilled from
 there; this file is a cheat sheet so we don't have to fan out every
 turn.
 
-Mail-sync, calendar, and contacts are wired in v0. Other resource
-categories (OneDrive, groups, labels, public folders via EWS,
-shared mailboxes, webhooks, autodiscover) are listed at the end so
-the next reader knows what scaffolding the module structure has to
-accommodate.
+One section per resource family the mock serves, each naming its
+`src/graph/` file; the module layout is at the end.
 
 ## Profile / account-open (`src/graph/profile.rs`)
 
@@ -83,7 +80,29 @@ the series' LOCAL start date in it, and the implicit pattern defaults
 recurrence patch on `startDate` + `recurrenceTimeZone`, and a Monday
 00:30 Oslo series is a Monday series though it starts on Sunday UTC.
 The mock does not expand occurrences; a client expanding the rule in
-the anchor zone keeps the written wall clock across DST.
+the anchor zone keeps the written wall clock across DST. `start` /
+`end` `dateTime` carry a stored fractional second.
+
+Recurrence patterns: `daily`, `weekly`, `absoluteMonthly`,
+`relativeMonthly`, `absoluteYearly` and `relativeYearly` (the nth
+weekday of a named month) are read and written. A relative pattern
+must name exactly ONE weekday (Graph picks one qualifying day of a
+set, which the stored RRULE cannot hold) and a known `index`;
+`relativeYearly` needs a `month`; every `daysOfWeek` entry must be a
+day name. A pattern or range type outside that set is 400, never
+stored as a different series or dropped. On read, a stored rule
+Graph's patterns cannot express (a weekday rule with several days or
+an ordinal Graph cannot name, a yearly ordinal with no single month,
+which is the nth weekday of the YEAR) projects no `recurrence` rather
+than a different series.
+
+`range.endDate` is an inclusive local date in the series zone. A
+written one is stored as a DATE `UNTIL` (the iCalendar projections
+lower it to the last second of that local day). A stored UTC or
+local-reading `UNTIL` (written through CalDAV, Google or JMAP) reads
+back as the last local date the series reaches: the cutoff's local
+date when the series clock time that day is not past the cutoff, else
+the day before. That is exact for a fixed-clock series.
 
 ## Contacts (`src/graph/contacts.rs`)
 
@@ -105,7 +124,8 @@ bifrost's `GraphContact` reads (its `CONTACT_READ_SELECT`):
   `business`), `otherAddress` (label `other` or none): the FIRST stored
   address with a matching label, as `physicalAddress { street, city,
   state, postalCode, countryOrRegion }` (street lines newline-joined).
-  No photo surface.
+  The photo is not in the contact JSON; it is the
+  `contacts/{id}/photo/$value` subresource (rows below).
 
 Writes (create and sparse PATCH share one rule, `apply_graph_body`)
 store or refuse; omitted = untouched, `null` = clear:
@@ -148,7 +168,9 @@ store or refuse; omitted = untouched, `null` = clear:
 | `POST /v1.0/me/contacts` / `POST .../contactFolders/{id}/contacts` | Create (default folder vs named) under the write rules above. 201 with the contact; mints `mock-contact-N`; 400 stores nothing. |
 | `PATCH /v1.0/me/contacts/{id}` | Sparse update under the write rules above. 200 / 400 / 404. |
 | `DELETE /v1.0/me/contacts/{id}` | 204 / 404. Records `contact_destroyed`. |
-| `$filter=emailAddresses/any(a:a/address eq '...')` | Honoured on both contact-list endpoints (case-insensitive address match). Other filter shapes fall through to the full list. |
+| `$filter=emailAddresses/any(a:a/address eq '...')` | The one contact-list filter, on both list endpoints and both prefixes: exactly this shape (any lambda variable, the same on both sides; optional whitespace around the parentheses and the `:`, at least one space either side of `eq`; none inside `emailAddresses/any` or `/address`), its literal OData-unescaped (`''` is one `'`; bifrost doubles a quote in the address), matched case-insensitively against each stored address. Any other filter, an empty one, or `$filter` given twice is 400 `BadRequest`, as on the message lists: never the full list or a different match. |
+| `PUT /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | bifrost's contact photo upload (`put_photo`, the photo leg after any field PATCH or move). Body: `Content-Type: image/jpeg`, JPEG start-of-image signature, at most 4 MB (Graph's documented bound, which bifrost enforces too); anything else is 400 `ErrorInvalidImage` with the photo untouched. Stores the bytes as the contact's photo (read by People, JMAP and CardDAV). 200, empty. Re-sending the stored JPEG is a no-op with no transition (bifrost replays it as idempotent); any other upload records `contact_updated`. No If-Match (none is documented), no DELETE (Graph documents photo deletion for users and groups, not contacts). |
+| `GET /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The stored inline photo bytes with their media type. 404 `ImageNotFound` when there is none or the stored photo is only a URI (Graph has no URI carrier). bifrost never reads it. |
 | `GET /v1.0/me/contactFolders/{id}/contacts/delta` | First call (no `$deltatoken`) paginates the full contact dump for the folder, emitting `@odata.deltaLink` only on the final page. Follow-ups walk `Fixture::change_log` between the supplied state and the current state. Created/updated contacts project as full bodies; destroyed contacts emit Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`), as does a contact that has moved out of the folder since the token's state (the calendar delta's rule). `$deltatoken=latest` returns an empty page with a fresh deltaLink (no contact dump). Unknown / evicted token falls back to bootstrap (real Graph emits 410 Gone; ratatoskr handles that by retriggering full sync, so an immediate bootstrap is a coherent v0 stand-in). |
 | `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. bifrost syncs its synthetic default book (id `contacts`) through this, on every Graph account, so a fixture with no contact folders answers an empty page plus deltaLink rather than 404 (a 404 here terminates the consumer's sync stream at open). The static `delta` segment outranks `/me/contacts/{cid}`. |
 | `GET /v1.0/me/contactFolders/{id}/childFolders` | Folders whose wire parent (see the list row above) is `{id}` - so the default folder's children equal the top-level listing, `$top` / `$skiptoken` paged. bifrost's address-book discovery walks this for every folder `/contactFolders` lists, so a leaf answers an empty collection; an unknown `{id}` 404s `ErrorItemNotFound`. |
@@ -802,24 +824,81 @@ and message rules return shaped responses without storing writes.
   message-reactions section).
 - Reaction `$batch` chunk size: ~20 messages per batch.
 
-## Out of scope for v0 - resource categories to scaffold for later
+## OneDrive attachment hosting (`src/graph/drive.rs`)
 
-Calendar (`calendar.rs`), master categories (`label_sync.rs`),
-groups (`group_sync.rs`), and shared-mailbox / per-user mail
-routing (`mail.rs` + `/v1.0/users/{id}/...` paths) are landed.
-Remaining:
+bifrost hosts an over-limit attachment in the signed-in user's
+OneDrive and sends a link (`crates/graph/src/account/cloud.rs`). It
+always uses the primary `/me` client, even for a shared mailbox.
 
-| Module                       | What it syncs                              |
-|------------------------------|--------------------------------------------|
-| `onedrive.rs`                | Resumable upload sessions for attachments  |
-| `webhooks.rs`                | Change subscriptions                       |
+- `POST /v1.0/{me | users/{u}}/drive/root:/{path}:/createUploadSession`
+  (bearer) opens a session for `{path}` (bifrost:
+  `Attachments/{name}`, with `%`, `#`, `?` percent-encoded). Only
+  `@microsoft.graph.conflictBehavior: "rename"` (what bifrost sends) is
+  modelled; any other value, or none, is 400. 200
+  `{ uploadUrl, expirationDateTime, nextExpectedRanges: ["0-"] }`. The
+  expiry is a constant; nothing expires a session.
+- `uploadUrl` is `{listener base}/upload/onedrive/upload-N`, built from
+  the listener's bound address (`cloud::MountBase`), never the request
+  `Host`: bifrost admits a plain-http upload URL only on its configured
+  Graph origin. The session routes sit OUTSIDE the bearer layer (the
+  URL is the credential, and bifrost sends no token there) but inside
+  the request tap.
+- `PUT {uploadUrl}` with `Content-Range: bytes a-b/total`: 202
+  `{ nextExpectedRanges: ["N-"] }` until the last byte, then 201 with the
+  driveItem `{ id: "driveitem-N", name, size, file: { mimeType } }`.
+  The byte rule (shared with Google Drive) is in `src/cloud.rs`: the
+  total is pinned by the first chunk; a gap is 416; overlap bytes must
+  repeat what was received (else 416) and only the tail is appended; a
+  window is acknowledged at most up to its own end, so a replayed
+  chunk gets the answer it earned; a replay of the final window returns
+  the same item, never a second one. A malformed range or a body whose
+  length disagrees is 400; an unknown session 404. Chunk bodies up to
+  64 MiB are accepted (bifrost sends 5 MiB). `conflictBehavior: rename`
+  resolves at commit: a name the account's drive already holds becomes
+  `stem 1.ext`, `stem 2.ext`, ...
+- `DELETE {uploadUrl}` cancels a live session (204). A committed or
+  unknown session is 404 and its file stays.
+- `POST /v1.0/{me | users/{u}}/drive/items/{id}/createLink` (bearer)
+  `{ type: view | edit | embed, scope: anonymous | organization | users }`
+  -> 201 for a new link, 200 for a repeated one,
+  `{ id, roles, link: { type, scope, webUrl } }`. An item the account
+  does not own is 404 `itemNotFound`.
 
-EWS + Autodiscover (public folders, EWS-streaming push) landed as its
-own listener (`src/ews/`, `--ews-port`), not under `src/graph/` -
-it's a separate SOAP wire paradigm. See
-`reference/ratatoskr-ews-surface.md`.
+Uploads are process-volatile (`SharedHandles::cloud`), visible on
+`GET /test/cloud/files`, and cleared by `POST /test/fixture/reset`,
+whose id counters never rewind (see `reference/orchestration.md`).
 
-The v0 module structure (`src/graph/`) keeps mail handlers in
-`mail.rs`, OData plumbing in `odata.rs`, and reserves room for
-sibling files - `calendar.rs`, `contacts.rs`, `drive.rs`, etc. -
-without router restructuring.
+## `translateExchangeIds` (`src/graph/exchange_ids.rs`)
+
+`POST /v1.0/{me | users/{u}}/translateExchangeIds`
+`{ inputIds, sourceIdType, targetIdType }`, driven by bifrost before an
+EWS move between a public folder and a mailbox
+(`account/public_write.rs`) and before an EWS streaming `Subscribe` on
+mailbox folders (`account/push/ews.rs`).
+
+- Only `restId` -> `ewsId` and `ewsId` -> `restId` are modelled; any
+  other pair is 400. More than 1000 inputs is 400.
+- The mock's EWS id of a mailbox record is `ews.` + the lowercase hex of
+  its REST id: a pure function, always free of whitespace and control
+  characters (bifrost refuses a translated id holding either). It is
+  untyped - EWS types a handle by position, so a message and a mailbox
+  may share a REST id. A public-folder id may never start `ews.`.
+- One answer per input, in input order: `{ sourceId, targetId }` when
+  the id names a message or mailbox of the prefix's account, else
+  `{ sourceId, errorDetails: { code: "ErrorInvalidIdMalformed",
+  message } }`. Never a whole-request failure for one bad id.
+
+The EWS side of these ids is `reference/ratatoskr-ews-surface.md`
+"MoveItem across a mailbox".
+
+## Module layout
+
+EWS + Autodiscover (public folders, EWS-streaming push) is its own
+listener (`src/ews/`, `--ews-port`), not under `src/graph/` - it's a
+separate SOAP wire paradigm. See `reference/ratatoskr-ews-surface.md`.
+
+`src/graph/` keeps one sibling file per resource family (`mail.rs`,
+`calendar.rs`, `contacts.rs`, `label_sync.rs`, `group_sync.rs`,
+`profile.rs`, `settings.rs`, `drive.rs`, `exchange_ids.rs`) with OData
+plumbing in `odata.rs`; a new family is a new file merged in
+`graph::router`.

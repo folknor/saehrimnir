@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -3820,12 +3820,126 @@ impl Default for CalDavConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DiscoveryConfig {
     pub entries: Vec<DiscoveryEntry>,
+    /// EWS Autodiscover redirect answers (`[[autodiscover_redirect]]`),
+    /// served on the EWS mounts rather than the JMAP listener. See
+    /// [`AutodiscoverRedirect`].
+    pub autodiscover_redirects: Vec<AutodiscoverRedirect>,
 }
 
 impl DiscoveryConfig {
     pub fn lookup(&self, prefix: &str) -> Option<&DiscoveryEntry> {
         self.entries.iter().find(|e| e.prefix == prefix)
     }
+}
+
+/// One staged Autodiscover redirect: a request for `mailbox` arriving at
+/// `endpoint` is answered with a redirect instead of settings (SOAP
+/// user-level `RedirectAddress` / `RedirectUrl`, POX `redirectAddr` /
+/// `redirectUrl`). `endpoint` `None` matches the canonical Autodiscover
+/// paths; an exact endpoint row wins over such a default row. See
+/// `reference/ratatoskr-ews-surface.md` "Autodiscover redirects".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutodiscoverRedirect {
+    /// The asked address, compared case-insensitively.
+    pub mailbox: String,
+    /// The path the request must arrive at, already normalized (see
+    /// [`autodiscover_path`]).
+    pub endpoint: Option<String>,
+    pub target: AutodiscoverTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutodiscoverTarget {
+    /// Re-ask for this address.
+    Address(String),
+    /// Re-ask at this URL: a normalized `/autodiscover/...` path the EWS
+    /// mount serves and prefixes with its own base, or an absolute URL
+    /// emitted verbatim and never served (negative tests).
+    Url(String),
+}
+
+/// Validate a path-relative Autodiscover endpoint. It must survive URL
+/// serialization unchanged - the client parses the emitted URL and the
+/// mock routes and matches on the same string - so it is restricted to
+/// `/autodiscover/` plus unreserved ASCII segments, none empty, `.` or
+/// `..`.
+fn autodiscover_path(context: &str, path: &str) -> Result<String, String> {
+    let rest = path
+        .strip_prefix("/autodiscover/")
+        .ok_or_else(|| format!("{context} {path:?} must start with /autodiscover/"))?;
+    let stable = rest.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+    });
+    if !stable {
+        return Err(format!(
+            "{context} {path:?}: segments must be non-empty, not . or .., and use only ASCII letters, digits and - . _ ~"
+        ));
+    }
+    Ok(path.to_string())
+}
+
+fn normalize_autodiscover_redirects(
+    raw: Vec<RawAutodiscoverRedirect>,
+) -> Result<Vec<AutodiscoverRedirect>, String> {
+    let mut out: Vec<AutodiscoverRedirect> = Vec::with_capacity(raw.len());
+    for r in raw {
+        if r.mailbox.trim().is_empty() {
+            return Err("autodiscover_redirect: mailbox must be non-empty".to_string());
+        }
+        let endpoint = r
+            .endpoint
+            .map(|p| autodiscover_path("autodiscover_redirect endpoint", &p))
+            .transpose()?;
+        let target = match (r.redirect_address, r.redirect_url) {
+            (Some(a), None) if !a.trim().is_empty() => AutodiscoverTarget::Address(a),
+            (None, Some(u)) if u.starts_with("http://") || u.starts_with("https://") => {
+                AutodiscoverTarget::Url(u)
+            }
+            (None, Some(u)) => AutodiscoverTarget::Url(autodiscover_path(
+                "autodiscover_redirect redirect_url",
+                &u,
+            )?),
+            _ => {
+                return Err(format!(
+                    "autodiscover_redirect for {:?}: set exactly one of redirect_address and redirect_url",
+                    r.mailbox
+                ));
+            }
+        };
+        if out
+            .iter()
+            .any(|o| o.mailbox.eq_ignore_ascii_case(&r.mailbox) && o.endpoint == endpoint)
+        {
+            return Err(format!(
+                "duplicate autodiscover_redirect for {:?} at {:?}",
+                r.mailbox, endpoint
+            ));
+        }
+        out.push(AutodiscoverRedirect {
+            mailbox: r.mailbox,
+            endpoint,
+            target,
+        });
+    }
+    Ok(out)
+}
+
+/// `[[autodiscover_redirect]]`, see [`AutodiscoverRedirect`].
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawAutodiscoverRedirect {
+    pub(crate) mailbox: String,
+    #[serde(default)]
+    pub(crate) endpoint: Option<String>,
+    #[serde(default)]
+    pub(crate) redirect_address: Option<String>,
+    #[serde(default)]
+    pub(crate) redirect_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3915,6 +4029,48 @@ pub struct Calendar {
     /// a populated previous snapshot diffs against an empty current
     /// one). Other protocols ignore it. False by default.
     pub caldav_empty_report: bool,
+    /// The account's access to this calendar, in Google Calendar's
+    /// vocabulary. bifrost reads Google `accessRole` as a capability
+    /// (owner and writer may create, update and delete events), and the
+    /// gcal listener refuses a write the role does not allow. Owner by
+    /// default, which is also what MKCALENDAR creates.
+    pub access_role: CalendarRole,
+}
+
+/// A calendar `accessRole` (Google Calendar v3 `calendarList`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CalendarRole {
+    #[default]
+    Owner,
+    Writer,
+    Reader,
+    FreeBusyReader,
+}
+
+impl CalendarRole {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "owner" => Some(Self::Owner),
+            "writer" => Some(Self::Writer),
+            "reader" => Some(Self::Reader),
+            "freeBusyReader" => Some(Self::FreeBusyReader),
+            _ => None,
+        }
+    }
+
+    pub fn as_google(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Writer => "writer",
+            Self::Reader => "reader",
+            Self::FreeBusyReader => "freeBusyReader",
+        }
+    }
+
+    /// Whether the role may create, change and delete events.
+    pub fn can_write_events(self) -> bool {
+        matches!(self, Self::Owner | Self::Writer)
+    }
 }
 
 /// A reminder / alarm attached to an [`Event`]. Projected as an
@@ -3965,13 +4121,12 @@ pub struct Event {
     /// (JSCalendar) and Graph parse it into structured form via
     /// [`crate::recurrence::ParsedRule`].
     pub recurrence_rule: Option<String>,
-    /// Per RFC 5545 EXDATE. Each entry renders as one EXDATE
-    /// line / array entry in CalDAV / gcal and as a recurrence
-    /// override (`recurrenceOverrides`) marker in JSCalendar /
-    /// Graph in a later slice; for v0 reads the dates round-trip
-    /// on CalDAV + gcal but are not emitted on JMAP / Graph (those
-    /// schemas want a per-date override object the v0 fixture
-    /// can't author yet). Empty by default.
+    /// Per RFC 5545 EXDATE: the start instant of each excluded
+    /// occurrence (midnight UTC for an all-day series). Each renders as
+    /// one EXDATE line / array entry in CalDAV / gcal and as an
+    /// `{"excluded": true}` `recurrenceOverrides` entry in JSCalendar;
+    /// Graph models exclusions as exception events and emits none.
+    /// Empty by default.
     pub recurrence_exdates: Vec<Timestamp>,
     /// The IANA zone a timed event was written in: the zone its wall
     /// clock and its recurrence are anchored to. `start` / `end` are
@@ -4010,14 +4165,6 @@ pub struct Event {
 }
 
 impl Event {
-    /// The instants `start` / `end` stand for: the stored values, which
-    /// are real instants for every event (see `time_zone`). Kept as a
-    /// named accessor for the CalDAV `time-range` REPORT, which still
-    /// calls it; new code compares `start` / `end` directly.
-    pub fn real_span(&self) -> (Timestamp, Timestamp) {
-        (self.start, self.end)
-    }
-
     /// The resolved zone a timed event's wall clock renders in; `None`
     /// for a UTC or all-day event.
     pub fn zone(&self) -> Option<jiff::tz::TimeZone> {
@@ -4133,7 +4280,7 @@ pub struct Contact {
     /// JSContact `notes`, vCard `NOTE`).
     pub notes: Option<String>,
     /// The contact's picture (People `photos`, JSContact `media`, vCard
-    /// `PHOTO`). Graph serves none.
+    /// `PHOTO`, Graph `contacts/{id}/photo/$value`).
     pub photo: Option<ContactPhoto>,
     /// Google People `contactGroups/*` resource names this contact
     /// is a member of. Projected into a Person's `memberships` so a
@@ -4146,6 +4293,44 @@ pub struct Contact {
     /// its id in `Page::failed_ids` rather than treating the absence
     /// as a deletion. Ignored by every non-CardDAV projection.
     pub malformed_vcard: bool,
+    /// What the last CardDAV `PUT` carried that the model has no slot
+    /// for. CardDAV-only: every other writer carries it untouched and
+    /// the next `PUT` replaces it whole.
+    pub vcard: VCardResidue,
+}
+
+/// The CardDAV-only remainder of a written vCard. A CardDAV server
+/// stores the card it is handed; the mock instead serves its own
+/// canonical interpretation (so every protocol reads the same contact)
+/// and keeps here what that interpretation cannot hold, re-emitting it
+/// on every read. See `reference/ratatoskr-carddav-surface.md`
+/// "Properties the model has no slot for".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VCardResidue {
+    /// Unmodelled content lines (`BDAY`, `URL`, `X-...`), in card order.
+    pub lines: Vec<VCardLine>,
+    /// A structured `N` the canonical one (the display name in the
+    /// family slot) would lose, bound to the display name it arrived
+    /// with: emitted in place of the derived `N` only while the contact
+    /// still carries that name, so a rename through any protocol
+    /// retires it.
+    pub name: Option<VCardName>,
+}
+
+/// One unfolded, unmodelled content line: its group (`item1` of
+/// `item1.URL`) and the rest of the line verbatim (`URL;TYPE=home:...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VCardLine {
+    pub group: Option<String>,
+    pub text: String,
+}
+
+/// A stored structured name: the raw `N` value and the display name it
+/// belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VCardName {
+    pub display_name: String,
+    pub value: String,
 }
 
 /// A contact email address. `name` is the per-address display name
@@ -4247,10 +4432,7 @@ impl ContactPhoto {
         match self {
             Self::Uri(u) => u.clone(),
             Self::Inline { data, media_type } => {
-                format!(
-                    "data:{media_type};base64,{}",
-                    crate::ews::xml::base64_standard(data)
-                )
+                format!("data:{media_type};base64,{}", crate::b64::encode(data))
             }
         }
     }
@@ -4269,7 +4451,7 @@ impl ContactPhoto {
         let Some(media_type) = meta.strip_suffix(";base64") else {
             return Ok(Self::Uri(uri.to_string()));
         };
-        let data = base64_decode_standard(payload)
+        let data = crate::b64::decode(payload)
             .ok_or_else(|| "photo data: URI is not valid base64".to_string())?;
         if data.is_empty() {
             return Err("photo data: URI carries no bytes".into());
@@ -4300,47 +4482,6 @@ impl ContactPhoto {
             None
         }
     }
-}
-
-/// Standard base64 decode (padding optional, ASCII whitespace ignored,
-/// so a folded vCard value decodes). `None` on any other character.
-pub fn base64_decode_standard(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut acc: u32 = 0;
-    let mut bits = 0u32;
-    let mut ended = false;
-    for c in s.bytes() {
-        if c.is_ascii_whitespace() {
-            continue;
-        }
-        if c == b'=' {
-            ended = true;
-            continue;
-        }
-        if ended {
-            return None;
-        }
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xff) as u8);
-        }
-    }
-    // A lone trailing character carries six bits, which no byte count
-    // encodes to: truncated input, not a shorter value.
-    if bits >= 6 {
-        return None;
-    }
-    Some(out)
 }
 
 impl Contact {
@@ -4697,6 +4838,28 @@ pub struct PublicItem {
     /// reserved (see `Fixture::mint_public_item_id`); every accessor
     /// skips it.
     pub retired: bool,
+    /// The whole mailbox message this item carries while it sits in a
+    /// public folder, set when an EWS `MoveItem` brought it in from a
+    /// mailbox. The projection fields above are filled from it; this
+    /// keeps what they cannot hold (Cc, Message-ID, raw MIME, headers)
+    /// so a move back to a mailbox is lossless. Never authored.
+    pub message: Option<Box<Email>>,
+}
+
+/// Prefix of the EWS id handle the mock gives a mailbox message or folder
+/// (`ews.` + hex of its REST id, see `crate::graph::exchange_ids`). An
+/// EWS `ItemId` / `FolderId` is resolved against the public tree and the
+/// mailbox store alike, so a public id may never take this shape: a later
+/// mailbox record would otherwise make an unchanged public id ambiguous.
+pub const EWS_HANDLE_PREFIX: &str = "ews.";
+
+fn reserved_ews_handle(kind: &str, id: &str) -> Result<(), String> {
+    if id.starts_with(EWS_HANDLE_PREFIX) {
+        return Err(format!(
+            "{kind} {id:?}: ids starting {EWS_HANDLE_PREFIX:?} are reserved for the EWS handles of mailbox records"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4747,7 +4910,7 @@ pub struct Email {
     pub keywords: Vec<String>,
     pub received_at: Timestamp,
     pub sent_at: Timestamp,
-    pub from: Option<Address>,
+    pub from: Vec<Address>,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
     pub bcc: Vec<Address>,
@@ -4762,11 +4925,15 @@ pub struct Email {
     pub attachments: Vec<Attachment>,
     /// The whole RFC 822 message, verbatim, replacing the one composed
     /// from the canonical headers + `body` + `attachments` wherever a
-    /// protocol serves message bytes. Authored as `body_raw_bytes`; the
-    /// contract (which surfaces read it, what still comes from the
-    /// canonical fields, the exclusion with `attachments`) is the
-    /// raw-bytes section of `reference/fixture-format.md`.
-    pub raw_bytes: Option<String>,
+    /// protocol serves message bytes. Parsed deliveries and `body_path`
+    /// also populate the MIME tree. The `body_raw_bytes` fixture override
+    /// leaves it opaque. See `reference/fixture-format.md`.
+    pub raw_bytes: Option<Vec<u8>>,
+    /// Parsed MIME for deliveries and body_path. The opaque fixture
+    /// override body_raw_bytes intentionally has no parsed tree.
+    pub(crate) raw_mime: Option<std::sync::Arc<crate::mime::Entity>>,
+    /// An unchanged JMAP import keeps the account's upload blob id.
+    pub(crate) import_blob_id: Option<String>,
     /// Header fields with no canonical slot, as ordered `(name, raw
     /// value)` field instances, rendered verbatim (`name:` then the raw
     /// value, which carries its own leading whitespace and folds) after
@@ -4808,16 +4975,10 @@ impl Email {
     /// The one projection of a delivered RFC 822 message into a fixture
     /// `Email`, shared by every raw delivery path (JMAP `Email/import`,
     /// Graph raw-MIME draft create, Gmail `messages.send`, and
-    /// `POST /test/email`). The bytes are kept verbatim in `raw_bytes`
-    /// (lossy UTF-8, like every raw slot); `from` / `to` / `subject` /
-    /// `message_id` / `in_reply_to` / `references` / text body come from
-    /// [`parse_rfc822_email`].
-    /// Attachments are NOT projected into `attachments` (so
-    /// `has_attachment` is false): MIME structure is only visible
-    /// through the raw surfaces, see the raw-bytes section of
-    /// `reference/fixture-format.md`. `thread_id` defaults to the id; a
-    /// caller where the server owns threading follows up with
-    /// [`Fixture::reply_thread`].
+    /// `POST /test/email`). The stored message and parsed MIME tree
+    /// serve the raw and part-oriented protocol surfaces respectively.
+    /// `thread_id` defaults to the id; a server that owns threading can
+    /// follow up with [`Fixture::reply_thread`].
     #[allow(clippy::too_many_arguments)]
     pub fn from_raw_rfc822(
         id: String,
@@ -4828,7 +4989,18 @@ impl Email {
         received_at: Timestamp,
         raw: &[u8],
     ) -> Self {
-        let parsed = parse_rfc822_email(raw);
+        let message = mail_parser::MessageParser::default().parse(raw);
+        let parsed = message
+            .as_ref()
+            .map(|message| parse_message_headers(message.root()))
+            .unwrap_or_default();
+        let (raw_mime, body, attachments) = message.as_ref().map_or_else(
+            || (None, Body::text(String::new()), Vec::new()),
+            |message| {
+                let (tree, body, attachments) = crate::mime::parse_delivery(message, &id);
+                (Some(std::sync::Arc::new(tree)), body, attachments)
+            },
+        );
         Self {
             thread_id: thread_id.unwrap_or_else(|| id.clone()),
             id,
@@ -4847,10 +5019,12 @@ impl Email {
             message_id: parsed.message_id,
             in_reply_to: parsed.in_reply_to,
             references: parsed.references,
-            has_attachment: false,
-            body: Body::text(parsed.body_text.unwrap_or_default()),
-            attachments: vec![],
-            raw_bytes: Some(String::from_utf8_lossy(raw).into_owned()),
+            has_attachment: !attachments.is_empty(),
+            body,
+            attachments,
+            raw_bytes: Some(raw.to_vec()),
+            raw_mime,
+            import_blob_id: None,
             extra_headers: Vec::new(),
             reaction_type: None,
             reaction_count: None,
@@ -5049,7 +5223,7 @@ impl Body {
 #[derive(Debug, Clone, Default)]
 pub struct ParsedRfc822 {
     pub subject: Option<String>,
-    pub from: Option<Address>,
+    pub from: Vec<Address>,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
     pub bcc: Vec<Address>,
@@ -5064,24 +5238,32 @@ pub struct ParsedRfc822 {
 
 /// Project an RFC 822 message into [`ParsedRfc822`]. Best-effort:
 /// anything `mail-parser` can't read is left empty, so a delivery path
-/// stays total (a malformed message still lands, just sparser). Only
-/// the first `From` / `To` address is captured. The other address
-/// lists retain their mailbox entries in header order.
+/// stays total (a malformed message still lands, just sparser).
+/// Address lists retain their mailbox entries in header order.
 pub fn parse_rfc822_email(raw: &[u8]) -> ParsedRfc822 {
     let parser = mail_parser::MessageParser::default();
     let Some(msg) = parser.parse(raw) else {
         return ParsedRfc822::default();
     };
+    let mut parsed = parse_message_headers(msg.root());
+    parsed.body_text = msg.body_text(0).map(std::borrow::Cow::into_owned);
+    parsed
+}
+
+pub(crate) fn parse_message_headers(msg: mail_parser::MessageRef<'_>) -> ParsedRfc822 {
     let address_of = |addr: mail_parser::Mailbox| Address {
         name: addr.name().map(str::to_string),
         email: addr.address().map(str::to_string).unwrap_or_default(),
     };
-    let from = msg.from().and_then(|a| a.first()).map(address_of);
-    let to = msg
-        .to()
-        .and_then(|a| a.first())
-        .map(|a| vec![address_of(a)])
-        .unwrap_or_default();
+    let headers = msg.headers();
+    let all_mailboxes = |name| {
+        headers
+            .all(name)
+            .filter_map(|header| header.value().as_address())
+            .flat_map(|list| list.mailboxes())
+            .map(address_of)
+            .collect()
+    };
     let address_list = |list: Option<mail_parser::AddressList<'_>>| {
         list.map(|addresses| addresses.mailboxes().map(address_of).collect())
             .unwrap_or_default()
@@ -5101,8 +5283,8 @@ pub fn parse_rfc822_email(raw: &[u8]) -> ParsedRfc822 {
     };
     ParsedRfc822 {
         subject: msg.subject().map(std::string::ToString::to_string),
-        from,
-        to,
+        from: all_mailboxes(mail_parser::HeaderName::From),
+        to: all_mailboxes(mail_parser::HeaderName::To),
         cc: address_list(msg.cc()),
         bcc: address_list(msg.bcc()),
         reply_to: address_list(msg.reply_to()),
@@ -5110,7 +5292,7 @@ pub fn parse_rfc822_email(raw: &[u8]) -> ParsedRfc822 {
         message_id,
         in_reply_to: msg_ids(msg.in_reply_to()),
         references: msg_ids(msg.references()),
-        body_text: msg.body_text(0).map(std::borrow::Cow::into_owned),
+        body_text: None,
     }
 }
 
@@ -5150,6 +5332,8 @@ pub(crate) struct RawFixture {
     /// check.
     #[serde(default)]
     pub(crate) discovery: std::collections::BTreeMap<String, RawDiscoveryEntry>,
+    #[serde(default, rename = "autodiscover_redirect")]
+    pub(crate) autodiscover_redirects: Vec<RawAutodiscoverRedirect>,
     #[serde(default, rename = "calendar")]
     pub(crate) calendars: Vec<RawCalendar>,
     #[serde(default, rename = "event")]
@@ -5665,7 +5849,7 @@ impl RawContactPhoto {
         match (self.uri, self.data, self.media_type) {
             (Some(uri), None, None) => ContactPhoto::from_uri(&uri),
             (None, Some(data), Some(media_type)) => {
-                let data = base64_decode_standard(&data)
+                let data = crate::b64::decode(&data)
                     .filter(|d| !d.is_empty())
                     .ok_or("photo.data is not non-empty standard base64")?;
                 Ok(ContactPhoto::Inline { data, media_type })
@@ -5748,6 +5932,10 @@ pub(crate) struct RawCalendar {
     /// CalDAV empty-207 mode. See [`Calendar::caldav_empty_report`].
     #[serde(default)]
     pub(crate) caldav_empty_report: bool,
+    /// See [`Calendar::access_role`]: `owner` (default), `writer`,
+    /// `reader` or `freeBusyReader`.
+    #[serde(default)]
+    pub(crate) access_role: Option<String>,
 }
 
 /// Authoring form for [`Reminder`]. `trigger` is required; the rest
@@ -5969,7 +6157,7 @@ pub(crate) struct RawEmail {
     #[serde(default)]
     pub(crate) sent_at: Option<String>,
     #[serde(default)]
-    pub(crate) from: Option<RawAddress>,
+    pub(crate) from: RawFrom,
     #[serde(default)]
     pub(crate) to: Vec<RawAddress>,
     #[serde(default)]
@@ -5995,6 +6183,9 @@ pub(crate) struct RawEmail {
     /// HTML version of the body. See [`Body`].
     #[serde(default)]
     pub(crate) body_html: Option<String>,
+    /// Fixture-relative path to a complete RFC 822 message.
+    #[serde(default)]
+    pub(crate) body_path: Option<PathBuf>,
     /// IMAP-wire raw-bytes override. See [`Email::raw_bytes`].
     #[serde(default)]
     pub(crate) body_raw_bytes: Option<String>,
@@ -6028,6 +6219,29 @@ pub(crate) struct RawAttachment {
     /// Path to the blob bytes, resolved relative to the fixture file's
     /// parent directory.
     pub(crate) data_path: String,
+}
+
+/// The authored From field accepts the legacy single address or a list.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum RawFrom {
+    One(RawAddress),
+    Many(Vec<RawAddress>),
+}
+
+impl Default for RawFrom {
+    fn default() -> Self {
+        Self::Many(Vec::new())
+    }
+}
+
+impl RawFrom {
+    fn into_addresses(self) -> Vec<Address> {
+        match self {
+            Self::One(address) => vec![address.into()],
+            Self::Many(addresses) => addresses.into_iter().map(Address::from).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -6392,7 +6606,9 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         });
     }
 
-    let discovery = normalize_discovery(raw.discovery)?;
+    let mut discovery = normalize_discovery(raw.discovery)?;
+    discovery.autodiscover_redirects =
+        normalize_autodiscover_redirects(raw.autodiscover_redirects)?;
 
     // Calendars and events. Validate that every event references a
     // declared calendar - same shape as the email -> mailbox check.
@@ -6415,6 +6631,15 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         }
         let acct = resolve_account(cal.account_id.as_ref(), "calendar", &cal.id)?;
         calendar_accounts.insert(cal.id.clone(), acct.clone());
+        let access_role = match cal.access_role.as_deref() {
+            None => CalendarRole::Owner,
+            Some(r) => CalendarRole::parse(r).ok_or_else(|| {
+                format!(
+                    "calendar {:?}: access_role {r:?} is not owner, writer, reader or freeBusyReader",
+                    cal.id
+                )
+            })?,
+        };
         calendars.push(Calendar {
             id: cal.id,
             account_id: acct,
@@ -6422,6 +6647,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
             color: cal.color,
             is_default: cal.is_default,
             caldav_empty_report: cal.caldav_empty_report,
+            access_role,
         });
     }
     let mut event_ids: HashMap<String, ()> = HashMap::new();
@@ -6748,6 +6974,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         if public_folder_ids.insert(pf.id.clone(), ()).is_some() {
             return Err(format!("duplicate public_folder id {:?}", pf.id));
         }
+        reserved_ews_handle("public_folder", &pf.id)?;
         let folder_class = pf
             .folder_class
             .unwrap_or_else(|| DEFAULT_FOLDER_CLASS.to_string());
@@ -6791,6 +7018,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         if public_item_ids.insert(it.id.clone(), ()).is_some() {
             return Err(format!("duplicate public_item id {:?}", it.id));
         }
+        reserved_ews_handle("public_item", &it.id)?;
         if !public_folder_ids.contains_key(&it.folder_id) {
             return Err(format!(
                 "public_item {:?}: folder_id {:?} does not match any declared public_folder",
@@ -6835,6 +7063,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
             categories: it.categories,
             revision: 0,
             retired: false,
+            message: None,
         });
     }
 
@@ -7012,7 +7241,10 @@ fn normalize_discovery(
             autoconfig,
         });
     }
-    Ok(DiscoveryConfig { entries })
+    Ok(DiscoveryConfig {
+        entries,
+        autodiscover_redirects: Vec::new(),
+    })
 }
 
 /// Highest `<prefix>N` suffix value seen across `ids`. Used at
@@ -7351,6 +7583,7 @@ pub(crate) fn build_contact(raw: RawContact, account_id: String) -> Result<Conta
         photo,
         groups: raw.groups,
         malformed_vcard: raw.malformed_vcard,
+        vcard: VCardResidue::default(),
     };
     contact.check_preferences()?;
     Ok(contact)
@@ -7994,21 +8227,10 @@ pub(crate) fn normalize_email(
         }
     }
 
-    if em.body_text.is_none() && em.body_html.is_none() {
-        return Err(format!(
-            "email {:?}: must declare body_text, body_html or both",
-            em.id
-        ));
-    }
-    let body = Body {
-        text: em.body_text,
-        html: em.body_html,
-    };
-
     let received_at =
         parse_ts(&em.received_at).map_err(|e| format!("email {:?} received_at: {e}", em.id))?;
-    let sent_at = match em.sent_at {
-        Some(s) => parse_ts(&s).map_err(|e| format!("email {:?} sent_at: {e}", em.id))?,
+    let sent_at = match &em.sent_at {
+        Some(s) => parse_ts(s).map_err(|e| format!("email {:?} sent_at: {e}", em.id))?,
         None => received_at,
     };
 
@@ -8022,6 +8244,67 @@ pub(crate) fn normalize_email(
             em.id
         ));
     }
+
+    if let Some(t) = &em.reaction_type
+        && t.is_empty()
+    {
+        return Err(format!(
+            "email {:?}: reaction_type must be non-empty (omit the field to stage a message with no reaction)",
+            em.id
+        ));
+    }
+    if let Some(c) = em.reaction_count
+        && c < 0
+    {
+        return Err(format!(
+            "email {:?}: reaction_count must be >= 0 (got {c})",
+            em.id
+        ));
+    }
+
+    if let Some(path) = em.body_path {
+        if em.body_text.is_some()
+            || em.body_html.is_some()
+            || em.body_raw_bytes.is_some()
+            || !em.attachments.is_empty()
+            || em.has_attachment.is_some()
+        {
+            return Err(format!(
+                "email {:?}: body_path is mutually exclusive with other body and attachment fields",
+                em.id
+            ));
+        }
+        let path = fixture_dir.join(path);
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|err| format!("email {:?}: body_path {}: {err}", em.id, path.display()))?;
+        let mut email = Email::from_raw_rfc822(
+            em.id,
+            derived_account,
+            em.thread_id,
+            em.mailbox_ids,
+            em.keywords,
+            received_at,
+            raw.as_bytes(),
+        );
+        if em.sent_at.is_some() {
+            email.sent_at = sent_at;
+        }
+        email.preview = em.preview;
+        email.reaction_type = em.reaction_type;
+        email.reaction_count = em.reaction_count;
+        return Ok(email);
+    }
+
+    if em.body_text.is_none() && em.body_html.is_none() {
+        return Err(format!(
+            "email {:?}: must declare body_text, body_html or both",
+            em.id
+        ));
+    }
+    let body = Body {
+        text: em.body_text,
+        html: em.body_html,
+    };
 
     let attachments =
         normalize_attachments(em.attachments, fixture_dir, &format!("email {:?}", em.id))?;
@@ -8045,23 +8328,6 @@ pub(crate) fn normalize_email(
         ));
     }
 
-    if let Some(t) = &em.reaction_type
-        && t.is_empty()
-    {
-        return Err(format!(
-            "email {:?}: reaction_type must be non-empty (omit the field to stage a message with no reaction)",
-            em.id
-        ));
-    }
-    if let Some(c) = em.reaction_count
-        && c < 0
-    {
-        return Err(format!(
-            "email {:?}: reaction_count must be >= 0 (got {c})",
-            em.id
-        ));
-    }
-
     Ok(Email {
         thread_id: em.thread_id.unwrap_or_else(|| em.id.clone()),
         id: em.id,
@@ -8070,7 +8336,7 @@ pub(crate) fn normalize_email(
         keywords: em.keywords,
         received_at,
         sent_at,
-        from: em.from.map(Address::from),
+        from: em.from.into_addresses(),
         to: em.to.into_iter().map(Address::from).collect(),
         cc: em.cc.into_iter().map(Address::from).collect(),
         bcc: em.bcc.into_iter().map(Address::from).collect(),
@@ -8083,7 +8349,9 @@ pub(crate) fn normalize_email(
         has_attachment,
         body,
         attachments,
-        raw_bytes: em.body_raw_bytes,
+        raw_bytes: em.body_raw_bytes.map(String::into_bytes),
+        raw_mime: None,
+        import_blob_id: None,
         extra_headers: Vec::new(),
         reaction_type: em.reaction_type,
         reaction_count: em.reaction_count,
@@ -8407,6 +8675,37 @@ mod tests {
         normalize(raw)
     }
 
+    /// Public ids may not take the EWS mailbox-handle shape, and an
+    /// Autodiscover redirect path must survive URL serialization.
+    #[test]
+    fn rejects_reserved_public_ids_and_unstable_autodiscover_paths() {
+        let public =
+            format!("{MINIMAL}\n[[public_folder]]\nid = \"ews.61\"\ndisplay_name = \"x\"\n");
+        assert!(parse(&public).unwrap_err().contains("reserved"));
+        for bad in [
+            "/autodiscover/../x",
+            "/autodiscover/a?b",
+            "/autodiscover/a%2Fb",
+            "/autodiscover/a\\\\b",
+            "/autodiscover//x",
+            "/other/x.svc",
+        ] {
+            let row = format!(
+                "{MINIMAL}\n[[autodiscover_redirect]]\nmailbox = \"a@b\"\nredirect_url = \"{bad}\"\n"
+            );
+            assert!(parse(&row).is_err(), "{bad} accepted");
+        }
+        let both = format!(
+            "{MINIMAL}\n[[autodiscover_redirect]]\nmailbox = \"a@b\"\nredirect_address = \"c@d\"\nredirect_url = \"/autodiscover/x\"\n"
+        );
+        assert!(parse(&both).is_err());
+        let ok = format!(
+            "{MINIMAL}\n[[autodiscover_redirect]]\nmailbox = \"a@b\"\nendpoint = \"/autodiscover/t/a.svc\"\nredirect_url = \"https://elsewhere.example/x\"\n"
+        );
+        let fix = parse(&ok).unwrap();
+        assert_eq!(fix.discovery.autodiscover_redirects.len(), 1);
+    }
+
     /// A repeated mailbox would give the email two IMAP UID slots there.
     #[test]
     fn rejects_repeated_mailbox_ids() {
@@ -8435,10 +8734,10 @@ mod tests {
         assert_eq!(fix.emails[0].sent_at, fix.emails[0].received_at);
         assert_eq!(fix.emails[0].body, Body::text("hello".into()));
         assert_eq!(
-            fix.emails[0].from.as_ref().unwrap().email,
+            fix.emails[0].from.first().unwrap().email,
             "alice@example.com"
         );
-        assert!(fix.emails[0].from.as_ref().unwrap().name.is_none());
+        assert!(fix.emails[0].from.first().unwrap().name.is_none());
     }
 
     #[test]
@@ -8946,13 +9245,27 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
     }
 
     #[test]
+    fn from_address_array_keeps_authored_order() {
+        let source = MINIMAL.replace(
+            r#"from = "alice@example.com""#,
+            r#"from = [{ name = "Alice", email = "alice@example.com" }, "bea@example.com"]"#,
+        );
+        let fix = parse(&source).unwrap();
+        let authors = &fix.emails[0].from;
+        assert_eq!(authors.len(), 2);
+        assert_eq!(authors[0].name.as_deref(), Some("Alice"));
+        assert_eq!(authors[0].email, "alice@example.com");
+        assert_eq!(authors[1].email, "bea@example.com");
+    }
+
+    #[test]
     fn full_address_table_form() {
         let s = MINIMAL.replace(
             r#"from = "alice@example.com""#,
             r#"from = { name = "Alice", email = "alice@example.com" }"#,
         );
         let fix = parse(&s).unwrap();
-        let from = fix.emails[0].from.as_ref().unwrap();
+        let from = fix.emails[0].from.first().unwrap();
         assert_eq!(from.name.as_deref(), Some("Alice"));
         assert_eq!(from.email, "alice@example.com");
     }

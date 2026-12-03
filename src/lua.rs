@@ -13,7 +13,7 @@
 //! response, or `nil` to pass through.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use dellingr::{Anchor, ArgCount, LuaType, Program, RetCount, RustFunc, State, error::ErrorKind};
@@ -23,7 +23,7 @@ use rand::rngs::SmallRng;
 
 use crate::fixture::{
     self, ChangeOp, ChangeStep, Fixture, FixtureIdentity, RawAccount, RawAddress, RawAttachment,
-    RawEmail, RawEventAttendee, RawFixture, RawMailbox, RawOAuth,
+    RawEmail, RawEventAttendee, RawFixture, RawFrom, RawMailbox, RawOAuth,
 };
 use crate::templates;
 
@@ -212,6 +212,8 @@ struct Builder {
     public_folders: Vec<crate::fixture::RawPublicFolder>,
     /// EWS public items accumulated via `public_item({...})`.
     public_items: Vec<crate::fixture::RawPublicItem>,
+    /// Autodiscover redirects accumulated via `autodiscover_redirect({...})`.
+    autodiscover_redirects: Vec<crate::fixture::RawAutodiscoverRedirect>,
 }
 
 impl Builder {
@@ -232,6 +234,7 @@ impl Builder {
             caldav: self.caldav,
             announce: self.announce,
             discovery: self.discovery,
+            autodiscover_redirects: self.autodiscover_redirects,
             calendars: vec![],
             events: vec![],
             contact_folders: self.contact_folders,
@@ -282,6 +285,7 @@ fn install_builders(state: &mut State) -> dellingr::Result<()> {
         ("acl", builder_acl),
         ("public_folder", builder_public_folder),
         ("public_item", builder_public_item),
+        ("autodiscover_redirect", builder_autodiscover_redirect),
         ("discovery", builder_discovery),
         ("wait", builder_wait),
         ("mock_done", builder_mock_done),
@@ -533,6 +537,20 @@ fn builder_public_folder(state: &mut State) -> dellingr::Result<u8> {
         effective_rights,
     };
     builder_mut(state)?.public_folders.push(pf);
+    Ok(0)
+}
+
+/// `autodiscover_redirect { mailbox, endpoint?, redirect_address? |
+/// redirect_url? }`. The Lua mirror of TOML `[[autodiscover_redirect]]`.
+fn builder_autodiscover_redirect(state: &mut State) -> dellingr::Result<u8> {
+    require_one_table_arg(state, "autodiscover_redirect")?;
+    let r = crate::fixture::RawAutodiscoverRedirect {
+        mailbox: read_string(state, 1, "mailbox")?,
+        endpoint: read_string_opt(state, 1, "endpoint")?,
+        redirect_address: read_string_opt(state, 1, "redirect_address")?,
+        redirect_url: read_string_opt(state, 1, "redirect_url")?,
+    };
+    builder_mut(state)?.autodiscover_redirects.push(r);
     Ok(0)
 }
 
@@ -1260,7 +1278,7 @@ fn builder_bulk_emails(state: &mut State) -> dellingr::Result<u8> {
             thread_id: Some(id.clone()),
             mailbox_ids: vec![mailbox.clone()],
             received_at: format!("{received_at:.0}"),
-            from: Some(RawAddress::Full {
+            from: RawFrom::One(RawAddress::Full {
                 name: Some(from_name),
                 email: from_email,
             }),
@@ -1401,7 +1419,7 @@ fn builder_bulk_threads(state: &mut State) -> dellingr::Result<u8> {
                 thread_id: Some(thread_id.clone()),
                 mailbox_ids: vec![mailbox.clone()],
                 received_at: format!("{received_at:.0}"),
-                from: Some(RawAddress::Full {
+                from: RawFrom::One(RawAddress::Full {
                     name: Some(from_name),
                     email: from_email,
                 }),
@@ -2531,7 +2549,7 @@ fn read_raw_email_at(state: &mut State, t: isize) -> dellingr::Result<RawEmail> 
         size: read_int_opt(state, t, "size")?,
         received_at: read_string(state, t, "received_at")?,
         sent_at: read_string_opt(state, t, "sent_at")?,
-        from: read_address_opt(state, t, "from")?,
+        from: read_email_from(state, t)?,
         to: read_address_array_opt(state, t, "to")?,
         cc: read_address_array_opt(state, t, "cc")?,
         bcc: read_address_array_opt(state, t, "bcc")?,
@@ -2545,6 +2563,7 @@ fn read_raw_email_at(state: &mut State, t: isize) -> dellingr::Result<RawEmail> 
         body_text: read_string_opt(state, t, "body_text")?,
         body_html: read_string_opt(state, t, "body_html")?,
         body_raw_bytes: read_string_opt(state, t, "body_raw_bytes")?,
+        body_path: read_string_opt(state, t, "body_path")?.map(PathBuf::from),
         attachments: read_attachment_array_opt(state, t, "attachments")?,
         account_id: read_string_opt(state, t, "account_id")?,
         reaction_type: read_string_opt(state, t, "reaction_type")?,
@@ -2733,6 +2752,26 @@ fn read_string_array_at_top(state: &mut State, key: &str) -> dellingr::Result<Ve
         state.pop(1)?;
     }
     Ok(out)
+}
+
+fn read_email_from(state: &mut State, table: isize) -> dellingr::Result<RawFrom> {
+    let key = "from";
+    let from = match lookup(state, table, key)? {
+        LuaType::Nil => RawFrom::default(),
+        LuaType::String => RawFrom::One(RawAddress::Bare(state.to_string(-1)?)),
+        LuaType::Table if state.raw_len(-1)? != 0 => {
+            RawFrom::Many(read_address_array_at_top(state, key)?)
+        }
+        LuaType::Table => RawFrom::One(read_address_table_at_top(state, key)?),
+        _ => {
+            return fail(
+                state,
+                "field \"from\" must be an address or array".to_string(),
+            );
+        }
+    };
+    state.pop(1)?;
+    Ok(from)
 }
 
 fn read_address_opt(

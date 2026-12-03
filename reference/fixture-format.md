@@ -152,6 +152,10 @@ data_path = "blobs/report.pdf"  # required; resolved relative to the
                                 # download endpoint.
 ```
 
+The optional `from` field also accepts an ordered array of addresses,
+such as `from = ["alice@example.com", { name = "Bea", email = "bea@example.com" }]`.
+Lua uses the same string, named table, or array-of-addresses forms.
+
 ### Body sources
 
 An email declares `body_text`, `body_html`, or both (neither is a
@@ -172,9 +176,36 @@ builder takes the same two keys. Multipart boundaries derive from the
 content, never the email id (`reference/ratatoskr-imap-surface.md`
 "Message bodies").
 
-A real `.eml` cannot be authored as a structured body yet (`body_path`
-is not a recognised key). The verbatim route for real MIME is
-`body_raw_bytes`, below.
+### Parsed RFC 822 messages
+
+Set `body_path` in TOML or Lua to load a complete UTF-8 `.eml` file,
+resolved relative to the fixture. Supply the email id, mailbox ids
+and received timestamp as usual. The file supplies message headers,
+the text and HTML bodies, and attachments. Omit `body_text`,
+`body_html`, `body_raw_bytes`, `has_attachment` and authored
+attachments when using `body_path`.
+
+```toml
+[[email]]
+id = "example-eml"
+mailbox_ids = ["mb-inbox"]
+received_at = "2026-01-15T10:00:00Z"
+body_path = "messages/example.eml"
+```
+
+JMAP `Email/import`, Gmail `messages.send`, Graph raw-MIME create,
+IMAP APPEND and `POST /test/email` use the same projection. The
+From and To fields retain all mailbox entries in header order. The
+parsed Date supplies the sent timestamp when valid, with the received
+timestamp as fallback. For fixture mail an explicit `sent_at` controls
+the structured timestamp. Whole-message reads use the stored RFC 822
+block. IMAP part reads use the original transfer encoding and
+boundaries. Gmail and JMAP expose the parsed tree and Graph exposes its
+attachments and preferred HTML or plain text body. Attachment downloads
+serve the transfer-decoded bytes, including binary data carried in
+base64. Whole-message reads preserve delivery octets even when the
+message is not UTF-8. Authored `body_path` files still require UTF-8,
+so use transfer encodings for binary content in fixture files.
 
 ### Cross-protocol raw-bytes escape hatch
 
@@ -209,16 +240,6 @@ the canonical `body_text` + `attachments`:
   verbatim (it shares the IMAP assembly). The JSON message
   projection still reads the structured fields and does not
   consult the raw block.
-
-The same slot is what every raw delivery fills (JMAP
-`Email/import`, Gmail `messages.send`, Graph raw-MIME create, and
-the `POST /test/email` admin route in `reference/orchestration.md`):
-those paths store the delivered bytes here and project the first
-From and To mailboxes, all Cc, Bcc and Reply-To mailboxes, Subject,
-Message-ID, In-Reply-To, References and the text body. The Date header
-sets the sent timestamp when valid, with the received timestamp as the
-fallback. These paths leave `attachments` empty, so a multipart
-delivery's parts are visible only through the raw surfaces above.
 
 ```toml
 [[email]]
@@ -358,6 +379,13 @@ id = "cal-work"
 name = "Work"
 color = "lightBlue"        # optional; passed through to Graph
 is_default = true          # optional; defaults to false
+access_role = "writer"     # optional; the account's Google Calendar
+                           # accessRole on this calendar: owner
+                           # (default), writer, reader or
+                           # freeBusyReader. Served on gcal
+                           # calendarList; gcal refuses event writes
+                           # on reader / freeBusyReader (403). TOML only:
+                           # the Lua loader builds no calendars.
 
 [[event]]
 id = "ev-001"
@@ -403,25 +431,36 @@ recurrence_exdates = [
 
 Recurrence per protocol:
 
-- CalDAV: emits one `RRULE:` line plus one `EXDATE:` per excluded
-  date in the VEVENT body; parses the same on PUT for full
-  round-trip. Unknown RRULE keys travel through verbatim.
+An `UNTIL` keeps the value kind it is written in (DATE `YYYYMMDD`,
+floating `YYYYMMDDTHHMMSS`, or UTC with `Z`); a DATE or floating bound
+is read in the event's zone. The iCalendar projections lower it to the
+kind beside the start they emit (see
+`reference/ratatoskr-caldav-surface.md`).
+
+Recurrence per protocol:
+
+- CalDAV: emits one `RRULE:` line plus one `EXDATE` per excluded
+  date in the VEVENT body (`VALUE=DATE` all-day, `TZID` wall clock
+  zoned, UTC otherwise); parses the same on PUT for full round-trip.
+  Unknown RRULE keys travel through verbatim.
 - Google Calendar v3: emits a `recurrence: ["RRULE:...",
   "EXDATE:..."]` array per
-  developers.google.com/calendar/api/v3/reference/events.
+  developers.google.com/calendar/api/v3/reference/events, exclusions
+  parameter-less (see `reference/ratatoskr-gcal-surface.md`).
 - Microsoft Graph: parses the RRULE and emits a structured
   `recurrence: { pattern, range }` object covering daily /
-  weekly / absoluteMonthly / relativeMonthly / absoluteYearly
-  patterns with `noEnd` / `endDate` / `numbered` range types.
+  weekly / absoluteMonthly / relativeMonthly / absoluteYearly /
+  relativeYearly patterns with `noEnd` / `endDate` / `numbered`
+  range types; a rule outside them projects no `recurrence`.
 - JMAP JSCalendar: emits a `recurrenceRules: [{ ... }]` array
   with `frequency` / `interval` / `byDay` / `byMonthDay` /
-  `byMonth` / `count` / `until`.
+  `byMonth` / `count` / `until`, and the exclusions as
+  `recurrenceOverrides`.
 
 The four projections derive deterministically from the raw RRULE
-+ EXDATE inputs in `src/recurrence.rs`; mutation paths on Graph /
-gcal / JMAP currently ignore inbound recurrence (writes leave
-`recurrence_rule` / `recurrence_exdates` empty). CalDAV PUT
-round-trips automatically.
++ EXDATE inputs in `src/recurrence.rs`. Every protocol's write path
+stores recurrence too (Graph stores no exclusions: it models them as
+exception events).
 
 ### Calendar PULL read affordances
 
@@ -567,7 +606,8 @@ addresses = [
 ]
 # A picture: a URI, or standard-base64 bytes with their media type. A
 # base64 data: URI is read as inline bytes. People serves inline bytes
-# as a data: URI photo url; Graph serves no photo.
+# as a data: URI photo url; Graph serves inline bytes at
+# contacts/{id}/photo/$value and nothing for a URI.
 photo = { data = "iVBORw0KGgo=", media_type = "image/png" }
 # photo = { uri = "https://example.test/alice.jpg" }
 notes = "auto-collected note"
@@ -869,7 +909,10 @@ data_path = "blobs/sample.txt"  # relative to the fixture file
 Validation:
 
 - `public_folder.id` / `public_item.id` are each unique within their
-  table.
+  table, and neither may start `ews.`: that prefix is the EWS handle of
+  a mailbox message or folder (a `MoveItem` resolves ids against both
+  stores), so a public id of that shape could be made ambiguous by an
+  unrelated mailbox record.
 - `public_folder.parent_id` (when present) must reference another
   declared public folder, and a folder cannot parent itself.
 - `public_folder.folder_class`, when given, must be non-empty.
@@ -892,8 +935,51 @@ The tables are the authored baseline: EWS `UpdateItem` / `DeleteItem` /
 `MoveItem` edit `is_read` / `flagged` / `categories`, retire items and
 mint moved ids at runtime, with `effective_rights` enforced, and
 `POST /test/fixture/reset` rewinds them. An authored id may take any
-form, including the `pubitem-N` shape moves mint; allocation skips
-every id already present. See `reference/ratatoskr-ews-surface.md`.
+form but the reserved `ews.` prefix, including the `pubitem-N` shape
+moves mint; allocation skips every id already present. A `MoveItem`
+between a public folder and a mailbox converts a message between the
+two stores at runtime. See `reference/ratatoskr-ews-surface.md`.
+
+### Autodiscover redirects (optional)
+
+Staged EWS Autodiscover redirect answers, for a client that follows
+them (bifrost: loop detection, a five-hop cap, same-origin
+`RedirectUrl` only). Served on both EWS mounts.
+
+```toml
+# Asked for this address at a canonical Autodiscover path: re-ask for
+# another address.
+[[autodiscover_redirect]]
+mailbox = "replica@example.com"
+redirect_address = "replica@tenant.example.com"
+
+# Asked for this address (canonical paths): re-ask at another endpoint,
+# which is then served and answers settings.
+[[autodiscover_redirect]]
+mailbox = "replica@tenant.example.com"
+redirect_url = "/autodiscover/tenant/autodiscover.svc"
+
+# Only at this endpoint (beats a row without `endpoint`), with an
+# absolute URL emitted verbatim and never served (a negative test).
+[[autodiscover_redirect]]
+mailbox = "x@example.com"
+endpoint = "/autodiscover/tenant/autodiscover.svc"
+redirect_url = "https://elsewhere.example/autodiscover/autodiscover.svc"
+```
+
+- `mailbox` is non-empty and matched case-insensitively; exactly one of
+  `redirect_address` / `redirect_url` is set.
+- `endpoint` and a path-relative `redirect_url` must start
+  `/autodiscover/` and consist of non-empty segments of ASCII letters,
+  digits and `- . _ ~`, none `.` or `..` (no query, fragment or
+  percent-escape), so the URL a client parses names exactly the path
+  the mock serves. A relative `redirect_url` is emitted prefixed with
+  the serving mount's base URL; an absolute `http(s)://` one verbatim.
+- No two rows share (`mailbox`, `endpoint`).
+
+Lua authoring: `autodiscover_redirect({ mailbox, endpoint?,
+redirect_address? | redirect_url? })`, the same validation. Semantics:
+`reference/ratatoskr-ews-surface.md` "Autodiscover redirects".
 
 ## OAuth (optional)
 
@@ -1410,6 +1496,5 @@ prefer `POST /test/latency` (per-protocol or `global` knob) over an
 ## Reserved for v1+
 
 - Per-mailbox `rights` overrides.
-- A parsed `.eml` as a structured body (`body_path`).
 - Failure injection: `[fault]` blocks scoped to method calls (slow
   responses, retryable errors, `cannotCalculateChanges`).

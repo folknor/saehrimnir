@@ -292,6 +292,11 @@ there.
   TLS mid-session, and the bounded handshake. `main.rs` writes the
   cert PEM beside the readiness file before the sentinel so a client
   can trust it as a root (`reference/orchestration.md`).
+- `src/b64.rs` - standard base64 over the `base64` crate: the padded
+  encoder and the lenient decoder (whitespace ignored, padding
+  optional) every contact photo path, fixture inline bytes and the
+  Pub/Sub envelope share. EWS, Graph mail attachments, the MIME tree,
+  Gmail's base64url and the IMAP SASL decoder still carry their own.
 - `src/shutdown.rs` - SIGTERM/SIGINT handler.
 - `src/listener.rs` - what every HTTP listener shares: `serve_http`,
   the bearer layer (`with_bearer`, taking the protocol's deny body;
@@ -466,9 +471,21 @@ there.
   `GraphAccountFactory::open` makes - plus GAL directory search on
   `/v1.0/users` + `/v1.0/me/users`), `settings.rs` (accept-and-ignore
   stubs with no fixture slot: `mailboxSettings` vacation,
-  `messageRules` inbox filters, `/subscriptions` webhook push).
-  Sibling files for drive / EWS land here when those surfaces are
-  scouted.
+  `messageRules` inbox filters, `/subscriptions` webhook push),
+  `drive.rs` (OneDrive attachment hosting: `createUploadSession`, the
+  anonymous ranged-PUT session routes merged outside the bearer layer,
+  `createLink`), `exchange_ids.rs` (`translateExchangeIds` and the
+  mock's EWS handle of a mailbox record, `ews.` + hex of the REST id,
+  which `src/ews/` resolves in a mixed `MoveItem`).
+- `src/cloud.rs` - the resumable-upload byte-state machine OneDrive
+  (`src/graph/drive.rs`) and Google Drive (`src/gmail/drive.rs`)
+  share, on `SharedHandles::cloud`: pinned total, gaps and differing
+  overlaps refused, a replayed window answered with the ack it earned,
+  one file per session. Volatile; reset clears entries but never
+  rewinds the id counters. `MountBase` is the listener base URL
+  `main.rs` layers onto the Graph and Gmail mounts, from which upload
+  URLs are built (never the request `Host`). Listed on
+  `GET /test/cloud/files`.
 - `src/announce.rs` - request-ordered change-script triggers. A
   fixture's `[[announce]]` / `announce({...})` entries name a change
   step plus a request line; `fire_for_request` is called from each
@@ -531,9 +548,12 @@ there.
   across all folders (People API has no folder concept).
 - `src/gmail/` - Gmail REST mock. `mod.rs` (router, AppState,
   catchall 404), `mail.rs` (profile, labels, threads, history,
-  attachments stub, MIME payload builder, hand-rolled base64url).
-  Sibling files for People-API contacts / Drive uploads land here
-  later.
+  attachments stub, MIME payload builder, hand-rolled base64url),
+  `drive.rs` (Google Drive attachment hosting co-mounted on this
+  listener: resumable session POST, anonymous session PUT / DELETE
+  under `/upload/drive/v3/files/session/`, permissions, `webViewLink`;
+  bifrost reaches it once its `drive_base` points here). People and
+  gcal are their own listeners.
 - `src/ews/` - Exchange Web Services SOAP + Autodiscover mock
   (own listener, `--ews-port`, AND merged into the Graph
   listener's router by `main.rs` - the harness has no EWS
@@ -648,6 +668,21 @@ there.
   (Subscribe -> GetStreamingEvents empty heartbeat -> state
   advance -> NewMailEvent drain -> one-shot -> Unsubscribe ->
   Closed).
+- `tests/ews_mixed.rs` - against `fixtures/ews-mixed-moves.toml`:
+  Graph `translateExchangeIds` (per-input verdicts, account scope, a
+  mailbox and a message sharing a REST id), the lossless round trip
+  of a mailbox message through a public folder and back (Cc,
+  Message-ID, HTML body and attachment kept; `$draft` and the owner
+  reaction dropped; re-minted attachment ids), an authored public
+  item landing in another account, the refusals that change nothing,
+  and the staged Autodiscover redirect chain (SOAP address then URL
+  redirect then settings at the target, POX, a loop, unserved paths).
+- `tests/cloud.rs` - OneDrive (Graph) and Google Drive (Gmail)
+  attachment hosting walked as bifrost walks them: a two-window
+  upload past axum's default body limit, replayed windows, rename on
+  a name conflict, link / permission and `webViewLink`, cancel, the
+  refusals, the session routes answering without a bearer under
+  enforcement, and upload URLs never surviving a reset.
 - `tests/discovery.rs` - account-discovery integration tests
   via `tower::ServiceExt::oneshot`. Covers WebFinger JRD shape +
   rel filter + emit-time href prefixing, OIDC discovery
@@ -672,7 +707,9 @@ there.
   rules, against `fixtures/jmap-contacts-model.toml`.
 - `tests/graph_contacts_model.rs` - Graph contact projection of the
   contact model (organizations[0], address slots, phone buckets) and
-  the carry rule for what Graph cannot see, against
+  the carry rule for what Graph cannot see, the strict contact-list
+  `$filter` (across pages, with a doubled quote) and the
+  `photo/$value` upload / read with its refusals, against
   `fixtures/graph-contacts-model.toml`.
 - `tests/caldav.rs` - CalDAV integration tests via
   `tower::ServiceExt::oneshot`. Covers OPTIONS, the discovery
@@ -693,9 +730,13 @@ there.
   refusals, percent-decoded `Destination`, the PUT 409 for an id live
   at another resource, the body-`UID` 400, 405 for unmodelled
   verbs, the vCard projection of labels, PREF, organizations, ADR and
-  PHOTO with its refusals and the PUT carry rules, and that a card's
-  ETag and its book's CTag never return to an earlier value across
-  change-log eviction and reset.
+  PHOTO with its refusals and the PUT carry rules, the CardDAV-only
+  residue (unmodelled properties kept and served, Apple `X-ABLabel`
+  read as a label, the structured N bound to its display name, every
+  shape refused that neither can hold), the PUT ETag only for a
+  byte-identical card, and that a card's ETag and its book's CTag
+  never return to an earlier value across change-log eviction and
+  reset.
 - `fixtures/jmap-small.toml` and `fixtures/jmap-small.lua` - the
   canonical v0 scenario in both authoring formats. Asserted
   equivalent by `tests/lua_fixture.rs`.
@@ -807,6 +848,11 @@ there.
   carrying destination AND source - the exclusive-container
   un-spam / un-trash, and the archive-to-All-Mail path. Drives the
   bulk-mutation tests in `tests/gmail.rs`.
+- `fixtures/gcal-roles.toml` - one calendar per Google `accessRole`
+  (owner, writer, reader, freeBusyReader), each with an event, so
+  every gcal write verb meets a calendar its role allows and one it
+  does not. Drives the role, etag / If-Match and recurrence-line tests
+  in `tests/gcal.rs`.
 - `fixtures/calendar-no-scheduling.toml` - a plain RFC 4791 CalDAV
   store (`[caldav] scheduling = false`): the FALSE branch of a
   client's discovery-derived RSVP capability. Mirrors
@@ -1284,8 +1330,11 @@ Direct wire verbs too: `POST /me/contacts` (default folder) +
 /me/contacts/{id}` sparse update (`displayName` / `emailAddresses`;
 other Graph contact fields accepted but not stored), `DELETE
 /me/contacts/{id}`, all through `Fixture::mutate` with `contact_*`
-transitions. The contact list `$filter=emailAddresses/any(a:a/address
-eq '...')` is now honoured (was parsed-and-ignored).
+transitions. The contact list `$filter` is exactly
+`emailAddresses/any(a:a/address eq '...')` (OData-unescaped); any
+other filter is 400. Contact photo: `PUT` / `GET
+.../contacts/{id}/photo/$value` (JPEG, at most 4 MB) store and serve
+the same photo People, JMAP and CardDAV read.
 Master categories: `/v1.0/me/outlook/masterCategories` GET (list +
 single) + POST / PATCH / DELETE. Flat per-account (no folder
 scope, mirroring real Graph). POST mints `mock-category-N` when
@@ -1356,12 +1405,33 @@ can stage group_create, group_update, and group_destroy between reads without
 advancing a mail delta or triggering push fan-out.
 
 Catchall returns the Graph error envelope so unimplemented
-resources are visibly out-of-scope. Sibling files for drive /
-EWS drop in later.
+resources are visibly out-of-scope.
+
+OneDrive attachment hosting (`src/graph/drive.rs`, over
+`src/cloud.rs`): `createUploadSession` under `/drive/root:/{path}:`
+(only `conflictBehavior: rename`, resolved at commit), anonymous
+ranged PUT / DELETE on the returned `uploadUrl` (202
+`nextExpectedRanges`, 201 driveItem, 416 on a gap or differing
+overlap), and `createLink`; `me` and `users/{id}` twins. Graph
+`translateExchangeIds` (`src/graph/exchange_ids.rs`) converts restId
+and ewsId per input for the prefix's account, and is what makes the
+EWS mixed `MoveItem` and an EWS streaming `Subscribe` on mailbox
+folders reachable. See `reference/ratatoskr-graph-surface.md`.
+
+Google Drive attachment hosting (`src/gmail/drive.rs`) is co-mounted
+on the Gmail listener rather than a listener of its own (whose
+sentinel name the harness would reject): resumable session POST,
+anonymous session PUT (308 `Range` resume) / DELETE (499), permissions,
+`webViewLink`. A harness reaches it once ratatoskr points bifrost's
+`drive_base` at the Gmail endpoint. See
+`reference/ratatoskr-gmail-surface.md`.
 
 Google Calendar v3: complete for v0. Sibling listener to Gmail
 on `--gcal-port`. `GET /calendar/v3/users/me/calendarList` (id
-+ summary + backgroundColor + primary + accessRole=owner). `GET
++ summary + backgroundColor + primary + the fixture `access_role`,
+which gates the write verbs: 403 on a reader calendar). Each event's
+`etag` is its DAV record tag and PATCH / DELETE honour a strong
+`If-Match` (412). `GET
 /calendar/v3/calendars/{id}/events` with `syncToken` /
 `pageToken` / `maxResults` paging, `nextSyncToken` emitted on
 the final page only, unknown token returns HTTP 410
@@ -1628,9 +1698,13 @@ resolved) and dispatch on the root element. Members are scoped by
 owner as well as calendar id, so a deleted calendar's retained events
 never surface under another principal (MKCALENDAR of such an id by
 another principal is 403).
-Mutating verbs: `PUT` parses the VEVENT body and either creates
-or updates the matching fixture event under `Fixture::mutate`,
-honouring `If-Match` (`*` requires existence; specific ETag
+Mutating verbs: `PUT` parses the VEVENT body (TZID zone and the
+VALARM subset GET serves are stored; anything else in an alarm is
+400) and either creates or updates the matching fixture event under
+`Fixture::mutate`, returning the new ETag only when the stored
+projection is the body byte for byte, and
+honouring `If-Match` (the strict shared matcher in
+`src/caldav/etag.rs`: bare `*` requires existence; a quoted tag
 requires byte-equality; mismatches return 412) and
 `If-None-Match: *` (create-only). A PUT whose id is live at another
 resource (another calendar or account) is refused 409, ahead of the
@@ -1758,9 +1832,28 @@ only when that item does and never returns to an old value. Writes
 take the fixture write guard with no change-log transition (public
 items belong to no account, and bifrost polls rather than subscribes
 public folders); a deleted or moved-away item stays in
-`public_items` retired, so its id stays reserved. XML is
+`public_items` retired, so its id stays reserved. `MoveItem` also
+crosses between the public tree and a mailbox (bifrost's legs after
+Graph `translateExchangeIds`): an `ItemId` / `ToFolderId` that is a
+mailbox handle (`ews.` + hex of the REST id; public ids may not take
+that prefix) names a mailbox message / folder. Mailbox to public makes
+a `pubitem-N` that CARRIES the whole message and destroys the mailbox
+copy as a mailbox-side transition; public to mailbox makes a
+`mock-email-N` in the destination account from the carried message
+(or the projection), keywords rebuilt from IsRead / Flag / categories
+(a `$` category is refused), owner reaction and upload association
+cleared; attachment ids are re-minted on both legs.
+`[[autodiscover_redirect]]` rows stage SOAP `RedirectAddress` /
+`RedirectUrl` and POX `redirectAddr` / `redirectUrl` answers; every
+Autodiscover request goes through one handler that serves the
+canonical paths plus any `/autodiscover/...` path a row names, picks
+SOAP vs POX from the body, and answers settings where no row matches,
+so a redirect target ends a chain. `NewMailEvent` carries no
+`ParentFolderId` (the push snapshot does not know the folder). XML is
 hand-rolled (`src/ews/xml.rs`), caldav-style. No CreateItem, no
-sync-delta, no public-to-mailbox move leg, no NTLM / Basic auth.
+sync-delta, no mailbox-to-mailbox move, no NTLM / Basic auth.
+`fixtures/ews-mixed-moves.toml` + `tests/ews_mixed.rs` cover the mixed
+moves and redirects.
 `fixtures/ews-public.toml` (POX alternatives, folder classes, an
 item with an HTML body + attachment),
 `fixtures/shared-rights.toml` (a read-only and a writable public

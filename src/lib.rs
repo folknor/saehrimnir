@@ -11,9 +11,11 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 pub mod announce;
+pub mod b64;
 pub mod caldav;
 pub mod carddav;
 pub mod cli;
+pub mod cloud;
 pub mod connection_id;
 pub mod discovery;
 pub mod ews;
