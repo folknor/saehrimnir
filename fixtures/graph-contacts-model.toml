@@ -1,0 +1,61 @@
+name = "graph-contacts-model"
+
+# Contacts carrying the parts Graph cannot see (email label / primary,
+# phone primary and odd kinds, address label / primary / formatted,
+# a second organization), so tests/graph_contacts_model.rs can pin the
+# carry rules on the Graph write path.
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "mbx-inbox"
+name = "Inbox"
+role = "inbox"
+sort_order = 0
+
+[[contact_folder]]
+id = "cf-default"
+display_name = "Contacts"
+is_default = true
+
+[[contact]]
+id = "contact-rich"
+folder_id = "cf-default"
+display_name = "Ada Lovelace"
+emails = [
+    { address = "ada@work.example", name = "Ada", label = "work" },
+    { address = "ada@home.example", label = "home", primary = true },
+]
+phones = [
+    { number = "+1000", kind = "mobile" },
+    { number = "+2000", kind = "work", primary = true },
+    { number = "+3000", kind = "fax" },
+]
+organizations = [
+    { name = "Analytical Engines", title = "Programmer", department = "Research" },
+    { name = "Royal Society", title = "Fellow" },
+]
+addresses = [
+    { label = "home", street = "1 Example St\nUnit 2", locality = "London", postal_code = "N1", country = "UK", primary = true, formatted = "1 Example St, Unit 2, London N1, UK" },
+    { label = "work", street = "9 Office Rd", locality = "Leeds" },
+]
+notes = "Met at the salon."
+
+# Two unlabelled addresses: both fill the `otherAddress` slot, so a
+# write to it is ambiguous.
+[[contact]]
+id = "contact-two-other"
+folder_id = "cf-default"
+display_name = "Two Others"
+addresses = [
+    { street = "1 First St" },
+    { label = "other", street = "2 Second St" },
+]
+
+[[contact]]
+id = "contact-bare"
+folder_id = "cf-default"
+display_name = "Bare"

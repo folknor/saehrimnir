@@ -14,11 +14,11 @@
 //! Folder-agnostic `/v1.0/me/contacts/{cid}` looks up the contact
 //! within the resolved account.
 //!
-//! `$select` is parsed but ignored: we always emit the full
-//! `id, displayName, emailAddresses, parentFolderId` projection.
-//! Real Graph honours $select, but ratatoskr always asks for the
-//! full set (`CONTACT_SELECT = "id,displayName,emailAddresses,
-//! parentFolderId"`), so the v0 mock can omit the projection.
+//! `$select` is parsed but ignored: we always emit the full contact
+//! projection (emails, the three phone buckets, the three address
+//! slots, `organizations[0]` as companyName / jobTitle / department,
+//! personalNotes). Real Graph honours $select, but bifrost always asks
+//! for that whole set, so the mock can omit the projection.
 
 use axum::{
     Json, Router,
@@ -30,7 +30,10 @@ use axum::{
 use serde_json::{Map, Value, json};
 
 use super::{AppState, error, odata, ok_json};
-use crate::fixture::{Contact, ContactEmail, ContactFolder, ContactPhone, Fixture, MutationDiff};
+use crate::fixture::{
+    Contact, ContactAddress, ContactEmail, ContactFolder, ContactOrganization, ContactPhone,
+    Fixture, MutationDiff, carry_hidden,
+};
 
 const CONTACTS_DEFAULT_TOP: u32 = 50;
 const CONTACTS_MAX_TOP: u32 = 999;
@@ -889,10 +892,9 @@ fn serialize_folder(folder: &ContactFolder, default_id: Option<&str>) -> Value {
 // .../contacts/{id}; delete DELETE .../contacts/{id}. Mutations land
 // on the shared `Contact` set through `Fixture::mutate`, recording
 // `contact_*` transitions so `contacts/delta` and JMAP
-// `ContactCard/changes` observe them. The fixture `Contact` carries
-// only displayName + emails + folder, so other Graph contact fields
-// (phones / addresses / company / jobTitle / notes) are accepted but
-// not durably stored.
+// `ContactCard/changes` observe them. Every Graph contact property a
+// write carries is stored or refused with 400 (`apply_graph_body`);
+// parts Graph cannot see are carried from the stored contact.
 
 async fn create_contact_default_me(
     State(state): State<AppState>,
@@ -1016,7 +1018,10 @@ async fn create_contact_impl(
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
         create_contact_core(&mut fix, account_id, &folder_id, &body)
     };
-    (StatusCode::CREATED, axum::Json(projected)).into_response()
+    match projected {
+        Ok(v) => (StatusCode::CREATED, axum::Json(v)).into_response(),
+        Err(msg) => error(StatusCode::BAD_REQUEST, "ErrorInvalidProperty", &msg),
+    }
 }
 
 async fn update_contact_impl(
@@ -1033,8 +1038,9 @@ async fn update_contact_impl(
         update_contact_core(&mut fix, account_id, contact, &body)
     };
     match projected {
-        Some(v) => ok_json(v),
-        None => error(
+        Ok(Some(v)) => ok_json(v),
+        Err(msg) => error(StatusCode::BAD_REQUEST, "ErrorInvalidProperty", &msg),
+        Ok(None) => error(
             StatusCode::NOT_FOUND,
             "ResourceNotFound",
             &format!("contact {contact:?} not found"),
@@ -1061,53 +1067,33 @@ async fn delete_contact_impl(state: AppState, account_id: &str, contact: &str) -
     }
 }
 
+/// Create a contact from a Graph contact body. `Err` is the 400 message
+/// naming what the model cannot store; nothing is minted then.
 fn create_contact_core(
     fix: &mut Fixture,
     account_id: &str,
     folder_id: &str,
     body: &Value,
-) -> Value {
-    let display_name = body
-        .get("displayName")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let emails = parse_graph_emails(body.get("emailAddresses"));
-    let phones = parse_graph_phones(body);
-    let company = body
-        .get("companyName")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let job_title = body
-        .get("jobTitle")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let department = body
-        .get("department")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let notes = body
-        .get("personalNotes")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let acct = account_id.to_string();
-    let fid = folder_id.to_string();
+) -> Result<Value, String> {
+    let base = Contact {
+        id: String::new(),
+        account_id: account_id.to_string(),
+        folder_id: folder_id.to_string(),
+        display_name: None,
+        emails: Vec::new(),
+        phones: Vec::new(),
+        organizations: Vec::new(),
+        addresses: Vec::new(),
+        notes: None,
+        photo: None,
+        groups: Vec::new(),
+        malformed_vcard: false,
+    };
+    let mut contact = apply_graph_body(&base, body)?;
     let mut projected = Value::Null;
     let _ = fix.mutate(|f| {
         let new_id = f.mint_contact_id();
-        let contact = Contact {
-            id: new_id.clone(),
-            account_id: acct.clone(),
-            folder_id: fid.clone(),
-            display_name,
-            emails,
-            phones,
-            company,
-            job_title,
-            department,
-            notes,
-            groups: Vec::new(),
-            malformed_vcard: false,
-        };
+        contact.id = new_id.clone();
         f.contacts.push(contact.clone());
         projected = serialize_contact(&contact);
         MutationDiff {
@@ -1115,82 +1101,370 @@ fn create_contact_core(
             ..Default::default()
         }
     });
-    projected
+    Ok(projected)
 }
 
+/// Sparse PATCH. `Ok(None)` = unknown contact (404); `Err` = 400.
 fn update_contact_core(
     fix: &mut Fixture,
     account_id: &str,
     contact_id: &str,
     body: &Value,
-) -> Option<Value> {
-    let acct = account_id.to_string();
+) -> Result<Option<Value>, String> {
+    let Some(idx) = fix
+        .contacts
+        .iter()
+        .position(|c| c.account_id == account_id && c.id == contact_id)
+    else {
+        return Ok(None);
+    };
+    let updated = apply_graph_body(&fix.contacts[idx], body)?;
     let cid = contact_id.to_string();
-    let mut projected = None;
+    let projected = serialize_contact(&updated);
     let _ = fix.mutate(|f| {
-        let Some(idx) = f
-            .contacts
-            .iter()
-            .position(|c| c.account_id == acct && c.id == cid)
-        else {
-            return MutationDiff::default();
-        };
-        let mut c = f.contacts[idx].clone();
-        // Sparse PATCH: omitted -> untouched; null -> clear.
-        if let Some(dn) = body.get("displayName") {
-            c.display_name = if dn.is_null() {
-                None
-            } else {
-                dn.as_str().map(str::to_string)
-            };
-        }
-        if let Some(ea) = body.get("emailAddresses") {
-            c.emails = parse_graph_emails(Some(ea));
-        }
-        // Any of the three phone keys present -> recompute the whole
-        // phone set from the body (Graph PATCH replaces the collection).
-        if body.get("homePhones").is_some()
-            || body.get("businessPhones").is_some()
-            || body.get("mobilePhone").is_some()
-        {
-            c.phones = parse_graph_phones(body);
-        }
-        if let Some(v) = body.get("companyName") {
-            c.company = if v.is_null() {
-                None
-            } else {
-                v.as_str().map(str::to_string)
-            };
-        }
-        if let Some(v) = body.get("jobTitle") {
-            c.job_title = if v.is_null() {
-                None
-            } else {
-                v.as_str().map(str::to_string)
-            };
-        }
-        if let Some(v) = body.get("department") {
-            c.department = if v.is_null() {
-                None
-            } else {
-                v.as_str().map(str::to_string)
-            };
-        }
-        if let Some(v) = body.get("personalNotes") {
-            c.notes = if v.is_null() {
-                None
-            } else {
-                v.as_str().map(str::to_string)
-            };
-        }
-        f.contacts[idx] = c.clone();
-        projected = Some(serialize_contact(&c));
+        f.contacts[idx] = updated;
         MutationDiff {
             contact_updated: vec![cid.clone()],
             ..Default::default()
         }
     });
-    projected
+    Ok(Some(projected))
+}
+
+/// The Graph contact properties a write may carry. Read-only echoes
+/// (`id`, `parentFolderId`, `@odata.*`) are accepted and ignored; any
+/// other non-null property is refused, since the model has no slot for
+/// it and dropping it would acknowledge a write that did not happen.
+const WRITABLE_KEYS: &[&str] = &[
+    "displayName",
+    "emailAddresses",
+    "homePhones",
+    "businessPhones",
+    "mobilePhone",
+    "companyName",
+    "jobTitle",
+    "department",
+    "personalNotes",
+    "homeAddress",
+    "businessAddress",
+    "otherAddress",
+];
+
+/// Apply a Graph contact body (create or sparse PATCH) on top of
+/// `stored`. Omitted = untouched; `null` = clear. Parts Graph cannot
+/// see (email label / primary, phone primary, address label / primary /
+/// formatted, organizations beyond the first) are carried from the
+/// stored contact.
+fn apply_graph_body(stored: &Contact, body: &Value) -> Result<Contact, String> {
+    let Some(obj) = body.as_object() else {
+        return Err("contact body must be a JSON object".into());
+    };
+    for (k, v) in obj {
+        if WRITABLE_KEYS.contains(&k.as_str())
+            || k == "id"
+            || k == "parentFolderId"
+            || k.starts_with("@odata.")
+            || v.is_null()
+        {
+            continue;
+        }
+        return Err(format!("contact property {k:?} cannot be stored"));
+    }
+    let mut c = stored.clone();
+    if let Some(v) = obj.get("displayName") {
+        c.display_name = opt_string(v, "displayName")?;
+    }
+    if let Some(v) = obj.get("personalNotes") {
+        c.notes = opt_string(v, "personalNotes")?;
+    }
+    if let Some(v) = obj.get("emailAddresses") {
+        let mut emails = parse_graph_emails(v)?;
+        carry_hidden(
+            &stored.emails,
+            &mut emails,
+            |e| e.address.clone(),
+            |a, b| a.label == b.label && a.primary == b.primary,
+            |s, e| {
+                e.label = s.label.clone();
+                e.primary = s.primary;
+            },
+            "emailAddresses",
+        )?;
+        c.emails = emails;
+    }
+    apply_phones(stored, obj, &mut c)?;
+    apply_organization(obj, &mut c)?;
+    for slot in AddressSlot::ALL {
+        if let Some(v) = obj.get(slot.key()) {
+            apply_address(slot, v, &mut c)?;
+        }
+    }
+    c.check_preferences()?;
+    Ok(c)
+}
+
+fn opt_string(v: &Value, field: &str) -> Result<Option<String>, String> {
+    match v {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.clone())),
+        _ => Err(format!("{field} must be a string or null")),
+    }
+}
+
+/// Graph's three phone buckets. A stored phone's bucket follows its
+/// kind: `mobile` / `cell` -> `mobilePhone`, `work` / `business` ->
+/// `businessPhones`, everything else -> `homePhones`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhoneBucket {
+    Home,
+    Business,
+    Mobile,
+}
+
+fn phone_bucket(kind: Option<&str>) -> PhoneBucket {
+    match kind {
+        Some("mobile" | "cell") => PhoneBucket::Mobile,
+        Some("work" | "business") => PhoneBucket::Business,
+        _ => PhoneBucket::Home,
+    }
+}
+
+/// Replace each phone bucket the body names (and only those), keeping
+/// the stored phones of the other buckets. A rewritten number keeps the
+/// stored entry's `primary`, and its kind when that kind lands in the
+/// same bucket (so a `fax` number re-sent through `homePhones` stays a
+/// fax).
+fn apply_phones(stored: &Contact, obj: &Map<String, Value>, c: &mut Contact) -> Result<(), String> {
+    let mut replaced: Vec<PhoneBucket> = Vec::new();
+    let mut incoming: Vec<ContactPhone> = Vec::new();
+    for (key, bucket, kind) in [
+        ("homePhones", PhoneBucket::Home, "home"),
+        ("businessPhones", PhoneBucket::Business, "work"),
+    ] {
+        let Some(v) = obj.get(key) else { continue };
+        replaced.push(bucket);
+        match v {
+            Value::Null => {}
+            Value::Array(arr) => {
+                for n in arr {
+                    let Some(n) = n.as_str() else {
+                        return Err(format!("{key} entries must be strings"));
+                    };
+                    incoming.push(ContactPhone {
+                        number: n.to_string(),
+                        kind: Some(kind.to_string()),
+                        primary: false,
+                    });
+                }
+            }
+            _ => return Err(format!("{key} must be an array or null")),
+        }
+    }
+    if let Some(v) = obj.get("mobilePhone") {
+        replaced.push(PhoneBucket::Mobile);
+        if let Some(n) = opt_string(v, "mobilePhone")? {
+            incoming.push(ContactPhone {
+                number: n,
+                kind: Some("mobile".to_string()),
+                primary: false,
+            });
+        }
+    }
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    let carried_from: Vec<ContactPhone> = stored
+        .phones
+        .iter()
+        .filter(|p| replaced.contains(&phone_bucket(p.kind.as_deref())))
+        .cloned()
+        .collect();
+    carry_hidden(
+        &carried_from,
+        &mut incoming,
+        |p| p.number.clone(),
+        |a, b| a.primary == b.primary && a.kind == b.kind,
+        |s, p| {
+            p.primary = s.primary;
+            if phone_bucket(s.kind.as_deref()) == phone_bucket(p.kind.as_deref()) {
+                p.kind = s.kind.clone();
+            }
+        },
+        "phones",
+    )?;
+    let mut phones: Vec<ContactPhone> = stored
+        .phones
+        .iter()
+        .filter(|p| !replaced.contains(&phone_bucket(p.kind.as_deref())))
+        .cloned()
+        .collect();
+    phones.extend(incoming);
+    c.phones = phones;
+    Ok(())
+}
+
+/// `companyName` / `jobTitle` / `department` are `organizations[0]`.
+/// A write edits only that entry (creating it when absent), leaving the
+/// rest; an entry left with no field at all is removed.
+fn apply_organization(obj: &Map<String, Value>, c: &mut Contact) -> Result<(), String> {
+    let company = obj
+        .get("companyName")
+        .map(|v| opt_string(v, "companyName"))
+        .transpose()?;
+    let title = obj
+        .get("jobTitle")
+        .map(|v| opt_string(v, "jobTitle"))
+        .transpose()?;
+    let department = obj
+        .get("department")
+        .map(|v| opt_string(v, "department"))
+        .transpose()?;
+    if company.is_none() && title.is_none() && department.is_none() {
+        return Ok(());
+    }
+    let created = c.organizations.is_empty();
+    if created {
+        c.organizations.push(ContactOrganization::default());
+    }
+    let org = &mut c.organizations[0];
+    if let Some(v) = company {
+        org.name = v;
+    }
+    if let Some(v) = title {
+        org.title = v;
+    }
+    if let Some(v) = department {
+        org.department = v;
+    }
+    if *org == ContactOrganization::default() {
+        c.organizations.remove(0);
+    }
+    Ok(())
+}
+
+/// Graph's three single-valued address properties, keyed by label.
+#[derive(Clone, Copy)]
+enum AddressSlot {
+    Home,
+    Business,
+    Other,
+}
+
+impl AddressSlot {
+    const ALL: [Self; 3] = [Self::Home, Self::Business, Self::Other];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Home => "homeAddress",
+            Self::Business => "businessAddress",
+            Self::Other => "otherAddress",
+        }
+    }
+
+    /// The label a newly appended address gets.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Business => "work",
+            Self::Other => "other",
+        }
+    }
+
+    fn matches(self, a: &ContactAddress) -> bool {
+        matches!(
+            (self, a.label.as_deref()),
+            (Self::Home, Some("home"))
+                | (Self::Business, Some("work" | "business"))
+                | (Self::Other, None | Some("other"))
+        )
+    }
+}
+
+/// Graph `physicalAddress` -> the structured parts, `None` when every
+/// part is empty (an empty physicalAddress is no address).
+fn parse_physical_address(v: &Value, field: &str) -> Result<Option<ContactAddress>, String> {
+    let Some(obj) = v.as_object() else {
+        return Err(format!("{field} must be an object or null"));
+    };
+    let mut a = ContactAddress::default();
+    for (k, val) in obj {
+        let s = match val {
+            Value::Null => None,
+            Value::String(s) if s.is_empty() => None,
+            Value::String(s) => Some(s.clone()),
+            _ => return Err(format!("{field}.{k} must be a string or null")),
+        };
+        match k.as_str() {
+            "street" => a.street = s,
+            "city" => a.locality = s,
+            "state" => a.region = s,
+            "postalCode" => a.postal_code = s,
+            "countryOrRegion" => a.country = s,
+            _ if s.is_none() || k.starts_with("@odata.") => {}
+            _ => return Err(format!("{field}.{k} cannot be stored")),
+        }
+    }
+    Ok((!a.is_formatted_only()).then_some(a))
+}
+
+/// Write one address slot: an object replaces the structured parts of
+/// the one stored address the slot matches (keeping label and primary,
+/// and `formatted` only while the structure is unchanged) or appends a
+/// new labelled entry; `null` removes the matched entry. Two or more
+/// stored candidates are ambiguous and refused.
+fn apply_address(slot: AddressSlot, v: &Value, c: &mut Contact) -> Result<(), String> {
+    let field = slot.key();
+    let incoming = if v.is_null() {
+        None
+    } else {
+        parse_physical_address(v, field)?
+    };
+    let candidates: Vec<usize> = (0..c.addresses.len())
+        .filter(|&i| slot.matches(&c.addresses[i]))
+        .collect();
+    if candidates.len() > 1 {
+        return Err(format!(
+            "{field}: the contact holds more than one address for this slot, so the write is ambiguous"
+        ));
+    }
+    match (incoming, candidates.first().copied()) {
+        (None, None) => {}
+        (None, Some(i)) => {
+            c.addresses.remove(i);
+        }
+        (Some(new), Some(i)) => {
+            let a = &mut c.addresses[i];
+            if a.structure() != new.structure() {
+                a.formatted = None;
+            }
+            a.street = new.street;
+            a.locality = new.locality;
+            a.region = new.region;
+            a.postal_code = new.postal_code;
+            a.country = new.country;
+        }
+        (Some(mut new), None) => {
+            new.label = Some(slot.label().to_string());
+            c.addresses.push(new);
+        }
+    }
+    Ok(())
+}
+
+fn serialize_physical_address(a: &ContactAddress) -> Value {
+    let mut obj = Map::new();
+    for (k, v) in [
+        ("street", &a.street),
+        ("city", &a.locality),
+        ("state", &a.region),
+        ("postalCode", &a.postal_code),
+        ("countryOrRegion", &a.country),
+    ] {
+        if let Some(v) = v {
+            obj.insert(k.to_string(), Value::String(v.clone()));
+        }
+    }
+    Value::Object(obj)
 }
 
 fn delete_contact_core(fix: &mut Fixture, account_id: &str, contact_id: &str) -> bool {
@@ -1216,17 +1490,39 @@ fn delete_contact_core(fix: &mut Fixture, account_id: &str, contact_id: &str) ->
     true
 }
 
-/// Graph `emailAddresses` (`[{ address, name? }]`) -> fixture
-/// `ContactEmail`s.
-fn parse_graph_emails(v: Option<&Value>) -> Vec<ContactEmail> {
-    let Some(arr) = v.and_then(Value::as_array) else {
-        return vec![];
+/// Graph `emailAddresses` (`[{ address, name? }]`, or `null` = none) ->
+/// fixture `ContactEmail`s. An entry without an address, or with a
+/// property other than `name` / `address`, is refused.
+fn parse_graph_emails(v: &Value) -> Result<Vec<ContactEmail>, String> {
+    let arr = match v {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(arr) => arr,
+        _ => return Err("emailAddresses must be an array or null".into()),
     };
     arr.iter()
-        .filter_map(|e| {
-            let address = e.get("address").and_then(Value::as_str)?.to_string();
-            let name = e.get("name").and_then(Value::as_str).map(str::to_string);
-            Some(ContactEmail { address, name })
+        .map(|e| {
+            let Some(obj) = e.as_object() else {
+                return Err("emailAddresses entries must be objects".to_string());
+            };
+            for (k, val) in obj {
+                if k != "address" && k != "name" && !val.is_null() {
+                    return Err(format!("emailAddresses.{k} cannot be stored"));
+                }
+            }
+            let address = match obj.get("address") {
+                Some(Value::String(a)) if !a.is_empty() => a.clone(),
+                _ => return Err("emailAddresses entry has no address".to_string()),
+            };
+            let name = obj
+                .get("name")
+                .map(|n| opt_string(n, "emailAddresses.name"))
+                .transpose()?
+                .flatten();
+            Ok(ContactEmail {
+                address,
+                name,
+                ..Default::default()
+            })
         })
         .collect()
 }
@@ -1285,15 +1581,13 @@ fn serialize_contact(contact: &Contact) -> Value {
     let mut business_phones: Vec<Value> = Vec::new();
     let mut mobile_phone: Option<String> = None;
     for p in &contact.phones {
-        match p.kind.as_deref() {
-            Some("mobile" | "cell") => {
-                if mobile_phone.is_none() {
-                    mobile_phone = Some(p.number.clone());
-                }
+        match phone_bucket(p.kind.as_deref()) {
+            // Graph holds one mobile; a second stored mobile number
+            // surfaces under homePhones rather than vanishing.
+            PhoneBucket::Mobile if mobile_phone.is_none() => {
+                mobile_phone = Some(p.number.clone());
             }
-            Some("work" | "business") => {
-                business_phones.push(Value::String(p.number.clone()));
-            }
+            PhoneBucket::Business => business_phones.push(Value::String(p.number.clone())),
             _ => home_phones.push(Value::String(p.number.clone())),
         }
     }
@@ -1303,54 +1597,26 @@ fn serialize_contact(contact: &Contact) -> Value {
         obj.insert("mobilePhone".to_string(), Value::String(mobile));
     }
 
-    if let Some(company) = &contact.company {
-        obj.insert("companyName".to_string(), Value::String(company.clone()));
+    if let Some(org) = contact.organizations.first() {
+        for (k, v) in [
+            ("companyName", &org.name),
+            ("jobTitle", &org.title),
+            ("department", &org.department),
+        ] {
+            if let Some(v) = v {
+                obj.insert(k.to_string(), Value::String(v.clone()));
+            }
+        }
     }
-    if let Some(title) = &contact.job_title {
-        obj.insert("jobTitle".to_string(), Value::String(title.clone()));
-    }
-    if let Some(dept) = &contact.department {
-        obj.insert("department".to_string(), Value::String(dept.clone()));
+    for slot in AddressSlot::ALL {
+        if let Some(a) = contact.addresses.iter().find(|a| slot.matches(a)) {
+            obj.insert(slot.key().to_string(), serialize_physical_address(a));
+        }
     }
     if let Some(notes) = &contact.notes {
         obj.insert("personalNotes".to_string(), Value::String(notes.clone()));
     }
     Value::Object(obj)
-}
-
-/// Collect the Outlook contact phone shape (`homePhones` /
-/// `businessPhones` / `mobilePhone`) back into fixture `ContactPhone`s,
-/// stamping the kind so a Graph write round-trips through the fanning
-/// serializer above.
-fn parse_graph_phones(body: &Value) -> Vec<ContactPhone> {
-    let mut out = Vec::new();
-    if let Some(arr) = body.get("homePhones").and_then(Value::as_array) {
-        for v in arr {
-            if let Some(n) = v.as_str() {
-                out.push(ContactPhone {
-                    number: n.to_string(),
-                    kind: Some("home".to_string()),
-                });
-            }
-        }
-    }
-    if let Some(arr) = body.get("businessPhones").and_then(Value::as_array) {
-        for v in arr {
-            if let Some(n) = v.as_str() {
-                out.push(ContactPhone {
-                    number: n.to_string(),
-                    kind: Some("work".to_string()),
-                });
-            }
-        }
-    }
-    if let Some(n) = body.get("mobilePhone").and_then(Value::as_str) {
-        out.push(ContactPhone {
-            number: n.to_string(),
-            kind: Some("mobile".to_string()),
-        });
-    }
-    out
 }
 
 fn graph_contact_tombstone(id: &str) -> Value {

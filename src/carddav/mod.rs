@@ -33,19 +33,15 @@ pub mod vcard;
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{Request, State},
+    extract::State,
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri},
-    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::any,
 };
 use serde_json::json;
-use tokio::net::TcpListener;
-use tokio::sync::watch;
 
 use crate::caldav::xml;
 use crate::caldav::{bad_request, body_to_str, depth_header, multistatus};
-use crate::oauth::BearerDecision;
 use crate::shared::SharedHandles;
 
 #[derive(Clone)]
@@ -64,55 +60,15 @@ impl AppState {
 /// Build the CardDAV router. Same single-`any`-fallback shape as
 /// CalDAV since PROPFIND / REPORT are not enumerable via axum's
 /// `MethodFilter`; bearer enforcement layers in front when the
-/// fixture flips `[oauth] enforce`.
+/// fixture flips `[oauth] enforce`, answering with the bare class
+/// status and challenge (see `crate::oauth::BearerFailure`).
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let shared = state.shared.clone();
+    let inner = Router::new()
         .route("/", any(dispatch))
         .route("/{*rest}", any(dispatch))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            enforce_bearer_middleware,
-        ))
-        .with_state(state)
-}
-
-async fn enforce_bearer_middleware(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let decision = {
-        let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
-        crate::oauth::check_bearer(&fixture, &state.shared.token_store, req.headers())
-    };
-    match decision {
-        BearerDecision::Allow => next.run(req).await,
-        BearerDecision::Deny(_reason) => Response::builder()
-            .status(StatusCode::UNAUTHORIZED)
-            .header("WWW-Authenticate", "Bearer")
-            .body(Body::empty())
-            .expect("static 401 response builds"),
-    }
-}
-
-pub async fn serve(
-    listener: TcpListener,
-    state: AppState,
-    mut shutdown: watch::Receiver<bool>,
-) -> std::io::Result<()> {
-    let app = router(state);
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<crate::connection_id::ConnInfo>(),
-    )
-    .with_graceful_shutdown(async move {
-        while shutdown.changed().await.is_ok() {
-            if *shutdown.borrow() {
-                return;
-            }
-        }
-    })
-    .await
+        .with_state(state);
+    crate::listener::with_bearer(inner, &shared, crate::listener::empty_deny)
 }
 
 const PROPFIND: &str = "PROPFIND";
@@ -520,64 +476,39 @@ fn wrap_responses(entries: &[Response207<'_>]) -> String {
 
 // ── CTag / ETag (change_log-derived, deterministic) ─────────────────
 
-/// Deterministic CTag for an address book: the most recent change_log
-/// state that touched any contact in the folder, so the ctag advances
-/// only when the book's contents actually change (mirrors CalDAV's
-/// calendar ctag). Feeds bifrost's Depth:0 short-circuit.
+/// Deterministic CTag for an address book: `Fixture::dav_collection_tag`
+/// over the folder's own lifecycle and every contact placed in it at
+/// either end of a transition, so it advances only when the book's
+/// contents change (mirrors CalDAV's calendar ctag) and, being read from
+/// the durable touch maps, never returns to an earlier value. Feeds
+/// bifrost's Depth:0 short-circuit, which pairs a ctag with a LATER
+/// listing: a ctag that could repeat would strand it on a stale one.
 fn addressbook_ctag(fixture: &crate::fixture::Fixture, book: &str) -> String {
-    let last = last_state_touching_addressbook(fixture, book);
-    format!("{last}/{book}")
-}
-
-/// Deterministic ETag for a contact resource: the most recent
-/// change_log state that touched the contact. bifrost only checks
-/// byte-equality, so the format is free to evolve.
-fn contact_etag(fixture: &crate::fixture::Fixture, contact_id: &str) -> String {
-    let last = last_state_touching_contact(fixture, contact_id);
-    format!("\"{last}/{contact_id}\"")
-}
-
-fn last_state_touching_contact(fixture: &crate::fixture::Fixture, contact_id: &str) -> String {
-    let Some(account_id) = fixture
-        .contacts
-        .iter()
-        .find(|c| c.id == contact_id)
-        .map(|c| c.account_id.clone())
-    else {
-        return fixture.change_log_seed().to_string();
-    };
-    for t in fixture.change_log_transitions_for(&account_id).rev() {
-        if t.contact_created.iter().any(|id| id == contact_id)
-            || t.contact_updated.iter().any(|id| id == contact_id)
-            || t.contact_destroyed.iter().any(|id| id == contact_id)
-        {
-            return t.to_state.clone();
-        }
-    }
-    fixture.change_log_seed().to_string()
-}
-
-fn last_state_touching_addressbook(fixture: &crate::fixture::Fixture, book: &str) -> String {
-    let Some(account_id) = fixture
+    let account = fixture
         .contact_folders
         .iter()
         .find(|f| f.id == book)
-        .map(|f| f.account_id.clone())
-    else {
-        return fixture.change_log_seed().to_string();
-    };
-    // A card that sat in the book at either end of a transition (see
-    // `fixture::Presence`): created, updated, destroyed in it, or moved
-    // into or out of it.
-    for t in fixture.change_log_transitions_for(&account_id).rev() {
-        if t.presence
-            .iter()
-            .any(|p| p.touches_container(crate::fixture::RecordKind::Contact, book))
-        {
-            return t.to_state.clone();
-        }
-    }
-    fixture.change_log_seed().to_string()
+        .map_or("", |f| f.account_id.as_str());
+    fixture.dav_collection_tag(
+        account,
+        crate::fixture::RecordKind::ContactFolder,
+        crate::fixture::RecordKind::Contact,
+        book,
+    )
+}
+
+/// Deterministic strong ETag for a contact resource:
+/// `Fixture::dav_record_tag`, moved by every write through any protocol
+/// and safe across change-log eviction. bifrost only checks
+/// byte-equality, so the format is free to evolve.
+fn contact_etag(fixture: &crate::fixture::Fixture, contact_id: &str) -> String {
+    let account = fixture
+        .contacts
+        .iter()
+        .find(|c| c.id == contact_id)
+        .map_or("", |c| c.account_id.as_str());
+    let tag = fixture.dav_record_tag(account, crate::fixture::RecordKind::Contact, contact_id);
+    format!("\"{tag}\"")
 }
 
 // ── REPORT ──────────────────────────────────────────────────────────
@@ -727,10 +658,21 @@ fn contact_property_matches(c: &crate::fixture::Contact, property: &str, needle:
         "FN" | "N" => c.display_name.as_deref().is_some_and(has),
         "EMAIL" => c.emails.iter().any(|e| has(&e.address)),
         "TEL" => c.phones.iter().any(|p| has(&p.number)),
-        "ORG" => c.company.as_deref().is_some_and(has),
-        "TITLE" => c.job_title.as_deref().is_some_and(has),
+        "ORG" => c.organizations.iter().any(|o| {
+            o.name.as_deref().is_some_and(has) || o.department.as_deref().is_some_and(has)
+        }),
+        "TITLE" => c
+            .organizations
+            .iter()
+            .any(|o| o.title.as_deref().is_some_and(has)),
+        // Only the structured addresses the card serves; a
+        // formatted-only address is not on the wire.
+        "ADR" => c
+            .addresses
+            .iter()
+            .filter(|a| !a.is_formatted_only())
+            .any(|a| a.structure().into_iter().flatten().any(has)),
         "NOTE" => c.notes.as_deref().is_some_and(has),
-        // ADR and any other property: no dedicated fixture field.
         _ => false,
     }
 }
@@ -801,7 +743,10 @@ async fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u
         .iter()
         .position(|c| c.id == contact_id && c.folder_id == book);
 
-    let parsed = vcard::parse_vcard(body_str);
+    let parsed = match vcard::parse_vcard(body_str) {
+        Ok(p) => p,
+        Err(e) => return bad_request(&e),
+    };
     // The resource name is the contact id; a body UID naming another
     // would be silently rewritten to the URL's, so refuse it as the
     // CalDAV PUT does.
@@ -839,32 +784,17 @@ async fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u
         }
     }
 
-    let display_name = parsed.display_name;
-    let emails = parsed.emails;
-    let phones = parsed.phones;
-    let company = parsed.company;
-    let job_title = parsed.job_title;
-    let notes = parsed.notes;
-
-    let was_create = existing_idx.is_none();
-    let new_contact = crate::fixture::Contact {
-        id: contact_id.clone(),
-        account_id: folder.account_id.clone(),
-        folder_id: book.clone(),
-        display_name,
-        emails,
-        phones,
-        company,
-        job_title,
-        // Department has no vCard slot in the mock's projection; a PUT
-        // does not carry it, so it is cleared / left unset.
-        department: existing_idx.and_then(|i| fixture.contacts[i].department.clone()),
-        notes,
-        groups: existing_idx
-            .map(|i| fixture.contacts[i].groups.clone())
-            .unwrap_or_default(),
-        malformed_vcard: false,
+    let new_contact = match merge_put(
+        existing_idx.map(|i| &fixture.contacts[i]),
+        parsed,
+        &contact_id,
+        &folder.account_id,
+        &book,
+    ) {
+        Ok(c) => c,
+        Err(e) => return bad_request(&e),
     };
+    let was_create = existing_idx.is_none();
 
     let id_for_diff = contact_id.clone();
     fixture.mutate(|f| match existing_idx {
@@ -894,6 +824,68 @@ async fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u
         .header("ETag", etag)
         .body(Body::empty())
         .expect("static PUT response builds")
+}
+
+/// The contact a PUT stores: the parsed card is the full representation
+/// of everything vCard carries (a property it omits is cleared, PHOTO
+/// included), merged with what vCard cannot carry from the stored
+/// contact. Email display names (Graph `emailAddress.name`) carry by
+/// address, an address's `formatted` text by its structured identity,
+/// formatted-only addresses (never served) are appended in their stored
+/// order, and group memberships stay. The result must pass
+/// `Contact::check_preferences`.
+fn merge_put(
+    existing: Option<&crate::fixture::Contact>,
+    parsed: vcard::ParsedVCard,
+    contact_id: &str,
+    account_id: &str,
+    book: &str,
+) -> Result<crate::fixture::Contact, String> {
+    let mut emails = parsed.emails;
+    let mut addresses = parsed.addresses;
+    if let Some(stored) = existing {
+        crate::fixture::carry_hidden(
+            &stored.emails,
+            &mut emails,
+            |e| e.address.clone(),
+            |a, b| a.name == b.name,
+            |from, to| to.name = from.name.clone(),
+            "EMAIL",
+        )?;
+        let owned =
+            |a: &crate::fixture::ContactAddress| a.structure().map(|p| p.map(str::to_string));
+        crate::fixture::carry_hidden(
+            &stored.addresses,
+            &mut addresses,
+            owned,
+            |a, b| a.formatted == b.formatted,
+            |from, to| to.formatted = from.formatted.clone(),
+            "ADR",
+        )?;
+        addresses.extend(
+            stored
+                .addresses
+                .iter()
+                .filter(|a| a.is_formatted_only())
+                .cloned(),
+        );
+    }
+    let contact = crate::fixture::Contact {
+        id: contact_id.to_string(),
+        account_id: account_id.to_string(),
+        folder_id: book.to_string(),
+        display_name: parsed.display_name,
+        emails,
+        phones: parsed.phones,
+        organizations: parsed.organizations,
+        addresses,
+        notes: parsed.notes,
+        photo: parsed.photo,
+        groups: existing.map(|c| c.groups.clone()).unwrap_or_default(),
+        malformed_vcard: false,
+    };
+    contact.check_preferences()?;
+    Ok(contact)
 }
 
 async fn handle_delete(state: &AppState, path: &str, headers: &HeaderMap) -> Response {

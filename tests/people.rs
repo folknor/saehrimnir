@@ -802,12 +802,30 @@ async fn create_contact_stores_every_field_and_reads_back() {
 async fn writes_refuse_what_the_fixture_cannot_store() {
     let r = people_router();
     let refused = [
-        serde_json::json!({ "addresses": [{ "city": "Arlington" }] }),
-        serde_json::json!({ "emailAddresses": [{ "value": "a@b.example", "type": "home" }] }),
-        serde_json::json!({ "emailAddresses": [{
-            "value": "a@b.example", "metadata": { "sourcePrimary": true }
+        // Address parts the model has no slot for.
+        serde_json::json!({ "addresses": [{ "city": "Arlington", "poBox": "12" }] }),
+        serde_json::json!({ "addresses": [{ "city": "Arlington", "extendedAddress": "Apt 2" }] }),
+        serde_json::json!({ "addresses": [{ "city": "Arlington", "countryCode": "US" }] }),
+        serde_json::json!({ "addresses": [{ "type": "home" }] }),
+        // Two preferred entries in one field.
+        serde_json::json!({ "emailAddresses": [
+            { "value": "a@b.example", "metadata": { "sourcePrimary": true } },
+            { "value": "c@d.example", "metadata": { "sourcePrimary": true } },
+        ] }),
+        serde_json::json!({ "addresses": [
+            { "city": "A", "metadata": { "sourcePrimary": true } },
+            { "city": "B", "metadata": { "sourcePrimary": true } },
+        ] }),
+        // A preference on a field with no preference slot.
+        serde_json::json!({ "organizations": [{
+            "name": "A", "metadata": { "sourcePrimary": true }
         }] }),
-        serde_json::json!({ "organizations": [{ "name": "A" }, { "name": "B" }] }),
+        serde_json::json!({ "emailAddresses": [{
+            "value": "a@b.example", "metadata": { "sourcePrimary": "yes" }
+        }] }),
+        serde_json::json!({ "organizations": [{ "name": "A", "location": "B" }] }),
+        // Photos are written as bytes, never on create.
+        serde_json::json!({ "photos": [{ "url": "https://example.test/a.jpg" }] }),
         serde_json::json!({ "names": [{ "givenName": "A", "middleName": "B" }] }),
         serde_json::json!({ "memberships": [{ "contactGroupMembership": {
             "contactGroupResourceName": "contactGroups/nope"
@@ -924,19 +942,193 @@ async fn update_writes_only_selected_fields_behind_the_etag() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+async fn create(r: &axum::Router, body: Value) -> Value {
+    let (status, v) = send_json(
+        r,
+        "POST",
+        &format!("/v1/people:createContact?personFields={BIFROST_PERSON_FIELDS}"),
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}: {v}");
+    v
+}
+
+/// Labels (`type`) and the writer's preference (`sourcePrimary`) are
+/// stored and read back; `metadata.primary` marks exactly one entry per
+/// list (the stored primary, else the first).
 #[tokio::test]
-async fn photo_verbs_are_refused_terminally_not_404() {
+async fn labelled_and_preferred_create_round_trips() {
     let r = people_router();
+    let v = create(
+        &r,
+        serde_json::json!({
+            "emailAddresses": [
+                { "value": "home@x.example", "type": "home" },
+                { "value": "work@x.example", "type": "work",
+                  "metadata": { "sourcePrimary": true } },
+            ],
+            "phoneNumbers": [
+                { "value": "+1", "type": "mobile" },
+                { "value": "+2" },
+            ],
+        }),
+    )
+    .await;
+    let emails = &v["emailAddresses"];
+    assert_eq!(emails[0]["type"], "home");
+    assert!(emails[0].get("metadata").is_none(), "{emails}");
+    assert_eq!(emails[1]["type"], "work");
+    assert_eq!(emails[1]["metadata"]["primary"], true);
+    assert_eq!(emails[1]["metadata"]["sourcePrimary"], true);
+    // No stored preference: the first is primary, none is sourcePrimary.
+    let phones = &v["phoneNumbers"];
+    assert_eq!(phones[0]["type"], "mobile");
+    assert_eq!(phones[0]["metadata"]["primary"], true);
+    assert!(phones[0]["metadata"].get("sourcePrimary").is_none());
+    assert!(phones[1].get("type").is_none());
+    assert!(phones[1].get("metadata").is_none());
+}
+
+#[tokio::test]
+async fn address_round_trips_every_part() {
+    let r = people_router();
+    let v = create(
+        &r,
+        serde_json::json!({
+            "addresses": [
+                { "formattedValue": "1 Main St\nUnit 2, Springfield",
+                  "streetAddress": "1 Main St\nUnit 2", "city": "Springfield",
+                  "region": "IL", "postalCode": "62701", "country": "USA",
+                  "type": "home", "formattedType": "Home" },
+                { "city": "Oslo", "type": "work",
+                  "metadata": { "sourcePrimary": true } },
+            ],
+        }),
+    )
+    .await;
+    let a = &v["addresses"];
+    assert_eq!(
+        a[0],
+        serde_json::json!({
+            "formattedValue": "1 Main St\nUnit 2, Springfield",
+            "streetAddress": "1 Main St\nUnit 2",
+            "city": "Springfield",
+            "region": "IL",
+            "postalCode": "62701",
+            "country": "USA",
+            "type": "home",
+        })
+    );
+    assert_eq!(a[1]["city"], "Oslo");
+    assert_eq!(
+        a[1]["metadata"],
+        serde_json::json!({ "primary": true, "sourcePrimary": true })
+    );
+    let id = v["resourceName"].as_str().unwrap();
+    let (_, again) = get(&r, &format!("/v1/{id}?personFields=addresses")).await;
+    assert_eq!(again["addresses"], v["addresses"]);
+}
+
+#[tokio::test]
+async fn several_organizations_round_trip_in_order() {
+    let r = people_router();
+    let orgs = serde_json::json!([
+        { "name": "Navy", "title": "Rear Admiral", "department": "Computing" },
+        { "title": "Lecturer" },
+        { "name": "Remington Rand" },
+    ]);
+    let v = create(&r, serde_json::json!({ "organizations": orgs })).await;
+    assert_eq!(v["organizations"], orgs);
+}
+
+/// Preference is judged on the MERGED contact: an update that marks a
+/// new email primary must not leave two stored primaries.
+#[tokio::test]
+async fn update_with_two_source_primaries_is_refused() {
+    let r = people_router();
+    let (_, before) = get(
+        &r,
+        &format!("/v1/people/contact-001?personFields={BIFROST_PERSON_FIELDS}"),
+    )
+    .await;
+    let mut body = before.clone();
+    body["emailAddresses"] = serde_json::json!([
+        { "value": "a@x.example", "metadata": { "sourcePrimary": true } },
+        { "value": "b@x.example", "metadata": { "sourcePrimary": true } },
+    ]);
+    let (status, v) = send_json(
+        &r,
+        "PATCH",
+        "/v1/people/contact-001:updateContact?updatePersonFields=emailAddresses",
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
+    let (_, after) = get(
+        &r,
+        &format!("/v1/people/contact-001?personFields={BIFROST_PERSON_FIELDS}"),
+    )
+    .await;
+    assert_eq!(after, before, "a refused update changes nothing");
+}
+
+/// A 1x1 PNG signature plus padding: enough for `ContactPhoto::sniff`.
+const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUg==";
+
+#[tokio::test]
+async fn photo_upload_reads_back_moves_the_etag_and_deletes() {
+    let r = people_router();
+    let person = |r: &axum::Router| {
+        let r = r.clone();
+        async move {
+            get(
+                &r,
+                &format!("/v1/people/contact-001?personFields={BIFROST_PERSON_FIELDS}"),
+            )
+            .await
+            .1
+        }
+    };
+    let before = person(&r).await;
+    assert!(before.get("photos").is_none());
+
+    // bifrost's request: bytes only, no personFields, no etag.
     let (status, v) = send_json(
         &r,
         "PATCH",
         "/v1/people/contact-001:updateContactPhoto",
-        &serde_json::json!({ "photoBytes": "AQIDBA==" }),
+        &serde_json::json!({ "photoBytes": PNG_B64 }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
-    let (status, _) = request(
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let url = format!("data:image/png;base64,{PNG_B64}");
+    assert_eq!(v["person"]["photos"][0]["url"], url.as_str());
+
+    let after = person(&r).await;
+    assert_eq!(
+        after["photos"],
+        serde_json::json!([{ "url": url, "metadata": { "primary": true } }])
+    );
+    // A provided photo: no `default` key.
+    assert!(after["photos"][0].get("default").is_none());
+    assert_ne!(after["etag"], before["etag"], "the photo is in the etag");
+
+    // personFields in the body projects the response.
+    let (status, v) = send_json(
+        &r,
+        "PATCH",
+        "/v1/people/contact-001:updateContactPhoto",
+        &serde_json::json!({ "photoBytes": PNG_B64, "personFields": "photos" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let keys: Vec<&String> = v["person"].as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["etag", "photos", "resourceName"]);
+
+    // Delete, as bifrost sends it (personFields in the query).
+    let (status, v) = request(
         &r,
         "DELETE",
         &format!("/v1/people/contact-001:deleteContactPhoto?personFields={BIFROST_PERSON_FIELDS}"),
@@ -944,5 +1136,90 @@ async fn photo_verbs_are_refused_terminally_not_404() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(v["person"].get("photos").is_none());
+    let cleared = person(&r).await;
+    assert!(cleared.get("photos").is_none());
+    assert_eq!(cleared["etag"], before["etag"]);
+
+    // No personFields: `{}`; a contact with no photo is a no-op success.
+    let (status, v) = request(
+        &r,
+        "DELETE",
+        "/v1/people/contact-001:deleteContactPhoto",
+        Body::empty(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v, serde_json::json!({}));
+
+    // Unknown contact: 404 on both verbs.
+    let (status, _) = send_json(
+        &r,
+        "PATCH",
+        "/v1/people/nope:updateContactPhoto",
+        &serde_json::json!({ "photoBytes": PNG_B64 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = request(
+        &r,
+        "DELETE",
+        "/v1/people/nope:deleteContactPhoto",
+        Body::empty(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn photo_upload_refuses_non_image_and_bad_base64() {
+    let r = people_router();
+    for body in [
+        serde_json::json!({ "photoBytes": "AQIDBA==" }),
+        serde_json::json!({ "photoBytes": "not base64!" }),
+        serde_json::json!({ "photoBytes": "" }),
+        serde_json::json!({}),
+        serde_json::json!({ "photoBytes": PNG_B64, "colour": "red" }),
+    ] {
+        let (status, v) = send_json(
+            &r,
+            "PATCH",
+            "/v1/people/contact-001:updateContactPhoto",
+            &body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {v}");
+        assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
+    }
+    let (_, v) = get(&r, "/v1/people/contact-001?personFields=photos").await;
+    assert!(v.get("photos").is_none());
+}
+
+/// A permitted account with no directory rows gets an empty page; an
+/// account with no directory declaration and no rows is refused 403.
+#[tokio::test]
+async fn directory_permitted_empty_is_200_refused_is_403() {
+    let fix = fixture::load(Path::new("fixtures/people-directory-empty.toml")).unwrap();
+    let permitted = people::router(people::AppState::for_test(shared::handle(fix)));
+    for uri in [
+        "/v1/people:listDirectoryPeople?readMask=names,emailAddresses",
+        "/v1/people:searchDirectoryPeople?query=&readMask=names,emailAddresses",
+        "/v1/people:searchDirectoryPeople?query=ada&readMask=names,emailAddresses",
+    ] {
+        let (status, v) = get(&permitted, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {v}");
+        assert_eq!(v["people"], serde_json::json!([]), "{uri}");
+        assert!(v.get("nextPageToken").is_none());
+    }
+    let refused = people_router();
+    for uri in [
+        "/v1/people:listDirectoryPeople?readMask=names",
+        "/v1/people:searchDirectoryPeople?query=&readMask=names",
+    ] {
+        let (status, _) = get(&refused, uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+    }
 }

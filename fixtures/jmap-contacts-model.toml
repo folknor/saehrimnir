@@ -1,0 +1,53 @@
+name = "jmap-contacts-model"
+
+# Drives tests/jmap_contacts.rs: the JSContact projection of every
+# contact field (labels, preference, organizations + titles, addresses,
+# photo) and the parts JMAP cannot see that a write must carry (email
+# display name, organization department).
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "mbx-inbox"
+name = "Inbox"
+role = "inbox"
+sort_order = 0
+
+[[contact_folder]]
+id = "cf-default"
+display_name = "Contacts"
+is_default = true
+
+[[contact]]
+id = "contact-full"
+folder_id = "cf-default"
+display_name = "Ada Lovelace"
+emails = [
+    { address = "ada@work.example", name = "Ada (work)", label = "work", primary = true },
+    { address = "ada@home.example", label = "home" },
+    { address = "ada@club.example", label = "chess club" },
+]
+phones = [
+    { number = "+1111", kind = "mobile", primary = true },
+    { number = "+2222", kind = "home" },
+    { number = "+3333", kind = "evening" },
+]
+organizations = [
+    { name = "Analytical Engines", title = "Programmer", department = "R&D" },
+    { title = "Countess" },
+]
+addresses = [
+    { label = "home", street = "1 Example St\nFlat 2", locality = "London", region = "England", postal_code = "N1", country = "UK", formatted = "1 Example St, Flat 2, London", primary = true },
+    { label = "billing", locality = "Oslo" },
+]
+notes = "first programmer"
+photo = { uri = "https://example.test/ada.jpg" }
+
+[[contact]]
+id = "contact-plain"
+folder_id = "cf-default"
+display_name = "Plain Person"
+emails = ["plain@example.com"]

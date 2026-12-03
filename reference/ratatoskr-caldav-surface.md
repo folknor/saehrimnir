@@ -119,9 +119,9 @@ href naming no member of the calendar is a status-only 404 row.
   accepted as a fallback, fraction kept) and returns events whose
   `[start, end)` overlaps the query range. Either attribute may be
   absent (that side is open, RFC 4791 9.9); a present one that does
-  not parse is a 400 rather than a dropped range. An event carrying
-  a fixture `time_zone` (projected as a TZID wall-clock) is compared
-  by its stored digits read in that zone.
+  not parse is a 400 rather than a dropped range. Every stored event
+  time is a real instant, so a zoned event (projected as a TZID wall
+  clock, the zone's local time at that instant) is compared as one.
 - `<C:prop-filter name="...">` with no test (the property is
   defined), `<C:is-not-defined/>`, or `<C:text-match>` with
   `collation` and `negate-condition` - the four legs bifrost's event
@@ -309,24 +309,36 @@ does not implement this"; a 404 would read as a missing resource.
 
 ## ETag / CTag derivation
 
-ETags and CTags are deterministic: the state token of the newest
-retained change-log transition that touched the event (or, for a
-CTag, any event placed in the calendar), plus the resource id, with
-the change-log seed when no retained transition touched it. The
-format is documented inline in `src/caldav/mod.rs`; the only thing
-tests should rely on is that the value changes when the underlying
-resource changes and stays stable when nothing has touched it.
+ETags and CTags are deterministic and opaque (`Fixture::dav_record_tag`
+/ `Fixture::dav_collection_tag`): the reset epoch, a counter, and the
+owning account. An event ETag's counter is that of the account's last
+transition that touched the event; a CTag's is the later of the
+calendar's own last touch (created, recreated, properties changed) and
+the last transition that had an event in it at either end (created,
+updated, destroyed in it, or moved in or out). Untouched since load is
+`0`. Both counters are read from per-account maps kept outside the
+bounded change-log ring, so neither falls back to its load-time value
+once the touching transition is evicted, and both are monotone, so a
+validator never returns to an earlier value while the bytes it stood
+for have changed: bifrost pairs a CTag with a LATER listing, and a
+repeating CTag would strand it on a stale one. A fixture reset bumps
+the epoch, so no pre-reset value is reissued. The tag names no
+resource: it is only ever compared with the same resource's current
+tag, so two resources touched in one transition may share a value.
 
-Real CalDAV servers use opaque hashes; ratatoskr's client only
-checks for byte-equality, so the format doesn't matter as long
-as it cycles correctly.
+Tests may rely on exactly this: the value changes whenever the
+resource is written (through any protocol) and stays stable when
+nothing has touched it. bifrost only checks byte equality.
 
 ## Authentication
 
 By default, the listener accepts requests with any credentials or
 without credentials. With `[oauth] enforce = true`, requests
-require a valid bearer token. Failures return 401 with
-`WWW-Authenticate: Bearer`.
+require a valid bearer token. A refusal has an empty body and the
+status and `WWW-Authenticate` challenge of its class (401 bare
+`Bearer` with no credentials, 400 `invalid_request` for a malformed
+Bearer header, 401 `invalid_token` for a rejected token); see
+`reference/ratatoskr-oauth-surface.md`.
 
 ## Out of scope for v0
 

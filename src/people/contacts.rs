@@ -26,9 +26,11 @@
 //!
 //! Writes (`createContact`, `updateContact`) store or refuse every
 //! field they are handed, never drop one: `decode_write` returns 400
-//! naming the first field the fixture `Contact` cannot hold. See
+//! naming the first field the fixture `Contact` cannot hold. The photo
+//! verbs (`updateContactPhoto`, `deleteContactPhoto`) store and clear
+//! the contact's inline photo. See
 //! `reference/ratatoskr-people-surface.md` § "Writes: store or
-//! refuse".
+//! refuse" and § "Photos".
 
 use std::collections::BTreeSet;
 
@@ -43,7 +45,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{AppState, error, ok_json};
-use crate::fixture::{Contact, ContactEmail, ContactPhone, Fixture, MutationDiff, OtherContact};
+use crate::fixture::{
+    Contact, ContactAddress, ContactEmail, ContactOrganization, ContactPhone, ContactPhoto,
+    Fixture, MutationDiff, OtherContact, base64_decode_standard, carry_hidden,
+    check_single_primary, effective_primary,
+};
 
 /// Resolve the request's bearer to the account it authorizes,
 /// falling back to primary.
@@ -604,12 +610,11 @@ struct DirectoryParams {
 }
 
 /// `GET /v1/people:listDirectoryPeople` - organization directory (GAL)
-/// enumeration (bifrost's empty-query directory path). An account that
-/// declares zero directory people models an account refused directory
-/// access: it answers 403 (`PermissionDenied`), which current bifrost
-/// propagates as a terminal authorization refusal (it no longer reads it
-/// as an empty page). A corporate account returns its directory people,
-/// `pageSize` / `pageToken` paged.
+/// enumeration (bifrost's empty-query directory path). An account
+/// `Fixture::directory_permitted` refuses answers 403
+/// (`PermissionDenied`), which current bifrost propagates as a terminal
+/// authorization refusal. A permitted account returns its directory
+/// people (possibly none), `pageSize` / `pageToken` paged.
 async fn list_directory_people(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -626,7 +631,7 @@ async fn list_directory_people(
 /// `GET /v1/people:searchDirectoryPeople` - directory search. Filters
 /// the account's directory people by a case-insensitive substring over
 /// display name / email / organization. An empty `query` (bifrost's
-/// cache-priming warmup) matches everything. No-directory accounts 403
+/// cache-priming warmup) matches everything. Refused accounts 403
 /// exactly as `listDirectoryPeople` does; bifrost treats the warmup's
 /// 403 as terminal and never sends the real query.
 async fn search_directory_people(
@@ -665,10 +670,10 @@ fn directory_page(
         Ok(m) => m,
         Err(resp) => return resp,
     };
-    // No directory declared for this account -> directory access is
-    // refused. 403 PermissionDenied, terminal in bifrost. A permitted but
-    // empty directory has no fixture spelling yet.
-    if fixture.directory_people_for(account_id).next().is_none() {
+    // Directory access refused -> 403 PermissionDenied, terminal in
+    // bifrost. Judged before search and paging, so a permitted account
+    // with no rows (or no matches) gets the normal empty page instead.
+    if !fixture.directory_permitted(account_id) {
         return error(
             StatusCode::FORBIDDEN,
             "account has no organization directory",
@@ -719,9 +724,11 @@ fn directory_matches(p: &crate::fixture::DirectoryPerson, needle: &str) -> bool 
         || p.emails
             .iter()
             .any(|e| e.address.to_lowercase().contains(needle))
-        || p.company
-            .as_deref()
-            .is_some_and(|c| c.to_lowercase().contains(needle))
+        || p.organizations.iter().any(|o| {
+            o.name
+                .as_deref()
+                .is_some_and(|c| c.to_lowercase().contains(needle))
+        })
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -799,7 +806,7 @@ fn contact_matches_search(c: &Contact, needle: &str) -> bool {
         .iter()
         .chain(c.emails.iter().map(|e| &e.address))
         .chain(c.phones.iter().map(|p| &p.number))
-        .chain(c.company.iter());
+        .chain(c.organizations.iter().filter_map(|o| o.name.as_ref()));
     fields
         .into_iter()
         .any(|f| phrase_prefix_at_word_boundary(&f.to_lowercase(), needle))
@@ -841,12 +848,7 @@ fn serialize_other_contact(c: &OtherContact) -> Value {
             Value::Array(vec![json!({ "displayName": name })]),
         );
     }
-    let emails: Vec<Value> = c
-        .emails
-        .iter()
-        .map(|e| json!({ "value": e.address }))
-        .collect();
-    obj.insert("emailAddresses".into(), Value::Array(emails));
+    obj.insert("emailAddresses".into(), emails_value(&c.emails));
     if !c.phones.is_empty() {
         obj.insert("phoneNumbers".into(), phones_value(&c.phones));
     }
@@ -873,56 +875,113 @@ fn serialize_directory_person(p: &crate::fixture::DirectoryPerson) -> Value {
             Value::Array(vec![json!({ "displayName": name })]),
         );
     }
-    let emails: Vec<Value> = p
-        .emails
-        .iter()
-        .map(|e| json!({ "value": e.address, "type": "work" }))
-        .collect();
-    obj.insert("emailAddresses".into(), Value::Array(emails));
+    obj.insert("emailAddresses".into(), emails_value(&p.emails));
     if !p.phones.is_empty() {
         obj.insert("phoneNumbers".into(), phones_value(&p.phones));
     }
-    if let Some(org) = organization_value(
-        p.company.as_deref(),
-        p.job_title.as_deref(),
-        p.department.as_deref(),
-    ) {
-        obj.insert("organizations".into(), Value::Array(vec![org]));
+    if !p.organizations.is_empty() {
+        obj.insert(
+            "organizations".into(),
+            organizations_value(&p.organizations),
+        );
     }
     Value::Object(obj)
 }
 
-fn phones_value(phones: &[ContactPhone]) -> Value {
+/// Mark a list's preference the way People does: `metadata.primary` on
+/// exactly one entry of a non-empty list (the stored primary, else the
+/// first), `metadata.sourcePrimary` only on an entry the contact source
+/// itself prefers (a stored primary).
+fn mark_primaries(entries: Vec<Map<String, Value>>, stored: &[bool]) -> Value {
+    let effective = effective_primary(stored.iter().copied());
     Value::Array(
-        phones
-            .iter()
-            .map(|p| match &p.kind {
-                Some(k) => json!({ "value": p.number, "type": k }),
-                None => json!({ "value": p.number }),
+        entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut e)| {
+                let mut meta = Map::new();
+                if effective == Some(i) {
+                    meta.insert("primary".into(), Value::Bool(true));
+                }
+                if stored[i] {
+                    meta.insert("sourcePrimary".into(), Value::Bool(true));
+                }
+                if !meta.is_empty() {
+                    e.insert("metadata".into(), Value::Object(meta));
+                }
+                Value::Object(e)
             })
             .collect(),
     )
 }
 
-fn organization_value(
-    company: Option<&str>,
-    title: Option<&str>,
-    department: Option<&str>,
-) -> Option<Value> {
-    if company.is_none() && title.is_none() && department.is_none() {
-        return None;
+fn put_opt(m: &mut Map<String, Value>, key: &str, v: Option<&String>) {
+    if let Some(v) = v {
+        m.insert(key.into(), Value::String(v.clone()));
     }
-    let mut org = Map::new();
-    if let Some(company) = company {
-        org.insert("name".into(), Value::String(company.into()));
-    }
-    if let Some(title) = title {
-        org.insert("title".into(), Value::String(title.into()));
-    }
-    if let Some(dept) = department {
-        org.insert("department".into(), Value::String(dept.into()));
-    }
-    Some(Value::Object(org))
+}
+
+/// `type` only when a label is stored: a fabricated one would read back
+/// as a label the client never wrote.
+fn emails_value(emails: &[ContactEmail]) -> Value {
+    let entries = emails
+        .iter()
+        .map(|e| {
+            let mut m = Map::new();
+            m.insert("value".into(), Value::String(e.address.clone()));
+            put_opt(&mut m, "type", e.label.as_ref());
+            m
+        })
+        .collect();
+    let flags: Vec<bool> = emails.iter().map(|e| e.primary).collect();
+    mark_primaries(entries, &flags)
+}
+
+fn phones_value(phones: &[ContactPhone]) -> Value {
+    let entries = phones
+        .iter()
+        .map(|p| {
+            let mut m = Map::new();
+            m.insert("value".into(), Value::String(p.number.clone()));
+            put_opt(&mut m, "type", p.kind.as_ref());
+            m
+        })
+        .collect();
+    let flags: Vec<bool> = phones.iter().map(|p| p.primary).collect();
+    mark_primaries(entries, &flags)
+}
+
+fn addresses_value(addresses: &[ContactAddress]) -> Value {
+    let entries = addresses
+        .iter()
+        .map(|a| {
+            let mut m = Map::new();
+            put_opt(&mut m, "formattedValue", a.formatted.as_ref());
+            put_opt(&mut m, "streetAddress", a.street.as_ref());
+            put_opt(&mut m, "city", a.locality.as_ref());
+            put_opt(&mut m, "region", a.region.as_ref());
+            put_opt(&mut m, "postalCode", a.postal_code.as_ref());
+            put_opt(&mut m, "country", a.country.as_ref());
+            put_opt(&mut m, "type", a.label.as_ref());
+            m
+        })
+        .collect();
+    let flags: Vec<bool> = addresses.iter().map(|a| a.primary).collect();
+    mark_primaries(entries, &flags)
+}
+
+fn organizations_value(orgs: &[ContactOrganization]) -> Value {
+    Value::Array(
+        orgs.iter()
+            .map(|o| {
+                let mut m = Map::new();
+                put_opt(&mut m, "name", o.name.as_ref());
+                put_opt(&mut m, "title", o.title.as_ref());
+                put_opt(&mut m, "department", o.department.as_ref());
+                Value::Object(m)
+            })
+            .collect(),
+    )
 }
 
 // ── Writes ──────────────────────────────────────────────────────────
@@ -934,26 +993,41 @@ struct PersonWrite {
     display_name: Option<Option<String>>,
     emails: Option<Vec<ContactEmail>>,
     phones: Option<Vec<ContactPhone>>,
-    organization: Option<(Option<String>, Option<String>, Option<String>)>,
+    organizations: Option<Vec<ContactOrganization>>,
+    addresses: Option<Vec<ContactAddress>>,
     notes: Option<Option<String>>,
     groups: Option<Vec<String>>,
 }
 
 impl PersonWrite {
-    fn apply(self, c: &mut Contact) {
+    /// Apply onto `c` (a working copy) and judge the merged result. The
+    /// one part of a written list People cannot express - an email's
+    /// per-address display `name` (Graph's) - carries from the stored
+    /// entry with the same address. The final contact must hold at most
+    /// one primary per list.
+    fn apply(self, c: &mut Contact) -> Result<(), String> {
         if let Some(v) = self.display_name {
             c.display_name = v;
         }
-        if let Some(v) = self.emails {
+        if let Some(mut v) = self.emails {
+            carry_hidden(
+                &c.emails,
+                &mut v,
+                |e| e.address.clone(),
+                |a, b| a.name == b.name,
+                |s, i| i.name = s.name.clone(),
+                "emailAddresses",
+            )?;
             c.emails = v;
         }
         if let Some(v) = self.phones {
             c.phones = v;
         }
-        if let Some((company, title, dept)) = self.organization {
-            c.company = company;
-            c.job_title = title;
-            c.department = dept;
+        if let Some(v) = self.organizations {
+            c.organizations = v;
+        }
+        if let Some(v) = self.addresses {
+            c.addresses = v;
         }
         if let Some(v) = self.notes {
             c.notes = v;
@@ -961,17 +1035,20 @@ impl PersonWrite {
         if let Some(v) = self.groups {
             c.groups = v;
         }
+        c.check_preferences()
     }
 }
 
 /// Decode the `fields` of a Person body into a `PersonWrite`, storing
 /// or refusing every value: anything the fixture `Contact` cannot hold
-/// (postal addresses, a second name / organization / biography, an
-/// email label, an explicit preference, a name part beyond given /
-/// family, an unknown group) is an `Err` naming it, so a client is
-/// never acknowledged for a write the mock silently dropped. A field
-/// named but absent or empty clears. `memberships` must carry at least
-/// one membership when selected, as on the real API.
+/// (a second name / biography, an address `poBox` / `extendedAddress` /
+/// `countryCode`, a name part beyond given / family, a preference on a
+/// field with no preference slot, an unknown group) is an `Err` naming
+/// it, so a client is never acknowledged for a write the mock silently
+/// dropped. Email / phone / address `type` is the stored label and
+/// `metadata.sourcePrimary: true` the stored preference, at most one per
+/// field. A field named but absent or empty clears. `memberships` must
+/// carry at least one membership when selected, as on the real API.
 fn decode_write(
     body: &Value,
     fields: &BTreeSet<String>,
@@ -984,11 +1061,23 @@ fn decode_write(
             Some(Value::Array(a)) => a.clone(),
             Some(_) => return Err(format!("{field} must be an array")),
         };
+        let mut prefs = Vec::with_capacity(entries.len());
         for entry in &entries {
             if !entry.is_object() {
                 return Err(format!("{field} entries must be objects"));
             }
-            check_preference(field, entry)?;
+            prefs.push(source_primary(field, entry)?);
+        }
+        let has_pref_slot = matches!(
+            field.as_str(),
+            "emailAddresses" | "phoneNumbers" | "addresses"
+        );
+        if has_pref_slot {
+            check_single_primary(field, prefs.iter().copied())?;
+        } else if prefs.iter().any(|p| *p) {
+            return Err(format!(
+                "{field}.metadata.sourcePrimary is not stored by this mock"
+            ));
         }
         match field.as_str() {
             "names" => {
@@ -1008,44 +1097,85 @@ fn decode_write(
             }
             "emailAddresses" => {
                 let mut out = Vec::new();
-                for e in &entries {
-                    allow_keys(field, e, &["value"], &["formattedType"])?;
-                    let address = required_str(field, e, "value")?;
+                for (e, primary) in entries.iter().zip(&prefs) {
+                    allow_keys(field, e, &["value", "type"], &["formattedType"])?;
                     out.push(ContactEmail {
-                        address,
+                        address: required_str(field, e, "value")?,
                         name: None,
+                        label: opt_str(e, "type"),
+                        primary: *primary,
                     });
                 }
                 w.emails = Some(out);
             }
             "phoneNumbers" => {
                 let mut out = Vec::new();
-                for p in &entries {
+                for (p, primary) in entries.iter().zip(&prefs) {
                     allow_keys(
                         field,
                         p,
                         &["value", "type"],
                         &["formattedType", "canonicalForm"],
                     )?;
-                    let number = required_str(field, p, "value")?;
-                    let kind = opt_str(p, "type");
-                    out.push(ContactPhone { number, kind });
+                    out.push(ContactPhone {
+                        number: required_str(field, p, "value")?,
+                        kind: opt_str(p, "type"),
+                        primary: *primary,
+                    });
                 }
                 w.phones = Some(out);
             }
-            "organizations" => {
-                single(field, &entries)?;
-                w.organization = Some(match entries.first() {
-                    Some(o) => {
-                        allow_keys(field, o, &["name", "title", "department"], &[])?;
-                        (
-                            opt_str(o, "name"),
-                            opt_str(o, "title"),
-                            opt_str(o, "department"),
-                        )
+            "addresses" => {
+                let mut out = Vec::new();
+                for (a, primary) in entries.iter().zip(&prefs) {
+                    // `poBox`, `extendedAddress` and `countryCode` have no
+                    // slot: allow_keys refuses them when non-empty.
+                    allow_keys(
+                        field,
+                        a,
+                        &[
+                            "formattedValue",
+                            "streetAddress",
+                            "city",
+                            "region",
+                            "postalCode",
+                            "country",
+                            "type",
+                        ],
+                        &["formattedType"],
+                    )?;
+                    let addr = ContactAddress {
+                        label: opt_str(a, "type"),
+                        formatted: opt_str(a, "formattedValue"),
+                        street: opt_str(a, "streetAddress"),
+                        locality: opt_str(a, "city"),
+                        region: opt_str(a, "region"),
+                        postal_code: opt_str(a, "postalCode"),
+                        country: opt_str(a, "country"),
+                        primary: *primary,
+                    };
+                    if addr.is_formatted_only() && addr.formatted.is_none() {
+                        return Err("addresses entry carries no address value".into());
                     }
-                    None => (None, None, None),
-                });
+                    out.push(addr);
+                }
+                w.addresses = Some(out);
+            }
+            "organizations" => {
+                let mut out = Vec::new();
+                for o in &entries {
+                    allow_keys(field, o, &["name", "title", "department"], &[])?;
+                    let org = ContactOrganization {
+                        name: opt_str(o, "name"),
+                        title: opt_str(o, "title"),
+                        department: opt_str(o, "department"),
+                    };
+                    if org == ContactOrganization::default() {
+                        return Err("organizations entry carries no value".into());
+                    }
+                    out.push(org);
+                }
+                w.organizations = Some(out);
             }
             "biographies" => {
                 single(field, &entries)?;
@@ -1093,15 +1223,15 @@ fn decode_write(
     Ok(w)
 }
 
-/// `metadata.sourcePrimary: true` states a preference the fixture
-/// cannot record; anything else under `metadata` is output-only.
-fn check_preference(field: &str, entry: &Value) -> Result<(), String> {
-    if entry.pointer("/metadata/sourcePrimary") == Some(&Value::Bool(true)) {
-        return Err(format!(
-            "{field}.metadata.sourcePrimary is not stored by this mock"
-        ));
+/// An entry's `metadata.sourcePrimary` (the writer's preference);
+/// anything else under `metadata` is output-only. A non-boolean value
+/// is refused rather than read as "not preferred".
+fn source_primary(field: &str, entry: &Value) -> Result<bool, String> {
+    match entry.pointer("/metadata/sourcePrimary") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("{field}.metadata.sourcePrimary must be a boolean")),
     }
-    Ok(())
 }
 
 fn single(field: &str, entries: &[Value]) -> Result<(), String> {
@@ -1228,13 +1358,22 @@ async fn create_contact(
     // `emailAdresses` included - is refused rather than minting a
     // contact without the data the client meant to send.
     let mut fields = BTreeSet::new();
-    for key in obj.keys() {
+    for (key, value) in obj {
         if UPDATABLE_FIELDS.contains(&key.as_str()) {
             fields.insert(key.clone());
         } else if !matches!(key.as_str(), "resourceName" | "etag")
             && !PERSON_FIELDS.contains(&key.as_str())
         {
             return invalid_argument(&format!("unknown Person field {key:?}"));
+        } else if key == "photos"
+            && !matches!(value, Value::Null)
+            && value.as_array().is_none_or(|a| !a.is_empty())
+        {
+            // Output-only on create; a photo is written as bytes through
+            // `updateContactPhoto`. Refused rather than dropped.
+            return invalid_argument(
+                "photos is output-only; upload photo bytes with updateContactPhoto",
+            );
         }
     }
 
@@ -1259,25 +1398,28 @@ async fn create_contact(
             "forbidden",
         );
     };
+    // Built and judged before an id is minted, so a refusal mints nothing.
+    let mut contact = Contact {
+        id: String::new(),
+        account_id: account_id.clone(),
+        folder_id,
+        display_name: None,
+        emails: Vec::new(),
+        phones: Vec::new(),
+        organizations: Vec::new(),
+        addresses: Vec::new(),
+        notes: None,
+        photo: None,
+        groups: Vec::new(),
+        malformed_vcard: false,
+    };
+    if let Err(msg) = write.apply(&mut contact) {
+        return invalid_argument(&msg);
+    }
     let mut created_id = String::new();
-    let acct = account_id.clone();
     fix.mutate(|f| {
         let id = f.mint_contact_id();
-        let mut contact = Contact {
-            id: id.clone(),
-            account_id: acct,
-            folder_id,
-            display_name: None,
-            emails: Vec::new(),
-            phones: Vec::new(),
-            company: None,
-            job_title: None,
-            department: None,
-            notes: None,
-            groups: Vec::new(),
-            malformed_vcard: false,
-        };
-        write.apply(&mut contact);
+        contact.id = id.clone();
         f.contacts.push(contact);
         created_id = id.clone();
         MutationDiff {
@@ -1297,7 +1439,7 @@ async fn create_contact(
 }
 
 /// PATCH on `/v1/people/{spec}`: `:updateContact` writes fields,
-/// `:updateContactPhoto` is refused (see `photo_refusal`).
+/// `:updateContactPhoto` stores a photo (see `update_contact_photo`).
 async fn patch_person(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1306,8 +1448,9 @@ async fn patch_person(
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     body: axum::body::Body,
 ) -> Response {
-    if spec.ends_with(":updateContactPhoto") {
-        return photo_refusal();
+    if let Some(resource_name) = spec.strip_suffix(":updateContactPhoto") {
+        let id = fixture_contact_id(resource_name).to_string();
+        return update_contact_photo(state, headers, id, connection_id, body).await;
     }
     let Some(resource_name) = spec.strip_suffix(":updateContact") else {
         return error(
@@ -1390,6 +1533,10 @@ async fn patch_person(
         Ok(w) => w,
         Err(msg) => return invalid_argument(&msg),
     };
+    let mut merged = current.clone();
+    if let Err(msg) = write.apply(&mut merged) {
+        return invalid_argument(&msg);
+    }
     let id_for_diff = id.clone();
     let acct = account_id.clone();
     fix.mutate(|f| {
@@ -1398,7 +1545,7 @@ async fn patch_person(
             .iter_mut()
             .find(|c| c.account_id == acct && c.id == id_for_diff)
         {
-            write.apply(c);
+            *c = merged;
         }
         MutationDiff {
             contact_updated: vec![id_for_diff.clone()],
@@ -1454,16 +1601,195 @@ fn presented_etag(body: &Value, contact_id: &str) -> Result<String, String> {
         .ok_or_else(|| "updateContact requires an etag".into())
 }
 
+/// `PATCH /v1/people/{id}:updateContactPhoto` - body `{ "photoBytes":
+/// <standard base64>, "personFields"?: "..." }`. The bytes must decode
+/// and sniff as an image (`ContactPhoto::sniff`), else 400
+/// `INVALID_ARGUMENT`; they are stored inline, `contact_updated` is
+/// recorded, and the response is `{ "person": ... }` (projected through
+/// `personFields` when given). No etag precondition, as on the real
+/// API; the contact etag hashes the projection, photo included, so it
+/// moves with the write.
+async fn update_contact_photo(
+    state: AppState,
+    headers: HeaderMap,
+    id: String,
+    connection_id: Option<u64>,
+    body: axum::body::Body,
+) -> Response {
+    let account_id = bearer_account(&state, &headers);
+    let parsed = match parse_json_body(body).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    state.shared.request_log.record_with_conn(
+        "people",
+        format!("PATCH /v1/people/{id}:updateContactPhoto"),
+        json!({ "id": id }),
+        connection_id,
+    );
+    if let Some(o) = super::maybe_override(&state, "update_contact_photo", |s| {
+        crate::lua::req_set_str(s, "contact_id", &id)
+    }) {
+        return o;
+    }
+    let Some(obj) = parsed.as_object() else {
+        return invalid_argument("body must be an UpdateContactPhotoRequest object");
+    };
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "photoBytes" | "personFields" | "sources") {
+            return invalid_argument(&format!("unknown UpdateContactPhotoRequest field {key:?}"));
+        }
+    }
+    let person_fields = match obj.get("personFields") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return invalid_argument("personFields must be a string"),
+    };
+    let mask = match parse_mask(person_fields, "personFields", PERSON_FIELDS, false) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let Some(encoded) = obj.get("photoBytes").and_then(Value::as_str) else {
+        return invalid_argument("photoBytes is required");
+    };
+    let Some(data) = base64_decode_standard(encoded).filter(|d| !d.is_empty()) else {
+        return invalid_argument("photoBytes is not valid non-empty base64");
+    };
+    let Some(media_type) = ContactPhoto::sniff(&data) else {
+        return invalid_argument("photoBytes is not a JPEG, PNG, GIF or WebP image");
+    };
+    let photo = ContactPhoto::Inline {
+        data,
+        media_type: media_type.to_string(),
+    };
+
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    if !fix.contacts_for(&account_id).any(|c| c.id == id) {
+        return error(
+            StatusCode::NOT_FOUND,
+            &format!("contact {id:?} not declared in fixture"),
+            "notFound",
+        );
+    }
+    let acct = account_id.clone();
+    let id_for_diff = id.clone();
+    fix.mutate(|f| {
+        if let Some(c) = f
+            .contacts
+            .iter_mut()
+            .find(|c| c.account_id == acct && c.id == id_for_diff)
+        {
+            c.photo = Some(photo);
+        }
+        MutationDiff {
+            contact_updated: vec![id_for_diff.clone()],
+            ..Default::default()
+        }
+    });
+    let view = fix
+        .contacts_for(&account_id)
+        .find(|c| c.id == id)
+        .map(serialize_person);
+    drop(fix);
+    match view {
+        Some(p) => ok_json(json!({ "person": project(p, mask.as_ref()) })),
+        None => error(StatusCode::NOT_FOUND, "contact vanished", "notFound"),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DeleteParams {
+    #[serde(default, rename = "personFields")]
+    person_fields: Option<String>,
+}
+
+/// `DELETE /v1/people/{id}:deleteContactPhoto` - clear the stored photo.
+/// A contact with a photo records `contact_updated`; one with none is a
+/// no-op success. The response carries `{ "person": ... }` only when
+/// `personFields` is given, else `{}`.
+async fn delete_contact_photo(
+    state: AppState,
+    headers: HeaderMap,
+    id: String,
+    params: DeleteParams,
+    connection_id: Option<u64>,
+) -> Response {
+    let account_id = bearer_account(&state, &headers);
+    state.shared.request_log.record_with_conn(
+        "people",
+        format!("DELETE /v1/people/{id}:deleteContactPhoto"),
+        json!({ "id": id }),
+        connection_id,
+    );
+    if let Some(o) = super::maybe_override(&state, "delete_contact_photo", |s| {
+        crate::lua::req_set_str(s, "contact_id", &id)
+    }) {
+        return o;
+    }
+    let mask = match parse_mask(
+        params.person_fields.as_deref(),
+        "personFields",
+        PERSON_FIELDS,
+        false,
+    ) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    let Some(had_photo) = fix
+        .contacts_for(&account_id)
+        .find(|c| c.id == id)
+        .map(|c| c.photo.is_some())
+    else {
+        return error(
+            StatusCode::NOT_FOUND,
+            &format!("contact {id:?} not declared in fixture"),
+            "notFound",
+        );
+    };
+    if had_photo {
+        let acct = account_id.clone();
+        let id_for_diff = id.clone();
+        fix.mutate(|f| {
+            if let Some(c) = f
+                .contacts
+                .iter_mut()
+                .find(|c| c.account_id == acct && c.id == id_for_diff)
+            {
+                c.photo = None;
+            }
+            MutationDiff {
+                contact_updated: vec![id_for_diff.clone()],
+                ..Default::default()
+            }
+        });
+    }
+    let Some(mask) = mask else {
+        return ok_json(json!({}));
+    };
+    let view = fix
+        .contacts_for(&account_id)
+        .find(|c| c.id == id)
+        .map(serialize_person);
+    drop(fix);
+    match view {
+        Some(p) => ok_json(json!({ "person": project(p, Some(&mask)) })),
+        None => error(StatusCode::NOT_FOUND, "contact vanished", "notFound"),
+    }
+}
+
 /// DELETE on `/v1/people/{spec}`: `:deleteContact` removes the contact,
-/// `:deleteContactPhoto` is refused (see `photo_refusal`).
+/// `:deleteContactPhoto` clears its photo.
 async fn delete_person(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(spec): Path<String>,
+    Query(params): Query<DeleteParams>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
-    if spec.ends_with(":deleteContactPhoto") {
-        return photo_refusal();
+    if let Some(resource_name) = spec.strip_suffix(":deleteContactPhoto") {
+        let id = fixture_contact_id(resource_name).to_string();
+        return delete_contact_photo(state, headers, id, params, connection_id).await;
     }
     let account_id = bearer_account(&state, &headers);
     let Some(resource_name) = spec.strip_suffix(":deleteContact") else {
@@ -1518,16 +1844,6 @@ async fn delete_person(
     });
     // Real People API returns an empty `{}` body on delete success.
     ok_json(json!({}))
-}
-
-/// `:updateContactPhoto` / `:deleteContactPhoto`. The fixture has no
-/// contact photo to store (the `Contact` record carries none), so a
-/// success here would acknowledge a write that never happened. The
-/// refusal is a terminal 400 `INVALID_ARGUMENT`: not 404 (which reads
-/// as "contact missing") and not 501 (which bifrost classifies as a
-/// retryable server error that did no work).
-fn photo_refusal() -> Response {
-    invalid_argument("contact photos are not stored by this mock")
 }
 
 // Err is an axum `Response` (large); allow rather than box (every `?`
@@ -1684,25 +2000,30 @@ fn person_body(c: &Contact) -> Value {
         obj.insert("names".into(), Value::Array(vec![Value::Object(entry)]));
     }
 
-    // No email `type`: the fixture stores no label, and a fabricated
-    // one would read back as a label the client never wrote.
-    let emails: Vec<Value> = c
-        .emails
-        .iter()
-        .map(|e| json!({ "value": e.address }))
-        .collect();
-    obj.insert("emailAddresses".into(), Value::Array(emails));
+    obj.insert("emailAddresses".into(), emails_value(&c.emails));
 
     if !c.phones.is_empty() {
         obj.insert("phoneNumbers".into(), phones_value(&c.phones));
     }
 
-    if let Some(org) = organization_value(
-        c.company.as_deref(),
-        c.job_title.as_deref(),
-        c.department.as_deref(),
-    ) {
-        obj.insert("organizations".into(), Value::Array(vec![org]));
+    if !c.addresses.is_empty() {
+        obj.insert("addresses".into(), addresses_value(&c.addresses));
+    }
+
+    if !c.organizations.is_empty() {
+        obj.insert(
+            "organizations".into(),
+            organizations_value(&c.organizations),
+        );
+    }
+
+    // A provided photo: no `default` key (proto3 omits false), which
+    // bifrost reads as "someone provided this", not a letter avatar.
+    if let Some(photo) = &c.photo {
+        obj.insert(
+            "photos".into(),
+            json!([{ "url": photo.uri(), "metadata": { "primary": true } }]),
+        );
     }
 
     if let Some(notes) = &c.notes {

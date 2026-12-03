@@ -40,11 +40,11 @@ fixture id.
 | `GET /v1/people/{id}?personFields=..` | `contact_get`, and the prefetch before `updateContact` | One contact, or 404. |
 | `GET /v1/contactGroups?groupFields=..&pageSize=1000` | `address_books_list`, unconditionally | `[[contact_group]]` rows; empty-but-200 when none. A 404 here breaks the whole contact pull. |
 | `GET /v1/people:searchContacts?query=&readMask=..` then `?query=Q&readMask=..[&pageSize]` | `contacts_search` (warmup, then the query) | See "Search". |
-| `GET /v1/people:listDirectoryPeople` / `:searchDirectoryPeople` | `directory_search` | `[[directory_person]]` rows, substring search; an account with none answers 403, which bifrost reports as a terminal authorization refusal (a permitted but empty directory has no fixture spelling). |
+| `GET /v1/people:listDirectoryPeople` / `:searchDirectoryPeople` | `directory_search` | `[[directory_person]]` rows, substring search over name / email / organization names. Access is `Fixture::directory_permitted`, judged before search and paging: the account's `[[account]] directory = true / false`, else whether it has any directory rows. A refused account answers 403, which bifrost reports as a terminal authorization refusal; a permitted one with no rows or no matches gets the normal empty page. |
 | `POST /v1/people:createContact?personFields=..` | `contact_create` | See "Writes". |
 | `PATCH /v1/people/{id}:updateContact?updatePersonFields=..&personFields=..` | `contact_update` | See "Writes". |
 | `DELETE /v1/people/{id}:deleteContact` | `contact_delete` | Removes the contact, records `contact_destroyed`, returns `{}`; the next delta carries a tombstone. |
-| `PATCH /v1/people/{id}:updateContactPhoto`, `DELETE /v1/people/{id}:deleteContactPhoto` | a patch carrying a photo | Refused, see "Photos". |
+| `PATCH /v1/people/{id}:updateContactPhoto`, `DELETE /v1/people/{id}:deleteContactPhoto` | a patch carrying a photo | Store / clear the photo, see "Photos". |
 
 ## Field masks
 
@@ -84,12 +84,27 @@ the record does not hold is absent.
 - `names[0]`: `displayName` plus `givenName` / `familyName`, split the
   way a client composes a name (the last word is the family name), so
   a written name reads back as written.
-- `emailAddresses[].value` with NO `type`: the fixture stores no email
-  label, and a fabricated one would read back as a label nobody wrote.
-- `phoneNumbers[]` with `type` = the stored kind; `organizations[0]`
-  (`name` / `title` / `department`); `biographies[0].value`;
+- `emailAddresses[]`: `value`, and `type` only when a label is stored
+  (a fabricated one would read back as a label nobody wrote).
+- `phoneNumbers[]`: `value`, `type` = the stored kind when present.
+- `addresses[]`: `formattedValue`, `streetAddress` (street lines,
+  newline-joined), `city`, `region`, `postalCode`, `country`, `type`
+  (label), each only when stored.
+- Preference, on emails, phones and addresses alike: every non-empty
+  list marks `metadata.primary: true` on exactly one entry (the stored
+  primary, else the first - `effective_primary`), and
+  `metadata.sourcePrimary: true` only on a stored primary. An entry
+  with neither carries no `metadata`.
+- `organizations[]`, in order, each `name` / `title` / `department`
+  when stored.
+- `photos`: `[{ "url": <photo URI>, "metadata": { "primary": true } }]`
+  when a photo is stored (an inline photo is a base64 `data:` URI), with
+  no `default` key, which bifrost reads as a provided photo rather than
+  a generated letter avatar. Omitted when none is stored.
+- `biographies[0].value`;
   `memberships[].contactGroupMembership.contactGroupResourceName`.
-- No `photos` and no `addresses`: the fixture models neither.
+- Other contacts and directory people project emails and phones the
+  same way; directory people also carry their `organizations`.
 
 ## Search
 
@@ -98,7 +113,7 @@ the record does not hold is absent.
 empty one is bifrost's warmup and answers `{ "results": [] }`. A
 contact matches when the query is a case-insensitive phrase prefix
 starting at a word boundary of its name, an email address, a phone
-number or its company (`ada l` matches `Ada Lovelace`, `ovelace` does
+number or an organization name (`ada l` matches `Ada Lovelace`, `ovelace` does
 not). Results are `{ "results": [{ "person": Person }] }`, id-sorted.
 The real endpoint does not page: `pageSize` absent or 0 means 10, above
 30 is capped to 30, no `nextPageToken` is ever emitted, and a `pageToken` is
@@ -110,15 +125,31 @@ group membership after the cap, as against real Google.
 `createContact` and `updateContact` never acknowledge a field they did
 not store. One decoder (`decode_write`) turns the written fields into
 fixture changes or a 400 `INVALID_ARGUMENT` naming the first field the
-fixture `Contact` cannot hold:
+fixture `Contact` cannot hold.
 
-- postal `addresses` (non-empty);
-- more than one `names`, `organizations` or `biographies` entry;
-- an email `type` (the fixture has no email label slot);
-- `metadata.sourcePrimary: true` on any entry (no preference slot);
+Stored: email `value` + `type` (label), phone `value` + `type` (kind),
+address `formattedValue` / `streetAddress` / `city` / `region` /
+`postalCode` / `country` / `type`, every `organizations` entry
+(`name` / `title` / `department`), and `metadata.sourcePrimary: true`
+on an email, phone or address entry as that entry's preference. An
+email's per-address display name (Graph's `emailAddress.name`) has no
+People spelling; it carries from the stored entry with the same address
+(`carry_hidden`), so a People update does not erase it. The merged
+contact must pass `Contact::check_preferences`.
+
+Refused:
+
+- more than one `metadata.sourcePrimary: true` in one field;
+- `metadata.sourcePrimary: true` on a field with no preference slot
+  (`names`, `organizations`, ...), or a non-boolean `sourcePrimary`;
+- an address `poBox`, `extendedAddress` or `countryCode` (no slot), an
+  address or organization entry carrying no value;
+- more than one `names` or `biographies` entry;
 - a name part beyond `givenName` / `familyName` / `displayName`, an
   organization key beyond `name` / `title` / `department`, a biography
   `contentType` other than `TEXT_PLAIN`;
+- a non-empty `photos` on create (photos are output-only; bytes go
+  through `updateContactPhoto`);
 - a membership naming a contact group the account does not declare;
 - any other writable Person field (`birthdays`, `urls`, ...) carrying
   a value.
@@ -147,13 +178,23 @@ empty clears.
 
 ## Photos
 
-The fixture `Contact` carries no photo, so `updateContactPhoto` and
-`deleteContactPhoto` answer 400 `INVALID_ARGUMENT` ("contact photos
-are not stored by this mock"). A success would acknowledge a write
-that never happened; a 404 would read as "contact missing"; a 501 is
-what bifrost treats as a retryable server error that did no work. A
-fields-then-photo update therefore lands its fields and reports the
-photo leg as a terminal failure.
+- **`PATCH /v1/people/{id}:updateContactPhoto`**, body
+  `{ "photoBytes": <standard base64>, "personFields"?: "..." }`
+  (`sources` is accepted and ignored; any other key is a 400). The
+  bytes must decode and be a JPEG, PNG, GIF or WebP
+  (`ContactPhoto::sniff`); anything else is 400 `INVALID_ARGUMENT`. The
+  photo is stored inline, `contact_updated` is recorded, and the
+  response is `{ "person": Person }`, projected through the body's
+  `personFields` when given (bifrost sends none and discards the
+  response).
+- **`DELETE /v1/people/{id}:deleteContactPhoto[?personFields=..]`**
+  clears the photo and records `contact_updated`; on a contact with no
+  photo it is a no-op success. The response is `{ "person": Person }`
+  when `personFields` is given, else `{}`.
+- Neither verb takes an etag precondition, as on the real API. The
+  contact etag hashes the projection, photo included, so it moves on
+  every photo write. Both 404 an unknown contact, scoped to the bearer
+  account.
 
 ## Things that WILL break sync if wrong
 

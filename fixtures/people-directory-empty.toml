@@ -1,0 +1,19 @@
+name = "people-directory-empty"
+
+# An account explicitly permitted to read its Google directory
+# (`directory = true`) that holds zero directory people. Distinguishes
+# "permitted, nothing there" (200, empty page) from "refused" (403,
+# what people-small.toml's undeclared, row-less account answers).
+# Drives the directory tests in tests/people.rs.
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+is_personal = true
+directory = true
+
+[[mailbox]]
+id = "mbx-inbox"
+name = "Inbox"
+role = "inbox"
+sort_order = 0

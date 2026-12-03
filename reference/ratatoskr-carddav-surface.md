@@ -56,7 +56,8 @@ hrefs receive a per-resource 404.
 
 `REPORT addressbook-query` accepts a single `prop-filter` with
 a `text-match`. It matches case-insensitive substrings in FN or N
-(display name), EMAIL, TEL, ORG, TITLE, or NOTE. Unsupported
+(display name), EMAIL, TEL, ORG (name or department), TITLE, ADR
+(any structured component), or NOTE. Unsupported
 properties match no cards. Without a usable text filter it returns
 the whole book. Results carry the same properties as multiget.
 Other REPORT bodies on an existing book return 400.
@@ -66,15 +67,48 @@ and an ETag.
 
 ## vCard projection
 
-GET and REPORT emit vCard 3.0 with CRLF line endings. UID is the
-contact id. FN holds the display name and N repeats it in the
-family-name slot. The projection emits EMAIL, TEL (with optional
-TYPE), ORG (company), TITLE, and NOTE when present.
+GET and REPORT emit vCard 3.0 with CRLF line endings, folded at 75
+octets. UID is the contact id. FN holds the display name and N
+repeats it in the family-name slot. The projection emits EMAIL, TEL,
+ORG, TITLE, ADR, NOTE and PHOTO when present.
 
-PUT reads the same field subset and accepts folded input lines.
-N supplies the family-name fallback if FN is absent. Department
-and groups have no wire representation and are preserved on
-updates. Setting `malformed_vcard = true` serves a card with an
+- EMAIL / TEL / ADR: the stored label (TEL: the kind) as TYPE values
+  and `PREF` for the stored primary, comma-joined in one TYPE
+  parameter (`EMAIL;TYPE=work,PREF:`). On PUT, `PREF` (any case) as a
+  TYPE value or a `PREF=1` parameter is the preference; `INTERNET` is
+  dropped; the remaining TYPE values, lowercased and comma-joined, are
+  the label. A `PREF` rank other than 1 is 400 (the model keeps a
+  boolean, not a rank), and so is more than one preferred entry in one
+  list.
+- ORG / TITLE: one organization is a plain `ORG:name;department`
+  (`;department` omitted when none) plus `TITLE:`; a title-only
+  organization emits only TITLE. Several organizations are emitted as
+  adjacent `itemN.ORG` / `itemN.TITLE` pairs, N from 1. On PUT a
+  grouped TITLE pairs with the ORG of its group; an ungrouped TITLE
+  pairs with the ungrouped ORG before it when that ORG has no title
+  yet; any other TITLE (including bifrost's `standalone.TITLE`) is a
+  title-only organization. An ORG with more than two components is
+  400. The ORG unit component is the department, so it round-trips.
+- ADR: `ADR;TYPE=<label>[,PREF]:;;street;locality;region;postal;country`,
+  street lines newline-joined in the model and `\n`-escaped on the
+  wire. A non-empty post-office box or extended component on PUT is
+  400. An address holding only formatted text has no ADR form: it is
+  not served, and a PUT keeps it (appended after the parsed addresses,
+  in stored order). A parsed address takes the stored `formatted` text
+  of the stored address with the same structured components, else
+  none.
+- PHOTO: inline bytes as `PHOTO;ENCODING=b;TYPE=<SUBTYPE>:` (e.g.
+  `JPEG`), a URI as `PHOTO;VALUE=uri:`. PUT reads both, plus a `data:`
+  URI value; base64 that does not decode is 400. An inline photo with
+  no TYPE takes the sniffed image type.
+
+A PUT is a full representation: a property the card omits is
+cleared, PHOTO included. It accepts folded lines, escaped `\,` `\;`
+`\n` `\\`, quoted parameter values and `itemN.` group prefixes. N
+supplies the family-name fallback if FN is absent. What vCard cannot
+carry is preserved on update: email display names (by address) and
+groups. The merged contact must hold at most one primary per list,
+else 400. Setting `malformed_vcard = true` serves a card with an
 unterminated quoted EMAIL parameter to exercise the client's
 `failed_ids` path.
 
@@ -107,20 +141,26 @@ destination book.
 
 ## ETag / CTag derivation
 
-ETags derive from the latest retained transition touching the card.
-CTags derive from the latest retained transition touching a contact
-in the book, including moves in or out. Both fall back to the
-fixture seed and should be treated as opaque equality tokens.
+An ETag derives from a durable per-record touch counter, plus the
+fixture's reset epoch and the owning account. A CTag derives the same
+way from a per-collection counter that moves on the book's own
+lifecycle and on every contact placed in it at either end of a write,
+moves in or out included. The counters are not read from the bounded
+change log, so neither tag returns to an earlier value: not after the
+transitions that touched the record are evicted, and not across
+`POST /test/fixture/reset`. Treat both as opaque equality tokens.
 
 ## Authentication
 
 The listener accepts any credentials by default, including requests
 without credentials. With `[oauth] enforce = true`, it requires a
-valid bearer token and otherwise returns 401 with
-`WWW-Authenticate: Bearer`. The URL principal determines the
+valid bearer token and otherwise answers with an empty body and the
+status and `WWW-Authenticate` challenge of the refusal class (see
+`reference/ratatoskr-oauth-surface.md`). The URL principal determines the
 scope of resource lookups.
 
 ## Out of scope
 
 Collection creation and mutation, COPY, sync-collection, and vCard
-fields such as addresses and photos.
+properties outside the projection above (BDAY, URL, X-ABLabel and
+the like), which a PUT ignores.

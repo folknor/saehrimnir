@@ -32,17 +32,13 @@ pub mod xml;
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{Request, State},
+    extract::State,
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri},
-    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::any,
 };
 use serde_json::json;
-use tokio::net::TcpListener;
-use tokio::sync::watch;
 
-use crate::oauth::BearerDecision;
 use crate::shared::SharedHandles;
 
 #[derive(Clone)]
@@ -67,67 +63,17 @@ impl AppState {
 /// Bearer enforcement layers in front of dispatch when
 /// `fixture.oauth.enforce` is true, mirroring the Graph / Gmail /
 /// JMAP listeners. CalDAV has no shared error-envelope schema; the
-/// rejection is a bare `401 Unauthorized` with a
-/// `WWW-Authenticate: Bearer` header.
+/// rejection is the bare class status and `WWW-Authenticate`
+/// challenge (see `crate::oauth::BearerFailure`), with an empty body.
+/// Without the layer, a fixture that flips bearer enforcement on would
+/// still let CalDAV `PUT` / `DELETE` mutate state with no token.
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let shared = state.shared.clone();
+    let inner = Router::new()
         .route("/", any(dispatch))
         .route("/{*rest}", any(dispatch))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            enforce_bearer_middleware,
-        ))
-        .with_state(state)
-}
-
-/// When `fixture.oauth.enforce` is true, reject CalDAV requests
-/// without a valid `Authorization: Bearer` header before dispatch.
-/// Without this layer, a fixture that flips bearer enforcement on
-/// would still let CalDAV `PUT` / `DELETE` mutate state with no
-/// token - breaking parity with the JMAP / Graph / Gmail listeners.
-async fn enforce_bearer_middleware(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    // Drop the read guard before `next.run` awaits so we don't pin
-    // the lock across the inner handler chain (which itself takes
-    // the read or write guard).
-    let decision = {
-        let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
-        crate::oauth::check_bearer(&fixture, &state.shared.token_store, req.headers())
-    };
-    match decision {
-        BearerDecision::Allow => next.run(req).await,
-        BearerDecision::Deny(_reason) => Response::builder()
-            .status(StatusCode::UNAUTHORIZED)
-            .header("WWW-Authenticate", "Bearer")
-            .body(Body::empty())
-            .expect("static 401 response builds"),
-    }
-}
-
-/// Spawn the CalDAV listener bound to `listener`. Uses
-/// `axum::serve` with the same graceful-shutdown pattern as the
-/// other HTTP listeners.
-pub async fn serve(
-    listener: TcpListener,
-    state: AppState,
-    mut shutdown: watch::Receiver<bool>,
-) -> std::io::Result<()> {
-    let app = router(state);
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<crate::connection_id::ConnInfo>(),
-    )
-    .with_graceful_shutdown(async move {
-        while shutdown.changed().await.is_ok() {
-            if *shutdown.borrow() {
-                return;
-            }
-        }
-    })
-    .await
+        .with_state(state);
+    crate::listener::with_bearer(inner, &shared, crate::listener::empty_deny)
 }
 
 /// Method-name constants. Axum's `Method::PROPFIND` / `Method::REPORT`
@@ -820,28 +766,39 @@ pub(crate) fn dav_error(status: StatusCode, condition: &str) -> Response {
         .expect("static DAV error response builds")
 }
 
-/// Deterministic CTag for a calendar. Walks the change_log to find
-/// the most recent transition that touched any event in this
-/// calendar; the CTag advances only when something inside the
-/// calendar actually changed. Pre-fix the CTag tracked
-/// `fixture.state` directly, which advanced on every JMAP /
-/// IMAP / Graph mutation regardless - so a real CalDAV client
-/// would re-walk every calendar after every unrelated mailbox
-/// change. Falls back to the change-log seed when no transition
-/// has touched the calendar (the post-load baseline).
+/// Deterministic CTag for a calendar: `Fixture::dav_collection_tag`
+/// over the calendar's own lifecycle and every event placed in it at
+/// either end of a transition. Scoped per calendar, so an unrelated
+/// mailbox change does not make a client re-walk every calendar, and
+/// read from the durable touch maps rather than the bounded change-log
+/// ring, so it never falls back to its load-time value after eviction.
 fn calendar_ctag(fixture: &crate::fixture::Fixture, calendar_id: &str) -> String {
-    let last = last_state_touching_calendar(fixture, calendar_id);
-    format!("{last}/{calendar_id}")
+    let account = fixture
+        .calendars
+        .iter()
+        .find(|c| c.id == calendar_id)
+        .map_or("", |c| c.account_id.as_str());
+    fixture.dav_collection_tag(
+        account,
+        crate::fixture::RecordKind::Calendar,
+        crate::fixture::RecordKind::Event,
+        calendar_id,
+    )
 }
 
-/// Deterministic ETag for an event. Walks the change_log to find
-/// the most recent transition that touched this specific event
-/// (created / updated / destroyed). Same scoping rationale as
-/// `calendar_ctag`. Ratatoskr only checks for byte equality so the
-/// format is free to evolve.
+/// Deterministic strong ETag for an event: `Fixture::dav_record_tag`,
+/// which moves on every transition that touches the event (through any
+/// protocol) and survives change-log eviction. bifrost only checks
+/// byte equality, so the format is free to evolve.
 fn event_etag(fixture: &crate::fixture::Fixture, event_id: &str) -> String {
-    let last = last_state_touching_event(fixture, event_id);
-    format!("\"{last}/{event_id}\"")
+    let account = fixture
+        .events
+        .iter()
+        .find(|e| e.id == event_id)
+        .and_then(|e| fixture.calendars.iter().find(|c| c.id == e.calendar_id))
+        .map_or("", |c| c.account_id.as_str());
+    let tag = fixture.dav_record_tag(account, crate::fixture::RecordKind::Event, event_id);
+    format!("\"{tag}\"")
 }
 
 /// Outcome of an If-Match precondition check.
@@ -893,60 +850,6 @@ fn unquote_etag(s: &str) -> &str {
     s.strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(s)
-}
-
-/// Most recent `to_state` from any transition that listed
-/// `event_id` in its created / updated / destroyed sets. Returns
-/// the change-log seed when no transition has touched the event,
-/// which is the right answer for a freshly-loaded fixture.
-fn last_state_touching_event(fixture: &crate::fixture::Fixture, event_id: &str) -> String {
-    // Resolve the event's owning account (event -> calendar -> account)
-    // so we walk the right per-account log. A live event is required to
-    // derive its ETag, so the lookup succeeds on every real call site
-    // (GET / PUT / DELETE precondition); fall back to the seed if not.
-    let Some(account_id) = fixture
-        .events
-        .iter()
-        .find(|e| e.id == event_id)
-        .and_then(|e| fixture.calendars.iter().find(|c| c.id == e.calendar_id))
-        .map(|c| c.account_id.as_str())
-    else {
-        return fixture.change_log_seed().to_string();
-    };
-    for t in fixture.change_log_transitions_for(account_id).rev() {
-        if t.event_created.iter().any(|id| id == event_id)
-            || t.event_updated.iter().any(|id| id == event_id)
-            || t.event_destroyed.iter().any(|id| id == event_id)
-        {
-            return t.to_state.clone();
-        }
-    }
-    fixture.change_log_seed().to_string()
-}
-
-/// Most recent `to_state` from any transition that touched an event
-/// sitting in `calendar_id` at either of its ends (see
-/// `fixture::Presence`): an event created, updated, destroyed in it, or
-/// moved into or out of it.
-fn last_state_touching_calendar(fixture: &crate::fixture::Fixture, calendar_id: &str) -> String {
-    // The calendar's own account owns the transitions that touch it.
-    let Some(account_id) = fixture
-        .calendars
-        .iter()
-        .find(|c| c.id == calendar_id)
-        .map(|c| c.account_id.as_str())
-    else {
-        return fixture.change_log_seed().to_string();
-    };
-    for t in fixture.change_log_transitions_for(account_id).rev() {
-        if t.presence
-            .iter()
-            .any(|p| p.touches_container(crate::fixture::RecordKind::Event, calendar_id))
-        {
-            return t.to_state.clone();
-        }
-    }
-    fixture.change_log_seed().to_string()
 }
 
 fn handle_report(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) -> Response {

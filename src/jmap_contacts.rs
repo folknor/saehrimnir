@@ -27,7 +27,10 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::fixture::{Contact, ContactEmail, ContactFolder, ContactPhone, Fixture, MutationDiff};
+use crate::fixture::{
+    Contact, ContactAddress, ContactEmail, ContactFolder, ContactOrganization, ContactPhone,
+    ContactPhoto, Fixture, MutationDiff, carry_hidden,
+};
 use crate::jmap::{invalid_property, parse_patch, set_error};
 use crate::jmap_scope::{CreatedIds, SetScope};
 
@@ -140,11 +143,60 @@ pub(crate) fn contact_card_get(fixture: &Fixture, args: &Value) -> Result<Value,
 /// Project one fixture `Contact` to a JSContact Card (RFC 9553). The
 /// JMAP `id` and JSContact `uid` both use the fixture contact id;
 /// `addressBookIds` maps the contact's folder (its JMAP AddressBook)
-/// to `true`. Emails key off a stable 1-based index so the wire bytes
-/// are deterministic. The fixture `Contact` has no phones /
-/// organizations / addresses / notes / media, so those JSContact maps
-/// are omitted.
+/// to `true`. Map keys are derived from list position so the wire bytes
+/// are deterministic; every reader of a map orders it by
+/// [`ordered_entries`], so position survives a round trip.
 pub(crate) fn serialize_contact_card(c: &Contact) -> Value {
+    Value::Object(card_map(c))
+}
+
+/// Phone kinds JSContact spells as a `features` key (RFC 9553 §2.3.3).
+/// Any other non-context kind is a free-text `label`.
+const PHONE_FEATURES: &[&str] = &[
+    "mobile",
+    "voice",
+    "text",
+    "video",
+    "main-number",
+    "textphone",
+    "fax",
+    "pager",
+];
+
+/// Which entry type a label rule is applied to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    Email,
+    Phone,
+    Address,
+}
+
+/// Write a stored label onto a JSContact entry: `home` is the `private`
+/// context, `work` the `work` context, an address's `billing` /
+/// `delivery` their own contexts, a phone feature kind a `features`
+/// key, anything else the free-text `label`.
+fn emit_label(obj: &mut Map<String, Value>, label: Option<&str>, entry: Entry) {
+    let Some(label) = label else { return };
+    match label {
+        "home" => {
+            obj.insert("contexts".into(), json!({ "private": true }));
+        }
+        "work" => {
+            obj.insert("contexts".into(), json!({ "work": true }));
+        }
+        l @ ("billing" | "delivery") if entry == Entry::Address => {
+            obj.insert("contexts".into(), json!({ l: true }));
+        }
+        l if entry == Entry::Phone && PHONE_FEATURES.contains(&l) => {
+            obj.insert("features".into(), json!({ l: true }));
+        }
+        l => {
+            obj.insert("label".into(), Value::String(l.to_string()));
+        }
+    }
+}
+
+fn card_map(c: &Contact) -> Map<String, Value> {
     let mut obj = Map::new();
     obj.insert("@type".into(), Value::String("Card".into()));
     obj.insert("version".into(), Value::String("1.0".into()));
@@ -161,52 +213,119 @@ pub(crate) fn serialize_contact_card(c: &Contact) -> Value {
         obj.insert("name".into(), json!({ "@type": "Name", "full": name }));
     }
 
+    // `pref: 1` marks the stored primary. RFC 9553 `pref` is a rank, but
+    // the model keeps one boolean per entry, so only rank 1 is ever
+    // emitted (and only rank 1 is accepted on write).
     if !c.emails.is_empty() {
         let mut emails = Map::new();
         for (i, e) in c.emails.iter().enumerate() {
-            emails.insert(
-                format!("e{}", i + 1),
-                json!({ "@type": "EmailAddress", "address": e.address }),
-            );
+            let mut o = Map::new();
+            o.insert("@type".into(), Value::String("EmailAddress".into()));
+            o.insert("address".into(), Value::String(e.address.clone()));
+            emit_label(&mut o, e.label.as_deref(), Entry::Email);
+            if e.primary {
+                o.insert("pref".into(), json!(1));
+            }
+            emails.insert(format!("e{}", i + 1), Value::Object(o));
         }
         obj.insert("emails".into(), Value::Object(emails));
     }
 
-    // JSContact `phones`: kind `home`/`work` project to a `contexts`
-    // map, any other kind to a `features` map (RFC 9553 §2.3.3), so a
-    // round-trip through bifrost's `phone_kind` (features-then-contexts)
-    // preserves the label.
     if !c.phones.is_empty() {
         let mut phones = Map::new();
         for (i, p) in c.phones.iter().enumerate() {
-            let (contexts, features) = phone_kind_fields(p.kind.as_deref());
-            phones.insert(
-                format!("p{}", i + 1),
-                json!({
-                    "@type": "Phone",
-                    "number": p.number,
-                    "contexts": contexts,
-                    "features": features,
-                }),
-            );
+            let mut o = Map::new();
+            o.insert("@type".into(), Value::String("Phone".into()));
+            o.insert("number".into(), Value::String(p.number.clone()));
+            emit_label(&mut o, p.kind.as_deref(), Entry::Phone);
+            if p.primary {
+                o.insert("pref".into(), json!(1));
+            }
+            phones.insert(format!("p{}", i + 1), Value::Object(o));
         }
         obj.insert("phones".into(), Value::Object(phones));
     }
 
-    // JSContact `organizations`: the fixture carries a single
-    // company/title/department, projected as one `Organization`.
-    if c.company.is_some() || c.job_title.is_some() {
-        let mut org = Map::new();
-        org.insert("@type".into(), Value::String("Organization".into()));
-        if let Some(company) = &c.company {
-            org.insert("name".into(), Value::String(company.clone()));
-        }
-        if let Some(title) = &c.job_title {
-            org.insert("title".into(), Value::String(title.clone()));
-        }
+    // `organizations` + `titles`: keys zero-padded so lexical order is
+    // list order. A title-only organization is an Organization with an
+    // empty name (JSContact titles must point at an organization to be
+    // read as one by bifrost). Department has no JSContact slot.
+    if !c.organizations.is_empty() {
         let mut orgs = Map::new();
-        orgs.insert("o1".into(), Value::Object(org));
+        let mut titles = Map::new();
+        for (i, org) in c.organizations.iter().enumerate() {
+            let oid = format!("o{:04}", i + 1);
+            orgs.insert(
+                oid.clone(),
+                json!({
+                    "@type": "Organization",
+                    "name": org.name.clone().unwrap_or_default(),
+                }),
+            );
+            if let Some(title) = &org.title {
+                titles.insert(
+                    format!("t{:04}", i + 1),
+                    json!({
+                        "@type": "Title",
+                        "kind": "title",
+                        "name": title,
+                        "organizationId": oid,
+                    }),
+                );
+            }
+        }
         obj.insert("organizations".into(), Value::Object(orgs));
+        if !titles.is_empty() {
+            obj.insert("titles".into(), Value::Object(titles));
+        }
+    }
+
+    // `addresses`: street lines as `name` components (one per line),
+    // then locality / region / postcode / country; `full` is the stored
+    // formatted text (bifrost reads it as such).
+    if !c.addresses.is_empty() {
+        let mut addrs = Map::new();
+        for (i, a) in c.addresses.iter().enumerate() {
+            let mut components = Vec::new();
+            if let Some(street) = &a.street {
+                for line in street.split('\n') {
+                    components.push(json!({
+                        "@type": "AddressComponent",
+                        "kind": "name",
+                        "value": line,
+                    }));
+                }
+            }
+            for (kind, value) in [
+                ("locality", &a.locality),
+                ("region", &a.region),
+                ("postcode", &a.postal_code),
+                ("country", &a.country),
+            ] {
+                if let Some(value) = value {
+                    components.push(json!({
+                        "@type": "AddressComponent",
+                        "kind": kind,
+                        "value": value,
+                    }));
+                }
+            }
+            let mut o = Map::new();
+            o.insert("@type".into(), Value::String("Address".into()));
+            if !components.is_empty() {
+                o.insert("components".into(), Value::Array(components));
+                o.insert("isOrdered".into(), Value::Bool(false));
+            }
+            if let Some(full) = &a.formatted {
+                o.insert("full".into(), Value::String(full.clone()));
+            }
+            emit_label(&mut o, a.label.as_deref(), Entry::Address);
+            if a.primary {
+                o.insert("pref".into(), json!(1));
+            }
+            addrs.insert(format!("a{}", i + 1), Value::Object(o));
+        }
+        obj.insert("addresses".into(), Value::Object(addrs));
     }
 
     if let Some(notes) = &c.notes {
@@ -216,19 +335,14 @@ pub(crate) fn serialize_contact_card(c: &Contact) -> Value {
         );
     }
 
-    Value::Object(obj)
-}
-
-/// JSContact context / feature maps for a phone `kind`. `home`/`work`
-/// are contexts; anything else (e.g. `mobile`, `fax`) is a feature.
-/// Absent kind yields two `null`s. Mirrors bifrost's `phone_kind_fields`
-/// inverse so a round-trip preserves the label.
-fn phone_kind_fields(kind: Option<&str>) -> (Value, Value) {
-    match kind {
-        Some(k @ ("home" | "work")) => (json!({ k: true }), Value::Null),
-        Some(k) => (Value::Null, json!({ k: true })),
-        None => (Value::Null, Value::Null),
+    if let Some(photo) = &c.photo {
+        obj.insert(
+            "media".into(),
+            json!({ "p1": { "@type": "Media", "kind": "photo", "uri": photo.uri() } }),
+        );
     }
+
+    obj
 }
 
 // ── ContactCard/query ───────────────────────────────────────────────
@@ -382,10 +496,9 @@ fn parse_filter(raw: Option<&Value>) -> Result<Filter, Value> {
 /// RFC 9610 §2.6. v0 accepts the create / update / destroy maps
 /// bifrost's write-back drives. Mutations apply in-place, bump
 /// `state`, and record `contact_*` transitions visible to the next
-/// `ContactCard/changes` (and Graph `contacts/delta`). The fixture
-/// `Contact` only stores a display name + emails + folder, so JSContact
-/// `phones` / `organizations` / `notes` / `media` patches are accepted
-/// but not durably stored (mirroring the People-API write-back).
+/// `ContactCard/changes` (and Graph `contacts/delta`). Every property a
+/// create or update names is stored or refused (`invalidProperties`),
+/// never dropped; see [`parse_card`].
 pub(crate) fn contact_card_set(
     fixture: &mut Fixture,
     args: &Value,
@@ -521,37 +634,35 @@ fn build_contact_from_create(
     }
     let raw_folder = SetScope::single_member(obj.get("addressBookIds"), "addressBookIds")?;
     let folder_id = scope.address_book(fix, &raw_folder, "addressBookIds")?;
-    let account_id = scope.account_id.to_string();
-    let display_name = name_full(obj.get("name"));
-    let emails = parse_emails(obj.get("emails"));
-    let phones = parse_phones(obj.get("phones"));
-    let (company, job_title) = parse_organization(obj.get("organizations"));
-    let notes = parse_notes(obj.get("notes"));
+    let fields = parse_card(obj, None, None)?;
+    let mut contact = Contact {
+        id: String::new(),
+        account_id: scope.account_id.to_string(),
+        folder_id,
+        display_name: None,
+        emails: Vec::new(),
+        phones: Vec::new(),
+        organizations: Vec::new(),
+        addresses: Vec::new(),
+        notes: None,
+        photo: None,
+        groups: Vec::new(),
+        malformed_vcard: false,
+    };
+    fields.apply(&mut contact);
+    check_preferences(&contact)?;
+    // Minted only once the card is known good, so a refused create never
+    // burns an id.
     let server_id = fix.mint_contact_id();
-    Ok((
-        server_id.clone(),
-        Contact {
-            id: server_id,
-            account_id,
-            folder_id,
-            display_name,
-            emails,
-            phones,
-            company,
-            job_title,
-            department: None,
-            notes,
-            groups: Vec::new(),
-            malformed_vcard: false,
-        },
-    ))
+    contact.id = server_id.clone();
+    Ok((server_id, contact))
 }
 
-/// Stored JSContact properties: a pointer BELOW one of these would need
-/// the mock to keep the map keys it flattens away, so it is refused
-/// rather than silently dropped.
-const STORED_CARD_PROPS: &[&str] = &["name", "emails", "phones", "organizations", "notes"];
-
+/// An update is the stored card with the patch's top-level properties
+/// replaced (or removed by `null`), re-read through the same codec a
+/// create uses. That keeps one parse rule for both, and lets a patch of
+/// `organizations` alone keep the stored `titles` (and vice versa)
+/// because the unpatched half is re-read from the stored projection.
 fn apply_contact_patch(
     fix: &Fixture,
     scope: SetScope<'_>,
@@ -569,9 +680,16 @@ fn apply_contact_patch(
     {
         contact.folder_id = scope.address_book(fix, &only, "addressBookIds")?;
     }
+    let mut card = card_map(contact);
     for e in &entries {
         let head = e.path[0].as_str();
-        if head != "addressBookIds" && e.path.len() > 1 && STORED_CARD_PROPS.contains(&head) {
+        if head == "addressBookIds" {
+            continue;
+        }
+        if e.path.len() > 1 {
+            // A pointer below a map would need the mock to keep the map
+            // keys it derives from position, so it is refused rather
+            // than silently dropped.
             return Err(invalid_property(
                 head,
                 &format!(
@@ -580,132 +698,511 @@ fn apply_contact_patch(
                 ),
             ));
         }
-    }
-    for e in &entries {
-        if e.path.len() > 1 {
-            // `addressBookIds/<id>` folded above; any other deep path
-            // targets an unstored JSContact property (refused above if
-            // stored), accepted and ignored like the top-level case.
-            continue;
-        }
-        let (k, v) = (e.path[0].as_str(), e.value);
-        match k {
-            "name" => {
-                contact.display_name = if v.is_null() {
-                    None
-                } else {
-                    name_full(Some(v))
-                };
-            }
-            "emails" => {
-                contact.emails = parse_emails(Some(v));
-            }
-            "phones" => {
-                contact.phones = parse_phones(Some(v));
-            }
-            "organizations" => {
-                if v.is_null() {
-                    contact.company = None;
-                    contact.job_title = None;
-                } else {
-                    let (company, job_title) = parse_organization(Some(v));
-                    contact.company = company;
-                    contact.job_title = job_title;
-                }
-            }
-            "notes" => {
-                contact.notes = if v.is_null() {
-                    None
-                } else {
-                    parse_notes(Some(v))
-                };
-            }
-            "addressBookIds" => {
-                // Folded into the membership set above.
-            }
-            _ => {
-                // JSContact phones / organizations / notes / media (and
-                // any extension key) have no fixture storage; accept and
-                // ignore, like the People-API write-back. Real JMAP
-                // servers tolerate extension keys too.
-            }
+        if e.value.is_null() {
+            card.remove(head);
+        } else {
+            card.insert(head.to_string(), e.value.clone());
         }
     }
+    let fields = parse_card(&card, Some(contact), Some(&contact.id))?;
+    let mut next = contact.clone();
+    fields.apply(&mut next);
+    check_preferences(&next)?;
+    *contact = next;
     Ok(())
 }
 
-/// JSContact `name.full`, trimmed to `Some` only when non-empty.
-fn name_full(v: Option<&Value>) -> Option<String> {
-    v?.as_object()?
-        .get("full")
-        .and_then(Value::as_str)
-        .map(str::to_string)
+/// The final contact must hold at most one primary per list.
+fn check_preferences(c: &Contact) -> Result<(), Value> {
+    c.check_preferences().map_err(|msg| {
+        let prop = msg.split_once(':').map_or("emails", |(p, _)| p);
+        invalid_property(prop, &msg)
+    })
 }
 
-/// JSContact `emails` map -> fixture `ContactEmail`s, reading each
-/// entry's `address`. Order follows the map's iteration order; keys
-/// are not preserved (the fixture has no per-email id).
-fn parse_emails(v: Option<&Value>) -> Vec<ContactEmail> {
-    let Some(obj) = v.and_then(Value::as_object) else {
-        return vec![];
+/// Every stored property of a card, as read from the wire.
+struct CardFields {
+    display_name: Option<String>,
+    emails: Vec<ContactEmail>,
+    phones: Vec<ContactPhone>,
+    organizations: Vec<ContactOrganization>,
+    addresses: Vec<ContactAddress>,
+    notes: Option<String>,
+    photo: Option<ContactPhoto>,
+}
+
+impl CardFields {
+    fn apply(self, c: &mut Contact) {
+        c.display_name = self.display_name;
+        c.emails = self.emails;
+        c.phones = self.phones;
+        c.organizations = self.organizations;
+        c.addresses = self.addresses;
+        c.notes = self.notes;
+        c.photo = self.photo;
+    }
+}
+
+/// Top-level Card properties the mock stores or checks. Anything else
+/// (nicknames, onlineServices, anniversaries, ...) has no slot in the
+/// model and is refused, never accepted and dropped.
+const CARD_PROPS: &[&str] = &[
+    "@type",
+    "version",
+    "id",
+    "uid",
+    "kind",
+    "addressBookIds",
+    "name",
+    "emails",
+    "phones",
+    "organizations",
+    "titles",
+    "addresses",
+    "notes",
+    "media",
+];
+
+/// Read a whole JSContact Card into the stored fields. `stored` is the
+/// contact being updated (the source of the parts JMAP cannot see: email
+/// display names, organization departments); `id` is its id, which an
+/// `id` / `uid` in the card must equal (a create has none, so any is
+/// refused: the server assigns both).
+fn parse_card(
+    card: &Map<String, Value>,
+    stored: Option<&Contact>,
+    id: Option<&str>,
+) -> Result<CardFields, Value> {
+    for key in card.keys() {
+        if !CARD_PROPS.contains(&key.as_str()) {
+            return Err(invalid_property(
+                key,
+                &format!("the mock contact has no slot for {key:?}"),
+            ));
+        }
+    }
+    expect_str(card, "@type", "Card")?;
+    expect_str(card, "version", "1.0")?;
+    expect_str(card, "kind", "individual")?;
+    for key in ["id", "uid"] {
+        match (card.get(key), id) {
+            (None | Some(Value::Null), _) => {}
+            (Some(Value::String(s)), Some(id)) if s == id => {}
+            _ => {
+                return Err(invalid_property(key, &format!("{key} is server-set")));
+            }
+        }
+    }
+
+    let display_name = parse_name(card.get("name"))?;
+    let mut emails = parse_emails(card.get("emails"))?;
+    let phones = parse_phones(card.get("phones"))?;
+    let mut organizations = parse_organizations(card.get("organizations"), card.get("titles"))?;
+    let addresses = parse_addresses(card.get("addresses"))?;
+    let notes = parse_notes(card.get("notes"))?;
+    let photo = parse_media(card.get("media"))?;
+
+    if let Some(stored) = stored {
+        // Email display name (Graph `emailAddress.name`) is hidden from
+        // JMAP: carried from the stored entry with the same address.
+        carry_hidden(
+            &stored.emails,
+            &mut emails,
+            |e| e.address.clone(),
+            |a, b| a.name == b.name,
+            |s, i| i.name.clone_from(&s.name),
+            "emails",
+        )
+        .map_err(|m| invalid_property("emails", &m))?;
+        // Department has no JSContact slot: carried by organization name.
+        carry_hidden(
+            &stored.organizations,
+            &mut organizations,
+            |o| o.name.clone(),
+            |a, b| a.department == b.department,
+            |s, i| i.department.clone_from(&s.department),
+            "organizations",
+        )
+        .map_err(|m| invalid_property("organizations", &m))?;
+    }
+
+    Ok(CardFields {
+        display_name,
+        emails,
+        phones,
+        organizations,
+        addresses,
+        notes,
+        photo,
+    })
+}
+
+/// A fixed-value property (`@type`, `version`, `kind`): absent or the one
+/// value the mock models.
+fn expect_str(obj: &Map<String, Value>, key: &str, want: &str) -> Result<(), Value> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(s)) if s == want => Ok(()),
+        Some(other) => Err(invalid_property(
+            key,
+            &format!("{key} must be {want:?}, got {other}"),
+        )),
+    }
+}
+
+/// Refuse any key of a map entry outside `allowed`.
+fn check_keys(obj: &Map<String, Value>, allowed: &[&str], prop: &str) -> Result<(), Value> {
+    match obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(k) => Err(invalid_property(
+            prop,
+            &format!("{prop}: the mock has no slot for {k:?}"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Map entries in list order: keys compared as (prefix, numeric suffix),
+/// so `e2` precedes `e10` (bifrost keys from `e0` unpadded) and the
+/// zero-padded keys the mock emits sort the same way.
+fn ordered_entries<'a>(
+    v: Option<&'a Value>,
+    prop: &str,
+) -> Result<Vec<&'a Map<String, Value>>, Value> {
+    let obj = match v {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Object(o)) => o,
+        Some(_) => return Err(invalid_property(prop, &format!("{prop} must be a map"))),
     };
-    obj.values()
-        .filter_map(|e| {
-            let address = e.get("address").and_then(Value::as_str)?.to_string();
-            Some(ContactEmail {
-                address,
+    let mut entries: Vec<(&String, &Value)> = obj.iter().collect();
+    entries.sort_by(|(a, _), (b, _)| natural_key(a).cmp(&natural_key(b)));
+    entries
+        .into_iter()
+        .map(|(_, v)| {
+            v.as_object()
+                .ok_or_else(|| invalid_property(prop, &format!("{prop} entries must be objects")))
+        })
+        .collect()
+}
+
+fn natural_key(k: &str) -> (&str, Option<u64>, &str) {
+    let split = k.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let (prefix, digits) = k.split_at(split);
+    (prefix, digits.parse().ok(), k)
+}
+
+fn opt_str(obj: &Map<String, Value>, key: &str, prop: &str) -> Result<Option<String>, Value> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(invalid_property(
+            prop,
+            &format!("{prop}: {key} must be a string"),
+        )),
+    }
+}
+
+fn req_str(obj: &Map<String, Value>, key: &str, prop: &str) -> Result<String, Value> {
+    opt_str(obj, key, prop)?
+        .ok_or_else(|| invalid_property(prop, &format!("{prop}: missing {key}")))
+}
+
+/// `pref`: absent is not preferred, `1` is the primary. The model keeps
+/// a boolean, not a rank, so any other value would be lost and is
+/// refused.
+fn parse_pref(obj: &Map<String, Value>, prop: &str) -> Result<bool, Value> {
+    match obj.get("pref") {
+        None | Some(Value::Null) => Ok(false),
+        Some(v) if v.as_i64() == Some(1) => Ok(true),
+        Some(v) => Err(invalid_property(
+            prop,
+            &format!("{prop}: pref {v} cannot be stored; only 1 (preferred) is modelled"),
+        )),
+    }
+}
+
+/// The single key of a JSContact boolean set (`contexts` / `features`),
+/// or `None` when absent. More than one key cannot be held by the one
+/// stored label and is refused.
+fn single_key(obj: &Map<String, Value>, key: &str, prop: &str) -> Result<Option<String>, Value> {
+    let set = match obj.get(key) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(m)) => m,
+        Some(_) => {
+            return Err(invalid_property(
+                prop,
+                &format!("{prop}: {key} must be a map"),
+            ));
+        }
+    };
+    if set.values().any(|v| v != &Value::Bool(true)) {
+        return Err(invalid_property(
+            prop,
+            &format!("{prop}: {key} values must be true"),
+        ));
+    }
+    match set.len() {
+        0 => Ok(None),
+        1 => Ok(set.keys().next().cloned()),
+        _ => Err(invalid_property(
+            prop,
+            &format!("{prop}: more than one {key} entry cannot be stored as one label"),
+        )),
+    }
+}
+
+/// The inverse of [`emit_label`]: `contexts` `private` -> `home`, `work`
+/// -> `work`, any other single context verbatim; a phone `features` key
+/// verbatim; a `label` verbatim. Two sources on one entry -> refused.
+fn parse_label(
+    obj: &Map<String, Value>,
+    entry: Entry,
+    prop: &str,
+) -> Result<Option<String>, Value> {
+    let context = single_key(obj, "contexts", prop)?.map(|c| match c.as_str() {
+        "private" => "home".to_string(),
+        _ => c,
+    });
+    let feature = if entry == Entry::Phone {
+        single_key(obj, "features", prop)?
+    } else {
+        None
+    };
+    let label = opt_str(obj, "label", prop)?;
+    let mut found = [context, feature, label].into_iter().flatten();
+    let first = found.next();
+    if found.next().is_some() {
+        return Err(invalid_property(
+            prop,
+            &format!("{prop}: an entry carries more than one label source; the mock stores one"),
+        ));
+    }
+    Ok(first)
+}
+
+fn parse_name(v: Option<&Value>) -> Result<Option<String>, Value> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(o)) => {
+            check_keys(o, &["@type", "full"], "name")?;
+            opt_str(o, "full", "name")
+        }
+        Some(_) => Err(invalid_property("name", "name must be an object")),
+    }
+}
+
+fn parse_emails(v: Option<&Value>) -> Result<Vec<ContactEmail>, Value> {
+    const P: &str = "emails";
+    ordered_entries(v, P)?
+        .into_iter()
+        .map(|o| {
+            check_keys(o, &["@type", "address", "contexts", "label", "pref"], P)?;
+            Ok(ContactEmail {
+                address: req_str(o, "address", P)?,
                 name: None,
+                label: parse_label(o, Entry::Email, P)?,
+                primary: parse_pref(o, P)?,
             })
         })
         .collect()
 }
 
-/// JSContact `phones` map -> fixture `ContactPhone`s. The kind comes
-/// from `features` (first true key) then `contexts`, matching bifrost's
-/// `phone_kind`.
-fn parse_phones(v: Option<&Value>) -> Vec<ContactPhone> {
-    let Some(obj) = v.and_then(Value::as_object) else {
-        return vec![];
-    };
-    obj.values()
-        .filter_map(|p| {
-            let number = p.get("number").and_then(Value::as_str)?.to_string();
-            let kind =
-                first_true_key(p.get("features")).or_else(|| first_true_key(p.get("contexts")));
-            Some(ContactPhone { number, kind })
+fn parse_phones(v: Option<&Value>) -> Result<Vec<ContactPhone>, Value> {
+    const P: &str = "phones";
+    ordered_entries(v, P)?
+        .into_iter()
+        .map(|o| {
+            check_keys(
+                o,
+                &["@type", "number", "contexts", "features", "label", "pref"],
+                P,
+            )?;
+            Ok(ContactPhone {
+                number: req_str(o, "number", P)?,
+                kind: parse_label(o, Entry::Phone, P)?,
+                primary: parse_pref(o, P)?,
+            })
         })
         .collect()
 }
 
-/// JSContact `organizations` map -> the fixture's single company /
-/// title pair, taken from the first `Organization` entry.
-fn parse_organization(v: Option<&Value>) -> (Option<String>, Option<String>) {
-    let Some(obj) = v.and_then(Value::as_object) else {
-        return (None, None);
+/// `organizations` + `titles`. Each title points at an organization by
+/// `organizationId` (at most one title per organization; a dangling id is
+/// refused); a title with no `organizationId` is a title-only
+/// organization appended after the named ones. An empty organization
+/// name reads back as none.
+fn parse_organizations(
+    orgs: Option<&Value>,
+    titles: Option<&Value>,
+) -> Result<Vec<ContactOrganization>, Value> {
+    let org_ids: Vec<String> = match orgs {
+        Some(Value::Object(m)) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort_by(|a, b| natural_key(a).cmp(&natural_key(b)));
+            keys.into_iter().cloned().collect()
+        }
+        _ => Vec::new(),
     };
-    match obj.values().next().and_then(Value::as_object) {
-        Some(org) => (
-            org.get("name").and_then(Value::as_str).map(str::to_string),
-            org.get("title").and_then(Value::as_str).map(str::to_string),
-        ),
-        None => (None, None),
+    let mut out = Vec::new();
+    for o in ordered_entries(orgs, "organizations")? {
+        check_keys(o, &["@type", "name"], "organizations")?;
+        out.push(ContactOrganization {
+            name: opt_str(o, "name", "organizations")?.filter(|n| !n.is_empty()),
+            title: None,
+            department: None,
+        });
+    }
+    for t in ordered_entries(titles, "titles")? {
+        check_keys(t, &["@type", "kind", "name", "organizationId"], "titles")?;
+        expect_str(t, "kind", "title").map_err(|_| {
+            invalid_property(
+                "titles",
+                "titles: only kind \"title\" is modelled (no roles)",
+            )
+        })?;
+        let name = req_str(t, "name", "titles")?;
+        match opt_str(t, "organizationId", "titles")? {
+            Some(oid) => {
+                let idx = org_ids.iter().position(|k| *k == oid).ok_or_else(|| {
+                    invalid_property(
+                        "titles",
+                        &format!("titles: organizationId {oid:?} names no organization"),
+                    )
+                })?;
+                if out[idx].title.is_some() {
+                    return Err(invalid_property(
+                        "titles",
+                        &format!("titles: organization {oid:?} has more than one title"),
+                    ));
+                }
+                out[idx].title = Some(name);
+            }
+            None => out.push(ContactOrganization {
+                name: None,
+                title: Some(name),
+                department: None,
+            }),
+        }
+    }
+    Ok(out)
+}
+
+/// `addresses`: `name` components are street lines (newline-joined in
+/// the model), `locality` / `region` / `postcode` / `country` the
+/// scalars, `full` the formatted text. Any other component kind
+/// (post-office box, apartment, district, ...) has no slot and is
+/// refused, as is a scalar given twice.
+fn parse_addresses(v: Option<&Value>) -> Result<Vec<ContactAddress>, Value> {
+    const P: &str = "addresses";
+    let mut out = Vec::new();
+    for o in ordered_entries(v, P)? {
+        check_keys(
+            o,
+            &[
+                "@type",
+                "components",
+                "isOrdered",
+                "full",
+                "contexts",
+                "label",
+                "pref",
+            ],
+            P,
+        )?;
+        let mut a = ContactAddress {
+            label: parse_label(o, Entry::Address, P)?,
+            formatted: opt_str(o, "full", P)?,
+            primary: parse_pref(o, P)?,
+            ..Default::default()
+        };
+        let mut street: Vec<String> = Vec::new();
+        let components = match o.get("components") {
+            None | Some(Value::Null) => &[][..],
+            Some(Value::Array(c)) => c.as_slice(),
+            Some(_) => {
+                return Err(invalid_property(
+                    P,
+                    "addresses: components must be an array",
+                ));
+            }
+        };
+        for c in components {
+            let c = c
+                .as_object()
+                .ok_or_else(|| invalid_property(P, "addresses: components must be objects"))?;
+            check_keys(c, &["@type", "kind", "value"], P)?;
+            let kind = req_str(c, "kind", P)?;
+            let value = req_str(c, "value", P)?;
+            let slot = match kind.as_str() {
+                "name" => {
+                    street.push(value);
+                    continue;
+                }
+                "locality" => &mut a.locality,
+                "region" => &mut a.region,
+                "postcode" => &mut a.postal_code,
+                "country" => &mut a.country,
+                other => {
+                    return Err(invalid_property(
+                        P,
+                        &format!("addresses: component kind {other:?} has no slot"),
+                    ));
+                }
+            };
+            if slot.is_some() {
+                return Err(invalid_property(
+                    P,
+                    &format!("addresses: component {kind:?} given more than once"),
+                ));
+            }
+            *slot = Some(value);
+        }
+        if !street.is_empty() {
+            a.street = Some(street.join("\n"));
+        }
+        out.push(a);
+    }
+    Ok(out)
+}
+
+/// `notes`: one Note. More than one would need a list the model lacks.
+fn parse_notes(v: Option<&Value>) -> Result<Option<String>, Value> {
+    let entries = ordered_entries(v, "notes")?;
+    if entries.len() > 1 {
+        return Err(invalid_property("notes", "notes: the mock stores one note"));
+    }
+    match entries.first() {
+        None => Ok(None),
+        Some(n) => {
+            check_keys(n, &["@type", "note"], "notes")?;
+            Ok(Some(req_str(n, "note", "notes")?))
+        }
     }
 }
 
-/// JSContact `notes` map -> the first entry's `note` string.
-fn parse_notes(v: Option<&Value>) -> Option<String> {
-    v.and_then(Value::as_object)?
-        .values()
-        .find_map(|n| n.get("note").and_then(Value::as_str).map(str::to_string))
-}
-
-/// First key mapped to `true` in a JSContact boolean map
-/// (`contexts` / `features`).
-fn first_true_key(v: Option<&Value>) -> Option<String> {
-    v?.as_object()?
-        .iter()
-        .find(|(_, val)| val.as_bool() == Some(true))
-        .map(|(k, _)| k.clone())
+/// `media`: at most one entry, of kind `photo`, read through
+/// `ContactPhoto::from_uri` (a base64 `data:` URI must decode). Other
+/// kinds (logo, sound) have no slot and are refused.
+fn parse_media(v: Option<&Value>) -> Result<Option<ContactPhoto>, Value> {
+    const P: &str = "media";
+    let entries = ordered_entries(v, P)?;
+    if entries.len() > 1 {
+        return Err(invalid_property(P, "media: the mock stores one photo"));
+    }
+    let Some(m) = entries.first() else {
+        return Ok(None);
+    };
+    check_keys(m, &["@type", "kind", "uri"], P)?;
+    let kind = req_str(m, "kind", P)?;
+    if kind != "photo" {
+        return Err(invalid_property(
+            P,
+            &format!("media: kind {kind:?} has no slot; only photo is stored"),
+        ));
+    }
+    let uri = req_str(m, "uri", P)?;
+    ContactPhoto::from_uri(&uri)
+        .map(Some)
+        .map_err(|e| invalid_property(P, &format!("media: {e}")))
 }
 
 // ── Shared helpers ──────────────────────────────────────────────────
