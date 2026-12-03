@@ -1,11 +1,13 @@
 //! Gmail REST API mock.
 //!
 //! axum router serving `/gmail/v1/users/me/...` over plain HTTP.
-//! Mail sync only in v0; everything else falls through to the Gmail
-//! error envelope on 404. The module is laid out as a directory so
-//! contacts (People API) and Drive can drop in as sibling files - see
-//! `reference/ratatoskr-gmail-surface.md`.
+//! Mail sync (`mail.rs`) plus Google Drive attachment hosting
+//! (`drive.rs`, co-mounted here because bifrost's Drive base is
+//! configurable and a listener of its own would need a sentinel name the
+//! harness rejects); everything else falls through to the Gmail error
+//! envelope on 404. See `reference/ratatoskr-gmail-surface.md`.
 
+pub mod drive;
 pub mod mail;
 
 use std::sync::Arc;
@@ -75,13 +77,21 @@ pub fn router(state: AppState) -> Router {
     let shared = state.shared.clone();
     let inner = Router::new()
         .merge(mail::router())
+        .merge(drive::router())
         .fallback(any(not_implemented))
-        .with_state(state);
+        .with_state(state.clone());
+    // Drive session URIs are pre-authenticated: no bearer, still tapped.
+    let uploads = crate::listener::with_request_tap(
+        drive::upload_router().with_state(state),
+        &shared,
+        "gmail",
+    );
     crate::listener::with_bearer(
         crate::listener::with_request_tap(inner, &shared, "gmail"),
         &shared,
         deny,
     )
+    .merge(uploads)
 }
 
 fn deny(failure: BearerFailure) -> Response {

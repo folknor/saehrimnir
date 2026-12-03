@@ -12,6 +12,8 @@
 
 pub mod calendar;
 pub mod contacts;
+pub mod drive;
+pub mod exchange_ids;
 pub mod group_sync;
 pub mod label_sync;
 pub mod mail;
@@ -111,13 +113,24 @@ pub fn router(state: AppState) -> Router {
         .merge(label_sync::router())
         .merge(group_sync::router())
         .merge(settings::router())
+        .merge(drive::router())
+        .merge(exchange_ids::router())
         .fallback(any(not_implemented))
-        .with_state(state);
+        .with_state(state.clone());
+    // OneDrive upload sessions: the `uploadUrl` is a pre-authenticated
+    // credential the client PUTs to without a token, so these routes sit
+    // outside the bearer layer (still tapped, so they are logged).
+    let uploads = crate::listener::with_request_tap(
+        drive::upload_router().with_state(state),
+        &shared,
+        "graph",
+    );
     crate::listener::with_bearer(
         crate::listener::with_request_tap(inner, &shared, "graph"),
         &shared,
         deny,
     )
+    .merge(uploads)
 }
 
 /// The Graph error envelope for a bearer refusal; the class status

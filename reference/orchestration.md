@@ -297,6 +297,14 @@ feature gate guards these. All routes are scoped under `/test/`.
   personal + shared + public resources is readable in one call.
   Body bytes and attachment data are deliberately excluded; tests
   that need the wire body fetch from the protocol's GET surface.
+- `GET /test/cloud/files` -> every completed cloud upload (OneDrive on
+  the Graph listener, Google Drive on the Gmail listener) as
+  `{ "id", "provider": "onedrive" | "gdrive", "account_id", "name",
+  "mime_type", "size", "sha256", "shares" }`, ordered by id. `sha256`
+  is the lowercase hex digest of the stored bytes; `shares` the sharing
+  grants recorded on the file (OneDrive `type:scope`, Drive permission
+  JSON). The mock serves no download of the hosted bytes, so this is
+  how a harness checks them.
 - `GET /test/push/jmap` / `GET /test/push/graph` -> what the push
   hub emitted: JMAP `StateChange` frames, and Graph change
   notifications as `{ "notification_url", "namespace", "body" }`.
@@ -426,8 +434,13 @@ feature gate guards these. All routes are scoped under `/test/`.
   Reset additionally rewinds the fixture image itself to the
   post-load baseline (cloned once at startup into
   `SharedHandles::baseline`), zeros the `change_cursor`, drops
-  every entry from the latency knob, and disarms the
-  `/test/jmap/fail-open` session-open failure knob. A harness can re-run
+  every entry from the latency knob, disarms the
+  `/test/jmap/fail-open` session-open failure knob, and drops every
+  cloud upload session and uploaded file (OneDrive, Google Drive).
+  Unlike the token counter, the upload id counters do NOT rewind: an
+  upload URL or file id from before the reset answers 404 rather than
+  reaching one minted after it, so upload ids are not byte-identical
+  across an in-process reset. A harness can re-run
   the same `change(...)` script in one process by hitting reset
   between runs; the fixture is back to its pristine post-load
   shape and step-1 applies again.

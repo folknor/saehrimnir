@@ -5,9 +5,8 @@ What the v0 Gmail mock has to satisfy. Distilled from
 there; this file is a cheat sheet so we don't have to fan out every
 turn.
 
-Mail-sync only for v0. Contacts (People API), Drive uploads, and the
-Calendar runtime are listed at the end so the next reader knows what
-sibling files the module needs to accommodate.
+Mail sync, plus Drive attachment hosting co-mounted on the same
+listener (see the Drive section).
 
 ## Connection / transport
 
@@ -651,15 +650,51 @@ and returns the whole filtered walk in one response with no
 - Contact full-sync runs on the 20th delta cycle
   (`sync/delta.rs`).
 
-## Out of scope for v0 - resource categories to scaffold for later
+## Drive attachment hosting (`src/gmail/drive.rs`)
 
-| Module                              | What it syncs                                    |
-|-------------------------------------|--------------------------------------------------|
-| `contacts/google_contacts.rs`       | People API connections                           |
-| `contacts/other_contacts.rs`        | People API otherContacts                         |
-| `gdrive.rs`                         | Resumable file uploads + sharing                 |
-| (separate Calendar runtime)         | calendar.googleapis.com Calendars/events         |
+bifrost hosts an over-limit Gmail attachment in Drive and sends a link
+(`crates/google/src/account/cloud.rs`, `drive/api.rs`). Real Drive is a
+separate host; bifrost joins every Drive URL to a configurable
+`drive_base` (`GoogleAccount::with_drive_api_base`, default
+`https://www.googleapis.com`), so the mock serves Drive on the Gmail
+listener - the paths do not collide with `/gmail/v1` - rather than on a
+listener of its own, whose sentinel name the harness would reject. A
+harness run reaches it only once the consumer points `drive_base` at the
+Gmail endpoint.
 
-The v0 module structure (`src/gmail/`) keeps mail handlers in
-`mail.rs` and reserves room for sibling files - `contacts.rs`,
-`drive.rs`, etc. - without router restructuring.
+- `POST /upload/drive/v3/files?uploadType=resumable` (bearer; any other
+  `uploadType` is 400), headers `X-Upload-Content-Type` /
+  `X-Upload-Content-Length`, JSON `{ name, mimeType }`. 200 with the
+  session URI in `Location`:
+  `{listener base}/upload/drive/v3/files/session/upload-N`. bifrost
+  admits a session URI only on the `drive_base` origin and under its
+  `upload/drive/v3/files` subtree; the mock uses a subpath rather than
+  Google's `?upload_id=` query so the anonymous session verbs have a
+  path of their own outside the bearer layer. The base is the listener's
+  bound address (`cloud::MountBase`), never the request `Host`.
+- `PUT {session}` with `Content-Range: bytes a-b/total` (no bearer: the
+  URI is the credential): `308` with `Range: bytes=0-N` and no
+  `Location` until the last byte, then 200
+  `{ kind, id: "gdrive-file-N", name, mimeType }`. The total must equal
+  the declared `X-Upload-Content-Length`. The byte rule is the one
+  OneDrive shares (`src/cloud.rs`; see
+  `reference/ratatoskr-graph-surface.md` "OneDrive"): gaps and
+  differing overlaps refused (400 here), a window acknowledged at most
+  to its own end, a replayed final window returns the same file.
+- `DELETE {session}` cancels a live session with Google's `499`; an
+  unknown or committed session is 404.
+- `POST /drive/v3/files/{id}/permissions` (bearer)
+  `{ role: reader | commenter | writer, type: anyone | domain (+domain)
+  | user / group (+emailAddress) }` -> 200 `{ kind, id }` (bifrost
+  needs a JSON body before it reads the link). Recorded on the file.
+- `GET /drive/v3/files/{id}` (bearer, `fields` ignored) -> the file with
+  `webViewLink` on the listener base. A file of another account is 404.
+
+Uploads are process-volatile, on `GET /test/cloud/files`, and cleared
+by `POST /test/fixture/reset` (counters never rewind).
+
+## Module layout
+
+`src/gmail/` holds `mail.rs` (the Gmail API) and `drive.rs`. Google
+People and Google Calendar are separate listeners (`src/people/`,
+`src/gcal/`), as their real APIs are separate hosts.

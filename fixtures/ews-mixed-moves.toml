@@ -1,0 +1,140 @@
+name = "ews-mixed-moves"
+
+# EWS MoveItem across the public tree and a mailbox, the legs bifrost
+# drives after Graph translateExchangeIds, plus staged Autodiscover
+# redirects and the OneDrive / Google Drive upload surfaces.
+#
+#   primary   user@example.com   mailboxes inbox, archive
+#   secondary shared@example.com mailbox shared-inbox
+#
+# `inbox` is both a mailbox id and an email id on purpose: the EWS handle
+# is untyped and EWS types it by position.
+
+[[account]]
+id = "account-primary"
+name = "user@example.com"
+is_personal = true
+primary = true
+
+[[account]]
+id = "account-shared"
+name = "shared@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "inbox"
+name = "Inbox"
+role = "inbox"
+account_id = "account-primary"
+
+[[mailbox]]
+id = "archive"
+name = "Archive"
+role = "archive"
+account_id = "account-primary"
+
+[[mailbox]]
+id = "shared-inbox"
+name = "Inbox"
+role = "inbox"
+account_id = "account-shared"
+
+# A message carrying everything a public item cannot hold (Cc,
+# Message-ID, a draft flag, a reaction) and sitting in two mailboxes.
+[[email]]
+id = "m-rich"
+mailbox_ids = ["inbox", "archive"]
+keywords = ["$seen", "$draft", "Project"]
+from = "alice@example.com"
+to = ["user@example.com"]
+cc = ["carol@example.com"]
+subject = "Rich message"
+received_at = "2026-03-01T08:00:00Z"
+message_id = ["<m-rich@example.com>"]
+body_text = "Plain body."
+body_html = "<p>HTML body.</p>"
+reaction_type = "like"
+reaction_count = 2
+
+[[email.attachment]]
+blob_id = "att-pub"
+name = "sample.txt"
+content_type = "text/plain"
+disposition = "attachment"
+data_path = "blobs/sample.txt"
+
+[[email]]
+id = "inbox"
+mailbox_ids = ["shared-inbox"]
+from = "bob@example.com"
+to = ["shared@example.com"]
+subject = "Shared message"
+received_at = "2026-03-01T09:00:00Z"
+body_text = "Shared body."
+
+[[public_folder]]
+id = "pf-mail"
+display_name = "Shared Mail"
+folder_class = "IPF.Note"
+effective_rights = { read = true, create_contents = true, modify = true, delete = true }
+
+[[public_folder]]
+id = "pf-ro"
+display_name = "Notices"
+
+# Its attachment id collides with m-rich's on purpose: a move must
+# re-mint, or GetAttachment would resolve the wrong bytes.
+[[public_item]]
+id = "pi-1"
+folder_id = "pf-mail"
+subject = "Public notice"
+from = "ops@example.com"
+to = ["all@example.com"]
+body_text = "Public body."
+received_at = "2026-03-01T10:00:00Z"
+is_read = true
+categories = ["Blue"]
+
+[[public_item.attachment]]
+blob_id = "att-pub"
+name = "public.txt"
+content_type = "text/plain"
+data_path = "blobs/sample.txt"
+
+[[public_item]]
+id = "pi-sys"
+folder_id = "pf-mail"
+subject = "System category"
+from = "ops@example.com"
+received_at = "2026-03-01T11:00:00Z"
+categories = ["$deleted"]
+
+[[public_item]]
+id = "pi-ro"
+folder_id = "pf-ro"
+subject = "Read only"
+from = "ops@example.com"
+received_at = "2026-03-01T12:00:00Z"
+
+# Autodiscover: the bifrost chain - an address redirect at the canonical
+# endpoint, then a URL redirect for the new address, then settings at
+# the redirect target - plus a two-row loop.
+[[autodiscover_redirect]]
+mailbox = "replica@example.com"
+redirect_address = "replica@tenant.example.com"
+
+[[autodiscover_redirect]]
+mailbox = "replica@tenant.example.com"
+redirect_url = "/autodiscover/tenant/autodiscover.svc"
+
+[[autodiscover_redirect]]
+mailbox = "loop-a@example.com"
+redirect_address = "loop-b@example.com"
+
+[[autodiscover_redirect]]
+mailbox = "loop-b@example.com"
+redirect_address = "loop-a@example.com"
+
+[[autodiscover_redirect]]
+mailbox = "pox@example.com"
+redirect_url = "/autodiscover/tenant/autodiscover.xml"

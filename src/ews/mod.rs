@@ -45,8 +45,8 @@
 //! writable (read state, flag, categories, delete, move) with the
 //! folder's `EffectiveRights` enforced; see the public-item writes
 //! section. NewMail streaming
-//! events carry Watermark + TimeStamp + ParentFolderId (no fabricated
-//! ItemId) - enough to prove the push fired.
+//! events carry Watermark + TimeStamp only (no fabricated ItemId or
+//! ParentFolderId) - enough to prove the push fired.
 
 pub mod xml;
 
@@ -125,10 +125,8 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     let shared = state.shared.clone();
     let inner = Router::new()
-        .route("/autodiscover/autodiscover.svc", post(autodiscover))
-        .route("/Autodiscover/Autodiscover.svc", post(autodiscover))
-        .route("/autodiscover/autodiscover.xml", post(autodiscover_pox))
-        .route("/Autodiscover/Autodiscover.xml", post(autodiscover_pox))
+        .route("/autodiscover/{*path}", post(autodiscover_entry))
+        .route("/Autodiscover/{*path}", post(autodiscover_entry))
         .route("/EWS/Exchange.asmx", post(ews_endpoint))
         .with_state(state);
     crate::listener::with_bearer(inner, &shared, crate::listener::empty_deny)
@@ -313,9 +311,134 @@ fn replica_list_bytes() -> Vec<u8> {
 
 // ── Autodiscover ────────────────────────────────────────────────────
 
-async fn autodiscover(State(state): State<AppState>, body: String) -> Response {
-    log(&state, "POST /autodiscover/autodiscover.svc");
-    if !xml::has_element(&body, "GetUserSettingsRequestMessage") {
+/// The four canonical Autodiscover paths (lower-case and the capitalised
+/// spelling Outlook-family clients use).
+const CANONICAL_AUTODISCOVER: [&str; 4] = [
+    "/autodiscover/autodiscover.svc",
+    "/Autodiscover/Autodiscover.svc",
+    "/autodiscover/autodiscover.xml",
+    "/Autodiscover/Autodiscover.xml",
+];
+
+/// Every Autodiscover request, on any path under `/autodiscover/` or
+/// `/Autodiscover/`.
+///
+/// Served paths are the canonical four plus every relative path a
+/// fixture `[[autodiscover_redirect]]` row names as its `endpoint` or
+/// `redirect_url` (a redirect target must answer, or the chain never
+/// reaches its settings); anything else is a bare 404. The dialect comes
+/// from the body - a `GetUserSettingsRequestMessage` is SOAP, an
+/// `Autodiscover` root is POX - because a redirect URL need not end in
+/// `.svc` / `.xml`; only a body that selects neither falls back to the
+/// path (`.xml` gives the POX error document, anything else a SOAP
+/// fault). A row matching the asked mailbox at this path answers a
+/// redirect (an exact `endpoint` row beats a row with none, which only
+/// matches the canonical paths); otherwise the path answers settings
+/// built from this mount's base URL.
+async fn autodiscover_entry(
+    State(state): State<AppState>,
+    uri: axum::http::Uri,
+    body: String,
+) -> Response {
+    let path = uri.path();
+    let canonical = CANONICAL_AUTODISCOVER.contains(&path);
+    let soap_body = xml::has_element(&body, "GetUserSettingsRequestMessage");
+    let pox_body = !soap_body && xml::has_element(&body, "Autodiscover");
+    let pox = pox_body || (!soap_body && path.to_ascii_lowercase().ends_with(".xml"));
+    let detail = match (canonical, pox) {
+        (true, false) => "POST /autodiscover/autodiscover.svc".to_string(),
+        (true, true) => "POST /autodiscover/autodiscover.xml".to_string(),
+        (false, _) => format!("POST {path}"),
+    };
+    log(&state, &detail);
+    let redirect = {
+        let fixture = state.fixture();
+        let rows = &fixture.discovery.autodiscover_redirects;
+        let served = canonical
+            || rows.iter().any(|r| {
+                r.endpoint.as_deref() == Some(path)
+                    || matches!(&r.target, crate::fixture::AutodiscoverTarget::Url(u) if u == path)
+            });
+        if !served {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let asked = if pox {
+            xml::element_text(&body, "EMailAddress")
+        } else {
+            xml::element_text(&body, "Mailbox")
+        }
+        .unwrap_or_default();
+        let asked = asked.trim();
+        let matches =
+            |r: &&crate::fixture::AutodiscoverRedirect| r.mailbox.eq_ignore_ascii_case(asked);
+        rows.iter()
+            .filter(matches)
+            .find(|r| r.endpoint.as_deref() == Some(path))
+            .or_else(|| {
+                rows.iter()
+                    .filter(matches)
+                    .find(|r| r.endpoint.is_none() && canonical)
+            })
+            .map(|r| r.target.clone())
+    };
+    if let Some(target) = redirect.filter(|_| soap_body || pox_body) {
+        return autodiscover_redirect(&state, &target, pox);
+    }
+    if pox {
+        autodiscover_pox(&state, &body)
+    } else {
+        autodiscover(&state, &body)
+    }
+}
+
+/// A redirect answer. SOAP carries it at the user level under a
+/// response-level `NoError` (how Exchange sends it, and the level bifrost
+/// reads first); POX as the `Account` `Action`.
+fn autodiscover_redirect(
+    state: &AppState,
+    target: &crate::fixture::AutodiscoverTarget,
+    pox: bool,
+) -> Response {
+    use crate::fixture::AutodiscoverTarget;
+    let (code, action, element, value) = match target {
+        AutodiscoverTarget::Address(a) => {
+            ("RedirectAddress", "redirectAddr", "RedirectAddr", a.clone())
+        }
+        AutodiscoverTarget::Url(u) if u.starts_with('/') => (
+            "RedirectUrl",
+            "redirectUrl",
+            "RedirectUrl",
+            format!("{}{u}", state.base_url),
+        ),
+        AutodiscoverTarget::Url(u) => ("RedirectUrl", "redirectUrl", "RedirectUrl", u.clone()),
+    };
+    let value = xml::escape(&value);
+    if pox {
+        return xml_doc(
+            StatusCode::OK,
+            &format!(
+                "<Autodiscover xmlns=\"{POX_NS}\"><Response xmlns=\"{POX_OUTLOOK_NS}\">\
+<Account><AccountType>email</AccountType><Action>{action}</Action>\
+<{element}>{value}</{element}></Account></Response></Autodiscover>"
+            ),
+        );
+    }
+    soap(&format!(
+        "<GetUserSettingsResponseMessage \
+xmlns=\"http://schemas.microsoft.com/exchange/2010/Autodiscover\">\
+<Response xmlns:a=\"http://schemas.microsoft.com/exchange/2010/Autodiscover\">\
+<a:ErrorCode>NoError</a:ErrorCode><a:ErrorMessage/>\
+<a:UserResponses><a:UserResponse>\
+<a:ErrorCode>{code}</a:ErrorCode><a:ErrorMessage>Redirect</a:ErrorMessage>\
+<a:RedirectTarget>{value}</a:RedirectTarget>\
+<a:UserSettingErrors/><a:UserSettings/>\
+</a:UserResponse></a:UserResponses></Response>\
+</GetUserSettingsResponseMessage>"
+    ))
+}
+
+fn autodiscover(state: &AppState, body: &str) -> Response {
+    if !xml::has_element(body, "GetUserSettingsRequestMessage") {
         return fault("unsupported Autodiscover request");
     }
     let ews_url = format!("{}/EWS/Exchange.asmx", state.base_url);
@@ -330,13 +453,13 @@ async fn autodiscover(State(state): State<AppState>, body: String) -> Response {
     //   mailbox; for anything else it is the asked address itself.
     // Settings the mock does not model (CasVersion, InternalRpcClient
     // Server, ...) are omitted rather than reported as errors.
-    let mailbox = xml::element_text(&body, "Mailbox").unwrap_or_default();
+    let mailbox = xml::element_text(body, "Mailbox").unwrap_or_default();
     let domain = mailbox
         .rsplit_once('@')
         .map(|(_, d)| d.to_string())
         .unwrap_or_default();
     let pf_mailbox = format!("{PUBLIC_FOLDER_MAILBOX_LOCAL}@{domain}");
-    let requested = xml::all_element_text(&body, "Setting");
+    let requested = xml::all_element_text(body, "Setting");
     let mut settings = vec![("ExternalEwsUrl".to_string(), ews_url)];
     for name in &requested {
         let value = match name.as_str() {
@@ -429,9 +552,8 @@ fn server_host(base_url: &str) -> &str {
 /// a consumer can key off either the container or the individual
 /// entries; a parser that walks by local name finds the entries
 /// unchanged.
-async fn autodiscover_pox(State(state): State<AppState>, body: String) -> Response {
-    log(&state, "POST /autodiscover/autodiscover.xml");
-    if !xml::has_element(&body, "Autodiscover") {
+fn autodiscover_pox(state: &AppState, body: &str) -> Response {
+    if !xml::has_element(body, "Autodiscover") {
         // POX signals a bad request in-band, not with a SOAP fault.
         let err = format!(
             "<Autodiscover xmlns=\"{POX_NS}\"><Response>\
@@ -442,7 +564,7 @@ async fn autodiscover_pox(State(state): State<AppState>, body: String) -> Respon
         return xml_doc(StatusCode::BAD_REQUEST, &err);
     }
 
-    let requested = xml::element_text(&body, "EMailAddress").unwrap_or_default();
+    let requested = xml::element_text(body, "EMailAddress").unwrap_or_default();
     let ews_url = format!("{}/EWS/Exchange.asmx", state.base_url);
     let server = server_host(&state.base_url).to_string();
     let fixture = state.fixture();
@@ -1301,6 +1423,7 @@ fn retire(item: &mut crate::fixture::PublicItem) {
     item.body_html = None;
     item.attachments.clear();
     item.categories.clear();
+    item.message = None;
 }
 
 /// `MoveItem` - move public items to another public folder.
@@ -1313,12 +1436,15 @@ fn retire(item: &mut crate::fixture::PublicItem) {
 /// that keeps the id. Every check - source, destination, class, both
 /// grants, id allocation - completes before anything changes.
 ///
-/// The destination must be a public folder: a `FolderId` naming a
-/// mailbox folder, or a `DistinguishedFolderId`, is
-/// `ErrorFolderNotFound`. bifrost's public-to-mailbox leg (and the
-/// reverse) also needs Graph `translateExchangeIds` and a hand-off
-/// between the public and mailbox stores, which this listener does not
-/// model.
+/// A move may also cross between the public tree and a mailbox, the legs
+/// bifrost drives after converting the mailbox side through Graph
+/// `translateExchangeIds`: an `ItemId` or `FolderId` that is a mailbox
+/// handle (`crate::graph::exchange_ids`) names a mailbox message or
+/// folder. A public item moved into a mailbox becomes a mailbox message
+/// ([`public_to_mailbox`]); a mailbox message moved into a public folder
+/// becomes a public item ([`mailbox_to_public`]). A mailbox-to-mailbox
+/// move is Graph's job and is refused here. A `FolderId` naming nothing,
+/// or a `DistinguishedFolderId`, is `ErrorFolderNotFound`.
 fn move_item(state: &AppState, body: &str) -> Response {
     let return_new =
         xml::element_text(body, "ReturnNewItemIds").is_some_and(|v| v == "true" || v == "1");
@@ -1327,16 +1453,50 @@ fn move_item(state: &AppState, body: &str) -> Response {
         .and_then(|b| xml::element_attr(b, "FolderId", "Id"))
         .map(|id| xml::unescape(&id));
     let mut fixture = state.shared.fixture.write().expect("fixture lock poisoned");
+    // Destination: a public folder, else a mailbox named by its handle.
+    let dest_mailbox = dest_id
+        .as_deref()
+        .filter(|d| fixture.public_folder(d).is_none())
+        .and_then(crate::graph::exchange_ids::decode)
+        .filter(|m| fixture.mailboxes.iter().any(|mb| mb.id == *m));
     let mut messages = String::new();
     for id in item_ids(body) {
         let error = |code: &str, text: &str| write_error("MoveItem", code, text, true);
+        // Source: a public item, else a mailbox message named by its handle.
+        let source_email = if fixture.public_item(&id).is_some() {
+            None
+        } else {
+            crate::graph::exchange_ids::decode(&id)
+                .filter(|e| fixture.emails.iter().any(|em| em.id == *e))
+        };
+        if let Some(mailbox_id) = &dest_mailbox {
+            messages.push_str(&match (&source_email, fixture.public_item(&id)) {
+                (Some(_), _) => error(
+                    "ErrorInvalidOperation",
+                    "a mailbox-to-mailbox move goes through Graph, not EWS",
+                ),
+                (None, Some(_)) => public_to_mailbox(&mut fixture, &id, mailbox_id, return_new),
+                (None, None) => error("ErrorItemNotFound", "item not found"),
+            });
+            continue;
+        }
         let Some(dest) = dest_id.as_deref().and_then(|d| fixture.public_folder(d)) else {
             messages.push_str(&error(
                 "ErrorFolderNotFound",
-                "destination is not a public folder",
+                "destination is neither a public folder nor a mailbox folder",
             ));
             continue;
         };
+        if let Some(email_id) = source_email {
+            let dest_id = dest.id.clone();
+            messages.push_str(&mailbox_to_public(
+                &mut fixture,
+                &email_id,
+                &dest_id,
+                return_new,
+            ));
+            continue;
+        }
         let Some(item) = fixture.public_item(&id) else {
             messages.push_str(&error("ErrorItemNotFound", "item not found"));
             continue;
@@ -1408,6 +1568,264 @@ fn move_item(state: &AppState, body: &str) -> Response {
     write_response("MoveItem", &messages)
 }
 
+/// A successful `MoveItemResponseMessage` naming the moved item's new id
+/// (empty `Items` when the request did not ask for new ids).
+fn moved_message(return_new: bool, id: &str, change_key: &str) -> String {
+    let items = if return_new {
+        format!(
+            "<m:Items><t:Message><t:ItemId Id=\"{}\" ChangeKey=\"{}\"/></t:Message></m:Items>",
+            xml::escape(id),
+            xml::escape(change_key)
+        )
+    } else {
+        "<m:Items/>".to_string()
+    };
+    format!(
+        "<m:MoveItemResponseMessage ResponseClass=\"Success\">\
+<m:ResponseCode>NoError</m:ResponseCode>{items}</m:MoveItemResponseMessage>"
+    )
+}
+
+/// `prefix.blob`, made unique against `taken` by appending `~` as often
+/// as needed. Moved attachments get fresh ids because the two stores key
+/// attachments differently: EWS `GetAttachment` resolves a public
+/// attachment id across the whole public tree, and a mailbox blob id is
+/// resolved across the mailbox store.
+fn fresh_blob_id(prefix: &str, blob: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut id = format!("{prefix}.{blob}");
+    while taken(&id) {
+        id.push('~');
+    }
+    id
+}
+
+/// Mailbox message `email_id` into public folder `dest_id`: a public
+/// item (`pubitem-N`) carrying the whole message, and the mailbox copy
+/// destroyed as a mailbox-side transition (UIDs retired in every mailbox
+/// it sat in, `email_destroyed` routed to its account). The public side
+/// records no change-log entry, as every public write. Every check
+/// completes before anything changes.
+fn mailbox_to_public(
+    fix: &mut crate::fixture::Fixture,
+    email_id: &str,
+    dest_id: &str,
+    return_new: bool,
+) -> String {
+    let error = |code: &str, text: &str| write_error("MoveItem", code, text, true);
+    let Some(dest) = fix.public_folder(dest_id) else {
+        return error("ErrorFolderNotFound", "destination folder not found");
+    };
+    let (class, element) = item_class_for(&dest.folder_class);
+    if element != "Message" || !(class == "IPM.Note" || class.starts_with("IPM.Note.")) {
+        return error(
+            "ErrorMoveCopyFailed",
+            "a mail message can only move into a mail public folder",
+        );
+    }
+    if !dest.effective_rights.create_contents {
+        return error(
+            "ErrorAccessDenied",
+            "CreateContents on the destination is required",
+        );
+    }
+    let Some(email) = fix.emails.iter().find(|e| e.id == email_id).cloned() else {
+        return error("ErrorItemNotFound", "item not found");
+    };
+    let Some(new_id) = fix.mint_public_item_id() else {
+        return error("ErrorInternalServerError", "public item ids exhausted");
+    };
+    let attachments = email
+        .attachments
+        .iter()
+        .map(|a| {
+            let mut a = a.clone();
+            a.blob_id = fresh_blob_id(&new_id, &a.blob_id, |id| {
+                fix.public_attachment(id).is_some()
+            });
+            a
+        })
+        .collect();
+    let item = crate::fixture::PublicItem {
+        id: new_id.clone(),
+        folder_id: dest_id.to_string(),
+        subject: email.subject.clone().unwrap_or_default(),
+        from: email
+            .from
+            .first()
+            .cloned()
+            .unwrap_or(crate::fixture::Address {
+                name: None,
+                email: String::new(),
+            }),
+        to: email.to.clone(),
+        body_text: email.body.plain().to_string(),
+        body_html: email.body.html.clone(),
+        attachments,
+        received_at: email.received_at,
+        is_read: email.keywords.iter().any(|k| k == "$seen"),
+        flagged: email.keywords.iter().any(|k| k == "$flagged"),
+        categories: email
+            .keywords
+            .iter()
+            .filter(|k| !k.starts_with('$'))
+            .cloned()
+            .collect(),
+        revision: 0,
+        retired: false,
+        message: Some(Box::new(email.clone())),
+    };
+    let change_key = item_change_key(&item);
+    let _ = fix.mutate(|f| {
+        let mut diff = crate::fixture::MutationDiff::default();
+        if let Some(idx) = f.emails.iter().position(|e| e.id == email.id) {
+            let retired = f.emails.remove(idx);
+            f.observe_email_retirement(retired, &mut diff);
+        }
+        for mb in &email.mailbox_ids {
+            f.retire_uid(mb, &email.id);
+        }
+        diff.email_destroyed.push(email.id.clone());
+        diff.email_destroyed_accounts.push(email.account_id.clone());
+        f.public_items.push(item);
+        diff
+    });
+    moved_message(return_new, &new_id, &change_key)
+}
+
+/// Public item `item_id` into mailbox `mailbox_id`: a fresh mailbox
+/// message (`mock-email-N`, returned as its EWS handle) and the public
+/// item retired.
+///
+/// The message is the one the item carries when it came from a mailbox
+/// (MIME, headers, Message-ID and attachments kept), else one built from
+/// the item's projection. Its placement is the destination's: its account
+/// and mailbox, a thread resolved there, no owner reaction, no upload
+/// association, and keywords rebuilt from the item - `$seen` iff
+/// IsRead, `$flagged` iff Flag, plus the categories. Every other keyword
+/// the carried message had (`$draft`, `$deleted`, ...) belonged to its
+/// former placement and is dropped. A category starting `$` would land
+/// in the keyword namespace as a system flag, so such an item is refused
+/// rather than folded or stripped.
+fn public_to_mailbox(
+    fix: &mut crate::fixture::Fixture,
+    item_id: &str,
+    mailbox_id: &str,
+    return_new: bool,
+) -> String {
+    let error = |code: &str, text: &str| write_error("MoveItem", code, text, true);
+    let Some(item) = fix.public_item(item_id).cloned() else {
+        return error("ErrorItemNotFound", "item not found");
+    };
+    if writable_mail(fix, &item).is_none() {
+        return error(
+            "ErrorInvalidOperation",
+            "only public mail items are writable",
+        );
+    }
+    let source_delete = fix
+        .public_folder(&item.folder_id)
+        .is_some_and(|f| f.effective_rights.delete);
+    if !source_delete {
+        return error("ErrorAccessDenied", "Delete on the source is required");
+    }
+    if item.categories.iter().any(|c| c.starts_with('$')) {
+        return error(
+            "ErrorInvalidOperation",
+            "a category starting $ cannot be represented on a mailbox message",
+        );
+    }
+    let Some(account_id) = fix
+        .mailboxes
+        .iter()
+        .find(|m| m.id == mailbox_id)
+        .map(|m| m.account_id.clone())
+    else {
+        return error("ErrorFolderNotFound", "destination folder not found");
+    };
+    let new_id = fix.mint_email_id();
+    let mut email = match &item.message {
+        Some(carried) => (**carried).clone(),
+        None => crate::fixture::Email {
+            id: String::new(),
+            account_id: String::new(),
+            thread_id: String::new(),
+            mailbox_ids: Vec::new(),
+            keywords: Vec::new(),
+            received_at: item.received_at,
+            sent_at: item.received_at,
+            from: Some(item.from.clone())
+                .filter(|a| !a.email.is_empty())
+                .into_iter()
+                .collect(),
+            to: item.to.clone(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            reply_to: Vec::new(),
+            subject: Some(item.subject.clone()),
+            preview: None,
+            message_id: Vec::new(),
+            in_reply_to: Vec::new(),
+            references: Vec::new(),
+            has_attachment: !item.attachments.is_empty(),
+            body: crate::fixture::Body {
+                text: Some(item.body_text.clone())
+                    .filter(|t| !t.is_empty() || item.body_html.is_none()),
+                html: item.body_html.clone(),
+            },
+            attachments: item
+                .attachments
+                .iter()
+                .map(|a| {
+                    let mut a = a.clone();
+                    a.blob_id = fresh_blob_id(&new_id, &a.blob_id, |id| {
+                        fix.emails
+                            .iter()
+                            .any(|e| e.attachments.iter().any(|x| x.blob_id == id))
+                    });
+                    a
+                })
+                .collect(),
+            raw_bytes: None,
+            raw_mime: None,
+            import_blob_id: None,
+            extra_headers: Vec::new(),
+            reaction_type: None,
+            reaction_count: None,
+        },
+    };
+    email.id.clone_from(&new_id);
+    email.account_id.clone_from(&account_id);
+    email.mailbox_ids = vec![mailbox_id.to_string()];
+    email.keywords = item
+        .is_read
+        .then(|| "$seen".to_string())
+        .into_iter()
+        .chain(item.flagged.then(|| "$flagged".to_string()))
+        .chain(item.categories.iter().cloned())
+        .collect();
+    email.reaction_type = None;
+    email.reaction_count = None;
+    email.import_blob_id = None;
+    email.thread_id = fix.reply_thread(&email).unwrap_or_else(|| new_id.clone());
+    let change_key = format!("CK-{:016x}-0", xml::fnv1a64(new_id.as_bytes()));
+    let _ = fix.mutate(|f| {
+        f.emails.push(email);
+        f.assign_uid(mailbox_id, new_id.clone());
+        if let Some(slot) = f.public_item_mut(item_id) {
+            retire(slot);
+        }
+        crate::fixture::MutationDiff {
+            email_created: vec![new_id.clone()],
+            ..Default::default()
+        }
+    });
+    moved_message(
+        return_new,
+        &crate::graph::exchange_ids::encode(&new_id),
+        &change_key,
+    )
+}
+
 // ── Streaming subscription lifecycle ────────────────────────────────
 
 /// `Subscribe` (StreamingSubscription). Registers a subscription on the
@@ -1459,10 +1877,13 @@ fn get_streaming_events(state: &AppState, headers: &HeaderMap, body: &str) -> Re
         for ev in &events {
             let watermark = ev.get("watermark").and_then(|v| v.as_str()).unwrap_or("");
             let timestamp = ev.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
+            // No `ParentFolderId`: the push snapshot does not record which
+            // mailbox changed (email placements carry no container), and
+            // a fabricated one would steer the client to the wrong folder.
+            // Without it bifrost wakes with an unscoped hint and resyncs.
             inner_events.push_str(&format!(
                 "<t:NewMailEvent><t:Watermark>{}</t:Watermark>\
-<t:TimeStamp>{}</t:TimeStamp>\
-<t:ParentFolderId Id=\"inbox\" ChangeKey=\"CK\"/></t:NewMailEvent>",
+<t:TimeStamp>{}</t:TimeStamp></t:NewMailEvent>",
                 xml::escape(watermark),
                 xml::escape(timestamp),
             ));

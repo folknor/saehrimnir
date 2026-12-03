@@ -51,6 +51,7 @@ pub fn router(state: AppState) -> Router {
         .route("/test/fixture/step", post(step_fixture))
         .route("/test/email", post(inject_email))
         .route("/test/snapshot-state", get(snapshot_state))
+        .route("/test/cloud/files", get(list_cloud_files))
         .route("/test/latency", get(get_latency).post(set_latency))
         .route(
             "/test/jmap/fail-open",
@@ -70,6 +71,43 @@ pub fn router(state: AppState) -> Router {
             post(set_pubsub_endpoint),
         )
         .with_state(state)
+}
+
+/// `GET /test/cloud/files` -> every completed cloud upload (OneDrive and
+/// Google Drive), by id: provider, owning account, stored name, MIME
+/// type, size, a SHA-256 of the bytes and the sharing grants recorded on
+/// it. Lets a harness check the hosted bytes without a download route.
+async fn list_cloud_files(State(state): State<AppState>) -> Json<Value> {
+    let files: Vec<Value> = state
+        .shared
+        .cloud
+        .files()
+        .into_iter()
+        .map(|f| {
+            json!({
+                "id": f.id,
+                "provider": match f.provider {
+                    crate::cloud::Provider::OneDrive => "onedrive",
+                    crate::cloud::Provider::GoogleDrive => "gdrive",
+                },
+                "account_id": f.account_id,
+                "name": f.name,
+                "mime_type": f.mime_type,
+                "size": f.bytes.len(),
+                "sha256": hex_lower(ring::digest::digest(&ring::digest::SHA256, &f.bytes).as_ref()),
+                "shares": f.shares,
+            })
+        })
+        .collect();
+    Json(Value::Array(files))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 // ── Test-only push observability + Gmail Pub/Sub control ────────────
@@ -386,6 +424,10 @@ async fn reset_fixture(State(state): State<AppState>) -> StatusCode {
     state.shared.latency.clear();
     state.shared.push.clear();
     state.shared.open_fault.clear();
+    // Uploaded cloud files and open upload sessions. Their id counters
+    // keep counting, so an upload URL from before the reset 404s rather
+    // than reaching a session minted after it.
+    state.shared.cloud.clear();
     // Announce-trigger match counts are per-run, not fixture state, so
     // a reset must zero them or a replayed script's `nth = 2` trigger
     // would fire on the first request of the second run.

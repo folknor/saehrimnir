@@ -26,10 +26,11 @@ endpoints:
   shared-mailbox discovery).
 - `/EWS/Exchange.asmx` - EWS operations.
 
-Both Autodiscover paths are also registered under the capitalised
+Both Autodiscover paths are also served under the capitalised
 spelling real Outlook-family clients use
 (`/Autodiscover/Autodiscover.{svc,xml}`); axum matches paths
-case-sensitively.
+case-sensitively. A fixture can add redirect-target paths under
+`/autodiscover/` (see "Autodiscover redirects").
 
 ### Also mounted on the Graph listener
 
@@ -264,11 +265,13 @@ fails its siblings. Error messages carry `MessageText` before
   the source entry retired. With `ReturnNewItemIds` true the new id
   comes back in `Items` (bifrost records it as the replacement);
   without it `Items` is empty. A move into the item's own folder is a
-  no-op success that keeps the id. The destination must be a public
-  folder (`ErrorFolderNotFound` otherwise) whose projected item class
-  equals the source's (`ErrorMoveCopyFailed` otherwise - the mock
-  derives class from the folder, so anything else would re-class the
-  item). Every check finishes before anything changes.
+  no-op success that keeps the id. A public destination's projected
+  item class must equal the source's (`ErrorMoveCopyFailed` otherwise -
+  the mock derives class from the folder, so anything else would
+  re-class the item). A destination that is neither a public folder nor
+  a mailbox handle is `ErrorFolderNotFound`. Every check finishes before
+  anything changes. A move may cross into or out of a mailbox: see
+  "MoveItem across a mailbox" below.
 - Rights denials are `ErrorAccessDenied`, deliberately distinct from
   `ErrorItemNotFound`: bifrost reads the latter on a write as "missing
   OR denied", which would hide a rights test behind an ambiguous code.
@@ -290,6 +293,85 @@ collection (`crates/graph/src/account/scope.rs`,
 re-reads it with `FindItem` / `GetItem`. `POST /test/fixture/reset`
 rewinds writes, retirements and minted ids with the rest of the image.
 
+### MoveItem across a mailbox
+
+bifrost moves a message between a public folder and a mailbox folder
+(either direction) through EWS, after converting the mailbox side with
+Graph `translateExchangeIds` (`account/public_write.rs`; the Graph side
+is `reference/ratatoskr-graph-surface.md` "`translateExchangeIds`").
+The mock's EWS id of a mailbox message or folder is `ews.` + the hex of
+its REST id; EWS types it by position - an `ItemId` resolves only to a
+message, a `ToFolderId` `FolderId` only to a mailbox. Public-folder and
+public-item ids may never start `ews.` (the loader refuses one), so a
+handle is never ambiguous with the public tree.
+
+- Mailbox message into a public folder: the destination needs
+  `CreateContents` and a mail class. The message becomes a fresh public
+  item (`pubitem-N`) that CARRIES the whole message (Cc, Message-ID,
+  raw MIME, headers), with its projection filled from it: `IsRead` from
+  `$seen`, `Flag` from `$flagged`, `Categories` from the keywords not
+  starting `$`. Attachment ids are re-minted `pubitem-N.<blob>` (made
+  unique), because `GetAttachment` resolves a public attachment id
+  across the whole tree. The mailbox copy is destroyed as a mailbox-side
+  transition: UIDs retired in every mailbox it sat in, `email_destroyed`
+  routed to its account, so Graph / JMAP / IMAP / Gmail all see it go.
+- Public item into a mailbox folder: the source folder needs `Delete`.
+  The item becomes a fresh `mock-email-N` in the destination's account
+  and mailbox, returned under `ReturnNewItemIds` as its `ews.` handle
+  (bifrost translates it back). The message is the one the item
+  carries, else one built from the projection (subject, sender, To,
+  bodies, attachments re-minted `mock-email-N.<blob>`). Its placement
+  is the destination's: keywords rebuilt as `$seen` iff `IsRead`,
+  `$flagged` iff `Flag`, plus the categories - every other keyword of a
+  carried message (`$draft`, `$deleted`, ...) belonged to its former
+  placement and is dropped - a thread resolved in the destination
+  account, no owner reaction, no upload association. A category
+  starting `$` would land in the keyword namespace as a system flag, so
+  that item is refused `ErrorInvalidOperation` rather than folded or
+  stripped. The public item retires (its id stays reserved, its payload
+  - the carried message included - is dropped). `email_created` is
+  recorded for the destination account.
+- No mailbox-side rights are checked: the mock models EWS rights on the
+  public tree only.
+
+## Autodiscover redirects
+
+`[[autodiscover_redirect]]` fixture rows (`reference/fixture-format.md`)
+stage the redirect answers bifrost follows
+(`crates/graph/src/autodiscover.rs`: loop detection on (address,
+endpoint), a five-hop cap, `RedirectUrl` admitted only on the configured
+Outlook origin).
+
+Every Autodiscover request goes through one handler on
+`/autodiscover/...` and `/Autodiscover/...`. It serves the four
+canonical paths plus every relative path a row names as `endpoint` or
+`redirect_url`; anything else is a bare 404. The dialect comes from the
+body - a `GetUserSettingsRequestMessage` is SOAP, an `Autodiscover`
+root is POX - since a redirect URL need not end in `.svc` / `.xml`; a
+body that selects neither falls back to the path (`.xml` -> the POX 400
+`600` document, anything else a SOAP fault).
+
+At a served path, a row whose `mailbox` matches the asked address
+(case-insensitively) answers a redirect; a row with an `endpoint`
+matches only there and beats a row without one, which matches only the
+canonical paths. Otherwise the path answers ordinary settings built from
+the serving mount, so a redirect target terminates a chain. Redirect
+shapes:
+
+- SOAP: a response-level `NoError` with the redirect at the USER level
+  (how Exchange sends it, and the level bifrost reads first):
+  `<a:ErrorCode>RedirectAddress</a:ErrorCode>` or `RedirectUrl`, with
+  `<a:RedirectTarget>`.
+- POX: `<Account><Action>redirectAddr</Action><RedirectAddr>` or
+  `<Action>redirectUrl</Action><RedirectUrl>`.
+
+A path-relative `redirect_url` is emitted prefixed with the serving
+mount's base URL; an absolute one is emitted verbatim and never served
+(negative tests: a cross-origin target bifrost must refuse). The loader
+restricts relative paths to `/autodiscover/` plus unreserved ASCII
+segments so the emitted URL survives a client's URL parser unchanged.
+A loop is staged as written; detecting it is the client's job.
+
 ## Streaming notifications (wired to PushHub)
 
 Streaming-subscription lifecycle, wired through the shared
@@ -302,8 +384,13 @@ webhook surfaces:
 - `GetStreamingEvents` - drains and returns the notifications queued
   for the subscription since the last poll. A fixture state advance
   (`POST /test/fixture/step` -> `PushHub::emit_state_advance`) enqueues
-  one `NewMailEvent` (Watermark + TimeStamp + a `ParentFolderId
-  Id="inbox"`) per subscription bound to the touched account. Draining
+  one `NewMailEvent` (Watermark + TimeStamp, no `ParentFolderId`) per
+  subscription bound to the touched account. The push snapshot does not
+  record which mailbox changed (email placements carry no container),
+  and bifrost matches a `ParentFolderId` against the translated folder
+  ids it subscribed (`crates/graph/src/account/ews_stream.rs`), so a
+  fabricated one would steer it to the wrong folder; without one it
+  wakes with an unscoped hint and resyncs. Draining
   is one-shot. Known subscription, no pending events -> `OK`
   heartbeat with an empty `Notifications`. Unknown subscription ->
   `ConnectionStatus = Closed` + `ErrorInvalidSubscription`.
@@ -340,13 +427,7 @@ not reachable over this mock's wire:
 - A held-open long-poll `GetStreamingEvents` (see above).
 - The SRV / CNAME stages of Autodiscover: DNS, not HTTP, so there is
   nothing for an HTTP listener to answer.
-- Autodiscover redirect answers (SOAP `RedirectAddress` /
-  `RedirectUrl`, POX `redirectAddr` / `redirectUrl`): bifrost FOLLOWS
-  them, with loop detection and a hop cap, but the mock only ever
-  answers with settings, so staging a redirect chain would need a
-  fixture switch that does not exist. Not built.
-- The public-to-mailbox and mailbox-to-public legs of `MoveItem`: they
-  need Graph `translateExchangeIds` and a hand-off between the public
-  and mailbox stores. A destination that is not a public folder is
-  `ErrorFolderNotFound`.
+- A mailbox-to-mailbox `MoveItem` (`ErrorInvalidOperation`): bifrost
+  moves mailbox mail through Graph, and EWS only for a leg with a
+  public side.
 - NTLM / Basic auth (only bearer enforcement, opt-in, is modelled).

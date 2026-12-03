@@ -227,6 +227,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         push: saehrimnir::push::PushHub::new(),
         open_fault: saehrimnir::open_fault::OpenFault::new(),
         announce_counts: saehrimnir::announce::AnnounceCounters::default(),
+        cloud: saehrimnir::cloud::CloudStore::default(),
     };
     let app = with_response_sink(
         routes::router(routes::AppState {
@@ -325,7 +326,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             base_url: format!("http://{base}"),
         })
     };
-    let (graph_addr, ews_addr) = (graph.addr, ews.addr);
+    let (graph_addr, gmail_addr, ews_addr) = (graph.addr, gmail.addr, ews.addr);
+    // Graph and Gmail also host cloud uploads (OneDrive, Google Drive),
+    // whose session URLs must name the listener's own origin: each mount
+    // carries its bound address as the `MountBase` those URLs are built
+    // from, never the request Host header.
+    let mount_base = |addr: std::net::SocketAddr| {
+        axum::Extension(saehrimnir::cloud::MountBase(format!("http://{addr}")))
+    };
     let http: Vec<(Bound, &str, axum::Router)> = vec![
         (
             graph,
@@ -333,14 +341,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             graph::router(graph::AppState {
                 shared: shared.clone(),
             })
-            .merge(ews_app(graph_addr)),
+            .merge(ews_app(graph_addr))
+            .layer(mount_base(graph_addr)),
         ),
         (
             gmail,
             "gmail",
             gmail::router(gmail::AppState {
                 shared: shared.clone(),
-            }),
+            })
+            .layer(mount_base(gmail_addr)),
         ),
         (
             caldav,
