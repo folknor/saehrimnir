@@ -21,7 +21,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
-use jiff::civil;
+use jiff::{Timestamp, civil};
 
 use crate::fixture::{Address, Body, Email, Fixture, Mailbox, OWNER_RIGHTS, Role};
 
@@ -676,10 +676,16 @@ impl Conn {
         // continuation line for AUTHENTICATE is read inside
         // `cmd_authenticate` and never reaches `dispatch`, so no
         // redaction needed there.
+        // APPEND's args hold the whole message (the reader spliced the
+        // literal in), so only the mailbox and octet count are logged.
+        let append_summary;
         let logged_args: &str = if cmd_upper == "LOGIN" {
             ""
         } else if cmd_upper == "AUTHENTICATE" {
             parsed.args.split_whitespace().next().unwrap_or("")
+        } else if cmd_upper == "APPEND" {
+            append_summary = append_log_args(parsed.args);
+            &append_summary
         } else {
             parsed.args
         };
@@ -690,6 +696,12 @@ impl Conn {
         // INTERNALDATE, BODYSTRUCTURE, RFC822.SIZE). Lets a script
         // assert "no body refetch" while still permitting a flag-only
         // reconciliation pass. See `reference/request-log.md`.
+        //
+        // One `json!` value and one log-mutex acquire per command LINE
+        // (never per matched message) is the accepted cost of the log
+        // storing `serde_json::Value` details: it is bounded by the
+        // command rate, which every command's own socket round trip
+        // already bounds, so a bespoke detail type is not warranted.
         let mut detail = serde_json::json!({ "tag": parsed.tag, "args": logged_args });
         if recorded == "UID FETCH" {
             // At this layer `parsed.command == "UID"` and `parsed.args
@@ -741,6 +753,7 @@ impl Conn {
             "UID" => self.cmd_uid(parsed.tag, parsed.args).await,
             "IDLE" => self.cmd_idle(parsed.tag, shutdown).await,
             "CLOSE" => self.cmd_close(parsed.tag).await,
+            "APPEND" => self.cmd_append(parsed.tag, parsed.args).await,
             other => {
                 self.write_line(&format!("{} BAD {other} not implemented in v0", parsed.tag))
                     .await
@@ -2451,6 +2464,10 @@ impl Conn {
     /// message real IMAP would, and no UID was assigned to report. It is
     /// left out of the COPYUID pairs rather than reported at the UID it
     /// already had, which would name the original as its own copy.
+    ///
+    /// A target of another owner than the selection's gets a new message
+    /// instead ([`mint_cross_account_copy`], which also says why a
+    /// same-owner copy keeps every flag).
     async fn cmd_uid_copy(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
         if !matches!(self.state, State::Selected) {
             return self
@@ -2496,7 +2513,6 @@ impl Conn {
                     &fix,
                     &self.account_id,
                     &selected_id,
-                    &acct,
                     &target_name,
                     "UID COPY",
                     None,
@@ -2507,6 +2523,7 @@ impl Conn {
                 Err(tail) => Err(tail),
                 Ok(target) => {
                     let target_id = target.fixture_id;
+                    let cross_owner = target.account_id != acct;
                     let dst_uidvalidity = fix.imap_uidvalidity(&target_id);
                     // Ascending by source uid, so the pairs line up.
                     let matched = matched_messages(&fix, &acct, &selected_id, &set);
@@ -2517,6 +2534,19 @@ impl Conn {
                             let Some(idx) = f.emails.iter().position(|e| e.id == email_id) else {
                                 continue;
                             };
+                            if cross_owner {
+                                let source = f.emails[idx].clone();
+                                let (new_id, dst) = mint_cross_account_copy(
+                                    f,
+                                    &source,
+                                    &target.account_id,
+                                    &target_id,
+                                    &target.rights,
+                                );
+                                diff.email_created.push(new_id);
+                                pairs.push((uid, dst));
+                                continue;
+                            }
                             let email = &mut f.emails[idx];
                             if !email.mailbox_ids.iter().any(|id| id == &target_id) {
                                 email.mailbox_ids.push(target_id.clone());
@@ -2539,6 +2569,94 @@ impl Conn {
         match outcome {
             Ok(code) => {
                 self.write_line(&format!("{tag} OK {code}UID COPY completed"))
+                    .await
+            }
+            Err(tail) => self.write_line(&format!("{tag} {tail}")).await,
+        }
+    }
+
+    /// `APPEND <mailbox> [(<flags>)] ["<date-time>"] <literal>` (RFC 3501
+    /// 6.3.11, one message; MULTIAPPEND is not advertised). bifrost drives
+    /// it to save a draft (`(\Draft)` into the Drafts-role folder) and to
+    /// file a sent message (`(\Seen)` into Sent), and reads the
+    /// `[APPENDUID ...]` code UIDPLUS promises (RFC 4315 3).
+    ///
+    /// The target resolves for the AUTHENTICATED account, personal or
+    /// `#user/` alike, whatever is selected; unknown is `NO [TRYCREATE]`,
+    /// a revoked shared path `NO [NOPERM]`, and a target without the
+    /// insert right `i` `NO [NOPERM]`. The message is projected by
+    /// `Email::from_raw_rfc822` into the target's owning account with a
+    /// fresh never-reissued id, the flags the caller could STORE there
+    /// ([`keywords_settable`]), INTERNALDATE from the date-time argument
+    /// or else `Fixture::delivery_anchor`, and server-side threading
+    /// (`Fixture::reply_thread`). One `email_created` transition.
+    /// APPENDUID is withheld when the caller lacks `r` on the target, as
+    /// COPYUID is. Valid in Authenticated and Selected state, an EXAMINE
+    /// selection included (APPEND writes only the target). Like every
+    /// command but IDLE it announces nothing about the selected mailbox.
+    ///
+    /// The literal must be UTF-8 (the command reader refuses anything
+    /// else) and the whole command fits `MAX_COMMAND_OCTETS`.
+    async fn cmd_append(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
+        if !matches!(self.state, State::Authenticated | State::Selected) {
+            return self
+                .write_line(&format!("{tag} BAD APPEND requires authentication"))
+                .await;
+        }
+        let Some(req) = parse_append(args) else {
+            return self
+                .write_line(&format!(
+                    "{tag} BAD APPEND expects <mailbox> [(<flags>)] [\"<date-time>\"] <literal>"
+                ))
+                .await;
+        };
+        let outcome: Result<String, String> = {
+            let mut fix = self.fixture.write().expect("fixture lock poisoned");
+            match resolve_mailbox_in(&fix, &self.account_id, &req.mailbox) {
+                None if shared_mailbox_path_exists(&fix, &self.account_id, &req.mailbox) => Err(
+                    format!("NO [NOPERM] APPEND target {:?} access revoked", req.mailbox),
+                ),
+                None => Err(format!("NO [TRYCREATE] unknown mailbox {:?}", req.mailbox)),
+                Some(target) if !holds(&target.rights, "i") => Err(format!(
+                    "NO [NOPERM] APPEND not permitted on the target folder (requires \"i\", holds {:?})",
+                    target.rights
+                )),
+                Some(target) => {
+                    let uidvalidity = fix.imap_uidvalidity(&target.fixture_id);
+                    let mut uid = 0;
+                    let _ = fix.mutate(|f| {
+                        let received_at = req.date.unwrap_or_else(|| f.delivery_anchor());
+                        let id = f.mint_email_id();
+                        let mut email = crate::fixture::Email::from_raw_rfc822(
+                            id.clone(),
+                            target.account_id.clone(),
+                            None,
+                            vec![target.fixture_id.clone()],
+                            keywords_settable(&req.flags, &target.rights),
+                            received_at,
+                            req.message.as_bytes(),
+                        );
+                        if let Some(thread) = f.reply_thread(&email) {
+                            email.thread_id = thread;
+                        }
+                        f.emails.push(email);
+                        uid = f.assign_uid(&target.fixture_id, id.clone());
+                        crate::fixture::MutationDiff {
+                            email_created: vec![id.clone()],
+                            ..Default::default()
+                        }
+                    });
+                    Ok(if holds(&target.rights, "r") {
+                        format!("[APPENDUID {uidvalidity} {uid}] ")
+                    } else {
+                        String::new()
+                    })
+                }
+            }
+        };
+        match outcome {
+            Ok(code) => {
+                self.write_line(&format!("{tag} OK {code}APPEND completed"))
                     .await
             }
             Err(tail) => self.write_line(&format!("{tag} {tail}")).await,
@@ -2619,7 +2737,6 @@ impl Conn {
                     &fix,
                     &self.account_id,
                     &selected_id,
-                    &acct,
                     &target_name,
                     "UID MOVE",
                     Some(&|needed: &str| self.selection_write_refusal(&fix, "UID MOVE", needed)),
@@ -2633,6 +2750,8 @@ impl Conn {
                 Ok(target) if target.fixture_id == selected_id => Ok(()),
                 Ok(target) => {
                     let target_id = target.fixture_id;
+                    let target_account = target.account_id;
+                    let cross_owner = target_account != acct;
                     target_rights = target.rights;
                     dst_uidvalidity = fix.imap_uidvalidity(&target_id);
                     // `(seq, uid, id)` from the shared live view, already
@@ -2645,6 +2764,35 @@ impl Conn {
                             let Some(idx) = f.emails.iter().position(|e| &e.id == id) else {
                                 continue;
                             };
+                            if cross_owner {
+                                // A new message in the target's account;
+                                // the source then leaves the selected
+                                // mailbox as an expunge would, destroyed
+                                // when that was its last membership.
+                                let source = f.emails[idx].clone();
+                                let (new_id, dst) = mint_cross_account_copy(
+                                    f,
+                                    &source,
+                                    &target_account,
+                                    &target_id,
+                                    &target_rights,
+                                );
+                                diff.email_created.push(new_id);
+                                f.emails[idx].mailbox_ids.retain(|m| m != &selected_id);
+                                f.retire_uid(&selected_id, id);
+                                if f.emails[idx].mailbox_ids.is_empty() {
+                                    let owner = f.emails[idx].account_id.clone();
+                                    f.emails.remove(idx);
+                                    diff.email_destroyed.push(id.clone());
+                                    diff.email_destroyed_accounts.push(owner);
+                                } else {
+                                    diff.email_updated.push(id.clone());
+                                }
+                                src_uids.push(*uid);
+                                dst_uids.push(dst);
+                                expunged_seqs.push(*seq);
+                                continue;
+                            }
                             // Gain the target before dropping the source
                             // so the message is never momentarily
                             // folder-less. A message already in the
@@ -3266,10 +3414,12 @@ type MoveGate<'a> = dyn Fn(&str) -> Option<String> + 'a;
 ///    EXAMINE selection and needs nothing beyond it on the source.
 /// 3. Destination rights: `i` (RFC 4314 section 4 puts COPY's insert
 ///    right on the destination, not the source).
-/// 4. Owner: a target owned by another account than the selection's
-///    owner is refused (`cross_account_refusal`). Same owner - a
-///    personal-to-personal copy, or `#user/bob/A` to `#user/bob/B` -
-///    is a plain in-account membership add.
+///
+/// The owner is not a check: a target owned by the selection's owner is
+/// a plain in-account membership add, and one owned by another account
+/// gets a new message minted in that account (see
+/// [`mint_cross_account_copy`]). The caller decides which by comparing
+/// the returned `account_id` with the selection's owner.
 ///
 /// MOVE into the selected mailbox itself is a no-op the caller accepts;
 /// RFC 6851 section 3.3 allows it whenever COPY there would be, so it
@@ -3279,7 +3429,6 @@ fn copy_move_target(
     fix: &Fixture,
     viewer: &str,
     selected_id: &str,
-    selection_owner: &str,
     target_name: &str,
     verb: &str,
     move_gate: Option<&MoveGate<'_>>,
@@ -3307,9 +3456,6 @@ fn copy_move_target(
             "NO [NOPERM] {verb} not permitted on the target folder (requires \"i\", holds {:?})",
             target.rights
         ));
-    }
-    if target.account_id != selection_owner {
-        return Err(cross_account_refusal(verb));
     }
     Ok(target)
 }
@@ -3341,20 +3487,93 @@ fn copyuid_code(uidvalidity: u32, pairs: &[(u32, u32)], target_rights: &str) -> 
     )
 }
 
-/// Tagged-response tail refusing a COPY / MOVE whose source selection
-/// and target belong to different accounts - a shared
-/// `#user/<owner>/...` selection copied into the borrower's own
-/// mailbox, or a personal selection copied into someone else's shared
-/// folder. Real IMAP would create a new message owned by the target
-/// account; this mock's `Email` belongs to exactly one account (the
-/// loader rejects one straddling two), and adding the other account's
-/// mailbox to the email would build exactly that, so the operation is
-/// refused with RFC 5530 `CANNOT` instead of corrupting the fixture.
-/// The rights checks run first, so `NOPERM` keeps precedence.
-fn cross_account_refusal(verb: &str) -> String {
-    format!(
-        "NO [CANNOT] {verb} across accounts is not modelled (source and target have different owners)"
-    )
+/// The keywords a NEW message created in a folder where the caller holds
+/// `rights` may carry (RFC 4314 section 4: COPY and APPEND set only the
+/// flags the caller could STORE there). Each keyword is canonicalised
+/// first (`\Seen` and `$seen` are one flag to [`flag_right`]), `\Recent`
+/// is session state and never stored, and duplicates collapse.
+fn keywords_settable<S: AsRef<str>>(keywords: &[S], rights: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for k in keywords {
+        let canonical = imap_flag_to_keyword(k.as_ref());
+        if canonical.eq_ignore_ascii_case("\\Recent") || canonical.eq_ignore_ascii_case("$recent") {
+            continue;
+        }
+        if rights.contains(flag_right(&canonical)) && !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
+}
+
+/// A COPY / MOVE whose target is owned by another account than the
+/// selection's owner - a shared `#user/<owner>/...` selection copied into
+/// the borrower's own mailbox (bifrost's bulk move out of a shared
+/// folder), or a personal selection copied into someone else's shared
+/// folder. A fixture `Email` belongs to exactly one account, so a
+/// membership add would build an email straddling two; instead the copy
+/// is a NEW message in the target account, as real IMAP makes it: a
+/// fresh never-reissued id, the source's content and INTERNALDATE, the
+/// keywords the caller may set on the target ([`keywords_settable`]),
+/// threaded within the target account ([`Fixture::reply_thread`], else
+/// its own thread), and attachment blob ids prefixed with the new id so
+/// an account-wide blob lookup in the target (JMAP download) cannot land
+/// on another message's bytes. The minted id also seeds the multipart
+/// boundary, so a structured-attachment copy is valid multipart whose
+/// wire bytes differ from the source's in the boundary token.
+///
+/// Within one owner a copy stays a membership add on the same `Email`,
+/// whose flags are therefore shared by every mailbox holding it - the
+/// Gmail-shaped model JMAP keywords and Gmail labels project. That is a
+/// deliberate departure from IMAP COPY (which makes an independent
+/// message, whose flags RFC 4314 filters by the target's rights): the
+/// owner boundary is the one place the mock creates a new message,
+/// because it is the one place a membership add cannot be represented.
+///
+/// Returns the new email id and its UID in `target_id`. Runs inside the
+/// caller's `Fixture::mutate`; the caller records `email_created`.
+fn mint_cross_account_copy(
+    f: &mut Fixture,
+    source: &Email,
+    target_account: &str,
+    target_id: &str,
+    target_rights: &str,
+) -> (String, u32) {
+    let id = f.mint_email_id();
+    let mut copy = source.clone();
+    copy.id = id.clone();
+    copy.account_id = target_account.to_string();
+    copy.mailbox_ids = vec![target_id.to_string()];
+    copy.keywords = keywords_settable(&source.keywords, target_rights);
+    // Fixture-authored blob ids are arbitrary, so the prefixed id is
+    // checked against the target account's blobs and suffixed until it
+    // is free.
+    for i in 0..copy.attachments.len() {
+        let candidate = {
+            let base = format!("{id}-{}", copy.attachments[i].blob_id);
+            let taken = |candidate: &str| {
+                f.emails_for(target_account)
+                    .flat_map(|e| e.attachments.iter())
+                    .chain(copy.attachments[..i].iter())
+                    .any(|a| a.blob_id == candidate)
+            };
+            let mut candidate = base.clone();
+            let mut n = 1;
+            while taken(&candidate) {
+                n += 1;
+                candidate = format!("{base}-{n}");
+            }
+            candidate
+        };
+        copy.attachments[i].blob_id = candidate;
+    }
+    copy.thread_id = id.clone();
+    if let Some(thread) = f.reply_thread(&copy) {
+        copy.thread_id = thread;
+    }
+    f.emails.push(copy);
+    let uid = f.assign_uid(target_id, id.clone());
+    (id, uid)
 }
 
 /// `(seq, uid, email_id)` for every message of [`mailbox_messages`]
@@ -3461,6 +3680,10 @@ fn sync_view(
     }
 }
 
+/// One pass over the shared live view. It allocates what
+/// [`mailbox_messages`] allocates (an id map and the view), deliberately:
+/// SELECT / STATUS counts must agree with the numbering every other
+/// command uses, and going through the one view is what guarantees it.
 fn mailbox_counts(fixture: &Fixture, account_id: &str, mailbox_id: &str) -> Counts {
     let mut exists: u64 = 0;
     let mut unseen: u64 = 0;
@@ -3690,6 +3913,112 @@ fn take_literal(s: &str, at: usize) -> Option<(&str, usize)> {
     let start = marker_end + 2;
     let end = start.checked_add(n)?;
     Some((s.get(start..end)?, end))
+}
+
+/// A parsed `APPEND` (one message).
+struct AppendRequest<'a> {
+    mailbox: String,
+    flags: Vec<&'a str>,
+    date: Option<Timestamp>,
+    message: &'a str,
+}
+
+/// Parse `APPEND`'s arguments: `<mailbox> [(<flags>)] ["<date-time>"]
+/// <literal>` with nothing after the literal. `None` on any syntax error,
+/// a malformed date-time included.
+fn parse_append(args: &str) -> Option<AppendRequest<'_>> {
+    let mut p = AstringParser { s: args, i: 0 };
+    let mailbox = p.next_astring()?;
+    let mut flags = Vec::new();
+    if p.consume('(') {
+        let close = args[p.i..].find(')')? + p.i;
+        flags = args[p.i..close].split_whitespace().collect();
+        if !flags.iter().all(|f| storable_flag(f)) {
+            return None;
+        }
+        p.i = close + 1;
+    }
+    let mut date = None;
+    if p.consume('"') {
+        let close = args[p.i..].find('"')? + p.i;
+        date = Some(parse_imap_date_time(&args[p.i..close])?);
+        p.i = close + 1;
+    }
+    p.skip_spaces();
+    let (message, end) = take_literal(args, p.i)?;
+    if !args[end..].trim().is_empty() {
+        return None;
+    }
+    Some(AppendRequest {
+        mailbox,
+        flags,
+        date,
+        message,
+    })
+}
+
+/// What the request log records for an `APPEND`: the mailbox and the
+/// message's octet count, never the message (its args carry the whole
+/// literal). Empty for an unparseable command.
+fn append_log_args(args: &str) -> String {
+    parse_append(args).map_or_else(String::new, |req| {
+        format!("{:?} {} octets", req.mailbox, req.message.len())
+    })
+}
+
+/// RFC 3501 `date-time` content (the quotes stripped):
+/// `dd-Mon-yyyy hh:mm:ss +zzzz`, the day possibly space-padded. Every
+/// field is range-checked; `None` rather than a panic on anything else.
+fn parse_imap_date_time(s: &str) -> Option<Timestamp> {
+    let (date, rest) = s.trim_start().split_once(' ')?;
+    let (time, zone) = rest.split_once(' ')?;
+    let mut d = date.split('-');
+    let day_str = d.next()?;
+    if !(1..=2).contains(&day_str.len()) || !day_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let day: i8 = day_str.parse().ok()?;
+    let month_name = d.next()?;
+    let year_str = d.next()?;
+    if d.next().is_some() || year_str.len() != 4 || !year_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i16 = year_str.parse().ok()?;
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(month_name))?;
+    let month = i8::try_from(month + 1).ok()?;
+    let mut t = time.split(':');
+    let mut field = || -> Option<i8> {
+        let v = t.next()?;
+        (v.len() == 2 && v.bytes().all(|b| b.is_ascii_digit())).then_some(())?;
+        v.parse().ok()
+    };
+    let (hour, min, sec) = (field()?, field()?, field()?);
+    if t.next().is_some() {
+        return None;
+    }
+    let zone = zone.as_bytes();
+    if zone.len() != 5
+        || !matches!(zone[0], b'+' | b'-')
+        || !zone[1..].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let digits = std::str::from_utf8(&zone[1..]).ok()?;
+    let hh: i64 = digits[..2].parse().ok()?;
+    let mm: i64 = digits[2..].parse().ok()?;
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    let offset = (hh * 60 + mm) * 60 * if zone[0] == b'-' { -1 } else { 1 };
+    let local = civil::DateTime::new(year, month, day, hour, min, sec, 0).ok()?;
+    crate::timeutil::utc(local)?
+        .checked_sub(jiff::SignedDuration::from_secs(offset))
+        .ok()
 }
 
 struct AstringParser<'a> {
@@ -4522,13 +4851,7 @@ fn parse_store_op(s: &str) -> Option<StoreOp> {
         _ => return None,
     };
     let flags = parse_flag_list(rest.trim())?;
-    // A backslash token that is not one of the stored system flags
-    // (`\Recent`, which STORE may not set, or an unknown extension) is
-    // not a keyword either; refusing it keeps it out of the fixture's
-    // keyword set.
-    if flags.iter().any(|f| {
-        f.starts_with('\\') && !SYSTEM_FLAGS.iter().any(|(w, _)| w.eq_ignore_ascii_case(f))
-    }) {
+    if !flags.iter().all(|f| storable_flag(f)) {
         return None;
     }
     Some(StoreOp {
@@ -4536,6 +4859,24 @@ fn parse_store_op(s: &str) -> Option<StoreOp> {
         flags,
         silent,
     })
+}
+
+/// Whether a client may store `flag` (STORE, APPEND). A backslash token
+/// must be one of the stored system flags: `\Recent`, which no client
+/// may set, or an unknown extension is not a keyword either, and refusing
+/// it keeps it out of the fixture's keyword set. Anything else is a
+/// keyword and must be an RFC 3501 atom (no `(){ %*"\]`, no controls),
+/// since it is echoed verbatim in every FLAGS response.
+fn storable_flag(flag: &str) -> bool {
+    if flag.starts_with('\\') {
+        return SYSTEM_FLAGS
+            .iter()
+            .any(|(w, _)| w.eq_ignore_ascii_case(flag));
+    }
+    !flag.is_empty()
+        && flag
+            .bytes()
+            .all(|b| (0x21..0x7f).contains(&b) && !b"(){ %*\"\\]".contains(&b))
 }
 
 /// Parse a flag list in either `(\Seen \Flagged)` or
@@ -5894,8 +6235,8 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_command_is_bad_not_close() {
-        let out = run_script(b"a APPEND inbox\r\nb NOOP\r\n").await;
-        assert!(out.contains("a BAD APPEND not implemented"));
+        let out = run_script(b"a COMPRESS DEFLATE\r\nb NOOP\r\n").await;
+        assert!(out.contains("a BAD COMPRESS not implemented"));
         assert!(out.contains("b OK NOOP completed"));
     }
 

@@ -2009,32 +2009,235 @@ async fn uid_move_into_mailbox_already_holding_message_reuses_its_uid() {
     assert!(!out.contains("FETCH (UID 4)"), "ghost uid survived: {out}");
 }
 
+/// Serve one connection over `fix`, so several sessions (different
+/// logins) can see each other's writes.
+async fn run_session(fix: saehrimnir::shared::FixtureHandle, script: &[u8]) -> String {
+    let (server, mut client) = tokio::io::duplex(32 * 1024);
+    let (_tx, rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut rx = rx;
+        imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
+    });
+    client.write_all(script).await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut buf = Vec::new();
+    client.read_to_end(&mut buf).await.unwrap();
+    task.await.unwrap().unwrap();
+    String::from_utf8(buf).unwrap()
+}
+
+fn shared_copy_fixture() -> saehrimnir::shared::FixtureHandle {
+    saehrimnir::shared::handle(
+        fixture::load(std::path::Path::new("fixtures/imap-shared-copy.toml")).unwrap(),
+    )
+}
+
 /// A COPY / MOVE from a shared `#user/` selection into the borrower's
-/// own mailbox would attach the borrower's mailbox to an email the
-/// owner account owns - an email straddling two accounts, which the
-/// fixture loader itself rejects. Refused with `CANNOT`, fixture
-/// untouched.
+/// own mailbox (bifrost's bulk move out of a shared folder) mints a new
+/// message in the borrower's account, since one fixture email cannot
+/// belong to two accounts. COPY leaves the owner's message alone; MOVE
+/// then expunges it from the shared folder, and it is destroyed as its
+/// last membership went.
 #[tokio::test]
-async fn shared_selection_copy_into_own_mailbox_is_refused() {
+async fn shared_selection_copy_into_own_mailbox_mints_an_owned_copy() {
+    let fix = shared_copy_fixture();
     let script = b"\
         a1 LOGIN \"alice\" \"pw\"\r\n\
         a2 SELECT \"#user/bob@example.com/Projects\"\r\n\
         a3 UID COPY 1 \"INBOX\"\r\n\
-        a4 UID MOVE 1 \"INBOX\"\r\n\
-        a5 UID FETCH 1 (UID)\r\n\
+        a4 UID FETCH 1 (UID)\r\n\
+        a5 UID MOVE 1 \"INBOX\"\r\n\
         a6 SELECT INBOX\r\n\
-        a7 LOGOUT\r\n";
-    let out = run_with_fixture_path("fixtures/shared-rights.toml", script).await;
-    assert!(out.contains("a3 NO [CANNOT] UID COPY"), "{out}");
-    assert!(out.contains("a4 NO [CANNOT] UID MOVE"), "{out}");
+        a7 UID FETCH 1:* (UID ENVELOPE)\r\n\
+        a8 LOGOUT\r\n";
+    let out = run_session(Arc::clone(&fix), script).await;
+    assert!(
+        out.contains("a3 OK [COPYUID 1 1 2] UID COPY completed\r\n"),
+        "{out}"
+    );
     assert!(
         out.contains("* 1 FETCH (UID 1)\r\n"),
         "source intact: {out}"
     );
+    let a5 = window(&out, "a4", "a5");
+    let copyuid = a5.find("* OK [COPYUID 1 1 3] Moved\r\n").expect(&out);
+    let expunge = a5.find("* 1 EXPUNGE\r\n").expect(&out);
+    assert!(copyuid < expunge, "{out}");
+    assert!(out.contains("a5 OK [HIGHESTMODSEQ "), "{out}");
+    let inbox = window(&out, "a6", "a8");
+    for uid in 1..=3 {
+        assert!(inbox.contains(&format!("FETCH (UID {uid} ")), "{inbox}");
+    }
+    assert_eq!(inbox.matches("Bob writable").count(), 2, "{inbox}");
+
+    let guard = fix.read().unwrap();
     assert!(
-        out.contains("* 1 EXISTS\r\n"),
-        "alice inbox unchanged: {out}"
+        !guard.emails.iter().any(|e| e.id == "email-bob-002"),
+        "the moved source left its only mailbox"
     );
+    let copies: Vec<_> = guard
+        .emails
+        .iter()
+        .filter(|e| e.subject.as_deref() == Some("Bob writable"))
+        .collect();
+    assert_eq!(copies.len(), 2);
+    for copy in copies {
+        assert_eq!(copy.account_id, "account-alice");
+        assert_eq!(copy.mailbox_ids, ["mbx-alice-inbox"]);
+        assert!(copy.id.starts_with("mock-email-"), "{}", copy.id);
+    }
+}
+
+/// A cross-owner copy is a new message, so it carries only the flags the
+/// caller could set on the target (RFC 4314 section 4): alice's `\Seen`
+/// `\Flagged` message keeps both in bob's writable Projects and loses
+/// both in the `lri` Archive, which grants neither `s` nor `w`. Bob reads
+/// the result in his own session.
+#[tokio::test]
+async fn cross_owner_copy_keeps_only_the_flags_the_target_allows() {
+    let fix = shared_copy_fixture();
+    let alice = b"\
+        a1 LOGIN \"alice\" \"pw\"\r\n\
+        a2 SELECT INBOX\r\n\
+        a3 UID COPY 1 \"#user/bob@example.com/Archive\"\r\n\
+        a4 UID COPY 1 \"#user/bob@example.com/Projects\"\r\n\
+        a5 UID FETCH 1 (FLAGS)\r\n\
+        a6 LOGOUT\r\n";
+    let out = run_session(Arc::clone(&fix), alice).await;
+    assert!(
+        out.contains("a3 OK [COPYUID 1 1 1] UID COPY completed\r\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("a4 OK [COPYUID 1 1 2] UID COPY completed\r\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("* 1 FETCH (UID 1 FLAGS (\\Flagged \\Seen))\r\n"),
+        "{out}"
+    );
+
+    let bob = b"\
+        b1 LOGIN \"bob@example.com\" \"pw\"\r\n\
+        b2 SELECT Archive\r\n\
+        b3 UID FETCH 1 (FLAGS)\r\n\
+        b4 SELECT Projects\r\n\
+        b5 UID FETCH 2 (FLAGS)\r\n\
+        b6 LOGOUT\r\n";
+    let out = run_session(fix, bob).await;
+    assert!(out.contains("* 1 FETCH (UID 1 FLAGS ())\r\n"), "{out}");
+    assert!(
+        out.contains("* 2 FETCH (UID 2 FLAGS (\\Flagged \\Seen))\r\n"),
+        "{out}"
+    );
+}
+
+/// `APPEND` is how bifrost saves a draft (`(\Draft)` into Drafts) and
+/// files a sent message (`(\Seen)` into Sent). The message lands as a
+/// new email with APPENDUID (RFC 4315) in the authenticated account's
+/// namespace, `#user/` targets included; refusals mirror COPY's target
+/// checks; the request log carries the mailbox and size, never the
+/// message.
+#[tokio::test]
+async fn append_files_a_message_and_reports_appenduid() {
+    use saehrimnir::request_log::RequestLog;
+
+    let message = "From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Draft one\r\nMessage-ID: <d1@example.com>\r\n\r\nSecret draft body.\r\n";
+    let n = message.len();
+    let script = format!(
+        "a1 LOGIN \"alice\" \"pw\"\r\n\
+         a2 APPEND INBOX (\\Draft) \"05-Feb-2026 09:30:00 +0100\" {{{n}}}\r\n{message}\r\n\
+         a3 APPEND \"#user/bob@example.com/Archive\" (\\Seen) {{{n}}}\r\n{message}\r\n\
+         a4 APPEND \"#user/bob@example.com/INBOX\" {{{n}}}\r\n{message}\r\n\
+         a5 APPEND Nope {{{n}}}\r\n{message}\r\n\
+         a6 APPEND \"#user/bob@example.com/Hidden\" {{{n}}}\r\n{message}\r\n\
+         a7 SELECT INBOX\r\n\
+         a8 UID FETCH 2 (FLAGS INTERNALDATE BODY[])\r\n\
+         b1 APPEND INBOX (\\Recent) {{{n}}}\r\n{message}\r\n\
+         b2 APPEND INBOX (bad\"flag) {{{n}}}\r\n{message}\r\n\
+         b3 APPEND INBOX \"31-Feb-2026 99:00:00 +0100\" {{{n}}}\r\n{message}\r\n\
+         b4 APPEND INBOX \"05-Feb-2026 09:30:00 +0170\" {{{n}}}\r\n{message}\r\n\
+         b5 APPEND INBOX \"05-Feb-2026 25:00:00 +0100\" {{{n}}}\r\n{message}\r\n\
+         b6 APPEND INBOX \"+5-Feb-2026 09:30:00 +0100\" {{{n}}}\r\n{message}\r\n\
+         b7 APPEND INBOX \"05-Feb-2026 09:30:00 +2500\" {{{n}}}\r\n{message}\r\n\
+         b8 STATUS INBOX (MESSAGES UIDNEXT)\r\n\
+         a9 LOGOUT\r\n"
+    );
+    let log = RequestLog::default();
+    let fix = shared_copy_fixture();
+    let (server, mut client) = tokio::io::duplex(64 * 1024);
+    let (_tx, rx) = watch::channel(false);
+    let handles = imap::Handles {
+        request_log: log.clone(),
+        ..imap::Handles::new(Arc::clone(&fix))
+    };
+    let task = tokio::spawn(async move {
+        let mut rx = rx;
+        imap::serve_connection(server, handles, &mut rx).await
+    });
+    client.write_all(script.as_bytes()).await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut buf = Vec::new();
+    client.read_to_end(&mut buf).await.unwrap();
+    task.await.unwrap().unwrap();
+    let out = String::from_utf8(buf).unwrap();
+
+    assert!(
+        out.contains("a2 OK [APPENDUID 1 2] APPEND completed\r\n"),
+        "{out}"
+    );
+    // `lri` target: filed, without the `\Seen` alice may not set there.
+    assert!(
+        out.contains("a3 OK [APPENDUID 1 1] APPEND completed\r\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("a4 NO [NOPERM] APPEND not permitted on the target folder"),
+        "{out}"
+    );
+    assert!(out.contains("a5 NO [TRYCREATE]"), "{out}");
+    assert!(out.contains("a6 NO [NOPERM] APPEND target"), "{out}");
+    // The stored message is served back byte for byte.
+    assert!(
+        out.contains(&format!(
+            "* 2 FETCH (UID 2 FLAGS (\\Draft) INTERNALDATE \"05-Feb-2026 08:30:00 +0000\" BODY[] {{{n}}}\r\n{message})\r\n"
+        )),
+        "{out}"
+    );
+    // A flag no client may set, a non-atom keyword, an impossible date
+    // and an offset past 59 minutes are all BAD, never a panic or a
+    // stored message.
+    for tag in ["b1", "b2", "b3", "b4", "b5", "b6", "b7"] {
+        assert!(out.contains(&format!("{tag} BAD APPEND expects")), "{out}");
+    }
+    assert!(
+        out.contains("* STATUS \"INBOX\" (MESSAGES 2 UIDNEXT 3)\r\n"),
+        "no refused APPEND stored anything: {out}"
+    );
+
+    let guard = fix.read().unwrap();
+    let archived = guard
+        .emails
+        .iter()
+        .find(|e| e.mailbox_ids == ["mbx-bob-archive"])
+        .expect("filed into bob's archive");
+    assert_eq!(archived.account_id, "account-bob");
+    assert!(archived.keywords.is_empty(), "lri sets no flags");
+    drop(guard);
+
+    let appends: Vec<_> = log
+        .snapshot()
+        .into_iter()
+        .filter(|e| e.command == "APPEND")
+        .collect();
+    assert_eq!(appends.len(), 12);
+    assert_eq!(appends[0].detail["args"], format!("\"INBOX\" {n} octets"));
+    for entry in &appends {
+        assert!(
+            !entry.detail.to_string().contains("Secret draft body"),
+            "{entry:?}"
+        );
+    }
 }
 
 /// COPYUID on `UID COPY` names only the UIDs the copy assigned. A
@@ -2202,8 +2405,10 @@ async fn shared_move_checks_source_and_target_rights() {
 }
 
 /// Target resolution distinguishes a real mailbox the viewer holds no
-/// grant on (NOPERM, as SELECT does) from an unknown name (TRYCREATE),
-/// and a target of a different owner than the selection stays CANNOT.
+/// grant on (NOPERM, as SELECT does) from an unknown name (TRYCREATE).
+/// A target of a different owner than the selection is served: a new
+/// message is minted in the target's account (Projects already holds
+/// UID 1, so the copy is UID 2 and the move's copy UID 3).
 #[tokio::test]
 async fn shared_copy_target_resolution_outcomes() {
     let script = b"\
@@ -2218,8 +2423,12 @@ async fn shared_copy_target_resolution_outcomes() {
     let out = run_with_fixture_path("fixtures/imap-shared-copy.toml", script).await;
     assert!(out.contains("a3 NO [NOPERM] UID COPY target"), "{out}");
     assert!(out.contains("a4 NO [TRYCREATE]"), "{out}");
-    assert!(out.contains("a6 NO [CANNOT] UID COPY"), "{out}");
-    assert!(out.contains("a7 NO [CANNOT] UID MOVE"), "{out}");
+    assert!(
+        out.contains("a6 OK [COPYUID 1 1 2] UID COPY completed\r\n"),
+        "{out}"
+    );
+    assert!(out.contains("* OK [COPYUID 1 1 3] Moved\r\n"), "{out}");
+    assert!(out.contains("a7 OK [HIGHESTMODSEQ "), "{out}");
 }
 
 /// bifrost guards every STORE with the MODSEQ its CONDSTORE inventory

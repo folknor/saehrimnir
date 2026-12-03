@@ -12,8 +12,11 @@ name = "imap-shared-copy"
 #                                                 cannot reach
 #
 # COPY needs `i` on the TARGET only; MOVE needs `t` + `e` on the source
-# and `i` on the target. Alice's own INBOX is a different owner, so any
-# copy between it and bob's tree is refused with CANNOT.
+# and `i` on the target. Alice's own INBOX is a different owner, so a
+# copy between it and bob's tree mints a new message in the target's
+# account, carrying only the flags alice may set there: her `\Seen`
+# `\Flagged` message lands in Projects with both and in Archive (no `s`,
+# no `w`) with neither.
 
 [[account]]
 id = "account-alice"
@@ -40,6 +43,7 @@ received_at = "2026-01-15T10:00:00Z"
 from = "sender@example.com"
 to = ["alice@example.com"]
 subject = "Alice private"
+keywords = ["$seen", "$flagged"]
 body_text = "Alice's own inbox email."
 
 [[mailbox]]

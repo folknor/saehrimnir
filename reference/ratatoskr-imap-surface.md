@@ -137,8 +137,10 @@ Advertised in v0:
 
 NOT advertised in v0:
 
-- `NOTIFY`, `COMPRESS`, `APPEND` (write paths),
+- `NOTIFY`, `COMPRESS`, `MULTIAPPEND`, `LITERAL+`, `APPENDLIMIT`,
   `XLIST` (Google extension; client falls back to LIST + attributes).
+  Plain `APPEND` is base IMAP4rev1, not a capability, and is served
+  (see "Mutation surface").
 - `SPECIAL-USE` is fine to advertise or omit; only the per-folder
   attribute flags matter (`\Sent`, `\Trash`, etc.) and those are
   emitted on LIST regardless.
@@ -265,9 +267,14 @@ NOT advertised in v0:
 
 ## Message fetching - initial sync
 
-- Per-folder: `UID FETCH 1:* (UID FLAGS INTERNALDATE BODY.PEEK[])` in
-  batches of 200 messages. `client/sync.rs`, `client/mod.rs`,
-  `CHUNK_SIZE` in `sync_pipeline.rs`.
+- Per-folder (legacy client): `UID FETCH 1:* (UID FLAGS INTERNALDATE
+  BODY.PEEK[])` in client-side batches. `client/sync.rs`,
+  `client/mod.rs`, `CHUNK_SIZE` in `sync_pipeline.rs`. The batch size
+  is the client's choice, expressed in the UID set it sends; the mock
+  answers whatever set arrives with one FETCH response per matched
+  message and imposes no boundary of its own, and bifrost chunks by
+  its own constants, so there is no server-side batch boundary to
+  model.
 - Attributes:
   - `UID` - numeric message id.
   - `FLAGS` - `\Seen`, `\Flagged`, `\Draft`, plus custom keywords.
@@ -613,20 +620,58 @@ delta on the same fixture.
   account and still lists the mailbox, numbered after that filter. A
   UID and a sequence number therefore name the same message on every
   command of a connection.
-- `UID COPY <set> <mailbox>` adds the target mailbox id to each
-  matched email's `mailbox_ids[]`. The source mailbox keeps the
+- `UID COPY <set> <mailbox>` into a mailbox of the selection's own
+  owner adds the target mailbox id to each matched email's
+  `mailbox_ids[]`; a target of another owner gets a new message
+  instead (next bullet). The source mailbox keeps the
   email and its UID; the copy appears in the target with that
   mailbox's local sequence numbering. Unknown target -> `NO
   [TRYCREATE]`; shared (`#user/...`) targets and the rights checks
   are under "Shared folders". The tagged OK carries
   `[COPYUID <target uidvalidity> <src uids> <dst uids>]` (RFC 4315)
   pairing, in ascending source-UID order, each message that gained a
-  slot in the target. A message already in the target - a re-copy, or
+  slot in the target. For a same-owner copy, a message already in the
+  target - a re-copy, or
   a copy into the selected mailbox itself - is a no-op: the model
   cannot make the distinct second message real IMAP would, so no UID
   was assigned and it is left out of the pairs (never reported at the
   UID it already had). A COPY that assigned nothing is a bare
   `OK UID COPY completed`.
+- Within one owner a copy is that membership add on the same `Email`,
+  so its flags stay shared by every mailbox holding it: the
+  Gmail-shaped model JMAP keywords and Gmail labels project, and a
+  deliberate departure from IMAP COPY, which makes an independent
+  message whose flags RFC 4314 filters by the target's rights. A
+  target owned by ANOTHER account (see "Shared folders") is the one
+  place a membership add cannot represent the copy, so there COPY and
+  MOVE mint a new message: a fresh never-reissued id in the target's
+  account, the source's content and INTERNALDATE, only the flags the
+  caller could STORE on the target, threading within the target
+  account, and attachment blob ids prefixed with the new id. The
+  multipart boundary derives from the email id, so a copied
+  structured-attachment message is valid multipart whose bytes differ
+  from the source's in the boundary token.
+- `APPEND <mailbox> [(<flags>)] ["<date-time>"] <literal>` files one
+  message (bifrost: a draft as `(\Draft)` into Drafts, a sent message
+  as `(\Seen)` into Sent). The target resolves for the authenticated
+  account, personal or `#user/`, in Authenticated or Selected state
+  (an `EXAMINE` selection included); unknown -> `NO [TRYCREATE]`, a
+  revoked shared path -> `NO [NOPERM] APPEND target ... access
+  revoked`, no `i` -> `NO [NOPERM]`. The message is projected by
+  `Email::from_raw_rfc822` into the target's owning account (fresh id,
+  flags filtered as for a cross-owner copy, INTERNALDATE from the
+  argument or else the fixture's delivery anchor, server threading),
+  one `email_created` transition, and the tagged OK carries
+  `[APPENDUID <uidvalidity> <uid>]` (RFC 4315) unless the caller lacks
+  `r` on the target. A flag no client may set (`\Recent`, an unknown
+  `\` token), a keyword that is not an atom, or an invalid date-time is
+  `BAD` (STORE applies the same flag rule). The request log entry's
+  `detail.args` is `"<mailbox>" <n> octets`, never the message (empty
+  when the command does not parse). Limits: the literal must be UTF-8
+  (the command reader refuses anything else) and the whole command
+  fits the reader's
+  command budget (`MAX_COMMAND_OCTETS` in `src/imap.rs`), so a raw
+  non-UTF-8 message or a large attachment cannot be filed.
 - `UID MOVE` into a mailbox the message already belongs to keeps the
   UID it holds there (and `COPYUID` names it) rather than minting a
   second slot, so an email is never two messages of one mailbox.
@@ -676,8 +721,8 @@ delta on the same fixture.
 
 ## Out of scope for v0
 
-- APPEND, and plain (non-`UID`) `MOVE` - not driven by ratatoskr's
-  writeback flow. (`UID MOVE` and `CREATE` / `RENAME` / `DELETE` are
+- Plain (non-`UID`) `MOVE` - bifrost moves with `UID MOVE`.
+  (`UID MOVE`, `APPEND` and `CREATE` / `RENAME` / `DELETE` are
   implemented.)
 - NOTIFY, COMPRESS - bandwidth / push-refinement optimisations
   (`IDLE` itself is implemented; see above).
@@ -772,16 +817,17 @@ rights = "lr"                  # RFC 4314 rights; default "lr"
   3. Target: `i` (RFC 4314 4 puts COPY's insert right on the
      destination) -> else `NO [NOPERM] <cmd> not permitted on the
      target folder ...`.
-  4. Owner: a target owned by a different account than the
-     selection's owner (a shared selection into the borrower's own
-     mailbox, or a personal selection into someone's shared folder) is
-     refused with `NO [CANNOT] ... across accounts is not modelled`,
-     and nothing changes. A real server would create a new message
-     owned by the target account; the fixture's `Email` belongs to
-     exactly one account, and adding the other account's mailbox to
-     the email would build the straddling email the loader rejects.
-     Same owner (`#user/bob/INBOX` -> `#user/bob/Archive`) is a plain
-     in-account membership add.
+  Then the owner decides the shape. Same owner (`#user/bob/INBOX` ->
+  `#user/bob/Archive`) is a plain in-account membership add. A target
+  owned by a different account than the selection's owner (a shared
+  selection into the borrower's own mailbox - bifrost's bulk move out
+  of a shared folder - or a personal selection into someone's shared
+  folder) gets a NEW message minted in the target's account (see
+  "Mutation surface"), since a fixture `Email` belongs to exactly one
+  account; it carries only the flags the caller may set there. A
+  cross-owner MOVE then removes the source from the selected mailbox
+  as an expunge would, destroying it when that was its last
+  membership.
   `UID MOVE` into the selected mailbox itself is an accepted no-op
   that needs only `i` on it (RFC 6851 3.3: allowed whenever COPY there
   is), except on an `EXAMINE` selection.
@@ -846,6 +892,9 @@ drives it.
   falls back to raw TCP recovery.
 
 ## Constants worth knowing
+
+These are the OLD ratatoskr-direct client's; bifrost's live in its own
+`crates/imap` and differ.
 
 - TCP_CONNECT_TIMEOUT: 30s. `connection.rs`.
 - IMAP_CMD_TIMEOUT: 30s (SELECT, STATUS, LIST, CAPABILITY).
