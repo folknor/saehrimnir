@@ -943,9 +943,10 @@ grantee's shared mailboxes as `#user/<owner>/<path>` (a bare
 `LIST "" "*"` stays personal-only); `MYRIGHTS` / `GETACL` report
 rights (owner holds `lrswipkxtea` implicitly, grants default
 `lr`; reading the ACL through GETACL needs the administer right `a`,
-so a grantee without it is refused). `UID COPY` / `UID MOVE` answer
-`OK [COPYUID ...]` for the UIDs they assign, withheld when the target
-lacks `r`. `SELECT #user/<owner>/<path>` records the owner on the
+so a grantee without it is refused). `UID COPY` answers a tagged
+`OK [COPYUID ...]` for the UIDs it assigns; `UID MOVE` sends it as an
+untagged OK before its expunge report and tags `[HIGHESTMODSEQ n]`;
+both withhold it when the target lacks `r`. `SELECT #user/<owner>/<path>` records the owner on the
 connection's `Selection` (`owner`), and every selected-mailbox read
 (`UID FETCH` / `UID SEARCH` / `IDLE`) scopes through
 `effective_account()` so a shared SELECT reads the owner's

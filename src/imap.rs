@@ -1892,11 +1892,18 @@ impl Conn {
         // FETCH responses. The mock keeps no per-expunge modseq, so it
         // reports every retired slot in the set; RFC 7162 permits a
         // server to over-report, and the client must tolerate it.
+        // `*` resolves once for the command, so the VANISHED report and
+        // the FETCH lines read the same set.
+        let mut resolved: Option<ResolvedUidSet> = None;
         if vanished {
             let gone: Option<Vec<u32>> = {
                 let fix = self.fix_read();
-                (!self.selection_is_stale(&fix))
-                    .then(|| expunged_uids(&fix, &selected_id, Some(&set)))
+                (!self.selection_is_stale(&fix)).then(|| {
+                    let r = set.resolve_in(&fix, self.effective_account(), &selected_id);
+                    let gone = expunged_uids(&fix, &selected_id, Some(&r));
+                    resolved = Some(r);
+                    gone
+                })
             };
             let Some(gone) = gone else {
                 return self.bye_stale_selection().await;
@@ -1913,6 +1920,9 @@ impl Conn {
             let fix = self.fix_read();
             let acct = self.effective_account();
             (!self.selection_is_stale(&fix)).then(|| {
+                let set = resolved
+                    .take()
+                    .unwrap_or_else(|| set.resolve_in(&fix, acct, &selected_id));
                 mailbox_messages(&fix, acct, &selected_id)
                     .into_iter()
                     .enumerate()
@@ -2058,6 +2068,7 @@ impl Conn {
                     .or_else(|| store_op.refusal(&held))
             };
             let blocked = stale || refused.is_some();
+            let set = set.resolve_in(&fix, &acct, &selected_id);
             let targets: Vec<(u32, u32, String, u64)> = mailbox_messages(&fix, &acct, &selected_id)
                 .into_iter()
                 .enumerate()
@@ -2250,15 +2261,16 @@ impl Conn {
     /// 2.3.1.1 UID stability), so a resync reflects the move. Emits the
     /// RFC 6851 untagged expunge report - `* VANISHED <uids>` when the
     /// connection has `ENABLE QRESYNC`d, else `* N EXPUNGE`
-    /// highest-sequence-first - then a tagged `OK [COPYUID ...]`
-    /// (RFC 6851 Section 4.3 / RFC 4315 Section 3).
+    /// highest-sequence-first - preceded by an untagged
+    /// `* OK [COPYUID ...]` and followed by a tagged OK carrying
+    /// `[HIGHESTMODSEQ n]` (RFC 6851 Sections 4.3 / 4.4, RFC 9051
+    /// Section 6.4.8).
     ///
     /// bifrost prefers `UID MOVE` whenever the server advertises the
-    /// `MOVE` capability (which it now does); its `uid_move_messages`
-    /// otherwise falls back to COPY + STORE `\Deleted` + UID EXPUNGE,
-    /// but only when UIDPLUS is advertised. The mock advertised neither
-    /// MOVE nor UIDPLUS before this, so an IMAP move could not land at
-    /// all. Returns `NO [TRYCREATE]` when the target does not resolve.
+    /// `MOVE` capability; its `uid_move_messages` otherwise falls back
+    /// to COPY + STORE `\Deleted` + UID EXPUNGE, but only when UIDPLUS
+    /// is advertised. Returns `NO [TRYCREATE]` when the target does not
+    /// resolve.
     async fn cmd_uid_move(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
         if !matches!(self.state, State::Selected) {
             return self
@@ -2375,18 +2387,29 @@ impl Conn {
             return self.write_line(&format!("{tag} {tail}")).await;
         }
 
+        // COPYUID goes in an UNTAGGED OK sent BEFORE the expunge report
+        // (RFC 9051 section 6.4.8 requires it; RFC 6851 section 4.3
+        // advises it): the client learns the destination UIDs before it
+        // is told the sources are gone. Unlike UID COPY, whose tagged OK
+        // carries it. Destination incarnation's UIDVALIDITY; none when
+        // nothing moved or the target is not selectable by the viewer.
+        let moved = !src_uids.is_empty();
+        let pairs: Vec<(u32, u32)> = src_uids.iter().copied().zip(dst_uids).collect();
+        let code = copyuid_code(dst_uidvalidity, &pairs, &target_rights);
+        if !code.is_empty() {
+            self.write_line(&format!("* OK {code}Moved")).await?;
+        }
+
         // Untagged expunge report (RFC 6851 Section 3): VANISHED when
         // QRESYNC is enabled (RFC 7162 Section 3.2.10), else EXPUNGE
         // highest-sequence-first so earlier (higher) removals never
         // renumber the ones still to come.
         if self.qresync_enabled {
-            if !src_uids.is_empty() {
-                let uids = src_uids
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                self.write_line(&format!("* VANISHED {uids}")).await?;
+            if moved {
+                let mut uids = src_uids;
+                uids.sort_unstable();
+                self.write_line(&format!("* VANISHED {}", format_uid_ranges(&uids)))
+                    .await?;
             }
         } else {
             expunged_seqs.sort_by_key(|s| std::cmp::Reverse(*s));
@@ -2395,12 +2418,19 @@ impl Conn {
             }
         }
 
-        // Tagged OK carries COPYUID (RFC 6851 Section 4.3) with the
-        // destination incarnation's UIDVALIDITY; none when nothing
-        // moved or the target is not selectable by the viewer.
-        let pairs: Vec<(u32, u32)> = src_uids.into_iter().zip(dst_uids).collect();
-        let code = copyuid_code(dst_uidvalidity, &pairs, &target_rights);
-        self.write_line(&format!("{tag} OK {code}UID MOVE completed"))
+        // RFC 6851 section 4.4: a server that stores mod-sequences (we
+        // advertise CONDSTORE) sends the source mailbox's updated
+        // HIGHESTMODSEQ once anything moved. The source is the
+        // selection's owner, which `effective_account` names.
+        if moved {
+            let hms = self.fix_read().imap_highestmodseq(&acct);
+            return self
+                .write_line(&format!(
+                    "{tag} OK [HIGHESTMODSEQ {hms}] UID MOVE completed"
+                ))
+                .await;
+        }
+        self.write_line(&format!("{tag} OK UID MOVE completed"))
             .await
     }
 
@@ -2912,7 +2942,8 @@ fn copy_move_target(
 }
 
 /// The `[COPYUID ...] ` response code (with its trailing space) a
-/// successful `UID COPY` / `UID MOVE` puts before its tagged text, or
+/// successful `UID COPY` puts before its tagged text (and `UID MOVE`
+/// before the text of its untagged pre-expunge OK), or
 /// the empty string when there is none to send. `pairs` are
 /// `(source uid, destination uid)` in ascending source order; RFC 4315
 /// section 3 lists them positionally. None is sent when no message
@@ -2962,6 +2993,7 @@ fn matched_messages(
     mailbox_id: &str,
     set: &UidSet,
 ) -> Vec<(u32, u32, String)> {
+    let set = set.resolve_in(fixture, account_id, mailbox_id);
     mailbox_messages(fixture, account_id, mailbox_id)
         .into_iter()
         .enumerate()
@@ -3355,52 +3387,98 @@ fn parse_imap_date(s: &str) -> Option<civil::Date> {
 
 // ── UID FETCH helpers ───────────────────────────────────────────────
 
-/// One entry in an RFC 3501 sequence-set.
+/// One endpoint of an RFC 3501 sequence-set entry: a number, or `*`.
 #[derive(Debug, Clone, Copy)]
-enum UidSetItem {
-    Single(u32),
-    /// `lo:hi`, where `hi == None` means `*`.
-    Range(u32, Option<u32>),
+enum Bound {
+    Num(u32),
+    Star,
 }
 
+impl Bound {
+    fn value(self, star: u32) -> u32 {
+        match self {
+            Bound::Num(n) => n,
+            Bound::Star => star,
+        }
+    }
+}
+
+/// A parsed UID sequence-set, `*` still unresolved. `*` is not a
+/// number the parser can know: RFC 3501 section 9 makes it the UID of
+/// the mailbox's last message (UIDNEXT when it is empty), so a set only
+/// matches once [`UidSet::resolve`] has been handed that value. Every
+/// entry is a `(lo, hi)` pair, a single UID being `n:n`.
 #[derive(Debug)]
-struct UidSet(Vec<UidSetItem>);
+struct UidSet(Vec<(Bound, Bound)>);
 
 impl UidSet {
+    fn has_star(&self) -> bool {
+        self.0
+            .iter()
+            .any(|(a, b)| matches!(a, Bound::Star) || matches!(b, Bound::Star))
+    }
+
+    /// Substitute `star` for `*`, THEN order each range's endpoints.
+    /// The order matters: `5:*` against a last UID of 3 is `3:5`, so it
+    /// names message 3 (RFC 3501 section 9) rather than nothing.
+    fn resolve(&self, star: u32) -> ResolvedUidSet {
+        ResolvedUidSet(
+            self.0
+                .iter()
+                .map(|(a, b)| {
+                    let (a, b) = (a.value(star), b.value(star));
+                    (a.min(b), a.max(b))
+                })
+                .collect(),
+        )
+    }
+
+    /// Resolve against the selected mailbox. One command resolves once
+    /// and uses the result for every match it makes (`UID FETCH
+    /// VANISHED` filters retired slots and live messages with the same
+    /// set), so the two can never disagree on what `*` meant.
+    fn resolve_in(&self, fixture: &Fixture, account_id: &str, mailbox_id: &str) -> ResolvedUidSet {
+        let star = mailbox_messages(fixture, account_id, mailbox_id)
+            .last()
+            .map_or_else(|| fixture.uidnext(mailbox_id), |(uid, _)| *uid);
+        self.resolve(star)
+    }
+}
+
+/// A [`UidSet`] with `*` substituted: inclusive `(lo, hi)` ranges.
+#[derive(Debug)]
+struct ResolvedUidSet(Vec<(u32, u32)>);
+
+impl ResolvedUidSet {
     fn matches(&self, uid: u32) -> bool {
-        self.0.iter().any(|item| match item {
-            UidSetItem::Single(n) => *n == uid,
-            UidSetItem::Range(lo, hi) => uid >= *lo && hi.is_none_or(|h| uid <= h),
-        })
+        self.0.iter().any(|(lo, hi)| (*lo..=*hi).contains(&uid))
     }
 }
 
 fn parse_uid_set(s: &str) -> Option<UidSet> {
+    let bound = |s: &str| -> Option<Bound> {
+        if s == "*" {
+            Some(Bound::Star)
+        } else {
+            s.parse().ok().map(Bound::Num)
+        }
+    };
     let mut items = Vec::new();
     for part in s.split(',') {
         let part = part.trim();
         if part.is_empty() {
             return None;
         }
-        if let Some((a, b)) = part.split_once(':') {
-            // RFC 3501 section 9 (seq-range): `4:2` is `2:4`, and `*`
-            // may stand on either side (`*:4` is `4:*`).
-            let end = |s: &str| -> Option<Option<u32>> {
-                if s == "*" {
-                    Some(None)
-                } else {
-                    s.parse().ok().map(Some)
-                }
-            };
-            let item = match (end(a)?, end(b)?) {
-                (Some(x), Some(y)) => UidSetItem::Range(x.min(y), Some(x.max(y))),
-                (Some(x), None) | (None, Some(x)) => UidSetItem::Range(x, None),
-                (None, None) => return None,
-            };
-            items.push(item);
-        } else {
-            items.push(UidSetItem::Single(part.parse().ok()?));
-        }
+        // RFC 3501 section 9 (seq-range): `4:2` is `2:4`, `*` may stand
+        // alone or on either side, and `*:*` is legal.
+        let item = match part.split_once(':') {
+            Some((a, b)) => (bound(a)?, bound(b)?),
+            None => {
+                let n = bound(part)?;
+                (n, n)
+            }
+        };
+        items.push(item);
     }
     if items.is_empty() {
         None
@@ -3852,7 +3930,7 @@ struct QResync {
     /// 3rd element (optional): the UID set the client still believes is
     /// live. When present, `VANISHED (EARLIER)` is bounded to it; when
     /// absent the mock reports every expunged slot.
-    known_uids: Option<UidSet>,
+    known_uids: Option<ResolvedUidSet>,
 }
 
 /// Parse `SELECT`/`EXAMINE` arguments: a mailbox astring optionally
@@ -3894,10 +3972,17 @@ fn parse_select_args(args: &str) -> Option<SelectArgs> {
             // Optional known-UID set (3rd element). Absent when the next
             // token closes the QRESYNC group or opens the seq-match
             // parens.
+            // RFC 7162 section 7 forbids `*` in known-uids: the client
+            // names UIDs it holds, never "the last one", so a starred set
+            // is a syntax error rather than a set to resolve.
             let known_uids = if p.peek(')') || p.peek('(') {
                 None
             } else {
-                Some(parse_uid_set(&p.next_atom()?)?)
+                let set = parse_uid_set(&p.next_atom()?)?;
+                if set.has_star() {
+                    return None;
+                }
+                Some(set.resolve(0))
             };
             // Optional 4th element: seq-match-data `(known-seqs
             // known-uids)`. Parsed-and-skipped: the mock derives
@@ -3932,7 +4017,7 @@ fn parse_select_args(args: &str) -> Option<SelectArgs> {
 /// UIDs expunged from `mailbox_id` (slots retired to `None` in the UID
 /// history), bounded to `known` when the client supplied a QRESYNC
 /// known-UID set. Ascending. Drives `VANISHED (EARLIER)`.
-fn expunged_uids(fixture: &Fixture, mailbox_id: &str, known: Option<&UidSet>) -> Vec<u32> {
+fn expunged_uids(fixture: &Fixture, mailbox_id: &str, known: Option<&ResolvedUidSet>) -> Vec<u32> {
     fixture
         .uid_history(mailbox_id)
         .iter()
@@ -5505,15 +5590,33 @@ mod tests {
 
     #[test]
     fn parse_uid_set_handles_single_range_and_combo() {
-        let s = parse_uid_set("1").unwrap();
+        let s = parse_uid_set("1").unwrap().resolve(9);
         assert!(s.matches(1) && !s.matches(2));
-        let s = parse_uid_set("1:3").unwrap();
+        let s = parse_uid_set("1:3").unwrap().resolve(9);
         assert!(s.matches(1) && s.matches(3) && !s.matches(4));
-        let s = parse_uid_set("5:*").unwrap();
-        assert!(!s.matches(4) && s.matches(5) && s.matches(999_999));
-        let s = parse_uid_set("1,3,5:7").unwrap();
+        // `*` is the last UID, not "unbounded".
+        let s = parse_uid_set("5:*").unwrap().resolve(9);
+        assert!(!s.matches(4) && s.matches(5) && s.matches(9) && !s.matches(10));
+        let s = parse_uid_set("1,3,5:7").unwrap().resolve(9);
         assert!(s.matches(1) && !s.matches(2) && s.matches(3));
         assert!(s.matches(5) && s.matches(7) && !s.matches(8));
+    }
+
+    #[test]
+    fn uid_set_star_resolves_before_ranges_order() {
+        // Bare `*` names only the last UID.
+        let s = parse_uid_set("*").unwrap().resolve(3);
+        assert!(s.matches(3) && !s.matches(2) && !s.matches(4));
+        // `*:*` is legal and the same thing.
+        let s = parse_uid_set("*:*").unwrap().resolve(3);
+        assert!(s.matches(3) && !s.matches(2));
+        // A low end above the last UID still names the last message
+        // (RFC 3501 section 9: `5:*` against last UID 3 is `3:5`).
+        let s = parse_uid_set("5:*").unwrap().resolve(3);
+        assert!(s.matches(3) && s.matches(5) && !s.matches(2));
+        assert!(parse_uid_set("*").unwrap().has_star());
+        assert!(!parse_uid_set("1:3,7").unwrap().has_star());
+        assert!(parse_uid_set("**").is_none() && parse_uid_set("1:").is_none());
     }
 
     #[test]
@@ -5578,6 +5681,9 @@ mod tests {
         // Optional 4th seq-match-data element is skipped, not an error.
         let s = parse_select_args("\"INBOX\" (QRESYNC (1 42 1:3 (1,2,3 1:3)))").unwrap();
         assert!(s.qresync.unwrap().known_uids.is_some());
+        // RFC 7162 section 7: `*` is not allowed in known-uids.
+        assert!(parse_select_args("\"INBOX\" (QRESYNC (1 42 1:*))").is_none());
+        assert!(parse_select_args("\"INBOX\" (QRESYNC (1 42 *))").is_none());
     }
 
     #[test]

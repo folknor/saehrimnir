@@ -515,12 +515,33 @@ delta on the same fixture.
 - `UID MOVE` into a mailbox the message already belongs to keeps the
   UID it holds there (and `COPYUID` names it) rather than minting a
   second slot, so an email is never two messages of one mailbox.
+- `UID MOVE` answers in this order: an untagged
+  `* OK [COPYUID <target uidvalidity> <src uids> <dst uids>] Moved`,
+  then the expunge report (`* VANISHED <uids>` once QRESYNC is
+  enabled, else `* N EXPUNGE` highest-sequence-first), then a tagged
+  `OK [HIGHESTMODSEQ <n>] UID MOVE completed` naming the source
+  account's updated mod-sequence. RFC 9051 section 6.4.8 requires
+  COPYUID untagged and before the expunges (RFC 6851 section 4.3
+  advises it), so a client learns the destination UIDs before hearing
+  the sources are gone; RFC 6851 section 4.4 requires the
+  HIGHESTMODSEQ. bifrost's MOVE consumer reads the untagged COPYUID and
+  keeps a tagged HIGHESTMODSEQ alongside it. A MOVE that moved nothing
+  sends neither code, only `OK UID MOVE completed`. COPY keeps COPYUID
+  on its tagged OK.
 - Neither COPY nor MOVE sends `COPYUID` when the viewer lacks `r` on
   the target (RFC 4315 section 3; RFC 9051 section 6.4.7 makes it a
   MUST NOT): a client that could not SELECT the target is not told
   its UIDs.
-- A sequence set's ranges may be written either way round (`4:2` is
-  `2:4`, `*:4` is `4:*`, RFC 3501 section 9) on every UID command.
+- In a UID command's sequence set, `*` is the UID of the selected
+  mailbox's last message (UIDNEXT when it is empty), RFC 3501
+  section 9. It may stand alone (`UID FETCH *`), on either side of a
+  range, or on both (`*:*`), and a range's ends may be written either
+  way round (`4:2` is `2:4`). `*` is substituted before the range is
+  ordered, so `99:*` against a last UID of 3 is `3:99` and names
+  message 3, not nothing. The command resolves `*` once, so `UID FETCH
+  ... (VANISHED)` filters retired UIDs and live messages with the same
+  set. The QRESYNC `known-uids` SELECT parameter refuses `*` (`BAD`),
+  as RFC 7162 section 7 forbids it there.
 - `UID EXPUNGE <set>` removes every matched email that carries
   `\Deleted` *from the current mailbox*. If the email no longer
   belongs to any mailbox after the operation, the email is

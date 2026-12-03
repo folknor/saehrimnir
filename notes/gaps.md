@@ -113,17 +113,29 @@ gated on our own advertisement - ENVELOPE breaks it regardless.
 |---|---|---|---|
 | `SELECT (QRESYNC ...)` + `VANISHED` responses | `factory.rs:349` ENABLEs QRESYNC; `changes.rs` does QRESYNC SELECT and reads `VANISHED` for delta | MISSING (no `VANISHED` emit). bifrost **degrades to CONDSTORE** on QRESYNC SELECT failure (`changes.rs:268`), so soft - BUT the CONDSTORE fallback still needs MODSEQ FETCH (above) to work | M - either implement VANISHED, or rely on CONDSTORE fallback once MODSEQ lands |
 
-**OPEN: `UID MOVE` sends `COPYUID` in the tagged OK, after the
-expunge report.** RFC 6851 section 4.3 advises, and RFC 9051 requires,
-an untagged `* OK [COPYUID ...]` before the `EXPUNGE` / `VANISHED`
-lines. bifrost expects the untagged form but also parses the tagged
-one, so nothing breaks today; changing it is a contract change to
-`reference/ratatoskr-imap-surface.md`.
+**OPEN: `UID SEARCH` reads a bare sequence set as UIDs.** RFC 3501
+section 6.4.4 / RFC 9051 section 6.4.4: a bare `<sequence-set>` search
+key names message SEQUENCE numbers even under `UID SEARCH`; only the
+`UID <set>` key names UIDs. `parse_uid_search` builds its own
+`UidRange` for the bare form, matches it against UIDs, and treats
+`n:*` as unbounded (so `99:*` past the last message finds nothing,
+where `*` should resolve to the last message). The contract's
+`UID SEARCH <last_uid+1>:*` line encodes the same misreading. bifrost
+currently drives `UID SEARCH ALL` and `UID SEARCH UID lo:hi`, so
+nothing breaks today. The fix moves both forms onto `UidSet` (one
+`*` rule) with the bare form resolved over sequence numbers, and
+rewrites the contract line.
 
-**OPEN: a bare `*` in a UID set is `BAD`.** `parse_uid_set` accepts
-`*` only as a range end (`n:*`, `*:n`); a lone `*` (the highest UID)
-does not parse, so `UID FETCH *` replies `BAD`. Serving it needs the
-set to know the mailbox's highest live UID when matching.
+**OPEN: `UID EXPUNGE` under QRESYNC omits `HIGHESTMODSEQ`.** RFC 7162
+section 3.2.9 wants the updated HIGHESTMODSEQ on the tagged OK once
+something was expunged with QRESYNC enabled. `UID MOVE` sends it; `UID
+EXPUNGE` does not.
+
+**OPEN: QRESYNC seq-match-data is skipped unvalidated.** The optional
+`(known-sequence-set known-uid-set)` pair in a `SELECT ... (QRESYNC
+...)` is skipped as balanced parens, so neither set is syntax-checked
+and a `*` in it (RFC 7162 section 7 forbids one) is accepted. The
+`known-uids` argument before it does refuse `*`.
 
 ### Intentional omissions confirmed safe
 `APPEND`, plain `MOVE`, `NOTIFY`, and `COMPRESS` return `BAD` and

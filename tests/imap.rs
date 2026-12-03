@@ -1745,10 +1745,14 @@ async fn uid_move_into_mailbox_already_holding_message_reuses_its_uid() {
         q LOGOUT\r\n";
     let out = run_with_lua_scenario(scenario, imap_script).await;
     // e1 already held Archive UID 2; the move reports it, not a new 4.
-    assert!(
-        out.contains("c OK [COPYUID 1 1 2] UID MOVE completed\r\n"),
-        "{out}"
-    );
+    // COPYUID rides an untagged OK sent before the expunge report (RFC
+    // 9051 section 6.4.8); the tagged OK carries HIGHESTMODSEQ instead.
+    let c = window(&out, "b", "c");
+    let copyuid = c.find("* OK [COPYUID 1 1 2] Moved\r\n").expect(&out);
+    let expunge = c.find("* 1 EXPUNGE\r\n").expect(&out);
+    assert!(copyuid < expunge, "{out}");
+    assert!(out.contains("c OK [HIGHESTMODSEQ "), "{out}");
+    assert!(!out.contains("c OK [COPYUID"), "{out}");
     assert!(out.contains("* 3 EXISTS\r\n"), "no duplicate slot: {out}");
     // Expunging e1 removes it from Archive entirely.
     assert!(out.contains("* 2 EXPUNGE\r\n"), "{out}");
@@ -1861,6 +1865,26 @@ async fn reversed_uid_range_matches_like_ascending() {
     assert_eq!(e, f, "{out}");
 }
 
+/// `*` is the UID of the mailbox's last message (RFC 3501 section 9):
+/// a bare `*` and `*:*` name only it, and a range whose low end lies
+/// past it (`99:*`) still names it rather than nothing.
+#[tokio::test]
+async fn star_uid_names_the_last_message() {
+    let script = b"\
+        a LOGIN \"u\" \"p\"\r\n\
+        b SELECT \"INBOX\"\r\n\
+        c UID FETCH * (UID)\r\n\
+        d UID FETCH *:* (UID)\r\n\
+        e UID FETCH 99:* (UID)\r\n\
+        f LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+    for (from, to) in [("b", "c"), ("c", "d"), ("d", "e")] {
+        let w = window(&out, from, to);
+        assert!(w.contains("* 2 FETCH (UID 2)"), "{from}..{to}: {out}");
+        assert!(!w.contains("(UID 1)"), "{from}..{to}: {out}");
+    }
+}
+
 /// COPY's `i` right is judged on the DESTINATION (RFC 4314 section 4),
 /// so a read-only (`lr`) shared source copies into a same-owner
 /// insert-only (`lri`) shared target, addressed by its `#user/` name.
@@ -1922,10 +1946,8 @@ async fn shared_move_checks_source_and_target_rights() {
         "{out}"
     );
     assert!(out.contains("* 1 EXPUNGE\r\n"), "{out}");
-    assert!(
-        out.contains("a7 OK [COPYUID 1 1 1] UID MOVE completed"),
-        "{out}"
-    );
+    assert!(out.contains("* OK [COPYUID 1 1 1] Moved\r\n"), "{out}");
+    assert!(out.contains("a7 OK [HIGHESTMODSEQ "), "{out}");
     // MOVE into the selection itself is COPY-shaped: `i` on the target
     // suffices, the source's missing `t` / `e` does not refuse it.
     assert!(out.contains("a9 OK UID MOVE completed"), "{out}");
@@ -2079,10 +2101,13 @@ async fn deleted_and_recreated_mailbox_gets_new_uidvalidity_and_uid_space() {
         window(&out, "A003", "A004").contains("* OK [UIDVALIDITY 1] "),
         "{out}"
     );
-    assert!(
-        out.contains("A007 OK [COPYUID 1 1 1] UID MOVE completed\r\n"),
-        "{out}"
-    );
+    // Under QRESYNC the untagged COPYUID still precedes the VANISHED
+    // report.
+    let a007 = window(&out, "A006", "A007");
+    let copyuid = a007.find("* OK [COPYUID 1 1 1] Moved\r\n").expect(&out);
+    let vanished = a007.find("* VANISHED 1\r\n").expect(&out);
+    assert!(copyuid < vanished, "{out}");
+    assert!(out.contains("A007 OK [HIGHESTMODSEQ "), "{out}");
     assert!(out.contains("A010 OK UID EXPUNGE completed\r\n"), "{out}");
     assert!(out.contains("A012 OK DELETE completed\r\n"), "{out}");
     assert!(out.contains("A013 OK CREATE completed\r\n"), "{out}");
@@ -2107,7 +2132,7 @@ async fn deleted_and_recreated_mailbox_gets_new_uidvalidity_and_uid_space() {
     // A message moved into the new incarnation starts over at UID 1,
     // reported under the new UIDVALIDITY.
     assert!(
-        out.contains("A019 OK [COPYUID 2 2 1] UID MOVE completed\r\n"),
+        window(&out, "A018", "A019").contains("* OK [COPYUID 2 2 1] Moved\r\n"),
         "{out}"
     );
     // A never-recreated mailbox keeps UIDVALIDITY 1.
