@@ -1060,32 +1060,42 @@ async fn imap_login_unrecognised_user_stays_on_primary() {
 async fn imap_authenticate_xoauth2_resolves_via_token_store() {
     let store = saehrimnir::oauth::TokenStore::default();
     let token = store.mint("authorization_code", "account-secondary", 1);
-    // SASL XOAUTH2 initial response: base64 of
-    // `user=secondary@example.com\x01auth=Bearer <token>\x01\x01`.
-    let payload = format!("user=secondary@example.com\x01auth=Bearer {token}\x01\x01");
+    // The `user=` field names the PRIMARY account while the bearer was
+    // minted for the secondary, so only a bearer-first binding reads
+    // the secondary's mail: the `user=` fallback would bind primary,
+    // and no binding at all would stay on primary. Both accounts have
+    // one INBOX message, so LIST or a count cannot tell them apart;
+    // the subject can.
+    let payload = format!("user=primary@example.com\x01auth=Bearer {token}\x01\x01");
     let encoded = base64_encode(payload.as_bytes());
     let script = format!(
         "a1 AUTHENTICATE XOAUTH2 {encoded}\r\n\
-         a2 LIST \"\" \"*\"\r\n\
-         a3 LOGOUT\r\n"
+         a2 SELECT INBOX\r\n\
+         a3 UID FETCH 1:* (ENVELOPE)\r\n\
+         a4 LOGOUT\r\n"
     );
     let out = run_with_multi_account(script.as_bytes(), store).await;
-    let lists: Vec<&str> = out
-        .split("\r\n")
-        .filter(|l| l.starts_with("* LIST"))
-        .collect();
-    assert_eq!(lists.len(), 1);
-    assert!(
-        lists[0].contains("INBOX"),
-        "expected an inbox; got {lists:?}"
+    assert!(out.contains("a3 OK"), "{out}");
+    assert!(out.contains("Hello secondary"), "{out}");
+    assert!(!out.contains("Hello primary"), "{out}");
+}
+
+/// The `user=` fallback on its own: with no bearer the store knows,
+/// `user=` decides the binding.
+#[tokio::test]
+async fn imap_authenticate_xoauth2_falls_back_to_user_field() {
+    let payload = "user=secondary@example.com\x01auth=Bearer unknown\x01\x01";
+    let encoded = base64_encode(payload.as_bytes());
+    let script = format!(
+        "a1 AUTHENTICATE XOAUTH2 {encoded}\r\n\
+         a2 SELECT INBOX\r\n\
+         a3 UID FETCH 1:* (ENVELOPE)\r\n\
+         a4 LOGOUT\r\n"
     );
-    // Secondary's inbox-role mailbox is `mbx-secondary-inbox`; LIST
-    // serializes it as "INBOX" (the IMAP convention for role=inbox).
-    // The primary's `mbx-primary-inbox` would also render as
-    // "INBOX", but it's invisible under the secondary-bound token.
-    // Disambiguate by checking the STATUS message count: secondary
-    // has 1 message; primary has 1 too in this fixture, so check
-    // the body subject through a FETCH.
+    let out =
+        run_with_multi_account(script.as_bytes(), saehrimnir::oauth::TokenStore::default()).await;
+    assert!(out.contains("Hello secondary"), "{out}");
+    assert!(!out.contains("Hello primary"), "{out}");
 }
 
 /// Two TCP connections against the same shared `RequestLog` each
@@ -2130,7 +2140,20 @@ async fn deleted_and_recreated_mailbox_gets_new_uidvalidity_and_uid_space() {
     let vanished = a007.find("* VANISHED 1\r\n").expect(&out);
     assert!(copyuid < vanished, "{out}");
     assert!(out.contains("A007 OK [HIGHESTMODSEQ "), "{out}");
-    assert!(out.contains("A010 OK UID EXPUNGE completed\r\n"), "{out}");
+    // RFC 7162 3.2.9: under QRESYNC an expunge that removed something
+    // carries the updated HIGHESTMODSEQ, past the one the MOVE reported.
+    let hms = |tag: &str, verb: &str| -> u64 {
+        let start = out.find(&format!("{tag} OK [HIGHESTMODSEQ ")).expect(&out) + tag.len() + 19;
+        let end = start
+            + out[start..]
+                .find(&format!("] {verb} completed"))
+                .expect(&out);
+        out[start..end].parse().expect(&out)
+    };
+    assert!(
+        hms("A010", "UID EXPUNGE") > hms("A007", "UID MOVE"),
+        "{out}"
+    );
     assert!(out.contains("A012 OK DELETE completed\r\n"), "{out}");
     assert!(out.contains("A013 OK CREATE completed\r\n"), "{out}");
 

@@ -114,37 +114,34 @@ gated on our own advertisement - ENVELOPE breaks it regardless.
 |---|---|---|---|
 | `SELECT (QRESYNC ...)` + `VANISHED` responses | `factory.rs:349` ENABLEs QRESYNC; `changes.rs` does QRESYNC SELECT and reads `VANISHED` for delta | MISSING (no `VANISHED` emit). bifrost **degrades to CONDSTORE** on QRESYNC SELECT failure (`changes.rs:268`), so soft - BUT the CONDSTORE fallback still needs MODSEQ FETCH (above) to work | M - either implement VANISHED, or rely on CONDSTORE fallback once MODSEQ lands |
 
-**OPEN: `UID SEARCH` reads a bare sequence set as UIDs.** RFC 3501
-section 6.4.4 / RFC 9051 section 6.4.4: a bare `<sequence-set>` search
-key names message SEQUENCE numbers even under `UID SEARCH`; only the
-`UID <set>` key names UIDs. `parse_uid_search` builds its own
-`UidRange` for the bare form, matches it against UIDs, and treats
-`n:*` as unbounded (so `99:*` past the last message finds nothing,
-where `*` should resolve to the last message). The contract's
-`UID SEARCH <last_uid+1>:*` line encodes the same misreading. bifrost
-currently drives `UID SEARCH ALL` and `UID SEARCH UID lo:hi`, so
-nothing breaks today. The fix moves both forms onto `UidSet` (one
-`*` rule) with the bare form resolved over sequence numbers, and
-rewrites the contract line.
+**OPEN: `SELECT (QRESYNC ...)` is accepted without `ENABLE QRESYNC`.**
+RFC 7162 3.2.3 requires `BAD` for the QRESYNC select-parameter unless
+the client enabled QRESYNC first; `parse_select_args` / `cmd_select`
+accept it regardless, and the parameter does not latch
+`qresync_enabled` either, so such a session gets `VANISHED (EARLIER)`
+on SELECT but `* n EXPUNGE` on `UID EXPUNGE`. bifrost ENABLEs first, so
+nothing breaks; several tests (`qresync_select_emits_vanished_for_expunged_uid`,
+tests/uid_reset.rs) select with the parameter and no ENABLE and would
+need an ENABLE line.
 
-**OPEN: `UID EXPUNGE` under QRESYNC omits `HIGHESTMODSEQ`.** RFC 7162
-section 3.2.9 wants the updated HIGHESTMODSEQ on the tagged OK once
-something was expunged with QRESYNC enabled. `UID MOVE` sends it; `UID
-EXPUNGE` does not.
+**OPEN: HIGHESTMODSEQ is account-wide, not per mailbox.**
+`Fixture::imap_highestmodseq` is the account's change counter, so a
+change in one mailbox moves every mailbox's HIGHESTMODSEQ (SELECT,
+STATUS, the tagged OK of `UID MOVE` / `UID EXPUNGE`). RFC 7162 models
+it per mailbox. Over-reporting is safe for a client (it just
+re-checks), so this is conformance, not breakage.
 
-**OPEN: QRESYNC seq-match-data is skipped unvalidated.** The optional
-`(known-sequence-set known-uid-set)` pair in a `SELECT ... (QRESYNC
-...)` is skipped as balanced parens, so neither set is syntax-checked
-and a `*` in it (RFC 7162 section 7 forbids one) is accepted. The
-`known-uids` argument before it does refuse `*`.
+**OPEN: IMAP `account_id_for_bearer` binds unchecked account ids.**
+The IMAP / SMTP bearer lookup returns whatever account id the token was
+minted with; the HTTP-side `oauth::account_from_bearer` additionally
+requires the fixture to declare that account and otherwise falls back
+to primary. A token minted for an undeclared id binds an IMAP / SMTP
+session to an account that owns nothing. Not verified by running.
 
-**OPEN: the XOAUTH2 test cannot tell bearer binding from `user=`
-fallback.** `imap_authenticate_xoauth2_resolves_via_token_store`
-(tests/imap.rs) sends a SASL blob whose `user=` field names the same
-account the bearer was minted for, so it passes even if the token-store
-lookup in `cmd_authenticate` were removed. The fix sends a `user=` that
-resolves to a different account (or none) than the bearer, and asserts
-the bearer's account wins.
+**OPEN: `UID SEARCH` serves only `ALL` / `SINCE` / `UID <set>` / a bare
+set.** bifrost's sync paths need no more, but its `SearchMessages` API
+compiles `OR`, `NOT`, `SENTSINCE` / `SENTBEFORE` and friends
+(`account/search.rs`), all of which the mock answers `BAD`.
 
 ### Intentional omissions confirmed safe
 `APPEND`, plain `MOVE`, `NOTIFY`, and `COMPRESS` return `BAD` and

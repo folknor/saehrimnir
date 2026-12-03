@@ -671,7 +671,9 @@ async fn smtp_auth_unrecognised_user_stays_on_primary() {
 async fn smtp_auth_xoauth2_binds_via_token_store() {
     let store = saehrimnir::oauth::TokenStore::default();
     let token = store.mint("authorization_code", "account-secondary", 1);
-    let payload = format!("user=secondary@example.com\x01auth=Bearer {token}\x01\x01");
+    // `user=` names the primary, so only a bearer-first binding lands
+    // the submission on the secondary.
+    let payload = format!("user=primary@example.com\x01auth=Bearer {token}\x01\x01");
     let encoded = base64_encode(payload.as_bytes());
     let script = format!(
         "EHLO me\r\n\

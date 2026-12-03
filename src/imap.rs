@@ -2531,6 +2531,17 @@ impl Conn {
                 self.write_line(&format!("* VANISHED {}", format_uid_ranges(&uids)))
                     .await?;
             }
+            // RFC 7162 3.2.9: with QRESYNC enabled, an expunge that
+            // removed anything reports the updated HIGHESTMODSEQ on the
+            // tagged OK (the same account-wide value UID MOVE sends).
+            if !uids.is_empty() {
+                let hms = self.fix_read().imap_highestmodseq(self.effective_account());
+                return self
+                    .write_line(&format!(
+                        "{tag} OK [HIGHESTMODSEQ {hms}] UID EXPUNGE completed"
+                    ))
+                    .await;
+            }
         } else {
             for (seq, _uid) in expunged_seqs {
                 self.write_line(&format!("* {seq} EXPUNGE")).await?;
@@ -2556,10 +2567,16 @@ impl Conn {
         let hits: Option<Vec<u32>> = {
             let fix = self.fix_read();
             (!self.selection_is_stale(&fix)).then(|| {
-                mailbox_messages(&fix, self.effective_account(), &selected_id)
+                let acct = self.effective_account();
+                let keys: Vec<ResolvedKey> = matches
                     .iter()
-                    .filter(|(uid, e)| matches.matches(*uid, e))
-                    .map(|(uid, _)| *uid)
+                    .map(|k| k.resolve(&fix, acct, &selected_id))
+                    .collect();
+                // Sequence numbers are positions in the one live view.
+                (1u32..)
+                    .zip(mailbox_messages(&fix, acct, &selected_id).iter())
+                    .filter(|(seq, (uid, e))| keys.iter().all(|k| k.matches(*seq, *uid, e)))
+                    .map(|(_, (uid, _))| *uid)
                     .collect()
             })
         };
@@ -3257,34 +3274,6 @@ impl<'a> AstringParser<'a> {
         self.skip_spaces();
         self.s[self.i..].starts_with(c)
     }
-    /// Skip a balanced `(...)` group starting at the cursor (which must
-    /// sit on the opening paren). Returns `None` if the parens are
-    /// unbalanced before end-of-input. Used to discard the QRESYNC
-    /// seq-match-data the mock does not act on.
-    fn skip_balanced_parens(&mut self) -> Option<()> {
-        self.skip_spaces();
-        if !self.consume('(') {
-            return None;
-        }
-        let mut depth = 1usize;
-        let bytes = self.s.as_bytes();
-        while self.i < bytes.len() {
-            match bytes[self.i] {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    self.i += 1;
-                    if depth == 0 {
-                        return Some(());
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            self.i += 1;
-        }
-        None
-    }
     fn next_astring(&mut self) -> Option<String> {
         self.skip_spaces();
         if self.eof() {
@@ -3338,56 +3327,81 @@ impl<'a> AstringParser<'a> {
     }
 }
 
-/// IMAP search criteria the v0 mock understands. ratatoskr only sends
-/// these three shapes (`reference/ratatoskr-imap-surface.md`); everything
-/// else maps to `BAD`.
+/// One search key the mock understands. A `UID SEARCH` is a list of
+/// them, AND-ed (RFC 3501 section 6.4.4); anything else is `BAD`.
+/// bifrost's sync paths send `ALL` and a bounded `UID <lo>:<hi>`
+/// (`reference/ratatoskr-imap-surface.md`).
 #[derive(Debug)]
-enum SearchCriteria {
+enum SearchKey {
     All,
-    UidRange { lo: u32, hi: Option<u32> },
     Since(Timestamp),
+    /// `UID <set>`: names UIDs; `*` is the last live UID, per the one
+    /// [`UidSet::resolve_in`] rule.
+    Uid(UidSet),
+    /// A bare `<sequence-set>`: names message SEQUENCE numbers even
+    /// under `UID SEARCH`; `*` is the last sequence number.
+    Seq(UidSet),
 }
 
-impl SearchCriteria {
-    fn matches(&self, uid: u32, email: &Email) -> bool {
+/// A [`SearchKey`] with every `*` substituted, ready to match.
+enum ResolvedKey {
+    All,
+    Since(Timestamp),
+    Uid(ResolvedUidSet),
+    Seq(ResolvedUidSet),
+}
+
+impl ResolvedKey {
+    fn matches(&self, seq: u32, uid: u32, email: &Email) -> bool {
         match self {
-            SearchCriteria::All => true,
-            SearchCriteria::UidRange { lo, hi } => uid >= *lo && hi.is_none_or(|h| uid <= h),
-            SearchCriteria::Since(ts) => email.received_at >= *ts,
+            ResolvedKey::All => true,
+            ResolvedKey::Since(ts) => email.received_at >= *ts,
+            ResolvedKey::Uid(set) => set.matches(uid),
+            ResolvedKey::Seq(set) => set.matches(seq),
         }
     }
 }
 
-fn parse_uid_search(args: &str) -> Option<SearchCriteria> {
-    let trimmed = args.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ALL") {
-        return Some(SearchCriteria::All);
+impl SearchKey {
+    /// Resolve against the selected mailbox. Called once per command,
+    /// like every other set resolution.
+    fn resolve(&self, fixture: &Fixture, account_id: &str, mailbox_id: &str) -> ResolvedKey {
+        match self {
+            SearchKey::All => ResolvedKey::All,
+            SearchKey::Since(ts) => ResolvedKey::Since(*ts),
+            SearchKey::Uid(set) => {
+                ResolvedKey::Uid(set.resolve_in(fixture, account_id, mailbox_id))
+            }
+            SearchKey::Seq(set) => {
+                let count = mailbox_messages(fixture, account_id, mailbox_id).len();
+                ResolvedKey::Seq(set.resolve(u32::try_from(count).unwrap_or(u32::MAX)))
+            }
+        }
     }
-    // SINCE <date>
-    if let Some(rest) = strip_prefix_ci(trimmed, "SINCE ") {
-        let date = parse_imap_date(rest.trim())?;
-        let dt = crate::timeutil::utc_midnight(date)?;
-        return Some(SearchCriteria::Since(dt));
-    }
-    // <lo>:<hi> or <lo>:* (UID set; v0 only supports a single range).
-    if let Some((lo, hi)) = trimmed.split_once(':') {
-        let lo: u32 = lo.parse().ok()?;
-        let hi = if hi == "*" {
-            None
-        } else {
-            Some(hi.parse().ok()?)
-        };
-        return Some(SearchCriteria::UidRange { lo, hi });
-    }
-    None
 }
 
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
+fn parse_uid_search(args: &str) -> Option<Vec<SearchKey>> {
+    let mut tokens = args.split_ascii_whitespace();
+    let mut keys = Vec::new();
+    while let Some(tok) = tokens.next() {
+        let key = if tok.eq_ignore_ascii_case("ALL") {
+            SearchKey::All
+        } else if tok.eq_ignore_ascii_case("SINCE") {
+            let date = parse_imap_date(tokens.next()?)?;
+            SearchKey::Since(crate::timeutil::utc_midnight(date)?)
+        } else if tok.eq_ignore_ascii_case("UID") {
+            SearchKey::Uid(parse_uid_set(tokens.next()?)?)
+        } else {
+            SearchKey::Seq(parse_uid_set(tok)?)
+        };
+        keys.push(key);
     }
+    // An empty criteria list is a syntax error (RFC 3501 requires at
+    // least one key), but the mock has always read it as ALL.
+    if keys.is_empty() {
+        keys.push(SearchKey::All);
+    }
+    Some(keys)
 }
 
 /// Parse an IMAP date string `dd-Mmm-yyyy` (RFC 3501 sec 9). The mock
@@ -3945,11 +3959,36 @@ struct QResync {
     known_uids: Option<ResolvedUidSet>,
 }
 
+/// Validate one half of QRESYNC seq-match-data and return how many
+/// numbers it names. RFC 7162 section 3.2.5.2 pairs the two sets by
+/// their Nth members, requires them ascending and forbids `*`. The mock
+/// accepts the canonical subset of that: nz-numbers, each range written
+/// `lo:hi` with `lo <= hi`, ranges strictly ascending and disjoint (the
+/// shape a client building the sets from a sorted cache produces), so
+/// the member count is the sum of range widths and the two halves
+/// pair iff their counts agree.
+fn parse_seq_match_set(s: &str) -> Option<u64> {
+    let set = parse_uid_set(s)?;
+    let mut prev: u32 = 0;
+    let mut count: u64 = 0;
+    for (a, b) in set.0 {
+        let (Bound::Num(lo), Bound::Num(hi)) = (a, b) else {
+            return None;
+        };
+        if lo == 0 || lo > hi || lo <= prev {
+            return None;
+        }
+        prev = hi;
+        count += u64::from(hi - lo) + 1;
+    }
+    Some(count)
+}
+
 /// Parse `SELECT`/`EXAMINE` arguments: a mailbox astring optionally
 /// followed by a `(select-param ...)` group. Recognised params are
 /// `CONDSTORE` and `QRESYNC (<uidvalidity> <modseq> [<known-uids>
-/// [<seq-match-data>]])`. The `modseq` / seq-match elements are parsed
-/// for syntax but not acted on - the mock resolves VANISHED straight
+/// [<seq-match-data>]])`. The `modseq` / seq-match elements are
+/// validated but not acted on - the mock resolves VANISHED straight
 /// from UID history - while the `uidvalidity` gates VANISHED and the
 /// optional known-UID set bounds it.
 /// Returns `None` on any syntax error so the caller replies `BAD`.
@@ -3978,9 +4017,14 @@ fn parse_select_args(args: &str) -> Option<SelectArgs> {
             if !p.consume('(') {
                 return None;
             }
-            // uidvalidity + modseq: required; modseq parsed for syntax.
+            // uidvalidity (nz-number) + modseq (mod-sequence-value,
+            // 1..=2^63-1, RFC 7162 section 7): required; modseq is
+            // validated but not acted on.
             let uidvalidity: u32 = p.next_atom()?.parse().ok()?;
-            let _modseq: u64 = p.next_atom()?.parse().ok()?;
+            let modseq: u64 = p.next_atom()?.parse().ok()?;
+            if uidvalidity == 0 || modseq == 0 || modseq > i64::MAX as u64 {
+                return None;
+            }
             // Optional known-UID set (3rd element). Absent when the next
             // token closes the QRESYNC group or opens the seq-match
             // parens.
@@ -3997,11 +4041,16 @@ fn parse_select_args(args: &str) -> Option<SelectArgs> {
                 Some(set.resolve(0))
             };
             // Optional 4th element: seq-match-data `(known-seqs
-            // known-uids)`. Parsed-and-skipped: the mock derives
+            // known-uids)`. Validated, then dropped: the mock derives
             // VANISHED from its own UID history, so the client's
             // seq<->uid map is moot.
             if p.peek('(') {
-                p.skip_balanced_parens()?;
+                p.consume('(');
+                let seqs = parse_seq_match_set(&p.next_atom()?)?;
+                let uids = parse_seq_match_set(&p.next_atom()?)?;
+                if seqs != uids || !p.consume(')') {
+                    return None;
+                }
             }
             if !p.consume(')') {
                 return None;
@@ -5325,12 +5374,24 @@ mod tests {
     #[tokio::test]
     async fn uid_search_empty_match_emits_bare_search_line() {
         let out = run_script_with(
-            b"a LOGIN \"u\" \"p\"\r\nb SELECT \"INBOX\"\r\nc UID SEARCH 99:*\r\n",
+            b"a LOGIN \"u\" \"p\"\r\nb SELECT \"INBOX\"\r\nc UID SEARCH UID 98:99\r\n",
             fixture_with_folders(),
         )
         .await;
         assert!(out.contains("* SEARCH\r\n"));
         assert!(out.contains("c OK UID SEARCH completed"));
+    }
+
+    /// `99:*` past the last message is `2:99` once `*` is the last
+    /// sequence number, so it names the last message, not nothing.
+    #[tokio::test]
+    async fn uid_search_star_past_the_end_names_the_last_message() {
+        let out = run_script_with(
+            b"a LOGIN \"u\" \"p\"\r\nb SELECT \"INBOX\"\r\nc UID SEARCH 99:*\r\n",
+            fixture_with_folders(),
+        )
+        .await;
+        assert!(out.contains("* SEARCH 2\r\n"), "{out}");
     }
 
     #[tokio::test]
@@ -5371,22 +5432,59 @@ mod tests {
     }
 
     #[test]
-    fn parse_uid_search_recognises_all_range_and_since() {
-        assert!(matches!(parse_uid_search("ALL"), Some(SearchCriteria::All)));
+    fn parse_uid_search_recognises_all_uid_seq_and_since() {
         assert!(matches!(
-            parse_uid_search("1:*"),
-            Some(SearchCriteria::UidRange { lo: 1, hi: None })
+            parse_uid_search("ALL").as_deref(),
+            Some([SearchKey::All])
         ));
         assert!(matches!(
-            parse_uid_search("3:7"),
-            Some(SearchCriteria::UidRange { lo: 3, hi: Some(7) })
+            parse_uid_search("1:*").as_deref(),
+            Some([SearchKey::Seq(_)])
         ));
         assert!(matches!(
-            parse_uid_search("SINCE 1-Jan-2026"),
-            Some(SearchCriteria::Since(_))
+            parse_uid_search("UID 3:7").as_deref(),
+            Some([SearchKey::Uid(_)])
         ));
-        // Bogus criteria fall through.
+        assert!(matches!(
+            parse_uid_search("SINCE 1-Jan-2026").as_deref(),
+            Some([SearchKey::Since(_)])
+        ));
+        assert!(matches!(
+            parse_uid_search("uid 1:5 since 1-Jan-2026").as_deref(),
+            Some([SearchKey::Uid(_), SearchKey::Since(_)])
+        ));
+        // Bogus criteria and a key missing its argument fall through.
         assert!(parse_uid_search("FROM \"alice\"").is_none());
+        assert!(parse_uid_search("UID").is_none());
+        assert!(parse_uid_search("SINCE").is_none());
+    }
+
+    /// A bare sequence set names sequence numbers, `UID <set>` names
+    /// UIDs; once UID 1 is expunged the two diverge (seq 1 = UID 2).
+    #[tokio::test]
+    async fn uid_search_tells_sequence_numbers_from_uids() {
+        let out = run_script_with(
+            b"a LOGIN \"u\" \"p\"\r\nb SELECT \"INBOX\"\r\n\
+              c UID STORE 1 +FLAGS (\\Deleted)\r\nd UID EXPUNGE 1\r\n\
+              e UID SEARCH 1\r\nf UID SEARCH UID 1\r\ng UID SEARCH UID 2:*\r\n\
+              h UID SEARCH *\r\ni UID SEARCH UID 5:*\r\n",
+            fixture_with_folders(),
+        )
+        .await;
+        let line = |tag: &str| -> String {
+            let lines: Vec<&str> = out.split("\r\n").collect();
+            let i = lines
+                .iter()
+                .position(|l| l.starts_with(&format!("{tag} OK UID SEARCH")))
+                .unwrap_or_else(|| panic!("{tag} missing: {out}"));
+            lines[i - 1].to_string()
+        };
+        assert_eq!(line("e"), "* SEARCH 2", "{out}");
+        assert_eq!(line("f"), "* SEARCH", "{out}");
+        assert_eq!(line("g"), "* SEARCH 2", "{out}");
+        assert_eq!(line("h"), "* SEARCH 2", "{out}");
+        // `5:*` with last UID 2 is `2:5` (RFC 3501 section 9).
+        assert_eq!(line("i"), "* SEARCH 2", "{out}");
     }
 
     // ── UID FETCH tests ────────────────────────────────────────────
@@ -5699,9 +5797,32 @@ mod tests {
         assert!(known.matches(2));
         assert!(known.matches(7));
         assert!(!known.matches(4));
-        // Optional 4th seq-match-data element is skipped, not an error.
+        // Optional 4th seq-match-data element is validated, not acted on.
         let s = parse_select_args("\"INBOX\" (QRESYNC (1 42 1:3 (1,2,3 1:3)))").unwrap();
         assert!(s.qresync.unwrap().known_uids.is_some());
+        assert!(parse_select_args("\"INBOX\" (QRESYNC (1 42 1:9 (1:2,5 3,7:8)))").is_some());
+        // seq-match-data refusals: `*` on either side, unequal member
+        // counts, descending or overlapping ranges, zero, a reversed
+        // range, a missing half, unbalanced parens.
+        for bad in [
+            "(1:* 1:3)",
+            "(1:3 1:*)",
+            "(1:3 1:2)",
+            "(3,1 1:2)",
+            "(1:3,2 1:4)",
+            "(0:2 1:3)",
+            "(3:1 1:3)",
+            "(1:3)",
+            "(1:3 1:3",
+        ] {
+            let args = format!("\"INBOX\" (QRESYNC (1 42 1:3 {bad}))");
+            assert!(parse_select_args(&args).is_none(), "{bad}");
+        }
+        // uidvalidity and modseq are nz; modseq is at most 2^63-1.
+        assert!(parse_select_args("\"INBOX\" (QRESYNC (0 42))").is_none());
+        assert!(parse_select_args("\"INBOX\" (QRESYNC (1 0))").is_none());
+        assert!(parse_select_args("\"INBOX\" (QRESYNC (1 9223372036854775808))").is_none());
+        assert!(parse_select_args("\"INBOX\" (QRESYNC (1 9223372036854775807))").is_some());
         // RFC 7162 section 7: `*` is not allowed in known-uids.
         assert!(parse_select_args("\"INBOX\" (QRESYNC (1 42 1:*))").is_none());
         assert!(parse_select_args("\"INBOX\" (QRESYNC (1 42 *))").is_none());

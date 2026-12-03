@@ -153,8 +153,15 @@ NOT advertised in v0:
   `CONDSTORE` is accepted (and latches the connection's
   CONDSTORE-enabled state, see "CONDSTORE enablement" below), and
   `QRESYNC (<uidvalidity> <modseq> [<known-uids> [<seq-match-data>]])`
-  is accepted too. The `modseq` / seq-match elements are parsed for
-  syntax only (VANISHED is resolved from UID history); the optional
+  is accepted too. The `modseq` / seq-match elements are validated
+  but not acted on (VANISHED is resolved from UID history):
+  `uidvalidity` and `modseq` must be non-zero and `modseq` at most
+  2^63-1 (RFC 7162 section 7), and seq-match-data must be a
+  `(<known-seqs> <known-uids>)` pair with no `*`, each set written as
+  ascending, disjoint `lo:hi` ranges of non-zero numbers, the two
+  naming the same number of messages (RFC 7162 3.2.5.2 pairs them by
+  their Nth members). That canonical form is the mock's accepted
+  subset; anything else is `BAD`. The optional
   known-UID set bounds VANISHED output; and a `uidvalidity` other than
   the mailbox's current one suppresses VANISHED entirely (RFC 7162
   3.2.5.1: the client's UIDs belong to a previous incarnation).
@@ -261,7 +268,9 @@ mock:
   over-reports every retired slot in the set, which the RFC permits).
   VANISHED without QRESYNC enabled replies `BAD`. Likewise `UID
   EXPUNGE` under QRESYNC reports `* VANISHED <uids>` rather than
-  `* <seq> EXPUNGE` (RFC 7162 3.2.10).
+  `* <seq> EXPUNGE` (RFC 7162 3.2.10), and when it removed anything
+  its tagged OK carries `[HIGHESTMODSEQ <n>]` (RFC 7162 3.2.9; the
+  same account-wide value `UID MOVE` reports).
 
 Before both were parsed, the unknown attr made `parse_fetch_attrs`
 return `None` and the whole `UID FETCH` replied `BAD`, breaking
@@ -269,8 +278,11 @@ bifrost's initial mail sync right after SELECT.
 
 ## Message fetching - delta / CONDSTORE
 
-- New messages: `UID SEARCH (last_uid+1):*` to find new UIDs, then the
-  same FETCH as initial. `client/sync.rs`, `client/commands.rs`.
+- New messages: a bounded `UID SEARCH UID <last_uid+1>:<hi>` to find
+  new UIDs, then the same FETCH as initial (bifrost `account/poll.rs`
+  skips the search when the cursor is past UIDNEXT). Not `<n>:*`: `*`
+  resolves to the last UID, and a range is order-insensitive, so past
+  the end it would still name the newest message.
 - Flag changes (CONDSTORE): `UID FETCH 1:* (FLAGS) (CHANGEDSINCE
   <modseq>)`. Returns only flags for messages changed since cached
   HIGHESTMODSEQ. `client/commands.rs`. The mock honours this
@@ -287,9 +299,18 @@ bifrost's initial mail sync right after SELECT.
 Client uses UID SEARCH only - no SORT, no THREAD, no plain SEARCH.
 
 - `UID SEARCH ALL` - all UIDs.
-- `UID SEARCH <last_uid+1>:*` - UIDs newer than the cached cursor.
+- `UID SEARCH UID <lo>:<hi>` - UIDs in the window past the cached
+  cursor.
 - `UID SEARCH SINCE <date>` - UIDs after a date (initial sync uses a
   `days_back` cutoff). `client/sync.rs`.
+
+The mock parses a criteria list of those keys plus a bare
+`<sequence-set>`, AND-ed (RFC 3501 6.4.4); any other key is `BAD`. A
+bare set names SEQUENCE numbers even under `UID SEARCH` (its `*` is
+the last sequence number); only `UID <set>` names UIDs (its `*` is the
+last live UID, the sequence-set rule below). The response always lists
+UIDs. bifrost's `SearchMessages` API can compile richer criteria
+(`OR`, `NOT`, `SENTSINCE` ...); the mock does not serve those.
 
 Response: untagged `* SEARCH uid1 uid2 ...` (space-separated, may be
 empty). Order does not matter to the client (it sorts anyway), but
@@ -302,8 +323,8 @@ sync run:
 
 - `uidvalidity: u32` - compared on every SELECT. Mismatch triggers
   full refetch. `imap_delta.rs`, `sync_pipeline.rs`.
-- `last_uid: u32` - highest UID seen previously. Drives
-  `(last_uid+1):*`.
+- `last_uid: u32` - highest UID seen previously. Drives the
+  `UID <last_uid+1>:<hi>` search.
 - `modseq: u64` (optional) - cached HIGHESTMODSEQ. Used for
   CHANGEDSINCE.
 - `last_sync_at` - timestamp; throttles deletion checks and
