@@ -4447,3 +4447,36 @@ async fn graph_search_stops_at_the_result_ceiling() {
     let (_, v) = get_json_with(app, &uri).await;
     assert!(v["@odata.count"].as_u64().unwrap() > 1000);
 }
+
+#[tokio::test]
+async fn graph_raw_mime_projects_html_and_serves_decoded_attachment() {
+    let fix = fixture::load(std::path::Path::new("fixtures/body-raw.toml")).unwrap();
+    let app = graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let (status, message) = get_json_with(
+        app.clone(),
+        "/v1.0/me/messages/raw-message?$expand=attachments",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(message["hasAttachments"], true);
+    assert_eq!(
+        message["from"]["emailAddress"]["address"],
+        "alice@example.com"
+    );
+    assert_eq!(
+        message["toRecipients"][2]["emailAddress"]["address"],
+        "third@example.com"
+    );
+    assert_eq!(message["body"]["contentType"], "html");
+    assert_eq!(message["body"]["content"], "<p>HTML body</p>");
+    let att = &message["attachments"][0];
+    assert_eq!(att["name"], "file.bin");
+    let id = att["id"].as_str().unwrap();
+    let (status, bytes, _) = get_raw(
+        app,
+        &format!("/v1.0/me/messages/raw-message/attachments/{id}/$value"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, [0, 1, 255]);
+}

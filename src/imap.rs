@@ -35,7 +35,8 @@ pub const GREETING: &str = "* OK saehrimnir IMAP4rev1 ready\r\n";
 /// appends `STARTTLS` when it is on offer (`Conn::offers_starttls`);
 /// nothing is ever `LOGINDISABLED`, since auth accepts anything over
 /// either transport.
-pub const CAPABILITIES: &str = "IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL";
+pub const CAPABILITIES: &str =
+    "IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400";
 
 /// Other-users namespace prefix (RFC 2342). Mailboxes another account
 /// has shared with the authenticated one (via a fixture `[[acl]]`
@@ -250,8 +251,15 @@ async fn run_connection(
     conn.write_line(GREETING.trim_end_matches("\r\n")).await?;
 
     loop {
-        let line = match conn.read_command_line(shutdown).await? {
-            ReadOutcome::Line(l) => l,
+        let (line, message) = match conn.read_command_line(shutdown).await? {
+            ReadOutcome::Line(line, message) => (line, message),
+            ReadOutcome::AppendTooBig(tag) => {
+                conn.write_line(&format!(
+                    "{tag} NO [TOOBIG] APPEND exceeds {APPEND_LIMIT} octets"
+                ))
+                .await?;
+                continue;
+            }
             ReadOutcome::Refused { tag, reason } => {
                 let tag = if tag.is_empty() { "*" } else { tag.as_str() };
                 conn.write_line(&format!("{tag} BAD {reason}")).await?;
@@ -278,7 +286,7 @@ async fn run_connection(
         // Rights are checked per command, so a mid-session ACL change
         // is announced before the next command runs (RFC 4314 section 4).
         conn.refresh_selection_status().await?;
-        conn.dispatch(&line, shutdown).await?;
+        conn.dispatch(&line, message.as_deref(), shutdown).await?;
         if conn.state == State::Logout {
             return Ok(());
         }
@@ -420,9 +428,10 @@ struct Conn {
 }
 
 enum ReadOutcome {
-    /// One whole command: its lines joined, each client literal spliced
-    /// in as `{n}\r\n<payload>` (what [`take_literal`] reads back).
-    Line(String),
+    /// Command syntax with text literals spliced in for take_literal.
+    /// The APPEND message, when present, travels separately as octets.
+    Line(String, Option<Vec<u8>>),
+    AppendTooBig(String),
     /// A command refused while framing it, with its tag (empty when none
     /// could be read). By the time this is returned the reader stands
     /// at the start of the next command.
@@ -442,6 +451,8 @@ enum ReadOutcome {
 /// client sends it; a line or non-synchronizing literal that passes it
 /// cannot be skipped reliably and closes the connection.
 const MAX_COMMAND_OCTETS: usize = 1 << 20;
+/// Global RFC 7889 ceiling (25 MiB), advertised in CAPABILITIES.
+const APPEND_LIMIT: usize = 25 << 20;
 
 /// A trailing literal marker on a command line segment (RFC 3501 4.3,
 /// `{n}`; RFC 7888 `{n+}`): the text before it, the octet count, and
@@ -518,11 +529,12 @@ impl Conn {
     /// LITERAL+, which is not advertised: its octets are already on the
     /// way, so they are consumed and the command refused once framed.
     /// Framing counts octets first and checks UTF-8 after, per line and
-    /// per literal, so a non-UTF-8 command is a tagged BAD that leaves
-    /// the stream in step, and every splice point is a char boundary.
+    /// per text literal, keeping every splice on a char boundary. The
+    /// final APPEND literal gets its own size budget and byte buffer.
     async fn read_framed_command(&mut self) -> std::io::Result<ReadOutcome> {
         use tokio::io::AsyncReadExt;
         let mut command = String::new();
+        let mut message = None;
         let mut budget = MAX_COMMAND_OCTETS;
         let mut tag: Option<String> = None;
         let mut refusal: Option<&'static str> = None;
@@ -555,6 +567,9 @@ impl Conn {
                 let end = segment.iter().position(|&b| b == b' ').unwrap_or(0);
                 tag = Some(String::from_utf8_lossy(&segment[..end]).into_owned());
             }
+            if message.is_some() && segment.iter().any(|&b| b != b' ') {
+                refusal.get_or_insert("unexpected data after APPEND message");
+            }
             let Some((text, len, plus)) = literal_marker(segment) else {
                 // The final segment. Trailing spaces are trimmed here,
                 // not by the command parser, so a literal ending the
@@ -577,7 +592,17 @@ impl Conn {
                     refusal.get_or_insert("command is not valid UTF-8");
                 }
             }
-            if len > budget {
+            let append_message = !plus
+                && refusal.is_none()
+                && message.is_none()
+                && text.ends_with(b" ")
+                && parse_command_line(&command).is_some_and(|p| {
+                    p.command.eq_ignore_ascii_case("APPEND") && parse_append(p.args).is_some()
+                });
+            if append_message && len > APPEND_LIMIT {
+                return Ok(ReadOutcome::AppendTooBig(tag.unwrap_or_default()));
+            }
+            if len > budget && !append_message {
                 if plus {
                     // Its octets are already in flight and too many to
                     // skip: the stream cannot be resynced.
@@ -606,6 +631,13 @@ impl Conn {
                 }
                 Err(e) => return Err(e),
             }
+            if append_message {
+                if payload.contains(&0) {
+                    refusal.get_or_insert("NUL requires a binary literal");
+                }
+                message = Some(payload);
+                continue;
+            }
             budget -= len;
             match String::from_utf8(payload) {
                 Ok(s) => {
@@ -622,13 +654,14 @@ impl Conn {
                 tag: tag.unwrap_or_default(),
                 reason,
             },
-            None => ReadOutcome::Line(command),
+            None => ReadOutcome::Line(command, message),
         })
     }
 
     async fn dispatch(
         &mut self,
         line: &str,
+        message: Option<&[u8]>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> std::io::Result<()> {
         let parsed = match parse_command_line(line) {
@@ -676,15 +709,18 @@ impl Conn {
         // continuation line for AUTHENTICATE is read inside
         // `cmd_authenticate` and never reaches `dispatch`, so no
         // redaction needed there.
-        // APPEND's args hold the whole message (the reader spliced the
-        // literal in), so only the mailbox and octet count are logged.
+        // APPEND logs only the mailbox and octet count.
         let append_summary;
         let logged_args: &str = if cmd_upper == "LOGIN" {
             ""
         } else if cmd_upper == "AUTHENTICATE" {
             parsed.args.split_whitespace().next().unwrap_or("")
         } else if cmd_upper == "APPEND" {
-            append_summary = append_log_args(parsed.args);
+            append_summary = message
+                .zip(parse_append(parsed.args))
+                .map_or_else(String::new, |(bytes, req)| {
+                    format!("{:?} {} octets", req.mailbox, bytes.len())
+                });
             &append_summary
         } else {
             parsed.args
@@ -753,7 +789,7 @@ impl Conn {
             "UID" => self.cmd_uid(parsed.tag, parsed.args).await,
             "IDLE" => self.cmd_idle(parsed.tag, shutdown).await,
             "CLOSE" => self.cmd_close(parsed.tag).await,
-            "APPEND" => self.cmd_append(parsed.tag, parsed.args).await,
+            "APPEND" => self.cmd_append(parsed.tag, parsed.args, message).await,
             other => {
                 self.write_line(&format!("{} BAD {other} not implemented in v0", parsed.tag))
                     .await
@@ -2265,7 +2301,7 @@ impl Conn {
                 }
             }
             let line = fetch_response_line(seq, uid, modseq, &email, &attrs);
-            self.write_response(&line).await?;
+            self.write_response(line).await?;
         }
         self.write_line(&format!("{tag} OK UID FETCH completed"))
             .await
@@ -2275,8 +2311,8 @@ impl Conn {
     /// inside an IMAP literal block. The full payload is written as
     /// one shot (no extra trailing CRLF appended by us; the caller's
     /// payload already terminates the FETCH response).
-    async fn write_response(&mut self, payload: &str) -> std::io::Result<()> {
-        self.io.write_all(payload.as_bytes()).await?;
+    async fn write_response(&mut self, payload: impl AsRef<[u8]>) -> std::io::Result<()> {
+        self.io.write_all(payload.as_ref()).await?;
         self.io.flush().await
     }
 
@@ -2592,16 +2628,18 @@ impl Conn {
     /// COPYUID is. Valid in Authenticated and Selected state, an EXAMINE
     /// selection included (APPEND writes only the target). Like every
     /// command but IDLE it announces nothing about the selected mailbox.
-    ///
-    /// The literal must be UTF-8 (the command reader refuses anything
-    /// else) and the whole command fits `MAX_COMMAND_OCTETS`.
-    async fn cmd_append(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
+    async fn cmd_append(
+        &mut self,
+        tag: &str,
+        args: &str,
+        message: Option<&[u8]>,
+    ) -> std::io::Result<()> {
         if !matches!(self.state, State::Authenticated | State::Selected) {
             return self
                 .write_line(&format!("{tag} BAD APPEND requires authentication"))
                 .await;
         }
-        let Some(req) = parse_append(args) else {
+        let Some((message, req)) = message.zip(parse_append(args)) else {
             return self
                 .write_line(&format!(
                     "{tag} BAD APPEND expects <mailbox> [(<flags>)] [\"<date-time>\"] <literal>"
@@ -2632,7 +2670,7 @@ impl Conn {
                             vec![target.fixture_id.clone()],
                             keywords_settable(&req.flags, &target.rights),
                             received_at,
-                            req.message.as_bytes(),
+                            message,
                         );
                         if let Some(thread) = f.reply_thread(&email) {
                             email.thread_id = thread;
@@ -3540,6 +3578,7 @@ fn mint_cross_account_copy(
     let id = f.mint_email_id();
     let mut copy = source.clone();
     copy.id = id.clone();
+    copy.import_blob_id = None;
     copy.account_id = target_account.to_string();
     copy.mailbox_ids = vec![target_id.to_string()];
     copy.keywords = keywords_settable(&source.keywords, target_rights);
@@ -3614,7 +3653,8 @@ fn flags_fetch_line(seq: u32, uid: u32, modseq: u64, email: &Email, with_modseq:
     } else {
         &[FetchAttr::Uid, FetchAttr::Flags]
     };
-    fetch_response_line(seq, uid, modseq, email, attrs)
+    String::from_utf8(fetch_response_line(seq, uid, modseq, email, attrs))
+        .expect("flag responses contain only text")
 }
 
 /// What the live mailbox holds that a session view does not know, as
@@ -3918,12 +3958,9 @@ struct AppendRequest<'a> {
     mailbox: String,
     flags: Vec<&'a str>,
     date: Option<Timestamp>,
-    message: &'a str,
 }
 
-/// Parse `APPEND`'s arguments: `<mailbox> [(<flags>)] ["<date-time>"]
-/// <literal>` with nothing after the literal. `None` on any syntax error,
-/// a malformed date-time included.
+/// Parse the mailbox, optional flags and date before the message literal.
 fn parse_append(args: &str) -> Option<AppendRequest<'_>> {
     let mut p = AstringParser { s: args, i: 0 };
     let mailbox = p.next_astring()?;
@@ -3943,24 +3980,10 @@ fn parse_append(args: &str) -> Option<AppendRequest<'_>> {
         p.i = close + 1;
     }
     p.skip_spaces();
-    let (message, end) = take_literal(args, p.i)?;
-    if !args[end..].trim().is_empty() {
-        return None;
-    }
-    Some(AppendRequest {
+    (p.i == args.len()).then_some(AppendRequest {
         mailbox,
         flags,
         date,
-        message,
-    })
-}
-
-/// What the request log records for an `APPEND`: the mailbox and the
-/// message's octet count, never the message (its args carry the whole
-/// literal). Empty for an unparseable command.
-fn append_log_args(args: &str) -> String {
-    parse_append(args).map_or_else(String::new, |req| {
-        format!("{:?} {} octets", req.mailbox, req.message.len())
     })
 }
 
@@ -4180,11 +4203,11 @@ struct SearchMsg<'e> {
     seq: u32,
     uid: u32,
     email: &'e Email,
-    rendered: Option<RenderedRfc822>,
+    rendered: Option<RenderedRfc822<'e>>,
 }
 
-impl SearchMsg<'_> {
-    fn rendered(&mut self) -> &RenderedRfc822 {
+impl<'e> SearchMsg<'e> {
+    fn rendered(&mut self) -> &RenderedRfc822<'e> {
         self.rendered
             .get_or_insert_with(|| RenderedRfc822::for_email(self.email))
     }
@@ -4234,15 +4257,19 @@ impl ResolvedKey<'_> {
                         == *present
                 }
                 SearchKey::Header { field, needle } => {
-                    let headers = &m.rendered().headers;
-                    crate::jmap_headers::unfolded_fields(headers)
+                    let headers = String::from_utf8_lossy(&m.rendered().headers);
+                    crate::jmap_headers::unfolded_fields(&headers)
                         .iter()
                         .any(|(name, value)| {
                             name.eq_ignore_ascii_case(field) && contains_ci(value, needle)
                         })
                 }
-                SearchKey::Body(needle) => contains_ci(&m.rendered().text, needle),
-                SearchKey::Text(needle) => contains_ci(&m.rendered().full, needle),
+                SearchKey::Body(needle) => {
+                    contains_ci(&String::from_utf8_lossy(&m.rendered().text), needle)
+                }
+                SearchKey::Text(needle) => {
+                    contains_ci(&String::from_utf8_lossy(&m.rendered().full), needle)
+                }
                 SearchKey::Larger(n) => m.rendered().full.len() > *n,
                 SearchKey::Smaller(n) => m.rendered().full.len() < *n,
                 SearchKey::Date(source, cmp, want) => {
@@ -4252,7 +4279,9 @@ impl ResolvedKey<'_> {
                                 .to_datetime(m.email.received_at)
                                 .date(),
                         ),
-                        DateSource::Sent => sent_date(&m.rendered().headers),
+                        DateSource::Sent => {
+                            sent_date(&String::from_utf8_lossy(&m.rendered().headers))
+                        }
                     };
                     have.is_some_and(|d| match cmp {
                         DateCmp::Before => d < *want,
@@ -5263,33 +5292,33 @@ fn format_uid_ranges(uids: &[u32]) -> String {
 /// re-scanned the raw block per attr. With this cache each fetch
 /// renders once even for raw-bytes emails (one `split_raw`) and
 /// even for huge multipart bodies.
-struct RenderedRfc822 {
-    headers: String,
-    text: String,
-    full: String,
+struct RenderedRfc822<'a> {
+    headers: std::borrow::Cow<'a, [u8]>,
+    text: std::borrow::Cow<'a, [u8]>,
+    full: std::borrow::Cow<'a, [u8]>,
 }
 
-impl RenderedRfc822 {
-    fn for_email(email: &Email) -> Self {
+impl<'a> RenderedRfc822<'a> {
+    fn for_email(email: &'a Email) -> Self {
         if let Some(raw) = &email.raw_bytes {
             let (h, t) = split_raw(raw);
             return Self {
-                headers: h.to_string(),
-                text: t.to_string(),
-                full: raw.clone(),
+                headers: h.into(),
+                text: t.into(),
+                full: raw.as_slice().into(),
             };
         }
         let root = crate::mime::tree(email);
         let headers = canonical_headers(email, &root);
-        let text = root.body().to_string();
-        let mut full = String::with_capacity(headers.len() + 2 + text.len());
-        full.push_str(&headers);
-        full.push_str("\r\n");
-        full.push_str(&text);
+        let text = root.body().to_vec();
+        let mut full = Vec::with_capacity(headers.len() + 2 + text.len());
+        full.extend_from_slice(headers.as_bytes());
+        full.extend_from_slice(b"\r\n");
+        full.extend_from_slice(&text);
         Self {
-            headers,
-            text,
-            full,
+            headers: headers.into_bytes().into(),
+            text: text.into(),
+            full: full.into(),
         }
     }
 }
@@ -5299,8 +5328,8 @@ impl RenderedRfc822 {
 /// `raw_bytes` when the fixture set them. Mirrors what `UID FETCH
 /// BODY[]` emits, and is shared with the Graph `$value` body-fetch
 /// path so the two surfaces agree byte-for-byte.
-pub(crate) fn assembled_rfc822(email: &Email) -> String {
-    RenderedRfc822::for_email(email).full
+pub(crate) fn assembled_rfc822(email: &Email) -> Vec<u8> {
+    RenderedRfc822::for_email(email).full.into_owned()
 }
 
 /// The header block of [`assembled_rfc822`]: what `BODY[HEADER]` emits
@@ -5310,7 +5339,7 @@ pub(crate) fn assembled_rfc822_headers(email: &Email) -> String {
     render_rfc822_headers(email)
 }
 
-/// string already terminates with `\r\n` and may contain CRLFs inside
+/// byte buffer already terminates with `\r\n` and may contain CRLFs inside
 /// an IMAP literal block.
 fn fetch_response_line(
     seq: u32,
@@ -5318,35 +5347,40 @@ fn fetch_response_line(
     modseq: u64,
     email: &Email,
     attrs: &[FetchAttr],
-) -> String {
-    let mut out = format!("* {seq} FETCH (");
+) -> Vec<u8> {
+    use std::io::Write;
+
+    let mut out = format!("* {seq} FETCH (").into_bytes();
     let mut first = true;
     // Lazy: render only if a body-shaped attr asks for it.
     let mut rendered: Option<RenderedRfc822> = None;
     for attr in attrs {
         if !first {
-            out.push(' ');
+            out.push(b' ');
         }
         first = false;
         match attr {
             FetchAttr::Uid => {
-                out.push_str(&format!("UID {uid}"));
+                write!(out, "UID {uid}").expect("writing to Vec succeeds");
             }
             FetchAttr::Flags => {
-                out.push_str(&format!("FLAGS ({})", flags_for(email)));
+                write!(out, "FLAGS ({})", flags_for(email)).expect("writing to Vec succeeds");
             }
             FetchAttr::InternalDate => {
-                out.push_str(&format!(
+                write!(
+                    out,
                     "INTERNALDATE \"{}\"",
                     email.received_at.strftime("%d-%b-%Y %H:%M:%S %z")
-                ));
+                )
+                .expect("writing to Vec succeeds");
             }
             FetchAttr::Rfc822Size => {
                 let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
-                out.push_str(&format!("RFC822.SIZE {}", r.full.len()));
+                write!(out, "RFC822.SIZE {}", r.full.len()).expect("writing to Vec succeeds");
             }
             FetchAttr::Envelope => {
-                out.push_str(&format!("ENVELOPE {}", render_envelope(email)));
+                write!(out, "ENVELOPE {}", render_envelope(email))
+                    .expect("writing to Vec succeeds");
             }
             FetchAttr::ModSeq => {
                 // CONDSTORE per-message modseq: the change counter of
@@ -5355,49 +5389,53 @@ fn fetch_response_line(
                 // 0); a baseline message reports `MODSEQ (1)`, a mutated
                 // one reports its higher modseq so bifrost's CHANGEDSINCE
                 // cache advances.
-                out.push_str(&format!("MODSEQ ({modseq})"));
+                write!(out, "MODSEQ ({modseq})").expect("writing to Vec succeeds");
             }
             FetchAttr::BodyFull => {
                 let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
-                out.push_str(&format!("BODY[] {{{}}}\r\n{}", r.full.len(), r.full));
+                push_fetch_literal(&mut out, "BODY[]", &r.full);
             }
             FetchAttr::BodyHeader => {
                 let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
-                out.push_str(&format!(
-                    "BODY[HEADER] {{{}}}\r\n{}",
-                    r.headers.len(),
-                    r.headers
-                ));
+                push_fetch_literal(&mut out, "BODY[HEADER]", &r.headers);
             }
             FetchAttr::BodyText => {
                 let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
-                out.push_str(&format!("BODY[TEXT] {{{}}}\r\n{}", r.text.len(), r.text));
+                push_fetch_literal(&mut out, "BODY[TEXT]", &r.text);
             }
             FetchAttr::BodyStructure => {
-                out.push_str(&format!("BODYSTRUCTURE {}", render_bodystructure(email)));
+                write!(out, "BODYSTRUCTURE {}", render_bodystructure(email))
+                    .expect("writing to Vec succeeds");
             }
             FetchAttr::BodyPart(p) => {
                 let n = section_string(p);
                 match render_part_n(email, p) {
                     Some(bytes) => {
-                        out.push_str(&format!("BODY[{n}] {{{}}}\r\n{bytes}", bytes.len()));
+                        push_fetch_literal(&mut out, &format!("BODY[{n}]"), &bytes);
                     }
-                    None => out.push_str(&format!("BODY[{n}] NIL")),
+                    None => write!(out, "BODY[{n}] NIL").expect("writing to Vec succeeds"),
                 }
             }
             FetchAttr::BodyPartMime(p) => {
                 let n = section_string(p);
                 match render_part_n_mime(email, p) {
                     Some(bytes) => {
-                        out.push_str(&format!("BODY[{n}.MIME] {{{}}}\r\n{bytes}", bytes.len()));
+                        push_fetch_literal(&mut out, &format!("BODY[{n}.MIME]"), &bytes);
                     }
-                    None => out.push_str(&format!("BODY[{n}.MIME] NIL")),
+                    None => write!(out, "BODY[{n}.MIME] NIL").expect("writing to Vec succeeds"),
                 }
             }
         }
     }
-    out.push_str(")\r\n");
+    out.extend_from_slice(b")\r\n");
     out
+}
+
+fn push_fetch_literal(out: &mut Vec<u8>, item: &str, bytes: &[u8]) {
+    use std::io::Write;
+
+    write!(out, "{item} {{{}}}\r\n", bytes.len()).expect("writing to Vec succeeds");
+    out.extend_from_slice(bytes);
 }
 
 /// Map fixture keywords to IMAP flag tokens. `$seen` -> `\Seen`,
@@ -5434,22 +5472,61 @@ fn flags_for(email: &Email) -> String {
 // suffice; we escape `"` and `\` for safety.
 
 fn render_envelope(email: &Email) -> String {
-    let date = imap_nstring(Some(&crate::timeutil::rfc2822(email.sent_at)));
-    let subject = imap_nstring(email.subject.as_deref());
-    let from = imap_addr_list(email.from.iter());
-    // Sender + Reply-To default to From when the message carries
-    // neither (RFC 3501 7.4.2).
-    let sender = from.clone();
-    let reply_to = if email.reply_to.is_empty() {
+    envelope_fields(
+        Some(email.sent_at),
+        email.subject.as_deref(),
+        &email.from,
+        &email.reply_to,
+        &email.to,
+        &email.cc,
+        &email.bcc,
+        &email.in_reply_to,
+        &email.message_id,
+    )
+}
+
+pub(crate) fn render_raw_envelope(message: mail_parser::MessageRef<'_>) -> String {
+    let parsed = crate::fixture::parse_message_headers(message);
+    envelope_fields(
+        parsed.sent_at,
+        parsed.subject.as_deref(),
+        &parsed.from,
+        &parsed.reply_to,
+        &parsed.to,
+        &parsed.cc,
+        &parsed.bcc,
+        &parsed.in_reply_to,
+        &parsed.message_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn envelope_fields(
+    date: Option<jiff::Timestamp>,
+    subject: Option<&str>,
+    from: &[Address],
+    reply_to: &[Address],
+    to: &[Address],
+    cc: &[Address],
+    bcc: &[Address],
+    in_reply_to: &[String],
+    message_id: &[String],
+) -> String {
+    let date = imap_nstring(date.map(crate::timeutil::rfc2822).as_deref());
+    let subject = imap_nstring(subject);
+    let from = imap_addr_list(from.iter());
+    // Sender and absent Reply-To default to From (RFC 3501 7.4.2).
+    let sender = &from;
+    let reply_to = if reply_to.is_empty() {
         from.clone()
     } else {
-        imap_addr_list(email.reply_to.iter())
+        imap_addr_list(reply_to.iter())
     };
-    let to = imap_addr_list(email.to.iter());
-    let cc = imap_addr_list(email.cc.iter());
-    let bcc = imap_addr_list(email.bcc.iter());
-    let in_reply_to = imap_nstring_join(&email.in_reply_to);
-    let message_id = imap_nstring_join(&email.message_id);
+    let to = imap_addr_list(to.iter());
+    let cc = imap_addr_list(cc.iter());
+    let bcc = imap_addr_list(bcc.iter());
+    let in_reply_to = imap_nstring_join(in_reply_to);
+    let message_id = imap_nstring_join(message_id);
     format!(
         "({date} {subject} {from} {sender} {reply_to} {to} {cc} {bcc} {in_reply_to} {message_id})"
     )
@@ -5529,27 +5606,24 @@ fn imap_addr(a: &Address) -> String {
 // in this module that needed the legacy entry point were updated
 // to call `RenderedRfc822::for_email(email).full` instead.
 
-/// For raw-bytes emails, slice the verbatim block at the first
-/// `\r\n\r\n` to recover header / body sub-fetches. The header slice
-/// stops at `i + 2` so it includes the last header field's
-/// terminating CRLF but not the blank-line CRLF (matches what the
-/// structured `render_rfc822_headers` returns - that function emits
-/// "Header: value\r\n" lines and the caller appends the blank-line
-/// CRLF separately). The body slice starts at `i + 4`, after the
-/// blank line. If no terminator is present (a fixture deliberately
-/// authoring a malformed message with no header/body separator), the
-/// whole block is treated as headers and the text body comes back
-/// empty.
-fn split_raw(raw: &str) -> (&str, &str) {
-    match raw.find("\r\n\r\n") {
-        Some(i) => (&raw[..i + 2], &raw[i + 4..]),
-        None => (raw, ""),
+/// Split a raw message at its blank line. Keep the last header's line
+/// ending in the header slice, and treat an unterminated block as
+/// headers only.
+fn split_raw(raw: &[u8]) -> (&[u8], &[u8]) {
+    // Recognize LF and CRLF, including an empty header block.
+    let mut offset = 0;
+    for line in raw.split_inclusive(|&b| b == b'\n') {
+        if matches!(line, b"\r\n" | b"\n") {
+            return (&raw[..offset], &raw[offset + line.len()..]);
+        }
+        offset += line.len();
     }
+    (raw, b"")
 }
 
 fn render_rfc822_headers(email: &Email) -> String {
     if let Some(raw) = &email.raw_bytes {
-        return split_raw(raw).0.to_string();
+        return String::from_utf8_lossy(split_raw(raw).0).into_owned();
     }
     canonical_headers(email, &crate::mime::tree(email))
 }
@@ -5566,8 +5640,8 @@ fn canonical_headers(email: &Email, root: &crate::mime::Entity) -> String {
             push_header(&mut out, name, value);
         }
     };
-    if let Some(from) = &email.from {
-        push("From", &format_address(from));
+    if !email.from.is_empty() {
+        push("From", &format_address_list(&email.from));
     }
     if !email.to.is_empty() {
         push("To", &format_address_list(&email.to));
@@ -5611,24 +5685,21 @@ fn canonical_headers(email: &Email, root: &crate::mime::Entity) -> String {
     out
 }
 
-/// Render IMAP `BODYSTRUCTURE` for an email: the shared MIME tree's
-/// structure (`src/mime.rs`). Raw-bytes emails project as a single
-/// text/plain leaf reporting the raw octet count + line count - this
-/// is a deliberate lie for adversarial-shape fixtures (the bytes might
-/// be malformed multipart that the mock cannot honestly summarise), but
-/// it gives a syntactically valid response a non-parsing client can
-/// ignore.
+/// Render the shared MIME tree. Keep the opaque fault-injection
+/// fixture's historical single-leaf description.
 fn render_bodystructure(email: &Email) -> String {
-    if let Some(raw) = &email.raw_bytes {
+    if let Some(raw) = &email.raw_bytes
+        && email.raw_mime.is_none()
+    {
         return body_structure_text_leaf(raw, "8BIT", &[("CHARSET", "utf-8")]);
     }
     crate::mime::tree(email).bodystructure()
 }
 
-fn body_structure_text_leaf(body: &str, encoding: &str, params: &[(&str, &str)]) -> String {
+fn body_structure_text_leaf(body: &[u8], encoding: &str, params: &[(&str, &str)]) -> String {
     let octets = body.len();
-    let lines =
-        body.matches("\r\n").count() + usize::from(!body.is_empty() && !body.ends_with("\r\n"));
+    let lines = body.windows(2).filter(|&pair| pair == b"\r\n").count()
+        + usize::from(!body.is_empty() && !body.ends_with(b"\r\n"));
     format!(
         "(\"TEXT\" \"PLAIN\" {} NIL NIL \"{encoding}\" {octets} {lines})",
         format_params(params)
@@ -5653,17 +5724,16 @@ fn format_params(params: &[(&str, &str)]) -> String {
 /// Return the wire bytes for `BODY[section]`: the entity body the
 /// section path resolves to in the shared MIME tree (a leaf's
 /// transfer-encoded payload, or a nested multipart's framed body).
-/// Returns `None` for a path the tree does not hold. Raw-bytes emails
-/// answer `1` with the post-header slice (matching what `BODY[TEXT]`
-/// returns) and `None` for any other path - the mock does not parse
-/// the raw block to discover sub-parts.
-fn render_part_n(email: &Email, path: &[u32]) -> Option<String> {
-    if let Some(raw) = &email.raw_bytes {
-        return (path == [1]).then(|| split_raw(raw).1.to_string());
+/// Returns `None` for a path the tree does not hold.
+fn render_part_n(email: &Email, path: &[u32]) -> Option<Vec<u8>> {
+    if let Some(raw) = &email.raw_bytes
+        && email.raw_mime.is_none()
+    {
+        return (path == [1]).then(|| split_raw(raw).1.to_vec());
     }
     crate::mime::tree(email)
         .section(path)
-        .map(|e| e.body().to_string())
+        .map(|e| e.body().to_vec())
 }
 
 /// Return the MIME header block for `BODY[section.MIME]` (the
@@ -5671,9 +5741,11 @@ fn render_part_n(email: &Email, path: &[u32]) -> Option<String> {
 /// Content-Disposition / -ID fields, terminated by a blank line). For a
 /// single-leaf message, section `1` is the message body and its fields
 /// are the message-level Content-Type and -Encoding pair.
-fn render_part_n_mime(email: &Email, path: &[u32]) -> Option<String> {
-    if let Some(raw) = &email.raw_bytes {
-        return (path == [1]).then(|| split_raw(raw).0.to_string());
+fn render_part_n_mime(email: &Email, path: &[u32]) -> Option<Vec<u8>> {
+    if let Some(raw) = &email.raw_bytes
+        && email.raw_mime.is_none()
+    {
+        return (path == [1]).then(|| split_raw(raw).0.to_vec());
     }
     crate::mime::tree(email)
         .section(path)
@@ -5683,13 +5755,22 @@ fn render_part_n_mime(email: &Email, path: &[u32]) -> Option<String> {
 /// The attachment a `BODY[section]` path resolves to, if any, for the
 /// per-attachment latency knob.
 fn section_attachment<'a>(email: &'a Email, path: &[u32]) -> Option<&'a Attachment> {
-    if email.raw_bytes.is_some() {
+    if email.raw_bytes.is_some() && email.raw_mime.is_none() {
         return None;
     }
     let root = crate::mime::tree(email);
     match &root.section(path)?.kind {
         crate::mime::Kind::Leaf(l) => match l.role {
-            crate::mime::Role::Attachment(i) => email.attachments.get(i),
+            crate::mime::Role::Attachment(i) => {
+                if email.raw_mime.is_some() {
+                    let mut leaves = Vec::new();
+                    root.leaves(&mut leaves);
+                    if !leaves.iter().any(|leaf| std::ptr::eq(*leaf, l.as_ref())) {
+                        return None;
+                    }
+                }
+                email.attachments.get(i)
+            }
             _ => None,
         },
         crate::mime::Kind::Multipart { .. } => None,
@@ -5733,7 +5814,7 @@ fn format_address(a: &Address) -> String {
     }
 }
 
-fn format_address_list(xs: &[Address]) -> String {
+pub(crate) fn format_address_list(xs: &[Address]) -> String {
     xs.iter().map(format_address).collect::<Vec<_>>().join(", ")
 }
 
@@ -5862,7 +5943,7 @@ mod tests {
             keywords: if seen { vec!["$seen".into()] } else { vec![] },
             received_at: ts,
             sent_at: ts,
-            from: None,
+            from: vec![],
             to: vec![],
             cc: vec![],
             bcc: vec![],
@@ -5876,6 +5957,8 @@ mod tests {
             body: Body::text("x".into()),
             attachments: vec![],
             raw_bytes: None,
+            raw_mime: None,
+            import_blob_id: None,
             extra_headers: Vec::new(),
             reaction_type: None,
             reaction_count: None,
@@ -6028,7 +6111,7 @@ mod tests {
         assert!(out.contains(GREETING));
         assert!(
             out.contains(
-                "* CAPABILITY IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL\r\n"
+                "* CAPABILITY IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400\r\n"
             ),
             "got: {out:?}"
         );
@@ -6037,7 +6120,7 @@ mod tests {
         // acceptor; `tests/imap_tls.rs` covers the advertised case.
         for k in ["STARTTLS", "COMPRESS", "NOTIFY", "APPEND"] {
             assert!(
-                !out.contains(k),
+                !out.split_ascii_whitespace().any(|word| word == k),
                 "advertised banned capability {k}: {out:?}"
             );
         }
@@ -6090,7 +6173,7 @@ mod tests {
         let out = run_script(b"a LOGIN \"alice\" \"hunter2\"\r\n").await;
         assert!(
             out.contains(
-                "a OK [CAPABILITY IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL] LOGIN completed"
+                "a OK [CAPABILITY IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] LOGIN completed"
             ),
             "got: {out:?}"
         );
@@ -6110,7 +6193,7 @@ mod tests {
         let out = run_script(b"a AUTHENTICATE PLAIN AGFsaWNlAGh1bnRlcg==\r\n").await;
         assert!(
             out.contains(
-                "a OK [CAPABILITY IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL] PLAIN authentication accepted"
+                "a OK [CAPABILITY IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] PLAIN authentication accepted"
             ),
             "got: {out:?}"
         );
@@ -6871,10 +6954,10 @@ mod tests {
             keywords: vec![],
             received_at: ts,
             sent_at: ts,
-            from: Some(Address {
+            from: vec![Address {
                 name: Some("Alice".into()),
                 email: "alice@example.com".into(),
-            }),
+            }],
             to: vec![Address {
                 name: None,
                 email: "bob@example.com".into(),
@@ -6891,11 +6974,13 @@ mod tests {
             body: Body::text("hi\nthere".into()),
             attachments: vec![],
             raw_bytes: None,
+            raw_mime: None,
+            import_blob_id: None,
             extra_headers: Vec::new(),
             reaction_type: None,
             reaction_count: None,
         };
-        let r = RenderedRfc822::for_email(&e).full;
+        let r = String::from_utf8(assembled_rfc822(&e)).unwrap();
         assert!(r.contains("From: Alice <alice@example.com>\r\n"));
         assert!(r.contains("To: <bob@example.com>\r\n"));
         assert!(r.contains("Subject: Hello\r\n"));

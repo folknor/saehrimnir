@@ -758,8 +758,11 @@ fn project_message(e: &Email, labels: &[String], history_id: u64) -> Value {
         }
     };
     let snippet = match e.raw_bytes.as_deref() {
-        Some(raw) => raw.chars().take(100).collect::<String>(),
-        None => e.body.display().chars().take(100).collect::<String>(),
+        Some(raw) if e.raw_mime.is_none() => String::from_utf8_lossy(raw)
+            .chars()
+            .take(100)
+            .collect::<String>(),
+        _ => e.body.display().chars().take(100).collect::<String>(),
     };
     json!({
         "id": e.id,
@@ -774,9 +777,14 @@ fn project_message(e: &Email, labels: &[String], history_id: u64) -> Value {
 }
 
 fn build_payload(e: &Email) -> Value {
+    if let Some(root) = &e.raw_mime {
+        let headers = root.headers.iter().map(|(n, v)| header(n, v)).collect();
+        return payload_node(e, root, String::new(), headers);
+    }
+
     let mut headers = Vec::new();
-    if let Some(from) = &e.from {
-        headers.push(header("From", &format_address(from)));
+    if !e.from.is_empty() {
+        headers.push(header("From", &crate::imap::format_address_list(&e.from)));
     }
     if !e.to.is_empty() {
         headers.push(header("To", &format_address_list(&e.to)));
@@ -842,12 +850,7 @@ fn payload_node(
     match &node.kind {
         Kind::Leaf(l) => match l.role {
             Role::Attachment(i) => attachment_leaf(part_id, headers, &e.attachments[i]),
-            Role::Plain | Role::Html => text_leaf(
-                part_id,
-                &node.mime_type(),
-                headers,
-                &String::from_utf8_lossy(&l.decoded),
-            ),
+            Role::Plain | Role::Html => text_leaf(part_id, &node.mime_type(), headers, &l.decoded),
         },
         Kind::Multipart { children, .. } => {
             let parts: Vec<Value> = children
@@ -875,7 +878,7 @@ fn payload_node(
     }
 }
 
-fn text_leaf(part_id: String, mime_type: &str, headers: Vec<Value>, body_str: &str) -> Value {
+fn text_leaf(part_id: String, mime_type: &str, headers: Vec<Value>, body_bytes: &[u8]) -> Value {
     let mut leaf = Map::new();
     leaf.insert("partId".to_string(), Value::String(part_id));
     leaf.insert("mimeType".to_string(), Value::String(mime_type.to_string()));
@@ -884,8 +887,8 @@ fn text_leaf(part_id: String, mime_type: &str, headers: Vec<Value>, body_str: &s
     leaf.insert(
         "body".to_string(),
         json!({
-            "size": body_str.len(),
-            "data": base64url_no_pad(body_str.as_bytes()),
+            "size": body_bytes.len(),
+            "data": base64url_no_pad(body_bytes),
         }),
     );
     Value::Object(leaf)
@@ -1046,10 +1049,7 @@ async fn get_message(
         };
         obj.remove("payload");
         let bytes = crate::imap::assembled_rfc822(e);
-        obj.insert(
-            "raw".to_string(),
-            Value::String(base64url_no_pad(bytes.as_bytes())),
-        );
+        obj.insert("raw".to_string(), Value::String(base64url_no_pad(&bytes)));
         return ok_json(Value::Object(obj));
     }
     ok_json(message_value(e, &fixture))

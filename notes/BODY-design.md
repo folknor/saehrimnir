@@ -74,18 +74,64 @@ field, and a hash cannot collide with content in practice.
     P2 structured-replacement row in notes/gaps.md.
     The header-only branch uses raw download, upload and import. Carry
     its import blob identity forward in link 2: bifrost only retires the
-    old draft if `Email/import` reports the uploaded blob id. The mock
-    currently reports the generated message blob id and bifrost treats
-    that response as server-modified.
-2. Raw deliveries: parse raw_bytes into the same tree (mail-parser),
-   attachments + has_attachment from it; IMAP BODYSTRUCTURE/BODY[N],
-   Gmail payload, JMAP attachments, Graph hasAttachments all agree.
-   `body_path` lands here (load .eml into raw_bytes). Preserve the upload
-   blob id for unchanged imports so header-only replacements can retire
-   the original and the replacement can be downloaded by its returned id.
-   Honor the import's `receivedAt` so the spliced draft sorts by save time.
-3. Multi-address `from` (`Vec<Address>`), raw `to` keeps all.
-4. IMAP APPEND byte-safe framing (raw slot `Vec<u8>`), APPENDLIMIT.
-5. Graph single-value extended properties slot + `$filter` lambda.
+    old draft if `Email/import` reports the uploaded blob id. Before link
+    2 the mock reported the generated message blob id, which bifrost
+    treated as server-modified.
+2. Built raw-delivery MIME parts and `body_path`. Mail-parser supplies
+   the shared tree, decoded body values and attachment rows for JMAP,
+   Gmail, Graph and IMAP. IMAP sections keep the original transfer
+   encodings. TOML and Lua resolve complete UTF-8 `.eml` files
+   relative to the fixture. The file is authoritative for message
+   headers and MIME, so its body is mutually exclusive with the other
+   authored body and attachment fields. The older `body_raw_bytes`
+   spelling stays opaque to preserve malformed-MIME fixtures.
+   Import reports the upload id when stored bytes match, supports
+   download by that id, honors `receivedAt` and rejects stale
+   `ifInState` as sent by bifrost's guarded header-only replacement.
+   Raw attachment ids are derived from message id and parser part
+   number. An attached message gets an IMAP envelope and part tree
+   while its whole decoded message is one downloadable attachment.
+   Closed the raw-delivery parts, `body_path` and Gmail raw snippet
+   TODO entries. Binary attachment data works through transfer
+   encoding. Byte-exact whole-message storage of unencoded non-UTF-8
+   data remains with link 4, so imports repaired by the existing lossy
+   conversion keep a generated blob id. Structured `Email/set` retains
+   its link 1b grammar and blob carry rules.
+3. Built ordered From and To lists on stored mail. JMAP create accepts
+   multiple authors. TOML and Lua accept a From array alongside the
+   legacy bare address and named table. Parsed deliveries retain all
+   From and To mailboxes across fields and flatten address groups into
+   the stored lists. IMAP ENVELOPE, generated From headers and JMAP
+   reads carry the lists. Graph reads and From predicates use the first
+   author because its message schema and bifrost hydration expose one
+   From recipient. JMAP From sorting retains its first-address key,
+   and the opaque raw fixture escape hatch retains its header-based
+   JMAP projection. Closed the structured From and To gap.
+4. Built byte-safe IMAP APPEND and a global 25 MiB
+   `APPENDLIMIT=26214400`. Bifrost uses the numeric capability for a
+   local preflight, so one ceiling suffices without a per-mailbox
+   policy. The server refuses an oversized synchronizing message with
+   tagged `NO [TOOBIG]` before requesting its bytes. APPEND frames the
+   final message separately from the existing UTF-8 command and text
+   literal budget. Plain IMAP literals carry non-NUL octets. Literal8
+   would require advertising the broader BINARY extension, so NUL
+   in a plain APPEND literal is refused.
+   Raw RFC 822 storage and MIME wire sections now use byte buffers.
+   IMAP FETCH, JMAP blob download, Gmail raw and Graph MIME reads keep
+   the original bytes, while text fields still use their protocol
+   projections. JMAP imports always retain the upload blob id.
+   Closed the APPEND size and UTF-8 TODO and the IMAP gap reference.
+5. Blocked on the EWS `Email` constructor. The planned generic
+   single-value extended-property field needs an empty default in
+   `src/ews/mod.rs::public_to_mailbox` when it synthesizes an
+   email from a public item. ONEDRIVE owns that file. No implementation
+   changes were made in this link attempt. Resume when the constructor
+   can be updated with the field. The remaining work is to store the
+   JSON create properties on `Email` and evaluate bifrost's
+   `singleValueExtendedProperties/any(ep:ep/id eq ... and ep/value eq ...)`
+   against a single property entry per match. Bifrost requests
+   `$select=id,isDraft&$top=2` and requires exactly one draft and no
+   next link. Cover the create and lookup together, including a
+   nonmatch when the id and value appear on different entries.
 6. Gmail drafts / filters / vacation (needs `src/gmail/mod.rs`
    registration, LISTENERS-owned).

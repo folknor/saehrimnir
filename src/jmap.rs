@@ -1336,8 +1336,8 @@ fn compare_emails(
             EmailSortKey::SentAt => a.sent_at.cmp(&b.sent_at),
             EmailSortKey::Size => sizes.get(a.id.as_str()).cmp(&sizes.get(b.id.as_str())),
             EmailSortKey::From => collate(
-                first_address_key(a.from.as_ref()),
-                first_address_key(b.from.as_ref()),
+                first_address_key(a.from.first()),
+                first_address_key(b.from.first()),
                 c.collation,
             ),
             EmailSortKey::To => collate(
@@ -1528,7 +1528,7 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
                 );
             }
             if requested("bodyStructure") {
-                let structure = if e.raw_bytes.is_some() {
+                let structure = if e.raw_bytes.is_some() && e.raw_mime.is_none() {
                     Value::Null
                 } else {
                     let mut root = serialize_body_structure(e, &crate::mime::tree(e));
@@ -1604,10 +1604,7 @@ fn serialize_email(
 ) -> Value {
     let mut obj = Map::new();
     obj.insert("id".to_string(), Value::String(e.id.clone()));
-    obj.insert(
-        "blobId".to_string(),
-        Value::String(format!("blob-{}", e.id)),
-    );
+    obj.insert("blobId".to_string(), Value::String(message_blob_id(e)));
     obj.insert("threadId".to_string(), Value::String(e.thread_id.clone()));
     obj.insert("size".to_string(), Value::Number(message_size(e).into()));
     // Per RFC 8621 §4.1.1: `receivedAt` is `UTCDate` and `sentAt` is
@@ -1631,12 +1628,9 @@ fn serialize_email(
     obj.insert("inReplyTo".to_string(), message_ids_or_null(&e.in_reply_to));
     obj.insert("references".to_string(), message_ids_or_null(&e.references));
 
-    // A raw message (raw delivery or `body_raw_bytes`) keeps only its
-    // first From / To mailbox in the structured slots, so `from` / `to`
-    // are read from its own header block - every field, every mailbox -
-    // the way `sender` is. A structured message's block is rendered from
-    // those slots, so reading them directly is the same answer.
-    if e.raw_bytes.is_some() {
+    // The opaque fixture override has its own wire headers. Parsed
+    // deliveries and structured mail already store the full lists.
+    if e.raw_bytes.is_some() && e.raw_mime.is_none() {
         for (prop, field) in [("from", "From"), ("to", "To")] {
             obj.insert(
                 prop.to_string(),
@@ -1644,13 +1638,7 @@ fn serialize_email(
             );
         }
     } else {
-        obj.insert(
-            "from".to_string(),
-            match &e.from {
-                Some(a) => Value::Array(vec![serialize_address(a)]),
-                None => Value::Null,
-            },
-        );
+        obj.insert("from".to_string(), serialize_address_list(&e.from));
         obj.insert("to".to_string(), serialize_address_list(&e.to));
     }
     obj.insert("cc".to_string(), serialize_address_list(&e.cc));
@@ -1701,13 +1689,19 @@ fn message_size(e: &Email) -> i64 {
     i64::try_from(crate::imap::assembled_rfc822(e).len()).unwrap_or(i64::MAX)
 }
 
+pub(crate) fn message_blob_id(e: &Email) -> String {
+    e.import_blob_id
+        .clone()
+        .unwrap_or_else(|| format!("blob-{}", e.id))
+}
+
 /// The `created` entry `Email/set` and `Email/import` report for a new
 /// email (RFC 8621 §4.6 / §4.8: `id`, `blobId`, `threadId`, `size`),
 /// read off the record that was stored, so it agrees with `Email/get`.
 fn created_email_entry(e: &Email) -> Value {
     json!({
         "id": e.id,
-        "blobId": format!("blob-{}", e.id),
+        "blobId": message_blob_id(e),
         "threadId": e.thread_id,
         "size": message_size(e),
     })
@@ -1775,6 +1769,7 @@ fn serialize_body_structure(e: &Email, entity: &crate::mime::Entity) -> Value {
                 part["type"] = json!(entity.mime_type());
                 part
             }
+            _ if leaf.raw_index.is_some() => raw_body_part(e, leaf),
             role => {
                 let (slot, mime, value) = jmap_body_slots(e)[usize::from(role == Role::Html)];
                 body_part_leaf(
@@ -1786,15 +1781,57 @@ fn serialize_body_structure(e: &Email, entity: &crate::mime::Entity) -> Value {
             }
         },
     };
-    part["headers"] = header_list(crate::jmap_headers::split_fields(
+    part["headers"] = header_list(crate::jmap_headers::split_fields(&String::from_utf8_lossy(
         &entity.mime_header_block(),
-    ));
+    )));
     part
+}
+
+fn raw_body_part(e: &Email, leaf: &crate::mime::Leaf) -> Value {
+    let index = leaf.raw_index.unwrap_or_default();
+    let mime = if leaf.role == crate::mime::Role::Html {
+        "text/html"
+    } else {
+        "text/plain"
+    };
+    let mut part = body_part_leaf(
+        &format!("{}:raw-{index}", e.id),
+        &format!("blob-{}-raw-body-{index}", e.id),
+        mime,
+        i64::try_from(leaf.decoded.len()).unwrap_or(i64::MAX),
+    );
+    part["charset"] = json!(
+        leaf.params
+            .iter()
+            .find(|(k, _)| k == "CHARSET")
+            .map(|(_, v)| v)
+    );
+    part
+}
+
+pub(crate) fn raw_body_blob<'a>(e: &'a Email, blob_id: &str) -> Option<(&'static str, &'a [u8])> {
+    let index: u32 = blob_id
+        .strip_prefix(&format!("blob-{}-raw-body-", e.id))?
+        .parse()
+        .ok()?;
+    let mut leaves = Vec::new();
+    e.raw_mime.as_ref()?.leaves(&mut leaves);
+    leaves.into_iter().find_map(|leaf| {
+        if leaf.raw_index != Some(index) || leaf.raw_text.is_none() {
+            return None;
+        }
+        let mime = if leaf.role == crate::mime::Role::Html {
+            "text/html"
+        } else {
+            "text/plain"
+        };
+        Some((mime, leaf.decoded.as_slice()))
+    })
 }
 
 fn jmap_body_slots(e: &Email) -> [(&'static str, &'static str, Option<&str>); 2] {
     let (text, html) = match e.raw_bytes.as_deref() {
-        Some(raw) => (Some(raw), None),
+        Some(raw) => (std::str::from_utf8(raw).ok(), None),
         None => (
             e.body
                 .text
@@ -1807,6 +1844,9 @@ fn jmap_body_slots(e: &Email) -> [(&'static str, &'static str, Option<&str>); 2]
 }
 
 pub(crate) fn body_blob<'a>(e: &'a Email, id: &str) -> Option<(&'static str, &'a str)> {
+    if e.raw_mime.is_some() {
+        return None;
+    }
     let slot = id
         .strip_prefix("blob-")?
         .strip_prefix(&e.id)?
@@ -1822,6 +1862,41 @@ fn body_parts_and_values(
     fetch_html: bool,
     fetch_all: bool,
 ) -> (Value, Value, Option<Value>) {
+    if let Some(root) = &e.raw_mime {
+        let mut leaves = Vec::new();
+        root.leaves(&mut leaves);
+        let mut text = Vec::new();
+        let mut html = Vec::new();
+        let mut values = Map::new();
+        for leaf in leaves {
+            let Some(value) = &leaf.raw_text else {
+                continue;
+            };
+            let part = raw_body_part(e, leaf);
+            let (list, fetch) = if leaf.role == crate::mime::Role::Html {
+                (&mut html, fetch_html)
+            } else {
+                (&mut text, fetch_text)
+            };
+            if fetch || fetch_all {
+                let index = leaf.raw_index.unwrap_or_default();
+                values.insert(
+                    format!("{}:raw-{index}", e.id),
+                    json!({
+                        "value": value,
+                        "isEncodingProblem": leaf.is_encoding_problem,
+                        "isTruncated": false,
+                    }),
+                );
+            }
+            list.push(part);
+        }
+        return (
+            Value::Array(text),
+            Value::Array(html),
+            (fetch_text || fetch_html || fetch_all).then_some(Value::Object(values)),
+        );
+    }
     // Bifrost collects each list independently, so each lists only its own type.
     let [(text_slot, text_type, text), (html_slot, html_type, html)] = jmap_body_slots(e);
     let mut body_values = Map::new();
@@ -2341,13 +2416,6 @@ fn build_email_from_create(
         }
     };
     let from = create_address_list(body, "from")?;
-    if from.len() > 1 {
-        return Err(invalid_property(
-            "from",
-            "the mock stores one From address per Email",
-        ));
-    }
-    let from = from.into_iter().next();
     let to = create_address_list(body, "to")?;
     let cc = create_address_list(body, "cc")?;
     let bcc = create_address_list(body, "bcc")?;
@@ -2423,6 +2491,8 @@ fn build_email_from_create(
         body: stored_body,
         attachments,
         raw_bytes: None,
+        raw_mime: None,
+        import_blob_id: None,
         extra_headers,
         reaction_type: None,
         reaction_count: None,
@@ -3096,7 +3166,7 @@ fn create_body(
                 if emails.any(|email| body_blob(email, blob_id).is_some())
                     || fix.uploaded_blob(account_id, blob_id).is_some()
                     || fix.jmap_emails_for(account_id).any(|email| {
-                        blob_id == format!("blob-{}", email.id)
+                        blob_id == message_blob_id(email)
                             || email
                                 .attachments
                                 .iter()
@@ -3456,6 +3526,11 @@ fn email_import(
     created: &mut CreatedIds,
 ) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?.to_string();
+    if let Some(expected) = args.get("ifInState").and_then(Value::as_str)
+        && expected != fixture.state_for(&account_id)
+    {
+        return Err(json!({"type": "stateMismatch"}));
+    }
     let emails = args
         .get("emails")
         .and_then(Value::as_object)
@@ -3539,9 +3614,15 @@ fn build_email_from_import(
     let mailbox_ids = create_mailbox_ids(fix, scope, body)?;
     let keywords = create_keywords(body)?;
     let account_id = scope.account_id.to_string();
-    let received_at = fix.delivery_anchor();
+    let received_at = match body.get("receivedAt") {
+        None | Some(Value::Null) => fix.delivery_anchor(),
+        Some(value) => value
+            .as_str()
+            .and_then(|value| crate::timeutil::parse_utc_date(value).ok())
+            .ok_or_else(|| invalid_property("receivedAt", "receivedAt must be a UTCDate"))?,
+    };
     let server_id = fix.mint_email_id();
-    let email = Email::from_raw_rfc822(
+    let mut email = Email::from_raw_rfc822(
         server_id.clone(),
         account_id,
         None,
@@ -3550,6 +3631,7 @@ fn build_email_from_import(
         received_at,
         &raw,
     );
+    email.import_blob_id = Some(blob_id.to_owned());
     Ok((server_id, with_reply_thread(fix, email)))
 }
 
@@ -4355,7 +4437,7 @@ mod tests {
                     keywords: vec!["$seen".into()],
                     received_at: ts,
                     sent_at: ts,
-                    from: None,
+                    from: vec![],
                     to: vec![],
                     cc: vec![],
                     bcc: vec![],
@@ -4369,6 +4451,8 @@ mod tests {
                     body: Body::text("x".into()),
                     attachments: vec![],
                     raw_bytes: None,
+                    raw_mime: None,
+                    import_blob_id: None,
                     extra_headers: Vec::new(),
                     reaction_type: None,
                     reaction_count: None,
@@ -4381,7 +4465,7 @@ mod tests {
                     keywords: vec![],
                     received_at: ts,
                     sent_at: ts,
-                    from: None,
+                    from: vec![],
                     to: vec![],
                     cc: vec![],
                     bcc: vec![],
@@ -4395,6 +4479,8 @@ mod tests {
                     body: Body::text("y".into()),
                     attachments: vec![],
                     raw_bytes: None,
+                    raw_mime: None,
+                    import_blob_id: None,
                     extra_headers: Vec::new(),
                     reaction_type: None,
                     reaction_count: None,
@@ -4622,7 +4708,7 @@ mod tests {
             keywords: vec![],
             received_at: ts,
             sent_at: ts,
-            from: None,
+            from: vec![],
             to: vec![],
             cc: vec![],
             bcc: vec![],
@@ -4636,6 +4722,8 @@ mod tests {
             body: Body::text("x".into()),
             attachments: vec![],
             raw_bytes: None,
+            raw_mime: None,
+            import_blob_id: None,
             extra_headers: Vec::new(),
             reaction_type: None,
             reaction_count: None,
@@ -5070,10 +5158,10 @@ mod tests {
                 keywords: vec!["$seen".into(), "$flagged".into()],
                 received_at: ts,
                 sent_at: sent,
-                from: Some(Address {
+                from: vec![Address {
                     name: Some("Alice".into()),
                     email: "alice@example.com".into(),
-                }),
+                }],
                 to: vec![Address {
                     name: None,
                     email: "bob@example.com".into(),
@@ -5090,6 +5178,8 @@ mod tests {
                 body: Body::text("hello".into()),
                 attachments: vec![],
                 raw_bytes: None,
+                raw_mime: None,
+                import_blob_id: None,
                 extra_headers: Vec::new(),
                 reaction_type: None,
                 reaction_count: None,

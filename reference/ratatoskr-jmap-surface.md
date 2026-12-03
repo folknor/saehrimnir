@@ -176,7 +176,12 @@ entries of `Email/set` and `Email/import` (`id`, `blobId`, `threadId`,
 
 `Email/import` projects Cc, Bcc and Reply-To mailbox lists from the
 uploaded message. A valid Date header supplies `sentAt`. A missing or
-invalid Date falls back to `receivedAt`.
+invalid Date falls back to `receivedAt`. Import honors the supplied
+`receivedAt` and rejects a stale `ifInState`. Import stores the
+uploaded octets verbatim and keeps the upload blob id in both the
+created response and `Email/get`. That id downloads the stored message
+under the importing account. Parsed MIME parts are available in `bodyStructure`,
+`textBody`, `htmlBody` and `attachments`.
 
 `fetchTextBodyValues` / `fetchHTMLBodyValues` are sent as arguments
 on the `Email/get` call (see RFC 8621 §4.2.2). Both are `true` for
@@ -200,7 +205,7 @@ Per email (`crates/jmap/src/parse.rs`):
 
 - `id` - required, errors if missing.
 - `threadId` - required, errors if missing.
-- `from` - array of `{name, email}`; ratatoskr uses only the first.
+- `from` - ordered array of `{name, email}`.
 - `to`, `cc`, `bcc`, `replyTo` - arrays of `{name, email}`.
 - `subject`, `preview` - strings, both optional.
 - `sentAt`, `receivedAt` - RFC3339 strings per RFC 8621 §4.1.1
@@ -704,8 +709,7 @@ latest `receivedAt` in the fixture, or a fixed epoch), `sentAt` (a
 `inReplyTo` / `references` (bare ids, stored bracketed; a create that
 gives no `messageId`, or an empty one, gets
 `<emailId@saehrimnir.invalid>`, unique among generated ids since email
-ids are never reissued), `from` (one
-address: the Email model holds a single From), `to`, `cc`, `bcc`,
+ids are never reissued), `from`, `to`, `cc`, `bcc`,
 `replyTo`, `sender`, `subject`, the body properties and
 `header:*` properties.
 
@@ -1370,7 +1374,9 @@ objects. The wire shape needs:
   objects with `id`, `uid`, `calendarIds`, `title`, `description`,
   `start` (LocalDateTime "%Y-%m-%dT%H:%M:%S" or "%Y-%m-%d" all-day:
   the wall clock the event's zone shows at its stored instant),
-  `duration` (ISO 8601, elapsed time), `timeZone` (the zone the
+  `duration` (ISO 8601 as RFC 8984 1.4.6 applies it: whole days are
+  nominal, added to the local start in the event's zone, then exact
+  time; see "Durations" below), `timeZone` (the zone the
   event was written in, "UTC" for none), `showWithoutTime` for
   all-day, `status` ("confirmed"), `locations` (`{"loc1": {"@type":
   "Location", "name": ...}}` - one location slot exists, so one
@@ -1428,6 +1434,49 @@ objects. The wire shape needs:
   `invalidProperties` when it would store nothing: an id naming no
   attendee, `org` (no organizer status slot), an address shared by
   several rows, another sub-property, or an unknown status.
+- `recurrenceRules` `until` - the stored RRULE keeps the kind it was
+  written in: a timed series' `until` as the local reading it is
+  (read in whatever zone the event has, so a zone-only patch carries
+  the cutoff with the series, as it does `start`), an all-day
+  series' as a date. `/get` serves a stored local reading as written,
+  a UTC bound (written through CalDAV or Google) as the zone's wall
+  clock at it, and a date as its midnight for an all-day series or
+  its 23:59:59 for a timed one. `count` with `until` is refused.
+- `recurrenceOverrides` - exclusions only. `/get` emits one
+  `{ "<LocalDateTime>": { "excluded": true } }` per stored exclusion,
+  keyed in the event's zone (midnight for all-day), which is what
+  bifrost reads. `/set` stores entries that are exactly
+  `{"excluded": true}`; any other override (an added occurrence `{}`,
+  a patched instance) has no slot and is `invalidProperties`, as is a
+  `recurrenceOverrides/<key>` path patch; `null` clears. A
+  `recurrenceRules` patch keeps the exclusions (a rule cleared to
+  `null` takes them with it), and a patch that moves the zone or
+  flips all-day re-reads each exclusion by the local key the client
+  last saw. A key cannot tell the two sides of a fold apart.
+- `ParticipantIdentity/get` (JMAP Calendars) - bifrost's RSVP asks it
+  for the account's scheduling addresses and answers as the
+  participant whose `calendarAddress` matches one. Each account has
+  one identity, `{ id: "participant-<accountId>", name, calendarAddress:
+  "mailto:<account name>", isDefault: true }`, scoped to the request's
+  `accountId`; read only. The handler is
+  `jmap_calendar::participant_identity_get`; the JMAP method table
+  does not dispatch it yet, so the method still answers
+  `unknownMethod`.
+
+### Durations
+
+A timed event's `duration` is read and written as RFC 8984 applies
+it: the whole days are added to the start's wall clock in the event's
+zone (the target resolved with the earlier offset of a fold and past
+a gap), then the exact time. So `P1D` from noon the day before a
+spring-forward ends at noon (23 elapsed hours) and `PT24H` at 13:00. A
+duration-only patch adds to the stored start instant, so a start on a
+fold's second side keeps that side. On `/get`, the duration is the
+most whole days whose day anchor does not pass the end, then the exact
+remainder (exact hours may pass 24 across a fall-back day and are not
+folded into a day). The fixture stores an event as its two instants,
+not as the duration a client wrote, so a written `PT24H` that spans
+the same instants as `P1D` reads back as `P1D`.
 
 Things that WILL break calendar sync if wrong:
 

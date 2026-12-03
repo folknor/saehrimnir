@@ -1,0 +1,28 @@
+From: Alice <alice@example.com>, "Baker, Bea" <bea@example.com>
+Sender: Alice <alice@example.com>
+To: test@example.com, Team: second@example.com, third@example.com;
+Subject: Multipart delivery
+Date: Thu, 15 Jan 2026 09:00:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="outer"
+
+--outer
+Content-Type: multipart/alternative; boundary="inner"
+
+--inner
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+plain=20body
+--inner
+Content-Type: text/html; charset=utf-8
+
+<p>HTML body</p>
+--inner--
+--outer
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename="file.bin"
+Content-Transfer-Encoding: base64
+
+AAH/
+--outer--

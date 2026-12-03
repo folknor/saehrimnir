@@ -85,12 +85,12 @@ async fn full_initial_sync_transcript() {
     // Capability + auth.
     assert!(
         out.contains(
-            "* CAPABILITY IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL\r\n"
+            "* CAPABILITY IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400\r\n"
         )
     );
     assert!(out.contains("a1 OK CAPABILITY completed\r\n"));
     assert!(out.contains(
-        "a2 OK [CAPABILITY IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL] LOGIN completed\r\n"
+        "a2 OK [CAPABILITY IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] LOGIN completed\r\n"
     ));
     assert!(out.contains("* ENABLED QRESYNC\r\n"));
     assert!(out.contains("a3 OK ENABLE completed\r\n"));
@@ -3044,4 +3044,118 @@ async fn store_applies_only_the_flags_the_rights_cover() {
         out.contains("a8 NO [NOPERM] UID STORE not permitted on the selected folder (requires one of \"t\", holds \"lrs\")\r\n"),
         "{out}"
     );
+}
+
+#[tokio::test]
+async fn raw_mime_fetch_preserves_encoded_part_sections() {
+    let out = run_with_fixture_path(
+        "fixtures/body-raw.toml",
+        b"a1 LOGIN test@example.com pass\r\na2 SELECT INBOX\r\na3 UID FETCH 1 (ENVELOPE BODYSTRUCTURE BODY.PEEK[1.1] BODY.PEEK[2] BODY.PEEK[2.MIME] BODY.PEEK[])\r\na4 LOGOUT\r\n",
+    )
+    .await;
+    assert!(
+        out.contains("\"ALTERNATIVE\" (\"BOUNDARY\" \"inner\")"),
+        "{out}"
+    );
+    assert!(out.contains("\"MIXED\" (\"BOUNDARY\" \"outer\")"), "{out}");
+    assert!(
+        out.contains(
+            r#"(("Alice" NIL "alice" "example.com")("Baker, Bea" NIL "bea" "example.com"))"#
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(r#"((NIL NIL "test" "example.com")(NIL NIL "second" "example.com")(NIL NIL "third" "example.com"))"#),
+        "{out}"
+    );
+    assert!(out.contains("BODY[1.1] {12}\r\nplain=20body"), "{out}");
+    assert!(out.contains("BODY[2] {4}\r\nAAH/"), "{out}");
+    assert!(
+        out.contains("Content-Disposition: attachment; filename=\"file.bin\"\r\nContent-Transfer-Encoding: base64\r\n\r\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(include_str!("../fixtures/body-raw.eml")),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn append_limit_and_large_eight_bit_message_round_trip() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let fix = shared_copy_fixture();
+    let (server, client) = tokio::io::duplex(8192);
+    let (_tx, mut rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
+    });
+    let mut client = BufReader::new(client);
+    client
+        .write_all(b"a LOGIN alice pw\r\nb APPEND INBOX {26214401}\r\nc NOOP\r\n")
+        .await
+        .unwrap();
+    for expected in ["* OK ", "a OK ", "b NO [TOOBIG] ", "c OK "] {
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with(expected), "{line:?}");
+        if expected == "a OK " {
+            assert!(line.contains("APPENDLIMIT=26214400"), "{line:?}");
+        }
+    }
+
+    // A literal mailbox name still uses text framing. The body exceeds
+    // the command budget and includes data that resembles IMAP syntax.
+    client.write_all(b"d APPEND {5}\r\n").await.unwrap();
+    let mut line = String::new();
+    client.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("+ "), "{line:?}");
+
+    let headers = b"Subject: Eight bit\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: 8bit\r\n\r\n";
+    let mut body = vec![0xff; (1 << 20) + 1];
+    body.extend_from_slice(b"\r\nfake NOOP {123}\r\n\x80 ");
+    let size = headers.len() + body.len();
+    client
+        .write_all(format!("INBOX {{{size}}}\r\n").as_bytes())
+        .await
+        .unwrap();
+    line.clear();
+    client.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("+ "), "{line:?}");
+
+    client.write_all(headers).await.unwrap();
+    client.write_all(&body).await.unwrap();
+    client.write_all(b"\r\n").await.unwrap();
+    line.clear();
+    client.read_line(&mut line).await.unwrap();
+    assert_eq!(line, "d OK [APPENDUID 1 2] APPEND completed\r\n");
+
+    client
+        .write_all(
+            b"e SELECT INBOX\r\nf UID FETCH 2 (RFC822.SIZE BODY.PEEK[] BODY.PEEK[TEXT] BODY.PEEK[1])\r\ng LOGOUT\r\n",
+        )
+        .await
+        .unwrap();
+    let mut output = Vec::new();
+    client.read_to_end(&mut output).await.unwrap();
+    task.await.unwrap().unwrap();
+
+    let prefix = format!("* 2 FETCH (UID 2 RFC822.SIZE {size} BODY[] {{{size}}}\r\n");
+    let start = output
+        .windows(prefix.len())
+        .position(|window| window == prefix.as_bytes())
+        .unwrap()
+        + prefix.len();
+    let remaining = &output[start..];
+    let remaining = remaining.strip_prefix(headers).unwrap();
+    let remaining = remaining.strip_prefix(body.as_slice()).unwrap();
+    let remaining = remaining
+        .strip_prefix(format!(" BODY[TEXT] {{{}}}\r\n", body.len()).as_bytes())
+        .unwrap();
+    let remaining = remaining.strip_prefix(body.as_slice()).unwrap();
+    let remaining = remaining
+        .strip_prefix(format!(" BODY[1] {{{}}}\r\n", body.len()).as_bytes())
+        .unwrap();
+    let remaining = remaining.strip_prefix(body.as_slice()).unwrap();
+    assert!(remaining.starts_with(b")\r\nf OK UID FETCH completed\r\n"));
 }

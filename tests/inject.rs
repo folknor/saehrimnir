@@ -115,18 +115,26 @@ async fn injected_email_lands_as_one_transition_without_moving_the_cursor() {
     let got = jmap(
         &app,
         "Email/get",
-        json!({ "accountId": "account-1", "ids": ["mock-email-3"], "fetchAllBodyValues": true }),
+        json!({
+            "accountId": "account-1",
+            "ids": ["mock-email-3"],
+            "properties": ["subject", "keywords", "headers", "textBody", "bodyValues", "attachments", "hasAttachment"],
+            "fetchAllBodyValues": true
+        }),
     )
     .await;
     let email = &got["list"][0];
     assert_eq!(email["subject"], "Injected");
     assert_eq!(email["keywords"], json!({ "$flagged": true }));
-    let body_values = email["bodyValues"].to_string();
-    assert!(
-        body_values.contains("Authentication-Results"),
-        "{body_values}"
-    );
-    assert!(body_values.contains("a.bin"), "{body_values}");
+    assert!(email["headers"].as_array().unwrap().contains(&json!({
+        "name": "Authentication-Results",
+        "value": " mx.example.com; dkim=pass"
+    })));
+    let text_part = email["textBody"][0]["partId"].as_str().unwrap();
+    assert_eq!(email["bodyValues"][text_part]["value"], "hello");
+    assert_eq!(email["hasAttachment"], true);
+    assert_eq!(email["attachments"][0]["name"], "a.bin");
+    assert_eq!(email["attachments"][0]["size"], 3);
 
     // The script cursor never moved: the first scripted step still applies.
     let (status, v) = post(&app, "/test/fixture/step", &json!({ "expect": "new" })).await;

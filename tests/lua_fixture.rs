@@ -196,7 +196,7 @@ fn body_raw_bytes_loads_and_lives_alongside_body_text() {
     assert_eq!(em.body, fixture::Body::text("structured view".into()));
     assert_eq!(
         em.raw_bytes.as_deref(),
-        Some("From: x@y\r\n\r\nbroken body")
+        Some(b"From: x@y\r\n\r\nbroken body".as_slice())
     );
 }
 
@@ -467,7 +467,7 @@ fn lua_loader_supports_table_address_form() {
         email({
             id = "e",
             mailbox_ids = {"mb"},
-            from = { name = "Alice", email = "alice@example.com" },
+            from = {{ name = "Alice", email = "alice@example.com" }, "bea@example.com"},
             to = {{ name = "Bob", email = "bob@example.com" }},
             received_at = "2026-01-15T10:00:00Z",
             body_text = "hi",
@@ -476,9 +476,10 @@ fn lua_loader_supports_table_address_form() {
         "@test",
     )
     .unwrap();
-    let from = fix.emails[0].from.as_ref().unwrap();
+    let from = fix.emails[0].from.first().unwrap();
     assert_eq!(from.name.as_deref(), Some("Alice"));
     assert_eq!(from.email, "alice@example.com");
+    assert_eq!(fix.emails[0].from[1].email, "bea@example.com");
     let to = &fix.emails[0].to[0];
     assert_eq!(to.name.as_deref(), Some("Bob"));
     assert_eq!(to.email, "bob@example.com");
@@ -505,7 +506,7 @@ fn bulk_emails_generates_count_and_is_seed_deterministic() {
         assert_eq!(em.mailbox_ids, vec!["mb".to_string()]);
         assert_eq!(em.thread_id, em.id);
         assert!(em.subject.is_some());
-        assert!(em.from.is_some());
+        assert_eq!(em.from.len(), 1);
         // received_at increases monotonically.
         if i > 0 {
             assert!(em.received_at > a.emails[i - 1].received_at);

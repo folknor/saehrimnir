@@ -137,7 +137,7 @@ Advertised in v0:
 
 NOT advertised in v0:
 
-- `NOTIFY`, `COMPRESS`, `MULTIAPPEND`, `LITERAL+`, `APPENDLIMIT`,
+- `NOTIFY`, `COMPRESS`, `MULTIAPPEND`, `LITERAL+`, `BINARY`,
   `XLIST` (Google extension; client falls back to LIST + attributes).
   Plain `APPEND` is base IMAP4rev1, not a capability, and is served
   (see "Mutation surface").
@@ -349,9 +349,11 @@ tree (each multipart with its own `BOUNDARY`), and `BODY[section]` /
 is its transfer-encoded payload, a nested multipart's its framed body,
 and for a single-leaf message `1` is the body itself. A path the tree
 does not hold answers `NIL`. bifrost hydrates through `BODY.PEEK[]`
-and reads `BODYSTRUCTURE` for its attachment search filter. A
-raw-bytes email answers `BODYSTRUCTURE` with one text/plain leaf over
-the raw body and only section `1` (see `reference/fixture-format.md`).
+and reads `BODYSTRUCTURE` for its attachment search filter. Parsed RFC 822 mail uses the
+same part tree with its original MIME boundaries, transfer encodings
+and part slices. The opaque `body_raw_bytes` fixture override
+answers `BODYSTRUCTURE` with one text/plain leaf and only section `1`
+(see `reference/fixture-format.md`).
 
 ## Message fetching - delta / CONDSTORE
 
@@ -687,11 +689,13 @@ delta on the same fixture.
   `\` token), a keyword that is not an atom, or an invalid date-time is
   `BAD` (STORE applies the same flag rule). The request log entry's
   `detail.args` is `"<mailbox>" <n> octets`, never the message (empty
-  when the command does not parse). Limits: the literal must be UTF-8
-  (the command reader refuses anything else) and the whole command
-  fits the reader's
-  command budget (`MAX_COMMAND_OCTETS` in `src/imap.rs`), so a raw
-  non-UTF-8 message or a large attachment cannot be filed.
+  when the command does not parse). `APPENDLIMIT=26214400` advertises
+  a global 25 MiB message limit. A larger synchronizing message literal
+  receives a tagged `NO [TOOBIG]` in place of the continuation. For an
+  accepted message literal, all non-NUL octets are preserved in storage
+  and in `BODY[]` and section reads. Command syntax and text literals
+  such as a literal mailbox name retain their UTF-8 validation and
+  separate command-size budget.
 - `UID MOVE` into a mailbox the message already belongs to keeps the
   UID it holds there (and `COPYUID` names it) rather than minting a
   second slot, so an email is never two messages of one mailbox.

@@ -2109,3 +2109,33 @@ async fn gmail_payload_projects_html_bodies_through_the_mime_tree() {
     assert_eq!(p["parts"][1]["partId"], "1");
     assert_eq!(p["parts"][1]["body"]["attachmentId"], "blob-att-mixed");
 }
+
+#[tokio::test]
+async fn gmail_raw_mime_projects_decoded_body_and_attachment() {
+    let fix = fixture::load(std::path::Path::new("fixtures/body-raw.toml")).unwrap();
+    let app = gmail::router(gmail::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let (status, message) =
+        get_json_with(app.clone(), "/gmail/v1/users/me/messages/raw-message").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(message["snippet"], "plain body");
+    let payload = &message["payload"];
+    assert_eq!(payload["mimeType"], "multipart/mixed");
+    let alternative = &payload["parts"][0];
+    assert_eq!(alternative["mimeType"], "multipart/alternative");
+    assert_eq!(
+        alternative["parts"][0]["body"]["data"],
+        b64url(b"plain body")
+    );
+    assert_eq!(alternative["parts"][1]["partId"], "0.1");
+    assert_eq!(alternative["parts"][1]["mimeType"], "text/html");
+    let attachment = &payload["parts"][1];
+    assert_eq!(attachment["filename"], "file.bin");
+    let aid = attachment["body"]["attachmentId"].as_str().unwrap();
+    let (status, bytes) = get_json_with(
+        app,
+        &format!("/gmail/v1/users/me/messages/raw-message/attachments/{aid}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes["data"], b64url(&[0, 1, 255]));
+}

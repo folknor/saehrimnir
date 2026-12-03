@@ -5908,7 +5908,10 @@ async fn email_set_create_keeps_header_properties_and_compose_fields() {
             "accountId": "account-1",
             "create": { "c": {
                 "mailboxIds": { "mbx-drafts": true },
-                "from": [{ "name": null, "email": "test@example.com" }],
+                "from": [
+                    { "name": null, "email": "test@example.com" },
+                    { "name": "Baker, Bea", "email": "bea@example.com" }
+                ],
                 "to": [{ "name": "Builder, Bob", "email": "bob@example.com" }],
                 "subject": "Receipt please",
                 "sentAt": "2026-03-01T09:30:00+01:00",
@@ -5957,6 +5960,13 @@ async fn email_set_create_keeps_header_properties_and_compose_fields() {
         e["sender"],
         json!([{ "name": "Ann, Assistant", "email": "ann@example.com" }])
     );
+    assert_eq!(
+        e["from"],
+        json!([
+            { "name": null, "email": "test@example.com" },
+            { "name": "Baker, Bea", "email": "bea@example.com" }
+        ])
+    );
     assert_eq!(e["inReplyTo"], json!(["orig@example.com"]));
     assert_eq!(
         e["references"],
@@ -5978,6 +5988,10 @@ async fn email_set_create_keeps_header_properties_and_compose_fields() {
     let raw = String::from_utf8(raw.to_vec()).unwrap();
     assert!(
         raw.contains("Disposition-Notification-To: test@example.com\r\n"),
+        "{raw}"
+    );
+    assert!(
+        raw.contains("From: <test@example.com>, \"Baker, Bea\" <bea@example.com>\r\n"),
         "{raw}"
     );
     assert!(raw.contains("X-Trace:  raw\r\n folded\r\n"), "{raw}");
@@ -6458,4 +6472,177 @@ fn imported_reply_headers_are_projected_and_thread() {
         vec!["<root@example.com>", "<email-001@example.com>"]
     );
     assert_eq!(fix.reply_thread(&email).as_deref(), Some("email-001"));
+}
+
+#[tokio::test]
+async fn jmap_header_only_draft_replacement_keeps_the_upload_identity() {
+    let app = send_router();
+    let get_draft = |id: &str| {
+        json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [["Email/get", {"accountId": "account-1", "ids": [id]}, "get"]],
+        })
+    };
+    let old = post_jmap(app.clone(), get_draft("draft-001")).await;
+    let old = &old["methodResponses"][0][1];
+    let old_blob = old["list"][0]["blobId"].as_str().unwrap();
+    let download = |blob| {
+        Request::builder()
+            .uri(format!("/jmap/download/account-1/{blob}/draft.eml"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let raw = app.clone().oneshot(download(old_blob)).await.unwrap();
+    let raw = raw.into_body().collect().await.unwrap().to_bytes();
+    let mut spliced = std::str::from_utf8(&raw)
+        .unwrap()
+        .replace("Subject: Draft subject\r\n", "Subject: Spliced subject\r\n")
+        .into_bytes();
+    spliced.extend_from_slice(b"\xff\r\n");
+    let upload = app
+        .clone()
+        .oneshot(
+            Request::post("/jmap/upload/account-1")
+                .header(header::CONTENT_TYPE, "message/rfc822")
+                .body(Body::from(spliced.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), StatusCode::CREATED);
+    let upload = body_json(upload).await;
+    let blob = upload["blobId"].as_str().unwrap();
+
+    let import = |state: &Value, received_at: &str| {
+        json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [["Email/import", {
+                "accountId": "account-1", "ifInState": state,
+                "emails": {"replacement": {
+                    "blobId": blob, "mailboxIds": {"mbx-drafts": true}, "keywords": {"$draft": true},
+                    "receivedAt": received_at
+                }}
+            }, "import"]]
+        })
+    };
+    let saved_at = "2026-02-01T12:30:00Z";
+    let stale = post_jmap(app.clone(), import(&json!("stale"), saved_at)).await;
+    assert_eq!(stale["methodResponses"][0][1]["type"], "stateMismatch");
+    let bad = post_jmap(app.clone(), import(&old["state"], "not a date")).await;
+    assert_eq!(
+        bad["methodResponses"][0][1]["notCreated"]["replacement"]["type"],
+        "invalidProperties"
+    );
+    let result = post_jmap(app.clone(), import(&old["state"], saved_at)).await;
+    let result = &result["methodResponses"][0][1];
+    let created = &result["created"]["replacement"];
+    assert_eq!(created["blobId"], blob);
+    let id = created["id"].as_str().unwrap();
+
+    let destroy = post_jmap(
+        app.clone(),
+        json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [["Email/set", {
+                "accountId": "account-1", "ifInState": result["newState"],
+                "destroy": ["draft-001"]
+            }, "destroy"]]
+        }),
+    )
+    .await;
+    assert_eq!(
+        destroy["methodResponses"][0][1]["destroyed"],
+        json!(["draft-001"])
+    );
+    let get = post_jmap(app.clone(), get_draft(id)).await;
+    let draft = &get["methodResponses"][0][1]["list"][0];
+    assert_eq!(draft["blobId"], blob);
+    assert_eq!(draft["receivedAt"], saved_at);
+    assert_eq!(draft["subject"], "Spliced subject");
+    let resp = app.oneshot(download(blob)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.into_body().collect().await.unwrap().to_bytes(),
+        spliced.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn jmap_raw_mime_has_matching_body_structure_values_and_blobs() {
+    let fix = fixture::load(std::path::Path::new("fixtures/body-raw.toml")).unwrap();
+    let app = routes::router(routes::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let got = post_jmap(app.clone(), json!({
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+        "methodCalls": [["Email/get", {
+            "accountId": "account-1", "ids": ["raw-message"],
+            "properties": ["bodyStructure", "textBody", "htmlBody", "bodyValues", "attachments", "hasAttachment"],
+            "fetchAllBodyValues": true
+        }, "get"]]
+    })).await;
+    let message = &got["methodResponses"][0][1]["list"][0];
+    assert_eq!(message["hasAttachment"], true);
+    assert_eq!(message["from"][0]["email"], "alice@example.com");
+    assert_eq!(message["from"][1]["name"], "Baker, Bea");
+    assert_eq!(message["to"][0]["email"], "test@example.com");
+    assert_eq!(message["to"][1]["email"], "second@example.com");
+    assert_eq!(message["to"][2]["email"], "third@example.com");
+    let root = &message["bodyStructure"];
+    assert_eq!(root["type"], "multipart/mixed");
+    assert_eq!(root["subParts"][0]["type"], "multipart/alternative");
+    for (slot, index, value) in [
+        ("textBody", 0, "plain body"),
+        ("htmlBody", 1, "<p>HTML body</p>"),
+    ] {
+        let part = &message[slot][0];
+        let id = part["partId"].as_str().unwrap();
+        assert_eq!(root["subParts"][0]["subParts"][index]["partId"], id);
+        assert_eq!(message["bodyValues"][id]["value"], value);
+    }
+    let attachment = &message["attachments"][0];
+    assert_eq!(attachment["name"], "file.bin");
+    assert_eq!(root["subParts"][1]["blobId"], attachment["blobId"]);
+    for (part, expected) in [
+        (&message["textBody"][0], b"plain body".as_slice()),
+        (attachment, &[0, 1, 255]),
+    ] {
+        let blob = part["blobId"].as_str().unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/jmap/download/account-1/{blob}/part"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.into_body().collect().await.unwrap().to_bytes(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn lua_body_path_loads_relative_to_the_fixture_directory() {
+    let source = r#"
+        fixture { name = "raw-lua" }
+        account { id = "account-1", name = "test@example.com" }
+        mailbox { id = "mbx-inbox", name = "Inbox", role = "inbox" }
+        email {
+            id = "raw-message",
+            mailbox_ids = { "mbx-inbox" },
+            received_at = "2026-01-15T10:00:00Z",
+            body_path = "body-raw.eml",
+        }
+    "#;
+    let fixture =
+        lua::load_source_with_dir(source, "@raw.lua", std::path::Path::new("fixtures")).unwrap();
+    let email = &fixture.emails[0];
+    assert_eq!(
+        email.raw_bytes.as_deref(),
+        Some(include_bytes!("../fixtures/body-raw.eml").as_slice())
+    );
+    assert_eq!(email.subject.as_deref(), Some("Multipart delivery"));
+    assert_eq!(email.attachments[0].data, [0, 1, 255]);
 }

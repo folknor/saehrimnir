@@ -463,8 +463,7 @@ pub(crate) fn sender(block: &str) -> Value {
 
 /// Every mailbox of every `name` field in the block, in order, as a JMAP
 /// `EmailAddress[]` (`{ name, email }`), `null` when there is none: the
-/// `Email/get` `from` / `to` of a raw message, whose structured slots keep
-/// only the first mailbox.
+/// `Email/get` `from` / `to` of an opaque fixture override.
 pub(crate) fn field_mailboxes(block: &str, name: &str) -> Value {
     let list: Vec<Value> = split_fields(block)
         .iter()
@@ -517,14 +516,15 @@ pub(crate) fn split_fields(block: &str) -> Vec<(&str, &str)> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut pos = 0;
     while pos < block.len() {
-        let line_end = block[pos..].find("\r\n").map_or(block.len(), |i| pos + i);
+        let next = block[pos..].find('\n').map_or(block.len(), |i| pos + i);
+        let line_end = next - usize::from(next > pos && block.as_bytes()[next - 1] == b'\r');
         let continuation = matches!(block.as_bytes()[pos], b' ' | b'\t');
         match spans.last_mut() {
             Some(last) if continuation => last.1 = line_end,
             _ if line_end == pos => break,
             _ => spans.push((pos, line_end)),
         }
-        pos = line_end + 2;
+        pos = next + 1;
     }
     spans
         .into_iter()
@@ -549,7 +549,7 @@ fn decode(raw: &str, form: Form) -> Value {
 
 /// Unfold: remove every CRLF that precedes whitespace.
 fn unfold(raw: &str) -> String {
-    raw.replace("\r\n", "")
+    raw.replace("\r\n", "").replace('\n', "")
 }
 
 /// `mail-parser`'s standalone decoder for one header value in `form`.

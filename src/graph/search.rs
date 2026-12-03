@@ -229,7 +229,7 @@ impl Pred {
                     StrField::ParentFolderId => Some(row.parent),
                     StrField::Id => Some(e.id.as_str()),
                     StrField::Subject => e.subject.as_deref(),
-                    StrField::FromAddress => e.from.as_ref().map(|a| a.email.as_str()),
+                    StrField::FromAddress => e.from.first().map(|a| a.email.as_str()),
                 };
                 // Graph compares these case-insensitively except ids;
                 // an address and a subject are not case-sensitive.
@@ -310,7 +310,7 @@ fn kql_values(e: &Email, f: KqlField) -> Vec<String> {
     let mut out = Vec::new();
     match f {
         KqlField::From => {
-            if let Some(a) = &e.from {
+            if let Some(a) = e.from.first() {
                 push_address(&mut out, a);
             }
         }

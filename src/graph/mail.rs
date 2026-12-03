@@ -2458,7 +2458,9 @@ fn create_draft_core(fix: &mut Fixture, account_id: &str, folder_id: &str, body:
         .get("subject")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let from = parse_graph_recipient(body.get("from"));
+    let from = parse_graph_recipient(body.get("from"))
+        .into_iter()
+        .collect();
     let to = parse_graph_recipients(body.get("toRecipients"));
     let cc = parse_graph_recipients(body.get("ccRecipients"));
     let bcc = parse_graph_recipients(body.get("bccRecipients"));
@@ -2502,6 +2504,8 @@ fn create_draft_core(fix: &mut Fixture, account_id: &str, folder_id: &str, body:
             body: stored_body,
             attachments: vec![],
             raw_bytes: None,
+            raw_mime: None,
+            import_blob_id: None,
             extra_headers: Vec::new(),
             reaction_type: None,
             reaction_count: None,
@@ -2904,7 +2908,7 @@ fn message_value(e: &Email, parent_folder_id: &str, expand: Expand, etag: &str) 
     obj.insert("body".to_string(), body_value(&e.body));
     obj.insert(
         "from".to_string(),
-        match &e.from {
+        match e.from.first() {
             Some(a) => recipient_value(a),
             None => Value::Null,
         },

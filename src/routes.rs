@@ -684,14 +684,14 @@ async fn download(
     state.shared.latency.sleep_for_attachment(&blob_id).await;
     let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
     for email in fixture.jmap_emails_for(&account_id) {
-        // Whole-message raw RFC822 blob. The `Email` object reports its
-        // own `blobId` as `blob-<id>` (see `src/jmap.rs`); bifrost's
+        // Whole-message RFC 822 blob. The Email reports either the
+        // generated id or the unchanged upload id; bifrost's
         // `open_raw_rfc822` (`crates/jmap/src/sync/blob.rs`) reads that
         // `blobId` off an `Email/get` and downloads it to scan the
         // assembled message (e.g. for a `Disposition-Notification-To`
         // MDN request). Serve the same byte stream the IMAP `BODY[]` /
         // Graph `$value` surfaces emit so all three agree.
-        if blob_id == format!("blob-{}", email.id) {
+        if blob_id == crate::jmap::message_blob_id(email) {
             let raw = crate::imap::assembled_rfc822(email);
             return (
                 StatusCode::OK,
@@ -699,15 +699,17 @@ async fn download(
                     (header::CONTENT_TYPE, "message/rfc822".to_string()),
                     (header::CONTENT_DISPOSITION, "attachment".to_string()),
                 ],
-                Body::from(raw.into_bytes()),
+                Body::from(raw),
             )
                 .into_response();
         }
-        if let Some((mime, part)) = crate::jmap::body_blob(email, &blob_id) {
+        if let Some((mime, part)) = crate::jmap::raw_body_blob(email, &blob_id).or_else(|| {
+            crate::jmap::body_blob(email, &blob_id).map(|(mime, part)| (mime, part.as_bytes()))
+        }) {
             return (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, mime.to_string())],
-                Body::from(part.as_bytes().to_vec()),
+                Body::from(part.to_vec()),
             )
                 .into_response();
         }

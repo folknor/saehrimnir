@@ -197,7 +197,7 @@ async fn imap_uid_fetch_still_emits_raw_bytes_verbatim() {
     let scenario = scenario_with_malformed("ignored", MALFORMED_BODY);
     let (fix, _) = lua::load_source_with_dispatcher(&scenario, "@x").unwrap();
     let email = fix.emails.iter().find(|e| e.id == "e1").unwrap();
-    assert_eq!(email.raw_bytes.as_deref(), Some(MALFORMED_BODY));
+    assert_eq!(email.raw_bytes.as_deref(), Some(MALFORMED_BODY.as_bytes()));
 }
 
 #[tokio::test]
