@@ -2304,3 +2304,581 @@ async fn delete_calendar_cross_principal_404s_and_leaves_it_listed() {
         "cross-principal DELETE wrongly unlisted the calendar: {body}"
     );
 }
+
+// ── RFC 6578 sync-collection ────────────────────────────────────────
+
+/// bifrost's `sync_collection_body`, verbatim in shape.
+fn sync_body(token: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<D:sync-collection xmlns:D="DAV:">
+  <D:sync-token>{token}</D:sync-token>
+  <D:sync-level>1</D:sync-level>
+  <D:prop>
+    <D:getetag/>
+    <D:getcontenttype/>
+  </D:prop>
+</D:sync-collection>"#
+    )
+}
+
+const PROPFIND_SYNC_TOKEN: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:"><D:prop><D:sync-token/></D:prop></D:propfind>"#;
+
+/// The text of the multistatus-level (or propstat) `<D:sync-token>`.
+fn sync_token_of(body: &str) -> String {
+    let start = body
+        .find("<D:sync-token>")
+        .expect("body carries a sync-token")
+        + 14;
+    let end = start + body[start..].find("</D:sync-token>").unwrap();
+    body[start..end].to_string()
+}
+
+async fn sync(app: &axum::Router, cal: &str, token: &str) -> (StatusCode, String) {
+    send_with(
+        app.clone(),
+        "REPORT",
+        &format!("/calendars/account-1/{cal}/"),
+        Some("0"),
+        &sync_body(token),
+    )
+    .await
+}
+
+async fn propfind_token(app: &axum::Router, cal: &str) -> String {
+    let (status, body) = send_with(
+        app.clone(),
+        "PROPFIND",
+        &format!("/calendars/account-1/{cal}/"),
+        Some("0"),
+        PROPFIND_SYNC_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{body}");
+    sync_token_of(&body)
+}
+
+/// The full cursor lifecycle bifrost drives: a token from the calendar
+/// PROPFIND, an initial sync, a no-change poll, then creates, updates,
+/// deletes and a MOVE reported as 200 rows and status-only 404s.
+#[tokio::test]
+async fn sync_collection_reports_the_changes_since_the_token() {
+    let (app, _handle) = shared_router();
+    let token0 = propfind_token(&app, "cal-work").await;
+    let personal0 = propfind_token(&app, "cal-personal").await;
+    assert!(
+        token0.starts_with("urn:saehrimnir:caldav-sync:"),
+        "{token0}"
+    );
+
+    // The calendar listing carries the same token.
+    let (_, listing) = send_with(
+        app.clone(),
+        "PROPFIND",
+        "/calendars/account-1/",
+        Some("1"),
+        r#"<D:propfind xmlns:D="DAV:"><D:prop><D:sync-token/><D:supported-report-set/></D:prop></D:propfind>"#,
+    )
+    .await;
+    assert!(listing.contains(&token0), "{listing}");
+    assert!(listing.contains("<D:sync-collection/>"), "{listing}");
+
+    // Initial sync: every member, with the requested props.
+    let (status, body) = sync(&app, "cal-work", "").await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{body}");
+    assert!(
+        body.contains("/calendars/account-1/cal-work/ev-001.ics"),
+        "{body}"
+    );
+    assert!(
+        body.contains("/calendars/account-1/cal-work/ev-002.ics"),
+        "{body}"
+    );
+    assert!(body.contains("<D:getcontenttype>text/calendar"), "{body}");
+    assert!(!body.contains("calendar-data"), "unrequested data: {body}");
+    assert_eq!(sync_token_of(&body), token0);
+
+    // Nothing changed: a token-only 207 naming the same position.
+    let (status, body) = sync(&app, "cal-work", &token0).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(!body.contains("<D:response>"), "{body}");
+    assert_eq!(sync_token_of(&body), token0);
+
+    // Create one, update one, delete one, move one out.
+    let new_ical = EV_001_ICAL.replace("ev-001", "ev-new");
+    assert_eq!(
+        call_with(
+            &app,
+            "PUT",
+            "/calendars/account-1/cal-work/ev-new.ics",
+            &[],
+            &new_ical
+        )
+        .await,
+        StatusCode::CREATED
+    );
+    let (status, _) = send_with(
+        app.clone(),
+        "DELETE",
+        "/calendars/account-1/cal-work/ev-002.ics",
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        call_with(
+            &app,
+            "MOVE",
+            "/calendars/account-1/cal-work/ev-001.ics",
+            &[(
+                "Destination",
+                "http://127.0.0.1:8080/calendars/account-1/cal-personal/ev-001.ics"
+            )],
+            "",
+        )
+        .await,
+        StatusCode::CREATED
+    );
+
+    let (status, body) = sync(&app, "cal-work", &token0).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{body}");
+    let token1 = sync_token_of(&body);
+    assert_ne!(token1, token0);
+    let row = |id: &str| {
+        let href = format!("<D:href>/calendars/account-1/cal-work/{id}.ics</D:href>");
+        let start = body
+            .find(&href)
+            .unwrap_or_else(|| panic!("{id} missing: {body}"));
+        let end = start + body[start..].find("</D:response>").unwrap();
+        body[start..end].to_string()
+    };
+    assert!(row("ev-new").contains("<D:getetag>"), "{body}");
+    assert!(row("ev-002").contains("HTTP/1.1 404 Not Found"), "{body}");
+    assert!(
+        row("ev-001").contains("HTTP/1.1 404 Not Found"),
+        "moved out: {body}"
+    );
+
+    // The calendar it moved into reports it created.
+    let (_, body) = sync(&app, "cal-personal", &personal0).await;
+    assert!(
+        body.contains("/calendars/account-1/cal-personal/ev-001.ics</D:href><D:propstat>"),
+        "{body}"
+    );
+
+    // Caught up.
+    let (_, body) = sync(&app, "cal-work", &token1).await;
+    assert!(!body.contains("<D:response>"), "{body}");
+}
+
+/// A token is bound to its collection and its reset epoch; a malformed,
+/// foreign or rewound one is the RFC 6578 403 bifrost reads as an
+/// invalid cursor (it rebuilds the calendar instead of failing).
+#[tokio::test]
+async fn sync_collection_refuses_a_token_from_another_collection_or_epoch() {
+    let (app, handle) = shared_router();
+    let work = propfind_token(&app, "cal-work").await;
+    let personal = propfind_token(&app, "cal-personal").await;
+    for bad in [
+        personal.as_str(),
+        "garbage",
+        "urn:saehrimnir:caldav-sync:a:b:0:c",
+    ] {
+        let (status, body) = sync(&app, "cal-work", bad).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{bad}: {body}");
+        assert!(body.contains("<D:valid-sync-token/>"), "{body}");
+    }
+    let (status, _) = sync(&app, "cal-work", &work).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+
+    handle.write().unwrap().reset_epoch += 1;
+    let (status, body) = sync(&app, "cal-work", &work).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "pre-reset token accepted: {body}"
+    );
+}
+
+#[tokio::test]
+async fn sync_collection_request_shape_is_checked() {
+    let (app, _handle) = shared_router();
+    let (status, _) = send_with(
+        app.clone(),
+        "REPORT",
+        "/calendars/account-1/cal-work/",
+        Some("1"),
+        &sync_body(""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "Depth 1");
+
+    // A limit smaller than the result refuses the whole report.
+    let limited = sync_body("").replace(
+        "<D:prop>",
+        "<D:limit><D:nresults>1</D:nresults></D:limit><D:prop>",
+    );
+    let (status, body) = send_with(
+        app.clone(),
+        "REPORT",
+        "/calendars/account-1/cal-work/",
+        None,
+        &limited,
+    )
+    .await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{body}");
+    assert!(body.contains("number-of-matches-within-limits"), "{body}");
+
+    let (status, _) = send_with(
+        app.clone(),
+        "REPORT",
+        "/calendars/account-1/cal-work/",
+        None,
+        "<D:sync-collection xmlns:D=\"DAV:\"><D:sync-level>1</D:sync-level><D:prop/></D:sync-collection>",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "no sync-token");
+
+    let (status, _) = send_with(
+        app.clone(),
+        "REPORT",
+        "/calendars/account-1/cal-work/",
+        None,
+        "<a",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "malformed body");
+
+    // An element where the token's text belongs is not an empty token
+    // (which would silently start a full initial sync), and a second
+    // prop is not read as the first.
+    for body in [
+        sync_body("").replace(
+            "<D:sync-token></D:sync-token>",
+            "<D:sync-token><D:bogus/></D:sync-token>",
+        ),
+        sync_body("").replace(
+            "</D:sync-collection>",
+            "<D:prop><D:getetag/></D:prop></D:sync-collection>",
+        ),
+    ] {
+        let (status, response) = send_with(
+            app.clone(),
+            "REPORT",
+            "/calendars/account-1/cal-work/",
+            Some("0"),
+            &body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {response}");
+    }
+}
+
+/// A calendar staging the empty-pull guard stays on the tokenless
+/// snapshot path: no token is advertised and the report is refused.
+#[tokio::test]
+async fn empty_report_calendar_advertises_no_sync_token() {
+    let fix = fixture::load(std::path::Path::new("fixtures/calendar-pull-small.toml")).unwrap();
+    let empty_cal = fix
+        .calendars
+        .iter()
+        .find(|c| c.caldav_empty_report)
+        .expect("fixture stages an empty-report calendar")
+        .clone();
+    let app = caldav::router(caldav::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let url = format!("/calendars/{}/{}/", empty_cal.account_id, empty_cal.id);
+    let (status, body) = send_with(
+        app.clone(),
+        "PROPFIND",
+        &url,
+        Some("0"),
+        PROPFIND_SYNC_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(!body.contains("sync-token"), "{body}");
+    let (status, body) = send_with(app, "REPORT", &url, Some("0"), &sync_body("")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("<D:supported-report/>"), "{body}");
+}
+
+/// Deleting a calendar keeps its events and MKCALENDAR restores them,
+/// so a token issued before the delete stays valid: the walk reports
+/// exactly what changed while the calendar was unlisted.
+#[tokio::test]
+async fn sync_token_survives_a_calendar_delete_and_restore() {
+    let (app, handle) = shared_router();
+    let token = propfind_token(&app, "cal-work").await;
+    let (status, _) = send_with(
+        app.clone(),
+        "DELETE",
+        "/calendars/account-1/cal-work/",
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // While unlisted, its events are not resources.
+    let (status, _) = send_with(
+        app.clone(),
+        "GET",
+        "/calendars/account-1/cal-work/ev-001.ics",
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A change lands on a retained event during the gap.
+    {
+        let mut fix = handle.write().unwrap();
+        let idx = fix.events.iter().position(|e| e.id == "ev-002").unwrap();
+        fix.mutate(|f| {
+            f.events.remove(idx);
+            fixture::MutationDiff {
+                event_destroyed: vec!["ev-002".into()],
+                event_destroyed_parents: vec!["cal-work".into()],
+                ..Default::default()
+            }
+        });
+    }
+    let (status, _) = send_with(
+        app.clone(),
+        "MKCALENDAR",
+        "/calendars/account-1/cal-work/",
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, body) = sync(&app, "cal-work", &token).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{body}");
+    assert!(
+        body.contains(
+            "<D:href>/calendars/account-1/cal-work/ev-002.ics</D:href><D:status>HTTP/1.1 404"
+        ),
+        "{body}"
+    );
+    assert!(
+        !body.contains("ev-001"),
+        "unchanged member reported: {body}"
+    );
+}
+
+/// A deleted calendar's id stays its owner's: another principal cannot
+/// create a collection over someone else's retained events.
+#[tokio::test]
+async fn mkcalendar_cannot_take_another_principals_deleted_calendar_id() {
+    let app = multi_account_router();
+    let (status, _) = send_with(
+        app.clone(),
+        "DELETE",
+        "/calendars/account-primary/cal-primary/",
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send_with(
+        app.clone(),
+        "MKCALENDAR",
+        "/calendars/account-secondary/cal-primary/",
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send_with(
+        app,
+        "MKCALENDAR",
+        "/calendars/account-primary/cal-primary/",
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the owner can still restore it"
+    );
+}
+
+// ── calendar-query text-match / prop-filter ─────────────────────────
+
+/// bifrost's `calendar_text_query_body`, verbatim in shape.
+fn text_query(property: &str, needle: &str, extra: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:prop><D:getetag/></D:prop>
+  <C:filter>
+    <C:comp-filter name="VCALENDAR">
+      <C:comp-filter name="VEVENT">
+        <C:prop-filter name="{property}">
+          <C:text-match collation="i;unicode-casemap"{extra}>{needle}</C:text-match>
+        </C:prop-filter>
+      </C:comp-filter>
+    </C:comp-filter>
+  </C:filter>
+</C:calendar-query>"#
+    )
+}
+
+async fn query_hits(app: axum::Router, body: &str) -> (StatusCode, Vec<String>) {
+    let (status, response) = send_with(
+        app,
+        "REPORT",
+        "/calendars/account-1/cal-work/",
+        Some("1"),
+        body,
+    )
+    .await;
+    let mut hits: Vec<String> = ["ev-001", "ev-002"]
+        .into_iter()
+        .filter(|id| response.contains(&format!("{id}.ics")))
+        .map(str::to_string)
+        .collect();
+    hits.sort();
+    (status, hits)
+}
+
+/// The four legs bifrost's event search sends, each filtering on its own
+/// property with the client's case fold, and returning only the etag it
+/// asked for.
+#[tokio::test]
+async fn calendar_query_text_match_filters_each_property() {
+    for (property, needle, want) in [
+        ("SUMMARY", "QUARTERLY", vec!["ev-002"]),
+        ("DESCRIPTION", "agenda in", vec!["ev-001"]),
+        ("LOCATION", "room a", vec!["ev-001"]),
+        ("ATTENDEE", "carol@", vec!["ev-001"]),
+        ("SUMMARY", "nothing like it", vec![]),
+    ] {
+        let (status, hits) = query_hits(router(), &text_query(property, needle, "")).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS);
+        assert_eq!(hits, want, "{property} ~ {needle}");
+    }
+    let (_, response) = send(
+        "REPORT",
+        "/calendars/account-1/cal-work/",
+        Some("1"),
+        &text_query("SUMMARY", "standup", ""),
+    )
+    .await;
+    assert!(!response.contains("calendar-data"), "{response}");
+}
+
+#[tokio::test]
+async fn calendar_query_negation_and_definedness() {
+    let (_, hits) = query_hits(
+        router(),
+        &text_query("SUMMARY", "standup", r#" negate-condition="yes""#),
+    )
+    .await;
+    assert_eq!(hits, vec!["ev-002"]);
+    // ev-002 has no LOCATION: a text-match fails on an absent property
+    // under either polarity.
+    let (_, hits) = query_hits(
+        router(),
+        &text_query("LOCATION", "zzz", r#" negate-condition="yes""#),
+    )
+    .await;
+    assert_eq!(hits, vec!["ev-001"]);
+    let not_defined = r#"<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:prop><D:getetag/></D:prop>
+  <C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT">
+    <C:prop-filter name="LOCATION"><C:is-not-defined/></C:prop-filter>
+  </C:comp-filter></C:comp-filter></C:filter>
+</C:calendar-query>"#;
+    let (_, hits) = query_hits(router(), not_defined).await;
+    assert_eq!(hits, vec!["ev-002"]);
+    let todo = not_defined.replace(r#"name="VEVENT""#, r#"name="VTODO""#);
+    let (status, hits) = query_hits(router(), &todo).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(hits.is_empty(), "a VTODO filter matched events: {hits:?}");
+}
+
+/// An unknown collation and an unmodelled filter shape are refused with
+/// the condition bifrost falls back on, never answered unfiltered.
+#[tokio::test]
+async fn calendar_query_refuses_what_it_cannot_evaluate() {
+    let body = text_query("SUMMARY", "x", "").replace("i;unicode-casemap", "i;klingon");
+    let (status, response) =
+        send("REPORT", "/calendars/account-1/cal-work/", Some("1"), &body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(response.contains("<C:supported-collation/>"), "{response}");
+
+    let body = text_query("ATTENDEE", "x", "").replace(
+        r#"<C:text-match collation="i;unicode-casemap">x</C:text-match>"#,
+        r#"<C:param-filter name="PARTSTAT"><C:text-match>ACCEPTED</C:text-match></C:param-filter>"#,
+    );
+    let (status, response) =
+        send("REPORT", "/calendars/account-1/cal-work/", Some("1"), &body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(response.contains("<C:supported-filter/>"), "{response}");
+
+    // A condition on the VCALENDAR itself is not modelled either; it
+    // used to be skipped, answering every member.
+    let body = r#"<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:prop><D:getetag/></D:prop>
+  <C:filter><C:comp-filter name="VCALENDAR">
+    <C:prop-filter name="PRODID"><C:text-match>nope</C:text-match></C:prop-filter>
+  </C:comp-filter></C:filter>
+</C:calendar-query>"#;
+    let (status, _) = send("REPORT", "/calendars/account-1/cal-work/", Some("1"), body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Out of grammar: two text-matches in one prop-filter.
+    let body = text_query("SUMMARY", "a", "").replace(
+        "</C:prop-filter>",
+        "<C:text-match>b</C:text-match></C:prop-filter>",
+    );
+    let (status, _) = send("REPORT", "/calendars/account-1/cal-work/", Some("1"), &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// A quoted attendee parameter holding a colon (`CN="Ops: Europe"`)
+/// used to split the content line at that colon, so the PUT stored the
+/// tail of the name as the address. Read and searched as sent now.
+#[tokio::test]
+async fn quoted_parameter_colons_do_not_split_the_content_line() {
+    let (app, _handle) = shared_router();
+    let ical = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-raw\r\nSUMMARY:Raw\r\nDTSTART:20260601T120000Z\r\nDTEND:20260601T130000Z\r\nATTENDEE;CN=\"Ops: Europe\";PARTSTAT=ACCEPTED:mailto:ops@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    assert_eq!(
+        call_with(
+            &app,
+            "PUT",
+            "/calendars/account-1/cal-work/ev-raw.ics",
+            &[],
+            ical
+        )
+        .await,
+        StatusCode::CREATED
+    );
+    let (_, served) = send_with(
+        app.clone(),
+        "GET",
+        "/calendars/account-1/cal-work/ev-raw.ics",
+        None,
+        "",
+    )
+    .await;
+    assert!(
+        served
+            .contains("ATTENDEE;CN=\"Ops: Europe\";PARTSTAT=ACCEPTED:mailto:ops@example.test\r\n"),
+        "{served}"
+    );
+    let (_, response) = send_with(
+        app,
+        "REPORT",
+        "/calendars/account-1/cal-work/",
+        Some("1"),
+        &text_query("ATTENDEE", "ops@example", ""),
+    )
+    .await;
+    assert!(response.contains("ev-raw.ics"), "{response}");
+}

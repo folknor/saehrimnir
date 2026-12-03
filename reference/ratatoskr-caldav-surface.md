@@ -1,10 +1,9 @@
 # Ratatoskr's CalDAV client surface
 
-What the v0 CalDAV mock has to satisfy. Distilled from
-`<ratatoskr>/crates/calendar/src/caldav/` (high-level wrapper) and
-`<ratatoskr>/crates/core/src/caldav/client/` (the actual wire
-client) on 2026-05-10. Source-of-truth lives there; this file is a
-cheat sheet so we don't have to fan out every turn.
+What the v0 CalDAV mock has to satisfy. The consuming client is
+bifrost's `bifrost-caldav` crate (vendored under `research/bifrost`);
+source-of-truth lives there, and this file is a cheat sheet so we
+don't have to fan out every turn.
 
 The CalDAV listener is wired in v0 (`src/caldav/`). It reuses the
 same `[[calendar]]` / `[[event]]` fixture types the Graph calendar
@@ -19,9 +18,9 @@ backends.
 | `PROPFIND` | `/.well-known/caldav`                           | Same as `/` (RFC 6764 fallback hint). |
 | `PROPFIND` | `/principals/{user}/`                           | Discover `calendar-home-set`. |
 | `PROPFIND` | `/calendars/{user}/` (Depth=1)                  | List calendar collections (displayname, ctag, color, privilege-set). |
-| `PROPFIND` | `/calendars/{user}/{cal}/` (Depth=0)            | Calendar-level CTag (CalendarServer extension). |
+| `PROPFIND` | `/calendars/{user}/{cal}/` (Depth=0)            | Calendar-level CTag (CalendarServer extension) and RFC 6578 `sync-token`. |
 | `PROPFIND` | `/calendars/{user}/{cal}/` (Depth=1)            | List event resources (getetag, getcontenttype). |
-| `REPORT`   | `/calendars/{user}/{cal}/`                      | `calendar-multiget` (fetch by hrefs) or `calendar-query` (time-range filter). |
+| `REPORT`   | `/calendars/{user}/{cal}/`                      | `calendar-multiget` (fetch by hrefs), `calendar-query` (time-range and property text filters), or `sync-collection` (RFC 6578 delta). |
 | `GET`      | `/calendars/{user}/{cal}/{event}.ics`           | Single iCalendar body + ETag. |
 | `PUT`      | `/calendars/{user}/{cal}/{event}.ics`           | Create/update; honours `If-Match` / `If-None-Match: *`; 409 when the id is live at another resource. |
 | `DELETE`   | `/calendars/{user}/{cal}/{event}.ics`           | Remove; honours `If-Match`. |
@@ -36,7 +35,17 @@ backends.
 the event resource always serves at `<id>.ics` regardless of
 whether the fixture's id includes a UUID. (Real servers usually
 use UUID-shaped names; v0 is happy with whatever the fixture
-declared.)
+declared.) Every emitted href percent-encodes each segment outside
+RFC 3986 `unreserved`, and request paths are decoded per segment, so
+an id holding `/`, `%`, `?` or `#` still names one resource.
+
+A calendar's members are the events whose calendar id AND owning
+account match the URL. `DELETE` on a calendar keeps its events, so
+the owner is what keeps those retained events out of another
+principal's collection; for the same reason `MKCALENDAR` of an id
+whose retained events belong to another principal is refused 403
+(the owner can still restore it). While a calendar is unlisted, its
+events are not resources: `GET` on them is 404.
 
 ## Discovery flow
 
@@ -65,15 +74,19 @@ declared.)
    for the `{user}` in the principal URL.
 
 3. PROPFIND on `/calendars/{user}/` with Depth=1 listing
-   `resourcetype`, `displayname`, `CS:getctag`,
-   `IC:calendar-color`, `current-user-privilege-set`. Returns one
-   `<response>` per calendar plus the home collection itself
-   (with `resourcetype = collection` only - no `calendar` flag).
-   Each calendar response carries `resourcetype =
-   "collection calendar"`, the configured `displayname`, a CTag
-   derived from `Fixture::state` (see "ETag / CTag" below), and
-   a privilege-set of `read` / `write` / `write-properties` /
-   `write-content` / `read-current-user-privilege-set`.
+   `resourcetype`, `displayname`, `IC:calendar-color`,
+   `current-user-privilege-set` and `sync-token` (bifrost's
+   `PROPFIND_CALENDARS`; `CS:getctag`, `supported-report-set` and
+   `supported-calendar-component-set` are served too when asked).
+   Returns one `<response>` per calendar plus the home collection
+   itself (with `resourcetype = collection` only - no `calendar`
+   flag). Each calendar response carries `resourcetype =
+   "collection calendar"`, the configured `displayname`, a CTag (see
+   "ETag / CTag" below), the collection's sync token (see
+   "Collection synchronization"), and a privilege-set of `read` /
+   `write` / `write-properties` / `write-content` /
+   `read-current-user-privilege-set`. Only requested properties are
+   emitted.
 
 ## Event listing and fetch
 
@@ -82,22 +95,108 @@ PROPFIND with Depth=1 on a calendar URL returns one
 Event responses carry `getetag` and `getcontenttype =
 "text/calendar; component=vevent"`.
 
-`REPORT calendar-multiget` accepts an XML body listing
-`<href>` elements and returns each one's `getetag` plus
-`<C:calendar-data>` containing the VCALENDAR/VEVENT iCalendar
-text. Hrefs may be relative or absolute on the same origin -
-v0 normalises both.
+REPORT bodies are parsed strictly and namespace-aware: a malformed
+body (unbalanced, an undeclared prefix, an entity other than the five
+predefined ones or a character reference) is 400, and the report is
+chosen by the expanded name of the root element. A root naming no
+modelled report is 403 with `<D:supported-report/>`. Each member row
+carries exactly the properties the body's `<D:prop>` names among
+`getetag`, `getcontenttype` and `C:calendar-data`, plus a 404
+propstat for any other requested property; a body with no `<D:prop>`
+gets `getetag` and `calendar-data`.
 
-`REPORT calendar-query` filters by `<C:time-range
-start="20260101T000000Z" end="20260131T235959Z"/>` inside the
-nested `<C:comp-filter name="VEVENT">`. v0 honours UTC-shaped
-RFC 5545 timestamps (`YYYYMMDDTHHMMSSZ`; a strict RFC 3339 instant
-with an offset is accepted as a fallback, fraction kept) and returns
-events whose `[start, end)` overlaps the query range. Either
-attribute may be absent (that side is open, RFC 4791 9.9); a present
-one that does not parse is a 400 rather than a dropped range. An
-event carrying a fixture `time_zone` (projected as a TZID wall-clock)
-is compared by its stored digits read in that zone.
+`REPORT calendar-multiget` reads the root's `<D:href>` children and
+returns one row per href, echoing the href as sent. Hrefs may be
+relative or absolute on the same origin - v0 normalises both. An
+href naming no member of the calendar is a status-only 404 row.
+
+`REPORT calendar-query` evaluates the filter under
+`VCALENDAR` > `VEVENT`:
+
+- `<C:time-range start="20260101T000000Z" end="20260131T235959Z"/>`
+  on the VEVENT. v0 honours UTC-shaped RFC 5545 timestamps
+  (`YYYYMMDDTHHMMSSZ`; a strict RFC 3339 instant with an offset is
+  accepted as a fallback, fraction kept) and returns events whose
+  `[start, end)` overlaps the query range. Either attribute may be
+  absent (that side is open, RFC 4791 9.9); a present one that does
+  not parse is a 400 rather than a dropped range. An event carrying
+  a fixture `time_zone` (projected as a TZID wall-clock) is compared
+  by its stored digits read in that zone.
+- `<C:prop-filter name="...">` with no test (the property is
+  defined), `<C:is-not-defined/>`, or `<C:text-match>` with
+  `collation` and `negate-condition` - the four legs bifrost's event
+  search sends (SUMMARY, DESCRIPTION, LOCATION, ATTENDEE). Matched
+  against the SERVED iCalendar body, per VEVENT: every prop-filter
+  must hold on the same VEVENT, a nested component's properties (a
+  VALARM's DESCRIPTION) are not the event's, a raw multi-VEVENT
+  resource matches when any one VEVENT does, and values are
+  TEXT-decoded the way the client decodes them (an undefined escape
+  keeps its backslash). A text-match fails on an absent property
+  under either polarity; `negate-condition` applies to each
+  occurrence. Collations: `i;octet` exact, `i;ascii-casemap` (the
+  default) ASCII fold, `i;unicode-casemap` lower-casing both sides
+  with full Unicode case mapping - deliberately the fold bifrost's
+  local search applies rather than RFC 5051's titlecase +
+  decomposition, so a server match covers everything the client's
+  own re-filter would accept. An unknown collation is 403
+  `<C:supported-collation/>`.
+- A comp-filter naming another component (VTODO, ...) matches
+  nothing. Shapes not modelled (`param-filter`, a time-range on a
+  property, a comp-filter nested under VEVENT, several comp-filters)
+  are 403 `<C:supported-filter/>`, on which a client falls back to
+  filtering locally, rather than answered unfiltered.
+
+A calendar flagged `caldav_empty_report` answers every
+calendar-query with an empty 207 (see `reference/fixture-format.md`).
+
+## Collection synchronization
+
+RFC 6578. A calendar's `DAV:sync-token` is the URI
+`urn:saehrimnir:caldav-sync:{owner}:{calendar}:{epoch}:{state}` (each
+field percent-encoded): `state` is the owning account's change-log
+state token at issue time, the position the next report walks from;
+`owner` and `calendar` bind it to one collection; `epoch` is the
+fixture's reset epoch, so a token from before
+`POST /test/fixture/reset` never validates again. Clients treat it as
+opaque.
+
+The position is the account's current state, not the calendar's last
+change: a quiet calendar in a busy account keeps a valid token until
+the account's bounded change log (256 transitions) has moved past it,
+instead of losing it while nothing in the calendar changed.
+
+`REPORT sync-collection` (Depth 0 or absent; anything else is 400)
+takes exactly one `<D:sync-token>`, one `<D:sync-level>` (`1`, or
+`infinite`, which is the same for a calendar), and a `<D:prop>`:
+
+- An empty token is an initial sync: every member, as 200 rows.
+- A token issued for this collection in this epoch, still inside the
+  change log, walks the calendar's changes since it (placement at the
+  window's two ends): created and updated members are 200 rows with
+  the requested properties; a member gone from the calendar
+  (destroyed, or moved to another calendar) is a status-only 404 row.
+  No change is a 207 with no rows.
+- Any other token (malformed, another collection's, pre-reset, or
+  evicted from the log) is 403 `<D:valid-sync-token/>`, which bifrost
+  reads as an invalid cursor and answers by rebuilding the calendar.
+- A `<D:limit><D:nresults>` smaller than the result is 507
+  `<D:number-of-matches-within-limits/>` (the whole result or none;
+  part of it with the head token would lose the rest). No report is
+  ever truncated otherwise.
+
+Every 207 ends with the collection's current `<D:sync-token>`.
+
+A deleted calendar keeps its events and `MKCALENDAR` restores it, so
+a token issued before the delete stays valid after the restore and
+reports exactly what changed in between (a REPORT during the gap is
+404, the calendar being gone).
+
+A `caldav_empty_report` calendar advertises no `sync-token` (and no
+`sync-collection` in `supported-report-set`), and a sync-collection
+on it is 403 `<D:supported-report/>`: it stages the client's
+empty-pull deletion guard, which lives on the tokenless snapshot
+path, and a token would move the client onto deltas seeded from that
+deliberately empty listing.
 
 `GET` on an event URL returns the iCalendar body verbatim with
 the `ETag` header set.
@@ -115,6 +214,12 @@ The structured projection emits one VCALENDAR with one VEVENT:
 - `ORGANIZER` - `mailto:{email}` with optional `CN`.
 - `ATTENDEE` - one line per attendee with `mailto:{email}`, optional
   `CN`, and `PARTSTAT`. PUT reads back the attendee participation status.
+- `CN` is a parameter value, not TEXT: RFC 6868 caret escapes (`^^`,
+  `^'` for a quote, `^n` for a line break), quoted when it holds `:`,
+  `;` or `,`. PUT reads content lines quote-aware, so a colon or
+  semicolon inside a quoted parameter does not split the line.
+- TEXT values escape backslash, `;`, `,` and line breaks; a CRLF pair
+  and a lone CR are each one `\n`.
 - `RRULE` - the stored rule value is emitted verbatim.
 - `EXDATE` - stored exclusion dates are emitted as UTC timestamps. PUT
   accepts comma-separated values and multiple lines.
@@ -204,11 +309,13 @@ does not implement this"; a 404 would read as a missing resource.
 
 ## ETag / CTag derivation
 
-ETags and CTags are deterministic, derived from the fixture
-state token plus the resource id. The format is documented
-inline in `src/caldav/mod.rs`; the only thing tests should rely
-on is that the value changes when the underlying resource
-changes and stays stable when nothing has touched it.
+ETags and CTags are deterministic: the state token of the newest
+retained change-log transition that touched the event (or, for a
+CTag, any event placed in the calendar), plus the resource id, with
+the change-log seed when no retained transition touched it. The
+format is documented inline in `src/caldav/mod.rs`; the only thing
+tests should rely on is that the value changes when the underlying
+resource changes and stays stable when nothing has touched it.
 
 Real CalDAV servers use opaque hashes; ratatoskr's client only
 checks for byte-equality, so the format doesn't matter as long
@@ -232,3 +339,5 @@ require a valid bearer token. Failures return 401 with
 - Scheduling inbox, scheduling delivery, and iMIP.
 - Recurrence expansion, RDATE, and RECURRENCE-ID overrides.
 - Structured VEVENT attachments and per-event VTIMEZONE blocks.
+- A PUT body's VALARMs and per-event TZID (reads serve fixture
+  reminders and time zones; a PUT-written event drops both).

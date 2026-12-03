@@ -1,14 +1,10 @@
 //! iCalendar (RFC 5545) projection + parsing for CalDAV.
 //!
-//! v0 emits the minimum VCALENDAR / VEVENT shape ratatoskr's
-//! `parse_icalendar` accepts: `UID`, `SUMMARY`, `DESCRIPTION`,
-//! `LOCATION`, `DTSTART`, `DTEND`, `RRULE`, `EXDATE`, `ORGANIZER`,
-//! `ATTENDEE`. No alarms or attachments yet (the fixture types
-//! don't carry them).
-//!
-//! Filled in by the GET / REPORT / PUT wedges.
-
-#![allow(dead_code)]
+//! Emits the VCALENDAR / VEVENT shape the CalDAV client reads: `UID`,
+//! `SUMMARY`, `DESCRIPTION`, `LOCATION`, `DTSTART`, `DTEND`, `RRULE`,
+//! `EXDATE`, `ORGANIZER`, `ATTENDEE`, plus a `VALARM` per fixture
+//! reminder. Parses the PUT body back (alarms and attachments are not
+//! read), and reads content lines for the calendar-query text filter.
 
 use jiff::Timestamp;
 
@@ -183,11 +179,64 @@ fn write_line(out: &mut String, name: &str, value: &str) {
     out.push_str("\r\n");
 }
 
+/// Encode a parameter value (RFC 5545 3.2 with RFC 6868 caret escapes):
+/// `^` -> `^^`, `"` -> `^'`, a line break -> `^n`, and the value quoted
+/// when it holds `:`, `;` or `,`, which would otherwise end the
+/// parameter or the property name. Parameter values are not TEXT; the
+/// TEXT backslash escapes would reach the client as literal bytes.
+fn param_value(s: &str) -> String {
+    let mut v = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '^' => v.push_str("^^"),
+            '"' => v.push_str("^'"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                v.push_str("^n");
+            }
+            '\n' => v.push_str("^n"),
+            _ => v.push(c),
+        }
+    }
+    if v.contains([':', ';', ',']) {
+        format!("\"{v}\"")
+    } else {
+        v
+    }
+}
+
+/// Inverse of [`param_value`] for an unquoted value: RFC 6868 caret
+/// escapes; an undefined one is kept as written.
+fn unescape_param(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '^' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('^') => out.push('^'),
+            Some('\'') => out.push('"'),
+            Some('n' | 'N') => out.push('\n'),
+            Some(other) => {
+                out.push('^');
+                out.push(other);
+            }
+            None => out.push('^'),
+        }
+    }
+    out
+}
+
 fn write_address_line(out: &mut String, name: &str, addr: &Address) {
     out.push_str(name);
     if let Some(n) = &addr.name {
         out.push_str(";CN=");
-        out.push_str(&escape_text(n));
+        out.push_str(&param_value(n));
     }
     out.push_str(":mailto:");
     out.push_str(&sanitize_address(&addr.email));
@@ -204,7 +253,7 @@ fn write_attendee_line(out: &mut String, attendee: &EventAttendee) {
     out.push_str("ATTENDEE");
     if let Some(n) = &attendee.address.name {
         out.push_str(";CN=");
-        out.push_str(&escape_text(n));
+        out.push_str(&param_value(n));
     }
     out.push_str(";PARTSTAT=");
     out.push_str(attendee.status.as_partstat());
@@ -226,42 +275,185 @@ fn sanitize_address(email: &str) -> String {
         .collect()
 }
 
-/// Escape RFC 5545 TEXT values: backslash, semicolon, comma, and
-/// CR/LF. Newlines inside a value become `\n`. Long lines are
-/// emitted on a single line; ratatoskr's parser tolerates either,
-/// and `event.subject` / `body_text` are typically short.
+/// Escape RFC 5545 TEXT values: backslash, semicolon, comma, and line
+/// breaks. A CRLF pair and a lone CR are each one line break, emitted
+/// as `\n` (dropping a lone CR would merge the two halves it
+/// separated). Unescaped runs are copied as slices, so a value with
+/// nothing to escape costs one copy. Long lines are emitted on a
+/// single line; clients unfold either way.
 fn escape_text(s: &str) -> String {
+    let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            ';' => out.push_str("\\;"),
-            ',' => out.push_str("\\,"),
-            '\n' => out.push_str("\\n"),
-            '\r' => {} // dropped; CRLF pairs become \n via the next char
-            _ => out.push(c),
+    let mut run = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let (rep, skip) = match bytes[i] {
+            b'\\' => ("\\\\", 1),
+            b';' => ("\\;", 1),
+            b',' => ("\\,", 1),
+            b'\n' => ("\\n", 1),
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => ("\\n", 2),
+            b'\r' => ("\\n", 1),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&s[run..i]);
+        out.push_str(rep);
+        i += skip;
+        run = i;
+    }
+    out.push_str(&s[run..]);
+    out
+}
+
+/// Inverse of `escape_text`. Used by the PUT path when reading the
+/// VEVENT body the client sent, and by the calendar-query text filter.
+/// An escape RFC 5545 does not define keeps its backslash, the way the
+/// consuming client decodes it: the filter must read a value exactly as
+/// the client's local search will, or a server-side prefilter could
+/// drop a resource the client would have matched.
+pub(crate) fn unescape_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n' | 'N') => out.push('\n'),
+            Some('\\') => out.push('\\'),
+            Some(';') => out.push(';'),
+            Some(',') => out.push(','),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
         }
     }
     out
 }
 
-/// Inverse of `escape_text`. Used by the PUT path when reading the
-/// VEVENT body the client sent.
-pub(crate) fn unescape_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n' | 'N') => out.push('\n'),
-                Some('\\') => out.push('\\'),
-                Some(';') => out.push(';'),
-                Some(',') => out.push(','),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
+/// One unfolded content line split into its parts (RFC 5545 3.1):
+/// upper-cased name, `(NAME, value)` parameters with surrounding quotes
+/// removed, and the raw value. The split is quote-aware: a `:` or `;`
+/// inside a quoted parameter value (`CN="Ops: Europe"`) belongs to the
+/// parameter, not to the line structure.
+pub(crate) struct ContentLine<'a> {
+    pub name: String,
+    pub params: Vec<(String, &'a str)>,
+    pub value: &'a str,
+}
+
+pub(crate) fn split_content_line(line: &str) -> Option<ContentLine<'_>> {
+    let bytes = line.as_bytes();
+    let mut quoted = false;
+    let mut cuts = Vec::new();
+    let mut colon = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'"' => quoted = !quoted,
+            b';' if !quoted => cuts.push(i),
+            b':' if !quoted => {
+                colon = Some(i);
+                break;
             }
-        } else {
-            out.push(c);
+            _ => {}
+        }
+    }
+    let colon = colon?;
+    let name_end = cuts.first().copied().unwrap_or(colon);
+    let mut params = Vec::new();
+    for (k, &start) in cuts.iter().enumerate() {
+        let end = cuts.get(k + 1).copied().unwrap_or(colon);
+        let param = &line[start + 1..end];
+        let (pname, pvalue) = param.split_once('=').unwrap_or((param, ""));
+        let pvalue = pvalue
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(pvalue);
+        params.push((pname.to_ascii_uppercase(), pvalue));
+    }
+    Some(ContentLine {
+        name: line[..name_end].to_ascii_uppercase(),
+        params,
+        value: &line[colon + 1..],
+    })
+}
+
+/// Whether a property's value is TEXT (RFC 5545 3.3.11), the only type
+/// whose backslash escapes are decoded: an explicit `VALUE=` parameter
+/// decides, else the property's default type. An `X-` property defaults
+/// to TEXT. A CAL-ADDRESS (ATTENDEE, ORGANIZER), URI or date value is
+/// read as written, the way the client reads it.
+fn is_text_valued(cl: &ContentLine<'_>) -> bool {
+    if let Some((_, value_type)) = cl.params.iter().find(|(p, _)| p == "VALUE") {
+        return value_type.eq_ignore_ascii_case("TEXT");
+    }
+    matches!(
+        cl.name.as_str(),
+        "SUMMARY"
+            | "DESCRIPTION"
+            | "LOCATION"
+            | "COMMENT"
+            | "CATEGORIES"
+            | "CONTACT"
+            | "RESOURCES"
+            | "RELATED-TO"
+            | "UID"
+            | "STATUS"
+            | "CLASS"
+            | "TRANSP"
+    ) || cl.name.starts_with("X-")
+}
+
+/// Every top-level VEVENT of an iCalendar body, each as its own list of
+/// `(NAME, value)` properties. Properties of a nested component (a
+/// VALARM's DESCRIPTION) are not the event's and are left out; a
+/// resource holding several VEVENTs (a raw multi-VEVENT override)
+/// yields one list per VEVENT. TEXT values go through
+/// [`unescape_text`]; any other value is kept as written.
+pub(crate) fn vevent_properties(body: &str) -> Vec<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    // Component stack below VCALENDAR; `Some` while inside a VEVENT
+    // whose own (depth-1) properties are being collected.
+    let mut depth = 0usize;
+    let mut current: Option<Vec<(String, String)>> = None;
+    for line in unfold_lines(body) {
+        let Some(cl) = split_content_line(&line) else {
+            continue;
+        };
+        match cl.name.as_str() {
+            "BEGIN" => {
+                depth += 1;
+                if cl.value.eq_ignore_ascii_case("VEVENT") && current.is_none() {
+                    current = Some(Vec::new());
+                    depth = 1;
+                }
+            }
+            "END" => {
+                if current.is_some() {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        out.extend(current.take());
+                    }
+                }
+            }
+            _ => {
+                if depth == 1
+                    && let Some(props) = current.as_mut()
+                {
+                    let value = if is_text_valued(&cl) {
+                        unescape_text(cl.value)
+                    } else {
+                        cl.value.to_string()
+                    };
+                    props.push((cl.name, value));
+                }
+            }
         }
     }
     out
@@ -396,13 +588,8 @@ fn unfold_lines(body: &str) -> Vec<String> {
 /// parameter portion is dropped here - the only callers that need
 /// it (`parse_address`) handle the full line themselves.
 fn split_property(line: &str) -> Option<(String, &str)> {
-    let colon = line.find(':')?;
-    let head = &line[..colon];
-    let value = &line[colon + 1..];
-    let semi = head.find(';');
-    let name_end = semi.unwrap_or(head.len());
-    let name = head[..name_end].to_uppercase();
-    Some((name, value))
+    let cl = split_content_line(line)?;
+    Some((cl.name, cl.value))
 }
 
 /// Parse an `ORGANIZER` / `ATTENDEE` line: `NAME[;CN="..."]:mailto:address`.
@@ -411,20 +598,13 @@ fn split_property(line: &str) -> Option<(String, &str)> {
 /// `mailto:`, both must round-trip without leaving the prefix
 /// embedded in `address.email`.
 fn parse_address(line: &str) -> Option<Address> {
-    let colon = line.find(':')?;
-    let params_segment = &line[..colon];
-    let value = &line[colon + 1..];
-    let email = strip_mailto_prefix(value).to_string();
-    let mut name = None;
-    for param in params_segment.split(';').skip(1) {
-        if let Some(rest) = param.strip_prefix("CN=") {
-            // CN values can be quoted; strip surrounding quotes.
-            let trimmed = rest.trim_matches('"');
-            if !trimmed.is_empty() {
-                name = Some(unescape_text(trimmed));
-            }
-        }
-    }
+    let cl = split_content_line(line)?;
+    let email = strip_mailto_prefix(cl.value).to_string();
+    let name = cl
+        .params
+        .iter()
+        .find(|(p, v)| p == "CN" && !v.is_empty())
+        .map(|(_, v)| unescape_param(v));
     Some(Address { email, name })
 }
 
@@ -436,16 +616,13 @@ fn parse_address(line: &str) -> Option<Address> {
 /// a PUT with the self attendee's PARTSTAT patched lands here.
 fn parse_attendee_line(line: &str) -> Option<EventAttendee> {
     let address = parse_address(line)?;
-    let colon = line.find(':')?;
-    let params_segment = &line[..colon];
-    let mut status = ParticipationStatus::default();
-    for param in params_segment.split(';').skip(1) {
-        if let Some(rest) = param.strip_prefix("PARTSTAT=")
-            && let Some(parsed) = ParticipationStatus::parse(rest.trim_matches('"'))
-        {
-            status = parsed;
-        }
-    }
+    let cl = split_content_line(line)?;
+    let status = cl
+        .params
+        .iter()
+        .filter(|(p, _)| p == "PARTSTAT")
+        .find_map(|(_, v)| ParticipationStatus::parse(v))
+        .unwrap_or_default();
     Some(EventAttendee { address, status })
 }
 
@@ -603,6 +780,38 @@ mod tests {
         assert_eq!(org.name.as_deref(), Some("Alice"));
         assert_eq!(parsed.attendees.len(), 1);
         assert_eq!(parsed.attendees[0].email(), "bob@example.com");
+    }
+
+    #[test]
+    fn vevent_properties_scope_to_each_top_level_vevent() {
+        let body = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:One\\, two\r\nBEGIN:VALARM\r\nDESCRIPTION:alarm only\r\nEND:VALARM\r\nLOCATION:Hall\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nSUMMARY:Second\r\nATTENDEE;CN=\"Ops: Europe\":mailto:ops@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let vevents = vevent_properties(body);
+        assert_eq!(vevents.len(), 2);
+        let names = |v: &[(String, String)]| v.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&vevents[0]), ["SUMMARY", "LOCATION"], "VALARM leaked");
+        assert_eq!(vevents[0][0].1, "One, two");
+        assert_eq!(
+            vevents[1][1],
+            (
+                "ATTENDEE".to_string(),
+                "mailto:ops@example.test".to_string()
+            )
+        );
+        // Only TEXT values are unescaped; a CAL-ADDRESS is read as written.
+        let raw =
+            "BEGIN:VEVENT\r\nATTENDEE:mailto:a\\,b@example.test\r\nX-NOTE:a\\,b\r\nEND:VEVENT\r\n";
+        assert_eq!(vevent_properties(raw)[0][0].1, "mailto:a\\,b@example.test");
+        assert_eq!(vevent_properties(raw)[0][1].1, "a,b");
+    }
+
+    #[test]
+    fn text_escapes_match_the_client_codec() {
+        // A lone CR is a line break, not dropped; a CRLF pair is one.
+        assert_eq!(escape_text("a\rb\r\nc\nd"), "a\\nb\\nc\\nd");
+        assert_eq!(escape_text("plain"), "plain");
+        assert_eq!(escape_text("x;y,z\\"), "x\\;y\\,z\\\\");
+        // An undefined escape keeps its backslash.
+        assert_eq!(unescape_text("Plan\\q \\, \\N"), "Plan\\q , \n");
     }
 
     #[test]

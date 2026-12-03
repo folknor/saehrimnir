@@ -1,8 +1,10 @@
 //! CalDAV mock listener.
 //!
-//! Serves the WebDAV / CalDAV verb surface ratatoskr's CalDAV
-//! client (`<ratatoskr>/crates/core/src/caldav/client/`) exercises:
-//! `PROPFIND`, `REPORT`, `GET`, `PUT`, `DELETE` over plain HTTP.
+//! Serves the WebDAV / CalDAV verb surface the bifrost CalDAV client
+//! (`bifrost-caldav`) exercises over plain HTTP: `PROPFIND`, `REPORT`
+//! (calendar-multiget, calendar-query, RFC 6578 sync-collection),
+//! `GET`, `PUT`, `DELETE`, `MOVE`, `MKCALENDAR`, and the scheduling
+//! outbox `POST`.
 //!
 //! The mock binds its own port (separate from the JMAP / Graph /
 //! Gmail HTTP listeners) because CalDAV uses non-standard HTTP
@@ -22,11 +24,9 @@
 //!
 //! See `reference/ratatoskr-caldav-surface.md` for the wire shape.
 
-// Helpers below land in subsequent wedges; suppress the noisy
-// "unused" warnings while the verb handlers are still stubs.
-#![allow(dead_code)]
-
 pub mod ical;
+mod query;
+mod sync;
 pub mod xml;
 
 use axum::{
@@ -172,7 +172,7 @@ async fn dispatch(
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     body: Bytes,
 ) -> Response {
-    let path = uri.path().to_string();
+    let path = uri.path();
 
     // Record into the cross-protocol request log so
     // `GET /test/requests` covers CalDAV the same way it covers
@@ -188,33 +188,28 @@ async fn dispatch(
 
     let m = method.as_str();
     if m == PROPFIND {
-        return handle_propfind(&state, &path, &headers, &body).await;
+        return handle_propfind(&state, path, &headers, &body);
     }
     if m == REPORT {
-        return handle_report(&state, &path, &headers, &body).await;
+        return handle_report(&state, path, &headers, &body);
     }
     if m == MKCALENDAR {
-        return handle_mkcalendar(&state, &path, &body).await;
+        return handle_mkcalendar(&state, path, &body);
     }
     match method {
-        Method::GET => handle_get(&state, &path, &headers).await,
-        Method::PUT => handle_put(&state, &path, &headers, &body).await,
-        Method::DELETE => handle_delete(&state, &path, &headers).await,
-        Method::POST => handle_post(&state, &path, &headers, &body, connection_id).await,
+        Method::GET => handle_get(&state, path),
+        Method::PUT => handle_put(&state, path, &headers, &body),
+        Method::DELETE => handle_delete(&state, path, &headers),
+        Method::POST => handle_post(&state, path, &headers, &body, connection_id),
         Method::OPTIONS => handle_options(),
-        _ if m == MOVE => handle_move(&state, &path, &headers).await,
+        _ if m == MOVE => handle_move(&state, path, &headers),
         _ => method_not_allowed(ALLOW),
     }
 }
 
 // ── PROPFIND ────────────────────────────────────────────────────────
 
-async fn handle_propfind(
-    state: &AppState,
-    path: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Response {
+fn handle_propfind(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) -> Response {
     let body_str = match body_to_str(body) {
         Ok(s) => s,
         Err(r) => return r,
@@ -240,7 +235,7 @@ async fn handle_propfind(
         } => propfind_event(&fixture, &user, &calendar_id, &event_id, body_str),
         // A PROPFIND on the outbox collection itself is not part of the
         // RSVP flow (bifrost only POSTs there); v0 treats it as absent.
-        ResourcePath::ScheduleOutbox { .. } => not_found(path),
+        ResourcePath::ScheduleOutbox => not_found(path),
         ResourcePath::Unknown => not_found(path),
     }
 }
@@ -269,9 +264,7 @@ enum ResourcePath {
     },
     /// RFC 6638 scheduling outbox (`/calendars/{user}/outbox/`).
     /// bifrost POSTs the iTIP REPLY here during an RSVP.
-    ScheduleOutbox {
-        user: String,
-    },
+    ScheduleOutbox,
     Unknown,
 }
 
@@ -326,9 +319,7 @@ fn parse_path(fixture: &crate::fixture::Fixture, path: &str) -> ResourcePath {
         // server that reported no scheduling, and the fixture would be
         // staging a shape no real server has.
         ["calendars", u, "outbox"] if fixture.caldav.scheduling && fixture.account(u).is_some() => {
-            ResourcePath::ScheduleOutbox {
-                user: (*u).to_string(),
-            }
+            ResourcePath::ScheduleOutbox
         }
         ["calendars", u, cal] if fixture.account(u).is_some() => ResourcePath::Calendar {
             user: (*u).to_string(),
@@ -416,10 +407,9 @@ fn propfind_root(
             xml::escape(&principal_url),
         ));
     }
-    multistatus(wrap_responses(&[Response207 {
-        href: "/",
-        ok_props: &props,
-    }]))
+    let mut ms = Multistatus::new();
+    ms.ok("/", &props);
+    ms.respond()
 }
 
 /// PROPFIND on `/principals/{user}/`: return the
@@ -478,10 +468,9 @@ fn propfind_principal(fixture: &crate::fixture::Fixture, user: &str, body: &str)
             ));
         }
     }
-    multistatus(wrap_responses(&[Response207 {
-        href: &format!("/principals/{user}/"),
-        ok_props: &props,
-    }]))
+    let mut ms = Multistatus::new();
+    ms.ok(&format!("/principals/{}/", segment(user)), &props);
+    ms.respond()
 }
 
 /// The principal's own email address for `calendar-user-address-set`.
@@ -508,28 +497,20 @@ fn propfind_calendar_home(
     depth: u8,
 ) -> Response {
     let requested = xml::requested_props(body);
-    let home_href = format!("/calendars/{user}/");
-    let home_props = home_collection_props(&requested);
-
-    let mut entries = vec![Response207 {
-        href: &home_href,
-        ok_props: &home_props,
-    }];
-    let mut per_calendar_hrefs = Vec::new();
-    let mut per_calendar_props = Vec::new();
+    let mut ms = Multistatus::new();
+    ms.ok(
+        &format!("/calendars/{}/", segment(user)),
+        &home_collection_props(&requested),
+    );
     if depth >= 1 {
         for cal in fixture.calendars_for(user) {
-            per_calendar_hrefs.push(format!("/calendars/{user}/{}/", cal.id));
-            per_calendar_props.push(calendar_props(fixture, cal, &requested));
+            ms.ok(
+                &calendar_href(user, &cal.id),
+                &calendar_props(fixture, cal, &requested),
+            );
         }
     }
-    for (i, href) in per_calendar_hrefs.iter().enumerate() {
-        entries.push(Response207 {
-            href,
-            ok_props: &per_calendar_props[i],
-        });
-    }
-    multistatus(wrap_responses(&entries))
+    ms.respond()
 }
 
 /// PROPFIND on `/calendars/{user}/{cal}/`. Depth=0 returns just
@@ -549,32 +530,69 @@ fn propfind_calendar(
         Some(c) => c,
         None => return not_found(&format!("/calendars/{user}/{calendar_id}/")),
     };
-    let cal_href = format!("/calendars/{user}/{calendar_id}/");
-    let cal_props = calendar_props(fixture, cal, &requested);
-
-    let mut entries = vec![Response207 {
-        href: &cal_href,
-        ok_props: &cal_props,
-    }];
-    let mut event_hrefs = Vec::new();
-    let mut event_props = Vec::new();
+    let mut ms = Multistatus::new();
+    ms.ok(
+        &calendar_href(user, calendar_id),
+        &calendar_props(fixture, cal, &requested),
+    );
     if depth >= 1 {
-        for ev in fixture
-            .events
-            .iter()
-            .filter(|e| e.calendar_id == calendar_id)
-        {
-            event_hrefs.push(format!("/calendars/{user}/{calendar_id}/{}.ics", ev.id));
-            event_props.push(event_resource_props(fixture, ev, &requested));
+        for ev in calendar_events(fixture, user, calendar_id) {
+            ms.ok(
+                &event_href(user, calendar_id, &ev.id),
+                &event_resource_props(fixture, ev, &requested),
+            );
         }
     }
-    for (i, href) in event_hrefs.iter().enumerate() {
-        entries.push(Response207 {
-            href,
-            ok_props: &event_props[i],
-        });
+    ms.respond()
+}
+
+/// The events served as members of `{user}`'s calendar `calendar_id`.
+/// Scoped by owner as well as calendar id: a deleted calendar keeps its
+/// events (a later MKCALENDAR restores them), and the owner is what
+/// keeps those retained events out of a same-named collection under
+/// another principal.
+fn calendar_events<'a>(
+    fixture: &'a crate::fixture::Fixture,
+    user: &'a str,
+    calendar_id: &'a str,
+) -> impl Iterator<Item = &'a crate::fixture::Event> + use<'a> {
+    fixture
+        .events
+        .iter()
+        .filter(move |e| e.calendar_id == calendar_id && e.account_id == user)
+}
+
+/// Percent-encode one URL path segment: everything outside RFC 3986
+/// `unreserved` is escaped, so an id carrying `/`, `%`, `?` or `#`
+/// round-trips through a client's href resolution to the same resource
+/// (`parse_path` decodes each segment).
+pub(crate) fn segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
     }
-    multistatus(wrap_responses(&entries))
+    out
+}
+
+/// Href of `{user}`'s calendar collection. Every emitted calendar href
+/// goes through here.
+fn calendar_href(user: &str, calendar_id: &str) -> String {
+    format!("/calendars/{}/{}/", segment(user), segment(calendar_id))
+}
+
+/// Href of an event resource. Every emitted event href goes through
+/// here, so listing, query and sync name a resource identically.
+fn event_href(user: &str, calendar_id: &str, event_id: &str) -> String {
+    format!(
+        "/calendars/{}/{}/{}.ics",
+        segment(user),
+        segment(calendar_id),
+        segment(event_id)
+    )
 }
 
 /// PROPFIND on a single event resource. Used rarely; ratatoskr
@@ -593,22 +611,13 @@ fn propfind_event(
     if !calendar_in_account {
         return not_found(&format!("/calendars/{user}/{calendar_id}/{event_id}.ics"));
     }
-    let ev = match fixture
-        .events
-        .iter()
-        .find(|e| e.id == event_id && e.calendar_id == calendar_id)
-    {
-        Some(e) => e,
-        None => {
-            return not_found(&format!("/calendars/{user}/{calendar_id}/{event_id}.ics"));
-        }
+    let href = event_href(user, calendar_id, event_id);
+    let Some(ev) = calendar_events(fixture, user, calendar_id).find(|e| e.id == event_id) else {
+        return not_found(&href);
     };
-    let href = format!("/calendars/{user}/{calendar_id}/{event_id}.ics");
-    let props = event_resource_props(fixture, ev, &requested);
-    multistatus(wrap_responses(&[Response207 {
-        href: &href,
-        ok_props: &props,
-    }]))
+    let mut ms = Multistatus::new();
+    ms.ok(&href, &event_resource_props(fixture, ev, &requested));
+    ms.respond()
 }
 
 // ── Property serialisation helpers ──────────────────────────────────
@@ -677,6 +686,30 @@ fn calendar_props(
             </C:supported-calendar-component-set>",
         );
     }
+    // RFC 6578. A `caldav_empty_report` calendar stages the consumer's
+    // empty-pull deletion guard, which lives on the tokenless snapshot
+    // path; a token would move the consumer onto deltas seeded from that
+    // deliberately empty listing. So such a calendar advertises neither
+    // the token nor the report.
+    if !cal.caldav_empty_report && requested.contains("sync-token") {
+        props.push_str(&format!(
+            "<D:sync-token>{}</D:sync-token>",
+            xml::escape(&sync::current_token(fixture, cal)),
+        ));
+    }
+    if requested.contains("supported-report-set") {
+        props.push_str("<D:supported-report-set>");
+        let sync_report = (!cal.caldav_empty_report).then_some("<D:sync-collection/>");
+        for report in ["<C:calendar-multiget/>", "<C:calendar-query/>"]
+            .into_iter()
+            .chain(sync_report)
+        {
+            props.push_str(&format!(
+                "<D:supported-report><D:report>{report}</D:report></D:supported-report>"
+            ));
+        }
+        props.push_str("</D:supported-report-set>");
+    }
     props
 }
 
@@ -708,35 +741,83 @@ fn event_resource_props(
     props
 }
 
-/// One row in the multistatus envelope. `ok_props` goes under a
-/// `<D:status>HTTP/1.1 200 OK</D:status>` propstat. v0 doesn't yet
-/// emit 404 propstat for missing properties; ratatoskr's parser
-/// tolerates their absence.
-struct Response207<'a> {
-    href: &'a str,
-    ok_props: &'a str,
+/// A 207 Multi-Status body written row by row into one buffer. Three
+/// row shapes: properties found (a 200 propstat, plus a 404 propstat
+/// naming requested properties the resource does not have), and a
+/// status-only row (a multiget href that names nothing, a sync-collection
+/// member that is gone). Hrefs are XML-escaped here; callers pass them
+/// already percent-encoded.
+pub(crate) struct Multistatus {
+    out: String,
 }
 
-fn wrap_responses(entries: &[Response207<'_>]) -> String {
-    let mut out = String::new();
-    out.push_str(r#"<?xml version="1.0" encoding="utf-8"?>"#);
-    out.push('\n');
-    out.push_str(
-        r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:CS="http://calendarserver.org/ns/" xmlns:IC="http://apple.com/ns/ical/">"#,
-    );
-    for e in entries {
-        out.push_str("<D:response>");
-        out.push_str(&format!("<D:href>{}</D:href>", xml::escape(e.href)));
-        out.push_str("<D:propstat>");
-        out.push_str("<D:prop>");
-        out.push_str(e.ok_props);
-        out.push_str("</D:prop>");
-        out.push_str("<D:status>HTTP/1.1 200 OK</D:status>");
-        out.push_str("</D:propstat>");
-        out.push_str("</D:response>");
+impl Multistatus {
+    fn new() -> Self {
+        let mut out = String::new();
+        out.push_str(r#"<?xml version="1.0" encoding="utf-8"?>"#);
+        out.push('\n');
+        out.push_str(
+            r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:CS="http://calendarserver.org/ns/" xmlns:IC="http://apple.com/ns/ical/">"#,
+        );
+        Self { out }
     }
-    out.push_str("</D:multistatus>");
-    out
+
+    fn ok(&mut self, href: &str, props: &str) {
+        self.props(href, props, "");
+    }
+
+    fn props(&mut self, href: &str, found: &str, missing: &str) {
+        self.out.push_str("<D:response><D:href>");
+        self.out.push_str(&xml::escape(href));
+        self.out.push_str("</D:href><D:propstat><D:prop>");
+        self.out.push_str(found);
+        self.out
+            .push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>");
+        if !missing.is_empty() {
+            self.out.push_str("<D:propstat><D:prop>");
+            self.out.push_str(missing);
+            self.out
+                .push_str("</D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>");
+        }
+        self.out.push_str("</D:response>");
+    }
+
+    fn status(&mut self, href: &str, status: &str) {
+        self.out.push_str("<D:response><D:href>");
+        self.out.push_str(&xml::escape(href));
+        self.out.push_str("</D:href><D:status>");
+        self.out.push_str(status);
+        self.out.push_str("</D:status></D:response>");
+    }
+
+    /// Close the envelope after a trailing document-level element (the
+    /// sync-collection `<D:sync-token>`).
+    fn respond_with(mut self, trailer: &str) -> Response {
+        self.out.push_str(trailer);
+        self.respond()
+    }
+
+    fn respond(mut self) -> Response {
+        self.out.push_str("</D:multistatus>");
+        multistatus(self.out)
+    }
+}
+
+/// A DAV precondition / postcondition error body (RFC 4918 16):
+/// `<D:error>` around one condition element, e.g.
+/// `<D:valid-sync-token/>` or `<C:supported-collation/>`.
+pub(crate) fn dav_error(status: StatusCode, condition: &str) -> Response {
+    Response::builder()
+        .status(status)
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/xml; charset=utf-8"),
+        )
+        .body(Body::from(format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<D:error xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">{condition}</D:error>"#
+        )))
+        .expect("static DAV error response builds")
 }
 
 /// Deterministic CTag for a calendar. Walks the change_log to find
@@ -868,208 +949,160 @@ fn last_state_touching_calendar(fixture: &crate::fixture::Fixture, calendar_id: 
     fixture.change_log_seed().to_string()
 }
 
-async fn handle_report(
-    state: &AppState,
-    path: &str,
-    _headers: &HeaderMap,
-    body: &[u8],
-) -> Response {
+fn handle_report(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) -> Response {
     let body_str = match body_to_str(body) {
         Ok(s) => s,
         Err(r) => return r,
     };
+    // Parsed strictly, and dispatched on the expanded name of the actual
+    // root: a REPORT is told apart by its root element, not by whether
+    // some element of that name appears anywhere in the body.
+    let root = match xml::parse_tree(body_str) {
+        Ok(root) => root,
+        Err(e) => return bad_request(&format!("REPORT body: {e}")),
+    };
+    // One read guard for the whole report: membership, change walk and
+    // the token it hands back all describe one fixture state.
     let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
     let (user, calendar_id) = match parse_path(&fixture, path) {
         ResourcePath::Calendar { user, calendar_id } => (user, calendar_id),
-        // REPORT can also target the home collection (rare, but
-        // some clients use this for cross-calendar queries). v0
-        // treats it as a 404 since we don't support cross-calendar
-        // filters.
+        // REPORT on the home collection (cross-calendar queries) is not
+        // modelled.
         _ => return not_found(path),
     };
-    if !fixture.calendars_for(&user).any(|c| c.id == calendar_id) {
+    let Some(cal) = fixture.calendars_for(&user).find(|c| c.id == calendar_id) else {
         return not_found(path);
+    };
+    if root.is(xml::CALDAV, "calendar-multiget") {
+        return report_multiget(&fixture, &user, &calendar_id, &root);
     }
-
-    // Two report kinds: calendar-multiget (explicit href list) and
-    // calendar-query (server-side filter, optionally narrowing by
-    // time range). We tell them apart by which root element is
-    // present in the body.
-    if xml::body_requests_prop(body_str, "calendar-multiget") {
-        return report_multiget(&fixture, &user, &calendar_id, body_str);
+    if root.is(xml::CALDAV, "calendar-query") {
+        return query::report(&fixture, &user, cal, &root);
     }
-    if xml::body_requests_prop(body_str, "calendar-query") {
-        return report_calendar_query(&fixture, &user, &calendar_id, body_str);
+    if root.is(xml::DAV, "sync-collection") {
+        return sync::report(&fixture, &user, cal, &root, headers);
     }
-    bad_request("REPORT body must be calendar-multiget or calendar-query")
+    dav_error(StatusCode::FORBIDDEN, "<D:supported-report/>")
 }
 
-/// `calendar-multiget`: client lists `<href>` elements naming the
-/// resources it wants. We return one `<response>` per href, each
-/// carrying `getetag` + `<C:calendar-data>` (the iCalendar body).
-/// Hrefs not present in the fixture get a 404 propstat so the
-/// client can prune stale entries.
+/// Which properties a REPORT's `<D:prop>` asked for, among the three a
+/// calendar member serves. Anything else requested is collected into
+/// `missing` for the 404 propstat, echoed under its own namespace.
+pub(crate) struct ReportProps {
+    pub etag: bool,
+    pub content_type: bool,
+    pub data: bool,
+    pub missing: String,
+}
+
+impl ReportProps {
+    /// Read the root's `<D:prop>`; `None` when the body names none,
+    /// `Err` when it names two.
+    pub(crate) fn from_root(root: &xml::Element) -> Result<Option<Self>, String> {
+        let Some(prop) = root.sole_child(xml::DAV, "prop")? else {
+            return Ok(None);
+        };
+        let mut out = Self {
+            etag: false,
+            content_type: false,
+            data: false,
+            missing: String::new(),
+        };
+        for p in &prop.children {
+            if p.is(xml::DAV, "getetag") {
+                out.etag = true;
+            } else if p.is(xml::DAV, "getcontenttype") {
+                out.content_type = true;
+            } else if p.is(xml::CALDAV, "calendar-data") {
+                out.data = true;
+            } else {
+                out.missing.push_str(&format!(
+                    r#"<{} xmlns="{}"/>"#,
+                    p.local,
+                    xml::escape(p.ns.as_deref().unwrap_or("")),
+                ));
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// The legacy shape for a REPORT body with no `<D:prop>`: the etag
+    /// and the iCalendar body.
+    pub(crate) fn etag_and_data() -> Self {
+        Self {
+            etag: true,
+            content_type: false,
+            data: true,
+            missing: String::new(),
+        }
+    }
+
+    /// Write `ev`'s row: the requested properties it has, and a 404
+    /// propstat for the ones no member has.
+    pub(crate) fn write_row(
+        &self,
+        ms: &mut Multistatus,
+        fixture: &crate::fixture::Fixture,
+        href: &str,
+        ev: &crate::fixture::Event,
+    ) {
+        let mut found = String::new();
+        if self.etag {
+            found.push_str(&format!(
+                "<D:getetag>{}</D:getetag>",
+                xml::escape(&event_etag(fixture, &ev.id))
+            ));
+        }
+        if self.content_type {
+            found.push_str("<D:getcontenttype>text/calendar; component=vevent</D:getcontenttype>");
+        }
+        if self.data {
+            found.push_str(&format!(
+                "<C:calendar-data>{}</C:calendar-data>",
+                xml::escape(&event_body(ev))
+            ));
+        }
+        ms.props(href, &found, &self.missing);
+    }
+}
+
+/// `calendar-multiget`: the root's `<D:href>` children name the
+/// resources wanted. One `<response>` per href, echoing the href as
+/// sent; an href naming no member of this calendar gets a status-only
+/// 404 so the client can prune its copy.
 fn report_multiget(
     fixture: &crate::fixture::Fixture,
     user: &str,
     calendar_id: &str,
-    body: &str,
+    root: &xml::Element,
 ) -> Response {
-    let hrefs = xml::collect_hrefs(body);
-    let mut out = String::new();
-    out.push_str(r#"<?xml version="1.0" encoding="utf-8"?>"#);
-    out.push('\n');
-    out.push_str(r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">"#);
-
-    for href in hrefs {
+    let props = match ReportProps::from_root(root) {
+        Ok(p) => p.unwrap_or_else(ReportProps::etag_and_data),
+        Err(msg) => return bad_request(&format!("calendar-multiget: {msg}")),
+    };
+    let mut ms = Multistatus::new();
+    for href in root.children_named(xml::DAV, "href") {
+        let href = match href.pcdata() {
+            Ok(text) => text.trim(),
+            Err(msg) => return bad_request(&format!("calendar-multiget: {msg}")),
+        };
         // bifrost may send resolved absolute-URI hrefs; match on the path.
-        let resolved = match parse_path(fixture, xml::href_path(&href)) {
+        let event = match parse_path(fixture, xml::href_path(href)) {
             ResourcePath::Event {
                 user: u,
                 calendar_id: c,
                 event_id,
-            } if u == user && c == calendar_id => Some(event_id),
+            } if u == user && c == calendar_id => {
+                calendar_events(fixture, user, calendar_id).find(|e| e.id == event_id)
+            }
             _ => None,
         };
-        let event = resolved.as_deref().and_then(|id| {
-            fixture
-                .events
-                .iter()
-                .find(|e| e.id == id && e.calendar_id == calendar_id)
-        });
         match event {
-            Some(ev) => {
-                let etag = event_etag(fixture, &ev.id);
-                let ical = event_body(ev);
-                out.push_str("<D:response>");
-                out.push_str(&format!("<D:href>{}</D:href>", xml::escape(&href)));
-                out.push_str("<D:propstat><D:prop>");
-                out.push_str(&format!("<D:getetag>{}</D:getetag>", xml::escape(&etag)));
-                out.push_str(&format!(
-                    "<C:calendar-data>{}</C:calendar-data>",
-                    xml::escape(&ical),
-                ));
-                out.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>");
-                out.push_str("</D:response>");
-            }
-            None => {
-                // Not in this calendar: emit 404 so the client knows
-                // to drop the local copy.
-                out.push_str("<D:response>");
-                out.push_str(&format!("<D:href>{}</D:href>", xml::escape(&href)));
-                out.push_str("<D:status>HTTP/1.1 404 Not Found</D:status>");
-                out.push_str("</D:response>");
-            }
+            Some(ev) => props.write_row(&mut ms, fixture, href, ev),
+            None => ms.status(href, "HTTP/1.1 404 Not Found"),
         }
     }
-    out.push_str("</D:multistatus>");
-    multistatus(out)
-}
-
-/// `calendar-query`: server-side filter. v0 honours
-/// `<C:time-range start="..." end="..."/>` inside the nested
-/// `<C:comp-filter name="VEVENT">`. Events whose [start, end)
-/// overlaps the query range are returned with their ical body.
-/// Other filter shapes (text-match, prop-filter on a property) get
-/// the unfiltered list - ratatoskr only sends the time-range form.
-fn report_calendar_query(
-    fixture: &crate::fixture::Fixture,
-    user: &str,
-    calendar_id: &str,
-    body: &str,
-) -> Response {
-    let range = match parse_time_range(body) {
-        Ok(r) => r,
-        Err(attr) => {
-            return bad_request(&format!(
-                "time-range {attr} is not an iCalendar UTC date-time"
-            ));
-        }
-    };
-    let mut out = String::new();
-    out.push_str(r#"<?xml version="1.0" encoding="utf-8"?>"#);
-    out.push('\n');
-    out.push_str(r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">"#);
-
-    // Empty-207 mode: a calendar flagged `caldav_empty_report` returns
-    // an empty-but-successful multistatus (zero `<D:response>` rows)
-    // regardless of the events it holds, exercising the consumer's
-    // empty-pull deletion guard (a populated previous snapshot diffed
-    // against an empty current one must not mass-delete).
-    let empty_mode = fixture
-        .calendars_for(user)
-        .find(|c| c.id == calendar_id)
-        .is_some_and(|c| c.caldav_empty_report);
-
-    for ev in fixture
-        .events
-        .iter()
-        .filter(|e| !empty_mode && e.calendar_id == calendar_id)
-    {
-        if let Some(r) = range
-            && !overlaps(ev, r)
-        {
-            continue;
-        }
-        let href = format!("/calendars/{user}/{calendar_id}/{}.ics", ev.id);
-        let etag = event_etag(fixture, &ev.id);
-        let ical = event_body(ev);
-        out.push_str("<D:response>");
-        out.push_str(&format!("<D:href>{}</D:href>", xml::escape(&href)));
-        out.push_str("<D:propstat><D:prop>");
-        out.push_str(&format!("<D:getetag>{}</D:getetag>", xml::escape(&etag)));
-        out.push_str(&format!(
-            "<C:calendar-data>{}</C:calendar-data>",
-            xml::escape(&ical),
-        ));
-        out.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>");
-        out.push_str("</D:response>");
-    }
-    out.push_str("</D:multistatus>");
-    multistatus(out)
-}
-
-/// A parsed `<C:time-range>`: either side may be absent (open), per
-/// RFC 4791 9.9.
-type TimeRange = (Option<jiff::Timestamp>, Option<jiff::Timestamp>);
-
-/// Parse a `<C:time-range start="..." end="..."/>` element from a
-/// REPORT body. `Ok(None)` when there is no time-range; `Err` naming
-/// the attribute when one is present but does not parse - refused at
-/// the caller rather than read as an open bound, which would widen the
-/// result and hide the client's bad timestamp.
-fn parse_time_range(body: &str) -> Result<Option<TimeRange>, &'static str> {
-    let Some(idx) = body.find("time-range") else {
-        return Ok(None);
-    };
-    let tail = &body[idx..];
-    let mut range: TimeRange = (None, None);
-    for (slot, name) in [(&mut range.0, "start"), (&mut range.1, "end")] {
-        if let Some(s) = extract_attr(tail, name) {
-            *slot = Some(ical::parse_dt(&s).ok_or(name)?);
-        }
-    }
-    Ok(Some(range))
-}
-
-/// Pull a quoted attribute value out of a tag. Tolerant of either
-/// single or double quotes; CalDAV bodies use double quotes.
-fn extract_attr(s: &str, name: &str) -> Option<String> {
-    let key_eq = format!("{name}=\"");
-    if let Some(start) = s.find(&key_eq) {
-        let after = &s[start + key_eq.len()..];
-        if let Some(close) = after.find('"') {
-            return Some(after[..close].to_string());
-        }
-    }
-    let key_eq = format!("{name}='");
-    if let Some(start) = s.find(&key_eq) {
-        let after = &s[start + key_eq.len()..];
-        if let Some(close) = after.find('\'') {
-            return Some(after[..close].to_string());
-        }
-    }
-    None
+    ms.respond()
 }
 
 /// The iCalendar body a CalDAV read serves for `ev`: the fixture's
@@ -1083,58 +1116,38 @@ fn event_body(ev: &crate::fixture::Event) -> String {
         .unwrap_or_else(|| ical::event_to_ical(ev))
 }
 
-/// Recurrence-aware time-range overlap test. A non-recurring event
-/// overlaps `[range_start, range_end)` iff `ev.start < range_end &&
-/// ev.end > range_start`; a recurring event (one carrying a structured
-/// `recurrence_rule`) matches iff its DTSTART falls before the window
-/// closes and its RRULE `UNTIL` (when present) does not end the series
-/// before the window opens. See [`crate::recurrence::event_matches_range`].
-/// The time-range is in real instants, so the event is compared by
-/// `Event::real_span` (a TZID event's digits read in its zone), not by
-/// its stored digits.
-fn overlaps(ev: &crate::fixture::Event, (range_start, range_end): TimeRange) -> bool {
-    let (start, end) = ev.real_span();
-    crate::recurrence::event_matches_range(
-        start,
-        end,
-        ev.recurrence_rule.as_deref(),
-        range_start,
-        range_end,
-    )
-}
-
-async fn handle_get(state: &AppState, path: &str, _headers: &HeaderMap) -> Response {
+fn handle_get(state: &AppState, path: &str) -> Response {
     let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
     match parse_path(&fixture, path) {
+        // The calendar must be listed: a deleted calendar's retained
+        // events are not resources until MKCALENDAR restores it.
         ResourcePath::Event {
             user,
             calendar_id,
             event_id,
-        } => match fixture
-            .events
-            .iter()
-            .find(|e| e.id == event_id && e.calendar_id == calendar_id && e.account_id == user)
-        {
-            Some(ev) => {
-                let body = event_body(ev);
-                let etag = event_etag(&fixture, &ev.id);
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(
-                        axum::http::header::CONTENT_TYPE,
-                        HeaderValue::from_static("text/calendar; charset=utf-8"),
-                    )
-                    .header("ETag", etag)
-                    .body(Body::from(body))
-                    .expect("static GET response builds")
+        } if fixture.calendars_for(&user).any(|c| c.id == calendar_id) => {
+            match calendar_events(&fixture, &user, &calendar_id).find(|e| e.id == event_id) {
+                Some(ev) => {
+                    let body = event_body(ev);
+                    let etag = event_etag(&fixture, &ev.id);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(
+                            axum::http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/calendar; charset=utf-8"),
+                        )
+                        .header("ETag", etag)
+                        .body(Body::from(body))
+                        .expect("static GET response builds")
+                }
+                None => not_found(path),
             }
-            None => not_found(path),
-        },
+        }
         _ => not_found(path),
     }
 }
 
-async fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) -> Response {
+fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) -> Response {
     let body_str = match body_to_str(body) {
         Ok(s) => s,
         Err(r) => return r,
@@ -1298,7 +1311,7 @@ async fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u
         .expect("static PUT response builds")
 }
 
-async fn handle_delete(state: &AppState, path: &str, headers: &HeaderMap) -> Response {
+fn handle_delete(state: &AppState, path: &str, headers: &HeaderMap) -> Response {
     let if_match = headers
         .get("if-match")
         .and_then(|v| v.to_str().ok())
@@ -1411,7 +1424,7 @@ fn delete_calendar(
 /// POST dispatch. The only POST target v0 models is the RFC 6638
 /// scheduling outbox (`/calendars/{user}/outbox/`), where bifrost
 /// submits an iTIP REPLY during an RSVP.
-async fn handle_post(
+fn handle_post(
     state: &AppState,
     path: &str,
     headers: &HeaderMap,
@@ -1420,10 +1433,7 @@ async fn handle_post(
 ) -> Response {
     let is_outbox = {
         let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
-        matches!(
-            parse_path(&fixture, path),
-            ResourcePath::ScheduleOutbox { .. }
-        )
+        matches!(parse_path(&fixture, path), ResourcePath::ScheduleOutbox)
     };
     if is_outbox {
         return handle_schedule_outbox(state, path, headers, body, connection_id);
@@ -1504,7 +1514,7 @@ fn handle_options() -> Response {
 /// - 405 Method Not Allowed if the URL already exists
 /// - 409 Conflict for unknown intermediate collections (we 404
 ///   instead since the URL space is fixed by the principal)
-async fn handle_mkcalendar(state: &AppState, path: &str, body: &[u8]) -> Response {
+fn handle_mkcalendar(state: &AppState, path: &str, body: &[u8]) -> Response {
     let body_str = match body_to_str(body) {
         Ok(s) => s,
         Err(r) => return r,
@@ -1532,6 +1542,18 @@ async fn handle_mkcalendar(state: &AppState, path: &str, body: &[u8]) -> Respons
                 "calendar {calendar_id:?} already exists",
             )))
             .expect("static 405 response builds");
+    }
+    // A deleted calendar keeps its events so a MKCALENDAR by its owner
+    // restores them. The id stays reserved for that owner: another
+    // principal creating it would get a collection whose members are
+    // someone else's retained events (or, filtered by owner, an empty
+    // collection that the restore then cannot reclaim).
+    if fixture
+        .events
+        .iter()
+        .any(|e| e.calendar_id == calendar_id && e.account_id != user)
+    {
+        return forbidden("calendar id is held by another principal's deleted calendar");
     }
     let new_cal = crate::fixture::Calendar {
         id: calendar_id.clone(),
@@ -1572,7 +1594,7 @@ async fn handle_mkcalendar(state: &AppState, path: &str, body: &[u8]) -> Respons
 /// name IS the record id here, so a rename would change identity), the
 /// source calendar as destination (403, RFC 4918 9.9.4), and a missing
 /// destination calendar (409, the RFC's missing-intermediate status).
-async fn handle_move(state: &AppState, path: &str, headers: &HeaderMap) -> Response {
+fn handle_move(state: &AppState, path: &str, headers: &HeaderMap) -> Response {
     let dest = match destination_path(headers) {
         Ok(d) => d,
         Err(r) => return r,
