@@ -78,6 +78,11 @@ outbound message. That makes the surface small.
   - `8BITMIME` - so we don't have to advertise a quoted-printable
     transformation.
   - `AUTH PLAIN LOGIN XOAUTH2` - for the three mechanisms above.
+  - `FUTURERELEASE 999999999 9999-12-31T23:59:59Z` advertises fixed
+    interval and UTC date limits for scheduled-send tests. The mock
+    records `HOLDFOR` or `HOLDUNTIL` in the submission's
+    `from_params` as soon as DATA completes. The limits are advisory
+    and the submission log is available immediately.
   - `STARTTLS` - before the upgrade only (see "Connection lifecycle").
 - NOT advertised: `CHUNKING`, `BURL`, `DSN`, `PIPELINING`.
 

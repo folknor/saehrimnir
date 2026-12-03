@@ -132,10 +132,6 @@ The default-driven submission path (greeting -> EHLO -> AUTH
 PLAIN/XOAUTH2 -> MAIL/RCPT/DATA, optional STARTTLS, connection-drop in
 place of QUIT) is fully serviced.
 
-| Item | bifrost evidence | sæhrimnir status | Sev | Effort |
-|---|---|---|---|---|
-| `FUTURERELEASE` EHLO advertisement | scheduled-send param; payload already captured by `split_envelope_payload` | not advertised in EHLO | P2 | S |
-
 **Config-pairing note (not a gap):** bifrost refuses AUTH on an
 unencrypted socket unless the harness selects `SubmissionTls::Plaintext`
 (`research/bifrost/.../imap/src/account/submission.rs:198-200`,
@@ -328,7 +324,7 @@ shipped commits):
   `people:listDirectoryPeople` / `searchDirectoryPeople` (GAL, with
   personal-account 403 -> empty) all shipped. Contact write-back now
   durably stores phone / org / notes.
-- **SMTP** is clean (one P2: `FUTURERELEASE`).
+- **SMTP** is clean, including `FUTURERELEASE` advertisement.
 - **CalDAV** discovery/write are correct; the sync-token +
   sync-collection pair is the one real gap (ship together).
 - **CardDAV** shipped (`src/carddav/`): the PROPFIND discovery chain,

@@ -493,6 +493,11 @@ impl Conn {
             .write_all(b"250-SIZE 268435456\r\n")
             .await?;
         self.stream_mut().write_all(b"250-8BITMIME\r\n").await?;
+        // RFC 4865 requires both limits. Keep the advertised limits fixed
+        // so scheduled-send tests do not depend on the server clock.
+        self.stream_mut()
+            .write_all(b"250-FUTURERELEASE 999999999 9999-12-31T23:59:59Z\r\n")
+            .await?;
         if advertise_starttls {
             self.stream_mut().write_all(b"250-STARTTLS\r\n").await?;
         }
@@ -849,6 +854,7 @@ mod tests {
         assert!(out.contains("250-saehrimnir greets you\r\n"));
         assert!(out.contains("250-SIZE 268435456\r\n"));
         assert!(out.contains("250-8BITMIME\r\n"));
+        assert!(out.contains("250-FUTURERELEASE 999999999 9999-12-31T23:59:59Z\r\n"));
         // Last line uses space, not dash, so lettre's parser stops.
         assert!(out.contains("250 AUTH PLAIN LOGIN XOAUTH2\r\n"));
         // Banned advertisements.
@@ -963,7 +969,7 @@ mod tests {
         let script = b"\
             EHLO me\r\n\
             AUTH PLAIN AGFsaWNlAGh1bnRlcg==\r\n\
-            MAIL FROM:<a@b> SIZE=1234 BODY=8BITMIME ENVID=foo\r\n\
+            MAIL FROM:<a@b> SIZE=1234 BODY=8BITMIME ENVID=foo holduntil=2030-01-01T00:00:00Z\r\n\
             RCPT TO:<c@d> NOTIFY=SUCCESS,FAILURE ORCPT=rfc822;c@d\r\n\
             RCPT TO:<e@f>\r\n\
             DATA\r\n\
@@ -981,6 +987,10 @@ mod tests {
             Some("8BITMIME")
         );
         assert_eq!(s.from_params.get("ENVID").map(String::as_str), Some("foo"));
+        assert_eq!(
+            s.from_params.get("HOLDUNTIL").map(String::as_str),
+            Some("2030-01-01T00:00:00Z")
+        );
 
         assert_eq!(s.recipients, vec!["<c@d>".to_string(), "<e@f>".to_string()]);
         assert_eq!(s.rcpt_params.len(), 2);
