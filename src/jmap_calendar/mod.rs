@@ -32,7 +32,7 @@ use crate::fixture::{Calendar, Event, Fixture, MutationDiff};
 use crate::jmap::{invalid_property, set_error, set_error_with_properties};
 use crate::jmap_scope::{CreatedIds, SetScope};
 use jscalendar::{
-    Nominal, apply_participant_path_patch, is_whole_days, parse_jscalendar_recurrence_rules,
+    Nominal, apply_participant_path_patch, parse_jscalendar_recurrence_rules,
     parse_jscalendar_times, parse_participants, parse_recurrence_overrides, parse_written_zone,
     serialize_event,
 };
@@ -612,7 +612,7 @@ fn build_event_from_create(
         Some(v) => parse_written_zone(v)?,
         None => (None, None),
     };
-    let (start, end) = parse_jscalendar_times(start_str, duration_str, is_all_day, tz.as_ref())
+    let times = parse_jscalendar_times(start_str, duration_str, is_all_day, tz.as_ref())
         .ok_or_else(|| {
             set_error_with_properties(
                 "invalidProperties",
@@ -648,8 +648,8 @@ fn build_event_from_create(
         subject: title,
         body_preview: None,
         body_text: description,
-        start,
-        end,
+        start: times.start,
+        end: times.end,
         location,
         organizer,
         attendees,
@@ -662,6 +662,9 @@ fn build_event_from_create(
         // Reminders and a raw CalDAV body are not authored here; the
         // static `[[event]]` fixture shape stages those for reads.
         time_zone: time_zone.filter(|_| !is_all_day),
+        // JSCalendar writes a duration, kept as written.
+        duration: Some(times.duration),
+        written_start: times.written,
         reminders: Vec::new(),
         raw_ical: None,
     };
@@ -692,7 +695,7 @@ fn apply_event_patch(
     // the local wall clock in its zone for a timed event (a flip to
     // all-day takes the date from there, not from the UTC instant), the
     // label's midnight for an all-day one.
-    let prior_local_start = event.local(event.start);
+    let prior_local_start = event.anchor_civil();
     // The duration as the event read before the patch.
     let prior_duration = jscalendar::format_jscalendar_times(event).1;
     // The series frame before the patch, and each exclusion's local key
@@ -866,89 +869,101 @@ fn apply_time_patch(
     prior_duration: &str,
     flip_labels: Option<(Timestamp, Timestamp)>,
 ) -> Result<(), Value> {
-    if obj.contains_key("duration")
-        && !obj.contains_key("start")
-        && !obj.contains_key("showWithoutTime")
-        && zone_patch.is_none()
-    {
-        let duration = obj
-            .get("duration")
-            .and_then(Value::as_str)
-            .and_then(Nominal::parse)
-            .ok_or_else(|| invalid_property("duration", "could not parse duration"))?;
-        if event.is_all_day && !is_whole_days(duration) {
-            return Err(invalid_property(
-                "duration",
-                "an all-day event's duration must be whole days",
-            ));
+    // `flip_labels` is set exactly when the event was timed before.
+    let prior_all_day = flip_labels.is_none();
+    let kind_changed = event.is_all_day != prior_all_day;
+    // A zone patch moves a TIMED event's frame only when it names another
+    // zone; an all-day event's stored zone is Graph's date frame, not a
+    // JSCalendar zone, and is never replaced from here.
+    let zone_changed =
+        !event.is_all_day && zone_patch.is_some_and(|(name, _)| *name != event.time_zone);
+    // Only a new start, zone or kind re-reads the start. A redundant
+    // `showWithoutTime` or `timeZone` re-reading it would move a start on
+    // a fold's second side to the first.
+    if !obj.contains_key("start") && !kind_changed && !zone_changed {
+        if let Some(v) = obj.get("duration") {
+            let duration = v
+                .as_str()
+                .and_then(Nominal::parse)
+                .ok_or_else(|| invalid_property("duration", "could not parse duration"))?;
+            if event.is_all_day && !duration.is_whole_days() {
+                return Err(invalid_property(
+                    "duration",
+                    "an all-day event's duration must be whole days",
+                ));
+            }
+            event.duration = Some(duration);
+            event
+                .recompute_end()
+                .ok_or_else(|| invalid_property("duration", "duration out of range"))?;
         }
-        event.end = duration
-            .add_to(event.start, event.zone().as_ref())
-            .ok_or_else(|| invalid_property("duration", "duration out of range"))?;
         return Ok(());
     }
-    if obj.contains_key("start")
-        || obj.contains_key("duration")
-        || obj.contains_key("showWithoutTime")
-        || zone_patch.is_some()
-    {
-        // The local start is read in the zone the event had BEFORE the
-        // patch, then re-resolved in the zone it has after it.
-        let start_str = obj
-            .get("start")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                if event.is_all_day {
-                    // A flip to all-day takes the LOCAL start date.
-                    prior_local_start.date().to_string()
-                } else {
-                    // civil Display: the normalised LocalDateTime,
-                    // fraction included when the stored start has one;
-                    // an all-day start flips to timed at its midnight.
-                    prior_local_start.to_string()
-                }
-            });
-        if let Some((name, _)) = zone_patch {
-            event.time_zone.clone_from(name);
-        }
-        if event.is_all_day {
-            // An all-day event keeps no zone (`Event::time_zone`).
-            event.time_zone = None;
-            if let Some((start, end)) = flip_labels
-                && !obj.contains_key("start")
-                && !obj.contains_key("duration")
-            {
-                event.start = start;
-                event.end = end;
-                return Ok(());
+    // The local start is read in the zone the event had BEFORE the
+    // patch, then re-resolved in the zone it has after it.
+    let start_str = obj
+        .get("start")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if event.is_all_day {
+                // A flip to all-day takes the LOCAL start date.
+                prior_local_start.date().to_string()
+            } else {
+                // civil Display: the normalised LocalDateTime, fraction
+                // included when the stored start has one; an all-day
+                // start flips to timed at its midnight.
+                prior_local_start.to_string()
             }
+        });
+    if event.is_all_day {
+        if kind_changed {
+            // A flip to all-day starts with no Graph date frame.
+            event.time_zone = None;
         }
-        let old_span = event.end.duration_since(event.start);
-        let secs = old_span.as_secs();
-        // An untouched duration keeps the value the client last read.
-        let default_duration = if event.is_all_day {
-            format!("P{}D", (secs / 86400).max(1))
-        } else {
-            prior_duration.to_string()
-        };
-        let duration_str = obj
-            .get("duration")
-            .and_then(Value::as_str)
-            .unwrap_or(&default_duration);
-        let tz = event.zone();
-        let (start, end) =
-            parse_jscalendar_times(&start_str, duration_str, event.is_all_day, tz.as_ref())
-                .ok_or_else(|| {
-                    set_error_with_properties(
-                        "invalidProperties",
-                        "could not parse start/duration",
-                        &["start", "duration"],
-                    )
-                })?;
-        event.start = start;
-        event.end = end;
+        if let Some((start, end)) = flip_labels
+            && !obj.contains_key("start")
+            && !obj.contains_key("duration")
+        {
+            event.start = start;
+            event.end = end;
+            event.written_start = None;
+            event.duration = None;
+            return Ok(());
+        }
+    } else {
+        match zone_patch {
+            Some((name, _)) => event.time_zone.clone_from(name),
+            // A flip back to timed drops the all-day frame, which may be
+            // UTC (a timed event stores none for UTC).
+            None if kind_changed => event.time_zone = None,
+            None => {}
+        }
     }
+    let old_span = event.end.duration_since(event.start);
+    let secs = old_span.as_secs();
+    // An untouched duration keeps the value the client last read.
+    let default_duration = if event.is_all_day {
+        format!("P{}D", (secs / 86400).max(1))
+    } else {
+        prior_duration.to_string()
+    };
+    let duration_str = obj
+        .get("duration")
+        .and_then(Value::as_str)
+        .unwrap_or(&default_duration);
+    let tz = event.zone();
+    let times = parse_jscalendar_times(&start_str, duration_str, event.is_all_day, tz.as_ref())
+        .ok_or_else(|| {
+            set_error_with_properties(
+                "invalidProperties",
+                "could not parse start/duration",
+                &["start", "duration"],
+            )
+        })?;
+    event.set_written_start(times.start, times.written);
+    event.end = times.end;
+    event.duration = Some(times.duration);
     Ok(())
 }
 

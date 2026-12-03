@@ -41,10 +41,6 @@ use crate::fixture::{
     Address, Calendar, Event, EventAttendee, Fixture, MutationDiff, ParticipationStatus,
 };
 
-/// How many occurrences one series contributes to a `calendarView`
-/// whose window is open on the right (a bounded one is never capped).
-const MAX_OCCURRENCES_PER_SERIES: usize = 1000;
-
 const EVENTS_DEFAULT_TOP: u32 = 50;
 const EVENTS_MAX_TOP: u32 = 256;
 
@@ -738,81 +734,18 @@ async fn calendar_view_impl(
         );
     };
     let q = odata::OdataQuery::parse(raw_query.as_deref());
-    // A malformed bound or an empty window is a 400, as real Graph
-    // answers, rather than an open or widened result that would hide the
-    // client's bad request. An ABSENT bound is open here, where real
-    // Graph requires both (bifrost always sends both); each series then
-    // yields at most `MAX_OCCURRENCES_PER_SERIES` occurrences.
-    let mut bounds = [None, None];
-    for (slot, name) in bounds.iter_mut().zip(["startDateTime", "endDateTime"]) {
-        if let Some(s) = odata::query_param(raw_query.as_deref(), name) {
-            let Some(ts) = parse_view_dt(&s) else {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    "ErrorInvalidParameter",
-                    &format!("{name} is not a valid date-time: {s:?}"),
-                );
-            };
-            *slot = Some(ts);
-        }
-    }
-    let [start, end] = bounds;
-    if let (Some(s), Some(e)) = (start, end)
-        && e <= s
-    {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "ErrorInvalidParameter",
-            "endDateTime must be later than startDateTime",
-        );
-    }
+    let (start, end) = match view_bounds(raw_query.as_deref()) {
+        Ok(b) => b,
+        Err(resp) => return *resp,
+    };
     let top = q.top.unwrap_or(EVENTS_DEFAULT_TOP).clamp(1, EVENTS_MAX_TOP);
     let skip = parse_skiptoken(q.skiptoken.as_deref())
         .or(q.skip)
         .unwrap_or(0);
-
-    // Single events, and every occurrence of every series, overlapping
-    // the window; series masters themselves never appear (as on Graph).
-    // Deleted (excluded) occurrences are absent.
-    let mut matching: Vec<(jiff::Timestamp, String, Value)> = Vec::new();
-    for e in fixture
-        .events_for(account_id)
-        .filter(|e| e.calendar_id == calendar_id)
-    {
-        // A stored id in the instance namespace would be published here
-        // and then routed as an occurrence on lookup: refuse loudly.
-        if crate::recurrence::is_reserved_instance_id(&e.id) {
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "ErrorInternalServerError",
-                &format!(
-                    "fixture event {:?} sits in the recurrence instance namespace",
-                    e.id
-                ),
-            );
-        }
-        let series = crate::recurrence::Series::of(e);
-        let from = start.and_then(|s| s.checked_sub(e.end.duration_since(e.start)).ok());
-        let mut taken = 0usize;
-        for occ in series.occurrences(from) {
-            if end.is_some_and(|end| occ.start >= end)
-                || (end.is_none() && taken >= MAX_OCCURRENCES_PER_SERIES)
-            {
-                break;
-            }
-            if occ.excluded || !crate::recurrence::overlaps((occ.start, occ.end), start, end) {
-                continue;
-            }
-            taken += 1;
-            if e.recurrence_rule.is_none() {
-                matching.push((e.start, e.id.clone(), serialize_event(&fixture, e)));
-                continue;
-            }
-            let id = crate::recurrence::instance_id(&e.id, &occ, e.is_all_day);
-            matching.push((occ.start, id, serialize_occurrence(&fixture, e, &occ)));
-        }
-    }
-    matching.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let matching = match window_rows(&fixture, account_id, &calendar_id, start, end) {
+        Ok(rows) => rows,
+        Err(resp) => return *resp,
+    };
     let page: Vec<Value> = matching
         .iter()
         .skip(skip as usize)
@@ -821,12 +754,11 @@ async fn calendar_view_impl(
         .collect();
     let next_skip = (skip as usize) + page.len();
     let next_link = if matching.len() > next_skip {
+        let (cal, acct) = (encode_segment(calendar), encode_segment(account_id));
         let base = if me_path {
-            format!("https://graph.microsoft.com/v1.0/me/calendars/{calendar}/calendarView")
+            format!("https://graph.microsoft.com/v1.0/me/calendars/{cal}/calendarView")
         } else {
-            format!(
-                "https://graph.microsoft.com/v1.0/users/{account_id}/calendars/{calendar}/calendarView"
-            )
+            format!("https://graph.microsoft.com/v1.0/users/{acct}/calendars/{cal}/calendarView")
         };
         // The continuation replays the same query (bounds, page size,
         // projection) at the next offset against the current fixture:
@@ -863,6 +795,114 @@ async fn calendar_view_impl(
     ok_json(Value::Object(envelope))
 }
 
+/// The `startDateTime` / `endDateTime` window a `calendarView` (and the
+/// initial `calendarView/delta`) names. Both are required, as on real
+/// Graph; a missing or malformed bound, or an empty window, is a 400
+/// rather than an open or widened result that would hide the client's
+/// bad request.
+fn view_bounds(
+    raw_query: Option<&str>,
+) -> Result<(jiff::Timestamp, jiff::Timestamp), Box<Response>> {
+    let bound = |name: &str| {
+        let Some(s) = odata::query_param(raw_query, name) else {
+            return Err(Box::new(error(
+                StatusCode::BAD_REQUEST,
+                "ErrorInvalidParameter",
+                &format!("{name} is required"),
+            )));
+        };
+        parse_view_dt(&s).ok_or_else(|| {
+            Box::new(error(
+                StatusCode::BAD_REQUEST,
+                "ErrorInvalidParameter",
+                &format!("{name} is not a valid date-time: {s:?}"),
+            ))
+        })
+    };
+    let (start, end) = (bound("startDateTime")?, bound("endDateTime")?);
+    if end <= start {
+        return Err(Box::new(error(
+            StatusCode::BAD_REQUEST,
+            "ErrorInvalidParameter",
+            "endDateTime must be later than startDateTime",
+        )));
+    }
+    Ok((start, end))
+}
+
+/// The zone whose midnights place an all-day event's dates on a Graph
+/// range read: the zone the event was written in (`UTC` kept explicit),
+/// else its calendar's zone, else UTC (`Event::time_zone`).
+fn all_day_frame(fix: &Fixture, e: &Event) -> jiff::tz::TimeZone {
+    e.time_zone
+        .as_deref()
+        .and_then(|z| crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana))
+        .or_else(|| {
+            fix.calendars
+                .iter()
+                .find(|c| c.id == e.calendar_id && c.account_id == e.account_id)
+                .map(crate::fixture::Calendar::zone)
+        })
+        .unwrap_or(jiff::tz::TimeZone::UTC)
+}
+
+/// Every row a `calendarView` window `[lo, hi)` holds, in start order
+/// (ties by id): each single event, and each live occurrence of each
+/// series, ending after `lo` and starting before `hi` (an all-day one
+/// placed in [`all_day_frame`]); series masters never appear, as on
+/// Graph, and excluded occurrences are absent. Each row is `(start, id,
+/// value)`. A stored id in the instance namespace is a loud 500: it
+/// would be published here and then routed as an occurrence on lookup.
+fn window_rows(
+    fix: &Fixture,
+    account_id: &str,
+    calendar_id: &str,
+    lo: jiff::Timestamp,
+    hi: jiff::Timestamp,
+) -> Result<Vec<(jiff::Timestamp, String, Value)>, Box<Response>> {
+    // A date label sits within a day of the instant its frame makes it.
+    let day = jiff::SignedDuration::from_hours(26);
+    let mut rows = Vec::new();
+    for e in fix
+        .events_for(account_id)
+        .filter(|e| e.calendar_id == calendar_id)
+    {
+        if crate::recurrence::is_reserved_instance_id(&e.id) {
+            return Err(Box::new(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ErrorInternalServerError",
+                &format!(
+                    "fixture event {:?} sits in the recurrence instance namespace",
+                    e.id
+                ),
+            )));
+        }
+        let frame = all_day_frame(fix, e);
+        let series = crate::recurrence::Series::of(e);
+        let from = series
+            .max_span()
+            .and_then(|span| lo.checked_sub(span).ok())
+            .and_then(|t| t.checked_sub(day).ok());
+        for occ in series.occurrences(from) {
+            if occ.start.checked_sub(day).is_ok_and(|s| s >= hi) {
+                break;
+            }
+            let span = crate::recurrence::framed(&occ, e.is_all_day, &frame);
+            if occ.excluded || !crate::recurrence::overlaps(span, Some(lo), Some(hi)) {
+                continue;
+            }
+            if e.recurrence_rule.is_none() {
+                rows.push((span.0, e.id.clone(), serialize_event(fix, e)));
+                continue;
+            }
+            let id = crate::recurrence::instance_id(&e.id, &occ, e.is_all_day);
+            rows.push((span.0, id, serialize_occurrence(fix, e, &occ)));
+        }
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(rows)
+}
+
 /// Parse a Graph `calendarView` range bound: a strict RFC 3339
 /// date-time with an offset (`2026-01-01T00:00:00Z`), or without one
 /// (`2026-01-01T00:00:00`), which Graph documents as UTC for these
@@ -874,6 +914,28 @@ fn parse_view_dt(s: &str) -> Option<jiff::Timestamp> {
     p.instant().or_else(|| crate::timeutil::utc(p.civil))
 }
 
+/// `calendarView/delta`: the rows `calendarView` serves for the window,
+/// walked as frozen rounds over server-side sync state
+/// ([`crate::delta_rounds`]).
+///
+/// - Initial walk: both bounds required (400 otherwise); every row of
+///   the window, paged out of the frozen round.
+/// - `$deltatoken=s.{snapshot}`: the rows that are new or changed since
+///   that snapshot, then an `@removed` tombstone for each id that left
+///   the window (deleted, excluded, moved out, or reissued under another
+///   instance id by a rule change). Bounds come from the token; a
+///   request naming other bounds is 400.
+/// - `$skiptoken=r.{round}.{position}`: the next page of a frozen round,
+///   at the page size fixed when the round was built.
+///
+/// An unknown or evicted token is 410 `syncStateNotFound` (bifrost
+/// restarts the scope through inventory); a full re-walk answered in its
+/// place would leave ids the client holds and the server no longer
+/// serves without a tombstone. A round that can never fit the retention
+/// budget is 507. Occurrence rows only, never a series master, as on
+/// real Graph. Graph's own extra tombstones for activity outside the
+/// window and its replays of intermediate changes are not modelled: a
+/// round reports the net difference between two snapshots.
 async fn delta_events_impl(
     state: AppState,
     account_id: &str,
@@ -882,6 +944,7 @@ async fn delta_events_impl(
     raw_query: Option<String>,
     me_path: bool,
 ) -> Response {
+    use crate::delta_rounds::{Round, Scope, Snapshot};
     let cal_owned = calendar.to_string();
     if let Some(o) = super::maybe_override(&state, "delta_events", move |s| {
         crate::lua::req_set_str(s, "calendar", &cal_owned)
@@ -889,120 +952,245 @@ async fn delta_events_impl(
         return o;
     }
     let fixture = state.fixture();
-    if resolve_calendar(&fixture, calendar, account_id).is_none() {
+    let Some(calendar_id) = resolve_calendar(&fixture, calendar, account_id).map(|c| c.id.clone())
+    else {
         return error(
             StatusCode::NOT_FOUND,
             "ResourceNotFound",
             &format!("calendar {calendar:?} not declared in fixture"),
         );
-    }
-    let q = odata::OdataQuery::parse(raw_query.as_deref());
+    };
+    let store = fixture.calendar_delta.clone();
+    let raw = raw_query.as_deref();
     let host = host_or_default(&headers);
+    // Route parameters arrive decoded; the links re-encode them so an id
+    // holding `/`, `?` or `#` stays one path segment.
+    let (cal_seg, acct_seg) = (encode_segment(calendar), encode_segment(account_id));
     let path = if me_path {
-        format!("/v1.0/me/calendars/{calendar}/calendarView/delta")
+        format!("/v1.0/me/calendars/{cal_seg}/calendarView/delta")
     } else {
-        format!("/v1.0/users/{account_id}/calendars/{calendar}/calendarView/delta")
+        format!("/v1.0/users/{acct_seg}/calendars/{cal_seg}/calendarView/delta")
     };
     let context = format!(
         "https://graph.microsoft.com/v1.0/$metadata#me/calendars(\"{calendar}\")/calendarView"
     );
-
-    if q.deltatoken.as_deref() == Some("latest") {
-        let delta_link = odata::build_delta_link(
-            &host,
-            &path,
-            raw_query.as_deref(),
-            fixture.state_for(account_id),
-        );
-        return ok_json(json!({
-            "@odata.context": context,
-            "value": [],
-            "@odata.deltaLink": delta_link,
-        }));
-    }
-
-    if let Some(token) = q.deltatoken.as_deref() {
-        let raw = odata::decode_deltatoken(token).unwrap_or("");
-        if let Some(delta) = fixture.event_delta_since(raw, calendar) {
-            let by_id: std::collections::HashMap<&str, &crate::fixture::Event> = fixture
-                .events_for(account_id)
-                .filter(|e| e.calendar_id == calendar)
-                .map(|e| (e.id.as_str(), e))
-                .collect();
-            let mut value: Vec<Value> = Vec::new();
-            for id in delta.created.iter().chain(delta.updated.iter()) {
-                if let Some(e) = by_id.get(id.as_str()) {
-                    value.push(serialize_event(&fixture, e));
-                }
-            }
-            for id in &delta.destroyed {
-                value.push(graph_event_tombstone(id));
-            }
-            let delta_link = odata::build_delta_link(
-                &host,
-                &path,
-                raw_query.as_deref(),
-                fixture.state_for(account_id),
-            );
-            return ok_json(json!({
-                "@odata.context": context,
-                "value": value,
-                "@odata.deltaLink": delta_link,
-            }));
-        }
-    }
-
-    let top = q.page_size(EVENTS_DEFAULT_TOP, EVENTS_MAX_TOP);
-    let offset = match q.offset() {
-        Some(o) => o,
-        None => {
-            return error(
+    let gone = || {
+        error(
+            StatusCode::GONE,
+            "syncStateNotFound",
+            "the sync state this link names is unknown or expired; restart without a token",
+        )
+    };
+    // A continuation carries its scope; bounds the request also names
+    // must be the same window.
+    let check_scope = |scope: &Scope| -> Result<(), Response> {
+        if scope.account_id != account_id || scope.calendar_id != calendar_id {
+            return Err(error(
                 StatusCode::BAD_REQUEST,
-                "InvalidQueryParameter",
-                "$skiptoken did not decode - reset pagination by retrying without it",
-            );
+                "ErrorInvalidParameter",
+                "the token belongs to another calendar",
+            ));
+        }
+        let named = ["startDateTime", "endDateTime"].map(|n| odata::query_param(raw, n));
+        if named.iter().any(Option::is_some) {
+            match view_bounds(raw) {
+                Ok((s, e)) if s == scope.start && e == scope.end => {}
+                Ok(_) => {
+                    return Err(error(
+                        StatusCode::BAD_REQUEST,
+                        "ErrorInvalidParameter",
+                        "startDateTime / endDateTime differ from the window this token was issued for",
+                    ));
+                }
+                Err(resp) => return Err(*resp),
+            }
+        }
+        Ok(())
+    };
+
+    let skip = odata::query_param(raw, "$skiptoken");
+    if skip.is_some() && odata::query_param(raw, "$deltatoken").is_some() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "ErrorInvalidParameter",
+            "a request carries $skiptoken or $deltatoken, not both",
+        );
+    }
+    let (round_id, round, position) = if let Some(skip) = skip {
+        let mut parts = skip.strip_prefix("r.").unwrap_or("").split('.');
+        let (Some(id), Some(pos), Some(tag), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return gone();
+        };
+        let (id, Ok(pos)) = (id.to_string(), pos.parse::<usize>()) else {
+            return gone();
+        };
+        // The tag binds the position to the round (`Round::page_tag`): an
+        // edited position would let a caller skip rows and still reach
+        // the delta link.
+        if tag != Round::page_tag(&id, pos) {
+            return gone();
+        }
+        let Some(round) = store.round(&id) else {
+            return gone();
+        };
+        if pos >= round.rows.len() {
+            return gone();
+        }
+        if let Err(resp) = check_scope(&round.target.scope) {
+            return resp;
+        }
+        (id, round, pos)
+    } else {
+        let base = match odata::query_param(raw, "$deltatoken") {
+            None => None,
+            Some(token) => {
+                let Some(snap) = token.strip_prefix("s.").and_then(|id| store.snapshot(id)) else {
+                    return gone();
+                };
+                if let Err(resp) = check_scope(&snap.scope) {
+                    return resp;
+                }
+                Some(snap)
+            }
+        };
+        let scope = match &base {
+            Some(b) => b.scope.clone(),
+            None => match view_bounds(raw) {
+                Ok((start, end)) => Scope {
+                    account_id: account_id.to_string(),
+                    calendar_id: calendar_id.clone(),
+                    start,
+                    end,
+                },
+                Err(resp) => return *resp,
+            },
+        };
+        let current: Vec<(String, Value)> =
+            match window_rows(&fixture, account_id, &calendar_id, scope.start, scope.end) {
+                Ok(rows) => rows.into_iter().map(|(_, id, v)| (id, v)).collect(),
+                Err(resp) => return *resp,
+            };
+        let target = std::sync::Arc::new(Snapshot::of(scope, &current));
+        let target_id = target.id();
+        let rows: Vec<Value> = match &base {
+            None => current.into_iter().map(|(_, v)| v).collect(),
+            Some(b) => {
+                let before: std::collections::HashMap<&str, &str> = b
+                    .rows
+                    .iter()
+                    .map(|(id, d)| (id.as_str(), d.as_str()))
+                    .collect();
+                let mut out: Vec<Value> = current
+                    .iter()
+                    .zip(&target.rows)
+                    .filter(|((id, _), (_, d))| before.get(id.as_str()) != Some(&d.as_str()))
+                    .map(|((_, v), _)| v.clone())
+                    .collect();
+                let now: std::collections::HashSet<&str> =
+                    target.rows.iter().map(|(id, _)| id.as_str()).collect();
+                let mut left: Vec<&str> = b
+                    .rows
+                    .iter()
+                    .map(|(id, _)| id.as_str())
+                    .filter(|id| !now.contains(id))
+                    .collect();
+                left.sort_unstable();
+                out.extend(left.into_iter().map(graph_event_tombstone));
+                out
+            }
+        };
+        let page_size = delta_page_size(&headers, raw);
+        let base_id = base.as_ref().map(|b| b.id());
+        let id = Round::id(base_id.as_deref(), &target_id, page_size);
+        let round = Round {
+            target,
+            target_id,
+            rows,
+            page_size,
+        };
+        match store.admit_round(&id, round) {
+            Ok(round) => (id, round, 0),
+            Err(_) => return too_large(),
         }
     };
-    let page: Vec<Value> = fixture
-        .events_for(account_id)
-        .filter(|e| e.calendar_id == calendar)
-        .skip(offset as usize)
-        .take(top as usize)
-        .map(|e| serialize_event(&fixture, e))
-        .collect();
-    let next_offset_val = (offset as usize) + page.len();
-    let has_more = fixture
-        .events_for(account_id)
-        .filter(|e| e.calendar_id == calendar)
-        .nth(next_offset_val)
-        .is_some();
 
+    let end = position
+        .saturating_add(round.page_size)
+        .min(round.rows.len());
+    let page: Vec<Value> = round.rows.get(position..end).unwrap_or_default().to_vec();
     let mut envelope = Map::new();
     envelope.insert("@odata.context".to_string(), Value::String(context));
     envelope.insert("value".to_string(), Value::Array(page));
-    if has_more {
-        let next_off = u32::try_from(next_offset_val).unwrap_or(u32::MAX);
+    if end < round.rows.len() {
+        let tag = Round::page_tag(&round_id, end);
         envelope.insert(
             "@odata.nextLink".to_string(),
-            Value::String(odata::build_next_link(
-                &host,
-                &path,
-                raw_query.as_deref(),
-                next_off,
+            Value::String(format!(
+                "http://{host}{path}?$skiptoken=r.{round_id}.{end}.{tag}"
             )),
         );
     } else {
+        // The delta link names the round's target, re-admitted first so
+        // the link is never handed out for a state already evicted.
+        let Ok(target_id) = store.publish(&round) else {
+            return too_large();
+        };
         envelope.insert(
             "@odata.deltaLink".to_string(),
-            Value::String(odata::build_delta_link(
-                &host,
-                &path,
-                raw_query.as_deref(),
-                fixture.state_for(account_id),
-            )),
+            Value::String(format!("http://{host}{path}?$deltatoken=s.{target_id}")),
         );
     }
     ok_json(Value::Object(envelope))
+}
+
+/// Percent-encode one URL path segment: everything but RFC 3986
+/// unreserved characters.
+fn encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The page size a delta round is built with: `Prefer:
+/// odata.maxpagesize=N` (what bifrost sends), else `$top`, else the
+/// default, clamped to the events maximum.
+fn delta_page_size(headers: &HeaderMap, raw: Option<&str>) -> usize {
+    let prefer = headers
+        .get_all("prefer")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .find_map(|p| {
+            p.trim()
+                .strip_prefix("odata.maxpagesize=")?
+                .trim()
+                .parse()
+                .ok()
+        });
+    let top = odata::query_param(raw, "$top").and_then(|t| t.parse().ok());
+    prefer
+        .or(top)
+        .unwrap_or(EVENTS_DEFAULT_TOP)
+        .clamp(1, EVENTS_MAX_TOP) as usize
+}
+
+/// 507: a delta round that can never fit the server's retained sync
+/// state (Graph's storage-quota status, which bifrost does not read as
+/// an invalid cursor and so does not loop on).
+fn too_large() -> Response {
+    error(
+        StatusCode::INSUFFICIENT_STORAGE,
+        "ErrorQuotaExceeded",
+        "the delta round is larger than this server retains",
+    )
 }
 
 /// What an event id addresses: a stored event, or a live occurrence of
@@ -1119,14 +1307,13 @@ fn check_graph_series(before: Option<&Event>, after: &Event) -> Result<(), Respo
             || b.start != after.start
             || b.time_zone != after.time_zone
             || b.is_all_day != after.is_all_day
+            || b.written_start != after.written_start
     });
+    // Judged at the clock the series is anchored to (a gap start's
+    // written clock), the one the expander generates from.
     if reshaped
         && let Some(rule) = after.recurrence_rule.as_deref()
-        && !crate::recurrence::rule_generates_start(
-            rule,
-            after.local(after.start),
-            after.is_all_day,
-        )
+        && !crate::recurrence::rule_generates_start(rule, after.anchor_civil(), after.is_all_day)
     {
         return Err(bad(
             "the series start is not an occurrence of its recurrence pattern",
@@ -1268,7 +1455,12 @@ async fn patch_event_impl(
             Err(resp) => return resp,
         };
         let mut clone = fix.events[idx].clone();
-        if let Err(resp) = apply_event_patch(&mut clone, &parsed) {
+        let calendar_zone = fix
+            .calendars
+            .iter()
+            .find(|c| c.id == clone.calendar_id && c.account_id == clone.account_id)
+            .and_then(|c| c.time_zone.clone());
+        if let Err(resp) = apply_event_patch(&mut clone, &parsed, calendar_zone) {
             return *resp;
         }
         if let Err(resp) = check_graph_series(Some(&fix.events[idx]), &clone) {
@@ -1392,7 +1584,7 @@ fn build_event_from_create(
     let start = parse_graph_datetime(obj.get("start"), "start").map_err(bad)?;
     let end = parse_graph_datetime(obj.get("end"), "end").map_err(bad)?;
     let recurrence_zone = graph_recurrence_zone(obj.get("recurrence")).map_err(bad)?;
-    let (start, end, time_zone) = resolve_graph_times(GraphTimeWrite {
+    let times = resolve_graph_times(GraphTimeWrite {
         start: Some(start),
         end: Some(end),
         recurrence_zone,
@@ -1401,9 +1593,13 @@ fn build_event_from_create(
         recurs: false,
     })
     .map_err(bad)?;
-    let (Some(start), Some(end)) = (start, end) else {
+    let (Some(start), Some(end)) = (times.start, times.end) else {
         return Err(bad("start / end missing".into()));
     };
+    if is_all_day && end <= start {
+        return Err(bad("an all-day end must fall after its start".into()));
+    }
+    let time_zone = times.zone;
     let body_text = obj
         .get("body")
         .and_then(|v| v.get("content"))
@@ -1443,16 +1639,24 @@ fn build_event_from_create(
         // place to author EXDATEs. The fixture's static authoring
         // shape keeps the field accessible if needed.
         recurrence_exdates: vec![],
-        // The written zone anchors the event (`Event::time_zone`).
-        // Graph carries no reminders / raw-ical; the static `[[event]]`
-        // shape stages those for the CalDAV / JMAP projections.
+        // The written zone anchors the event (`Event::time_zone`), and
+        // frames an all-day event's dates. Graph writes an end instant,
+        // never a duration.
         time_zone,
+        duration: None,
+        written_start: times.written,
         reminders: Vec::new(),
         raw_ical: None,
     })
 }
 
-fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response>> {
+/// `calendar_zone` is the event's calendar's `time_zone`, the frame of
+/// an all-day event that names none of its own.
+fn apply_event_patch(
+    event: &mut Event,
+    body: &Value,
+    calendar_zone: Option<String>,
+) -> Result<(), Box<Response>> {
     let obj = body.as_object().ok_or_else(|| {
         Box::new(error(
             StatusCode::BAD_REQUEST,
@@ -1469,9 +1673,18 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
     // flip back keeps the UTC-midnight values as instants.
     if let Some(v) = obj.get("isAllDay") {
         let all_day = v.as_bool().unwrap_or(false);
-        if all_day && !event.is_all_day {
-            (event.start, event.end) = event.all_day_labels();
-            event.time_zone = None;
+        if all_day != event.is_all_day {
+            if all_day {
+                // The labels are read in the timed event's zone, which
+                // then frames them.
+                (event.start, event.end) = event.all_day_labels();
+                event.time_zone = Some(event.time_zone.clone().unwrap_or_else(|| "UTC".into()));
+            } else {
+                // A flip back keeps the labels as UTC instants.
+                event.time_zone = None;
+            }
+            event.written_start = None;
+            event.duration = None;
         }
         event.is_all_day = all_day;
     }
@@ -1491,25 +1704,56 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
         .map_err(bad)?;
     let recurrence_zone = graph_recurrence_zone(obj.get("recurrence")).map_err(bad)?;
     if start.is_some() || end.is_some() || recurrence_zone.is_some() {
-        let (s, e, zone) = resolve_graph_times(GraphTimeWrite {
+        let start_given = start.is_some();
+        let times = resolve_graph_times(GraphTimeWrite {
             start,
             end,
             recurrence_zone,
             is_all_day: event.is_all_day,
-            prior_zone: Some(event.time_zone.clone()),
+            // An all-day event's untouched half sits in its EFFECTIVE
+            // frame: its own zone, else its calendar's, else UTC.
+            prior_zone: Some(if event.is_all_day {
+                Some(
+                    event
+                        .time_zone
+                        .clone()
+                        .or(calendar_zone)
+                        .unwrap_or_else(|| "UTC".into()),
+                )
+            } else {
+                event.time_zone.clone()
+            }),
             recurs,
         })
         .map_err(bad)?;
-        if let Some(s) = s {
-            event.start = s;
+        let zone_moved = times.zone != event.time_zone;
+        event.time_zone = times.zone;
+        if let Some(s) = times.start {
+            event.set_written_start(s, times.written);
+        } else if zone_moved {
+            event.written_start = None;
         }
-        if let Some(e) = e {
-            event.end = e;
+        // Graph writes ends as instants: one in the patch replaces a
+        // written duration, a start moved alone carries it along.
+        match times.end {
+            Some(e) => {
+                event.end = e;
+                event.duration = None;
+            }
+            None if start_given || zone_moved => {
+                event
+                    .recompute_end()
+                    .ok_or_else(|| bad("start (duration out of range)".into()))?;
+            }
+            None => {}
         }
-        event.time_zone = zone;
     }
     // An all-day event spans at least one day: a supplied start label on
-    // or past the kept end moves the end to the day after it.
+    // or past the KEPT end moves the end to the day after it; a supplied
+    // end on or before the start is refused, never rewritten.
+    if event.is_all_day && event.end <= event.start && obj.contains_key("end") {
+        return Err(bad("an all-day end must fall after its start".into()));
+    }
     if event.is_all_day && event.end <= event.start {
         event.end = event
             .start
@@ -1580,6 +1824,12 @@ struct GraphWhen {
     /// The zone `timeZone` names, as the event stores it (a Windows id
     /// mapped to its IANA zone; `None` for absent or UTC).
     zone: Option<String>,
+    /// The same zone as an all-day event frames its dates in: the IANA
+    /// name, `UTC` kept explicit (`Event::time_zone` on all-day).
+    frame: String,
+    /// The written digits when, read in the named zone, they fell in a
+    /// gap (no offset given).
+    written: Option<jiff::civil::DateTime>,
 }
 
 /// A create or patch's resolved times and the zone the event keeps.
@@ -1603,12 +1853,16 @@ struct GraphWhen {
 ///
 /// An end in another zone still resolves to its own instant; only the
 /// kept zone is single. All-day values become UTC-midnight date labels
-/// read from the written digits, and an all-day event keeps no zone.
-type ResolvedTimes = (
-    Option<jiff::Timestamp>,
-    Option<jiff::Timestamp>,
-    Option<String>,
-);
+/// read from the written digits; both must be midnight, in one zone,
+/// and an all-day event keeps that zone as the frame of its dates
+/// (`UTC` explicit), the zone Graph range reads place them in.
+struct ResolvedTimes {
+    start: Option<jiff::Timestamp>,
+    end: Option<jiff::Timestamp>,
+    zone: Option<String>,
+    /// The start's written clock when it fell in a gap of the kept zone.
+    written: Option<jiff::civil::DateTime>,
+}
 
 struct GraphTimeWrite {
     start: Option<GraphWhen>,
@@ -1630,6 +1884,41 @@ fn resolve_graph_times(w: GraphTimeWrite) -> Result<ResolvedTimes, String> {
         prior_zone,
         recurs,
     } = w;
+    if is_all_day {
+        // Graph requires an all-day start and end at midnight in one
+        // zone; that zone frames the dates (`Event::time_zone`).
+        let frames: Vec<&String> = start.iter().chain(end.iter()).map(|w| &w.frame).collect();
+        if start
+            .iter()
+            .chain(end.iter())
+            .any(|w| w.civil.time() != jiff::civil::Time::midnight())
+        {
+            return Err("an all-day start and end must be midnight".into());
+        }
+        // A patch naming one half is judged with the half it keeps: that
+        // half's frame is the event's.
+        let kept = match (frames.len(), &prior_zone) {
+            (1, Some(Some(prior))) => Some(canonical_frame(prior)),
+            _ => None,
+        };
+        if frames.windows(2).any(|p| p[0] != p[1]) || kept.is_some_and(|k| k != *frames[0]) {
+            return Err("an all-day start and end must name the same time zone".into());
+        }
+        let zone = match frames.first() {
+            Some(f) => Some((*f).clone()),
+            None => prior_zone.flatten(),
+        };
+        let label = |w: &GraphWhen| {
+            crate::timeutil::utc_midnight(w.civil.date())
+                .ok_or_else(|| "all-day date out of range".to_string())
+        };
+        return Ok(ResolvedTimes {
+            start: start.as_ref().map(label).transpose()?,
+            end: end.as_ref().map(label).transpose()?,
+            zone,
+            written: None,
+        });
+    }
     let zone = match (recurrence_zone, prior_zone, &start) {
         (Some(rz), _, _) => rz,
         (None, None, Some(s)) => s.zone.clone(),
@@ -1637,17 +1926,17 @@ fn resolve_graph_times(w: GraphTimeWrite) -> Result<ResolvedTimes, String> {
         (None, Some(prior), _) => prior,
         (None, None, None) => None,
     };
-    let place = |w: GraphWhen| -> Result<jiff::Timestamp, String> {
-        if is_all_day {
-            crate::timeutil::utc_midnight(w.civil.date())
-                .ok_or_else(|| "all-day date out of range".to_string())
-        } else {
-            Ok(w.at)
-        }
-    };
-    let start = start.map(place).transpose()?;
-    let end = end.map(place).transpose()?;
-    Ok((start, end, zone.filter(|_| !is_all_day)))
+    // The written clock is the anchor only in the zone the event keeps.
+    let written = start
+        .as_ref()
+        .filter(|s| s.zone == zone)
+        .and_then(|s| s.written);
+    Ok(ResolvedTimes {
+        start: start.map(|w| w.at),
+        end: end.map(|w| w.at),
+        zone,
+        written,
+    })
 }
 
 /// `recurrence.range.recurrenceTimeZone` as the event would store it:
@@ -1686,16 +1975,32 @@ fn parse_graph_datetime(v: Option<&Value>, field: &str) -> Result<GraphWhen, Str
     };
     let tz = crate::timeutil::resolve_zone(zone, crate::timeutil::ZoneIds::IanaAndWindows)
         .ok_or_else(|| format!("unknown {field}.timeZone '{zone}'"))?;
-    let at = match parts.instant() {
-        Some(ts) => ts,
-        None => crate::timeutil::local_to_instant(parts.civil, &tz)
+    let (at, written) = match parts.instant() {
+        Some(ts) => (ts, None),
+        None => crate::timeutil::written_instant(parts.civil, Some(&tz))
             .ok_or_else(|| format!("{field}.dateTime out of range"))?,
     };
     Ok(GraphWhen {
         at,
         civil: parts.civil,
         zone: crate::timeutil::stored_zone_name(&tz),
+        frame: frame_name(&tz),
+        written,
     })
+}
+
+/// The name an all-day frame is stored and compared under: the zone's
+/// IANA name, every UTC spelling (`UTC`, `Etc/UTC`, a Windows UTC id)
+/// as `UTC`.
+fn frame_name(tz: &jiff::tz::TimeZone) -> String {
+    crate::timeutil::stored_zone_name(tz).unwrap_or_else(|| "UTC".into())
+}
+
+/// [`frame_name`] of a stored zone name; the name itself when it no
+/// longer resolves.
+fn canonical_frame(name: &str) -> String {
+    crate::timeutil::resolve_zone(name, crate::timeutil::ZoneIds::IanaAndWindows)
+        .map_or_else(|| name.to_string(), |tz| frame_name(&tz))
 }
 
 fn parse_graph_attendee(v: &Value) -> Option<EventAttendee> {
@@ -1870,7 +2175,7 @@ fn serialize_event(_fixture: &Fixture, e: &Event) -> Value {
     if let Some(rrule) = &e.recurrence_rule {
         let parsed = crate::recurrence::ParsedRule::parse(rrule);
         if let Some(recurrence) =
-            graph_recurrence(&parsed, e.local(e.start), zone, e.zone().as_ref())
+            graph_recurrence(&parsed, e.anchor_civil(), zone, e.zone().as_ref())
         {
             out.insert("recurrence".to_string(), recurrence);
         }

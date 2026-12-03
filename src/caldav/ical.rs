@@ -57,7 +57,14 @@ pub(crate) fn event_to_ical(event: &Event) -> String {
     }
     let zone = event.zone();
     write_datetime(&mut out, "DTSTART", event, event.start);
-    write_datetime(&mut out, "DTEND", event, event.end);
+    // The end as it was written: a DURATION stays one (its days are
+    // nominal, so a recurring series ends each occurrence by it), an
+    // instant a DTEND. RFC 5545 durations have no fraction, so a JMAP
+    // duration with one is served as the DTEND it reaches.
+    match event.duration {
+        Some(d) if d.exact.subsec_nanos() == 0 => write_line(&mut out, "DURATION", &d.to_string()),
+        _ => write_datetime(&mut out, "DTEND", event, event.end),
+    }
     if let Some(rrule) = &event.recurrence_rule {
         // RRULE values are emitted unescaped: RFC 5545 §3.3.10 says
         // the value is a structured RECUR (semicolon-separated
@@ -121,7 +128,14 @@ fn write_datetime(out: &mut String, name: &str, event: &Event, dt: Timestamp) {
         out.push_str(";TZID=");
         out.push_str(&tzid_param(tz));
         out.push(':');
-        out.push_str(&event.local(dt).strftime("%Y%m%dT%H%M%S").to_string());
+        // DTSTART is the clock as written (a gap start keeps its written
+        // clock, which the reader resolves to the same instant).
+        let civil = if dt == event.start {
+            event.anchor_civil()
+        } else {
+            event.local(dt)
+        };
+        out.push_str(&civil.strftime("%Y%m%dT%H%M%S").to_string());
         out.push_str("\r\n");
     } else {
         write_line(out, name, &format_dt(dt));
@@ -478,6 +492,10 @@ pub(crate) struct ParsedEvent {
     /// The DTSTART `TZID`'s stored IANA name (`None`: UTC, floating or
     /// all-day).
     pub time_zone: Option<String>,
+    /// The `DURATION` as written; `None` for a `DTEND` (or no end).
+    pub duration: Option<crate::recurrence::Nominal>,
+    /// The DTSTART wall clock when it resolved elsewhere (a gap).
+    pub written_start: Option<jiff::civil::DateTime>,
     pub organizer: Option<Address>,
     pub attendees: Vec<EventAttendee>,
     pub recurrence_rule: Option<String>,
@@ -491,6 +509,18 @@ struct DateTimeValue {
     kind: crate::recurrence::StartKind,
     /// The resolved `TZID` zone, if any.
     zone: Option<jiff::tz::TimeZone>,
+    /// The written `TZID` wall clock when it resolved elsewhere (a gap).
+    written: Option<jiff::civil::DateTime>,
+}
+
+impl DateTimeValue {
+    /// The value's wall clock in its own zone, as written.
+    fn civil(&self) -> jiff::civil::DateTime {
+        self.written.unwrap_or_else(|| match &self.zone {
+            Some(tz) => crate::timeutil::instant_to_local(self.at, tz),
+            None => crate::timeutil::civil_utc(self.at),
+        })
+    }
 }
 
 /// Read a DTSTART / DTEND / RECURRENCE-ID style value: `VALUE=DATE` (or
@@ -508,46 +538,47 @@ fn parse_date_time(name: &str, cl: &ContentLine<'_>) -> Result<DateTimeValue, St
         .params
         .iter()
         .any(|(p, v)| p == "VALUE" && v.eq_ignore_ascii_case("DATE"));
+    let plain = |at: Timestamp, kind: StartKind| DateTimeValue {
+        at,
+        kind,
+        zone: None,
+        written: None,
+    };
     if date_valued || value.len() == 8 {
         let d = jiff::civil::Date::strptime("%Y%m%d", value).map_err(|_| bad())?;
-        return Ok(DateTimeValue {
-            at: crate::timeutil::utc_midnight(d).ok_or_else(bad)?,
-            kind: StartKind::Date,
-            zone: None,
-        });
+        return Ok(plain(
+            crate::timeutil::utc_midnight(d).ok_or_else(bad)?,
+            StartKind::Date,
+        ));
     }
     if let Some((_, z)) = cl.params.iter().find(|(p, _)| p == "TZID") {
         let tz = crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::IanaAndWindows)
             .ok_or_else(|| format!("{name} TZID {z:?} is not a known time zone"))?;
         let dt = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", value).map_err(|_| bad())?;
+        let (at, written) = crate::timeutil::written_instant(dt, Some(&tz)).ok_or_else(bad)?;
         return Ok(DateTimeValue {
-            at: crate::timeutil::local_to_instant(dt, &tz).ok_or_else(bad)?,
+            at,
             kind: StartKind::Utc,
             zone: Some(tz),
+            written,
         });
     }
     if let Some(digits) = value.strip_suffix('Z')
         && let Ok(dt) = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", digits)
     {
-        return Ok(DateTimeValue {
-            at: crate::timeutil::utc(dt).ok_or_else(bad)?,
-            kind: StartKind::Utc,
-            zone: None,
-        });
+        return Ok(plain(
+            crate::timeutil::utc(dt).ok_or_else(bad)?,
+            StartKind::Utc,
+        ));
     }
     if let Ok(dt) = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", value) {
-        return Ok(DateTimeValue {
-            at: crate::timeutil::utc(dt).ok_or_else(bad)?,
-            kind: StartKind::Floating,
-            zone: None,
-        });
+        return Ok(plain(
+            crate::timeutil::utc(dt).ok_or_else(bad)?,
+            StartKind::Floating,
+        ));
     }
     let at = crate::timeutil::parse_wire_instant(value).map_err(|_| bad())?;
-    Ok(DateTimeValue {
-        at,
-        kind: StartKind::Utc,
-        zone: None,
-    })
+    Ok(plain(at, StartKind::Utc))
 }
 
 /// An RFC 5545 DURATION (`[+]P[nW][nD][T[nH][nM][nS]]`) as its nominal
@@ -594,6 +625,15 @@ fn parse_ical_duration(s: &str) -> Option<(i64, i64)> {
         return None;
     }
     Some((days, secs))
+}
+
+/// A `DURATION` property value as the event stores it.
+fn ical_nominal(s: &str) -> Option<crate::recurrence::Nominal> {
+    let (days, secs) = parse_ical_duration(s)?;
+    Some(crate::recurrence::Nominal {
+        days,
+        exact: jiff::SignedDuration::from_secs(secs),
+    })
 }
 
 /// One content line kept past its source line: name, parameters, value.
@@ -822,7 +862,7 @@ pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
             "DTEND" => end = Some(parse_date_time("DTEND", &cl)?),
             "DURATION" => {
                 duration = Some(
-                    parse_ical_duration(&value)
+                    ical_nominal(&value)
                         .ok_or_else(|| format!("DURATION {value:?} does not parse"))?,
                 );
             }
@@ -852,40 +892,33 @@ pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
     let start = start.ok_or("VEVENT missing DTSTART")?;
     let is_all_day = start.kind == crate::recurrence::StartKind::Date || all_day_hint;
     let date_start = start.kind == crate::recurrence::StartKind::Date;
-    let end_at = match (end, duration) {
+    // A DURATION is stored as written (`Event::duration`): its days are
+    // nominal, counted from the WRITTEN start clock in its zone.
+    let (end_at, duration) = match (end, duration) {
         (Some(_), Some(_)) => return Err("VEVENT carries both DTEND and DURATION".into()),
         // RFC 5545 3.8.2.2: DTEND has DTSTART's value type.
         (Some(e), None) if (e.kind == crate::recurrence::StartKind::Date) != date_start => {
             return Err("DTEND is not the value type of DTSTART".into());
         }
-        (None, Some((_, secs))) if date_start && secs != 0 => {
-            return Err("a DATE event's DURATION must be whole days".into());
+        (Some(e), None) => (e.at, None),
+        (None, Some(d)) => {
+            if date_start && !d.is_whole_days() {
+                return Err("a DATE event's DURATION must be whole days".into());
+            }
+            let zone = start.zone.as_ref().filter(|_| !date_start);
+            let end = d
+                .end_from(start.at, start.civil(), zone)
+                .ok_or("DURATION reaches out of range")?;
+            (end, Some(d))
         }
-        (Some(e), None) => e.at,
-        (None, Some((days, secs))) => {
-            let after_days = if days == 0 {
-                start.at
-            } else {
-                let zone = start.zone.clone().unwrap_or(jiff::tz::TimeZone::UTC);
-                let span = jiff::Span::new()
-                    .try_days(days)
-                    .map_err(|e| e.to_string())?;
-                start
-                    .at
-                    .to_zoned_datetime(zone)
-                    .checked_add(span)
-                    .map_err(|e| e.to_string())?
-                    .timestamp()
-            };
-            after_days
-                .checked_add(jiff::SignedDuration::from_secs(secs))
-                .map_err(|e| e.to_string())?
-        }
-        (None, None) if is_all_day => start
-            .at
-            .checked_add(jiff::SignedDuration::from_hours(24))
-            .map_err(|e| e.to_string())?,
-        (None, None) => start.at,
+        (None, None) if is_all_day => (
+            start
+                .at
+                .checked_add(jiff::SignedDuration::from_hours(24))
+                .map_err(|e| e.to_string())?,
+            None,
+        ),
+        (None, None) => (start.at, None),
     };
     if end_at < start.at {
         return Err("VEVENT ends before it starts".into());
@@ -914,7 +947,9 @@ pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
         start: start.at,
         end: end_at,
         is_all_day,
+        written_start: start.written.filter(|_| !is_all_day && time_zone.is_some()),
         time_zone,
+        duration,
         organizer,
         attendees,
         recurrence_rule: rrule,
@@ -935,6 +970,10 @@ pub(crate) struct VeventTiming {
     pub exdates: Vec<Timestamp>,
     /// `Some` on an override: which occurrence of the master it replaces.
     pub recurrence_id: Option<RecurrenceId>,
+    /// A written `DURATION` (see `Event::duration`).
+    pub duration: Option<crate::recurrence::Nominal>,
+    /// The DTSTART wall clock when it resolved elsewhere (a gap).
+    pub written: Option<jiff::civil::DateTime>,
 }
 
 /// A `RECURRENCE-ID` value: a TZID or floating reading claims the
@@ -956,6 +995,8 @@ impl VeventTiming {
             zone: self.zone.clone(),
             rule: self.rrule.as_deref(),
             exdates: &self.exdates,
+            duration: self.duration,
+            written: self.written,
         }
     }
 }
@@ -1056,7 +1097,7 @@ pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingErro
                 "DTEND" => end = Some(parse_date_time("DTEND", &cl).map_err(Malformed)?),
                 "DURATION" => {
                     duration = Some(
-                        parse_ical_duration(&p.2)
+                        ical_nominal(&p.2)
                             .ok_or_else(|| Malformed(format!("DURATION {:?}", p.2)))?,
                     );
                 }
@@ -1093,31 +1134,40 @@ pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingErro
         }
         let start = start.ok_or_else(|| Malformed("VEVENT missing DTSTART".into()))?;
         let all_day = start.kind == crate::recurrence::StartKind::Date;
-        let end_at = match (end, duration) {
-            (Some(e), None) => e.at,
-            (None, Some((days, secs))) => {
-                let zone = start.zone.clone().unwrap_or(jiff::tz::TimeZone::UTC);
-                let after = start
-                    .at
-                    .to_zoned_datetime(zone)
-                    .checked_add(
-                        jiff::Span::new()
-                            .try_days(days)
-                            .map_err(|e| Malformed(e.to_string()))?,
-                    )
-                    .map_err(|e| Malformed(e.to_string()))?
-                    .timestamp();
-                after
-                    .checked_add(jiff::SignedDuration::from_secs(secs))
-                    .map_err(|e| Malformed(e.to_string()))?
+        // The same end rule `parse_vevent` stores: a DURATION ends every
+        // occurrence by itself, counted from the written start clock.
+        let zone = start.zone.clone().filter(|_| !all_day);
+        // The shapes `parse_vevent` refuses are malformed here too, so the
+        // REPORT falls back to the structured fields rather than reading
+        // a half-day DATE span as a zero-length one.
+        let (end_at, duration) = match (end, duration) {
+            (Some(e), None) if (e.kind == crate::recurrence::StartKind::Date) != all_day => {
+                return Err(Malformed("DTEND is not the value type of DTSTART".into()));
             }
-            (None, None) if all_day => start
-                .at
-                .checked_add(jiff::SignedDuration::from_hours(24))
-                .map_err(|e| Malformed(e.to_string()))?,
-            (None, None) => start.at,
+            (None, Some(d)) if all_day && !d.is_whole_days() => {
+                return Err(Malformed(
+                    "a DATE event's DURATION must be whole days".into(),
+                ));
+            }
+            (Some(e), None) => (e.at, None),
+            (None, Some(d)) => (
+                d.end_from(start.at, start.civil(), zone.as_ref())
+                    .ok_or_else(|| Malformed("DURATION out of range".into()))?,
+                Some(d),
+            ),
+            (None, None) if all_day => (
+                start
+                    .at
+                    .checked_add(jiff::SignedDuration::from_hours(24))
+                    .map_err(|e| Malformed(e.to_string()))?,
+                None,
+            ),
+            (None, None) => (start.at, None),
             (Some(_), Some(_)) => return Err(Malformed("DTEND and DURATION".into())),
         };
+        if end_at < start.at {
+            return Err(Malformed("VEVENT ends before it starts".into()));
+        }
         if let Some(r) = &rrule {
             let parsed = crate::recurrence::ParsedRule::parse(r);
             if parsed.freq.is_none() || !parsed.unmodelled.is_empty() {
@@ -1134,10 +1184,12 @@ pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingErro
             start: start.at,
             end: end_at.max(start.at),
             all_day,
-            zone: start.zone.filter(|_| !all_day),
+            written: start.written.filter(|_| zone.is_some()),
+            zone,
             rrule,
             exdates: ex,
             recurrence_id,
+            duration,
         })
     }
 }
@@ -1234,6 +1286,8 @@ mod tests {
             time_zone: None,
             reminders: vec![],
             raw_ical: None,
+            duration: None,
+            written_start: None,
         }
     }
 
@@ -1446,6 +1500,8 @@ mod tests {
             time_zone: None,
             reminders: vec![],
             raw_ical: None,
+            duration: None,
+            written_start: None,
         };
         let ical = event_to_ical(&event);
         let parsed = parse_vevent(&ical).expect("parse");
@@ -1514,6 +1570,8 @@ mod tests {
             time_zone: None,
             reminders: vec![],
             raw_ical: None,
+            duration: None,
+            written_start: None,
         };
         let ical = event_to_ical(&event);
         assert!(ical.contains("Q1\\; budget review"));
@@ -1586,6 +1644,8 @@ mod tests {
             time_zone: None,
             reminders: vec![],
             raw_ical: None,
+            duration: None,
+            written_start: None,
         };
         let ical = event_to_ical(&event);
         // The injected payload is concatenated into the ORGANIZER

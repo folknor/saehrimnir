@@ -9,6 +9,9 @@ use serde_json::{Map, Value, json};
 
 use crate::fixture::{Address, Event, EventAttendee, ParticipationStatus};
 use crate::jmap::{invalid_property, set_error_with_properties};
+pub(super) use crate::recurrence::Nominal;
+#[cfg(test)]
+use crate::recurrence::parse_iso8601_duration;
 
 /// Project a fixture `Event` to a JSCalendar object.
 ///
@@ -39,10 +42,12 @@ pub(super) fn serialize_event(e: &Event) -> Value {
     // `start` above is the LocalDateTime the event's zone shows at its
     // stored instant, and `timeZone` names that zone, so a client reads
     // the right instant and expands any recurrence in the written zone.
-    // UTC when the event has none.
+    // UTC when the event has none. An all-day event's stored zone is
+    // only the frame Graph placed its dates in, not a JSCalendar zone.
+    let zone = e.time_zone.clone().filter(|_| !e.is_all_day);
     out.insert(
         "timeZone".into(),
-        Value::String(e.time_zone.clone().unwrap_or_else(|| "UTC".into())),
+        Value::String(zone.unwrap_or_else(|| "UTC".into())),
     );
     if e.is_all_day {
         out.insert("showWithoutTime".into(), Value::Bool(true));
@@ -756,178 +761,56 @@ pub(super) fn attendee_ids(attendees: &[EventAttendee]) -> Vec<String> {
         .collect()
 }
 
-/// JSCalendar `start` (the LocalDateTime the event's zone shows at its
-/// stored instant; a date for all-day) and `duration` (nominal days plus
-/// exact time, [`Nominal`]).
+/// JSCalendar `start` (the LocalDateTime the event was written at: the
+/// zone's reading of the stored instant, or the written wall clock when
+/// that fell in a gap; a date for all-day) and `duration`. The duration
+/// is the one the event stores when it was written as one; an end
+/// written as an instant reads back as that exact span (`PT26H` across a
+/// day, never a nominal `P1D` the stored occurrences do not follow), and
+/// an all-day one as its day count.
 pub(super) fn format_jscalendar_times(e: &Event) -> (String, String) {
-    format_times(e.start, e.end, e.is_all_day, e.zone().as_ref())
+    if e.is_all_day {
+        let days = (e.end.duration_since(e.start).as_secs() / 86400).max(1);
+        let duration = e.duration.unwrap_or(Nominal {
+            days,
+            exact: jiff::SignedDuration::ZERO,
+        });
+        return (
+            e.start.strftime("%Y-%m-%d").to_string(),
+            duration.to_string(),
+        );
+    }
+    let duration = e
+        .duration
+        .unwrap_or_else(|| Nominal::exact(e.end.duration_since(e.start)));
+    (e.anchor_civil().to_string(), duration.to_string())
 }
 
-/// [`format_jscalendar_times`] over the parts; the inverse of
-/// [`parse_jscalendar_times`].
-pub(super) fn format_times(
-    start: Timestamp,
-    end: Timestamp,
-    is_all_day: bool,
-    tz: Option<&jiff::tz::TimeZone>,
-) -> (String, String) {
-    if is_all_day {
-        let span = end.duration_since(start);
-        let start_str = start.strftime("%Y-%m-%d").to_string();
-        let days = (span.as_secs() / 86400).max(1);
-        (start_str, format!("P{days}D"))
-    } else {
-        let local = match tz {
-            Some(tz) => crate::timeutil::instant_to_local(start, tz),
-            None => crate::timeutil::civil_utc(start),
-        };
-        (
-            local.to_string(),
-            Nominal::between(start, end, tz).to_string(),
-        )
-    }
-}
-
-/// An RFC 8984 duration as JSCalendar applies it (1.4.6): whole days are
-/// NOMINAL - added to the start's wall clock in its zone, the target
-/// resolved with the earlier offset of a fold and past a gap - and the
-/// rest is exact time added afterwards. So `P1D` from 12:00 the day
-/// before a spring-forward ends at 12:00, where `PT24H` ends at 13:00.
-///
-/// The fixture stores an event as its two instants, not as the duration
-/// a client wrote, so a written `PT24H` reads back as `P1D` when the two
-/// span the same instants (and a CalDAV `DURATION` as the end it
-/// reached); the nominal-vs-exact choice is not kept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Nominal {
-    pub(super) days: i64,
-    pub(super) exact: jiff::SignedDuration,
-}
-
-impl Nominal {
-    pub(super) fn parse(s: &str) -> Option<Self> {
-        parse_iso8601_duration(s)?;
-        let body = s.strip_prefix('P')?;
-        let (date, time) = body.split_once('T').unwrap_or((body, ""));
-        let days = if date.is_empty() {
-            0
-        } else {
-            parse_iso8601_duration(&format!("P{date}"))?.as_secs() / 86400
-        };
-        let exact = if time.is_empty() {
-            jiff::SignedDuration::ZERO
-        } else {
-            parse_iso8601_duration(&format!("PT{time}"))?
-        };
-        Some(Self { days, exact })
-    }
-
-    /// `start` plus this duration, the days added in `tz` (`None`: UTC).
-    /// With no days the stored instant is added to directly, so a start
-    /// on a fold's second side keeps that side.
-    pub(super) fn add_to(
-        self,
-        start: Timestamp,
-        tz: Option<&jiff::tz::TimeZone>,
-    ) -> Option<Timestamp> {
-        let base = if self.days == 0 {
-            start
-        } else {
-            start
-                .to_zoned_datetime(tz.cloned().unwrap_or(jiff::tz::TimeZone::UTC))
-                .checked_add(jiff::Span::new().try_days(self.days).ok()?)
-                .ok()?
-                .timestamp()
-        };
-        base.checked_add(self.exact).ok()
-    }
-
-    /// The duration from `start` to `end` in `tz`: the most whole days
-    /// whose resolved day anchor does not pass `end`, then the exact
-    /// remainder from that anchor (so an Oslo 02:30 to 03:30 the next
-    /// day across spring-forward is `P1D`, the day anchor resolving past
-    /// the gap, not `P1DT1H`). [`Self::add_to`] gives `end` back.
-    pub(super) fn between(
-        start: Timestamp,
-        end: Timestamp,
-        tz: Option<&jiff::tz::TimeZone>,
-    ) -> Self {
-        let zone = tz.cloned().unwrap_or(jiff::tz::TimeZone::UTC);
-        let mut days = start
-            .to_zoned_datetime(zone.clone())
-            .date()
-            .until(end.to_zoned_datetime(zone).date())
-            .map_or(0, |s| i64::from(s.get_days()))
-            .max(0);
-        while days > 0 {
-            let candidate = Self {
-                days,
-                exact: jiff::SignedDuration::ZERO,
-            };
-            if let Some(anchor) = candidate.add_to(start, tz)
-                && anchor <= end
-            {
-                return Self {
-                    days,
-                    exact: end.duration_since(anchor),
-                };
-            }
-            days -= 1;
-        }
-        Self {
-            days: 0,
-            exact: end.duration_since(start).max(jiff::SignedDuration::ZERO),
-        }
-    }
-}
-
-impl std::fmt::Display for Nominal {
-    /// `P{d}D` and / or `T{h}H{m}M{s}S` (exact hours may pass 24 across a
-    /// fall-back day and are never folded into days); `PT0S` when empty.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.days <= 0 && self.exact <= jiff::SignedDuration::ZERO {
-            return f.write_str("PT0S");
-        }
-        f.write_str("P")?;
-        if self.days > 0 {
-            write!(f, "{}D", self.days)?;
-        }
-        if self.exact > jiff::SignedDuration::ZERO {
-            let mut secs = self.exact.as_secs();
-            let nanos = self.exact.subsec_nanos();
-            f.write_str("T")?;
-            let hours = secs / 3600;
-            if hours > 0 {
-                write!(f, "{hours}H")?;
-                secs %= 3600;
-            }
-            let minutes = secs / 60;
-            if minutes > 0 || (hours > 0 && (secs % 60 > 0 || nanos > 0)) {
-                write!(f, "{minutes}M")?;
-                secs %= 60;
-            }
-            if nanos > 0 {
-                let fraction = format!("{nanos:09}");
-                write!(f, "{secs}.{}S", fraction.trim_end_matches('0'))?;
-            } else if secs > 0 {
-                write!(f, "{secs}S")?;
-            }
-        }
-        Ok(())
-    }
+/// What a JSCalendar `start` + `duration` write names.
+pub(super) struct WrittenTimes {
+    pub(super) start: Timestamp,
+    pub(super) end: Timestamp,
+    /// The written wall clock when it resolved elsewhere (a gap); see
+    /// `Event::written_start`.
+    pub(super) written: Option<civil::DateTime>,
+    pub(super) duration: Nominal,
 }
 
 /// The instants a JSCalendar `start` + `duration` name. A timed `start`
 /// is a LocalDateTime read in the event's `timeZone` (`None` = UTC); a
-/// gap reading resolves to the later side and a fold reading to the
-/// earlier occurrence, as on every other wire write.
+/// gap reading resolves to the later side (the written clock kept) and a
+/// fold reading to the earlier occurrence, as on every other wire write.
+/// Nominal days are added to the WRITTEN clock (RFC 8984 1.4.6), so an
+/// Oslo 02:30 on the spring-forward day plus `P1D` ends at 02:30 the next
+/// day, not 03:30.
 pub(super) fn parse_jscalendar_times(
     start: &str,
     duration: &str,
     is_all_day: bool,
     tz: Option<&jiff::tz::TimeZone>,
-) -> Option<(Timestamp, Timestamp)> {
-    let start_dt = if is_all_day {
+) -> Option<WrittenTimes> {
+    let duration = Nominal::parse(duration)?;
+    if is_all_day {
         // RFC 8984 `start` is a LocalDateTime even under
         // `showWithoutTime` (bifrost sends midnight that way); the bare
         // date the read projection emits is accepted too. A time other
@@ -939,36 +822,32 @@ pub(super) fn parse_jscalendar_times(
                 (dt.time() == civil::Time::midnight()).then_some(dt.date())?
             }
         };
-        crate::timeutil::utc_midnight(date)?
-    } else {
-        // RFC 8984 `start` is a LocalDateTime only; the RFC 3339
-        // fallback the mock used to take is refused, as a real server
-        // refuses it. The fraction is kept.
-        let local = crate::timeutil::parse_local_date_time(start).ok()?;
-        match tz {
-            Some(tz) => crate::timeutil::local_to_instant(local, tz)?,
-            None => crate::timeutil::utc(local)?,
+        // An all-day end is an exclusive date label like its start; a
+        // part-day duration would store an instant every other projection
+        // reads as a date.
+        if !duration.is_whole_days() {
+            return None;
         }
-    };
-    let duration = Nominal::parse(duration)?;
-    // An all-day end is an exclusive date label like its start; a
-    // part-day duration would store an instant every other projection
-    // reads as a date.
-    if is_all_day && !is_whole_days(duration) {
-        return None;
+        let at = crate::timeutil::utc_midnight(date)?;
+        let civil = date.to_datetime(civil::Time::midnight());
+        return Some(WrittenTimes {
+            start: at,
+            end: duration.end_from(at, civil, None)?,
+            written: None,
+            duration,
+        });
     }
-    let tz = if is_all_day { None } else { tz };
-    Some((start_dt, duration.add_to(start_dt, tz)?))
-}
-
-/// Whether `d` is a positive whole number of days (an all-day event's
-/// span; written `PT24H` multiples count, all-day labels being UTC).
-pub(super) fn is_whole_days(d: Nominal) -> bool {
-    let e = d.exact;
-    d.days >= 0
-        && e.subsec_nanos() == 0
-        && e.as_secs() % 86400 == 0
-        && (d.days > 0 || e.is_positive())
+    // RFC 8984 `start` is a LocalDateTime only; the RFC 3339 fallback the
+    // mock used to take is refused, as a real server refuses it. The
+    // fraction is kept.
+    let local = crate::timeutil::parse_local_date_time(start).ok()?;
+    let (at, written) = crate::timeutil::written_instant(local, tz)?;
+    Some(WrittenTimes {
+        start: at,
+        end: duration.end_from(at, local, tz)?,
+        written,
+        duration,
+    })
 }
 
 /// A `CalendarEvent/set` `timeZone` value: the stored zone name (`None`
@@ -997,61 +876,6 @@ pub(super) fn parse_written_zone(v: &Value) -> Result<WrittenZone, Value> {
     }
 }
 
-pub(super) fn parse_iso8601_duration(s: &str) -> Option<jiff::SignedDuration> {
-    let components = s.strip_prefix('P')?;
-    let (date, time) = match components.split_once('T') {
-        Some((date, time)) if !time.is_empty() => (date, time),
-        Some(_) => return None,
-        None if !components.is_empty() => (components, ""),
-        None => return None,
-    };
-    // JSCalendar has weeks and days, but no years or calendar months.
-    let (weeks, date) = duration_component(date, 'W')?;
-    let (days, date) = duration_component(date, 'D')?;
-    if !date.is_empty() {
-        return None;
-    }
-    let (hours, time) = duration_component(time, 'H')?;
-    let (minutes, time) = duration_component(time, 'M')?;
-    let (seconds, nanos) = if time.is_empty() {
-        (0, 0)
-    } else {
-        let seconds = time.strip_suffix('S')?;
-        if let Some((whole, fraction)) = seconds.split_once('.') {
-            if fraction.len() > 9 || fraction.ends_with('0') {
-                return None;
-            }
-            let nanos = i32::try_from(duration_digits(fraction)?).ok()?
-                * 10_i32.pow(9 - u32::try_from(fraction.len()).ok()?);
-            (duration_digits(whole)?, nanos)
-        } else {
-            (duration_digits(seconds)?, 0)
-        }
-    };
-    let total = weeks
-        .checked_mul(604800)?
-        .checked_add(days.checked_mul(86400)?)?
-        .checked_add(hours.checked_mul(3600)?)?
-        .checked_add(minutes.checked_mul(60)?)?
-        .checked_add(seconds)?;
-    Some(jiff::SignedDuration::new(total, nanos))
-}
-
-pub(super) fn duration_component(s: &str, suffix: char) -> Option<(i64, &str)> {
-    match s.split_once(suffix) {
-        Some((digits, rest)) => Some((duration_digits(digits)?, rest)),
-        None => Some((0, s)),
-    }
-}
-
-pub(super) fn duration_digits(s: &str) -> Option<i64> {
-    if s.bytes().all(|byte| byte.is_ascii_digit()) {
-        s.parse().ok()
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1059,6 +883,58 @@ mod tests {
     /// Test-local stand-in for the old `Utc.with_ymd_and_hms`.
     fn utc_ymd_hms(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> Option<Timestamp> {
         crate::timeutil::ymd_hms(y, mo, d, h, mi, s)
+    }
+
+    /// A bare event holding these times (and a written duration, if any).
+    fn timed(
+        start: Timestamp,
+        end: Timestamp,
+        is_all_day: bool,
+        tz: Option<&jiff::tz::TimeZone>,
+        duration: Option<Nominal>,
+    ) -> Event {
+        Event {
+            id: "e".into(),
+            account_id: "a".into(),
+            calendar_id: "c".into(),
+            subject: String::new(),
+            body_preview: None,
+            body_text: None,
+            start,
+            end,
+            location: None,
+            organizer: None,
+            attendees: vec![],
+            is_all_day,
+            recurrence_rule: None,
+            recurrence_exdates: vec![],
+            time_zone: tz.and_then(|t| t.iana_name()).map(str::to_string),
+            duration,
+            written_start: None,
+            reminders: vec![],
+            raw_ical: None,
+        }
+    }
+
+    /// The read projection of an event whose end was written as an
+    /// instant.
+    fn format_times(
+        start: Timestamp,
+        end: Timestamp,
+        is_all_day: bool,
+        tz: Option<&jiff::tz::TimeZone>,
+    ) -> (String, String) {
+        format_jscalendar_times(&timed(start, end, is_all_day, tz, None))
+    }
+
+    /// The two instants a write names.
+    fn times(
+        start: &str,
+        duration: &str,
+        is_all_day: bool,
+        tz: Option<&jiff::tz::TimeZone>,
+    ) -> Option<(Timestamp, Timestamp)> {
+        parse_jscalendar_times(start, duration, is_all_day, tz).map(|w| (w.start, w.end))
     }
 
     /// An elapsed duration as written in UTC, where days are 24 hours.
@@ -1103,9 +979,10 @@ mod tests {
     fn jscalendar_duration_preserves_fractions_and_rejects_bad_components() {
         for duration in ["PT1.5S", "PT0.25S", "P1DT1H0M0.000000001S"] {
             let start = "2026-01-15T09:00:00.75";
-            let (begin, end) = parse_jscalendar_times(start, duration, false, None).unwrap();
+            let w = parse_jscalendar_times(start, duration, false, None).unwrap();
+            // A written duration reads back as written.
             assert_eq!(
-                format_times(begin, end, false, None),
+                format_jscalendar_times(&timed(w.start, w.end, false, None, Some(w.duration))),
                 (start.into(), duration.into())
             );
         }
@@ -1136,7 +1013,7 @@ mod tests {
         let (s, d) = format_times(start, end, false, None);
         assert_eq!(s, "2026-01-15T09:00:00");
         assert_eq!(d, "PT15M");
-        let (s2, e2) = parse_jscalendar_times(&s, &d, false, None).unwrap();
+        let (s2, e2) = times(&s, &d, false, None).unwrap();
         assert_eq!(s2, start);
         assert_eq!(e2, end);
     }
@@ -1148,7 +1025,7 @@ mod tests {
         let oslo = crate::timeutil::resolve_zone("Europe/Oslo", crate::timeutil::ZoneIds::Iana);
         let oslo = oslo.as_ref();
         for (local, utc_hour) in [("2026-01-15T09:00:00", 8), ("2026-06-15T09:00:00", 7)] {
-            let (s, e) = parse_jscalendar_times(local, "PT1H", false, oslo).unwrap();
+            let (s, e) = times(local, "PT1H", false, oslo).unwrap();
             assert_eq!(crate::timeutil::civil_utc(s).hour(), utc_hour, "{local}");
             assert_eq!(
                 format_times(s, e, false, oslo),
@@ -1175,7 +1052,7 @@ mod tests {
                 "{bad}"
             );
         }
-        let (s, _) = parse_jscalendar_times("2026-01-15T09:00:00.5", "PT1H", false, None).unwrap();
+        let (s, _) = times("2026-01-15T09:00:00.5", "PT1H", false, None).unwrap();
         let want = utc_ymd_hms(2026, 1, 15, 9, 0, 0)
             .unwrap()
             .checked_add(jiff::SignedDuration::from_millis(500))
@@ -1223,22 +1100,30 @@ mod tests {
         // 23 elapsed hours, one nominal day.
         let start = utc_ymd_hms(2026, 3, 28, 11, 0, 0).unwrap();
         let end = utc_ymd_hms(2026, 3, 29, 10, 0, 0).unwrap();
-        assert_eq!(format_times(start, end, false, Some(&oslo)).1, "P1D");
-        let (s, e) =
-            parse_jscalendar_times("2026-03-28T12:00:00", "P1D", false, Some(&oslo)).unwrap();
-        assert_eq!((s, e), (start, end));
+        let w = parse_jscalendar_times("2026-03-28T12:00:00", "P1D", false, Some(&oslo)).unwrap();
+        assert_eq!((w.start, w.end), (start, end));
+        // Kept as written, it reads back as P1D; the same two instants
+        // written as an end read back as their exact span.
+        let written = timed(start, end, false, Some(&oslo), Some(w.duration));
+        assert_eq!(format_jscalendar_times(&written).1, "P1D");
+        assert_eq!(format_times(start, end, false, Some(&oslo)).1, "PT23H");
         // PT24H is exact: 13:00 local.
-        let (_, e) =
-            parse_jscalendar_times("2026-03-28T12:00:00", "PT24H", false, Some(&oslo)).unwrap();
+        let (_, e) = times("2026-03-28T12:00:00", "PT24H", false, Some(&oslo)).unwrap();
         assert_eq!(e, utc_ymd_hms(2026, 3, 29, 11, 0, 0).unwrap());
-        // 02:30 to the gap-resolved 03:30 next day reads P1D, not P1DT1H.
-        let start = utc_ymd_hms(2026, 3, 28, 1, 30, 0).unwrap();
-        let end = utc_ymd_hms(2026, 3, 29, 1, 30, 0).unwrap();
-        assert_eq!(format_times(start, end, false, Some(&oslo)).1, "P1D");
-        // A fall-back day keeps its 25 hours as exact time past the day.
+        // Written at 02:30 on the gap day: stored at the resolved 03:30
+        // (01:30Z) with the written clock kept, and P1D counts from 02:30,
+        // ending 02:30 the next day (00:30Z), not 03:30.
+        let w = parse_jscalendar_times("2026-03-29T02:30:00", "P1D", false, Some(&oslo)).unwrap();
+        assert_eq!(w.start, utc_ymd_hms(2026, 3, 29, 1, 30, 0).unwrap());
+        assert_eq!(w.end, utc_ymd_hms(2026, 3, 30, 0, 30, 0).unwrap());
+        assert_eq!(
+            w.written,
+            Some(jiff::civil::date(2026, 3, 29).at(2, 30, 0, 0))
+        );
+        // A fall-back day keeps its 25 hours, plus the hour to 01:00.
         let start = utc_ymd_hms(2026, 10, 24, 22, 0, 0).unwrap();
         let end = utc_ymd_hms(2026, 10, 26, 0, 0, 0).unwrap();
-        assert_eq!(format_times(start, end, false, Some(&oslo)).1, "P1DT1H");
+        assert_eq!(format_times(start, end, false, Some(&oslo)).1, "PT26H");
     }
 
     #[test]
@@ -1287,6 +1172,8 @@ mod tests {
             recurrence_rule: None,
             recurrence_exdates: vec![],
             time_zone: Some("Europe/Oslo".into()),
+            duration: None,
+            written_start: None,
             reminders: vec![
                 crate::fixture::Reminder {
                     trigger: "-PT15M".into(),
@@ -1324,7 +1211,7 @@ mod tests {
         let (s, d) = format_times(start, end, true, None);
         assert_eq!(s, "2026-01-15");
         assert_eq!(d, "P1D");
-        let (s2, e2) = parse_jscalendar_times(&s, &d, true, None).unwrap();
+        let (s2, e2) = times(&s, &d, true, None).unwrap();
         assert_eq!(s2, start);
         assert_eq!(e2, end);
     }

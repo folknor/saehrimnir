@@ -1,0 +1,73 @@
+name = "calendar-frames"
+
+# How a series was written, and where all-day dates sit: a duration kept
+# as nominal days, and calendars carrying their own zone. Drives the
+# duration, written-clock and all-day frame tests in
+# tests/calendar_occurrences.rs.
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "mbx-inbox"
+name = "Inbox"
+role = "inbox"
+sort_order = 0
+
+[[calendar]]
+id = "cal-oslo"
+name = "Oslo"
+is_default = true
+time_zone = "Europe/Oslo"
+
+# Saturdays 12:00 Oslo, each lasting one NOMINAL day: the 28 March
+# occurrence ends 12:00 CEST on the 29th, 23 exact hours after it began
+# (an exact 24-hour span would end 13:00).
+[[event]]
+id = "ev-day"
+calendar_id = "cal-oslo"
+subject = "Day-long"
+start = "2026-03-21T12:00:00Z"
+duration = "P1D"
+time_zone = "Europe/Oslo"
+attendees = []
+recurrence_rule = "FREQ=WEEKLY;COUNT=3"
+
+[[calendar]]
+id = "cal-tokyo"
+name = "Tokyo"
+time_zone = "Asia/Tokyo"
+
+# 10 May in Tokyo runs 9 May 15:00Z to 10 May 15:00Z.
+[[event]]
+id = "ev-tokyo"
+calendar_id = "cal-tokyo"
+subject = "Holiday"
+start = "2026-05-10T00:00:00Z"
+end = "2026-05-11T00:00:00Z"
+is_all_day = true
+attendees = []
+
+# A weekly all-day series whose second date is also 10 May: its
+# instance sits at Tokyo midnight with the one-off.
+[[event]]
+id = "ev-tokyo-weekly"
+calendar_id = "cal-tokyo"
+subject = "Weekly day"
+start = "2026-05-03T00:00:00Z"
+end = "2026-05-04T00:00:00Z"
+is_all_day = true
+attendees = []
+recurrence_rule = "FREQ=WEEKLY;COUNT=2"
+
+# A timed event an hour into Tokyo's 10 May: ordered after the all-day
+# dates, which start at Tokyo midnight (9 May 15:00Z).
+[[event]]
+id = "ev-tokyo-timed"
+calendar_id = "cal-tokyo"
+subject = "Breakfast"
+start = "2026-05-09T16:00:00Z"
+end = "2026-05-09T17:00:00Z"
+attendees = []

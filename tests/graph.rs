@@ -1237,28 +1237,63 @@ async fn graph_list_events_for_empty_calendar_returns_empty_array() {
     assert!(v.get("@odata.nextLink").is_none());
 }
 
+/// The bounded window bifrost's event inventory names.
+const CAL_WINDOW: &str = "startDateTime=2026-01-01T00:00:00Z&endDateTime=2027-01-01T00:00:00Z";
+
+/// The path and query of an `@odata.deltaLink` / `@odata.nextLink`.
+fn link_path(v: &Value, key: &str) -> String {
+    v[key]
+        .as_str()
+        .unwrap_or_else(|| panic!("{key} missing: {v}"))
+        .strip_prefix("http://127.0.0.1:9999")
+        .unwrap()
+        .to_string()
+}
+
 #[tokio::test]
 async fn graph_calendar_view_delta_returns_full_then_empty() {
+    let app = calendar_router();
     let (status, v) = get_json_with(
-        calendar_router(),
-        "/v1.0/me/calendars/cal-work/calendarView/delta",
+        app.clone(),
+        &format!("/v1.0/me/calendars/cal-work/calendarView/delta?{CAL_WINDOW}"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["value"].as_array().unwrap().len(), 2);
-    assert!(
-        v["@odata.deltaLink"]
-            .as_str()
-            .unwrap()
-            .contains("$deltatoken=")
-    );
+    let link = link_path(&v, "@odata.deltaLink");
+    assert!(link.contains("$deltatoken=s."), "{link}");
 
-    let (_, v2) = get_json_with(
-        calendar_router(),
-        "/v1.0/me/calendars/cal-work/calendarView/delta?$deltatoken=d.fixture-state",
+    // Nothing changed: an empty round and the same delta link.
+    let (_, v2) = get_json_with(app.clone(), &link).await;
+    assert_eq!(v2["value"].as_array().unwrap().len(), 0);
+    assert_eq!(link_path(&v2, "@odata.deltaLink"), link);
+
+    // The initial request needs both bounds; an unknown token is 410.
+    let (status, _) = get_json_with(
+        app.clone(),
+        "/v1.0/me/calendars/cal-work/calendarView/delta",
     )
     .await;
-    assert_eq!(v2["value"].as_array().unwrap().len(), 0);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for token in ["d.fixture-state", "s.nope", "latest"] {
+        let (status, v) = get_json_with(
+            app.clone(),
+            &format!("/v1.0/me/calendars/cal-work/calendarView/delta?$deltatoken={token}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE, "{token}");
+        assert_eq!(v["error"]["code"], "syncStateNotFound");
+    }
+    // A token is bound to its window and calendar.
+    let (status, _) = get_json_with(
+        app.clone(),
+        &format!("{link}&startDateTime=2026-02-01T00:00:00Z&endDateTime=2027-01-01T00:00:00Z"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Another server (an independently loaded fixture) holds no state.
+    let (status, _) = get_json_with(calendar_router(), &link).await;
+    assert_eq!(status, StatusCode::GONE);
 }
 
 #[tokio::test]
@@ -1271,15 +1306,29 @@ async fn graph_get_event_projects_fixture() {
 
 #[tokio::test]
 async fn graph_calendar_view_filters_by_range() {
-    // No bounds: both cal-work events (the non-delta read bifrost's
-    // events_in_range drives).
+    // A whole-year window: both cal-work events (the non-delta read
+    // bifrost's events_in_range drives).
     let (status, v) = get_json_with(
         calendar_router(),
-        "/v1.0/me/calendars/cal-work/calendarView",
+        &format!("/v1.0/me/calendars/cal-work/calendarView?{CAL_WINDOW}"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["value"].as_array().unwrap().len(), 2);
+
+    // Real Graph requires both bounds: one or none is a 400.
+    for q in [
+        "",
+        "?startDateTime=2026-01-01T00:00:00Z",
+        "?endDateTime=2026-01-01T00:00:00Z",
+    ] {
+        let (status, _) = get_json_with(
+            calendar_router(),
+            &format!("/v1.0/me/calendars/cal-work/calendarView{q}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{q:?}");
+    }
 
     // A January window keeps only ev-001 (Jan 15); ev-002 is Feb 1.
     let (status, v) = get_json_with(
@@ -1293,8 +1342,11 @@ async fn graph_calendar_view_filters_by_range() {
     assert_eq!(arr[0]["id"], "ev-001");
 
     // Unknown calendar 404s.
-    let (status, _) =
-        get_json_with(calendar_router(), "/v1.0/me/calendars/ghost/calendarView").await;
+    let (status, _) = get_json_with(
+        calendar_router(),
+        &format!("/v1.0/me/calendars/ghost/calendarView?{CAL_WINDOW}"),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
@@ -1602,14 +1654,20 @@ async fn graph_delete_event_404s_unknown_id() {
 async fn graph_calendar_view_delta_does_not_leak_tombstones_across_calendars() {
     let app = calendar_router();
 
-    // Bootstrap cal-personal (empty) and capture its deltaLink.
+    // Bootstrap both calendars and capture their deltaLinks.
     let (_, v) = get_json_with(
         app.clone(),
-        "/v1.0/me/calendars/cal-personal/calendarView/delta",
+        &format!("/v1.0/me/calendars/cal-personal/calendarView/delta?{CAL_WINDOW}"),
     )
     .await;
     assert_eq!(v["value"].as_array().unwrap().len(), 0);
     let cal_personal_link = v["@odata.deltaLink"].as_str().unwrap().to_string();
+    let (_, v) = get_json_with(
+        app.clone(),
+        &format!("/v1.0/me/calendars/cal-work/calendarView/delta?{CAL_WINDOW}"),
+    )
+    .await;
+    let cal_work_link = link_path(&v, "@odata.deltaLink");
 
     // Delete an event that lives in cal-work.
     let resp = app
@@ -1640,11 +1698,7 @@ async fn graph_calendar_view_delta_does_not_leak_tombstones_across_calendars() {
     );
 
     // Sanity: cal-work's delta DOES see the tombstone.
-    let (_, v) = get_json_with(
-        app,
-        "/v1.0/me/calendars/cal-work/calendarView/delta?$deltatoken=d.fixture-state",
-    )
-    .await;
+    let (_, v) = get_json_with(app, &cal_work_link).await;
     let value = v["value"].as_array().unwrap();
     assert!(
         value
@@ -1930,7 +1984,7 @@ async fn graph_calendar_mutations_round_trip_through_delta() {
     // changed".
     let (_, v) = get_json_with(
         app.clone(),
-        "/v1.0/me/calendars/cal-work/calendarView/delta",
+        &format!("/v1.0/me/calendars/cal-work/calendarView/delta?{CAL_WINDOW}"),
     )
     .await;
     let initial_delta_link = v["@odata.deltaLink"].as_str().unwrap().to_string();
@@ -3190,7 +3244,9 @@ async fn graph_users_calendar_view_twin_scopes_by_account() {
     // The calendarView/delta twin walks the same account-scoped set.
     let (status, v) = get_json_with(
         multi_account_graph_router(),
-        "/v1.0/users/account-secondary/calendars/cal-secondary/calendarView/delta",
+        &format!(
+            "/v1.0/users/account-secondary/calendars/cal-secondary/calendarView/delta?{CAL_WINDOW}"
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);

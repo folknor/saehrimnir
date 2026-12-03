@@ -1136,6 +1136,10 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
         // the parser; the PUT replaces any authored `raw_ical`, which
         // would otherwise go on serving the bytes this write replaced.
         time_zone: parsed.time_zone,
+        // A DURATION stays a duration and a gap DTSTART keeps its
+        // written clock, so occurrences follow what was written.
+        duration: parsed.duration,
+        written_start: parsed.written_start,
         reminders: parsed.reminders,
         raw_ical: None,
     };
@@ -1426,6 +1430,9 @@ fn handle_mkcalendar(state: &AppState, path: &str, body: &[u8]) -> Response {
         account_id: user.clone(),
         caldav_empty_report: false,
         access_role: crate::fixture::CalendarRole::Owner,
+        // MKCALENDAR's `calendar-timezone` is not read; a created
+        // calendar frames all-day dates in UTC.
+        time_zone: None,
     };
     let cal_id_for_diff = calendar_id.clone();
     fixture.mutate(|f| {

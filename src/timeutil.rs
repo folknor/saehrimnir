@@ -301,6 +301,22 @@ pub fn local_to_instant(dt: civil::DateTime, tz: &jiff::tz::TimeZone) -> Option<
     tz.to_ambiguous_timestamp(dt).compatible().ok()
 }
 
+/// A wall clock a client WROTE in `tz` (`None`: UTC): the instant it
+/// names ([`local_to_instant`]), and the written clock itself when that
+/// instant reads back as a different clock - a DST gap, the only case -
+/// so the event can keep the clock its recurrence is anchored to
+/// (`Event::written_start`). `None` out of range.
+pub fn written_instant(
+    local: civil::DateTime,
+    tz: Option<&jiff::tz::TimeZone>,
+) -> Option<(Timestamp, Option<civil::DateTime>)> {
+    let Some(tz) = tz else {
+        return Some((utc(local)?, None));
+    };
+    let at = local_to_instant(local, tz)?;
+    Some((at, (instant_to_local(at, tz) != local).then_some(local)))
+}
+
 /// The instant an AUTHORED wall-clock reading names in `tz`, refusing a
 /// reading that falls in a DST gap. Fixtures write a zoned event's time
 /// as that zone's wall clock; a gap reading names no wall time the zone

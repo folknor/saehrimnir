@@ -266,15 +266,21 @@ body (which would otherwise go on serving the bytes it replaced).
   or Windows zone, read from the bundled tzdb; a `VTIMEZONE` in the
   body is not consulted (the bundled rules win), and an unknown TZID
   is 400 whether or not the body defines it. The DTSTART zone is
-  stored as the event's zone and served back as `TZID`. `VALUE=DATE`
-  (or a bare date) is all-day; a `Z` value is UTC; a floating value
-  is read as UTC.
+  stored as the event's zone and served back as `TZID`. A `TZID`
+  DTSTART in a DST gap is stored at the resolved instant with the
+  written clock kept: GET serves the written clock, and the series
+  recurs at it. `VALUE=DATE` (or a bare date) is all-day; a `Z` value
+  is UTC; a floating value is read as UTC.
 - DTEND has DTSTART's value type, else 400. An absent end follows
-  RFC 5545: `DURATION` (whole days nominal, added in the start's zone;
-  a DATE start takes whole days only), else one day for a DATE start
-  and zero for a DATE-TIME one. A `DURATION` is stored as the end it
-  reaches: the nominal-vs-exact distinction is not kept, so a GET
-  serves `DTEND`.
+  RFC 5545: `DURATION` (whole days nominal, added to the written start
+  clock in its zone; a DATE start takes whole days only), else one day
+  for a DATE start and zero for a DATE-TIME one. A `DURATION` is kept
+  as written: GET serves `DURATION` back (weeks as days) and every
+  occurrence of the series ends by it (RFC 5545 3.8.5.3), where a
+  `DTEND` gives every occurrence the exact first span. A JMAP duration
+  with a fraction, which RFC 5545 cannot write, is served as the
+  `DTEND` it reaches. The raw-body time-range evaluator applies the
+  same rule to a raw VEVENT's `DURATION` and gap DTSTART.
 - The RRULE `UNTIL` must have DTSTART's value kind, and `COUNT` with
   `UNTIL` is refused. An `EXDATE` must be a DATE for an all-day
   series and a DATE-TIME for a timed one.

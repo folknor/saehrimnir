@@ -1137,7 +1137,7 @@ async fn caldav_put_visible_through_graph_calendar_view_delta() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/v1.0/me/calendars/cal-work/calendarView/delta")
+                .uri("/v1.0/me/calendars/cal-work/calendarView/delta?startDateTime=2026-01-01T00:00:00Z&endDateTime=2027-01-01T00:00:00Z")
                 .header(header::HOST, "127.0.0.1:0")
                 .header(header::AUTHORIZATION, "Bearer x")
                 .body(Body::empty())

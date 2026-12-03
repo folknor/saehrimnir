@@ -127,6 +127,11 @@ fn serialize_calendar(c: &Calendar) -> Value {
         "accessRole".into(),
         Value::String(c.access_role.as_google().into()),
     );
+    // The zone all-day dates are read in (`Calendar::time_zone`).
+    obj.insert(
+        "timeZone".into(),
+        Value::String(c.time_zone.clone().unwrap_or_else(|| "UTC".into())),
+    );
     Value::Object(obj)
 }
 
@@ -331,8 +336,24 @@ async fn list_events(
                 time_max,
                 params.show_deleted == Some(true),
             ));
-        } else if event_in_window(e, time_min, time_max) {
-            all.push((e.start, e.id.clone(), serialize_event(&fixture, e)));
+        } else {
+            let frame = calendar_frame(&fixture, e);
+            if event_in_window(&frame, e, time_min, time_max) {
+                // `orderBy=startTime` orders an all-day date at its
+                // frame's midnight, as the window placed it.
+                let at = if e.is_all_day {
+                    crate::timeutil::local_to_instant(
+                        crate::timeutil::civil_utc(e.start)
+                            .date()
+                            .to_datetime(jiff::civil::Time::midnight()),
+                        &frame,
+                    )
+                    .unwrap_or(e.start)
+                } else {
+                    e.start
+                };
+                all.push((at, e.id.clone(), serialize_event(&fixture, e)));
+            }
         }
     }
     if params.order_by.as_deref() == Some("startTime") {
@@ -515,16 +536,32 @@ fn parse_range_bound(s: &str) -> Option<jiff::Timestamp> {
 
 /// Whether an event (a single event, or a master listed without
 /// expansion) has a live occurrence ending after `min` and starting
-/// before `max`. All-day dates read in UTC: the mock's calendars carry
-/// no zone of their own.
-fn event_in_window(e: &Event, min: Option<jiff::Timestamp>, max: Option<jiff::Timestamp>) -> bool {
+/// before `max`, an all-day date placed in `frame` ([`calendar_frame`]).
+fn event_in_window(
+    frame: &jiff::tz::TimeZone,
+    e: &Event,
+    min: Option<jiff::Timestamp>,
+    max: Option<jiff::Timestamp>,
+) -> bool {
     crate::recurrence::any_occurrence(
         &crate::recurrence::Series::of(e),
-        &jiff::tz::TimeZone::UTC,
+        frame,
         min,
         max,
         crate::recurrence::overlaps,
     )
+}
+
+/// The zone Google reads an all-day date in for range membership: the
+/// event's calendar's (`calendarList.timeZone`, `Calendar::time_zone`),
+/// UTC when it names none. Google events carry no zone of their own for
+/// all-day dates, so a Graph-written frame (`Event::time_zone`) is not
+/// consulted here.
+fn calendar_frame(fix: &Fixture, e: &Event) -> jiff::tz::TimeZone {
+    fix.calendars
+        .iter()
+        .find(|c| c.id == e.calendar_id && c.account_id == e.account_id)
+        .map_or(jiff::tz::TimeZone::UTC, Calendar::zone)
 }
 
 /// How many instances one series contributes to a `singleEvents=true`
@@ -545,17 +582,25 @@ fn expanded_rows(
     show_deleted: bool,
 ) -> Vec<(jiff::Timestamp, String, Value)> {
     let series = crate::recurrence::Series::of(e);
-    let span = e.end.duration_since(e.start);
-    let from = min.and_then(|m| m.checked_sub(span).ok());
+    let frame = calendar_frame(fix, e);
+    // A date label sits within a day of the instant its frame makes it.
+    let day = jiff::SignedDuration::from_hours(26);
+    let from = min.and_then(|m| {
+        series
+            .max_span()
+            .and_then(|span| m.checked_sub(span).ok())
+            .and_then(|t| t.checked_sub(day).ok())
+    });
     let mut rows = Vec::new();
     for occ in series.occurrences(from) {
         // A bounded window is served whole; only an open one is capped.
-        if max.is_some_and(|m| occ.start >= m)
+        if max.is_some_and(|m| occ.start.checked_sub(day).is_ok_and(|s| s >= m))
             || (max.is_none() && rows.len() >= MAX_INSTANCES_PER_SERIES)
         {
             break;
         }
-        if !crate::recurrence::overlaps((occ.start, occ.end), min, max) {
+        let span = crate::recurrence::framed(&occ, e.is_all_day, &frame);
+        if !crate::recurrence::overlaps(span, min, max) {
             continue;
         }
         if occ.excluded && !show_deleted {
@@ -567,7 +612,9 @@ fn expanded_rows(
         } else {
             serialize_instance(fix, e, &occ, &id)
         };
-        rows.push((occ.start, id, row));
+        // Ordered where the window placed it (an all-day date at its
+        // frame's midnight).
+        rows.push((span.0, id, row));
     }
     rows
 }
@@ -1040,14 +1087,16 @@ fn build_event_from_create(
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let (start, end, is_all_day, time_zone) = parse_event_times(obj.get("start"), obj.get("end"))
-        .ok_or_else(|| {
-        Box::new(error(
-            StatusCode::BAD_REQUEST,
-            "start / end missing, malformed or in different time zones",
-            "badRequest",
-        ))
-    })?;
+    let (start_when, end_when) =
+        parse_event_times(obj.get("start"), obj.get("end")).ok_or_else(|| {
+            Box::new(error(
+                StatusCode::BAD_REQUEST,
+                "start / end missing, malformed or in different time zones",
+                "badRequest",
+            ))
+        })?;
+    let is_all_day = start_when.all_day;
+    let time_zone = start_when.zone.clone().filter(|_| !is_all_day);
 
     let organizer = obj.get("organizer").and_then(parse_address);
     let attendees: Vec<EventAttendee> = obj
@@ -1068,15 +1117,15 @@ fn build_event_from_create(
         Some(v) => parse_gcal_recurrence(v, is_all_day)
             .map_err(|m| Box::new(error(StatusCode::BAD_REQUEST, &m, "invalid")))?,
     };
-    Ok(Event {
+    let mut event = Event {
         id,
         account_id,
         calendar_id: calendar.to_string(),
         subject: summary,
         body_preview: None,
         body_text: description,
-        start,
-        end,
+        start: start_when.at,
+        end: end_when.at,
         location,
         organizer,
         attendees,
@@ -1087,9 +1136,16 @@ fn build_event_from_create(
         // reminder / raw-ical authoring on this path; the static
         // `[[event]]` fixture shape is the way to stage those.
         time_zone,
+        // Google writes an end instant, never a duration.
+        duration: None,
+        written_start: None,
         reminders: Vec::new(),
         raw_ical: None,
-    })
+    };
+    // The start's written clock is the series anchor when it fell in a
+    // gap of the zone the event keeps (the start's own).
+    event.set_written_start(start_when.at, start_when.written);
+    Ok(event)
 }
 
 /// Read Google Calendar's `recurrence: ["RRULE:...", "EXDATE:...",
@@ -1197,14 +1253,35 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
             Some(w) if w.named => w.zone.clone(),
             _ => event.time_zone.clone(),
         };
-        if let Some(w) = start {
-            event.start = w.at;
-        }
-        if let Some(w) = end {
-            event.end = w.at;
-        }
+        let zone_moved = zone != event.time_zone || all_day != event.is_all_day;
+        // An all-day event keeps the frame a Graph write gave its dates
+        // (`Event::time_zone`); Google dates carry no zone to replace it.
+        // A flip to all-day starts with none.
+        event.time_zone = match (all_day, event.is_all_day) {
+            // A timed event never stores UTC as a zone; an all-day frame
+            // carried into a flip back may be one.
+            (false, _) => zone.filter(|z| z != "UTC"),
+            (true, true) => event.time_zone.clone(),
+            (true, false) => None,
+        };
         event.is_all_day = all_day;
-        event.time_zone = zone.filter(|_| !all_day);
+        // Google writes ends as instants: an end in the patch replaces a
+        // written duration; a start moved alone carries it along.
+        if let Some(w) = &end {
+            event.end = w.at;
+            event.duration = None;
+        }
+        match start {
+            // A written clock is kept only in the zone the event keeps
+            // (a named start sets that zone).
+            Some(w) => event.set_written_start(w.at, w.written.filter(|_| w.named)),
+            // A zone or kind change re-reads the start in its new frame.
+            None if zone_moved => event.written_start = None,
+            None => {}
+        }
+        if end.is_none() && event.recompute_end().is_none() {
+            return Err(bad("start (duration out of range)"));
+        }
     }
     if let Some(arr) = obj.get("attendees").and_then(Value::as_array) {
         event.attendees = arr.iter().filter_map(parse_attendee).collect();
@@ -1244,16 +1321,13 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
 /// another zone still resolves to its own instant. `None` when either
 /// half is missing or malformed or the halves disagree on timed vs
 /// all-day.
-type ParsedTimes = (jiff::Timestamp, jiff::Timestamp, bool, Option<String>);
-
-fn parse_event_times(start: Option<&Value>, end: Option<&Value>) -> Option<ParsedTimes> {
+fn parse_event_times(start: Option<&Value>, end: Option<&Value>) -> Option<(When, When)> {
     let s = parse_when(start?)?;
     let e = parse_when(end?)?;
     if s.all_day != e.all_day {
         return None;
     }
-    let zone = s.zone.filter(|_| !s.all_day);
-    Some((s.at, e.at, s.all_day, zone))
+    Some((s, e))
 }
 
 /// One parsed `EventDateTime`.
@@ -1264,19 +1338,23 @@ struct When {
     zone: Option<String>,
     /// Whether it carried a `timeZone` at all.
     named: bool,
+    /// The written wall clock when it fell in a gap of `zone` (no offset
+    /// given, so the digits were read in the named zone).
+    written: Option<jiff::civil::DateTime>,
 }
 
 /// One `EventDateTime`: a timed `dateTime` (see [`parse_date_time`])
 /// or an all-day `date` (midnight UTC), with the all-day flag.
 fn parse_when(v: &Value) -> Option<When> {
     if v.get("dateTime").is_some() {
-        let (at, tz) = parse_date_time(v)?;
+        let (at, tz, written) = parse_date_time(v)?;
         let zone = tz.as_ref().and_then(crate::timeutil::stored_zone_name);
         return Some(When {
             at,
             all_day: false,
             zone,
             named: tz.is_some(),
+            written,
         });
     }
     let d = v.get("date").and_then(Value::as_str)?;
@@ -1286,6 +1364,7 @@ fn parse_when(v: &Value) -> Option<When> {
         all_day: true,
         zone: None,
         named: false,
+        written: None,
     })
 }
 
@@ -1295,8 +1374,15 @@ fn parse_when(v: &Value) -> Option<When> {
 /// `dateTime` wins, else the wall-clock reading is placed in the IANA
 /// `timeZone` (resolved through the bundled tzdb). Neither, or an
 /// unknown zone, is `None` - never a silent UTC reading. The fraction
-/// is kept. Returns the named zone alongside, for the event to store.
-fn parse_date_time(v: &Value) -> Option<(jiff::Timestamp, Option<jiff::tz::TimeZone>)> {
+/// is kept. Returns the named zone alongside, for the event to store,
+/// and the written wall clock when it fell in a gap of that zone.
+type GcalDateTime = (
+    jiff::Timestamp,
+    Option<jiff::tz::TimeZone>,
+    Option<jiff::civil::DateTime>,
+);
+
+fn parse_date_time(v: &Value) -> Option<GcalDateTime> {
     let s = v.get("dateTime")?.as_str()?;
     let p = crate::timeutil::parse_wire_parts(s).ok()?;
     // A present `timeZone` must be a known IANA id string even when the
@@ -1309,10 +1395,10 @@ fn parse_date_time(v: &Value) -> Option<(jiff::Timestamp, Option<jiff::tz::TimeZ
         )?),
     };
     if let Some(ts) = p.instant() {
-        return Some((ts, tz));
+        return Some((ts, tz, None));
     }
-    let at = crate::timeutil::local_to_instant(p.civil, tz.as_ref()?)?;
-    Some((at, tz))
+    let (at, written) = crate::timeutil::written_instant(p.civil, Some(tz.as_ref()?))?;
+    Some((at, tz, written))
 }
 
 fn parse_address(v: &Value) -> Option<Address> {

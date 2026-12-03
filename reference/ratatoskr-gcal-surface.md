@@ -22,7 +22,10 @@ In order:
    each entry's `id`, `summary`, `backgroundColor`, `primary`,
    `accessRole` (one of `"owner"`, `"writer"`, `"reader"`,
    `"freeBusyReader"`; only owner / writer permit mutation).
-   Source: `google.rs`.
+   Source: `google.rs`. Mock: each entry also carries `timeZone`, the
+   fixture `[[calendar]] time_zone` (`UTC` when unset): the zone whose
+   midnights place an all-day date on this listener's range reads, as
+   Google reads all-day dates in the calendar's zone.
 
 2. `GET /calendar/v3/calendars/{id}/events` - paged events.
    Query params:
@@ -37,7 +40,8 @@ In order:
      `badRequest`; an absent one is open. The sub-second part is
      ignored, as Google documents. Both present with `timeMax <=
      timeMin` is 400. `singleEvents=true` expands recurring events
-     (see "Recurrence instances" below).
+     (see "Recurrence instances" below). An all-day date overlaps the
+     window as the calendar zone's midnight-to-midnight (see item 1).
    Sync-token recovery: `google.rs` matches on `"410"`
    or `"sync token"` (case-insensitive) substrings, returns an
    empty result + `new_sync_token: None` so the caller drops
@@ -55,14 +59,19 @@ In order:
    as none) and read back on both halves' `timeZone` - the zone
    Google expands a recurrence in, so a weekly 09:00 Oslo series
    keeps 09:00 across DST - while `dateTime` stays the absolute UTC
-   instant. An event keeps ONE zone: an `end.timeZone` naming a
-   different one is 400.
+   instant. An event keeps ONE zone, the start's; an `end` naming
+   another zone resolves to its own instant. An offsetless start that
+   falls in a DST gap of its zone is stored at the resolved instant
+   with the written clock kept as the series anchor, so later
+   occurrences repeat the written clock.
 4. `PATCH /calendar/v3/calendars/{id}/events/{eid}` - update. Each
    supplied `start` / `end` half replaces its side under the same
    rules (an absent half keeps the stored one); a malformed half, or
-   halves mixing timed and all-day, is 400. A supplied `start`
-   replaces the stored zone with its own `timeZone` (absent = none,
-   as on create); an `end` naming a zone must name the event's.
+   halves mixing timed and all-day, is 400. A supplied `start` that
+   names a `timeZone` replaces the stored zone (`UTC` as none); one
+   spelled with only an offset keeps it. Google ends are instants: an
+   `end` replaces a duration another protocol wrote, and a start moved
+   alone carries that duration along.
 5. `DELETE /calendar/v3/calendars/{id}/events/{eid}` - 204 / no
    body.
 6. `POST /calendar/v3/calendars/{id}/events/{eid}/move?destination=<cal>`

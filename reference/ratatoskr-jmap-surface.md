@@ -1373,11 +1373,12 @@ objects. The wire shape needs:
 - `CalendarEvent/get` - no ids = list all. Returns JSCalendar
   objects with `id`, `uid`, `calendarIds`, `title`, `description`,
   `start` (LocalDateTime "%Y-%m-%dT%H:%M:%S" or "%Y-%m-%d" all-day:
-  the wall clock the event's zone shows at its stored instant),
+  the wall clock the event was written at, see "Durations" below),
   `duration` (ISO 8601 as RFC 8984 1.4.6 applies it: whole days are
   nominal, added to the local start in the event's zone, then exact
   time; see "Durations" below), `timeZone` (the zone the
-  event was written in, "UTC" for none), `showWithoutTime` for
+  event was written in, "UTC" for none and for every all-day event),
+  `showWithoutTime` for
   all-day, `status` ("confirmed"), `locations` (`{"loc1": {"@type":
   "Location", "name": ...}}` - one location slot exists, so one
   fixed id), `participants` (`{"<id>": {"@type":
@@ -1408,8 +1409,9 @@ objects. The wire shape needs:
   An event matches when one of its live OCCURRENCES ends after
   `after` and starts before `before` (the shared expander in
   `src/recurrence.rs`: wall clock kept in the event's zone across DST,
-  COUNT and UNTIL exact, excluded occurrences skipped, exact span per
-  occurrence); the result is still the stored event, since bifrost
+  COUNT and UNTIL exact, excluded occurrences skipped, each occurrence
+  lasting the exact span or the written duration); the result is still
+  the stored event, since bifrost
   never sets `expandRecurrences`. `after` / `before` are JSCalendar
   `LocalDateTime`s (no suffix, upper-case `T`, normalised fraction
   kept) read in the query's `timeZone` argument (an IANA id; absent
@@ -1472,17 +1474,28 @@ objects. The wire shape needs:
 ### Durations
 
 A timed event's `duration` is read and written as RFC 8984 applies
-it: the whole days are added to the start's wall clock in the event's
-zone (the target resolved with the earlier offset of a fold and past
-a gap), then the exact time. So `P1D` from noon the day before a
-spring-forward ends at noon (23 elapsed hours) and `PT24H` at 13:00. A
-duration-only patch adds to the stored start instant, so a start on a
-fold's second side keeps that side. On `/get`, the duration is the
-most whole days whose day anchor does not pass the end, then the exact
-remainder (exact hours may pass 24 across a fall-back day and are not
-folded into a day). The fixture stores an event as its two instants,
-not as the duration a client wrote, so a written `PT24H` that spans
-the same instants as `P1D` reads back as `P1D`.
+it: the whole days are added to the start's WRITTEN wall clock in the
+event's zone (the target resolved with the earlier offset of a fold
+and past a gap), then the exact time. So `P1D` from noon the day
+before a spring-forward ends at noon (23 elapsed hours) and `PT24H` at
+13:00, and `P1D` from 02:30 on the spring-forward day itself ends at
+02:30 the next day. With no days the exact time is added to the stored
+start instant, so a start on a fold's second side keeps that side.
+
+The duration is kept as written (`Event.duration`): `/get` serves it
+back unchanged (`PT24H` stays `PT24H`, `P1W` reads `P7D`), and every
+occurrence of a series ends by it, its days counted from that
+occurrence's own wall clock. An event whose end was written as an
+instant (Graph, Google, CalDAV `DTEND`, a fixture `end`) reads back as
+the exact span, `PT26H` rather than a nominal `P1DT1H`, since its
+occurrences follow the exact span; an all-day event as its day count.
+A start-only patch keeps a written duration and moves the end with
+it.
+
+A timed `start` written in a DST gap is stored at the resolved
+instant, but the written clock is kept (`Event.written_start`): `/get`
+serves `start` as written, and the series recurs at the written clock
+(02:30 on the following Sundays, not 03:30).
 
 Things that WILL break calendar sync if wrong:
 

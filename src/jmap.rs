@@ -4408,6 +4408,7 @@ mod tests {
             name: "t".into(),
             identity: crate::fixture::FixtureIdentity::default(),
             reset_epoch: 0,
+            calendar_delta: Default::default(),
             state_seed: "s1".into(),
             accounts: vec![Account {
                 id: "acct".into(),
@@ -4746,6 +4747,7 @@ mod tests {
             name: "q".into(),
             identity: crate::fixture::FixtureIdentity::default(),
             reset_epoch: 0,
+            calendar_delta: Default::default(),
             state_seed: "s1".into(),
             accounts: vec![Account {
                 id: "acct".into(),
@@ -5144,6 +5146,7 @@ mod tests {
             name: "g".into(),
             identity: crate::fixture::FixtureIdentity::default(),
             reset_epoch: 0,
+            calendar_delta: Default::default(),
             state_seed: "s1".into(),
             accounts: vec![Account {
                 id: "acct".into(),

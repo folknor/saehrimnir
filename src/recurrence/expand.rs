@@ -47,7 +47,16 @@
 //!   COUNT. Writes keep a recurring series on whole seconds, so EXDATE
 //!   and instance ids compare exactly.
 //! - An occurrence ends after the EXACT stored span (end - start), the
-//!   RFC 5545 DTEND rule; an all-day one after its day count.
+//!   RFC 5545 DTEND rule, unless the end was written as a DURATION: then
+//!   its nominal days are added to THAT occurrence's civil key in the
+//!   anchor zone and the exact part after ([`super::Nominal::end_from`],
+//!   RFC 5545 3.8.5.3 / RFC 8984 1.4.6). An all-day one ends after its
+//!   day count. Seeking bounds an occurrence's length by
+//!   [`super::Nominal::max_span`].
+//! - DTSTART's civil key is the clock it was WRITTEN at
+//!   ([`crate::fixture::Event::written_start`]): a wire write in a gap
+//!   stores the resolved instant, and later occurrences repeat the
+//!   written clock, not the resolved one.
 //! - The search is finite: with no COUNT it seeks straight to the period
 //!   near the caller's window; a rule with no civil candidate in a whole
 //!   Gregorian cycle (400 years, `C / gcd(C, INTERVAL)` periods) has
@@ -76,6 +85,12 @@ pub struct Series<'a> {
     pub zone: Option<TimeZone>,
     pub rule: Option<&'a str>,
     pub exdates: &'a [Timestamp],
+    /// The end as a written DURATION (every occurrence ends by it);
+    /// `None` ends each after the exact `end - start`.
+    pub duration: Option<super::Nominal>,
+    /// The written wall clock of DTSTART when it differs from `start`'s
+    /// reading (a gap): the anchor the rule generates from.
+    pub written: Option<DateTime>,
 }
 
 impl<'a> Series<'a> {
@@ -87,6 +102,8 @@ impl<'a> Series<'a> {
             zone: e.zone(),
             rule: e.recurrence_rule.as_deref(),
             exdates: &e.recurrence_exdates,
+            duration: e.duration,
+            written: e.written_start.filter(|_| !e.is_all_day),
         }
     }
 
@@ -100,6 +117,21 @@ impl<'a> Series<'a> {
         match &self.zone {
             Some(tz) => crate::timeutil::instant_to_local(ts, tz),
             None => crate::timeutil::civil_utc(ts),
+        }
+    }
+
+    /// DTSTART's civil reading: the written clock, else `start`'s.
+    fn anchor(&self) -> DateTime {
+        self.written.unwrap_or_else(|| self.civil(self.start))
+    }
+
+    /// The longest an occurrence can last: the exact span, or a written
+    /// duration's bound ([`super::Nominal::max_span`]). `None` when it
+    /// cannot be represented (the caller then walks without seeking).
+    pub fn max_span(&self) -> Option<SignedDuration> {
+        match self.duration {
+            Some(d) if !self.all_day => d.max_span(),
+            _ => Some(self.end.duration_since(self.start)),
         }
     }
 
@@ -122,8 +154,7 @@ impl<'a> Series<'a> {
         if self.all_day != matches!(stamp, Stamp::Date(_)) {
             return None;
         }
-        let span = self.end.duration_since(self.start);
-        let from = key.checked_sub(span).ok();
+        let from = self.max_span().and_then(|span| key.checked_sub(span).ok());
         self.occurrences(from)
             .take_while(|o| o.start <= key)
             .find(|o| o.start == key)
@@ -279,6 +310,8 @@ pub fn rule_generates_start(raw: &str, anchor: DateTime, all_day: bool) -> bool 
         zone: None,
         rule: Some(raw),
         exdates: &[],
+        duration: None,
+        written: None,
     };
     let seed = Occurrence {
         start,
@@ -326,7 +359,7 @@ impl Occurrences {
         let seed = Occurrence {
             start: s.start,
             end: s.end,
-            civil: vec![s.civil(s.start)],
+            civil: vec![s.anchor()],
             excluded: s.exdates.contains(&s.start),
         };
         let rule = s.rule.map(ParsedRule::parse);
@@ -362,7 +395,14 @@ struct Generator {
     seed: Timestamp,
     all_day: bool,
     zone: Option<TimeZone>,
+    /// The exact span every occurrence lasts, unless `duration` is set.
     span: SignedDuration,
+    /// A written timed DURATION: each occurrence ends by it, counted
+    /// from that occurrence's civil key.
+    duration: Option<super::Nominal>,
+    /// The longest occurrence ([`Series::max_span`]); `None` disables
+    /// seeking.
+    max_span: Option<SignedDuration>,
     until_instant: Option<Timestamp>,
     until_date: Option<Date>,
     count_left: Option<u32>,
@@ -387,7 +427,7 @@ impl Generator {
         from: Option<Timestamp>,
     ) -> Self {
         let freq = rule.freq.expect("checked by the caller");
-        let anchor = s.civil(s.start);
+        let anchor = s.anchor();
         let interval = i64::from(rule.interval.unwrap_or(1).max(1));
         apply_defaults(&mut rule, freq, anchor);
         let (until_instant, until_date) = match rule.until {
@@ -415,6 +455,8 @@ impl Generator {
             all_day: s.all_day,
             zone: s.zone.clone(),
             span: s.end.duration_since(s.start),
+            duration: s.duration.filter(|_| !s.all_day),
+            max_span: s.max_span(),
             until_instant,
             until_date,
             period: 0,
@@ -435,8 +477,11 @@ impl Generator {
 
     /// Skip the periods that cannot hold an occurrence ending after `f`.
     fn seek(&mut self, f: Timestamp) {
+        let Some(span) = self.max_span else {
+            return;
+        };
         let Ok(t) = f
-            .checked_sub(self.span)
+            .checked_sub(span)
             .and_then(|t| t.checked_sub(max_offset()))
             .and_then(|t| t.checked_sub(SignedDuration::from_hours(24)))
         else {
@@ -689,9 +734,16 @@ impl Generator {
             }
             *c -= 1;
         }
+        // A written duration ends each occurrence from its own civil key
+        // (the first reading generated for it; DTSTART's written clock
+        // for the seed, which is inserted first).
+        let end = match (self.duration, civil.first()) {
+            (Some(d), Some(c)) => d.end_from(at, *c, self.zone.as_ref()),
+            _ => at.checked_add(self.span).ok(),
+        };
         Some(Occurrence {
             start: at,
-            end: at.checked_add(self.span).unwrap_or(at),
+            end: end.unwrap_or(at).max(at),
             civil,
             excluded: self.exdates.contains(&at),
         })

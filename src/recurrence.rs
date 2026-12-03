@@ -566,6 +566,230 @@ pub fn check_series(
     Ok(())
 }
 
+/// An end written as a DURATION (RFC 5545 3.3.6 / 3.8.2.5, RFC 8984
+/// 1.4.6) rather than as an end instant: whole days are NOMINAL, added
+/// to the start's wall clock in the event's zone and resolved there (a
+/// gap past it, a fold to its earlier side), and the rest is exact time
+/// added afterwards. So `P1D` from 12:00 the day before a spring-forward
+/// ends at 12:00, where `PT24H` ends at 13:00. Weeks are folded into
+/// days (`P1W` reads back as `P7D`, the same duration).
+///
+/// An event that stores one ([`crate::fixture::Event::duration`]) ends
+/// every occurrence by it; one that stores none ends each occurrence
+/// after the exact stored span (the DTEND rule).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nominal {
+    pub days: i64,
+    pub exact: jiff::SignedDuration,
+}
+
+impl Nominal {
+    /// Parse `P[nW][nD][T[nH][nM][n[.f]S]]` (a leading `+` allowed, as
+    /// RFC 5545 permits). Negative durations are refused: an event ends
+    /// at or after its start.
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        let s = s.strip_prefix('+').unwrap_or(s);
+        parse_iso8601_duration(s)?;
+        let body = s.strip_prefix('P')?;
+        let (date, time) = body.split_once('T').unwrap_or((body, ""));
+        let days = if date.is_empty() {
+            0
+        } else {
+            parse_iso8601_duration(&format!("P{date}"))?.as_secs() / 86400
+        };
+        let exact = if time.is_empty() {
+            jiff::SignedDuration::ZERO
+        } else {
+            parse_iso8601_duration(&format!("PT{time}"))?
+        };
+        Some(Self { days, exact })
+    }
+
+    /// The end this duration gives a start at instant `at`, whose civil
+    /// reading in `zone` (`None`: UTC) is `civil`: the written wall clock,
+    /// which differs from `at`'s own reading only when the write landed
+    /// in a gap. With no days the exact part is added to `at` directly,
+    /// so a start on a fold's second side keeps that side.
+    pub fn end_from(
+        self,
+        at: Timestamp,
+        civil: jiff::civil::DateTime,
+        zone: Option<&jiff::tz::TimeZone>,
+    ) -> Option<Timestamp> {
+        let base = if self.days == 0 {
+            at
+        } else {
+            let target = civil
+                .checked_add(jiff::Span::new().try_days(self.days).ok()?)
+                .ok()?;
+            match zone {
+                Some(tz) => crate::timeutil::local_to_instant(target, tz)?,
+                None => crate::timeutil::utc(target)?,
+            }
+        };
+        base.checked_add(self.exact).ok()
+    }
+
+    /// The longest exact span this duration can take: the days at 24
+    /// hours, the offset swing between its two ends (each within 26
+    /// hours of its UTC reading), and the exact part.
+    pub fn max_span(self) -> Option<jiff::SignedDuration> {
+        if self.days == 0 {
+            return Some(self.exact);
+        }
+        jiff::SignedDuration::from_hours(24)
+            .checked_mul(i32::try_from(self.days).ok()?)?
+            .checked_add(jiff::SignedDuration::from_hours(52))?
+            .checked_add(self.exact)
+    }
+
+    /// The duration from `start` to `end` in `tz`: the most whole days
+    /// whose resolved day anchor does not pass `end`, then the exact
+    /// remainder from that anchor (so an Oslo 02:30 to 03:30 the next
+    /// day across spring-forward is `P1D`, the day anchor resolving past
+    /// the gap, not `P1DT1H`). [`Self::end_from`] gives `end` back.
+    pub fn between(start: Timestamp, end: Timestamp, tz: Option<&jiff::tz::TimeZone>) -> Self {
+        let civil = match tz {
+            Some(tz) => crate::timeutil::instant_to_local(start, tz),
+            None => crate::timeutil::civil_utc(start),
+        };
+        let end_date = match tz {
+            Some(tz) => crate::timeutil::instant_to_local(end, tz).date(),
+            None => crate::timeutil::civil_utc(end).date(),
+        };
+        let mut days = civil
+            .date()
+            .until(end_date)
+            .map_or(0, |s| i64::from(s.get_days()))
+            .max(0);
+        while days > 0 {
+            let candidate = Self {
+                days,
+                exact: jiff::SignedDuration::ZERO,
+            };
+            if let Some(anchor) = candidate.end_from(start, civil, tz)
+                && anchor <= end
+            {
+                return Self {
+                    days,
+                    exact: end.duration_since(anchor),
+                };
+            }
+            days -= 1;
+        }
+        Self::exact(end.duration_since(start).max(jiff::SignedDuration::ZERO))
+    }
+
+    /// An exact duration with no nominal days.
+    pub fn exact(d: jiff::SignedDuration) -> Self {
+        Self { days: 0, exact: d }
+    }
+
+    /// Whether this is a positive whole number of days (an all-day
+    /// event's span; `PT24H` multiples count, all-day labels being UTC).
+    pub fn is_whole_days(self) -> bool {
+        let e = self.exact;
+        self.days >= 0
+            && e.subsec_nanos() == 0
+            && e.as_secs() % 86400 == 0
+            && (self.days > 0 || e.is_positive())
+    }
+}
+
+impl std::fmt::Display for Nominal {
+    /// `P{d}D` and / or `T{h}H{m}M{s}S` (exact hours may pass 24 across a
+    /// fall-back day and are never folded into days); `PT0S` when empty.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.days <= 0 && self.exact <= jiff::SignedDuration::ZERO {
+            return f.write_str("PT0S");
+        }
+        f.write_str("P")?;
+        if self.days > 0 {
+            write!(f, "{}D", self.days)?;
+        }
+        if self.exact > jiff::SignedDuration::ZERO {
+            let mut secs = self.exact.as_secs();
+            let nanos = self.exact.subsec_nanos();
+            f.write_str("T")?;
+            let hours = secs / 3600;
+            if hours > 0 {
+                write!(f, "{hours}H")?;
+                secs %= 3600;
+            }
+            let minutes = secs / 60;
+            if minutes > 0 || (hours > 0 && (secs % 60 > 0 || nanos > 0)) {
+                write!(f, "{minutes}M")?;
+                secs %= 60;
+            }
+            if nanos > 0 {
+                let fraction = format!("{nanos:09}");
+                write!(f, "{secs}.{}S", fraction.trim_end_matches('0'))?;
+            } else if secs > 0 {
+                write!(f, "{secs}S")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An ISO 8601 duration in the JSCalendar / RFC 5545 vocabulary (weeks,
+/// days, hours, minutes, seconds with an optional fraction; no years or
+/// calendar months) as an exact length, days counted at 24 hours.
+pub fn parse_iso8601_duration(s: &str) -> Option<jiff::SignedDuration> {
+    let components = s.strip_prefix('P')?;
+    let (date, time) = match components.split_once('T') {
+        Some((date, time)) if !time.is_empty() => (date, time),
+        Some(_) => return None,
+        None if !components.is_empty() => (components, ""),
+        None => return None,
+    };
+    let (weeks, date) = duration_component(date, 'W')?;
+    let (days, date) = duration_component(date, 'D')?;
+    if !date.is_empty() {
+        return None;
+    }
+    let (hours, time) = duration_component(time, 'H')?;
+    let (minutes, time) = duration_component(time, 'M')?;
+    let (seconds, nanos) = if time.is_empty() {
+        (0, 0)
+    } else {
+        let seconds = time.strip_suffix('S')?;
+        if let Some((whole, fraction)) = seconds.split_once('.') {
+            if fraction.len() > 9 || fraction.ends_with('0') {
+                return None;
+            }
+            let nanos = i32::try_from(duration_digits(fraction)?).ok()?
+                * 10_i32.pow(9 - u32::try_from(fraction.len()).ok()?);
+            (duration_digits(whole)?, nanos)
+        } else {
+            (duration_digits(seconds)?, 0)
+        }
+    };
+    let total = weeks
+        .checked_mul(604800)?
+        .checked_add(days.checked_mul(86400)?)?
+        .checked_add(hours.checked_mul(3600)?)?
+        .checked_add(minutes.checked_mul(60)?)?
+        .checked_add(seconds)?;
+    Some(jiff::SignedDuration::new(total, nanos))
+}
+
+fn duration_component(s: &str, suffix: char) -> Option<(i64, &str)> {
+    match s.split_once(suffix) {
+        Some((digits, rest)) => Some((duration_digits(digits)?, rest)),
+        None => Some((0, s)),
+    }
+}
+
+fn duration_digits(s: &str) -> Option<i64> {
+    if s.bytes().all(|byte| byte.is_ascii_digit()) {
+        s.parse().ok()
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ParsedRule {
     pub freq: Option<Frequency>,
@@ -1039,6 +1263,8 @@ mod tests {
             zone: None,
             rule,
             exdates: &[],
+            duration: None,
+            written: None,
         };
         any_occurrence(&series, &jiff::tz::TimeZone::UTC, rs, re, overlaps)
     }
@@ -1174,6 +1400,8 @@ mod tests {
             zone: Some(jiff::tz::TimeZone::get(zone).unwrap()),
             rule: Some(rule),
             exdates: &[],
+            duration: None,
+            written: None,
         }
     }
 
@@ -1292,6 +1520,8 @@ mod tests {
             zone: None,
             rule: Some(rule),
             exdates: &[],
+            duration: None,
+            written: None,
         };
         assert_eq!(
             starts(&utc("FREQ=MONTHLY;COUNT=3"), 5),
@@ -1344,6 +1574,8 @@ mod tests {
             zone: None,
             rule: Some("FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=-1;COUNT=3"),
             exdates: &[],
+            duration: None,
+            written: None,
         };
         // Week 1 of 2025 is 2024-12-30 .. 2025-01-05; in calendar 2024 its
         // last day there is the 31st, in 2025 the 5th; week 1 of 2026
@@ -1383,6 +1615,8 @@ mod tests {
             zone: None,
             rule: Some("FREQ=DAILY;INTERVAL=7;BYDAY=TU"),
             exdates: &[],
+            duration: None,
+            written: None,
         };
         assert_eq!(starts(&s, 5), vec![at(2026, 1, 5, 9, 0)]);
         assert!(!matches(
