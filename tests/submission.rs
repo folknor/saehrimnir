@@ -341,8 +341,10 @@ async fn on_success_actions_run_after_every_submission_is_judged() {
 
 /// bifrost's create: `bodyStructure` of multipart/mixed holding a
 /// multipart/alternative text + html pair and one uploaded attachment.
-/// The attachment is stored and served; the text is the text/plain leaf,
-/// never the html value; a Message-ID is generated.
+/// The attachment is stored and served; both the text/plain and the
+/// text/html values are stored and read back in their own lists (with
+/// bifrost's RFC spelling `fetchHTMLBodyValues`); a Message-ID is
+/// generated.
 #[tokio::test]
 async fn email_set_create_stores_uploaded_attachments_and_generates_message_id() {
     let app = app();
@@ -363,8 +365,8 @@ async fn email_set_create_stores_uploaded_attachments_and_generates_message_id()
                         {
                             "type": "multipart/alternative",
                             "subParts": [
-                                { "partId": "html", "type": "text/html" },
                                 { "partId": "text", "type": "text/plain" },
+                                { "partId": "html", "type": "text/html" },
                             ],
                         },
                         { "blobId": blob, "type": "application/pdf", "name": "a.pdf", "disposition": "attachment" },
@@ -385,10 +387,18 @@ async fn email_set_create_stores_uploaded_attachments_and_generates_message_id()
     let got = call(
         &app,
         "Email/get",
-        json!({ "accountId": "account-1", "ids": [id], "fetchTextBodyValues": true }),
+        json!({
+            "accountId": "account-1",
+            "ids": [id],
+            "fetchTextBodyValues": true,
+            "fetchHTMLBodyValues": true,
+        }),
     )
     .await;
     let email = &got[0][1]["list"][0];
+    let html_part = email["htmlBody"][0]["partId"].as_str().unwrap();
+    assert_eq!(email["htmlBody"][0]["type"], "text/html");
+    assert_eq!(email["bodyValues"][html_part]["value"], "<p>rich</p>");
     assert_eq!(email["hasAttachment"], true);
     assert_eq!(email["attachments"][0]["blobId"], blob.as_str());
     assert_eq!(email["attachments"][0]["name"], "a.pdf");
@@ -488,11 +498,46 @@ async fn email_set_create_refuses_unknown_and_foreign_blobs() {
     }
 }
 
-/// An explicitly empty first text/plain value is the body; a later one
-/// does not overwrite it.
+/// The create body is stored whole or refused, never flattened: shapes
+/// the stored plain + HTML pair cannot serve back are `invalidProperties`
+/// on `bodyStructure` (two plain siblings, HTML-first alternative, a
+/// `multipart/related`, a parameter beyond `charset=utf-8`, a blob-backed
+/// body leaf); a leaf's role comes from its place in the tree, so a
+/// `text/html` attachment after the body stays an attachment.
 #[tokio::test]
-async fn email_set_create_keeps_an_empty_first_text_part() {
+async fn email_set_create_body_is_stored_whole_or_refused() {
     let app = app();
+    let leaf = |id: &str, t: &str| json!({ "partId": id, "type": t });
+    for structure in [
+        json!({ "type": "multipart/mixed", "subParts": [leaf("a", "text/plain"), leaf("b", "text/plain")] }),
+        json!({ "type": "multipart/alternative", "subParts": [leaf("b", "text/html"), leaf("a", "text/plain")] }),
+        json!({ "type": "multipart/related", "subParts": [leaf("a", "text/plain")] }),
+        leaf("a", "text/plain; format=flowed"),
+        leaf("a", "text/calendar"),
+        json!({ "blobId": "b", "type": "text/plain" }),
+    ] {
+        let res = call(
+            &app,
+            "Email/set",
+            json!({
+                "accountId": "account-1",
+                "create": { "e": {
+                    "mailboxIds": { "mbx-drafts": true },
+                    "bodyStructure": structure.clone(),
+                    "bodyValues": { "a": { "value": "" }, "b": { "value": "<p>b</p>" } },
+                } },
+            }),
+        )
+        .await;
+        assert_eq!(
+            res[0][1]["notCreated"]["e"]["properties"],
+            json!(["bodyStructure"]),
+            "{structure}: {res:?}"
+        );
+    }
+
+    // HTML-only body plus a CID-bearing text/html attachment.
+    let blob = upload(&app, "account-1", "text/html", b"<p>attached</p>").await;
     let res = call(
         &app,
         "Email/set",
@@ -501,27 +546,30 @@ async fn email_set_create_keeps_an_empty_first_text_part() {
             "create": { "e": {
                 "mailboxIds": { "mbx-drafts": true },
                 "bodyStructure": { "type": "multipart/mixed", "subParts": [
-                    { "partId": "a", "type": "text/plain" },
-                    { "partId": "b", "type": "text/plain" },
+                    leaf("h", "text/html"),
+                    { "blobId": blob, "type": "text/html", "cid": "c1" },
                 ] },
-                "bodyValues": { "a": { "value": "" }, "b": { "value": "second" } },
+                "bodyValues": { "h": { "value": "<p>only</p>" } },
             } },
         }),
     )
     .await;
     let id = res[0][1]["created"]["e"]["id"]
         .as_str()
-        .unwrap()
+        .unwrap_or_else(|| panic!("{res:?}"))
         .to_string();
     let got = call(
         &app,
         "Email/get",
-        json!({ "accountId": "account-1", "ids": [id], "fetchTextBodyValues": true }),
+        json!({ "accountId": "account-1", "ids": [id], "fetchAllBodyValues": true }),
     )
     .await;
     let email = &got[0][1]["list"][0];
-    let part = email["textBody"][0]["partId"].as_str().unwrap();
-    assert_eq!(email["bodyValues"][part]["value"], "");
+    assert_eq!(email["textBody"], json!([]));
+    let part = email["htmlBody"][0]["partId"].as_str().unwrap();
+    assert_eq!(email["bodyValues"][part]["value"], "<p>only</p>");
+    assert_eq!(email["attachments"][0]["type"], "text/html");
+    assert_eq!(email["attachments"][0]["cid"], "c1");
 }
 
 /// Two submissions of one email, one patch valid and one not: the email

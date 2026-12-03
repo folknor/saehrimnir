@@ -143,6 +143,35 @@ fn discovery_lua_fixture_matches_equivalent_toml() {
 }
 
 #[test]
+fn body_html_lua_fixture_matches_equivalent_toml() {
+    let from_toml = fixture::load(Path::new("fixtures/body-html.toml")).unwrap();
+    let from_lua = fixture::load(Path::new("fixtures/body-html.lua")).unwrap();
+    assert_eq!(
+        from_toml.emails[1].body,
+        fixture::Body {
+            text: None,
+            html: Some("<p>Only HTML.</p>".into()),
+        }
+    );
+    assert_eq!(content(from_toml), content(from_lua));
+}
+
+#[test]
+fn an_email_with_neither_body_text_nor_body_html_is_rejected() {
+    let err = lua::load_source(
+        r#"
+        fixture({ name = "nobody" })
+        account({ id = "a", name = "a@b" })
+        mailbox({ id = "mb", name = "Inbox", role = "inbox" })
+        email({ id = "e1", mailbox_ids = {"mb"}, received_at = "2026-01-15T10:00:00Z" })
+        "#,
+        "@nobody",
+    )
+    .unwrap_err();
+    assert!(err.contains("body_text, body_html or both"), "{err}");
+}
+
+#[test]
 fn body_raw_bytes_loads_and_lives_alongside_body_text() {
     // Adversarial-shape escape hatch: body_raw_bytes coexists with
     // body_text. Structured projections (JMAP/Gmail/Graph) read
@@ -164,7 +193,7 @@ fn body_raw_bytes_loads_and_lives_alongside_body_text() {
     )
     .unwrap();
     let em = &fix.emails[0];
-    assert!(matches!(&em.body, fixture::Body::Text(t) if t == "structured view"));
+    assert_eq!(em.body, fixture::Body::text("structured view".into()));
     assert_eq!(
         em.raw_bytes.as_deref(),
         Some("From: x@y\r\n\r\nbroken body")

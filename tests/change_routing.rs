@@ -123,9 +123,9 @@ async fn history_adds_project_each_lifetimes_own_body_and_account() {
     let mut bob = fixture.emails_for("account-bob").next().unwrap().clone();
     let id = "reused";
     alice.id = id.into();
-    alice.body = EmailBody::Text("Alice lifetime".into());
+    alice.body = EmailBody::text("Alice lifetime".into());
     bob.id = id.into();
-    bob.body = EmailBody::Text("Bob lifetime".into());
+    bob.body = EmailBody::text("Bob lifetime".into());
     fixture.change_script = vec![ChangeStep {
         id: "reissue".into(),
         ops: vec![
@@ -169,10 +169,10 @@ async fn gmail_history_preserves_threads_after_later_replacement() {
     alice
         .keywords
         .retain(|keyword| keyword != "$seen" && keyword != "$flagged");
-    alice.body = EmailBody::Text("Original lifetime".into());
+    alice.body = EmailBody::text("Original lifetime".into());
     let mut replacement = alice.clone();
     replacement.thread_id = "replacement-thread".into();
-    replacement.body = EmailBody::Text("Replacement lifetime".into());
+    replacement.body = EmailBody::text("Replacement lifetime".into());
     fixture.change_script = vec![
         ChangeStep {
             id: "first".into(),

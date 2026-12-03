@@ -332,6 +332,27 @@ Before both were parsed, the unknown attr made `parse_fetch_attrs`
 return `None` and the whole `UID FETCH` replied `BAD`, breaking
 bifrost's initial mail sync right after SELECT.
 
+### Message bodies
+
+A structured email's bytes come from the one MIME tree in
+`src/mime.rs`, shared with the Gmail payload (and, through
+`assembled_rfc822`, Graph `$value` and the JMAP `blob-<id>` download):
+a text/plain leaf, a text/html leaf, or `multipart/alternative` of
+plain then HTML when both are stored, nested as the first child of
+`multipart/mixed` when the email has attachments. Every multipart's
+boundary (`=_saehrimnir_<24 hex>_=`) is minted bottom-up from a
+SHA-256 of its subtype and rendered children, never an id, and
+re-minted until no child contains its delimiter; so two messages with
+the same content render the same bytes. `BODYSTRUCTURE` mirrors the
+tree (each multipart with its own `BOUNDARY`), and `BODY[section]` /
+`BODY[section.MIME]` take dotted paths (`1`, `1.2`): a leaf's section
+is its transfer-encoded payload, a nested multipart's its framed body,
+and for a single-leaf message `1` is the body itself. A path the tree
+does not hold answers `NIL`. bifrost hydrates through `BODY.PEEK[]`
+and reads `BODYSTRUCTURE` for its attachment search filter. A
+raw-bytes email answers `BODYSTRUCTURE` with one text/plain leaf over
+the raw body and only section `1` (see `reference/fixture-format.md`).
+
 ## Message fetching - delta / CONDSTORE
 
 - New messages: a bounded `UID SEARCH UID <last_uid+1>:<hi>` to find
@@ -647,10 +668,9 @@ delta on the same fixture.
   MOVE mint a new message: a fresh never-reissued id in the target's
   account, the source's content and INTERNALDATE, only the flags the
   caller could STORE on the target, threading within the target
-  account, and attachment blob ids prefixed with the new id. The
-  multipart boundary derives from the email id, so a copied
-  structured-attachment message is valid multipart whose bytes differ
-  from the source's in the boundary token.
+  account, and attachment blob ids prefixed with the new id. Multipart
+  boundaries derive from content alone (see "Message bodies"), so the
+  copy's `BODY[]` is byte-equal to the source's.
 - `APPEND <mailbox> [(<flags>)] ["<date-time>"] <literal>` files one
   message (bifrost: a draft as `(\Draft)` into Drafts, a sent message
   as `(\Seen)` into Sent). The target resolves for the authenticated

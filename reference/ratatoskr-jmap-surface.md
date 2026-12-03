@@ -82,7 +82,7 @@ In order, every method `jmap_initial_sync` reaches:
    and the walk never terminates.
    Source: `crates/jmap/src/sync/inventory.rs`.
 4. `Email/get` per batch of 50 ids, with the property list below,
-   `fetchTextBodyValues: true`, `fetchHtmlBodyValues: true`.
+   `fetchTextBodyValues: true`, `fetchHTMLBodyValues: true`.
    Source: `crates/jmap/src/sync/`.
 5. `Email/get` once more with empty ids - called by `get_email_state`
    purely to read a state token. **Mock must return a `state` field
@@ -168,9 +168,21 @@ entries of `Email/set` and `Email/import` (`id`, `blobId`, `threadId`,
 uploaded message. A valid Date header supplies `sentAt`. A missing or
 invalid Date falls back to `receivedAt`.
 
-`fetchTextBodyValues` / `fetchHtmlBodyValues` are sent as arguments
+`fetchTextBodyValues` / `fetchHTMLBodyValues` are sent as arguments
 on the `Email/get` call (see RFC 8621 §4.2.2). Both are `true` for
-ratatoskr's path.
+ratatoskr's path. The mock also honours the non-RFC spelling
+`fetchHtmlBodyValues` it historically read.
+
+Body lists: `textBody` holds the plain leaf (`<id>:text`, blob
+`blob-<id>-text`) when one is stored and `htmlBody` the HTML leaf
+(`<id>:html`, blob `blob-<id>-html`) when one is stored; each list is
+empty otherwise. This departs from RFC 8621 §4.1.4's suggestion of
+listing a lone leaf in both, deliberately: bifrost reads each list's
+values without checking `type`, so the RFC fallback would hand it HTML
+as plain text. A message with neither stored serves an empty plain
+leaf. A raw-bytes email serves its whole raw block as the plain value.
+Each body blob downloads exactly the value (and size) its list
+reports.
 
 ## What ratatoskr reads off `Email/get` responses
 
@@ -668,8 +680,7 @@ before any mutation; mismatch returns `stateMismatch`.
 ### `Email/set` create
 
 Every property a create names is either stored or refused; none is
-dropped (RFC 8620 §5.3), with one exception: an HTML body part (below).
-Accepted: `mailboxIds`, `keywords`,
+dropped (RFC 8620 §5.3). Accepted: `mailboxIds`, `keywords`,
 `receivedAt` (a `UTCDate`; omitted, the deterministic anchor - the
 latest `receivedAt` in the fixture, or a fixed epoch), `sentAt` (a
 `Date`, the `Date` header; omitted, `receivedAt`), `messageId` /
@@ -681,23 +692,37 @@ address: the Email model holds a single From), `to`, `cc`, `bcc`,
 `replyTo`, `sender`, `subject`, the body properties and
 `header:*` properties.
 
-The body comes either as `bodyStructure` (what bifrost sends: a
-text/plain and / or text/html leaf, under `multipart/alternative` when
-both, inside `multipart/mixed` with one `blobId` leaf per attachment)
-or as the flat `textBody` / `htmlBody` / `attachments` lists; giving
-both is `invalidProperties` naming the flat one. Each leaf carries
-exactly one of `partId` (a `bodyValues` entry, which must exist) and
-`blobId`; `type`, `name`, `disposition` and `cid` must be single-line
-strings. A multipart node (one with `subParts`) may carry neither, and
-a `partId` leaf in the tree must be `text/*`. The flat lists keep their
-roles: `textBody` / `htmlBody` parts are `partId`s whose explicit
-`type`, if any, is text/plain / text/html respectively, and
-`attachments` parts are `blobId`s; anything else is
-`invalidProperties` naming the list. The stored text is the first text/plain leaf's value (the first
-`textBody` part's in the flat form), even when that value is empty;
-empty when there is none. A text/html leaf is accepted and NOT stored: the
-Email has one plain-text body that every protocol projects, and
-refusing HTML would fail every rich-text send. Every `blobId` leaf
+The body comes either as `bodyStructure` (what bifrost's `build_body`
+sends: a text/plain and / or text/html leaf, under
+`multipart/alternative` plain-first when both, inside `multipart/mixed`
+with one `blobId` leaf per attachment) or as the flat `textBody` /
+`htmlBody` / `attachments` lists; giving both is `invalidProperties`
+naming the flat one. Each leaf carries exactly one of `partId` (a
+`bodyValues` entry, which must exist) and `blobId`; `type`, `name`,
+`disposition` and `cid` must be single-line strings, and a leaf may
+carry no other property (`header:*`, `charset`, `language`,
+`location`, ...: none is stored). A multipart node (one with
+`subParts`) carries only `type`, with no parameter, and `subParts`.
+
+The Email stores a plain-text and an HTML representation (either or
+both) and every protocol renders them through one MIME tree, so a body
+is stored whole or refused, never flattened. `bodyStructure` must be a
+body core - one text/plain or text/html `partId` leaf, or
+`multipart/alternative` of exactly a text/plain leaf then a text/html
+leaf - or a `multipart/mixed` whose first child is that core (or is
+already a `blobId` leaf, for a message with no body) and whose other
+children are `blobId` attachment leaves. A leaf's role comes from its
+place in that tree, not its type, so a text/html attachment after the
+body stays an attachment. A body leaf's `type` carries no parameter but
+`charset=utf-8`. Anything else - two plain siblings, an HTML-first
+alternative, `multipart/related`, a nested multipart among the
+attachments, a blob-backed body leaf, a `format=flowed` or non-text
+body - is `invalidProperties` naming `bodyStructure`. The flat lists
+keep their roles: at most one `textBody` part (`partId`, text/plain),
+at most one `htmlBody` part (`partId`, text/html), and `attachments`
+parts are `blobId`s; anything else is `invalidProperties` naming the
+list. Each stored value is its leaf's `bodyValues` value, empty
+included. Every `blobId` attachment leaf
 becomes an attachment (`hasAttachment` true), its bytes resolved from
 this account's `Blob/upload` store, else from an attachment of one of
 its JMAP-visible emails; a `cid` with no disposition is inline. An id
@@ -788,9 +813,10 @@ Mailbox as a client-mutable `Id[MailboxRights]|null`) whole or as
 `MailboxPatch` can emit all three forms. The mock models no share list,
 so the value is type-checked and not stored.
 
-`ContactCard/set` and `CalendarEvent/set` keep accepting unknown
-top-level keys (JSContact / JSCalendar are extensible), but share the
-structural `invalidPatch` checks.
+`CalendarEvent/set` keeps accepting unknown top-level keys (JSCalendar
+is extensible); `ContactCard/set` refuses a property the contact model
+cannot store with `invalidProperties` (store or refuse, see the
+contacts section). Both share the structural `invalidPatch` checks.
 
 `keywords` and `mailboxIds` are both RFC 8620 `Set`s, so a member's value MUST be
 `true`: on the full-replace form a key mapped to `false` is NOT a
@@ -1106,23 +1132,79 @@ What bifrost reads off a card (`contact_from_jmap`):
 - `addressBookIds` - object; bifrost takes the FIRST key as the
   card's address book.
 - `name.full` - display name (falls back to `name.given`).
-- `emails` - object of `{ address, contexts, pref }`; bifrost reads
-  `address` (and `pref == 1` for primary, first `contexts` key for
-  kind). Other JSContact maps it can read when present: `phones`
-  (`number`), `organizations` (`name` / `title`), `addresses`,
-  `notes` (`note`), `media` (`kind == "photo"` -> `uri`).
+- `emails` - `address`, kind from `label` then the first `contexts`
+  key, primary from the lowest `pref` rank.
+- `phones` - `number`, kind from `label`, then `features`, then
+  `contexts`; `pref` as for emails.
+- `organizations` (`name`, REQUIRED as a string or the entry is
+  skipped) joined to `titles` by `organizationId`.
+- `addresses` - `components` (street kinds joined as lines, plus
+  `locality` / `region` / `postcode` / `country`), `full` as the
+  formatted text, kind from the first `contexts` key ONLY (bifrost
+  does not read an address `label`), `pref`.
+- `notes` (`note`), `media` (`kind == "photo"` -> `uri`).
 
-What the v0 mock serves:
+What the mock serves:
 
 - `AddressBook/get` - one AddressBook per fixture `ContactFolder`
   (`id`, `name`, `isDefault`, `sortOrder: 0`, `isSubscribed: true`,
   `myRights` all-true). `ids = null` lists; an id array partitions.
 - `ContactCard/get` - a Card per fixture `Contact` with `@type`
   `"Card"`, `version` `"1.0"`, `id` + `uid` (both the contact id),
-  `addressBookIds: { <folder_id>: true }`, `kind: "individual"`,
-  `name.full` when the contact has a display name, and `emails`
-  keyed `e1`, `e2`, ... The fixture `Contact` has no phones / orgs /
-  addresses / notes / media, so those are omitted.
+  `addressBookIds: { <folder_id>: true }`, `kind: "individual"`, and
+  each stored field below; an empty field emits no map.
+
+Card projection (one codec, `src/jmap_contacts.rs`, read and write):
+
+| Model | JSContact |
+|---|---|
+| `display_name` | `name: { @type: Name, full }` |
+| `emails[i]` | `emails.e<i+1>: { @type: EmailAddress, address, <label>, pref? }` |
+| `phones[i]` | `phones.p<i+1>: { @type: Phone, number, <label>, pref? }` |
+| `organizations[i]` | `organizations.o<NNNN>: { @type: Organization, name }` (`""` for a title-only org) + `titles.t<NNNN>: { @type: Title, kind: title, name, organizationId: o<NNNN> }` when titled; NNNN is the 1-based index zero-padded to 4 |
+| `addresses[i]` | `addresses.a<i+1>: { @type: Address, components, isOrdered: false, full?, <label>, pref? }`; components are one `name` per street line, then `locality`, `region`, `postcode`, `country` |
+| `notes` | `notes.n1: { @type: Note, note }` |
+| `photo` | `media.p1: { @type: Media, kind: photo, uri }` (`ContactPhoto::uri`, so inline bytes are a base64 `data:` URI) |
+
+Label rule (`<label>` above): `home` is `contexts: { private: true }`,
+`work` is `contexts: { work: true }`, an address's `billing` /
+`delivery` their own contexts, a phone's RFC 9553 feature kinds
+(`mobile`, `voice`, `text`, `video`, `main-number`, `textphone`,
+`fax`, `pager`) a `features` key, anything else the free-text `label`.
+On write the inverse: `contexts` `private` -> `home`, any other single
+context verbatim, a phone `features` key verbatim, `label` verbatim.
+Preference: `pref: 1` marks the stored primary (at most one per list).
+
+Write rule: store or refuse, never drop. `ContactCard/set` create and
+update read the card through the same codec; an update is the stored
+card with the patch's top-level properties replaced (`null` removes),
+so a property the patch does not name is untouched (patching
+`organizations` alone keeps the stored `titles`, and vice versa).
+Each of these is `invalidProperties` naming the property, with nothing
+written: a `pref` other than 1 (the model keeps a flag, not a rank);
+two `pref: 1` in one list (`Contact::check_preferences` on the final
+contact); more than one `contexts` / `features` key, or two label
+sources on one entry; an address component kind other than `name` /
+`locality` / `region` / `postcode` / `country`, or a scalar component
+given twice; an organization key other than `name` (so `units`); a
+title of `kind` other than `title`, a title naming no organization, or
+two titles on one organization; more than one note; a `media` entry of
+any kind but `photo`, more than one photo, or a `data:` URI that does
+not decode (`ContactPhoto::from_uri`); a Card property with no slot
+(`nicknames`, `onlineServices`, ...); a client-chosen `id` / `uid`, or
+a `@type` / `version` / `kind` other than `Card` / `1.0` /
+`individual`; and a pointer below a stored map (`emails/e1/pref`),
+because map keys are derived from position and not kept. Map entries
+are read in numeric key order (`e2` before `e10`), so bifrost's
+unpadded `e0`..`e10` keys keep list order. A title with no
+`organizationId` is a title-only organization; an empty organization
+name reads back as none.
+
+Hidden parts JMAP cannot see are carried from the stored contact with
+`carry_hidden`: an email's display name (Graph `emailAddress.name`)
+by address, an organization's department by organization name. A
+changed address or organization name is a removal plus an addition, so
+nothing carries to it.
 - `ContactCard/query` - `Email/query`-shaped envelope. Supports
   `inAddressBook` (folder membership) and `text` (case-insensitive
   substring over display name + email address) filters, plus
@@ -1137,18 +1219,15 @@ What the v0 mock serves:
   `Fixture::mutate`, recording `contact_*` transitions (so a JMAP
   create surfaces in a follow-up Graph `contacts/delta`). Create
   mints `mock-contact-<n>` and pins the card's account from its
-  `addressBookIds` folder. `name` / `emails` / `addressBookIds` apply.
-  `addressBookIds` takes the full-replace object or member pointers -
+  `addressBookIds` folder, only once the card is known good (a refused
+  create mints nothing). Every Card property applies per the write rule
+  above. `addressBookIds` takes the full-replace object or member pointers -
   bifrost's move is `addressBookIds/<old>: null` +
   `addressBookIds/<new>: true` - folded into one set that must end with
   exactly one address book (the fixture `Contact` holds one), else
   `invalidProperties`. Create AND update require that address book to
   exist and belong to the request's `accountId`; a card in another
-  account is `notFound` to update and destroy. A pointer below a stored
-  property (`name/full`, `emails/e1`) is `invalidProperties`, because
-  the mock flattens those maps and cannot apply it. `media` and other
-  unmodelled properties are accepted and not stored, mirroring the
-  People-API write-back.
+  account is `notFound` to update and destroy.
 
 All reads scope by `accountId`. Still out of scope
 (`unknownMethod`): `AddressBook/set`, `AddressBook/changes`,
@@ -1265,18 +1344,31 @@ objects. The wire shape needs:
   `isSubscribed` / `sortOrder` but they must serialize cleanly.
   `state` is read for the calendar-list state token; we reuse the
   fixture-level `state` here.
-- `Calendar/changes` - v0 only handles `sinceState ==
-  fixture.state` (empty delta). Anything else returns
-  `cannotCalculateChanges`; the client tolerates that and falls
-  back to a fresh `Calendar/get`.
+- `Calendar/changes` - the shared `/changes` handler over
+  `Fixture::jmap_changes` (see § "`/changes` paging"), an
+  account-wide walk of the requesting account's change log.
 - `CalendarEvent/get` - no ids = list all. Returns JSCalendar
   objects with `id`, `uid`, `calendarIds`, `title`, `description`,
-  `start` (LocalDateTime "%Y-%m-%dT%H:%M:%S" or "%Y-%m-%d" all-day),
-  `duration` (ISO 8601), `timeZone` ("UTC"), `showWithoutTime` for
+  `start` (LocalDateTime "%Y-%m-%dT%H:%M:%S" or "%Y-%m-%d" all-day:
+  the wall clock the event's zone shows at its stored instant),
+  `duration` (ISO 8601, elapsed time), `timeZone` (the zone the
+  event was written in, "UTC" for none), `showWithoutTime` for
   all-day, `status` ("confirmed"), `locations` (`{"loc1": {"@type":
-  "Location", "name": ...}}`), `participants` (`{"<id>": {"@type":
+  "Location", "name": ...}}` - one location slot exists, so one
+  fixed id), `participants` (`{"<id>": {"@type":
   "Participant", "email", "sendTo": {"imip": "mailto:<addr>"},
-  "name", "roles": {"owner"|"attendee": true}}}`).
+  "calendarAddress": "mailto:<addr>", "name", "roles":
+  {"owner"|"attendee": true}}}`). `calendarAddress` is the JMAP
+  Calendars draft's scheduling URI and the field bifrost's RSVP
+  matches the account's identities against; on write it is read
+  first, then `sendTo.imip`, then `email`. The organizer's id is
+  `org`; an attendee's is derived from its scheduling address (`att-`
+  + the address with unreserved `%XX` escapes decoded and the domain
+  lower-cased, each non-alphanumeric byte escaped `_XX`; an address
+  too long for the 255-octet `Id` is `atx-` + a 64-bit hash; rows
+  sharing a base id get `-1`, `-2`, ... in list order), so an id
+  keeps naming the same person when the list is reordered or another
+  attendee removed. A client reads ids back from `/get`.
   ratatoskr reads back via
   `<ratatoskr>/crates/jmap/src/calendar_sync/payload.rs` -
   `extract_location`, `resolve_calendar_id`,
@@ -1295,20 +1387,28 @@ objects. The wire shape needs:
   `timeZone` argument (an IANA id; absent or null = `Etc/UTC`, which
   is what bifrost relies on - it sends bare UTC clock values and no
   `timeZone`). A `UTCDate`, a unix integer, or an unknown zone is
-  `invalidArguments`. Events are compared by their real instants: a
-  fixture event with a `time_zone` has its stored digits read in that
-  zone first.
-- `CalendarEvent/changes` - walks the change_log via
-  `Fixture::event_delta_since` unioned across every declared
-  calendar, since JMAP carries no calendar-id filter on
-  `/changes`. Returns `cannotCalculateChanges` for unknown / evicted
-  states. Source: `<ratatoskr>/crates/jmap/src/calendar_sync/
-  mod.rs::sync_events_delta`.
+  `invalidArguments`. Events are compared by their real instants
+  (every stored event time is one).
+- `CalendarEvent/changes` - the shared `/changes` handler over
+  `Fixture::jmap_changes`: one account-wide walk (JMAP carries no
+  calendar-id filter on `/changes`, and a per-calendar union would
+  report a moved event destroyed). Returns `cannotCalculateChanges`
+  for unknown / evicted states.
 - `CalendarEvent/set` - create / update / destroy. Mutations bump
   `Fixture::state` and record `event_*` transitions (same shape
   Graph and CalDAV writes use), so a JMAP create surfaces in a
   follow-up Graph `calendarView/delta`. Source:
   `<ratatoskr>/crates/jmap/src/calendar_sync/protocol.rs`.
+  `timeZone` is stored (a known IANA id, else `invalidProperties`;
+  `null`, JSCalendar's floating time, reads as UTC since the fixture
+  has no floating events) and a timed `start` is read in it. A
+  zone-only patch keeps the local `start` and moves the instant; a
+  duration-only patch keeps the start instant exactly. A path patch
+  `participants/{id}/participationStatus` resolves `{id}` through
+  the same address-derived scheme `/get` emits, and is
+  `invalidProperties` when it would store nothing: an id naming no
+  attendee, `org` (no organizer status slot), an address shared by
+  several rows, another sub-property, or an unknown status.
 
 Things that WILL break calendar sync if wrong:
 

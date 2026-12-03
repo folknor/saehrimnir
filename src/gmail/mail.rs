@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 
 use super::{AppState, error, ok_json};
 use crate::fixture::{
-    Address, Attachment, Body, Email, Fixture, GmailLabelColor, Mailbox, MutationDiff, Role,
+    Address, Attachment, Email, Fixture, GmailLabelColor, Mailbox, MutationDiff, Role,
 };
 
 /// Resolve the request's bearer to the account it authorizes.
@@ -681,9 +681,7 @@ fn thread_summaries(fixture: &Fixture, account_id: &str) -> Vec<ThreadSummary> {
                 .expect("thread group derived from emails is non-empty by construction");
             let snippet = messages
                 .last()
-                .map(|m| match &m.body {
-                    Body::Text(t) => t.chars().take(100).collect::<String>(),
-                })
+                .map(|m| m.body.display().chars().take(100).collect::<String>())
                 .unwrap_or_default();
             ThreadSummary {
                 id,
@@ -729,9 +727,7 @@ async fn get_thread(
 
     let snippet = messages
         .last()
-        .map(|m| match &m.body {
-            Body::Text(t) => t.chars().take(100).collect::<String>(),
-        })
+        .map(|m| m.body.display().chars().take(100).collect::<String>())
         .unwrap_or_default();
 
     let messages_json: Vec<Value> = messages
@@ -754,13 +750,16 @@ fn message_value(e: &Email, fixture: &Fixture) -> Value {
 
 fn project_message(e: &Email, labels: &[String], history_id: u64) -> Value {
     let payload = build_payload(e);
-    let body_size: u64 = match (e.raw_bytes.as_deref(), &e.body) {
-        (Some(raw), _) => raw.len() as u64,
-        (None, Body::Text(t)) => t.len() as u64,
+    let body_size: u64 = match e.raw_bytes.as_deref() {
+        Some(raw) => raw.len() as u64,
+        None => {
+            (e.body.text.as_deref().map_or(0, str::len)
+                + e.body.html.as_deref().map_or(0, str::len)) as u64
+        }
     };
-    let snippet = match (e.raw_bytes.as_deref(), &e.body) {
-        (Some(raw), _) => raw.chars().take(100).collect::<String>(),
-        (None, Body::Text(t)) => t.chars().take(100).collect::<String>(),
+    let snippet = match e.raw_bytes.as_deref() {
+        Some(raw) => raw.chars().take(100).collect::<String>(),
+        None => e.body.display().chars().take(100).collect::<String>(),
     };
     json!({
         "id": e.id,
@@ -815,61 +814,71 @@ fn build_payload(e: &Email) -> Value {
     // through the Gmail projection: CRLF-only bodies, bare-LF, 8-bit
     // sequences, oversized data, etc. The malformed-MIME tests in
     // `tests/malformed_mime.rs` exercise the full path.
-    let body_str = match (e.raw_bytes.as_deref(), &e.body) {
-        (Some(raw), _) => raw.to_string(),
-        (None, Body::Text(t)) => t.clone(),
-    };
-
-    if e.raw_bytes.is_some() || e.attachments.is_empty() {
+    if let Some(raw) = e.raw_bytes.as_deref() {
         headers.push(header("Content-Type", "text/plain; charset=utf-8"));
         headers.push(header("Content-Transfer-Encoding", "8bit"));
-        return text_leaf(String::new(), headers, &body_str);
+        return text_leaf(String::new(), "text/plain", headers, raw);
     }
 
-    // Multipart: root envelope + leaves. Real Gmail emits
-    // attachment leaves with `body.attachmentId` and no `body.data`,
-    // forcing clients to fetch via `/messages/{id}/attachments/{aid}`.
-    let boundary = format!("=_saehrimnir_{}_=", e.id);
-    headers.push(header(
-        "Content-Type",
-        &format!("multipart/mixed; boundary=\"{boundary}\""),
-    ));
-
-    let mut parts = Vec::with_capacity(1 + e.attachments.len());
-    let text_headers = vec![
-        header("Content-Type", "text/plain; charset=utf-8"),
-        header("Content-Transfer-Encoding", "8bit"),
-    ];
-    parts.push(text_leaf("0".to_string(), text_headers, &body_str));
-    for (i, a) in e.attachments.iter().enumerate() {
-        parts.push(attachment_leaf(format!("{}", i + 1), a));
-    }
-
-    let mut root = Map::new();
-    root.insert("partId".to_string(), Value::String(String::new()));
-    root.insert(
-        "mimeType".to_string(),
-        Value::String("multipart/mixed".to_string()),
-    );
-    root.insert("filename".to_string(), Value::String(String::new()));
-    root.insert("headers".to_string(), Value::Array(headers));
-    root.insert(
-        "body".to_string(),
-        json!({
-            "size": 0,
-        }),
-    );
-    root.insert("parts".to_string(), Value::Array(parts));
-    Value::Object(root)
+    // The structured message walks the shared MIME tree
+    // (`src/mime.rs`), the same one IMAP serves, so the two part trees
+    // agree. Part ids follow Gmail's scheme: root "", its children
+    // "0", "1", ..., a nested child "0.1". Real Gmail emits attachment
+    // leaves with `body.attachmentId` and no `body.data`, forcing
+    // clients to fetch via `/messages/{id}/attachments/{aid}`.
+    let root = crate::mime::tree(e);
+    let mut root_headers = headers;
+    root_headers.extend(root.headers.iter().map(|(n, v)| header(n, v)));
+    payload_node(e, &root, String::new(), root_headers)
 }
 
-fn text_leaf(part_id: String, headers: Vec<Value>, body_str: &str) -> Value {
+fn payload_node(
+    e: &Email,
+    node: &crate::mime::Entity,
+    part_id: String,
+    headers: Vec<Value>,
+) -> Value {
+    use crate::mime::{Kind, Role};
+    match &node.kind {
+        Kind::Leaf(l) => match l.role {
+            Role::Attachment(i) => attachment_leaf(part_id, headers, &e.attachments[i]),
+            Role::Plain | Role::Html => text_leaf(
+                part_id,
+                &node.mime_type(),
+                headers,
+                &String::from_utf8_lossy(&l.decoded),
+            ),
+        },
+        Kind::Multipart { children, .. } => {
+            let parts: Vec<Value> = children
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let id = if part_id.is_empty() {
+                        i.to_string()
+                    } else {
+                        format!("{part_id}.{i}")
+                    };
+                    let hs = c.headers.iter().map(|(n, v)| header(n, v)).collect();
+                    payload_node(e, c, id, hs)
+                })
+                .collect();
+            let mut obj = Map::new();
+            obj.insert("partId".to_string(), Value::String(part_id));
+            obj.insert("mimeType".to_string(), Value::String(node.mime_type()));
+            obj.insert("filename".to_string(), Value::String(String::new()));
+            obj.insert("headers".to_string(), Value::Array(headers));
+            obj.insert("body".to_string(), json!({ "size": 0 }));
+            obj.insert("parts".to_string(), Value::Array(parts));
+            Value::Object(obj)
+        }
+    }
+}
+
+fn text_leaf(part_id: String, mime_type: &str, headers: Vec<Value>, body_str: &str) -> Value {
     let mut leaf = Map::new();
     leaf.insert("partId".to_string(), Value::String(part_id));
-    leaf.insert(
-        "mimeType".to_string(),
-        Value::String("text/plain".to_string()),
-    );
+    leaf.insert("mimeType".to_string(), Value::String(mime_type.to_string()));
     leaf.insert("filename".to_string(), Value::String(String::new()));
     leaf.insert("headers".to_string(), Value::Array(headers));
     leaf.insert(
@@ -882,21 +891,9 @@ fn text_leaf(part_id: String, headers: Vec<Value>, body_str: &str) -> Value {
     Value::Object(leaf)
 }
 
-fn attachment_leaf(part_id: String, a: &Attachment) -> Value {
-    let mut headers = vec![
-        header(
-            "Content-Type",
-            &format!("{}; name=\"{}\"", a.content_type, a.name),
-        ),
-        header(
-            "Content-Disposition",
-            &format!("{}; filename=\"{}\"", a.disposition.as_str(), a.name),
-        ),
-        header("Content-Transfer-Encoding", "base64"),
-    ];
-    if let Some(cid) = &a.cid {
-        headers.push(header("Content-ID", &format!("<{cid}>")));
-    }
+/// An attachment leaf; `headers` are the tree node's own MIME fields,
+/// the ones IMAP frames the part with.
+fn attachment_leaf(part_id: String, headers: Vec<Value>, a: &Attachment) -> Value {
     let mut leaf = Map::new();
     leaf.insert("partId".to_string(), Value::String(part_id));
     leaf.insert(

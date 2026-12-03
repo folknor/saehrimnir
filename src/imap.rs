@@ -23,7 +23,7 @@ use tokio_rustls::TlsAcceptor;
 
 use jiff::{Timestamp, civil};
 
-use crate::fixture::{Address, Body, Email, Fixture, Mailbox, OWNER_RIGHTS, Role};
+use crate::fixture::{Address, Attachment, Email, Fixture, Mailbox, OWNER_RIGHTS, Role};
 
 /// Greeting line emitted as soon as the connection is accepted, before
 /// the client says anything. Per RFC 3501 sec 7.1, an `* OK` greeting
@@ -2251,17 +2251,15 @@ impl Conn {
             self.note_flags_reported(&reported);
         }
 
-        // Per-attachment-byte sleep. Walk requested BODY[N] attrs
-        // (N>=2 is the attachment-part path; N=1 is the text body
-        // and not gated). For each that resolves to an actual
-        // attachment on this email, sleep with the per-blob_id
+        // Per-attachment-byte sleep. Walk requested BODY[section]
+        // attrs; each that resolves (through the MIME tree) to an
+        // attachment leaf on this email sleeps with the per-blob_id
         // override so a script can stage one slow attachment among
-        // several fast ones.
+        // several fast ones. Body leaves (plain / HTML) are not gated.
         for (seq, uid, modseq, email) in snapshot {
             for attr in &attrs {
-                if let FetchAttr::BodyPart(n) = attr
-                    && *n >= 2
-                    && let Some(att) = email.attachments.get((*n as usize) - 2)
+                if let FetchAttr::BodyPart(p) = attr
+                    && let Some(att) = section_attachment(&email, p)
                 {
                     self.latency.sleep_for_attachment(&att.blob_id).await;
                 }
@@ -4951,14 +4949,15 @@ enum FetchAttr {
     BodyText,
     /// `BODYSTRUCTURE`. Nested IMAP body structure per RFC 3501 §7.4.2.
     BodyStructure,
-    /// `BODY[N]` where N is a 1-based part number into the multipart
-    /// tree. For single-part messages, only `BODY[1]` is valid (and
-    /// equivalent to `BODY[TEXT]`).
-    BodyPart(u32),
-    /// `BODY[N.MIME]` - the MIME headers of part N (the part-level
-    /// Content-Type / Content-Transfer-Encoding / Content-Disposition
-    /// block) without the part body itself.
-    BodyPartMime(u32),
+    /// `BODY[section]` where section is a dotted path of 1-based part
+    /// numbers into the MIME tree (`1`, `1.2`). For single-part
+    /// messages, only `BODY[1]` is valid (and equivalent to
+    /// `BODY[TEXT]`).
+    BodyPart(Vec<u32>),
+    /// `BODY[section.MIME]` - the MIME headers of that part (the
+    /// part-level Content-Type / Content-Transfer-Encoding /
+    /// Content-Disposition block) without the part body itself.
+    BodyPartMime(Vec<u32>),
 }
 
 fn parse_fetch_attrs(s: &str) -> Option<Vec<FetchAttr>> {
@@ -5006,8 +5005,8 @@ fn fetch_attr_name(attr: &FetchAttr) -> String {
         FetchAttr::BodyHeader => "BODY[HEADER]".into(),
         FetchAttr::BodyText => "BODY[TEXT]".into(),
         FetchAttr::BodyStructure => "BODYSTRUCTURE".into(),
-        FetchAttr::BodyPart(n) => format!("BODY[{n}]"),
-        FetchAttr::BodyPartMime(n) => format!("BODY[{n}.MIME]"),
+        FetchAttr::BodyPart(p) => format!("BODY[{}]", section_string(p)),
+        FetchAttr::BodyPartMime(p) => format!("BODY[{}.MIME]", section_string(p)),
     }
 }
 
@@ -5019,18 +5018,16 @@ fn parse_part_section(token: &str) -> Option<FetchAttr> {
         .strip_prefix("BODY[")
         .or_else(|| token.strip_prefix("BODY.PEEK["))?;
     let inner = after.strip_suffix(']')?;
+    // A section path is one or more non-zero part numbers joined by `.`.
+    let path = |s: &str| -> Option<Vec<u32>> {
+        s.split('.')
+            .map(|n| n.parse::<u32>().ok().filter(|&n| n != 0))
+            .collect()
+    };
     if let Some(num) = inner.strip_suffix(".MIME") {
-        let n: u32 = num.parse().ok()?;
-        if n == 0 {
-            return None;
-        }
-        Some(FetchAttr::BodyPartMime(n))
+        Some(FetchAttr::BodyPartMime(path(num)?))
     } else {
-        let n: u32 = inner.parse().ok()?;
-        if n == 0 {
-            return None;
-        }
-        Some(FetchAttr::BodyPart(n))
+        Some(FetchAttr::BodyPart(path(inner)?))
     }
 }
 
@@ -5282,8 +5279,9 @@ impl RenderedRfc822 {
                 full: raw.clone(),
             };
         }
-        let headers = render_rfc822_headers(email);
-        let text = render_rfc822_text_body(email);
+        let root = crate::mime::tree(email);
+        let headers = canonical_headers(email, &root);
+        let text = root.body().to_string();
         let mut full = String::with_capacity(headers.len() + 2 + text.len());
         full.push_str(&headers);
         full.push_str("\r\n");
@@ -5378,16 +5376,24 @@ fn fetch_response_line(
             FetchAttr::BodyStructure => {
                 out.push_str(&format!("BODYSTRUCTURE {}", render_bodystructure(email)));
             }
-            FetchAttr::BodyPart(n) => match render_part_n(email, *n) {
-                Some(bytes) => out.push_str(&format!("BODY[{n}] {{{}}}\r\n{bytes}", bytes.len())),
-                None => out.push_str(&format!("BODY[{n}] NIL")),
-            },
-            FetchAttr::BodyPartMime(n) => match render_part_n_mime(email, *n) {
-                Some(bytes) => {
-                    out.push_str(&format!("BODY[{n}.MIME] {{{}}}\r\n{bytes}", bytes.len()));
+            FetchAttr::BodyPart(p) => {
+                let n = section_string(p);
+                match render_part_n(email, p) {
+                    Some(bytes) => {
+                        out.push_str(&format!("BODY[{n}] {{{}}}\r\n{bytes}", bytes.len()));
+                    }
+                    None => out.push_str(&format!("BODY[{n}] NIL")),
                 }
-                None => out.push_str(&format!("BODY[{n}.MIME] NIL")),
-            },
+            }
+            FetchAttr::BodyPartMime(p) => {
+                let n = section_string(p);
+                match render_part_n_mime(email, p) {
+                    Some(bytes) => {
+                        out.push_str(&format!("BODY[{n}.MIME] {{{}}}\r\n{bytes}", bytes.len()));
+                    }
+                    None => out.push_str(&format!("BODY[{n}.MIME] NIL")),
+                }
+            }
         }
     }
     out.push_str(")\r\n");
@@ -5545,6 +5551,11 @@ fn render_rfc822_headers(email: &Email) -> String {
     if let Some(raw) = &email.raw_bytes {
         return split_raw(raw).0.to_string();
     }
+    canonical_headers(email, &crate::mime::tree(email))
+}
+
+/// The header block of a structured email whose MIME tree is `root`.
+fn canonical_headers(email: &Email, root: &crate::mime::Entity) -> String {
     let mut out = String::new();
     if let Some(from) = &email.from {
         push_header(&mut out, "From", &format_address(from));
@@ -5583,161 +5594,26 @@ fn render_rfc822_headers(email: &Email) -> String {
         out.push_str("\r\n");
     }
     push_header(&mut out, "MIME-Version", "1.0");
-    if email.attachments.is_empty() {
-        push_header(&mut out, "Content-Type", "text/plain; charset=utf-8");
-        push_header(&mut out, "Content-Transfer-Encoding", "8bit");
-    } else {
-        push_header(
-            &mut out,
-            "Content-Type",
-            &format!(
-                "multipart/mixed; boundary=\"{}\"",
-                multipart_boundary(email)
-            ),
-        );
+    // The root entity's own fields (Content-Type, and the transfer
+    // encoding of a single-leaf body) come from the shared MIME tree.
+    for (name, value) in &root.headers {
+        push_header(&mut out, name, value);
     }
     out
 }
 
-fn render_rfc822_text_body(email: &Email) -> String {
-    if let Some(raw) = &email.raw_bytes {
-        return split_raw(raw).1.to_string();
-    }
-    if email.attachments.is_empty() {
-        return match &email.body {
-            Body::Text(t) => normalize_crlf(t),
-        };
-    }
-    render_multipart_body(email)
-}
-
-fn multipart_boundary(email: &Email) -> String {
-    format!("=_saehrimnir_{}_=", email.id)
-}
-
-fn render_multipart_body(email: &Email) -> String {
-    let boundary = multipart_boundary(email);
-    let mut out = String::new();
-    // Part 1: text body.
-    out.push_str(&format!("--{boundary}\r\n"));
-    out.push_str(&part_mime_text());
-    out.push_str(&match &email.body {
-        Body::Text(t) => normalize_crlf(t),
-    });
-    out.push_str("\r\n");
-    // Part 2..N: attachments.
-    for a in &email.attachments {
-        out.push_str(&format!("--{boundary}\r\n"));
-        out.push_str(&part_mime_attachment(a));
-        out.push_str(&base64_wrapped(&a.data));
-        out.push_str("\r\n");
-    }
-    out.push_str(&format!("--{boundary}--\r\n"));
-    out
-}
-
-fn part_mime_text() -> String {
-    let mut out = String::new();
-    push_header(&mut out, "Content-Type", "text/plain; charset=utf-8");
-    push_header(&mut out, "Content-Transfer-Encoding", "8bit");
-    out.push_str("\r\n");
-    out
-}
-
-fn part_mime_attachment(a: &crate::fixture::Attachment) -> String {
-    let mut out = String::new();
-    push_header(
-        &mut out,
-        "Content-Type",
-        &format!("{}; name=\"{}\"", a.content_type, a.name),
-    );
-    push_header(
-        &mut out,
-        "Content-Disposition",
-        &format!("{}; filename=\"{}\"", a.disposition.as_str(), a.name),
-    );
-    push_header(&mut out, "Content-Transfer-Encoding", "base64");
-    if let Some(cid) = &a.cid {
-        push_header(&mut out, "Content-ID", &format!("<{cid}>"));
-    }
-    out.push_str("\r\n");
-    out
-}
-
-/// Standard base64 (with padding), wrapped at 76 chars per line, CRLF
-/// separated. Final line gets a trailing CRLF so the next boundary sits
-/// on its own line.
-fn base64_wrapped(input: &[u8]) -> String {
-    const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut encoded = String::with_capacity(input.len().div_ceil(3) * 4);
-    let (chunks, rem) = input.as_chunks::<3>();
-    for &[c0, c1, c2] in chunks {
-        let n = (u32::from(c0) << 16) | (u32::from(c1) << 8) | u32::from(c2);
-        encoded.push(ALPHA[((n >> 18) & 0x3f) as usize] as char);
-        encoded.push(ALPHA[((n >> 12) & 0x3f) as usize] as char);
-        encoded.push(ALPHA[((n >> 6) & 0x3f) as usize] as char);
-        encoded.push(ALPHA[(n & 0x3f) as usize] as char);
-    }
-    match rem.len() {
-        1 => {
-            let n = u32::from(rem[0]) << 16;
-            encoded.push(ALPHA[((n >> 18) & 0x3f) as usize] as char);
-            encoded.push(ALPHA[((n >> 12) & 0x3f) as usize] as char);
-            encoded.push_str("==");
-        }
-        2 => {
-            let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
-            encoded.push(ALPHA[((n >> 18) & 0x3f) as usize] as char);
-            encoded.push(ALPHA[((n >> 12) & 0x3f) as usize] as char);
-            encoded.push(ALPHA[((n >> 6) & 0x3f) as usize] as char);
-            encoded.push('=');
-        }
-        _ => {}
-    }
-    let mut out = String::with_capacity(encoded.len() + encoded.len() / 76 * 2);
-    let mut i = 0;
-    while i < encoded.len() {
-        let end = (i + 76).min(encoded.len());
-        out.push_str(&encoded[i..end]);
-        out.push_str("\r\n");
-        i = end;
-    }
-    out
-}
-
-/// Render IMAP `BODYSTRUCTURE` for an email. Single-part text and
-/// multipart/mixed are the only shapes v0 emits. Raw-bytes emails
-/// project as a single text/plain leaf reporting the raw octet
-/// count + line count - this is a deliberate lie for adversarial-
-/// shape fixtures (the bytes might be malformed multipart that the
-/// mock cannot honestly summarise), but it gives a syntactically
-/// valid response a non-parsing client can ignore.
+/// Render IMAP `BODYSTRUCTURE` for an email: the shared MIME tree's
+/// structure (`src/mime.rs`). Raw-bytes emails project as a single
+/// text/plain leaf reporting the raw octet count + line count - this
+/// is a deliberate lie for adversarial-shape fixtures (the bytes might
+/// be malformed multipart that the mock cannot honestly summarise), but
+/// it gives a syntactically valid response a non-parsing client can
+/// ignore.
 fn render_bodystructure(email: &Email) -> String {
     if let Some(raw) = &email.raw_bytes {
         return body_structure_text_leaf(raw, "8BIT", &[("CHARSET", "utf-8")]);
     }
-    if email.attachments.is_empty() {
-        let body = match &email.body {
-            Body::Text(t) => normalize_crlf(t),
-        };
-        return body_structure_text_leaf(&body, "8BIT", &[("CHARSET", "utf-8")]);
-    }
-    let mut parts = String::new();
-    let body = match &email.body {
-        Body::Text(t) => normalize_crlf(t),
-    };
-    parts.push_str(&body_structure_text_leaf(
-        &body,
-        "8BIT",
-        &[("CHARSET", "utf-8")],
-    ));
-    for a in &email.attachments {
-        parts.push_str(&body_structure_attachment_leaf(a));
-    }
-    format!(
-        "({parts} \"MIXED\" (\"BOUNDARY\" \"{}\") NIL NIL NIL)",
-        multipart_boundary(email)
-    )
+    crate::mime::tree(email).bodystructure()
 }
 
 fn body_structure_text_leaf(body: &str, encoding: &str, params: &[(&str, &str)]) -> String {
@@ -5748,37 +5624,6 @@ fn body_structure_text_leaf(body: &str, encoding: &str, params: &[(&str, &str)])
         "(\"TEXT\" \"PLAIN\" {} NIL NIL \"{encoding}\" {octets} {lines})",
         format_params(params)
     )
-}
-
-fn body_structure_attachment_leaf(a: &crate::fixture::Attachment) -> String {
-    let (typ, sub) = split_media_type(&a.content_type);
-    let encoded = base64_wrapped(&a.data);
-    let octets = encoded.len();
-    let params = [("NAME", a.name.as_str())];
-    if typ.eq_ignore_ascii_case("text") {
-        let lines = encoded.matches("\r\n").count();
-        format!(
-            "(\"{}\" \"{}\" {} NIL NIL \"BASE64\" {octets} {lines})",
-            typ.to_uppercase(),
-            sub.to_uppercase(),
-            format_params(&params)
-        )
-    } else {
-        format!(
-            "(\"{}\" \"{}\" {} NIL NIL \"BASE64\" {octets})",
-            typ.to_uppercase(),
-            sub.to_uppercase(),
-            format_params(&params)
-        )
-    }
-}
-
-fn split_media_type(ct: &str) -> (&str, &str) {
-    let main = ct.split(';').next().unwrap_or(ct).trim();
-    match main.split_once('/') {
-        Some((t, s)) => (t, s),
-        None => (main, "PLAIN"),
-    }
 }
 
 fn format_params(params: &[(&str, &str)]) -> String {
@@ -5796,60 +5641,58 @@ fn format_params(params: &[(&str, &str)]) -> String {
     out
 }
 
-/// Return the wire bytes for `BODY[N]`. Part 1 is the text body, parts
-/// 2..N+1 are the attachments. For single-part messages, only N=1 is
-/// valid (and equals the body text). Returns `None` for out-of-range
-/// part numbers. Raw-bytes emails answer N=1 with the post-header
-/// slice (matching what `BODY[TEXT]` returns) and `None` for any
-/// other N - the mock does not parse the raw block to discover sub-
-/// parts.
-fn render_part_n(email: &Email, n: u32) -> Option<String> {
-    if n == 0 {
-        return None;
-    }
+/// Return the wire bytes for `BODY[section]`: the entity body the
+/// section path resolves to in the shared MIME tree (a leaf's
+/// transfer-encoded payload, or a nested multipart's framed body).
+/// Returns `None` for a path the tree does not hold. Raw-bytes emails
+/// answer `1` with the post-header slice (matching what `BODY[TEXT]`
+/// returns) and `None` for any other path - the mock does not parse
+/// the raw block to discover sub-parts.
+fn render_part_n(email: &Email, path: &[u32]) -> Option<String> {
     if let Some(raw) = &email.raw_bytes {
-        if n == 1 {
-            return Some(split_raw(raw).1.to_string());
-        }
-        return None;
+        return (path == [1]).then(|| split_raw(raw).1.to_string());
     }
-    if n == 1 {
-        return Some(match &email.body {
-            Body::Text(t) => normalize_crlf(t),
-        });
-    }
-    let idx = (n as usize) - 2;
-    let att = email.attachments.get(idx)?;
-    Some(base64_wrapped(&att.data))
+    crate::mime::tree(email)
+        .section(path)
+        .map(|e| e.body().to_string())
 }
 
-/// Return the MIME header block for `BODY[N.MIME]` (Content-Type +
-/// Content-Transfer-Encoding + optional Content-Disposition / -ID,
-/// terminated by a blank line). For single-part messages only N=1 is
-/// valid; the MIME headers there are the message-level Content-Type
-/// and -Encoding pair.
-fn render_part_n_mime(email: &Email, n: u32) -> Option<String> {
-    if n == 0 {
-        return None;
-    }
+/// Return the MIME header block for `BODY[section.MIME]` (the
+/// entity's own Content-Type / Content-Transfer-Encoding / optional
+/// Content-Disposition / -ID fields, terminated by a blank line). For a
+/// single-leaf message, section `1` is the message body and its fields
+/// are the message-level Content-Type and -Encoding pair.
+fn render_part_n_mime(email: &Email, path: &[u32]) -> Option<String> {
     if let Some(raw) = &email.raw_bytes {
-        if n == 1 {
-            return Some(split_raw(raw).0.to_string());
-        }
+        return (path == [1]).then(|| split_raw(raw).0.to_string());
+    }
+    crate::mime::tree(email)
+        .section(path)
+        .map(crate::mime::Entity::mime_header_block)
+}
+
+/// The attachment a `BODY[section]` path resolves to, if any, for the
+/// per-attachment latency knob.
+fn section_attachment<'a>(email: &'a Email, path: &[u32]) -> Option<&'a Attachment> {
+    if email.raw_bytes.is_some() {
         return None;
     }
-    if email.attachments.is_empty() {
-        if n == 1 {
-            return Some(part_mime_text());
-        }
-        return None;
+    let root = crate::mime::tree(email);
+    match &root.section(path)?.kind {
+        crate::mime::Kind::Leaf(l) => match l.role {
+            crate::mime::Role::Attachment(i) => email.attachments.get(i),
+            _ => None,
+        },
+        crate::mime::Kind::Multipart { .. } => None,
     }
-    if n == 1 {
-        return Some(part_mime_text());
-    }
-    let idx = (n as usize) - 2;
-    let att = email.attachments.get(idx)?;
-    Some(part_mime_attachment(att))
+}
+
+/// `1.2.3` spelling of a section path.
+fn section_string(path: &[u32]) -> String {
+    path.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 fn push_header(out: &mut String, name: &str, value: &str) {
@@ -5883,21 +5726,6 @@ fn format_address(a: &Address) -> String {
 
 fn format_address_list(xs: &[Address]) -> String {
     xs.iter().map(format_address).collect::<Vec<_>>().join(", ")
-}
-
-/// Force every `\n` to `\r\n` so the RFC 822 wire body has consistent
-/// line endings, which matters for the literal-block byte count.
-fn normalize_crlf(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev = '\0';
-    for c in s.chars() {
-        if c == '\n' && prev != '\r' {
-            out.push('\r');
-        }
-        out.push(c);
-        prev = c;
-    }
-    out
 }
 
 /// Match an IMAP LIST pattern. v0 supports `*` (match anything) and
@@ -6036,7 +5864,7 @@ mod tests {
             in_reply_to: vec![],
             references: vec![],
             has_attachment: false,
-            body: Body::Text("x".into()),
+            body: Body::text("x".into()),
             attachments: vec![],
             raw_bytes: None,
             extra_headers: Vec::new(),
@@ -7051,7 +6879,7 @@ mod tests {
             in_reply_to: vec![],
             references: vec![],
             has_attachment: false,
-            body: Body::Text("hi\nthere".into()),
+            body: Body::text("hi\nthere".into()),
             attachments: vec![],
             raw_bytes: None,
             extra_headers: Vec::new(),

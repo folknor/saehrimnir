@@ -703,17 +703,37 @@ async fn download(
             )
                 .into_response();
         }
-        // Text body-part blob (`blob-<id>-text`), the part-level blob the
-        // `Email/get` `textBody` projection advertises. Cheap to serve and
-        // flagged alongside the whole-message blob in `gaps.md`.
-        if blob_id == format!("blob-{}-text", email.id) {
-            let crate::fixture::Body::Text(text) = &email.body;
-            return (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "text/plain".to_string())],
-                Body::from(text.clone().into_bytes()),
-            )
-                .into_response();
+        // Body-part blobs (`blob-<id>-text`, `blob-<id>-html`), the
+        // part-level blobs `Email/get` `textBody` / `htmlBody` advertise.
+        // Each serves exactly the value (and so the size) that projection
+        // reports: a raw email's text part is its whole raw block.
+        let text_part = match email.raw_bytes.as_deref() {
+            Some(raw) => Some(raw),
+            None => email
+                .body
+                .text
+                .as_deref()
+                .or(email.body.html.is_none().then_some("")),
+        };
+        let html_part = email
+            .raw_bytes
+            .is_none()
+            .then_some(email.body.html.as_deref())
+            .flatten();
+        for (suffix, mime, part) in [
+            ("text", "text/plain", text_part),
+            ("html", "text/html", html_part),
+        ] {
+            if let Some(part) = part
+                && blob_id == format!("blob-{}-{suffix}", email.id)
+            {
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, mime.to_string())],
+                    Body::from(part.as_bytes().to_vec()),
+                )
+                    .into_response();
+            }
         }
         for att in &email.attachments {
             if att.blob_id == blob_id {

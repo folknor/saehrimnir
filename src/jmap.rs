@@ -1499,10 +1499,12 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         .get("fetchTextBodyValues")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let fetch_html = args
-        .get("fetchHtmlBodyValues")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    // RFC 8621 section 4.2 spells it `fetchHTMLBodyValues` (what
+    // bifrost sends); the mock long read `fetchHtmlBodyValues` only, so
+    // both are honoured.
+    let fetch_html = ["fetchHTMLBodyValues", "fetchHtmlBodyValues"]
+        .iter()
+        .any(|k| args.get(*k).and_then(Value::as_bool).unwrap_or(false));
     let fetch_all = args
         .get("fetchAllBodyValues")
         .and_then(Value::as_bool)
@@ -1724,43 +1726,56 @@ fn body_parts_and_values(
     fetch_html: bool,
     fetch_all: bool,
 ) -> (Value, Value, Option<Value>) {
-    // Both fixture body sources are UTF-8 strings. The raw override
-    // preserves authored content such as unusual line endings.
-    let body_str: &str = match (e.raw_bytes.as_deref(), &e.body) {
-        (Some(raw), _) => raw,
-        (None, Body::Text(text)) => text,
+    // The two body slots, each `(slot, type, value)`. A raw email serves
+    // its whole raw block as the plain value (the raw override preserves
+    // authored content such as unusual line endings). `textBody` lists
+    // only the plain leaf and `htmlBody` only the HTML leaf: bifrost's
+    // reader (`collect_body_values`) takes each list's values without
+    // checking the type, so the RFC 8621 section 4.1.4 fallback of
+    // listing a lone leaf in both would hand it HTML as plain text.
+    let (text, html): (Option<&str>, Option<&str>) = match e.raw_bytes.as_deref() {
+        Some(raw) => (Some(raw), None),
+        None => (
+            // A message with neither slot serves an empty plain leaf,
+            // as the MIME tree does.
+            e.body
+                .text
+                .as_deref()
+                .or(e.body.html.is_none().then_some("")),
+            e.body.html.as_deref(),
+        ),
     };
-
-    let part_id = format!("{}:text", e.id);
-    let blob_id = format!("blob-{}-text", e.id);
-    let size = i64::try_from(body_str.len()).unwrap_or(i64::MAX);
-    let part = body_part_text(&part_id, &blob_id, size);
-    let text_body = Value::Array(vec![part]);
-    let html_body = Value::Array(vec![]);
-    let body_values = if fetch_text || fetch_all {
-        let mut bv = Map::new();
-        bv.insert(
-            part_id,
-            json!({
-                "value": body_str,
-                "isEncodingProblem": false,
-                "isTruncated": false,
-            }),
-        );
-        Some(Value::Object(bv))
-    } else if fetch_html {
-        Some(Value::Object(Map::new()))
-    } else {
-        None
+    let mut body_values = Map::new();
+    let mut list = |slot: &str, mime: &str, value: Option<&str>, fetch: bool| -> Value {
+        let Some(value) = value else {
+            return Value::Array(vec![]);
+        };
+        let part_id = format!("{}:{slot}", e.id);
+        let blob_id = format!("blob-{}-{slot}", e.id);
+        let size = i64::try_from(value.len()).unwrap_or(i64::MAX);
+        if fetch {
+            body_values.insert(
+                part_id.clone(),
+                json!({
+                    "value": value,
+                    "isEncodingProblem": false,
+                    "isTruncated": false,
+                }),
+            );
+        }
+        Value::Array(vec![body_part_leaf(&part_id, &blob_id, mime, size)])
     };
+    let text_body = list("text", "text/plain", text, fetch_text || fetch_all);
+    let html_body = list("html", "text/html", html, fetch_html || fetch_all);
+    let body_values = (fetch_text || fetch_html || fetch_all).then_some(Value::Object(body_values));
     (text_body, html_body, body_values)
 }
 
-fn body_part_text(part_id: &str, blob_id: &str, size: i64) -> Value {
+fn body_part_leaf(part_id: &str, blob_id: &str, mime: &str, size: i64) -> Value {
     json!({
         "partId": part_id,
         "blobId": blob_id,
-        "type": "text/plain",
+        "type": mime,
         "size": size,
         "charset": "utf-8",
         "disposition": null,
@@ -2269,7 +2284,7 @@ fn build_email_from_create(
         header_names.push(name.clone());
         extra_headers.extend(raws.into_iter().map(|r| (name.clone(), r)));
     }
-    let (body_text, attachments) = create_body(fix, scope.account_id, body)?;
+    let (stored_body, attachments) = create_body(fix, scope.account_id, body)?;
     let server_id = fix.mint_email_id();
     // RFC 8621 section 4.6: a create that gives no Message-ID gets one
     // from the server. Derived from the minted id, which is never
@@ -2301,7 +2316,7 @@ fn build_email_from_create(
         in_reply_to,
         references,
         has_attachment: !attachments.is_empty(),
-        body: crate::fixture::Body::Text(body_text),
+        body: stored_body,
         attachments,
         raw_bytes: None,
         extra_headers,
@@ -2549,6 +2564,18 @@ impl<'a> CreateLeaf<'a> {
         let obj = part
             .as_object()
             .ok_or_else(|| invalid_property(prop, &format!("{prop} parts must be objects")))?;
+        // Store or refuse: a leaf property the mock does not store
+        // (`header:*`, `charset`, `language`, `location`, a stray
+        // `subParts` on a partId / blobId leaf, ...) is refused rather
+        // than dropped.
+        if let Some(k) = obj.keys().find(|k| {
+            !["partId", "blobId", "type", "disposition", "name", "cid"].contains(&k.as_str())
+        }) {
+            return Err(invalid_property(
+                prop,
+                &format!("{prop} leaf property {k:?} cannot be stored"),
+            ));
+        }
         let s = |k: &str| -> Result<Option<&'a str>, Value> {
             match obj.get(k) {
                 None | Some(Value::Null) => Ok(None),
@@ -2578,74 +2605,187 @@ impl<'a> CreateLeaf<'a> {
         }
         Ok(leaf)
     }
-
-    fn is_type(&self, mime: &str) -> bool {
-        self.content_type
-            .unwrap_or("text/plain")
-            .split(';')
-            .next()
-            .is_some_and(|t| t.trim().eq_ignore_ascii_case(mime))
-    }
 }
 
-/// Collect the leaves of a `bodyStructure` tree in document order. A
+const BS: &str = "bodyStructure";
+
+/// A `bodyStructure` node's `subParts`, or `None` for a leaf. A
 /// multipart node carries its children only: content (`partId` /
 /// `blobId`) on it is refused rather than skipped.
-fn create_leaves<'a>(part: &'a Value, out: &mut Vec<CreateLeaf<'a>>) -> Result<(), Value> {
+fn create_sub_parts(part: &Value) -> Result<Option<&Vec<Value>>, Value> {
     match part.get("subParts") {
-        None | Some(Value::Null) => {
-            out.push(CreateLeaf::read(part, "bodyStructure")?);
-            Ok(())
-        }
+        None | Some(Value::Null) => Ok(None),
         Some(Value::Array(subs)) => {
             if ["partId", "blobId"]
                 .iter()
                 .any(|k| part.get(*k).is_some_and(|v| !v.is_null()))
             {
                 return Err(invalid_property(
-                    "bodyStructure",
+                    BS,
                     "a bodyStructure part with subParts may not carry partId or blobId",
                 ));
             }
-            for sub in subs {
-                create_leaves(sub, out)?;
+            // A multipart is rendered from its subtype alone, so it may
+            // carry nothing else: no other property, no type parameter.
+            let obj = part.as_object().map(Map::keys).into_iter().flatten();
+            if let Some(k) = obj
+                .into_iter()
+                .find(|k| !["type", "subParts", "partId", "blobId"].contains(&k.as_str()))
+            {
+                return Err(invalid_property(
+                    BS,
+                    &format!("multipart property {k:?} cannot be stored"),
+                ));
             }
-            Ok(())
+            if part
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains(';'))
+            {
+                return Err(invalid_property(
+                    BS,
+                    "a multipart type parameter cannot be stored",
+                ));
+            }
+            Ok(Some(subs))
         }
         Some(_) => Err(invalid_property(
-            "bodyStructure",
+            BS,
             "bodyStructure subParts must be an array",
         )),
     }
 }
 
-/// The body of an `Email/set` create: the stored plain text and the
+/// Whether a multipart node's `type` is `multipart/<subtype>`.
+fn create_multipart_is(part: &Value, subtype: &str) -> bool {
+    part.get("type")
+        .and_then(Value::as_str)
+        .and_then(|t| t.split(';').next())
+        .is_some_and(|t| {
+            t.trim()
+                .eq_ignore_ascii_case(&format!("multipart/{subtype}"))
+        })
+}
+
+/// A body leaf's slot: the plain or the HTML representation. A body
+/// leaf is given by `partId` (a `bodyValues` entry) and is `text/plain`
+/// or `text/html` (an omitted `type` is `default`), with no parameter
+/// but `charset=utf-8`: anything else could not be served back as it
+/// came.
+fn create_body_slot<'a>(
+    leaf: &CreateLeaf<'a>,
+    prop: &str,
+    default: &str,
+) -> Result<(bool, &'a str), Value> {
+    let Some(part_id) = leaf.part_id else {
+        return Err(invalid_property(
+            prop,
+            "a body text leaf must be given by partId; the mock stores no blob-backed body",
+        ));
+    };
+    let ct = leaf.content_type.unwrap_or(default);
+    let mut pieces = ct.split(';');
+    let main = pieces.next().unwrap_or("").trim();
+    let plain = if main.eq_ignore_ascii_case("text/plain") {
+        true
+    } else if main.eq_ignore_ascii_case("text/html") {
+        false
+    } else {
+        return Err(invalid_property(
+            prop,
+            &format!("body leaf type {main:?} is not text/plain or text/html"),
+        ));
+    };
+    for param in pieces {
+        let (k, v) = param.split_once('=').unwrap_or((param, ""));
+        if !(k.trim().eq_ignore_ascii_case("charset")
+            && v.trim().trim_matches('"').eq_ignore_ascii_case("utf-8"))
+        {
+            return Err(invalid_property(
+                prop,
+                &format!(
+                    "body leaf type parameter {:?} cannot be stored",
+                    param.trim()
+                ),
+            ));
+        }
+    }
+    Ok((plain, part_id))
+}
+
+/// The body core of a `bodyStructure`: one plain or HTML leaf, or a
+/// `multipart/alternative` of a plain leaf then an HTML leaf - the
+/// three shapes the stored `Body` renders back (`src/mime.rs`). Returns
+/// the `(plain, html)` partIds.
+fn create_core(part: &Value) -> Result<(Option<&str>, Option<&str>), Value> {
+    match create_sub_parts(part)? {
+        None => {
+            let leaf = CreateLeaf::read(part, BS)?;
+            let (plain, id) = create_body_slot(&leaf, BS, "text/plain")?;
+            Ok(if plain {
+                (Some(id), None)
+            } else {
+                (None, Some(id))
+            })
+        }
+        Some(subs) if create_multipart_is(part, "alternative") => {
+            let [p, h] = subs.as_slice() else {
+                return Err(invalid_property(
+                    BS,
+                    "multipart/alternative must hold a text/plain leaf then a text/html leaf",
+                ));
+            };
+            let (p, h) = (CreateLeaf::read(p, BS)?, CreateLeaf::read(h, BS)?);
+            match (
+                create_body_slot(&p, BS, "text/plain")?,
+                create_body_slot(&h, BS, "text/plain")?,
+            ) {
+                ((true, p), (false, h)) => Ok((Some(p), Some(h))),
+                _ => Err(invalid_property(
+                    BS,
+                    "multipart/alternative must hold a text/plain leaf then a text/html leaf",
+                )),
+            }
+        }
+        Some(_) => Err(invalid_property(
+            BS,
+            "the body must be a text leaf or multipart/alternative of plain then HTML",
+        )),
+    }
+}
+
+/// The body of an `Email/set` create: the stored [`Body`] and the
 /// attachments.
 ///
 /// RFC 8621 section 4.6: the body comes either as `bodyStructure` (what
-/// bifrost sends: a text/plain and / or text/html leaf under
-/// `multipart/alternative`, inside `multipart/mixed` with one `blobId`
-/// leaf per attachment) or as the flat `textBody` / `htmlBody` /
-/// `attachments` lists, never both. The text is the first text/plain
-/// leaf's `bodyValues` value (never another type's value), empty when
-/// there is none. A text/html leaf is accepted but NOT stored: the
-/// fixture `Email` has one plain-text body, and every protocol projects
-/// that; a create cannot be refused for carrying HTML without failing
-/// every rich-text send. Every `blobId` leaf becomes an [`Attachment`],
-/// its bytes resolved from this account's `Blob/upload` store or an
-/// attachment of one of its emails JMAP can see; every unresolvable id is
-/// named in one `blobNotFound` (`notFound`) before anything is written.
+/// bifrost's `build_body` sends) or as the flat `textBody` / `htmlBody`
+/// / `attachments` lists, never both. Either way it must have a shape
+/// the stored `Body` serves back unchanged, so a create stores it whole
+/// or is refused - never flattened:
+///
+/// - `bodyStructure` is a body core (a text/plain or text/html leaf, or
+///   `multipart/alternative` of plain then HTML), or a
+///   `multipart/mixed` whose first child is that core and whose
+///   remaining children are `blobId` attachment leaves (a mixed whose
+///   first child is already a `blobId` leaf has no body). The role of a
+///   leaf comes from its place in that tree, not its type, so a
+///   `text/html` attachment stays an attachment.
+/// - the flat form takes at most one `textBody` part (text/plain) and
+///   one `htmlBody` part (text/html), each by `partId`.
+///
+/// Every `blobId` attachment leaf becomes an [`Attachment`], its bytes
+/// resolved from this account's `Blob/upload` store or an attachment of
+/// one of its emails JMAP can see; every unresolvable id is named in
+/// one `blobNotFound` (`notFound`) before anything is written.
 fn create_body(
     fix: &Fixture,
     account_id: &str,
     body: &Map<String, Value>,
-) -> Result<(String, Vec<Attachment>), Value> {
+) -> Result<(Body, Vec<Attachment>), Value> {
     let given = |k: &str| body.get(k).is_some_and(|v| !v.is_null());
-    // `partId` leaves, each with whether it is the plain-text body
-    // candidate; `blobId` leaves become attachments.
-    let mut text_leaves: Vec<(CreateLeaf<'_>, bool)> = Vec::new();
+    let (plain_id, html_id): (Option<&str>, Option<&str>);
     let mut blob_leaves: Vec<CreateLeaf<'_>> = Vec::new();
-    if given("bodyStructure") {
+    if given(BS) {
         if let Some(flat) = ["textBody", "htmlBody", "attachments"]
             .into_iter()
             .find(|k| given(k))
@@ -2655,74 +2795,95 @@ fn create_body(
                 &format!("{flat} may not be given alongside bodyStructure"),
             ));
         }
-        let mut leaves = Vec::new();
-        create_leaves(&body["bodyStructure"], &mut leaves)?;
-        for leaf in leaves {
-            if leaf.blob_id.is_some() {
-                blob_leaves.push(leaf);
-            } else {
-                // `bodyValues` hold text only (RFC 8621 section 4.1.4).
-                if !leaf
-                    .content_type
-                    .unwrap_or("text/plain")
-                    .trim_start()
-                    .to_ascii_lowercase()
-                    .starts_with("text/")
-                {
-                    return Err(invalid_property(
-                        "bodyStructure",
-                        "a partId leaf must be a text/* part",
-                    ));
+        let root = &body[BS];
+        match create_sub_parts(root)? {
+            Some(subs) if create_multipart_is(root, "mixed") => {
+                let mut rest = subs.iter();
+                let first_is_attachment = subs.first().is_some_and(|f| {
+                    f.get("subParts").is_none_or(Value::is_null)
+                        && f.get("blobId").is_some_and(|b| !b.is_null())
+                });
+                (plain_id, html_id) = match subs.first() {
+                    Some(core) if !first_is_attachment => {
+                        rest.next();
+                        create_core(core)?
+                    }
+                    _ => (None, None),
+                };
+                for sub in rest {
+                    if create_sub_parts(sub)?.is_some() {
+                        return Err(invalid_property(
+                            BS,
+                            "multipart/mixed may nest only the body core, as its first child",
+                        ));
+                    }
+                    let leaf = CreateLeaf::read(sub, BS)?;
+                    if leaf.blob_id.is_none() {
+                        return Err(invalid_property(
+                            BS,
+                            "a multipart/mixed child after the body must be a blobId attachment",
+                        ));
+                    }
+                    blob_leaves.push(leaf);
                 }
-                let plain = leaf.is_type("text/plain");
-                text_leaves.push((leaf, plain));
             }
+            _ => (plain_id, html_id) = create_core(root)?,
         }
     } else {
-        // Each flat list keeps its role: `textBody` / `htmlBody` parts
-        // reference `bodyValues` by `partId` (the first `textBody` part
-        // is the stored text), `attachments` parts are `blobId`s.
-        for key in ["textBody", "htmlBody", "attachments"] {
+        let mut slots: [Option<&str>; 2] = [None, None];
+        for (i, key) in ["textBody", "htmlBody"].into_iter().enumerate() {
             let parts = match body.get(key) {
                 None | Some(Value::Null) => continue,
                 Some(Value::Array(parts)) => parts,
                 Some(_) => return Err(invalid_property(key, &format!("{key} must be an array"))),
             };
+            if parts.len() > 1 {
+                return Err(invalid_property(
+                    key,
+                    &format!("{key} may hold at most one part; the mock stores one {key}"),
+                ));
+            }
             for part in parts {
                 let leaf = CreateLeaf::read(part, key)?;
-                match (key, leaf.blob_id.is_some()) {
-                    ("attachments", true) => blob_leaves.push(leaf),
-                    ("attachments", false) => {
+                if leaf.blob_id.is_some() {
+                    return Err(invalid_property(
+                        key,
+                        &format!("{key} parts must reference bodyValues by partId"),
+                    ));
+                }
+                // An explicit type must agree with the list's role, or
+                // the content would be relabelled.
+                let role = if i == 0 { "text/plain" } else { "text/html" };
+                let (plain, id) = create_body_slot(&leaf, key, role)?;
+                if plain != (i == 0) {
+                    return Err(invalid_property(
+                        key,
+                        &format!("{key} parts must be {role}"),
+                    ));
+                }
+                slots[i] = Some(id);
+            }
+        }
+        [plain_id, html_id] = slots;
+        match body.get("attachments") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(parts)) => {
+                for part in parts {
+                    let leaf = CreateLeaf::read(part, "attachments")?;
+                    if leaf.blob_id.is_none() {
                         return Err(invalid_property(
-                            key,
+                            "attachments",
                             "attachments parts must carry a blobId",
                         ));
                     }
-                    (_, true) => {
-                        return Err(invalid_property(
-                            key,
-                            &format!("{key} parts must reference bodyValues by partId"),
-                        ));
-                    }
-                    (_, false) => {
-                        // An explicit type must agree with the list's
-                        // role, or the content would be relabelled
-                        // (HTML served as the text body, or plain text
-                        // dropped as HTML).
-                        let role = if key == "textBody" {
-                            "text/plain"
-                        } else {
-                            "text/html"
-                        };
-                        if leaf.content_type.is_some() && !leaf.is_type(role) {
-                            return Err(invalid_property(
-                                key,
-                                &format!("{key} parts must be {role}"),
-                            ));
-                        }
-                        text_leaves.push((leaf, key == "textBody"));
-                    }
+                    blob_leaves.push(leaf);
                 }
+            }
+            Some(_) => {
+                return Err(invalid_property(
+                    "attachments",
+                    "attachments must be an array",
+                ));
             }
         }
     }
@@ -2736,24 +2897,26 @@ fn create_body(
             ));
         }
     };
-    let mut text: Option<String> = None;
-    for (leaf, candidate) in &text_leaves {
-        let part_id = leaf.part_id.expect("a non-blob leaf carries a partId");
-        let value = values
+    let value_of = |part_id: Option<&str>| -> Result<Option<String>, Value> {
+        let Some(part_id) = part_id else {
+            return Ok(None);
+        };
+        values
             .and_then(|v| v.get(part_id))
             .and_then(|v| v.get("value"))
             .and_then(Value::as_str)
+            .map(|s| Some(s.to_string()))
             .ok_or_else(|| {
                 invalid_property(
                     "bodyValues",
                     &format!("partId {part_id:?} has no bodyValues entry"),
                 )
-            })?;
-        if *candidate && text.is_none() {
-            text = Some(value.to_string());
-        }
-    }
-    let text = text.unwrap_or_default();
+            })
+    };
+    let stored_body = Body {
+        text: value_of(plain_id)?,
+        html: value_of(html_id)?,
+    };
     let mut attachments = Vec::with_capacity(blob_leaves.len());
     let mut not_found: Vec<String> = Vec::new();
     for leaf in &blob_leaves {
@@ -2815,7 +2978,7 @@ fn create_body(
         err["notFound"] = json!(not_found);
         return Err(err);
     }
-    Ok((text, attachments))
+    Ok((stored_body, attachments))
 }
 
 /// Apply an `Email/set` update patch to `email`.
@@ -3957,7 +4120,7 @@ mod tests {
                     in_reply_to: vec![],
                     references: vec![],
                     has_attachment: false,
-                    body: Body::Text("x".into()),
+                    body: Body::text("x".into()),
                     attachments: vec![],
                     raw_bytes: None,
                     extra_headers: Vec::new(),
@@ -3983,7 +4146,7 @@ mod tests {
                     in_reply_to: vec![],
                     references: vec![],
                     has_attachment: false,
-                    body: Body::Text("y".into()),
+                    body: Body::text("y".into()),
                     attachments: vec![],
                     raw_bytes: None,
                     extra_headers: Vec::new(),
@@ -4224,7 +4387,7 @@ mod tests {
             in_reply_to: vec![],
             references: vec![],
             has_attachment: false,
-            body: Body::Text("x".into()),
+            body: Body::text("x".into()),
             attachments: vec![],
             raw_bytes: None,
             extra_headers: Vec::new(),
@@ -4678,7 +4841,7 @@ mod tests {
                 in_reply_to: vec![],
                 references: vec![],
                 has_attachment: false,
-                body: Body::Text("hello".into()),
+                body: Body::text("hello".into()),
                 attachments: vec![],
                 raw_bytes: None,
                 extra_headers: Vec::new(),

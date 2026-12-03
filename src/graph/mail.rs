@@ -2462,12 +2462,7 @@ fn create_draft_core(fix: &mut Fixture, account_id: &str, folder_id: &str, body:
     let to = parse_graph_recipients(body.get("toRecipients"));
     let cc = parse_graph_recipients(body.get("ccRecipients"));
     let bcc = parse_graph_recipients(body.get("bccRecipients"));
-    let body_text = body
-        .get("body")
-        .and_then(|b| b.get("content"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let stored_body = graph_item_body(body.get("body"));
     let acct = account_id.to_string();
     let fid = folder_id.to_string();
     let mut projected = Value::Null;
@@ -2504,7 +2499,7 @@ fn create_draft_core(fix: &mut Fixture, account_id: &str, folder_id: &str, body:
             in_reply_to: vec![],
             references: vec![],
             has_attachment: false,
-            body: Body::Text(body_text),
+            body: stored_body,
             attachments: vec![],
             raw_bytes: None,
             extra_headers: Vec::new(),
@@ -2977,12 +2972,44 @@ fn message_value(e: &Email, parent_folder_id: &str, expand: Expand, etag: &str) 
     Value::Object(obj)
 }
 
+/// Graph's single `body` itemBody: the HTML representation whenever one
+/// is stored (empty included), else the plain text, each with its
+/// `contentType`. Real Graph serves HTML by default; bifrost's reader
+/// (`body_parts_from_graph_body`) routes the content by `contentType`.
 fn body_value(body: &Body) -> Value {
-    match body {
-        Body::Text(t) => json!({
-            "contentType": "text",
-            "content": t,
+    match &body.html {
+        Some(html) => json!({
+            "contentType": "html",
+            "content": html,
         }),
+        None => json!({
+            "contentType": "text",
+            "content": body.plain(),
+        }),
+    }
+}
+
+/// The stored body for a Graph itemBody (`{ contentType, content }`):
+/// `html` (case-insensitive, what bifrost sends as `HTML`) stores the
+/// HTML representation, anything else the plain text. An absent body
+/// stores an empty plain text.
+fn graph_item_body(item: Option<&Value>) -> Body {
+    let content = item
+        .and_then(|b| b.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let is_html = item
+        .and_then(|b| b.get("contentType"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("html"));
+    if is_html {
+        Body {
+            text: None,
+            html: Some(content),
+        }
+    } else {
+        Body::text(content)
     }
 }
 

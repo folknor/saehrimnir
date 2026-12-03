@@ -227,24 +227,113 @@ async fn imap_multipart_email_emits_boundary_and_attachment_part() {
     let out = run_with_attach_fixture(script).await;
 
     // Multipart wire body: top-level Content-Type and boundary marker.
+    // The boundary is content-derived (`src/mime.rs`), never the id.
     let body_marker = "BODY[] {";
     let body_start = out.find(body_marker).expect("BODY[] in output");
     let after = &out[body_start..];
-    assert!(after.contains("Content-Type: multipart/mixed; boundary=\"=_saehrimnir_email-001_=\""));
-    assert!(after.contains("--=_saehrimnir_email-001_=\r\n"));
+    let boundary = header_boundary(after, "multipart/mixed");
+    assert!(boundary.starts_with("=_saehrimnir_") && !boundary.contains("email-001"));
+    assert!(after.contains(&format!("--{boundary}\r\n")));
     assert!(after.contains("Content-Disposition: attachment; filename=\"sample.txt\""));
-    assert!(after.contains("--=_saehrimnir_email-001_=--\r\n"));
+    assert!(after.contains(&format!("--{boundary}--\r\n")));
 
-    // BODYSTRUCTURE: nested multipart shape.
+    // BODYSTRUCTURE: nested multipart shape, naming the same boundary.
     assert!(out.contains("BODYSTRUCTURE ((\"TEXT\" \"PLAIN\""));
     assert!(out.contains("\"BASE64\""));
-    assert!(out.contains("\"MIXED\" (\"BOUNDARY\" \"=_saehrimnir_email-001_=\")"));
+    assert!(out.contains(&format!("\"MIXED\" (\"BOUNDARY\" \"{boundary}\")")));
 
     // BODY[1] = text body, BODY[2] = base64-encoded attachment, BODY[2.MIME] = part headers.
     assert!(out.contains("BODY[1] {"));
     assert!(out.contains("See attached."));
     assert!(out.contains("BODY[2] {"));
     assert!(out.contains("BODY[2.MIME] {"));
+}
+
+/// The `boundary="..."` of the first `Content-Type: <mime>;` field in `s`.
+fn header_boundary<'a>(s: &'a str, mime: &str) -> &'a str {
+    let field = format!("Content-Type: {mime}; boundary=\"");
+    let start = s.find(&field).expect("multipart Content-Type") + field.len();
+    let len = s[start..].find('"').expect("closing quote");
+    &s[start..start + len]
+}
+
+async fn run_with_body_html_fixture(script: &'static [u8]) -> String {
+    let fix = saehrimnir::shared::handle(
+        fixture::load(std::path::Path::new("fixtures/body-html.toml")).unwrap(),
+    );
+    let (server, mut client) = tokio::io::duplex(64 * 1024);
+    let (_tx, rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut rx = rx;
+        imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
+    });
+    client.write_all(script).await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut buf = Vec::new();
+    client.read_to_end(&mut buf).await.unwrap();
+    task.await.unwrap().unwrap();
+    String::from_utf8(buf).unwrap()
+}
+
+/// The response of the command tagged `tag` (its untagged lines up to
+/// and including the tagged completion).
+fn tagged_section<'a>(out: &'a str, prev_tag: &str, tag: &str) -> &'a str {
+    let start = out.find(&format!("\r\n{prev_tag} OK")).expect("prev tag") + 2;
+    let end = out.find(&format!("\r\n{tag} OK")).expect("tag");
+    &out[start..end]
+}
+
+#[tokio::test]
+async fn imap_html_bodies_render_alternative_html_only_and_nested_sections() {
+    let script = b"\
+        a LOGIN \"u\" \"p\"\r\n\
+        b SELECT \"INBOX\"\r\n\
+        c UID FETCH 1 (BODY.PEEK[] BODYSTRUCTURE BODY.PEEK[1] BODY.PEEK[2] BODY.PEEK[2.MIME])\r\n\
+        d UID FETCH 2 (BODY.PEEK[] BODYSTRUCTURE)\r\n\
+        e UID FETCH 3 (BODY.PEEK[] BODYSTRUCTURE BODY.PEEK[1.2] BODY.PEEK[1.2.MIME] BODY.PEEK[2] BODY.PEEK[3])\r\n\
+        q LOGOUT\r\n";
+    let out = run_with_body_html_fixture(script).await;
+
+    // Plain + HTML: multipart/alternative, plain first; sections 1 / 2.
+    let alt = tagged_section(&out, "b", "c");
+    let b = header_boundary(alt, "multipart/alternative");
+    assert!(alt.contains(&format!(
+        "--{b}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\nPlain version.\r\n--{b}\r\nContent-Type: text/html; charset=utf-8\r\n"
+    )));
+    assert!(alt.contains(&format!(
+        "BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"utf-8\") NIL NIL \"8BIT\" 14 1)(\"TEXT\" \"HTML\" (\"CHARSET\" \"utf-8\") NIL NIL \"8BIT\" 20 1) \"ALTERNATIVE\" (\"BOUNDARY\" \"{b}\") NIL NIL NIL)"
+    )));
+    assert!(alt.contains("BODY[1] {14}\r\nPlain version."));
+    assert!(alt.contains("BODY[2] {20}\r\n<p>HTML version.</p>"));
+    assert!(alt.contains("BODY[2.MIME] {"));
+    assert!(alt.contains(
+        "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+    ));
+
+    // HTML only: a single text/html leaf, no multipart.
+    let html = tagged_section(&out, "c", "d");
+    assert!(html.contains("Content-Type: text/html; charset=utf-8\r\n"));
+    assert!(!html.contains("multipart/"));
+    assert!(html.contains("BODYSTRUCTURE (\"TEXT\" \"HTML\""));
+
+    // Plain + HTML + attachment: mixed( alternative, attachment ), each
+    // multipart with its own boundary; 1.2 is the HTML leaf, 2 the
+    // attachment, 3 does not exist.
+    let mixed = tagged_section(&out, "d", "e");
+    let outer = header_boundary(mixed, "multipart/mixed");
+    let inner = header_boundary(mixed, "multipart/alternative");
+    assert_ne!(outer, inner);
+    assert!(mixed.contains("BODYSTRUCTURE (((\"TEXT\" \"PLAIN\""));
+    assert!(mixed.contains(&format!(
+        "\"ALTERNATIVE\" (\"BOUNDARY\" \"{inner}\") NIL NIL NIL)(\"TEXT\" \"PLAIN\" (\"NAME\" \"sample.txt\")"
+    )));
+    assert!(mixed.contains(&format!(
+        "\"MIXED\" (\"BOUNDARY\" \"{outer}\") NIL NIL NIL)"
+    )));
+    assert!(mixed.contains("BODY[1.2] {27}\r\n<p>See <b>attached</b>.</p>"));
+    assert!(mixed.contains("BODY[1.2.MIME] {"));
+    assert!(mixed.contains("BODY[2] {"));
+    assert!(mixed.contains("BODY[3] NIL"));
 }
 
 #[tokio::test]

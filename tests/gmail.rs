@@ -2050,3 +2050,62 @@ async fn un_spam_moves_a_message_out_of_junk() {
         vec![("msg-spam".to_string(), vec!["SPAM".to_string()])]
     );
 }
+
+/// The Gmail payload walks the same MIME tree IMAP serves: plain + HTML
+/// is a `multipart/alternative` with both decoded leaves, HTML-only a
+/// root `text/html` leaf, and with an attachment the alternative nests
+/// under `multipart/mixed` (part ids "0", "0.0", "0.1", "1").
+#[tokio::test]
+async fn gmail_payload_projects_html_bodies_through_the_mime_tree() {
+    let fix = fixture::load(std::path::Path::new("fixtures/body-html.toml")).unwrap();
+    let app = gmail::router(gmail::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let get = |id: &str| {
+        let app = app.clone();
+        let uri = format!("/gmail/v1/users/me/messages/{id}?format=full");
+        async move { get_json_with(app, &uri).await.1 }
+    };
+
+    let alt = get("email-alt").await;
+    let p = &alt["payload"];
+    assert_eq!(p["mimeType"], "multipart/alternative");
+    assert_eq!(p["parts"][0]["partId"], "0");
+    assert_eq!(p["parts"][0]["mimeType"], "text/plain");
+    assert_eq!(p["parts"][0]["body"]["data"], b64url(b"Plain version."));
+    assert_eq!(p["parts"][1]["mimeType"], "text/html");
+    assert_eq!(
+        p["parts"][1]["body"]["data"],
+        b64url(b"<p>HTML version.</p>")
+    );
+    let root_ct = p["headers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["name"] == "Content-Type")
+        .unwrap()["value"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        root_ct.starts_with("multipart/alternative; boundary="),
+        "{root_ct}"
+    );
+    assert_eq!(alt["snippet"], "Plain version.");
+
+    let html = get("email-html").await;
+    assert_eq!(html["payload"]["mimeType"], "text/html");
+    assert_eq!(
+        html["payload"]["body"]["data"],
+        b64url(b"<p>Only HTML.</p>")
+    );
+    assert_eq!(html["snippet"], "<p>Only HTML.</p>");
+
+    let mixed = get("email-mixed").await;
+    let p = &mixed["payload"];
+    assert_eq!(p["mimeType"], "multipart/mixed");
+    assert_eq!(p["parts"][0]["partId"], "0");
+    assert_eq!(p["parts"][0]["mimeType"], "multipart/alternative");
+    assert_eq!(p["parts"][0]["parts"][1]["partId"], "0.1");
+    assert_eq!(p["parts"][0]["parts"][1]["mimeType"], "text/html");
+    assert_eq!(p["parts"][1]["partId"], "1");
+    assert_eq!(p["parts"][1]["body"]["attachmentId"], "blob-att-mixed");
+}

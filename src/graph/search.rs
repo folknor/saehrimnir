@@ -250,11 +250,20 @@ impl Pred {
                 have == *want
             }
             Self::Contains(f, needle) => {
-                let hay = match f {
-                    ContainsField::Subject => e.subject.clone().unwrap_or_default(),
-                    ContainsField::Body => body_text(&e.body).to_string(),
-                };
-                hay.to_lowercase().contains(&needle.to_lowercase())
+                let needle = needle.to_lowercase();
+                match f {
+                    ContainsField::Subject => e
+                        .subject
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&needle),
+                    // Either stored representation, so adding an HTML
+                    // version never hides a plain-text match.
+                    ContainsField::Body => {
+                        body_texts(&e.body).any(|t| t.to_lowercase().contains(&needle))
+                    }
+                }
             }
             Self::CategoryEq(c) => categories(e).any(|k| k == c),
             Self::Words(fields, term) => fields
@@ -271,10 +280,13 @@ fn date_of(e: &Email, f: DateField) -> Timestamp {
     }
 }
 
-fn body_text(b: &Body) -> &str {
-    match b {
-        Body::Text(t) => t,
-    }
+/// The stored body representations `$filter` `contains(body/content,
+/// ...)` and KQL `body:` match against: the plain text and the HTML,
+/// whichever are stored (a message with neither has an empty plain
+/// body).
+fn body_texts(b: &Body) -> impl Iterator<Item = &str> {
+    let plain = b.text.as_deref().or(b.html.is_none().then_some(""));
+    plain.into_iter().chain(b.html.as_deref())
 }
 
 /// The categories the Graph projection emits: non-`$` keywords.
@@ -306,7 +318,8 @@ fn kql_values(e: &Email, f: KqlField) -> Vec<String> {
         KqlField::Cc => e.cc.iter().for_each(|a| push_address(&mut out, a)),
         KqlField::Bcc => e.bcc.iter().for_each(|a| push_address(&mut out, a)),
         KqlField::Subject => out.extend(e.subject.clone()),
-        KqlField::Body => out.push(body_text(&e.body).to_string()),
+        // KQL `body:` matches words of either stored representation.
+        KqlField::Body => out.extend(body_texts(&e.body).map(str::to_string)),
         KqlField::Attachment => out.extend(e.attachments.iter().map(|a| a.name.clone())),
         KqlField::Category => out.extend(categories(e).map(str::to_string)),
     }

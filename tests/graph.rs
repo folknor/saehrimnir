@@ -139,6 +139,47 @@ async fn graph_create_draft_then_send() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// Graph serves one `body`: the HTML representation whenever one is
+/// stored (with `contentType: html`), else the plain text. A structured
+/// draft create with bifrost's `contentType: "HTML"` stores HTML, which
+/// reads back as HTML and assembles into `$value` as a text/html leaf.
+#[tokio::test]
+async fn graph_body_prefers_html_and_draft_create_stores_it() {
+    let fix = fixture::load(std::path::Path::new("fixtures/body-html.toml")).unwrap();
+    let app = graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)));
+    for (id, ct, content) in [
+        ("email-alt", "html", "<p>HTML version.</p>"),
+        ("email-html", "html", "<p>Only HTML.</p>"),
+    ] {
+        let (_, v) = get_json_with(app.clone(), &format!("/v1.0/me/messages/{id}")).await;
+        assert_eq!(v["body"]["contentType"], ct, "{id}");
+        assert_eq!(v["body"]["content"], content, "{id}");
+    }
+
+    let (status, v) = send_json(
+        &app,
+        "POST",
+        "/v1.0/me/messages",
+        Some(json!({
+            "subject": "Rich",
+            "body": { "contentType": "HTML", "content": "<p>rich</p>" },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(v["body"]["contentType"], "html");
+    let id = v["id"].as_str().unwrap().to_string();
+    let (_, v) = get_json_with(app.clone(), &format!("/v1.0/me/messages/{id}")).await;
+    assert_eq!(v["body"]["content"], "<p>rich</p>");
+    let (_, raw, _) = get_raw(app.clone(), &format!("/v1.0/me/messages/{id}/$value")).await;
+    let raw = String::from_utf8(raw).unwrap();
+    assert!(
+        raw.contains("Content-Type: text/html; charset=utf-8\r\n"),
+        "{raw}"
+    );
+    assert!(raw.ends_with("\r\n\r\n<p>rich</p>"), "{raw}");
+}
+
 /// The send's move into Sent and its `$draft` drop land in ONE
 /// transition, so everything the change log derives from it sees the
 /// whole send: the Gmail label delta names the dropped `DRAFT`, and both
@@ -1714,6 +1755,159 @@ async fn graph_event_write_reads_offsetless_date_time_in_its_time_zone() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["start"]["dateTime"], "2026-01-15T09:00:00Z");
+}
+
+/// The zone a Graph write names is stored and read back as the series
+/// anchor, so a client expands a recurrence in it rather than in UTC
+/// (where a weekly 09:00 Oslo series would drift an hour at DST).
+/// `start` / `end` stay UTC; `originalStartTimeZone` and
+/// `range.recurrenceTimeZone` carry the zone, and every local default -
+/// `startDate`, the implicit weekday - is read in it: Monday 00:30 Oslo
+/// is Sunday 23:30Z, and the series is still a Monday series.
+#[tokio::test]
+async fn graph_event_write_stores_its_zone_as_the_recurrence_anchor() {
+    let app = calendar_router();
+    let (status, v) = json_request(
+        app.clone(),
+        "POST",
+        "/v1.0/me/calendars/cal-work/events",
+        Some(serde_json::json!({
+            "subject": "Standup",
+            "start": { "dateTime": "2026-03-02T00:30:00", "timeZone": "Europe/Oslo" },
+            "end":   { "dateTime": "2026-03-02T01:00:00", "timeZone": "Europe/Oslo" },
+            "recurrence": {
+                "pattern": { "type": "weekly", "interval": 1, "daysOfWeek": [] },
+                "range": { "type": "noEnd", "startDate": "2026-03-02" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    assert_eq!(v["start"]["dateTime"], "2026-03-01T23:30:00Z");
+    assert_eq!(v["start"]["timeZone"], "UTC");
+    assert_eq!(v["originalStartTimeZone"], "Europe/Oslo");
+    assert_eq!(v["originalEndTimeZone"], "Europe/Oslo");
+    let range = &v["recurrence"]["range"];
+    assert_eq!(range["startDate"], "2026-03-02", "{v}");
+    assert_eq!(range["recurrenceTimeZone"], "Europe/Oslo");
+    assert_eq!(
+        v["recurrence"]["pattern"]["daysOfWeek"],
+        serde_json::json!(["monday"])
+    );
+
+    // bifrost reads in UTC, so the PATCH it sends to move a recurring
+    // event's start without restating the series carries a UTC start and
+    // the recurrence it read back (Oslo zone, new startDate). The series
+    // keeps its Oslo anchor.
+    let id = v["id"].as_str().unwrap().to_string();
+    let mut recurrence = v["recurrence"].clone();
+    recurrence["range"]["startDate"] = serde_json::json!("2026-03-09");
+    let (status, v) = json_request(
+        app.clone(),
+        "PATCH",
+        &format!("/v1.0/me/events/{id}"),
+        Some(serde_json::json!({
+            "start": { "dateTime": "2026-03-08T23:30:00.0000000", "timeZone": "UTC" },
+            "end":   { "dateTime": "2026-03-09T00:00:00.0000000", "timeZone": "UTC" },
+            "recurrence": recurrence,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["originalStartTimeZone"], "Europe/Oslo", "{v}");
+    assert_eq!(v["recurrence"]["range"]["startDate"], "2026-03-09");
+    // A start-only PATCH of the recurring event also keeps the anchor.
+    let (_, v) = json_request(
+        app.clone(),
+        "PATCH",
+        &format!("/v1.0/me/events/{id}"),
+        Some(serde_json::json!({
+            "start": { "dateTime": "2026-03-15T23:30:00", "timeZone": "UTC" },
+        })),
+    )
+    .await;
+    assert_eq!(v["originalStartTimeZone"], "Europe/Oslo", "{v}");
+
+    // A UTC event reads back with UTC as its original zone.
+    let (_, v) = get_json_with(app.clone(), "/v1.0/me/events/ev-001").await;
+    assert_eq!(v["originalStartTimeZone"], "UTC");
+
+    // A named recurrenceTimeZone is the series anchor even when the
+    // start is spelled in another zone; an end in another zone resolves
+    // to its own instant.
+    let (status, v) = json_request(
+        app.clone(),
+        "POST",
+        "/v1.0/me/calendars/cal-work/events",
+        Some(serde_json::json!({
+            "start": { "dateTime": "2026-03-02T08:00:00", "timeZone": "UTC" },
+            "end":   { "dateTime": "2026-03-02T10:00:00", "timeZone": "Europe/Oslo" },
+            "recurrence": {
+                "pattern": { "type": "daily", "interval": 1 },
+                "range": { "type": "noEnd", "startDate": "2026-03-02",
+                           "recurrenceTimeZone": "Europe/Oslo" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    assert_eq!(v["originalStartTimeZone"], "Europe/Oslo");
+    assert_eq!(v["end"]["dateTime"], "2026-03-02T09:00:00Z");
+
+    // Flipping a timed Oslo event to all-day turns both sides into the
+    // local date labels (00:30 Oslo on June 2 is June 1 in UTC).
+    let (_, v) = json_request(
+        app.clone(),
+        "POST",
+        "/v1.0/me/calendars/cal-work/events",
+        Some(serde_json::json!({
+            "start": { "dateTime": "2026-06-02T00:30:00", "timeZone": "Europe/Oslo" },
+            "end":   { "dateTime": "2026-06-02T01:30:00", "timeZone": "Europe/Oslo" },
+        })),
+    )
+    .await;
+    let flip = v["id"].as_str().unwrap().to_string();
+    let (status, v) = json_request(
+        app.clone(),
+        "PATCH",
+        &format!("/v1.0/me/events/{flip}"),
+        Some(serde_json::json!({ "isAllDay": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["start"]["dateTime"], "2026-06-02T00:00:00Z", "{v}");
+    assert_eq!(v["end"]["dateTime"], "2026-06-03T00:00:00Z");
+
+    // An all-day value is a date label read from the written digits, not
+    // from the instant (Oslo midnight is the previous day in UTC).
+    let (status, v) = json_request(
+        app.clone(),
+        "POST",
+        "/v1.0/me/calendars/cal-work/events",
+        Some(serde_json::json!({
+            "subject": "Holiday",
+            "isAllDay": true,
+            "start": { "dateTime": "2026-05-17T00:00:00", "timeZone": "Europe/Oslo" },
+            "end":   { "dateTime": "2026-05-18T00:00:00", "timeZone": "Europe/Oslo" },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    assert_eq!(v["start"]["dateTime"], "2026-05-17T00:00:00Z");
+    assert_eq!(v["end"]["dateTime"], "2026-05-18T00:00:00Z");
+}
+
+/// A fixture event authored with `time_zone` is served at its real
+/// instant on Graph: `ev-tzid` is 09:00 Oslo (07:00Z) on 2026-06-02.
+/// Graph used to read the authored digits as UTC and serve 09:00Z.
+#[tokio::test]
+async fn graph_serves_a_zoned_fixture_event_at_its_real_instant() {
+    let fix = fixture::load(std::path::Path::new("fixtures/calendar-pull-small.toml")).unwrap();
+    let app = graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let (status, v) = get_json_with(app, "/v1.0/me/events/ev-tzid").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["start"]["dateTime"], "2026-06-02T07:00:00Z");
+    assert_eq!(v["originalStartTimeZone"], "Europe/Oslo");
 }
 
 #[tokio::test]
