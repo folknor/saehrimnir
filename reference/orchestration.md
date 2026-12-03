@@ -242,12 +242,12 @@ feature gate guards these. All routes are scoped under `/test/`.
   submissions (parsed projection, see
   `reference/ratatoskr-smtp-surface.md`).
 - `DELETE /test/smtp/submissions` -> 204; clears the SMTP log.
-- `GET /test/requests` - JSON array of every protocol-level
-  dispatch event the binary has handled across all five protocols,
-  in arrival order. Each entry is `{ protocol, command,
-  received_at, detail }`:
-  - `protocol`: lowercase tag - `"jmap"` / `"imap"` / `"smtp"` /
-    `"graph"` / `"gmail"`.
+- `GET /test/requests` - JSON array of the retained protocol-level
+  dispatch events across every listener, in arrival order (a
+  capped ring; see `reference/request-log.md`). Each entry is
+  `{ protocol, command, received_at, detail }`:
+  - `protocol`: lowercase listener tag; `reference/request-log.md`
+    lists every tag.
   - `command`: the protocol-native verb. JMAP method name (e.g.
     `"Mailbox/get"`), IMAP keyword (`"CAPABILITY"`, `"UID FETCH"`
     - `UID` sub-commands are recorded as `"UID <SUB>"`), SMTP verb
@@ -405,8 +405,19 @@ feature gate guards these. All routes are scoped under `/test/`.
   - the cross-protocol request log (everything `GET /test/requests`
     would otherwise return - including the OAuth-mint envelopes
     for tokens about to be dropped),
-  - the OAuth token store (every active access + refresh token
-    becomes invalid; subsequent calls 401),
+  - the OAuth token store (every access + refresh token is
+    unregistered, the revoked-refresh set is emptied and the token
+    counter rewinds; a bearer-enforced call presenting a dropped
+    access token 401s, while a refresh grant presenting a dropped
+    refresh token takes the token endpoint's permissive
+    unknown-refresh fallback and mints for the primary account). The
+    counter rewind is what makes the token strings replay byte for
+    byte, and it means a post-reset mint can register a pre-reset
+    string again, possibly for a different account. A consumer must
+    therefore discard every credential it holds - access and refresh
+    tokens and any pending retry carrying one - before the next run,
+    and reconnect an IMAP / SMTP session that needs fresh
+    authentication (see below),
   - the Lua dispatcher's per-(protocol, command) `call_index`
     counters when a dispatcher is attached (so a scenario
     asserting `req.call_index == 1` after reset gets a clean

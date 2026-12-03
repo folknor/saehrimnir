@@ -47,11 +47,19 @@
 //! handler); `reference/ratatoskr-oauth-surface.md` lists them. IMAP
 //! and SMTP have their own auth surfaces and are unaffected.
 //!
-//! Determinism: token strings are
-//! `mock-access-{counter}-{hash(grant)}` where `counter` is reset
-//! by `POST /test/fixture/reset` and `hash(grant)` is the FNV-1a
-//! of the request body. Same body in -> same token out within one
-//! reset window.
+//! Determinism: token strings are `mock-access-{n}` and
+//! `mock-refresh-{n}`, `n` drawn from one counter that
+//! `POST /test/fixture/reset` rewinds to zero. The same sequence of
+//! token requests after a reset therefore reissues the same strings,
+//! in issuance order. Nothing derived from the request body enters a
+//! token: a body hash would add no uniqueness the counter does not
+//! already give, and it let anyone holding a token test guesses at a
+//! low-entropy `client_secret`.
+//!
+//! Token kind is tracked separately from the grant that minted it.
+//! Only an ACCESS token authenticates (bearer enforcement, userinfo,
+//! IMAP / SMTP SASL); only a REFRESH token binds a `refresh_token`
+//! grant to its account.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -95,8 +103,39 @@ struct TokenStoreInner {
     counter: u64,
 }
 
+/// What a token may be used for. Distinct from the grant type that
+/// minted it: both grants issue one token of each kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenKind {
+    /// Presented as `Authorization: Bearer` / SASL bearer.
+    Access,
+    /// Presented as `refresh_token` on a `refresh_token` grant.
+    Refresh,
+}
+
+impl TokenKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            TokenKind::Access => "mock-access-",
+            TokenKind::Refresh => "mock-refresh-",
+        }
+    }
+}
+
+/// Why a `refresh_token` grant was refused (`400 invalid_grant`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshRejection {
+    /// The refresh token was explicitly invalidated.
+    Revoked,
+    /// The presented string is an access token (live, or a retired
+    /// one recognised by the reserved `mock-access-` namespace).
+    NotARefreshToken,
+}
+
 #[derive(Debug, Clone)]
 pub struct TokenMetadata {
+    pub kind: TokenKind,
     pub grant_type: String,
     /// Declared account id this token authorizes. The OAuth
     /// userinfo endpoint serves this account's claims; the
@@ -118,41 +157,70 @@ impl TokenStore {
         Self::default()
     }
 
-    /// Mint a new access token bound to `account_id`. Returns the
-    /// token string; the token is registered as active before this
-    /// returns.
+    /// Mint a lone ACCESS token bound to `account_id`, with no paired
+    /// refresh token. Registered as active before this returns. The
+    /// direct entry point tests use to stage a bearer without going
+    /// through `/oauth/token`.
     ///
-    /// Note on the `mock-access-` prefix: refresh tokens issued by
-    /// `token_endpoint` reuse this prefix, with collision-avoidance
-    /// guaranteed by the monotonic counter (the second `mint()` call
-    /// always sees counter+1) rather than by the prefix or by
-    /// `body_hash`. Future code that filters tokens by prefix should
-    /// not assume this string distinguishes access from refresh.
-    pub fn mint(&self, grant_type: &str, account_id: &str, body_hash: u64) -> String {
+    /// `_legacy_seed` is ignored. It is the body fingerprint the token
+    /// string used to carry; it stays in the signature only because
+    /// test call sites across the protocol suites still pass it, and
+    /// goes once they stop.
+    pub fn mint(&self, grant_type: &str, account_id: &str, _legacy_seed: u64) -> String {
         let mut inner = self.0.lock().expect("oauth token store poisoned");
-        inner.counter += 1;
-        let token = format!("mock-access-{}-{:x}", inner.counter, body_hash);
-        inner.tokens.insert(
-            token.clone(),
-            TokenMetadata {
-                grant_type: grant_type.to_string(),
-                account_id: account_id.to_string(),
-                paired_refresh: None,
-            },
-        );
-        token
+        inner.register(TokenKind::Access, grant_type, account_id)
     }
 
-    /// Record that `access` was issued together with `refresh` on the
-    /// same token response. `token_endpoint` calls this right after
-    /// minting both halves so a later `invalidate(access)` can revoke
-    /// the paired refresh. No-op if `access` is not (or no longer) in
-    /// the store.
-    pub fn pair_refresh(&self, access: &str, refresh: &str) {
+    /// The `/oauth/token` issuance step, as one critical section: judge
+    /// the presented refresh credential, resolve the account, mint the
+    /// access + refresh pair and record the pairing. One lock
+    /// acquisition so a concurrent reset or invalidation cannot land
+    /// between the check and the mint, or split the pair.
+    ///
+    /// `presented_refresh` is the `refresh_token` field of a
+    /// `refresh_token` grant (`None` for any other grant, or when the
+    /// field is absent). It is refused when explicitly revoked, or
+    /// when it is an access token rather than a refresh token. Any
+    /// other string (unknown, never issued) is accepted, preserving the
+    /// permissive "any refresh works" baseline. `resolve` receives the
+    /// account the presented refresh token is bound to, if it is a live
+    /// refresh token, and returns the account to mint for. Callers
+    /// holding the fixture guard must take it before calling this
+    /// (fixture before store, the one lock order).
+    #[allow(clippy::unwrap_in_result)] // the Err is a refusal; a poisoned store lock is a bug, not a refusal
+    pub fn issue(
+        &self,
+        grant_type: &str,
+        presented_refresh: Option<&str>,
+        resolve: impl FnOnce(Option<&str>) -> String,
+    ) -> Result<(String, String), RefreshRejection> {
         let mut inner = self.0.lock().expect("oauth token store poisoned");
-        if let Some(meta) = inner.tokens.get_mut(access) {
-            meta.paired_refresh = Some(refresh.to_string());
+        let mut bound = None;
+        if let Some(rt) = presented_refresh {
+            if inner.revoked_refresh.contains(rt) {
+                return Err(RefreshRejection::Revoked);
+            }
+            // The `mock-access-` namespace is reserved for access
+            // tokens, so a RETIRED access token (no longer in the
+            // store) is refused as well as a live one.
+            if rt.starts_with(TokenKind::Access.prefix()) {
+                return Err(RefreshRejection::NotARefreshToken);
+            }
+            match inner.tokens.get(rt) {
+                Some(meta) if meta.kind == TokenKind::Access => {
+                    return Err(RefreshRejection::NotARefreshToken);
+                }
+                Some(meta) => bound = Some(meta.account_id.clone()),
+                None => {}
+            }
         }
+        let account_id = resolve(bound.as_deref());
+        let access = inner.register(TokenKind::Access, grant_type, &account_id);
+        let refresh = inner.register(TokenKind::Refresh, "refresh", &account_id);
+        if let Some(meta) = inner.tokens.get_mut(&access) {
+            meta.paired_refresh = Some(refresh.clone());
+        }
+        Ok((access, refresh))
     }
 
     /// True iff `token` is a refresh token that has been explicitly
@@ -167,6 +235,9 @@ impl TokenStore {
             .contains(token)
     }
 
+    /// True iff `token` is registered, of EITHER kind. Registration
+    /// only; whether it authenticates is
+    /// [`TokenStore::account_for_access_token`].
     pub fn is_active(&self, token: &str) -> bool {
         self.0
             .lock()
@@ -175,17 +246,19 @@ impl TokenStore {
             .contains_key(token)
     }
 
-    /// Look up the account a token authorizes. Returns None for
-    /// unknown / invalidated tokens; callers map that to the
-    /// protocol-appropriate fallback (Google-family listeners
-    /// fall back to the primary account when the bearer is
-    /// missing or unknown, matching today's no-auth baseline).
-    pub fn account_for_token(&self, token: &str) -> Option<String> {
+    /// The account an ACCESS token authorizes. `None` for unknown /
+    /// invalidated tokens and for refresh tokens, which never
+    /// authenticate a request; callers map that to the
+    /// protocol-appropriate fallback (Google-family listeners fall
+    /// back to the primary account when the bearer is missing or
+    /// unknown, matching the no-auth baseline).
+    pub fn account_for_access_token(&self, token: &str) -> Option<String> {
         self.0
             .lock()
             .expect("oauth token store poisoned")
             .tokens
             .get(token)
+            .filter(|m| m.kind == TokenKind::Access)
             .map(|m| m.account_id.clone())
     }
 
@@ -210,7 +283,7 @@ impl TokenStore {
         let removed = inner.tokens.remove(token);
         if let Some(meta) = &removed {
             // Invalidating a refresh token directly revokes it.
-            if meta.grant_type == "refresh" {
+            if meta.kind == TokenKind::Refresh {
                 inner.revoked_refresh.insert(token.to_string());
             }
             // Invalidating an access token revokes its paired refresh.
@@ -227,15 +300,16 @@ impl TokenStore {
     /// scripts get deterministic token strings across cohort
     /// cycles.
     ///
-    /// Determinism gotcha: after `clear()` the next `mint()` call
-    /// reproduces the *same* token string as before the reset
-    /// (counter back to 0 + same body hash). That is the contract -
-    /// harness scripts get byte-identical wire output across
-    /// resets - but a stale assertion holding the old string and
-    /// asserting it is invalid will silently re-validate if the
-    /// caller mints with the same body. Tests that need
-    /// resurrected-token detection should compare token identity
-    /// against a `snapshot()` taken before the reset.
+    /// Determinism gotcha: after `clear()` the counter restarts, so
+    /// the n-th token issued after a reset has the same string as the
+    /// n-th issued before it - possibly bound to a DIFFERENT account,
+    /// since nothing but the counter goes into the string. That is the
+    /// contract (byte-identical wire output across resets), and it is
+    /// why `reference/orchestration.md` requires a client to discard
+    /// every credential it holds across a reset: a pre-reset token
+    /// that is presented again may have been re-registered for someone
+    /// else. Tests that need resurrected-token detection should compare
+    /// token identity against a `snapshot()` taken before the reset.
     pub fn clear(&self) {
         let mut inner = self.0.lock().expect("oauth token store poisoned");
         inner.tokens.clear();
@@ -252,27 +326,22 @@ impl TokenStore {
     }
 }
 
-/// FNV-1a 64-bit. Tiny, fast, and avoids pulling another crate in
-/// for what is just a deterministic body fingerprint.
-///
-/// Single-pass over `&body`; `parse_token_body` parses the same
-/// bytes separately at the call site (the buffer is already in
-/// memory by then). Reviewers occasionally suspect a double scan,
-/// so the layout is documented here.
-///
-/// Security note: FNV-1a is reversible. Anyone holding a minted
-/// token can recover (or brute-force) the originating request
-/// body, which contains `client_secret` if the client sent one.
-/// This is acceptable because saehrimnir is a test mock bound to
-/// loopback and the body is bounded by axum's default extractor
-/// cap, but do not lift this scheme into a real-auth context.
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100_0000_01b3);
+impl TokenStoreInner {
+    /// Draw the next counter value and register a token of `kind`.
+    fn register(&mut self, kind: TokenKind, grant_type: &str, account_id: &str) -> String {
+        self.counter += 1;
+        let token = format!("{}{}", kind.prefix(), self.counter);
+        self.tokens.insert(
+            token.clone(),
+            TokenMetadata {
+                kind,
+                grant_type: grant_type.to_string(),
+                account_id: account_id.to_string(),
+                paired_refresh: None,
+            },
+        );
+        token
     }
-    h
 }
 
 // ── HTTP handlers ───────────────────────────────────────────────────
@@ -307,28 +376,6 @@ pub async fn token_endpoint(
             .into_response();
     }
 
-    // A refresh token that was EXPLICITLY invalidated (revoked via
-    // `/test/oauth/invalidate`, directly or as the paired refresh of
-    // an invalidated access token) can never mint a fresh access
-    // token: reject with the OAuth `invalid_grant` error. This is the
-    // one path that makes an UNRECOVERABLE provider auth failure
-    // reachable. An unknown-but-not-revoked refresh token is NOT
-    // rejected here; it flows on to the primary fallback below,
-    // preserving the permissive "any token works" mock baseline.
-    if grant_type == "refresh_token"
-        && let Some(rt) = form.get("refresh_token")
-        && state.store.is_refresh_revoked(rt)
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "invalid_grant",
-                "error_description": "refresh token has been revoked",
-            })),
-        )
-            .into_response();
-    }
-
     // Resolve the account the token is for. An explicit `account_id`
     // (form or JSON) wins and selects a non-primary account; unknown
     // account_id rejects with 400. Real OAuth providers don't expose
@@ -344,11 +391,15 @@ pub async fn token_endpoint(
     // secondary account's refresh mints a secondary-bound access token
     // rather than falling back to primary (which would let the
     // secondary read the primary's mailbox). Missing / unknown refresh
-    // tokens fall back to primary, matching the no-auth baseline.
+    // tokens fall back to primary, matching the no-auth baseline. Only
+    // the refresh grant consults the field at all.
+    //
+    // The fixture guard is taken before the store lock inside `issue`
+    // (the one lock order) and held across it.
     let fixture = state.fixture.read().expect("fixture lock poisoned");
-    let account_id = match form.get("account_id").map(String::as_str) {
+    let explicit = match form.get("account_id").map(String::as_str) {
         Some(id) if !id.is_empty() => match fixture.account(id) {
-            Some(a) => a.id.clone(),
+            Some(a) => Some(a.id.clone()),
             None => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -362,29 +413,54 @@ pub async fn token_endpoint(
                     .into_response();
             }
         },
-        _ => form
-            .get("refresh_token")
-            .and_then(|rt| state.store.account_for_token(rt))
-            .filter(|id| fixture.account(id).is_some())
-            .unwrap_or_else(|| fixture.primary_account().id.clone()),
+        _ => None,
     };
-    drop(fixture);
+    let presented_refresh = if grant_type == "refresh_token" {
+        form.get("refresh_token").map(String::as_str)
+    } else {
+        None
+    };
 
-    let body_hash = fnv1a64(&body);
-    let access_token = state.store.mint(grant_type, &account_id, body_hash);
-    // Refresh tokens are issued for both grant types so a client
-    // that exchanges a code can immediately turn around and refresh
-    // - mirrors real provider behaviour. The refresh token is
-    // *also* registered in the same store; this is loose by real
-    // OAuth standards but matches "any well-formed token works"
-    // mock semantics. The refresh token inherits the access
-    // token's account binding.
-    let refresh_token = state
-        .store
-        .mint("refresh", &account_id, body_hash.rotate_left(1));
-    // Record the pairing so invalidating this access token also
-    // revokes the refresh token it was issued with.
-    state.store.pair_refresh(&access_token, &refresh_token);
+    // Both grants issue a refresh token alongside the access token, so
+    // a client that exchanges a code can immediately refresh - mirrors
+    // real provider behaviour. The refresh inherits the access token's
+    // account binding, and the pairing lets invalidating the access
+    // token revoke it.
+    //
+    // A refresh token that was EXPLICITLY invalidated (directly, or as
+    // the paired refresh of an invalidated access token) can never mint
+    // again: `invalid_grant`, the one path that makes an UNRECOVERABLE
+    // provider auth failure reachable. So is an access token presented
+    // as a refresh token. Both checks hold even when `account_id` is
+    // explicit. An unknown, never-issued string is NOT rejected: it
+    // flows on to the primary fallback, the permissive mock baseline.
+    let issued = state.store.issue(grant_type, presented_refresh, |bound| {
+        explicit
+            .or_else(|| {
+                bound
+                    .filter(|id| fixture.account(id).is_some())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| fixture.primary_account().id.clone())
+    });
+    drop(fixture);
+    let (access_token, refresh_token) = match issued {
+        Ok(pair) => pair,
+        Err(why) => {
+            let description = match why {
+                RefreshRejection::Revoked => "refresh token has been revoked",
+                RefreshRejection::NotARefreshToken => "presented token is not a refresh token",
+            };
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "invalid_grant",
+                    "error_description": description,
+                })),
+            )
+                .into_response();
+        }
+    };
 
     (
         StatusCode::OK,
@@ -415,62 +491,12 @@ fn parse_token_body(headers: &HeaderMap, body: &[u8]) -> HashMap<String, String>
         }
         HashMap::new()
     } else {
-        // application/x-www-form-urlencoded (or unknown). Lenient
-        // parser: split on `&`, then `=`, percent-decode each side.
-        // Bespoke instead of pulling in `form_urlencoded` so the
-        // OAuth module stays dependency-free; keep it under 30
-        // lines (urldecode + hex_nibble + this) so the cost-of-
-        // ownership case for the inline implementation stays
-        // honest. Behaviour deviates from the URL spec on
-        // malformed `%XY` sequences (we pass them through as
-        // literal bytes) - real ratatoskr never sends those.
-        let s = std::str::from_utf8(body).unwrap_or("");
-        s.split('&')
-            .filter(|p| !p.is_empty())
-            .filter_map(|p| {
-                let (k, v) = p.split_once('=')?;
-                Some((urldecode(k), urldecode(v)))
-            })
-            .collect()
-    }
-}
-
-fn urldecode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                let hi = hex_nibble(bytes[i + 1]);
-                let lo = hex_nibble(bytes[i + 2]);
-                if let (Some(h), Some(l)) = (hi, lo) {
-                    out.push((h << 4) | l);
-                    i += 3;
-                } else {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+        // application/x-www-form-urlencoded (or unknown), parsed by
+        // the WHATWG URL Standard rules: `+` is a space, a malformed
+        // `%XY` passes through literally, invalid UTF-8 decodes lossily
+        // per field, a bare key (no `=`) is a key with an empty value,
+        // and a repeated key keeps its last value.
+        form_urlencoded::parse(body).into_owned().collect()
     }
 }
 
@@ -481,14 +507,41 @@ pub struct UserInfoState {
 }
 
 /// `GET /oauth/userinfo`. Reads the bearer, returns the fixture
-/// account's identity claims. 401 if no token, unknown token, or
-/// invalidated token.
+/// account's identity claims. The denials follow RFC 6750 section 3:
+///
+/// - no `Authorization` header, or a non-Bearer scheme: 401 with a
+///   bare `WWW-Authenticate: Bearer` challenge and no body (no error
+///   code when the request carried no Bearer credentials);
+/// - a Bearer header that is malformed (empty token, embedded
+///   whitespace, a repeated `Authorization` field, non-ASCII bytes):
+///   400 with `Bearer error="invalid_request"`;
+/// - a well-formed token that is not an active ACCESS token (unknown,
+///   invalidated, or a refresh token): 401 with
+///   `Bearer error="invalid_token"`.
 pub async fn userinfo_endpoint(State(state): State<UserInfoState>, headers: HeaderMap) -> Response {
-    let Some(token) = bearer_token(&headers) else {
-        return unauthorized("missing or malformed Authorization header");
+    let token = match classify_authorization(&headers) {
+        Authorization::Absent => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+            )
+                .into_response();
+        }
+        Authorization::Malformed => {
+            return bearer_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "malformed Authorization: Bearer header",
+            );
+        }
+        Authorization::Bearer(token) => token,
     };
-    let Some(account_id) = state.store.account_for_token(&token) else {
-        return unauthorized("token is unknown or has been invalidated");
+    let Some(account_id) = state.store.account_for_access_token(&token) else {
+        return bearer_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "token is unknown, invalidated, or not an access token",
+        );
     };
 
     // Serve the token's account claims, not the primary's.
@@ -508,17 +561,47 @@ pub async fn userinfo_endpoint(State(state): State<UserInfoState>, headers: Head
     .into_response()
 }
 
-fn unauthorized(detail: &str) -> Response {
-    // `WWW-Authenticate: Bearer` (bare). RFC 6750 §3 expects the
-    // full form `Bearer realm="...", error="invalid_token",
-    // error_description="..."`; ratatoskr accepts the bare form.
-    // Lift to the full form when an interop test or a more
-    // pedantic OAuth client points at the mock.
+/// What a request's `Authorization` header amounts to, for a surface
+/// that answers each case differently (userinfo).
+enum Authorization {
+    /// No header, or a scheme other than Bearer.
+    Absent,
+    /// Bearer scheme, but not a usable single token.
+    Malformed,
+    Bearer(String),
+}
+
+fn classify_authorization(headers: &HeaderMap) -> Authorization {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
+        return Authorization::Absent;
+    };
+    if values.next().is_some() {
+        return Authorization::Malformed;
+    }
+    let Ok(raw) = value.to_str() else {
+        return Authorization::Malformed;
+    };
+    let raw = raw.trim();
+    let (scheme, rest) = raw.split_once(' ').unwrap_or((raw, ""));
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Authorization::Absent;
+    }
+    let token = rest.trim();
+    if token.is_empty() || token.contains(char::is_whitespace) {
+        return Authorization::Malformed;
+    }
+    Authorization::Bearer(token.to_string())
+}
+
+/// An RFC 6750 error response: `Bearer error="<code>"` challenge plus
+/// the `{ error, error_description }` JSON body.
+fn bearer_error(status: StatusCode, code: &'static str, detail: &str) -> Response {
     (
-        StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, "Bearer")],
+        status,
+        [(header::WWW_AUTHENTICATE, format!("Bearer error=\"{code}\""))],
         Json(json!({
-            "error": "invalid_token",
+            "error": code,
             "error_description": detail,
         })),
     )
@@ -554,11 +637,16 @@ pub async fn invalidate_endpoint(
 // ── Bearer enforcement helpers ──────────────────────────────────────
 
 /// Extract the raw token from an `Authorization: Bearer <token>`
-/// header, if present and well-formed.
+/// header, if present and well-formed. The scheme matches
+/// case-insensitively (RFC 9110 section 11.1: `bearer` is as valid as
+/// `Bearer`).
 pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let trimmed = raw.trim();
-    let token = trimmed.strip_prefix("Bearer ")?.trim();
+    let (scheme, rest) = raw.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim();
     if token.is_empty() {
         None
     } else {
@@ -594,8 +682,9 @@ pub fn account_from_bearer(fixture: &Fixture, store: &TokenStore, headers: &Head
         .unwrap_or_else(|| fixture.primary_account().id.clone())
 }
 
-/// The account a bearer token binds to, if the token is active AND
-/// the fixture declares the account it was minted for. The one rule
+/// The account a bearer token binds to, if the token is an active
+/// ACCESS token AND the fixture declares the account it was minted
+/// for. A refresh token never authenticates. The one rule
 /// every listener resolves a bearer through - HTTP, IMAP and SMTP
 /// SASL alike - so a token minted directly through
 /// [`TokenStore::mint`] for an undeclared id reads as no match
@@ -608,7 +697,7 @@ pub fn declared_account_for_token(
     token: &str,
 ) -> Option<String> {
     store
-        .account_for_token(token)
+        .account_for_access_token(token)
         .filter(|id| fixture.account(id).is_some())
 }
 
@@ -618,8 +707,8 @@ pub fn check_bearer(fixture: &Fixture, store: &TokenStore, headers: &HeaderMap) 
     }
     match bearer_token(headers) {
         None => BearerDecision::Deny("missing or malformed Authorization: Bearer header".into()),
-        Some(t) if !store.is_active(&t) => {
-            BearerDecision::Deny("token is unknown or has been invalidated".into())
+        Some(t) if store.account_for_access_token(&t).is_none() => {
+            BearerDecision::Deny("token is unknown, invalidated, or not an access token".into())
         }
         Some(_) => BearerDecision::Allow,
     }
@@ -630,6 +719,7 @@ pub fn check_bearer(fixture: &Fixture, store: &TokenStore, headers: &HeaderMap) 
 #[derive(Debug, Serialize)]
 pub struct TokenSnapshot {
     pub token: String,
+    pub kind: TokenKind,
     pub grant_type: String,
     pub account_id: String,
 }
@@ -646,6 +736,7 @@ impl TokenStore {
             .iter()
             .map(|(k, v)| TokenSnapshot {
                 token: k.clone(),
+                kind: v.kind,
                 grant_type: v.grant_type.clone(),
                 account_id: v.account_id.clone(),
             })
@@ -661,15 +752,19 @@ mod tests {
     /// recorded revokes that refresh token; a refresh token that was
     /// never explicitly invalidated stays un-revoked (so the primary
     /// fallback in `token_endpoint` still applies to it).
+    fn pair(store: &TokenStore) -> (String, String) {
+        store
+            .issue("authorization_code", None, |_| "acct".to_string())
+            .expect("no refresh presented")
+    }
+
     #[test]
     fn invalidate_access_revokes_only_the_paired_refresh() {
         let store = TokenStore::new();
-        let access = store.mint("authorization_code", "acct", 1);
-        let refresh = store.mint("refresh", "acct", 2);
-        store.pair_refresh(&access, &refresh);
+        let (access, refresh) = pair(&store);
 
         // A second, independent refresh token that is never invalidated.
-        let other_refresh = store.mint("refresh", "acct", 3);
+        let (_, other_refresh) = pair(&store);
 
         assert!(!store.is_refresh_revoked(&refresh));
 
@@ -687,9 +782,103 @@ mod tests {
     #[test]
     fn invalidate_refresh_token_directly_revokes_it() {
         let store = TokenStore::new();
-        let refresh = store.mint("refresh", "acct", 1);
+        let (_, refresh) = pair(&store);
         assert!(store.invalidate(&refresh));
         assert!(store.is_refresh_revoked(&refresh));
+        assert_eq!(
+            store.issue("refresh_token", Some(&refresh), |_| "acct".into()),
+            Err(RefreshRejection::Revoked)
+        );
+    }
+
+    /// Tokens are counter-only and kind-prefixed; nothing of the
+    /// request body is in them.
+    #[test]
+    fn token_strings_are_kind_prefixed_counters() {
+        let store = TokenStore::new();
+        assert_eq!(
+            pair(&store),
+            ("mock-access-1".to_string(), "mock-refresh-2".to_string())
+        );
+        assert_eq!(
+            store.mint("authorization_code", "acct", 99),
+            "mock-access-3"
+        );
+    }
+
+    /// A refresh token never authenticates; an access token never
+    /// refreshes, live or retired.
+    #[test]
+    fn token_kinds_do_not_cross() {
+        let store = TokenStore::new();
+        let (access, refresh) = pair(&store);
+        assert_eq!(
+            store.account_for_access_token(&access).as_deref(),
+            Some("acct")
+        );
+        assert_eq!(store.account_for_access_token(&refresh), None);
+
+        assert_eq!(
+            store.issue("refresh_token", Some(&access), |_| "acct".into()),
+            Err(RefreshRejection::NotARefreshToken)
+        );
+        store.invalidate(&access);
+        assert_eq!(
+            store.issue("refresh_token", Some(&access), |_| "acct".into()),
+            Err(RefreshRejection::NotARefreshToken)
+        );
+    }
+
+    /// A live refresh token hands its account to the resolver; an
+    /// unknown string resolves with no binding and still mints.
+    #[test]
+    fn refresh_grant_binds_through_the_presented_refresh() {
+        let store = TokenStore::new();
+        let (_, refresh) = store
+            .issue("authorization_code", None, |_| "secondary".into())
+            .expect("mint");
+        let (access, _) = store
+            .issue("refresh_token", Some(&refresh), |bound| {
+                assert_eq!(bound, Some("secondary"));
+                bound.unwrap_or("primary").to_string()
+            })
+            .expect("refresh");
+        assert_eq!(
+            store.account_for_access_token(&access).as_deref(),
+            Some("secondary")
+        );
+        let unknown = store.issue("refresh_token", Some("rt-abc"), |bound| {
+            assert_eq!(bound, None);
+            "primary".to_string()
+        });
+        assert!(unknown.is_ok());
+    }
+
+    /// Bearer scheme matching is case-insensitive.
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            "bearer tok".parse().expect("header value"),
+        );
+        assert_eq!(bearer_token(&headers).as_deref(), Some("tok"));
+        headers.insert(
+            header::AUTHORIZATION,
+            "Basic dXNlcg==".parse().expect("header value"),
+        );
+        assert_eq!(bearer_token(&headers), None);
+    }
+
+    /// The form parser follows the URL Standard.
+    #[test]
+    fn form_body_decodes_percent_and_plus() {
+        let parsed = parse_token_body(
+            &HeaderMap::new(),
+            b"grant_type=refresh_token&refresh_token=a%2Bb+c%2&x",
+        );
+        assert_eq!(parsed["refresh_token"], "a+b c%2");
+        assert_eq!(parsed["x"], "");
     }
 
     /// A never-issued refresh token is not considered revoked, and
@@ -700,9 +889,7 @@ mod tests {
         let store = TokenStore::new();
         assert!(!store.is_refresh_revoked("never-issued"));
 
-        let access = store.mint("authorization_code", "acct", 1);
-        let refresh = store.mint("refresh", "acct", 2);
-        store.pair_refresh(&access, &refresh);
+        let (access, refresh) = pair(&store);
         store.invalidate(&access);
         assert!(store.is_refresh_revoked(&refresh));
 

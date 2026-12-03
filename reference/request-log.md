@@ -5,17 +5,24 @@ of `RequestEntry` rows that every protocol layer appends to as it
 dispatches commands. The log is exposed to harness scripts over
 the JMAP HTTP listener:
 
-- `GET /test/requests` returns a JSON array of every entry the
-  harness has driven across the enabled listeners, oldest first.
+- `GET /test/requests` returns a JSON array of the RETAINED
+  entries across the enabled listeners, oldest first - every entry
+  since the last clear, unless the ring has evicted some (below).
 - `DELETE /test/requests` clears the log.
 - `POST /test/fixture/reset` also clears the log alongside the
   SMTP submission log, OAuth token store, and Lua dispatcher
   call counters.
 
 The ring is capped at `REQUEST_LOG_CAP` (100k) entries; older
-entries drop off the front when full. `snapshot()` clones under
-the mutex, so a concurrent push waits for the clone rather than
-racing the cap.
+entries drop off the front when full. Eviction is silent: nothing
+on `GET /test/requests` says rows were lost, so a whole-run
+assertion over more rows than the cap reads an incomplete tail
+without knowing it. `snapshot()` clones under the mutex, so a
+concurrent push waits for the clone rather than racing the cap.
+
+The file mirror below is written outside the ring's lock, so it and
+the ring each keep a consistent order of their own, but two
+concurrent recorders may land in opposite orders in the two.
 
 ## On-disk mirror (`requests.jsonl`)
 
@@ -167,7 +174,9 @@ contract harness scripts can rely on.
   continuation line for SASL is read inside the AUTH handler
   and never reaches the recorder. A command carrying client
   literals is recorded once, whole, each literal in its wire form
-  `{n}\r\n<payload>`. A command refused while it is being framed
+  `{n}\r\n<payload>`, except `APPEND`, whose literal is the whole
+  message: its `detail.args` is `"<mailbox>" <n> octets` (empty when
+  the command does not parse). A command refused while it is being framed
   (oversized literal, `{n+}`, non-UTF-8 bytes) is answered `BAD`
   and not recorded.
 - `detail.attrs` (UID FETCH only): the parsed FETCH item list as a
@@ -235,8 +244,13 @@ Same shape as the Graph middleware:
 - `command`: `"<METHOD> <path>"` with query string stripped.
 - `detail.query`: the raw query string (or `null` if absent).
 
-Gmail's mutating endpoints are stubs in v0, so no
-body-recording rows are emitted.
+One Gmail mutation records a second, body-carrying row:
+`PATCH /gmail/v1/users/me/settings/sendAs/{sendAsEmail}` adds
+`detail.body` (through `body_detail`, so the size cap applies) plus
+`detail.account` (the bearer-resolved account) and
+`detail.sendAsEmail`, recorded before the not-found check so a
+mis-targeted write is still observable. The other Gmail mutations
+record only the middleware row.
 
 ### Announce triggers (`src/announce.rs`)
 

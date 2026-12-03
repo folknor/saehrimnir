@@ -17,7 +17,10 @@ to certify against a real provider.
 ### `POST /oauth/token`
 
 Accepts both `application/x-www-form-urlencoded` and
-`application/json` bodies. Recognised `grant_type` values:
+`application/json` bodies. Form bodies decode by the URL Standard
+rules (`+` is a space, a malformed `%XY` stays literal, a bare key is
+an empty value, a repeated key keeps its last value). Recognised
+`grant_type` values:
 
 - `authorization_code` - the harness drove `oauth.exchange_code`
   and wants to swap a synthetic auth code for tokens.
@@ -29,15 +32,21 @@ Any other `grant_type` -> 400 with
 A `refresh_token` grant whose `refresh_token` has been REVOKED (see
 `/test/oauth/invalidate` below) -> 400 with
 `{"error": "invalid_grant", "error_description": "refresh token has
-been revoked"}`, minting nothing. This is the only way a refresh
-fails: an unknown-but-not-revoked refresh token still succeeds (it
-falls back to the primary account, matching the permissive baseline).
-The rejection is what makes an unrecoverable provider auth failure
-reachable - without it, bifrost's OAuthRefresher always recovers.
+been revoked"}`, minting nothing. So does one presenting an ACCESS
+token as its `refresh_token` - a live one, or any string in the
+`mock-access-` namespace, which is reserved for access tokens -
+with `"error_description": "presented token is not a refresh
+token"`. Both checks apply even when `account_id` is given. Those
+are the only ways a refresh fails: an unknown, never-issued refresh
+string still succeeds (it falls back to the primary account,
+matching the permissive baseline). The revocation rejection is what
+makes an unrecoverable provider auth failure reachable - without it,
+bifrost's OAuthRefresher always recovers.
 
 Optional `account_id` field (form or JSON) binds the minted token
-to a specific declared `[[account]]`. Absent / empty defaults to
-the primary account. An unknown id -> 400 with
+to a specific declared `[[account]]`. Absent / empty: a
+`refresh_token` grant presenting a live refresh token binds to that
+token's account; otherwise the primary account. An unknown id -> 400 with
 `{"error": "invalid_request", ...}`. The Google-family listeners
 (Gmail, gcal, People) use the token's account on every read, so
 this knob is what unlocks Gmail / gcal / People multi-account
@@ -49,24 +58,45 @@ Successful response (200):
 
 ```json
 {
-  "access_token": "mock-access-1-{fnv1a64-hex}",
+  "access_token": "mock-access-1",
   "token_type": "Bearer",
   "expires_in": 3600,
-  "refresh_token": "mock-access-2-{fnv1a64-hex}",
+  "refresh_token": "mock-refresh-2",
   "scope": "openid email profile"
 }
 ```
 
-Token strings are deterministic per `(reset-window, body-hash)`:
-the counter portion advances per mint, but a fresh
-`POST /test/fixture/reset` resets it to 0. `expires_in` is pinned
-at 3600; the mock never advances time so tokens never expire on
-their own.
+Token strings are `mock-access-{n}` / `mock-refresh-{n}`, `n` from
+one counter that advances per token and that
+`POST /test/fixture/reset` rewinds to 0. Nothing from the request
+body enters a token. The same request sequence after a reset
+therefore reissues the same strings - possibly bound to different
+accounts, which is why a client must discard its credentials across
+a reset (`reference/orchestration.md`). `expires_in` is pinned at
+3600; the mock never advances time so tokens never expire on their
+own.
+
+Token kinds do not cross: only an access token authenticates
+(userinfo, every bearer-enforced listener, IMAP / SMTP SASL), and
+only a refresh token binds a refresh grant.
 
 ### `GET /oauth/userinfo`
 
-Reads `Authorization: Bearer <token>`. 401 if missing or unknown
-or invalidated. 200 returns the token's account claims:
+Reads `Authorization: Bearer <token>` (scheme case-insensitive).
+Denials follow RFC 6750 section 3:
+
+- no `Authorization` header, or a non-Bearer scheme: 401, bare
+  `WWW-Authenticate: Bearer`, empty body;
+- a malformed Bearer header (empty token, embedded whitespace, a
+  repeated `Authorization` field): 400,
+  `WWW-Authenticate: Bearer error="invalid_request"`, JSON
+  `{ error, error_description }`;
+- a token that is not an active access token (unknown,
+  invalidated, or a refresh token): 401,
+  `WWW-Authenticate: Bearer error="invalid_token"`, JSON
+  `{ error, error_description }`.
+
+200 returns the token's account claims:
 
 ```json
 {
@@ -133,9 +163,11 @@ When `true`:
   merged into the Graph router after Graph's layers wrap it).
 - IMAP and SMTP are unaffected; they have their own auth surfaces.
 
-The bearer must be present in the `TokenStore`. Tokens get there
-either by minting via `/oauth/token` or by tests calling
-`store.mint(...)` directly. `POST /test/fixture/reset` clears the
+The bearer must be an active access token in the `TokenStore`.
+Tokens get there either by minting via `/oauth/token` or by tests
+calling `store.mint(...)` directly (a lone access token). The listener
+401s above do not yet tell a missing credential apart from a rejected
+one in their challenge the way userinfo does. `POST /test/fixture/reset` clears the
 store along with the request and submission logs.
 
 ## Things ratatoskr should ignore (or that are out of scope)

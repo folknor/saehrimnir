@@ -7,7 +7,7 @@
 //! the sum of the `"global"` setting and the per-protocol setting
 //! for that key.
 //!
-//! Mutated by `POST /test/set-latency` and read by
+//! Mutated by `POST /test/latency` and read by
 //! `GET /test/latency`. Reset by `POST /test/fixture/reset`. Lives
 //! on `crate::shared::SharedHandles` so every protocol's `AppState`
 //! sees the same view.
@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Shared, cheap-to-clone latency-knob handle. Backed by a
-/// `Mutex<HashMap<String, u64>>` keyed by protocol tag (`"jmap"` /
-/// `"imap"` / `"smtp"` / `"graph"` / `"gmail"`) plus the special
+/// `Mutex<HashMap<String, u64>>` keyed by protocol tag (`"jmap"`,
+/// `"imap"`, `"graph"`, ... - each listener's own tag) plus the special
 /// `"global"` key applied to every protocol. Values are
 /// milliseconds.
 ///
@@ -52,6 +52,11 @@ impl LatencyKnob {
     /// Compute the effective delay for `protocol` and sleep that
     /// long under tokio. The lock is held only long enough to read
     /// the two relevant entries; the actual sleep is unlocked.
+    ///
+    /// Stays `async` on the zero-delay path on purpose: the future
+    /// completes on its first poll and builds no timer, so a sync
+    /// fast path would save nothing measurable while splitting every
+    /// call site into a lookup plus a conditional sleep.
     pub async fn sleep_for(&self, protocol: &str) {
         let ms = self.lookup(protocol);
         if ms > 0 {
@@ -59,9 +64,8 @@ impl LatencyKnob {
         }
     }
 
-    /// Synchronous variant for the IMAP / SMTP dispatch loops, which
-    /// already block on tokio I/O reads but accept that the
-    /// per-command sleep is part of the connection timeline.
+    /// The effective delay for `protocol`: `global` plus the
+    /// per-protocol value, in milliseconds.
     fn lookup(&self, protocol: &str) -> u64 {
         let g = self.0.lock().expect("latency knob mutex poisoned");
         let global = g.get("global").copied().unwrap_or(0);

@@ -41,6 +41,13 @@ icu_normalizer = "2"
 # SHA-256 for the fixture identity digest. Already in the tree as a
 # rustls transitive; declaring it directly costs no extra compilation.
 ring = "0.17"
+# DAV request bodies (CalDAV / CardDAV). Namespace-aware, linear time,
+# no DTD or external entity expansion; the client under test parses
+# with the same crate.
+quick-xml = "0.42.0"
+# `application/x-www-form-urlencoded` bodies on `POST /oauth/token`.
+# Already in Cargo.lock as a transitive dependency.
+form_urlencoded = "1.2.3"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

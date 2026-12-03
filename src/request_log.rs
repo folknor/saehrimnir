@@ -29,10 +29,19 @@ use serde_json::Value;
 /// Past this, oldest entries drop off the front. Sized for a long
 /// scale-test run (10k-email fixtures with deltas + sweeps); a
 /// pathological client still can't grow the log without bound.
+///
+/// Deliberately not lowered to save heap: the process is a
+/// short-lived test peer, and an eviction is silent, so a smaller cap
+/// trades memory nobody is short of for whole-run assertions that
+/// quietly read an incomplete tail. The row count is the wrong lever
+/// for a heap budget anyway - a row's `detail` (JMAP `ids`, IMAP
+/// args, HTTP queries) is uncapped; only mutation bodies go through
+/// [`body_detail`]'s byte cap.
 pub const REQUEST_LOG_CAP: usize = 100_000;
 
 /// One dispatch event. `protocol` is the lowercase protocol tag
-/// (`"jmap"`, `"imap"`, `"smtp"`, `"graph"`, `"gmail"`). `command`
+/// (`"jmap"`, `"imap"`, `"graph"`, ...; `reference/request-log.md`
+/// lists every tag). `command`
 /// is the protocol-native verb: a JMAP method name, an IMAP command
 /// keyword, an SMTP verb, or for HTTP-based protocols the request
 /// `METHOD path` (query string stripped to keep entries stable).
@@ -69,12 +78,16 @@ pub struct RequestEntry {
 /// `REQUEST_LOG_CAP` entries (drop-oldest). Tests clear it via
 /// `DELETE /test/requests` or `POST /test/fixture/reset`.
 ///
-/// Every method `expect("request log mutex poisoned")`. Critical
-/// sections are tiny (push, take, clear) and panic-free, so
-/// poisoning is unreachable today. If a future panic *under* the
-/// lock surfaces here, the binary dies; that's intentional - a
-/// process-wide restart is preferable to silently degraded
-/// recording in a test mock.
+/// Every method `expect("request log mutex poisoned")`. The ring's
+/// critical sections run no caller code and no I/O - an append (or a
+/// batch of them), a clone for `snapshot`, a `clear` - so nothing
+/// under the lock can panic short of allocation failure. If one ever
+/// did, the lock would be poisoned and every later recorder would
+/// panic its own task (the request it was serving fails; the process
+/// keeps running). That is deliberate fail-loud for a test mock: a
+/// harness sees failed requests, never silently missing rows.
+/// `PoisonError::into_inner` would instead keep recording into a
+/// ring a panic may have left half-written.
 #[derive(Debug, Clone, Default)]
 pub struct RequestLog {
     entries: Arc<Mutex<VecDeque<RequestEntry>>>,
@@ -184,8 +197,14 @@ impl RequestLog {
     }
 
     /// Append one entry, evicting the oldest if the ring is full.
-    /// Lock is held only for the push; the per-protocol callers
-    /// build the `RequestEntry` first and hand it over.
+    /// The ring lock is held only for the append; the per-protocol
+    /// callers build the `RequestEntry` first and hand it over.
+    ///
+    /// Ordering: the file sink is written before, and outside, the
+    /// ring lock, so the file and the ring each hold a consistent
+    /// order of their own but two concurrent writers may land in
+    /// opposite orders in the two. The file is a forensic record in
+    /// its own write order; `GET /test/requests` is the ordered view.
     pub fn push(&self, entry: RequestEntry) {
         self.sink_entry(&entry);
         let mut g = self.entries.lock().expect("request log mutex poisoned");
@@ -230,10 +249,20 @@ impl RequestLog {
     /// trip rather than 16. The ring cap is applied incrementally
     /// inside the loop so a batch larger than `REQUEST_LOG_CAP`
     /// still leaves a coherent (capped) tail.
+    ///
+    /// The iterator is drained BEFORE the lock is taken: a caller's
+    /// iterator builds entries (JMAP's builds each `detail`), and
+    /// running it under the lock would put caller code, and any panic
+    /// in it, inside the critical section. The sink is written before
+    /// the lock too; see [`RequestLog::push`] for what that means for
+    /// ordering.
     pub fn extend(&self, entries: impl IntoIterator<Item = RequestEntry>) {
+        let entries: Vec<RequestEntry> = entries.into_iter().collect();
+        for entry in &entries {
+            self.sink_entry(entry);
+        }
         let mut g = self.entries.lock().expect("request log mutex poisoned");
         for entry in entries {
-            self.sink_entry(&entry);
             if g.len() >= REQUEST_LOG_CAP {
                 g.pop_front();
             }
