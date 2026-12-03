@@ -49,9 +49,16 @@ pub struct SharedHandles {
     /// startup and held behind an `Arc` so cloning the handle bag
     /// is still a pointer bump. `POST /test/fixture/reset` rewinds
     /// `fixture` to this image so a harness can re-run the same
-    /// `[[change]]` script in one process. Cleared on TLS test
-    /// helpers via `for_test`, which seeds it from the live
-    /// fixture (the test never mutates).
+    /// `[[change]]` script in one process. `main.rs` clones it from
+    /// the post-load fixture before any listener runs. `for_test`
+    /// instead snapshots whatever the handle holds when it is
+    /// called, so a test that mutates before building handles (or
+    /// builds a second router over an already-mutated handle, as
+    /// the cross-protocol identity tests do) gets a reset image
+    /// that is not the load image. No fixture field can tell the
+    /// two apart: an empty `account_logs` does not mean pristine,
+    /// since some writes (`Blob/upload`, direct test edits) record
+    /// no transition.
     pub baseline: Arc<Fixture>,
     /// Cursor over `Fixture::change_script`. Advanced by
     /// `POST /test/fixture/step`; reset to 0 by

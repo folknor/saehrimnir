@@ -205,11 +205,19 @@ escape hatch).
 - **[perf] `imap::mailbox_counts` builds a `Vec<&Email>`** to
   count exists / unseen; could be two iterator counts.
 - **[arch] `shared::SharedHandles::for_test` builds its own
-  `baseline` from a read of the live fixture.** Tests that
-  hit `/test/fixture/reset` would rewind to whatever the
-  fixture happened to look like at handle construction, not
-  the post-load image. No test trips this today; flag for
-  when one might.
+  `baseline` from a read of the live fixture.** A test that
+  hits `/test/fixture/reset` rewinds to whatever the fixture
+  looked like at handle construction, not the post-load
+  image, and each router's `AppState::for_test` over a shared
+  handle takes its own snapshot (`tests/identity.rs` builds
+  JMAP and Gmail routers over a handle already mutated by
+  `Identity/set`). A pristine-check assert in `for_test` was
+  rejected: it panics on those tests and cannot see writes
+  that record no transition (`Blob/upload`). The fix is
+  structural: capture the baseline once at load (one
+  constructor taking the loaded `Fixture`, returning the
+  `SharedHandles` every router reuses) and move every
+  `AppState::for_test` caller onto it.
 - **[arch] `body_raw_bytes` doc lives in three places**
   (`reference/fixture-format.md`, the `Email::raw_bytes` field
   doc, the IMAP render doc). Consolidate onto the field
