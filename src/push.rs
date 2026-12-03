@@ -72,6 +72,12 @@ pub struct AccountPush {
     pub state: String,
     /// The account's new Gmail `historyId` (`Fixture::gmail_history_id`).
     pub history_id: u64,
+    /// Whether this account's own transition carries Gmail history
+    /// content (`Transition::carries_gmail_history`). Gates the Pub/Sub
+    /// publish: a calendar-, contact- or identity-only advance moves the
+    /// `historyId` but would hand the consumer a notification whose
+    /// follow-up `history.list` finds no record.
+    pub gmail_history: bool,
     /// Whether the account owns calendars (gates `CalendarEvent` in the
     /// JMAP `StateChange` map).
     pub has_calendars: bool,
@@ -715,6 +721,9 @@ impl PushHub {
     }
 
     fn emit_gmail(&self, p: &AccountPush) {
+        if !p.gmail_history {
+            return;
+        }
         let Some(watch) = self.gmail_watch_get(&p.account_id) else {
             return;
         };
@@ -995,6 +1004,7 @@ mod tests {
             email_address: "a@example.com".to_string(),
             state: "s.3".to_string(),
             history_id: 4,
+            gmail_history: false,
             has_calendars: false,
             has_contacts: false,
             change_type: "updated".to_string(),

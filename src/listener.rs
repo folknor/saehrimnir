@@ -1,0 +1,196 @@
+//! What every HTTP listener shares: how it is served, how it enforces
+//! bearer tokens, and how it records and announces requests.
+//!
+//! Each protocol module keeps its own router, `AppState` and body
+//! envelopes (axum types state per router, and the envelopes are
+//! protocol contracts). What used to be copied into every module - the
+//! bearer middleware, the logging / announce middleware, the serve loop,
+//! the Google-family error envelope - lives here once, parameterised by
+//! the protocol tag and the protocol's deny body.
+//!
+//! Layer order is part of the contract. [`with_bearer`] wraps
+//! [`with_request_tap`], so a bearer-denied request never reaches the
+//! request-log ring or an announce trigger; the router fallback sits
+//! inside both, so an authorised 404 is still logged. The response-status
+//! sink (`request_log::with_response_sink`) wraps the whole listener in
+//! `main.rs` and so does see denials.
+
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use crate::oauth::{BearerDecision, BearerFailure};
+use crate::shared::SharedHandles;
+
+/// Serve one HTTP listener with per-connection ids (`ConnInfo`) until
+/// the shutdown watch flips to `true`.
+pub async fn serve_http(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<crate::connection_id::ConnInfo>(),
+    )
+    .with_graceful_shutdown(async move {
+        while shutdown_rx.changed().await.is_ok() {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+        }
+    })
+    .await
+}
+
+/// Builds a listener's deny response body for a bearer failure. The
+/// status and `WWW-Authenticate` challenge are applied on top by
+/// [`BearerFailure::apply`], so the body is all a listener decides.
+pub type DenyBody = fn(BearerFailure) -> Response;
+
+#[derive(Clone)]
+struct BearerGate {
+    shared: SharedHandles,
+    deny: DenyBody,
+}
+
+/// Wrap `router` in bearer enforcement: when the fixture sets
+/// `[oauth] enforce = true`, a request without an active access token is
+/// refused before anything inside runs. The answer is `deny`'s body with
+/// the class status and challenge (see `crate::oauth::BearerFailure`).
+pub fn with_bearer(router: Router, shared: &SharedHandles, deny: DenyBody) -> Router {
+    router.layer(middleware::from_fn_with_state(
+        BearerGate {
+            shared: shared.clone(),
+            deny,
+        },
+        enforce_bearer,
+    ))
+}
+
+async fn enforce_bearer(State(gate): State<BearerGate>, req: Request, next: Next) -> Response {
+    // The read guard drops before `next.run` awaits, so it never pins
+    // the lock across the inner handler chain.
+    let decision = {
+        let fixture = gate.shared.fixture.read().expect("fixture lock poisoned");
+        crate::oauth::check_bearer(&fixture, &gate.shared.token_store, req.headers())
+    };
+    match decision {
+        BearerDecision::Allow => next.run(req).await,
+        BearerDecision::Deny(failure) => failure.apply((gate.deny)(failure)),
+    }
+}
+
+/// A deny body that is empty: the DAV and EWS listeners answer with the
+/// status and challenge alone (EWS deliberately sends no SOAP fault).
+pub fn empty_deny(_failure: BearerFailure) -> Response {
+    ().into_response()
+}
+
+#[derive(Clone)]
+struct RequestTap {
+    shared: SharedHandles,
+    protocol: &'static str,
+}
+
+/// Wrap `router` in the per-request tap the REST listeners (Graph,
+/// Gmail, gcal, People) share: fire any matching announce trigger, record
+/// `"<METHOD> <path>"` with the query in `detail.query`, sleep the
+/// protocol's latency, then run the handler.
+pub fn with_request_tap(router: Router, shared: &SharedHandles, protocol: &'static str) -> Router {
+    router.layer(middleware::from_fn_with_state(
+        RequestTap {
+            shared: shared.clone(),
+            protocol,
+        },
+        tap_request,
+    ))
+}
+
+async fn tap_request(State(tap): State<RequestTap>, req: Request, next: Next) -> Response {
+    let line = format!("{} {}", req.method(), req.uri().path());
+    let query = req.uri().query().map(str::to_string);
+    let conn_id = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<crate::connection_id::ConnInfo>>()
+        .map(|c| c.id);
+    // Announce triggers fire HERE, before the handler, so the change and
+    // its push are strictly ordered ahead of this request's response and
+    // the trigger's own log row lands ahead of this request's row. See
+    // `crate::announce`.
+    crate::announce::fire_for_request(&tap.shared, tap.protocol, &line);
+    tap.shared
+        .request_log
+        .record_with_conn(tap.protocol, line, json!({ "query": query }), conn_id);
+    tap.shared.latency.sleep_for(tap.protocol).await;
+    next.run(req).await
+}
+
+/// The Google API error envelope Gmail, Google Calendar and People
+/// share (https://developers.google.com/gmail/api/guides/handle-errors).
+/// Args are `(http_status, human_message, errors[0].reason)`, the
+/// reverse of `graph::error(status, code, message)` because each orders
+/// its params by the wire field they fill. `canonical_status` adds
+/// Google's `error.status` spelling (People sends it; Gmail and
+/// Calendar answers here never have).
+pub fn google_error(
+    status: StatusCode,
+    message: &str,
+    reason: &str,
+    canonical_status: bool,
+) -> Response {
+    let mut body = json!({
+        "error": {
+            "code": status.as_u16(),
+            "message": message,
+            "errors": [{
+                "domain": "global",
+                "reason": reason,
+                "message": message,
+            }],
+        }
+    });
+    if canonical_status {
+        // Derived from the HTTP status (and, for a 400, the reason that
+        // tells a precondition failure from a malformed request).
+        // Statuses with no single canonical spelling carry none.
+        let canonical = match (status.as_u16(), reason) {
+            (400, "failedPrecondition") => Some("FAILED_PRECONDITION"),
+            (400, _) => Some("INVALID_ARGUMENT"),
+            (401, _) => Some("UNAUTHENTICATED"),
+            (403, _) => Some("PERMISSION_DENIED"),
+            (404, _) => Some("NOT_FOUND"),
+            _ => None,
+        };
+        if let Some(c) = canonical {
+            body["error"]["status"] = Value::String(c.into());
+        }
+    }
+    (status, Json(body)).into_response()
+}
+
+/// The Google-family fallback body: 404 `notFound` naming the
+/// unmodelled request.
+pub fn google_not_implemented(req: &Request, canonical_status: bool) -> Response {
+    google_error(
+        StatusCode::NOT_FOUND,
+        &format!(
+            "v0 mock does not implement {} {}",
+            req.method(),
+            req.uri().path()
+        ),
+        "notFound",
+        canonical_status,
+    )
+}
+
+/// A 200 JSON response.
+pub fn ok_json(v: Value) -> Response {
+    (StatusCode::OK, Json(v)).into_response()
+}

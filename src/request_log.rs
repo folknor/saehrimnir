@@ -90,9 +90,28 @@ pub struct RequestEntry {
 /// ring a panic may have left half-written.
 #[derive(Debug, Clone, Default)]
 pub struct RequestLog {
-    entries: Arc<Mutex<VecDeque<RequestEntry>>>,
+    entries: Arc<Mutex<Ring>>,
     /// Optional on-disk JSON Lines mirror. See [`FileSink`].
     sink: Option<Arc<FileSink>>,
+}
+
+/// The in-memory ring plus how many rows it has evicted since the last
+/// clear. One lock covers both, so a readout's count always describes
+/// exactly the rows it was taken with.
+#[derive(Debug, Default)]
+struct Ring {
+    rows: VecDeque<RequestEntry>,
+    evicted: u64,
+}
+
+impl Ring {
+    fn append(&mut self, entry: RequestEntry) {
+        if self.rows.len() >= REQUEST_LOG_CAP {
+            self.rows.pop_front();
+            self.evicted += 1;
+        }
+        self.rows.push_back(entry);
+    }
 }
 
 /// Append-only JSON Lines mirror of the request log, so a consumer's
@@ -207,11 +226,10 @@ impl RequestLog {
     /// its own write order; `GET /test/requests` is the ordered view.
     pub fn push(&self, entry: RequestEntry) {
         self.sink_entry(&entry);
-        let mut g = self.entries.lock().expect("request log mutex poisoned");
-        if g.len() >= REQUEST_LOG_CAP {
-            g.pop_front();
-        }
-        g.push_back(entry);
+        self.entries
+            .lock()
+            .expect("request log mutex poisoned")
+            .append(entry);
     }
 
     /// Convenience: build an entry from `protocol` + `command` +
@@ -263,10 +281,7 @@ impl RequestLog {
         }
         let mut g = self.entries.lock().expect("request log mutex poisoned");
         for entry in entries {
-            if g.len() >= REQUEST_LOG_CAP {
-                g.pop_front();
-            }
-            g.push_back(entry);
+            g.append(entry);
         }
     }
 
@@ -281,21 +296,32 @@ impl RequestLog {
     /// had just been handed back in the snapshot - a follow-up
     /// `GET /test/requests` would silently return fewer rows.
     pub fn snapshot(&self) -> Vec<RequestEntry> {
-        let g = self.entries.lock().expect("request log mutex poisoned");
-        g.iter().cloned().collect()
+        self.snapshot_counted().0
     }
 
+    /// [`Self::snapshot`] plus the number of rows the ring evicted
+    /// (past `REQUEST_LOG_CAP`) since the last [`Self::clear`], both
+    /// read under one lock acquisition so a concurrent append cannot
+    /// make the count describe different rows than the snapshot holds.
+    /// A whole-run "this call never happened" assertion is only sound
+    /// when the count is zero.
+    pub fn snapshot_counted(&self) -> (Vec<RequestEntry>, u64) {
+        let g = self.entries.lock().expect("request log mutex poisoned");
+        (g.rows.iter().cloned().collect(), g.evicted)
+    }
+
+    /// Empty the ring and reset its eviction count together.
     pub fn clear(&self) {
-        self.entries
-            .lock()
-            .expect("request log mutex poisoned")
-            .clear();
+        let mut g = self.entries.lock().expect("request log mutex poisoned");
+        g.rows.clear();
+        g.evicted = 0;
     }
 
     pub fn len(&self) -> usize {
         self.entries
             .lock()
             .expect("request log mutex poisoned")
+            .rows
             .len()
     }
 
@@ -367,4 +393,36 @@ pub fn body_detail(body: &Value) -> Value {
         });
     }
     serde_json::json!({ "body": body })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry() -> RequestEntry {
+        RequestEntry {
+            protocol: "test",
+            command: "X".into(),
+            received_at: Timestamp::UNIX_EPOCH,
+            detail: Value::Null,
+            connection_id: None,
+        }
+    }
+
+    /// Evictions are counted on both append paths, read with the rows
+    /// they describe, and reset by `clear`.
+    #[test]
+    fn eviction_count_tracks_push_and_extend_and_resets_on_clear() {
+        let log = RequestLog::new();
+        log.extend((0..REQUEST_LOG_CAP + 2).map(|_| entry()));
+        log.push(entry());
+        let (rows, evicted) = log.snapshot_counted();
+        assert_eq!(rows.len(), REQUEST_LOG_CAP);
+        assert_eq!(evicted, 3);
+        log.clear();
+        assert_eq!(log.snapshot_counted().1, 0);
+        log.push(entry());
+        let (rows, evicted) = log.snapshot_counted();
+        assert_eq!((rows.len(), evicted), (1, 0));
+    }
 }

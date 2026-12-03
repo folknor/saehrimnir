@@ -10,17 +10,9 @@ pub mod mail;
 
 use std::sync::Arc;
 
-use axum::{
-    Json, Router,
-    extract::{Request, State},
-    http::StatusCode,
-    middleware::{self, Next},
-    response::{IntoResponse, Response},
-    routing::any,
-};
-use serde_json::{Value, json};
+use axum::{Router, extract::Request, http::StatusCode, response::Response, routing::any};
 
-use crate::oauth::BearerDecision;
+use crate::oauth::BearerFailure;
 use crate::shared::SharedHandles;
 
 #[derive(Clone)]
@@ -76,95 +68,34 @@ pub fn maybe_override(
 }
 
 /// Build the Gmail router. v0 mounts mail handlers under
-/// `/gmail/v1/users/me/`; everything else is caught by
-/// [`not_implemented`].
-/// See `graph::router` for the full rationale on layer ordering;
-/// same semantics apply here. `enforce_bearer_middleware` ends up
-/// outermost; denied requests skip `log_request`.
+/// `/gmail/v1/users/me/`; everything else is caught by the Google
+/// `notFound` fallback. Bearer enforcement wraps the request tap (see
+/// `crate::listener` for the layer-order contract).
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let shared = state.shared.clone();
+    let inner = Router::new()
         .merge(mail::router())
         .fallback(any(not_implemented))
-        .layer(middleware::from_fn_with_state(state.clone(), log_request))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            enforce_bearer_middleware,
-        ))
-        .with_state(state)
-}
-
-/// Mirrors `graph::enforce_bearer_middleware`. Returns the Gmail
-/// error envelope on rejection.
-async fn enforce_bearer_middleware(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let decision = {
-        let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
-        crate::oauth::check_bearer(&fixture, &state.shared.token_store, req.headers())
-    };
-    match decision {
-        BearerDecision::Allow => next.run(req).await,
-        BearerDecision::Deny(reason) => error(StatusCode::UNAUTHORIZED, &reason, "authError"),
-    }
-}
-
-/// Per-request middleware mirroring `graph::log_request`. Records
-/// `(method, path)` into the shared request log; the query string
-/// (Gmail's `?q=after:...&pageToken=...`) lands in `detail.query`
-/// so tests can assert on it without the path noise.
-async fn log_request(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let query = req.uri().query().map(str::to_string);
-    let conn_id = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<crate::connection_id::ConnInfo>>()
-        .map(|c| c.id);
-    // See `graph::log_request` / `crate::announce`: triggers fire
-    // before the handler so the change precedes the response.
-    crate::announce::fire_for_request(&state.shared, "gmail", &format!("{method} {path}"));
-    state.shared.request_log.record_with_conn(
-        "gmail",
-        format!("{method} {path}"),
-        json!({ "query": query }),
-        conn_id,
-    );
-    state.shared.latency.sleep_for("gmail").await;
-    next.run(req).await
-}
-
-/// Gmail error envelope as documented at
-/// https://developers.google.com/gmail/api/guides/handle-errors.
-/// Args are `(http_status, human_message, errors[0].reason)`.
-/// Reverse order from `graph::error(status, code, message)` -
-/// the second positional arg names the secondary error field,
-/// which is `code` in OData and `reason` in Google.
-pub fn error(status: StatusCode, message: &str, reason: &str) -> Response {
-    let body = json!({
-        "error": {
-            "code": status.as_u16(),
-            "message": message,
-            "errors": [{
-                "domain": "global",
-                "reason": reason,
-                "message": message,
-            }],
-        }
-    });
-    (status, Json(body)).into_response()
-}
-
-async fn not_implemented(req: Request) -> Response {
-    let path = req.uri().path().to_string();
-    error(
-        StatusCode::NOT_FOUND,
-        &format!("v0 mock does not implement {} {path}", req.method()),
-        "notFound",
+        .with_state(state);
+    crate::listener::with_bearer(
+        crate::listener::with_request_tap(inner, &shared, "gmail"),
+        &shared,
+        deny,
     )
 }
 
-pub fn ok_json(v: Value) -> Response {
-    (StatusCode::OK, Json(v)).into_response()
+fn deny(failure: BearerFailure) -> Response {
+    error(failure.status(), failure.message(), "authError")
 }
+
+/// Gmail error envelope; see `crate::listener::google_error`. Args are
+/// `(http_status, human_message, errors[0].reason)`.
+pub fn error(status: StatusCode, message: &str, reason: &str) -> Response {
+    crate::listener::google_error(status, message, reason, false)
+}
+
+async fn not_implemented(req: Request) -> Response {
+    crate::listener::google_not_implemented(&req, false)
+}
+
+pub use crate::listener::ok_json;

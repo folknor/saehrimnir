@@ -17,7 +17,8 @@ sibling files the module needs to accommodate.
   for v0 mail; will land alongside contacts.
 - HTTP/1.1, JSON, UTF-8.
 - Bearer auth: `Authorization: Bearer <token>` on every request
-  (`client.rs`). Refresh on 401; v0 mock never returns 401.
+  (`client.rs`). Refresh on 401; the mock returns 401 only under
+  `[oauth] enforce = true` (see `reference/ratatoskr-oauth-surface.md`).
 - Concurrency: 10 worker tasks during initial thread fetch
   (`sync/mod.rs`), 5 during delta sync (`sync/delta.rs`). No
   per-account cap on the wire; v0 mock has no concurrency cap.
@@ -283,13 +284,26 @@ omitting the parameter keeps all four, and an unrecognised value is
 misspelt filter into an unfiltered success). Record ids are the
 transition's own id whatever was filtered around it.
 
-Because non-mail transitions share the bounded ring, enough of them can
-evict a Gmail cursor that saw no mail change at all, forcing the
-documented 404 / full-resync recovery earlier than a Gmail-only log
-would. Gmail push publication on a state advance also follows the
-shared log (it is published per touched account by the step endpoint),
-so a non-mail step can publish a Pub/Sub notification whose follow-up
-`history.list` returns no records.
+Non-mail transitions share the bounded 256-entry ring, but evicting
+them does not evict a Gmail cursor. The account log remembers the
+newest evicted transition that carried Gmail history (a message added
+or deleted, or a label change); a `startHistoryId` at or after it is
+still answered, because every transition lost between it and the ring
+front would have produced no record. Only a cursor from before an
+evicted mail change gets the 404 / full-resync answer.
+
+Pub/Sub publication follows the same rule. A state advance publishes
+to a watching account only when that account's own transition carries
+Gmail history, so a calendar-, contact- or identity-only step moves
+`historyId` but sends no notification, and every notification's
+follow-up `history.list` finds a record. The watch's `labelIds` filter
+is stored but not applied. `POST /test/gmail/pubsub/publish` is an
+explicit publish and is not gated.
+
+Every message and thread body carries the account head as its
+`historyId`, not the id of the last record that touched it. bifrost
+reads a message's `historyId` as its `ServerVersion`, so against the
+mock an edit to one message moves every message's version.
 
 ### Mutations
 
@@ -532,9 +546,23 @@ A part is treated as an attachment when:
   header.
 
 The client deduplicates attachments by `attachmentId` when the same
-blob appears in multiple parts (`parse.rs`). v0 fixtures
-have no attachments; the payload is always a single `text/plain`
-leaf.
+blob appears in multiple parts (`parse.rs`).
+
+### What the mock emits
+
+A structured message's payload walks the same MIME tree IMAP serves
+(`src/mime.rs`; `reference/ratatoskr-imap-surface.md` "Message
+bodies"): a root `text/plain` or `text/html` leaf, a root
+`multipart/alternative` (plain then HTML) when both representations are
+stored, and a root `multipart/mixed` holding that body first and one
+attachment leaf per attachment. The root carries the message headers
+plus its own `Content-Type`; every node carries its own MIME headers.
+Part ids: root `""`, its children `"0"`, `"1"`, ..., a nested child
+`"0.1"`. Text leaves carry the decoded value as base64url `body.data`;
+attachment leaves carry `body.attachmentId` (the blob id) and no data;
+a multipart carries `body.size` 0. `snippet` is cut from the plain text,
+or the HTML source when only HTML is stored. A raw-bytes message is one
+root `text/plain` leaf over the whole raw block.
 
 ## Label semantics
 
@@ -608,7 +636,8 @@ and returns the whole filtered walk in one response with no
 - `internalDate` and `historyId`: numeric values quoted as strings.
 - `labelIds`: array of strings, never null.
 - `body.data`: base64url, no padding.
-- 401 triggers token refresh; v0 never emits.
+- 401 triggers token refresh; the mock emits it only under
+  `[oauth] enforce = true`.
 - 404 with `historyId` mentioned triggers full re-sync; v0 never
   emits 404 on the history endpoint with a valid token (we just
   return empty).

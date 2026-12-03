@@ -62,9 +62,12 @@ Auth follows the fixture's `[oauth] enforce` switch like every other
 HTTP listener. Off (the default): accept-all, and a streaming
 `Subscribe` resolves its account from the bearer if one is present,
 else the primary account. On: every EWS and Autodiscover route
-answers a request without an active bearer with a bare HTTP `401`,
-empty body, `WWW-Authenticate: Bearer` (not a SOAP fault - a SOAP
-client classifies the HTTP status before parsing a body). No route is
+answers a request without an active bearer with an empty body and the
+status and `WWW-Authenticate` challenge of its refusal class (401 bare
+`Bearer` with no credentials, 400 `invalid_request` for a malformed
+Bearer header, 401 `invalid_token` for a rejected token; see
+`reference/ratatoskr-oauth-surface.md`), not a SOAP fault - a SOAP
+client classifies the HTTP status before parsing a body. No route is
 exempt; bifrost sends a bearer on Autodiscover and EWS alike. Under
 enforcement a streaming subscription is also owner-only: see below.
 

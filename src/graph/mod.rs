@@ -24,15 +24,14 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::Request,
     http::StatusCode,
-    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::any,
 };
 use serde_json::{Value, json};
 
-use crate::oauth::BearerDecision;
+use crate::oauth::BearerFailure;
 use crate::shared::SharedHandles;
 
 #[derive(Clone)]
@@ -97,17 +96,14 @@ pub fn maybe_override(
 /// Build the Graph router. v0 mounts mail handlers under
 /// `/v1.0/me/`; everything else is caught by [`not_implemented`].
 ///
-/// Layer order matters: axum applies layers in reverse declaration
-/// order ("onion" semantics), so the bearer-enforcement layer ends
-/// up *outermost* and `log_request` runs only for allowed requests.
-/// That is intentional - denied requests skip the request log
-/// entirely, no auth-bypassed-but-logged paradox - but tests
-/// asserting "no extra calls happened" cannot see denied probes.
-/// (Observed during 2026-05-09 review.) The `not_implemented`
-/// fallback is *inside* both layers, so 404s still get logged when
-/// auth allows them through.
+/// Bearer enforcement wraps the request tap, so a denied request
+/// skips the request-log ring (tests asserting "no extra calls
+/// happened" cannot see denied probes; the response sink still does).
+/// The fallback sits inside both, so an authorised 404 is logged. See
+/// `crate::listener`.
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let shared = state.shared.clone();
+    let inner = Router::new()
         .merge(profile::router())
         .merge(mail::router())
         .merge(calendar::router())
@@ -116,70 +112,22 @@ pub fn router(state: AppState) -> Router {
         .merge(group_sync::router())
         .merge(settings::router())
         .fallback(any(not_implemented))
-        .layer(middleware::from_fn_with_state(state.clone(), log_request))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            enforce_bearer_middleware,
-        ))
-        .with_state(state)
+        .with_state(state);
+    crate::listener::with_bearer(
+        crate::listener::with_request_tap(inner, &shared, "graph"),
+        &shared,
+        deny,
+    )
 }
 
-/// When `fixture.oauth.enforce` is true, reject requests without a
-/// valid `Authorization: Bearer` header before the route handler
-/// runs. Returns the standard Graph error envelope on rejection so
-/// the wire shape matches the rest of the surface.
-async fn enforce_bearer_middleware(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    // Scope the fixture read guard so it drops before `next.run`
-    // awaits the inner handler chain. Holding a read lock across the
-    // await would back up any concurrent writer (`Email/set` /
-    // `Mailbox/set` on the JMAP listener) for the duration of the
-    // chained handler, even though we no longer need the fixture
-    // ourselves.
-    let decision = {
-        let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
-        crate::oauth::check_bearer(&fixture, &state.shared.token_store, req.headers())
-    };
-    match decision {
-        BearerDecision::Allow => next.run(req).await,
-        BearerDecision::Deny(reason) => error(
-            StatusCode::UNAUTHORIZED,
-            "InvalidAuthenticationToken",
-            &reason,
-        ),
-    }
-}
-
-/// Per-request middleware that records `(method, path)` into the
-/// shared request log before the handler runs. Query strings are
-/// dropped so `?$top=10` and `?$top=20` collapse to the same entry
-/// for assertion purposes; tests that need the query string can
-/// look in `detail.query`.
-async fn log_request(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let query = req.uri().query().map(str::to_string);
-    let conn_id = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<crate::connection_id::ConnInfo>>()
-        .map(|c| c.id);
-    // Fixture-declared announce triggers fire HERE: before the handler
-    // runs, so the change and its push are strictly ordered ahead of
-    // the response this request is about to produce. That ordering is
-    // the whole point - see `crate::announce`. The trigger's own log
-    // row lands ahead of this request's row for the same reason.
-    crate::announce::fire_for_request(&state.shared, "graph", &format!("{method} {path}"));
-    state.shared.request_log.record_with_conn(
-        "graph",
-        format!("{method} {path}"),
-        json!({ "query": query }),
-        conn_id,
-    );
-    state.shared.latency.sleep_for("graph").await;
-    next.run(req).await
+/// The Graph error envelope for a bearer refusal; the class status
+/// and `WWW-Authenticate` challenge come from `BearerFailure::apply`.
+fn deny(failure: BearerFailure) -> Response {
+    error(
+        failure.status(),
+        "InvalidAuthenticationToken",
+        failure.message(),
+    )
 }
 
 /// Graph error envelope, RFC 7807 / Microsoft Graph error format.

@@ -2,12 +2,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use saehrimnir::listener::serve_http;
 use saehrimnir::lua::MockExit;
 use saehrimnir::oauth::TokenStore;
 use saehrimnir::request_log::{RequestLog, with_response_sink};
 use saehrimnir::sentinel::ProtocolPort;
 use saehrimnir::{
-    caldav, carddav, cli, gmail, graph, imap, routes, scenario, sentinel, shutdown, smtp, tls,
+    caldav, carddav, cli, ews, gcal, gmail, graph, imap, people, routes, scenario, sentinel,
+    shutdown, smtp, tls,
 };
 use tokio::sync::watch;
 
@@ -15,25 +17,39 @@ use tokio::sync::watch;
 /// requires a clean shutdown within ~1 second.
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(1);
 
-/// Serve one HTTP listener with per-connection ids (`ConnInfo`) until
-/// the shutdown watch flips to `true`.
-async fn serve_http(
+/// One bound listener socket. `sentinel` is the readiness-file name it
+/// is announced under, or `None` for a listener that binds and serves
+/// but is deliberately not announced (EWS; see the binding table).
+struct Bound {
+    sentinel: Option<&'static str>,
     listener: tokio::net::TcpListener,
-    app: axum::Router,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> std::io::Result<()> {
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<saehrimnir::connection_id::ConnInfo>(),
-    )
-    .with_graceful_shutdown(async move {
-        while shutdown_rx.changed().await.is_ok() {
-            if *shutdown_rx.borrow() {
-                return;
-            }
-        }
+    addr: std::net::SocketAddr,
+}
+
+/// Spawn a serving future whose result only matters as "it ended", so
+/// every listener's task drains through one list.
+fn spawn_unit<T: Send + 'static>(
+    fut: impl std::future::Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = fut.await;
     })
-    .await
+}
+
+/// Bind `127.0.0.1:{port}` (0 = ephemeral) and report it on stderr.
+async fn bind(
+    tag: &str,
+    port: u16,
+    sentinel: Option<&'static str>,
+) -> Result<Bound, Box<dyn std::error::Error>> {
+    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
+    let addr = listener.local_addr()?;
+    eprintln!("saehrimnir: {tag} listening on {addr}");
+    Ok(Bound {
+        sentinel,
+        listener,
+        addr,
+    })
 }
 
 /// Whether two output paths name the same file, seeing through `..`,
@@ -77,81 +93,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Arc::clone(&scenario.fixture);
     let dispatcher = scenario.dispatcher.clone();
 
-    // JMAP listener.
-    let jmap_listener =
-        tokio::net::TcpListener::bind(format!("127.0.0.1:{}", args.jmap_port)).await?;
-    let jmap_addr = jmap_listener.local_addr()?;
-    eprintln!("saehrimnir: jmap listening on {jmap_addr}");
-
-    // IMAP listener.
-    let imap_listener =
-        tokio::net::TcpListener::bind(format!("127.0.0.1:{}", args.imap_port)).await?;
-    let imap_addr = imap_listener.local_addr()?;
-    eprintln!("saehrimnir: imap listening on {imap_addr}");
-
-    // SMTP listener.
-    let smtp_listener =
-        tokio::net::TcpListener::bind(format!("127.0.0.1:{}", args.smtp_port)).await?;
-    let smtp_addr = smtp_listener.local_addr()?;
-    eprintln!("saehrimnir: smtp listening on {smtp_addr}");
-
-    // Microsoft Graph listener.
-    let graph_listener =
-        tokio::net::TcpListener::bind(format!("127.0.0.1:{}", args.graph_port)).await?;
-    let graph_addr = graph_listener.local_addr()?;
-    eprintln!("saehrimnir: graph listening on {graph_addr}");
-
-    // Gmail listener.
-    let gmail_listener =
-        tokio::net::TcpListener::bind(format!("127.0.0.1:{}", args.gmail_port)).await?;
-    let gmail_addr = gmail_listener.local_addr()?;
-    eprintln!("saehrimnir: gmail listening on {gmail_addr}");
-
-    // CalDAV listener.
-    let caldav_listener =
-        tokio::net::TcpListener::bind(format!("127.0.0.1:{}", args.caldav_port)).await?;
-    let caldav_addr = caldav_listener.local_addr()?;
-    eprintln!("saehrimnir: caldav listening on {caldav_addr}");
-
-    // CardDAV listener (sibling to CalDAV; own port because CardDAV
-    // uses the non-standard PROPFIND / REPORT verbs and clients
-    // identify it by its DAV-namespaced response shape).
-    let carddav_listener =
-        tokio::net::TcpListener::bind(format!("127.0.0.1:{}", args.carddav_port)).await?;
-    let carddav_addr = carddav_listener.local_addr()?;
-    eprintln!("saehrimnir: carddav listening on {carddav_addr}");
-
-    // Google People API listener (sibling to Gmail; real People API
-    // lives on a different host).
-    let people_listener =
-        tokio::net::TcpListener::bind(format!("127.0.0.1:{}", args.people_port)).await?;
-    let people_addr = people_listener.local_addr()?;
-    eprintln!("saehrimnir: people listening on {people_addr}");
-
-    // Google Calendar listener (sibling to Gmail; real Google
-    // Calendar shares the googleapis.com host but is prefixed by
-    // /calendar/v3 - separate listener keeps the protocol
-    // separation clean).
-    let gcal_listener =
-        tokio::net::TcpListener::bind(format!("127.0.0.1:{}", args.gcal_port)).await?;
-    let gcal_addr = gcal_listener.local_addr()?;
-    eprintln!("saehrimnir: gcal listening on {gcal_addr}");
-
-    // Exchange Web Services (EWS) SOAP + Autodiscover listener. Own
-    // port; the Autodiscover response advertises this socket's
-    // ExternalEwsUrl so a client that autodiscovers binds back here.
-    let ews_listener =
-        tokio::net::TcpListener::bind(format!("127.0.0.1:{}", args.ews_port)).await?;
-    let ews_addr = ews_listener.local_addr()?;
-    eprintln!("saehrimnir: ews listening on {ews_addr}");
-
-    // Opt-in implicit-TLS IMAP listener; bound only when asked for.
-    let imaps_listener = match args.imaps_port {
-        Some(port) => {
-            let l = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
-            eprintln!("saehrimnir: imaps listening on {}", l.local_addr()?);
-            Some(l)
-        }
+    // Every listener binds here, in readiness-sentinel order (the
+    // contract in reference/orchestration.md: JMAP IMAP SMTP GRAPH
+    // GMAIL CALDAV CARDDAV PEOPLE GCAL always, then IMAPS when asked
+    // for). A new listener is one line in this table plus its serving
+    // arm below.
+    //
+    // CardDAV has its own port (its PROPFIND / REPORT shape is how a
+    // client identifies it); People and Google Calendar are separate
+    // hosts in real Google, so separate listeners here.
+    //
+    // EWS binds and serves but is deliberately NOT announced. Brokkr's
+    // harness-side sentinel reader maps each line onto a protocol it
+    // knows, and EWS is not one of them, so announcing it fails the run
+    // before the test process starts. A harness run reaches EWS through
+    // the co-mount on the Graph listener, which is the whole reason that
+    // co-mount exists. Announce it only together with brokkr learning
+    // the name.
+    let jmap = bind("jmap", args.jmap_port, Some("JMAP")).await?;
+    let imap = bind("imap", args.imap_port, Some("IMAP")).await?;
+    let smtp = bind("smtp", args.smtp_port, Some("SMTP")).await?;
+    let graph = bind("graph", args.graph_port, Some("GRAPH")).await?;
+    let gmail = bind("gmail", args.gmail_port, Some("GMAIL")).await?;
+    let caldav = bind("caldav", args.caldav_port, Some("CALDAV")).await?;
+    let carddav = bind("carddav", args.carddav_port, Some("CARDDAV")).await?;
+    let people = bind("people", args.people_port, Some("PEOPLE")).await?;
+    let gcal = bind("gcal", args.gcal_port, Some("GCAL")).await?;
+    let ews = bind("ews", args.ews_port, None).await?;
+    // Opt-in implicit-TLS IMAP listener; bound (and announced) only
+    // when `--imaps-port` asked for it, so a harness whose reader does
+    // not know the name never sees the line.
+    let imaps = match args.imaps_port {
+        Some(port) => Some(bind("imaps", port, Some("IMAPS")).await?),
         None => None,
     };
 
@@ -180,61 +153,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tls_cert_path.display()
     );
 
-    let mut ready = vec![
-        ProtocolPort {
-            name: "JMAP",
-            port: jmap_addr.port(),
-        },
-        ProtocolPort {
-            name: "IMAP",
-            port: imap_addr.port(),
-        },
-        ProtocolPort {
-            name: "SMTP",
-            port: smtp_addr.port(),
-        },
-        ProtocolPort {
-            name: "GRAPH",
-            port: graph_addr.port(),
-        },
-        ProtocolPort {
-            name: "GMAIL",
-            port: gmail_addr.port(),
-        },
-        ProtocolPort {
-            name: "CALDAV",
-            port: caldav_addr.port(),
-        },
-        ProtocolPort {
-            name: "CARDDAV",
-            port: carddav_addr.port(),
-        },
-        ProtocolPort {
-            name: "PEOPLE",
-            port: people_addr.port(),
-        },
-        ProtocolPort {
-            name: "GCAL",
-            port: gcal_addr.port(),
-        },
-        // Deliberately no EWS line. Brokkr's harness-side sentinel
-        // reader maps each line onto a protocol it knows, and EWS is
-        // not one of them, so announcing it fails the run before the
-        // test process starts. The listener above still binds and
-        // serves; a harness run reaches the EWS surface through the
-        // co-mount on the Graph listener, which is the whole reason
-        // that co-mount exists. Add the line back only together with
-        // brokkr learning the name.
-    ];
-    // IMAPS is announced only when `--imaps-port` asked for it, so a
-    // harness that does not pass the flag (and whose reader does not
-    // know the name) never sees the line.
-    if let Some(l) = &imaps_listener {
-        ready.push(ProtocolPort {
-            name: "IMAPS",
-            port: l.local_addr()?.port(),
-        });
-    }
+    let ready: Vec<ProtocolPort> = [
+        &jmap, &imap, &smtp, &graph, &gmail, &caldav, &carddav, &people, &gcal, &ews,
+    ]
+    .into_iter()
+    .chain(imaps.as_ref())
+    .filter_map(|b| {
+        b.sentinel.map(|name| ProtocolPort {
+            name,
+            port: b.addr.port(),
+        })
+    })
+    .collect();
     sentinel::write_ready(&args.readiness_file, &ready).await?;
     eprintln!(
         "saehrimnir: readiness sentinel written: {}",
@@ -281,7 +211,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // downloadUrl / etc. point at this process; we do not trust
     // the inbound Host header. main.rs binds 127.0.0.1, so the
     // string ends up shaped like "http://127.0.0.1:NNNN".
-    let base_url = format!("http://{jmap_addr}");
+    let base_url = format!("http://{}", jmap.addr);
     // Post-load baseline used by `POST /test/fixture/reset` to
     // rewind the fixture image. Cloned once before any handler
     // can mutate. The Arc keeps SharedHandles cheap to clone.
@@ -310,8 +240,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    // Every serving task, drained together under the one shutdown
+    // budget.
+    let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
     // JMAP server via axum + watch-driven graceful shutdown.
-    let jmap_task = tokio::spawn(serve_http(jmap_listener, app, shutdown_rx.clone()));
+    tasks.push(spawn_unit(serve_http(
+        jmap.listener,
+        app,
+        shutdown_rx.clone(),
+    )));
 
     // IMAP servers: the plain listener (STARTTLS-capable) and, when
     // asked for, the implicit-TLS one. Both thread the optional Lua
@@ -325,47 +263,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         push: shared.push.clone(),
         tls: Some(Arc::clone(&tls_identity.acceptor)),
     };
-    let imap_task = tokio::spawn(imap::serve(
-        imap_listener,
+    tasks.push(spawn_unit(imap::serve(
+        imap.listener,
         imap_handles.clone(),
         imap::Transport::Plain,
         shutdown_rx.clone(),
-    ));
-    let imaps_task = imaps_listener.map(|l| {
-        tokio::spawn(imap::serve(
-            l,
+    )));
+    if let Some(b) = imaps {
+        tasks.push(spawn_unit(imap::serve(
+            b.listener,
             imap_handles,
             imap::Transport::ImplicitTls,
             shutdown_rx.clone(),
-        ))
-    });
+        )));
+    }
 
     // SMTP server. The submission log is the same handle exposed to
     // the JMAP HTTP router above, so harness scripts can read
     // captured submissions via `GET /test/smtp/submissions`.
-    let smtp_shutdown_rx = shutdown_rx.clone();
-    let smtp_log_clone = smtp_log.clone();
-    let smtp_dispatcher = dispatcher.clone();
-    let smtp_tls = Some(Arc::clone(&tls_identity.acceptor));
-    let smtp_request_log = request_log.clone();
-    let smtp_latency = shared.latency.clone();
-    let smtp_fixture = Arc::clone(&fixture);
-    let smtp_token_store = shared.token_store.clone();
-    let smtp_task = tokio::spawn(async move {
-        smtp::serve(
-            smtp_listener,
-            smtp_log_clone,
-            smtp_dispatcher,
-            smtp_fixture,
-            smtp_token_store,
-            smtp_tls,
-            smtp_request_log,
-            smtp_latency,
-            smtp_shutdown_rx,
-        )
-        .await
-    });
-    // Microsoft Graph server. The EWS / Autodiscover routes are
+    tasks.push(spawn_unit(smtp::serve(
+        smtp.listener,
+        smtp_log.clone(),
+        dispatcher.clone(),
+        Arc::clone(&fixture),
+        shared.token_store.clone(),
+        Some(Arc::clone(&tls_identity.acceptor)),
+        request_log.clone(),
+        shared.latency.clone(),
+        shutdown_rx.clone(),
+    )));
+    // The HTTP listeners. Each is its module's router, wrapped in the
+    // response-status sink (tagged by listener), served under the shared
+    // graceful-shutdown watch, all over the same `SharedHandles` so the
+    // request log, latency knob and fixture image are the ones every
+    // other listener sees.
+    //
+    // Graph: the EWS / Autodiscover routes are
     // co-mounted here in addition to their own listener below: the
     // harness that drives this mock injects a fixed set of endpoint
     // environment variables into the process under test and has no
@@ -383,93 +316,69 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The response-status sink is applied to the merged router, so it
     // covers the co-mounted EWS routes too (tagged `graph`: the tag
     // names the listener, the path tells the two surfaces apart).
-    let graph_app = graph::router(graph::AppState {
-        shared: shared.clone(),
-    })
-    .merge(saehrimnir::ews::router(saehrimnir::ews::AppState {
-        shared: shared.clone(),
-        base_url: format!("http://{graph_addr}"),
-    }));
-    let graph_task = tokio::spawn(serve_http(
-        graph_listener,
-        with_response_sink(graph_app, request_log.clone(), "graph"),
-        shutdown_rx.clone(),
-    ));
-
-    // Every remaining HTTP listener is served the same way: the
-    // module's router, wrapped in the response-status sink, under the
-    // shared graceful-shutdown watch. They all reuse the same
-    // `SharedHandles`, so the request log, latency knob, and fixture
-    // image are the ones the other listeners see.
-    let gmail_task = tokio::spawn(serve_http(
-        gmail_listener,
-        with_response_sink(
+    //
+    // EWS on its own listener advertises that socket's base URL as the
+    // Autodiscover ExternalEwsUrl.
+    let ews_app = |base: std::net::SocketAddr| {
+        ews::router(ews::AppState {
+            shared: shared.clone(),
+            base_url: format!("http://{base}"),
+        })
+    };
+    let (graph_addr, ews_addr) = (graph.addr, ews.addr);
+    let http: Vec<(Bound, &str, axum::Router)> = vec![
+        (
+            graph,
+            "graph",
+            graph::router(graph::AppState {
+                shared: shared.clone(),
+            })
+            .merge(ews_app(graph_addr)),
+        ),
+        (
+            gmail,
+            "gmail",
             gmail::router(gmail::AppState {
                 shared: shared.clone(),
             }),
-            request_log.clone(),
-            "gmail",
         ),
-        shutdown_rx.clone(),
-    ));
-    let caldav_task = tokio::spawn(serve_http(
-        caldav_listener,
-        with_response_sink(
+        (
+            caldav,
+            "caldav",
             caldav::router(caldav::AppState {
                 shared: shared.clone(),
             }),
-            request_log.clone(),
-            "caldav",
         ),
-        shutdown_rx.clone(),
-    ));
-    let carddav_task = tokio::spawn(serve_http(
-        carddav_listener,
-        with_response_sink(
+        (
+            carddav,
+            "carddav",
             carddav::router(carddav::AppState {
                 shared: shared.clone(),
             }),
-            request_log.clone(),
-            "carddav",
         ),
-        shutdown_rx.clone(),
-    ));
-    let people_task = tokio::spawn(serve_http(
-        people_listener,
-        with_response_sink(
-            saehrimnir::people::router(saehrimnir::people::AppState {
-                shared: shared.clone(),
-            }),
-            request_log.clone(),
+        (
+            people,
             "people",
-        ),
-        shutdown_rx.clone(),
-    ));
-    let gcal_task = tokio::spawn(serve_http(
-        gcal_listener,
-        with_response_sink(
-            saehrimnir::gcal::router(saehrimnir::gcal::AppState {
+            people::router(people::AppState {
                 shared: shared.clone(),
             }),
-            request_log.clone(),
+        ),
+        (
+            gcal,
             "gcal",
-        ),
-        shutdown_rx.clone(),
-    ));
-    // Exchange Web Services (EWS) server. The Autodiscover response
-    // advertises this listener's own base URL as the ExternalEwsUrl.
-    let ews_task = tokio::spawn(serve_http(
-        ews_listener,
-        with_response_sink(
-            saehrimnir::ews::router(saehrimnir::ews::AppState {
-                shared,
-                base_url: format!("http://{ews_addr}"),
+            gcal::router(gcal::AppState {
+                shared: shared.clone(),
             }),
-            request_log.clone(),
-            "ews",
         ),
-        shutdown_rx.clone(),
-    ));
+        (ews, "ews", ews_app(ews_addr)),
+    ];
+    for (bound, tag, app) in http {
+        tasks.push(spawn_unit(serve_http(
+            bound.listener,
+            with_response_sink(app, request_log.clone(), tag),
+            shutdown_rx.clone(),
+        )));
+    }
 
     // Race the OS signal handler against any mock_done()/mock_fail()
     // signal raised by a Lua scenario. If the dispatcher is absent
@@ -504,19 +413,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = shutdown_tx.send(true);
 
     let drain = async move {
-        let _ = jmap_task.await;
-        let _ = imap_task.await;
-        if let Some(t) = imaps_task {
+        for t in tasks {
             let _ = t.await;
         }
-        let _ = smtp_task.await;
-        let _ = graph_task.await;
-        let _ = gmail_task.await;
-        let _ = caldav_task.await;
-        let _ = carddav_task.await;
-        let _ = people_task.await;
-        let _ = gcal_task.await;
-        let _ = ews_task.await;
     };
     match tokio::time::timeout(SHUTDOWN_BUDGET, drain).await {
         Ok(()) => eprintln!("saehrimnir: clean shutdown"),

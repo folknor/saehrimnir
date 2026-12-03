@@ -142,32 +142,45 @@ set along with the active tokens.
 Gated by `fixture.oauth.enforce`. Default is `false` so existing
 fixtures keep behaving like the v0 "no auth" baseline.
 
-When `true`:
+When `true`, a refused request is classified exactly as userinfo
+classifies it (`oauth::BearerFailure`, one rule for every listener):
 
-- JMAP `/jmap/session`, `/jmap/api`, `/jmap/download/*` -> 401
-  with `{"type": "urn:ietf:params:jmap:error:forbidden",
-  "status": 401, "detail": "..."}` if no valid bearer.
-- Microsoft Graph `/v1.0/...` -> 401 with the Graph error envelope
+| Request carries | Status | `WWW-Authenticate` |
+|---|---|---|
+| no `Authorization`, or a non-Bearer scheme | 401 | `Bearer` |
+| a malformed Bearer header (no token, embedded whitespace, a repeated header, non-ASCII) | 400 | `Bearer error="invalid_request"` |
+| a token that is not an active ACCESS token (unknown, invalidated, a refresh token) | 401 | `Bearer error="invalid_token"` |
+
+Each listener keeps its own body envelope, with the class status in
+it where the envelope carries one:
+
+- Microsoft Graph `/v1.0/...` -> the Graph error envelope
   `{"error": {"code": "InvalidAuthenticationToken", "message": "..."}}`.
-- Gmail `/gmail/v1/...` -> 401 with the Gmail error envelope
-  (reason: `authError`).
-- CalDAV (every verb on the CalDAV listener) -> 401 with empty
-  body and a `WWW-Authenticate: Bearer` header. CalDAV has no
-  shared response-body schema, so the rejection is the bare HTTP
-  `401`; clients identify the listener by header rather than by
-  body shape.
-- EWS + Autodiscover (`/EWS/Exchange.asmx`, `/[Aa]utodiscover/...`)
-  -> the same bare `401` + `WWW-Authenticate: Bearer` as CalDAV, on
-  both the dedicated EWS listener and the co-mount on the Graph
-  listener (the EWS router carries its own layer, because it is
-  merged into the Graph router after Graph's layers wrap it).
+- Gmail `/gmail/v1/...`, Google Calendar `/calendar/v3/...` and People
+  `/v1/...` -> the Google error envelope (reason `authError`,
+  `error.code` the HTTP status; People adds its canonical
+  `error.status`).
+- CalDAV, CardDAV (every verb) and EWS + Autodiscover
+  (`/EWS/Exchange.asmx`, `/[Aa]utodiscover/...`) -> empty body, the
+  status and challenge alone. DAV has no shared response-body schema,
+  and a SOAP client classifies the HTTP status before parsing any
+  body. EWS answers identically on the dedicated listener and the
+  co-mount on the Graph listener (the EWS router carries its own
+  layer, because it is merged into the Graph router after Graph's
+  layers wrap it).
+- JMAP `/jmap/session`, `/jmap/api`, `/jmap/download/*` -> 401 with
+  `{"type": "urn:ietf:params:jmap:error:forbidden", "status": 401,
+  "detail": "..."}` and a bare `Bearer` challenge for every class:
+  JMAP checks the bearer per handler (`routes::enforce_bearer`) and
+  does not yet apply the class status and challenge.
 - IMAP and SMTP are unaffected; they have their own auth surfaces.
 
 The bearer must be an active access token in the `TokenStore`.
 Tokens get there either by minting via `/oauth/token` or by tests
-calling `store.mint(...)` directly (a lone access token). The listener
-401s above do not yet tell a missing credential apart from a rejected
-one in their challenge the way userinfo does. `POST /test/fixture/reset` clears the
+calling `store.mint(...)` directly (a lone access token). A refused
+request never reaches a listener's request tap, so it records no row
+in `GET /test/requests` and fires no announce trigger (the response
+file sink still sees it). `POST /test/fixture/reset` clears the
 store along with the request and submission logs.
 
 ## Things ratatoskr should ignore (or that are out of scope)

@@ -72,7 +72,7 @@ pub struct SharedHandles {
     /// calls `latency.sleep_for("<protocol>").await` once per
     /// command before doing real work; the global knob applies on
     /// top of any per-protocol setting. Defaults to all-zero so
-    /// fixtures that don't drive `POST /test/set-latency` see no
+    /// fixtures that don't drive `POST /test/latency` see no
     /// delay.
     pub latency: LatencyKnob,
     /// Provider push hub: the shared registry behind the JMAP

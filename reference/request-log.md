@@ -14,11 +14,17 @@ the JMAP HTTP listener:
   call counters.
 
 The ring is capped at `REQUEST_LOG_CAP` (100k) entries; older
-entries drop off the front when full. Eviction is silent: nothing
-on `GET /test/requests` says rows were lost, so a whole-run
-assertion over more rows than the cap reads an incomplete tail
-without knowing it. `snapshot()` clones under the mutex, so a
-concurrent push waits for the clone rather than racing the cap.
+entries drop off the front when full. Every `GET /test/requests`
+(plain and `?stable=true`) carries the response header
+`x-saehrimnir-requests-evicted`: how many rows the ring evicted since
+the last clear, read under the same lock as the rows served, so the
+count always describes the snapshot it came with. It is reset by
+`DELETE /test/requests` and `POST /test/fixture/reset`, and it counts
+the ring only (the file mirror below is uncapped). The body stays a
+bare array; a whole-run assertion that a call never happened is
+sound only when the header reads `0`. The snapshot clones under the
+mutex, so a concurrent push waits for the clone rather than racing
+the cap.
 
 The file mirror below is written outside the ring's lock, so it and
 the ring each keep a consistent order of their own, but two

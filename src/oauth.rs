@@ -583,7 +583,9 @@ fn classify_authorization(headers: &HeaderMap) -> Authorization {
         return Authorization::Malformed;
     };
     let raw = raw.trim();
-    let (scheme, rest) = raw.split_once(' ').unwrap_or((raw, ""));
+    // RFC 9110 auth-scheme and token68 are separated by SP; a TAB there
+    // is tolerated rather than read as an unknown scheme.
+    let (scheme, rest) = raw.split_once([' ', '\t']).unwrap_or((raw, ""));
     if !scheme.eq_ignore_ascii_case("bearer") {
         return Authorization::Absent;
     }
@@ -655,13 +657,86 @@ pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Decision for a request hitting one of the bearer-enforced
-/// listeners (JMAP / Graph / Gmail).
+/// listeners (JMAP, Graph, Gmail, gcal, People, CalDAV, CardDAV, EWS).
 pub enum BearerDecision {
     /// Enforcement is off, or the token is active. Proceed.
     Allow,
-    /// Enforcement is on and the request lacks a valid token.
-    /// Caller should emit a protocol-shaped 401.
-    Deny(String),
+    /// Enforcement is on and the request lacks a valid token. The
+    /// caller keeps its own body envelope and takes the HTTP status and
+    /// `WWW-Authenticate` challenge from the failure class.
+    Deny(BearerFailure),
+}
+
+/// Why a bearer-enforced request was refused, classified exactly as
+/// `GET /oauth/userinfo` classifies it (RFC 6750 section 3), so every
+/// listener answers the three cases the same way: no credentials, a
+/// malformed Bearer header, a rejected token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BearerFailure {
+    /// No `Authorization` header, or a scheme other than Bearer.
+    Absent,
+    /// Bearer scheme, but not one usable token (empty, embedded
+    /// whitespace, repeated header, non-ASCII bytes).
+    Malformed,
+    /// A well-formed token that is not an active ACCESS token.
+    Invalid,
+}
+
+impl BearerFailure {
+    /// 401 for absent / invalid credentials, 400 for a malformed request
+    /// (RFC 6750 section 3.1 `invalid_request`).
+    pub fn status(self) -> StatusCode {
+        match self {
+            Self::Malformed => StatusCode::BAD_REQUEST,
+            Self::Absent | Self::Invalid => StatusCode::UNAUTHORIZED,
+        }
+    }
+
+    /// The `WWW-Authenticate` value: bare `Bearer` when the request
+    /// carried no Bearer credentials (no error code, RFC 6750 section
+    /// 3.1), else the error code for the class.
+    pub fn challenge(self) -> &'static str {
+        match self {
+            Self::Absent => "Bearer",
+            Self::Malformed => "Bearer error=\"invalid_request\"",
+            Self::Invalid => "Bearer error=\"invalid_token\"",
+        }
+    }
+
+    /// Human-readable reason for the protocol envelope's message field.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Absent => "missing Authorization: Bearer header",
+            Self::Malformed => "malformed Authorization: Bearer header",
+            Self::Invalid => "token is unknown, invalidated, or not an access token",
+        }
+    }
+
+    /// Attach this class's challenge to a protocol-shaped response and
+    /// force its status, so a listener only supplies the body.
+    pub fn apply(self, mut resp: Response) -> Response {
+        *resp.status_mut() = self.status();
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static(self.challenge()),
+        );
+        resp
+    }
+}
+
+/// Serializes as its [`BearerFailure::message`], so a caller that drops
+/// the failure straight into a JSON body (`"detail": reason`) still
+/// renders the human-readable reason.
+impl Serialize for BearerFailure {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.message())
+    }
+}
+
+impl std::fmt::Display for BearerFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
 }
 
 /// Resolve the account the request's bearer token authorizes,
@@ -705,12 +780,13 @@ pub fn check_bearer(fixture: &Fixture, store: &TokenStore, headers: &HeaderMap) 
     if !fixture.oauth.enforce {
         return BearerDecision::Allow;
     }
-    match bearer_token(headers) {
-        None => BearerDecision::Deny("missing or malformed Authorization: Bearer header".into()),
-        Some(t) if store.account_for_access_token(&t).is_none() => {
-            BearerDecision::Deny("token is unknown, invalidated, or not an access token".into())
+    match classify_authorization(headers) {
+        Authorization::Absent => BearerDecision::Deny(BearerFailure::Absent),
+        Authorization::Malformed => BearerDecision::Deny(BearerFailure::Malformed),
+        Authorization::Bearer(t) if store.account_for_access_token(&t).is_none() => {
+            BearerDecision::Deny(BearerFailure::Invalid)
         }
-        Some(_) => BearerDecision::Allow,
+        Authorization::Bearer(_) => BearerDecision::Allow,
     }
 }
 

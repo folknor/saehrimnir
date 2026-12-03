@@ -55,38 +55,98 @@ UTC; a Windows id (`W. Europe Standard Time`, mapped through CLDR's
 territory-001 row) or an IANA id resolves against the bundled tzdb.
 A `timeZone` that is present but not a string, or that names no
 known zone, is 400 `BadRequest` even when the offset wins - never
-read as UTC. The fraction is kept on the stored instant. The zone
-itself is not stored (reads stay UTC), so a recurring series is
-anchored to UTC and does not follow the written zone across DST.
+read as UTC. The fraction is kept on the stored instant.
+
+The start's zone is stored as the event's anchor (the fixture
+`Event.time_zone`; a Windows id is stored as the IANA zone it maps to,
+so `W. Europe Standard Time` reads back as `Europe/Berlin`, and UTC is
+stored as no zone). An event keeps ONE zone: an `end.timeZone` or a
+`recurrence.range.recurrenceTimeZone` naming a different zone is 400
+rather than stored half-way. A PATCH carrying `start` replaces the
+anchor; one without keeps it, and its `end` must name the same zone.
+`isAllDay` is applied before the times, and an all-day value is a date
+label read from the written `dateTime` digits, never from the instant
+(Oslo midnight is the previous day in UTC).
 
 Event projection populates `subject`, `bodyPreview`, `body`
 (`contentType: "text"`), `start`/`end` (`{ dateTime, timeZone }`,
-always `UTC`), `isAllDay`, `location.displayName`, `organizer.
+always `UTC`, the `Prefer: outlook.timezone="UTC"` read bifrost
+makes), `originalStartTimeZone` / `originalEndTimeZone` (the stored
+zone's IANA name, `UTC` for none), `isAllDay`, `location.displayName`, `organizer.
 emailAddress`, and `attendees[].emailAddress` with `type =
 "required"`. Attendee tone (`required`/`optional`) and
 `responseStatus` are not yet projected; add when a fixture forces
-it.
+it. A recurring event's `recurrence.range` carries
+`recurrenceTimeZone` (the same stored zone) and a `startDate` that is
+the series' LOCAL start date in it, and the implicit pattern defaults
+(weekday, day of month, month) are local too: bifrost anchors a
+recurrence patch on `startDate` + `recurrenceTimeZone`, and a Monday
+00:30 Oslo series is a Monday series though it starts on Sunday UTC.
+The mock does not expand occurrences; a client expanding the rule in
+the anchor zone keeps the written wall clock across DST.
 
 ## Contacts (`src/graph/contacts.rs`)
 
 GET endpoints project from `[[contact_folder]]` and `[[contact]]`
-fixture entries; mutations land via change-script ops only (the
-fixture is otherwise read-only across this surface in v0). Wire
-shape matches what ratatoskr's `GraphContact` /
-`GraphContactFolder` deserialise: `id`, `displayName`,
-`emailAddresses` (array of `{ name?, address }`), and
-`parentFolderId`.
+fixture entries; the POST / PATCH / DELETE verbs below and the
+change-script ops mutate them. The contact projection is what
+bifrost's `GraphContact` reads (its `CONTACT_READ_SELECT`):
+
+- `id`, `parentFolderId`, `displayName`, `personalNotes`.
+- `emailAddresses`: `[{ address, name? }]`, the model's email
+  `address` / `name`. The email `label` and `primary` have no Graph
+  slot.
+- Phones by kind: `mobile` / `cell` -> `mobilePhone` (one; a second
+  stored mobile number is listed under `homePhones`), `work` /
+  `business` -> `businessPhones`, anything else -> `homePhones`.
+- `companyName` / `jobTitle` / `department` = `organizations[0]`
+  (Graph has one organization slot).
+- `homeAddress` (label `home`), `businessAddress` (label `work` or
+  `business`), `otherAddress` (label `other` or none): the FIRST stored
+  address with a matching label, as `physicalAddress { street, city,
+  state, postalCode, countryOrRegion }` (street lines newline-joined).
+  No photo surface.
+
+Writes (create and sparse PATCH share one rule, `apply_graph_body`)
+store or refuse; omitted = untouched, `null` = clear:
+
+- Any non-null top-level property outside the projection above (other
+  than the read-only `id` / `parentFolderId` / `@odata.*` echoes) is a
+  400 `ErrorInvalidProperty`, as is an email entry with no address or
+  with a key other than `name` / `address`, and a wrongly typed value.
+- `emailAddresses` replaces the list; each entry's `label` / `primary`
+  carries from the stored email with the same address (`carry_hidden`;
+  a changed address carries nothing).
+- Each phone key present replaces only its bucket. A rewritten number
+  carries its stored `primary`, and its stored kind when that kind
+  falls in the same bucket (a `fax` re-sent in `homePhones` stays
+  `fax`); new numbers get kind `home` / `work` / `mobile`.
+- `companyName` / `jobTitle` / `department` edit only
+  `organizations[0]`, creating it when absent; an entry left with no
+  field at all is removed. Later organizations are untouched.
+- An address slot with an object replaces the structured parts of its
+  one matching stored address (label and primary kept, `formatted`
+  kept only when the structure is unchanged) or appends a new address
+  labelled `home` / `work` / `other`; an all-empty object counts as
+  `null`, and `null` removes the matched address (no-op when none -
+  bifrost sends all three slots). Two or more stored addresses
+  matching a written or nulled slot is a 400 (ambiguous). A
+  `physicalAddress` key outside the five with a non-empty value is a
+  400.
+- The merged contact must pass `Contact::check_preferences`. A refused
+  write changes nothing and mints nothing; a stored one records
+  `contact_created` / `contact_updated`.
 
 | Endpoint | Notes |
 |----------|-------|
 | `GET /v1.0/me/contactFolders` | The folders directly inside the default Contacts folder, as real Graph lists them: never the `is_default` folder itself (bifrost synthesises it as the `contacts` book and syncs it via `/contacts/delta`, so listing it here made it discovered twice), never a grandchild (reached via `childFolders`). A fixture folder with no `parent_folder_id` is a child of the account's default folder and reports it as `parentFolderId`; with no default declared, parentless folders are listed top-level with no `parentFolderId`. Paged via `$top` / `$skiptoken`; default top 100, max 250. Order = fixture declaration order. |
 | `GET /v1.0/me/contactFolders/{id}` | `id` accepts the literal id or the alias `default` (resolves to the folder with `is_default = true`). |
-| `GET /v1.0/me/contactFolders/{id}/contacts` | Paged via `$top` / `$skiptoken`; default top 50, max 999 (matches ratatoskr's `?$top=999`). `$select` is parsed and ignored; we always emit the full `id, displayName, emailAddresses, parentFolderId` projection. |
+| `GET /v1.0/me/contactFolders/{id}/contacts` | Paged via `$top` / `$skiptoken`; default top 50, max 999 (matches ratatoskr's `?$top=999`). `$select` is parsed and ignored; we always emit the full contact projection above. |
 | `GET /v1.0/me/contactFolders/{id}/contacts/{cid}` | Single contact scoped to a folder. 404 if id mismatches the folder. |
 | `GET /v1.0/me/contacts/{cid}` | Folder-agnostic single-contact resolver. |
 | `GET /v1.0/me/contacts` | Folder-agnostic list across the whole account (bifrost's `contacts_list(None)` / `contact_search(None)` when no address book is named). `$top` / `$skiptoken` paginate; `$select` ignored (full projection always). |
-| `POST /v1.0/me/contacts` / `POST .../contactFolders/{id}/contacts` | Create (default folder vs named); `{ displayName, emailAddresses }` mapped to the fixture `Contact` (other Graph fields accepted, not stored). 201 with the contact; mints `mock-contact-N`. |
-| `PATCH /v1.0/me/contacts/{id}` | Sparse update of `displayName` / `emailAddresses` (null clears, omitted untouched). 200 / 404. |
+| `POST /v1.0/me/contacts` / `POST .../contactFolders/{id}/contacts` | Create (default folder vs named) under the write rules above. 201 with the contact; mints `mock-contact-N`; 400 stores nothing. |
+| `PATCH /v1.0/me/contacts/{id}` | Sparse update under the write rules above. 200 / 400 / 404. |
 | `DELETE /v1.0/me/contacts/{id}` | 204 / 404. Records `contact_destroyed`. |
 | `$filter=emailAddresses/any(a:a/address eq '...')` | Honoured on both contact-list endpoints (case-insensitive address match). Other filter shapes fall through to the full list. |
 | `GET /v1.0/me/contactFolders/{id}/contacts/delta` | First call (no `$deltatoken`) paginates the full contact dump for the folder, emitting `@odata.deltaLink` only on the final page. Follow-ups walk `Fixture::change_log` between the supplied state and the current state. Created/updated contacts project as full bodies; destroyed contacts emit Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`), as does a contact that has moved out of the folder since the token's state (the calendar delta's rule). `$deltatoken=latest` returns an empty page with a fresh deltaLink (no contact dump). Unknown / evicted token falls back to bootstrap (real Graph emits 410 Gone; ratatoskr handles that by retriggering full sync, so an immediate bootstrap is a coherent v0 stand-in). |
@@ -198,8 +258,9 @@ mail (`mailFolders`, `messages`, `messages/delta`,
   HTTP on `--graph-port`.
 - HTTP/1.1, JSON, UTF-8.
 - Bearer auth: `Authorization: Bearer <token>` on every request.
-  Refresh-token cycle is invisible to us; mock accepts any token,
-  never returns 401.
+  Refresh-token cycle is invisible to us. The mock accepts any token
+  unless the fixture sets `[oauth] enforce = true`, which refuses an
+  inactive one (see `reference/ratatoskr-oauth-surface.md`).
 - Concurrency: ratatoskr caps itself at 3 concurrent in-flight
   requests per mailbox (`CONCURRENCY_LIMIT` in `client.rs`). Graph
   itself enforces 4. v0 mock has no concurrency cap.
@@ -317,8 +378,11 @@ v0 serves:
 - `GET /v1.0/me/messages/{id}/$value` (+ `/users/{u}` twin) -
   assembled RFC 822 bytes (`text/plain`), bifrost's `open_raw_rfc822`
   body-fetch path. Reuses `crate::imap::assembled_rfc822`, so the
-  Graph `$value` and IMAP `BODY[]` surfaces are byte-identical
-  (multipart/mixed when the email carries attachments).
+  Graph `$value` and IMAP `BODY[]` surfaces are byte-identical (the
+  shared MIME tree: `multipart/alternative` when both body
+  representations are stored, `multipart/mixed` around it when the
+  email carries attachments; see `reference/ratatoskr-imap-surface.md`
+  "Message bodies").
 - `GET /v1.0/me/messages` (+ `/users/{u}` twin) - account-wide
   message collection (not folder-scoped). bifrost fetches a whole
   conversation here via `$filter=conversationId eq '<thread>'`
@@ -567,7 +631,16 @@ Mapping from saehrimnir's fixture:
 - fixture `keywords` containing `$flagged` -> `flag.flagStatus =
   "flagged"`.
 - non-`$`-prefixed keywords -> `categories[]` entries.
-- fixture `body_text` -> `body: {contentType: "text", content: "..."}`.
+- fixture `body_html` -> `body: {contentType: "html", content: "..."}`
+  whenever an HTML representation is stored (empty included), else
+  `body_text` -> `body: {contentType: "text", content: "..."}`. Graph
+  has one body, real Graph serves HTML by default, and bifrost
+  (`body_parts_from_graph_body`) routes the content by `contentType`.
+  The structured draft create stores `body.content` as HTML when
+  `body.contentType` is `html` (any case; bifrost sends `HTML`), else
+  as plain text. `$filter` `contains(body/content, ...)` and KQL
+  `body:` match either stored representation, so adding HTML never
+  hides a plain-text match.
 - fixture `from`, `to`, `cc`, `bcc`, `reply_to` -> the recipient
   arrays in their natural shape.
 - fixture `received_at`, `sent_at` -> ISO 8601 strings.
@@ -693,7 +766,8 @@ attachments, this is the moment to fill it in.
   (space separator, missing seconds, comma fraction) are refused.
 - `@odata.nextLink` MUST be an absolute URL or the client breaks
   (`sync/folders.rs`).
-- 401 triggers token refresh; v0 never returns 401.
+- 401 triggers token refresh; the mock returns 401 only under
+  `[oauth] enforce = true`.
 - 429 triggers exponential-backoff retry; v0 never emits.
 
 ## Account settings and webhook subscriptions (`src/graph/settings.rs`)

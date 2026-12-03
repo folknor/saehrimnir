@@ -316,7 +316,7 @@ async fn list_requests(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let snap = state.shared.request_log.snapshot();
+    let (snap, evicted) = state.shared.request_log.snapshot_counted();
     if params.get("stable").map(String::as_str) == Some("true") {
         // Walk once to build the raw-id -> dense-index map, then
         // emit the view rows. O(n) per call; the deque is bounded
@@ -347,11 +347,18 @@ async fn list_requests(
                 connection_id: e.connection_id.and_then(|r| dense.get(&r).copied()),
             })
             .collect();
-        Json(stripped).into_response()
+        ([(EVICTED_HEADER, evicted.to_string())], Json(stripped)).into_response()
     } else {
-        Json(snap).into_response()
+        ([(EVICTED_HEADER, evicted.to_string())], Json(snap)).into_response()
     }
 }
+
+/// Response header on `GET /test/requests` carrying how many rows the
+/// ring evicted past its cap since the last clear, taken under the same
+/// lock as the rows served. The body stays a bare JSON array; a harness
+/// asserting a call never happened must also see `0` here, or it is
+/// reading an incomplete tail.
+pub const EVICTED_HEADER: &str = "x-saehrimnir-requests-evicted";
 
 async fn clear_requests(State(state): State<AppState>) -> StatusCode {
     state.shared.request_log.clear();
@@ -1062,6 +1069,17 @@ fn commit_step(
     // push account A). `accounts_touched` resolves ownership the same
     // way `record_transition` advances per-account logs.
     let diff_for_push = diff.clone();
+    // Each touched account's Gmail counter before the commit, so the
+    // Pub/Sub gate below can tell this commit's transition from an
+    // older tail (see `Fixture::gmail_history_advanced`).
+    let counters_before: std::collections::BTreeMap<String, u64> = fix
+        .accounts_touched(&diff_for_push)
+        .into_iter()
+        .map(|a| {
+            let before = fix.gmail_history_id(&a) - 1;
+            (a, before)
+        })
+        .collect();
     let trans = fix.record_transition(diff);
 
     // Build the push snapshots while the fixture guard is held.
@@ -1082,9 +1100,13 @@ fn commit_step(
             let has_calendars = fix.calendars_for(&acct_id).next().is_some();
             let has_contacts = fix.contact_folders_for(&acct_id).next().is_some();
             let (change_type, resource_id) = crate::push::graph_message_change(&trans, &acct_id);
+            let gmail_history = counters_before
+                .get(&acct_id)
+                .is_some_and(|&before| fix.gmail_history_advanced(&acct_id, before));
             crate::push::AccountPush {
                 state,
                 history_id,
+                gmail_history,
                 has_calendars,
                 has_contacts,
                 change_type,

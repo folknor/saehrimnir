@@ -52,14 +52,12 @@ pub mod xml;
 
 use axum::{
     Router,
-    extract::{Request, State},
+    extract::State,
     http::{HeaderMap, StatusCode, header},
-    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
 };
 
-use crate::oauth::BearerDecision;
 use crate::push::EwsSubscription;
 use crate::shared::SharedHandles;
 
@@ -106,22 +104,9 @@ impl AppState {
 /// real Outlook-family clients use (`/Autodiscover/Autodiscover.xml`);
 /// axum matches paths case-sensitively, so a client that picks the
 /// documented capitalisation would otherwise 404.
-pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/autodiscover/autodiscover.svc", post(autodiscover))
-        .route("/Autodiscover/Autodiscover.svc", post(autodiscover))
-        .route("/autodiscover/autodiscover.xml", post(autodiscover_pox))
-        .route("/Autodiscover/Autodiscover.xml", post(autodiscover_pox))
-        .route("/EWS/Exchange.asmx", post(ews_endpoint))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            enforce_bearer_middleware,
-        ))
-        .with_state(state)
-}
-
-/// When `fixture.oauth.enforce` is true, reject EWS and Autodiscover
-/// requests without a valid `Authorization: Bearer` header before
+///
+/// When `fixture.oauth.enforce` is true, EWS and Autodiscover requests
+/// without a valid `Authorization: Bearer` header are refused before
 /// dispatch. The layer lives on THIS router, not the Graph one,
 /// because `main.rs` merges this router into the Graph listener after
 /// Graph's own layers are applied: without it, an enforcing fixture
@@ -130,30 +115,23 @@ pub fn router(state: AppState) -> Router {
 /// and the dedicated `--ews-port` listener was open too. Owning the
 /// check here makes both mounts answer identically.
 ///
-/// The denial is a bare HTTP 401 with `WWW-Authenticate: Bearer`
-/// (CalDAV's shape, and what Exchange Online answers an OAuth client
-/// with), not a SOAP fault and not Graph's JSON envelope: a SOAP
-/// client classifies the HTTP status before it parses any body.
-/// bifrost sends a bearer on both its EWS and Autodiscover requests,
-/// so no route here is exempt.
-async fn enforce_bearer_middleware(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    // Drop the read guard before awaiting the inner handler chain.
-    let decision = {
-        let fixture = state.fixture();
-        crate::oauth::check_bearer(&fixture, &state.shared.token_store, req.headers())
-    };
-    match decision {
-        BearerDecision::Allow => next.run(req).await,
-        BearerDecision::Deny(_reason) => (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-        )
-            .into_response(),
-    }
+/// The denial is the bare class status and `WWW-Authenticate`
+/// challenge with an empty body (CalDAV's shape, and what Exchange
+/// Online answers an OAuth client with; see
+/// `crate::oauth::BearerFailure`), not a SOAP fault and not Graph's
+/// JSON envelope: a SOAP client classifies the HTTP status before it
+/// parses any body. bifrost sends a bearer on both its EWS and
+/// Autodiscover requests, so no route here is exempt.
+pub fn router(state: AppState) -> Router {
+    let shared = state.shared.clone();
+    let inner = Router::new()
+        .route("/autodiscover/autodiscover.svc", post(autodiscover))
+        .route("/Autodiscover/Autodiscover.svc", post(autodiscover))
+        .route("/autodiscover/autodiscover.xml", post(autodiscover_pox))
+        .route("/Autodiscover/Autodiscover.xml", post(autodiscover_pox))
+        .route("/EWS/Exchange.asmx", post(ews_endpoint))
+        .with_state(state);
+    crate::listener::with_bearer(inner, &shared, crate::listener::empty_deny)
 }
 
 /// Under enforcement, whether the caller may touch subscription `sub`.
