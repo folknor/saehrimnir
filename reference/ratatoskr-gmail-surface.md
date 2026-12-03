@@ -260,8 +260,36 @@ thread-scoped - which is what lets a consumer tell "one message of
 this thread changed" apart from "every message in this thread
 changed". A `startHistoryId` older than the bounded ring can
 reconstruct returns a 404 mentioning `historyId`, driving the
-full-resync fallback. `startHistoryId` at or past the current id
-returns an empty `history[]` paired with the current id.
+full-resync fallback. A `startHistoryId` PAST the current id was never
+issued and is a 404 too (answering it with an empty delta would hand
+back a lower watermark the client then checkpoints). `startHistoryId`
+equal to the current id returns an empty `history[]` paired with the
+current id. A `startHistoryId` that is present but not a number is
+`400 invalidArgument`; omitted (or `0`) means from the seed.
+
+The account change log is shared with every other resource the account
+owns, so non-mail transitions (a Graph category write, a sending
+identity change, a calendar or contact write) advance `historyId` too.
+They produce NO record: a record is emitted only if it carries at least
+one change of a requested type, which is real Gmail's rule (history
+covers mailbox changes only, and `historyId` is monotonic but not
+dense). The top-level `historyId` stays the account head regardless, so
+a page whose records were all filtered still moves the client's
+checkpoint forward; bifrost checkpoints an empty final page by design.
+`historyTypes` repeats; each named type keeps its half of a record
+(`messageAdded`, `messageDeleted`, `labelAdded`, `labelRemoved`),
+omitting the parameter keeps all four, and an unrecognised value is
+`400 invalidArgument` rather than dropped (dropping it would turn a
+misspelt filter into an unfiltered success). Record ids are the
+transition's own id whatever was filtered around it.
+
+Because non-mail transitions share the bounded ring, enough of them can
+evict a Gmail cursor that saw no mail change at all, forcing the
+documented 404 / full-resync recovery earlier than a Gmail-only log
+would. Gmail push publication on a state advance also follows the
+shared log (it is published per touched account by the step endpoint),
+so a non-mail step can publish a Pub/Sub notification whose follow-up
+`history.list` returns no records.
 
 ### Mutations
 
@@ -342,22 +370,57 @@ advance, no history record):
 
 - the patch would empty the mailbox set and the account declares no
   `role = "archive"` mailbox;
-- `addLabelIds` names a system container (`INBOX` / `TRASH` / `SPAM`)
-  the account declares no role mailbox for.
+- `addLabelIds` names a role-backed system label (`INBOX` / `TRASH` /
+  `SPAM` / `IMPORTANT`) the account declares no role mailbox for.
 
 Both are loud on purpose. Swallowing the second silently turns a
 consumer's move-to-trash into an archive: a 2xx, a passing gate, and
-the wrong state on the server. `SENT` and `IMPORTANT` are NOT in that
-set - neither is a destination a move can name, and `IMPORTANT` behaves
-like a flag rather than a container - so they stay silent no-ops.
+the wrong state on the server. `IMPORTANT` is a flag rather than a
+container in real Gmail, but the mock models it as membership in a
+`role = "important"` mailbox and bifrost emits it directly, so without
+that mailbox it would be the same silent no-op.
+
+For the thread and batch forms the archive refusal is found per
+message, so earlier messages of the same request may already have been
+applied when it fires; the label-id and container checks below run
+once for the whole request first.
+
+#### Label ids a client may write
+
+Before any message is touched, every id in BOTH `addLabelIds` and
+`removeLabelIds` must be writable, else the whole request is
+`400 invalidArgument` ("Invalid label: ..."), as real Gmail answers an
+invalid label id:
+
+- the system labels `INBOX`, `TRASH`, `SPAM`, `UNREAD`, `STARRED`,
+  `IMPORTANT`;
+- any `Label_<x>` whose `<x>` is non-empty and does not start with `$`.
+
+`SENT` and `DRAFT` are refused: real Gmail treats them as read-only
+projections of a message's structure, and bifrost's flag translator
+never sends them. `CATEGORY_*` is refused because the mock neither
+models nor lists category labels, so no client reading `labels.list`
+can have learned one here. Any other spelling (`Labl_work`) is refused.
+A `Label_<x>` is accepted whether or not anything carries `<x>` yet: a
+user label with no roleless mailbox behind it IS a user keyword in this
+fixture model, listed by `labels.list` only while some message carries
+it, so refusing an unlisted one would refuse a label the client saw
+before its last carrier went away. A misspelt user-label SUFFIX
+(`Label_wrok`) therefore still lands, as a new keyword label. A `$`
+suffix is refused because those are the internal flag keywords that
+already project as `UNREAD` / `DRAFT`. The arrays themselves must be
+arrays of strings (absent or `null` is empty); a non-string entry is a
+400 rather than being dropped while the rest of the patch applies.
 
 `fixtures/gmail-bulk-move.lua` stages every container the bulk paths
 can name, which is what a source-carrying bulk-move gate should point
-at.
+at. `fixtures/gmail-threads.lua` declares a junk mailbox and stages a
+message in it, so its un-spam path is observable too.
 
 The thread form is deliberately the message form looped over the
 thread's messages, one `modify_one` per message, so `history.list`
-emits one record per message exactly as real Gmail does. A
+emits one record per message whose labels actually moved, exactly as
+real Gmail does (a message the patch left unchanged gets none). A
 thread-level history record would make a whole-thread change
 indistinguishable from a single-message one and would defeat the
 consumer gate that asserts a message's thread-mates kept their
@@ -391,9 +454,10 @@ non-object body, or a string field holding anything but a string or
 nothing applied. Echoing the current `replyToAddress` keeps a longer
 JMAP `replyTo` list intact; a different value replaces it.
 A change to `displayName`, `replyToAddress` or `signature` advances
-the account state (it is also a JMAP Identity change), which as for
-any non-message transition shows up as one empty `history.list`
-record; `isDefault` / `treatAsAlias` alone record nothing.
+the account state (it is also a JMAP Identity change), which moves
+`historyId` but, as for any non-message transition, emits no
+`history.list` record; `isDefault` / `treatAsAlias` alone record
+nothing.
 
 ## Message model
 
@@ -531,9 +595,11 @@ existing.
 
 ## Pagination
 
-All list endpoints use `nextPageToken` cursors. The client treats
-them as opaque strings (`api.rs`). v0 mock uses `t.<offset>` and
-follows the same shape for thread list and history.
+The thread and message lists use `nextPageToken` cursors. The client
+treats them as opaque strings (`api.rs`). v0 mock uses `t.<offset>`.
+`history.list` is not paged: it ignores `maxResults` and `pageToken`
+and returns the whole filtered walk in one response with no
+`nextPageToken`, which bifrost reads as the final page.
 
 ## Wire-format strictness
 

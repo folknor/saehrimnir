@@ -11,6 +11,7 @@
 --                  `threads.delete` path has something to destroy
 --                  (bifrost only issues it for an already-trashed
 --                  thread; anything else is a move-to-trash)
+--   thread-spam    one message in Spam, for the un-spam path
 --
 -- bifrost routes `MutationTarget::Message` to
 -- `POST /messages/{id}/modify` and `MutationTarget::Thread` to
@@ -28,6 +29,10 @@ mailbox({ id = "mb-trash", name = "Trash", role = "trash", sort_order = 1 })
 mailbox({ id = "mb-archive", name = "Archive", role = "archive", sort_order = 2 })
 -- A roleless mailbox projects as the Gmail user label `Label_mb-work`.
 mailbox({ id = "mb-work", name = "Work", sort_order = 3 })
+-- Junk is declared so `SPAM` is a real container here: without it a
+-- `remove SPAM` is a no-op that passes for the wrong reason, and an
+-- `add SPAM` is refused as an undeclared container.
+mailbox({ id = "mb-junk", name = "Spam", role = "junk", sort_order = 4 })
 
 -- thread-multi: three messages, distinct label sets on purpose. The
 -- siblings must be observably unequal to the mutated message, so a
@@ -116,6 +121,21 @@ email({
     subject = "Re: Old news",
     body_text = "Still discarded.",
     message_id = { "<t2@example.com>" },
+})
+
+-- thread-spam: one message that starts in Spam, in a thread of its own
+-- so the thread-multi sibling assertions keep their baseline. A gate
+-- observes `SPAM` present before an un-spam and absent after.
+email({
+    id = "msg-spam",
+    thread_id = "thread-spam",
+    mailbox_ids = { "mb-junk" },
+    received_at = "2026-02-25T06:00:00Z",
+    from = "offers@example.net",
+    to = { "test@example.com" },
+    subject = "You have won",
+    body_text = "Claim now.",
+    message_id = { "<spam@example.net>" },
 })
 
 -- Server-side variant of the same gate: the change arrives from the

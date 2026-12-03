@@ -711,3 +711,240 @@ async fn gcal_patch_recurrence_replaces_and_clears() {
         "expected recurrence cleared: {v}"
     );
 }
+
+/// The sync token each calendar's bootstrap list hands back.
+async fn sync_token(r: &axum::Router, calendar: &str) -> String {
+    let (_, v) = http(
+        r,
+        "GET",
+        &format!("/calendar/v3/calendars/{calendar}/events"),
+        None,
+    )
+    .await;
+    v["nextSyncToken"].as_str().unwrap().to_string()
+}
+
+/// `events.move` as bifrost issues it: POST with `{}` and a
+/// `destination` query, the event id kept. The move is a tombstone in
+/// the source calendar's sync delta and a live item in the
+/// destination's, the event reads back only at the destination, and
+/// the source URL no longer addresses it (a PATCH or DELETE aimed at
+/// the old placement 404s rather than landing on the moved event).
+#[tokio::test]
+async fn move_relocates_event_between_calendars() {
+    let r = router();
+    let work_token = sync_token(&r, "cal-work").await;
+    let personal_token = sync_token(&r, "cal-personal").await;
+
+    let (status, moved) = http(
+        &r,
+        "POST",
+        "/calendar/v3/calendars/cal-work/events/ev-002/move?destination=cal-personal",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["id"], "ev-002");
+    assert_eq!(moved["summary"], "Quarterly review");
+
+    let (status, _) = http(
+        &r,
+        "GET",
+        "/calendar/v3/calendars/cal-personal/events/ev-002",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = http(
+        &r,
+        "GET",
+        "/calendar/v3/calendars/cal-work/events/ev-002",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (_, work) = http(
+        &r,
+        "GET",
+        &format!("/calendar/v3/calendars/cal-work/events?syncToken={work_token}"),
+        None,
+    )
+    .await;
+    let items = work["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|e| e["id"] == "ev-002" && e["status"] == "cancelled"),
+        "source delta must tombstone the moved event: {items:?}"
+    );
+    let (_, personal) = http(
+        &r,
+        "GET",
+        &format!("/calendar/v3/calendars/cal-personal/events?syncToken={personal_token}"),
+        None,
+    )
+    .await;
+    let items = personal["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|e| e["id"] == "ev-002" && e["status"] != "cancelled"),
+        "destination delta must carry the moved event live: {items:?}"
+    );
+
+    let (status, _) = http(
+        &r,
+        "PATCH",
+        "/calendar/v3/calendars/cal-work/events/ev-002",
+        Some(json!({"summary": "stale placement"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = http(
+        &r,
+        "DELETE",
+        "/calendar/v3/calendars/cal-work/events/ev-002",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, v) = http(
+        &r,
+        "GET",
+        "/calendar/v3/calendars/cal-personal/events/ev-002",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["summary"], "Quarterly review");
+}
+
+/// The refusals: an unknown destination or source placement 404s, a
+/// missing `destination` 400s, an event organized by someone other
+/// than the account (ev-001, organized by Alice) is 403
+/// `cannotChangeOrganizer` as Google answers it, and a same-calendar
+/// move returns the event without advancing the sync token.
+#[tokio::test]
+async fn move_refusals_and_same_calendar_no_op() {
+    let r = router();
+    for (uri, want) in [
+        (
+            "/calendar/v3/calendars/cal-work/events/ev-002/move?destination=cal-nope",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/calendar/v3/calendars/cal-personal/events/ev-002/move?destination=cal-work",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/calendar/v3/calendars/cal-work/events/ev-002/move",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/calendar/v3/calendars/cal-work/events/ev-001/move?destination=cal-personal",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/calendar/v3/calendars/cal-work/events/ev-001/move?destination=cal-work",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let (status, v) = http(&r, "POST", uri, Some(json!({}))).await;
+        assert_eq!(status, want, "{uri}: {v}");
+    }
+    let (_, v) = http(
+        &r,
+        "POST",
+        "/calendar/v3/calendars/cal-work/events/ev-001/move?destination=cal-personal",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(v["error"]["errors"][0]["reason"], "cannotChangeOrganizer");
+
+    let token = sync_token(&r, "cal-work").await;
+    let (status, v) = http(
+        &r,
+        "POST",
+        "/calendar/v3/calendars/cal-work/events/ev-002/move?destination=cal-work",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["id"], "ev-002");
+    assert_eq!(sync_token(&r, "cal-work").await, token);
+}
+
+fn router_with_lua_scenario(scenario: &str) -> axum::Router {
+    let (fixture, dispatcher) =
+        saehrimnir::lua::load_source_with_dispatcher(scenario, "@cb").unwrap();
+    gcal::router(
+        gcal::AppState::for_test(shared::handle(fixture))
+            .with_dispatcher(std::sync::Arc::new(dispatcher)),
+    )
+}
+
+/// The mutating verbs consult Lua callbacks before touching the
+/// fixture, with the path segments on `req`. A quoted 4xx / 5xx status
+/// becomes that HTTP status with the matching Google reason, which is
+/// how a script stages the rate-limit and auth failures a client must
+/// recover from after a committed move; a non-numeric status keeps the
+/// 400-with-reason contract.
+#[tokio::test]
+async fn mutating_verbs_consult_lua_callbacks() {
+    let scenario = r#"
+        fixture({ name = "cb" })
+        account({ id = "account-1", name = "test@example.com" })
+        mailbox({ id = "mb", name = "Inbox", role = "inbox" })
+        on("gcal", "create_event", function(req)
+            return { status = "quotaExceeded", message = "create " .. req.calendar }
+        end)
+        on("gcal", "patch_event", function(req)
+            return { status = "401", message = "patch " .. req.calendar .. "/" .. req.event }
+        end)
+        on("gcal", "delete_event", function(req)
+            return { status = "503", message = "delete " .. req.event }
+        end)
+        on("gcal", "move_event", function(req)
+            return { status = "429", message = "move to " .. req.destination }
+        end)
+    "#;
+    let r = router_with_lua_scenario(scenario);
+    let cases = [
+        (
+            "POST",
+            "/calendar/v3/calendars/c1/events",
+            400,
+            "quotaExceeded",
+            "create c1",
+        ),
+        (
+            "PATCH",
+            "/calendar/v3/calendars/c1/events/e1",
+            401,
+            "authError",
+            "patch c1/e1",
+        ),
+        (
+            "DELETE",
+            "/calendar/v3/calendars/c1/events/e1",
+            503,
+            "backendError",
+            "delete e1",
+        ),
+        (
+            "POST",
+            "/calendar/v3/calendars/c1/events/e1/move?destination=a%26b",
+            429,
+            "rateLimitExceeded",
+            "move to a&b",
+        ),
+    ];
+    for (method, uri, code, reason, message) in cases {
+        let body = (method != "DELETE").then(|| json!({}));
+        let (status, v) = http(&r, method, uri, body).await;
+        assert_eq!(status.as_u16(), code, "{method} {uri}: {v}");
+        assert_eq!(v["error"]["errors"][0]["reason"], reason);
+        assert_eq!(v["error"]["message"], message);
+    }
+}

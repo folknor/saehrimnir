@@ -3,7 +3,7 @@
 //! Projection follows
 //! `<ratatoskr>/crates/calendar/src/google.rs`'s deserialiser
 //! shape (camelCase `dateTime` / `timeZone`, etc.). Mutations
-//! (POST / PATCH / DELETE) write through `Fixture::mutate` and
+//! (POST / PATCH / DELETE / `move`) write through `Fixture::mutate` and
 //! record `event_*` transitions parallel to Graph / CalDAV /
 //! JMAP, so a Google Calendar create surfaces in a Graph
 //! `calendarView/delta` follow-up.
@@ -56,6 +56,10 @@ pub fn router() -> Router<AppState> {
             get(get_event)
                 .patch(patch_event)
                 .delete(delete_event_route()),
+        )
+        .route(
+            "/calendar/v3/calendars/{calendar}/events/{event}/move",
+            axum::routing::post(move_event),
         )
 }
 
@@ -447,17 +451,6 @@ async fn create_event(
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     body: axum::body::Body,
 ) -> Response {
-    let account_id = bearer_account(&state, &headers);
-    {
-        let fixture = state.fixture();
-        if !fixture.calendars_for(&account_id).any(|c| c.id == calendar) {
-            return error(
-                StatusCode::NOT_FOUND,
-                &format!("calendar {calendar:?} not declared in fixture"),
-                "notFound",
-            );
-        }
-    }
     let parsed = match parse_json_body(body).await {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -468,8 +461,21 @@ async fn create_event(
         crate::request_log::body_detail(&parsed),
         connection_id,
     );
+    if let Some(o) = super::maybe_override(&state, "create_event", |s| {
+        crate::lua::req_set_str(s, "calendar", &calendar)
+    }) {
+        return o;
+    }
+    let account_id = bearer_account(&state, &headers);
 
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    if !fix.calendars_for(&account_id).any(|c| c.id == calendar) {
+        return error(
+            StatusCode::NOT_FOUND,
+            &format!("calendar {calendar:?} not declared in fixture"),
+            "notFound",
+        );
+    }
     let event = match build_event_from_create(&mut fix, &calendar, &parsed) {
         Ok(e) => e,
         Err(resp) => return *resp,
@@ -493,20 +499,6 @@ async fn patch_event(
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     body: axum::body::Body,
 ) -> Response {
-    let account_id = bearer_account(&state, &headers);
-    {
-        let fixture = state.fixture();
-        if !fixture
-            .events_for(&account_id)
-            .any(|e| e.id == event_id && e.calendar_id == calendar)
-        {
-            return error(
-                StatusCode::NOT_FOUND,
-                &format!("event {event_id:?} not in calendar {calendar:?}"),
-                "notFound",
-            );
-        }
-    }
     let parsed = match parse_json_body(body).await {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -517,14 +509,20 @@ async fn patch_event(
         crate::request_log::body_detail(&parsed),
         connection_id,
     );
+    if let Some(o) = super::maybe_override(&state, "patch_event", |s| {
+        crate::lua::req_set_str(s, "calendar", &calendar)?;
+        crate::lua::req_set_str(s, "event", &event_id)
+    }) {
+        return o;
+    }
+    let account_id = bearer_account(&state, &headers);
 
+    // Placement is checked under the same write guard that commits, so
+    // a concurrent `move` cannot let a PATCH addressed to the source
+    // calendar land on the event after it left.
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-    let Some(idx) = fix
-        .events
-        .iter()
-        .position(|e| e.account_id == account_id && e.id == event_id)
-    else {
-        return error(StatusCode::NOT_FOUND, "event vanished", "notFound");
+    let Some(idx) = event_index(&fix, &account_id, &calendar, &event_id) else {
+        return event_not_found(&calendar, &event_id);
     };
     let mut clone = fix.events[idx].clone();
     if let Err(resp) = apply_event_patch(&mut clone, &parsed) {
@@ -548,50 +546,140 @@ async fn delete_event(
     Path((calendar, event_id)): Path<(String, String)>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
-    let account_id = bearer_account(&state, &headers);
-    {
-        let fixture = state.fixture();
-        if !fixture
-            .events_for(&account_id)
-            .any(|e| e.id == event_id && e.calendar_id == calendar)
-        {
-            return error(
-                StatusCode::NOT_FOUND,
-                &format!("event {event_id:?} not in calendar {calendar:?}"),
-                "notFound",
-            );
-        }
-    }
     state.shared.request_log.record_with_conn(
         "gcal",
         format!("DELETE /calendar/v3/calendars/{calendar}/events/{event_id}"),
         json!({"id": event_id}),
         connection_id,
     );
+    if let Some(o) = super::maybe_override(&state, "delete_event", |s| {
+        crate::lua::req_set_str(s, "calendar", &calendar)?;
+        crate::lua::req_set_str(s, "event", &event_id)
+    }) {
+        return o;
+    }
+    let account_id = bearer_account(&state, &headers);
 
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-    let id_for_diff = event_id.clone();
-    let acct = account_id.clone();
-    let parent = fix
-        .events
-        .iter()
-        .find(|e| e.account_id == acct && e.id == id_for_diff)
-        .map(|e| e.calendar_id.clone());
+    let Some(idx) = event_index(&fix, &account_id, &calendar, &event_id) else {
+        return event_not_found(&calendar, &event_id);
+    };
     let _ = fix.mutate(|f| {
-        let len_before = f.events.len();
-        f.events
-            .retain(|e| !(e.account_id == acct && e.id == id_for_diff));
-        if f.events.len() < len_before {
-            MutationDiff {
-                event_destroyed: vec![id_for_diff.clone()],
-                event_destroyed_parents: vec![parent.clone().unwrap_or_default()],
-                ..Default::default()
-            }
-        } else {
-            MutationDiff::default()
+        f.events.remove(idx);
+        MutationDiff {
+            event_destroyed: vec![event_id.clone()],
+            event_destroyed_parents: vec![calendar.clone()],
+            ..Default::default()
         }
     });
     StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct MoveParams {
+    destination: Option<String>,
+}
+
+/// `POST /calendar/v3/calendars/{calendar}/events/{event}/move?destination=X`,
+/// Google `events.move`, which bifrost issues when an update names a
+/// different calendar, then PATCHes the event at the destination under
+/// the SAME event id. Returns the moved event.
+///
+/// The id is kept (it is unique within the account, the fixture's event
+/// key). A cross-calendar move is one `event_updated` transition: the
+/// change log's presence ledger reads it as an update account-wide and
+/// as a tombstone in the source plus a create in the destination for the
+/// per-calendar walks (gcal sync tokens, Graph `calendarView/delta`).
+/// A same-calendar move is answered with the event and records no
+/// change-log transition (it is still request-logged, and its Lua hook
+/// still fires). The organizer rule below applies to it too.
+///
+/// Google lets only the organizer move an event, and the move hands the
+/// event to the destination calendar's owner. Every calendar here
+/// belongs to one account principal, so a move between two of them
+/// keeps the organizer; an event whose explicit organizer is someone
+/// else (an attendee copy, as `calendar-rsvp-small.toml` stages) is
+/// refused 403 `cannotChangeOrganizer`, as Google refuses it. An event
+/// with no organizer is the account's own.
+async fn move_event(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((calendar, event_id)): Path<(String, String)>,
+    Query(params): Query<MoveParams>,
+    crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
+) -> Response {
+    let Some(destination) = params.destination.filter(|d| !d.is_empty()) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "missing required parameter destination",
+            "required",
+        );
+    };
+    state.shared.request_log.record_with_conn(
+        "gcal",
+        format!("POST /calendar/v3/calendars/{calendar}/events/{event_id}/move"),
+        json!({"id": event_id, "destination": destination}),
+        connection_id,
+    );
+    if let Some(o) = super::maybe_override(&state, "move_event", |s| {
+        crate::lua::req_set_str(s, "calendar", &calendar)?;
+        crate::lua::req_set_str(s, "event", &event_id)?;
+        crate::lua::req_set_str(s, "destination", &destination)
+    }) {
+        return o;
+    }
+    let account_id = bearer_account(&state, &headers);
+
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    let Some(idx) = event_index(&fix, &account_id, &calendar, &event_id) else {
+        return event_not_found(&calendar, &event_id);
+    };
+    if !fix.calendars_for(&account_id).any(|c| c.id == destination) {
+        return error(
+            StatusCode::NOT_FOUND,
+            &format!("destination calendar {destination:?} not found"),
+            "notFound",
+        );
+    }
+    let owner = fix.account(&account_id).map(|a| a.name.clone());
+    if let Some(org) = &fix.events[idx].organizer
+        && owner
+            .as_deref()
+            .is_none_or(|o| !o.eq_ignore_ascii_case(&org.email))
+    {
+        return error(
+            StatusCode::FORBIDDEN,
+            "only the organizer's copy of an event can be moved",
+            "cannotChangeOrganizer",
+        );
+    }
+    if destination == calendar {
+        return ok_json(serialize_event(&fix.events[idx]));
+    }
+    let _ = fix.mutate(|f| {
+        f.events[idx].calendar_id = destination.clone();
+        MutationDiff {
+            event_updated: vec![event_id.clone()],
+            ..Default::default()
+        }
+    });
+    ok_json(serialize_event(&fix.events[idx]))
+}
+
+/// Index of the event `event_id` in `calendar` of `account_id`, read
+/// under the caller's guard.
+fn event_index(fix: &Fixture, account_id: &str, calendar: &str, event_id: &str) -> Option<usize> {
+    fix.events
+        .iter()
+        .position(|e| e.account_id == account_id && e.id == event_id && e.calendar_id == calendar)
+}
+
+fn event_not_found(calendar: &str, event_id: &str) -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        &format!("event {event_id:?} not in calendar {calendar:?}"),
+        "notFound",
+    )
 }
 
 // ── parsing helpers ─────────────────────────────────────────────────

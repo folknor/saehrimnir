@@ -58,6 +58,53 @@ In order:
    halves mixing timed and all-day, is 400.
 5. `DELETE /calendar/v3/calendars/{id}/events/{eid}` - 204 / no
    body.
+6. `POST /calendar/v3/calendars/{id}/events/{eid}/move?destination=<cal>`
+   with body `{}` - Google `events.move`. bifrost issues it when an
+   update names a different calendar, then PATCHes the event at the
+   destination under the SAME event id, so the mock keeps the id and
+   answers 200 with the moved event. `destination` is a query value
+   and is percent-decoded. One `event_updated` transition: the change
+   log reads a cross-calendar move as an update account-wide and as a
+   tombstone in the source plus a create in the destination for the
+   per-calendar walks (this listener's sync tokens, Graph
+   `calendarView/delta`). A same-calendar move answers the event and
+   records no change-log transition (it is still request-logged and
+   its Lua hook still fires). Missing `destination` is 400 `required`; an event
+   not in the source calendar, or a destination that is not a calendar
+   of the account, is 404. Google lets only the organizer move an
+   event and hands it to the destination calendar's owner; every
+   calendar here belongs to one account principal, so the organizer is
+   kept, and an event whose explicit organizer is someone other than
+   the account (an attendee copy) is 403 `cannotChangeOrganizer`,
+   same-calendar moves included. An event with no organizer is the
+   account's own.
+
+PATCH, DELETE and `move` check the event's placement - account,
+calendar and id together - under the same write guard that commits,
+so a request addressed to the calendar an event has just left 404s
+rather than landing on it.
+
+`calendarList` `accessRole` is `"owner"` on every calendar today:
+the fixture `[[calendar]]` carries no role, so mutations are never
+refused for want of one.
+
+## Lua callbacks
+
+`on("gcal", <command>, fn)` hooks: `calendar_list`, `list_events`
+(`req.calendar`, `req.sync_token`), `get_event`, and the mutating
+verbs `create_event` (`req.calendar`), `patch_event` / `delete_event`
+(`req.calendar`, `req.event`) and `move_event` (`req.calendar`,
+`req.event`, `req.destination`). The mutating hooks fire after the
+request is logged and before any fixture lock or placement check.
+An override's `status` that is a quoted HTTP error code
+(`status = "429"`, 400 to 599) is answered with that HTTP status and
+the Google reason real Calendar sends for it (401 `authError`, 403
+`forbidden`, 404 `notFound`, 409 `conflict`, 410 `fullSyncRequired`,
+412 `conditionNotMet`, 429 `rateLimitExceeded`, 5xx `backendError`,
+other 4xx `badRequest`); any other `status` is HTTP 400 with `status`
+as the reason. That is how a script stages the rate-limit and auth
+failures bifrost must recover from on the PATCH leg after a committed
+move.
 
 ## Event JSON shape
 
@@ -107,11 +154,12 @@ read.
 
 Event deletes surface as `{ "id": "...", "status": "cancelled" }`
 in the events list. ratatoskr's `google.rs` branch routes
-`status == "cancelled"` to `deleted_remote_ids`. The mock uses
-the `event_destroyed` change-log entries (recorded by the same
-`Fixture::mutate` path Graph / CalDAV / JMAP write) to surface
-deletes once delta-sync lands here too; today the events list
-returns live events only.
+`status == "cancelled"` to `deleted_remote_ids`. A `syncToken`
+list walks the calendar's change-log presence (the same ledger
+Graph / CalDAV / JMAP writes feed): an event that left the calendar
+since the token - deleted, or moved to another calendar - comes back
+as that stub, and an event that arrived or changed comes back whole.
+A list without a token returns live events only.
 
 ## What v0 doesn't surface
 

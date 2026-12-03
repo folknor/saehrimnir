@@ -1071,8 +1071,33 @@ async fn history(
     let account_id = bearer_account(&state, &headers);
     let q = parse_query(raw.as_deref());
     // `startHistoryId` is the client's cursor. Absent (or 0) means
-    // "from the seed", same as the load-time historyId of 1.
-    let start = q.start_history_id.unwrap_or(0);
+    // "from the seed", same as the load-time historyId of 1. A value
+    // that is present but not a number is a malformed request, never
+    // silently the seed (that would replay the whole log as if it were
+    // a valid delta).
+    let start = match q.start_history_id.as_deref() {
+        None => 0,
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid startHistoryId {v:?}"),
+                    "invalidArgument",
+                );
+            }
+        },
+    };
+    let types = match HistoryTypes::parse(&q.history_types) {
+        Ok(t) => t,
+        Err(bad) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                &format!("invalid historyTypes value {bad:?}"),
+                "invalidArgument",
+            );
+        }
+    };
     let fixture = state.fixture();
     match fixture.gmail_history_since(&account_id, start) {
         crate::fixture::GmailHistory::Unknown => {
@@ -1089,12 +1114,91 @@ async fn history(
             records,
             history_id,
         } => {
-            let history: Vec<Value> = records.iter().map(history_record_json).collect();
+            // A record survives only if it carries at least one change of
+            // a requested type; the top-level `historyId` stays the
+            // account head either way. Real Gmail's `historyId` is
+            // monotonic but not dense, so a watermark that moved with no
+            // matching record is a legal (and consumer-tolerated) answer.
+            let history: Vec<Value> = records
+                .into_iter()
+                .filter_map(|r| types.keep(r))
+                .map(|r| history_record_json(&r))
+                .collect();
             ok_json(json!({
                 "history": history,
                 "historyId": history_id.to_string(),
             }))
         }
+    }
+}
+
+/// The `historyTypes` filter of one `history.list` request. Omitting the
+/// parameter requests every type; an unrecognised value is refused
+/// rather than dropped, since dropping it and treating the remainder as
+/// "all" would turn a misspelt filter into an unfiltered success.
+#[derive(Debug, Clone, Copy)]
+struct HistoryTypes {
+    added: bool,
+    deleted: bool,
+    label_added: bool,
+    label_removed: bool,
+}
+
+impl HistoryTypes {
+    fn parse(values: &[String]) -> Result<Self, String> {
+        if values.is_empty() {
+            return Ok(Self {
+                added: true,
+                deleted: true,
+                label_added: true,
+                label_removed: true,
+            });
+        }
+        let mut t = Self {
+            added: false,
+            deleted: false,
+            label_added: false,
+            label_removed: false,
+        };
+        for v in values {
+            match v.as_str() {
+                "messageAdded" => t.added = true,
+                "messageDeleted" => t.deleted = true,
+                "labelAdded" => t.label_added = true,
+                "labelRemoved" => t.label_removed = true,
+                other => return Err(other.to_string()),
+            }
+        }
+        Ok(t)
+    }
+
+    /// Strip the change types not requested, then drop the record if
+    /// nothing is left. Transitions with no mail content at all (a Graph
+    /// category write, a sending-identity change, a calendar or contact
+    /// write) share the per-account change log and so arrive here as
+    /// empty records; real Gmail history covers mailbox changes only, so
+    /// they are dropped by the same rule.
+    fn keep(
+        self,
+        mut r: crate::fixture::GmailHistoryRecord,
+    ) -> Option<crate::fixture::GmailHistoryRecord> {
+        if !self.added {
+            r.messages_added.clear();
+        }
+        if !self.deleted {
+            r.messages_deleted.clear();
+        }
+        if !self.label_added {
+            r.labels_added.clear();
+        }
+        if !self.label_removed {
+            r.labels_removed.clear();
+        }
+        let empty = r.messages_added.is_empty()
+            && r.messages_deleted.is_empty()
+            && r.labels_added.is_empty()
+            && r.labels_removed.is_empty();
+        (!empty).then_some(r)
     }
 }
 
@@ -1289,8 +1393,10 @@ async fn modify_message(
     axum::Json(body): axum::Json<Value>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
-    let add = label_list(&body, "addLabelIds");
-    let remove = label_list(&body, "removeLabelIds");
+    let (add, remove) = match label_patch(&body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let outcome = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
         modify_one(&mut fix, &account_id, &message_id, &add, &remove)
@@ -1352,8 +1458,10 @@ async fn modify_thread(
     axum::Json(body): axum::Json<Value>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
-    let add = label_list(&body, "addLabelIds");
-    let remove = label_list(&body, "removeLabelIds");
+    let (add, remove) = match label_patch(&body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let ids = thread_message_ids(&state, &account_id, &thread_id);
     if ids.is_empty() {
         return error(
@@ -1421,9 +1529,14 @@ async fn batch_modify(
     axum::Json(body): axum::Json<Value>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
-    let ids = label_list(&body, "ids");
-    let add = label_list(&body, "addLabelIds");
-    let remove = label_list(&body, "removeLabelIds");
+    let ids = match label_list(&body, "ids") {
+        Ok(ids) => ids,
+        Err(r) => return r,
+    };
+    let (add, remove) = match label_patch(&body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let gap = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
         apply_patch_to_ids(&mut fix, &account_id, &ids, &add, &remove)
@@ -1459,7 +1572,7 @@ fn apply_patch_to_ids(
     add: &[String],
     remove: &[String],
 ) -> Option<ModifyOutcome> {
-    if let Some(gap) = check_containers(fix, account_id, add) {
+    if let Some(gap) = check_containers(fix, account_id, add, remove) {
         return Some(gap);
     }
     for id in ids {
@@ -1471,15 +1584,68 @@ fn apply_patch_to_ids(
     None
 }
 
-/// Refuse an `addLabelIds` naming a system container the account has
-/// no role-mailbox for. Pure read; mutates nothing.
-fn check_containers(fix: &Fixture, account_id: &str, add: &[String]) -> Option<ModifyOutcome> {
+/// Pre-flight one label patch before any message is touched. Pure
+/// read; mutates nothing.
+///
+/// First every id in BOTH arrays must be one a client may write
+/// ([`writable_label`]), else `InvalidLabel`. Then an `addLabelIds`
+/// naming a role-backed system label the account has no role-mailbox
+/// for is `UnknownContainer`. Neither rule depends on which messages
+/// carry what, so the answer is the same for every message of a thread
+/// or batch and the whole request is refused untouched.
+fn check_containers(
+    fix: &Fixture,
+    account_id: &str,
+    add: &[String],
+    remove: &[String],
+) -> Option<ModifyOutcome> {
+    if let Some(bad) = add
+        .iter()
+        .chain(remove)
+        .find(|l| !writable_label(fix, account_id, l))
+    {
+        return Some(ModifyOutcome::InvalidLabel(bad.clone()));
+    }
     add.iter()
         .find(|label| {
             REQUIRED_CONTAINERS.contains(&label.as_str())
                 && container_mailbox(fix, account_id, label).is_none()
         })
         .map(|label| ModifyOutcome::UnknownContainer(label.clone()))
+}
+
+/// Whether a client may name `label` in `addLabelIds` /
+/// `removeLabelIds`. Real Gmail answers 400 on an invalid label id, and
+/// on `SENT` / `DRAFT`, which are read-only projections of a message's
+/// structure (bifrost's flag translator never sends them for that
+/// reason). `CATEGORY_*` is refused because the mock neither models nor
+/// lists category labels, so no client that reads `labels.list` can
+/// have learned one from here.
+///
+/// A `Label_<x>` id is accepted whether or not anything carries `<x>`
+/// yet: in this fixture model a user label with no roleless mailbox
+/// behind it IS a user keyword, which `labels.list` shows only while
+/// some message carries it, so refusing an unlisted one would refuse a
+/// label the client legitimately saw before its last carrier went
+/// away. A `$`-prefixed suffix is refused: those are the internal flag
+/// keywords (`$seen`, `$draft`, ...) that already project as `UNREAD`
+/// / `DRAFT`, and writing them through `Label_` would bypass the
+/// read-only rule above. The roleless mailbox lookup comes first, so a
+/// fixture mailbox whose id happens to start with `$` (which the loader
+/// permits and `labels.list` advertises) stays writable, and the
+/// `labels.delete` cascade, which strips it through this same path,
+/// keeps working. So a misspelt system id or prefix (`Labl_work`) is
+/// refused, but a misspelt user label suffix (`Label_wrok`) still lands
+/// as a new keyword label.
+fn writable_label(fix: &Fixture, account_id: &str, label: &str) -> bool {
+    match label {
+        "INBOX" | "TRASH" | "SPAM" | "UNREAD" | "STARRED" | "IMPORTANT" => true,
+        other => other.strip_prefix("Label_").is_some_and(|name| {
+            fix.mailboxes_for(account_id)
+                .any(|m| m.id == name && m.role.is_none())
+                || (!name.is_empty() && !name.starts_with('$'))
+        }),
+    }
 }
 
 /// `POST /gmail/v1/users/me/messages/batchDelete`. Permanently
@@ -1490,7 +1656,10 @@ async fn batch_delete(
     axum::Json(body): axum::Json<Value>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
-    let ids = label_list(&body, "ids");
+    let ids = match label_list(&body, "ids") {
+        Ok(ids) => ids,
+        Err(r) => return r,
+    };
     {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
         for id in &ids {
@@ -1501,16 +1670,45 @@ async fn batch_delete(
 }
 
 /// Pull a string array (`addLabelIds` / `removeLabelIds` / `ids`) from
-/// a request body, defaulting to empty.
-fn label_list(body: &Value, key: &str) -> Vec<String> {
-    body.get(key)
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+/// a request body, which must be a JSON object (a top-level array or
+/// scalar would otherwise read as every list absent and commit an empty
+/// patch). Absent or `null` is empty; anything other than an
+/// array of strings is a 400, so a malformed entry can never be dropped
+/// while the rest of the patch is applied.
+fn label_list(body: &Value, key: &str) -> Result<Vec<String>, Response> {
+    let bad = || {
+        error(
+            StatusCode::BAD_REQUEST,
+            &format!("{key} must be an array of strings"),
+            "invalidArgument",
+        )
+    };
+    if !body.is_object() {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "request body must be a JSON object",
+            "invalidArgument",
+        ));
+    }
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(bad))
+            .collect(),
+        Some(_) => Err(bad()),
+    }
+}
+
+/// Read the `addLabelIds` / `removeLabelIds` pair of a label patch. The
+/// body must be a JSON object: a top-level array or scalar would
+/// otherwise read as "both lists absent" and commit an empty patch
+/// ([`label_list`] refuses it).
+fn label_patch(body: &Value) -> Result<(Vec<String>, Vec<String>), Response> {
+    Ok((
+        label_list(body, "addLabelIds")?,
+        label_list(body, "removeLabelIds")?,
+    ))
 }
 
 /// Turn a fixture-authoring gap surfaced by [`modify_one`] into a
@@ -1531,6 +1729,7 @@ fn modify_gap_error(outcome: &ModifyOutcome) -> Response {
             "addLabelIds names the system container {label:?}, but the account declares no \
              mailbox with the matching role; add one to the fixture"
         ),
+        ModifyOutcome::InvalidLabel(label) => format!("Invalid label: {label}"),
         ModifyOutcome::Applied | ModifyOutcome::NotFound => "unexpected modify outcome".to_string(),
     };
     error(StatusCode::BAD_REQUEST, &message, "invalidArgument")
@@ -1554,25 +1753,31 @@ enum ModifyOutcome {
     /// mutated.
     NoArchiveMailbox,
     /// An `addLabelIds` entry named a Gmail system container
-    /// (`INBOX` / `TRASH` / `SPAM`) the account declares no
+    /// (`INBOX` / `TRASH` / `SPAM` / `IMPORTANT`) the account declares no
     /// role-mailbox for, so there is nowhere to put the message.
     /// Nothing was mutated. Carries the offending label.
     UnknownContainer(String),
+    /// A label id no client may write: unknown spelling, a read-only
+    /// system label, or a category label the mock does not model. See
+    /// [`writable_label`]. Nothing was mutated. Carries the label.
+    InvalidLabel(String),
 }
 
-/// Gmail's mutually exclusive system containers - the labels that
-/// decide *where a message lives*. An `addLabelIds` naming one of
+/// The system labels the mock backs with a role mailbox: Gmail's
+/// mutually exclusive containers, which decide *where a message
+/// lives*, plus `IMPORTANT`. An `addLabelIds` naming one of
 /// these against a fixture with no matching role-mailbox is a
 /// fixture gap worth refusing, not swallowing: silently ignoring
 /// `add TRASH` turns a consumer's move-to-trash into an archive and
 /// the gate still passes.
 ///
-/// `SENT` and `IMPORTANT` are deliberately NOT in this set. Neither
-/// is a destination a move can name, and `IMPORTANT` behaves like a
-/// flag rather than a container in real Gmail, so a fixture without
-/// them is under-specified rather than wrong. They stay silent
-/// no-ops.
-const REQUIRED_CONTAINERS: [&str; 3] = ["INBOX", "TRASH", "SPAM"];
+/// `IMPORTANT` is in the set too, although real Gmail treats it as a
+/// flag rather than a container: the mock models it as membership in a
+/// `role = "important"` mailbox, so adding it to a fixture without one
+/// would be a silent no-op behind a 2xx, and bifrost emits it directly.
+/// `SENT` is not here because it is not writable at all (see
+/// [`writable_label`]).
+const REQUIRED_CONTAINERS: [&str; 4] = ["INBOX", "TRASH", "SPAM", "IMPORTANT"];
 
 /// Resolve the mailbox id backing a Gmail system container label for
 /// `account_id`, or `None` when the account declares no such role.
@@ -1581,6 +1786,7 @@ fn container_mailbox(fix: &Fixture, account_id: &str, label: &str) -> Option<Str
         "INBOX" => Role::Inbox,
         "TRASH" => Role::Trash,
         "SPAM" => Role::Junk,
+        "IMPORTANT" => Role::Important,
         _ => return None,
     };
     fix.mailboxes_for(account_id)
@@ -1650,7 +1856,7 @@ fn modify_one(
     }
     // Pre-flight the container adds so an unrepresentable destination
     // is refused before anything is mutated.
-    if let Some(gap) = check_containers(fix, account_id, add) {
+    if let Some(gap) = check_containers(fix, account_id, add, remove) {
         return gap;
     }
     let archive_mailbox = fix
@@ -1737,17 +1943,16 @@ fn delete_one(fix: &mut Fixture, account_id: &str, message_id: &str) -> bool {
 }
 
 /// Toggle a single Gmail label on / off for `f.emails[idx]`, inverting
-/// `Fixture::gmail_label_ids`. Unknown label ids (no `Label_` prefix
-/// and not a known system label) are ignored.
+/// `Fixture::gmail_label_ids`. Every id reaching here passed
+/// [`check_containers`], which refuses the request on any id
+/// [`writable_label`] rejects, so the fall-through arm is structural.
 fn apply_gmail_label(f: &mut Fixture, idx: usize, account_id: &str, label: &str, add: bool) {
     match label {
         // `UNREAD` present == NOT `$seen`, so adding UNREAD clears
         // `$seen` and removing UNREAD sets it.
         "UNREAD" => toggle_keyword(&mut f.emails[idx].keywords, "$seen", !add),
         "STARRED" => toggle_keyword(&mut f.emails[idx].keywords, "$flagged", add),
-        "DRAFT" => toggle_keyword(&mut f.emails[idx].keywords, "$draft", add),
         "INBOX" => toggle_role_membership(f, idx, account_id, Role::Inbox, add),
-        "SENT" => toggle_role_membership(f, idx, account_id, Role::Sent, add),
         "TRASH" => toggle_role_membership(f, idx, account_id, Role::Trash, add),
         "SPAM" => toggle_role_membership(f, idx, account_id, Role::Junk, add),
         "IMPORTANT" => toggle_role_membership(f, idx, account_id, Role::Important, add),
@@ -2077,8 +2282,13 @@ struct GmailQuery {
     /// `raw` swaps the structured payload for assembled RFC 822 bytes.
     format: Option<String>,
     /// `startHistoryId` cursor on the `history.list` endpoint, in the
-    /// reported `historyId` space (the change-log counter + 1).
-    start_history_id: Option<u64>,
+    /// reported `historyId` space (the change-log counter + 1). Kept
+    /// raw so the handler can refuse a supplied value that does not
+    /// parse instead of reading it as "from the seed".
+    start_history_id: Option<String>,
+    /// Every `historyTypes` value on `history.list`, in request order
+    /// (the parameter repeats). Empty means the parameter was omitted.
+    history_types: Vec<String>,
 }
 
 impl GmailQuery {
@@ -2104,7 +2314,8 @@ fn parse_query(raw: Option<&str>) -> GmailQuery {
             "maxResults" => out.max_results = v.parse().ok(),
             "pageToken" => out.page_token = Some(v),
             "format" => out.format = Some(v),
-            "startHistoryId" => out.start_history_id = v.parse().ok(),
+            "startHistoryId" => out.start_history_id = Some(v),
+            "historyTypes" => out.history_types.push(v),
             _ => {}
         }
     }

@@ -1787,3 +1787,266 @@ async fn gmail_batch_delete_destroys_the_listed_ids_only() {
     deleted.sort();
     assert_eq!(deleted, vec!["msg-1".to_string(), "msg-trash".to_string()]);
 }
+
+/// A sending-identity change shares the account change log with mail,
+/// so it moves `historyId`, but real Gmail history covers mailbox
+/// changes only: no record may appear for it. The watermark still
+/// reports the head, so a consumer checkpoints past the advance.
+#[tokio::test]
+async fn non_mail_transition_advances_history_id_without_a_record() {
+    let app = threads_router();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/gmail/v1/users/me/settings/sendAs/test@example.com")
+                .header(header::AUTHORIZATION, "Bearer x")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"displayName":"Renamed"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let (status, history) =
+        get_json_with(app.clone(), "/gmail/v1/users/me/history?startHistoryId=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(history["historyId"], "2", "{history}");
+    assert_eq!(history["history"], serde_json::json!([]), "{history}");
+
+    // A real mail change after it still reports, under its own id.
+    let (status, _) = post_json(
+        app.clone(),
+        "/gmail/v1/users/me/messages/msg-a/modify",
+        serde_json::json!({ "addLabelIds": ["STARRED"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, history) = get_json_with(app, "/gmail/v1/users/me/history?startHistoryId=1").await;
+    let records = history["history"].as_array().unwrap();
+    assert_eq!(records.len(), 1, "{history}");
+    assert_eq!(records[0]["id"], "3");
+    assert_eq!(history["historyId"], "3");
+}
+
+/// `historyTypes` filters per change type and drops a record left
+/// empty; a misspelt type and a non-numeric cursor are refused rather
+/// than read as "everything", and a cursor past the head is a 404
+/// (never issued) rather than an empty delta with a lower watermark.
+#[tokio::test]
+async fn history_types_filter_and_cursor_validation() {
+    let app = threads_router();
+    let (status, _) = post_json(
+        app.clone(),
+        "/gmail/v1/users/me/messages/msg-a/modify",
+        serde_json::json!({ "addLabelIds": ["STARRED"], "removeLabelIds": ["INBOX"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let base = "/gmail/v1/users/me/history?startHistoryId=1";
+    let (_, only_removed) =
+        get_json_with(app.clone(), &format!("{base}&historyTypes=labelRemoved")).await;
+    let records = only_removed["history"].as_array().unwrap();
+    assert_eq!(records.len(), 1, "{only_removed}");
+    assert!(records[0].get("labelsAdded").is_none(), "{only_removed}");
+    assert!(records[0].get("labelsRemoved").is_some(), "{only_removed}");
+
+    let (_, only_added_msgs) =
+        get_json_with(app.clone(), &format!("{base}&historyTypes=messageAdded")).await;
+    assert_eq!(only_added_msgs["history"], serde_json::json!([]));
+    assert_eq!(only_added_msgs["historyId"], "2");
+
+    let (status, both) = get_json_with(
+        app.clone(),
+        &format!("{base}&historyTypes=labelAdded&historyTypes=labelRemoved"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(both["history"][0].get("labelsAdded").is_some(), "{both}");
+
+    for uri in [
+        format!("{base}&historyTypes=labelAded"),
+        "/gmail/v1/users/me/history?startHistoryId=abc".to_string(),
+    ] {
+        let (status, v) = get_json_with(app.clone(), &uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {v}");
+    }
+    let (status, _) =
+        get_json_with(app.clone(), "/gmail/v1/users/me/history?startHistoryId=3").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = get_json_with(
+        threads_router(),
+        "/gmail/v1/users/me/history?startHistoryId=2",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Label ids a client may not write are refused 400 before any message
+/// is touched, on the single, thread and batch forms alike: a misspelt
+/// prefix, an unmodelled category, the read-only `SENT` / `DRAFT`, an
+/// internal flag keyword smuggled through `Label_`, and a non-string
+/// entry. The valid half of each patch must not have been applied.
+#[tokio::test]
+async fn invalid_label_ids_refuse_the_whole_patch() {
+    let app = threads_router();
+    let bad: [Value; 6] = [
+        serde_json::json!(["STARRED", "Labl_work"]),
+        serde_json::json!(["STARRED", "CATEGORY_PERSONAL"]),
+        serde_json::json!(["STARRED", "SENT"]),
+        serde_json::json!(["STARRED", "DRAFT"]),
+        serde_json::json!(["STARRED", "Label_$draft"]),
+        serde_json::json!(["STARRED", 42]),
+    ];
+    for add in bad {
+        for (uri, body) in [
+            (
+                "/gmail/v1/users/me/messages/msg-a/modify",
+                serde_json::json!({ "addLabelIds": add }),
+            ),
+            (
+                "/gmail/v1/users/me/threads/thread-multi/modify",
+                serde_json::json!({ "addLabelIds": add }),
+            ),
+            (
+                "/gmail/v1/users/me/messages/batchModify",
+                serde_json::json!({ "ids": ["msg-a"], "addLabelIds": add }),
+            ),
+            (
+                "/gmail/v1/users/me/messages/msg-a/modify",
+                serde_json::json!({ "removeLabelIds": add }),
+            ),
+        ] {
+            let (status, v) = post_json(app.clone(), uri, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {add}: {v}");
+            assert_eq!(v["error"]["errors"][0]["reason"], "invalidArgument");
+        }
+    }
+    let (_, thread) = get_json_with(app.clone(), "/gmail/v1/users/me/threads/thread-multi").await;
+    assert!(
+        !thread_labels(&thread, "msg-a")
+            .iter()
+            .any(|l| l == "STARRED"),
+        "a refused patch was partly applied: {thread}"
+    );
+    let (_, history) = get_json_with(app, "/gmail/v1/users/me/history?startHistoryId=1").await;
+    assert_eq!(
+        history["historyId"], "1",
+        "a refused patch advanced the log"
+    );
+}
+
+/// A roleless fixture mailbox whose id starts with `$` is a real user
+/// label (`labels.list` advertises it), so the write rule that refuses
+/// `Label_$...` keyword smuggling must still let it be written, and
+/// the `labels.delete` cascade that strips it through the same path
+/// must still land its only member in the archive. A request body that
+/// is not an object is refused rather than read as an empty patch.
+#[tokio::test]
+async fn dollar_mailbox_label_stays_writable_and_bodies_must_be_objects() {
+    let scenario = r#"
+        fixture({ name = "dollar" })
+        account({ id = "account-1", name = "test@example.com" })
+        mailbox({ id = "mb-inbox", name = "Inbox", role = "inbox" })
+        mailbox({ id = "mb-archive", name = "Archive", role = "archive" })
+        mailbox({ id = "$tag", name = "Tag" })
+        email({
+            id = "m1",
+            thread_id = "t1",
+            mailbox_ids = { "$tag" },
+            received_at = "2026-03-01T08:00:00Z",
+            from = "a@example.com",
+            to = { "test@example.com" },
+            subject = "s",
+            body_text = "b",
+        })
+    "#;
+    let app = router_with_lua_scenario(scenario);
+    let (status, v) = post_json(
+        app.clone(),
+        "/gmail/v1/users/me/messages/m1/modify",
+        serde_json::json!({ "addLabelIds": ["Label_$tag"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    for body in [serde_json::json!([]), serde_json::json!(42)] {
+        let (status, _) = post_json(
+            app.clone(),
+            "/gmail/v1/users/me/messages/m1/modify",
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, _) = post_json(
+            app.clone(),
+            "/gmail/v1/users/me/messages/batchDelete",
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/gmail/v1/users/me/labels/Label_$tag")
+                .header(header::AUTHORIZATION, "Bearer x")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let (status, msg) = get_json_with(app, "/gmail/v1/users/me/messages/m1").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the cascade destroyed the message: {msg}"
+    );
+}
+
+/// `gmail-threads.lua` declares a junk mailbox and stages a message in
+/// it, so the un-spam path is observable: `SPAM` is present before and
+/// absent after `add INBOX` + `remove SPAM`, with the delta naming the
+/// removal.
+#[tokio::test]
+async fn un_spam_moves_a_message_out_of_junk() {
+    let app = threads_router();
+    let (_, before) = get_json_with(app.clone(), "/gmail/v1/users/me/threads/thread-spam").await;
+    assert!(
+        thread_labels(&before, "msg-spam")
+            .iter()
+            .any(|l| l == "SPAM"),
+        "{before}"
+    );
+
+    let (status, after) = post_json(
+        app.clone(),
+        "/gmail/v1/users/me/messages/msg-spam/modify",
+        serde_json::json!({ "addLabelIds": ["INBOX"], "removeLabelIds": ["SPAM"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let labels: Vec<&str> = after["labelIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        labels.contains(&"INBOX") && !labels.contains(&"SPAM"),
+        "{labels:?}"
+    );
+
+    let (_, history) = get_json_with(app, "/gmail/v1/users/me/history?startHistoryId=1").await;
+    assert_eq!(
+        history_label_entries(&history, "labelsRemoved"),
+        vec![("msg-spam".to_string(), vec!["SPAM".to_string()])]
+    );
+}

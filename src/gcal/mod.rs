@@ -83,10 +83,42 @@ pub fn maybe_override(
     let d = state.shared.dispatcher.as_ref()?;
     match d.dispatch("gcal", command, build_req) {
         crate::lua::Override::Tagged { status, message } => {
-            Some(error(StatusCode::BAD_REQUEST, &message, &status))
+            let (code, reason) = override_status(&status);
+            Some(error(code, &message, reason.unwrap_or(&status)))
         }
         crate::lua::Override::None => None,
     }
+}
+
+/// Map a Lua override `status` onto the HTTP answer. A quoted 4xx / 5xx
+/// code (`status = "429"`) becomes that HTTP status with the Google
+/// error reason real Calendar sends for it, so a script can drive the
+/// client's rate-limit, auth and conflict recovery rather than only its
+/// malformed-request path. Anything else (a non-numeric string, or a
+/// code outside 400..=599, where an error envelope on a 2xx could read
+/// as success) keeps the original contract: HTTP 400 with `status` as
+/// the reason. The returned reason is `None` in that case.
+fn override_status(status: &str) -> (StatusCode, Option<&'static str>) {
+    let Some(code) = status
+        .parse::<u16>()
+        .ok()
+        .filter(|c| (400..=599).contains(c))
+        .and_then(|c| StatusCode::from_u16(c).ok())
+    else {
+        return (StatusCode::BAD_REQUEST, None);
+    };
+    let reason = match code.as_u16() {
+        401 => "authError",
+        403 => "forbidden",
+        404 => "notFound",
+        409 => "conflict",
+        410 => "fullSyncRequired",
+        412 => "conditionNotMet",
+        429 => "rateLimitExceeded",
+        500..=599 => "backendError",
+        _ => "badRequest",
+    };
+    (code, Some(reason))
 }
 
 pub fn router(state: AppState) -> Router {
