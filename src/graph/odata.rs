@@ -2,7 +2,7 @@
 //!
 //! v0 supports the system query options ratatoskr's mail-sync code
 //! actually emits: `$top`, `$skip`, `$filter`, `$select`, `$expand`,
-//! `$orderby`, `$count`. Everything else is parsed as a free-form
+//! `$orderby`, `$count`, `$search`. Everything else is parsed as a free-form
 //! string and ignored.
 //!
 //! Pagination cursors travel as opaque strings in `$skiptoken` /
@@ -23,6 +23,9 @@ pub struct OdataQuery {
     pub select: Option<String>,
     pub expand: Option<String>,
     pub orderby: Option<String>,
+    /// KQL `$search`, read only by the message list routes
+    /// (`src/graph/search.rs`).
+    pub search: Option<String>,
     pub count: Option<bool>,
     pub skiptoken: Option<String>,
     pub deltatoken: Option<String>,
@@ -44,6 +47,7 @@ impl OdataQuery {
                 "$select" => out.select = Some(v),
                 "$expand" => out.expand = Some(v),
                 "$orderby" => out.orderby = Some(v),
+                "$search" => out.search = Some(v),
                 "$count" => out.count = Some(v == "true"),
                 "$skiptoken" => out.skiptoken = Some(v),
                 "$deltatoken" => out.deltatoken = Some(v),

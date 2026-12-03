@@ -4055,3 +4055,201 @@ async fn graph_batch_writes_route_through_percent_encoded_ids() {
     assert_eq!(v["isRead"], true);
     assert_eq!(v["parentFolderId"], "mbx-shared-archive");
 }
+
+// ---------------------------------------------------------------- search
+
+fn search_router() -> axum::Router {
+    let fix = fixture::load(std::path::Path::new("fixtures/graph-search.toml")).unwrap();
+    graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)))
+}
+
+/// Percent-encode everything but RFC 3986 unreserved characters, the
+/// way bifrost encodes a query value.
+fn enc(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The ids a list request returns, in order. Panics on a non-200.
+async fn ids(path: &str, query: &str) -> Vec<String> {
+    let (status, v) = get_json_with(search_router(), &format!("{path}?{query}")).await;
+    assert_eq!(status, StatusCode::OK, "{query}: {v}");
+    v["value"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+async fn search(kql: &str) -> Vec<String> {
+    ids("/v1.0/me/messages", &format!("$search={}", enc(kql))).await
+}
+
+async fn filter(odata: &str) -> Vec<String> {
+    ids("/v1.0/me/messages", &format!("$filter={}", enc(odata))).await
+}
+
+#[tokio::test]
+async fn graph_search_quoted_values_match_whole_words_unquoted_match_prefixes() {
+    // "plan" is a word of m1's subject; m2's "Planet" only starts with it.
+    assert_eq!(search(r#""subject:"plan"""#).await, ["m1"]);
+    assert_eq!(search(r#""subject:plan""#).await, ["m1", "m2"]);
+    // Categories: "Red", "Dark Red", "Redo". The quoted form is the
+    // shape bifrost sends; NOT must keep exactly the complement.
+    assert_eq!(search(r#""category:"Red"""#).await, ["m1", "m2"]);
+    assert_eq!(search(r#""NOT (category:"Red")""#).await, ["m3"]);
+    assert_eq!(search(r#""category:red""#).await, ["m1", "m3", "m2"]);
+    // An attachment phrase stays inside one filename's words.
+    assert_eq!(search(r#""attachment:"report"""#).await, ["m1"]);
+    assert!(search(r#""attachment:"port"""#).await.is_empty());
+}
+
+#[tokio::test]
+async fn graph_search_recipient_properties_stay_distinct() {
+    // An address is matched by its words, so the local part alone hits.
+    assert_eq!(search(r#""to:"bob"""#).await, ["m1"]);
+    assert_eq!(search(r#""to:"bob@example.com"""#).await, ["m1"]);
+    assert_eq!(search(r#""cc:"bob@example.com"""#).await, ["m2"]);
+    assert_eq!(search(r#""bcc:"bob@example.com"""#).await, ["m3"]);
+    assert_eq!(
+        search(r#""recipients:"bob@example.com"""#).await,
+        ["m1", "m3", "m2"]
+    );
+    // bifrost's To leaf is `to OR cc`: the Bcc-only message is missed,
+    // faithfully, so a test can see the client's omission.
+    assert_eq!(
+        search(r#""(to:"bob@example.com" OR cc:"bob@example.com")""#).await,
+        ["m1", "m2"]
+    );
+    // Display names match too; a bare term searches from / subject / body.
+    assert_eq!(search(r#""from:"Alice Smith"""#).await, ["m1"]);
+    assert_eq!(search(r#""budget""#).await, ["m1", "m2"]);
+    assert_eq!(search(r#""lunch""#).await, ["m3"]);
+}
+
+#[tokio::test]
+async fn graph_search_orders_by_sent_time_and_bounds_by_utc_date() {
+    // Sent order is m1 (01-12), m3 (01-05), m2 (01-01): the reverse of
+    // the received order a $filter listing keeps.
+    assert_eq!(
+        search(r#""hasattachment:true OR hasattachment:false""#).await,
+        ["m1", "m3", "m2"]
+    );
+    assert_eq!(
+        filter("hasAttachments eq true or hasAttachments eq false").await,
+        ["m3", "m2", "m1"]
+    );
+    // KQL takes whole UTC dates against sent time; m1 was sent late on
+    // 01-12 (received 01-10), so `sent<2026-01-12` excludes it.
+    assert_eq!(
+        search(r#""(sent>=2026-01-05 AND sent<2026-01-12)""#).await,
+        ["m3"]
+    );
+    assert_eq!(search(r#""sent>=2026-01-12""#).await, ["m1"]);
+    // The raw provider leaf bifrost escapes before the outer quotes.
+    assert_eq!(
+        search(r#""(subject:\"plan\") AND hasattachment:true""#).await,
+        ["m1"]
+    );
+}
+
+#[tokio::test]
+async fn graph_filter_evaluates_bifrost_search_shapes() {
+    assert_eq!(filter("contains(subject,'PLAN')").await, ["m2", "m1"]);
+    assert_eq!(filter("categories/any(c:c eq 'Red')").await, ["m1"]);
+    assert_eq!(
+        filter("not (categories/any(c:c eq 'Red'))").await,
+        ["m3", "m2"]
+    );
+    assert_eq!(
+        filter("(sentDateTime ge 2026-01-05T00:00:00Z) and (sentDateTime lt 2026-01-12T00:00:00Z)")
+            .await,
+        ["m3"]
+    );
+    assert_eq!(filter("parentFolderId eq 'mbx-archive'").await, ["m3"]);
+    assert_eq!(filter("isRead eq true").await, ["m3"]);
+    assert_eq!(
+        filter("contains(body/content,'budget')").await,
+        ["m2", "m1"]
+    );
+    assert_eq!(filter("conversationId eq 'm2'").await, ["m2"]);
+    // The folder route filters what it serves, with the same evaluator.
+    assert_eq!(
+        ids(
+            "/v1.0/me/mailFolders/inbox/messages",
+            &format!("$search={}", enc(r#""subject:plan""#))
+        )
+        .await,
+        ["m1", "m2"]
+    );
+    assert_eq!(
+        ids(
+            "/v1.0/me/mailFolders/inbox/messages",
+            &format!("$filter={}", enc("parentFolderId eq 'mbx-inbox'"))
+        )
+        .await,
+        ["m2", "m1"]
+    );
+}
+
+#[tokio::test]
+async fn graph_list_refuses_what_it_does_not_model() {
+    // Each would otherwise have listed the whole mailbox.
+    for query in [
+        format!(
+            "$search={}&$filter={}",
+            enc("\"lunch\""),
+            enc("isRead eq true")
+        ),
+        format!(
+            "$search={}&$orderby={}",
+            enc("\"lunch\""),
+            enc("sentDateTime desc")
+        ),
+        format!("$orderby={}", enc("subject asc")),
+        format!(
+            "$filter={}",
+            enc("contains(from/emailAddress/address,'alice')")
+        ),
+        format!(
+            "$filter={}",
+            enc("singleValueExtendedProperties/any(ep:ep/id eq 'x' and ep/value eq 'y')")
+        ),
+        format!("$filter={}", enc("importance eq 'high'")),
+        format!("$search={}", enc("\"size>100\"")),
+        format!("$search={}", enc("\"(subject:plan\"")),
+    ] {
+        let (status, v) =
+            get_json_with(search_router(), &format!("/v1.0/me/messages?{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {v}");
+        assert_eq!(v["error"]["code"], "BadRequest");
+    }
+}
+
+#[tokio::test]
+async fn graph_search_stops_at_the_result_ceiling() {
+    let fix = fixture::load(std::path::Path::new("fixtures/jmap-bulk.lua")).unwrap();
+    let app = graph::router(graph::AppState::for_test(saehrimnir::shared::handle(fix)));
+    let uri = format!(
+        "/v1.0/me/messages?$search={}&$count=true&$top=10",
+        enc("\"hasattachment:false\"")
+    );
+    let (status, v) = get_json_with(app.clone(), &uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["@odata.count"], 1000);
+    // A $filter listing is not capped.
+    let uri = format!(
+        "/v1.0/me/messages?$filter={}&$count=true&$top=10",
+        enc("hasAttachments eq false")
+    );
+    let (_, v) = get_json_with(app, &uri).await;
+    assert!(v["@odata.count"].as_u64().unwrap() > 1000);
+}

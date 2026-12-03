@@ -1,13 +1,14 @@
 //! Microsoft Graph mock.
 //!
-//! axum router serving `/v1.0/me/...` over plain HTTP. Mail sync is
-//! the only resource implemented in v0; everything else falls through
-//! to a Graph-shaped 404.
-//!
-//! The module is laid out as a directory so calendar/contacts/drive/
-//! groups/EWS can drop in as sibling files when their surfaces are
-//! scouted - see the resource-category table in
-//! `reference/ratatoskr-graph-surface.md`.
+//! axum router serving `/v1.0/me/...` and `/v1.0/users/{id}/...` over
+//! plain HTTP: mail, calendar, contacts, categories, groups, profile
+//! and settings, one sibling file per resource family (see the
+//! resource-category table in `reference/ratatoskr-graph-surface.md`).
+//! A path no route models falls through to a Graph-shaped 404
+//! `ResourceNotImplemented`. That stays 404, not 501: it is what real
+//! Graph answers for an unknown resource, while an unmodelled METHOD
+//! on a modelled `$batch` message path answers 501 so an
+//! absence-tolerant consumer cannot mistake it for "already gone".
 
 pub mod calendar;
 pub mod contacts;
@@ -16,6 +17,7 @@ pub mod label_sync;
 pub mod mail;
 pub mod odata;
 pub mod profile;
+pub mod search;
 pub mod settings;
 
 use std::sync::Arc;

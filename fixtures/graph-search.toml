@@ -1,0 +1,73 @@
+# Graph message search: three messages whose words, categories,
+# recipients and attachment names are chosen so a substring matcher,
+# a prefix matcher and a whole-word phrase matcher each return a
+# different set, and whose sent order is the reverse of their received
+# order, so a `$search` (sent-time) and a `$filter` (received-time)
+# listing tell their orderings apart. Drives the search tests in
+# `tests/graph.rs`.
+name = "graph-search"
+
+[[account]]
+id = "account-1"
+name = "bob@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "mbx-inbox"
+name = "Inbox"
+role = "inbox"
+sort_order = 0
+
+[[mailbox]]
+id = "mbx-archive"
+name = "Archive"
+role = "archive"
+sort_order = 1
+
+# Phrase "plan" in the subject, category "Red", To bob, a report.pdf
+# attachment. Received first, sent last.
+[[email]]
+id = "m1"
+mailbox_ids = ["mbx-inbox"]
+keywords = ["Red"]
+from = { name = "Alice Smith", email = "alice@example.com" }
+to = ["bob@example.com"]
+subject = "Quarterly plan"
+received_at = "2026-01-10T10:00:00Z"
+sent_at = "2026-01-12T23:30:00Z"
+body_text = "Budget review attached."
+
+[[email.attachment]]
+blob_id = "blob-report"
+name = "report.pdf"
+content_type = "application/pdf"
+disposition = "attachment"
+data_path = "blobs/sample.txt"
+
+# "Planet" (a prefix of no phrase "plan"), category "Dark Red", bob
+# only on Cc.
+[[email]]
+id = "m2"
+mailbox_ids = ["mbx-inbox"]
+keywords = ["Dark Red"]
+from = "carol@example.com"
+to = ["dave@example.com"]
+cc = ["bob@example.com"]
+subject = "Planet news"
+received_at = "2026-01-11T10:00:00Z"
+sent_at = "2026-01-01T10:00:00Z"
+body_text = "Nothing about budgets."
+
+# Category "Redo" (word prefix of red, no whole word), bob only on Bcc,
+# filed in Archive.
+[[email]]
+id = "m3"
+mailbox_ids = ["mbx-archive"]
+keywords = ["Redo", "$seen"]
+from = "erin@example.com"
+to = ["frank@example.com"]
+bcc = ["bob@example.com"]
+subject = "Lunch"
+received_at = "2026-01-12T10:00:00Z"
+sent_at = "2026-01-05T10:00:00Z"
+body_text = "Pizza?"

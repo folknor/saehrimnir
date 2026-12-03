@@ -323,8 +323,42 @@ v0 serves:
   message collection (not folder-scoped). bifrost fetches a whole
   conversation here via `$filter=conversationId eq '<thread>'`
   (`pim.rs::message_values_for_thread`); v0 maps `conversationId` to
-  the email's `thread_id`. `$top`/`$skiptoken` paginate. Other
-  filters and `$search` fall through to the full account list (P2).
+  the email's `thread_id`. `$top`/`$skiptoken` paginate. bifrost's
+  message search (`pim/search.rs`) drives this route and the folder
+  list with EITHER `$filter` OR `$search`; see "Message search" below.
+- Message search (`src/graph/search.rs`), shared by `GET .../messages`
+  and `GET .../mailFolders/{id}/messages` on `/me` and `/users/{u}`.
+  Both languages evaluate against the row as that route projects it
+  (`parentFolderId` is the folder the row is served under; the
+  account-wide collection uses the first mailbox). `$filter` subset:
+  `and` / `or` / `not`, `contains()` on `subject` / `body/content`
+  (case-insensitive substring), `eq` on `conversationId` /
+  `parentFolderId` / `id` / `subject` / `from/emailAddress/address`,
+  `eq` / `ne` on `isRead` / `isDraft` / `hasAttachments`, comparisons on
+  `receivedDateTime` / `sentDateTime` (offsetless literal = UTC,
+  fraction kept), `categories/any(c:c eq '...')` (exact membership).
+  `$search` (KQL) subset: `AND` / `OR` / `NOT`, implicit AND, parens,
+  `from` / `to` / `cc` / `bcc` / `recipients` (address or display
+  name; `to` is To only), `subject`, `body`, `attachment` (per
+  filename), `category` (per category), `hasattachment`, and `sent` /
+  `received` against a UTC `YYYY-MM-DD`; a bare term searches from /
+  subject / body. Text follows Exchange AQS word semantics: a quoted
+  value is a whole-word phrase within one value (`category:"Red"`
+  matches `Dark Red`, not `Redo`), an unquoted one a word prefix
+  (`category:red` matches `Redo`). Graph's message-search docs do not
+  list `category`; the AQS rule is the modelled stand-in. `$search`
+  results sort by `sentDateTime` descending and stop at 1000 per
+  collection (Graph's ceiling, which bifrost reads as truncation); a
+  `$filter` list keeps `receivedDateTime` descending, uncapped.
+  Everything else is a 400 `BadRequest` naming the unmodelled piece,
+  never a silent full list: `$search` with `$filter` or `$orderby`
+  (Graph refuses both pairs), an `$orderby` other than
+  `receivedDateTime desc`, `contains()` on a sender or recipient (Graph
+  refuses it), any other property or lambda - including bifrost's
+  ambiguous-create draft recovery,
+  `singleValueExtendedProperties/any(ep:ep/id eq ... and ep/value eq ...)`,
+  because the structured draft create does not persist the marker it
+  would match.
 - `POST /v1.0/$batch` - `{ requests: [{id, method, url, body?}] }` ->
   `{ responses: [{id, status, headers, body}] }`. Holds one write
   guard for the batch and routes each sub-request through the shared
@@ -434,11 +468,11 @@ GET /v1.0/me/mailFolders/{folderId}/messages
     &$orderby=receivedDateTime desc
 ```
 
-The mock honours a `$filter` that is exactly `receivedDateTime ge
-<value>` (any other or compound filter is ignored). `<value>` is a
-strict RFC 3339 date-time; offsetless is UTC, the fraction is kept,
-and a malformed value is 400 `BadRequest` rather than a dropped
-filter.
+The `$filter` goes through the message-search evaluator (see "Message
+search" above), so it composes with any other modelled clause and an
+unmodelled one is a 400 rather than ignored. The date-time is strict
+RFC 3339; offsetless is UTC, the fraction is kept, and a malformed
+value is 400 `BadRequest` rather than a dropped filter.
 
 `MESSAGE_SELECT` fields (in `types.rs`):
 

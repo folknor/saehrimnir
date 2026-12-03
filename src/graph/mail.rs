@@ -27,7 +27,7 @@ use axum::body::Body as AxumBody;
 use axum::http::header;
 use axum::response::IntoResponse;
 
-use super::{AppState, error, odata, ok_json};
+use super::{AppState, error, odata, ok_json, search};
 use crate::fixture::{
     Address, Attachment, Body, Disposition, Email, Fixture, Mailbox, MemberPolicy, MutationDiff,
     Role,
@@ -742,22 +742,13 @@ async fn list_messages_impl(
     let host = host_or_default(&headers);
     let expand = Expand::parse(q.expand.as_deref());
 
+    let list = match search::ListQuery::parse(&q) {
+        Ok(l) => l,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "BadRequest", &e),
+    };
     let mut messages = sorted_messages_in(&fixture, account_id, &m.id);
-    if let Some(filter) = &q.filter
-        && let Some(after) = parse_received_ge_filter(filter)
-    {
-        let after = match after {
-            Ok(ts) => ts,
-            Err(e) => {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    "BadRequest",
-                    &format!("invalid receivedDateTime in $filter: {e}"),
-                );
-            }
-        };
-        messages.retain(|e| e.received_at >= after);
-    }
+    messages.retain(|e| list.matches(e, &m.id));
+    list.finish(&mut messages);
     let total = messages.len() as u64;
     let top = q.page_size(MESSAGES_DEFAULT_TOP, MESSAGES_MAX_TOP);
     let offset = match q.offset() {
@@ -797,10 +788,10 @@ async fn list_messages_impl(
 /// `GET /v1.0/me/messages` (account-wide, not folder-scoped). bifrost
 /// fetches a whole conversation here via `$filter=conversationId eq
 /// '<thread>'` (`pim.rs::message_values_for_thread`) and runs message
-/// search via `$search`. v0 honours the `conversationId` filter
-/// (mapped to the email's `thread_id`); other filters / `$search`
-/// fall through to the full account list. Paginates with `$top` /
-/// `$skiptoken` like the folder-scoped listing.
+/// search via `$filter` or `$search`, both evaluated by
+/// `super::search` (an unmodelled shape is a 400, never the full
+/// list). Paginates with `$top` / `$skiptoken` like the folder-scoped
+/// listing.
 async fn list_messages_collection_impl(
     state: AppState,
     account_id: &str,
@@ -816,17 +807,15 @@ async fn list_messages_collection_impl(
     let host = host_or_default(&headers);
     let expand = Expand::parse(q.expand.as_deref());
 
-    let mut messages: Vec<&Email> = fixture.emails_for(account_id).collect();
-    if let Some(filter) = &q.filter
-        && let Some(conv) = parse_conversation_id_filter(filter)
-    {
-        messages.retain(|e| e.thread_id == conv);
-    }
-    messages.sort_by(|a, b| {
-        b.received_at
-            .cmp(&a.received_at)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    let list = match search::ListQuery::parse(&q) {
+        Ok(l) => l,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "BadRequest", &e),
+    };
+    let mut messages: Vec<&Email> = fixture
+        .emails_for(account_id)
+        .filter(|e| list.matches(e, collection_parent(e)))
+        .collect();
+    list.finish(&mut messages);
 
     let total = messages.len() as u64;
     let top = q.page_size(MESSAGES_DEFAULT_TOP, MESSAGES_MAX_TOP);
@@ -844,10 +833,7 @@ async fn list_messages_collection_impl(
         .iter()
         .skip(offset as usize)
         .take(top as usize)
-        .map(|e| {
-            let parent = e.mailbox_ids.first().map(String::as_str).unwrap_or("");
-            message_value_for(&fixture, e, parent, expand)
-        })
+        .map(|e| message_value_for(&fixture, e, collection_parent(e), expand))
         .collect();
 
     let path = if me_path {
@@ -867,13 +853,10 @@ async fn list_messages_collection_impl(
     ))
 }
 
-/// Extract the thread id from a `conversationId eq '<id>'` `$filter`.
-/// Returns `None` for any other filter shape (the caller then lists
-/// the full account set).
-fn parse_conversation_id_filter(filter: &str) -> Option<String> {
-    let rest = filter.trim().strip_prefix("conversationId eq ")?.trim();
-    let inner = rest.strip_prefix('\'')?.strip_suffix('\'')?;
-    Some(inner.to_string())
+/// The `parentFolderId` the account-wide collection projects a message
+/// under (its first mailbox), so a `$filter` on it agrees with the row.
+fn collection_parent(e: &Email) -> &str {
+    e.mailbox_ids.first().map(String::as_str).unwrap_or("")
 }
 
 async fn delta_messages_impl(
@@ -2459,6 +2442,17 @@ fn send_core(fix: &mut Fixture, account_id: &str, message_id: &str) -> bool {
     true
 }
 
+/// The structured (JSON) draft create. It never joins a conversation:
+/// its `thread_id` is its own id and `in_reply_to` / `references` stay
+/// empty, unlike the raw-MIME create, which threads by its headers
+/// through `Fixture::reply_thread`. That is deliberate, not a gap here:
+/// the consumer's structured compose body carries no reply information
+/// at all (bifrost's Graph draft serializer drops the request's
+/// In-Reply-To and References), and real Graph sets them on a JSON
+/// draft only through the `createReply` / `replyAll` actions, which
+/// take the parent's Graph id. Inventing a reply-header field here
+/// would serve a shape no client sends. A consumer that needs a
+/// threaded Graph send uses the raw-MIME create.
 fn create_draft_core(fix: &mut Fixture, account_id: &str, folder_id: &str, body: &Value) -> Value {
     let subject = body
         .get("subject")
@@ -2603,11 +2597,12 @@ fn message_extended_properties_value(
 /// hydrates message metadata by batching per-id `GET /me/messages/{id}`
 /// sub-requests through here (`client.rs::post_batch`,
 /// `account/get.rs`); without it the hydration pass 404'd at the
-/// catchall. The whole batch is read-only in v0: GET message
-/// sub-requests are serviced; any other sub-request gets a per-item
-/// error (bifrost surfaces that as one failed sub-request, not a
-/// batch-level failure), so write batches (`pim.rs`) degrade
-/// gracefully rather than corrupting state.
+/// catchall. Every sub-request runs under one write guard through the
+/// same message cores the direct routes use: GET hydration, PATCH,
+/// DELETE, POST `.../move` and the extended-property GET / DELETE. A
+/// sub-request it does not model gets a per-item error (404 for an
+/// unknown path, 501 for an unmodelled method on a modelled message
+/// path), so a batch degrades per item, never batch-wide.
 async fn batch(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     let requests = body
         .get("requests")
@@ -3315,30 +3310,4 @@ fn base64_standard(input: &[u8]) -> String {
         _ => {}
     }
     out
-}
-
-/// Parse the only `$filter` shape ratatoskr emits during initial mail
-/// sync: `receivedDateTime ge <iso8601>`. The value is a strict
-/// RFC 3339 date-time; an offsetless one is UTC (OData
-/// `DateTimeOffset` literals default there), and the fraction is kept
-/// so the bound compares at the precision sent.
-///
-/// `None` when the filter is not this shape (the caller ignores
-/// unmodelled filters); `Some(Err)` when it is, but the value is not a
-/// strict date-time - a 400 at the caller, since dropping the filter
-/// would widen the result and hide the client's bad timestamp.
-fn parse_received_ge_filter(filter: &str) -> Option<Result<jiff::Timestamp, String>> {
-    let s = filter.trim();
-    let rest = s.strip_prefix("receivedDateTime")?.trim_start();
-    let rest = rest.strip_prefix("ge")?.trim();
-    // Only the bare single clause is this shape; a compound filter
-    // (`... and subject eq 'x'`) is unmodelled and ignored as before.
-    if rest.contains(char::is_whitespace) {
-        return None;
-    }
-    Some(crate::timeutil::parse_wire_parts(rest).and_then(|p| {
-        p.instant()
-            .or_else(|| crate::timeutil::utc(p.civil))
-            .ok_or_else(|| "out of range".to_string())
-    }))
 }
