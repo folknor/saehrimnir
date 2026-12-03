@@ -56,7 +56,14 @@ fn element_spans<'a>(xml: &'a str, name: &'a str) -> impl Iterator<Item = usize>
                 while open > 0 && bytes[open - 1] != b'<' {
                     open -= 1;
                 }
-                if open > 0 { Some(open - 1) } else { None }
+                // A close tag (`</t:name>`) is not an element open: the
+                // `:` before the name would otherwise admit it, and a
+                // multi-valued reader would count every element twice.
+                if open > 0 && bytes[open] != b'/' {
+                    Some(open - 1)
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -157,6 +164,99 @@ pub fn all_element_text(xml: &str, tag: &str) -> Vec<String> {
     out
 }
 
+/// Decode the five named XML entities and numeric character references,
+/// the inverse of [`escape`]. Request-side ids, ChangeKeys and category
+/// strings go through here: bifrost escapes `&` in an authored id
+/// (`a&b` arrives as `a&amp;b`), and the lookup must see the id the
+/// fixture declared. An unrecognised or malformed reference is kept
+/// verbatim.
+pub fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp..];
+        let decoded = tail.find(';').and_then(|semi| {
+            let name = &tail[1..semi];
+            let c = match name {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => name
+                    .strip_prefix("#x")
+                    .or_else(|| name.strip_prefix("#X"))
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .or_else(|| name.strip_prefix('#').and_then(|d| d.parse().ok()))
+                    .and_then(char::from_u32),
+            }?;
+            Some((c, semi + 1))
+        });
+        match decoded {
+            Some((c, len)) => {
+                out.push(c);
+                rest = &tail[len..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The raw inner content of every non-self-closing element whose local
+/// name is `tag`, in document order. Not nesting-aware (it ends at the
+/// first matching close tag), which is enough for the EWS request blocks
+/// it slices (`ItemChange`, `SetItemField`, `DeleteItemField`), none of
+/// which nest in themselves.
+pub fn blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for open in element_spans(xml, tag).collect::<Vec<_>>() {
+        let Some(gt) = xml[open..].find('>').map(|g| g + open) else {
+            continue;
+        };
+        if xml.as_bytes().get(gt - 1) == Some(&b'/') {
+            continue;
+        }
+        let body = &xml[gt + 1..];
+        // The close tag carries the same prefix as the open one.
+        let qname_end = xml[open + 1..gt]
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .map_or(gt, |e| e + open + 1);
+        let close = format!("</{}>", &xml[open + 1..qname_end]);
+        if let Some(end) = body.find(&close) {
+            out.push(&body[..end]);
+        }
+    }
+    out
+}
+
+/// The untrimmed, entity-decoded text of every element whose local name
+/// is `tag`. A self-closing element yields the empty string. Category
+/// strings go through here: unlike [`element_text`] it keeps leading and
+/// trailing whitespace, which is part of the value.
+pub fn all_text_exact(xml: &str, tag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for open in element_spans(xml, tag).collect::<Vec<_>>() {
+        let Some(gt) = xml[open..].find('>').map(|g| g + open) else {
+            continue;
+        };
+        if xml.as_bytes().get(gt - 1) == Some(&b'/') {
+            out.push(String::new());
+            continue;
+        }
+        let rest = &xml[gt + 1..];
+        if let Some(close) = rest.find("</") {
+            out.push(unescape(&rest[..close]));
+        }
+    }
+    out
+}
+
 /// FNV-1a 64-bit over `bytes`. Used for deterministic opaque tokens
 /// (`ChangeKey`, replica GUIDs): stable across runs, processes and
 /// toolchains, unlike `std`'s `DefaultHasher`, whose algorithm is not
@@ -183,5 +283,27 @@ mod tests {
         assert_eq!(base64_standard(b"foobar"), "Zm9vYmFy");
         // Bytes outside ASCII exercise the `+` / `/` alphabet tail.
         assert_eq!(base64_standard(&[0xff, 0xef, 0xfe]), "/+/+");
+    }
+
+    #[test]
+    fn unescape_inverts_escape_and_keeps_bad_references() {
+        let raw = "a&b <c> \"d\" 'e'";
+        assert_eq!(unescape(&escape(raw)), raw);
+        assert_eq!(unescape("x&#65;&#x42;y"), "xABy");
+        assert_eq!(unescape("R&D &bogus; &"), "R&D &bogus; &");
+    }
+
+    #[test]
+    fn blocks_slices_each_prefixed_element() {
+        let xml = "<t:A x=\"1\"><t:B/>one</t:A><t:A>two</t:A><t:A/>";
+        assert_eq!(blocks(xml, "A"), vec!["<t:B/>one", "two"]);
+        assert_eq!(
+            all_element_text("<t:S>a</t:S><t:S>b</t:S>", "S"),
+            ["a", "b"]
+        );
+        assert_eq!(
+            all_text_exact("<t:S> a </t:S><t:S/>", "S"),
+            vec![" a ".to_string(), String::new()]
+        );
     }
 }

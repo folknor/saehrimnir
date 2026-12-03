@@ -4,12 +4,13 @@ What ratatoskr's Exchange Web Services (EWS) client and the SOAP
 Autodiscover flow expect on the wire, and what the mock serves. Drives
 A5b (public folders + EWS-streaming push).
 
-Unlike the other protocol surface docs, this one is authored from the
-published EWS / Autodiscover SOAP schemas plus the ratatoskr gap report
-(GetUserSettings, FindFolder / FindItem, GetStreamingEvents) rather
-than from a citation-backed read of the client - there was no prior
-notes doc. Tighten it against `<ratatoskr>` when the real EWS client
-integration lands.
+The consumer is bifrost's Graph account crate (`crates/graph/src/ews/`
+for the SOAP client, `crates/graph/src/account/public_*.rs` and
+`ews_stream.rs` for what drives it, `crates/graph/src/autodiscover.rs`
+for discovery). The doc began from the published EWS / Autodiscover
+schemas; the sections below that name a bifrost behavior were checked
+against that source, and the bifrost citations are the authority where
+the two differ.
 
 ## Listener
 
@@ -129,11 +130,14 @@ A body that is not an Autodiscover request gets the POX in-band error
 document (HTTP 400, `<ErrorCode>600</ErrorCode>`), not a SOAP fault -
 POX is not SOAP and is not envelope-wrapped.
 
-## Public folders (read-only)
+## Public folders
 
 Backed by the fixture `[[public_folder]]` / `[[public_item]]` tables
 (org-wide, no account scope). Dispatch on `/EWS/Exchange.asmx` is by
-the local name of the first element inside `soap:Body`.
+operation local name anywhere in the body, checked in a fixed priority
+order (`ews_endpoint`), not by parsing the first `soap:Body` child.
+Request-side ids, ChangeKeys and category strings are entity-decoded,
+so an authored id holding `&` resolves when a client escapes it.
 
 - `FindFolder` - `Traversal="Deep"` returns the whole tree;
   `Shallow` (default) returns the children of the named parent
@@ -155,7 +159,9 @@ the local name of the first element inside `soap:Body`.
   degrades that one message to `ErrorFolderNotFound`.
 - `FindItem` - items in the `ParentFolderIds/FolderId`. `BaseShape`
   `IdOnly` emits just the `ItemId`; anything else emits ItemClass,
-  Subject, DateTimeReceived, From. Unknown folder -> `ErrorFolderNotFound`.
+  Subject, DateTimeReceived, Categories (omitted when empty), Flag,
+  From, and IsRead (message elements only). Unknown folder ->
+  `ErrorFolderNotFound`.
 - Item class: a `[[public_item]]` has no class of its own and inherits
   its folder's - `IPF.<X>` becomes `IPM.<X>`, anything else `IPM.Note`.
   The wire element follows it: `t:CalendarItem` for `IPM.Appointment*`,
@@ -167,9 +173,14 @@ the local name of the first element inside `soap:Body`.
 - `GetItem` - hydrate item bodies by `ItemIds/ItemId`. Each requested
   id gets its own `GetItemResponseMessage`; an unknown id degrades that
   one message to `ErrorItemNotFound` (per-item, not batch-wide). The
-  item element carries ItemId, ParentFolderId, ItemClass, Subject,
-  DateTimeReceived, `Body`, `Attachments` (metadata only, omitted when
-  there are none), `HasAttachments`, From, and ToRecipients. The body
+  item element carries, in the `ItemType` / `MessageType` schema order,
+  ItemId, ParentFolderId, ItemClass, Subject, `Body`, `Attachments`
+  (metadata only, omitted when there are none), DateTimeReceived,
+  Categories (omitted when empty), `HasAttachments`, Flag
+  (`FlagStatus` `Flagged` / `NotFlagged`), ToRecipients, From, and
+  IsRead (message elements only). The shape ignores `BaseShape`: an
+  `IdOnly` plus `item:Categories` observation (bifrost's category
+  read-before-write) gets the full item, which bifrost tolerates. The body
   is `BodyType="HTML"` when the fixture item stages `body_html`, else
   `BodyType="Text"` from `body_text`.
 - `GetAttachment` - attachment bytes by `AttachmentIds/AttachmentId`,
@@ -196,18 +207,85 @@ folder is read-only (`Read` alone) - what an org-wide public folder
 grants an ordinary user. `fixtures/shared-rights.toml` stages a
 read-only and a writable public folder in the same fixture.
 
-Note the rights are *reported*, not enforced: there is still no EWS
-write surface, so nothing can test-drive the enforcement side. A
-consumer asserts on what it reads.
+The rights are enforced by the write surface below: `Modify` for
+`UpdateItem`, `Delete` for `DeleteItem`, `Delete` on the source plus
+`CreateContents` on the destination for `MoveItem`.
+`fixtures/ews-public-writes.toml` stages one folder per rights shape.
 
-`ChangeKey` is per resource: an FNV-1a hash of that item's (or
-folder's) own fixture properties, so it changes only when that item
-does. bifrost carries it as the item's server version, so a store-wide
-key (as this once was, from the primary account's mail state)
-re-fingerprinted every public item on any unrelated primary mutation.
-Public items are static in v0, so their keys are stable for the
-process lifetime. The synthetic `publicfoldersroot` reports
-`ChangeKey="CK-root"`. There is no EWS write surface in v0.
+`ChangeKey` is per resource. An item's is `CK-<FNV-1a of its id>-<its
+write revision>`: the id part keeps keys distinct across items, the
+revision advances on every effective write and never goes back, so an
+A to B to A edit still yields a new key (a content hash would revive
+the old one and let a stale `NeverOverwrite` through). A folder's is an
+FNV-1a hash of its own fixture properties (folders are not writable).
+Either way a key changes only when its own resource does: bifrost
+carries it as the item's server version, so a store-wide key (as this
+once was, from the primary account's mail state) re-fingerprinted every
+public item on any unrelated primary mutation. The synthetic
+`publicfoldersroot` reports `ChangeKey="CK-root"`.
+
+### Writes (UpdateItem / DeleteItem / MoveItem)
+
+The write set bifrost's public-folder mutation path issues
+(`crates/graph/src/account/public_write.rs`). Each requested item gets
+its own response message in request order; one refused item never
+fails its siblings. Error messages carry `MessageText` before
+`ResponseCode` (schema order) and no item identity.
+
+- Scope is public MAIL: an item whose folder projects to anything but
+  an `IPM.Note` class gets `ErrorInvalidOperation`. bifrost admits only
+  mail items to these writes and its reply parser rejects a calendar or
+  contact element inside `Items`.
+- `UpdateItem` accepts exactly the forms bifrost sends: `SetItemField`
+  on `message:IsRead` (a `t:Message` carrying `IsRead`), `item:Flag` (a
+  `t:Item` carrying one `Flag/FlagStatus` of `Flagged` /
+  `NotFlagged`), `item:Categories` (a `t:Item` carrying
+  `Categories/String`s, text kept untrimmed), and `DeleteItemField` on
+  `item:Categories`. Any other field or action, or a malformed value,
+  refuses that whole `ItemChange` with `ErrorInvalidPropertySet` before
+  any field applies. `ConflictResolution="NeverOverwrite"` (bifrost's
+  category path) is guarded: no or blank `ChangeKey` ->
+  `ErrorChangeKeyRequiredForWriteOperations`, a key that is not the
+  current one -> `ErrorIrresolvableConflict` (bifrost reads it as a
+  concurrency conflict); the check and the apply share one write
+  guard. `AlwaysOverwrite` (bifrost's flag path) applies keyless.
+  Success echoes `Items` with the item element and the same id plus
+  its current key; a write that changes nothing keeps the key.
+- `DeleteItem` retires the item (every `DeleteType` alike; there is no
+  recoverable-items store). Success and error alike carry no `Items`:
+  bifrost rejects any item inside a delete reply. Deleting an absent
+  id is `ErrorItemNotFound`, a chosen mock behavior (Exchange can
+  report success for an already-absent id).
+- `MoveItem` mints the moved item a new id, as Exchange does: a
+  `pubitem-N` no item has held this run (authored ids included), with
+  the source entry retired. With `ReturnNewItemIds` true the new id
+  comes back in `Items` (bifrost records it as the replacement);
+  without it `Items` is empty. A move into the item's own folder is a
+  no-op success that keeps the id. The destination must be a public
+  folder (`ErrorFolderNotFound` otherwise) whose projected item class
+  equals the source's (`ErrorMoveCopyFailed` otherwise - the mock
+  derives class from the folder, so anything else would re-class the
+  item). Every check finishes before anything changes.
+- Rights denials are `ErrorAccessDenied`, deliberately distinct from
+  `ErrorItemNotFound`: bifrost reads the latter on a write as "missing
+  OR denied", which would hide a rights test behind an ambiguous code.
+
+A retired item (deleted, or a move's source) stays in
+`Fixture::public_items` with its payload dropped, so its id stays
+reserved: within a run an id a client still holds never comes to name a
+different item. Every read path skips it, and an attachment id whose
+last live owner is retired answers `ErrorInvalidAttachmentId`.
+`IsRead` is one bit shared by every caller; real Exchange can keep
+per-user read state on a public folder, which the mock does not model.
+
+Writes land under the fixture write guard with no change-log
+transition: public items belong to no account, so no account state
+token, delta walk or push channel covers them. bifrost does not need
+one: it treats a public folder as a poll candidate, never a push
+collection (`crates/graph/src/account/scope.rs`,
+`public_folder_is_a_poll_candidate_not_a_rest_or_push_collection`), and
+re-reads it with `FindItem` / `GetItem`. `POST /test/fixture/reset`
+rewinds writes, retirements and minted ids with the rest of the image.
 
 ## Streaming notifications (wired to PushHub)
 
@@ -238,21 +316,34 @@ be denied every non-primary subscription.
 
 This is a poll-drain model, not a true held-open long-poll: it keeps
 the surface deterministic (step, then poll) and testable via
-`oneshot`. NewMail events omit a fabricated `ItemId` - the Watermark +
-TimeStamp are enough to prove the push fired; add a real item id if a
-client reacts to the event by `GetItem`-ing it.
+`oneshot`. bifrost does not need the connection held: its stream loop
+(`crates/graph/src/account/ews_stream.rs`) reads a body that ends
+cleanly with no partial frame as a finished poll and polls again, and
+reports a loss only for a body cut mid-frame. NewMail events omit a
+fabricated `ItemId` - the Watermark + TimeStamp are enough to prove the
+push fired; add a real item id if a client reacts to the event by
+`GetItem`-ing it.
 
-## Out of scope for v0
+## Out of scope
 
-- EWS write operations (CreateItem / UpdateItem / DeleteItem /
-  CreateFolder / ...).
-- Pull / push subscriptions (only streaming is modelled).
-- SyncFolderHierarchy / SyncFolderItems delta.
-- Held-open long-poll `GetStreamingEvents` (poll-drain instead).
-- POX Autodiscover redirect flows (`RedirectAddr` / `RedirectUrl`),
-  the `AcceptableResponseSchema` negotiation, and the SRV / CNAME
-  discovery cascade that precedes the POX POST. The POX endpoint
-  answers the direct POST only.
-- Enforcement of `EffectiveRights` (they are reported, not enforced -
-  there is no write surface to enforce them against).
+Each of these was checked against bifrost and is either not driven or
+not reachable over this mock's wire:
+
+- `CreateItem`, `CreateFolder` and the other folder writes, and
+  `SyncFolderHierarchy` / `SyncFolderItems`: bifrost issues none of
+  them (public folders are walked with FindFolder / FindItem).
+- Pull / push subscriptions (only streaming is modelled; bifrost
+  subscribes with `StreamingSubscriptionRequest`).
+- A held-open long-poll `GetStreamingEvents` (see above).
+- The SRV / CNAME stages of Autodiscover: DNS, not HTTP, so there is
+  nothing for an HTTP listener to answer.
+- Autodiscover redirect answers (SOAP `RedirectAddress` /
+  `RedirectUrl`, POX `redirectAddr` / `redirectUrl`): bifrost FOLLOWS
+  them, with loop detection and a hop cap, but the mock only ever
+  answers with settings, so staging a redirect chain would need a
+  fixture switch that does not exist. Not built.
+- The public-to-mailbox and mailbox-to-public legs of `MoveItem`: they
+  need Graph `translateExchangeIds` and a hand-off between the public
+  and mailbox stores. A destination that is not a public folder is
+  `ErrorFolderNotFound`.
 - NTLM / Basic auth (only bearer enforcement, opt-in, is modelled).

@@ -13,13 +13,14 @@
 //!   declared account other than the requesting one, which is how a
 //!   client learns about the shared mailboxes it should also open.
 //! - `POST /EWS/Exchange.asmx` - the EWS operation endpoint. Dispatch
-//!   is by the local name of the first element inside `soap:Body`:
-//!   `FindFolder` / `GetFolder` / `FindItem` / `GetItem` /
-//!   `GetAttachment` over the
-//!   org-wide public-folder tree (`[[public_folder]]` /
-//!   `[[public_item]]`), plus the streaming-notification lifecycle
-//!   `Subscribe` (StreamingSubscription) / `GetStreamingEvents` /
-//!   `Unsubscribe`.
+//!   is by operation local name anywhere in the body, checked in a fixed
+//!   priority order (`ews_endpoint`), not by parsing the first
+//!   `soap:Body` child: `UpdateItem` / `DeleteItem` / `MoveItem` (the
+//!   public-mail write set), `FindFolder` / `GetFolder` / `FindItem` /
+//!   `GetItem` / `GetAttachment` over the org-wide public-folder tree
+//!   (`[[public_folder]]` / `[[public_item]]`), plus the
+//!   streaming-notification lifecycle `Subscribe`
+//!   (StreamingSubscription) / `GetStreamingEvents` / `Unsubscribe`.
 //!
 //! The same router is mounted twice by `main.rs`: on the dedicated
 //! `--ews-port` listener, and (merged) on the Graph listener. The
@@ -40,8 +41,10 @@
 //! Wire shapes follow the published EWS schemas
 //! (`.../exchange/services/2006/{messages,types}`) and the
 //! Autodiscover SOAP schema. XML is hand-rolled (`ews/xml.rs`) in the
-//! CalDAV module's small-well-known-bodies style. v0 is read-only over
-//! public folders; there is no EWS write surface. NewMail streaming
+//! CalDAV module's small-well-known-bodies style. Public mail items are
+//! writable (read state, flag, categories, delete, move) with the
+//! folder's `EffectiveRights` enforced; see the public-item writes
+//! section. NewMail streaming
 //! events carry Watermark + TimeStamp + ParentFolderId (no fabricated
 //! ItemId) - enough to prove the push fired.
 
@@ -245,12 +248,52 @@ fn log(state: &AppState, detail: &str) {
 /// it as the item's server version (its fingerprint), so a key derived
 /// from a store-wide counter - as this once was, from the primary
 /// account's mail state - re-fingerprinted every public item on any
-/// unrelated primary-account mutation. Hashing the item's own content
-/// gives exactly the per-item semantics: public items are static in
-/// v0, so the key is stable, and should a later surface mutate one,
-/// its key moves with it alone.
+/// unrelated primary-account mutation.
+///
+/// The key is the item's id hash plus its literal write `revision`.
+/// The id part keeps keys distinct across items; the revision part is
+/// what a `NeverOverwrite` guard compares, and since it only ever grows
+/// an A to B to A edit still yields a new key, which a content hash
+/// would not. Ids are never reissued within a run
+/// (`Fixture::mint_public_item_id`), so no two incarnations share a key.
 fn item_change_key(item: &crate::fixture::PublicItem) -> String {
-    format!("CK-{:016x}", xml::fnv1a64(format!("{item:?}").as_bytes()))
+    format!(
+        "CK-{:016x}-{}",
+        xml::fnv1a64(item.id.as_bytes()),
+        item.revision
+    )
+}
+
+/// The `Categories`, `Flag` and (for a message) `IsRead` children the
+/// read projections carry, so a write is visible on the next read.
+/// Returned as (categories, flag, is_read) because the three sit at
+/// different points of the EWS `ItemType` / `MessageType` sequence:
+/// Categories after DateTimeReceived, Flag after HasAttachments, IsRead
+/// last. An empty category list omits the element, the shape a
+/// `DeleteItemField` leaves.
+fn item_state_xml(item: &crate::fixture::PublicItem, element: &str) -> (String, String, String) {
+    let categories = if item.categories.is_empty() {
+        String::new()
+    } else {
+        let strings: String = item
+            .categories
+            .iter()
+            .map(|c| format!("<t:String>{}</t:String>", xml::escape(c)))
+            .collect();
+        format!("<t:Categories>{strings}</t:Categories>")
+    };
+    let status = if item.flagged {
+        "Flagged"
+    } else {
+        "NotFlagged"
+    };
+    let flag = format!("<t:Flag><t:FlagStatus>{status}</t:FlagStatus></t:Flag>");
+    let is_read = if element == "Message" {
+        format!("<t:IsRead>{}</t:IsRead>", item.is_read)
+    } else {
+        String::new()
+    };
+    (categories, flag, is_read)
 }
 
 /// Per-folder `ChangeKey`, same rationale as [`item_change_key`]: a
@@ -483,7 +526,22 @@ async fn ews_endpoint(State(state): State<AppState>, headers: HeaderMap, body: S
     // `GetStreamingEvents` before `Subscribe` so the substring
     // `Subscribe` inside `Unsubscribe` doesn't misroute (the xml helper
     // already anchors on `<`/`:`, but ordering keeps intent explicit).
-    if xml::has_element(&body, "FindFolder") {
+    // The write operations go first: their bodies carry `ItemId` /
+    // `FolderId` children whose names the read checks below would not
+    // confuse, but `UpdateItem` must precede `DeleteItem` because an
+    // UpdateItem body carries `DeleteItemField` blocks (the anchored
+    // match already rejects `DeleteItemField` for `DeleteItem`; the order
+    // keeps that intent explicit).
+    if xml::has_element(&body, "UpdateItem") {
+        log(&state, "POST /EWS UpdateItem");
+        update_item(&state, &body)
+    } else if xml::has_element(&body, "DeleteItem") {
+        log(&state, "POST /EWS DeleteItem");
+        delete_item(&state, &body)
+    } else if xml::has_element(&body, "MoveItem") {
+        log(&state, "POST /EWS MoveItem");
+        move_item(&state, &body)
+    } else if xml::has_element(&body, "FindFolder") {
         log(&state, "POST /EWS FindFolder");
         find_folder(&state, &body)
     } else if xml::has_element(&body, "GetFolder") {
@@ -528,7 +586,7 @@ fn find_folder(state: &AppState, body: &str) -> Response {
     let parent_fid = if deep {
         None
     } else {
-        xml::element_attr(body, "FolderId", "Id")
+        xml::element_attr(body, "FolderId", "Id").map(|id| xml::unescape(&id))
     };
     let folders: Vec<&crate::fixture::PublicFolder> = if deep {
         fixture.public_folders.iter().collect()
@@ -598,7 +656,10 @@ fn folder_xml(
 /// distinguished `publicfoldersroot` is not a fixture folder and so
 /// reports not-found here (bifrost never asks for it).
 fn get_folder(state: &AppState, body: &str) -> Response {
-    let ids = xml::all_element_attr(body, "FolderId", "Id");
+    let ids: Vec<String> = xml::all_element_attr(body, "FolderId", "Id")
+        .iter()
+        .map(|id| xml::unescape(id))
+        .collect();
     let wants_replica = xml::all_element_attr(body, "ExtendedFieldURI", "PropertyTag")
         .iter()
         .any(|t| t.eq_ignore_ascii_case("0x6698"));
@@ -673,7 +734,8 @@ fn find_item(state: &AppState, body: &str) -> Response {
     let id_only = xml::element_text(body, "BaseShape").as_deref() == Some("IdOnly");
     let fixture = state.fixture();
 
-    let Some(folder_id) = xml::element_attr(body, "FolderId", "Id") else {
+    let Some(folder_id) = xml::element_attr(body, "FolderId", "Id").map(|id| xml::unescape(&id))
+    else {
         return response_message_error(
             "FindItem",
             "ErrorInvalidRequest",
@@ -699,13 +761,14 @@ fn find_item(state: &AppState, body: &str) -> Response {
                 xml::escape(&it.id)
             ));
         } else {
+            let (categories, flag, is_read) = item_state_xml(it, element);
             rows.push_str(&format!(
                 "<t:{element}><t:ItemId Id=\"{}\" ChangeKey=\"{ck}\"/>\
 <t:ItemClass>{}</t:ItemClass>\
 <t:Subject>{}</t:Subject>\
-<t:DateTimeReceived>{}</t:DateTimeReceived>\
+<t:DateTimeReceived>{}</t:DateTimeReceived>{categories}{flag}\
 <t:From><t:Mailbox><t:EmailAddress>{}</t:EmailAddress></t:Mailbox></t:From>\
-</t:{element}>",
+{is_read}</t:{element}>",
                 xml::escape(&it.id),
                 xml::escape(&class),
                 xml::escape(&it.subject),
@@ -804,7 +867,10 @@ fn attachments_xml(item: &crate::fixture::PublicItem) -> String {
 /// body (HTML when the fixture declares one, else text) plus the
 /// attachment metadata. Attachment *bytes* come from `GetAttachment`.
 fn get_item(state: &AppState, body: &str) -> Response {
-    let ids = xml::all_element_attr(body, "ItemId", "Id");
+    let ids: Vec<String> = xml::all_element_attr(body, "ItemId", "Id")
+        .iter()
+        .map(|id| xml::unescape(id))
+        .collect();
     let fixture = state.fixture();
 
     let mut messages = String::new();
@@ -825,6 +891,11 @@ fn get_item(state: &AppState, body: &str) -> Response {
                     .public_folder(&it.folder_id)
                     .map(|f| item_class_for(&f.folder_class))
                     .unwrap_or(("IPM.Note".to_string(), "Message"));
+                let (categories, flag, is_read) = item_state_xml(it, element);
+                // Child order follows the EWS ItemType then MessageType
+                // sequence: ... Subject, Body, Attachments,
+                // DateTimeReceived, Categories, HasAttachments, Flag,
+                // then ToRecipients, From, IsRead.
                 messages.push_str(&format!(
                     "<m:GetItemResponseMessage ResponseClass=\"Success\">\
 <m:ResponseCode>NoError</m:ResponseCode><m:Items><t:{element}>\
@@ -832,12 +903,12 @@ fn get_item(state: &AppState, body: &str) -> Response {
 <t:ParentFolderId Id=\"{}\" ChangeKey=\"{pck}\"/>\
 <t:ItemClass>{}</t:ItemClass>\
 <t:Subject>{}</t:Subject>\
-<t:DateTimeReceived>{}</t:DateTimeReceived>\
 {body}{attachments}\
-<t:HasAttachments>{has_attachments}</t:HasAttachments>\
-<t:From><t:Mailbox><t:EmailAddress>{}</t:EmailAddress></t:Mailbox></t:From>\
+<t:DateTimeReceived>{}</t:DateTimeReceived>{categories}\
+<t:HasAttachments>{has_attachments}</t:HasAttachments>{flag}\
 <t:ToRecipients>{recipients}</t:ToRecipients>\
-</t:{element}></m:Items></m:GetItemResponseMessage>",
+<t:From><t:Mailbox><t:EmailAddress>{}</t:EmailAddress></t:Mailbox></t:From>\
+{is_read}</t:{element}></m:Items></m:GetItemResponseMessage>",
                     xml::escape(&it.id),
                     xml::escape(&it.folder_id),
                     xml::escape(&class),
@@ -879,7 +950,10 @@ fn get_item(state: &AppState, body: &str) -> Response {
 /// `ErrorInvalidAttachmentId` rather than failing the batch, matching
 /// `GetItem`'s per-item error behaviour.
 fn get_attachment(state: &AppState, body: &str) -> Response {
-    let ids = xml::all_element_attr(body, "AttachmentId", "Id");
+    let ids: Vec<String> = xml::all_element_attr(body, "AttachmentId", "Id")
+        .iter()
+        .map(|id| xml::unescape(id))
+        .collect();
     let fixture = state.fixture();
 
     let mut messages = String::new();
@@ -923,6 +997,437 @@ fn get_attachment(state: &AppState, body: &str) -> Response {
 </m:GetAttachmentResponse>",
     );
     soap(&inner)
+}
+
+// ── Public-item writes ──────────────────────────────────────────────
+//
+// `UpdateItem` / `DeleteItem` / `MoveItem` over public items: the write
+// set bifrost's public-folder mutation path issues (read state, flag and
+// categories; hard delete; move with `ReturnNewItemIds`). Each requested
+// item gets its own response message, in request order, so one refused
+// item never fails its siblings.
+//
+// Scope is public MAIL: an item whose folder projects to anything but
+// an `IPM.Note` class is refused `ErrorInvalidOperation`, because bifrost
+// admits only mail items to these writes and its reply parser rejects a
+// calendar or contact element inside `Items`. A move must keep the
+// item's projected class (the mock derives class from the folder, so a
+// move between folders of different classes would silently re-class
+// it); one that would not is `ErrorMoveCopyFailed`.
+//
+// The folder's `EffectiveRights` are enforced, not just reported:
+// `Modify` for an update, `Delete` for a delete, `Delete` on the source
+// plus `CreateContents` on the destination for a move. A denial is
+// `ErrorAccessDenied`, kept distinct from `ErrorItemNotFound` (bifrost
+// reads the latter as "missing OR denied", so conflating them would hide
+// a rights test behind an ambiguous code). Deleting an absent id is
+// `ErrorItemNotFound`, a chosen mock behavior.
+//
+// Writes land on the fixture under the write guard with no change-log
+// transition: public items belong to no account, so no account state
+// token, delta walk or push channel covers them (bifrost does not
+// subscribe public folders to streaming). `POST /test/fixture/reset`
+// rewinds them with the rest of the image.
+
+/// An EWS write's per-item error response message. `items` adds the
+/// empty `m:Items` UpdateItem / MoveItem carry on error; DeleteItem has
+/// none. `MessageText` precedes `ResponseCode`, the schema order.
+fn write_error(op: &str, code: &str, text: &str, items: bool) -> String {
+    format!(
+        "<m:{op}ResponseMessage ResponseClass=\"Error\">\
+<m:MessageText>{}</m:MessageText><m:ResponseCode>{code}</m:ResponseCode>\
+<m:DescriptiveLinkKey>0</m:DescriptiveLinkKey>{}</m:{op}ResponseMessage>",
+        xml::escape(text),
+        if items { "<m:Items/>" } else { "" }
+    )
+}
+
+fn write_response(op: &str, messages: &str) -> Response {
+    soap(&format!(
+        "<m:{op}Response><m:ResponseMessages>{messages}</m:ResponseMessages></m:{op}Response>"
+    ))
+}
+
+/// Whether `item` is inside the public-mail write scope (see the section
+/// comment). Returns its projected `(class, element)` when it is.
+fn writable_mail(
+    fixture: &crate::fixture::Fixture,
+    item: &crate::fixture::PublicItem,
+) -> Option<(String, &'static str)> {
+    let folder = fixture.public_folder(&item.folder_id)?;
+    let (class, element) = item_class_for(&folder.folder_class);
+    (element == "Message" && (class == "IPM.Note" || class.starts_with("IPM.Note.")))
+        .then_some((class, element))
+}
+
+/// One field edit of an `UpdateItem` `ItemChange`.
+#[derive(Debug)]
+enum FieldEdit {
+    Read(bool),
+    Flag(bool),
+    Categories(Vec<String>),
+}
+
+/// Parse one `ItemChange`'s `Updates` into field edits, validating the
+/// whole change before any of it applies. Accepted forms are exactly the
+/// ones bifrost sends: `SetItemField` on `message:IsRead` (a `Message`
+/// carrying `IsRead`), `item:Flag` (an `Item` carrying one
+/// `Flag/FlagStatus` of `Flagged` / `NotFlagged`) or `item:Categories`
+/// (an `Item` carrying `Categories/String`s), and `DeleteItemField` on
+/// `item:Categories`. Anything else - an `AppendToItemField`, another
+/// field, a missing or malformed value - refuses the whole change.
+fn parse_item_change(change: &str) -> Result<Vec<FieldEdit>, &'static str> {
+    if xml::has_element(change, "AppendToItemField") {
+        return Err("AppendToItemField is not supported");
+    }
+    let mut edits = Vec::new();
+    for set in xml::blocks(change, "SetItemField") {
+        let uri = xml::element_attr(set, "FieldURI", "FieldURI")
+            .ok_or("SetItemField without a FieldURI")?;
+        let edit = match uri.as_str() {
+            "message:IsRead" if xml::has_element(set, "Message") => {
+                match xml::element_text(set, "IsRead").as_deref() {
+                    Some("true" | "1") => FieldEdit::Read(true),
+                    Some("false" | "0") => FieldEdit::Read(false),
+                    _ => return Err("IsRead must be an xs:boolean"),
+                }
+            }
+            "item:Flag" if xml::has_element(set, "Item") => {
+                let statuses = xml::all_text_exact(set, "FlagStatus");
+                match statuses.as_slice() {
+                    [s] if s.trim() == "Flagged" => FieldEdit::Flag(true),
+                    [s] if s.trim() == "NotFlagged" => FieldEdit::Flag(false),
+                    _ => return Err("Flag must carry one FlagStatus of Flagged or NotFlagged"),
+                }
+            }
+            "item:Categories" if xml::has_element(set, "Item") => {
+                if !xml::has_element(set, "Categories") {
+                    return Err("SetItemField item:Categories without a Categories value");
+                }
+                FieldEdit::Categories(xml::all_text_exact(set, "String"))
+            }
+            _ => return Err("unsupported SetItemField"),
+        };
+        edits.push(edit);
+    }
+    for del in xml::blocks(change, "DeleteItemField") {
+        match xml::element_attr(del, "FieldURI", "FieldURI").as_deref() {
+            Some("item:Categories") => edits.push(FieldEdit::Categories(Vec::new())),
+            _ => return Err("unsupported DeleteItemField"),
+        }
+    }
+    // A self-closing `<t:DeleteItemField/>` names no field; `blocks`
+    // skips it, so count every occurrence to catch it rather than
+    // silently ignoring the edit.
+    if xml::all_text_exact(change, "DeleteItemField").len()
+        != xml::blocks(change, "DeleteItemField").len()
+        || xml::all_text_exact(change, "SetItemField").len()
+            != xml::blocks(change, "SetItemField").len()
+    {
+        return Err("an empty SetItemField or DeleteItemField names no field");
+    }
+    if edits.is_empty() {
+        return Err("an ItemChange must carry at least one update");
+    }
+    Ok(edits)
+}
+
+/// `UpdateItem` - edit read state, flag and categories of public items.
+///
+/// `ConflictResolution="NeverOverwrite"` is a guarded write: a missing or
+/// blank `ChangeKey` is `ErrorChangeKeyRequiredForWriteOperations`, a key
+/// other than the item's current one is `ErrorIrresolvableConflict`
+/// (bifrost maps that to a concurrency conflict). `AlwaysOverwrite` and
+/// `AutoResolve` apply without a key, the flag path bifrost drives. The
+/// key check and the apply share one write guard. The revision (and so
+/// the `ChangeKey`) advances only when the item actually changed; a
+/// no-op write answers the same key. The success message echoes the item
+/// id with its new key, as Exchange does.
+fn update_item(state: &AppState, body: &str) -> Response {
+    let guarded = xml::element_attr(body, "UpdateItem", "ConflictResolution").as_deref()
+        == Some("NeverOverwrite");
+    let mut fixture = state.shared.fixture.write().expect("fixture lock poisoned");
+    let mut messages = String::new();
+    for change in xml::blocks(body, "ItemChange") {
+        let id = xml::element_attr(change, "ItemId", "Id")
+            .map(|id| xml::unescape(&id))
+            .unwrap_or_default();
+        let key = xml::element_attr(change, "ItemId", "ChangeKey").map(|k| xml::unescape(&k));
+        let edits = match parse_item_change(change) {
+            Ok(edits) => edits,
+            Err(why) => {
+                messages.push_str(&write_error(
+                    "UpdateItem",
+                    "ErrorInvalidPropertySet",
+                    why,
+                    true,
+                ));
+                continue;
+            }
+        };
+        let Some(item) = fixture.public_item(&id) else {
+            messages.push_str(&write_error(
+                "UpdateItem",
+                "ErrorItemNotFound",
+                "item not found",
+                true,
+            ));
+            continue;
+        };
+        let Some((_, element)) = writable_mail(&fixture, item) else {
+            messages.push_str(&write_error(
+                "UpdateItem",
+                "ErrorInvalidOperation",
+                "only public mail items are writable",
+                true,
+            ));
+            continue;
+        };
+        let modify = fixture
+            .public_folder(&item.folder_id)
+            .is_some_and(|f| f.effective_rights.modify);
+        if !modify {
+            messages.push_str(&write_error(
+                "UpdateItem",
+                "ErrorAccessDenied",
+                "Modify right not held",
+                true,
+            ));
+            continue;
+        }
+        if guarded {
+            match key.as_deref().map(str::trim) {
+                None | Some("") => {
+                    messages.push_str(&write_error(
+                        "UpdateItem",
+                        "ErrorChangeKeyRequiredForWriteOperations",
+                        "NeverOverwrite requires a ChangeKey",
+                        true,
+                    ));
+                    continue;
+                }
+                Some(k) if k != item_change_key(item) => {
+                    messages.push_str(&write_error(
+                        "UpdateItem",
+                        "ErrorIrresolvableConflict",
+                        "the item changed since the ChangeKey was read",
+                        true,
+                    ));
+                    continue;
+                }
+                Some(_) => {}
+            }
+        }
+        let mut next = item.clone();
+        for edit in edits {
+            match edit {
+                FieldEdit::Read(v) => next.is_read = v,
+                FieldEdit::Flag(v) => next.flagged = v,
+                FieldEdit::Categories(v) => next.categories = v,
+            }
+        }
+        if next != *item {
+            let Some(rev) = next.revision.checked_add(1) else {
+                messages.push_str(&write_error(
+                    "UpdateItem",
+                    "ErrorInternalServerError",
+                    "item revision exhausted",
+                    true,
+                ));
+                continue;
+            };
+            next.revision = rev;
+        }
+        let ck = item_change_key(&next);
+        let out_id = next.id.clone();
+        if let Some(slot) = fixture.public_item_mut(&id) {
+            *slot = next;
+        }
+        messages.push_str(&format!(
+            "<m:UpdateItemResponseMessage ResponseClass=\"Success\">\
+<m:ResponseCode>NoError</m:ResponseCode><m:Items><t:{element}>\
+<t:ItemId Id=\"{}\" ChangeKey=\"{ck}\"/></t:{element}></m:Items>\
+</m:UpdateItemResponseMessage>",
+            xml::escape(&out_id)
+        ));
+    }
+    write_response("UpdateItem", &messages)
+}
+
+/// The `ItemId` ids inside the request's `ItemIds` block, decoded.
+fn item_ids(body: &str) -> Vec<String> {
+    xml::blocks(body, "ItemIds")
+        .into_iter()
+        .flat_map(|b| xml::all_element_attr(b, "ItemId", "Id"))
+        .map(|id| xml::unescape(&id))
+        .collect()
+}
+
+/// `DeleteItem` - permanently remove public items (bifrost sends
+/// `HardDelete`; every `DeleteType` is treated the same, there being no
+/// recoverable-items store). The entry is retired, not removed, so its
+/// id stays reserved; its payload is dropped.
+fn delete_item(state: &AppState, body: &str) -> Response {
+    let mut fixture = state.shared.fixture.write().expect("fixture lock poisoned");
+    let mut messages = String::new();
+    for id in item_ids(body) {
+        let Some(item) = fixture.public_item(&id) else {
+            messages.push_str(&write_error(
+                "DeleteItem",
+                "ErrorItemNotFound",
+                "item not found",
+                false,
+            ));
+            continue;
+        };
+        if writable_mail(&fixture, item).is_none() {
+            messages.push_str(&write_error(
+                "DeleteItem",
+                "ErrorInvalidOperation",
+                "only public mail items are writable",
+                false,
+            ));
+            continue;
+        }
+        let delete = fixture
+            .public_folder(&item.folder_id)
+            .is_some_and(|f| f.effective_rights.delete);
+        if !delete {
+            messages.push_str(&write_error(
+                "DeleteItem",
+                "ErrorAccessDenied",
+                "Delete right not held",
+                false,
+            ));
+            continue;
+        }
+        if let Some(slot) = fixture.public_item_mut(&id) {
+            retire(slot);
+        }
+        messages.push_str(
+            "<m:DeleteItemResponseMessage ResponseClass=\"Success\">\
+<m:ResponseCode>NoError</m:ResponseCode></m:DeleteItemResponseMessage>",
+        );
+    }
+    write_response("DeleteItem", &messages)
+}
+
+/// Retire a public item: hide it from every read path and drop its
+/// payload, keeping only the id (which `mint_public_item_id` must keep
+/// seeing so it is never reissued).
+fn retire(item: &mut crate::fixture::PublicItem) {
+    item.retired = true;
+    item.subject.clear();
+    item.to.clear();
+    item.body_text.clear();
+    item.body_html = None;
+    item.attachments.clear();
+    item.categories.clear();
+}
+
+/// `MoveItem` - move public items to another public folder.
+///
+/// Exchange gives a moved item a new id; so does the mock, minting a
+/// `pubitem-N` that no item has held this run and retiring the source
+/// entry. With `ReturnNewItemIds` the new id comes back in `Items`
+/// (bifrost records it as the replacement); without it `Items` is empty.
+/// A move into the folder the item already sits in is a no-op success
+/// that keeps the id. Every check - source, destination, class, both
+/// grants, id allocation - completes before anything changes.
+///
+/// The destination must be a public folder: a `FolderId` naming a
+/// mailbox folder, or a `DistinguishedFolderId`, is
+/// `ErrorFolderNotFound`. bifrost's public-to-mailbox leg (and the
+/// reverse) also needs Graph `translateExchangeIds` and a hand-off
+/// between the public and mailbox stores, which this listener does not
+/// model.
+fn move_item(state: &AppState, body: &str) -> Response {
+    let return_new =
+        xml::element_text(body, "ReturnNewItemIds").is_some_and(|v| v == "true" || v == "1");
+    let dest_id = xml::blocks(body, "ToFolderId")
+        .first()
+        .and_then(|b| xml::element_attr(b, "FolderId", "Id"))
+        .map(|id| xml::unescape(&id));
+    let mut fixture = state.shared.fixture.write().expect("fixture lock poisoned");
+    let mut messages = String::new();
+    for id in item_ids(body) {
+        let error = |code: &str, text: &str| write_error("MoveItem", code, text, true);
+        let Some(dest) = dest_id.as_deref().and_then(|d| fixture.public_folder(d)) else {
+            messages.push_str(&error(
+                "ErrorFolderNotFound",
+                "destination is not a public folder",
+            ));
+            continue;
+        };
+        let Some(item) = fixture.public_item(&id) else {
+            messages.push_str(&error("ErrorItemNotFound", "item not found"));
+            continue;
+        };
+        let Some((class, element)) = writable_mail(&fixture, item) else {
+            messages.push_str(&error(
+                "ErrorInvalidOperation",
+                "only public mail items are writable",
+            ));
+            continue;
+        };
+        if item_class_for(&dest.folder_class).0 != class {
+            messages.push_str(&error(
+                "ErrorMoveCopyFailed",
+                "destination folder class would change the item class",
+            ));
+            continue;
+        }
+        let source_delete = fixture
+            .public_folder(&item.folder_id)
+            .is_some_and(|f| f.effective_rights.delete);
+        if !source_delete || !dest.effective_rights.create_contents {
+            messages.push_str(&error(
+                "ErrorAccessDenied",
+                "Delete on the source and CreateContents on the destination are required",
+            ));
+            continue;
+        }
+        let items_xml = |it: &crate::fixture::PublicItem| {
+            if return_new {
+                format!(
+                    "<m:Items><t:{element}><t:ItemId Id=\"{}\" ChangeKey=\"{}\"/></t:{element}></m:Items>",
+                    xml::escape(&it.id),
+                    item_change_key(it)
+                )
+            } else {
+                "<m:Items/>".to_string()
+            }
+        };
+        if item.folder_id == dest.id {
+            let items = items_xml(item);
+            messages.push_str(&format!(
+                "<m:MoveItemResponseMessage ResponseClass=\"Success\">\
+<m:ResponseCode>NoError</m:ResponseCode>{items}</m:MoveItemResponseMessage>"
+            ));
+            continue;
+        }
+        let Some(new_id) = fixture.mint_public_item_id() else {
+            messages.push_str(&error(
+                "ErrorInternalServerError",
+                "public item ids exhausted",
+            ));
+            continue;
+        };
+        let mut moved = item.clone();
+        moved.id = new_id;
+        moved.folder_id = dest.id.clone();
+        moved.revision = 0;
+        let items = items_xml(&moved);
+        if let Some(slot) = fixture.public_item_mut(&id) {
+            retire(slot);
+        }
+        fixture.public_items.push(moved);
+        messages.push_str(&format!(
+            "<m:MoveItemResponseMessage ResponseClass=\"Success\">\
+<m:ResponseCode>NoError</m:ResponseCode>{items}</m:MoveItemResponseMessage>"
+        ));
+    }
+    write_response("MoveItem", &messages)
 }
 
 // ── Streaming subscription lifecycle ────────────────────────────────

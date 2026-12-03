@@ -1039,3 +1039,424 @@ async fn streaming_subscription_is_owner_only_under_enforcement() {
     let (_, _, out) = post_as(app, "/EWS/Exchange.asmx", &unsub, Some(&owner)).await;
     assert!(out.contains("ResponseClass=\"Success\""), "{out}");
 }
+
+// ── Public-mail writes (UpdateItem / DeleteItem / MoveItem) ─────────
+//
+// Request bodies are spelled the way bifrost's public-folder write path
+// builds them (`account/public_write.rs`): fixed `m:` / `t:` prefixes,
+// one item per request, `&` escaped in ids and values.
+
+fn writes_app() -> (saehrimnir::shared::FixtureHandle, axum::Router) {
+    let handle = handle_for("fixtures/ews-public-writes.toml");
+    let app = ews::router(ews::AppState::for_test(std::sync::Arc::clone(&handle)));
+    (handle, app)
+}
+
+async fn ews(app: &axum::Router, inner: &str) -> String {
+    let (status, out) = post(app.clone(), "/EWS/Exchange.asmx", &envelope(inner)).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    out
+}
+
+fn get_item_body(id: &str) -> String {
+    format!(
+        "<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties>\
+<t:FieldURI FieldURI=\"item:Categories\"/></t:AdditionalProperties></m:ItemShape>\
+<m:ItemIds><t:ItemId Id=\"{id}\"/></m:ItemIds></m:GetItem>"
+    )
+}
+
+fn set_field(path: &str, item_type: &str, property: &str) -> String {
+    format!(
+        "<t:SetItemField><t:FieldURI FieldURI=\"{path}\"/><t:{item_type}>{property}</t:{item_type}></t:SetItemField>"
+    )
+}
+
+fn update_body(conflict: &str, id: &str, key: Option<&str>, updates: &str) -> String {
+    let validator = key
+        .map(|k| format!(" ChangeKey=\"{k}\""))
+        .unwrap_or_default();
+    format!(
+        "<m:UpdateItem MessageDisposition=\"SaveOnly\" ConflictResolution=\"{conflict}\" \
+SuppressReadReceipts=\"true\"><m:ItemChanges><t:ItemChange><t:ItemId Id=\"{id}\"{validator}/>\
+<t:Updates>{updates}</t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>"
+    )
+}
+
+fn delete_body(id: &str) -> String {
+    format!(
+        "<m:DeleteItem DeleteType=\"HardDelete\" SuppressReadReceipts=\"true\"><m:ItemIds>\
+<t:ItemId Id=\"{id}\"/></m:ItemIds></m:DeleteItem>"
+    )
+}
+
+fn move_body(id: &str, to: &str) -> String {
+    format!(
+        "<m:MoveItem><m:ToFolderId><t:FolderId Id=\"{to}\"/></m:ToFolderId><m:ItemIds>\
+<t:ItemId Id=\"{id}\"/></m:ItemIds><m:ReturnNewItemIds>true</m:ReturnNewItemIds></m:MoveItem>"
+    )
+}
+
+fn code(out: &str) -> &str {
+    out.split("<m:ResponseCode>")
+        .nth(1)
+        .unwrap()
+        .split('<')
+        .next()
+        .unwrap()
+}
+
+fn item_key(out: &str, id: &str) -> String {
+    change_keys(out)
+        .into_iter()
+        .find(|(i, _)| i == id)
+        .unwrap_or_else(|| panic!("no ItemId {id}: {out}"))
+        .1
+}
+
+#[test]
+fn lua_public_builders_load_the_same_fixture_as_toml() {
+    let mut toml =
+        saehrimnir::fixture::load(std::path::Path::new("fixtures/ews-public-writes.toml")).unwrap();
+    let mut lua =
+        saehrimnir::fixture::load(std::path::Path::new("fixtures/ews-public-writes.lua")).unwrap();
+    toml.identity = saehrimnir::fixture::FixtureIdentity::default();
+    lua.identity = saehrimnir::fixture::FixtureIdentity::default();
+    assert_eq!(toml.public_folders, lua.public_folders);
+    assert_eq!(toml.public_items, lua.public_items);
+    assert_eq!(toml, lua);
+}
+
+/// The flag path (AlwaysOverwrite, no key) applies read state and flag,
+/// echoes the same id with a new key, and the next GetItem / FindItem
+/// read both fields back.
+#[tokio::test]
+async fn update_item_writes_read_state_and_flag_and_reads_them_back() {
+    let (_, app) = writes_app();
+    let before = item_key(&ews(&app, &get_item_body("pi-rw-1")).await, "pi-rw-1");
+    let out = ews(
+        &app,
+        &update_body(
+            "AlwaysOverwrite",
+            "pi-rw-1",
+            None,
+            &format!(
+                "{}{}",
+                set_field("message:IsRead", "Message", "<t:IsRead>true</t:IsRead>"),
+                set_field(
+                    "item:Flag",
+                    "Item",
+                    "<t:Flag><t:FlagStatus>Flagged</t:FlagStatus></t:Flag>"
+                )
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(code(&out), "NoError", "{out}");
+    assert!(
+        out.contains("<m:UpdateItemResponseMessage ResponseClass=\"Success\">"),
+        "{out}"
+    );
+    let after = item_key(&out, "pi-rw-1");
+    assert_ne!(before, after);
+
+    let read = ews(&app, &get_item_body("pi-rw-1")).await;
+    assert!(read.contains("<t:IsRead>true</t:IsRead>"), "{read}");
+    assert!(
+        read.contains("<t:FlagStatus>Flagged</t:FlagStatus>"),
+        "{read}"
+    );
+    assert_eq!(item_key(&read, "pi-rw-1"), after);
+
+    let list = ews(
+        &app,
+        "<m:FindItem Traversal=\"Shallow\"><m:ItemShape><t:BaseShape>AllProperties</t:BaseShape>\
+</m:ItemShape><m:ParentFolderIds><t:FolderId Id=\"pf-rw\"/></m:ParentFolderIds></m:FindItem>",
+    )
+    .await;
+    assert!(list.contains("<t:IsRead>true</t:IsRead>"), "{list}");
+
+    // A write that changes nothing keeps the key.
+    let out = ews(
+        &app,
+        &update_body(
+            "AlwaysOverwrite",
+            "pi-rw-1",
+            None,
+            &set_field("message:IsRead", "Message", "<t:IsRead>true</t:IsRead>"),
+        ),
+    )
+    .await;
+    assert_eq!(item_key(&out, "pi-rw-1"), after);
+}
+
+/// The guarded category path: observe, then NeverOverwrite with the
+/// observed key. A stale key is a conflict, a missing one is refused,
+/// and an A to B to A edit still moves the key.
+#[tokio::test]
+async fn category_writes_are_guarded_by_the_change_key() {
+    let (_, app) = writes_app();
+    let observed = ews(&app, &get_item_body("pi-rw-1")).await;
+    assert!(
+        observed.contains("<t:Categories><t:String>Blue &amp; Green</t:String></t:Categories>"),
+        "{observed}"
+    );
+    let k0 = item_key(&observed, "pi-rw-1");
+    let set_cats = |values: &[&str]| {
+        let strings: String = values
+            .iter()
+            .map(|v| format!("<t:String>{v}</t:String>"))
+            .collect();
+        set_field(
+            "item:Categories",
+            "Item",
+            &format!("<t:Categories>{strings}</t:Categories>"),
+        )
+    };
+
+    let out = ews(
+        &app,
+        &update_body(
+            "NeverOverwrite",
+            "pi-rw-1",
+            Some(&k0),
+            &set_cats(&["Blue &amp; Green", " R&amp;D "]),
+        ),
+    )
+    .await;
+    assert_eq!(code(&out), "NoError", "{out}");
+    let k1 = item_key(&out, "pi-rw-1");
+    let read = ews(&app, &get_item_body("pi-rw-1")).await;
+    assert!(
+        read.contains("<t:String>Blue &amp; Green</t:String><t:String> R&amp;D </t:String>"),
+        "category text is decoded once and kept untrimmed: {read}"
+    );
+
+    // The stale key k0 no longer applies.
+    let out = ews(
+        &app,
+        &update_body("NeverOverwrite", "pi-rw-1", Some(&k0), &set_cats(&["Red"])),
+    )
+    .await;
+    assert_eq!(code(&out), "ErrorIrresolvableConflict", "{out}");
+    assert!(out.contains("<m:Items/>"), "{out}");
+
+    // No key at all on the guarded path.
+    let out = ews(
+        &app,
+        &update_body("NeverOverwrite", "pi-rw-1", None, &set_cats(&["Red"])),
+    )
+    .await;
+    assert_eq!(
+        code(&out),
+        "ErrorChangeKeyRequiredForWriteOperations",
+        "{out}"
+    );
+
+    // Remove the categories, then put the original value back: the
+    // content is what it was at k0, the key is not.
+    let out = ews(
+        &app,
+        &update_body(
+            "NeverOverwrite",
+            "pi-rw-1",
+            Some(&k1),
+            "<t:DeleteItemField><t:FieldURI FieldURI=\"item:Categories\"/></t:DeleteItemField>",
+        ),
+    )
+    .await;
+    let k2 = item_key(&out, "pi-rw-1");
+    assert!(
+        !ews(&app, &get_item_body("pi-rw-1"))
+            .await
+            .contains("<t:Categories>")
+    );
+    let out = ews(
+        &app,
+        &update_body(
+            "NeverOverwrite",
+            "pi-rw-1",
+            Some(&k2),
+            &set_cats(&["Blue &amp; Green"]),
+        ),
+    )
+    .await;
+    let k3 = item_key(&out, "pi-rw-1");
+    assert_ne!(k3, k0, "an A to B to A edit must not revive the old key");
+    let out = ews(
+        &app,
+        &update_body("NeverOverwrite", "pi-rw-1", Some(&k0), &set_cats(&["Red"])),
+    )
+    .await;
+    assert_eq!(code(&out), "ErrorIrresolvableConflict", "{out}");
+}
+
+/// Each refusal is its own code, and none changes the item.
+#[tokio::test]
+async fn writes_enforce_rights_scope_and_shape() {
+    let (handle, app) = writes_app();
+    let snapshot = || handle.read().unwrap().public_items.clone();
+    let start = snapshot();
+    let read_true = set_field("message:IsRead", "Message", "<t:IsRead>true</t:IsRead>");
+
+    // Read-only folder: Modify / Delete not held.
+    let out = ews(
+        &app,
+        &update_body("AlwaysOverwrite", "pubitem-5", None, &read_true),
+    )
+    .await;
+    assert_eq!(code(&out), "ErrorAccessDenied", "{out}");
+    let out = ews(&app, &delete_body("pubitem-5")).await;
+    assert_eq!(code(&out), "ErrorAccessDenied", "{out}");
+    // Move needs Delete on the source...
+    let out = ews(&app, &move_body("pubitem-5", "pf-rw")).await;
+    assert_eq!(code(&out), "ErrorAccessDenied", "{out}");
+    // ...and CreateContents on the destination.
+    let out = ews(&app, &move_body("pi-rw-1", "pf-nodrop")).await;
+    assert_eq!(code(&out), "ErrorAccessDenied", "{out}");
+
+    // Non-mail items are outside the write scope, even with every right.
+    let out = ews(
+        &app,
+        &update_body("AlwaysOverwrite", "pi-cal-1", None, &read_true),
+    )
+    .await;
+    assert_eq!(code(&out), "ErrorInvalidOperation", "{out}");
+    // A move that would re-class the item.
+    let out = ews(&app, &move_body("pi-rw-1", "pf-cal")).await;
+    assert_eq!(code(&out), "ErrorMoveCopyFailed", "{out}");
+    // A destination that is not a public folder.
+    let out = ews(&app, &move_body("pi-rw-1", "inbox")).await;
+    assert_eq!(code(&out), "ErrorFolderNotFound", "{out}");
+
+    // Shapes bifrost never sends are refused whole.
+    for updates in [
+        "<t:AppendToItemField><t:FieldURI FieldURI=\"item:Categories\"/></t:AppendToItemField>"
+            .to_string(),
+        "<t:DeleteItemField><t:FieldURI FieldURI=\"message:IsRead\"/></t:DeleteItemField>"
+            .to_string(),
+        set_field("item:Flag", "Item", "<t:Flag/>"),
+        set_field("item:Subject", "Item", "<t:Subject>x</t:Subject>"),
+        format!("{read_true}<t:DeleteItemField/>"),
+    ] {
+        let out = ews(
+            &app,
+            &update_body("AlwaysOverwrite", "pi-rw-1", None, &updates),
+        )
+        .await;
+        assert_eq!(code(&out), "ErrorInvalidPropertySet", "{updates}: {out}");
+    }
+
+    // Unknown ids.
+    let out = ews(
+        &app,
+        &update_body("AlwaysOverwrite", "ghost", None, &read_true),
+    )
+    .await;
+    assert_eq!(code(&out), "ErrorItemNotFound", "{out}");
+    let out = ews(&app, &delete_body("ghost")).await;
+    assert_eq!(code(&out), "ErrorItemNotFound", "{out}");
+    assert!(
+        !out.contains("<m:Items"),
+        "DeleteItem carries no Items: {out}"
+    );
+
+    assert_eq!(snapshot(), start);
+}
+
+/// An authored id holding `&` round-trips through every operation, and a
+/// delete removes the item from every read path while its id stays
+/// reserved.
+#[tokio::test]
+async fn delete_item_retires_and_escaped_ids_resolve() {
+    let (handle, app) = writes_app();
+    let read = ews(&app, &get_item_body("a&amp;b")).await;
+    assert!(
+        read.contains("<t:FlagStatus>Flagged</t:FlagStatus>"),
+        "{read}"
+    );
+
+    let out = ews(&app, &delete_body("a&amp;b")).await;
+    assert_eq!(code(&out), "NoError", "{out}");
+    assert!(!out.contains("<m:Items"), "{out}");
+    let read = ews(&app, &get_item_body("a&amp;b")).await;
+    assert_eq!(code(&read), "ErrorItemNotFound", "{read}");
+    let out = ews(&app, &delete_body("a&amp;b")).await;
+    assert_eq!(code(&out), "ErrorItemNotFound", "{out}");
+    let fixture = handle.read().unwrap();
+    assert!(
+        fixture
+            .public_items
+            .iter()
+            .any(|i| i.id == "a&b" && i.retired)
+    );
+}
+
+/// A move mints a never-issued id (skipping the authored `pubitem-5`),
+/// returns it, carries the item and its attachment to the destination,
+/// and retires the source id for good. A same-folder move keeps the id.
+#[tokio::test]
+async fn move_item_mints_a_fresh_id_and_never_reissues() {
+    let (handle, app) = writes_app();
+    let out = ews(&app, &move_body("pi-rw-1", "pf-rw2")).await;
+    assert_eq!(code(&out), "NoError", "{out}");
+    assert!(
+        out.contains("<m:Items><t:Message><t:ItemId Id=\"pubitem-6\""),
+        "{out}"
+    );
+
+    assert_eq!(
+        code(&ews(&app, &get_item_body("pi-rw-1")).await),
+        "ErrorItemNotFound"
+    );
+    let read = ews(&app, &get_item_body("pubitem-6")).await;
+    assert!(read.contains("<t:ParentFolderId Id=\"pf-rw2\""), "{read}");
+    assert!(
+        read.contains("<t:Subject>Quarterly numbers</t:Subject>"),
+        "{read}"
+    );
+    let att = ews(
+        &app,
+        "<m:GetAttachment><m:AttachmentIds><t:AttachmentId Id=\"att-rw-1\"/></m:AttachmentIds></m:GetAttachment>",
+    )
+    .await;
+    assert_eq!(code(&att), "NoError", "{att}");
+
+    // Back again: a third id, never the first.
+    let out = ews(&app, &move_body("pubitem-6", "pf-rw")).await;
+    assert!(out.contains("<t:ItemId Id=\"pubitem-7\""), "{out}");
+    // Same folder: no mint, same id.
+    let out = ews(&app, &move_body("pubitem-7", "pf-rw")).await;
+    assert!(out.contains("<t:ItemId Id=\"pubitem-7\""), "{out}");
+
+    // Without ReturnNewItemIds the reply names no replacement.
+    let out = ews(
+        &app,
+        "<m:MoveItem><m:ToFolderId><t:FolderId Id=\"pf-rw2\"/></m:ToFolderId><m:ItemIds>\
+<t:ItemId Id=\"pubitem-7\"/></m:ItemIds></m:MoveItem>",
+    )
+    .await;
+    assert_eq!(code(&out), "NoError", "{out}");
+    assert!(out.contains("<m:Items/>"), "{out}");
+
+    // Deleting the last live owner of the attachment invalidates it.
+    let live: Vec<String> = handle
+        .read()
+        .unwrap()
+        .public_items
+        .iter()
+        .filter(|i| !i.retired)
+        .map(|i| i.id.clone())
+        .collect();
+    let moved = live
+        .iter()
+        .find(|id| id.starts_with("pubitem-") && *id != "pubitem-5")
+        .unwrap();
+    assert_eq!(code(&ews(&app, &delete_body(moved)).await), "NoError");
+    let att = ews(
+        &app,
+        "<m:GetAttachment><m:AttachmentIds><t:AttachmentId Id=\"att-rw-1\"/></m:AttachmentIds></m:GetAttachment>",
+    )
+    .await;
+    assert_eq!(code(&att), "ErrorInvalidAttachmentId", "{att}");
+}
