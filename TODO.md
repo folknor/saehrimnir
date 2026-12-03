@@ -112,12 +112,6 @@ Google Calendar). Only items that need work end up here.
   the one role on every calendar listener. The Lua loader also builds
   no calendars at all (`calendars: vec![]` in `src/lua.rs`), so roles
   (like every calendar) are TOML-only.
-- **[housekeeping] CardDAV keeps its own lenient `If-Match` matcher**
-  (`if_match_matches` in `src/carddav/mod.rs`: splits on every comma,
-  reads only the first field line, a non-ASCII line as absent). The
-  CalDAV and gcal verbs share the strict one in `src/caldav/etag.rs`
-  (quoted-tag grammar, joined field lines, fail-closed); CardDAV should
-  use it too.
 - **[housekeeping] Standard base64 still hand-rolled outside
   `src/b64.rs`.** The encoders in `src/ews/xml.rs` (`base64_standard`,
   also called from `src/jmap_headers.rs` and `tests/ews.rs`) and
@@ -128,14 +122,6 @@ Google Calendar). Only items that need work end up here.
   `src/gmail/mail.rs` is a different alphabet, but its decoder also
   accepts the standard one and serves the Graph raw-MIME draft path,
   a cross-protocol coupling worth undoing while there.
-- **[bugs] vCard PHOTO loses a non-image media type.** `photo_line` in
-  `src/carddav/vcard.rs` emits only the subtype (`TYPE=OCTET-STREAM`)
-  and the parser re-reads a bare subtype as `image/<subtype>`, so an
-  inline photo stored as `application/octet-stream` (a JSContact or
-  fixture `data:` URI) reads back as `image/octet-stream` after a
-  CardDAV round trip. Serve such a photo as a `data:` URI value (the
-  form a 3.0 card can carry a full media type in) or refuse it at
-  every writer.
 
 ## From the 2026-05-10 multi-agent review (earlier slice)
 
@@ -207,10 +193,6 @@ bidirectional sync (list + per-address GET + PATCH on
 `/gmail/v1/users/me/settings/sendAs`) is landed with the
 `[[send_as]]` fixture table. Remaining future Gmail work:
 
-- Gmail drafts (`/drafts` create / get / update / delete and
-  `/drafts/send`), settings filters (list / create / delete) and
-  `settings/vacation` (get / update). All driven by bifrost's
-  `crates/google/src/gmail/api.rs`, all 404 today.
 - Gmail per-message `historyId`. Every message body is stamped with
   the account head `historyId`, which bifrost reads as the message
   `ServerVersion`, so an edit to one message moves every message's
@@ -265,30 +247,21 @@ written zone every projection anchors to (every protocol's write
 stores it, CalDAV PUT included). UNTIL and EXDATE keep their value
 kinds and JMAP durations are nominal. What is left:
 
-- **No occurrence expansion.** bifrost asks Google for
-  `singleEvents=true&showDeleted=true` and reads `originalStartTime`
-  per instance; the mock ignores both params and serves masters.
-  Graph `calendarView`, JMAP `CalendarEvent/query` and the CalDAV
-  time-range REPORT admit a master through the coarse
-  `recurrence::event_matches_range` heuristic. A range read across
-  DST therefore cannot show a series keeping its wall clock. Designed
-  as link 2 of the CALRES chain in `notes/CALRES-design.md` (shared
-  expander, instance ids, gap / COUNT / EXDATE rules, an optional
-  duration-kind slot, delta interaction).
-- **JMAP RSVP still cannot find its participant.** The
-  `ParticipantIdentity/get` handler exists
-  (`jmap_calendar::participant_identity_get`: one identity per
-  account, `calendarAddress` `mailto:<account name>`), but the JMAP
-  method table in `src/jmap.rs` does not dispatch it, so bifrost's
-  RSVP still gets `unknownMethod`. Needs the arm
-  `"ParticipantIdentity/get" => match
-  crate::jmap_calendar::participant_identity_get(&fix, args)` beside
-  `Calendar/get`, then the `allow(dead_code)` on the handler goes and
-  `reference/ratatoskr-jmap-surface.md` drops its "not dispatched
-  yet" sentence. Lateral, same flow: bifrost replies with
-  `sendSchedulingMessages` computed from the event's `isOrigin`, which
-  `CalendarEvent/get` does not project; check what bifrost does with
-  an absent `isOrigin` when wiring the method.
+- **Occurrence expansion residue (needs `src/fixture.rs`).** Every
+  range read expands occurrences, but an occurrence ends after the
+  stored exact span even where the event was written with a nominal
+  duration (JMAP `P1D`, CalDAV `DURATION`); a series written into a
+  DST gap recurs at the resolved clock; Google and Graph read all-day
+  dates in UTC for want of a calendar zone; the fixture loader and
+  change script do not refuse reserved instance-id shapes, unexpandable
+  rules or fractional recurring starts; Graph `calendarView` still
+  serves absent bounds (real Graph 400s); Graph `calendarView/delta`
+  serves masters. Planned as link 3 in `notes/CALRES-design.md`.
+- **JMAP organizer-copy RSVP.** `CalendarEvent/get` omits `isOrigin`.
+  Bifrost reads an absent value as false, so it requests
+  `sendSchedulingMessages` for an organizer's copy when answering with
+  a status other than needs-action. Project the scheduling origin when
+  modeling organizer-copy RSVP.
 
 ## Cosmetic and housekeeping
 
@@ -306,3 +279,8 @@ kinds and JMAP durations are nominal. What is left:
   ratatoskr's IMAP client tolerates our exact greeting/CAPABILITY
   ordering, whether Gmail's q-parser mismatch (we only honour
   `after:YYYY/M/D`) trips any internal-sync code path.
+- `reference/orchestration.md`'s harness env list names no
+  `RATATOSKR_TEST_CARDDAV_ENDPOINT` although CARDDAV has an announced
+  sentinel line and a listener. Check whether brokkr plumbs one and
+  make the diagram say so, or state that CardDAV is unreachable from a
+  harness run.

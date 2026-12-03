@@ -131,22 +131,6 @@ client-side pre-wire.
 | `GET /v1.0/me/contacts?$select=...&$top=N` (folder-agnostic list) | `contacts.rs:351,396` (`contacts_path` with no/`default` book) | **DONE** - `src/graph/contacts.rs::list_all_contacts_impl` (+ `/users/{u}` twin); account-wide across folders, `$top`/`$skiptoken` paging | S (shipped) |
 
 ### P2
-**BLOCKED (BODY link 5): ambiguous-create draft recovery.** When bifrost's Graph send
-cannot tell whether its draft create landed, it looks the draft up by
-a marker it stamped on the create (`pim/send.rs::resolve_send_draft`:
-`GET .../messages?$filter=singleValueExtendedProperties/any(ep:ep/id
-eq '<BifrostSendDraft id>' and ep/value eq '<token>')&$top=2`, requiring
-exactly one `isDraft` row). The mock's JSON draft create does not
-persist arbitrary single-value extended properties (the fixture `Email`
-has slots only for the two reaction properties), so the lookup is
-answered 400 as an unmodelled lambda: recovery fails loudly instead of
-resolving an unrelated draft. Closing it needs a generic
-extended-property slot on `Email` filled by the create, and the
-`$filter` evaluator matching both comparisons against the SAME
-property entry. Adding the field also requires updating the EWS
-public-item-to-mailbox `Email` constructor in `src/ews/mod.rs`, which
-ONEDRIVE currently owns.
-
 **DONE:** message writeback - `PATCH /me/messages/{id}` (`isRead` /
 `flag.flagStatus` / `categories` mapped to fixture keywords;
 `importance` accepted but not stored), `DELETE /me/messages/{id}`
@@ -217,13 +201,6 @@ all routed. Gaps are on the PIM / contacts / write paths.
 |---|---|---|---|---|
 | `GET /v1/people/{resourceName}?personFields=...` (single) | People | `contacts.rs:213-227` (`get_person`); also the etag prefetch before `updateContact` | **DONE** - `src/people/contacts.rs::get_person` on `/v1/people/{spec}`; bifrost keeps the resource name's slash literal (older callers sent `people%2F{id}`), handler strips the `people/` prefix via `fixture_contact_id` (a bare id still resolves); `{id}:verb` forms keep PATCH/DELETE. Unblocks `contact_get` + the update etag prefetch | M (shipped) |
 | `GET /v1/contactGroups?groupFields=...` | People | `contacts.rs` (drives `address_books_list`) | **DONE** - `src/people/contacts.rs::list_contact_groups` projects the fixture `[[contact_group]]` rows; `serialize_person` emits per-Person `memberships[]` | M (shipped) |
-
-### P2
-Gmail drafts (`POST /drafts`, `GET` / `PUT` / `DELETE /drafts/{id}`,
-`POST /drafts/send`), settings filters (`GET` / `POST /settings/filters`,
-`DELETE /settings/filters/{id}`) and `GET` / `PUT /settings/vacation` -
-all driven by bifrost's `gmail/api.rs`, all still falling to the Gmail
-404 catchall.
 
 ### Confirmed safe / dead mock surface
 People `syncToken`/410 machinery (bifrost full-pages connections and

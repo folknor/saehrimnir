@@ -351,6 +351,8 @@ pub struct AccountLogs {
     /// image (so `POST /test/fixture/reset` rewinds it to the empty
     /// baseline) without a new `Fixture` struct-literal field.
     pub(crate) submissions: BTreeMap<String, crate::jmap_submission::SubmissionLedger>,
+    /// Gmail draft handles and settings, restored with the fixture baseline.
+    pub(crate) gmail: BTreeMap<String, crate::gmail::settings::GmailState>,
 }
 
 impl std::ops::Deref for AccountLogs {
@@ -2071,6 +2073,15 @@ impl Fixture {
             return transition_from_diff(agg_from.clone(), agg_from, MutationDiff::default());
         }
         self.track_mailbox_incarnations(&diff);
+        for (id, account) in diff
+            .email_destroyed
+            .iter()
+            .zip(&diff.email_destroyed_accounts)
+        {
+            if let Some(gmail) = self.account_logs.gmail.get_mut(account) {
+                gmail.retire_draft_message(id);
+            }
+        }
         // Learn every synthesized-shape mailbox id any path created,
         // live or not (created-and-destroyed in one diff counts), so
         // `mint_mailbox_id` never reissues it.
@@ -4959,6 +4970,8 @@ pub struct Email {
     /// a message others reacted to but the owner did not carries a
     /// count with no owner type. `None` omits the property.
     pub reaction_count: Option<i64>,
+    /// Single-value extended properties supplied on Graph JSON draft create.
+    pub(crate) graph_extended_properties: Vec<(String, String)>,
 }
 
 impl Email {
@@ -5027,6 +5040,7 @@ impl Email {
             import_blob_id: None,
             extra_headers: Vec::new(),
             reaction_type: None,
+            graph_extended_properties: Vec::new(),
             reaction_count: None,
         }
     }
@@ -8354,6 +8368,7 @@ pub(crate) fn normalize_email(
         import_blob_id: None,
         extra_headers: Vec::new(),
         reaction_type: em.reaction_type,
+        graph_extended_properties: Vec::new(),
         reaction_count: em.reaction_count,
     })
 }

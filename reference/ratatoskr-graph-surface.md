@@ -35,9 +35,9 @@ fixture.
 | `GET /v1.0/me/calendars` | OData-shaped envelope. Order = fixture declaration order. |
 | `GET /v1.0/me/calendars/{id}` | `id` accepts the literal id or the alias `default` (resolves to the first calendar with `is_default = true`, then the first declared calendar). |
 | `GET /v1.0/me/calendars/{id}/events` | `$top` / `$skiptoken` paginate; default top is 50, max 256. `@odata.nextLink` is emitted while a window remains. |
-| `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=` | The non-delta time-range read bifrost's `events_in_range` drives. Filters the calendar's events to those overlapping `[startDateTime, endDateTime)` (coarse - bifrost re-checks client-side); absent bound is open on that side; a present bound that is not a strict RFC 3339 date-time is 400 `ErrorInvalidParameter`. An offsetless bound is UTC (Graph's rule for these params); the fraction is kept. `startDateTime` / `endDateTime` are non-`$` params; `$top` / `$skiptoken` paginate. |
+| `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=` | The non-delta time-range read bifrost's `events_in_range` drives. Serves every single event (`type: singleInstance`) and every live OCCURRENCE of every series ending after `startDateTime` and starting before `endDateTime`, start-ordered; series masters are not listed. Occurrences come from the shared expander in `src/recurrence.rs` (wall clock kept in the series zone across DST, exact span per occurrence, deleted occurrences absent) and carry `type: occurrence`, id `{masterId}_{YYYYMMDDTHHMMSSZ}` (`_{YYYYMMDD}` all-day), `seriesMasterId`, `originalStart` (their own UTC start - the recurrence id bifrost reads; no moved occurrences are stored) and no `recurrence`. A present bound that is not a strict RFC 3339 date-time, or an end not after the start, is 400 `ErrorInvalidParameter`. An absent bound is open (real Graph requires both; bifrost sends both), each series then capped at 1000 occurrences; a bounded window is never capped. An offsetless bound is UTC; the fraction is kept. `$top` / `$skiptoken` paginate; the `@odata.nextLink` keeps every other request parameter. The `default` calendar alias resolves before filtering. |
 | `GET /v1.0/me/calendars/{id}/calendarView/delta` | First call (no `$deltatoken`) returns the full event list; follow-up calls walk `Fixture::change_log` between the supplied state and the current state, returning created/updated events as full bodies and destroyed events as Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`). An event that was in this calendar at the token's state and has since moved to another calendar is a tombstone here too (and a full body in the calendar it went to); one that only passed through is in neither end's view and is not reported. `@odata.deltaLink` carries the post-mutation fixture state. Unknown / evicted token falls back to a fresh bootstrap. |
-| `GET /v1.0/me/events/{id}` | Single event. 404 if not declared. |
+| `GET /v1.0/me/events/{id}` | Single event (`type` `singleInstance` or `seriesMaster`). 404 if not declared. An occurrence id serves that occurrence; a deleted or never-generated one is 404. Occurrence ids are a reserved namespace: they route only through the series, and a fixture event stored under one is a 500 here and on `calendarView`. `DELETE` of an occurrence adds an exclusion to the master (`event_updated`); `PATCH` and the RSVP actions on one are 400 (the model keeps no exception events). Every calendar-scoped form (`/calendars/{cal}/events/{id}[/{action}]`, `me` and `users/{user}`) addresses the event only inside that calendar. |
 | `POST /v1.0/me/calendars/{id}/events` | 201 with the freshly created event projected via `serialize_event`. Server id is `mock-event-N` from `Fixture::mint_event_id`, never reissued within a run. Mutates the fixture under a write guard, bumps `Fixture::state`, records `event_created` in the change log. Logs `(graph, "POST /v1.0/me/calendars/{id}/events", { body })` to the request log. |
 | `PATCH /v1.0/me/events/{id}` | 200 with the post-patch event. Honours `subject`, `start`, `end`, `body.content`, `location.displayName`, `isAllDay`, `attendees`. Records `event_updated`. |
 | `DELETE /v1.0/me/events/{id}` | 204 with no body. Removes the event and records `event_destroyed`. Logs `(graph, "DELETE /v1.0/me/events/{id}", { id })`. |
@@ -79,9 +79,10 @@ the series' LOCAL start date in it, and the implicit pattern defaults
 (weekday, day of month, month) are local too: bifrost anchors a
 recurrence patch on `startDate` + `recurrenceTimeZone`, and a Monday
 00:30 Oslo series is a Monday series though it starts on Sunday UTC.
-The mock does not expand occurrences; a client expanding the rule in
-the anchor zone keeps the written wall clock across DST. `start` /
-`end` `dateTime` carry a stored fractional second.
+`calendarView` expands occurrences in the anchor zone, keeping the
+written wall clock across DST. `start` / `end` `dateTime` carry a
+stored fractional second; a recurring series must start on a whole
+second (400 otherwise).
 
 Recurrence patterns: `daily`, `weekly`, `absoluteMonthly`,
 `relativeMonthly`, `absoluteYearly` and `relativeYearly` (the nth
@@ -90,11 +91,20 @@ must name exactly ONE weekday (Graph picks one qualifying day of a
 set, which the stored RRULE cannot hold) and a known `index`;
 `relativeYearly` needs a `month`; every `daysOfWeek` entry must be a
 day name. A pattern or range type outside that set is 400, never
-stored as a different series or dropped. On read, a stored rule
-Graph's patterns cannot express (a weekday rule with several days or
-an ordinal Graph cannot name, a yearly ordinal with no single month,
-which is the nth weekday of the YEAR) projects no `recurrence` rather
-than a different series.
+stored as a different series or dropped. A weekly pattern's
+`firstDayOfWeek` is stored as written (Sunday when absent, Graph's
+default) and read back; it decides which weeks an `interval` skips. A
+write whose start is not an occurrence of its own pattern is 400
+(Graph would move the first occurrence; the mock refuses rather than
+inject the start). On read, a stored rule is projected only when a
+pattern describes the same series: a DAILY rule limited by weekdays
+at interval 1 reads as the weekly pattern, and one plain weekday with
+a single BYSETPOS (1..4 or -1) as that ordinal; anything Graph has no
+field for (BYYEARDAY, BYWEEKNO, times of day, several month days or
+months, a negative month day, a yearly month day with no month, a
+weekday rule with several days or an ordinal Graph cannot name, a
+yearly ordinal with no single month) projects no `recurrence` rather
+than a different series (`calendarView` still lists its occurrences).
 
 `range.endDate` is an inclusive local date in the series zone. A
 written one is stored as a DATE `UNTIL` (the iCalendar projections
@@ -440,11 +450,11 @@ v0 serves:
   never a silent full list: `$search` with `$filter` or `$orderby`
   (Graph refuses both pairs), an `$orderby` other than
   `receivedDateTime desc`, `contains()` on a sender or recipient (Graph
-  refuses it), any other property or lambda - including bifrost's
-  ambiguous-create draft recovery,
-  `singleValueExtendedProperties/any(ep:ep/id eq ... and ep/value eq ...)`,
-  because the structured draft create does not persist the marker it
-  would match.
+  refuses it), or any other property or lambda. For ambiguous-create
+  draft recovery, JSON draft create stores each string id and value
+  pair in `singleValueExtendedProperties`. The filter
+  `singleValueExtendedProperties/any(ep:ep/id eq '...' and ep/value eq '...')`
+  requires both exact comparisons to match the same pair.
 - `POST /v1.0/$batch` - `{ requests: [{id, method, url, body?}] }` ->
   `{ responses: [{id, status, headers, body}] }`. Holds one write
   guard for the batch and routes each sub-request through the shared

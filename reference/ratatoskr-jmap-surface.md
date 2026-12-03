@@ -1405,15 +1405,24 @@ objects. The wire shape needs:
   (`{ operator, conditions }`) of `inCalendar` + `after` + `before`
   (and `text` for search), plus `position` / `limit` /
   `calculateTotal`. Events sort by `start` ascending (id tiebreak).
-  bifrost re-filters the time range client-side, so the mock's
-  overlap test is coarse (`end > after`, `start < before`).
-  `after` / `before` are JSCalendar `LocalDateTime`s (no suffix,
-  upper-case `T`, normalised fraction kept) read in the query's
-  `timeZone` argument (an IANA id; absent or null = `Etc/UTC`, which
-  is what bifrost relies on - it sends bare UTC clock values and no
-  `timeZone`). A `UTCDate`, a unix integer, or an unknown zone is
-  `invalidArguments`. Events are compared by their real instants
-  (every stored event time is one).
+  An event matches when one of its live OCCURRENCES ends after
+  `after` and starts before `before` (the shared expander in
+  `src/recurrence.rs`: wall clock kept in the event's zone across DST,
+  COUNT and UNTIL exact, excluded occurrences skipped, exact span per
+  occurrence); the result is still the stored event, since bifrost
+  never sets `expandRecurrences`. `after` / `before` are JSCalendar
+  `LocalDateTime`s (no suffix, upper-case `T`, normalised fraction
+  kept) read in the query's `timeZone` argument (an IANA id; absent
+  or null = `Etc/UTC`, which is what bifrost relies on - it sends bare
+  UTC clock values and no `timeZone`); an all-day occurrence's dates
+  are read in that zone too. A `UTCDate`, a unix integer, an unknown
+  zone, or `before` not after `after` is `invalidArguments`.
+- `recurrenceRules`: every JSCalendar `RecurrenceRule` property is
+  stored or refused (`invalidProperties`): a sub-daily `frequency`, a
+  non-Gregorian `rscale`, a `skip` other than `omit`, a leap month, an
+  unknown property, a second rule, or an RFC 5545 MUST-NOT
+  combination is refused. A recurring event must start on a whole
+  second and its exclusions name whole seconds.
 - `CalendarEvent/changes` - the shared `/changes` handler over
   `Fixture::jmap_changes`: one account-wide walk (JMAP carries no
   calendar-id filter on `/changes`, and a per-calendar union would
@@ -1458,10 +1467,7 @@ objects. The wire shape needs:
   participant whose `calendarAddress` matches one. Each account has
   one identity, `{ id: "participant-<accountId>", name, calendarAddress:
   "mailto:<account name>", isDefault: true }`, scoped to the request's
-  `accountId`; read only. The handler is
-  `jmap_calendar::participant_identity_get`; the JMAP method table
-  does not dispatch it yet, so the method still answers
-  `unknownMethod`.
+  `accountId`; read only.
 
 ### Durations
 
