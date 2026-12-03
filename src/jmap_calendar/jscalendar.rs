@@ -15,9 +15,9 @@ use crate::jmap::{invalid_property, set_error_with_properties};
 /// Field set covers what `crates/jmap/src/calendar_sync/payload.rs`
 /// in ratatoskr reads back: `id`, `uid`, `calendarIds`, `title`,
 /// `description`, `start`, `duration`, `showWithoutTime`, `timeZone`,
-/// `status`, `locations`, `participants`, `recurrenceRules`, `alerts`.
-/// `recurrenceOverrides` and `virtualLocations` are omitted in v0;
-/// ratatoskr's persist path tolerates absence on every field.
+/// `status`, `locations`, `participants`, `recurrenceRules`,
+/// `recurrenceOverrides` (exclusions only), `alerts`. `virtualLocations`
+/// is omitted; bifrost tolerates absence on every field.
 pub(super) fn serialize_event(e: &Event) -> Value {
     let mut out = Map::new();
     out.insert("@type".into(), Value::String("Event".into()));
@@ -73,9 +73,12 @@ pub(super) fn serialize_event(e: &Event) -> Value {
 
     if let Some(rrule) = &e.recurrence_rule {
         let parsed = crate::recurrence::ParsedRule::parse(rrule);
-        if let Some(rule_obj) = jscalendar_recurrence_rule(&parsed) {
+        if let Some(rule_obj) = jscalendar_recurrence_rule(&parsed, e) {
             out.insert("recurrenceRules".into(), Value::Array(vec![rule_obj]));
         }
+    }
+    if let Some(overrides) = serialize_recurrence_overrides(e) {
+        out.insert("recurrenceOverrides".into(), overrides);
     }
 
     if !e.reminders.is_empty() {
@@ -149,7 +152,10 @@ pub(super) fn ical_utc_to_rfc3339(value: &str) -> String {
 ///    byMonthDay?, byMonth?, count?, until? }`. `byDay` is an
 /// array of `NDay` objects (`{@type: NDay, day, nthOfPeriod?}`).
 /// Returns None when FREQ is missing.
-pub(super) fn jscalendar_recurrence_rule(rule: &crate::recurrence::ParsedRule) -> Option<Value> {
+pub(super) fn jscalendar_recurrence_rule(
+    rule: &crate::recurrence::ParsedRule,
+    e: &Event,
+) -> Option<Value> {
     let freq = rule.freq?;
     let mut obj = Map::new();
     obj.insert("@type".into(), Value::String("RecurrenceRule".into()));
@@ -198,12 +204,20 @@ pub(super) fn jscalendar_recurrence_rule(rule: &crate::recurrence::ParsedRule) -
         obj.insert("count".into(), Value::Number(c.into()));
     }
     if let Some(u) = rule.until {
-        // JSCalendar `until` is a LocalDateTime (no Z suffix).
-        // Drop the trailing Z; the canonical timeZone for our
-        // events is UTC anyway.
+        // JSCalendar `until` is a LocalDateTime in the event's zone: a
+        // stored local reading as written, a UTC bound as the zone's wall
+        // clock at it, a DATE as that day's start for an all-day series
+        // and its last second for a timed one (inclusive either way).
+        use crate::recurrence::Until;
+        let local = match u {
+            Until::Floating(dt) => dt,
+            Until::Utc(t) => e.local(t),
+            Until::Date(d) if e.is_all_day => d.to_datetime(civil::Time::midnight()),
+            Until::Date(d) => d.at(23, 59, 59, 0),
+        };
         obj.insert(
             "until".into(),
-            Value::String(u.strftime("%Y-%m-%dT%H:%M:%S").to_string()),
+            Value::String(local.strftime("%Y-%m-%dT%H:%M:%S").to_string()),
         );
     }
     Some(Value::Object(obj))
@@ -226,33 +240,117 @@ pub(super) fn jscalendar_recurrence_rule(rule: &crate::recurrence::ParsedRule) -
 /// without its end (which turned a bounded series into an endless
 /// one). A fractional `until` is refused because the stored RRULE
 /// `UNTIL` has no fraction, so keeping it would move the boundary.
-pub(super) fn parse_jscalendar_recurrence_rules(v: &Value) -> Result<Option<String>, Value> {
-    let until = match v
-        .as_array()
-        .and_then(|a| a.first())
-        .and_then(|f| f.get("until"))
-    {
+///
+/// The `until` is stored in the kind it was written in: a local reading
+/// (`recurrence::Until::Floating`), read in whatever zone the event has,
+/// so a later zone-only patch moves the cutoff with the series; for an
+/// all-day series a DATE. The iCalendar emitters lower it to UTC beside
+/// a timed start. `count` together with `until` is refused (RFC 5545
+/// forbids the pair).
+pub(super) fn parse_jscalendar_recurrence_rules(
+    v: &Value,
+    all_day: bool,
+) -> Result<Option<String>, Value> {
+    use crate::recurrence::Until;
+    let refuse = |m: &str| set_error_with_properties("invalidProperties", m, &["recurrenceRules"]);
+    let first = v.as_array().and_then(|a| a.first());
+    let until = match first.and_then(|f| f.get("until")) {
         // An explicit `until: null` is not a LocalDateTime either; reading
         // it as "absent" would store an unbounded series.
         None => None,
-        Some(u) => Some(
-            u.as_str()
+        Some(u) => {
+            let dt = u
+                .as_str()
                 .and_then(|s| crate::timeutil::parse_local_date_time(s).ok())
                 .filter(|dt| dt.subsec_nanosecond() == 0)
-                .and_then(crate::timeutil::utc)
                 .ok_or_else(|| {
-                    set_error_with_properties(
-                        "invalidProperties",
-                        "recurrenceRules until must be a whole-second LocalDateTime",
-                        &["recurrenceRules"],
-                    )
-                })?,
-        ),
+                    refuse("recurrenceRules until must be a whole-second LocalDateTime")
+                })?;
+            Some(if all_day {
+                Until::Date(dt.date())
+            } else {
+                Until::Floating(dt)
+            })
+        }
     };
+    if until.is_some() && first.and_then(|f| f.get("count")).is_some() {
+        return Err(refuse("recurrenceRules cannot carry both count and until"));
+    }
     Ok(rrule_from_jscalendar(v, until))
 }
 
-pub(super) fn rrule_from_jscalendar(v: &Value, until: Option<Timestamp>) -> Option<String> {
+/// The excluded occurrences a `recurrenceOverrides` value names, for a
+/// series that is `all_day` or timed in `tz` (`None`: UTC). Each key is
+/// the occurrence's LocalDateTime start; each value must be exactly
+/// `{"excluded": true}`, the one override the fixture stores (as an
+/// EXDATE). Any other override - an added occurrence (`{}`, an RDATE) or
+/// a patched instance - has no slot and is `invalidProperties`. `null`
+/// is no exclusions.
+pub(super) fn parse_recurrence_overrides(
+    v: &Value,
+    all_day: bool,
+    tz: Option<&jiff::tz::TimeZone>,
+) -> Result<Vec<Timestamp>, Value> {
+    let bad = |m: &str| invalid_property("recurrenceOverrides", m);
+    let map = match v {
+        Value::Null => return Ok(Vec::new()),
+        Value::Object(m) => m,
+        _ => return Err(bad("recurrenceOverrides must be an object or null")),
+    };
+    let mut out = Vec::with_capacity(map.len());
+    for (key, value) in map {
+        let excluded_only = value
+            .as_object()
+            .is_some_and(|o| o.len() == 1 && o.get("excluded") == Some(&Value::Bool(true)));
+        if !excluded_only {
+            return Err(bad(
+                "only exclusions ({\"excluded\": true}) are stored; other overrides are not",
+            ));
+        }
+        let local = crate::timeutil::parse_local_date_time(key)
+            .map_err(|_| bad("an override key must be a LocalDateTime"))?;
+        let at = if all_day {
+            if local.time() != civil::Time::midnight() {
+                return Err(bad("an all-day override key must be at midnight"));
+            }
+            crate::timeutil::utc_midnight(local.date())
+        } else {
+            match tz {
+                Some(tz) => crate::timeutil::local_to_instant(local, tz),
+                None => crate::timeutil::utc(local),
+            }
+        };
+        out.push(at.ok_or_else(|| bad("override key out of range"))?);
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The `recurrenceOverrides` projection of an event's exclusions: each
+/// keyed by its LocalDateTime in the event's zone (midnight of the date
+/// for all-day). A key cannot tell a fold's two sides apart.
+pub(super) fn serialize_recurrence_overrides(e: &Event) -> Option<Value> {
+    if e.recurrence_exdates.is_empty() {
+        return None;
+    }
+    let mut map = Map::new();
+    for ex in &e.recurrence_exdates {
+        let key = if e.is_all_day {
+            crate::timeutil::civil_utc(*ex)
+                .date()
+                .to_datetime(civil::Time::midnight())
+        } else {
+            e.local(*ex)
+        };
+        map.insert(key.to_string(), json!({ "excluded": true }));
+    }
+    Some(Value::Object(map))
+}
+
+pub(super) fn rrule_from_jscalendar(
+    v: &Value,
+    until: Option<crate::recurrence::Until>,
+) -> Option<String> {
     use crate::recurrence::{ByDay, Frequency, ParsedRule, Weekday};
     let arr = v.as_array()?;
     let first = arr.first()?.as_object()?;
@@ -544,7 +642,8 @@ pub(super) fn attendee_ids(attendees: &[EventAttendee]) -> Vec<String> {
 }
 
 /// JSCalendar `start` (the LocalDateTime the event's zone shows at its
-/// stored instant; a date for all-day) and `duration` (elapsed time).
+/// stored instant; a date for all-day) and `duration` (nominal days plus
+/// exact time, [`Nominal`]).
 pub(super) fn format_jscalendar_times(e: &Event) -> (String, String) {
     format_times(e.start, e.end, e.is_all_day, e.zone().as_ref())
 }
@@ -557,8 +656,8 @@ pub(super) fn format_times(
     is_all_day: bool,
     tz: Option<&jiff::tz::TimeZone>,
 ) -> (String, String) {
-    let span = end.duration_since(start);
     if is_all_day {
+        let span = end.duration_since(start);
         let start_str = start.strftime("%Y-%m-%d").to_string();
         let days = (span.as_secs() / 86400).max(1);
         (start_str, format!("P{days}D"))
@@ -567,43 +666,140 @@ pub(super) fn format_times(
             Some(tz) => crate::timeutil::instant_to_local(start, tz),
             None => crate::timeutil::civil_utc(start),
         };
-        (local.to_string(), format_duration_iso8601(span))
+        (
+            local.to_string(),
+            Nominal::between(start, end, tz).to_string(),
+        )
     }
 }
 
-pub(super) fn format_duration_iso8601(duration: jiff::SignedDuration) -> String {
-    if duration <= jiff::SignedDuration::ZERO {
-        return "PT0S".into();
+/// An RFC 8984 duration as JSCalendar applies it (1.4.6): whole days are
+/// NOMINAL - added to the start's wall clock in its zone, the target
+/// resolved with the earlier offset of a fold and past a gap - and the
+/// rest is exact time added afterwards. So `P1D` from 12:00 the day
+/// before a spring-forward ends at 12:00, where `PT24H` ends at 13:00.
+///
+/// The fixture stores an event as its two instants, not as the duration
+/// a client wrote, so a written `PT24H` reads back as `P1D` when the two
+/// span the same instants (and a CalDAV `DURATION` as the end it
+/// reached); the nominal-vs-exact choice is not kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Nominal {
+    pub(super) days: i64,
+    pub(super) exact: jiff::SignedDuration,
+}
+
+impl Nominal {
+    pub(super) fn parse(s: &str) -> Option<Self> {
+        parse_iso8601_duration(s)?;
+        let body = s.strip_prefix('P')?;
+        let (date, time) = body.split_once('T').unwrap_or((body, ""));
+        let days = if date.is_empty() {
+            0
+        } else {
+            parse_iso8601_duration(&format!("P{date}"))?.as_secs() / 86400
+        };
+        let exact = if time.is_empty() {
+            jiff::SignedDuration::ZERO
+        } else {
+            parse_iso8601_duration(&format!("PT{time}"))?
+        };
+        Some(Self { days, exact })
     }
-    let mut secs = duration.as_secs();
-    let nanos = duration.subsec_nanos();
-    let mut out = String::from("P");
-    let days = secs / 86400;
-    if days > 0 {
-        out.push_str(&format!("{days}D"));
-        secs %= 86400;
+
+    /// `start` plus this duration, the days added in `tz` (`None`: UTC).
+    /// With no days the stored instant is added to directly, so a start
+    /// on a fold's second side keeps that side.
+    pub(super) fn add_to(
+        self,
+        start: Timestamp,
+        tz: Option<&jiff::tz::TimeZone>,
+    ) -> Option<Timestamp> {
+        let base = if self.days == 0 {
+            start
+        } else {
+            start
+                .to_zoned_datetime(tz.cloned().unwrap_or(jiff::tz::TimeZone::UTC))
+                .checked_add(jiff::Span::new().try_days(self.days).ok()?)
+                .ok()?
+                .timestamp()
+        };
+        base.checked_add(self.exact).ok()
     }
-    if secs > 0 || nanos > 0 {
-        out.push('T');
-        let hours = secs / 3600;
-        if hours > 0 {
-            out.push_str(&format!("{hours}H"));
-            secs %= 3600;
+
+    /// The duration from `start` to `end` in `tz`: the most whole days
+    /// whose resolved day anchor does not pass `end`, then the exact
+    /// remainder from that anchor (so an Oslo 02:30 to 03:30 the next
+    /// day across spring-forward is `P1D`, the day anchor resolving past
+    /// the gap, not `P1DT1H`). [`Self::add_to`] gives `end` back.
+    pub(super) fn between(
+        start: Timestamp,
+        end: Timestamp,
+        tz: Option<&jiff::tz::TimeZone>,
+    ) -> Self {
+        let zone = tz.cloned().unwrap_or(jiff::tz::TimeZone::UTC);
+        let mut days = start
+            .to_zoned_datetime(zone.clone())
+            .date()
+            .until(end.to_zoned_datetime(zone).date())
+            .map_or(0, |s| i64::from(s.get_days()))
+            .max(0);
+        while days > 0 {
+            let candidate = Self {
+                days,
+                exact: jiff::SignedDuration::ZERO,
+            };
+            if let Some(anchor) = candidate.add_to(start, tz)
+                && anchor <= end
+            {
+                return Self {
+                    days,
+                    exact: end.duration_since(anchor),
+                };
+            }
+            days -= 1;
         }
-        let minutes = secs / 60;
-        if minutes > 0 || (hours > 0 && (secs % 60 > 0 || nanos > 0)) {
-            out.push_str(&format!("{minutes}M"));
-            secs %= 60;
-        }
-        if nanos > 0 {
-            let fraction = format!("{nanos:09}");
-            let fraction = fraction.trim_end_matches('0');
-            out.push_str(&format!("{secs}.{fraction}S"));
-        } else if secs > 0 {
-            out.push_str(&format!("{secs}S"));
+        Self {
+            days: 0,
+            exact: end.duration_since(start).max(jiff::SignedDuration::ZERO),
         }
     }
-    out
+}
+
+impl std::fmt::Display for Nominal {
+    /// `P{d}D` and / or `T{h}H{m}M{s}S` (exact hours may pass 24 across a
+    /// fall-back day and are never folded into days); `PT0S` when empty.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.days <= 0 && self.exact <= jiff::SignedDuration::ZERO {
+            return f.write_str("PT0S");
+        }
+        f.write_str("P")?;
+        if self.days > 0 {
+            write!(f, "{}D", self.days)?;
+        }
+        if self.exact > jiff::SignedDuration::ZERO {
+            let mut secs = self.exact.as_secs();
+            let nanos = self.exact.subsec_nanos();
+            f.write_str("T")?;
+            let hours = secs / 3600;
+            if hours > 0 {
+                write!(f, "{hours}H")?;
+                secs %= 3600;
+            }
+            let minutes = secs / 60;
+            if minutes > 0 || (hours > 0 && (secs % 60 > 0 || nanos > 0)) {
+                write!(f, "{minutes}M")?;
+                secs %= 60;
+            }
+            if nanos > 0 {
+                let fraction = format!("{nanos:09}");
+                write!(f, "{secs}.{}S", fraction.trim_end_matches('0'))?;
+            } else if secs > 0 {
+                write!(f, "{secs}S")?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The instants a JSCalendar `start` + `duration` name. A timed `start`
@@ -639,19 +835,25 @@ pub(super) fn parse_jscalendar_times(
             None => crate::timeutil::utc(local)?,
         }
     };
-    let duration = parse_iso8601_duration(duration)?;
+    let duration = Nominal::parse(duration)?;
     // An all-day end is an exclusive date label like its start; a
     // part-day duration would store an instant every other projection
     // reads as a date.
     if is_all_day && !is_whole_days(duration) {
         return None;
     }
-    Some((start_dt, start_dt.checked_add(duration).ok()?))
+    let tz = if is_all_day { None } else { tz };
+    Some((start_dt, duration.add_to(start_dt, tz)?))
 }
 
-/// Whether `d` is a positive whole number of days.
-pub(super) fn is_whole_days(d: jiff::SignedDuration) -> bool {
-    d.is_positive() && d.subsec_nanos() == 0 && d.as_secs() % 86400 == 0
+/// Whether `d` is a positive whole number of days (an all-day event's
+/// span; written `PT24H` multiples count, all-day labels being UTC).
+pub(super) fn is_whole_days(d: Nominal) -> bool {
+    let e = d.exact;
+    d.days >= 0
+        && e.subsec_nanos() == 0
+        && e.as_secs() % 86400 == 0
+        && (d.days > 0 || e.is_positive())
 }
 
 /// A `CalendarEvent/set` `timeZone` value: the stored zone name (`None`
@@ -742,6 +944,12 @@ mod tests {
     /// Test-local stand-in for the old `Utc.with_ymd_and_hms`.
     fn utc_ymd_hms(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> Option<Timestamp> {
         crate::timeutil::ymd_hms(y, mo, d, h, mi, s)
+    }
+
+    /// An elapsed duration as written in UTC, where days are 24 hours.
+    fn format_duration_iso8601(d: jiff::SignedDuration) -> String {
+        let t0 = utc_ymd_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        Nominal::between(t0, t0.checked_add(d).unwrap(), None).to_string()
     }
 
     #[test]
@@ -863,11 +1071,19 @@ mod tests {
     #[test]
     fn recurrence_until_refuses_what_it_used_to_drop() {
         let ok = json!([{ "frequency": "daily", "until": "2026-02-01T00:00:00" }]);
+        // Kept as the local reading it is (floating), and as a DATE for
+        // an all-day series.
         assert!(
-            parse_jscalendar_recurrence_rules(&ok)
+            parse_jscalendar_recurrence_rules(&ok, false)
                 .unwrap()
                 .unwrap()
-                .contains("UNTIL=")
+                .ends_with("UNTIL=20260201T000000")
+        );
+        assert!(
+            parse_jscalendar_recurrence_rules(&ok, true)
+                .unwrap()
+                .unwrap()
+                .ends_with("UNTIL=20260201")
         );
         for bad in [
             json!("2026-02-01T00:00:00Z"),
@@ -876,7 +1092,64 @@ mod tests {
             json!(null),
         ] {
             let v = json!([{ "frequency": "daily", "until": bad }]);
-            assert!(parse_jscalendar_recurrence_rules(&v).is_err(), "{bad}");
+            assert!(
+                parse_jscalendar_recurrence_rules(&v, false).is_err(),
+                "{bad}"
+            );
+        }
+        let both = json!([{ "frequency": "daily", "count": 3, "until": "2026-02-01T00:00:00" }]);
+        assert!(parse_jscalendar_recurrence_rules(&both, false).is_err());
+    }
+
+    #[test]
+    fn duration_is_nominal_days_in_the_zone() {
+        let oslo = jiff::tz::TimeZone::get("Europe/Oslo").unwrap();
+        // Noon the day before spring-forward (2026-03-29) to noon after:
+        // 23 elapsed hours, one nominal day.
+        let start = utc_ymd_hms(2026, 3, 28, 11, 0, 0).unwrap();
+        let end = utc_ymd_hms(2026, 3, 29, 10, 0, 0).unwrap();
+        assert_eq!(format_times(start, end, false, Some(&oslo)).1, "P1D");
+        let (s, e) =
+            parse_jscalendar_times("2026-03-28T12:00:00", "P1D", false, Some(&oslo)).unwrap();
+        assert_eq!((s, e), (start, end));
+        // PT24H is exact: 13:00 local.
+        let (_, e) =
+            parse_jscalendar_times("2026-03-28T12:00:00", "PT24H", false, Some(&oslo)).unwrap();
+        assert_eq!(e, utc_ymd_hms(2026, 3, 29, 11, 0, 0).unwrap());
+        // 02:30 to the gap-resolved 03:30 next day reads P1D, not P1DT1H.
+        let start = utc_ymd_hms(2026, 3, 28, 1, 30, 0).unwrap();
+        let end = utc_ymd_hms(2026, 3, 29, 1, 30, 0).unwrap();
+        assert_eq!(format_times(start, end, false, Some(&oslo)).1, "P1D");
+        // A fall-back day keeps its 25 hours as exact time past the day.
+        let start = utc_ymd_hms(2026, 10, 24, 22, 0, 0).unwrap();
+        let end = utc_ymd_hms(2026, 10, 26, 0, 0, 0).unwrap();
+        assert_eq!(format_times(start, end, false, Some(&oslo)).1, "P1DT1H");
+    }
+
+    #[test]
+    fn overrides_take_exclusions_only() {
+        let oslo = jiff::tz::TimeZone::get("Europe/Oslo").unwrap();
+        let v = json!({ "2026-06-04T12:00:00": { "excluded": true } });
+        assert_eq!(
+            parse_recurrence_overrides(&v, false, Some(&oslo)).unwrap(),
+            vec![utc_ymd_hms(2026, 6, 4, 10, 0, 0).unwrap()]
+        );
+        assert!(
+            parse_recurrence_overrides(&Value::Null, false, None)
+                .unwrap()
+                .is_empty()
+        );
+        for bad in [
+            json!({ "2026-06-04T12:00:00": {} }),
+            json!({ "2026-06-04T12:00:00": { "excluded": true, "title": "x" } }),
+            json!({ "2026-06-04T12:00:00": { "title": "moved" } }),
+            json!({ "2026-06-04": { "excluded": true } }),
+            json!([]),
+        ] {
+            assert!(
+                parse_recurrence_overrides(&bad, false, None).is_err(),
+                "{bad}"
+            );
         }
     }
 

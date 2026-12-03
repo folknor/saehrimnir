@@ -465,11 +465,13 @@ async fn put_creates_new_event_and_returns_etag() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
-    let etag = resp.headers().get("ETag").unwrap().to_str().unwrap();
-    assert!(etag.starts_with('"'));
+    // The server serves its own projection, not these bytes, so it
+    // promises no strong validator for them (RFC 4791 5.3.4).
+    assert!(resp.headers().get("ETag").is_none());
 
     // GET round-trip sees the new event.
     let resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("GET")
@@ -480,10 +482,59 @@ async fn put_creates_new_event_and_returns_etag() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    let get_etag = resp
+        .headers()
+        .get("ETag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
     let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let body = String::from_utf8(body_bytes.to_vec()).unwrap();
     assert!(body.contains("UID:ev-new"));
     assert!(body.contains("SUMMARY:Sprint planning"));
+
+    // PUT the served bytes back verbatim (with the summary edited the way
+    // the server itself writes it): this time they are what a GET will
+    // serve, so the response carries the new strong ETag, and a GET
+    // agrees.
+    let edited = body.replace("Sprint planning", "Sprint review");
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/calendars/account-1/cal-work/ev-new.ics")
+                .body(Body::from(edited.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let put_etag = resp
+        .headers()
+        .get("ETag")
+        .expect("verbatim PUT")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(put_etag, get_etag);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/calendars/account-1/cal-work/ev-new.ics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.headers().get("ETag").unwrap().to_str().unwrap(),
+        put_etag
+    );
+    let served = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(String::from_utf8(served.to_vec()).unwrap(), edited);
 }
 
 #[tokio::test]
@@ -531,8 +582,10 @@ async fn put_updates_existing_event_and_etag_changes() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    let new_etag = resp.headers().get("ETag").unwrap().to_str().unwrap();
-    assert_ne!(new_etag, baseline_etag, "ETag must cycle on update");
+    assert!(
+        resp.headers().get("ETag").is_none(),
+        "bytes were re-serialized"
+    );
 
     // Subsequent GET reflects the rescheduled time.
     let resp = app
@@ -545,6 +598,8 @@ async fn put_updates_existing_event_and_etag_changes() {
         )
         .await
         .unwrap();
+    let new_etag = resp.headers().get("ETag").unwrap().to_str().unwrap();
+    assert_ne!(new_etag, baseline_etag, "ETag must cycle on update");
     let body = String::from_utf8(
         resp.into_body()
             .collect()
@@ -665,7 +720,7 @@ async fn put_with_multi_vevent_body_returns_400() {
 }
 
 #[tokio::test]
-async fn put_if_match_accepts_quoted_wildcard_and_requires_strong_tags() {
+async fn put_if_match_wildcard_is_bare_and_tags_are_strong() {
     let app = router();
 
     // Get baseline ETag for ev-001.
@@ -688,25 +743,28 @@ async fn put_if_match_accepts_quoted_wildcard_and_requires_strong_tags() {
         .unwrap()
         .to_string();
 
-    // PUT with quoted wildcard. ev-001 exists, so this matches.
+    // A quoted `"*"` is an ordinary entity tag (RFC 9110 13.1.1), not
+    // the wildcard, so it matches nothing; the bare `*` bifrost sends
+    // matches the existing resource.
     let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-001\r\nSUMMARY:V1\r\nDTSTART:20260115T090000Z\r\nDTEND:20260115T091500Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/calendars/account-1/cal-work/ev-001.ics")
-                .header("If-Match", "\"*\"")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::NO_CONTENT,
-        "quoted wildcard should match an existing resource (PUT-update returns 204)"
-    );
+    for (condition, want) in [
+        ("\"*\"", StatusCode::PRECONDITION_FAILED),
+        ("*", StatusCode::NO_CONTENT),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/calendars/account-1/cal-work/ev-001.ics")
+                    .header("If-Match", condition)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), want, "If-Match: {condition}");
+    }
 
     // PUT with W/<current-etag> (weak validator wrapping the current
     // etag). After the previous PUT the etag changed, so refetch.
@@ -1456,6 +1514,72 @@ END:VCALENDAR\r\n";
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=4"));
     assert!(body.contains("EXDATE:20260415T140000Z"));
+}
+
+/// A zoned event survives the GET -> edit -> PUT round trip a CalDAV
+/// client makes (bifrost patches the served body and PUTs it back): the
+/// TZID wall clock is read in its zone, not as UTC digits, the zone is
+/// kept, and so are the alarms and the zoned exclusions.
+#[tokio::test]
+async fn caldav_zoned_event_round_trips_through_put() {
+    let app = recurrence_router();
+    let ical = "BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VTIMEZONE\r\n\
+TZID:Europe/Oslo\r\n\
+END:VTIMEZONE\r\n\
+BEGIN:VEVENT\r\n\
+UID:ev-oslo\r\n\
+SUMMARY:Planning\r\n\
+DTSTART;TZID=Europe/Oslo:20260302T090000\r\n\
+DTEND;TZID=Europe/Oslo:20260302T100000\r\n\
+RRULE:FREQ=WEEKLY;UNTIL=20260427T070000Z\r\n\
+EXDATE;TZID=Europe/Oslo:20260330T090000\r\n\
+BEGIN:VALARM\r\n\
+ACTION:DISPLAY\r\n\
+DESCRIPTION:Reminder\r\n\
+TRIGGER:-PT10M\r\n\
+END:VALARM\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+    let put = |body: String| {
+        Request::builder()
+            .method("PUT")
+            .uri("/calendars/account-1/cal-work/ev-oslo.ics")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let resp = app.clone().oneshot(put(ical.to_string())).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let get = || async {
+        send_with(
+            app.clone(),
+            "GET",
+            "/calendars/account-1/cal-work/ev-oslo.ics",
+            None,
+            "",
+        )
+        .await
+    };
+    let (_, served) = get().await;
+    for line in [
+        "DTSTART;TZID=Europe/Oslo:20260302T090000\r\n",
+        "DTEND;TZID=Europe/Oslo:20260302T100000\r\n",
+        // 09:00 CEST is 07:00Z.
+        "EXDATE;TZID=Europe/Oslo:20260330T090000\r\n",
+        "UNTIL=20260427T070000Z",
+        "TRIGGER:-PT10M\r\n",
+    ] {
+        assert!(served.contains(line), "{line:?} missing: {served}");
+    }
+    // Edit the served bytes and PUT them back: nothing moves but the
+    // summary, and the stored body is now exactly what was sent.
+    let edited = served.replace("SUMMARY:Planning", "SUMMARY:Planning v2");
+    let resp = app.clone().oneshot(put(edited.clone())).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(resp.headers().get("ETag").is_some());
+    let (_, again) = get().await;
+    assert_eq!(again, edited);
 }
 
 // ── Multi-account principal scoping ─────────────────────────────────

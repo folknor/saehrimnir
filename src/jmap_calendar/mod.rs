@@ -32,9 +32,9 @@ use crate::fixture::{Calendar, Event, Fixture, MutationDiff};
 use crate::jmap::{invalid_property, set_error, set_error_with_properties};
 use crate::jmap_scope::{CreatedIds, SetScope};
 use jscalendar::{
-    apply_participant_path_patch, format_duration_iso8601, is_whole_days, parse_iso8601_duration,
-    parse_jscalendar_recurrence_rules, parse_jscalendar_times, parse_participants,
-    parse_written_zone, serialize_event,
+    Nominal, apply_participant_path_patch, is_whole_days, parse_jscalendar_recurrence_rules,
+    parse_jscalendar_times, parse_participants, parse_recurrence_overrides, parse_written_zone,
+    serialize_event,
 };
 
 // ── Calendar/get ────────────────────────────────────────────────────
@@ -110,6 +110,60 @@ fn my_rights_all_true() -> Value {
         r.insert(k.into(), Value::Bool(true));
     }
     Value::Object(r)
+}
+
+// ── ParticipantIdentity/get ─────────────────────────────────────────
+
+/// `ParticipantIdentity/get` (JMAP Calendars): the addresses the account
+/// takes part in scheduling as. bifrost's JMAP RSVP asks for them first
+/// and answers as the participant whose `calendarAddress` matches one
+/// (`calendar_ops.rs` `participant_identity_addresses`); with no
+/// identity it cannot RSVP at all. Each account has exactly one, its own
+/// address: id `participant-<accountId>`, `calendarAddress`
+/// `mailto:<account name>` (the scheme the participant projection
+/// emits), `isDefault` true. Scoped to the request's `accountId`; read
+/// only (no `/set`, `/changes`).
+#[allow(
+    dead_code,
+    reason = "to be registered in the JMAP method table in src/jmap.rs, which another change owns"
+)]
+pub(crate) fn participant_identity_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
+    let account_id = require_account(fixture, args)?;
+    let Some(account) = fixture.account(account_id) else {
+        return Err(invalid_args("unknown accountId"));
+    };
+    let id = format!("participant-{account_id}");
+    let identity = json!({
+        "id": id,
+        "name": account.name,
+        "calendarAddress": format!("mailto:{}", account.name),
+        "isDefault": true,
+    });
+    let (list, not_found) = match args.get("ids") {
+        None | Some(Value::Null) => (vec![identity], vec![]),
+        Some(Value::Array(requested)) => {
+            let mut list = Vec::new();
+            let mut not_found = Vec::new();
+            for v in requested {
+                let Some(want) = v.as_str() else {
+                    return Err(invalid_args("ids must be an array of strings"));
+                };
+                if want == id && list.is_empty() {
+                    list.push(identity.clone());
+                } else if want != id {
+                    not_found.push(Value::String(want.to_string()));
+                }
+            }
+            (list, not_found)
+        }
+        Some(_) => return Err(invalid_args("ids must be an array or null")),
+    };
+    Ok(json!({
+        "accountId": account_id,
+        "state": fixture.state_for(account_id),
+        "list": list,
+        "notFound": not_found,
+    }))
 }
 
 // ── CalendarEvent/get ───────────────────────────────────────────────
@@ -264,6 +318,7 @@ impl EventFilter {
             e.start,
             e.end,
             e.recurrence_rule.as_deref(),
+            e.zone().as_ref(),
             self.after,
             self.before,
         ) {
@@ -556,8 +611,12 @@ fn build_event_from_create(
     let server_id = fix.mint_event_id();
     let account_id = scope.account_id.to_string();
     let recurrence_rule = match obj.get("recurrenceRules") {
-        Some(v) => parse_jscalendar_recurrence_rules(v)?,
+        Some(v) => parse_jscalendar_recurrence_rules(v, is_all_day)?,
         None => None,
+    };
+    let recurrence_exdates = match obj.get("recurrenceOverrides") {
+        Some(v) => parse_recurrence_overrides(v, is_all_day, tz.as_ref())?,
+        None => Vec::new(),
     };
     Ok((
         server_id.clone(),
@@ -575,11 +634,9 @@ fn build_event_from_create(
             attendees,
             is_all_day,
             recurrence_rule,
-            // JSCalendar models exceptions via `recurrenceOverrides`
-            // rather than EXDATE arrays. v0 doesn't model those on
-            // the write path; the fixture's static authoring shape
-            // keeps the field accessible if needed.
-            recurrence_exdates: vec![],
+            // `recurrenceOverrides` entries of exactly `{excluded: true}`;
+            // any other override is refused (`parse_recurrence_overrides`).
+            recurrence_exdates,
             // The written zone anchors the event (`Event::time_zone`).
             // Reminders and a raw CalDAV body are not authored here; the
             // static `[[event]]` fixture shape stages those for reads.
@@ -614,6 +671,17 @@ fn apply_event_patch(
     // all-day takes the date from there, not from the UTC instant), the
     // label's midnight for an all-day one.
     let prior_local_start = event.local(event.start);
+    // The duration as the event read before the patch.
+    let prior_duration = jscalendar::format_jscalendar_times(event).1;
+    // The series frame before the patch, and each exclusion's local key
+    // in it (what `recurrenceOverrides` showed the client).
+    let prior_zone = event.time_zone.clone();
+    let prior_all_day = event.is_all_day;
+    let prior_keys: Vec<jiff::civil::DateTime> = event
+        .recurrence_exdates
+        .iter()
+        .map(|ex| event.local(*ex))
+        .collect();
     // What a flag-only flip to all-day lands on: the local dates the
     // timed event covers, the same labels a Graph flip produces.
     let flip_labels = (!event.is_all_day).then(|| event.all_day_labels());
@@ -649,18 +717,16 @@ fn apply_event_patch(
             key if key == "calendarIds" || key.starts_with("calendarIds/") => {
                 // Folded above.
             }
-            "recurrenceRules" => {
-                // null / empty array clears recurrence; a
-                // non-empty array replaces it with the first
-                // rule's RRULE projection (v0 authors at most
-                // one rule per event).
-                if v.is_null() {
-                    event.recurrence_rule = None;
-                    event.recurrence_exdates.clear();
-                } else {
-                    event.recurrence_rule = parse_jscalendar_recurrence_rules(v)?;
-                    event.recurrence_exdates.clear();
-                }
+            "recurrenceRules" | "recurrenceOverrides" => {
+                // Applied after the times below: an `until` and an
+                // override key are local date-times read against the
+                // series as the patch leaves it.
+            }
+            key if key.starts_with("recurrenceOverrides/") => {
+                return Err(invalid_property(
+                    "recurrenceOverrides",
+                    "patch recurrenceOverrides as a whole",
+                ));
             }
             _ => {
                 // Quietly ignore properties v0 doesn't model. Real
@@ -696,6 +762,72 @@ fn apply_event_patch(
         Some(v) => Some(parse_written_zone(v)?),
         None => None,
     };
+    apply_time_patch(
+        event,
+        obj,
+        zone_patch.as_ref(),
+        prior_local_start,
+        &prior_duration,
+        flip_labels,
+    )?;
+    // A new rule replaces the old one; the exclusions stay unless the
+    // patch says otherwise (a rule cleared to null takes them with it,
+    // there being no series left). A supplied `recurrenceOverrides` (null
+    // clears) sets them. Otherwise, when the patch moved the series' zone
+    // or flipped it between timed and all-day, each exclusion keeps the
+    // LOCAL key the client last read, as the start and a floating `until`
+    // do: re-read in the new zone, or on its date for an all-day series,
+    // or on its date at the new start's clock for a timed one.
+    if let Some(v) = obj.get("recurrenceRules") {
+        if v.is_null() {
+            event.recurrence_rule = None;
+            event.recurrence_exdates.clear();
+        } else {
+            event.recurrence_rule = parse_jscalendar_recurrence_rules(v, event.is_all_day)?;
+        }
+    }
+    let tz = event.zone();
+    if let Some(v) = obj.get("recurrenceOverrides") {
+        event.recurrence_exdates = parse_recurrence_overrides(v, event.is_all_day, tz.as_ref())?;
+    } else if (prior_zone != event.time_zone || prior_all_day != event.is_all_day)
+        && !event.recurrence_exdates.is_empty()
+    {
+        let start_clock = event.local(event.start).time();
+        let mut moved = Vec::with_capacity(prior_keys.len());
+        for key in &prior_keys {
+            let at = if event.is_all_day {
+                crate::timeutil::utc_midnight(key.date())
+            } else {
+                let local = if prior_all_day {
+                    key.date().to_datetime(start_clock)
+                } else {
+                    *key
+                };
+                match &tz {
+                    Some(tz) => crate::timeutil::local_to_instant(local, tz),
+                    None => crate::timeutil::utc(local),
+                }
+            };
+            moved.push(at.ok_or_else(|| {
+                invalid_property("recurrenceOverrides", "an exclusion moved out of range")
+            })?);
+        }
+        moved.sort();
+        event.recurrence_exdates = moved;
+    }
+    Ok(())
+}
+
+/// The `start` / `duration` / `showWithoutTime` / `timeZone` half of a
+/// `CalendarEvent/set` patch.
+fn apply_time_patch(
+    event: &mut Event,
+    obj: &Map<String, Value>,
+    zone_patch: Option<&jscalendar::WrittenZone>,
+    prior_local_start: jiff::civil::DateTime,
+    prior_duration: &str,
+    flip_labels: Option<(Timestamp, Timestamp)>,
+) -> Result<(), Value> {
     if obj.contains_key("duration")
         && !obj.contains_key("start")
         && !obj.contains_key("showWithoutTime")
@@ -704,7 +836,7 @@ fn apply_event_patch(
         let duration = obj
             .get("duration")
             .and_then(Value::as_str)
-            .and_then(parse_iso8601_duration)
+            .and_then(Nominal::parse)
             .ok_or_else(|| invalid_property("duration", "could not parse duration"))?;
         if event.is_all_day && !is_whole_days(duration) {
             return Err(invalid_property(
@@ -712,10 +844,9 @@ fn apply_event_patch(
                 "an all-day event's duration must be whole days",
             ));
         }
-        event.end = event
-            .start
-            .checked_add(duration)
-            .map_err(|_| invalid_property("duration", "duration out of range"))?;
+        event.end = duration
+            .add_to(event.start, event.zone().as_ref())
+            .ok_or_else(|| invalid_property("duration", "duration out of range"))?;
         return Ok(());
     }
     if obj.contains_key("start")
@@ -740,7 +871,7 @@ fn apply_event_patch(
                     prior_local_start.to_string()
                 }
             });
-        if let Some((name, _)) = &zone_patch {
+        if let Some((name, _)) = zone_patch {
             event.time_zone.clone_from(name);
         }
         if event.is_all_day {
@@ -757,10 +888,11 @@ fn apply_event_patch(
         }
         let old_span = event.end.duration_since(event.start);
         let secs = old_span.as_secs();
+        // An untouched duration keeps the value the client last read.
         let default_duration = if event.is_all_day {
             format!("P{}D", (secs / 86400).max(1))
         } else {
-            format_duration_iso8601(old_span)
+            prior_duration.to_string()
         };
         let duration_str = obj
             .get("duration")
@@ -800,4 +932,40 @@ fn require_account<'a>(fixture: &'a Fixture, args: &'a Value) -> Result<&'a str,
 
 fn invalid_args(description: &str) -> Value {
     json!({"type": "invalidArguments", "description": description})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn participant_identity_is_the_requested_account_own_address() {
+        let fixture = crate::fixture::load(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/fixtures/multi-account-small.toml"
+        )))
+        .expect("fixture loads");
+        for (account, address) in [
+            ("account-primary", "primary@example.com"),
+            ("account-secondary", "secondary@example.com"),
+        ] {
+            let got =
+                participant_identity_get(&fixture, &json!({ "accountId": account })).expect("get");
+            assert_eq!(got["accountId"], account);
+            assert_eq!(got["notFound"], json!([]));
+            let list = got["list"].as_array().expect("list");
+            assert_eq!(list.len(), 1, "{got}");
+            assert_eq!(list[0]["id"], format!("participant-{account}"));
+            assert_eq!(list[0]["calendarAddress"], format!("mailto:{address}"));
+            assert_eq!(list[0]["isDefault"], true);
+        }
+        let got = participant_identity_get(
+            &fixture,
+            &json!({ "accountId": "account-primary", "ids": ["participant-account-secondary"] }),
+        )
+        .expect("get");
+        assert_eq!(got["list"], json!([]));
+        assert_eq!(got["notFound"], json!(["participant-account-secondary"]));
+        assert!(participant_identity_get(&fixture, &json!({ "accountId": "nobody" })).is_err());
+    }
 }

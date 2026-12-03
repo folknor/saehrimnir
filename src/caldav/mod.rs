@@ -24,6 +24,7 @@
 //!
 //! See `reference/ratatoskr-caldav-surface.md` for the wire shape.
 
+pub(crate) mod etag;
 pub mod ical;
 mod query;
 mod sync;
@@ -40,6 +41,7 @@ use axum::{
 use serde_json::json;
 
 use crate::shared::SharedHandles;
+use etag::{IfMatchOutcome, if_match as if_match_matches};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -801,57 +803,6 @@ fn event_etag(fixture: &crate::fixture::Fixture, event_id: &str) -> String {
     format!("\"{tag}\"")
 }
 
-/// Outcome of an If-Match precondition check.
-#[derive(Debug, PartialEq, Eq)]
-enum IfMatchOutcome {
-    /// At least one tag in the header matched the current resource
-    /// (or a wildcard against an existing resource).
-    Match,
-    /// The header was a wildcard but the resource does not exist.
-    /// PUT distinguishes this case (it 412s); DELETE always has
-    /// the resource (it 404s before getting here) so the
-    /// distinction is mostly for the PUT path.
-    WildcardNoResource,
-    /// No tag matched.
-    NoMatch,
-}
-
-/// RFC 9110 section 13.1.1 requires strong comparison for If-Match.
-/// Preserve support for bare strong tags and the quoted wildcard.
-fn if_match_matches(header_value: &str, current_etag: Option<&str>) -> IfMatchOutcome {
-    let cur_unquoted = current_etag
-        .filter(|etag| !etag.starts_with("W/"))
-        .map(unquote_etag);
-    for tag in header_value.split(',') {
-        let trimmed = tag.trim();
-        if trimmed.starts_with("W/") {
-            continue;
-        }
-        let unquoted = unquote_etag(trimmed);
-        if unquoted == "*" {
-            return if current_etag.is_some() {
-                IfMatchOutcome::Match
-            } else {
-                IfMatchOutcome::WildcardNoResource
-            };
-        }
-        if let Some(cur) = cur_unquoted
-            && unquoted == cur
-        {
-            return IfMatchOutcome::Match;
-        }
-    }
-    IfMatchOutcome::NoMatch
-}
-
-/// Strip surrounding double quotes from an ETag, leaving the
-/// opaque body. Idempotent: an unquoted input passes through.
-fn unquote_etag(s: &str) -> &str {
-    s.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(s)
-}
-
 fn handle_report(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) -> Response {
     let body_str = match body_to_str(body) {
         Ok(s) => s,
@@ -1055,10 +1006,8 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
         Ok(s) => s,
         Err(r) => return r,
     };
-    let if_match = headers
-        .get("if-match")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
+    let if_match_field = etag::if_match_field(headers);
+    let if_match = if_match_field.as_deref();
     let if_none_match = headers
         .get("if-none-match")
         .and_then(|v| v.to_str().ok())
@@ -1143,18 +1092,6 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
     // back to the path's event_id so a malformed body still routes
     // to the URL.
     let id = parsed.uid.unwrap_or_else(|| event_id.clone());
-    let start = match parsed.start {
-        Some(s) => s,
-        None => return bad_request("VEVENT missing DTSTART"),
-    };
-    let end = match parsed.end {
-        Some(s) => s,
-        // Real CalDAV allows DTEND to be omitted (then DURATION
-        // applies, or it's an instantaneous event). v0 fixtures
-        // always carry both; default DTEND to `start + 1h` to
-        // match `synthesize_event_dto`'s behaviour in ratatoskr.
-        None => start + jiff::SignedDuration::from_hours(1),
-    };
     // Derive the event's account from the principal that owns the
     // URL. The calendar exists in this principal's space (we already
     // checked `calendars_for(&user)` above), so `user` is the
@@ -1166,24 +1103,28 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
         subject: parsed.summary.unwrap_or_default(),
         body_preview: None,
         body_text: parsed.description,
-        start,
-        end,
+        start: parsed.start,
+        end: parsed.end,
         location: parsed.location,
         organizer: parsed.organizer,
         attendees: parsed.attendees,
         is_all_day: parsed.is_all_day,
         recurrence_rule: parsed.recurrence_rule,
         recurrence_exdates: parsed.recurrence_exdates,
-        // The v0 PUT parser (`ical::parse_vevent`) does not extract
-        // per-event timezone, VALARM reminders, or preserve a raw
-        // multi-VEVENT body, so a PUT-written event drops those.
-        // Reads of the structured fields still round-trip; the
-        // static `[[event]]` shape is the authoring path for the
-        // TZID / reminder / multi-VEVENT read affordances.
-        time_zone: None,
-        reminders: Vec::new(),
+        // The DTSTART zone and the VALARM subset are stored
+        // (`ical::parse_vevent`). A raw multi-VEVENT body is refused by
+        // the parser; the PUT replaces any authored `raw_ical`, which
+        // would otherwise go on serving the bytes this write replaced.
+        time_zone: parsed.time_zone,
+        reminders: parsed.reminders,
         raw_ical: None,
     };
+    // RFC 4791 5.3.4: a strong ETag in the PUT response promises that a
+    // GET serves the octets just written. The mock stores the parsed
+    // record and serves its own projection, so the tag is returned only
+    // when that projection IS the request body, byte for byte; otherwise
+    // the client must GET (or PROPFIND) for the validator.
+    let stored_verbatim = ical::event_to_ical(&new_event) == body_str;
     let was_create = existing_idx.is_none();
     fixture.mutate(|f| match existing_idx {
         Some(idx) => {
@@ -1201,24 +1142,23 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
             }
         }
     });
-    let etag = event_etag(&fixture, &id);
     let status = if was_create {
         StatusCode::CREATED
     } else {
         StatusCode::NO_CONTENT
     };
-    Response::builder()
-        .status(status)
-        .header("ETag", etag)
+    let mut response = Response::builder().status(status);
+    if stored_verbatim {
+        response = response.header("ETag", event_etag(&fixture, &id));
+    }
+    response
         .body(Body::empty())
         .expect("static PUT response builds")
 }
 
 fn handle_delete(state: &AppState, path: &str, headers: &HeaderMap) -> Response {
-    let if_match = headers
-        .get("if-match")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
+    let if_match_field = etag::if_match_field(headers);
+    let if_match = if_match_field.as_deref();
     let mut fixture = state.shared.fixture.write().expect("fixture lock poisoned");
     let (user, calendar_id, event_id) = match parse_path(&fixture, path) {
         ResourcePath::Event {
@@ -1465,6 +1405,7 @@ fn handle_mkcalendar(state: &AppState, path: &str, body: &[u8]) -> Response {
         is_default: false,
         account_id: user.clone(),
         caldav_empty_report: false,
+        access_role: crate::fixture::CalendarRole::Owner,
     };
     let cal_id_for_diff = calendar_id.clone();
     fixture.mutate(|f| {
@@ -1502,10 +1443,8 @@ fn handle_move(state: &AppState, path: &str, headers: &HeaderMap) -> Response {
         Ok(d) => d,
         Err(r) => return r,
     };
-    let if_match = headers
-        .get("if-match")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
+    let if_match_field = etag::if_match_field(headers);
+    let if_match = if_match_field.as_deref();
     let mut fixture = state.shared.fixture.write().expect("fixture lock poisoned");
     let ResourcePath::Event {
         user,

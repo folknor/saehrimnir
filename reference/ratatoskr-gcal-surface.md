@@ -90,9 +90,54 @@ calendar and id together - under the same write guard that commits,
 so a request addressed to the calendar an event has just left 404s
 rather than landing on it.
 
-`calendarList` `accessRole` is `"owner"` on every calendar today:
-the fixture `[[calendar]]` carries no role, so mutations are never
-refused for want of one.
+### accessRole
+
+`calendarList` serves each calendar's fixture `access_role`
+(`[[calendar]] access_role`, owner by default; a CalDAV MKCALENDAR
+creates an owner calendar). bifrost derives its write capability
+from it (owner and writer write). The mock enforces the same rule:
+create, PATCH and DELETE on a `reader` or `freeBusyReader` calendar
+are 403 `requiredAccessLevel`, and `move` needs write access at both
+ends. The role is checked under the write guard, after placement and
+before the version check below. Other listeners do not project the
+role.
+
+### Event etag and If-Match
+
+Each event's `etag` is a quoted strong validator: the DAV record
+tag (`Fixture::dav_record_tag`), which moves on every transition that
+touches the event through any protocol, never returns to an earlier
+value, and does not move when another event changes. bifrost hands it
+back as `If-Match` on PATCH (field updates and the RSVP attendee
+PATCH) and DELETE. Both honour it under RFC 9110 section 13.1.1
+strong comparison: a bare `*` matches the existing event, a listed
+quoted tag must equal the current one (a weak `W/` tag, a quoted
+`"*"`, or a member with trailing junk never matches), and a stale tag
+is 412 `conditionNotMet`. Several field lines form one list; a line
+that is not visible ASCII voids the whole field. bifrost refuses to
+send a version with a move, so `move` reads none.
+
+### Recurrence lines
+
+`recurrence` entries are iCalendar content lines. On write, `RRULE`
+is stored as written after RFC 5545 checks against the start's kind:
+an all-day start takes a DATE `UNTIL`, a timed one a UTC `UNTIL`, and
+`COUNT` with `UNTIL` is refused. `EXDATE` lines are read with their
+parameters: `TZID=<zone>` is that zone's wall clock, `VALUE=DATE` or
+a bare eight-digit value is a date, `Z` is UTC. A DATE exclusion on a
+timed series, a DATE-TIME one on an all-day series, a DATE with a
+TZID, an unknown zone, an `RDATE` (no slot) or any other property is
+400, never dropped.
+
+On read the RRULE `UNTIL` is lowered to the start's kind (a stored
+DATE bound beside a timed start becomes the last second of that local
+day in UTC). Exclusions are served parameter-less - a bare
+`YYYYMMDD` for an all-day series, else UTC - because bifrost reads
+recurrence lines by the literal `EXDATE:` / `RDATE:` prefix and drops
+a parameterised line, and it writes the same parameter-less form.
+CalDAV serves the RFC forms instead.
+
+A stored fractional second is printed on a timed `dateTime`.
 
 ## Lua callbacks
 
@@ -170,8 +215,10 @@ A list without a token returns live events only.
 ## What v0 doesn't surface
 
 - Recurrence-instance expansion. The mock returns master events
-  even when the client passes `singleEvents=true` (ratatoskr's
-  fixtures don't drive RRULE today).
+  even though bifrost's range read always passes
+  `singleEvents=true&showDeleted=true` and reads each instance's
+  `originalStartTime`. `singleEvents` and `showDeleted` are accepted
+  and ignored.
 - Calendar-level mutation (`POST /calendarList`, etc.).
 - Free/busy queries.
 - `eventTypes`, `attachments`, `conferenceData`. Reserved for

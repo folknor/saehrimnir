@@ -121,8 +121,59 @@ fn serialize_calendar(c: &Calendar) -> Value {
     if c.is_default {
         obj.insert("primary".into(), Value::Bool(true));
     }
-    obj.insert("accessRole".into(), Value::String("owner".into()));
+    obj.insert(
+        "accessRole".into(),
+        Value::String(c.access_role.as_google().into()),
+    );
     Value::Object(obj)
+}
+
+/// 403 for a write the calendar's `accessRole` does not allow (Google
+/// answers `requiredAccessLevel`). bifrost derives its own write
+/// capability from the role, so a mock that accepted the write would
+/// let a test pass that the real server fails.
+fn require_writable(fix: &Fixture, account_id: &str, calendar: &str) -> Result<(), Response> {
+    let writable = fix
+        .calendars_for(account_id)
+        .find(|c| c.id == calendar)
+        .is_none_or(|c| c.access_role.can_write_events());
+    if writable {
+        Ok(())
+    } else {
+        Err(error(
+            StatusCode::FORBIDDEN,
+            &format!("you need writer access to calendar {calendar:?}"),
+            "requiredAccessLevel",
+        ))
+    }
+}
+
+/// The event's strong ETag (quoted): the DAV record validator
+/// (`Fixture::dav_record_tag`), which moves on every transition touching
+/// the event through any protocol and never returns to an old value. It
+/// is what bifrost hands back as `If-Match` on PATCH and DELETE.
+fn event_etag(fix: &Fixture, e: &Event) -> String {
+    format!(
+        "\"{}\"",
+        fix.dav_record_tag(&e.account_id, crate::fixture::RecordKind::Event, &e.id)
+    )
+}
+
+/// Honour `If-Match` against the stored event (RFC 9110 13.1.1, strong
+/// comparison): 412 `conditionNotMet`, as Google answers a stale etag.
+fn check_if_match(headers: &HeaderMap, fix: &Fixture, e: &Event) -> Result<(), Response> {
+    let Some(field) = crate::caldav::etag::if_match_field(headers) else {
+        return Ok(());
+    };
+    let current = event_etag(fix, e);
+    match crate::caldav::etag::if_match(&field, Some(&current)) {
+        crate::caldav::etag::IfMatchOutcome::Match => Ok(()),
+        _ => Err(error(
+            StatusCode::PRECONDITION_FAILED,
+            "Precondition Failed",
+            "conditionNotMet",
+        )),
+    }
 }
 
 // ── events list ─────────────────────────────────────────────────────
@@ -189,7 +240,7 @@ async fn list_events(
         let mut items: Vec<Value> = Vec::new();
         for id in delta.created.iter().chain(delta.updated.iter()) {
             if let Some(e) = live_by_id.get(id.as_str()) {
-                items.push(serialize_event(e));
+                items.push(serialize_event(&fixture, e));
             }
         }
         for id in &delta.destroyed {
@@ -264,7 +315,7 @@ async fn list_events(
     let end = (offset + page_size).min(total);
     let items: Vec<Value> = all[offset..end]
         .iter()
-        .map(|e| serialize_event(e))
+        .map(|e| serialize_event(&fixture, e))
         .collect();
 
     let mut body = Map::new();
@@ -298,7 +349,7 @@ fn cancelled_tombstone(id: &str) -> Value {
     })
 }
 
-fn serialize_event(e: &Event) -> Value {
+fn serialize_event(fix: &Fixture, e: &Event) -> Value {
     let mut obj = Map::new();
     obj.insert("kind".into(), Value::String("calendar#event".into()));
     obj.insert("id".into(), Value::String(e.id.clone()));
@@ -306,7 +357,7 @@ fn serialize_event(e: &Event) -> Value {
         "iCalUID".into(),
         Value::String(format!("{}@saehrimnir.test", e.id)),
     );
-    obj.insert("etag".into(), Value::String(format!("etag-{}", e.id)));
+    obj.insert("etag".into(), Value::String(event_etag(fix, e)));
     obj.insert("status".into(), Value::String("confirmed".into()));
     obj.insert("summary".into(), Value::String(e.subject.clone()));
     if let Some(d) = &e.body_text {
@@ -351,17 +402,28 @@ fn serialize_event(e: &Event) -> Value {
     // full iCal RRULE / EXDATE / RDATE lines verbatim (per
     // developers.google.com/calendar/api/v3/reference/events). v0
     // emits RRULE first, then one EXDATE per excluded date so the
-    // wire ordering is stable for byte-deterministic snapshots.
+    // wire ordering is stable for byte-deterministic snapshots. The
+    // RRULE UNTIL is lowered to the kind of the event's start
+    // (`recurrence::lower_rrule`). Google echoes recurrence lines as the
+    // client wrote them, and bifrost writes (and reads back, by literal
+    // `EXDATE:` prefix) parameter-less values, so an exclusion is served
+    // in that form: a bare date for an all-day series, else UTC, which is
+    // exact for a zoned series too. The parameterised forms are accepted
+    // on write.
     if e.recurrence_rule.is_some() || !e.recurrence_exdates.is_empty() {
+        let zone = e.zone();
         let mut rec: Vec<Value> = Vec::new();
         if let Some(r) = &e.recurrence_rule {
-            rec.push(Value::String(format!("RRULE:{r}")));
+            let lowered = crate::recurrence::lower_rrule(r, e.is_all_day, zone.as_ref());
+            rec.push(Value::String(format!("RRULE:{lowered}")));
         }
         for ex in &e.recurrence_exdates {
-            rec.push(Value::String(format!(
-                "EXDATE:{}",
-                ex.strftime("%Y%m%dT%H%M%SZ")
-            )));
+            let value = if e.is_all_day {
+                ex.strftime("%Y%m%d").to_string()
+            } else {
+                ex.strftime("%Y%m%dT%H%M%SZ").to_string()
+            };
+            rec.push(Value::String(format!("EXDATE:{value}")));
         }
         obj.insert("recurrence".into(), Value::Array(rec));
     }
@@ -379,12 +441,13 @@ fn serialize_event_times(e: &Event) -> (Value, Value) {
         // recurrence in (so a weekly 09:00 Oslo series keeps 09:00
         // across DST). UTC for an event that has none.
         let zone = e.time_zone.as_deref().unwrap_or("UTC");
+        // A stored fraction is printed (the write paths keep it).
         let start = json!({
-            "dateTime": format!("{:.0}", e.start),
+            "dateTime": e.start.to_string(),
             "timeZone": zone,
         });
         let end = json!({
-            "dateTime": format!("{:.0}", e.end),
+            "dateTime": e.end.to_string(),
             "timeZone": zone,
         });
         (start, end)
@@ -438,7 +501,7 @@ async fn get_event(
         .events_for(&account_id)
         .find(|e| e.id == event_id && e.calendar_id == calendar)
     {
-        Some(e) => ok_json(serialize_event(e)),
+        Some(e) => ok_json(serialize_event(&fixture, e)),
         None => error(
             StatusCode::NOT_FOUND,
             &format!("event {event_id:?} not in calendar {calendar:?}"),
@@ -481,6 +544,9 @@ async fn create_event(
             "notFound",
         );
     }
+    if let Err(resp) = require_writable(&fix, &account_id, &calendar) {
+        return resp;
+    }
     let event = match build_event_from_create(&mut fix, &calendar, &parsed) {
         Ok(e) => e,
         Err(resp) => return *resp,
@@ -494,7 +560,7 @@ async fn create_event(
             ..Default::default()
         }
     });
-    (StatusCode::OK, axum::Json(serialize_event(&view))).into_response()
+    (StatusCode::OK, axum::Json(serialize_event(&fix, &view))).into_response()
 }
 
 async fn patch_event(
@@ -529,6 +595,13 @@ async fn patch_event(
     let Some(idx) = event_index(&fix, &account_id, &calendar, &event_id) else {
         return event_not_found(&calendar, &event_id);
     };
+    // Role, then version, under the guard that commits (bifrost's field
+    // patch and its RSVP both send `If-Match`).
+    if let Err(resp) = require_writable(&fix, &account_id, &calendar)
+        .and_then(|()| check_if_match(&headers, &fix, &fix.events[idx]))
+    {
+        return resp;
+    }
     let mut clone = fix.events[idx].clone();
     if let Err(resp) = apply_event_patch(&mut clone, &parsed) {
         return *resp;
@@ -542,7 +615,7 @@ async fn patch_event(
             ..Default::default()
         }
     });
-    ok_json(serialize_event(&view))
+    ok_json(serialize_event(&fix, &view))
 }
 
 async fn delete_event(
@@ -569,6 +642,11 @@ async fn delete_event(
     let Some(idx) = event_index(&fix, &account_id, &calendar, &event_id) else {
         return event_not_found(&calendar, &event_id);
     };
+    if let Err(resp) = require_writable(&fix, &account_id, &calendar)
+        .and_then(|()| check_if_match(&headers, &fix, &fix.events[idx]))
+    {
+        return resp;
+    }
     let _ = fix.mutate(|f| {
         f.events.remove(idx);
         MutationDiff {
@@ -646,6 +724,13 @@ async fn move_event(
             "notFound",
         );
     }
+    // A move removes the event from one calendar and adds it to the
+    // other, so both ends need write access.
+    if let Err(resp) = require_writable(&fix, &account_id, &calendar)
+        .and_then(|()| require_writable(&fix, &account_id, &destination))
+    {
+        return resp;
+    }
     let owner = fix.account(&account_id).map(|a| a.name.clone());
     if let Some(org) = &fix.events[idx].organizer
         && owner
@@ -659,7 +744,7 @@ async fn move_event(
         );
     }
     if destination == calendar {
-        return ok_json(serialize_event(&fix.events[idx]));
+        return ok_json(serialize_event(&fix, &fix.events[idx]));
     }
     let _ = fix.mutate(|f| {
         f.events[idx].calendar_id = destination.clone();
@@ -668,7 +753,7 @@ async fn move_event(
             ..Default::default()
         }
     });
-    ok_json(serialize_event(&fix.events[idx]))
+    ok_json(serialize_event(&fix, &fix.events[idx]))
 }
 
 /// Index of the event `event_id` in `calendar` of `account_id`, read
@@ -738,10 +823,11 @@ fn build_event_from_create(
         .find(|c| c.id == calendar)
         .map(|c| c.account_id.clone())
         .unwrap_or_else(|| fix.primary_account().id.clone());
-    let (recurrence_rule, recurrence_exdates) = obj
-        .get("recurrence")
-        .map(parse_gcal_recurrence)
-        .unwrap_or((None, Vec::new()));
+    let (recurrence_rule, recurrence_exdates) = match obj.get("recurrence") {
+        None | Some(Value::Null) => (None, Vec::new()),
+        Some(v) => parse_gcal_recurrence(v, is_all_day)
+            .map_err(|m| Box::new(error(StatusCode::BAD_REQUEST, &m, "invalid")))?,
+    };
     Ok(Event {
         id,
         account_id,
@@ -767,45 +853,51 @@ fn build_event_from_create(
 }
 
 /// Read Google Calendar's `recurrence: ["RRULE:...", "EXDATE:...",
-/// "RDATE:..."]` array. RRULE values are stored verbatim (CalDAV
-/// and the fixture both keep the canonical form); EXDATE entries
-/// can be comma-separated date lists per RFC 5545 §3.8.5.1, so
-/// each line splits and decodes individually. RDATE / unknown
-/// prefixes are silently dropped (real Google emits the array
-/// the client posts back verbatim including unknown shapes; the
-/// fixture only stores what the read path can re-emit).
-fn parse_gcal_recurrence(v: &Value) -> (Option<String>, Vec<jiff::Timestamp>) {
+/// "RDATE:..."]` array, each entry one iCalendar content line, for an
+/// event that is `all_day`. The RRULE is stored as written (CalDAV and
+/// the fixture both keep the canonical form) after the RFC 5545 checks
+/// against the start's kind (`recurrence::check_written_rule`: a DATE
+/// start takes a DATE `UNTIL`, a timed one a UTC `UNTIL`). EXDATE lines
+/// are read with their parameters, `TZID` and `VALUE=DATE` included
+/// (`recurrence::parse_exdate`). A malformed RRULE or EXDATE refuses the
+/// write; an RDATE, which the model has no slot for, is refused too
+/// rather than dropped.
+fn parse_gcal_recurrence(
+    v: &Value,
+    all_day: bool,
+) -> Result<(Option<String>, Vec<jiff::Timestamp>), String> {
+    use crate::recurrence::StartKind;
+    let arr = v
+        .as_array()
+        .ok_or("recurrence must be an array of iCalendar lines")?;
     let mut rrule: Option<String> = None;
     let mut exdates: Vec<jiff::Timestamp> = Vec::new();
-    let Some(arr) = v.as_array() else {
-        return (None, exdates);
-    };
     for entry in arr {
-        let Some(s) = entry.as_str() else { continue };
-        if let Some(rest) = s.strip_prefix("RRULE:") {
-            rrule = Some(rest.trim().to_string());
-        } else if let Some(rest) = s.strip_prefix("EXDATE:") {
-            // EXDATE may carry a TZID parameter (`EXDATE;TZID=...:...`)
-            // - strip the param segment if present.
-            let value = rest.rsplit_once(':').map_or(rest, |(_params, val)| val);
-            for part in value.split(',') {
-                if let Some(dt) = parse_ical_dt(part.trim()) {
-                    exdates.push(dt);
+        let s = entry.as_str().ok_or("recurrence entries must be strings")?;
+        let cl = crate::caldav::ical::split_content_line(s.trim())
+            .ok_or_else(|| format!("recurrence line {s:?} is not an iCalendar property"))?;
+        match cl.name.as_str() {
+            "RRULE" => {
+                if rrule.is_some() {
+                    return Err("recurrence carries more than one RRULE".into());
                 }
+                let kind = if all_day {
+                    StartKind::Date
+                } else {
+                    StartKind::Utc
+                };
+                crate::recurrence::check_written_rule(cl.value.trim(), kind)?;
+                rrule = Some(cl.value.trim().to_string());
             }
+            "EXDATE" => {
+                exdates.extend(crate::recurrence::parse_exdate(
+                    &cl.params, cl.value, all_day,
+                )?);
+            }
+            other => return Err(format!("recurrence property {other} is not stored")),
         }
     }
-    (rrule, exdates)
-}
-
-/// Parse an iCal UTC date-time (`YYYYMMDDTHHMMSSZ`). Tolerant of
-/// the trailing `Z` being missing (real clients sometimes drop it
-/// when the X-WR-TIMEZONE is UTC).
-fn parse_ical_dt(s: &str) -> Option<jiff::Timestamp> {
-    let stripped = s.trim_end_matches('Z');
-    jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", stripped)
-        .ok()
-        .and_then(crate::timeutil::utc)
+    Ok((rrule, exdates))
 }
 
 fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response>> {
@@ -896,7 +988,8 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
             event.recurrence_rule = None;
             event.recurrence_exdates.clear();
         } else {
-            let (rrule, exdates) = parse_gcal_recurrence(v);
+            let (rrule, exdates) = parse_gcal_recurrence(v, event.is_all_day)
+                .map_err(|m| Box::new(error(StatusCode::BAD_REQUEST, &m, "invalid")))?;
             event.recurrence_rule = rrule;
             event.recurrence_exdates = exdates;
         }

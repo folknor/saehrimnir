@@ -749,7 +749,14 @@ fn event_overlaps_range(
     start: Option<jiff::Timestamp>,
     end: Option<jiff::Timestamp>,
 ) -> bool {
-    crate::recurrence::event_matches_range(e.start, e.end, e.recurrence_rule.as_deref(), start, end)
+    crate::recurrence::event_matches_range(
+        e.start,
+        e.end,
+        e.recurrence_rule.as_deref(),
+        e.zone().as_ref(),
+        start,
+        end,
+    )
 }
 
 async fn delta_events_impl(
@@ -1157,7 +1164,10 @@ fn build_event_from_create(
         .map(|arr| arr.iter().filter_map(parse_graph_attendee).collect())
         .unwrap_or_default();
     let id = fix.mint_event_id();
-    let recurrence_rule = obj.get("recurrence").and_then(parse_graph_recurrence);
+    let recurrence_rule = match obj.get("recurrence") {
+        None | Some(Value::Null) => None,
+        Some(v) => parse_graph_recurrence(v).map_err(bad)?,
+    };
     Ok(Event {
         id,
         account_id: account_id.to_string(),
@@ -1276,17 +1286,15 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
             "recurrence" => {
                 // A PATCH carrying `recurrence: null` clears
                 // recurrence; a structured pattern/range replaces
-                // it. An unparseable pattern (FREQ we don't model)
-                // also clears, on the theory that round-tripping
-                // a malformed Graph body to a half-translated
-                // RRULE would be worse than dropping it.
+                // it. A pattern the RRULE model cannot hold is refused
+                // 400 (`parse_graph_recurrence`), never stored as a
+                // different series or silently dropped.
                 if v.is_null() {
                     event.recurrence_rule = None;
-                    event.recurrence_exdates.clear();
                 } else {
-                    event.recurrence_rule = parse_graph_recurrence(v);
-                    event.recurrence_exdates.clear();
+                    event.recurrence_rule = parse_graph_recurrence(v).map_err(bad)?;
                 }
+                event.recurrence_exdates.clear();
             }
             _ => {
                 // Quietly ignore properties v0 doesn't model.
@@ -1545,14 +1553,14 @@ fn serialize_event(_fixture: &Fixture, e: &Event) -> Value {
     out.insert(
         "start".to_string(),
         json!({
-            "dateTime": format!("{:.0}", e.start),
+            "dateTime": e.start.to_string(),
             "timeZone": "UTC",
         }),
     );
     out.insert(
         "end".to_string(),
         json!({
-            "dateTime": format!("{:.0}", e.end),
+            "dateTime": e.end.to_string(),
             "timeZone": "UTC",
         }),
     );
@@ -1605,7 +1613,9 @@ fn serialize_event(_fixture: &Fixture, e: &Event) -> Value {
     out.insert("attendees".to_string(), Value::Array(attendees));
     if let Some(rrule) = &e.recurrence_rule {
         let parsed = crate::recurrence::ParsedRule::parse(rrule);
-        if let Some(recurrence) = graph_recurrence(&parsed, e.local(e.start), zone) {
+        if let Some(recurrence) =
+            graph_recurrence(&parsed, e.local(e.start), zone, e.zone().as_ref())
+        {
             out.insert("recurrence".to_string(), recurrence);
         }
     }
@@ -1623,6 +1633,7 @@ fn graph_recurrence(
     rule: &crate::recurrence::ParsedRule,
     start: jiff::civil::DateTime,
     zone: &str,
+    tz: Option<&jiff::tz::TimeZone>,
 ) -> Option<Value> {
     use crate::recurrence::Frequency;
     let freq = rule.freq?;
@@ -1649,20 +1660,40 @@ fn graph_recurrence(
                 "firstDayOfWeek": "sunday",
             })
         }
+        // A BYDAY rule projects only as the relative pattern Graph has:
+        // exactly one weekday, an ordinal Graph can name, no BYMONTHDAY
+        // (and, yearly, exactly one BYMONTH: a yearly ordinal without one
+        // is the nth weekday of the YEAR). Anything else - an imported
+        // CalDAV / Google rule - projects no `recurrence` rather than a
+        // different series.
+        Frequency::Monthly if !rule.by_day.is_empty() => {
+            let (day, index) = relative_day(rule)?;
+            json!({
+                "type": "relativeMonthly",
+                "interval": interval,
+                "daysOfWeek": [day],
+                "index": index,
+            })
+        }
+        Frequency::Yearly if !rule.by_day.is_empty() => {
+            let (day, index) = relative_day(rule)?;
+            let [month] = rule.by_month.as_slice() else {
+                return None;
+            };
+            json!({
+                "type": "relativeYearly",
+                "interval": interval,
+                "daysOfWeek": [day],
+                "index": index,
+                "month": month,
+            })
+        }
         Frequency::Monthly => {
             if let Some(&day) = rule.by_month_day.first().filter(|d| **d > 0) {
                 json!({
                     "type": "absoluteMonthly",
                     "interval": interval,
                     "dayOfMonth": day,
-                })
-            } else if let Some(first) = rule.by_day.first().filter(|d| d.ordinal.is_some()) {
-                let index = graph_week_index(first.ordinal.unwrap_or(1));
-                json!({
-                    "type": "relativeMonthly",
-                    "interval": interval,
-                    "daysOfWeek": [first.weekday.graph()],
-                    "index": index,
                 })
             } else {
                 json!({
@@ -1708,7 +1739,7 @@ fn graph_recurrence(
         json!({
             "type": "endDate",
             "startDate": start_date,
-            "endDate": until.strftime("%Y-%m-%d").to_string(),
+            "endDate": graph_end_date(until, start, tz).strftime("%Y-%m-%d").to_string(),
             "recurrenceTimeZone": zone,
         })
     } else {
@@ -1720,6 +1751,42 @@ fn graph_recurrence(
     };
 
     Some(json!({ "pattern": pattern, "range": range }))
+}
+
+/// Graph `range.endDate` (an inclusive LOCAL date in the series zone)
+/// for a stored `UNTIL`. A DATE bound is that date. A UTC or floating
+/// cutoff names the last local day whose series start is not past it:
+/// the cutoff's local date when the series clock time on that date is
+/// at or before the cutoff, else the day before (a daily 09:00 Oslo
+/// series cut at 08:00 local ends the day before). Exact for a
+/// fixed-clock series; Graph has no finer range type.
+fn graph_end_date(
+    until: crate::recurrence::Until,
+    start: jiff::civil::DateTime,
+    tz: Option<&jiff::tz::TimeZone>,
+) -> jiff::civil::Date {
+    use crate::recurrence::Until;
+    let place = |dt: jiff::civil::DateTime| match tz {
+        Some(tz) => crate::timeutil::local_to_instant(dt, tz),
+        None => crate::timeutil::utc(dt),
+    };
+    let (cutoff, local) = match until {
+        Until::Date(d) => return d,
+        Until::Floating(dt) => (place(dt), dt),
+        Until::Utc(t) => (
+            Some(t),
+            match tz {
+                Some(tz) => crate::timeutil::instant_to_local(t, tz),
+                None => crate::timeutil::civil_utc(t),
+            },
+        ),
+    };
+    let day = local.date();
+    let series_start_that_day = place(day.to_datetime(start.time()));
+    match (series_start_that_day, cutoff) {
+        (Some(s), Some(c)) if s > c => day.yesterday().unwrap_or(day),
+        _ => day,
+    }
 }
 
 fn weekday_of(dt: jiff::civil::DateTime) -> crate::recurrence::Weekday {
@@ -1735,49 +1802,113 @@ fn weekday_of(dt: jiff::civil::DateTime) -> crate::recurrence::Weekday {
     }
 }
 
-fn graph_week_index(ordinal: i32) -> &'static str {
+fn graph_week_index(ordinal: i32) -> Option<&'static str> {
     match ordinal {
-        1 => "first",
-        2 => "second",
-        3 => "third",
-        4 => "fourth",
-        -1 => "last",
-        _ => "first",
+        1 => Some("first"),
+        2 => Some("second"),
+        3 => Some("third"),
+        4 => Some("fourth"),
+        -1 => Some("last"),
+        _ => None,
     }
 }
 
-fn graph_index_to_ordinal(index: &str) -> i32 {
+/// The one weekday and Graph `index` of a relative (`nth weekday`) rule,
+/// or `None` when the rule is not that shape (see `graph_recurrence`).
+fn relative_day(rule: &crate::recurrence::ParsedRule) -> Option<(&'static str, &'static str)> {
+    let [only] = rule.by_day.as_slice() else {
+        return None;
+    };
+    if !rule.by_month_day.is_empty() {
+        return None;
+    }
+    Some((only.weekday.graph(), graph_week_index(only.ordinal?)?))
+}
+
+fn graph_index_to_ordinal(index: &str) -> Option<i32> {
     match index.to_ascii_lowercase().as_str() {
-        "first" => 1,
-        "second" => 2,
-        "third" => 3,
-        "fourth" => 4,
-        "last" => -1,
-        _ => 1,
+        "first" => Some(1),
+        "second" => Some(2),
+        "third" => Some(3),
+        "fourth" => Some(4),
+        "last" => Some(-1),
+        _ => None,
     }
 }
 
 /// Inverse of [`graph_recurrence`]. Read Graph's structured
 /// `recurrence: { pattern, range }` body and synthesise an RFC
-/// 5545 RRULE string the fixture can store. Returns None when the
-/// body is missing pattern/range or carries a `pattern.type`
-/// outside the daily / weekly / absoluteMonthly / relativeMonthly
-/// / absoluteYearly set v0 models. Graph's `range.endDate` lands
-/// in UNTIL at `T235959Z` (end-of-day UTC) since Graph dates are
-/// inclusive and the iCal UNTIL is a date-time the spec defines
-/// to include the last instance.
+/// 5545 RRULE string the fixture can store. A body the RRULE model
+/// cannot hold is refused (`Err`, a 400) rather than stored as a
+/// different series: a missing pattern / range, an unknown
+/// `pattern.type`, and a relative pattern naming several weekdays
+/// (Graph picks ONE qualifying day of the set, which needs BYSETPOS the
+/// model does not keep). Graph's `range.endDate` is an inclusive local
+/// date and is stored as a DATE `UNTIL`; the iCalendar emitters lower
+/// it to the last second of that local day (`recurrence::lower_rrule`).
 ///
 /// Graph models exceptions as a separate seriesMaster + exception
 /// event pair rather than EXDATE arrays, so this function only
 /// returns the RRULE string; recurrence_exdates stays empty on
 /// the write path (callers can still author EXDATEs via the
 /// fixture's static authoring shape).
-fn parse_graph_recurrence(v: &Value) -> Option<String> {
+fn parse_graph_recurrence(v: &Value) -> Result<Option<String>, String> {
     use crate::recurrence::{ByDay, Frequency, ParsedRule, Weekday};
-    let obj = v.as_object()?;
-    let pattern = obj.get("pattern")?.as_object()?;
-    let range = obj.get("range")?.as_object()?;
-    let ptype = pattern.get("type")?.as_str()?;
+    let refuse = |what: &str| format!("recurrence: {what}");
+    let obj = v.as_object().ok_or_else(|| refuse("must be an object"))?;
+    let pattern = obj
+        .get("pattern")
+        .and_then(Value::as_object)
+        .ok_or_else(|| refuse("pattern missing"))?;
+    let range = obj
+        .get("range")
+        .and_then(Value::as_object)
+        .ok_or_else(|| refuse("range missing"))?;
+    let ptype = pattern
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| refuse("pattern.type missing"))?;
+    // Every listed day must be a day name; one that is not refuses the
+    // write rather than being filtered out of it.
+    let days_of_week = || -> Result<Vec<Weekday>, String> {
+        pattern
+            .get("daysOfWeek")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(|d| {
+                d.as_str()
+                    .and_then(Weekday::parse_long)
+                    .ok_or_else(|| refuse(&format!("daysOfWeek entry {d} is not a day name")))
+            })
+            .collect()
+    };
+    let relative_day = || -> Result<ByDay, String> {
+        let days = days_of_week()?;
+        let [day] = days.as_slice() else {
+            return Err(refuse(
+                "a relative pattern must name exactly one day of the week",
+            ));
+        };
+        let index = match pattern.get("index") {
+            None => "first",
+            Some(v) => v
+                .as_str()
+                .filter(|s| graph_index_to_ordinal(s).is_some())
+                .ok_or_else(|| refuse(&format!("index {v} is not first..fourth or last")))?,
+        };
+        Ok(ByDay {
+            ordinal: graph_index_to_ordinal(index),
+            weekday: *day,
+        })
+    };
+    let month = || {
+        pattern
+            .get("month")
+            .and_then(Value::as_u64)
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|m| (1..=12).contains(m))
+    };
     let interval = pattern
         .get("interval")
         .and_then(Value::as_u64)
@@ -1791,16 +1922,13 @@ fn parse_graph_recurrence(v: &Value) -> Option<String> {
         "daily" => rule.freq = Some(Frequency::Daily),
         "weekly" => {
             rule.freq = Some(Frequency::Weekly);
-            if let Some(days) = pattern.get("daysOfWeek").and_then(Value::as_array) {
-                rule.by_day = days
-                    .iter()
-                    .filter_map(|d| d.as_str().and_then(Weekday::parse_long))
-                    .map(|w| ByDay {
-                        ordinal: None,
-                        weekday: w,
-                    })
-                    .collect();
-            }
+            rule.by_day = days_of_week()?
+                .into_iter()
+                .map(|w| ByDay {
+                    ordinal: None,
+                    weekday: w,
+                })
+                .collect();
         }
         "absolutemonthly" => {
             rule.freq = Some(Frequency::Monthly);
@@ -1814,22 +1942,12 @@ fn parse_graph_recurrence(v: &Value) -> Option<String> {
         }
         "relativemonthly" => {
             rule.freq = Some(Frequency::Monthly);
-            let index_s = pattern
-                .get("index")
-                .and_then(Value::as_str)
-                .unwrap_or("first");
-            let ordinal = graph_index_to_ordinal(index_s);
-            if let Some(days) = pattern.get("daysOfWeek").and_then(Value::as_array)
-                && let Some(w) = days
-                    .iter()
-                    .filter_map(|d| d.as_str().and_then(Weekday::parse_long))
-                    .next()
-            {
-                rule.by_day = vec![ByDay {
-                    ordinal: Some(ordinal),
-                    weekday: w,
-                }];
-            }
+            rule.by_day = vec![relative_day()?];
+        }
+        "relativeyearly" => {
+            rule.freq = Some(Frequency::Yearly);
+            rule.by_day = vec![relative_day()?];
+            rule.by_month = vec![month().ok_or_else(|| refuse("relativeYearly needs a month"))?];
         }
         "absoluteyearly" => {
             rule.freq = Some(Frequency::Yearly);
@@ -1840,26 +1958,23 @@ fn parse_graph_recurrence(v: &Value) -> Option<String> {
             {
                 rule.by_month_day = vec![d];
             }
-            if let Some(m) = pattern
-                .get("month")
-                .and_then(Value::as_u64)
-                .and_then(|n| u8::try_from(n).ok())
-            {
+            if let Some(m) = month() {
                 rule.by_month = vec![m];
             }
         }
-        _ => return None,
+        other => return Err(refuse(&format!("pattern.type {other:?} is not modelled"))),
     }
 
     let rtype = range.get("type").and_then(Value::as_str).unwrap_or("noEnd");
     match rtype.to_ascii_lowercase().as_str() {
         "noend" => {}
         "enddate" => {
-            if let Some(s) = range.get("endDate").and_then(Value::as_str)
-                && let Ok(d) = jiff::civil::Date::strptime("%Y-%m-%d", s)
-            {
-                rule.until = crate::timeutil::utc(d.at(23, 59, 59, 0));
-            }
+            let d = range
+                .get("endDate")
+                .and_then(Value::as_str)
+                .and_then(|s| jiff::civil::Date::strptime("%Y-%m-%d", s).ok())
+                .ok_or_else(|| refuse("an endDate range needs a yyyy-MM-dd endDate"))?;
+            rule.until = Some(crate::recurrence::Until::Date(d));
         }
         "numbered" => {
             if let Some(n) = range
@@ -1870,10 +1985,10 @@ fn parse_graph_recurrence(v: &Value) -> Option<String> {
                 rule.count = Some(n);
             }
         }
-        _ => {}
+        other => return Err(refuse(&format!("range.type {other:?} is not modelled"))),
     }
 
-    crate::recurrence::format_rrule(&rule)
+    Ok(crate::recurrence::format_rrule(&rule))
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────

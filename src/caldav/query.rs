@@ -3,7 +3,7 @@
 //!
 //! What is modelled, under `VCALENDAR` > `VEVENT`:
 //! - `time-range` on the VEVENT, judged per resource against the
-//!   fixture's structured event (`Event::real_span` plus the
+//!   fixture's structured event (its stored instants plus the
 //!   recurrence approximation in `recurrence::event_matches_range`);
 //! - `prop-filter` with no test (property defined), `is-not-defined`,
 //!   or `text-match` (`collation`, `negate-condition`), judged per
@@ -277,15 +277,13 @@ fn parse_selection(root: &xml::Element) -> Result<Selection, Response> {
 /// `recurrence_rule`) matches iff its DTSTART falls before the window
 /// closes and its RRULE `UNTIL` (when present) does not end the series
 /// before the window opens. See [`crate::recurrence::event_matches_range`].
-/// The time-range is in real instants, so the event is compared by
-/// `Event::real_span` (a TZID event's digits read in its zone), not by
-/// its stored digits.
+/// The time-range and the stored `start` / `end` are both real instants.
 fn overlaps(ev: &crate::fixture::Event, (range_start, range_end): TimeRange) -> bool {
-    let (start, end) = ev.real_span();
     crate::recurrence::event_matches_range(
-        start,
-        end,
+        ev.start,
+        ev.end,
         ev.recurrence_rule.as_deref(),
+        ev.zone().as_ref(),
         range_start,
         range_end,
     )

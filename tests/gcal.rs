@@ -972,3 +972,235 @@ async fn mutating_verbs_consult_lua_callbacks() {
         assert_eq!(v["error"]["message"], message);
     }
 }
+
+// ── accessRole, etags and If-Match ──────────────────────────────────
+
+fn roles_router() -> axum::Router {
+    let fix = fixture::load(Path::new("fixtures/gcal-roles.toml")).unwrap();
+    gcal::router(gcal::AppState::for_test(shared::handle(fix)))
+}
+
+/// `http` with an `If-Match` header.
+async fn http_if_match(
+    r: &axum::Router,
+    method: &str,
+    uri: &str,
+    if_match: &str,
+    body: Option<Value>,
+) -> StatusCode {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::IF_MATCH, if_match)
+        .body(match body {
+            Some(v) => Body::from(serde_json::to_vec(&v).unwrap()),
+            None => Body::empty(),
+        })
+        .unwrap();
+    r.clone().oneshot(req).await.unwrap().status()
+}
+
+/// The calendar list serves each calendar's fixture role (bifrost reads
+/// owner and writer as writable), and a write the role does not allow is
+/// 403 `requiredAccessLevel` on every verb; a move needs write access at
+/// both ends.
+#[tokio::test]
+async fn access_role_is_served_and_gates_writes() {
+    let r = roles_router();
+    let (_, v) = http(&r, "GET", "/calendar/v3/users/me/calendarList", None).await;
+    let role = |id: &str| {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap()["accessRole"]
+            .clone()
+    };
+    assert_eq!(role("cal-own"), "owner");
+    assert_eq!(role("cal-team"), "writer");
+    assert_eq!(role("cal-holidays"), "reader");
+    assert_eq!(role("cal-boss"), "freeBusyReader");
+
+    let create = json!({
+        "summary": "x",
+        "start": { "dateTime": "2026-03-10T09:00:00Z" },
+        "end": { "dateTime": "2026-03-10T10:00:00Z" },
+    });
+    let base = "/calendar/v3/calendars";
+    for (method, uri, body) in [
+        (
+            "POST",
+            format!("{base}/cal-holidays/events"),
+            Some(create.clone()),
+        ),
+        (
+            "POST",
+            format!("{base}/cal-boss/events"),
+            Some(create.clone()),
+        ),
+        (
+            "PATCH",
+            format!("{base}/cal-holidays/events/ev-holiday"),
+            Some(json!({"summary": "y"})),
+        ),
+        (
+            "DELETE",
+            format!("{base}/cal-holidays/events/ev-holiday"),
+            None,
+        ),
+        (
+            "POST",
+            format!("{base}/cal-holidays/events/ev-holiday/move?destination=cal-own"),
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            format!("{base}/cal-own/events/ev-own/move?destination=cal-holidays"),
+            Some(json!({})),
+        ),
+    ] {
+        let (status, v) = http(&r, method, &uri, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {v}");
+        assert_eq!(v["error"]["errors"][0]["reason"], "requiredAccessLevel");
+    }
+    // Writer writes, and a move between two writable calendars passes.
+    let (status, _) = http(&r, "POST", &format!("{base}/cal-team/events"), Some(create)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = http(
+        &r,
+        "POST",
+        &format!("{base}/cal-own/events/ev-own/move?destination=cal-team"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// The event etag moves with the event (and only with it), and PATCH /
+/// DELETE honour `If-Match` with strong comparison: a stale or weak tag
+/// is 412 `conditionNotMet`, the current one or a bare `*` passes.
+#[tokio::test]
+async fn event_etag_moves_and_if_match_is_enforced() {
+    let r = roles_router();
+    let uri = "/calendar/v3/calendars/cal-own/events/ev-own";
+    let (_, before) = http(&r, "GET", uri, None).await;
+    let etag = before["etag"].as_str().unwrap().to_string();
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
+    // An unrelated write leaves this etag alone.
+    let (_, _) = http(
+        &r,
+        "PATCH",
+        "/calendar/v3/calendars/cal-team/events/ev-team",
+        Some(json!({"summary": "Retro v2"})),
+    )
+    .await;
+    let (_, same) = http(&r, "GET", uri, None).await;
+    assert_eq!(same["etag"], before["etag"]);
+
+    let patch = || Some(json!({"summary": "Focus v2"}));
+    for stale in ["\"nope\"", &format!("W/{etag}"), "\"*\""] {
+        assert_eq!(
+            http_if_match(&r, "PATCH", uri, stale, patch()).await,
+            StatusCode::PRECONDITION_FAILED,
+            "{stale}"
+        );
+    }
+    assert_eq!(
+        http_if_match(&r, "PATCH", uri, &etag, patch()).await,
+        StatusCode::OK
+    );
+    let (_, after) = http(&r, "GET", uri, None).await;
+    assert_ne!(
+        after["etag"], before["etag"],
+        "etag must move with the event"
+    );
+    // The old tag is now stale for DELETE too; the new one, or `*`, passes.
+    assert_eq!(
+        http_if_match(&r, "DELETE", uri, &etag, None).await,
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        http_if_match(&r, "DELETE", uri, "*", None).await,
+        StatusCode::NO_CONTENT
+    );
+}
+
+/// EXDATE lines are read with their parameters: a `TZID` exclusion is
+/// that zone's wall clock and a DATE exclusion belongs to an all-day
+/// series (refused on a timed one, where it names no occurrence). They
+/// are served back parameter-less, the form bifrost reads. A raw UNTIL
+/// whose kind disagrees with the start is refused, and the served RRULE
+/// lowers a DATE UNTIL beside a timed start to UTC.
+#[tokio::test]
+async fn recurrence_lines_read_their_value_kinds() {
+    let r = roles_router();
+    let url = "/calendar/v3/calendars/cal-own/events";
+    let timed = |recurrence: Value| {
+        json!({
+            "summary": "s",
+            "start": { "dateTime": "2026-03-02T09:00:00", "timeZone": "Europe/Oslo" },
+            "end": { "dateTime": "2026-03-02T10:00:00", "timeZone": "Europe/Oslo" },
+            "recurrence": recurrence,
+        })
+    };
+    let (status, v) = http(
+        &r,
+        "POST",
+        url,
+        Some(timed(json!([
+            "RRULE:FREQ=WEEKLY;UNTIL=20260427T070000Z",
+            "EXDATE;TZID=Europe/Oslo:20260330T090000",
+        ]))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // 09:00 CEST on 2026-03-30 is 07:00Z.
+    assert_eq!(v["recurrence"][1], "EXDATE:20260330T070000Z");
+    for bad in [
+        json!(["RRULE:FREQ=WEEKLY", "EXDATE;VALUE=DATE:20260330"]),
+        json!(["RRULE:FREQ=WEEKLY;UNTIL=20260427"]),
+        json!(["RRULE:FREQ=WEEKLY;COUNT=3;UNTIL=20260427T070000Z"]),
+        json!(["RRULE:FREQ=WEEKLY", "RDATE:20260401T090000Z"]),
+        json!(["EXDATE;TZID=Mars/Olympus:20260330T090000"]),
+    ] {
+        let (status, v) = http(&r, "POST", url, Some(timed(bad.clone()))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    let (status, v) = http(
+        &r,
+        "POST",
+        url,
+        Some(json!({
+            "summary": "a",
+            "start": { "date": "2026-03-02" },
+            "end": { "date": "2026-03-03" },
+            "recurrence": ["RRULE:FREQ=DAILY;UNTIL=20260310", "EXDATE;VALUE=DATE:20260304"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["recurrence"][0], "RRULE:FREQ=DAILY;UNTIL=20260310");
+    assert_eq!(v["recurrence"][1], "EXDATE:20260304");
+}
+
+/// A stored fraction is printed on the timed `dateTime`.
+#[tokio::test]
+async fn timed_output_keeps_fractional_seconds() {
+    let r = roles_router();
+    let (status, v) = http(
+        &r,
+        "POST",
+        "/calendar/v3/calendars/cal-own/events",
+        Some(json!({
+            "summary": "f",
+            "start": { "dateTime": "2026-03-02T09:00:00.25Z" },
+            "end": { "dateTime": "2026-03-02T10:00:00Z" },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["start"]["dateTime"], "2026-03-02T09:00:00.25Z");
+    assert_eq!(v["end"]["dateTime"], "2026-03-02T10:00:00Z");
+}

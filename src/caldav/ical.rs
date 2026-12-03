@@ -55,6 +55,7 @@ pub(crate) fn event_to_ical(event: &Event) -> String {
     if let Some(loc) = &event.location {
         write_line(&mut out, "LOCATION", loc);
     }
+    let zone = event.zone();
     write_datetime(&mut out, "DTSTART", event, event.start);
     write_datetime(&mut out, "DTEND", event, event.end);
     if let Some(rrule) = &event.recurrence_rule {
@@ -63,7 +64,11 @@ pub(crate) fn event_to_ical(event: &Event) -> String {
         // pairs), not TEXT. Escaping `;` here would corrupt the
         // wire form. Sanitize CR/LF to keep an authored rule from
         // injecting a second property line.
-        let safe = rrule
+        // Its UNTIL is lowered to the kind of the DTSTART written above
+        // (`recurrence::lower_rrule`); the stored rule keeps the kind
+        // the client authored.
+        let lowered = crate::recurrence::lower_rrule(rrule, event.is_all_day, zone.as_ref());
+        let safe = lowered
             .chars()
             .filter(|c| *c != '\r' && *c != '\n')
             .collect::<String>();
@@ -71,8 +76,14 @@ pub(crate) fn event_to_ical(event: &Event) -> String {
         out.push_str(&safe);
         out.push_str("\r\n");
     }
+    let named_zone = event.time_zone.as_deref().zip(zone.as_ref());
     for ex in &event.recurrence_exdates {
-        write_line(&mut out, "EXDATE", &format_dt(*ex));
+        out.push_str(&crate::recurrence::exdate_line(
+            *ex,
+            event.is_all_day,
+            named_zone,
+        ));
+        out.push_str("\r\n");
     }
     if let Some(org) = &event.organizer {
         write_address_line(&mut out, "ORGANIZER", org);
@@ -451,108 +462,460 @@ pub(crate) fn vevent_properties(body: &str) -> Vec<Vec<(String, String)>> {
     out
 }
 
-/// Parsed fields from an inbound VEVENT. Anything we don't care
-/// about gets dropped; the v0 fixture doesn't carry alarms or
-/// per-event timezones.
-#[derive(Debug, Default)]
+/// Parsed fields from an inbound VEVENT, resolved to what the fixture
+/// `Event` stores. Properties the model has no slot for are dropped
+/// (CATEGORIES, SEQUENCE, ...), except inside a VALARM, where anything
+/// beyond the alarm subset the mock stores and serves back is refused.
+#[derive(Debug)]
 pub(crate) struct ParsedEvent {
     pub uid: Option<String>,
     pub summary: Option<String>,
     pub description: Option<String>,
     pub location: Option<String>,
-    pub start: Option<Timestamp>,
-    pub end: Option<Timestamp>,
+    pub start: Timestamp,
+    pub end: Timestamp,
     pub is_all_day: bool,
+    /// The DTSTART `TZID`'s stored IANA name (`None`: UTC, floating or
+    /// all-day).
+    pub time_zone: Option<String>,
     pub organizer: Option<Address>,
     pub attendees: Vec<EventAttendee>,
     pub recurrence_rule: Option<String>,
     pub recurrence_exdates: Vec<Timestamp>,
+    pub reminders: Vec<crate::fixture::Reminder>,
 }
 
-/// Parse a VCALENDAR body, returning the first VEVENT's fields.
+/// A DTSTART / DTEND value resolved against its own parameters.
+struct DateTimeValue {
+    at: Timestamp,
+    kind: crate::recurrence::StartKind,
+    /// The resolved `TZID` zone, if any.
+    zone: Option<jiff::tz::TimeZone>,
+}
+
+/// Read a DTSTART / DTEND / RECURRENCE-ID style value: `VALUE=DATE` (or
+/// a bare `YYYYMMDD`) is a date at midnight UTC; `TZID=<zone>` is that
+/// zone's wall clock, the zone named by IANA or Windows id and read from
+/// the bundled tzdb, so a VTIMEZONE the body carries is not consulted
+/// (an unknown TZID is refused, defined in the body or not); a `Z`
+/// value, or a strict RFC 3339 value with an offset some clients send,
+/// is UTC; a floating value is read as UTC.
+fn parse_date_time(name: &str, cl: &ContentLine<'_>) -> Result<DateTimeValue, String> {
+    use crate::recurrence::StartKind;
+    let value = cl.value.trim();
+    let bad = || format!("{name} value {value:?} does not parse");
+    let date_valued = cl
+        .params
+        .iter()
+        .any(|(p, v)| p == "VALUE" && v.eq_ignore_ascii_case("DATE"));
+    if date_valued || value.len() == 8 {
+        let d = jiff::civil::Date::strptime("%Y%m%d", value).map_err(|_| bad())?;
+        return Ok(DateTimeValue {
+            at: crate::timeutil::utc_midnight(d).ok_or_else(bad)?,
+            kind: StartKind::Date,
+            zone: None,
+        });
+    }
+    if let Some((_, z)) = cl.params.iter().find(|(p, _)| p == "TZID") {
+        let tz = crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::IanaAndWindows)
+            .ok_or_else(|| format!("{name} TZID {z:?} is not a known time zone"))?;
+        let dt = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", value).map_err(|_| bad())?;
+        return Ok(DateTimeValue {
+            at: crate::timeutil::local_to_instant(dt, &tz).ok_or_else(bad)?,
+            kind: StartKind::Utc,
+            zone: Some(tz),
+        });
+    }
+    if let Some(digits) = value.strip_suffix('Z')
+        && let Ok(dt) = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", digits)
+    {
+        return Ok(DateTimeValue {
+            at: crate::timeutil::utc(dt).ok_or_else(bad)?,
+            kind: StartKind::Utc,
+            zone: None,
+        });
+    }
+    if let Ok(dt) = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", value) {
+        return Ok(DateTimeValue {
+            at: crate::timeutil::utc(dt).ok_or_else(bad)?,
+            kind: StartKind::Floating,
+            zone: None,
+        });
+    }
+    let at = crate::timeutil::parse_wire_instant(value).map_err(|_| bad())?;
+    Ok(DateTimeValue {
+        at,
+        kind: StartKind::Utc,
+        zone: None,
+    })
+}
+
+/// An RFC 5545 DURATION (`[+]P[nW][nD][T[nH][nM][nS]]`) as its nominal
+/// days and exact seconds. Negative durations are refused: an event
+/// ends at or after its start.
+fn parse_ical_duration(s: &str) -> Option<(i64, i64)> {
+    let s = s.trim();
+    let s = s.strip_prefix('+').unwrap_or(s);
+    let body = s.strip_prefix('P')?;
+    let (date, time) = match body.split_once('T') {
+        Some((d, t)) if !t.is_empty() => (d, t),
+        Some(_) => return None,
+        None => (body, ""),
+    };
+    let mut days = 0i64;
+    let mut num = String::new();
+    for c in date.chars() {
+        match c {
+            '0'..='9' => num.push(c),
+            'W' => days = days.checked_add(num.parse::<i64>().ok()?.checked_mul(7)?)?,
+            'D' => days = days.checked_add(num.parse::<i64>().ok()?)?,
+            _ => return None,
+        }
+        if !c.is_ascii_digit() {
+            num.clear();
+        }
+    }
+    let mut secs = 0i64;
+    for c in time.chars() {
+        let unit = match c {
+            '0'..='9' => {
+                num.push(c);
+                continue;
+            }
+            'H' => 3600,
+            'M' => 60,
+            'S' => 1,
+            _ => return None,
+        };
+        secs = secs.checked_add(num.parse::<i64>().ok()?.checked_mul(unit)?)?;
+        num.clear();
+    }
+    if !num.is_empty() || (date.is_empty() && time.is_empty()) {
+        return None;
+    }
+    Some((days, secs))
+}
+
+/// One content line kept past its source line: name, parameters, value.
+type OwnedProperty = (String, Vec<(String, String)>, String);
+
+/// The alarm properties the mock stores ([`crate::fixture::Reminder`])
+/// and serves back on GET (`write_valarm`). A VALARM carrying anything
+/// else would lose it on the next GET, so it is refused rather than
+/// silently dropped: the GET bytes a client patches and PUTs back pass.
+fn parse_valarm(props: &[OwnedProperty]) -> Result<crate::fixture::Reminder, String> {
+    let mut action: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut trigger: Option<(String, bool, bool)> = None;
+    for (name, params, value) in props {
+        let once = |set: bool| {
+            if set {
+                Err(format!("VALARM carries more than one {name}"))
+            } else {
+                Ok(())
+            }
+        };
+        // GET writes ACTION and DESCRIPTION bare and TRIGGER with at most
+        // one VALUE and one RELATED; any other parameter has no slot.
+        let allowed: &[&str] = if name == "TRIGGER" {
+            &["VALUE", "RELATED"]
+        } else {
+            &[]
+        };
+        for (i, (p, _)) in params.iter().enumerate() {
+            if !allowed.contains(&p.as_str()) || params[..i].iter().any(|(q, _)| q == p) {
+                return Err(format!("VALARM {name} parameter {p} is not stored"));
+            }
+        }
+        match name.as_str() {
+            "ACTION" => {
+                once(action.is_some())?;
+                action = Some(value.clone());
+            }
+            "DESCRIPTION" => {
+                once(description.is_some())?;
+                description = Some(unescape_text(value));
+            }
+            "TRIGGER" => {
+                once(trigger.is_some())?;
+                let param = |n: &str| params.iter().find(|(p, _)| p == n).map(|(_, v)| v.as_str());
+                let absolute = match param("VALUE") {
+                    None => false,
+                    Some(v) if v.eq_ignore_ascii_case("DURATION") => false,
+                    Some(v) if v.eq_ignore_ascii_case("DATE-TIME") => true,
+                    Some(v) => {
+                        return Err(format!(
+                            "VALARM TRIGGER VALUE={v} is not DURATION or DATE-TIME"
+                        ));
+                    }
+                };
+                let related_end = match param("RELATED") {
+                    None => false,
+                    Some(r) if r.eq_ignore_ascii_case("START") => false,
+                    Some(r) if r.eq_ignore_ascii_case("END") => true,
+                    Some(r) => {
+                        return Err(format!("VALARM TRIGGER RELATED={r} is not START or END"));
+                    }
+                };
+                if absolute {
+                    if param("RELATED").is_some() {
+                        return Err("VALARM TRIGGER RELATED applies only to a duration".into());
+                    }
+                    let utc = value.strip_suffix('Z').is_some_and(|d| {
+                        jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", d).is_ok()
+                    });
+                    if !utc {
+                        return Err("an absolute VALARM TRIGGER must be a UTC date-time".into());
+                    }
+                } else {
+                    let unsigned = value.strip_prefix(['-', '+']).unwrap_or(value);
+                    if parse_ical_duration(unsigned).is_none() {
+                        return Err(format!("VALARM TRIGGER {value:?} is not a duration"));
+                    }
+                }
+                trigger = Some((value.clone(), absolute, related_end));
+            }
+            other => {
+                return Err(format!(
+                    "VALARM property {other} is not stored by this server"
+                ));
+            }
+        }
+    }
+    let (trigger, absolute, related_end) = trigger.ok_or("a VALARM needs a TRIGGER")?;
+    let shown_action = action.as_deref().unwrap_or("DISPLAY");
+    // GET emits `DESCRIPTION:Reminder` for a DISPLAY alarm and none
+    // otherwise; any other description has no slot.
+    let expected = shown_action
+        .eq_ignore_ascii_case("DISPLAY")
+        .then_some("Reminder");
+    if description.as_deref().is_some_and(|d| Some(d) != expected) {
+        return Err("a VALARM DESCRIPTION is not stored by this server".into());
+    }
+    Ok(crate::fixture::Reminder {
+        trigger,
+        absolute,
+        related_end,
+        action,
+    })
+}
+
+/// Parse a VCALENDAR body, returning its one VEVENT's fields.
 /// Returns `Err` if no VEVENT is present, or if more than one is
 /// present. v0 only models one event per body; silently dropping
 /// the second VEVENT would let a hostile / broken client supply
 /// two with different UIDs and we'd take whichever the parser saw
 /// first - particularly bad given the URL/UID divergence concern
 /// where the URL says one id but the body could ship another.
-pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, &'static str> {
-    let mut in_event = false;
-    let mut parsed = ParsedEvent::default();
+///
+/// Time values resolve against their own parameters
+/// (`parse_date_time`); the DTSTART zone is the one the event stores.
+/// An absent end follows RFC 5545 3.6.1: `DURATION` when present (whole
+/// days are nominal, added in the start's zone), else one day for a
+/// DATE start and zero for a DATE-TIME start. A `DURATION` is stored as
+/// the end it reaches; the nominal-vs-exact distinction is not kept.
+/// The RRULE is checked against the DTSTART kind
+/// (`recurrence::check_written_rule`).
+pub(crate) fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
+    type Props = Vec<OwnedProperty>;
     let mut found = 0usize;
+    // Every open component, outermost first. Each END must close the
+    // innermost one by name, and nothing may be left open.
+    let mut stack: Vec<String> = Vec::new();
+    let mut alarm: Option<Props> = None;
+    let mut props: Props = Vec::new();
+    let mut reminders = Vec::new();
     for raw_line in unfold_lines(body) {
         let line = raw_line.trim_end_matches(['\r', '\n']);
-        if line == "BEGIN:VEVENT" {
-            found += 1;
-            if found > 1 {
-                return Err("body contains multiple VEVENTs; v0 accepts at most one");
-            }
-            in_event = true;
+        let Some(cl) = split_content_line(line) else {
             continue;
-        }
-        if line == "END:VEVENT" {
-            in_event = false;
-            // Don't break: keep scanning so a second BEGIN:VEVENT
-            // later in the body trips the multi-VEVENT guard above.
-            continue;
-        }
-        if !in_event {
-            continue;
-        }
-        let (name, value) = match split_property(line) {
-            Some(nv) => nv,
-            None => continue,
         };
-        match name.as_str() {
-            "UID" => parsed.uid = Some(unescape_text(value)),
-            "SUMMARY" => parsed.summary = Some(unescape_text(value)),
-            "DESCRIPTION" => parsed.description = Some(unescape_text(value)),
-            "LOCATION" => parsed.location = Some(unescape_text(value)),
-            "DTSTART" => {
-                parsed.start = parse_dt(value);
-                // A date-only DTSTART (`YYYYMMDD`, emitted under
-                // `VALUE=DATE`) marks the event all-day. The param is
-                // dropped by `split_property`, so infer from the value
-                // length rather than the `VALUE=DATE` parameter.
-                if value.trim().len() == 8 {
-                    parsed.is_all_day = true;
+        let component = cl.value.trim().to_ascii_uppercase();
+        fn inside(stack: &[String], name: &str) -> bool {
+            stack.last().is_some_and(|c| c == name)
+        }
+        match cl.name.as_str() {
+            "BEGIN" => {
+                if component == "VEVENT" {
+                    // A VEVENT is a top-level calendar component.
+                    if !(stack.is_empty() || stack == ["VCALENDAR"]) {
+                        return Err(format!("VEVENT nested inside {}", stack.join(" > ")));
+                    }
+                    found += 1;
+                    if found > 1 {
+                        return Err("body contains multiple VEVENTs; v0 accepts at most one".into());
+                    }
+                } else if inside(&stack, "VALARM") {
+                    return Err(format!("{component} nested inside a VALARM is not stored"));
+                } else if inside(&stack, "VEVENT") && component == "VALARM" {
+                    alarm = Some(Vec::new());
+                }
+                stack.push(component);
+            }
+            "END" => {
+                if stack.last() != Some(&component) {
+                    return Err(format!(
+                        "END:{component} does not close {}",
+                        stack.last().map_or("anything", String::as_str)
+                    ));
+                }
+                stack.pop();
+                if component == "VALARM"
+                    && inside(&stack, "VEVENT")
+                    && let Some(a) = alarm.take()
+                {
+                    reminders.push(parse_valarm(&a)?);
                 }
             }
-            "DTEND" => parsed.end = parse_dt(value),
-            "ORGANIZER" => parsed.organizer = parse_address(line),
+            _ => {
+                let entry = (
+                    cl.name.clone(),
+                    cl.params
+                        .iter()
+                        .map(|(p, v)| (p.clone(), (*v).to_string()))
+                        .collect(),
+                    cl.value.to_string(),
+                );
+                if inside(&stack, "VEVENT") {
+                    props.push(entry);
+                } else if inside(&stack, "VALARM")
+                    && let Some(a) = alarm.as_mut()
+                {
+                    a.push(entry);
+                }
+            }
+        }
+    }
+    if let Some(open) = stack.last() {
+        return Err(format!("BEGIN:{open} is never closed"));
+    }
+    if found == 0 {
+        return Err("body must contain a VEVENT".into());
+    }
+
+    let mut uid = None;
+    let mut summary = None;
+    let mut description = None;
+    let mut location = None;
+    let mut start = None;
+    let mut end = None;
+    let mut duration = None;
+    let mut all_day_hint = false;
+    let mut organizer = None;
+    let mut attendees = Vec::new();
+    let mut rrule = None;
+    let mut exdates: Vec<(Vec<(String, String)>, String)> = Vec::new();
+    for p in &props {
+        // A ContentLine view of the stored property.
+        let (name, value) = (p.0.clone(), p.2.clone());
+        let cl = ContentLine {
+            name: name.clone(),
+            params: p.1.iter().map(|(k, v)| (k.clone(), v.as_str())).collect(),
+            value: &p.2,
+        };
+        match name.as_str() {
+            "UID" => uid = Some(unescape_text(&value)),
+            "SUMMARY" => summary = Some(unescape_text(&value)),
+            "DESCRIPTION" => description = Some(unescape_text(&value)),
+            "LOCATION" => location = Some(unescape_text(&value)),
+            "DTSTART" => start = Some(parse_date_time("DTSTART", &cl)?),
+            "DTEND" => end = Some(parse_date_time("DTEND", &cl)?),
+            "DURATION" => {
+                duration = Some(
+                    parse_ical_duration(&value)
+                        .ok_or_else(|| format!("DURATION {value:?} does not parse"))?,
+                );
+            }
+            "ORGANIZER" => organizer = parse_address_cl(&cl),
             "ATTENDEE" => {
-                if let Some(a) = parse_attendee_line(line) {
-                    parsed.attendees.push(a);
+                if let Some(a) = parse_attendee_cl(&cl) {
+                    attendees.push(a);
                 }
             }
             "X-MICROSOFT-CDO-ALLDAYEVENT" if value.eq_ignore_ascii_case("TRUE") => {
-                parsed.is_all_day = true;
+                all_day_hint = true;
             }
             // RRULE values are not TEXT-escaped (see emit), so keep
             // the raw value. A client that round-trips through us
             // gets the same bytes back even for rules we don't
             // structurally model.
-            "RRULE" => parsed.recurrence_rule = Some(value.to_string()),
-            "EXDATE" => {
-                // RFC 5545 lets a single EXDATE line carry a
-                // comma-separated list of dates. Split and parse
-                // each independently; unparseable entries are
-                // dropped (a strict server would reject; v0 is
-                // permissive to avoid masking client bugs as 400s).
-                for part in value.split(',') {
-                    if let Some(dt) = parse_dt(part.trim()) {
-                        parsed.recurrence_exdates.push(dt);
-                    }
-                }
-            }
+            "RRULE" => rrule = Some(value.clone()),
+            "EXDATE" => exdates.push((p.1.clone(), value.clone())),
             _ => {}
         }
     }
-    if found == 0 {
-        Err("body must contain a VEVENT")
-    } else {
-        Ok(parsed)
+    let start = start.ok_or("VEVENT missing DTSTART")?;
+    let is_all_day = start.kind == crate::recurrence::StartKind::Date || all_day_hint;
+    let date_start = start.kind == crate::recurrence::StartKind::Date;
+    let end_at = match (end, duration) {
+        (Some(_), Some(_)) => return Err("VEVENT carries both DTEND and DURATION".into()),
+        // RFC 5545 3.8.2.2: DTEND has DTSTART's value type.
+        (Some(e), None) if (e.kind == crate::recurrence::StartKind::Date) != date_start => {
+            return Err("DTEND is not the value type of DTSTART".into());
+        }
+        (None, Some((_, secs))) if date_start && secs != 0 => {
+            return Err("a DATE event's DURATION must be whole days".into());
+        }
+        (Some(e), None) => e.at,
+        (None, Some((days, secs))) => {
+            let after_days = if days == 0 {
+                start.at
+            } else {
+                let zone = start.zone.clone().unwrap_or(jiff::tz::TimeZone::UTC);
+                let span = jiff::Span::new()
+                    .try_days(days)
+                    .map_err(|e| e.to_string())?;
+                start
+                    .at
+                    .to_zoned_datetime(zone)
+                    .checked_add(span)
+                    .map_err(|e| e.to_string())?
+                    .timestamp()
+            };
+            after_days
+                .checked_add(jiff::SignedDuration::from_secs(secs))
+                .map_err(|e| e.to_string())?
+        }
+        (None, None) if is_all_day => start
+            .at
+            .checked_add(jiff::SignedDuration::from_hours(24))
+            .map_err(|e| e.to_string())?,
+        (None, None) => start.at,
+    };
+    if end_at < start.at {
+        return Err("VEVENT ends before it starts".into());
     }
+    if let Some(r) = &rrule {
+        crate::recurrence::check_written_rule(r, start.kind)?;
+    }
+    let mut recurrence_exdates = Vec::new();
+    for (params, value) in &exdates {
+        let params: Vec<(String, &str)> = params
+            .iter()
+            .map(|(p, v)| (p.clone(), v.as_str()))
+            .collect();
+        recurrence_exdates.extend(crate::recurrence::parse_exdate(&params, value, is_all_day)?);
+    }
+    let time_zone = start
+        .zone
+        .as_ref()
+        .filter(|_| !is_all_day)
+        .and_then(crate::timeutil::stored_zone_name);
+    Ok(ParsedEvent {
+        uid,
+        summary,
+        description,
+        location,
+        start: start.at,
+        end: end_at,
+        is_all_day,
+        time_zone,
+        organizer,
+        attendees,
+        recurrence_rule: rrule,
+        recurrence_exdates,
+        reminders,
+    })
 }
 
 /// Unfold RFC 5545 line continuations: a line starting with a
@@ -576,21 +939,12 @@ fn unfold_lines(body: &str) -> Vec<String> {
     out
 }
 
-/// Split `NAME[;PARAM=VAL...]:VALUE`. Returns `(name, value)`. The
-/// parameter portion is dropped here - the only callers that need
-/// it (`parse_address`) handle the full line themselves.
-fn split_property(line: &str) -> Option<(String, &str)> {
-    let cl = split_content_line(line)?;
-    Some((cl.name, cl.value))
-}
-
 /// Parse an `ORGANIZER` / `ATTENDEE` line: `NAME[;CN="..."]:mailto:address`.
 /// `mailto:` strip is case-insensitive: RFC 5545 examples and Apple
 /// Calendar emit `MAILTO:` uppercase, lowercase clients emit
 /// `mailto:`, both must round-trip without leaving the prefix
 /// embedded in `address.email`.
-fn parse_address(line: &str) -> Option<Address> {
-    let cl = split_content_line(line)?;
+fn parse_address_cl(cl: &ContentLine<'_>) -> Option<Address> {
     let email = strip_mailto_prefix(cl.value).to_string();
     let name = cl
         .params
@@ -606,9 +960,8 @@ fn parse_address(line: &str) -> Option<Address> {
 /// `TENTATIVE`). An absent / unrecognised PARTSTAT defaults to
 /// needs-action. This is the read half of the CalDAV RSVP round trip;
 /// a PUT with the self attendee's PARTSTAT patched lands here.
-fn parse_attendee_line(line: &str) -> Option<EventAttendee> {
-    let address = parse_address(line)?;
-    let cl = split_content_line(line)?;
+fn parse_attendee_cl(cl: &ContentLine<'_>) -> Option<EventAttendee> {
+    let address = parse_address_cl(cl)?;
     let status = cl
         .params
         .iter()
@@ -697,8 +1050,114 @@ mod tests {
         // Round-trips back to all-day via the value-length inference.
         let parsed = parse_vevent(&ical).expect("parse");
         assert!(parsed.is_all_day);
-        assert_eq!(parsed.start, Some(dt(2026, 6, 2, 0, 0, 0)));
-        assert_eq!(parsed.end, Some(dt(2026, 6, 3, 0, 0, 0)));
+        assert_eq!(parsed.start, dt(2026, 6, 2, 0, 0, 0));
+        assert_eq!(parsed.end, dt(2026, 6, 3, 0, 0, 0));
+    }
+
+    fn vevent(lines: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:ev-1\r\n{lines}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    }
+
+    #[test]
+    fn put_body_keeps_its_zone_and_alarms() {
+        // The zoned GET bytes a client edits and PUTs back.
+        let event = Event {
+            time_zone: Some("Europe/Oslo".into()),
+            recurrence_rule: Some("FREQ=WEEKLY;UNTIL=20260630".into()),
+            recurrence_exdates: vec![dt(2026, 6, 9, 10, 0, 0)],
+            reminders: vec![
+                crate::fixture::Reminder {
+                    trigger: "-PT15M".into(),
+                    absolute: false,
+                    related_end: false,
+                    action: None,
+                },
+                crate::fixture::Reminder {
+                    trigger: "-PT5M".into(),
+                    absolute: false,
+                    related_end: true,
+                    action: Some("EMAIL".into()),
+                },
+            ],
+            ..base_event()
+        };
+        let ical = event_to_ical(&event);
+        assert!(
+            ical.contains("EXDATE;TZID=Europe/Oslo:20260609T120000\r\n"),
+            "{ical}"
+        );
+        // A DATE UNTIL lowers to the last second of that Oslo day.
+        assert!(ical.contains("UNTIL=20260630T215959Z"), "{ical}");
+        let parsed = parse_vevent(&ical).expect("parse");
+        assert_eq!(parsed.time_zone.as_deref(), Some("Europe/Oslo"));
+        assert_eq!(parsed.start, event.start);
+        assert_eq!(parsed.end, event.end);
+        assert_eq!(parsed.recurrence_exdates, event.recurrence_exdates);
+        assert_eq!(parsed.reminders.len(), 2);
+        assert_eq!(parsed.reminders[0].trigger, "-PT15M");
+        assert!(parsed.reminders[1].related_end);
+    }
+
+    #[test]
+    fn put_body_reads_windows_tzid_and_duration() {
+        let body =
+            vevent("DTSTART;TZID=W. Europe Standard Time:20260328T120000\r\nDURATION:P1D\r\n");
+        let parsed = parse_vevent(&body).expect("parse");
+        assert_eq!(parsed.time_zone.as_deref(), Some("Europe/Berlin"));
+        // 12:00 CET to 12:00 CEST the next day: one nominal day is 23 hours.
+        assert_eq!(parsed.start, dt(2026, 3, 28, 11, 0, 0));
+        assert_eq!(parsed.end, dt(2026, 3, 29, 10, 0, 0));
+        // No end at all: zero for a DATE-TIME start, one day for a DATE.
+        let parsed = parse_vevent(&vevent("DTSTART:20260101T090000Z\r\n")).expect("parse");
+        assert_eq!(parsed.end, parsed.start);
+        let parsed = parse_vevent(&vevent("DTSTART;VALUE=DATE:20260101\r\n")).expect("parse");
+        assert_eq!(parsed.end, dt(2026, 1, 2, 0, 0, 0));
+    }
+
+    #[test]
+    fn put_body_refusals() {
+        for lines in [
+            "DTSTART;TZID=Mars/Olympus:20260101T090000\r\n",
+            "DTSTART:20260101T090000Z\r\nRRULE:FREQ=DAILY;UNTIL=20260110\r\n",
+            "DTSTART:20260101T090000Z\r\nEXDATE;VALUE=DATE:20260102\r\n",
+            "DTSTART:20260101T090000Z\r\nDTEND:20260101T100000Z\r\nDURATION:PT1H\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nREPEAT:2\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nDESCRIPTION:Mine\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER;VALUE=DATE-TIME:20260101T080000\r\nEND:VALARM\r\n",
+            // Mismatched and missing component ends, nesting in an alarm.
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nEND:BOGUS\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nBEGIN:X-INNER\r\nEND:X-INNER\r\nEND:VALARM\r\n",
+            // Duplicate singletons and unknown trigger parameters.
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nTRIGGER:-PT9M\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER;VALUE=BOGUS:-PT5M\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER;X-FOO=1:-PT5M\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER;RELATED=END;RELATED=START:-PT5M\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION;LANGUAGE=fr:Reminder\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n",
+            "DTSTART;VALUE=DATE:20260101\r\nRRULE:FREQ=DAILY\r\nEXDATE;VALUE=DATE;TZID=Europe/Oslo:20260102\r\n",
+            // Value kinds that disagree with the start.
+            "DTSTART;VALUE=DATE:20260101\r\nDTEND:20260102T000000Z\r\n",
+            "DTSTART;VALUE=DATE:20260101\r\nDURATION:PT12H\r\n",
+            "DTSTART;VALUE=DATE:20260101\r\nRRULE:FREQ=DAILY\r\nEXDATE:20260102T000000Z\r\n",
+            "DTSTART;VALUE=DATE:20260101\r\nRRULE:FREQ=DAILY\r\nEXDATE;VALUE=DATE-TIME:20260102\r\n",
+        ] {
+            assert!(parse_vevent(&vevent(lines)).is_err(), "{lines}");
+        }
+        // A VEVENT nested in another component is not the event.
+        let nested = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nBEGIN:VEVENT\r\nDTSTART:20260101T090000Z\r\nEND:VEVENT\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n";
+        assert!(parse_vevent(nested).is_err());
+        // A sibling VTIMEZONE with its own nested observances is fine.
+        let sibling = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Oslo\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:ev-1\r\nDTSTART;TZID=Europe/Oslo:20260101T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let parsed = parse_vevent(sibling).expect("parse");
+        assert_eq!(parsed.start, dt(2026, 1, 1, 8, 0, 0));
+        // A VALARM's DESCRIPTION is not the event's.
+        let parsed = parse_vevent(&vevent(
+            "DTSTART:20260101T090000Z\r\nDESCRIPTION:Event\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n",
+        ))
+        .expect("parse");
+        assert_eq!(parsed.description.as_deref(), Some("Event"));
     }
 
     #[test]
@@ -770,8 +1229,8 @@ mod tests {
         assert_eq!(parsed.summary.as_deref(), Some("Standup"));
         assert_eq!(parsed.description.as_deref(), Some("Daily; 15 minutes"));
         assert_eq!(parsed.location.as_deref(), Some("Room A"));
-        assert_eq!(parsed.start, Some(dt(2026, 1, 15, 9, 0, 0)));
-        assert_eq!(parsed.end, Some(dt(2026, 1, 15, 9, 15, 0)));
+        assert_eq!(parsed.start, dt(2026, 1, 15, 9, 0, 0));
+        assert_eq!(parsed.end, dt(2026, 1, 15, 9, 15, 0));
         let org = parsed.organizer.as_ref().expect("organizer");
         assert_eq!(org.email, "alice@example.com");
         assert_eq!(org.name.as_deref(), Some("Alice"));

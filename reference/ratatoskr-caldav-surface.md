@@ -220,15 +220,57 @@ The structured projection emits one VCALENDAR with one VEVENT:
   semicolon inside a quoted parameter does not split the line.
 - TEXT values escape backslash, `;`, `,` and line breaks; a CRLF pair
   and a lone CR are each one `\n`.
-- `RRULE` - the stored rule value is emitted verbatim.
-- `EXDATE` - stored exclusion dates are emitted as UTC timestamps. PUT
+- `RRULE` - the stored rule value, verbatim except its `UNTIL`, which
+  is lowered to the kind RFC 5545 requires beside the emitted DTSTART:
+  a DATE beside an all-day start, UTC beside a timed one. The stored
+  rule keeps the kind its writer authored (a Graph `endDate` is a
+  DATE, a JMAP `until` a local reading); a DATE beside a timed start
+  becomes the last whole second of that local day, a floating reading
+  its instant in the zone (a fold reading the earlier side, a gap
+  reading past the gap). RFC 5545 has no fractional `UNTIL`, so a
+  final start inside a DATE's last second is cut on this wire only.
+- `EXDATE` - one line per exclusion: `VALUE=DATE` for an all-day
+  series, `TZID=<zone>` wall clock for a zoned one, UTC otherwise and
+  for a zoned exclusion whose wall clock a fold makes ambiguous. PUT
   accepts comma-separated values and multiple lines.
-- `VALARM` - fixture reminders are emitted on reads.
+- `VALARM` - fixture reminders: `ACTION`, `DESCRIPTION:Reminder` for
+  a DISPLAY alarm, and `TRIGGER` (`RELATED=END`, `VALUE=DATE-TIME`).
 
 An authored raw iCalendar body overrides the structured projection.
-PUT stores the modeled VEVENT fields, including recurrence and attendee
-status. TZID, VALARM, and raw multi-VEVENT bodies are fixture read
-affordances.
+No `VTIMEZONE` is emitted beside a TZID; the reader resolves the zone
+by name.
+
+### What a PUT stores
+
+PUT stores every modeled VEVENT field: summary, description,
+location, organizer, attendees with PARTSTAT, the times, the zone,
+recurrence, exclusions and alarms. A PUT replaces any authored raw
+body (which would otherwise go on serving the bytes it replaced).
+
+- Times resolve against their own parameters. `TZID` names an IANA
+  or Windows zone, read from the bundled tzdb; a `VTIMEZONE` in the
+  body is not consulted (the bundled rules win), and an unknown TZID
+  is 400 whether or not the body defines it. The DTSTART zone is
+  stored as the event's zone and served back as `TZID`. `VALUE=DATE`
+  (or a bare date) is all-day; a `Z` value is UTC; a floating value
+  is read as UTC.
+- DTEND has DTSTART's value type, else 400. An absent end follows
+  RFC 5545: `DURATION` (whole days nominal, added in the start's zone;
+  a DATE start takes whole days only), else one day for a DATE start
+  and zero for a DATE-TIME one. A `DURATION` is stored as the end it
+  reaches: the nominal-vs-exact distinction is not kept, so a GET
+  serves `DTEND`.
+- The RRULE `UNTIL` must have DTSTART's value kind, and `COUNT` with
+  `UNTIL` is refused. An `EXDATE` must be a DATE for an all-day
+  series and a DATE-TIME for a timed one.
+- VALARM: the subset GET serves is stored - `ACTION`, a `TRIGGER`
+  (duration, `RELATED=START|END`, or `VALUE=DATE-TIME` with a UTC
+  value) and a `DESCRIPTION` equal to what GET writes. Any other alarm
+  property or parameter, a duplicate, or a component nested in the
+  alarm is 400 rather than dropped, so the served bytes a client
+  patches and PUTs back pass whole.
+- Components must nest properly (each END closing the innermost
+  BEGIN, the VEVENT at top level).
 
 A time-range query can include the recurring master when the first
 instance ends before the range starts. The mock checks the series'
@@ -259,11 +301,15 @@ observe the same mutation - the fixture image is the single
 source of truth across both surfaces.
 
 PUT, DELETE, and MOVE check `If-Match` using strong ETag comparison
-(RFC 9110 section 13.1.1). Weak validators never match. The wildcard
-matches any existing event. A failed comparison returns
-`412 Precondition Failed`. PUT with `If-Match` also returns 412 if
-the event is absent. `If-None-Match: *` is create-only: an existing
-event at the URL returns 412.
+(RFC 9110 section 13.1.1). The field is a bare `*`, which matches any
+existing event, or a list of quoted entity tags. Weak validators never
+match, a quoted `"*"` is an ordinary tag, and a member with trailing
+junk after its closing quote is malformed and matches nothing. Several
+field lines form one list; a line that is not visible ASCII voids the
+whole field. A failed comparison returns `412 Precondition Failed`.
+PUT with `If-Match` also returns 412 if the event is absent.
+`If-None-Match: *` is create-only: an existing event at the URL
+returns 412.
 
 **One live record per id.** A PUT whose URL id is live at another
 resource - another calendar, or another account's - is refused with
@@ -300,8 +346,14 @@ a second live record.
 DELETE removes the event from the fixture and records
 `event_destroyed`. `If-Match` is checked the same way.
 
-PUT and MOVE return the freshly computed ETag in the response
-headers so the client can update its local cache without another GET.
+A PUT response carries the new strong ETag only when the body it
+stored is the body a GET will now serve, byte for byte (RFC 4791
+section 5.3.4): the mock stores the parsed record and serves its own
+projection, so a body in any other form gets no ETag and the client
+GETs or PROPFINDs for the validator (bifrost does not read the PUT
+response ETag). A PUT of the served bytes, edited in the server's own
+form, does get one. MOVE leaves the stored bytes unchanged and returns
+the destination's fresh tag.
 
 An unmodelled verb answers `405 Method Not Allowed` with the
 listener's `Allow` list, the status bifrost reads as "the server
@@ -350,6 +402,5 @@ Bearer header, 401 `invalid_token` for a rejected token); see
 - Free-busy queries.
 - Scheduling inbox, scheduling delivery, and iMIP.
 - Recurrence expansion, RDATE, and RECURRENCE-ID overrides.
-- Structured VEVENT attachments and per-event VTIMEZONE blocks.
-- A PUT body's VALARMs and per-event TZID (reads serve fixture
-  reminders and time zones; a PUT-written event drops both).
+- Structured VEVENT attachments, per-event VTIMEZONE blocks (read
+  or written), and VALARM content beyond the stored subset.

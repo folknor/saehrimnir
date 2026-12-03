@@ -1,0 +1,60 @@
+name = "gcal-roles"
+
+# One calendar per Google `accessRole` the account can hold, each with an
+# event, so every write verb can be driven against a calendar the role
+# allows and one it does not. bifrost reads the role as its write
+# capability (owner and writer write), and the gcal listener refuses a
+# write the role does not allow with 403 `requiredAccessLevel`.
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "mbx-inbox"
+name = "Inbox"
+role = "inbox"
+sort_order = 0
+
+[[calendar]]
+id = "cal-own"
+name = "Mine"
+is_default = true
+
+[[calendar]]
+id = "cal-team"
+name = "Team"
+access_role = "writer"
+
+[[calendar]]
+id = "cal-holidays"
+name = "Holidays"
+access_role = "reader"
+
+[[calendar]]
+id = "cal-boss"
+name = "Boss"
+access_role = "freeBusyReader"
+
+[[event]]
+id = "ev-own"
+calendar_id = "cal-own"
+subject = "Focus"
+start = "2026-03-02T09:00:00Z"
+end = "2026-03-02T10:00:00Z"
+
+[[event]]
+id = "ev-team"
+calendar_id = "cal-team"
+subject = "Retro"
+start = "2026-03-03T09:00:00Z"
+end = "2026-03-03T10:00:00Z"
+
+[[event]]
+id = "ev-holiday"
+calendar_id = "cal-holidays"
+subject = "Holiday"
+start = "2026-03-04T00:00:00Z"
+end = "2026-03-05T00:00:00Z"
+is_all_day = true

@@ -1318,3 +1318,197 @@ async fn calendar_event_query_compares_a_zoned_event_by_its_real_instants() {
     .await;
     assert!(!has_tzid(&resp), "{resp}");
 }
+
+async fn graph_send(r: &axum::Router, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    (status, body_json(resp).await)
+}
+
+/// A zoned JMAP series keeps its `until` as the local reading it was
+/// written as and its exclusions as `recurrenceOverrides`; Graph reads
+/// the same series' end as the last local day it reaches; a zone-only
+/// patch carries the local cutoff with the series. The `duration` is
+/// nominal: one day across the spring-forward night stays noon to noon.
+#[tokio::test]
+async fn zoned_series_until_overrides_and_duration_round_trip() {
+    let (jmap, graph_r) = cross_protocol_routers();
+    let resp = jmap_call(
+        &jmap,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1",
+            "create": { "s": {
+                "calendarIds": { "cal-work": true },
+                "title": "Series",
+                "start": "2026-03-28T12:00:00",
+                "duration": "P1D",
+                "timeZone": "Europe/Oslo",
+                "recurrenceRules": [{
+                    "@type": "RecurrenceRule",
+                    "frequency": "weekly",
+                    "until": "2026-04-25T08:00:00"
+                }],
+                "recurrenceOverrides": { "2026-04-04T12:00:00": { "excluded": true } }
+            }}
+        }),
+    )
+    .await;
+    let id = resp[1]["created"]["s"]["id"].as_str().unwrap().to_string();
+    let get = || async {
+        jmap_call(
+            &jmap,
+            "CalendarEvent/get",
+            json!({ "accountId": "account-1", "ids": [id.clone()] }),
+        )
+        .await[1]["list"][0]
+            .clone()
+    };
+    let event = get().await;
+    assert_eq!(event["duration"], "P1D", "{event}");
+    assert_eq!(event["recurrenceRules"][0]["until"], "2026-04-25T08:00:00");
+    assert_eq!(
+        event["recurrenceOverrides"],
+        json!({ "2026-04-04T12:00:00": { "excluded": true } })
+    );
+    // Graph: the 12:00 start on 2026-04-25 is past the 08:00 cutoff, so
+    // the last day the series reaches is the day before.
+    let g = graph_get(&graph_r, &format!("/v1.0/me/events/{id}")).await;
+    assert_eq!(g["recurrence"]["range"]["type"], "endDate", "{g}");
+    assert_eq!(g["recurrence"]["range"]["endDate"], "2026-04-24");
+    // A zone-only patch moves the series and its cutoff together.
+    let resp = jmap_call(
+        &jmap,
+        "CalendarEvent/set",
+        json!({ "accountId": "account-1", "update": { id.clone(): { "timeZone": "America/New_York" } } }),
+    )
+    .await;
+    assert!(resp[1]["updated"].get(&id).is_some(), "{resp}");
+    let event = get().await;
+    assert_eq!(event["start"], "2026-03-28T12:00:00");
+    assert_eq!(event["recurrenceRules"][0]["until"], "2026-04-25T08:00:00");
+    // ... and so does the exclusion, by the local key the client read.
+    assert_eq!(
+        event["recurrenceOverrides"],
+        json!({ "2026-04-04T12:00:00": { "excluded": true } })
+    );
+    // Replacing the rule keeps the exclusions the patch did not touch.
+    let resp = jmap_call(
+        &jmap,
+        "CalendarEvent/set",
+        json!({ "accountId": "account-1", "update": { id.clone(): {
+            "recurrenceRules": [{ "@type": "RecurrenceRule", "frequency": "weekly", "until": "2026-05-30T12:00:00" }]
+        } } }),
+    )
+    .await;
+    assert!(resp[1]["updated"].get(&id).is_some(), "{resp}");
+    let event = get().await;
+    assert_eq!(
+        event["recurrenceOverrides"],
+        json!({ "2026-04-04T12:00:00": { "excluded": true } })
+    );
+    // Overrides other than exclusions are refused, not dropped.
+    let resp = jmap_call(
+        &jmap,
+        "CalendarEvent/set",
+        json!({ "accountId": "account-1", "update": { id.clone(): {
+            "recurrenceOverrides": { "2026-04-11T12:00:00": { "title": "moved" } }
+        } } }),
+    )
+    .await;
+    assert_eq!(
+        resp[1]["notUpdated"][&id]["type"], "invalidProperties",
+        "{resp}"
+    );
+}
+
+/// Graph `relativeYearly` (the nth weekday of a month) is stored and
+/// served back; a relative pattern naming several weekdays, or a
+/// relativeYearly with no month, is refused rather than stored as a
+/// different series.
+#[tokio::test]
+async fn graph_relative_yearly_round_trips_and_ambiguous_patterns_refuse() {
+    let (_, graph_r) = cross_protocol_routers();
+    let body = |pattern: Value| {
+        json!({
+            "subject": "Board",
+            "start": { "dateTime": "2026-11-26T10:00:00", "timeZone": "UTC" },
+            "end": { "dateTime": "2026-11-26T11:00:00", "timeZone": "UTC" },
+            "recurrence": {
+                "pattern": pattern,
+                "range": { "type": "endDate", "startDate": "2026-11-26", "endDate": "2030-12-31" }
+            }
+        })
+    };
+    let uri = "/v1.0/me/calendars/cal-work/events";
+    let (status, v) = graph_send(
+        &graph_r,
+        "POST",
+        uri,
+        body(json!({ "type": "relativeYearly", "interval": 1, "daysOfWeek": ["thursday"], "index": "fourth", "month": 11 })),
+    )
+    .await;
+    assert!(status.is_success(), "{v}");
+    let p = &v["recurrence"]["pattern"];
+    assert_eq!(p["type"], "relativeYearly", "{v}");
+    assert_eq!(p["daysOfWeek"], json!(["thursday"]));
+    assert_eq!(p["index"], "fourth");
+    assert_eq!(p["month"], 11);
+    assert_eq!(v["recurrence"]["range"]["endDate"], "2030-12-31");
+    for bad in [
+        json!({ "type": "relativeYearly", "daysOfWeek": ["thursday"], "index": "fourth" }),
+        json!({ "type": "relativeMonthly", "daysOfWeek": ["monday", "tuesday"], "index": "first" }),
+        // An invalid member is refused, not filtered down to one valid day.
+        json!({ "type": "relativeMonthly", "daysOfWeek": ["thursday", "bogus"], "index": "first" }),
+        json!({ "type": "relativeMonthly", "daysOfWeek": ["thursday"], "index": "fifth" }),
+        json!({ "type": "weekly", "daysOfWeek": ["monday", "funday"] }),
+        json!({ "type": "hourly" }),
+    ] {
+        let (status, v) = graph_send(&graph_r, "POST", uri, body(bad.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+}
+
+/// A series written elsewhere in a shape Graph's patterns cannot hold
+/// (an ordinal Graph cannot name, several weekdays, a year-wide ordinal)
+/// projects no Graph `recurrence` rather than a different series.
+#[tokio::test]
+async fn graph_omits_recurrence_it_cannot_express() {
+    let (jmap, graph_r) = cross_protocol_routers();
+    for rule in [
+        json!({ "frequency": "yearly", "byMonth": ["11"], "byDay": [{ "day": "th", "nthOfPeriod": 5 }] }),
+        json!({ "frequency": "yearly", "byMonth": ["11"], "byDay": [{ "day": "mo", "nthOfPeriod": 1 }, { "day": "tu", "nthOfPeriod": 2 }] }),
+        json!({ "frequency": "yearly", "byDay": [{ "day": "mo", "nthOfPeriod": 20 }] }),
+        json!({ "frequency": "monthly", "byDay": [{ "day": "mo" }] }),
+    ] {
+        let resp = jmap_call(
+            &jmap,
+            "CalendarEvent/set",
+            json!({
+                "accountId": "account-1",
+                "create": { "x": {
+                    "calendarIds": { "cal-work": true },
+                    "title": "Odd",
+                    "start": "2026-11-02T10:00:00",
+                    "duration": "PT1H",
+                    "recurrenceRules": [rule.clone()]
+                }}
+            }),
+        )
+        .await;
+        let id = resp[1]["created"]["x"]["id"].as_str().unwrap().to_string();
+        let g = graph_get(&graph_r, &format!("/v1.0/me/events/{id}")).await;
+        assert!(g.get("recurrence").is_none(), "{rule}: {g}");
+    }
+}
