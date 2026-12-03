@@ -893,18 +893,31 @@ async fn uid_expunge_without_deleted_flag_is_noop() {
 /// 3.1.1). The mock must accept the select-parameter group instead of
 /// rejecting the trailing parens as junk (which used to reply BAD and
 /// is the gap codex shimmed around with an MITM proxy). QRESYNC's
-/// `(QRESYNC (<uidvalidity> <modseq>))` form is accepted too.
+/// `(QRESYNC (<uidvalidity> <modseq>))` form is accepted too, but only
+/// once the connection has ENABLEd QRESYNC (RFC 7162 3.2.3): before
+/// that it is `BAD`, and the refusal does not enable it.
 #[tokio::test]
 async fn select_accepts_condstore_and_qresync_select_parameters() {
     let script = b"\
         a LOGIN \"u\" \"p\"\r\n\
         b SELECT \"INBOX\" (CONDSTORE)\r\n\
+        b2 EXAMINE \"INBOX\" (QRESYNC (1 1))\r\n\
+        b3 EXAMINE \"INBOX\" (QRESYNC (1 1))\r\n\
+        b4 ENABLE QRESYNC\r\n\
         c EXAMINE \"INBOX\" (QRESYNC (1 1))\r\n\
         d LOGOUT\r\n";
     let out = run_with_imap_small(script).await;
     assert!(
         out.contains("b OK [READ-WRITE] SELECT completed"),
         "got: {out}"
+    );
+    assert!(
+        out.contains("b2 BAD QRESYNC parameter requires ENABLE QRESYNC"),
+        "got: {out}"
+    );
+    assert!(
+        out.contains("b3 BAD QRESYNC parameter requires ENABLE QRESYNC"),
+        "a refused QRESYNC parameter must not enable QRESYNC: {out}"
     );
     assert!(
         out.contains("c OK [READ-ONLY] EXAMINE completed"),
@@ -978,6 +991,7 @@ async fn qresync_select_emits_vanished_for_expunged_uid() {
         b SELECT \"INBOX\"\r\n\
         c UID STORE 1 +FLAGS (\\Deleted)\r\n\
         d UID EXPUNGE 1\r\n\
+        e0 ENABLE QRESYNC\r\n\
         e SELECT \"INBOX\" (QRESYNC (1 1 1:2))\r\n\
         f LOGOUT\r\n";
     let out = run_with_imap_small(script).await;
@@ -993,6 +1007,62 @@ async fn qresync_select_emits_vanished_for_expunged_uid() {
         reopen.contains("* VANISHED (EARLIER) 1\r\n"),
         "VANISHED missing for expunged uid: {reopen}"
     );
+}
+
+/// The criteria bifrost's `SearchMessages` compiles, against the
+/// imap-small pair (UID 1: alice, "Hello", \Seen, sent 09:59:50Z;
+/// UID 2: carol, "Re: Hello", \Flagged, sent 10:59:55Z, both
+/// 15-Jan-2026). Each line pins which UIDs match.
+#[tokio::test]
+async fn uid_search_serves_bifrost_search_criteria() {
+    let cases: &[(&str, &str)] = &[
+        ("FROM \"ALICE\"", "* SEARCH 1"),
+        ("TO \"bob@example.com\"", "* SEARCH 1 2"),
+        ("SUBJECT \"re:\"", "* SEARCH 2"),
+        ("BODY \"reply\"", "* SEARCH 2"),
+        ("BODY \"Hello\"", "* SEARCH"),
+        ("TEXT \"Hello\"", "* SEARCH 1 2"),
+        ("HEADER In-Reply-To \"\"", "* SEARCH 2"),
+        ("NOT (FROM \"alice\")", "* SEARCH 2"),
+        (
+            "OR (OR (FROM \"alice\") (FROM \"nobody\")) (SUBJECT \"zzz\")",
+            "* SEARCH 1",
+        ),
+        ("SEEN", "* SEARCH 1"),
+        ("UNSEEN FLAGGED", "* SEARCH 2"),
+        ("KEYWORD $Important", "* SEARCH"),
+        (
+            "SENTSINCE 15-Jan-2026 SENTBEFORE 16-Jan-2026",
+            "* SEARCH 1 2",
+        ),
+        ("SENTON 14-Jan-2026", "* SEARCH"),
+        ("ON 15-Jan-2026", "* SEARCH 1 2"),
+        ("BEFORE 15-Jan-2026", "* SEARCH"),
+        ("SMALLER 1", "* SEARCH"),
+        ("LARGER 1", "* SEARCH 1 2"),
+        ("NEW", "* SEARCH"),
+        ("CHARSET UTF-8 OLD", "* SEARCH 1 2"),
+    ];
+    let mut script = String::from("a LOGIN \"u\" \"p\"\r\nb SELECT \"INBOX\"\r\n");
+    for (i, (criteria, _)) in cases.iter().enumerate() {
+        script.push_str(&format!("s{i} UID SEARCH {criteria}\r\n"));
+    }
+    script.push_str("x1 UID SEARCH CHARSET KOI8-R ALL\r\nx2 UID SEARCH\r\nz LOGOUT\r\n");
+    let out = run_with_imap_small(script.as_bytes()).await;
+    for (i, (criteria, want)) in cases.iter().enumerate() {
+        let before = out
+            .split(&format!("s{i} OK UID SEARCH completed"))
+            .next()
+            .unwrap_or_else(|| panic!("{criteria}: {out}"));
+        let got = before.rsplit("\r\n* SEARCH").next().unwrap_or("");
+        assert_eq!(
+            format!("* SEARCH{}", got.trim_end_matches("\r\n")),
+            *want,
+            "{criteria}: {out}"
+        );
+    }
+    assert!(out.contains("x1 NO [BADCHARSET (US-ASCII UTF-8)]"), "{out}");
+    assert!(out.contains("x2 BAD"), "{out}");
 }
 
 // ── Multi-account (Stage 4: AUTH-driven account binding) ────────────
@@ -1078,6 +1148,27 @@ async fn imap_authenticate_xoauth2_resolves_via_token_store() {
     assert!(out.contains("a3 OK"), "{out}");
     assert!(out.contains("Hello secondary"), "{out}");
     assert!(!out.contains("Hello primary"), "{out}");
+}
+
+/// A live token minted for an account the fixture does not declare is
+/// no bearer match: the `user=` field binds instead, exactly as for an
+/// unknown token, rather than the session binding to an account that
+/// owns nothing.
+#[tokio::test]
+async fn imap_authenticate_xoauth2_ignores_token_for_undeclared_account() {
+    let store = saehrimnir::oauth::TokenStore::default();
+    let token = store.mint("authorization_code", "account-undeclared", 1);
+    let payload = format!("user=secondary@example.com\x01auth=Bearer {token}\x01\x01");
+    let encoded = base64_encode(payload.as_bytes());
+    let script = format!(
+        "a1 AUTHENTICATE XOAUTH2 {encoded}\r\n\
+         a2 SELECT INBOX\r\n\
+         a3 UID FETCH 1:* (ENVELOPE)\r\n\
+         a4 LOGOUT\r\n"
+    );
+    let out = run_with_multi_account(script.as_bytes(), store).await;
+    assert!(out.contains("a3 OK"), "{out}");
+    assert!(out.contains("Hello secondary"), "{out}");
 }
 
 /// The `user=` fallback on its own: with no bearer the store knows,

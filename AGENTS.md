@@ -928,7 +928,7 @@ including `multipart/mixed` for fixtures with attachments,
 QRESYNC delta surface: `SELECT`/`EXAMINE` parse the `(CONDSTORE)` and
 `(QRESYNC (<uidvalidity> <modseq> [<known-uids>]))` select-parameters
 (`parse_select_args`; an unknown param or trailing junk replies
-`BAD`); `HIGHESTMODSEQ` is real (`Fixture::imap_highestmodseq` =
+`BAD`, and so does QRESYNC before `ENABLE QRESYNC`); `HIGHESTMODSEQ` is real (`Fixture::imap_highestmodseq` =
 per-account change counter + 1, so `1` on a never-mutated fixture and
 advancing on every mutation); per-message `MODSEQ`
 (`Fixture::email_modseq`) is the email's own last-change counter + 1;

@@ -691,6 +691,30 @@ async fn smtp_auth_xoauth2_binds_via_token_store() {
     assert_eq!(snap[0].account_id, "account-secondary");
 }
 
+/// A token minted for an undeclared account is no bearer match, so the
+/// `user=` field binds instead.
+#[tokio::test]
+async fn smtp_auth_xoauth2_ignores_token_for_undeclared_account() {
+    let store = saehrimnir::oauth::TokenStore::default();
+    let token = store.mint("authorization_code", "account-undeclared", 1);
+    let payload = format!("user=secondary@example.com\x01auth=Bearer {token}\x01\x01");
+    let encoded = base64_encode(payload.as_bytes());
+    let script = format!(
+        "EHLO me\r\n\
+         AUTH XOAUTH2 {encoded}\r\n\
+         MAIL FROM:<x@y>\r\n\
+         RCPT TO:<z@w>\r\n\
+         DATA\r\n\
+         x\r\n\
+         .\r\n\
+         QUIT\r\n"
+    );
+    let (_out, log) = run_with_multi_account(script.as_bytes(), store).await;
+    let snap = log.snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].account_id, "account-secondary");
+}
+
 #[tokio::test]
 async fn smtp_no_auth_stays_on_primary() {
     // Submissions without AUTH inherit the connection's default

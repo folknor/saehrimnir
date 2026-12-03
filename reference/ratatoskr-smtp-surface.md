@@ -47,7 +47,10 @@ outbound message. That makes the surface small.
   - **XOAUTH2 / OAUTHBEARER**: scan the `\x01`-separated blob
     for `auth=Bearer <token>` (looked up in the OAuth
     `TokenStore` shared with the Google-family listeners); on
-    no bearer match, fall back to the `user=` field.
+    no bearer match, fall back to the `user=` field. A token
+    bound to an account the fixture does not declare is no match
+    (`oauth::declared_account_for_token`, the rule every listener
+    shares).
 - Lua fixtures can inject AUTH-time failures via
   `on("smtp", "AUTH", fn)`. The hook fires after the SASL
   response is read but before the connection binds an account;

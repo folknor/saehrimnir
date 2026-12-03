@@ -69,7 +69,10 @@ so the next person can re-verify after the client drifts.
     SASL blob is scanned for `auth=Bearer <token>` (looked up in
     the OAuth `TokenStore`, same store the Google-family
     listeners use); if no bearer match, the `user=` field is
-    tried instead.
+    tried instead. A token only matches when the fixture declares
+    the account it was minted for (the same rule every HTTP
+    listener applies, `oauth::declared_account_for_token`); a
+    token bound to an undeclared id is treated like an unknown one.
 - On a plaintext path the client's decision to send credentials is
   its own auth policy (bifrost's `allow_cleartext_without_tls`), not a
   capability probe; the mock never advertises `LOGINDISABLED`, so it
@@ -153,7 +156,10 @@ NOT advertised in v0:
   `CONDSTORE` is accepted (and latches the connection's
   CONDSTORE-enabled state, see "CONDSTORE enablement" below), and
   `QRESYNC (<uidvalidity> <modseq> [<known-uids> [<seq-match-data>]])`
-  is accepted too. The `modseq` / seq-match elements are validated
+  is accepted too, but only on a connection that has issued
+  `ENABLE QRESYNC`: before that it is `BAD` (RFC 7162 3.2.3), and the
+  refused parameter does not enable QRESYNC. bifrost ENABLEs before
+  any QRESYNC SELECT. The `modseq` / seq-match elements are validated
   but not acted on (VANISHED is resolved from UID history):
   `uidvalidity` and `modseq` must be non-zero and `modseq` at most
   2^63-1 (RFC 7162 section 7), and seq-match-data must be a
@@ -181,15 +187,20 @@ NOT advertised in v0:
   - `* OK [HIGHESTMODSEQ <u64>]` - required for CONDSTORE/QRESYNC
     paths. Cached per-folder. Real value: `Fixture::imap_highestmodseq`
     = the per-account change counter plus one, so it is `1` on a
-    never-mutated fixture and advances on every mutation.
+    never-mutated fixture and advances on every mutation. It is
+    account-wide by design, not per mailbox: it is always `>=` every
+    message `MODSEQ` in the mailbox and moves on every change to it,
+    expunges included, so no client misses a change; a change
+    elsewhere in the account only costs an empty `CHANGEDSINCE`
+    recheck (and lets a grantee see the owner's account activity
+    timing through a shared mailbox's value).
   - `* VANISHED (EARLIER) <uids>` - emitted only when the client
     opened with a `(QRESYNC (...))` parameter. Lists UIDs whose
     history slot has retired to `None` (expunged / moved out /
     destroyed), bounded to the client's known-UID set when supplied.
     Lets a QRESYNC client prune expunged messages without the
-    `UID SEARCH ALL` diff. bifrost itself opens with CONDSTORE (not
-    QRESYNC), so it uses the SEARCH-diff path; VANISHED is available
-    for any QRESYNC-capable client.
+    `UID SEARCH ALL` diff. bifrost's QRESYNC walk reads it (it
+    downgrades to CONDSTORE when QRESYNC cannot be negotiated).
   - `* FLAGS (\Seen \Flagged \Draft ...)` - supported flags.
   - `* OK [PERMANENTFLAGS (\Seen \Flagged \* ...)]` - flags clients
     can set/create. The `\*` token signals custom-keyword support
@@ -248,7 +259,9 @@ mock:
   (`folder_registry.rs` "FETCH returned MODSEQ 0"). The mock emits a
   real per-message `MODSEQ (<n>)`: `Fixture::email_modseq` resolves to
   the change-log counter of the email's last create/update plus one
-  (baseline 1 for an email untouched since load). On a never-mutated
+  (baseline 1 for an email untouched since load). It is kept per
+  account outside the bounded transition ring, so it never falls
+  back to the baseline when the change that set it is evicted. On a never-mutated
   fixture every message reports `MODSEQ (1)`, matching the baseline
   `HIGHESTMODSEQ 1`; after a mutation the touched message's modseq
   advances. When `CHANGEDSINCE` is present the mock also auto-appends
@@ -296,21 +309,43 @@ bifrost's initial mail sync right after SELECT.
 
 ## Search / UID SEARCH
 
-Client uses UID SEARCH only - no SORT, no THREAD, no plain SEARCH.
+Client uses UID SEARCH only - no SORT, no plain SEARCH. bifrost's
+thread search (`UID THREAD REFERENCES`) is gated on a `THREAD=`
+capability the mock does not advertise, so it is never sent.
 
 - `UID SEARCH ALL` - all UIDs.
 - `UID SEARCH UID <lo>:<hi>` - UIDs in the window past the cached
   cursor.
 - `UID SEARCH SINCE <date>` - UIDs after a date (initial sync uses a
   `days_back` cutoff). `client/sync.rs`.
+- bifrost's `SearchMessages` compiles `FROM` / `TO` / `SUBJECT` /
+  `BODY` quoted strings, `KEYWORD <atom>`, `SENTSINCE` / `SENTBEFORE`
+  unquoted dates, `NOT (...)` and left-nested `OR (...) (...)`, plus
+  caller-written raw criteria.
 
-The mock parses a criteria list of those keys plus a bare
-`<sequence-set>`, AND-ed (RFC 3501 6.4.4); any other key is `BAD`. A
-bare set names SEQUENCE numbers even under `UID SEARCH` (its `*` is
-the last sequence number); only `UID <set>` names UIDs (its `*` is the
-last live UID, the sequence-set rule below). The response always lists
-UIDs. bifrost's `SearchMessages` API can compile richer criteria
-(`OR`, `NOT`, `SENTSINCE` ...); the mock does not serve those.
+The mock parses the RFC 3501 6.4.4 grammar: an optional
+`CHARSET <astring>` (`US-ASCII` / `UTF-8`; any other is
+`NO [BADCHARSET (US-ASCII UTF-8)]`) then one or more keys, AND-ed, with
+`NOT`, `OR` and parenthesised lists nesting. Keys: `ALL`, `OLD` (=
+ALL), `NEW` / `RECENT` (match nothing: the mock reports no `\Recent`),
+`ANSWERED` / `DELETED` / `DRAFT` / `FLAGGED` / `SEEN` and their `UN`
+forms, `KEYWORD` / `UNKEYWORD`, `FROM` / `TO` / `CC` / `BCC` /
+`SUBJECT` / `HEADER <field> <string>`, `BODY`, `TEXT`, `BEFORE` /
+`ON` / `SINCE`, `SENTBEFORE` / `SENTON` / `SENTSINCE`, `LARGER` /
+`SMALLER`, `UID <set>` and a bare `<sequence-set>`. Unknown keys, a
+missing operand, an empty criteria list and client-sent literals
+(`{n}`) are `BAD`. Every content key reads the assembled RFC 822
+bytes `UID FETCH BODY[]` serves (raw-bytes fixtures included): header
+keys match a case-insensitive substring of the unfolded field value
+(an empty string matches any message carrying the field), `BODY` the
+body, `TEXT` the whole message, `LARGER` / `SMALLER` its
+`RFC822.SIZE`; no MIME or RFC 2047 decoding is applied. `BEFORE` /
+`ON` / `SINCE` compare INTERNALDATE as a UTC date, the `SENT*` keys the
+`Date:` header's own date (no parseable `Date:`, no match). A bare set
+names SEQUENCE numbers even under `UID SEARCH` (its `*` is the last
+sequence number); only `UID <set>` names UIDs (its `*` is the last
+live UID, the sequence-set rule below). Every number in a set is
+non-zero. The response always lists UIDs.
 
 Response: untagged `* SEARCH uid1 uid2 ...` (space-separated, may be
 empty). Order does not matter to the client (it sorts anyway), but

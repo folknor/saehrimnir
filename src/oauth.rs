@@ -589,13 +589,27 @@ pub enum BearerDecision {
 /// don't bind a token (the no-auth baseline) keep getting
 /// primary, matching v0 behaviour.
 pub fn account_from_bearer(fixture: &Fixture, store: &TokenStore, headers: &HeaderMap) -> String {
-    if let Some(token) = bearer_token(headers)
-        && let Some(account_id) = store.account_for_token(&token)
-        && fixture.account(&account_id).is_some()
-    {
-        return account_id;
-    }
-    fixture.primary_account().id.clone()
+    bearer_token(headers)
+        .and_then(|token| declared_account_for_token(fixture, store, &token))
+        .unwrap_or_else(|| fixture.primary_account().id.clone())
+}
+
+/// The account a bearer token binds to, if the token is active AND
+/// the fixture declares the account it was minted for. The one rule
+/// every listener resolves a bearer through - HTTP, IMAP and SMTP
+/// SASL alike - so a token minted directly through
+/// [`TokenStore::mint`] for an undeclared id reads as no match
+/// rather than binding a session to an account that owns nothing.
+/// The store lock is released (the id cloned out) before the fixture
+/// is consulted.
+pub fn declared_account_for_token(
+    fixture: &Fixture,
+    store: &TokenStore,
+    token: &str,
+) -> Option<String> {
+    store
+        .account_for_token(token)
+        .filter(|id| fixture.account(id).is_some())
 }
 
 pub fn check_bearer(fixture: &Fixture, store: &TokenStore, headers: &HeaderMap) -> BearerDecision {

@@ -579,7 +579,7 @@ impl Conn {
                     && let Some(decoded) = crate::imap::sasl_decode_b64(&b64)
                 {
                     if let Some(token) = crate::imap::sasl_extract_bearer(&decoded)
-                        && let Some(id) = self.token_store.account_for_token(&token)
+                        && let Some(id) = self.account_id_for_bearer(&token)
                     {
                         self.account_id = id;
                     } else if let Some(user) =
@@ -595,6 +595,14 @@ impl Conn {
             "" => self.write_line(501, "AUTH missing mechanism").await,
             _ => self.write_line(504, "unsupported SASL mechanism").await,
         }
+    }
+
+    /// A bearer binds only an account the fixture declares (see
+    /// `oauth::declared_account_for_token`); otherwise the `user=`
+    /// fallback runs.
+    fn account_id_for_bearer(&self, token: &str) -> Option<String> {
+        let fixture = self.fixture.read().expect("fixture lock poisoned");
+        crate::oauth::declared_account_for_token(&fixture, &self.token_store, token)
     }
 
     fn account_id_for_username(&self, identity: &str) -> Option<String> {

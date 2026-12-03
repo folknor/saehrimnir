@@ -112,36 +112,27 @@ gated on our own advertisement - ENVELOPE breaks it regardless.
 
 | Item | bifrost evidence | sæhrimnir status | Effort |
 |---|---|---|---|
-| `SELECT (QRESYNC ...)` + `VANISHED` responses | `factory.rs:349` ENABLEs QRESYNC; `changes.rs` does QRESYNC SELECT and reads `VANISHED` for delta | MISSING (no `VANISHED` emit). bifrost **degrades to CONDSTORE** on QRESYNC SELECT failure (`changes.rs:268`), so soft - BUT the CONDSTORE fallback still needs MODSEQ FETCH (above) to work | M - either implement VANISHED, or rely on CONDSTORE fallback once MODSEQ lands |
+| `SELECT (QRESYNC ...)` + `VANISHED` responses | ENABLEs QRESYNC, then QRESYNC SELECT reads `VANISHED` and the changed-message FETCHes for delta | `VANISHED (EARLIER)` emitted; changed-message FETCHes are not (below) | M |
 
-**OPEN: `SELECT (QRESYNC ...)` is accepted without `ENABLE QRESYNC`.**
-RFC 7162 3.2.3 requires `BAD` for the QRESYNC select-parameter unless
-the client enabled QRESYNC first; `parse_select_args` / `cmd_select`
-accept it regardless, and the parameter does not latch
-`qresync_enabled` either, so such a session gets `VANISHED (EARLIER)`
-on SELECT but `* n EXPUNGE` on `UID EXPUNGE`. bifrost ENABLEs first, so
-nothing breaks; several tests (`qresync_select_emits_vanished_for_expunged_uid`,
-tests/uid_reset.rs) select with the parameter and no ENABLE and would
-need an ENABLE line.
+**OPEN: a QRESYNC SELECT reports no changed messages.** RFC 7162
+3.2.5.1 has the server answer a `(QRESYNC (<uidvalidity> <modseq>
+...))` SELECT with an untagged `FETCH (UID FLAGS MODSEQ)` for every
+message changed since `<modseq>`; `cmd_select` parses `modseq` and
+discards it. bifrost's QRESYNC walk reads `changed_messages` from the
+SELECT, so a flag-only change on a known UID is not surfaced through
+that path against the mock (bifrost otherwise only reconciles
+`EXISTS` against its UID count). Read on both sides, not run.
 
-**OPEN: HIGHESTMODSEQ is account-wide, not per mailbox.**
-`Fixture::imap_highestmodseq` is the account's change counter, so a
-change in one mailbox moves every mailbox's HIGHESTMODSEQ (SELECT,
-STATUS, the tagged OK of `UID MOVE` / `UID EXPUNGE`). RFC 7162 models
-it per mailbox. Over-reporting is safe for a client (it just
-re-checks), so this is conformance, not breakage.
+**OPEN: IDLE reports `* n EXPUNGE` under QRESYNC.** `emit_idle_updates`
+always sends `* n EXPUNGE`; RFC 7162 3.2.10 requires `VANISHED` once
+QRESYNC is enabled, as `UID EXPUNGE` and `UID MOVE` already do.
 
-**OPEN: IMAP `account_id_for_bearer` binds unchecked account ids.**
-The IMAP / SMTP bearer lookup returns whatever account id the token was
-minted with; the HTTP-side `oauth::account_from_bearer` additionally
-requires the fixture to declare that account and otherwise falls back
-to primary. A token minted for an undeclared id binds an IMAP / SMTP
-session to an account that owns nothing. Not verified by running.
-
-**OPEN: `UID SEARCH` serves only `ALL` / `SINCE` / `UID <set>` / a bare
-set.** bifrost's sync paths need no more, but its `SearchMessages` API
-compiles `OR`, `NOT`, `SENTSINCE` / `SENTBEFORE` and friends
-(`account/search.rs`), all of which the mock answers `BAD`.
+**OPEN: client-sent literals are not read.** The command reader has no
+`{n}` literal support, so `UID SEARCH` refuses one with `BAD`. bifrost
+sends search strings carrying control characters, and (without UTF8
+mode, which the mock does not advertise) non-ASCII search strings, as
+synchronizing literals, so such a `SearchMessages` call fails against
+the mock. ASCII printable criteria work.
 
 ### Intentional omissions confirmed safe
 `APPEND`, plain `MOVE`, `NOTIFY`, and `COMPRESS` return `BAD` and

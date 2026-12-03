@@ -21,7 +21,6 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
-use jiff::Timestamp;
 use jiff::civil;
 
 use crate::fixture::{Address, Body, Email, Fixture, Mailbox, OWNER_RIGHTS, Role};
@@ -715,11 +714,13 @@ impl Conn {
     }
 
     /// Resolve a bearer token (XOAUTH2 / OAUTHBEARER) to the account
-    /// it authorizes. Falls back to None for unknown tokens so the
-    /// caller can leave the connection on whichever account it was
-    /// already bound to.
+    /// it authorizes. None for an unknown token, or one minted for an
+    /// account the fixture does not declare (the same rule the HTTP
+    /// listeners apply, `oauth::declared_account_for_token`), so the
+    /// caller falls through to the `user=` field.
     fn account_id_for_bearer(&self, token: &str) -> Option<String> {
-        self.token_store.account_for_token(token)
+        let fixture = self.fix_read();
+        crate::oauth::declared_account_for_token(&fixture, &self.token_store, token)
     }
 
     async fn cmd_authenticate(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
@@ -1252,6 +1253,17 @@ impl Conn {
                     .await;
             }
         };
+        // RFC 7162 3.2.3: the QRESYNC select-parameter is a protocol
+        // error unless this connection ENABLEd QRESYNC, and it does not
+        // enable it implicitly. bifrost ENABLEs first; a client that
+        // does not is a client bug this peer must surface.
+        if select.qresync.is_some() && !self.qresync_enabled {
+            return self
+                .write_line(&format!(
+                    "{tag} BAD QRESYNC parameter requires ENABLE QRESYNC"
+                ))
+                .await;
+        }
         let name = select.name.clone();
         let verb = if read_write { "SELECT" } else { "EXAMINE" };
         let examined = !read_write;
@@ -2557,10 +2569,17 @@ impl Conn {
         // returns through `.await` and we must not hold the read
         // guard across that.
         let matches = match parse_uid_search(args) {
-            Some(m) => m,
-            None => {
+            Ok(m) => m,
+            Err(SearchRefusal::Bad) => {
                 return self
                     .write_line(&format!("{tag} BAD UID SEARCH unsupported criteria"))
+                    .await;
+            }
+            Err(SearchRefusal::BadCharset) => {
+                return self
+                    .write_line(&format!(
+                        "{tag} NO [BADCHARSET (US-ASCII UTF-8)] UID SEARCH charset not supported"
+                    ))
                     .await;
             }
         };
@@ -2575,7 +2594,15 @@ impl Conn {
                 // Sequence numbers are positions in the one live view.
                 (1u32..)
                     .zip(mailbox_messages(&fix, acct, &selected_id).iter())
-                    .filter(|(seq, (uid, e))| keys.iter().all(|k| k.matches(*seq, *uid, e)))
+                    .filter(|(seq, (uid, e))| {
+                        let mut m = SearchMsg {
+                            seq: *seq,
+                            uid: *uid,
+                            email: e,
+                            rendered: None,
+                        };
+                        keys.iter().all(|k| k.matches(&mut m))
+                    })
                     .map(|(_, (uid, _))| *uid)
                     .collect()
             })
@@ -3327,37 +3354,168 @@ impl<'a> AstringParser<'a> {
     }
 }
 
-/// One search key the mock understands. A `UID SEARCH` is a list of
-/// them, AND-ed (RFC 3501 section 6.4.4); anything else is `BAD`.
-/// bifrost's sync paths send `ALL` and a bounded `UID <lo>:<hi>`
-/// (`reference/ratatoskr-imap-surface.md`).
+/// Which date a date search key compares: INTERNALDATE (`BEFORE` /
+/// `ON` / `SINCE`, the fixture `received_at` taken as a UTC date) or
+/// the message's own `Date:` header (`SENTBEFORE` / `SENTON` /
+/// `SENTSINCE`, the date as written, its zone ignored per RFC 3501).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DateSource {
+    Internal,
+    Sent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DateCmp {
+    Before,
+    On,
+    Since,
+}
+
+/// One RFC 3501 section 6.4.4 search key. A `UID SEARCH` is a list of
+/// them, AND-ed; `NOT`, `OR` and a parenthesised list nest. Every
+/// content key reads the same assembled RFC 822 bytes `UID FETCH
+/// BODY[]` serves (raw-bytes fixtures included), so what a search
+/// matches is what a fetch shows: header keys (`FROM` / `TO` / `CC` /
+/// `BCC` / `SUBJECT` / `HEADER`) match a case-insensitive substring of
+/// the unfolded field value (an empty string matches any message
+/// carrying the field), `BODY` the body, `TEXT` the whole message,
+/// `LARGER` / `SMALLER` its `RFC822.SIZE`. No MIME decoding is
+/// applied: a base64 body part is searched as its encoded text.
 #[derive(Debug)]
 enum SearchKey {
     All,
-    Since(Timestamp),
+    /// A system flag (fixture keyword form, `$seen`) or a custom
+    /// `KEYWORD`; `present = false` is the `UN*` form.
+    Keyword {
+        keyword: String,
+        present: bool,
+    },
+    /// `RECENT` / `NEW`: the mock reports no message `\Recent`, so
+    /// these match nothing (and `OLD` is `ALL`).
+    Recent,
+    Header {
+        field: String,
+        needle: String,
+    },
+    Body(String),
+    Text(String),
+    Date(DateSource, DateCmp, civil::Date),
+    Larger(usize),
+    Smaller(usize),
     /// `UID <set>`: names UIDs; `*` is the last live UID, per the one
     /// [`UidSet::resolve_in`] rule.
     Uid(UidSet),
     /// A bare `<sequence-set>`: names message SEQUENCE numbers even
     /// under `UID SEARCH`; `*` is the last sequence number.
     Seq(UidSet),
+    Not(Box<SearchKey>),
+    Or(Box<SearchKey>, Box<SearchKey>),
+    And(Vec<SearchKey>),
 }
 
 /// A [`SearchKey`] with every `*` substituted, ready to match.
-enum ResolvedKey {
-    All,
-    Since(Timestamp),
+enum ResolvedKey<'k> {
+    Plain(&'k SearchKey),
     Uid(ResolvedUidSet),
     Seq(ResolvedUidSet),
+    Not(Box<ResolvedKey<'k>>),
+    Or(Box<ResolvedKey<'k>>, Box<ResolvedKey<'k>>),
+    And(Vec<ResolvedKey<'k>>),
 }
 
-impl ResolvedKey {
-    fn matches(&self, seq: u32, uid: u32, email: &Email) -> bool {
+/// One candidate message, its RFC 822 rendering built only when a
+/// content key first asks for it.
+struct SearchMsg<'e> {
+    seq: u32,
+    uid: u32,
+    email: &'e Email,
+    rendered: Option<RenderedRfc822>,
+}
+
+impl SearchMsg<'_> {
+    fn rendered(&mut self) -> &RenderedRfc822 {
+        self.rendered
+            .get_or_insert_with(|| RenderedRfc822::for_email(self.email))
+    }
+}
+
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    needle.is_empty() || haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// The calendar date the `Date:` header names, in its own offset; None
+/// when the message has no parseable `Date:`.
+fn sent_date(headers: &str) -> Option<civil::Date> {
+    let (_, raw) = crate::jmap_headers::unfolded_fields(headers)
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("Date"))?;
+    let field = format!("{raw}\r\n");
+    match mail_parser::HeaderForm::Date
+        .parse(field.as_bytes())
+        .value()
+    {
+        mail_parser::HeaderValue::DateTime(d) => civil::Date::new(
+            i16::try_from(d.year).ok()?,
+            i8::try_from(d.month).ok()?,
+            i8::try_from(d.day).ok()?,
+        )
+        .ok(),
+        _ => None,
+    }
+}
+
+impl ResolvedKey<'_> {
+    fn matches(&self, m: &mut SearchMsg<'_>) -> bool {
         match self {
-            ResolvedKey::All => true,
-            ResolvedKey::Since(ts) => email.received_at >= *ts,
-            ResolvedKey::Uid(set) => set.matches(uid),
-            ResolvedKey::Seq(set) => set.matches(seq),
+            ResolvedKey::Uid(set) => set.matches(m.uid),
+            ResolvedKey::Seq(set) => set.matches(m.seq),
+            ResolvedKey::Not(k) => !k.matches(m),
+            ResolvedKey::Or(a, b) => a.matches(m) || b.matches(m),
+            ResolvedKey::And(ks) => ks.iter().all(|k| k.matches(m)),
+            ResolvedKey::Plain(key) => match key {
+                SearchKey::All => true,
+                SearchKey::Recent => false,
+                SearchKey::Keyword { keyword, present } => {
+                    m.email
+                        .keywords
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(keyword))
+                        == *present
+                }
+                SearchKey::Header { field, needle } => {
+                    let headers = &m.rendered().headers;
+                    crate::jmap_headers::unfolded_fields(headers)
+                        .iter()
+                        .any(|(name, value)| {
+                            name.eq_ignore_ascii_case(field) && contains_ci(value, needle)
+                        })
+                }
+                SearchKey::Body(needle) => contains_ci(&m.rendered().text, needle),
+                SearchKey::Text(needle) => contains_ci(&m.rendered().full, needle),
+                SearchKey::Larger(n) => m.rendered().full.len() > *n,
+                SearchKey::Smaller(n) => m.rendered().full.len() < *n,
+                SearchKey::Date(source, cmp, want) => {
+                    let have = match source {
+                        DateSource::Internal => Some(
+                            jiff::tz::Offset::UTC
+                                .to_datetime(m.email.received_at)
+                                .date(),
+                        ),
+                        DateSource::Sent => sent_date(&m.rendered().headers),
+                    };
+                    have.is_some_and(|d| match cmp {
+                        DateCmp::Before => d < *want,
+                        DateCmp::On => d == *want,
+                        DateCmp::Since => d >= *want,
+                    })
+                }
+                // Resolved into their own arms by `SearchKey::resolve`.
+                SearchKey::Uid(_)
+                | SearchKey::Seq(_)
+                | SearchKey::Not(_)
+                | SearchKey::Or(..)
+                | SearchKey::And(_) => unreachable!("structural keys are resolved"),
+            },
         }
     }
 }
@@ -3365,10 +3523,14 @@ impl ResolvedKey {
 impl SearchKey {
     /// Resolve against the selected mailbox. Called once per command,
     /// like every other set resolution.
-    fn resolve(&self, fixture: &Fixture, account_id: &str, mailbox_id: &str) -> ResolvedKey {
+    fn resolve<'k>(
+        &'k self,
+        fixture: &Fixture,
+        account_id: &str,
+        mailbox_id: &str,
+    ) -> ResolvedKey<'k> {
+        let sub = |k: &'k SearchKey| Box::new(k.resolve(fixture, account_id, mailbox_id));
         match self {
-            SearchKey::All => ResolvedKey::All,
-            SearchKey::Since(ts) => ResolvedKey::Since(*ts),
             SearchKey::Uid(set) => {
                 ResolvedKey::Uid(set.resolve_in(fixture, account_id, mailbox_id))
             }
@@ -3376,32 +3538,224 @@ impl SearchKey {
                 let count = mailbox_messages(fixture, account_id, mailbox_id).len();
                 ResolvedKey::Seq(set.resolve(u32::try_from(count).unwrap_or(u32::MAX)))
             }
+            SearchKey::Not(k) => ResolvedKey::Not(sub(k)),
+            SearchKey::Or(a, b) => ResolvedKey::Or(sub(a), sub(b)),
+            SearchKey::And(ks) => ResolvedKey::And(
+                ks.iter()
+                    .map(|k| k.resolve(fixture, account_id, mailbox_id))
+                    .collect(),
+            ),
+            plain => ResolvedKey::Plain(plain),
         }
     }
 }
 
-fn parse_uid_search(args: &str) -> Option<Vec<SearchKey>> {
-    let mut tokens = args.split_ascii_whitespace();
-    let mut keys = Vec::new();
-    while let Some(tok) = tokens.next() {
-        let key = if tok.eq_ignore_ascii_case("ALL") {
-            SearchKey::All
-        } else if tok.eq_ignore_ascii_case("SINCE") {
-            let date = parse_imap_date(tokens.next()?)?;
-            SearchKey::Since(crate::timeutil::utc_midnight(date)?)
-        } else if tok.eq_ignore_ascii_case("UID") {
-            SearchKey::Uid(parse_uid_set(tokens.next()?)?)
-        } else {
-            SearchKey::Seq(parse_uid_set(tok)?)
+/// Why a `UID SEARCH` was refused before it ran.
+#[derive(Debug, PartialEq, Eq)]
+enum SearchRefusal {
+    /// Malformed or unsupported criteria: tagged `BAD`.
+    Bad,
+    /// A well-formed `CHARSET` the mock does not search in: tagged
+    /// `NO [BADCHARSET (...)]` (RFC 3501 section 6.4.4).
+    BadCharset,
+}
+
+/// One lexical item of a search program. Client-sent literals
+/// (`{n}`) are not read by the mock's line reader, so a `{` is a
+/// refusal rather than a token.
+#[derive(Debug, PartialEq, Eq)]
+enum SearchToken {
+    Atom(String),
+    Quoted(String),
+    Open,
+    Close,
+}
+
+fn tokenize_search(args: &str) -> Option<Vec<SearchToken>> {
+    let mut out = Vec::new();
+    let mut chars = args.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        match c {
+            ' ' | '\t' => {
+                chars.next();
+            }
+            '(' => {
+                chars.next();
+                out.push(SearchToken::Open);
+            }
+            ')' => {
+                chars.next();
+                out.push(SearchToken::Close);
+            }
+            '"' => {
+                chars.next();
+                let mut s = String::new();
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => s.push(chars.next()?),
+                        ch => s.push(ch),
+                    }
+                }
+                out.push(SearchToken::Quoted(s));
+            }
+            '{' => return None,
+            _ => {
+                let mut s = String::new();
+                while let Some(&ch) = chars.peek() {
+                    if matches!(ch, ' ' | '\t' | '(' | ')' | '"' | '{') {
+                        break;
+                    }
+                    s.push(ch);
+                    chars.next();
+                }
+                out.push(SearchToken::Atom(s));
+            }
+        }
+    }
+    Some(out)
+}
+
+struct SearchParser {
+    tokens: std::vec::IntoIter<SearchToken>,
+    peeked: Option<SearchToken>,
+}
+
+impl SearchParser {
+    fn peek(&mut self) -> Option<&SearchToken> {
+        if self.peeked.is_none() {
+            self.peeked = self.tokens.next();
+        }
+        self.peeked.as_ref()
+    }
+
+    fn next(&mut self) -> Option<SearchToken> {
+        self.peeked.take().or_else(|| self.tokens.next())
+    }
+
+    /// An `astring` operand: atom or quoted string.
+    fn string(&mut self) -> Option<String> {
+        match self.next()? {
+            SearchToken::Atom(s) | SearchToken::Quoted(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn atom(&mut self) -> Option<String> {
+        match self.next()? {
+            SearchToken::Atom(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn number(&mut self) -> Option<usize> {
+        let s = self.atom()?;
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    }
+
+    fn date(&mut self) -> Option<civil::Date> {
+        parse_imap_date(&self.string()?)
+    }
+
+    fn key(&mut self) -> Option<SearchKey> {
+        let tok = self.next()?;
+        let word = match tok {
+            SearchToken::Open => {
+                let mut keys = Vec::new();
+                while self.peek()? != &SearchToken::Close {
+                    keys.push(self.key()?);
+                }
+                self.next();
+                return (!keys.is_empty()).then_some(SearchKey::And(keys));
+            }
+            SearchToken::Atom(w) => w,
+            _ => return None,
         };
-        keys.push(key);
+        let flag = |kw: &str, present: bool| SearchKey::Keyword {
+            keyword: kw.to_string(),
+            present,
+        };
+        let header = |field: &str, needle: String| SearchKey::Header {
+            field: field.to_string(),
+            needle,
+        };
+        let date = |p: &mut Self, s: DateSource, c: DateCmp| Some(SearchKey::Date(s, c, p.date()?));
+        Some(match word.to_ascii_uppercase().as_str() {
+            "ALL" | "OLD" => SearchKey::All,
+            "NEW" | "RECENT" => SearchKey::Recent,
+            "ANSWERED" => flag("$answered", true),
+            "UNANSWERED" => flag("$answered", false),
+            "DELETED" => flag("$deleted", true),
+            "UNDELETED" => flag("$deleted", false),
+            "DRAFT" => flag("$draft", true),
+            "UNDRAFT" => flag("$draft", false),
+            "FLAGGED" => flag("$flagged", true),
+            "UNFLAGGED" => flag("$flagged", false),
+            "SEEN" => flag("$seen", true),
+            "UNSEEN" => flag("$seen", false),
+            "KEYWORD" => flag(&self.atom()?, true),
+            "UNKEYWORD" => flag(&self.atom()?, false),
+            "FROM" => header("From", self.string()?),
+            "TO" => header("To", self.string()?),
+            "CC" => header("Cc", self.string()?),
+            "BCC" => header("Bcc", self.string()?),
+            "SUBJECT" => header("Subject", self.string()?),
+            "HEADER" => {
+                let field = self.string()?;
+                SearchKey::Header {
+                    field,
+                    needle: self.string()?,
+                }
+            }
+            "BODY" => SearchKey::Body(self.string()?),
+            "TEXT" => SearchKey::Text(self.string()?),
+            "BEFORE" => date(self, DateSource::Internal, DateCmp::Before)?,
+            "ON" => date(self, DateSource::Internal, DateCmp::On)?,
+            "SINCE" => date(self, DateSource::Internal, DateCmp::Since)?,
+            "SENTBEFORE" => date(self, DateSource::Sent, DateCmp::Before)?,
+            "SENTON" => date(self, DateSource::Sent, DateCmp::On)?,
+            "SENTSINCE" => date(self, DateSource::Sent, DateCmp::Since)?,
+            "LARGER" => SearchKey::Larger(self.number()?),
+            "SMALLER" => SearchKey::Smaller(self.number()?),
+            "UID" => SearchKey::Uid(parse_uid_set(&self.atom()?)?),
+            "NOT" => SearchKey::Not(Box::new(self.key()?)),
+            "OR" => {
+                let a = self.key()?;
+                SearchKey::Or(Box::new(a), Box::new(self.key()?))
+            }
+            _ => SearchKey::Seq(parse_uid_set(&word)?),
+        })
     }
-    // An empty criteria list is a syntax error (RFC 3501 requires at
-    // least one key), but the mock has always read it as ALL.
+}
+
+/// Parse `UID SEARCH` arguments: `[CHARSET <astring>] <search-key>+`.
+/// `US-ASCII` and `UTF-8` are the charsets searched in (string matching
+/// is over the message text as served, either way).
+fn parse_uid_search(args: &str) -> Result<Vec<SearchKey>, SearchRefusal> {
+    let tokens = tokenize_search(args).ok_or(SearchRefusal::Bad)?;
+    let mut p = SearchParser {
+        tokens: tokens.into_iter(),
+        peeked: None,
+    };
+    if matches!(p.peek(), Some(SearchToken::Atom(w)) if w.eq_ignore_ascii_case("CHARSET")) {
+        p.next();
+        let cs = p.string().ok_or(SearchRefusal::Bad)?;
+        if !(cs.eq_ignore_ascii_case("US-ASCII") || cs.eq_ignore_ascii_case("UTF-8")) {
+            return Err(SearchRefusal::BadCharset);
+        }
+    }
+    let mut keys = Vec::new();
+    while p.peek().is_some() {
+        keys.push(p.key().ok_or(SearchRefusal::Bad)?);
+    }
+    // RFC 3501 requires at least one key.
     if keys.is_empty() {
-        keys.push(SearchKey::All);
+        return Err(SearchRefusal::Bad);
     }
-    Some(keys)
+    Ok(keys)
 }
 
 /// Parse an IMAP date string `dd-Mmm-yyyy` (RFC 3501 sec 9). The mock
@@ -3483,10 +3837,14 @@ impl ResolvedUidSet {
 
 fn parse_uid_set(s: &str) -> Option<UidSet> {
     let bound = |s: &str| -> Option<Bound> {
+        // RFC 3501 section 9: every number in a set is an nz-number
+        // (digits only, never 0).
         if s == "*" {
             Some(Bound::Star)
+        } else if s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse().ok().filter(|&n| n != 0).map(Bound::Num)
         } else {
-            s.parse().ok().map(Bound::Num)
+            None
         }
     };
     let mut items = Vec::new();
@@ -4823,7 +5181,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Test-local stand-in for the old `Utc.with_ymd_and_hms`.
-    fn utc_ymd_hms(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> Option<Timestamp> {
+    fn utc_ymd_hms(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> Option<jiff::Timestamp> {
         crate::timeutil::ymd_hms(y, mo, d, h, mi, s)
     }
 
@@ -5432,31 +5790,57 @@ mod tests {
     }
 
     #[test]
-    fn parse_uid_search_recognises_all_uid_seq_and_since() {
+    fn parse_uid_search_reads_the_rfc3501_grammar() {
+        let ok = |s: &str| parse_uid_search(s).unwrap_or_else(|e| panic!("{s}: {e:?}"));
+        assert!(matches!(ok("ALL").as_slice(), [SearchKey::All]));
+        assert!(matches!(ok("1:*").as_slice(), [SearchKey::Seq(_)]));
+        assert!(matches!(ok("UID 3:7").as_slice(), [SearchKey::Uid(_)]));
         assert!(matches!(
-            parse_uid_search("ALL").as_deref(),
-            Some([SearchKey::All])
+            ok("uid 1:5 since 1-Jan-2026").as_slice(),
+            [
+                SearchKey::Uid(_),
+                SearchKey::Date(DateSource::Internal, DateCmp::Since, _)
+            ]
+        ));
+        // bifrost's shapes: quoted strings with escapes, left-nested OR
+        // over parenthesised groups, NOT, unquoted SENT* dates.
+        assert!(matches!(
+            ok(r#"OR (OR (FROM "a \"b\"") (FROM "c")) (FROM "d")"#).as_slice(),
+            [SearchKey::Or(..)]
         ));
         assert!(matches!(
-            parse_uid_search("1:*").as_deref(),
-            Some([SearchKey::Seq(_)])
+            ok("NOT (KEYWORD $Important) SENTSINCE 1-Jan-2026 SENTBEFORE 2-Jan-2026").as_slice(),
+            [SearchKey::Not(_), SearchKey::Date(..), SearchKey::Date(..)]
         ));
         assert!(matches!(
-            parse_uid_search("UID 3:7").as_deref(),
-            Some([SearchKey::Uid(_)])
+            ok("CHARSET UTF-8 SUBJECT hello").as_slice(),
+            [SearchKey::Header { .. }]
         ));
-        assert!(matches!(
-            parse_uid_search("SINCE 1-Jan-2026").as_deref(),
-            Some([SearchKey::Since(_)])
-        ));
-        assert!(matches!(
-            parse_uid_search("uid 1:5 since 1-Jan-2026").as_deref(),
-            Some([SearchKey::Uid(_), SearchKey::Since(_)])
-        ));
-        // Bogus criteria and a key missing its argument fall through.
-        assert!(parse_uid_search("FROM \"alice\"").is_none());
-        assert!(parse_uid_search("UID").is_none());
-        assert!(parse_uid_search("SINCE").is_none());
+        assert_eq!(
+            parse_uid_search("CHARSET KOI8-R ALL").err(),
+            Some(SearchRefusal::BadCharset)
+        );
+        for bad in [
+            "",
+            "UID",
+            "SINCE",
+            "SINCE 32-Jan-2026",
+            "FROM",
+            "BOGUS",
+            "()",
+            "(ALL",
+            "OR ALL",
+            "LARGER x",
+            "SUBJECT {5}",
+            "FROM \"unterminated",
+            "0",
+        ] {
+            assert_eq!(
+                parse_uid_search(bad).err(),
+                Some(SearchRefusal::Bad),
+                "{bad}"
+            );
+        }
     }
 
     /// A bare sequence set names sequence numbers, `UID <set>` names

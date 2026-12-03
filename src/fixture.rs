@@ -423,6 +423,17 @@ pub struct ChangeLog {
     /// mutation. Cached here so `Fixture::state_for` is a plain
     /// borrow rather than a re-format on every reporting site.
     state: String,
+    /// Counter of the last transition that left each live email of this
+    /// account present (created or touched in place), keyed by email id;
+    /// an email absent here has been untouched since load. Kept OUTSIDE
+    /// the bounded ring on purpose: the IMAP per-message `MODSEQ` is read
+    /// from here, and a value recovered from the ring would fall back to
+    /// the baseline once its transition was evicted, so a client that
+    /// disconnected at an older `HIGHESTMODSEQ` would have its
+    /// `CHANGEDSINCE` skip a change it never saw. Driven by each
+    /// transition's derived [`Presence`] ends, not the producer id lists,
+    /// so a reissued id and a create-then-destroy resolve correctly.
+    email_modseqs: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -850,6 +861,7 @@ impl ChangeLog {
             counter: 0,
             seed: seed_state.to_string(),
             state: seed_state.to_string(),
+            email_modseqs: BTreeMap::new(),
         }
     }
 
@@ -868,28 +880,29 @@ impl ChangeLog {
     /// the ring is full (which also retires the seed as a walkable
     /// `sinceState`; see `window`).
     fn push(&mut self, trans: Transition) {
+        let counter = counter_of_state(&trans.to_state);
+        for p in trans
+            .presence
+            .iter()
+            .filter(|p| p.kind == RecordKind::Email)
+        {
+            if p.after.is_some() {
+                self.email_modseqs.insert(p.id.clone(), counter);
+            } else {
+                self.email_modseqs.remove(&p.id);
+            }
+        }
         if self.transitions.len() >= ChangeLog::MAX_TRANSITIONS {
             self.transitions.pop_front();
         }
         self.transitions.push_back(trans);
     }
 
-    /// Counter of the most recent retained transition that created or
-    /// updated `email_id`, or `0` (the seed baseline) when none is
-    /// retained. The wire MODSEQ is this value plus one; see
-    /// [`Fixture::email_modseq`]. Transitions are appended in counter
-    /// order so the last match carries the highest counter, but the
-    /// running `max` keeps the result correct regardless of order.
+    /// Counter of the last transition that left `email_id` present, or
+    /// `0` (the seed baseline) when none has; plus one, the wire MODSEQ.
+    /// See [`Fixture::email_modseq`] and `email_modseqs`.
     fn modseq_for_email(&self, email_id: &str) -> u64 {
-        let mut best = 0u64;
-        for t in &self.transitions {
-            if t.email_created.iter().any(|e| e == email_id)
-                || t.email_updated.iter().any(|e| e == email_id)
-            {
-                best = counter_of_state(&t.to_state).max(best);
-            }
-        }
-        best + 1
+        self.email_modseqs.get(email_id).copied().unwrap_or(0) + 1
     }
 
     /// Walk this account's log for the unfiltered delta of one record
@@ -1049,6 +1062,21 @@ impl Fixture {
     /// never-mutated account reports `HIGHESTMODSEQ 1`. Every mutation
     /// that advances the account's log advances this value, which is
     /// what lets bifrost's `FETCH (CHANGEDSINCE <modseq>)` see a delta.
+    ///
+    /// Deliberately account-wide, not per mailbox. RFC 7162 phrases
+    /// HIGHESTMODSEQ per mailbox, but a mod-sequence space shared
+    /// across mailboxes is allowed, and the account counter is always
+    /// `>=` every message `MODSEQ` in every one of the account's
+    /// mailboxes and advances on every change to any of them, expunges
+    /// included. So no client can miss a change through it; the only
+    /// cost is an empty `CHANGEDSINCE` recheck when something else in
+    /// the account moved. A per-mailbox value would need a second
+    /// derived ledger (per-mailbox membership changes plus an expunge
+    /// watermark, with its own reset story) to remove only those
+    /// rechecks; weighed and refused. Accepted consequence: a grantee
+    /// can watch a shared mailbox's STATUS HIGHESTMODSEQ move with
+    /// activity elsewhere in the owner's account (timing only, no
+    /// content).
     pub fn imap_highestmodseq(&self, account_id: &str) -> u64 {
         self.account_logs
             .get(account_id)
@@ -1058,13 +1086,13 @@ impl Fixture {
     }
 
     /// Per-message CONDSTORE `MODSEQ` for an email: the change counter
-    /// of the most recent transition that created or updated it, plus
+    /// of the most recent transition that created or touched it, plus
     /// one (same `+ 1` baseline as [`Self::imap_highestmodseq`]). An
-    /// email untouched since load resolves to `1`. A change evicted
-    /// from the bounded ring also falls back to `1`, which is safe: an
-    /// evicted change is necessarily older than any modseq a client
-    /// could still be holding, so under-reporting it only means the
-    /// already-synced message is correctly skipped by `CHANGEDSINCE`.
+    /// email untouched since load resolves to `1`. Read from the log's
+    /// durable per-email map, never from the bounded ring: a client may
+    /// stay disconnected holding a `HIGHESTMODSEQ` older than anything
+    /// the ring still retains, and its `CHANGEDSINCE` must still see
+    /// every message changed after it.
     pub fn email_modseq(&self, account_id: &str, email_id: &str) -> u64 {
         self.account_logs
             .get(account_id)
@@ -7353,6 +7381,45 @@ fn detect_cycles(mailboxes: &[Mailbox]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message's MODSEQ survives its transition leaving the bounded
+    /// ring: a client that disconnected before the change must still
+    /// see it through `CHANGEDSINCE`. A destroy drops the entry, and a
+    /// reissue under the same id takes the reissuing counter.
+    #[test]
+    fn email_modseq_outlives_ring_eviction() {
+        let place = || {
+            Some(Placement {
+                account_id: "a".into(),
+                container: String::new(),
+            })
+        };
+        let presence = |id: &str, before, after| Presence {
+            kind: RecordKind::Email,
+            id: id.into(),
+            before,
+            after,
+        };
+        let mut log = ChangeLog::seed("s");
+        let step = |log: &mut ChangeLog, p: Vec<Presence>| {
+            let (from, to) = log.advance();
+            let diff = MutationDiff {
+                presence: p,
+                ..MutationDiff::default()
+            };
+            log.push(transition_from_diff(from, to, diff));
+        };
+        step(&mut log, vec![presence("m", place(), place())]);
+        for _ in 0..ChangeLog::MAX_TRANSITIONS {
+            step(&mut log, vec![presence("other", place(), place())]);
+        }
+        assert_eq!(log.modseq_for_email("m"), 2, "evicted change lost");
+        assert_eq!(log.modseq_for_email("never"), 1);
+        step(&mut log, vec![presence("m", place(), None)]);
+        assert_eq!(log.modseq_for_email("m"), 1);
+        step(&mut log, vec![presence("m", None, place())]);
+        assert_eq!(log.modseq_for_email("m"), log.counter + 1);
+    }
 
     #[test]
     fn rejects_unimplemented_acl_rights_at_load() {
