@@ -418,6 +418,53 @@ async fn json(app: &axum::Router, method: &str, uri: &str, body: &str) -> (Statu
     (s, serde_json::from_str(&b).unwrap_or(Value::Null))
 }
 
+/// A Graph write can store the SECOND 02:30 of the Oslo autumn fold
+/// (01:30Z) in the named zone. CalDAV cannot spell that side: GET serves
+/// the TZID wall clock, which reads as the first side (00:30Z), and a
+/// range REPORT matches where those served bytes put it, never the stored
+/// instant. The accepted wire limitation of the CalDAV "DST folds" doc.
+#[tokio::test]
+async fn a_second_side_fold_instant_matches_where_caldav_serves_it() {
+    let app = apps();
+    mkcalendar(&app, "cal-oslo", Some("Europe/Oslo")).await;
+    let (s, v) = json(
+        &app.graph,
+        "POST",
+        "/v1.0/me/calendars/cal-oslo/events",
+        r#"{"subject": "Late",
+            "start": {"dateTime": "2026-10-25T02:30:00+01:00", "timeZone": "Europe/Oslo"},
+            "end": {"dateTime": "2026-10-25T02:50:00+01:00", "timeZone": "Europe/Oslo"}}"#,
+    )
+    .await;
+    assert!(s.is_success(), "{s} {v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let served = get(&app, "cal-oslo", &id).await;
+    assert!(
+        served.contains("DTSTART;TZID=Europe/Oslo:20261025T023000\r\n"),
+        "{served}"
+    );
+    assert!(
+        hits(
+            &app,
+            "cal-oslo",
+            None,
+            "20261025T003500Z",
+            "20261025T004000Z"
+        )
+        .await
+    );
+    assert!(
+        !hits(
+            &app,
+            "cal-oslo",
+            None,
+            "20261025T013500Z",
+            "20261025T014000Z"
+        )
+        .await
+    );
+}
+
 /// Graph and Google read a floating series in the calendar zone, with
 /// instance ids that keep the civil key. Deleting one by that id keeps
 /// the series floating (a bare EXDATE); a Graph start write commits the

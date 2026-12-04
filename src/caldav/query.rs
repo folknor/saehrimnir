@@ -352,11 +352,10 @@ fn series_hits(
 }
 
 /// Judge a resource component by component: one VEVENT must satisfy the
-/// time-range AND every prop-filter. A structured event's master VEVENT
-/// is timed by its stored series minus the overridden slots, and each
-/// detached `RECURRENCE-ID` VEVENT the projection emits for an edited
-/// occurrence by that occurrence's effective interval. A `raw_ical` body is timed by its
-/// own VEVENTs: the master's occurrences minus those its
+/// time-range AND every prop-filter. Every resource, structured or
+/// `raw_ical`, is timed by the body it serves (so a second-side fold
+/// instant, served as the earlier reading, matches there too): the
+/// master's occurrences minus those its
 /// `RECURRENCE-ID` overrides claim, each override by its own interval
 /// (its `STATUS` is not consulted - the time-range tests instances).
 /// A raw body the evaluator cannot read (malformed, or a construct it

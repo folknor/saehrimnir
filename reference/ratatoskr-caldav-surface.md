@@ -322,15 +322,21 @@ The structured projection emits one VCALENDAR with a master VEVENT:
   rule keeps the kind its writer authored (a Graph `endDate` is a
   DATE, a JMAP `until` a local reading); a DATE beside a timed start
   becomes the last whole second of that local day, a floating reading
-  its instant in the zone (a fold reading the earlier side, a gap
-  reading past the gap). RFC 5545 has no fractional `UNTIL`, so a
-  final start inside a DATE's last second is cut on this wire only.
+  the last instant whose wall clock in the zone reads at or before it
+  (a fold reading its second side, a gap reading the last second
+  before the gap). That is the cutoff every structured reader and the
+  range REPORT apply, so the served `UNTIL` and the occurrences agree;
+  RFC 5545 has no fractional `UNTIL`, so the agreement is to the whole
+  second, and a final start inside a DATE's last second is cut on this
+  wire only.
 - `EXDATE` - one line per exclusion: `VALUE=DATE` for an all-day
   series, `TZID=<zone>` wall clock for a zoned one, UTC otherwise and
   for a zoned exclusion whose wall clock a fold makes ambiguous. PUT
   accepts comma-separated values and multiple lines.
-- `VALARM` - fixture reminders: `ACTION`, `DESCRIPTION:Reminder` for
-  a DISPLAY alarm, and `TRIGGER` (`RELATED=END`, `VALUE=DATE-TIME`).
+- `VALARM` - an alarm a PUT wrote is served as its stored content
+  lines, verbatim and unfolded; any other reminder (fixture, JMAP) as
+  `ACTION`, `DESCRIPTION:Reminder` for a DISPLAY alarm, and `TRIGGER`
+  (`RELATED=END`, `VALUE=DATE-TIME`).
 
 An authored raw iCalendar body overrides the structured projection.
 No `VTIMEZONE` is emitted beside a TZID; the reader resolves the zone
@@ -375,12 +381,16 @@ body (which would otherwise go on serving the bytes it replaced).
 - The RRULE `UNTIL` must have DTSTART's value kind, and `COUNT` with
   `UNTIL` is refused. An `EXDATE` must be a DATE for an all-day
   series and a DATE-TIME for a timed one.
-- VALARM: the subset GET serves is stored - `ACTION`, a `TRIGGER`
-  (duration, `RELATED=START|END`, or `VALUE=DATE-TIME` with a UTC
-  value) and a `DESCRIPTION` equal to what GET writes. Any other alarm
-  property or parameter, a duplicate, or a component nested in the
-  alarm is 400 rather than dropped, so the served bytes a client
-  patches and PUTs back pass whole.
+- VALARM: stored whole, its content lines kept in order and served
+  back verbatim, so an alarm bifrost splices back from an authored body
+  (a DESCRIPTION, REPEAT / DURATION, ATTENDEE, an `X-` property, any
+  parameter) passes. The fields JMAP projects are read from it, so the
+  alarm needs exactly one `TRIGGER` (a duration, `RELATED=START|END`,
+  or `VALUE=DATE-TIME` with a UTC value; each parameter once) and at
+  most one `ACTION`, a token; a line that is not a content line, or a
+  component nested in the alarm, is 400. RFC 5545 per-action
+  completeness (DESCRIPTION on DISPLAY, ATTENDEE on EMAIL, REPEAT with
+  DURATION) is not enforced: a TRIGGER-only alarm is stored as written.
 - Components must nest properly (each END closing the innermost
   BEGIN, the VEVENT at top level).
 
@@ -548,26 +558,28 @@ Bearer header, 401 `invalid_token` for a rejected token); see
 - RDATE (a PUT carrying one is 400, although bifrost writes RDATE), and
   of the detached VEVENTs a PUT writes, the shapes "Edited instances"
   refuses (`RANGE`, a slot claimed twice, no master).
-- Structured VEVENT attachments, and VALARM content beyond the stored
-  subset (a PUT carrying it is 400; bifrost splices an authored raw
-  body's alarms back into its PUT). A body's VTIMEZONE is accepted but
+- Structured VEVENT attachments. A body's VTIMEZONE is accepted but
   never evaluated: its TZID is resolved from the bundled tzdb, and none
   is emitted.
 - The schedule-response XML (the outbox answers with its status only).
 
-None of the above is driven by bifrost except RDATE and the VALARM
-carry: bifrost sends no PROPPATCH, ACL, free-busy, schedule-inbox or
-`param-filter` request.
+None of the above is driven by bifrost except RDATE: bifrost sends no
+PROPPATCH, ACL, free-busy, schedule-inbox or `param-filter` request.
 
 ## DST folds
 
 CalDAV serves a zoned time in that endpoint's written zone. A DTEND
 under a different TZID keeps that zone, including in a detached VEVENT.
-Range REPORTs use the stored instants and expand recurrence in the
-DTSTART zone.
+Range REPORTs time every resource by the body it serves and expand
+recurrence in the DTSTART zone.
 
 RFC 5545 chooses the earlier side when a local time is ambiguous in
-its own zone. A later-side instant supplied by another source can
-therefore still read back an hour earlier. The mock keeps the zoned
-form. A mixed zoned / UTC pair would fail bifrost's end validation,
-and a UTC DTSTART would move recurrence expansion out of its zone.
+its own zone. An instant on the later side, which only another
+protocol's write or an authored fixture can store (a CalDAV write of
+the same digits resolves to the earlier side), therefore reads back
+earlier by the fold's offset change, from GET and range REPORTs alike,
+while Graph and Google keep the stored instant; a GET-then-PUT of those bytes moves it there. This is an
+accepted wire limitation, not a defect to fix here: the
+mock keeps the zoned form, because a mixed zoned / UTC pair would fail
+bifrost's end validation and a UTC DTSTART would move recurrence
+expansion out of its zone.

@@ -205,6 +205,12 @@ fn write_datetime(out: &mut String, name: &str, event: &Event, dt: Timestamp) {
     if let Some((tzid, zone)) = zone_name.and_then(|name| {
         crate::timeutil::resolve_zone(name, crate::timeutil::ZoneIds::Iana).map(|zone| (name, zone))
     }) {
+        // An instant on the second side of a fold in this zone reads back
+        // early by the fold: a TZID local time cannot name the side, and RFC
+        // 5545 resolves it to the first. Accepted as a wire limitation,
+        // not fixed by a UTC spelling: that would change the endpoint's
+        // written zone (and a series' expansion frame), which the mock
+        // keeps. See the CalDAV surface doc, "DST folds".
         // The gap clock belongs to DTSTART even if DTEND is the same instant.
         let civil = is_start
             .then_some(event.written_start)
@@ -262,8 +268,18 @@ fn tzid_param(tz: &str) -> String {
 /// `TRIGGER` (default value type DURATION, relative to start; `RELATED=END`
 /// for end-relative; `VALUE=DATE-TIME` or a bare UTC date-time for an
 /// absolute trigger) and the optional `ACTION`.
+/// An alarm a CalDAV PUT wrote is served as its stored lines, unfolded
+/// like every line this emitter writes.
 fn write_valarm(out: &mut String, reminder: &crate::fixture::Reminder) {
     out.push_str("BEGIN:VALARM\r\n");
+    if let Some(lines) = &reminder.ical {
+        for line in lines {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+        out.push_str("END:VALARM\r\n");
+        return;
+    }
     let action = reminder.action.as_deref().unwrap_or("DISPLAY");
     write_line(out, "ACTION", action);
     // DISPLAY alarms require a DESCRIPTION per RFC 5545; emit a stable
@@ -726,11 +742,23 @@ fn parse_ical_duration(s: &str) -> Option<(i64, i64)> {
     };
     let mut days = 0i64;
     let mut num = String::new();
+    // RFC 5545 3.3.6 grammar: a week stands alone; otherwise days, then
+    // `T` with hours [minutes [seconds]], minutes [seconds], or seconds.
+    // `PT1H2H`, `PT5M1H`, `P1W1D` and `PT1H1S` are not durations, so no
+    // value is silently summed. Ranks: W 1, D 2, H 3, M 4, S 5.
+    let mut rank = 0u8;
+    let mut advance = |next: u8| {
+        let ok = next > rank && rank != 1 && !(rank == 3 && next == 5);
+        rank = next;
+        ok
+    };
     for c in date.chars() {
         match c {
             '0'..='9' => num.push(c),
-            'W' => days = days.checked_add(num.parse::<i64>().ok()?.checked_mul(7)?)?,
-            'D' => days = days.checked_add(num.parse::<i64>().ok()?)?,
+            'W' if advance(1) => {
+                days = days.checked_add(num.parse::<i64>().ok()?.checked_mul(7)?)?;
+            }
+            'D' if advance(2) => days = days.checked_add(num.parse::<i64>().ok()?)?,
             _ => return None,
         }
         if !c.is_ascii_digit() {
@@ -739,16 +767,19 @@ fn parse_ical_duration(s: &str) -> Option<(i64, i64)> {
     }
     let mut secs = 0i64;
     for c in time.chars() {
-        let unit = match c {
+        let (unit, r) = match c {
             '0'..='9' => {
                 num.push(c);
                 continue;
             }
-            'H' => 3600,
-            'M' => 60,
-            'S' => 1,
+            'H' => (3600, 3),
+            'M' => (60, 4),
+            'S' => (1, 5),
             _ => return None,
         };
+        if !advance(r) {
+            return None;
+        }
         secs = secs.checked_add(num.parse::<i64>().ok()?.checked_mul(unit)?)?;
         num.clear();
     }
@@ -770,15 +801,19 @@ fn ical_nominal(s: &str) -> Option<crate::recurrence::Nominal> {
 /// One content line kept past its source line: name, parameters, value.
 type OwnedProperty = (String, Vec<(String, String)>, String);
 
-/// The alarm properties the mock stores ([`crate::fixture::Reminder`])
-/// and serves back on GET (`write_valarm`). A VALARM carrying anything
-/// else would lose it on the next GET, so it is refused rather than
-/// silently dropped: the GET bytes a client patches and PUTs back pass.
-fn parse_valarm(props: &[OwnedProperty]) -> Result<crate::fixture::Reminder, String> {
+/// One VALARM as a CalDAV PUT wrote it ([`crate::fixture::Reminder`]):
+/// the content lines are stored whole (`Reminder::ical`) and served back
+/// verbatim, so an alarm bifrost splices back from an authored body
+/// passes whatever else it carries. The modelled fields JMAP projects are
+/// derived from the one TRIGGER and the optional ACTION, so those two
+/// must be unambiguous and well formed; nothing else is judged. RFC 5545
+/// per-action completeness (DESCRIPTION on DISPLAY, ATTENDEE on EMAIL,
+/// REPEAT with DURATION) is deliberately not enforced: clients write
+/// TRIGGER-only alarms, and the mock stores what the client wrote.
+fn parse_valarm(lines: &[(OwnedProperty, String)]) -> Result<crate::fixture::Reminder, String> {
     let mut action: Option<String> = None;
-    let mut description: Option<String> = None;
     let mut trigger: Option<(String, bool, bool)> = None;
-    for (name, params, value) in props {
+    for ((name, params, value), _) in lines {
         let once = |set: bool| {
             if set {
                 Err(format!("VALARM carries more than one {name}"))
@@ -786,29 +821,21 @@ fn parse_valarm(props: &[OwnedProperty]) -> Result<crate::fixture::Reminder, Str
                 Ok(())
             }
         };
-        // GET writes ACTION and DESCRIPTION bare and TRIGGER with at most
-        // one VALUE and one RELATED; any other parameter has no slot.
-        let allowed: &[&str] = if name == "TRIGGER" {
-            &["VALUE", "RELATED"]
-        } else {
-            &[]
-        };
-        for (i, (p, _)) in params.iter().enumerate() {
-            if !allowed.contains(&p.as_str()) || params[..i].iter().any(|(q, _)| q == p) {
-                return Err(format!("VALARM {name} parameter {p} is not stored"));
-            }
-        }
         match name.as_str() {
             "ACTION" => {
                 once(action.is_some())?;
+                if !is_ical_token(value) {
+                    return Err(format!("VALARM ACTION {value:?} is not an action name"));
+                }
                 action = Some(value.clone());
-            }
-            "DESCRIPTION" => {
-                once(description.is_some())?;
-                description = Some(unescape_text(value));
             }
             "TRIGGER" => {
                 once(trigger.is_some())?;
+                for (i, (p, _)) in params.iter().enumerate() {
+                    if params[..i].iter().any(|(q, _)| q == p) {
+                        return Err(format!("VALARM TRIGGER carries {p} twice"));
+                    }
+                }
                 let param = |n: &str| params.iter().find(|(p, _)| p == n).map(|(_, v)| v.as_str());
                 let absolute = match param("VALUE") {
                     None => false,
@@ -840,35 +867,55 @@ fn parse_valarm(props: &[OwnedProperty]) -> Result<crate::fixture::Reminder, Str
                     }
                 } else {
                     let unsigned = value.strip_prefix(['-', '+']).unwrap_or(value);
-                    if parse_ical_duration(unsigned).is_none() {
+                    if !unsigned.starts_with('P') || parse_ical_duration(unsigned).is_none() {
                         return Err(format!("VALARM TRIGGER {value:?} is not a duration"));
                     }
                 }
                 trigger = Some((value.clone(), absolute, related_end));
             }
-            other => {
-                return Err(format!(
-                    "VALARM property {other} is not stored by this server"
-                ));
-            }
+            _ => {}
         }
     }
     let (trigger, absolute, related_end) = trigger.ok_or("a VALARM needs a TRIGGER")?;
-    let shown_action = action.as_deref().unwrap_or("DISPLAY");
-    // GET emits `DESCRIPTION:Reminder` for a DISPLAY alarm and none
-    // otherwise; any other description has no slot.
-    let expected = shown_action
-        .eq_ignore_ascii_case("DISPLAY")
-        .then_some("Reminder");
-    if description.as_deref().is_some_and(|d| Some(d) != expected) {
-        return Err("a VALARM DESCRIPTION is not stored by this server".into());
-    }
     Ok(crate::fixture::Reminder {
         trigger,
         absolute,
         related_end,
         action,
+        ical: Some(lines.iter().map(|(_, raw)| raw.clone()).collect()),
     })
+}
+
+/// Whether every parameter of a content line carries `=` in its own
+/// segment (the splitter reads `;NAME` alone as an empty value). Quote
+/// aware, and stops at the colon that starts the value.
+fn params_have_values(line: &str) -> bool {
+    let mut quoted = false;
+    let mut in_param = false;
+    let mut has_eq = true;
+    for b in line.bytes() {
+        match b {
+            b'"' => quoted = !quoted,
+            b';' | b':' if !quoted => {
+                if in_param && !has_eq {
+                    return false;
+                }
+                if b == b':' {
+                    return true;
+                }
+                in_param = true;
+                has_eq = false;
+            }
+            b'=' if !quoted && in_param => has_eq = true,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// An RFC 5545 `iana-token` / `x-name`: letters, digits and `-`.
+fn is_ical_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 #[cfg(test)]
@@ -888,14 +935,31 @@ pub(crate) fn parse_resource(body: &str) -> Result<(ParsedEvent, Vec<ParsedEvent
     // Every open component, outermost first. Each END must close the
     // innermost one by name, and nothing may be left open.
     let mut stack: Vec<String> = Vec::new();
-    let mut alarm: Option<Props> = None;
+    // An open alarm's properties, each with its unfolded line as written.
+    let mut alarm: Option<Vec<(OwnedProperty, String)>> = None;
     let mut props: Props = Vec::new();
     let mut reminders = Vec::new();
     for raw_line in unfold_lines(body) {
         let line = raw_line.trim_end_matches(['\r', '\n']);
         let Some(cl) = split_content_line(line) else {
+            // An alarm is stored line for line, so a line inside one that
+            // is not a content line cannot be kept or skipped.
+            if alarm.is_some() && !line.is_empty() {
+                return Err(format!("VALARM line {line:?} is not a content line"));
+            }
             continue;
         };
+        if alarm.is_some() {
+            if !is_ical_token(&cl.name) {
+                return Err(format!("VALARM property name {:?} is malformed", cl.name));
+            }
+            if let Some((p, _)) = cl.params.iter().find(|(p, _)| !is_ical_token(p)) {
+                return Err(format!("VALARM {} parameter {p:?} is malformed", cl.name));
+            }
+            if !params_have_values(line) {
+                return Err(format!("VALARM {} has a parameter with no value", cl.name));
+            }
+        }
         let component = cl.value.trim().to_ascii_uppercase();
         fn inside(stack: &[String], name: &str) -> bool {
             stack.last().is_some_and(|c| c == name)
@@ -951,7 +1015,7 @@ pub(crate) fn parse_resource(body: &str) -> Result<(ParsedEvent, Vec<ParsedEvent
                 } else if inside(&stack, "VALARM")
                     && let Some(a) = alarm.as_mut()
                 {
-                    a.push(entry);
+                    a.push((entry, line.to_string()));
                 }
             }
         }
@@ -1945,12 +2009,14 @@ mod tests {
                     absolute: false,
                     related_end: false,
                     action: None,
+                    ical: None,
                 },
                 crate::fixture::Reminder {
                     trigger: "-PT5M".into(),
                     absolute: false,
                     related_end: true,
                     action: Some("EMAIL".into()),
+                    ical: None,
                 },
             ],
             ..base_event()
@@ -1995,9 +2061,24 @@ mod tests {
             "DTSTART:20260101T090000Z\r\nRRULE:FREQ=DAILY;UNTIL=20260110\r\n",
             "DTSTART:20260101T090000Z\r\nEXDATE;VALUE=DATE:20260102\r\n",
             "DTSTART:20260101T090000Z\r\nDTEND:20260101T100000Z\r\nDURATION:PT1H\r\n",
-            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nREPEAT:2\r\nEND:VALARM\r\n",
-            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nDESCRIPTION:Mine\r\nEND:VALARM\r\n",
             "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER;VALUE=DATE-TIME:20260101T080000\r\nEND:VALARM\r\n",
+            // The fields JMAP projects must be unambiguous, and every
+            // stored line a content line.
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nACTION:AUDIO\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nACTION:DIS PLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nnot a line\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nX FOO:1\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER;VALUE=DURATION;VALUE=DURATION:-PT5M\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:PT1H2H\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:PT5M1H\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-+PT5M\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nX-FOO;BROKEN:1\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nDURATION:PT1H1H\r\n",
+            "DTSTART:20260101T090000Z\r\nDURATION:P1W1D\r\n",
+            "DTSTART:20260101T090000Z\r\nDURATION:PT1H1S\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nX-FOO;BROKEN:v;BROKEN=1\r\nEND:VALARM\r\n",
+            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nX-FOO;A=\"x;y\";BROKEN:v\r\nEND:VALARM\r\n",
             // Mismatched and missing component ends, nesting in an alarm.
             "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nEND:BOGUS\r\n",
             "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\n",
@@ -2005,9 +2086,7 @@ mod tests {
             // Duplicate singletons and unknown trigger parameters.
             "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT5M\r\nTRIGGER:-PT9M\r\nEND:VALARM\r\n",
             "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER;VALUE=BOGUS:-PT5M\r\nEND:VALARM\r\n",
-            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER;X-FOO=1:-PT5M\r\nEND:VALARM\r\n",
             "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nTRIGGER;RELATED=END;RELATED=START:-PT5M\r\nEND:VALARM\r\n",
-            "DTSTART:20260101T090000Z\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION;LANGUAGE=fr:Reminder\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n",
             "DTSTART;VALUE=DATE:20260101\r\nRRULE:FREQ=DAILY\r\nEXDATE;VALUE=DATE;TZID=Europe/Oslo:20260102\r\n",
             // Value kinds that disagree with the start.
             "DTSTART;VALUE=DATE:20260101\r\nDTEND:20260102T000000Z\r\n",
@@ -2032,6 +2111,42 @@ mod tests {
         assert_eq!(parsed.description.as_deref(), Some("Event"));
     }
 
+    /// What a client puts in an alarm beyond the trigger and action is
+    /// stored and served back line for line (unfolded), a bare
+    /// TRIGGER-only alarm included, so the served body PUTs back to the
+    /// same alarms; the JMAP fields are derived from it.
+    #[test]
+    fn alarm_content_is_stored_and_served_verbatim() {
+        let alarms = "BEGIN:VALARM\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n\
+             BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION;LANGUAGE=fr:Ring\\, ring\r\n\
+             TRIGGER;RELATED=END;X-FOO=1:PT10M\r\nREPEAT:2\r\nDURATION:PT5M\r\n\
+             X-LONG:abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmn\r\n opqrstuvwxyz\r\n\
+             END:VALARM\r\n";
+        let parsed =
+            parse_vevent(&vevent(&format!("DTSTART:20260101T090000Z\r\n{alarms}"))).expect("parse");
+        assert_eq!(parsed.reminders.len(), 2);
+        assert!(parsed.reminders[1].related_end);
+        assert_eq!(parsed.reminders[1].trigger, "PT10M");
+        let event = Event {
+            reminders: parsed.reminders.clone(),
+            ..base_event()
+        };
+        let ical = event_to_ical(&event);
+        assert!(
+            ical.contains("BEGIN:VALARM\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n"),
+            "{ical}"
+        );
+        assert!(
+            ical.contains(
+                "DESCRIPTION;LANGUAGE=fr:Ring\\, ring\r\nTRIGGER;RELATED=END;X-FOO=1:PT10M\r\n\
+                 REPEAT:2\r\nDURATION:PT5M\r\nX-LONG:abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\r\n"
+            ),
+            "{ical}"
+        );
+        let again = parse_vevent(&ical).expect("served bytes parse");
+        assert_eq!(again.reminders, parsed.reminders);
+    }
+
     #[test]
     fn reminders_emit_valarm_components() {
         let event = Event {
@@ -2041,18 +2156,21 @@ mod tests {
                     absolute: false,
                     related_end: false,
                     action: None,
+                    ical: None,
                 },
                 crate::fixture::Reminder {
                     trigger: "-PT5M".into(),
                     absolute: false,
                     related_end: true,
                     action: Some("EMAIL".into()),
+                    ical: None,
                 },
                 crate::fixture::Reminder {
                     trigger: "20260602T113000Z".into(),
                     absolute: true,
                     related_end: false,
                     action: Some("DISPLAY".into()),
+                    ical: None,
                 },
             ],
             ..base_event()

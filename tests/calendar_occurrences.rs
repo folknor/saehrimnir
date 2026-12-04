@@ -885,6 +885,53 @@ async fn a_gap_written_start_recurs_at_the_written_clock() {
     );
 }
 
+/// A zoned series with a local UNTIL inside the autumn fold has one cutoff
+/// everywhere: the served CalDAV `UNTIL` is the second 02:30 (01:30Z),
+/// the instant the expander admits up to, so the first-side 02:45 slot
+/// on 25 October (00:45Z) is an occurrence on Graph and in a REPORT over
+/// the served body, and the next day's is on neither.
+#[tokio::test]
+async fn a_local_until_in_a_fold_is_one_cutoff_on_every_surface() {
+    const FX: &str = "fixtures/calendar-frames.toml";
+    let ics = caldav_get(FX, "/calendars/account-1/cal-oslo/ev-fold.ics").await;
+    assert!(
+        ics.contains("RRULE:FREQ=DAILY;UNTIL=20261025T013000Z\r\n"),
+        "{ics}"
+    );
+    let (_, gr, _) = routers_for(FX);
+    let (_, v) = http(
+        &gr,
+        "GET",
+        "/v1.0/me/calendars/cal-oslo/calendarView?startDateTime=2026-10-23T00:00:00Z\
+&endDateTime=2026-10-28T00:00:00Z",
+        None,
+    )
+    .await;
+    let starts: Vec<&str> = v["value"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["seriesMasterId"] == "ev-fold")
+        .map(|e| e["start"]["dateTime"].as_str().unwrap())
+        .collect();
+    assert_eq!(starts, ["2026-10-24T00:45:00Z", "2026-10-25T00:45:00Z"]);
+    let uri = "/calendars/account-1/cal-oslo/";
+    let (_, s) = caldav_report(
+        FX,
+        uri,
+        &time_range_query("20261025T005000Z", "20261025T005500Z", ""),
+    )
+    .await;
+    assert!(s.contains("ev-fold"), "the first-side slot matches: {s}");
+    let (_, s) = caldav_report(
+        FX,
+        uri,
+        &time_range_query("20261026T000000Z", "20261027T000000Z", ""),
+    )
+    .await;
+    assert!(!s.contains("ev-fold"), "nothing past the cutoff: {s}");
+}
+
 /// Google reads an all-day date in its calendar's zone, and lists that
 /// zone; Graph reads it in the zone the event was written in, else the
 /// calendar's. 10 May in Tokyo is 9 May 15:00Z to 10 May 15:00Z.

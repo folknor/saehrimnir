@@ -179,10 +179,8 @@ fn convert(e: &mut Event, tz: &TimeZone, strict: bool) -> Result<(), String> {
         e.set_written_start(at, written.or(Some(civil)));
         if let Some(rule) = &old.recurrence_rule {
             e.recurrence_rule = Some(rewrite_until(rule, |u| match u {
-                Until::Floating(_) => u
-                    .last_instant(Some(tz))
-                    .and_then(|t| Timestamp::from_second(t.as_second()).ok())
-                    .map(Until::Utc),
+                // The same whole-second cutoff the wire lowering serves.
+                Until::Floating(_) => u.lowered(false, Some(tz)),
                 other => Some(other),
             }));
         }

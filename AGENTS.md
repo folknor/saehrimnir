@@ -1813,9 +1813,9 @@ resolved) and dispatch on the root element. Members are scoped by
 owner as well as calendar id, so a deleted calendar's retained events
 never surface under another principal (MKCALENDAR of such an id by
 another principal is 403).
-Mutating verbs: `PUT` parses the VEVENT body (TZID zone and the
-VALARM subset GET serves are stored; anything else in an alarm is
-400) and either creates or updates the matching fixture event under
+Mutating verbs: `PUT` parses the VEVENT body (TZID zone stored; each
+VALARM stored line for line and served back verbatim, its TRIGGER and
+ACTION read for JMAP) and either creates or updates the matching fixture event under
 `Fixture::mutate`, returning the new ETag only when the stored
 projection is the body byte for byte, and
 honouring `If-Match` (the strict shared matcher in

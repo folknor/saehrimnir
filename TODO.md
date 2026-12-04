@@ -77,8 +77,14 @@ reconciliation, and coverage of the previously-untested `batchModify`
   IMAP (`EXPUNGE` destroys) and Graph (always one non-empty parent)
   were already correct.
 - **Gmail `CATEGORY_*` labels are unmodelled.** Refused on write and
-  never listed; no consumer path sends one it did not learn from
-  `labels.list`.
+  never listed, so bifrost's category paths go untested: it resolves a
+  `CATEGORY_*` id it learned from `labels.list` for an explicit flag
+  Add or Remove (`research/bifrost/crates/google/src/account/flags.rs`
+  `user_label_id_from_flag`) and leaves categories alone on an exact
+  Set. Model the catalog (the five category labels, listed always) with
+  per-message membership, at most one category per message, adding one
+  replacing the previous, each change reported in `history.list`.
+  Design: notes/CALLAST-design.md, link 3.
 
 ## Microsoft Graph (other future work)
 
@@ -97,14 +103,12 @@ EWS-streaming push) is landed as its own listener (`src/ews/`).
 The refused surface (scheduling inbox / delivery, PROPPATCH, ACLs,
 free-busy, `param-filter`, ...) is listed in
 `reference/ratatoskr-caldav-surface.md` "Out of scope for v0"; bifrost
-drives none of it. Two pieces bifrost does drive:
+drives none of it. One piece bifrost does drive:
 
 - **RDATE is refused on PUT.** bifrost reads and writes RDATE, so a
   series it writes with one is 400, and a raw body with one falls back
-  to structured timing on REPORT.
-- **VALARM content beyond the stored subset is refused on PUT.**
-  bifrost splices an authored raw body's alarms back into its PUT, so a
-  scalar edit of such an event is 400.
+  to structured timing on REPORT. Design: notes/CALLAST-design.md,
+  link 2.
 
 ## Lua dynamic surface
 
@@ -123,23 +127,6 @@ is the written zone every projection anchors to (every protocol's write
 stores it, CalDAV PUT included). UNTIL and EXDATE keep their value
 kinds, a written duration and a gap-written start clock are kept, and
 every range read (Graph `calendarView/delta` included) expands
-occurrences. What is left:
-
-- **[gaps] Later-fold instants can read back on the earlier side.**
-  CalDAV retains each written endpoint's zone. An instant imported on
-  the later side of a fold in its own named zone remains ambiguous on
-  CalDAV and JMAP (see the CalDAV "DST folds" and JMAP "Durations"
-  surface docs).
-- **[gaps] A zoned series' floating UNTIL disagrees across a fold.**
-  A timed series written with a local `until` (JMAP) keeps it as
-  `Until::Floating`. The expander admits up to
-  `Until::last_instant` (the latest instant whose wall clock reads at
-  or before it), but `Until::lowered` puts the earlier fold side on the
-  iCalendar wire (CalDAV RRULE, Google `recurrence`). For an Oslo
-  autumn UNTIL of 02:30, a 02:45 first-side occurrence is generated
-  structurally but excluded by the served UTC UNTIL. Since CalDAV
-  REPORTs now evaluate the served body, CalDAV and the structured
-  readers (Graph, Google, JMAP) can disagree on that one occurrence.
-  Pick one cutoff for both (`src/recurrence.rs`). A floating SERIES is
-  unaffected (its UNTIL is compared civilly), and committing one in a
-  zone already stores the `last_instant` bound.
+occurrences. A second-side fold instant reading an hour early on CalDAV
+and JMAP is an accepted wire limitation (the CalDAV "DST folds" and
+JMAP "Durations" surface docs). Nothing is left open here.

@@ -273,14 +273,19 @@ impl Until {
     /// of an event that is `all_day`, or timed in `zone` (`None` = UTC).
     /// An all-day event takes a DATE (a timed bound's date in UTC, the
     /// all-day storage frame, so a later flip reinterprets the authored
-    /// bound rather than discarding it); a timed one takes UTC: a DATE
-    /// its day's [`Self::last_instant`] floored to a whole second, a
-    /// floating reading its instant in the zone by the compatible rule
-    /// every wire write uses (a fold reading the earlier side, a gap
-    /// reading past the gap). RFC 5545 has no fractional `UNTIL`, so a
-    /// final start inside a DATE's last second is cut on the iCalendar
-    /// wire; Graph, JMAP and the range matcher read the stored kind and
-    /// do not see that loss.
+    /// bound rather than discarding it); a timed one takes UTC: the
+    /// bound's [`Self::last_instant`] floored to a whole second, for a
+    /// DATE and a floating reading alike. That is the one cutoff the
+    /// expander applies, so the iCalendar wire and the structured readers
+    /// (Graph, Google, JMAP) agree on every occurrence: an Oslo autumn
+    /// `UNTIL` of 02:30 lowers to the SECOND 02:30 (a first-side 02:45
+    /// precedes it and is kept), and one inside a spring gap to the last
+    /// second before the gap. The compatible rule wire writes use for a
+    /// start would cut the fold's second hour and admit slots past the
+    /// gap. RFC 5545 has no fractional `UNTIL`, so the agreement is at
+    /// whole-second precision: a final start inside a DATE's last second
+    /// is cut on the iCalendar wire. A floating DTSTART is not lowered at
+    /// all (its `UNTIL` stays civil).
     pub fn lowered(&self, all_day: bool, zone: Option<&jiff::tz::TimeZone>) -> Option<Self> {
         if all_day {
             return Some(Self::Date(match *self {
@@ -289,15 +294,11 @@ impl Until {
                 Self::Utc(t) => crate::timeutil::civil_utc(t).date(),
             }));
         }
-        let at = match *self {
-            Self::Utc(t) => t,
-            Self::Floating(dt) => match zone {
-                Some(tz) => crate::timeutil::local_to_instant(dt, tz)?,
-                None => crate::timeutil::utc(dt)?,
-            },
-            Self::Date(_) => self.last_instant(zone)?,
-        };
-        Some(Self::Utc(Timestamp::from_second(at.as_second()).ok()?))
+        let at = self.last_instant(zone)?;
+        // A floor, never past the cutoff: `as_second` truncates toward
+        // zero, which rounds a pre-1970 fraction up.
+        let floor = at.as_second() - i64::from(at.subsec_nanosecond() < 0);
+        Some(Self::Utc(Timestamp::from_second(floor).ok()?))
     }
 
     /// The last instant whose start the bound admits, for an event timed
@@ -1090,18 +1091,23 @@ mod tests {
             lower_rrule("FREQ=DAILY;UNTIL=20260115T090000", false, Some(&tz)),
             "FREQ=DAILY;UNTIL=20260115T080000Z"
         );
-        // On the wire a floating bound in a fold takes the earlier side
-        // and one in a gap resolves past it (the compatible rule) ...
+        // The last second is floored before 1970 too (never the next one).
+        assert_eq!(
+            lower_rrule("FREQ=DAILY;UNTIL=19690720", false, None),
+            "FREQ=DAILY;UNTIL=19690720T235959Z"
+        );
+        // On the wire a floating bound in a fold takes the second side
+        // and one in a gap the last second before it, the same cutoff
+        // the range matcher admits: every instant reading at or before
+        // the bound.
         assert_eq!(
             lower_rrule("FREQ=DAILY;UNTIL=20261025T023000", false, Some(&tz)),
-            "FREQ=DAILY;UNTIL=20261025T003000Z"
+            "FREQ=DAILY;UNTIL=20261025T013000Z"
         );
         assert_eq!(
             lower_rrule("FREQ=DAILY;UNTIL=20260329T023000", false, Some(&tz)),
-            "FREQ=DAILY;UNTIL=20260329T013000Z"
+            "FREQ=DAILY;UNTIL=20260329T005959Z"
         );
-        // ... while the range matcher admits every instant reading at or
-        // before it: the fold's second 02:30, and up to the gap.
         let fold = jiff::civil::date(2026, 10, 25).at(2, 30, 0, 0);
         assert_eq!(
             Until::Floating(fold).last_instant(Some(&tz)),

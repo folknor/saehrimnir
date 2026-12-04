@@ -522,6 +522,7 @@ fn parse_override_alerts(value: &Value) -> Result<Vec<crate::fixture::Reminder>,
                 absolute,
                 related_end,
                 action,
+                ical: None,
             })
         })
         .collect()
@@ -1394,12 +1395,14 @@ mod tests {
                     absolute: false,
                     related_end: false,
                     action: Some("DISPLAY".into()),
+                    ical: None,
                 },
                 crate::fixture::Reminder {
                     trigger: "20260602T083000Z".into(),
                     absolute: true,
                     related_end: false,
                     action: None,
+                    ical: None,
                 },
             ],
             raw_ical: None,

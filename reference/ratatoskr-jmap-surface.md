@@ -1534,10 +1534,15 @@ A `start` on the second side of a DST fold cannot be served as that
 side: `start` is a LocalDateTime read in the named `timeZone`, and the
 two sides show the same digits, which RFC 8984 resolves to the earlier
 instant. The mock keeps the event's named zone and serves those digits,
-so such a start reads back an hour early. No JMAP write creates one (a
+so such a start reads back early by the fold's offset change. No JMAP write creates one (a
 written `start` resolves to the earlier side); it arrives from an
-authored fixture or another protocol's write. An END on the second side
-is exact on the wire, since it is served as `start` plus `duration`.
+authored fixture or another protocol's write. This is an accepted wire
+limitation (the named zone is kept, never swapped for UTC). An END on
+the second side is exact on the wire when the start is served
+faithfully, since it is served as `start` plus `duration`; beside a
+second-side start that already reads early, the end can read early
+with it by the fold's offset change (an exact duration carries the
+shift, a whole-day one counted from the same written clock does not).
 
 The duration is kept as written (`Event.duration`): `/get` serves it
 back unchanged (`PT24H` stays `PT24H`, `P1W` reads `P7D`), and every

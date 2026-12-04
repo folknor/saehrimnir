@@ -4381,7 +4381,8 @@ impl Fixture {
 /// A reminder / alarm attached to an [`Event`]. Projected as an
 /// iCalendar `VALARM` on CalDAV and a JSCalendar `Alert` on JMAP;
 /// Graph and Google do not carry reminders on the shared read
-/// surface, so those projections omit it. Read-only in v0.
+/// surface, so those projections omit it. Written by CalDAV PUT and
+/// JMAP occurrence alerts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reminder {
     /// The trigger value. For a relative reminder this is an RFC 5545
@@ -4400,6 +4401,15 @@ pub struct Reminder {
     /// Provider action (`DISPLAY` / `EMAIL` / `AUDIO`). Defaults to
     /// `DISPLAY` on emit when absent.
     pub action: Option<String>,
+    /// The alarm exactly as a CalDAV PUT wrote it: its unfolded content
+    /// lines between `BEGIN:VALARM` and `END:VALARM`, in order. CalDAV
+    /// serves these instead of the form synthesized from the fields above
+    /// (which are derived from them), so whatever else the client put in
+    /// the alarm (a DESCRIPTION, REPEAT / DURATION, ATTENDEE, an `X-`
+    /// property, any parameter) is stored rather than refused or dropped.
+    /// Only CalDAV can spell that content; JMAP projects the fields.
+    /// `None` for an alarm authored any other way.
+    pub ical: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6565,6 +6575,7 @@ impl From<RawReminder> for Reminder {
             absolute: raw.absolute,
             related_end: raw.related_end,
             action: raw.action,
+            ical: None,
         }
     }
 }

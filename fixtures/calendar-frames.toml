@@ -35,6 +35,21 @@ time_zone = "Europe/Oslo"
 attendees = []
 recurrence_rule = "FREQ=WEEKLY;COUNT=3"
 
+# Daily 02:45 Oslo with a LOCAL (floating) UNTIL of 25 October 02:30, a
+# fold reading: the bound admits every instant whose Oslo clock reads at
+# or before it, up to the second 02:30 (01:30Z), so the 25 October slot
+# at the fold's first 02:45 (00:45Z) is the last occurrence on every
+# surface, the served CalDAV `UNTIL` included.
+[[event]]
+id = "ev-fold"
+calendar_id = "cal-oslo"
+subject = "Fold"
+start = "2026-10-24T02:45:00Z"
+end = "2026-10-24T03:15:00Z"
+time_zone = "Europe/Oslo"
+attendees = []
+recurrence_rule = "FREQ=DAILY;UNTIL=20261025T023000"
+
 [[calendar]]
 id = "cal-tokyo"
 name = "Tokyo"
