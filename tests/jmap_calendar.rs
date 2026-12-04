@@ -1405,12 +1405,17 @@ async fn zoned_series_until_overrides_and_duration_round_trip() {
     let event = get().await;
     assert_eq!(event["start"], "2026-03-28T12:00:00");
     assert_eq!(event["recurrenceRules"][0]["until"], "2026-04-25T08:00:00");
-    // ... and so does the exclusion, by the local key the client read.
+    // ... and so do the exclusion and the edit, by the local key the
+    // client read.
     assert_eq!(
         event["recurrenceOverrides"],
-        json!({ "2026-04-04T12:00:00": { "excluded": true } })
+        json!({
+            "2026-03-28T12:00:00": { "title": "Series" },
+            "2026-04-04T12:00:00": { "excluded": true }
+        })
     );
-    // Replacing the rule keeps the exclusions the patch did not touch.
+    // Replacing the rule keeps the exclusions and edits the patch did not
+    // touch.
     let resp = jmap_call(
         &jmap,
         "CalendarEvent/set",
@@ -1423,7 +1428,10 @@ async fn zoned_series_until_overrides_and_duration_round_trip() {
     let event = get().await;
     assert_eq!(
         event["recurrenceOverrides"],
-        json!({ "2026-04-04T12:00:00": { "excluded": true } })
+        json!({
+            "2026-03-28T12:00:00": { "title": "Series" },
+            "2026-04-04T12:00:00": { "excluded": true }
+        })
     );
     // A whole-map replacement writes an edited instance and clears the old exclusion.
     let resp = jmap_call(
@@ -1452,11 +1460,27 @@ async fn zoned_series_until_overrides_and_duration_round_trip() {
         "start": "2026-04-19T09:00:00", "description": null, "duration": "P1D"
     } });
     assert_eq!(get().await["recurrenceOverrides"], expected);
+    // A patch keyed by a date the rule does not generate adds that
+    // occurrence (RFC 8984 4.3.5): an RDATE inclusion carrying the edit.
     let resp = jmap_call(
         &jmap,
         "CalendarEvent/set",
         json!({ "accountId": "account-1", "update": { id.clone(): {
-            "recurrenceOverrides/2026-04-19T09:00:00": { "title": "wrong slot" }
+            "recurrenceOverrides/2026-04-19T09:00:00": { "title": "extra" }
+        } } }),
+    )
+    .await;
+    assert!(resp[1]["updated"].get(&id).is_some(), "{resp}");
+    let mut with_extra = expected.clone();
+    with_extra["2026-04-19T09:00:00"] = json!({ "title": "extra" });
+    assert_eq!(get().await["recurrenceOverrides"], with_extra);
+    // A gap reading (New York springs forward on 14 March 2027) names no
+    // instant to add.
+    let resp = jmap_call(
+        &jmap,
+        "CalendarEvent/set",
+        json!({ "accountId": "account-1", "update": { id.clone(): {
+            "recurrenceOverrides/2027-03-14T02:30:00": { "title": "gap" }
         } } }),
     )
     .await;
@@ -1464,7 +1488,7 @@ async fn zoned_series_until_overrides_and_duration_round_trip() {
         resp[1]["notUpdated"][&id]["type"], "invalidProperties",
         "{resp}"
     );
-    assert_eq!(get().await["recurrenceOverrides"], expected);
+    assert_eq!(get().await["recurrenceOverrides"], with_extra);
 }
 
 /// Graph `relativeYearly` (the nth weekday of a month) is stored and

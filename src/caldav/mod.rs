@@ -1129,14 +1129,6 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
             Ok(p) => p,
             Err(msg) => return bad_request(&format!("PUT body: {msg}")),
         };
-        if let Err(msg) = crate::recurrence::check_series(
-            parsed.recurrence_rule.as_deref(),
-            parsed.start,
-            parsed.is_all_day,
-            &parsed.recurrence_exdates,
-        ) {
-            return bad_request(&format!("PUT body: {msg}"));
-        }
         // The URL identifies the resource; the body's UID must
         // either be absent (caller expects us to use the URL id) or
         // match the URL's id exactly. A mismatch would orphan the
@@ -1222,6 +1214,7 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
         is_all_day: parsed.is_all_day,
         recurrence_rule: parsed.recurrence_rule,
         recurrence_exdates: parsed.recurrence_exdates,
+        recurrence_rdates: parsed.recurrence_rdates,
         time_zone: parsed.time_zone,
         // A DURATION stays a duration and a gap DTSTART keeps its
         // written clock, so occurrences follow what was written.
@@ -1233,6 +1226,9 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
         raw_ical: None,
         overrides: Default::default(),
     };
+    if let Err(msg) = new_event.check_series() {
+        return bad_request(&format!("PUT body: {msg}"));
+    }
     if let Err(msg) = ical::apply_detached(
         &mut new_event,
         existing_idx.map(|idx| &fixture.events[idx]),

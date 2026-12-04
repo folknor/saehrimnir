@@ -732,6 +732,7 @@ fn build_event_from_create(
         is_all_day,
         recurrence_rule,
         recurrence_exdates: Vec::new(),
+        recurrence_rdates: Vec::new(),
         // The written zone anchors the event (`Event::time_zone`).
         // Reminders and a raw CalDAV body are not authored here; the
         // static `[[event]]` fixture shape stages those for reads.
@@ -746,7 +747,7 @@ fn build_event_from_create(
         overrides: Default::default(),
     };
     if let Some(value) = obj.get("recurrenceOverrides") {
-        jscalendar::replace_overrides(&mut event, value)?;
+        jscalendar::replace_overrides(&mut event, value, &Default::default())?;
     }
     let before = event.clone();
     settle_overrides(&mut event, &before)?;
@@ -790,6 +791,17 @@ fn apply_event_patch(
         }
         _ => false,
     });
+    // A whole `recurrenceOverrides` map replaces every inclusion,
+    // exclusion and edit: the keys its excluded entries may carry an
+    // inclusion from are read off the record as served, and the replaced
+    // state goes before any conversion so it blocks nothing.
+    let whole_map = obj.contains_key("recurrenceOverrides");
+    let prior_included = jscalendar::included_keys(event);
+    if whole_map {
+        event.recurrence_rdates.clear();
+        event.recurrence_exdates.clear();
+        event.overrides.clear();
+    }
     if crate::recurrence::floating::must_concretize(event, timing) {
         let zone = crate::recurrence::floating::calendar_zone(fix, event);
         crate::recurrence::floating::concretize(event, &zone).map_err(|m| {
@@ -815,11 +827,30 @@ fn apply_event_patch(
     let before = event.clone();
     let prior_zone = event.time_zone.clone();
     let prior_all_day = event.is_all_day;
+    // Every retained per-slot state by the local key it was served under:
+    // inclusions, exclusions and edits move together on a zone or
+    // all-day change.
     let prior_keys: Vec<jiff::civil::DateTime> = event
         .recurrence_exdates
         .iter()
         .map(|ex| jscalendar::slot_key(event, *ex))
         .collect();
+    let prior_rdate_keys: Vec<jiff::civil::DateTime> = event
+        .recurrence_rdates
+        .iter()
+        .map(|r| jscalendar::slot_key(event, *r))
+        .collect();
+    let prior_edits: Vec<(jiff::civil::DateTime, crate::recurrence::EventOverride)> = {
+        let series = crate::recurrence::Series::of(event);
+        event
+            .overrides
+            .iter()
+            .filter_map(|(stamp, ov)| {
+                let slot = series.slot_at(stamp)?;
+                Some((jscalendar::slot_key(event, slot.slot), ov.clone()))
+            })
+            .collect()
+    };
     // What a flag-only flip to all-day lands on: the local dates the
     // timed event covers, the same labels a Graph flip produces.
     let flip_labels = (!event.is_all_day).then(|| event.all_day_labels());
@@ -903,53 +934,102 @@ fn apply_event_patch(
         &prior_duration,
         flip_labels,
     )?;
-    // A new rule replaces the old one; the exclusions stay unless the
-    // patch says otherwise (a rule cleared to null takes them with it,
-    // there being no series left). A supplied `recurrenceOverrides` (null
+    // A new rule replaces the old one and only the rule: `null` and `[]`
+    // both remove it, and the inclusions, exclusions and edits stay for
+    // `settle_overrides` to judge against what is left (an exclusion or
+    // edit of a slot only the rule made goes; a series with no rule and no
+    // inclusion keeps none). A supplied `recurrenceOverrides` (null
     // clears) sets them. Otherwise, when the patch moved the series' zone
-    // or flipped it between timed and all-day, each exclusion keeps the
-    // LOCAL key the client last read, as the start and a floating `until`
-    // do: re-read in the new zone, or on its date for an all-day series,
-    // or on its date at the new start's clock for a timed one. This
-    // re-keying is the mock's conversion policy, not something RFC 8984
-    // defines, and it is lossy: a series with two daily times that
-    // excludes only the 15:00 one, flipped to all-day and back with a
-    // 09:00 start, ends up excluding 09:00.
+    // or flipped it between timed and all-day, every inclusion, exclusion
+    // and edit keeps the LOCAL key the client last read, as the start and
+    // a floating `until` do: re-read in the new zone, or on its date for
+    // an all-day series, or on its date at the new start's clock for a
+    // timed one. This re-keying is the mock's conversion policy, not
+    // something RFC 8984 defines, and it is lossy for exclusions: a series
+    // with two daily times that excludes only the 15:00 one, flipped to
+    // all-day and back with a 09:00 start, ends up excluding 09:00. An
+    // inclusion that cannot be re-keyed (a gap reading, before the start)
+    // or two inclusions or edits landing on one slot, or an edit landing
+    // on an exclusion, refuse the whole write; the client sends the whole
+    // map to drop such entries in the same request.
     if let Some(v) = obj.get("recurrenceRules") {
-        if v.is_null() {
-            event.recurrence_rule = None;
-            event.recurrence_exdates.clear();
+        event.recurrence_rule = if v.is_null() {
+            None
         } else {
-            event.recurrence_rule = parse_jscalendar_recurrence_rules(v, event.is_all_day)?;
-        }
+            parse_jscalendar_recurrence_rules(v, event.is_all_day)?
+        };
     }
-    crate::recurrence::check_series(
-        event.recurrence_rule.as_deref(),
-        event.start,
-        event.is_all_day,
-        &[],
-    )
-    .map_err(|m| invalid_property("start", &m))?;
+    if event.recurs() && event.start.subsec_nanosecond() != 0 {
+        return Err(invalid_property(
+            "start",
+            "a recurring event must start on a whole second",
+        ));
+    }
     if let Some(value) = obj.get("recurrenceOverrides") {
-        jscalendar::replace_overrides(event, value)?;
+        jscalendar::replace_overrides(event, value, &prior_included)?;
     } else {
         if prior_zone != event.time_zone || prior_all_day != event.is_all_day {
             let clock = event.anchor_civil().time();
-            event.recurrence_exdates = prior_keys
+            let moved = |key: jiff::civil::DateTime| {
+                if event.is_all_day {
+                    key.date().at(0, 0, 0, 0)
+                } else if prior_all_day {
+                    key.date().to_datetime(clock)
+                } else {
+                    key
+                }
+            };
+            let moved_rdates: Vec<jiff::civil::DateTime> =
+                prior_rdate_keys.iter().map(|k| moved(*k)).collect();
+            let moved_exdates: Vec<jiff::civil::DateTime> =
+                prior_keys.iter().map(|k| moved(*k)).collect();
+            let moved_edits: Vec<(jiff::civil::DateTime, crate::recurrence::EventOverride)> =
+                prior_edits
+                    .iter()
+                    .map(|(k, ov)| (moved(*k), ov.clone()))
+                    .collect();
+            let refuse = |m: &str| {
+                set_error_with_properties(
+                    "invalidProperties",
+                    m,
+                    &["timeZone", "showWithoutTime", "recurrenceOverrides"],
+                )
+            };
+            // Inclusions first, minted from their keys in the new frame,
+            // so the slots exclusions and edits re-key onto exist.
+            event.recurrence_rdates.clear();
+            event.recurrence_exdates.clear();
+            event.overrides.clear();
+            let mut rdates = Vec::new();
+            for key in moved_rdates {
+                let at = jscalendar::resolve_key(event, key).ok_or_else(|| {
+                    refuse("an extra occurrence has no instant once the series moves")
+                })?;
+                rdates.push(at);
+            }
+            rdates.sort_unstable();
+            let count = rdates.len();
+            rdates.dedup();
+            if rdates.len() != count {
+                return Err(refuse("two extra occurrences land on one slot"));
+            }
+            event.recurrence_rdates = rdates;
+            event.recurrence_exdates = moved_exdates
                 .into_iter()
-                .filter_map(|key| {
-                    let local = if event.is_all_day {
-                        key.date().at(0, 0, 0, 0)
-                    } else if prior_all_day {
-                        key.date().to_datetime(clock)
-                    } else {
-                        key
-                    };
-                    jscalendar::override_slot(event, local).map(|slot| slot.slot)
-                })
+                .filter_map(|local| jscalendar::override_slot(event, local).map(|slot| slot.slot))
                 .collect();
             event.recurrence_exdates.sort_unstable();
             event.recurrence_exdates.dedup();
+            for (local, ov) in moved_edits {
+                let Some(slot) = jscalendar::override_slot(event, local) else {
+                    continue;
+                };
+                if event.recurrence_exdates.contains(&slot.slot)
+                    || event.overrides.insert(slot.stamp(), ov).is_some()
+                {
+                    return Err(refuse("two moved occurrences land on one slot"));
+                }
+            }
         }
         let mut edits = Vec::new();
         for entry in &entries {
@@ -966,7 +1046,7 @@ fn apply_event_patch(
                 edits.push((key, (!entry.value.is_null()).then_some(entry.value)));
             }
         }
-        jscalendar::write_overrides(event, edits)?;
+        jscalendar::write_overrides(event, edits, &Default::default())?;
     }
     check_series(event)?;
     settle_overrides(event, &before)
@@ -985,13 +1065,13 @@ fn settle_overrides(event: &mut Event, before: &Event) -> Result<(), Value> {
 /// The merged-record series check every write runs
 /// (`recurrence::check_series`).
 fn check_series(event: &Event) -> Result<(), Value> {
-    crate::recurrence::check_series(
-        event.recurrence_rule.as_deref(),
-        event.start,
-        event.is_all_day,
-        &event.recurrence_exdates,
-    )
-    .map_err(|m| set_error_with_properties("invalidProperties", &m, &["start", "recurrenceRules"]))
+    event.check_series().map_err(|m| {
+        set_error_with_properties(
+            "invalidProperties",
+            &m,
+            &["start", "recurrenceRules", "recurrenceOverrides"],
+        )
+    })
 }
 
 /// The `start` / `duration` / `showWithoutTime` / `timeZone` half of a

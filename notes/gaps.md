@@ -219,13 +219,6 @@ bifrost drives; see `reference/ratatoskr-caldav-surface.md`.
 Beyond RFC 6638 RSVP discovery and outbox reply logging, the scheduling
 gaps are the inbox, schedule-response XML, and delivery to the organizer.
 
-### P3
-- PUT skips a VEVENT-level line that is not a content line (no `:`)
-  instead of refusing it (`parse_resource` in `src/caldav/ical.rs`);
-  inside a VALARM the same line is now 400. Dropping it breaks the
-  store-or-refuse rule. A parameter with no `=` reads as an empty
-  value there too (`split_content_line`).
-
 ### Confirmed safe
 PROPPATCH (never sent), ACLs, MKCALENDAR (we implement it; bifrost
 never sends it), If-Match/If-None-Match on PUT/DELETE (fully covered),

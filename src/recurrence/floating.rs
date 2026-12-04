@@ -95,9 +95,12 @@ pub fn projected<'e>(e: &'e Event, frame: &TimeZone) -> Cow<'e, Event> {
     if !has_floating(e) {
         return Cow::Borrowed(e);
     }
-    let mut copy = e.clone();
-    convert(&mut copy, frame, false).ok();
-    Cow::Owned(copy)
+    // A non-strict conversion fails only at the edge of the date domain;
+    // there the record is served unconverted.
+    match converted(e, frame, false, false) {
+        Ok(copy) => Cow::Owned(copy),
+        Err(_) => Cow::Borrowed(e),
+    }
 }
 
 /// The occurrence `occ` of `master`, taken from a series framed in
@@ -120,10 +123,21 @@ pub fn materialize_framed(master: &Event, occ: &super::Occurrence, frame: &TimeZ
 /// the record a zoned one there (see the module docs). Refused when two
 /// retained slots of a floating series land on one zoned slot.
 pub fn concretize(e: &mut Event, tz: &TimeZone) -> Result<(), String> {
+    concretize_for(e, tz, false)
+}
+
+/// [`concretize`] ahead of a write that `replaces` the schedule's dates
+/// (a Graph or Google `recurrence`): those inclusions and exclusions are
+/// dropped first, so they block nothing, and an edit whose slot only they
+/// provided is converted by its civil key and kept for the write's
+/// settle to judge against the replacement schedule. Collisions between
+/// converted edits are still refused.
+pub fn concretize_for(e: &mut Event, tz: &TimeZone, replaces: bool) -> Result<(), String> {
     if !has_floating(e) {
         return Ok(());
     }
-    convert(e, tz, true)
+    *e = converted(e, tz, true, replaces)?;
+    Ok(())
 }
 
 /// Whether a Graph / Google / JMAP write to `e` must [`concretize`] it
@@ -168,8 +182,56 @@ pub fn concretize_at(e: &mut Event, tz: &TimeZone, stamp: Stamp) -> Result<Stamp
     Ok(new)
 }
 
-fn convert(e: &mut Event, tz: &TimeZone, strict: bool) -> Result<(), String> {
-    let old = e.clone();
+/// The conversion of `src`, built whole and returned only on success.
+fn converted(src: &Event, tz: &TimeZone, strict: bool, replaces: bool) -> Result<Event, String> {
+    let mut old = src.clone();
+    if replaces {
+        old.recurrence_rdates.clear();
+        old.recurrence_exdates.clear();
+    }
+    let mut e = old.clone();
+    convert(&mut e, &old, tz, strict, replaces)?;
+    Ok(e)
+}
+
+/// The civil readings that `tz` resolves to `t` (the compatible rule):
+/// its own reading, and the skipped reading a gap just before it maps
+/// there too.
+fn readings_of(t: Timestamp, tz: &TimeZone) -> Vec<jiff::civil::DateTime> {
+    let own = crate::timeutil::instant_to_local(t, tz);
+    let mut out = vec![own];
+    if let Some(tr) = tz
+        .preceding(
+            t.checked_add(jiff::SignedDuration::from_nanos(1))
+                .unwrap_or(t),
+        )
+        .next()
+    {
+        let at = tr.timestamp();
+        let before = tz.to_offset(
+            at.checked_sub(jiff::SignedDuration::from_nanos(1))
+                .unwrap_or(at),
+        );
+        let delta = i64::from(tr.offset().seconds()) - i64::from(before.seconds());
+        let since = t.duration_since(at);
+        if delta > 0
+            && since >= jiff::SignedDuration::ZERO
+            && since.as_secs() < delta
+            && let Ok(skipped) = own.checked_sub(jiff::SignedDuration::from_secs(delta))
+        {
+            out.insert(0, skipped);
+        }
+    }
+    out
+}
+
+fn convert(
+    e: &mut Event,
+    old: &Event,
+    tz: &TimeZone,
+    strict: bool,
+    replaces: bool,
+) -> Result<(), String> {
     let start_floating = old.start_is_floating();
     if start_floating {
         e.time_zone = crate::timeutil::stored_zone_name(tz);
@@ -194,30 +256,114 @@ fn convert(e: &mut Event, tz: &TimeZone, strict: bool) -> Result<(), String> {
             .ok_or("the duration reaches out of range")?;
     }
     e.end = e.end.max(e.start);
-    // Each retained slot, re-keyed by its civil key into the zoned series.
+    let zone_label = tz.iana_name().unwrap_or("the calendar zone");
+    // Inclusions first: the zoned series must hold them before any
+    // retained state is re-keyed into it. Each civil label becomes the
+    // instant it reads in the zone; a strict conversion refuses one that
+    // falls in a gap, precedes the converted start, or lands on another
+    // slot (an inclusion or a generated slot of a different civil key),
+    // since a zoned series could not keep the two apart. A projection
+    // merges and drops instead.
+    if start_floating {
+        let mut rdates = Vec::new();
+        for r in &old.recurrence_rdates {
+            let civil = crate::timeutil::civil_utc(*r);
+            let (at, written) = crate::timeutil::written_instant(civil, Some(tz))
+                .ok_or("an extra occurrence reaches out of range")?;
+            if strict && written.is_some() {
+                return Err(format!(
+                    "an extra occurrence falls in a daylight-saving gap of {zone_label}"
+                ));
+            }
+            if at < e.start {
+                if strict {
+                    return Err(format!(
+                        "an extra occurrence precedes the series start once it reads in {zone_label}"
+                    ));
+                }
+                continue;
+            }
+            rdates.push(at);
+        }
+        rdates.sort_unstable();
+        let count = rdates.len();
+        rdates.dedup();
+        if strict && rdates.len() != count {
+            return Err(format!(
+                "two extra occurrences land on one instant in {zone_label}"
+            ));
+        }
+        e.recurrence_rdates = rdates;
+        if strict {
+            let rule = Series::of(e);
+            let rule = rule.rule_slots();
+            for r in &e.recurrence_rdates {
+                if let Some(slot) = rule.slot_at(&rule.stamp_at(*r))
+                    && slot.civil.first() != Some(&crate::timeutil::instant_to_local(*r, tz))
+                {
+                    return Err(format!(
+                        "an extra occurrence lands on a generated one in {zone_label}"
+                    ));
+                }
+            }
+        }
+    }
+    // Each retained slot (an exclusion, an edit), re-keyed by its civil
+    // key into the zoned series. Slots that land on one zoned slot are
+    // judged as a unit: a strict conversion refuses them; a projection
+    // takes the first LIVE source in civil order (stateless sources, such
+    // as a plain generated reading, included), carries that source's edit,
+    // and excludes the slot only when every source was excluded. Only the
+    // start and liveness of the winner survive such a collision: the
+    // interval is the zoned slot's.
+    let old_series = Series::of(old);
+    let excluded_old: std::collections::BTreeSet<Stamp> = old
+        .recurrence_exdates
+        .iter()
+        .map(|x| old_series.stamp_at(*x))
+        .collect();
+    let mut groups: BTreeMap<Stamp, Vec<Stamp>> = BTreeMap::new();
+    {
+        let new = Series::of(e).slots_only();
+        let stateful: std::collections::BTreeSet<Stamp> = old
+            .overrides
+            .keys()
+            .copied()
+            .chain(excluded_old.iter().copied())
+            .collect();
+        for s in stateful {
+            let target = match s {
+                Stamp::Floating(civil) => match new.slot_at_civil(civil) {
+                    Some(slot) => Some(slot.stamp()),
+                    // Under a replacement the edit's slot may come from the
+                    // replacement schedule: its civil key converts directly
+                    // and the write's settle judges it.
+                    None if replaces && old.overrides.contains_key(&s) => {
+                        crate::timeutil::local_to_instant(civil, tz).map(Stamp::Utc)
+                    }
+                    None => None,
+                },
+                other => Some(other),
+            };
+            match target {
+                Some(t) => groups.entry(t).or_default().push(s),
+                // An edit whose slot the zoned series no longer generates
+                // (a floating gap start resolves past a slot the floating
+                // series had): refused rather than silently lost. An
+                // exclusion of such a slot excludes nothing, and goes.
+                None if strict && old.overrides.contains_key(&s) => {
+                    return Err(format!(
+                        "an edited occurrence has no slot once the series reads in {zone_label}"
+                    ));
+                }
+                None => {}
+            }
+        }
+    }
     let mut overrides = BTreeMap::new();
     let mut exdates = Vec::new();
     {
         let new = Series::of(e).slots_only();
-        let mut taken = std::collections::BTreeSet::new();
-        let mut rekey = |stamp: Stamp| -> Result<Option<Stamp>, String> {
-            let Stamp::Floating(civil) = stamp else {
-                return Ok(Some(stamp));
-            };
-            let Some(slot) = new.slot_at_civil(civil) else {
-                return Ok(None);
-            };
-            // A gap resolves two civil readings to one instant only when
-            // they are distinct slots of the floating series: one zoned
-            // slot cannot carry both.
-            if !taken.insert(slot.stamp()) && strict {
-                return Err(format!(
-                    "two occurrences of the floating series land on one slot in {}",
-                    tz.iana_name().unwrap_or("the calendar zone")
-                ));
-            }
-            Ok(Some(slot.stamp()))
-        };
         // A converted endpoint is spelled in the master's zone when that
         // is the frame (the master was floating), else named by the frame,
         // so it never borrows a different zone's clock.
@@ -229,17 +375,39 @@ fn convert(e: &mut Event, tz: &TimeZone, strict: bool) -> Result<(), String> {
                 None => EndpointSpelling::Utc,
             }
         };
-        for (stamp, ov) in &old.overrides {
-            let Some(key) = rekey(*stamp)? else {
-                // An edit whose slot the zoned series no longer generates
-                // (a floating gap start resolves past a slot the floating
-                // series had): refused rather than silently lost.
-                if strict {
-                    return Err(format!(
-                        "an edited occurrence has no slot once the series reads in {}",
-                        tz.iana_name().unwrap_or("the calendar zone")
-                    ));
+        for (key, mut sources) in groups {
+            if strict && sources.len() > 1 {
+                return Err(format!(
+                    "two occurrences of the floating series land on one slot in {zone_label}"
+                ));
+            }
+            if !strict
+                && start_floating
+                && let Stamp::Utc(t) = key
+            {
+                for c in readings_of(t, tz) {
+                    let s = Stamp::Floating(c);
+                    if !sources.contains(&s) && old_series.slot_at(&s).is_some() {
+                        sources.push(s);
+                    }
                 }
+            }
+            sources.sort();
+            let Some(winner) = sources
+                .iter()
+                .find(|s| !excluded_old.contains(s))
+                .or_else(|| sources.first())
+                .copied()
+            else {
+                continue;
+            };
+            if excluded_old.contains(&winner) {
+                if let Some(slot) = new.slot_at(&key) {
+                    exdates.push(slot.slot);
+                }
+                continue;
+            }
+            let Some(ov) = old.overrides.get(&winner) else {
                 continue;
             };
             let mut ov = ov.clone();
@@ -264,16 +432,6 @@ fn convert(e: &mut Event, tz: &TimeZone, strict: bool) -> Result<(), String> {
                 ov.end = Some(OverrideEnd::Instant(label_in(*t, tz), spelled.clone()));
             }
             overrides.insert(key, ov);
-        }
-        // An exclusion of a slot the zoned series does not generate
-        // excludes nothing, and is dropped.
-        for ex in &old.recurrence_exdates {
-            let stamp = Series::of(&old).stamp_at(*ex);
-            if let Some(key) = rekey(stamp)?
-                && let Some(slot) = new.slot_at(&key)
-            {
-                exdates.push(slot.slot);
-            }
         }
     }
     exdates.sort_unstable();

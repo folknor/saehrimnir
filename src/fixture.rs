@@ -4455,6 +4455,16 @@ pub struct Event {
     /// Graph models exclusions as exception events and emits none.
     /// Empty by default.
     pub recurrence_exdates: Vec<Timestamp>,
+    /// Per RFC 5545 RDATE: the start of each explicitly included
+    /// occurrence, in the same value domain as `recurrence_exdates`
+    /// (an instant; the date label of an all-day series; the civil label
+    /// of a floating one), sorted and distinct. The series is DTSTART,
+    /// the rule's slots and these ([`crate::recurrence::Series`]); an
+    /// event with inclusions recurs even without a rule. CalDAV and
+    /// Google carry them as `RDATE` lines, JSCalendar as `{}`
+    /// `recurrenceOverrides` entries; Graph serves their occurrences and
+    /// no pattern when one is not a rule slot. Empty by default.
+    pub recurrence_rdates: Vec<Timestamp>,
     /// The IANA zone a timed event was written in: the zone its wall
     /// clock and its recurrence are anchored to. `start` / `end` are
     /// real instants whatever this holds; the zone is what each
@@ -4540,6 +4550,7 @@ impl Event {
         let mut e = self.clone();
         e.recurrence_rule = None;
         e.recurrence_exdates.clear();
+        e.recurrence_rdates.clear();
         e.overrides.clear();
         e.start = occ.start;
         e.end = occ.end;
@@ -4598,11 +4609,17 @@ impl Event {
     /// before it starts. Every event write calls it before committing, on
     /// every surface.
     pub fn settle_overrides(&mut self, before: &Event) -> Result<(), String> {
-        if self.recurrence_rule.is_none() {
+        self.recurrence_rdates.sort_unstable();
+        self.recurrence_rdates.dedup();
+        // An event that does not recur is its DTSTART alone: it keeps no
+        // exclusion (none could hide its one occurrence) and no edit. So
+        // removing a series' last rule and inclusion brings DTSTART back.
+        if !self.recurs() {
             self.overrides.clear();
+            self.recurrence_exdates.clear();
             return Ok(());
         }
-        if before.recurrence_rule.is_some() {
+        if before.recurs() {
             let old = crate::recurrence::Series::of(before).slots_only();
             let new = crate::recurrence::Series::of(self).slots_only();
             let kept: Vec<Timestamp> = self
@@ -4673,6 +4690,13 @@ impl Event {
         }
         Ok(())
     }
+    /// Whether this event is a series: a rule, or an RDATE inclusion
+    /// ([`crate::recurrence::Series::recurs`]). Every "is this a series"
+    /// decision asks this, never the rule alone.
+    pub fn recurs(&self) -> bool {
+        self.recurrence_rule.is_some() || !self.recurrence_rdates.is_empty()
+    }
+
     /// Whether the timed start is a floating civil label (its digits
     /// held in `start` as UTC, no instant of its own; see
     /// [`crate::recurrence::Series::in_frame`]).
@@ -4766,6 +4790,12 @@ impl Event {
         Some(())
     }
 
+    /// [`crate::recurrence::check_series`] on this record's schedule: the
+    /// one series check every write runs on the merged record.
+    pub fn check_series(&self) -> Result<(), String> {
+        crate::recurrence::check_series(&crate::recurrence::Series::of(self))
+    }
+
     /// The checks an authored event passes (fixture load and change-script
     /// `event_create` / `event_update`, the latter on the patched record;
     /// wire writes refuse the same shapes through their own protocol
@@ -4800,12 +4830,10 @@ impl Event {
             };
             crate::recurrence::check_written_rule(rule, kind)?;
         }
-        crate::recurrence::check_series(
-            self.recurrence_rule.as_deref(),
-            self.start,
-            self.is_all_day,
-            &self.recurrence_exdates,
-        )?;
+        self.check_series()?;
+        if !self.recurs() && !self.recurrence_exdates.is_empty() {
+            return Err("an exclusion needs a recurring series (a rule or an inclusion)".into());
+        }
         // A mixed floating / zoned pair has no frame-free order (bifrost
         // writes it unchecked); two labels or two instants compare as
         // stored.
@@ -6681,6 +6709,11 @@ pub(crate) struct RawEvent {
     /// timestamp; parsed via `parse_ts` at normalize time.
     #[serde(default)]
     pub(crate) recurrence_exdates: Vec<String>,
+    /// RDATE inclusions, in the form `recurrence_exdates` takes (each
+    /// an RFC 3339 instant, a UTC midnight date label on an all-day
+    /// event). See [`Event::recurrence_rdates`].
+    #[serde(default)]
+    pub(crate) recurrence_rdates: Vec<String>,
     #[serde(default)]
     pub(crate) occurrence_edits: Vec<RawOccurrenceEdit>,
     /// Optional named timezone for timed values. See
@@ -8140,11 +8173,16 @@ fn authored_event(raw: RawEvent, account_id: String) -> Result<Event, String> {
     } else {
         authored_zone(raw.time_zone)?
     };
-    if raw.recurrence_rule.is_some() && authored_fraction(&raw.start) {
+    // Authored parsing drops fractions, so they are judged lexically.
+    let recurs = raw.recurrence_rule.is_some() || !raw.recurrence_rdates.is_empty();
+    if recurs && authored_fraction(&raw.start) {
         return Err("a recurring event must start on a whole second".into());
     }
     if raw.recurrence_exdates.iter().any(|s| authored_fraction(s)) {
         return Err("an exclusion must name a whole second".into());
+    }
+    if raw.recurrence_rdates.iter().any(|s| authored_fraction(s)) {
+        return Err("an inclusion must name a whole second".into());
     }
     let instant = |s: &str, what: &str| {
         parse_ts(s)
@@ -8156,6 +8194,12 @@ fn authored_event(raw: RawEvent, account_id: String) -> Result<Event, String> {
     for s in &raw.recurrence_exdates {
         recurrence_exdates.push(parse_ts(s).map_err(|e| format!("recurrence_exdates: {e}"))?);
     }
+    let mut recurrence_rdates: Vec<Timestamp> = Vec::with_capacity(raw.recurrence_rdates.len());
+    for s in &raw.recurrence_rdates {
+        recurrence_rdates.push(parse_ts(s).map_err(|e| format!("recurrence_rdates: {e}"))?);
+    }
+    recurrence_rdates.sort_unstable();
+    recurrence_rdates.dedup();
     let mut event = Event {
         id: raw.id,
         account_id,
@@ -8171,6 +8215,7 @@ fn authored_event(raw: RawEvent, account_id: String) -> Result<Event, String> {
         is_all_day: raw.is_all_day,
         recurrence_rule: raw.recurrence_rule,
         recurrence_exdates,
+        recurrence_rdates,
         time_zone: time_zone.clone(),
         duration: None,
         written_start: None,
@@ -8720,7 +8765,7 @@ pub(crate) fn apply_change_event_patch(
                 let s = v
                     .as_str()
                     .ok_or_else(|| "start must be an RFC3339 string".to_string())?;
-                if event.recurrence_rule.is_some() && authored_fraction(s) {
+                if event.recurs() && authored_fraction(s) {
                     return Err("a recurring event must start on a whole second".into());
                 }
                 // Authored in the LIVE event's zone, read at apply time;

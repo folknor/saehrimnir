@@ -147,16 +147,25 @@ fn write_vevent(
         out.push_str("\r\n");
     }
     let named_zone = endpoint_zone(event, &event.start_spelling).zip(zone.as_ref());
-    for ex in &event.recurrence_exdates {
-        if event.start_spelling == Floating {
-            write_line(out, "EXDATE", &ex.strftime("%Y%m%dT%H%M%S").to_string());
-        } else {
-            out.push_str(&crate::recurrence::exdate_line(
-                *ex,
-                event.is_all_day,
-                named_zone,
-            ));
-            out.push_str("\r\n");
+    // Inclusions, then exclusions, each one line per date in the spelling
+    // its DTSTART takes (a floating label bare, a zoned instant as the
+    // TZID wall clock, a date as VALUE=DATE).
+    for (prop, dates) in [
+        ("RDATE", &event.recurrence_rdates),
+        ("EXDATE", &event.recurrence_exdates),
+    ] {
+        for at in dates {
+            if event.start_spelling == Floating && !event.is_all_day {
+                write_line(out, prop, &at.strftime("%Y%m%dT%H%M%S").to_string());
+            } else {
+                out.push_str(&crate::recurrence::date_line(
+                    prop,
+                    *at,
+                    event.is_all_day,
+                    named_zone,
+                ));
+                out.push_str("\r\n");
+            }
         }
     }
     if let Some(org) = &event.organizer {
@@ -624,6 +633,7 @@ pub(crate) struct ParsedEvent {
     pub attendees: Vec<EventAttendee>,
     pub recurrence_rule: Option<String>,
     pub recurrence_exdates: Vec<Timestamp>,
+    pub recurrence_rdates: Vec<Timestamp>,
     pub reminders: Vec<crate::fixture::Reminder>,
 }
 
@@ -930,6 +940,7 @@ fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
 /// Read one master and its detached VEVENTs from a calendar resource.
 pub(crate) fn parse_resource(body: &str) -> Result<(ParsedEvent, Vec<ParsedEvent>), String> {
     type Props = Vec<OwnedProperty>;
+    check_line_grammar(body)?;
     let mut master = None;
     let mut detached = Vec::new();
     // Every open component, outermost first. Each END must close the
@@ -1044,6 +1055,7 @@ fn parse_component(
     let mut attendees = Vec::new();
     let mut rrule = None;
     let mut exdates: Vec<(Vec<(String, String)>, String)> = Vec::new();
+    let mut rdates: Vec<(Vec<(String, String)>, String)> = Vec::new();
     for p in props {
         // A ContentLine view of the stored property.
         let (name, value) = (p.0.clone(), p.2.clone());
@@ -1079,11 +1091,16 @@ fn parse_component(
             // the raw value. A client that round-trips through us
             // gets the same bytes back even for rules we don't
             // structurally model.
-            "RRULE" => rrule = Some(value.clone()),
+            "RRULE" => {
+                if rrule.replace(value.clone()).is_some() {
+                    return Err("VEVENT carries more than one RRULE".into());
+                }
+            }
             "EXDATE" => exdates.push((p.1.clone(), value.clone())),
-            // The model holds one rule and its exclusions; extra dates and
-            // an exclusion rule have no slot and would be lost on GET.
-            "RDATE" | "EXRULE" => {
+            "RDATE" => rdates.push((p.1.clone(), value.clone())),
+            // The model holds one rule, its inclusions and its exclusions;
+            // an exclusion rule has no slot and would be lost on GET.
+            "EXRULE" => {
                 return Err(format!("{name} is not stored by this server"));
             }
             "RECURRENCE-ID" => {
@@ -1145,19 +1162,38 @@ fn parse_component(
         crate::recurrence::check_written_rule(r, start.kind)?;
     }
     let floating_start = !is_all_day && start_spelling == Floating;
-    let mut recurrence_exdates = Vec::new();
-    for (params, value) in &exdates {
-        let params: Vec<(String, &str)> = params
-            .iter()
-            .map(|(p, v)| (p.clone(), v.as_str()))
-            .collect();
-        recurrence_exdates.extend(exdate_values(
-            &params,
-            value,
-            is_all_day,
-            floating_start,
-            start.zone.as_ref(),
-        )?);
+    let read = |prop: &str, lines: &[(Vec<(String, String)>, String)]| {
+        let mut out = Vec::new();
+        for (params, value) in lines {
+            let params: Vec<(String, &str)> = params
+                .iter()
+                .map(|(p, v)| (p.clone(), v.as_str()))
+                .collect();
+            out.extend(date_values(
+                prop,
+                &params,
+                value,
+                is_all_day,
+                floating_start,
+                start.zone.as_ref(),
+            )?);
+        }
+        Ok::<_, String>(out)
+    };
+    let recurrence_exdates = read("EXDATE", &exdates)?;
+    let mut recurrence_rdates = read("RDATE", &rdates)?;
+    recurrence_rdates.sort_unstable();
+    recurrence_rdates.dedup();
+    // An exclusion with nothing to exclude from would be dropped on store
+    // (a single event keeps none), so it is refused instead. A detached
+    // VEVENT carries neither (refused in `apply_detached`), so only a
+    // master is judged.
+    if recurrence_id.is_none()
+        && rrule.is_none()
+        && recurrence_rdates.is_empty()
+        && !recurrence_exdates.is_empty()
+    {
+        return Err("EXDATE needs an RRULE or RDATE to exclude from".into());
     }
     let time_zone = start
         .zone
@@ -1183,6 +1219,7 @@ fn parse_component(
         attendees,
         recurrence_rule: rrule,
         recurrence_exdates,
+        recurrence_rdates,
         reminders,
     })
 }
@@ -1197,6 +1234,8 @@ pub(crate) struct VeventTiming {
     pub zone: Option<jiff::tz::TimeZone>,
     pub rrule: Option<String>,
     pub exdates: Vec<Timestamp>,
+    /// RDATE inclusions (sorted, distinct), as `parse_component` stores them.
+    pub rdates: Vec<Timestamp>,
     /// `Some` on an override: which occurrence of the master it replaces.
     pub recurrence_id: Option<RecurrenceId>,
     /// A written `DURATION` (see `Event::duration`).
@@ -1248,6 +1287,7 @@ pub(crate) fn apply_detached(
             || edit.is_all_day != master.is_all_day
             || edit.recurrence_rule.is_some()
             || !edit.recurrence_exdates.is_empty()
+            || !edit.recurrence_rdates.is_empty()
             || edit
                 .organizer
                 .as_ref()
@@ -1418,13 +1458,14 @@ pub(crate) fn apply_detached(
     master.settle_overrides(&snapshot)
 }
 
-/// One EXDATE property's values for a master whose DTSTART is
-/// `floating` or zoned in `zone`. A floating master's exclusions are
-/// civil keys: bare values only, kept as labels; a `Z` or `TZID` value
-/// names an instant no floating slot has, and is refused. A zoned
-/// master reads a bare value as its own zone's wall clock (the frame
-/// its slots are generated in, as a bare `RECURRENCE-ID` is read).
-fn exdate_values(
+/// One EXDATE or RDATE property's values for a master whose DTSTART is
+/// `floating` or zoned in `zone`. A floating master's dates are civil
+/// keys: bare values only, kept as labels; a `Z` or `TZID` value names an
+/// instant no floating slot has, and is refused. A zoned master reads a
+/// bare value as its own zone's wall clock (the frame its slots are
+/// generated in, as a bare `RECURRENCE-ID` is read).
+fn date_values(
+    prop: &str,
     params: &[(String, &str)],
     value: &str,
     all_day: bool,
@@ -1435,10 +1476,10 @@ fn exdate_values(
         && (params.iter().any(|(p, _)| p == "TZID")
             || value.split(',').any(|v| v.trim().ends_with('Z')))
     {
-        return Err("a floating series takes floating EXDATE values".into());
+        return Err(format!("a floating series takes floating {prop} values"));
     }
     let bare = zone.filter(|_| !floating && !all_day);
-    crate::recurrence::parse_exdate(params, value, all_day, bare)
+    crate::recurrence::parse_date_list(prop, params, value, all_day, bare)
 }
 
 fn parse_recurrence_id(cl: &ContentLine<'_>) -> Result<RecurrenceId, String> {
@@ -1464,6 +1505,7 @@ impl VeventTiming {
             zone: self.zone.clone(),
             rule: self.rrule.as_deref(),
             exdates: &self.exdates,
+            rdates: &self.rdates,
             duration: self.duration,
             written: self.written,
             overrides: &crate::recurrence::NO_OVERRIDES,
@@ -1525,10 +1567,11 @@ pub(crate) enum TimingError {
 
 /// Read every top-level VEVENT's timing from an iCalendar body, in
 /// order (the order [`vevent_properties`] lists them). The evaluator
-/// models one master (DTSTART, DTEND or DURATION, one RRULE, EXDATEs)
-/// plus single-instance `RECURRENCE-ID` overrides; RDATE, EXRULE, a
-/// `RANGE` override, several RRULEs or masters, and a rule the expander
-/// does not model are [`TimingError::Unsupported`].
+/// models one master (DTSTART, DTEND or DURATION, one RRULE, RDATEs,
+/// EXDATEs) plus single-instance `RECURRENCE-ID` overrides; EXRULE, an
+/// RDATE a PUT would refuse, a `RANGE` override, several RRULEs or
+/// masters, and a rule the expander does not model (even beside an
+/// RDATE) are [`TimingError::Unsupported`].
 pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingError> {
     use TimingError::{Malformed, Unsupported};
     let mut out = Vec::new();
@@ -1609,6 +1652,7 @@ pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingErro
         let mut duration = None;
         let mut rrule: Option<String> = None;
         let mut exdates = Vec::new();
+        let mut rdate_props = Vec::new();
         let mut recurrence_id = None;
         for p in props {
             let cl = view(p);
@@ -1630,7 +1674,8 @@ pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingErro
                     rrule = Some(p.2.trim().to_string());
                 }
                 "EXDATE" => exdates.push(p),
-                "RDATE" | "EXRULE" => return Err(Unsupported(p.0.clone())),
+                "RDATE" => rdate_props.push(p),
+                "EXRULE" => return Err(Unsupported(p.0.clone())),
                 "RECURRENCE-ID" => {
                     if cl.params.iter().any(|(k, _)| k == "RANGE") {
                         return Err(Unsupported("RECURRENCE-ID with RANGE".into()));
@@ -1690,15 +1735,45 @@ pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingErro
                 return Err(Unsupported(format!("RRULE {r}")));
             }
         }
-        let mut ex = Vec::new();
-        for p in exdates {
-            let params: Vec<(String, &str)> =
-                p.1.iter().map(|(k, v)| (k.clone(), v.as_str())).collect();
-            ex.extend(
-                exdate_values(&params, &p.2, all_day, floating, zone.as_ref())
-                    .map_err(Unsupported)?,
-            );
+        let dates = |prop: &str, list: Vec<&OwnedProperty>| {
+            let mut out = Vec::new();
+            for p in list {
+                let params: Vec<(String, &str)> =
+                    p.1.iter().map(|(k, v)| (k.clone(), v.as_str())).collect();
+                out.extend(
+                    date_values(prop, &params, &p.2, all_day, floating, zone.as_ref())
+                        .map_err(Unsupported)?,
+                );
+            }
+            Ok::<_, TimingError>(out)
+        };
+        let ex = dates("EXDATE", exdates)?;
+        let mut rdates = dates("RDATE", rdate_props)?;
+        rdates.sort_unstable();
+        rdates.dedup();
+        // An override carries no schedule of its own; one that does is
+        // not modelled (a PUT refuses it).
+        if recurrence_id.is_some() && !rdates.is_empty() {
+            return Err(Unsupported("RDATE on an override".into()));
         }
+        // The stored-schedule checks a PUT applies (before DTSTART, fold
+        // second side) make the body unsupported here, not misread.
+        let probe = crate::recurrence::Series {
+            start: start.at,
+            end: start.at,
+            all_day,
+            zone: zone.clone(),
+            rule: None,
+            exdates: &[],
+            rdates: &rdates,
+            duration: None,
+            written: None,
+            overrides: &crate::recurrence::NO_OVERRIDES,
+            floating,
+            end_floating: false,
+            frame: None,
+        };
+        crate::recurrence::check_series(&probe).map_err(Unsupported)?;
         Ok(VeventTiming {
             start: start.at,
             end: if floating == end_floating {
@@ -1711,6 +1786,7 @@ pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingErro
             zone,
             rrule,
             exdates: ex,
+            rdates,
             recurrence_id,
             duration,
             floating,
@@ -1849,6 +1925,87 @@ fn is_utc_offset(v: &str) -> bool {
     ok && !(sign == "-" && digits.bytes().all(|c| c == b'0'))
 }
 
+/// The line grammar a stored body must meet (PUT ingress; the raw-body
+/// REPORT reader stays lenient). Nothing malformed can be stored or
+/// skipped, so a malformed line anywhere refuses the body: an empty
+/// physical line other than the one a final line break leaves, a
+/// continuation with no line before it, and any logical line that is not
+/// `NAME *(;PARAM=VALUE *(,VALUE)) : value` with token names, each value
+/// a closed quoted string or unquoted text, and no parameter on BEGIN /
+/// END.
+pub(crate) fn check_line_grammar(body: &str) -> Result<(), String> {
+    let physical: Vec<&str> = body.split('\n').collect();
+    let last = physical.len().saturating_sub(1);
+    let mut have_line = false;
+    for (i, line) in physical.iter().enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            if i == last {
+                continue;
+            }
+            return Err("the body holds an empty line".into());
+        }
+        if line.starts_with([' ', '\t']) {
+            if !have_line {
+                return Err("a continuation line follows no content line".into());
+            }
+            continue;
+        }
+        have_line = true;
+    }
+    for line in unfold_lines(body) {
+        let line = line.trim_end_matches(['\r', '\n']);
+        check_content_line(line).map_err(|why| format!("line {line:?} {why}"))?;
+    }
+    Ok(())
+}
+
+/// One logical line against the content-line grammar (see
+/// [`check_line_grammar`]).
+pub(crate) fn check_content_line(line: &str) -> Result<(), &'static str> {
+    let name_end = line.find([';', ':']).ok_or("is not a content line")?;
+    let name = &line[..name_end];
+    if !is_ical_token(name) {
+        return Err("has a malformed property name");
+    }
+    let mut rest = &line[name_end..];
+    while let Some(param) = rest.strip_prefix(';') {
+        if matches!(name.to_ascii_uppercase().as_str(), "BEGIN" | "END") {
+            return Err("puts a parameter on BEGIN or END");
+        }
+        let eq = param.find('=').ok_or("has a parameter with no value")?;
+        if !is_ical_token(&param[..eq]) {
+            return Err("has a malformed parameter name");
+        }
+        rest = &param[eq + 1..];
+        loop {
+            if let Some(quoted) = rest.strip_prefix('"') {
+                let close = quoted.find('"').ok_or("has an unclosed quoted value")?;
+                rest = &quoted[close + 1..];
+            } else {
+                let end = rest
+                    .find(['"', ';', ':', ','])
+                    .ok_or("is not a content line")?;
+                if rest[end..].starts_with('"') {
+                    return Err("has a quote inside an unquoted value");
+                }
+                rest = &rest[end..];
+            }
+            match rest.strip_prefix(',') {
+                Some(next) => rest = next,
+                None => break,
+            }
+        }
+        if !rest.starts_with([';', ':']) {
+            return Err("has text after a quoted parameter value");
+        }
+    }
+    if !rest.starts_with(':') {
+        return Err("is not a content line");
+    }
+    Ok(())
+}
+
 /// Unfold RFC 5545 line continuations: a line starting with a
 /// space or tab is a continuation of the previous line. Returns
 /// owned strings since the unfold may need to concatenate.
@@ -1938,6 +2095,7 @@ mod tests {
             is_all_day: false,
             recurrence_rule: None,
             recurrence_exdates: vec![],
+            recurrence_rdates: vec![],
             time_zone: None,
             reminders: vec![],
             raw_ical: None,
@@ -2003,6 +2161,7 @@ mod tests {
             time_zone: Some("Europe/Oslo".into()),
             recurrence_rule: Some("FREQ=WEEKLY;UNTIL=20260630".into()),
             recurrence_exdates: vec![dt(2026, 6, 9, 10, 0, 0)],
+            recurrence_rdates: vec![],
             reminders: vec![
                 crate::fixture::Reminder {
                     trigger: "-PT15M".into(),
@@ -2209,6 +2368,7 @@ mod tests {
             is_all_day: false,
             recurrence_rule: None,
             recurrence_exdates: vec![],
+            recurrence_rdates: vec![],
             time_zone: None,
             reminders: vec![],
             raw_ical: None,
@@ -2282,6 +2442,7 @@ mod tests {
             is_all_day: false,
             recurrence_rule: None,
             recurrence_exdates: vec![],
+            recurrence_rdates: vec![],
             time_zone: None,
             reminders: vec![],
             raw_ical: None,
@@ -2365,6 +2526,7 @@ mod tests {
             is_all_day: false,
             recurrence_rule: None,
             recurrence_exdates: vec![],
+            recurrence_rdates: vec![],
             time_zone: None,
             reminders: vec![],
             raw_ical: None,

@@ -359,7 +359,7 @@ fn series_hits(
 /// `RECURRENCE-ID` overrides claim, each override by its own interval
 /// (its `STATUS` is not consulted - the time-range tests instances).
 /// A raw body the evaluator cannot read (malformed, or a construct it
-/// does not model: RDATE, EXRULE, a `RANGE` override, several RRULEs,
+/// does not model: an unstorable RDATE, EXRULE, a `RANGE` override, several RRULEs,
 /// two overrides claiming one occurrence) is timed by the event's
 /// structured series slots instead (its edited occurrences ignored: the
 /// served bytes are the raw ones), the documented fixture contract for

@@ -334,46 +334,167 @@ pub(super) fn override_slot(
     series.recurs().then(|| series.slot_at_civil(key)).flatten()
 }
 
+/// The slot instant a `recurrenceOverrides` key names in `event`: an
+/// existing slot by any of its civil keys (generated aliases included),
+/// else a new one MINTED from the key, which must be a reading the
+/// series could hold as an inclusion: midnight for an all-day series, a
+/// whole second, and a wall clock its zone shows (a gap reading names no
+/// instant of its own).
+pub(super) fn resolve_key(event: &Event, local: civil::DateTime) -> Option<Timestamp> {
+    let series = crate::recurrence::Series::of(event);
+    if series.recurs()
+        && let Some(slot) = series.slot_at_civil(local)
+    {
+        return Some(slot.slot);
+    }
+    if local.subsec_nanosecond() != 0 {
+        return None;
+    }
+    if event.is_all_day {
+        if local.time() != civil::Time::midnight() {
+            return None;
+        }
+        return crate::timeutil::utc_midnight(local.date());
+    }
+    if event.start_is_floating() {
+        return crate::timeutil::utc(local);
+    }
+    match event.zone() {
+        Some(tz) => match crate::timeutil::written_instant(local, Some(&tz))? {
+            (at, None) => Some(at),
+            (_, Some(_)) => None,
+        },
+        None => crate::timeutil::utc(local),
+    }
+}
+
+/// The keys of `event`'s inclusions as `recurrenceOverrides` serves them
+/// ([`slot_key`], the same selection the serializer uses): what a
+/// whole-map write reads an `{"excluded": true}` key's provenance from.
+pub(super) fn included_keys(event: &Event) -> std::collections::BTreeSet<civil::DateTime> {
+    event
+        .recurrence_rdates
+        .iter()
+        .map(|r| slot_key(event, *r))
+        .collect()
+}
+
+/// Apply `recurrenceOverrides` entries. Every key is resolved first,
+/// against the event as it stands ([`resolve_key`]); then each slot's
+/// state - included, excluded, edited - is set from its value: `null`
+/// clears all three; `{}` (or `{"excluded": false}`) includes the slot
+/// (an RDATE, kept even where the rule also generates it, so the map
+/// reads back unchanged); `{"excluded": true}` excludes a slot the
+/// series holds, keeping any inclusion; any other patch edits the slot
+/// (`"excluded": false` may stand beside it), including it when the rule
+/// alone does not generate it. `carried` names keys whose inclusion
+/// survives from before a whole-map write (see [`replace_overrides`]).
 pub(super) fn write_overrides<'a>(
     event: &mut Event,
     edits: impl IntoIterator<Item = (impl AsRef<str>, Option<&'a Value>)>,
+    carried: &std::collections::BTreeSet<civil::DateTime>,
 ) -> Result<(), Value> {
     let bad = |message: &str| invalid_property("recurrenceOverrides", message);
     let mut seen = std::collections::BTreeSet::new();
+    let mut resolved = Vec::new();
     for (key, patch) in edits {
         let local = crate::timeutil::parse_local_date_time(key.as_ref())
             .map_err(|_| bad("an override key must be a LocalDateTime"))?;
-        let slot = override_slot(event, local)
-            .ok_or_else(|| bad("override key does not name a generated slot"))?;
-        let stamp = slot.stamp();
+        let at = resolve_key(event, local).ok_or_else(|| {
+            bad("override key names no slot and no instant the series could include")
+        })?;
+        let stamp = crate::recurrence::Series::of(event).stamp_at(at);
         if !seen.insert(stamp) {
             return Err(bad("two override keys name the same slot"));
         }
-        event.recurrence_exdates.retain(|&at| at != slot.slot);
+        resolved.push((local, at, stamp, patch));
+    }
+    for (local, at, stamp, patch) in resolved {
+        event.recurrence_exdates.retain(|&x| x != at);
         event.overrides.remove(&stamp);
-        let Some(patch) = patch else { continue };
-        if patch == &json!({"excluded": true}) {
-            event.recurrence_exdates.push(slot.slot);
-        } else {
-            let edit = parse_occurrence_patch(event, &slot, patch)?;
-            if edit.is_empty() {
-                return Err(bad("an occurrence patch must assign a field"));
-            }
-            event.overrides.insert(stamp, edit);
+        let Some(patch) = patch else {
+            event.recurrence_rdates.retain(|&r| r != at);
+            continue;
+        };
+        let obj = patch
+            .as_object()
+            .ok_or_else(|| bad("an override must be an object or null"))?;
+        let excluded = match obj.get("excluded") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(bad("excluded must be a boolean")),
+        };
+        if carried.contains(&local) && !event.recurrence_rdates.contains(&at) {
+            event.recurrence_rdates.push(at);
+            event.recurrence_rdates.sort_unstable();
         }
+        // DTSTART and the rule's slots (the seed counts: DTSTART is always
+        // a slot of its series).
+        let rule_generates = {
+            let series = crate::recurrence::Series::of(event);
+            series.rule_slots().slot_at(&stamp).is_some()
+        };
+        if excluded {
+            if obj.len() > 1 {
+                return Err(bad("an excluded occurrence carries no patch"));
+            }
+            if !event.recurs() || (!rule_generates && !event.recurrence_rdates.contains(&at)) {
+                return Err(bad("excluded key names no occurrence of the series"));
+            }
+            event.recurrence_exdates.push(at);
+            continue;
+        }
+        let mut patch = obj.clone();
+        patch.remove("excluded");
+        if !rule_generates && !event.recurrence_rdates.contains(&at) {
+            event.recurrence_rdates.push(at);
+            event.recurrence_rdates.sort_unstable();
+        }
+        if patch.is_empty() {
+            if !event.recurrence_rdates.contains(&at) {
+                event.recurrence_rdates.push(at);
+                event.recurrence_rdates.sort_unstable();
+            }
+            continue;
+        }
+        let slot = crate::recurrence::Series::of(event)
+            .slots_only()
+            .slot_at(&stamp)
+            .filter(|_| event.recurs())
+            .ok_or_else(|| bad("an occurrence edit needs a recurring series"))?;
+        let edit = parse_occurrence_patch(event, &slot, &Value::Object(patch))?;
+        if edit.is_empty() {
+            return Err(bad("an occurrence patch must assign a field"));
+        }
+        event.overrides.insert(stamp, edit);
     }
     event.recurrence_exdates.sort_unstable();
+    event.recurrence_exdates.dedup();
+    event.recurrence_rdates.sort_unstable();
+    event.recurrence_rdates.dedup();
     Ok(())
 }
 
-pub(super) fn replace_overrides(event: &mut Event, value: &Value) -> Result<(), Value> {
+/// A whole `recurrenceOverrides` write: the map replaces every
+/// inclusion, exclusion and edit. A map is not enough to recreate an
+/// EXCLUDED inclusion (it serves as `{"excluded": true}` alone), so a
+/// supplied excluded key keeps the inclusion `prior` served under that
+/// same key; a fresh map cannot exclude an inclusion it never made.
+pub(super) fn replace_overrides(
+    event: &mut Event,
+    value: &Value,
+    prior: &std::collections::BTreeSet<civil::DateTime>,
+) -> Result<(), Value> {
     event.recurrence_exdates.clear();
+    event.recurrence_rdates.clear();
     event.overrides.clear();
     match value {
         Value::Null => Ok(()),
-        Value::Object(map) => {
-            write_overrides(event, map.iter().map(|(key, value)| (key, Some(value))))
-        }
+        Value::Object(map) => write_overrides(
+            event,
+            map.iter().map(|(key, value)| (key, Some(value))),
+            prior,
+        ),
         _ => Err(invalid_property(
             "recurrenceOverrides",
             "must be an object or null",
@@ -537,10 +658,16 @@ fn parse_override_alerts(value: &Value) -> Result<Vec<crate::fixture::Reminder>,
 /// inheriting from the master as the store does.
 pub(super) fn serialize_recurrence_overrides(e: &Event) -> Option<Value> {
     let edited = crate::recurrence::Series::of(e).live_overrides();
-    if e.recurrence_exdates.is_empty() && edited.is_empty() {
+    if e.recurrence_exdates.is_empty() && edited.is_empty() && e.recurrence_rdates.is_empty() {
         return None;
     }
     let mut map = Map::new();
+    // An inclusion is `{}`; an edit or an exclusion of the same slot
+    // replaces it below (one key holds one value: excluded, else the
+    // edit, else the bare inclusion).
+    for r in &e.recurrence_rdates {
+        map.insert(slot_key(e, *r).to_string(), json!({}));
+    }
     for occ in &edited {
         let Some(ov) = e.overrides.get(&occ.stamp()) else {
             continue;
@@ -550,10 +677,7 @@ pub(super) fn serialize_recurrence_overrides(e: &Event) -> Option<Value> {
                 .date()
                 .to_datetime(civil::Time::midnight())
         } else {
-            occ.civil
-                .first()
-                .copied()
-                .unwrap_or_else(|| e.local(occ.slot))
+            slot_key(e, occ.slot)
         };
         let mut eff = e.materialize(occ);
         if let Some(crate::recurrence::OverrideEnd::Duration(duration)) = &ov.end {
@@ -1145,6 +1269,7 @@ mod tests {
             is_all_day,
             recurrence_rule: None,
             recurrence_exdates: vec![],
+            recurrence_rdates: vec![],
             time_zone: tz.and_then(|t| t.iana_name()).map(str::to_string),
             duration,
             start_spelling: Default::default(),
@@ -1384,6 +1509,7 @@ mod tests {
             is_all_day: false,
             recurrence_rule: None,
             recurrence_exdates: vec![],
+            recurrence_rdates: vec![],
             time_zone: Some("Europe/Oslo".into()),
             duration: None,
             start_spelling: Default::default(),

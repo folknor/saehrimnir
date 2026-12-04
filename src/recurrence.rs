@@ -397,8 +397,18 @@ pub fn exdate_line(
     all_day: bool,
     zone: Option<(&str, &jiff::tz::TimeZone)>,
 ) -> String {
+    date_line("EXDATE", ex, all_day, zone)
+}
+
+/// [`exdate_line`] for any date-list property (`EXDATE`, `RDATE`).
+pub fn date_line(
+    prop: &str,
+    ex: Timestamp,
+    all_day: bool,
+    zone: Option<(&str, &jiff::tz::TimeZone)>,
+) -> String {
     if all_day {
-        return format!("EXDATE;VALUE=DATE:{}", ex.strftime("%Y%m%d"));
+        return format!("{prop};VALUE=DATE:{}", ex.strftime("%Y%m%d"));
     }
     if let Some((name, tz)) = zone {
         let local = crate::timeutil::instant_to_local(ex, tz);
@@ -413,10 +423,10 @@ pub fn exdate_line(
             } else {
                 name
             };
-            return format!("EXDATE;TZID={name}:{}", local.strftime("%Y%m%dT%H%M%S"));
+            return format!("{prop};TZID={name}:{}", local.strftime("%Y%m%dT%H%M%S"));
         }
     }
-    format!("EXDATE:{}", ex.strftime("%Y%m%dT%H%M%SZ"))
+    format!("{prop}:{}", ex.strftime("%Y%m%dT%H%M%SZ"))
 }
 
 /// Read one `EXDATE` property's value list (its parameters already
@@ -438,6 +448,31 @@ pub fn parse_exdate(
     all_day: bool,
     bare: Option<&jiff::tz::TimeZone>,
 ) -> Result<Vec<Timestamp>, String> {
+    parse_date_list("EXDATE", params, value, all_day, bare)
+}
+
+/// [`parse_exdate`] for any date-list property (`EXDATE`, `RDATE`). The
+/// value kinds and frames are the same; `prop` names the property in
+/// refusals. A parameter written twice (which one would decide the kind
+/// or zone?), a `TZID` on a DATE value (explicit or by its eight digits)
+/// and a `TZID` beside a `Z` value are refused. An `RDATE` also refuses
+/// `VALUE=PERIOD` (an inclusion with its own span is not modelled) and a
+/// wall clock that does not exist in its zone (a gap reading: the
+/// inclusion's civil key would not name it); an `EXDATE` in a gap
+/// resolves as a generated gap slot does, so it excludes that slot.
+pub fn parse_date_list(
+    prop: &str,
+    params: &[(String, &str)],
+    value: &str,
+    all_day: bool,
+    bare: Option<&jiff::tz::TimeZone>,
+) -> Result<Vec<Timestamp>, String> {
+    for (i, (p, _)) in params.iter().enumerate() {
+        if (p == "VALUE" || p == "TZID") && params[..i].iter().any(|(q, _)| q == p) {
+            return Err(format!("{prop} carries {p} twice"));
+        }
+    }
+    let inclusion = prop == "RDATE";
     // An explicit VALUE decides the kind; with none, a bare eight-digit
     // value is a DATE (the form bifrost's Google writer sends).
     let value_param = params.iter().find(|(p, _)| p == "VALUE").map(|(_, v)| *v);
@@ -445,48 +480,65 @@ pub fn parse_exdate(
         None => None,
         Some(v) if v.eq_ignore_ascii_case("DATE") => Some(true),
         Some(v) if v.eq_ignore_ascii_case("DATE-TIME") => Some(false),
-        Some(v) => return Err(format!("EXDATE VALUE={v} is not DATE or DATE-TIME")),
+        Some(v) if inclusion && v.eq_ignore_ascii_case("PERIOD") => {
+            return Err("RDATE VALUE=PERIOD is not stored by this server".into());
+        }
+        Some(v) => return Err(format!("{prop} VALUE={v} is not DATE or DATE-TIME")),
     };
-    if date_valued == Some(true) && params.iter().any(|(p, _)| p == "TZID") {
-        return Err("a DATE EXDATE takes no TZID".into());
-    }
-    let tz = match params.iter().find(|(p, _)| p == "TZID") {
+    let tzid = params.iter().find(|(p, _)| p == "TZID");
+    let tz = match tzid {
         Some((_, z)) => Some(
             crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::IanaAndWindows)
-                .ok_or_else(|| format!("EXDATE TZID {z:?} is not a known time zone"))?,
+                .ok_or_else(|| format!("{prop} TZID {z:?} is not a known time zone"))?,
         ),
         None => None,
     };
     let mut out = Vec::new();
     for part in value.split(',') {
         let part = part.trim();
-        let bad = || format!("EXDATE value {part:?} does not parse");
+        let bad = || format!("{prop} value {part:?} does not parse");
         if date_valued.unwrap_or(part.len() == 8) {
+            if tz.is_some() {
+                return Err(format!("a DATE {prop} takes no TZID"));
+            }
             if !all_day {
-                return Err("a DATE EXDATE names no occurrence of a timed series".into());
+                return Err(format!(
+                    "a DATE {prop} names no occurrence of a timed series"
+                ));
             }
             let d = jiff::civil::Date::strptime("%Y%m%d", part).map_err(|_| bad())?;
             out.push(crate::timeutil::utc_midnight(d).ok_or_else(bad)?);
             continue;
         }
         if all_day {
-            return Err("a DATE-TIME EXDATE names no occurrence of an all-day series".into());
+            return Err(format!(
+                "a DATE-TIME {prop} names no occurrence of an all-day series"
+            ));
         }
         let (digits, utc) = match part.strip_suffix('Z') {
             Some(d) => (d, true),
             None => (part, false),
         };
         let dt = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", digits).map_err(|_| bad())?;
-        let at = match (&tz, utc) {
-            (Some(_), true) => return Err(bad()),
-            (Some(tz), false) => crate::timeutil::local_to_instant(dt, tz),
-            (None, false) => match bare {
-                Some(tz) => crate::timeutil::local_to_instant(dt, tz),
-                None => crate::timeutil::utc(dt),
-            },
-            (None, true) => crate::timeutil::utc(dt),
+        let local_in = |tz: &jiff::tz::TimeZone| -> Result<Timestamp, String> {
+            let (at, written) = crate::timeutil::written_instant(dt, Some(tz)).ok_or_else(bad)?;
+            if inclusion && written.is_some() {
+                return Err(format!(
+                    "{prop} value {part:?} is a wall clock its zone skips"
+                ));
+            }
+            Ok(at)
         };
-        out.push(at.ok_or_else(bad)?);
+        let at = match (&tz, utc) {
+            (Some(_), true) => return Err(format!("a {prop} TZID value carries no Z")),
+            (Some(tz), false) => local_in(tz)?,
+            (None, false) => match bare {
+                Some(tz) => local_in(tz)?,
+                None => crate::timeutil::utc(dt).ok_or_else(bad)?,
+            },
+            (None, true) => crate::timeutil::utc(dt).ok_or_else(bad)?,
+        };
+        out.push(at);
     }
     Ok(out)
 }
@@ -551,29 +603,43 @@ pub fn check_written_rule(raw: &str, start: StartKind) -> Result<(), String> {
 }
 
 /// Check the series a write leaves behind (the MERGED record, so a patch
-/// that only moves the start is checked too): a recurring series starts
-/// on a whole second and every exclusion names one, so its occurrences,
-/// its EXDATEs (which RFC 5545 cannot write with a fraction) and its
-/// instance ids all compare exactly; an all-day series' exclusions are
-/// dates (UTC midnight).
-pub fn check_series(
-    rule: Option<&str>,
-    start: Timestamp,
-    all_day: bool,
-    exdates: &[Timestamp],
-) -> Result<(), String> {
-    if rule.is_some() && start.subsec_nanosecond() != 0 {
+/// that only moves the start or the zone is checked too): a recurring
+/// series starts on a whole second and every exclusion and inclusion
+/// names one, so its occurrences, its EXDATE / RDATE lines (which RFC 5545
+/// cannot write with a fraction) and its instance ids all compare
+/// exactly; an all-day series' dates are date labels (UTC midnight). An
+/// RDATE inclusion lies at or after DTSTART (the model keeps DTSTART the
+/// first slot, RFC 5545 3.8.2.4), and in a zoned series reads back to
+/// itself in the zone: a fold's second side has a wall clock that names
+/// the first, so no civil key (a JMAP key, a CalDAV `RECURRENCE-ID`)
+/// could address it.
+pub fn check_series(s: &Series<'_>) -> Result<(), String> {
+    if s.recurs() && s.start.subsec_nanosecond() != 0 {
         return Err("a recurring event must start on a whole second".into());
     }
-    if exdates.iter().any(|x| x.subsec_nanosecond() != 0) {
-        return Err("an exclusion must name a whole second".into());
+    for (what, list) in [("exclusion", s.exdates), ("inclusion", s.rdates)] {
+        if list.iter().any(|x| x.subsec_nanosecond() != 0) {
+            return Err(format!("an {what} must name a whole second"));
+        }
+        if s.all_day && list.iter().any(|x| x.as_second().rem_euclid(86_400) != 0) {
+            return Err(format!("an all-day series cannot keep a timed {what}"));
+        }
     }
-    if all_day
-        && exdates
-            .iter()
-            .any(|x| x.as_second().rem_euclid(86_400) != 0)
-    {
-        return Err("an all-day series cannot keep a timed exclusion".into());
+    for r in s.rdates {
+        if *r < s.start {
+            return Err("an RDATE inclusion precedes the series start".into());
+        }
+        if !s.all_day
+            && !s.floating
+            && let Some(tz) = &s.zone
+            && crate::timeutil::local_to_instant(crate::timeutil::instant_to_local(*r, tz), tz)
+                != Some(*r)
+        {
+            return Err(
+                "an RDATE inclusion falls on the second side of a fold, which its wall clock cannot name"
+                    .into(),
+            );
+        }
     }
     Ok(())
 }
@@ -1280,6 +1346,7 @@ mod tests {
             zone: None,
             rule,
             exdates: &[],
+            rdates: &[],
             duration: None,
             written: None,
             overrides: &NO_OVERRIDES,
@@ -1421,6 +1488,7 @@ mod tests {
             zone: Some(jiff::tz::TimeZone::get(zone).unwrap()),
             rule: Some(rule),
             exdates: &[],
+            rdates: &[],
             duration: None,
             written: None,
             overrides: &NO_OVERRIDES,
@@ -1441,6 +1509,7 @@ mod tests {
         let ex = [at(2026, 4, 4, 21, 0)];
         let s = Series {
             exdates: &ex,
+            rdates: &[],
             ..timed(
                 at(2026, 3, 14, 22, 0),
                 at(2026, 3, 15, 6, 0),
@@ -1545,6 +1614,7 @@ mod tests {
             zone: None,
             rule: Some(rule),
             exdates: &[],
+            rdates: &[],
             duration: None,
             written: None,
             overrides: &NO_OVERRIDES,
@@ -1603,6 +1673,7 @@ mod tests {
             zone: None,
             rule: Some("FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=-1;COUNT=3"),
             exdates: &[],
+            rdates: &[],
             duration: None,
             written: None,
             overrides: &NO_OVERRIDES,
@@ -1648,6 +1719,7 @@ mod tests {
             zone: None,
             rule: Some("FREQ=DAILY;INTERVAL=7;BYDAY=TU"),
             exdates: &[],
+            rdates: &[],
             duration: None,
             written: None,
             overrides: &NO_OVERRIDES,

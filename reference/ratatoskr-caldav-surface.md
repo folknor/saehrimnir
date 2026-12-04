@@ -182,9 +182,14 @@ href naming no member of the calendar is a status-only 404 row.
   reading, a UTC one by instant, a DATE by date), each detached VEVENT
   by its own DTSTART / DTEND / DURATION; so an edited title matches
   only where the edited instance lies. `STATUS` is not consulted (the
-  time-range tests instances). A raw body the evaluator cannot read -
-  malformed, or holding RDATE, EXRULE, a `RANGE` override, several
-  RRULEs or masters, an RRULE the expander does not model, two
+  time-range tests instances). The master's instances include its
+  `RDATE` inclusions, read as a PUT reads them. A raw body the
+  evaluator cannot read - malformed, or holding EXRULE, an `RDATE` it
+  could not store (`VALUE=PERIOD`, before DTSTART, on an override, a
+  fold's second side), a `RANGE` override, several RRULEs or masters,
+  an RRULE the expander does not model (even beside a readable RDATE:
+  body-driven inclusions need the rest of the master timing to be
+  readable), two
   overrides claiming one instance, or a floating master's override
   keyed by an instant - is timed by the event's structured `start` /
   `end` / rule instead (its generated instances, structured edits
@@ -329,10 +334,12 @@ The structured projection emits one VCALENDAR with a master VEVENT:
   RFC 5545 has no fractional `UNTIL`, so the agreement is to the whole
   second, and a final start inside a DATE's last second is cut on this
   wire only.
-- `EXDATE` - one line per exclusion: `VALUE=DATE` for an all-day
-  series, `TZID=<zone>` wall clock for a zoned one, UTC otherwise and
-  for a zoned exclusion whose wall clock a fold makes ambiguous. PUT
-  accepts comma-separated values and multiple lines.
+- `RDATE` then `EXDATE` (after `RRULE`, the order bifrost writes) -
+  one line per inclusion and per exclusion: `VALUE=DATE` for an all-day
+  series, `TZID=<zone>` wall clock for a zoned one, bare for a floating
+  one, UTC otherwise and for a zoned exclusion whose wall clock a fold
+  makes ambiguous. PUT accepts comma-separated values and multiple
+  lines.
 - `VALARM` - an alarm a PUT wrote is served as its stored content
   lines, verbatim and unfolded; any other reminder (fixture, JMAP) as
   `ACTION`, `DESCRIPTION:Reminder` for a DISPLAY alarm, and `TRIGGER`
@@ -364,10 +371,33 @@ body (which would otherwise go on serving the bytes it replaced).
   times"). A floating endpoint beside a zoned one (bifrost writes such
   a pair unchecked) is stored without an order check; two floating
   clocks compare civilly, two zoned ones as instants.
-- On a floating DTSTART, EXDATE values must be bare (civil keys; a `Z`
-  or `TZID` value is 400), and a detached VEVENT is claimed by a bare
-  `RECURRENCE-ID` only. On a zoned DTSTART a bare EXDATE is read in the
-  DTSTART's zone, as a bare `RECURRENCE-ID` is.
+- On a floating DTSTART, EXDATE and RDATE values must be bare (civil
+  keys; a `Z` or `TZID` value is 400), and a detached VEVENT is claimed
+  by a bare `RECURRENCE-ID` only. On a zoned DTSTART a bare EXDATE or
+  RDATE is read in the DTSTART's zone, as a bare `RECURRENCE-ID` is.
+- `RDATE` inclusions: the series is DTSTART, the RRULE's instances and
+  every RDATE, one instance per date (an RDATE equal to a rule instance
+  is that instance, and is stored and served as written). `COUNT` and
+  `UNTIL` bound the RRULE alone, so an RDATE past either is still an
+  instance; an `EXDATE` removes an RDATE instance like any other. An
+  RDATE-only VEVENT (no RRULE) is a series. Each value takes the
+  EXDATE kinds above and is refused (400) when it is `VALUE=PERIOD` (an
+  instance with its own span is not modelled), before DTSTART (DTSTART
+  stays the first instance), a wall clock its zone skips (a gap), or,
+  on a zoned series, an instant on the second side of a fold (its wall
+  clock names the first side, so no `RECURRENCE-ID` or JMAP key could
+  address it). A detached VEVENT carrying RDATE is 400.
+- An `EXDATE` with no RRULE and no RDATE to exclude from is 400 (a
+  single event keeps no exclusion). In EXDATE and RDATE, a `VALUE` or
+  `TZID` parameter written twice, a `TZID` on a DATE value, and a
+  `TZID` beside a `Z` value are 400.
+- The body's line grammar is checked before anything is read: an
+  empty line (other than after the final line break), a continuation
+  line with no line before it, and any line that is not
+  `NAME *(;PARAM=VALUE *(,VALUE)):value` (token names, each value a
+  closed quoted string or unquoted text, no parameter on BEGIN / END)
+  is 400, in any component. Nothing malformed is skipped. The raw-body
+  REPORT reader stays lenient.
 - DTEND has DTSTART's value type, else 400. An absent end follows
   RFC 5545: `DURATION` (whole days nominal, added to the written start
   clock in its zone; a DATE start takes whole days only), else one day
@@ -394,10 +424,11 @@ body (which would otherwise go on serving the bytes it replaced).
 - Components must nest properly (each END closing the innermost
   BEGIN, the VEVENT at top level).
 
-- `RDATE` and `EXRULE` have no slot and are 400. An RRULE the expander
+- `EXRULE` has no slot and is 400, as is a second RRULE. An RRULE the expander
   does not model (a sub-daily `FREQ`, `RSCALE`, an extension part, an
   RFC 5545 MUST-NOT combination) is 400. A recurring event must start
-  on a whole second and its exclusions name whole seconds.
+  on a whole second and its exclusions and inclusions name whole
+  seconds.
 - The resource name `{x}_{YYYYMMDD}` / `{x}_{YYYYMMDDTHHMMSSZ}` /
   `{x}_{YYYYMMDDTHHMMSS}` (a floating series' civil slot) is
   reserved for recurrence instance ids (the Google and Graph listeners
@@ -555,16 +586,17 @@ Bearer header, 401 `invalid_token` for a rejected token); see
 - Delegation (`calendar-proxy-read-for` / `-write-for`).
 - Free-busy queries.
 - Scheduling inbox, scheduling delivery, and iMIP.
-- RDATE (a PUT carrying one is 400, although bifrost writes RDATE), and
-  of the detached VEVENTs a PUT writes, the shapes "Edited instances"
-  refuses (`RANGE`, a slot claimed twice, no master).
+- `RDATE;VALUE=PERIOD`, and of the detached VEVENTs a PUT writes, the
+  shapes "Edited instances" refuses (`RANGE`, a slot claimed twice, no
+  master).
 - Structured VEVENT attachments. A body's VTIMEZONE is accepted but
   never evaluated: its TZID is resolved from the bundled tzdb, and none
   is emitted.
 - The schedule-response XML (the outbox answers with its status only).
 
-None of the above is driven by bifrost except RDATE: bifrost sends no
-PROPPATCH, ACL, free-busy, schedule-inbox or `param-filter` request.
+None of the above is driven by bifrost: it sends no PROPPATCH, ACL,
+free-busy, schedule-inbox or `param-filter` request, and writes RDATE
+values bare, never as a PERIOD.
 
 ## DST folds
 

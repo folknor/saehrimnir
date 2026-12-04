@@ -1162,7 +1162,21 @@ async fn recurrence_lines_read_their_value_kinds() {
         json!(["RRULE:FREQ=WEEKLY", "EXDATE;VALUE=DATE:20260330"]),
         json!(["RRULE:FREQ=WEEKLY;UNTIL=20260427"]),
         json!(["RRULE:FREQ=WEEKLY;COUNT=3;UNTIL=20260427T070000Z"]),
-        json!(["RRULE:FREQ=WEEKLY", "RDATE:20260401T090000Z"]),
+        json!([
+            "RRULE:FREQ=WEEKLY",
+            "RDATE;VALUE=PERIOD:20260401T090000Z/PT1H"
+        ]),
+        json!([
+            "RRULE:FREQ=WEEKLY",
+            "RDATE;TZID=Europe/Oslo:20260329T023000"
+        ]),
+        json!(["RRULE:FREQ=WEEKLY", "RDATE:20260301T090000Z"]),
+        json!([
+            "RRULE:FREQ=WEEKLY",
+            "EXDATE;TZID=Europe/Oslo;TZID=UTC:20260330T090000"
+        ]),
+        json!(["RRULE:FREQ=WEEKLY", "RDATE:20260401T090000Z\r\nX-A:b"]),
+        json!(["EXDATE:20260330T070000Z"]),
         json!(["EXDATE;TZID=Mars/Olympus:20260330T090000"]),
     ] {
         let (status, v) = http(&r, "POST", url, Some(timed(bad.clone()))).await;

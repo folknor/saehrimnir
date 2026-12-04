@@ -168,6 +168,28 @@ Google, CalDAV and JMAP.
   slot back. A write that would leave an edited occurrence ending
   before it starts is 400.
 
+### Extra occurrences (RDATE)
+
+A series written through CalDAV, Google, JMAP or a fixture can carry
+RDATE inclusions: dates beyond its pattern (or a series of such dates
+with no pattern). Graph has no carrier for one, so:
+
+- `calendarView` and `calendarView/delta` serve every occurrence,
+  inclusions included, under ordinary occurrence ids; GET, PATCH, the
+  RSVP actions and DELETE address them like any occurrence (DELETE
+  excludes the slot and keeps the inclusion).
+- The master is `seriesMaster`, and serves its `recurrence` only when
+  every inclusion is an occurrence its pattern generates (a redundant
+  one does not suppress it). An inclusion the pattern does not
+  generate omits `recurrence`: a pattern beside it would say the
+  series is the pattern alone. Exclusions never suppress it (they are
+  Graph deleted occurrences).
+- A scalar PATCH keeps the inclusions. A `recurrence` write (a pattern
+  or null) replaces the whole schedule: inclusions and exclusions go,
+  edits on occurrences the new series still has stay. A timed /
+  all-day flip of a series with inclusions is 400, and so is a start
+  move that would leave an inclusion before the new start.
+
 `range.endDate` is an inclusive local date in the series zone. A
 written one is stored as a DATE `UNTIL` (the iCalendar projections
 lower it to the last second of that local day). A stored UTC or

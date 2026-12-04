@@ -2497,6 +2497,7 @@ fn read_raw_event(state: &mut State, t: isize) -> dellingr::Result<crate::fixtur
         is_all_day: read_bool_opt(state, t, "is_all_day")?.unwrap_or(false),
         recurrence_rule: read_string_opt(state, t, "recurrence_rule")?,
         recurrence_exdates: read_string_array_opt(state, t, "recurrence_exdates")?,
+        recurrence_rdates: read_string_array_opt(state, t, "recurrence_rdates")?,
         time_zone: read_string_opt(state, t, "time_zone")?,
         reminders: read_reminders(state, t)?.unwrap_or_default(),
         occurrence_edits: read_occurrence_edits(state, t)?.unwrap_or_default(),

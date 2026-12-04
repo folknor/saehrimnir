@@ -94,12 +94,7 @@ EWS-streaming push) is landed as its own listener (`src/ews/`).
 The refused surface (scheduling inbox / delivery, PROPPATCH, ACLs,
 free-busy, `param-filter`, ...) is listed in
 `reference/ratatoskr-caldav-surface.md` "Out of scope for v0"; bifrost
-drives none of it. One piece bifrost does drive:
-
-- **RDATE is refused on PUT.** bifrost reads and writes RDATE, so a
-  series it writes with one is 400, and a raw body with one falls back
-  to structured timing on REPORT. Design: notes/CALLAST-design.md,
-  link 2.
+drives none of it.
 
 ## Lua dynamic surface
 

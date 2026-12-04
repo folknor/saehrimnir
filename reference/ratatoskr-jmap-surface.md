@@ -1486,8 +1486,14 @@ objects. The wire shape needs:
   a UTC bound (written through CalDAV or Google) as the zone's wall
   clock at it, and a date as its midnight for an all-day series or
   its 23:59:59 for a timed one. `count` with `until` is refused.
-- `recurrenceOverrides` - exclusions and edited instances. `/get`
-  emits one `{ "<LocalDateTime>": { "excluded": true } }` per stored
+- `recurrenceOverrides` - inclusions, exclusions and edited instances.
+  An inclusion is an RDATE (the series is the start, the rule's
+  instances and every inclusion; `count` and `until` bound the rule
+  alone; inclusions alone make a series): `/get` emits it as
+  `{ "<LocalDateTime>": {} }`, which bifrost reads as an RDATE. One key
+  holds one value, so an excluded inclusion is served as the exclusion
+  and an edited one as its patch. `/get` emits one
+  `{ "<LocalDateTime>": { "excluded": true } }` per stored
   exclusion, keyed in the event's zone (midnight for all-day), which is
   what bifrost reads, and one PatchObject per edited instance (the per-slot override every calendar listener
   shares, `src/recurrence/overrides.rs`), keyed by the slot's generated
@@ -1497,19 +1503,38 @@ objects. The wire shape needs:
   `participants` for a replaced list, or
   `participants/<id>/participationStatus` for one answer. Every
   property the patch does not name follows the master, as the store
-  does. `/set` accepts exclusions and nonempty PatchObjects with those
-  same properties. The key must resolve to a generated slot. A supplied
-  `recurrenceOverrides` object replaces the whole map, and `null`
-  clears it. On update, a `recurrenceOverrides/<key>` path replaces one
-  entry and a null path value removes that entry. Within the entry,
-  null descriptions, locations, participants and alerts explicitly
-  clear the occurrence's corresponding value. A
-  `recurrenceRules` patch keeps the exclusions (a rule cleared to
-  `null` takes them with it), and a patch that moves the zone or
-  flips all-day re-reads each exclusion by the local key the client
-  last saw. A write that reshapes the series drops each edit and
-  exclusion of a slot it no longer generates. A key cannot tell the
-  two sides of a fold apart. `CalendarEvent/query`'s `text` is a
+  does. `/set` reads every key first (an existing instance by any of
+  its wall-clock keys; otherwise a new one, which must be a whole
+  second, midnight for an all-day series, and a wall clock the zone
+  shows - a gap reading is refused - at or after the start), then sets
+  that instance's state from the value: `null` clears its inclusion,
+  exclusion and edit; `{}` or `{"excluded": false}` includes it (kept
+  even when the rule also generates it, so the map reads back
+  unchanged; served back as `{}`); `{"excluded": true}` excludes an
+  instance the series holds and keeps any inclusion (`excluded: true`
+  beside another property is refused); any other nonempty PatchObject
+  with the properties above edits it (`"excluded": false` may stand
+  beside it), including it when the rule does not generate that key
+  (RFC 8984 4.3.5). A supplied `recurrenceOverrides` object replaces
+  the whole map, and `null` clears it; since a map cannot spell an
+  excluded inclusion, a supplied `{"excluded": true}` keeps the
+  inclusion the event served under that same key (a fresh map cannot
+  exclude an inclusion it never made). On update, a
+  `recurrenceOverrides/<key>` path replaces one entry and a null path
+  value removes that entry. Within the entry, null descriptions,
+  locations, participants and alerts explicitly clear the occurrence's
+  corresponding value. A `recurrenceRules` patch replaces only the
+  rule (`null` and `[]` both remove it); a write that reshapes the
+  series drops each edit and exclusion of a slot it no longer
+  generates, and a series left with no rule and no inclusion keeps
+  none. A patch that moves the zone or flips all-day re-reads every
+  inclusion, exclusion and edit by the local key the client last saw;
+  an inclusion that cannot be re-read (a gap, before the start), two
+  inclusions or edits landing on one instance, or an edit landing on
+  an exclusion refuse the write (send the whole map to drop such
+  entries in the same request). A key cannot tell the two sides of a
+  fold apart, so an inclusion on a fold's second side is refused on
+  every surface. `CalendarEvent/query`'s `text` is a
   series test: it searches the master and every edited instance, apart
   from the time range.
 - `ParticipantIdentity/get` (JMAP Calendars) - bifrost's RSVP asks it

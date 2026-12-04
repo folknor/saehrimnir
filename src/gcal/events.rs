@@ -324,7 +324,7 @@ async fn list_events(
                 "backendError",
             );
         }
-        if single_events && e.recurrence_rule.is_some() {
+        if single_events && e.recurs() {
             all.extend(expanded_rows(
                 &fixture,
                 e,
@@ -476,24 +476,30 @@ fn serialize_event(fix: &Fixture, e: &Event) -> Value {
     // RRULE UNTIL is lowered to the kind of the event's start
     // (`recurrence::lower_rrule`). Google echoes recurrence lines as the
     // client wrote them, and bifrost writes (and reads back, by literal
-    // `EXDATE:` prefix) parameter-less values, so an exclusion is served
-    // in that form: a bare date for an all-day series, else UTC, which is
-    // exact for a zoned series too. The parameterised forms are accepted
-    // on write.
-    if e.recurrence_rule.is_some() || !e.recurrence_exdates.is_empty() {
+    // `EXDATE:` / `RDATE:` prefix) parameter-less values, so exclusions
+    // and inclusions are served in that form: a bare date for an all-day
+    // series, else UTC, which is exact for a zoned series too. The
+    // parameterised forms are accepted on write. Order: RRULE, RDATE,
+    // EXDATE, as bifrost writes them.
+    if e.recurs() || !e.recurrence_exdates.is_empty() {
         let zone = e.zone();
         let mut rec: Vec<Value> = Vec::new();
         if let Some(r) = &e.recurrence_rule {
             let lowered = crate::recurrence::lower_rrule(r, e.is_all_day, zone.as_ref());
             rec.push(Value::String(format!("RRULE:{lowered}")));
         }
-        for ex in &e.recurrence_exdates {
-            let value = if e.is_all_day {
-                ex.strftime("%Y%m%d").to_string()
-            } else {
-                ex.strftime("%Y%m%dT%H%M%SZ").to_string()
-            };
-            rec.push(Value::String(format!("EXDATE:{value}")));
+        for (prop, dates) in [
+            ("RDATE", &e.recurrence_rdates),
+            ("EXDATE", &e.recurrence_exdates),
+        ] {
+            for at in dates {
+                let value = if e.is_all_day {
+                    at.strftime("%Y%m%d").to_string()
+                } else {
+                    at.strftime("%Y%m%dT%H%M%SZ").to_string()
+                };
+                rec.push(Value::String(format!("{prop}:{value}")));
+            }
         }
         obj.insert("recurrence".into(), Value::Array(rec));
     }
@@ -743,7 +749,7 @@ fn resolve_target(
         )));
     }
     let master = event_index(fix, account_id, calendar, master_id)
-        .filter(|i| fix.events[*i].recurrence_rule.is_some())
+        .filter(|i| fix.events[*i].recurs())
         .ok_or_else(|| Box::new(event_not_found(calendar, event_id)))?;
     let occ = crate::recurrence::Series::of(&fix.events[master])
         .occurrence_at(&stamp)
@@ -936,12 +942,7 @@ async fn create_event(
         Ok(e) => e,
         Err(resp) => return *resp,
     };
-    if let Err(m) = crate::recurrence::check_series(
-        event.recurrence_rule.as_deref(),
-        event.start,
-        event.is_all_day,
-        &event.recurrence_exdates,
-    ) {
+    if let Err(m) = event.check_series() {
         return error(StatusCode::BAD_REQUEST, &m, "invalid");
     }
     let server_id = event.id.clone();
@@ -1015,8 +1016,13 @@ async fn patch_event(
         .iter()
         .any(|k| parsed.get(*k).is_some());
     let zone = calendar_frame(&fix, &base);
+    // A supplied `recurrence` replaces the whole schedule, so the dates it
+    // replaces never block the conversion (its edits still carry).
+    let replaces = parsed
+        .as_object()
+        .is_some_and(|o| o.contains_key("recurrence"));
     if crate::recurrence::floating::must_concretize(&base, timing)
-        && let Err(m) = crate::recurrence::floating::concretize(&mut base, &zone)
+        && let Err(m) = crate::recurrence::floating::concretize_for(&mut base, &zone, replaces)
     {
         return error(StatusCode::BAD_REQUEST, &m, "invalid");
     }
@@ -1024,13 +1030,12 @@ async fn patch_event(
     if let Err(resp) = apply_event_patch(&mut clone, &parsed) {
         return *resp;
     }
-    // A flip between timed and all-day that keeps the exclusions would
-    // carry them into the other value kind; the write must restate them.
+    // A flip between timed and all-day that keeps the exclusions or
+    // inclusions would carry them into the other value kind; the write
+    // must restate them.
     if clone.is_all_day != base.is_all_day
-        && !clone.recurrence_exdates.is_empty()
-        && !parsed
-            .as_object()
-            .is_some_and(|o| o.contains_key("recurrence"))
+        && (!clone.recurrence_exdates.is_empty() || !clone.recurrence_rdates.is_empty())
+        && !replaces
     {
         return error(
             StatusCode::BAD_REQUEST,
@@ -1038,12 +1043,7 @@ async fn patch_event(
             "invalid",
         );
     }
-    if let Err(m) = crate::recurrence::check_series(
-        clone.recurrence_rule.as_deref(),
-        clone.start,
-        clone.is_all_day,
-        &clone.recurrence_exdates,
-    ) {
+    if let Err(m) = clone.check_series() {
         return error(StatusCode::BAD_REQUEST, &m, "invalid");
     }
     if let Err(m) = clone.settle_overrides(&base) {
@@ -1308,8 +1308,12 @@ fn build_event_from_create(
         .find(|c| c.id == calendar)
         .map(|c| c.account_id.clone())
         .unwrap_or_else(|| fix.primary_account().id.clone());
-    let (recurrence_rule, recurrence_exdates) = match obj.get("recurrence") {
-        None | Some(Value::Null) => (None, Vec::new()),
+    let recurrence = match obj.get("recurrence") {
+        None | Some(Value::Null) => GcalRecurrence {
+            rule: None,
+            exdates: Vec::new(),
+            rdates: Vec::new(),
+        },
         Some(v) => parse_gcal_recurrence(v, is_all_day)
             .map_err(|m| Box::new(error(StatusCode::BAD_REQUEST, &m, "invalid")))?,
     };
@@ -1326,8 +1330,9 @@ fn build_event_from_create(
         organizer,
         attendees,
         is_all_day,
-        recurrence_rule,
-        recurrence_exdates,
+        recurrence_rule: recurrence.rule,
+        recurrence_exdates: recurrence.exdates,
+        recurrence_rdates: recurrence.rdates,
         // The written zone anchors the event (`Event::time_zone`). No
         // reminder / raw-ical authoring on this path; the static
         // `[[event]]` fixture shape is the way to stage those.
@@ -1354,21 +1359,27 @@ fn build_event_from_create(
 /// against the start's kind (`recurrence::check_written_rule`: a DATE
 /// start takes a DATE `UNTIL`, a timed one a UTC `UNTIL`). EXDATE lines
 /// are read with their parameters, `TZID` and `VALUE=DATE` included
-/// (`recurrence::parse_exdate`). A malformed RRULE or EXDATE refuses the
-/// write; an RDATE, which the model has no slot for, is refused too
-/// rather than dropped.
-fn parse_gcal_recurrence(
-    v: &Value,
-    all_day: bool,
-) -> Result<(Option<String>, Vec<jiff::Timestamp>), String> {
+/// (`recurrence::parse_exdate`); RDATE lines the same way, a bare timed
+/// value read as UTC digits like a bare EXDATE (bifrost writes and reads
+/// both by literal prefix). A malformed RRULE, EXDATE or RDATE refuses
+/// the write, as do an RDATE `VALUE=PERIOD`, an EXDATE with no RRULE or
+/// RDATE to exclude from, and an entry that is not exactly one
+/// well-formed content line.
+fn parse_gcal_recurrence(v: &Value, all_day: bool) -> Result<GcalRecurrence, String> {
     use crate::recurrence::StartKind;
     let arr = v
         .as_array()
         .ok_or("recurrence must be an array of iCalendar lines")?;
     let mut rrule: Option<String> = None;
     let mut exdates: Vec<jiff::Timestamp> = Vec::new();
+    let mut rdates: Vec<jiff::Timestamp> = Vec::new();
     for entry in arr {
         let s = entry.as_str().ok_or("recurrence entries must be strings")?;
+        if s.contains(['\r', '\n']) {
+            return Err(format!("recurrence line {s:?} spans more than one line"));
+        }
+        crate::caldav::ical::check_content_line(s.trim())
+            .map_err(|why| format!("recurrence line {s:?} {why}"))?;
         let cl = crate::caldav::ical::split_content_line(s.trim())
             .ok_or_else(|| format!("recurrence line {s:?} is not an iCalendar property"))?;
         match cl.name.as_str() {
@@ -1391,10 +1402,31 @@ fn parse_gcal_recurrence(
                     &cl.params, cl.value, all_day, None,
                 )?);
             }
+            "RDATE" => {
+                rdates.extend(crate::recurrence::parse_date_list(
+                    "RDATE", &cl.params, cl.value, all_day, None,
+                )?);
+            }
             other => return Err(format!("recurrence property {other} is not stored")),
         }
     }
-    Ok((rrule, exdates))
+    rdates.sort_unstable();
+    rdates.dedup();
+    if rrule.is_none() && rdates.is_empty() && !exdates.is_empty() {
+        return Err("EXDATE needs an RRULE or RDATE to exclude from".into());
+    }
+    Ok(GcalRecurrence {
+        rule: rrule,
+        exdates,
+        rdates,
+    })
+}
+
+/// A Google `recurrence` array as the event stores it.
+struct GcalRecurrence {
+    rule: Option<String>,
+    exdates: Vec<jiff::Timestamp>,
+    rdates: Vec<jiff::Timestamp>,
 }
 
 fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response>> {
@@ -1512,11 +1544,13 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
         if v.is_null() {
             event.recurrence_rule = None;
             event.recurrence_exdates.clear();
+            event.recurrence_rdates.clear();
         } else {
-            let (rrule, exdates) = parse_gcal_recurrence(v, event.is_all_day)
+            let r = parse_gcal_recurrence(v, event.is_all_day)
                 .map_err(|m| Box::new(error(StatusCode::BAD_REQUEST, &m, "invalid")))?;
-            event.recurrence_rule = rrule;
-            event.recurrence_exdates = exdates;
+            event.recurrence_rule = r.rule;
+            event.recurrence_exdates = r.exdates;
+            event.recurrence_rdates = r.rdates;
         }
     }
     Ok(())

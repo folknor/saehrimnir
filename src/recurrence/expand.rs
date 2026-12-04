@@ -62,9 +62,20 @@
 //!   Gregorian cycle (400 years, `C / gcd(C, INTERVAL)` periods) has
 //!   none ever; and generation stops at the end of the supported date
 //!   domain.
+//! - RDATE inclusions ([`Series::rdates`]) are slots too: the series is
+//!   DTSTART plus the rule's slots plus every inclusion, one occurrence
+//!   per slot. COUNT and UNTIL govern the rule's slots alone, so an
+//!   inclusion past either still occurs; EXDATE applies to inclusions as
+//!   to generated slots. An inclusion is keyed and timed as a generated
+//!   slot would be (its reading in the anchor frame, the exact span or a
+//!   written duration from that reading); one at a generated slot IS that
+//!   slot, whose generated clock and end win. Writes keep every inclusion
+//!   at or after DTSTART, on a whole second, and on a wall clock of a
+//!   zoned series that reads back to it (no gap reading, no fold's
+//!   second side), so its civil key names it ([`super::check_series`]).
 //! - A rule this engine does not model (no FREQ, a sub-daily FREQ, or
 //!   any part [`super::ParsedRule::unmodelled`] lists) expands to its
-//!   DTSTART alone. Every write path refuses such a rule
+//!   DTSTART (plus any inclusions) alone. Every write path refuses such a rule
 //!   ([`super::check_written_rule`]); only an authored fixture can hold
 //!   one.
 //! - Edited occurrences ([`super::EventOverride`]): the generator yields
@@ -117,6 +128,9 @@ pub struct Series<'a> {
     pub zone: Option<TimeZone>,
     pub rule: Option<&'a str>,
     pub exdates: &'a [Timestamp],
+    /// Explicit RDATE inclusions, in the slot domain (see the module
+    /// docs): sorted, distinct.
+    pub rdates: &'a [Timestamp],
     /// The end as a written DURATION (every occurrence ends by it);
     /// `None` ends each after the exact `end - start`.
     pub duration: Option<super::Nominal>,
@@ -145,9 +159,10 @@ impl<'a> Series<'a> {
             zone: e.zone(),
             rule: e.recurrence_rule.as_deref(),
             exdates: &e.recurrence_exdates,
+            rdates: &e.recurrence_rdates,
             duration: e.duration,
             written: e.written_start.filter(|_| !e.is_all_day),
-            overrides: if e.recurrence_rule.is_some() {
+            overrides: if e.recurs() {
                 &e.overrides
             } else {
                 &NO_OVERRIDES
@@ -270,6 +285,19 @@ impl<'a> Series<'a> {
         }
     }
 
+    /// The slots DTSTART and the rule alone produce: inclusions,
+    /// exclusions and overrides ignored, COUNT and UNTIL honoured. What
+    /// "the rule generates this slot" means (a redundant RDATE, the Graph
+    /// pattern gate, a JMAP key that needs an inclusion).
+    pub fn rule_slots(&self) -> Self {
+        Self {
+            overrides: &NO_OVERRIDES,
+            exdates: &[],
+            rdates: &[],
+            ..self.clone()
+        }
+    }
+
     /// The effective occurrence of `occ` (a generated slot): its
     /// override applied, if it has one and is not excluded.
     fn effective(&self, mut occ: Occurrence) -> Occurrence {
@@ -314,9 +342,9 @@ impl<'a> Series<'a> {
         (start, end)
     }
 
-    /// Whether the series recurs at all (a rule the engine expands).
+    /// Whether the series recurs at all: a rule, or an explicit inclusion.
     pub fn recurs(&self) -> bool {
-        self.rule.is_some()
+        self.rule.is_some() || !self.rdates.is_empty()
     }
 
     /// The civil reading of `ts` in the anchor frame.
@@ -617,6 +645,7 @@ pub fn rule_generates_start(raw: &str, anchor: DateTime, all_day: bool) -> bool 
         zone: None,
         rule: Some(raw),
         exdates: &[],
+        rdates: &[],
         duration: None,
         written: None,
         overrides: &NO_OVERRIDES,
@@ -776,11 +805,20 @@ impl Iterator for LabelOccurrences {
     }
 }
 
-/// Iterator over a series' generated slots (overrides not applied).
+/// Iterator over a series' slots (overrides not applied): the rule's
+/// generated slots (DTSTART first, COUNT and UNTIL applied to them alone)
+/// merged in slot order with the explicit RDATE inclusions. An inclusion
+/// at a generated slot is that slot: the generated occurrence (its civil
+/// keys first, its end) is kept and the inclusion's reading appended to
+/// its civil keys.
 struct Slots {
     generator: Option<Generator>,
     /// A single event (or an unexpandable rule): its one occurrence.
     single: Option<Occurrence>,
+    /// Inclusions not yet emitted, in slot order.
+    extra: VecDeque<Occurrence>,
+    /// The next rule slot, read ahead to merge against `extra`.
+    peeked: Option<Occurrence>,
 }
 
 impl Slots {
@@ -794,17 +832,36 @@ impl Slots {
             overridden: false,
             key: s.stamp_at(s.start),
         };
+        let mut extra: Vec<Occurrence> = s
+            .rdates
+            .iter()
+            .filter(|r| **r >= s.start)
+            .map(|r| s.inclusion(*r))
+            .collect();
+        extra.sort_by_key(|o| o.slot);
+        extra.dedup_by_key(|o| o.slot);
         let rule = s.rule.map(ParsedRule::parse);
         let Some(rule) = rule.filter(|r| r.freq.is_some() && r.unmodelled.is_empty()) else {
             return Self {
                 generator: None,
                 single: Some(seed),
+                extra: extra.into(),
+                peeked: None,
             };
         };
         Self {
             generator: Some(Generator::new(s, rule, seed, from)),
             single: None,
+            extra: extra.into(),
+            peeked: None,
         }
+    }
+
+    fn base(&mut self) -> Option<Occurrence> {
+        if let Some(g) = &mut self.generator {
+            return g.next();
+        }
+        self.single.take()
     }
 }
 
@@ -812,10 +869,55 @@ impl Iterator for Slots {
     type Item = Occurrence;
 
     fn next(&mut self) -> Option<Occurrence> {
-        if let Some(g) = &mut self.generator {
-            return g.next();
+        if self.peeked.is_none() {
+            self.peeked = self.base();
         }
-        self.single.take()
+        match (self.peeked.as_ref(), self.extra.front()) {
+            (None, _) => self.extra.pop_front(),
+            (Some(_), None) => self.peeked.take(),
+            (Some(b), Some(x)) if x.slot < b.slot => self.extra.pop_front(),
+            (Some(b), Some(x)) if x.slot == b.slot => {
+                let x = self.extra.pop_front()?;
+                let mut b = self.peeked.take()?;
+                for c in x.civil {
+                    if !b.civil.contains(&c) {
+                        b.civil.push(c);
+                    }
+                }
+                Some(b)
+            }
+            (Some(_), Some(_)) => self.peeked.take(),
+        }
+    }
+}
+
+impl Series<'_> {
+    /// The slot an RDATE inclusion at `at` contributes: keyed and timed
+    /// like a generated slot (its anchor-frame reading is its civil key;
+    /// it lasts the exact span, or a written duration from that key).
+    fn inclusion(&self, at: Timestamp) -> Occurrence {
+        let civil = if self.all_day {
+            crate::timeutil::civil_utc(at)
+                .date()
+                .to_datetime(Time::midnight())
+        } else if self.floating {
+            crate::timeutil::civil_utc(at)
+        } else {
+            self.civil(at)
+        };
+        let end = match self.duration.filter(|_| !self.all_day) {
+            Some(d) => d.end_from(at, civil, self.zone.as_ref()),
+            None => at.checked_add(self.end.duration_since(self.start)).ok(),
+        };
+        Occurrence {
+            start: at,
+            end: end.unwrap_or(at).max(at),
+            slot: at,
+            civil: vec![civil],
+            excluded: self.exdates.contains(&at),
+            overridden: false,
+            key: self.stamp_at(at),
+        }
     }
 }
 

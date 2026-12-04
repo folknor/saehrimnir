@@ -135,20 +135,33 @@ send a version with a move, so `move` reads none.
 `recurrence` entries are iCalendar content lines. On write, `RRULE`
 is stored as written after RFC 5545 checks against the start's kind:
 an all-day start takes a DATE `UNTIL`, a timed one a UTC `UNTIL`, and
-`COUNT` with `UNTIL` is refused. `EXDATE` lines are read with their
-parameters: `TZID=<zone>` is that zone's wall clock, `VALUE=DATE` or
-a bare eight-digit value is a date, `Z` is UTC. A DATE exclusion on a
-timed series, a DATE-TIME one on an all-day series, a DATE with a
-TZID, an unknown zone, an `RDATE` (no slot) or any other property is
-400, never dropped.
+`COUNT` with `UNTIL` is refused. `EXDATE` and `RDATE` lines are read
+with their parameters: `TZID=<zone>` is that zone's wall clock,
+`VALUE=DATE` or a bare eight-digit value is a date, `Z` is UTC, and a
+bare timed value is read as UTC digits. An `RDATE` is an extra
+instance (the series is the start, the rule's instances and every
+RDATE; `COUNT` and `UNTIL` bound the rule alone; an RDATE-only
+`recurrence` makes a series). A DATE value on a timed series, a
+DATE-TIME one on an all-day series, a DATE with a TZID, a `VALUE` or
+`TZID` given twice, an unknown zone, an `RDATE;VALUE=PERIOD`, an RDATE
+before the start, in a gap of its zone or on a fold's second side, an
+`EXDATE` with no RRULE or RDATE, an entry that is not exactly one
+well-formed content line, or any other property is 400, never dropped.
+A PATCH `recurrence` replaces the rule, inclusions and exclusions
+together (null clears all three; edits on surviving instances carry),
+and a timed / all-day flip must restate it when either list is
+non-empty.
 
 On read the RRULE `UNTIL` is lowered to the start's kind (a stored
 DATE bound beside a timed start becomes the last second of that local
-day in UTC). Exclusions are served parameter-less - a bare
-`YYYYMMDD` for an all-day series, else UTC - because bifrost reads
-recurrence lines by the literal `EXDATE:` / `RDATE:` prefix and drops
-a parameterised line, and it writes the same parameter-less form.
-CalDAV serves the RFC forms instead.
+day in UTC). Inclusions then exclusions follow the rule, served
+parameter-less - a bare `YYYYMMDD` for an all-day series, else UTC -
+because bifrost reads recurrence lines by the literal `EXDATE:` /
+`RDATE:` prefix and drops a parameterised line, and it writes the same
+parameter-less form. CalDAV serves the RFC forms instead.
+`singleEvents=true` lists RDATE instances under ordinary instance ids
+(`{id}_{YYYYMMDDTHHMMSSZ}`), which GET, PATCH and DELETE address as
+any other instance.
 
 A stored fractional second is printed on a timed `dateTime`.
 

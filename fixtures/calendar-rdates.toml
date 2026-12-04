@@ -1,0 +1,65 @@
+name = "calendar-rdates"
+
+# RDATE inclusions on every calendar listener. A series is DTSTART, the
+# rule's slots and its inclusions; COUNT and UNTIL bound the rule alone.
+# Drives tests/calendar_rdates.rs.
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "mbx-inbox"
+name = "Inbox"
+role = "inbox"
+sort_order = 0
+
+[[calendar]]
+id = "cal-1"
+name = "Work"
+is_default = true
+
+# An Oslo weekly Monday 09:00 series of two (2 and 9 March 2026), plus
+# inclusions: Wednesday 4 March (an extra slot), Monday 9 March (the
+# rule's own slot, redundant), Monday 23 March (past COUNT, still an
+# occurrence) and Wednesday 25 March, which is also excluded. Every
+# inclusion and exclusion is an instant (09:00 CET = 08:00Z).
+[[event]]
+id = "ev-extra"
+calendar_id = "cal-1"
+subject = "Standup"
+start = "2026-03-02T09:00:00Z"
+end = "2026-03-02T09:30:00Z"
+time_zone = "Europe/Oslo"
+attendees = []
+recurrence_rule = "FREQ=WEEKLY;COUNT=2"
+recurrence_rdates = [
+    "2026-03-04T08:00:00Z",
+    "2026-03-09T08:00:00Z",
+    "2026-03-23T08:00:00Z",
+    "2026-03-25T08:00:00Z",
+]
+recurrence_exdates = ["2026-03-25T08:00:00Z"]
+
+# A UTC series of RDATEs alone (no rule): DTSTART and two more dates.
+[[event]]
+id = "ev-only"
+calendar_id = "cal-1"
+subject = "Review"
+start = "2026-04-01T10:00:00Z"
+end = "2026-04-01T11:00:00Z"
+attendees = []
+recurrence_rdates = ["2026-04-03T10:00:00Z", "2026-04-08T10:00:00Z"]
+
+# A weekly series whose one inclusion is a slot of its rule: Graph keeps
+# serving the pattern.
+[[event]]
+id = "ev-redundant"
+calendar_id = "cal-1"
+subject = "Weekly"
+start = "2026-05-04T12:00:00Z"
+end = "2026-05-04T13:00:00Z"
+attendees = []
+recurrence_rule = "FREQ=WEEKLY;COUNT=3"
+recurrence_rdates = ["2026-05-11T12:00:00Z"]

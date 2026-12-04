@@ -708,6 +708,15 @@ there.
   ending each occurrence by its day, a gap-written JMAP start recurring
   at the written clock, and all-day dates in their Google / Graph
   frame.
+- `tests/calendar_rdates.rs` - RDATE inclusions against
+  `fixtures/calendar-rdates.toml` (an Oslo weekly COUNT=2 series with
+  an extra, a redundant, a past-COUNT and an excluded inclusion; a UTC
+  RDATE-only series; a series whose inclusion is a rule slot): Google
+  instances and `RDATE:` lines, Graph occurrences and the omitted
+  pattern, the JMAP `{}` round trip (excluded inclusion included),
+  CalDAV RDATE store / serve / REPORT and its refusals (PERIOD, before
+  DTSTART, a fold's second side), the CalDAV PUT line grammar, and a
+  raw body's RDATE driving REPORT.
 - `tests/caldav_floating.rs` - floating times: a floating DTSTART
   beside a zoned DTEND stored and framed per REPORT (a point where the
   frame inverts it, same bytes and ETag in every frame), a floating
@@ -1742,8 +1751,17 @@ log write. Integration tests in `tests/push.rs`.
 
 Calendar recurrence (all four protocols, read + write): events
 grow `recurrence_rule: Option<String>` (raw RFC 5545 RRULE value,
-no `RRULE:` prefix) and `recurrence_exdates: Vec<Timestamp>`
-on the canonical `Event`. Authoring uses `recurrence_rule` /
+no `RRULE:` prefix), `recurrence_exdates: Vec<Timestamp>` and
+`recurrence_rdates: Vec<Timestamp>` (RDATE inclusions) on the
+canonical `Event`. A series is DTSTART, the rule's slots and every
+inclusion (`Event::recurs` = a rule or an inclusion, the one "is this
+a series" test); COUNT and UNTIL bound the rule alone. CalDAV and
+Google carry inclusions as `RDATE` lines, JMAP as `{}`
+`recurrenceOverrides` entries (written back the same way), and Graph
+serves their occurrences, omitting the master pattern when an
+inclusion is not one of its slots. Every write runs
+`recurrence::check_series` on the merged record (inclusions at or
+after DTSTART, whole seconds, never a fold's second side). Authoring uses `recurrence_rule` /
 `recurrence_exdates` keys on TOML `[[event]]` and the Lua
 change-script `event_create` op. Per-protocol projections (read +
 write symmetric):

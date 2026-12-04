@@ -940,7 +940,7 @@ fn window_rows(
             if occ.excluded || !crate::recurrence::overlaps(span, Some(lo), Some(hi)) {
                 continue;
             }
-            if e.recurrence_rule.is_none() {
+            if !e.recurs() {
                 rows.push((span.0, e.id.clone(), serialize_event(fix, e)));
                 continue;
             }
@@ -1309,12 +1309,7 @@ fn resolve_target(
     let master = fix
         .events
         .iter()
-        .position(|e| {
-            e.account_id == account_id
-                && e.id == master_id
-                && e.recurrence_rule.is_some()
-                && placed(e)
-        })
+        .position(|e| e.account_id == account_id && e.id == master_id && e.recurs() && placed(e))
         .ok_or_else(|| event_not_found(event))?;
     let occ = crate::recurrence::Series::of(&fix.events[master])
         .occurrence_at(&stamp)
@@ -1506,13 +1501,15 @@ fn check_graph_series(before: Option<&Event>, after: &Event) -> Result<(), Respo
             "a series with deleted occurrences cannot switch between timed and all-day",
         ));
     }
-    crate::recurrence::check_series(
-        after.recurrence_rule.as_deref(),
-        after.start,
-        after.is_all_day,
-        &after.recurrence_exdates,
-    )
-    .map_err(|m| bad(&m))?;
+    if let Some(b) = before
+        && b.is_all_day != after.is_all_day
+        && !after.recurrence_rdates.is_empty()
+    {
+        return Err(bad(
+            "a series with extra occurrences cannot switch between timed and all-day",
+        ));
+    }
+    after.check_series().map_err(|m| bad(&m))?;
     // Judged only when the write shapes the series, so an unrelated edit
     // to an authored series is not refused for its authoring.
     let reshaped = before.is_none_or(|b| {
@@ -1682,8 +1679,11 @@ async fn patch_event_impl(
             .iter()
             .any(|k| parsed.get(*k).is_some());
         let zone = calendar_zone(&fix, &base);
+        // A supplied `recurrence` replaces the schedule's dates, so they
+        // never block the conversion (its edits still carry).
+        let replaces = parsed.get("recurrence").is_some();
         if crate::recurrence::floating::must_concretize(&base, timing)
-            && let Err(m) = crate::recurrence::floating::concretize(&mut base, &zone)
+            && let Err(m) = crate::recurrence::floating::concretize_for(&mut base, &zone, replaces)
         {
             return error(StatusCode::BAD_REQUEST, "ErrorInvalidRequest", &m);
         }
@@ -1881,6 +1881,7 @@ fn build_event_from_create(
         // place to author EXDATEs. The fixture's static authoring
         // shape keeps the field accessible if needed.
         recurrence_exdates: vec![],
+        recurrence_rdates: vec![],
         // The written zone anchors the event (`Event::time_zone`), and
         // frames an all-day event's dates. Graph writes an end instant,
         // never a duration.
@@ -1938,7 +1939,7 @@ fn apply_event_patch(
     // Whether the event is ALREADY a series: an existing series keeps its
     // anchor on a UTC-spelled start, a one-off (or one becoming a series
     // in this patch) takes the supplied start's zone.
-    let recurs = event.recurrence_rule.is_some();
+    let recurs = event.recurs();
     let start = obj
         .get("start")
         .map(|v| parse_graph_datetime(Some(v), "start"))
@@ -2043,7 +2044,10 @@ fn apply_event_patch(
                 } else {
                     event.recurrence_rule = parse_graph_recurrence(v).map_err(bad)?;
                 }
+                // A Graph recurrence is the whole schedule: the dates it
+                // does not say go (edits on surviving slots carry).
                 event.recurrence_exdates.clear();
+                event.recurrence_rdates.clear();
             }
             _ => {
                 // Quietly ignore properties v0 doesn't model.
@@ -2426,7 +2430,21 @@ fn serialize_event(fixture: &Fixture, e: &Event) -> Value {
         })
         .collect();
     out.insert("attendees".to_string(), Value::Array(attendees));
-    if let Some(rrule) = &e.recurrence_rule {
+    // A pattern is served only when the schedule adds no slot to it: an
+    // RDATE the rule does not generate has no Graph carrier, and a pattern
+    // beside its occurrences would tell the client the series is the
+    // pattern alone. The occurrences (`calendarView`, delta) carry every
+    // slot either way; exclusions are Graph deleted occurrences and do not
+    // suppress the pattern.
+    let rule_slots = crate::recurrence::Series::of(e);
+    let rule_slots = rule_slots.rule_slots();
+    let described = e
+        .recurrence_rdates
+        .iter()
+        .all(|r| rule_slots.slot_at(&rule_slots.stamp_at(*r)).is_some());
+    if let Some(rrule) = &e.recurrence_rule
+        && described
+    {
         let parsed = crate::recurrence::ParsedRule::parse(rrule);
         if let Some(recurrence) =
             graph_recurrence(&parsed, e.anchor_civil(), zone, e.zone().as_ref())
@@ -2434,7 +2452,7 @@ fn serialize_event(fixture: &Fixture, e: &Event) -> Value {
             out.insert("recurrence".to_string(), recurrence);
         }
     }
-    let kind = if e.recurrence_rule.is_some() {
+    let kind = if e.recurs() {
         "seriesMaster"
     } else {
         "singleInstance"

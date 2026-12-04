@@ -457,7 +457,22 @@ recurrence_exdates = [
                                                           # excluded
                                                           # recurrence
                                                           # instances
+recurrence_rdates = [
+    "2026-03-18T17:00:00Z",
+]                                                         # optional;
+                                                          # RDATE extra
+                                                          # instances
 ```
+
+`recurrence_rdates` takes the form `recurrence_exdates` does (an
+RFC 3339 instant; a UTC midnight label on an all-day event). The series
+is the start, the rule's instances and every inclusion; `COUNT` and
+`UNTIL` bound the rule alone, an exclusion removes an inclusion too, and
+an event with inclusions and no rule is a series. An inclusion must name
+a whole second, lie at or after `start`, and on a zoned event not fall
+on a fold's second side; an exclusion needs a rule or an inclusion. Each
+is a load error otherwise. The Lua `event({...})` builder takes the same
+key.
 
 An `UNTIL` keeps the value kind it is written in (DATE `YYYYMMDD`,
 floating `YYYYMMDDTHHMMSS`, or UTC with `Z`); a DATE or floating bound
@@ -467,23 +482,26 @@ kind beside the start they emit (see
 
 Recurrence per protocol:
 
-- CalDAV: emits one `RRULE:` line plus one `EXDATE` per excluded
-  date in the VEVENT body (`VALUE=DATE` all-day, `TZID` wall clock
-  zoned, UTC otherwise); parses the same on PUT for full round-trip.
-  Unknown RRULE keys travel through verbatim.
+- CalDAV: emits one `RRULE:` line, one `RDATE` per inclusion and one
+  `EXDATE` per excluded date in the VEVENT body (`VALUE=DATE` all-day,
+  `TZID` wall clock zoned, UTC otherwise); parses the same on PUT for
+  full round-trip. Unknown RRULE keys travel through verbatim.
 - Google Calendar v3: emits a `recurrence: ["RRULE:...",
-  "EXDATE:..."]` array per
-  developers.google.com/calendar/api/v3/reference/events, exclusions
+  "RDATE:...", "EXDATE:..."]` array per
+  developers.google.com/calendar/api/v3/reference/events, dates
   parameter-less (see `reference/ratatoskr-gcal-surface.md`).
 - Microsoft Graph: parses the RRULE and emits a structured
   `recurrence: { pattern, range }` object covering daily /
   weekly / absoluteMonthly / relativeMonthly / absoluteYearly /
   relativeYearly patterns with `noEnd` / `endDate` / `numbered`
-  range types; a rule outside them projects no `recurrence`.
+  range types; a rule outside them projects no `recurrence`, and
+  neither does a series with an inclusion its rule does not generate
+  (its occurrences carry it).
 - JMAP JSCalendar: emits a `recurrenceRules: [{ ... }]` array
   with every modelled rule part (`frequency`, `interval`,
   `firstDayOfWeek`, the `by*` lists, `bySetPosition`, `count`,
-  `until`), and the exclusions as `recurrenceOverrides`.
+  `until`), and the inclusions (`{}`) and exclusions as
+  `recurrenceOverrides`.
 
 Every listener's range read expands occurrences through the one
 expander in `src/recurrence.rs` (Google `singleEvents`, Graph
@@ -496,7 +514,8 @@ script), as every write path refuses it. An event id shaped
 `{x}_{YYYYMMDD}`, `{x}_{YYYYMMDDTHHMMSSZ}` or `{x}_{YYYYMMDDTHHMMSS}`
 (a floating series' civil slot) is reserved for recurrence
 instance ids and is refused the same way. A recurring event's `start`
-and every `recurrence_exdates` entry must name a whole second: a
+and every `recurrence_exdates` and `recurrence_rdates` entry must name
+a whole second: a
 fraction is refused before the authored parser would drop it (which
 would silently exclude a different, whole-second occurrence).
 
