@@ -3457,7 +3457,7 @@ pub(crate) fn apply_email_patch(
     // one nets out non-empty either way.
     //
     // NOTE: this is deliberately the OPPOSITE of the Gmail listener's
-    // handling of the same shape (`gmail::mail::modify_one`), where a
+    // handling of the same shape (`gmail::mail::plan_patch`), where a
     // modify that removes every container falls back to the
     // archive-role mailbox. Gmail really has All Mail, so "in no
     // label" is a representable, meaningful state there - it is an
@@ -4522,7 +4522,7 @@ mod tests {
             synthetic_contact_seq: 0,
             synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
-            gmail_label_colors: std::collections::BTreeMap::new(),
+            gmail_labels: std::collections::BTreeMap::new(),
             observed: crate::fixture::Observed::default(),
         }
     }
@@ -4811,7 +4811,7 @@ mod tests {
             synthetic_contact_seq: 0,
             synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
-            gmail_label_colors: std::collections::BTreeMap::new(),
+            gmail_labels: std::collections::BTreeMap::new(),
             observed: crate::fixture::Observed::default(),
         }
     }
@@ -5224,7 +5224,7 @@ mod tests {
             synthetic_contact_seq: 0,
             synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
-            gmail_label_colors: std::collections::BTreeMap::new(),
+            gmail_labels: std::collections::BTreeMap::new(),
             observed: crate::fixture::Observed::default(),
         }
     }

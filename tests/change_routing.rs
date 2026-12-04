@@ -275,11 +275,20 @@ async fn gmail_labels_compare_only_within_the_same_lifetime() {
     step(&routes::router(routes::AppState::for_test(handles))).await;
 
     let history = gmail_history(&gmail::router(mail), &token).await;
-    let record = &history["history"][0];
-    assert!(record.get("labelsAdded").is_none());
-    assert!(record.get("labelsRemoved").is_none());
-    assert_eq!(record["messagesDeleted"][0]["message"]["id"], id);
-    let message = &record["messagesAdded"][0]["message"];
+    // The reissue is cut into two records of the one transition: a
+    // client drains each record adds-first, so "delete then add" of one
+    // id must not share a record (it would read Created, Destroyed).
+    let records = history["history"].as_array().unwrap();
+    assert_eq!(records.len(), 2, "{history:#}");
+    assert_eq!(records[0]["id"], records[1]["id"]);
+    for record in records {
+        assert!(record.get("labelsAdded").is_none());
+        assert!(record.get("labelsRemoved").is_none());
+    }
+    assert!(records[0].get("messagesAdded").is_none());
+    assert_eq!(records[0]["messagesDeleted"][0]["message"]["id"], id);
+    assert!(records[1].get("messagesDeleted").is_none());
+    let message = &records[1]["messagesAdded"][0]["message"];
     assert_eq!(message["id"], id);
     assert!(
         message["labelIds"]
@@ -287,6 +296,54 @@ async fn gmail_labels_compare_only_within_the_same_lifetime() {
             .unwrap()
             .contains(&json!("STARRED"))
     );
+}
+
+/// An id reissued twice inside one step has three lifetime events past
+/// the first delete: the short-lived middle lifetime is added then
+/// deleted, and the survivor added last. Each record is drained
+/// adds-first, so the history must cut wherever an add follows a delete
+/// of the same id: Destroyed, Created, Destroyed, Created.
+#[tokio::test]
+async fn gmail_history_replays_every_lifetime_of_a_reissued_id_in_order() {
+    let mut fixture = fixture::load(Path::new("fixtures/shared-rights.toml")).unwrap();
+    let original = fixture.emails_for("account-alice").next().unwrap().clone();
+    let id = original.id.clone();
+    fixture.change_script = vec![ChangeStep {
+        id: "reissue".into(),
+        ops: vec![
+            ChangeOp::EmailDestroy { id: id.clone() },
+            ChangeOp::EmailCreate(Box::new(original.clone())),
+            ChangeOp::EmailDestroy { id: id.clone() },
+            ChangeOp::EmailCreate(Box::new(original)),
+        ],
+    }];
+    let handles = SharedHandles::for_test(fixture);
+    let mail = gmail::AppState::for_test(handles.clone());
+    let token = mail
+        .shared
+        .token_store
+        .mint("authorization_code", "account-alice");
+    step(&routes::router(routes::AppState::for_test(handles))).await;
+
+    let history = gmail_history(&gmail::router(mail), &token).await;
+    let records = history["history"].as_array().unwrap();
+    let shape: Vec<(usize, usize)> = records
+        .iter()
+        .map(|r| {
+            let n = |k: &str| r.get(k).and_then(Value::as_array).map_or(0, Vec::len);
+            (n("messagesAdded"), n("messagesDeleted"))
+        })
+        .collect();
+    // (messagesAdded, messagesDeleted) per record.
+    assert_eq!(shape, [(0, 1), (1, 1), (1, 0)], "{history:#}");
+    assert!(records.iter().all(|r| r["id"] == records[0]["id"]));
+    for r in records {
+        for key in ["messagesAdded", "messagesDeleted"] {
+            if let Some(list) = r.get(key).and_then(Value::as_array) {
+                assert!(list.iter().all(|m| m["message"]["id"] == id));
+            }
+        }
+    }
 }
 
 #[tokio::test]

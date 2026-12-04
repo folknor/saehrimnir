@@ -5892,7 +5892,7 @@ mod tests {
             synthetic_contact_seq: 0,
             synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
-            gmail_label_colors: std::collections::BTreeMap::new(),
+            gmail_labels: std::collections::BTreeMap::new(),
             observed: crate::fixture::Observed::default(),
         })
     }
@@ -6010,7 +6010,7 @@ mod tests {
             synthetic_contact_seq: 0,
             synthetic_mailbox_seq: 0,
             uploaded_blobs: std::collections::BTreeMap::new(),
-            gmail_label_colors: std::collections::BTreeMap::new(),
+            gmail_labels: std::collections::BTreeMap::new(),
             observed: crate::fixture::Observed::default(),
         };
         // Test fixture - rebuild as if loaded.

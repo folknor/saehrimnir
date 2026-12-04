@@ -2463,7 +2463,20 @@ async fn gmail_settings_round_trip_refuse_invalid_writes_and_reset() {
         get_json_with(app.clone(), vacation).await.1,
         json!({"enableAutoReply": false})
     );
-    let filter = json!({"criteria": {"subject": "reports", "hasAttachment": true}, "action": {"removeLabelIds": ["INBOX"], "addLabelIds": ["Label_reports"]}});
+    // A label the account does not have is refused, like Gmail's
+    // invalid label id; a created one is accepted.
+    let unknown =
+        json!({"criteria": {"subject": "reports"}, "action": {"addLabelIds": ["Label_reports"]}});
+    let (status, _) = post_json(app.clone(), filters, unknown).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, label) = post_json(
+        app.clone(),
+        "/gmail/v1/users/me/labels",
+        json!({"name": "Reports"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let filter = json!({"criteria": {"subject": "reports", "hasAttachment": true}, "action": {"removeLabelIds": ["INBOX"], "addLabelIds": [label["id"]]}});
     let (status, created) = post_json(app.clone(), filters, filter).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -2597,4 +2610,451 @@ async fn gmail_draft_send_override_preserves_draft_and_uses_quoted_http_status()
     let (status, sent) = post_json(app, send, json!({"id": id})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(sent["threadId"], draft["message"]["threadId"]);
+}
+
+/// Ids of one list page (`messages` or `threads`), in wire order.
+async fn listed(app: axum::Router, uri: &str, key: &str) -> Vec<String> {
+    let (status, v) = get_json_with(app, uri).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {v}");
+    let ids: Vec<String> = v[key]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|x| x["id"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(v["resultSizeEstimate"], ids.len(), "{uri}: {v}");
+    ids
+}
+
+#[tokio::test]
+async fn include_spam_trash_off_lists_spam_and_trash_only_when_the_query_opens_them() {
+    let handle = bulk_fixture();
+    let app = bulk_router(&handle);
+    let m = "/gmail/v1/users/me/messages";
+    let everyday = ["msg-3", "msg-2", "msg-1"];
+    let all = ["msg-trash", "msg-spam", "msg-3", "msg-2", "msg-1"];
+    assert_eq!(listed(app.clone(), m, "messages").await, everyday);
+    let off = format!("{m}?includeSpamTrash=false");
+    assert_eq!(listed(app.clone(), &off, "messages").await, everyday);
+    let on = format!("{m}?includeSpamTrash=true");
+    assert_eq!(listed(app.clone(), &on, "messages").await, all);
+    for (q, want) in [
+        ("in:spam", vec!["msg-spam"]),
+        ("in:trash", vec!["msg-trash"]),
+        ("in:anywhere", all.to_vec()),
+        ("-in:spam", everyday.to_vec()),
+        ("-(-in:spam)", vec!["msg-spam"]),
+        // Opening Spam does not open Trash, whatever branch matches.
+        ("in:spam OR subject:old", vec!["msg-spam"]),
+        ("label:spam", vec!["msg-spam"]),
+    ] {
+        let uri = format!("{m}?q={}", enc(q));
+        assert_eq!(listed(app.clone(), &uri, "messages").await, want, "{q}");
+    }
+    // Threads follow the same base.
+    let t = "/gmail/v1/users/me/threads";
+    assert_eq!(
+        listed(app.clone(), t, "threads").await,
+        ["thread-3", "thread-2", "thread-1"]
+    );
+    let uri = format!("{t}?q={}", enc("in:trash"));
+    assert_eq!(listed(app.clone(), &uri, "threads").await, ["thread-trash"]);
+
+    // A message in both Spam and Trash needs both opened.
+    let (status, v) = post_json(
+        app.clone(),
+        "/gmail/v1/users/me/messages/msg-spam/modify",
+        serde_json::json!({ "addLabelIds": ["TRASH"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let uri = format!("{m}?q={}", enc("in:spam"));
+    assert!(listed(app.clone(), &uri, "messages").await.is_empty());
+    let uri = format!("{m}?q={}", enc("in:spam in:trash"));
+    assert_eq!(listed(app.clone(), &uri, "messages").await, ["msg-spam"]);
+}
+
+#[tokio::test]
+async fn include_spam_trash_off_takes_the_thread_summary_from_listed_messages_only() {
+    let scenario = r#"
+        fixture({ name = "summary", state = "s-0" })
+        account({ id = "account-1", name = "test@example.com", primary = true })
+        mailbox({ id = "mb-inbox", name = "Inbox", role = "inbox", sort_order = 0 })
+        mailbox({ id = "mb-trash", name = "Trash", role = "trash", sort_order = 1 })
+        email({ id = "old", thread_id = "t", mailbox_ids = { "mb-inbox" },
+            keywords = { "$seen" }, received_at = "2026-04-01T09:00:00Z",
+            from = "a@example.com", to = { "test@example.com" },
+            subject = "Hello", body_text = "Visible body.",
+            message_id = { "<old@example.com>" } })
+        email({ id = "new", thread_id = "t", mailbox_ids = { "mb-trash" },
+            keywords = { "$seen" }, received_at = "2026-04-02T09:00:00Z",
+            from = "a@example.com", to = { "test@example.com" },
+            subject = "Re: Hello", body_text = "Trashed body.",
+            message_id = { "<new@example.com>" } })
+    "#;
+    let handle = SharedHandles::for_test(lua::load_source(scenario, "@summary").unwrap());
+    let app = bulk_router(&handle);
+    let (_, v) = get_json_with(app.clone(), "/gmail/v1/users/me/threads").await;
+    assert_eq!(v["threads"][0]["snippet"], "Visible body.");
+    let (_, v) = get_json_with(app, "/gmail/v1/users/me/threads?includeSpamTrash=true").await;
+    assert_eq!(v["threads"][0]["snippet"], "Trashed body.");
+}
+
+fn label_scenario() -> SharedHandles {
+    let scenario = r#"
+        fixture({ name = "labels", state = "l-0" })
+        account({ id = "account-1", name = "test@example.com", primary = true })
+        mailbox({ id = "mb-inbox", name = "Inbox", role = "inbox", sort_order = 0 })
+        mailbox({ id = "mb-archive", name = "Archive", role = "archive", sort_order = 1 })
+        mailbox({ id = "dup", name = "Duplicate", sort_order = 2 })
+        email({ id = "a", thread_id = "ta", mailbox_ids = { "mb-inbox" },
+            keywords = { "$seen", "project" }, received_at = "2026-04-01T09:00:00Z",
+            from = "a@example.com", to = { "test@example.com" },
+            subject = "A", body_text = "A.", message_id = { "<a@example.com>" } })
+        email({ id = "b", thread_id = "tb", mailbox_ids = { "mb-inbox" },
+            keywords = { "$seen", "dup" }, received_at = "2026-04-01T10:00:00Z",
+            from = "b@example.com", to = { "test@example.com" },
+            subject = "B", body_text = "B.", message_id = { "<b@example.com>" } })
+        email({ id = "c", thread_id = "tc", mailbox_ids = { "mb-inbox", "dup" },
+            keywords = { "$seen", "dup" }, received_at = "2026-04-01T11:00:00Z",
+            from = "c@example.com", to = { "test@example.com" },
+            subject = "C", body_text = "C.", message_id = { "<c@example.com>" } })
+    "#;
+    SharedHandles::for_test(lua::load_source(scenario, "@labels").unwrap())
+}
+
+async fn has_label(app: axum::Router, id: &str, label: &str) -> bool {
+    message_labels(app, id).await.iter().any(|l| l == label)
+}
+
+fn user_labels(list: &Value) -> Vec<(String, String)> {
+    list["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["type"] == "user")
+        .map(|l| {
+            (
+                l["id"].as_str().unwrap().to_string(),
+                l["name"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn user_labels_are_one_durable_identity_per_id() {
+    use serde_json::json;
+    let handle = label_scenario();
+    let app = bulk_router(&handle);
+    let labels = "/gmail/v1/users/me/labels";
+    let modify = |id: &str| format!("/gmail/v1/users/me/messages/{id}/modify");
+
+    // A roleless mailbox and a keyword with the same suffix list once,
+    // under the mailbox name.
+    let (_, list) = get_json_with(app.clone(), labels).await;
+    assert_eq!(
+        user_labels(&list),
+        [
+            ("Label_dup".to_string(), "Duplicate".to_string()),
+            ("Label_project".to_string(), "project".to_string()),
+        ]
+    );
+
+    // A misspelt suffix is an invalid label, not a new one.
+    let (status, _) = post_json(
+        app.clone(),
+        &modify("a"),
+        json!({ "addLabelIds": ["Label_projcet"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A keyword label outlives its last carrier and stays writable.
+    let (status, _) = post_json(
+        app.clone(),
+        &modify("a"),
+        json!({ "removeLabelIds": ["Label_project"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, list) = get_json_with(app.clone(), labels).await;
+    assert!(
+        user_labels(&list)
+            .iter()
+            .any(|(id, _)| id == "Label_project")
+    );
+    let (status, _) = post_json(
+        app.clone(),
+        &modify("b"),
+        json!({ "addLabelIds": ["Label_project"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(has_label(app.clone(), "b", "Label_project").await);
+
+    // Adding a label the message already projects (through the keyword)
+    // is a no-op: it is not also filed into the mailbox.
+    let before = handle.fixture.read().unwrap().gmail_history_id("account-1");
+    let (status, _) = post_json(
+        app.clone(),
+        &modify("b"),
+        json!({ "addLabelIds": ["Label_dup"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mailbox_ids(&handle.fixture, "b"), ["mb-inbox"]);
+    assert_eq!(
+        handle.fixture.read().unwrap().gmail_history_id("account-1"),
+        before
+    );
+
+    // Removing it clears both backings, so the label really leaves.
+    let (status, _) = post_json(
+        app.clone(),
+        &modify("c"),
+        json!({ "removeLabelIds": ["Label_dup"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!has_label(app.clone(), "c", "Label_dup").await);
+    assert_eq!(mailbox_ids(&handle.fixture, "c"), ["mb-inbox"]);
+
+    // A keyword-only label renames and recolors through labels.patch,
+    // and label: search answers to the new name.
+    let (status, patched) = write_json(
+        app.clone(),
+        "PATCH",
+        &format!("{labels}/Label_project"),
+        json!({ "name": "Projects", "color": { "textColor": "#000000", "backgroundColor": "#ffffff" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["name"], "Projects");
+    assert_eq!(patched["color"]["backgroundColor"], "#ffffff");
+    let uri = format!("/gmail/v1/users/me/messages?q={}", enc("label:projects"));
+    assert_eq!(listed(app.clone(), &uri, "messages").await, ["b"]);
+
+    // Deleting it strips every carrier and retires the label.
+    let (status, _) = write_json(
+        app.clone(),
+        "DELETE",
+        &format!("{labels}/Label_project"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(!has_label(app.clone(), "b", "Label_project").await);
+    let (_, list) = get_json_with(app.clone(), labels).await;
+    assert!(
+        !user_labels(&list)
+            .iter()
+            .any(|(id, _)| id == "Label_project")
+    );
+    let (status, _) = post_json(
+        app.clone(),
+        &modify("b"),
+        json!({ "addLabelIds": ["Label_project"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_keyword_written_by_another_protocol_registers_a_durable_label() {
+    let handle = label_scenario();
+    let app = bulk_router(&handle);
+    {
+        let mut fix = handle.fixture.write().unwrap();
+        let _ = fix.mutate(|f| {
+            let e = f.emails.iter_mut().find(|e| e.id == "a").unwrap();
+            e.keywords.push("travel".into());
+            saehrimnir::fixture::MutationDiff {
+                email_updated: vec!["a".into()],
+                ..Default::default()
+            }
+        });
+        let _ = fix.mutate(|f| {
+            let e = f.emails.iter_mut().find(|e| e.id == "a").unwrap();
+            e.keywords.retain(|k| k != "travel");
+            saehrimnir::fixture::MutationDiff {
+                email_updated: vec!["a".into()],
+                ..Default::default()
+            }
+        });
+    }
+    let (_, list) = get_json_with(app, "/gmail/v1/users/me/labels").await;
+    assert!(
+        user_labels(&list)
+            .iter()
+            .any(|(id, _)| id == "Label_travel")
+    );
+}
+
+#[tokio::test]
+async fn thread_and_batch_modify_refuse_the_whole_request_before_any_change() {
+    let scenario = r#"
+        fixture({ name = "partial", state = "p-0" })
+        account({ id = "account-1", name = "test@example.com", primary = true })
+        mailbox({ id = "mb-inbox", name = "Inbox", role = "inbox", sort_order = 0 })
+        mailbox({ id = "keep", name = "Keep", sort_order = 1 })
+        email({ id = "first", thread_id = "t", mailbox_ids = { "mb-inbox", "keep" },
+            keywords = { "$seen" }, received_at = "2026-04-01T09:00:00Z",
+            from = "a@example.com", to = { "test@example.com" },
+            subject = "T", body_text = "1.", message_id = { "<1@example.com>" } })
+        email({ id = "second", thread_id = "t", mailbox_ids = { "mb-inbox" },
+            keywords = { "$seen" }, received_at = "2026-04-01T10:00:00Z",
+            from = "a@example.com", to = { "test@example.com" },
+            subject = "Re: T", body_text = "2.", message_id = { "<2@example.com>" } })
+    "#;
+    let handle = SharedHandles::for_test(lua::load_source(scenario, "@partial").unwrap());
+    let app = bulk_router(&handle);
+    let patch = serde_json::json!({ "removeLabelIds": ["INBOX"] });
+    let (status, _) = post_json(
+        app.clone(),
+        "/gmail/v1/users/me/threads/t/modify",
+        patch.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let mut batch = patch;
+    batch["ids"] = serde_json::json!(["first", "second"]);
+    let (status, _) = post_json(
+        app.clone(),
+        "/gmail/v1/users/me/messages/batchModify",
+        batch,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // `first` could have been applied alone; it was not.
+    assert_eq!(mailbox_ids(&handle.fixture, "first"), ["keep", "mb-inbox"]);
+    assert_eq!(mailbox_ids(&handle.fixture, "second"), ["mb-inbox"]);
+    assert_eq!(
+        handle.fixture.read().unwrap().gmail_history_id("account-1"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn gmail_write_verbs_consult_lua_hooks_before_any_change() {
+    use serde_json::json;
+    let scenario = format!(
+        "{}{}",
+        std::fs::read_to_string("fixtures/gmail-bulk-move.lua").unwrap(),
+        r#"
+        local fail = function(req)
+            local seen = req.account_id
+            local single = { "message_id", "thread_id", "label_id" }
+            for i = 1, #single do
+                local v = req[single[i]]
+                if v ~= nil and v ~= "" then seen = seen .. " " .. v end
+            end
+            local lists = { "ids", "add_label_ids", "remove_label_ids" }
+            for i = 1, #lists do
+                local list = req[lists[i]]
+                if list ~= nil then
+                    for j = 1, #list do seen = seen .. " " .. list[j] end
+                end
+            end
+            return { status = "503", message = seen }
+        end
+        local verbs = { "modify_message", "modify_thread", "delete_thread",
+            "batch_modify", "batch_delete", "send_message", "create_label",
+            "patch_label", "delete_label", "watch", "stop" }
+        for i = 1, #verbs do
+            on("gmail", verbs[i], fail)
+        end
+        "#
+    );
+    let (fixture, dispatcher) = lua::load_source_with_dispatcher(&scenario, "@hooks").unwrap();
+    let handle = SharedHandles::for_test(fixture);
+    let app = gmail::router(
+        gmail::AppState::for_test(handle.clone()).with_dispatcher(Arc::new(dispatcher)),
+    );
+    let me = "/gmail/v1/users/me";
+    for (method, path, body, expected) in [
+        (
+            "POST",
+            format!("{me}/messages/msg-1/modify"),
+            json!({ "addLabelIds": ["TRASH"] }),
+            "account-1 msg-1 TRASH",
+        ),
+        (
+            "POST",
+            format!("{me}/threads/thread-1/modify"),
+            json!({ "removeLabelIds": ["INBOX"] }),
+            "account-1 thread-1 INBOX",
+        ),
+        (
+            "DELETE",
+            format!("{me}/threads/thread-1"),
+            Value::Null,
+            "account-1 thread-1",
+        ),
+        (
+            "POST",
+            format!("{me}/messages/batchModify"),
+            json!({ "ids": ["msg-1", "msg-2"], "addLabelIds": ["STARRED"] }),
+            "account-1 msg-1 msg-2 STARRED",
+        ),
+        (
+            "POST",
+            format!("{me}/messages/batchDelete"),
+            json!({ "ids": ["msg-2"] }),
+            "account-1 msg-2",
+        ),
+        (
+            "POST",
+            format!("{me}/messages/send"),
+            json!({ "raw": b64url(b"To: x@example.com\r\n\r\nHi.") }),
+            "account-1",
+        ),
+        (
+            "POST",
+            format!("{me}/labels"),
+            json!({ "name": "New" }),
+            "account-1",
+        ),
+        (
+            "PATCH",
+            format!("{me}/labels/Label_mb-work"),
+            json!({ "name": "Renamed" }),
+            "account-1 Label_mb-work",
+        ),
+        (
+            "DELETE",
+            format!("{me}/labels/Label_mb-work"),
+            Value::Null,
+            "account-1 Label_mb-work",
+        ),
+        (
+            "POST",
+            format!("{me}/watch"),
+            json!({ "topicName": "projects/p/topics/t" }),
+            "account-1",
+        ),
+        ("POST", format!("{me}/stop"), Value::Null, "account-1"),
+    ] {
+        let (status, v) = write_json(app.clone(), method, &path, body).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{method} {path}: {v}"
+        );
+        assert_eq!(v["error"]["message"], expected, "{method} {path}");
+    }
+    let fix = handle.fixture.read().unwrap();
+    assert_eq!(
+        fix.gmail_history_id("account-1"),
+        1,
+        "no hooked write landed"
+    );
+    assert!(
+        fix.mailboxes
+            .iter()
+            .any(|m| m.id == "mb-work" && m.name == "Work")
+    );
+    assert_eq!(fix.emails.len(), 5);
 }

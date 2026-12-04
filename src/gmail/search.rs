@@ -38,8 +38,9 @@
 //!   bytes the Gmail projection serves as its text leaf.
 //! - `has:attachment` - the email's `has_attachment` flag.
 //! - `in:inbox|sent|drafts|trash|spam` - the system label;
-//!   `in:anywhere` - every listed message (the list base already holds
-//!   Spam and Trash).
+//!   `in:anywhere` - every message of the list base. With
+//!   `includeSpamTrash` off, a positive `in:spam` / `in:trash` /
+//!   `in:anywhere` also widens the base itself ([`Query::scope`]).
 //! - `label:` - an exact label id first: if any label of the account
 //!   carries the value as its id, only that label matches. Otherwise the
 //!   value is a display name compared lower-cased with spaces and `/`
@@ -157,15 +158,12 @@ impl Query {
             .iter()
             .map(|s| (s.to_string(), s.to_string()))
             .collect();
-        for m in fixture.mailboxes_for(account_id) {
-            if m.role.is_none() {
-                labels.push((format!("Label_{}", m.id), m.name.clone()));
-            }
+        // Every user label under its effective name (a renamed keyword
+        // label answers to its new name, not its raw keyword).
+        for l in fixture.gmail_user_labels(account_id) {
+            labels.push((format!("Label_{}", l.suffix), l.name));
         }
         for e in emails {
-            for k in e.keywords.iter().filter(|k| !k.starts_with('$')) {
-                labels.push((format!("Label_{k}"), k.clone()));
-            }
             // Ids a listed message carries count for exact-id
             // precedence even when no live label names them; an empty
             // name never matches (a `label:` value is never empty).
@@ -180,6 +178,53 @@ impl Query {
     pub fn matches(&self, fixture: &Fixture, e: &Email) -> bool {
         let mut labels = None;
         eval(&self.root, fixture, e, &mut labels)
+    }
+
+    /// Which of Spam and Trash this (bound) query opens when the request
+    /// leaves `includeSpamTrash` off: a positive `in:spam` / `in:trash`
+    /// (or a `label:` resolving to `SPAM` / `TRASH`) opens that one, a
+    /// positive `in:anywhere` opens both. Positive means under an even
+    /// number of negations, so `-in:spam` opens nothing and `-(-in:spam)`
+    /// opens Spam. The opening is query-wide: once opened, a Spam message
+    /// may match through any branch.
+    pub fn scope(&self) -> SpamTrashScope {
+        let mut scope = SpamTrashScope::default();
+        open_scope(&self.root, true, &mut scope);
+        scope
+    }
+}
+
+/// The restricted system labels a list request admits; see
+/// [`Query::scope`]. A message is admitted only when every restricted
+/// label it carries is open (a message in both Spam and Trash needs
+/// both).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SpamTrashScope {
+    pub spam: bool,
+    pub trash: bool,
+}
+
+impl SpamTrashScope {
+    /// Both opened: what `includeSpamTrash=true` asks for.
+    pub const ALL: Self = Self {
+        spam: true,
+        trash: true,
+    };
+}
+
+fn open_scope(n: &Node, positive: bool, scope: &mut SpamTrashScope) {
+    let mut open = |id: &str| match id {
+        "SPAM" if positive => scope.spam = true,
+        "TRASH" if positive => scope.trash = true,
+        _ => {}
+    };
+    match n {
+        Node::And(v) | Node::Or(v) => v.iter().for_each(|c| open_scope(c, positive, scope)),
+        Node::Not(c) => open_scope(c, !positive, scope),
+        Node::Leaf(Leaf::Anywhere) if positive => *scope = SpamTrashScope::ALL,
+        Node::Leaf(Leaf::System(id)) => open(id),
+        Node::Leaf(Leaf::LabelIds(ids)) => ids.iter().for_each(|id| open(id)),
+        Node::Leaf(_) => {}
     }
 }
 

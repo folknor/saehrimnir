@@ -690,8 +690,13 @@ async fn gmail_message_version_tracks_derived_label_changes_without_moving_other
     );
     assert_eq!(get(&gmail_app, control).await["historyId"], "1");
 
-    // The TOML spelling stages both the hold and the stale thread.
-    let threads = get(&gmail_app, "/gmail/v1/users/me/threads");
+    // The TOML spelling stages both the hold and the stale thread. The
+    // affected message now sits in Trash, so the list opens it as
+    // bifrost's always does.
+    let threads = get(
+        &gmail_app,
+        "/gmail/v1/users/me/threads?includeSpamTrash=true",
+    );
     tokio::pin!(threads);
     assert_held(threads.as_mut()).await;
     history(&gmail_app).await;

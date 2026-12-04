@@ -208,7 +208,7 @@ contract harness scripts can rely on.
   redacted. The 334 continuation line is read inside `cmd_auth`
   and never reaches the recorder.
 
-### Microsoft Graph (`src/graph/mod.rs::log_request`)
+### Microsoft Graph (`src/listener.rs::with_request_tap`)
 
 Driven by an axum middleware that records every request matching
 the Graph router (the catchall 404 included).
@@ -243,7 +243,7 @@ before the body is parsed, so the second-row body / id detail is
 absent in that case (the middleware envelope row is still
 recorded).
 
-### Gmail (`src/gmail/mod.rs::log_request`)
+### Gmail (`src/listener.rs::with_request_tap`)
 
 Same shape as the Graph middleware:
 

@@ -12,8 +12,8 @@ listener (see the Drive section).
 
 - Base URL: `https://www.googleapis.com/gmail/v1/users/me`. Mock
   serves `/gmail/v1/users/me/...` over plain HTTP.
-- People API base: `https://people.googleapis.com/v1/`. Out of scope
-  for v0 mail; will land alongside contacts.
+- People API base: `https://people.googleapis.com/v1/`. Served by its
+  own listener; see `reference/ratatoskr-people-surface.md`.
 - HTTP/1.1, JSON, UTF-8.
 - Bearer auth: `Authorization: Bearer <token>` on every request
   (`client.rs`). Refresh on 401; the mock returns 401 only under
@@ -97,8 +97,8 @@ GET /gmail/v1/users/me/threads
 Query:
 
 - `includeSpamTrash`: bifrost sends `true` on every list. Must be
-  `true` or `false` (else 400 `invalidArgument`); the mock lists Spam
-  and Trash whatever its value.
+  `true` or `false` (else 400 `invalidArgument`). See "Spam and Trash
+  in the list base" below.
 - `q`: Gmail search query. bifrost's inventory and history send none;
   its search (thread-shaped on this route, message-shaped on the
   message list) sends the query its encoder builds plus any raw
@@ -120,6 +120,23 @@ Response:
 ```
 
 `nextPageToken` absent on the last page.
+
+#### Spam and Trash in the list base
+
+Both list routes select from one base, before `q`, counting and
+paging. `includeSpamTrash=true` admits every message. Absent or
+`false`, a message carrying `SPAM` or `TRASH` is left out unless the
+query opens that label: a positive `in:spam` / `in:trash` (or a
+`label:` resolving to `SPAM` / `TRASH`) opens that one, a positive
+`in:anywhere` opens both. Positive means under an even number of
+negations (`-in:spam` opens nothing, `-(-in:spam)` opens Spam). The
+opening is query-wide, a mock rule: once Spam is opened a Spam message
+may match through any branch, while `in:spam OR subject:x` still
+leaves Trash closed. A message carrying both labels is admitted only
+when both are opened. A thread is listed when one of its base messages
+matches `q`, and its snippet and sort key come from its base messages
+only, so a hidden Trash reply neither supplies the snippet nor moves
+the thread up the page.
 
 ### Thread fetch (full detail)
 
@@ -220,9 +237,9 @@ Unknown id -> 404 (`reason: notFound`).
 GET /gmail/v1/users/me/messages/{messageId}/attachments/{attachmentId}
 ```
 
-Returns `{ "data": "<base64url>", "size": <int> }` (`api.rs`).
-v0 fixtures carry no attachments, so any call gets a 404 with the
-canonical Gmail error envelope.
+Returns `{ "data": "<base64url>", "size": <int> }` (`api.rs`) for an
+attachment the fixture message carries; an unknown message or
+attachment id gets a 404 with the canonical Gmail error envelope.
 
 ### History (incremental sync)
 
@@ -261,9 +278,12 @@ re-sync (`sync/delta.rs`).
 
 `historyId` is the per-account change-log counter mapped to the
 reported space as `counter + 1`, so a freshly-loaded fixture reports
-`1` and each applied change-script step advances it by one. The mock
-walks the requesting account's change log and projects one history
-record per transition newer than `startHistoryId`:
+`1` and each transition of that account (a step touching only another
+account leaves it alone) advances it by one. The mock walks the
+requesting account's change log and projects each transition newer
+than `startHistoryId` into zero or more records (zero when nothing of
+a requested type survives; more than one only for the reissue cut
+below), carrying:
 
 - A newly observed lifetime -> `messagesAdded` (full `message` body, so
   bifrost's `changes_from_history` reads `labelIds` and emits a
@@ -282,6 +302,21 @@ boundary. If the lifetime also ended inside the step, the snapshot
 comes from its retirement. Polling history later returns that snapshot
 with the add record's historyId.
 
+A transition keeps its lifetime events in order per id: the lifetime
+live before it ends, every lifetime begun and ended inside it is added
+then deleted, and the lifetime live after it is added. bifrost drains
+each record in a fixed order (every add, then every delete, then label
+changes), so one record cannot say "delete X, then add X": the
+transition is cut into a new record exactly where an add follows a
+delete of the same id, and its label deltas ride the last cut. A step
+that destroys and recreates an id therefore reads Destroyed, then
+Created. The cut records share the transition's id, a deliberate mock
+exception to Gmail's strictly increasing record ids: they are one
+atomic commit with no observable state between them, the response
+`historyId` is the cursor boundary (bifrost checkpoints only that), and
+a nested message `historyId` inside a cut group is not a resume point.
+Real Gmail never reissues a message id, so the case is mock-only.
+
 The label delta (the change log's `email_label_changes`) is derived
 by `record_transition`, not supplied by the writer: it compares each
 surviving email's label set at the previous transition
@@ -289,10 +324,10 @@ surviving email's label set at the previous transition
 id starts a new lifetime even if it preserves the account and thread.
 Every writer reports label movement - the
 change-script step applier (a change that arrives from the server),
-the served Gmail verbs (`modify_one`, a change the consumer made
-itself), and JMAP / IMAP / Graph writes alike (a Graph send reports
-`DRAFT` removed and `SENT` added). A multi-op change step reports its
-net change, one record per transition. A mailbox role change relabels
+the served Gmail verbs (a change the consumer made itself), and
+JMAP / IMAP / Graph writes alike (a Graph send reports `DRAFT` removed
+and `SENT` added). A multi-op change step reports its net change. A
+mailbox role change relabels
 its members (`INBOX`, `TRASH`, ...) without touching them, so they
 are re-observed too and report label records only. A created or
 destroyed message gets no label record; `messagesAdded` /
@@ -428,9 +463,9 @@ empty". The divergence is the protocols disagreeing, not an
 inconsistency in the mock.
 
 Two cases the mock cannot represent are refused with a Gmail-shaped
-`400 invalidArgument` naming the missing fixture declaration, after
-rolling the patch back whole (no partial application, no state
-advance, no history record):
+`400 invalidArgument` naming the missing fixture declaration, before
+anything is applied (no partial application, no state advance, no
+history record):
 
 - the patch would empty the mailbox set and the account declares no
   `role = "archive"` mailbox;
@@ -444,10 +479,15 @@ container in real Gmail, but the mock models it as membership in a
 `role = "important"` mailbox and bifrost emits it directly, so without
 that mailbox it would be the same silent no-op.
 
-For the thread and batch forms the archive refusal is found per
-message, so earlier messages of the same request may already have been
-applied when it fires; the label-id and container checks below run
-once for the whole request first.
+Every form judges the WHOLE request first: the target set is resolved,
+each target's final mailbox and keyword sets are planned, and only if
+every target is representable is anything committed, all under one
+fixture write guard (so no concurrent step can land between choosing
+the thread's messages and changing them). A thread or batch whose
+LAST message would need the missing archive mailbox leaves the earlier
+messages untouched too. A message whose final sets equal its current
+ones is not written at all, so a repeated patch records no transition.
+Duplicate batch ids are applied once; unknown batch ids are skipped.
 
 #### Label ids a client may write
 
@@ -458,23 +498,23 @@ invalid label id:
 
 - the system labels `INBOX`, `TRASH`, `SPAM`, `UNREAD`, `STARRED`,
   `IMPORTANT`;
-- any `Label_<x>` whose `<x>` is non-empty and does not start with `$`.
+- any `Label_<x>` naming an existing user label of the account (see
+  "User labels" under "Label semantics").
 
 `SENT` and `DRAFT` are refused: real Gmail treats them as read-only
 projections of a message's structure, and bifrost's flag translator
 never sends them. `CATEGORY_*` is refused because the mock neither
 models nor lists category labels, so no client reading `labels.list`
-can have learned one here. Any other spelling (`Labl_work`) is refused.
-A `Label_<x>` is accepted whether or not anything carries `<x>` yet: a
-user label with no roleless mailbox behind it IS a user keyword in this
-fixture model, listed by `labels.list` only while some message carries
-it, so refusing an unlisted one would refuse a label the client saw
-before its last carrier went away. A misspelt user-label SUFFIX
-(`Label_wrok`) therefore still lands, as a new keyword label. A `$`
-suffix is refused because those are the internal flag keywords that
-already project as `UNREAD` / `DRAFT`. The arrays themselves must be
+can have learned one here. Any other spelling (`Labl_work`) is refused,
+and so is a misspelt user-label suffix (`Label_wrok`): a new label is
+made with `labels.create`, never by writing an unknown id. A user
+label stays writable after its last carrier loses it, as on real
+Gmail. The arrays themselves must be
 arrays of strings (absent or `null` is empty); a non-string entry is a
 400 rather than being dropped while the rest of the patch applies.
+
+Adding a user label the message already carries is a no-op; removing
+one clears every backing that projects it (see "User labels").
 
 `fixtures/gmail-bulk-move.lua` stages every container the bulk paths
 can name, which is what a source-carrying bulk-move gate should point
@@ -482,7 +522,7 @@ at. `fixtures/gmail-threads.lua` declares a junk mailbox and stages a
 message in it, so its un-spam path is observable too.
 
 The thread form is deliberately the message form looped over the
-thread's messages, one `modify_one` per message, so `history.list`
+thread's messages, one commit per message, so `history.list`
 emits one record per message whose labels actually moved, exactly as
 real Gmail does (a message the patch left unchanged gets none). A
 thread-level history record would make a whole-thread change
@@ -560,13 +600,35 @@ unknown id in that account.
 Both surfaces model settings persistence. Applying delivery filters and
 sending automatic replies are outside this surface. Settings writes
 leave mail history unchanged. Reset restores draft handles, filters,
-and vacation settings to their initial state.
+and vacation settings to their initial state. Deleting a label leaves
+stored filter actions naming it as written.
 
-Lua write hooks are `create_draft`, `update_draft`, `delete_draft`,
-`send_draft`, `create_filter`, `delete_filter`, and `update_vacation`.
-Draft operations with an id expose `req.draft_id` and filter deletion
-exposes `req.filter_id`. Quoted 4xx or 5xx status strings select the HTTP
-status. Symbolic status strings remain Gmail reasons on HTTP 400.
+### Lua hooks
+
+Every Gmail handler consults `on("gmail", <command>, fn)` once per
+request, before any semantic check or mutation, so an override means
+the operation did nothing (an independently triggered announce may
+still have advanced the fixture). Quoted 4xx or 5xx status strings
+select the HTTP status; symbolic status strings remain Gmail reasons on
+HTTP 400. Co-mounted Drive hosting is not hooked.
+
+- Reads: `profile`, `list_labels`, `list_threads`, `get_thread`,
+  `list_messages`, `get_message` (`req.message_id`), `history`,
+  `get_attachment` (`req.message_id`, `req.attachment_id`),
+  `get_draft` (`req.draft_id`), `list_filters`, `get_vacation`.
+- `send_as`: one command for the SendAs list, get and PATCH alike,
+  consulted before the PATCH body is decoded and carrying no request
+  fields.
+- Every other write, with `req.account_id` (the bearer's account) and
+  the request's targets: `modify_message` (`message_id`), `modify_thread` /
+  `delete_thread` (`thread_id`), `batch_modify` / `batch_delete`
+  (`ids`), the modify forms also `add_label_ids` / `remove_label_ids`
+  (arrays as sent, after body validation), `send_message` (`thread_id`,
+  empty when absent), `create_label`, `patch_label` / `delete_label`
+  (`label_id`), `watch`, `stop`, plus `create_draft`, `update_draft`,
+  `delete_draft`, `send_draft` (`draft_id` where the request names
+  one), `create_filter`, `delete_filter` (`filter_id`) and
+  `update_vacation`.
 
 ## Message model
 
@@ -689,32 +751,62 @@ Mapping from saehrimnir's fixture:
   - `$seen` absent -> add `UNREAD` to labelIds.
   - `$flagged` -> add `STARRED`.
   - `$draft` -> add `DRAFT`.
-  - non-`$`-prefixed keywords -> become user labels with id
+  - non-empty, non-`$`-prefixed keywords -> become user labels with id
     `Label_<keyword>`.
+
+### User labels
+
+The wire id `Label_<x>` is a function of the suffix `<x>`, and two
+backings project it: a roleless mailbox `<x>` of the account, and the
+raw keyword `<x>` on its messages. The account has ONE user label per
+id (`Fixture::gmail_labels`, a row per `(account, suffix)`), whatever
+backs it:
+
+- It exists while a live roleless mailbox backs it or its keyword is
+  registered. Registration is durable: set from the authored fixture
+  and, at every transition, from the final raw keywords of each touched
+  live message, so an IMAP or JMAP keyword write registers the label
+  too, and the label outlives its last carrier as a real Gmail label
+  does. Only `labels.delete` clears it. Retired and stale-inventory
+  messages never register one.
+- `labels.list` lists each once: roleless mailboxes in fixture order,
+  then keyword-only labels by suffix. The name is the mailbox name when
+  a mailbox backs the label, else a name `labels.patch` set, else the
+  suffix; `label:` search binds the same names. Color is per label.
+- `labels.create` makes a roleless mailbox whose minted id
+  (`Label_mock-mailbox-<n>`) collides with no mailbox ever issued and no
+  registered keyword; ids are never reissued after a delete.
+- `labels.patch` of a mailbox-backed label renames the mailbox (a
+  mailbox change other protocols see); of a keyword-only label it sets
+  the label's own name. A label-set name is dormant while a mailbox
+  backs the label and shows again if that backing leaves. Color and a
+  keyword label's name are label metadata, recorded in no history.
+- A row whose label has neither backing left is dropped at the next
+  transition, so a later registration of the suffix starts a new label
+  rather than inheriting a dead one's name or color.
 
 ### Deleting a user label
 
-`DELETE /gmail/v1/users/me/labels/Label_<mb-id>` (`labels.delete`)
-does what real Gmail does: the label goes and every message keeps
-existing.
+`DELETE /gmail/v1/users/me/labels/Label_<x>` (`labels.delete`) does
+what real Gmail does: the label goes and every message keeps existing.
 
-- Each message carrying the label has it stripped through the same
-  per-message modify the `modify` endpoints use, so `history.list`
-  reports one `labelsRemoved` per message. A message left with no
-  container lands in All Mail (the `role = "archive"` mailbox, as in
-  the archive section above).
+- Every message projecting the label, through either backing, has it
+  stripped by the same plan the `modify` endpoints use, so
+  `history.list` reports one `labelsRemoved` per message. A message
+  left with no container lands in All Mail (the `role = "archive"`
+  mailbox, as in the archive section above).
 - If any message would be left with no container and the account
-  declares no archive mailbox, the whole delete is refused up front
-  with the modify paths' `400 invalidArgument`, before anything
-  changes. A fixture-model limitation, not Gmail behaviour.
-- A user keyword with the label's id projects the same `Label_<mb-id>`
-  and is cleared too, or the message would keep advertising a label
-  that no longer exists.
-- Child labels (nested by `parent_id`) survive, re-parented to the
-  deleted label's parent. The label's ACL grants and stored color go
-  with it.
-- Label ids minted by `labels.create` (`Label_mock-mailbox-<n>`) are
-  never reissued after a delete.
+  declares no archive mailbox, the whole delete is refused with the
+  modify paths' `400 invalidArgument` before anything changes, label
+  and metadata included. A fixture-model limitation, not Gmail
+  behaviour.
+- The keyword registration, name and color go. A later write that puts
+  keyword `<x>` on a message registers `Label_<x>` again: in this model
+  writing the keyword IS applying that label.
+- When a roleless mailbox backs the label, child labels (nested by
+  `parent_id`) survive, re-parented to the deleted label's parent, and
+  the mailbox goes with its ACL grants. A role-bearing mailbox is never
+  a label backing and is never touched.
 
 ## Pagination
 
@@ -733,9 +825,9 @@ and returns the whole filtered walk in one response with no
 - `body.data`: base64url, no padding.
 - 401 triggers token refresh; the mock emits it only under
   `[oauth] enforce = true`.
-- 404 with `historyId` mentioned triggers full re-sync; v0 never
-  emits 404 on the history endpoint with a valid token (we just
-  return empty).
+- 404 with `historyId` mentioned triggers full re-sync; the mock
+  emits it for a `startHistoryId` the retained log cannot answer or
+  that was never issued (see "History").
 
 ## Constants worth knowing
 

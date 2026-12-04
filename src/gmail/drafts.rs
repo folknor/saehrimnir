@@ -34,6 +34,11 @@ pub(super) async fn get(
     Path(id): Path<String>,
     Query(query): Query<DraftQuery>,
 ) -> Response {
+    if let Some(response) = maybe_override(&state, "get_draft", |s| {
+        crate::lua::req_set_str(s, "draft_id", &id)
+    }) {
+        return response;
+    }
     let account = mail::bearer_account(&state, &headers);
     let fix = state.fixture();
     match draft_message(&fix, &account, &id) {
@@ -75,12 +80,13 @@ pub(super) async fn delete(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    let account = mail::bearer_account(&state, &headers);
     if let Some(response) = maybe_override(&state, "delete_draft", |s| {
+        crate::lua::req_set_str(s, "account_id", &account)?;
         crate::lua::req_set_str(s, "draft_id", &id)
     }) {
         return response;
     }
-    let account = mail::bearer_account(&state, &headers);
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
     let Some(email) = draft_message(&fix, &account, &id).cloned() else {
         return not_found();
@@ -106,7 +112,9 @@ fn write(
         (false, Some(_)) => "update_draft",
         (false, None) => "create_draft",
     };
+    let account = mail::bearer_account(state, headers);
     if let Some(response) = maybe_override(state, command, |s| {
+        crate::lua::req_set_str(s, "account_id", &account)?;
         if let Some(id) = id {
             crate::lua::req_set_str(s, "draft_id", id)?;
         }
@@ -131,7 +139,6 @@ fn write(
         None if sending => None,
         None => return bad_request("draft requires a message"),
     };
-    let account = mail::bearer_account(state, headers);
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
     let old = match id {
         Some(id) => match draft_message(&fix, &account, id) {

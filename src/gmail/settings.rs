@@ -27,6 +27,9 @@ impl GmailState {
 }
 
 pub(super) async fn list_filters(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(response) = maybe_override(&state, "list_filters", |_| Ok(())) {
+        return response;
+    }
     let account = mail::bearer_account(&state, &headers);
     let fix = state.fixture();
     let filters: Vec<_> = fix
@@ -44,7 +47,10 @@ pub(super) async fn create_filter(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Some(response) = maybe_override(&state, "create_filter", |_| Ok(())) {
+    let account = mail::bearer_account(&state, &headers);
+    if let Some(response) = maybe_override(&state, "create_filter", |s| {
+        crate::lua::req_set_str(s, "account_id", &account)
+    }) {
         return response;
     }
     if !body.as_object().is_some_and(|fields| {
@@ -70,7 +76,6 @@ pub(super) async fn create_filter(
     {
         return invalid("invalid filter criteria");
     }
-    let account = mail::bearer_account(&state, &headers);
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
     if !action.iter().all(|(key, value)| match key.as_str() {
         "addLabelIds" | "removeLabelIds" => value.as_array().is_some_and(|labels| {
@@ -98,12 +103,13 @@ pub(super) async fn delete_filter(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    let account = mail::bearer_account(&state, &headers);
     if let Some(response) = maybe_override(&state, "delete_filter", |s| {
+        crate::lua::req_set_str(s, "account_id", &account)?;
         crate::lua::req_set_str(s, "filter_id", &id)
     }) {
         return response;
     }
-    let account = mail::bearer_account(&state, &headers);
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
     if fix
         .account_logs
@@ -119,6 +125,9 @@ pub(super) async fn delete_filter(
 }
 
 pub(super) async fn get_vacation(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(response) = maybe_override(&state, "get_vacation", |_| Ok(())) {
+        return response;
+    }
     let account = mail::bearer_account(&state, &headers);
     ok_json(
         state
@@ -136,7 +145,10 @@ pub(super) async fn update_vacation(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Some(response) = maybe_override(&state, "update_vacation", |_| Ok(())) {
+    let account = mail::bearer_account(&state, &headers);
+    if let Some(response) = maybe_override(&state, "update_vacation", |s| {
+        crate::lua::req_set_str(s, "account_id", &account)
+    }) {
         return response;
     }
     if !body.as_object().is_some_and(|settings| {
@@ -151,7 +163,6 @@ pub(super) async fn update_vacation(
     }) {
         return invalid("invalid vacation settings");
     }
-    let account = mail::bearer_account(&state, &headers);
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
     fix.account_logs.gmail.entry(account).or_default().vacation = Some(body.clone());
     ok_json(body)

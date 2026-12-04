@@ -16,7 +16,8 @@ use serde_json::{Map, Value, json};
 
 use super::{AppState, error, ok_json};
 use crate::fixture::{
-    Address, Attachment, Email, Fixture, GmailLabelColor, Mailbox, MutationDiff, Role,
+    Address, Attachment, Email, Fixture, GmailLabelColor, GmailUserLabel, Mailbox, MutationDiff,
+    Role,
 };
 
 /// Resolve the request's bearer to the account it authorizes.
@@ -143,6 +144,9 @@ async fn watch(
     body: Option<axum::Json<Value>>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
+    if let Some(r) = hook(&state, "watch", &account_id, &[], &[]) {
+        return r;
+    }
     let body = body.map_or(Value::Null, |axum::Json(v)| v);
     let topic_name = body
         .get("topicName")
@@ -174,6 +178,9 @@ async fn watch(
 /// bearer-resolved account's watch. Real Gmail returns 204 No Content.
 async fn stop(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let account_id = bearer_account(&state, &headers);
+    if let Some(r) = hook(&state, "stop", &account_id, &[], &[]) {
+        return r;
+    }
     state.shared.push.gmail_watch_clear(&account_id);
     StatusCode::NO_CONTENT.into_response()
 }
@@ -192,49 +199,48 @@ async fn list_labels(State(state): State<AppState>, headers: HeaderMap) -> Respo
         labels.push(label_value(sys, sys, "system", &fixture, &account_id, None));
     }
 
-    // User labels: fixture mailboxes without a role become user
-    // labels.
-    for m in fixture.mailboxes_for(&account_id) {
-        if m.role.is_some() {
-            continue;
-        }
-        let id = format!("Label_{}", m.id);
-        // A label minted via `labels.create` (or recolored via
-        // `labels.patch`) carries a color in the side-map; echo it on
-        // `labels.list` so bifrost's `containers_list` reads the
-        // color back and the create-color round-trip survives resync.
-        let color = fixture.gmail_label_colors.get(&m.id);
-        labels.push(label_value(
-            &id,
-            &m.name,
-            "user",
-            &fixture,
-            &account_id,
-            color,
-        ));
-    }
-
-    // Custom keywords (non-`$` prefixed) on any email become user
-    // labels too. Collect distinct ones.
-    let mut custom: Vec<String> = fixture
-        .emails_for(&account_id)
-        .flat_map(|e| e.keywords.iter().filter(|k| !k.starts_with('$')).cloned())
-        .collect();
-    custom.sort();
-    custom.dedup();
-    for keyword in custom {
-        let id = format!("Label_{keyword}");
-        labels.push(label_value(
-            &id,
-            &keyword,
-            "user",
-            &fixture,
-            &account_id,
-            None,
-        ));
+    // User labels: one per wire id from the registry (roleless
+    // mailboxes, then durable keyword labels). A stored color is echoed
+    // so bifrost's `containers_list` reads it back across a resync.
+    for l in fixture.gmail_user_labels(&account_id) {
+        labels.push(user_label_value(&l, &fixture, &account_id));
     }
 
     ok_json(json!({"labels": labels}))
+}
+
+fn user_label_value(l: &GmailUserLabel, fixture: &Fixture, account_id: &str) -> Value {
+    label_value(
+        &format!("Label_{}", l.suffix),
+        &l.name,
+        "user",
+        fixture,
+        account_id,
+        l.color.as_ref(),
+    )
+}
+
+/// Consult the Lua hook for `command` with the request's resolved
+/// `account_id` plus the given string and string-list fields on `req`.
+/// Runs after bearer resolution and body decoding, before any semantic
+/// check or mutation, so an override means the operation did nothing.
+fn hook(
+    state: &AppState,
+    command: &str,
+    account_id: &str,
+    strs: &[(&str, &str)],
+    lists: &[(&str, &[String])],
+) -> Option<Response> {
+    super::maybe_override(state, command, |s| {
+        crate::lua::req_set_str(s, "account_id", account_id)?;
+        for (k, v) in strs {
+            crate::lua::req_set_str(s, k, v)?;
+        }
+        for (k, v) in lists {
+            crate::lua::req_set_str_array(s, k, v.iter().map(String::as_str))?;
+        }
+        Ok(())
+    })
 }
 
 pub(super) const SYSTEM_LABELS: &[&str] = &[
@@ -297,17 +303,20 @@ fn parse_label_color(body: &Value) -> Option<GmailLabelColor> {
 /// `POST /gmail/v1/users/me/labels` (`labels.create`). Creates a Gmail
 /// user label, modelled as a roleless fixture `Mailbox` (the same
 /// projection `list_labels` reads), so a follow-up `labels.list`
-/// reflects it. An optional `color` is stashed in
-/// `Fixture::gmail_label_colors` keyed by the backing mailbox id so the
-/// color survives a resync - bifrost's `containers_list` reads it back
-/// off `labels.list`. bifrost sends `{ name, labelListVisibility,
-/// messageListVisibility, color? }`.
+/// reflects it. The minted id collides with no mailbox ever issued and
+/// no registered keyword label. An optional `color` is stored on the
+/// label's registry row, so it survives a resync - bifrost's
+/// `containers_list` reads it back off `labels.list`. bifrost sends
+/// `{ name, labelListVisibility, messageListVisibility, color? }`.
 async fn create_label(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::Json(body): axum::Json<Value>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
+    if let Some(r) = hook(&state, "create_label", &account_id, &[], &[]) {
+        return r;
+    }
     let name = match body.get("name").and_then(Value::as_str) {
         Some(n) if !n.is_empty() => n.to_string(),
         _ => {
@@ -321,9 +330,18 @@ async fn create_label(
     let color = parse_label_color(&body);
     let new_id = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        let new_id = fix.mint_mailbox_id();
+        let mut new_id = fix.mint_mailbox_id();
+        while fix
+            .gmail_labels
+            .contains_key(&(account_id.clone(), new_id.clone()))
+        {
+            new_id = fix.mint_mailbox_id();
+        }
         if let Some(c) = color.clone() {
-            fix.gmail_label_colors.insert(new_id.clone(), c);
+            fix.gmail_labels
+                .entry((account_id.clone(), new_id.clone()))
+                .or_default()
+                .color = Some(c);
         }
         let mailbox = Mailbox {
             id: new_id.clone(),
@@ -357,11 +375,15 @@ async fn create_label(
 }
 
 /// `PATCH /gmail/v1/users/me/labels/{id}` (`labels.patch`). The id is
-/// the `Label_<mailbox-id>` form `labels.list` emits. Applies a name
-/// change and/or a color change: an absent `color` key leaves the
-/// color untouched, an explicit `null` clears it, an object recolors.
-/// Persists into the fixture so a subsequent `labels.list` reflects
-/// both. 404 when the id is not a known user label.
+/// the `Label_<suffix>` form `labels.list` emits, for either backing.
+/// Applies a name change and/or a color change: an absent `color` key
+/// leaves the color untouched, an explicit `null` clears it, an object
+/// recolors. A rename of a mailbox-backed label renames the mailbox (a
+/// `mailbox_updated` transition, which IMAP and JMAP see) and clears any
+/// dormant override; a rename of a keyword-only label sets the registry
+/// name. Color and a keyword-label name are label metadata with no
+/// change-log entry, as on real Gmail, where they reach no message's
+/// history. 404 when the id is not a known user label.
 async fn patch_label(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -369,12 +391,24 @@ async fn patch_label(
     axum::Json(body): axum::Json<Value>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
-    let Some(mailbox_id) = label_id.strip_prefix("Label_").map(str::to_string) else {
-        return error(
+    if let Some(r) = hook(
+        &state,
+        "patch_label",
+        &account_id,
+        &[("label_id", &label_id)],
+        &[],
+    ) {
+        return r;
+    }
+    let not_found = || {
+        error(
             StatusCode::NOT_FOUND,
             &format!("label {label_id:?} not found"),
             "notFound",
-        );
+        )
+    };
+    let Some(suffix) = label_id.strip_prefix("Label_").map(str::to_string) else {
+        return not_found();
     };
     let new_name = body.get("name").and_then(Value::as_str).map(str::to_string);
     // Tri-state: absent (leave), null (clear), object (set).
@@ -383,27 +417,23 @@ async fn patch_label(
         Some(v) if v.is_null() => Some(None),
         Some(_) => Some(parse_label_color(&body)),
     };
-    let found = {
-        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        let exists = fix
-            .mailboxes
-            .iter()
-            .any(|m| m.account_id == account_id && m.id == mailbox_id && m.role.is_none());
-        if exists {
-            if let Some(c) = color_update {
-                match c {
-                    Some(color) => {
-                        fix.gmail_label_colors.insert(mailbox_id.clone(), color);
-                    }
-                    None => {
-                        fix.gmail_label_colors.remove(&mailbox_id);
-                    }
-                }
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    let Some(label) = fix.gmail_user_label(&account_id, &suffix) else {
+        drop(fix);
+        return not_found();
+    };
+    let key = (account_id.clone(), suffix.clone());
+    if let Some(c) = color_update {
+        fix.gmail_labels.entry(key.clone()).or_default().color = c;
+    }
+    if let Some(n) = new_name {
+        if label.mailbox {
+            if let Some(row) = fix.gmail_labels.get_mut(&key) {
+                row.name = None;
             }
-            let mid = mailbox_id.clone();
+            let mid = suffix.clone();
             let _ = fix.mutate(move |f| {
-                if let (Some(m), Some(n)) = (f.mailboxes.iter_mut().find(|m| m.id == mid), new_name)
-                {
+                if let Some(m) = f.mailboxes.iter_mut().find(|m| m.id == mid) {
                     m.name = n;
                 }
                 MutationDiff {
@@ -411,37 +441,13 @@ async fn patch_label(
                     ..Default::default()
                 }
             });
-            true
         } else {
-            false
+            fix.gmail_labels.entry(key).or_default().name = Some(n);
         }
-    };
-    if !found {
-        return error(
-            StatusCode::NOT_FOUND,
-            &format!("label {label_id:?} not found"),
-            "notFound",
-        );
     }
-    let fixture = state.fixture();
-    let color = fixture.gmail_label_colors.get(&mailbox_id);
-    match fixture
-        .mailboxes_for(&account_id)
-        .find(|m| m.id == mailbox_id)
-    {
-        Some(m) => ok_json(label_value(
-            &label_id,
-            &m.name,
-            "user",
-            &fixture,
-            &account_id,
-            color,
-        )),
-        None => error(
-            StatusCode::NOT_FOUND,
-            &format!("label {label_id:?} not found"),
-            "notFound",
-        ),
+    match fix.gmail_user_label(&account_id, &suffix) {
+        Some(l) => ok_json(user_label_value(&l, &fix, &account_id)),
+        None => not_found(),
     }
 }
 
@@ -449,21 +455,26 @@ async fn patch_label(
 /// deletes the label and removes it from every message and thread that
 /// carries it; the messages themselves survive. So:
 ///
-/// 1. Each carrying message has the label stripped through
-///    [`modify_one`] - one `history.list` record per message, with the
-///    exact `labelsRemoved` - and a message left in no mailbox lands in
-///    All Mail (the account's `role = "archive"` mailbox). If any message
-///    would be orphaned and the account declares no archive mailbox, the
-///    whole delete is refused up front with the same fixture-gap 400 the
-///    modify paths give, before anything mutates (a v0 fixture-model
+/// 1. Every carrier of the label, through either backing (roleless
+///    mailbox membership or the raw keyword), has it stripped by the same
+///    plan the modify verbs use - one `history.list` record per message,
+///    with the exact `labelsRemoved` - and a message left in no mailbox
+///    lands in All Mail (the account's `role = "archive"` mailbox). The
+///    whole plan is judged before anything mutates: if any carrier would
+///    be orphaned and the account declares no archive mailbox, the delete
+///    is refused with the modify paths' fixture-gap 400 and the label,
+///    its messages and its metadata are untouched (a v0 fixture-model
 ///    limitation, not Gmail behaviour: real Gmail never refuses).
-/// 2. A message carrying a user KEYWORD with the label's id projects the
-///    same `Label_<id>`; that keyword is cleared too, or the message
-///    would still advertise a label that no longer exists.
-/// 3. Child labels (nested by `parent_id`) survive, re-parented to the
-///    deleted label's parent, as Gmail's name-based nesting does.
-/// 4. The mailbox goes through `Fixture::destroy_mailbox_cascade` (now
-///    memberless), which also revokes its ACL grants and drops its color.
+/// 2. The keyword registration and the label's name and color are
+///    dropped. Stored filter actions naming the label are left as
+///    written, so a later write that registers the same suffix again
+///    reactivates them (the id is a function of the suffix).
+/// 3. When a roleless mailbox backs the label, its child labels (nested
+///    by `parent_id`) survive, re-parented to the deleted label's
+///    parent, as Gmail's name-based nesting does, and the mailbox goes
+///    through `Fixture::destroy_mailbox_cascade` (now memberless), which
+///    also revokes its ACL grants. A role-bearing mailbox is never a
+///    label backing, so it is never touched.
 ///
 /// Returns 204; 404 when the id is not a known user label.
 async fn delete_label(
@@ -472,6 +483,15 @@ async fn delete_label(
     Path(label_id): Path<String>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
+    if let Some(r) = hook(
+        &state,
+        "delete_label",
+        &account_id,
+        &[("label_id", &label_id)],
+        &[],
+    ) {
+        return r;
+    }
     let not_found = || {
         error(
             StatusCode::NOT_FOUND,
@@ -479,64 +499,57 @@ async fn delete_label(
             "notFound",
         )
     };
-    let Some(mailbox_id) = label_id.strip_prefix("Label_").map(str::to_string) else {
+    let Some(suffix) = label_id.strip_prefix("Label_").map(str::to_string) else {
         return not_found();
     };
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-    let Some(parent) = fix
-        .mailboxes
-        .iter()
-        .find(|m| m.account_id == account_id && m.id == mailbox_id && m.role.is_none())
-        .map(|m| m.parent_id.clone())
-    else {
+    let Some(label) = fix.gmail_user_label(&account_id, &suffix) else {
         drop(fix);
         return not_found();
     };
-    let has_archive = fix
-        .mailboxes_for(&account_id)
-        .any(|m| m.role == Some(Role::Archive));
-    let members: Vec<String> = fix
+    let carriers: Vec<String> = fix
         .emails_for(&account_id)
-        .filter(|e| e.mailbox_ids.iter().any(|m| m == &mailbox_id))
+        .filter(|e| fix.gmail_label_ids(e).contains(&label_id))
         .map(|e| e.id.clone())
         .collect();
-    let orphans = fix
-        .emails_for(&account_id)
-        .any(|e| !e.mailbox_ids.is_empty() && e.mailbox_ids.iter().all(|m| m == &mailbox_id));
-    if orphans && !has_archive {
-        drop(fix);
-        return modify_gap_error(&ModifyOutcome::NoArchiveMailbox);
-    }
-    let remove = [label_id.clone()];
-    for id in &members {
-        let outcome = modify_one(&mut fix, &account_id, id, &[], &remove);
-        debug_assert_eq!(outcome, ModifyOutcome::Applied, "preflighted strip of {id}");
-    }
-    let acct = account_id.clone();
-    let _ = fix.mutate(move |f| {
-        let mut diff = MutationDiff::default();
-        for idx in 0..f.emails.len() {
-            let e = &f.emails[idx];
-            if e.account_id != acct || !e.keywords.iter().any(|k| k == &mailbox_id) {
-                continue;
-            }
-            f.emails[idx].keywords.retain(|k| k != &mailbox_id);
-            let eid = f.emails[idx].id.clone();
-            diff.email_updated.push(eid);
+    let plans = match plan_patch(
+        &fix,
+        &account_id,
+        &carriers,
+        &[],
+        std::slice::from_ref(&label_id),
+    ) {
+        Ok(plans) => plans,
+        Err(gap) => {
+            drop(fix);
+            return modify_gap_error(&gap);
         }
-        for m in &mut f.mailboxes {
-            if m.parent_id.as_deref() == Some(mailbox_id.as_str()) {
-                m.parent_id = parent.clone();
-                diff.mailbox_updated.push(m.id.clone());
+    };
+    commit_plans(&mut fix, plans);
+    fix.gmail_labels
+        .remove(&(account_id.clone(), suffix.clone()));
+    if label.mailbox {
+        let parent = fix
+            .mailboxes
+            .iter()
+            .find(|m| m.id == suffix)
+            .and_then(|m| m.parent_id.clone());
+        let _ = fix.mutate(move |f| {
+            let mut diff = MutationDiff::default();
+            for m in &mut f.mailboxes {
+                if m.parent_id.as_deref() == Some(suffix.as_str()) {
+                    m.parent_id = parent.clone();
+                    diff.mailbox_updated.push(m.id.clone());
+                }
             }
-        }
-        f.destroy_mailbox_cascade(
-            &mailbox_id,
-            crate::fixture::MemberPolicy::UnlinkDestroyOrphans,
-            &mut diff,
-        );
-        diff
-    });
+            f.destroy_mailbox_cascade(
+                &suffix,
+                crate::fixture::MemberPolicy::UnlinkDestroyOrphans,
+                &mut diff,
+            );
+            diff
+        });
+    }
     drop(fix);
     StatusCode::NO_CONTENT.into_response()
 }
@@ -607,18 +620,15 @@ async fn list_threads(
     };
     let fixture = state.fixture();
     let history_id = fixture.gmail_history_id(&account_id).to_string();
-    let mut threads = thread_summaries(&fixture, &account_id);
-    if let Some(search) = search {
-        // A thread is listed when one of its messages matches the
-        // whole query; its summary (snippet, sort key) stays the
-        // whole thread's.
-        let search = search.bind(
-            &fixture,
-            &account_id,
-            fixture.inventory_emails_for(&account_id),
-        );
-        let hits: std::collections::BTreeSet<&str> = fixture
-            .inventory_emails_for(&account_id)
+    let base = list_base(&fixture, &account_id, &q, search);
+    let mut threads = thread_summaries(&base.messages);
+    if let Some(search) = &base.search {
+        // A thread is listed when one of its base messages matches the
+        // whole query; its summary (snippet, sort key) stays that of
+        // all its base messages.
+        let hits: std::collections::BTreeSet<&str> = base
+            .messages
+            .iter()
             .filter(|e| search.matches(&fixture, e))
             .map(|e| e.thread_id.as_str())
             .collect();
@@ -664,9 +674,66 @@ struct ThreadSummary {
     received_at: jiff::Timestamp,
 }
 
-fn thread_summaries(fixture: &Fixture, account_id: &str) -> Vec<ThreadSummary> {
+/// The messages a list request selects from, before `q`: the account's
+/// inventory, less every Spam / Trash message the request does not open
+/// (`includeSpamTrash=true` opens both; otherwise only what the query
+/// itself opens, see [`super::search::Query::scope`]). Applied before
+/// counting and paging on both list routes, and the thread list builds
+/// its summaries from it, so a hidden Trash message neither supplies a
+/// snippet nor moves its thread up the page.
+struct ListBase<'a> {
+    messages: Vec<&'a Email>,
+    search: Option<super::search::Query>,
+}
+
+fn list_base<'a>(
+    fixture: &'a Fixture,
+    account_id: &'a str,
+    q: &GmailQuery,
+    search: Option<super::search::Query>,
+) -> ListBase<'a> {
+    let search = search.map(|s| {
+        s.bind(
+            fixture,
+            account_id,
+            fixture.inventory_emails_for(account_id),
+        )
+    });
+    let scope = if q.include_spam_trash.as_deref() == Some("true") {
+        super::search::SpamTrashScope::ALL
+    } else {
+        search
+            .as_ref()
+            .map(super::search::Query::scope)
+            .unwrap_or_default()
+    };
+    let inventory = fixture.inventory_emails_for(account_id);
+    if scope == super::search::SpamTrashScope::ALL {
+        return ListBase {
+            messages: inventory.collect(),
+            search,
+        };
+    }
+    // `SPAM` / `TRASH` project from membership in a junk / trash role
+    // mailbox, so the closed mailboxes are resolved once per request.
+    let closed: std::collections::HashSet<&str> = fixture
+        .mailboxes
+        .iter()
+        .filter(|m| {
+            (m.role == Some(Role::Junk) && !scope.spam)
+                || (m.role == Some(Role::Trash) && !scope.trash)
+        })
+        .map(|m| m.id.as_str())
+        .collect();
+    let messages = inventory
+        .filter(|e| !e.mailbox_ids.iter().any(|m| closed.contains(m.as_str())))
+        .collect();
+    ListBase { messages, search }
+}
+
+fn thread_summaries(messages: &[&Email]) -> Vec<ThreadSummary> {
     let mut by_thread: std::collections::BTreeMap<String, Vec<&Email>> = Default::default();
-    for e in fixture.inventory_emails_for(account_id) {
+    for e in messages {
         by_thread.entry(e.thread_id.clone()).or_default().push(e);
     }
     let mut out: Vec<ThreadSummary> = by_thread
@@ -970,9 +1037,9 @@ async fn list_messages(
         Err(r) => return r,
     };
     let fixture = state.fixture();
-    let mut messages: Vec<&Email> = fixture.inventory_emails_for(&account_id).collect();
-    if let Some(search) = search {
-        let search = search.bind(&fixture, &account_id, messages.iter().copied());
+    let base = list_base(&fixture, &account_id, &q, search);
+    let mut messages = base.messages;
+    if let Some(search) = &base.search {
         messages.retain(|e| search.matches(&fixture, e));
     }
     // Most-recent message first; id-lex tiebreak for byte determinism.
@@ -1301,6 +1368,20 @@ async fn send_message(
     axum::Json(body): axum::Json<Value>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
+    let thread_hint = body
+        .get("threadId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if let Some(r) = hook(
+        &state,
+        "send_message",
+        &account_id,
+        &[("thread_id", &thread_hint)],
+        &[],
+    ) {
+        return r;
+    }
     let Some(raw_b64) = body.get("raw").and_then(Value::as_str) else {
         return error(
             StatusCode::BAD_REQUEST,
@@ -1399,40 +1480,54 @@ async fn modify_message(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let outcome = {
-        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        modify_one(&mut fix, &account_id, &message_id, &add, &remove)
-    };
-    match outcome {
-        ModifyOutcome::Applied => {}
-        ModifyOutcome::NotFound => {
-            return error(
-                StatusCode::NOT_FOUND,
-                &format!("message {message_id:?} not found"),
-                "notFound",
-            );
-        }
-        other => return modify_gap_error(&other),
+    if let Some(r) = hook(
+        &state,
+        "modify_message",
+        &account_id,
+        &[("message_id", &message_id)],
+        &[("add_label_ids", &add), ("remove_label_ids", &remove)],
+    ) {
+        return r;
     }
-    let fixture = state.fixture();
-    match fixture.emails_for(&account_id).find(|e| e.id == message_id) {
-        Some(e) => ok_json(message_value(e, &fixture)),
-        None => error(
+    // Target, plan, commit and response under one write guard, so no
+    // concurrent step can land between them.
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    if !fix.emails_for(&account_id).any(|e| e.id == message_id) {
+        drop(fix);
+        return error(
             StatusCode::NOT_FOUND,
             &format!("message {message_id:?} not found"),
             "notFound",
-        ),
+        );
     }
+    match plan_patch(
+        &fix,
+        &account_id,
+        std::slice::from_ref(&message_id),
+        &add,
+        &remove,
+    ) {
+        Ok(plans) => commit_plans(&mut fix, plans),
+        Err(gap) => {
+            drop(fix);
+            return modify_gap_error(&gap);
+        }
+    }
+    let e = fix
+        .emails_for(&account_id)
+        .find(|e| e.id == message_id)
+        .expect("a label patch never destroys its message");
+    ok_json(message_value(e, &fix))
 }
 
 /// Ids of every message in `thread_id` owned by `account_id`, oldest
 /// first. Empty when the thread does not exist in the account, which
 /// the thread-scoped handlers turn into a 404 rather than a silent
 /// no-op success (a consumer that mutated a thread it cannot see has
-/// a real problem, and Gmail says `notFound` too).
-fn thread_message_ids(state: &AppState, account_id: &str, thread_id: &str) -> Vec<String> {
-    let fixture = state.fixture();
-    let mut messages: Vec<&Email> = fixture
+/// a real problem, and Gmail says `notFound` too). Called under the
+/// write guard the mutation then takes effect under.
+fn thread_message_ids(fix: &Fixture, account_id: &str, thread_id: &str) -> Vec<String> {
+    let mut messages: Vec<&Email> = fix
         .emails_for(account_id)
         .filter(|e| e.thread_id == thread_id)
         .collect();
@@ -1443,7 +1538,7 @@ fn thread_message_ids(state: &AppState, account_id: &str, thread_id: &str) -> Ve
 /// `POST /gmail/v1/users/me/threads/{id}/modify`.
 ///
 /// The thread half of the mutation surface. It is deliberately the
-/// same `modify_one` per message that `messages/{id}/modify` uses,
+/// same per-message plan and commit that `messages/{id}/modify` uses,
 /// looped over the whole thread, rather than a thread-level shortcut:
 /// real Gmail records one history entry per message, and the whole
 /// point of a multi-message-thread gate is telling "one message
@@ -1464,31 +1559,39 @@ async fn modify_thread(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let ids = thread_message_ids(&state, &account_id, &thread_id);
+    if let Some(r) = hook(
+        &state,
+        "modify_thread",
+        &account_id,
+        &[("thread_id", &thread_id)],
+        &[("add_label_ids", &add), ("remove_label_ids", &remove)],
+    ) {
+        return r;
+    }
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    let ids = thread_message_ids(&fix, &account_id, &thread_id);
     if ids.is_empty() {
+        drop(fix);
         return error(
             StatusCode::NOT_FOUND,
             &format!("thread {thread_id:?} not found"),
             "notFound",
         );
     }
-    let gap = {
-        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        apply_patch_to_ids(&mut fix, &account_id, &ids, &add, &remove)
-    };
-    if let Some(gap) = gap {
-        return modify_gap_error(&gap);
+    match plan_patch(&fix, &account_id, &ids, &add, &remove) {
+        Ok(plans) => commit_plans(&mut fix, plans),
+        Err(gap) => {
+            drop(fix);
+            return modify_gap_error(&gap);
+        }
     }
-    let fixture = state.fixture();
+    let fixture = &*fix;
     let mut messages: Vec<&Email> = fixture
         .emails_for(&account_id)
         .filter(|e| e.thread_id == thread_id)
         .collect();
     messages.sort_by_key(|e| e.received_at);
-    let messages_json: Vec<Value> = messages
-        .iter()
-        .map(|e| message_value(e, &fixture))
-        .collect();
+    let messages_json: Vec<Value> = messages.iter().map(|e| message_value(e, fixture)).collect();
     ok_json(json!({
         "id": thread_id,
         "historyId": fixture.gmail_history_id(&account_id).to_string(),
@@ -1506,20 +1609,29 @@ async fn delete_thread(
     Path(thread_id): Path<String>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
-    let ids = thread_message_ids(&state, &account_id, &thread_id);
+    if let Some(r) = hook(
+        &state,
+        "delete_thread",
+        &account_id,
+        &[("thread_id", &thread_id)],
+        &[],
+    ) {
+        return r;
+    }
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    let ids = thread_message_ids(&fix, &account_id, &thread_id);
     if ids.is_empty() {
+        drop(fix);
         return error(
             StatusCode::NOT_FOUND,
             &format!("thread {thread_id:?} not found"),
             "notFound",
         );
     }
-    {
-        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        for id in &ids {
-            delete_one(&mut fix, &account_id, id);
-        }
+    for id in &ids {
+        delete_one(&mut fix, &account_id, id);
     }
+    drop(fix);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -1539,51 +1651,138 @@ async fn batch_modify(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let gap = {
-        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        apply_patch_to_ids(&mut fix, &account_id, &ids, &add, &remove)
-    };
-    if let Some(gap) = gap {
-        return modify_gap_error(&gap);
+    if let Some(r) = hook(
+        &state,
+        "batch_modify",
+        &account_id,
+        &[],
+        &[
+            ("ids", &ids),
+            ("add_label_ids", &add),
+            ("remove_label_ids", &remove),
+        ],
+    ) {
+        return r;
     }
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    match plan_patch(&fix, &account_id, &ids, &add, &remove) {
+        Ok(plans) => commit_plans(&mut fix, plans),
+        Err(gap) => {
+            drop(fix);
+            return modify_gap_error(&gap);
+        }
+    }
+    drop(fix);
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// Apply one label patch to every id, returning the first
-/// fixture-authoring gap encountered (if any).
+/// One message's final mailbox and keyword sets under a label patch.
+#[derive(Debug)]
+struct PlannedPatch {
+    account_id: String,
+    message_id: String,
+    mailboxes: Vec<String>,
+    keywords: Vec<String>,
+}
+
+/// Plan one label patch over every id, judging the WHOLE request before
+/// anything mutates: either every target's final state is representable
+/// or the request is refused untouched.
 ///
-/// Unknown ids stay a silent skip: real Gmail's `batchModify` is a
-/// bulk verb over a client-supplied id list and does not itemise
-/// per-id failures, and bifrost reads no body from it. A gap in the
-/// FIXTURE is different in kind - it means the mock cannot express
-/// what was asked - so it surfaces as a request-level 400.
+/// Unknown ids are a silent skip: real Gmail's `batchModify` is a bulk
+/// verb over a client-supplied id list and does not itemise per-id
+/// failures, and bifrost reads no body from it (the singular and thread
+/// verbs 404 before planning). A gap in the FIXTURE is different in kind
+/// (it means the mock cannot express what was asked), so it surfaces as
+/// a request-level 400: an invalid label id or an undeclared system
+/// container (a function of the request alone), or a message the patch
+/// would leave in no mailbox with no archive mailbox to land it in (a
+/// function of each target's membership, found here for every target
+/// before the first commit).
 ///
-/// The `UnknownContainer` check is a pure function of
-/// `(account, addLabelIds)`, so it is hoisted ahead of the loop and
-/// the whole request is refused untouched. `NoArchiveMailbox` depends
-/// on the individual message's membership, so it can only be found
-/// mid-loop; the loop stops at the first one rather than pressing on.
-///
-/// Each id is a separate `Fixture::mutate`, so `history.list` gets one
-/// record per MESSAGE, which is what real Gmail emits and what makes a
-/// bulk patch distinguishable from a thread-level one in a delta.
-fn apply_patch_to_ids(
-    fix: &mut Fixture,
+/// A message whose final sets equal its current ones is left out of the
+/// plan: a no-op records no transition. Duplicate ids are planned once.
+fn plan_patch(
+    fix: &Fixture,
     account_id: &str,
     ids: &[String],
     add: &[String],
     remove: &[String],
-) -> Option<ModifyOutcome> {
+) -> Result<Vec<PlannedPatch>, ModifyOutcome> {
     if let Some(gap) = check_containers(fix, account_id, add, remove) {
-        return Some(gap);
+        return Err(gap);
     }
+    let archive = fix
+        .mailboxes_for(account_id)
+        .find(|m| m.role == Some(Role::Archive))
+        .map(|m| m.id.clone());
+    let mut seen = std::collections::HashSet::new();
+    let mut plans = Vec::new();
     for id in ids {
-        match modify_one(fix, account_id, id, add, remove) {
-            ModifyOutcome::Applied | ModifyOutcome::NotFound => {}
-            other => return Some(other),
+        if !seen.insert(id.as_str()) {
+            continue;
         }
+        let Some(e) = fix.emails_for(account_id).find(|e| &e.id == id) else {
+            continue;
+        };
+        let mut mailboxes = e.mailbox_ids.clone();
+        let mut keywords = e.keywords.clone();
+        for label in add {
+            apply_gmail_label(fix, account_id, &mut mailboxes, &mut keywords, label, true);
+        }
+        for label in remove {
+            apply_gmail_label(fix, account_id, &mut mailboxes, &mut keywords, label, false);
+        }
+        if mailboxes.is_empty() {
+            match &archive {
+                Some(mb) => mailboxes.push(mb.clone()),
+                None => return Err(ModifyOutcome::NoArchiveMailbox),
+            }
+        }
+        // The unit of comparison is the final SET: `add UNREAD` +
+        // `remove UNREAD` reorders the keyword list without changing it.
+        let same = |a: &[String], b: &[String]| {
+            a.iter().collect::<std::collections::BTreeSet<_>>()
+                == b.iter().collect::<std::collections::BTreeSet<_>>()
+        };
+        if same(&mailboxes, &e.mailbox_ids) && same(&keywords, &e.keywords) {
+            continue;
+        }
+        plans.push(PlannedPatch {
+            account_id: account_id.to_string(),
+            message_id: id.clone(),
+            mailboxes,
+            keywords,
+        });
     }
-    None
+    Ok(plans)
+}
+
+/// Commit planned patches, one `Fixture::mutate` per message, so
+/// `history.list` gets one record per MESSAGE, which is what real Gmail
+/// emits and what makes a bulk patch distinguishable from a thread-level
+/// one in a delta. The caller holds the write guard the plan was made
+/// under, so the plan is still exact.
+fn commit_plans(fix: &mut Fixture, plans: Vec<PlannedPatch>) {
+    for p in plans {
+        let _ = fix.mutate(move |f| {
+            let Some(idx) = f
+                .emails
+                .iter()
+                .position(|e| e.account_id == p.account_id && e.id == p.message_id)
+            else {
+                return MutationDiff::default();
+            };
+            let old = std::mem::replace(&mut f.emails[idx].mailbox_ids, p.mailboxes.clone());
+            f.emails[idx].keywords = p.keywords;
+            f.sync_mailbox_uids(&p.message_id, &old, &p.mailboxes);
+            // `record_transition` derives the `history.list` label delta.
+            MutationDiff {
+                email_updated: vec![p.message_id],
+                ..Default::default()
+            }
+        });
+    }
 }
 
 /// Pre-flight one label patch before any message is touched. Pure
@@ -1624,29 +1823,23 @@ fn check_containers(
 /// lists category labels, so no client that reads `labels.list` can
 /// have learned one from here.
 ///
-/// A `Label_<x>` id is accepted whether or not anything carries `<x>`
-/// yet: in this fixture model a user label with no roleless mailbox
-/// behind it IS a user keyword, which `labels.list` shows only while
-/// some message carries it, so refusing an unlisted one would refuse a
-/// label the client legitimately saw before its last carrier went
-/// away. A `$`-prefixed suffix is refused: those are the internal flag
-/// keywords (`$seen`, `$draft`, ...) that already project as `UNREAD`
-/// / `DRAFT`, and writing them through `Label_` would bypass the
-/// read-only rule above. The roleless mailbox lookup comes first, so a
-/// fixture mailbox whose id happens to start with `$` (which the loader
-/// permits and `labels.list` advertises) stays writable, and the
-/// `labels.delete` cascade, which strips it through this same path,
-/// keeps working. So a misspelt system id or prefix (`Labl_work`) is
-/// refused, but a misspelt user label suffix (`Label_wrok`) still lands
-/// as a new keyword label.
+/// A `Label_<x>` id must name an existing user label of the account
+/// ([`Fixture::gmail_user_label`]): a live roleless mailbox `<x>`, or a
+/// registered keyword label, which stays registered after its last
+/// carrier goes away, as a real Gmail label does. So a misspelt user
+/// label suffix (`Label_wrok`) is refused like a misspelt system id; a
+/// new label is made with `labels.create`. A `$`-prefixed keyword is
+/// never registered: those are the internal flag keywords (`$seen`,
+/// `$draft`, ...) that already project as `UNREAD` / `DRAFT`. A fixture
+/// mailbox whose id starts with `$` (which the loader permits and
+/// `labels.list` advertises) is still a label, and writing it toggles
+/// only the membership.
 pub(super) fn writable_label(fix: &Fixture, account_id: &str, label: &str) -> bool {
     match label {
         "INBOX" | "TRASH" | "SPAM" | "UNREAD" | "STARRED" | "IMPORTANT" => true,
-        other => other.strip_prefix("Label_").is_some_and(|name| {
-            fix.mailboxes_for(account_id)
-                .any(|m| m.id == name && m.role.is_none())
-                || (!name.is_empty() && !name.starts_with('$'))
-        }),
+        other => other
+            .strip_prefix("Label_")
+            .is_some_and(|suffix| fix.gmail_user_label(account_id, suffix).is_some()),
     }
 }
 
@@ -1662,6 +1855,9 @@ async fn batch_delete(
         Ok(ids) => ids,
         Err(r) => return r,
     };
+    if let Some(r) = hook(&state, "batch_delete", &account_id, &[], &[("ids", &ids)]) {
+        return r;
+    }
     {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
         for id in &ids {
@@ -1713,7 +1909,7 @@ fn label_patch(body: &Value) -> Result<(Vec<String>, Vec<String>), Response> {
     ))
 }
 
-/// Turn a fixture-authoring gap surfaced by [`modify_one`] into a
+/// Turn a fixture-authoring gap surfaced by [`plan_patch`] into a
 /// Gmail-shaped 400 that names the missing fixture declaration.
 ///
 /// Loud on purpose. Both arms describe a state the mock cannot
@@ -1732,24 +1928,17 @@ fn modify_gap_error(outcome: &ModifyOutcome) -> Response {
              mailbox with the matching role; add one to the fixture"
         ),
         ModifyOutcome::InvalidLabel(label) => format!("Invalid label: {label}"),
-        ModifyOutcome::Applied | ModifyOutcome::NotFound => "unexpected modify outcome".to_string(),
     };
     error(StatusCode::BAD_REQUEST, &message, "invalidArgument")
 }
 
-/// Outcome of one [`modify_one`] label patch.
-///
-/// Richer than the old `bool` because two of the three arms are
-/// fixture-authoring gaps that used to be silent: a patch that lands
-/// nowhere is worse than a patch that is refused, because the client
-/// believes it succeeded.
+/// Why [`plan_patch`] refused a whole label patch. Each is a request the
+/// mock cannot express, refused loudly: a patch that lands nowhere is
+/// worse than a patch that is refused, because the client believes it
+/// succeeded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ModifyOutcome {
-    /// Patch applied; the transition is recorded.
-    Applied,
-    /// No such message id in this account.
-    NotFound,
-    /// The patch would have left the message in no mailbox at all and
+    /// The patch would have left a message in no mailbox at all and
     /// the account declares no `role = "archive"` mailbox to hold it.
     /// See the module comment on Gmail archive semantics. Nothing was
     /// mutated.
@@ -1796,10 +1985,7 @@ fn container_mailbox(fix: &Fixture, account_id: &str, label: &str) -> Option<Str
         .map(|m| m.id.clone())
 }
 
-/// Apply a Gmail label patch to one fixture email, recording an
-/// `email_updated` transition plus the Gmail label-set delta sidecar
-/// so `history.list` projects the precise `labelsAdded` /
-/// `labelsRemoved`.
+/// The label-patch rules [`plan_patch`] applies to each message.
 ///
 /// Adds are applied before removes. That ordering is what makes a
 /// combined add-and-remove patch - the shape a bulk move drives, one
@@ -1844,74 +2030,77 @@ fn container_mailbox(fix: &Fixture, account_id: &str, label: &str) -> Option<Str
 /// takes the third answer: `EXPUNGE` destroys a message that loses its
 /// last mailbox. Graph never reaches the case; a move always writes
 /// one non-empty parent folder.)
-fn modify_one(
-    fix: &mut Fixture,
+///
+/// ## User labels: one id, two backings
+///
+/// `Label_<x>` projects from a roleless mailbox `<x>` and from the raw
+/// keyword `<x>` alike. Adding it is a no-op when the message already
+/// projects it through either backing (so a Gmail no-op never files a
+/// message into an IMAP / JMAP mailbox); otherwise it uses the mailbox
+/// when one exists, else the keyword. Removing it clears BOTH backings,
+/// so the label really leaves the message. A `$` suffix never touches a
+/// keyword: a roleless mailbox `$seen` toggles only its membership.
+fn apply_gmail_label(
+    fix: &Fixture,
     account_id: &str,
-    message_id: &str,
-    add: &[String],
-    remove: &[String],
-) -> ModifyOutcome {
-    let acct = account_id.to_string();
-    let mid = message_id.to_string();
-    if !fix.emails_for(account_id).any(|e| e.id == message_id) {
-        return ModifyOutcome::NotFound;
-    }
-    // Pre-flight the container adds so an unrepresentable destination
-    // is refused before anything is mutated.
-    if let Some(gap) = check_containers(fix, account_id, add, remove) {
-        return gap;
-    }
-    let archive_mailbox = fix
-        .mailboxes_for(account_id)
-        .find(|m| m.role == Some(Role::Archive))
-        .map(|m| m.id.clone());
-
-    let mut refused = false;
-    let _ = fix.mutate(|f| {
-        let Some(idx) = f
-            .emails
-            .iter()
-            .position(|e| e.account_id == acct && e.id == mid)
-        else {
-            return MutationDiff::default();
-        };
-        let old_mailboxes = f.emails[idx].mailbox_ids.clone();
-        // `apply_gmail_label` touches exactly these two fields, so
-        // they are the whole rollback snapshot.
-        let old_keywords = f.emails[idx].keywords.clone();
-        for label in add {
-            apply_gmail_label(f, idx, &acct, label, true);
-        }
-        for label in remove {
-            apply_gmail_label(f, idx, &acct, label, false);
-        }
-        if f.emails[idx].mailbox_ids.is_empty() {
-            match &archive_mailbox {
-                Some(mb) => f.emails[idx].mailbox_ids.push(mb.clone()),
-                None => {
-                    // Roll back wholesale and report. An empty
-                    // `MutationDiff` is a no-op inside `record_transition`
-                    // (no state bump, no transition), so the refusal
-                    // leaves no trace on the change log.
-                    f.emails[idx].mailbox_ids = old_mailboxes;
-                    f.emails[idx].keywords = old_keywords;
-                    refused = true;
-                    return MutationDiff::default();
+    mailboxes: &mut Vec<String>,
+    keywords: &mut Vec<String>,
+    label: &str,
+    add: bool,
+) {
+    let container = match label {
+        // `UNREAD` present == NOT `$seen`, so adding UNREAD clears
+        // `$seen` and removing UNREAD sets it.
+        "UNREAD" => return toggle_keyword(keywords, "$seen", !add),
+        "STARRED" => return toggle_keyword(keywords, "$flagged", add),
+        "INBOX" => Role::Inbox,
+        "TRASH" => Role::Trash,
+        "SPAM" => Role::Junk,
+        "IMPORTANT" => Role::Important,
+        other => {
+            // Every id reaching here passed [`check_containers`], so the
+            // non-`Label_` fall-through is structural.
+            let Some(suffix) = other.strip_prefix("Label_") else {
+                return;
+            };
+            let mailbox = fix
+                .mailboxes_for(account_id)
+                .any(|m| m.id == suffix && m.role.is_none());
+            let keyword = crate::fixture::gmail_keyword_label(suffix);
+            if add {
+                let projected = (mailbox && mailboxes.iter().any(|m| m == suffix))
+                    || (keyword && keywords.iter().any(|k| k == suffix));
+                if projected {
+                    return;
+                }
+                if mailbox {
+                    mailboxes.push(suffix.to_string());
+                } else if keyword {
+                    keywords.push(suffix.to_string());
+                }
+            } else {
+                if mailbox {
+                    mailboxes.retain(|m| m != suffix);
+                }
+                if keyword {
+                    keywords.retain(|k| k != suffix);
                 }
             }
+            return;
         }
-        let new_mailboxes = f.emails[idx].mailbox_ids.clone();
-        f.sync_mailbox_uids(&mid, &old_mailboxes, &new_mailboxes);
-        // `record_transition` derives the `history.list` label delta.
-        MutationDiff {
-            email_updated: vec![mid.clone()],
-            ..Default::default()
-        }
-    });
-    if refused {
-        ModifyOutcome::NoArchiveMailbox
-    } else {
-        ModifyOutcome::Applied
+    };
+    let role_of = |id: &str| {
+        fix.mailboxes
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.role)
+    };
+    if !add {
+        mailboxes.retain(|m| role_of(m) != Some(container));
+    } else if !mailboxes.iter().any(|m| role_of(m) == Some(container))
+        && let Some(mb) = container_mailbox(fix, account_id, label)
+    {
+        mailboxes.push(mb);
     }
 }
 
@@ -1944,67 +2133,12 @@ fn delete_one(fix: &mut Fixture, account_id: &str, message_id: &str) -> bool {
     true
 }
 
-/// Toggle a single Gmail label on / off for `f.emails[idx]`, inverting
-/// `Fixture::gmail_label_ids`. Every id reaching here passed
-/// [`check_containers`], which refuses the request on any id
-/// [`writable_label`] rejects, so the fall-through arm is structural.
-fn apply_gmail_label(f: &mut Fixture, idx: usize, account_id: &str, label: &str, add: bool) {
-    match label {
-        // `UNREAD` present == NOT `$seen`, so adding UNREAD clears
-        // `$seen` and removing UNREAD sets it.
-        "UNREAD" => toggle_keyword(&mut f.emails[idx].keywords, "$seen", !add),
-        "STARRED" => toggle_keyword(&mut f.emails[idx].keywords, "$flagged", add),
-        "INBOX" => toggle_role_membership(f, idx, account_id, Role::Inbox, add),
-        "TRASH" => toggle_role_membership(f, idx, account_id, Role::Trash, add),
-        "SPAM" => toggle_role_membership(f, idx, account_id, Role::Junk, add),
-        "IMPORTANT" => toggle_role_membership(f, idx, account_id, Role::Important, add),
-        other => {
-            let Some(name) = other.strip_prefix("Label_") else {
-                return;
-            };
-            // `Label_<x>` projects from either a roleless mailbox whose
-            // id is `<x>` or a user keyword `<x>` (see gmail_label_ids).
-            let mailbox_id = f
-                .mailboxes_for(account_id)
-                .find(|m| m.id == name && m.role.is_none())
-                .map(|m| m.id.clone());
-            match mailbox_id {
-                Some(mb) => toggle_membership(f, idx, &mb, add),
-                None => toggle_keyword(&mut f.emails[idx].keywords, name, add),
-            }
-        }
-    }
-}
-
 fn toggle_keyword(keywords: &mut Vec<String>, kw: &str, present: bool) {
     let has = keywords.iter().any(|k| k == kw);
     if present && !has {
         keywords.push(kw.to_string());
     } else if !present && has {
         keywords.retain(|k| k != kw);
-    }
-}
-
-/// Add / remove the role-mailbox membership for the email at `idx`,
-/// resolving the account's mailbox carrying `role`. No-op when the
-/// account has no mailbox with that role.
-fn toggle_role_membership(f: &mut Fixture, idx: usize, account_id: &str, role: Role, add: bool) {
-    let mailbox_id = f
-        .mailboxes_for(account_id)
-        .find(|m| m.role == Some(role))
-        .map(|m| m.id.clone());
-    if let Some(mb) = mailbox_id {
-        toggle_membership(f, idx, &mb, add);
-    }
-}
-
-fn toggle_membership(f: &mut Fixture, idx: usize, mailbox_id: &str, add: bool) {
-    let email = &mut f.emails[idx];
-    let has = email.mailbox_ids.iter().any(|m| m == mailbox_id);
-    if add && !has {
-        email.mailbox_ids.push(mailbox_id.to_string());
-    } else if !add && has {
-        email.mailbox_ids.retain(|m| m != mailbox_id);
     }
 }
 
@@ -2362,10 +2496,9 @@ fn hex(b: u8) -> Option<u8> {
 /// The list routes' selection parameters: `q` parsed and validated in
 /// full before any message is read (`src/gmail/search.rs`; an
 /// unmodelled piece is 400 `invalidQuery` naming it), and
-/// `includeSpamTrash` checked as a boolean. The list base always holds
-/// Spam and Trash, which is what `includeSpamTrash=true` (bifrost sends
-/// it on every list) asks for; `false` and omission are accepted and
-/// list the same set.
+/// `includeSpamTrash` checked as a boolean. `true` (bifrost sends it on
+/// every list) lists Spam and Trash; `false` and omission leave them out
+/// unless the query opens them ([`list_base`]).
 fn parse_search(q: &GmailQuery) -> Result<Option<super::search::Query>, Response> {
     if let Some(v) = q.include_spam_trash.as_deref()
         && v != "true"
