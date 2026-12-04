@@ -395,7 +395,12 @@ there.
   Mutations land via `Fixture::mutate` and append the same
   `event_*` transitions Graph and CalDAV write. `Calendar/changes`
   and `CalendarEvent/changes` are the shared `/changes` handler.
-- Calendar time zones: every stored `Event` time is a real instant;
+- Calendar time zones: every stored timed `Event` endpoint is a real
+  instant except a FLOATING one (CalDAV writes it: no TZID, no `Z`),
+  which is a civil label read in a frame per reader - CalDAV the
+  REPORT's `C:timezone` else the collection zone, Graph and Google the
+  calendar zone, JMAP the query zone (`Series::in_frame`); a floating
+  series keys its slots civilly, so its identity is frame-free.
   `Event::time_zone` is the zone the event was written in, the anchor
   each projection renders it in and a client expands its recurrence
   in. Fixtures author a zoned time as the zone's wall clock, converted
@@ -559,7 +564,12 @@ there.
   `calendarView`, the JMAP `CalendarEvent/query` and CalDAV
   `time-range` matches. Its module docs hold the rules (gap / fold
   resolution, COUNT, EXDATE, instance ids
-  `{master}_{YYYYMMDDTHHMMSSZ}` as a reserved namespace).
+  `{master}_{YYYYMMDDTHHMMSSZ}` as a reserved namespace, floating
+  series keyed and expanded civilly then framed per reader).
+  `src/recurrence/floating.rs` holds what the surfaces that cannot
+  spell a floating time do with one: Graph and Google read it in the
+  calendar zone, and a timing write (any write to a mixed event)
+  commits that reading first, refusing rather than losing an edit.
 - `src/people/` - Google People API mock (sibling listener to
   Gmail; real People API lives on a separate host). `mod.rs`
   (router, AppState, bearer middleware, `serve` entry,
@@ -698,6 +708,16 @@ there.
   ending each occurrence by its day, a gap-written JMAP start recurring
   at the written clock, and all-day dates in their Google / Graph
   frame.
+- `tests/caldav_floating.rs` - floating times: a floating DTSTART
+  beside a zoned DTEND stored and framed per REPORT (a point where the
+  frame inverts it, same bytes and ETag in every frame), a floating
+  UNTIL across a fold, a nominal DURATION across DST, a detached
+  occurrence moving between windows, spring-forward slots kept as
+  distinct civil keys, a raw floating body timed by itself, MOVE
+  reframing in the destination, and Graph / Google reading in the
+  calendar zone with civil instance ids, keeping floating through
+  metadata writes and committing the zoned reading on timing writes
+  (refusing a commit that would lose an edit).
 - `tests/gcal.rs` - Google Calendar integration tests via
   `tower::ServiceExt::oneshot`. Covers calendarList, events
   listing with paging + syncToken + 410 recovery, create /
@@ -1502,10 +1522,10 @@ kept, one `event_updated`) write through
 `Fixture::mutate` and record `event_*` transitions parallel to
 Graph / CalDAV / JMAP, so a Google-Calendar create surfaces in
 a Graph `calendarView/delta` follow-up. Sentinel grows
-`GCAL <port>`; brokkr orchestration plumbs
-`RATATOSKR_TEST_GCAL_ENDPOINT`. ratatoskr-side override
-parallel to `RATATOSKR_TEST_GMAIL_ENDPOINT` hasn't landed
-yet - listener is ready when it does.
+`GCAL <port>`, which ratatoskr's harness maps to
+`RATATOSKR_TEST_GCAL_ENDPOINT` (parallel to
+`RATATOSKR_TEST_GMAIL_ENDPOINT`), the base bifrost's Google Calendar
+client takes.
 
 Google People API: complete for v0's contacts read + write-back path. Sibling
 listener to Gmail (real People API lives on a different host).
@@ -1554,17 +1574,23 @@ bifrost's `address_books_list`) projects the fixture's
 `[[contact_group]]` rows; `serialize_person` emits the per-Person
 `memberships[]`. Catchall returns the People error
 envelope. Mounted on `--people-port`; sentinel grows a
-`PEOPLE <port>\n` line; brokkr orchestration plumbs
-`RATATOSKR_TEST_PEOPLE_ENDPOINT`. ratatoskr-side override
-(parallel to `RATATOSKR_TEST_GMAIL_ENDPOINT`) hasn't landed yet
-- when it does, sæhrimnir is already in place to receive it.
+`PEOPLE <port>\n` line, which ratatoskr's harness maps to
+`RATATOSKR_TEST_PEOPLE_ENDPOINT` (parallel to
+`RATATOSKR_TEST_GMAIL_ENDPOINT`), the base bifrost's People client
+takes.
 
 Gmail: complete for v0's mail-sync path. `/gmail/v1/users/me/profile`
-+ `/labels` (list, plus `create` / `patch` / `delete` for user-label CRUD, the created label's `color` stored and echoed back in `labels.list` for the color round-trip) + `/threads` (list paginated by `nextPageToken`, with
++ `/labels` (list, plus `create` / `patch` / `delete` for user-label CRUD
+over one durable user label per `Label_<x>` id, `Fixture::gmail_labels`:
+a roleless mailbox and a registered keyword both back the same id, a
+keyword label outlives its last carrier, writes refuse an id the account
+has no label for, and the label's `color` round-trips through
+`labels.list`) + `/threads` (list paginated by `nextPageToken`, with
 `q` search evaluated by `src/gmail/search.rs` - the Gmail operators
 bifrost's search encoder builds, Gmail precedence, a thread matching
 through any one message, anything unmodelled a 400 `invalidQuery`
-naming the piece) + `/threads/{id}` (full MIME payload
+naming the piece; Spam and Trash listed only under
+`includeSpamTrash=true` or a query that opens them) + `/threads/{id}` (full MIME payload
 projection of fixture emails into Gmail's nested mimePart shape) +
 `/messages` (message-centric list - bifrost's `GoogleAccount`
 backfills via `messages.list`, not `threads`; same `q` search and
@@ -1588,7 +1614,10 @@ from each email's label set at the previous transition
 (`Observed::emails`) and now, so every protocol's write reports it,
 and is always MESSAGE-scoped, never thread-scoped, which is what lets a
 consumer tell "one message of this thread changed" apart from
-"every message in this thread changed". An evicted
+"every message in this thread changed". A step that deletes and
+re-adds one id is cut into records sharing the transition id, so a
+client draining adds before deletes per record still ends on the
+live replacement. An evicted
 `startHistoryId` 404s with `historyId` to trigger a full resync, and
 so does one past the head) +
 `/messages/{id}/attachments/{aid}` (attachment bytes) + the mutation verbs
@@ -1602,8 +1631,10 @@ bifrost's mutation pipeline splits on target: a
 issues `DELETE /threads/{id}` only for an already-trashed thread).
 The `batch*` forms are driven by bifrost's separate BULK driver
 (`google account/mutation.rs`: `bulk_set_flags` / `bulk_move` ->
-`batchModify`, `bulk_destroy` -> `batchDelete`). The thread form
-loops the same per-message `modify_one` the message form uses, so
+`batchModify`, `bulk_destroy` -> `batchDelete`). Every modify form
+plans the whole request under one write guard before committing
+anything (`plan_patch`), then commits one transition per changed
+message, so a refused thread or batch changes nothing and
 `history.list` stays one-record-per-message as real Gmail does.
 Every mutating path honours a COMBINED add-and-remove in one
 request - the shape a bulk move drives, carrying destination and
@@ -2015,9 +2046,13 @@ for `Override::Tagged { status, message }`:
 - **Microsoft Graph** (`list_folders`, `get_folder`,
   `list_child_folders`, `list_messages`, `delta_messages`):
   HTTP 400 with `{"error": {"code": status, "message": message}}`.
-- **Gmail** (`profile`, `list_labels`, `list_threads`, `get_thread`,
-  `history`): HTTP 400 with the Gmail error envelope (status maps to
-  `errors[0].reason`, message to `error.message`).
+- **Gmail** (every route but co-mounted Drive, reads and writes; the
+  command names are listed in `reference/ratatoskr-gmail-surface.md`
+  § "Lua hooks"): the Gmail error envelope with `message` as
+  `error.message`; a quoted 4xx / 5xx status is the HTTP status,
+  anything else is HTTP 400 with the status as `errors[0].reason`.
+  A write hook fires before any change, with the request's account and
+  targets on `req`.
 - **SMTP** (`MAIL`, `RCPT`, `DATA`, `AUTH`): wire response
   `<code> <message>\r\n` where `code` is parsed from the `status`
   field as a `u16` (e.g. `"452"` for rate-limited rejection,

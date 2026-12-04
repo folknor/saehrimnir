@@ -307,30 +307,63 @@ pub struct Fixture {
     /// it, and `POST /test/fixture/reset` clears it back to the
     /// post-load baseline (also empty).
     pub uploaded_blobs: BTreeMap<String, UploadedBlob>,
-    /// Gmail user-label colors, keyed by the backing mailbox id (the
-    /// roleless fixture `Mailbox` a Gmail user label projects from).
-    /// The canonical `Mailbox` carries no color slot, but Gmail's
-    /// `labels.create` / `labels.patch` accept a `{ textColor,
-    /// backgroundColor }` object that `labels.list` (the endpoint
-    /// bifrost's `containers_list` reads) must echo back so a created
-    /// label's color survives a resync. Stored here rather than on
-    /// `Mailbox` to keep the cross-protocol canonical type and its TOML
-    /// / Lua loaders untouched. Volatile: empty at load, not part of
-    /// `RawFixture` / `normalize`, and restored to empty on
-    /// `POST /test/fixture/reset` (the baseline clone carries an empty
-    /// map). Same lifecycle as `uploaded_blobs`.
-    pub gmail_label_colors: BTreeMap<String, GmailLabelColor>,
+    /// The Gmail user-label registry, one row per `(account_id, suffix)`
+    /// where the label's wire id is `Label_<suffix>`. A user label has two
+    /// possible backings, both projecting the same id: a live roleless
+    /// mailbox `<suffix>` of the account, and the raw keyword `<suffix>`
+    /// on its messages. The mailbox backing is read live; the keyword
+    /// backing is DURABLE, the row's `keyword` bit, so a keyword label
+    /// outlives its last carrier as a real Gmail label does. See
+    /// [`GmailLabelRow`] and `reference/ratatoskr-gmail-surface.md`
+    /// § "User labels". Seeded at load from the authored keywords; reset
+    /// rewinds it with the fixture.
+    pub gmail_labels: BTreeMap<(String, String), GmailLabelRow>,
     /// The fixture as of the last recorded transition; see [`Observed`].
     pub observed: Observed,
 }
 
 /// A Gmail user-label color pair. Mirrors the Gmail API `color` object
-/// (`{ textColor, backgroundColor }`). Stored in
-/// [`Fixture::gmail_label_colors`].
+/// (`{ textColor, backgroundColor }`). Stored on [`GmailLabelRow`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GmailLabelColor {
     pub text_color: String,
     pub background_color: String,
+}
+
+/// One row of [`Fixture::gmail_labels`].
+///
+/// A label exists while `keyword` is set or a live roleless mailbox of
+/// the account backs it. `keyword` is set from the authored fixture and,
+/// at every transition, from the final raw keywords of each touched
+/// live message (so an IMAP or JMAP keyword write registers the label
+/// too); only Gmail `labels.delete` clears it. A row with neither
+/// backing is dropped at the next transition, so a later registration of
+/// the same suffix never inherits a dead label's name or color.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GmailLabelRow {
+    pub keyword: bool,
+    /// Display name set by `labels.patch` on a keyword-only label. While
+    /// a mailbox backs the label the mailbox name is the name and this
+    /// override is dormant; it shows again if that backing leaves.
+    pub name: Option<String>,
+    pub color: Option<GmailLabelColor>,
+}
+
+/// A user label as `labels.list` names it; see [`Fixture::gmail_user_labels`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GmailUserLabel {
+    /// The wire id is `Label_<suffix>`.
+    pub suffix: String,
+    pub name: String,
+    pub color: Option<GmailLabelColor>,
+    /// A live roleless mailbox `<suffix>` backs the label.
+    pub mailbox: bool,
+}
+
+/// Whether raw keyword `kw` projects a Gmail user label: not a `$` flag
+/// keyword, and not empty (an empty suffix would project `Label_`).
+pub fn gmail_keyword_label(kw: &str) -> bool {
+    !kw.is_empty() && !kw.starts_with('$')
 }
 
 /// One blob uploaded via JMAP `Blob/upload`. Held in
@@ -507,9 +540,9 @@ pub struct Transition {
     /// label change. See
     /// `reference/ratatoskr-gmail-surface.md`.
     pub email_label_changes: Vec<EmailLabelChange>,
-    /// Message lifetimes that began or ended in this transition.
-    pub gmail_added: Vec<GmailMessageSnapshot>,
-    pub gmail_deleted: Vec<GmailMessageRef>,
+    /// Message lifetimes that began or ended in this transition, in
+    /// lifetime order per id (see [`GmailEvent`]).
+    pub gmail_events: Vec<GmailEvent>,
     /// JMAP visibility of every email this transition touched (see
     /// [`JmapVisibility`]). Filled by `record_transition`, never by a
     /// producer.
@@ -820,9 +853,10 @@ pub struct MutationDiff {
     /// Ordered observations of emails retired inside a mutation, captured
     /// before their mailbox roles can change. Discarded if the mutation fails.
     pub gmail_retired: Vec<GmailMessageSnapshot>,
-    /// Derived by record_transition from presence and retirement observations.
-    pub gmail_added: Vec<GmailMessageSnapshot>,
-    pub gmail_deleted: Vec<(GmailMessageRef, String)>,
+    /// Derived by record_transition from presence and retirement
+    /// observations, in lifetime order per id. Routed per account by
+    /// each event's owner.
+    pub gmail_events: Vec<GmailEvent>,
     /// Filled by `record_transition` from the touched email ids; a
     /// producer leaves it empty. Not counted by `is_empty`.
     pub email_jmap: Vec<JmapVisibility>,
@@ -2012,7 +2046,8 @@ impl Fixture {
             }
         }
         self.acls = kept;
-        self.gmail_label_colors.remove(mailbox_id);
+        // The Gmail label row, if any, is pruned at the transition
+        // boundary unless a keyword backing keeps the label alive.
         self.mailboxes.retain(|m| m.id != mailbox_id);
         diff.mailbox_destroyed.push(mailbox_id.to_string());
         diff.mailbox_destroyed_accounts.push(owner);
@@ -2157,8 +2192,7 @@ impl Fixture {
         debug_assert!(
             diff.email_jmap.is_empty()
                 && diff.email_label_changes.is_empty()
-                && diff.gmail_added.is_empty()
-                && diff.gmail_deleted.is_empty()
+                && diff.gmail_events.is_empty()
                 && diff.mailbox_counts_moved.is_empty()
                 && diff.presence.is_empty(),
             "derived diff fields are filled by record_transition, not by a producer"
@@ -2168,6 +2202,14 @@ impl Fixture {
         diff.email_label_changes = label_changes;
         diff.presence = self.observe_presence(&diff);
         self.observe_gmail_lifetimes(&mut diff);
+        let touched: Vec<String> = diff
+            .email_created
+            .iter()
+            .chain(&diff.email_updated)
+            .cloned()
+            .collect();
+        self.gmail_register_keywords(touched.iter());
+        self.gmail_prune_labels();
         // Route raw entries by owning account and project each derived
         // presence into the accounts at its two ends.
         let touches_mail = !(diff.email_created.is_empty()
@@ -2386,23 +2428,28 @@ impl Fixture {
             .filter(|p| p.kind == RecordKind::Email)
             .map(|p| (p.id.as_str(), p))
             .collect();
+        // Events are pushed in lifetime order per id: the lifetime that
+        // was live before the transition ends first, then every lifetime
+        // that began and ended inside it (added, then deleted), then the
+        // lifetime live after it begins.
         let mut retired = std::collections::HashSet::new();
         for snapshot in std::mem::take(&mut diff.gmail_retired) {
             let id = snapshot.email.id.as_str();
             let first_retirement = retired.insert(snapshot.email.id.clone());
-            // Only the first retirement can end the lifetime observed
-            // before the transition. Any other retired email was also
-            // created inside this transition.
-            diff.gmail_deleted.push((
-                GmailMessageRef {
+            let deleted = GmailEvent::Deleted {
+                message: GmailMessageRef {
                     id: snapshot.email.id.clone(),
                     thread_id: snapshot.email.thread_id.clone(),
                 },
-                snapshot.email.account_id.clone(),
-            ));
+                account_id: snapshot.email.account_id.clone(),
+            };
+            // Only the first retirement can end the lifetime observed
+            // before the transition. Any other retired email was also
+            // created inside this transition, so it was added first.
             if !first_retirement || presence.get(id).is_none_or(|p| p.before.is_none()) {
-                diff.gmail_added.push(snapshot);
+                diff.gmail_events.push(GmailEvent::Added(snapshot));
             }
+            diff.gmail_events.push(deleted);
         }
         let mut previous_threads = None;
         for p in diff.presence.iter().filter(|p| p.kind == RecordKind::Email) {
@@ -2432,22 +2479,23 @@ impl Fixture {
                     .copied()
                     .unwrap_or(p.id.as_str())
                     .to_string();
-                diff.gmail_deleted.push((
-                    GmailMessageRef {
+                diff.gmail_events.push(GmailEvent::Deleted {
+                    message: GmailMessageRef {
                         id: p.id.clone(),
                         thread_id,
                     },
-                    before.account_id.clone(),
-                ));
+                    account_id: before.account_id.clone(),
+                });
             }
             if p.after.is_some()
                 && (p.before.is_none() || was_retired || account_changed)
                 && let Some(email) = self.emails.iter().find(|e| e.id == p.id)
             {
-                diff.gmail_added.push(GmailMessageSnapshot {
-                    email: std::sync::Arc::new(email.clone()),
-                    labels: self.observed.emails[&p.id].labels.clone(),
-                });
+                diff.gmail_events
+                    .push(GmailEvent::Added(GmailMessageSnapshot {
+                        email: std::sync::Arc::new(email.clone()),
+                        labels: self.observed.emails[&p.id].labels.clone(),
+                    }));
             }
         }
     }
@@ -2949,17 +2997,11 @@ impl Fixture {
                 .unwrap_or_else(|| resolve_email(&id));
             out.entry(a).or_default().email_updated.push(id);
         }
-        for snapshot in diff.gmail_added {
-            out.entry(snapshot.email.account_id.clone())
+        for event in diff.gmail_events {
+            out.entry(event.account_id().to_string())
                 .or_default()
-                .gmail_added
-                .push(snapshot);
-        }
-        for (message, account) in diff.gmail_deleted {
-            out.entry(account.clone())
-                .or_default()
-                .gmail_deleted
-                .push((message, account));
+                .gmail_events
+                .push(event);
         }
         for change in diff.email_label_changes {
             let a = resolve_email(&change.message.id);
@@ -3261,6 +3303,74 @@ impl Fixture {
     pub fn gmail_label_ids(&self, email: &Email) -> Vec<String> {
         gmail_labels_with(&self.mailbox_roles(), email)
     }
+
+    /// Set the keyword bit of every user label a raw keyword of the live
+    /// emails `ids` names. Retired and stale-inventory messages are not
+    /// live, so they never register a label.
+    pub(crate) fn gmail_register_keywords<'a>(&mut self, ids: impl Iterator<Item = &'a String>) {
+        let ids: std::collections::HashSet<&str> = ids.map(String::as_str).collect();
+        for e in self.emails.iter().filter(|e| ids.contains(e.id.as_str())) {
+            for kw in e.keywords.iter().filter(|k| gmail_keyword_label(k)) {
+                self.gmail_labels
+                    .entry((e.account_id.clone(), kw.clone()))
+                    .or_default()
+                    .keyword = true;
+            }
+        }
+    }
+
+    /// Drop every label row with neither backing left; see
+    /// [`GmailLabelRow`].
+    fn gmail_prune_labels(&mut self) {
+        let mailboxes: std::collections::HashSet<(&str, &str)> = self
+            .mailboxes
+            .iter()
+            .filter(|m| m.role.is_none())
+            .map(|m| (m.account_id.as_str(), m.id.as_str()))
+            .collect();
+        self.gmail_labels.retain(|(account, suffix), row| {
+            row.keyword || mailboxes.contains(&(account.as_str(), suffix.as_str()))
+        });
+    }
+
+    /// The user labels of `account_id` in `labels.list` order: every
+    /// roleless mailbox in fixture order, then every keyword-only label
+    /// by suffix. One entry per wire id.
+    pub fn gmail_user_labels(&self, account_id: &str) -> Vec<GmailUserLabel> {
+        let row = |suffix: &str| {
+            self.gmail_labels
+                .get(&(account_id.to_string(), suffix.to_string()))
+        };
+        let mut out: Vec<GmailUserLabel> = self
+            .mailboxes_for(account_id)
+            .filter(|m| m.role.is_none())
+            .map(|m| GmailUserLabel {
+                suffix: m.id.clone(),
+                name: m.name.clone(),
+                color: row(&m.id).and_then(|r| r.color.clone()),
+                mailbox: true,
+            })
+            .collect();
+        for ((account, suffix), r) in &self.gmail_labels {
+            if account != account_id || !r.keyword || out.iter().any(|l| &l.suffix == suffix) {
+                continue;
+            }
+            out.push(GmailUserLabel {
+                suffix: suffix.clone(),
+                name: r.name.clone().unwrap_or_else(|| suffix.clone()),
+                color: r.color.clone(),
+                mailbox: false,
+            });
+        }
+        out
+    }
+
+    /// The user label `Label_<suffix>` of `account_id`, if it exists.
+    pub fn gmail_user_label(&self, account_id: &str, suffix: &str) -> Option<GmailUserLabel> {
+        self.gmail_user_labels(account_id)
+            .into_iter()
+            .find(|l| l.suffix == suffix)
+    }
 }
 
 /// [`Fixture::gmail_label_ids`] against a prebuilt mailbox-role map, so
@@ -3292,7 +3402,7 @@ fn gmail_labels_with(roles: &HashMap<String, Option<Role>>, email: &Email) -> Ve
         out.push("DRAFT".to_string());
     }
     for keyword in &email.keywords {
-        if !keyword.starts_with('$') {
+        if gmail_keyword_label(keyword) {
             out.push(format!("Label_{keyword}"));
         }
     }
@@ -3364,10 +3474,11 @@ impl Fixture {
     /// count) so the caller can 404 and trigger a full
     /// re-sync, matching real Gmail, and likewise when `start` is past
     /// the current id (never issued). `start` equal to the current id
-    /// yields an empty delta paired with the current id. Records are one
-    /// per transition, including transitions with no Gmail content; the
+    /// yields an empty delta paired with the current id. A transition
+    /// projects one record (empty when it has no Gmail content; the
     /// `history.list` handler drops those along with its `historyTypes`
-    /// filter.
+    /// filter), or several sharing its id when a message id is deleted
+    /// and added again inside it (see the cut rule below).
     pub fn gmail_history_since(&self, account_id: &str, start: u64) -> GmailHistory {
         // Map the reported id back to counter space (`reported =
         // counter + 1`). `start == 0` and `start == 1` both mean "from
@@ -3415,30 +3526,55 @@ impl Fixture {
             if to_counter <= start {
                 continue;
             }
-            let labels_added = t
+            // A Gmail client drains one record in a fixed order (every
+            // add, then every delete, then label changes), so a record
+            // cannot say "delete X, then add X". Lifetime events are cut
+            // into a new record exactly where an add follows a delete of
+            // the same id; the cut records carry the transition's one id
+            // (they are one atomic commit, and the response `historyId`
+            // is the only cursor boundary). Label deltas belong to
+            // lifetimes spanning the transition, so they ride the last.
+            let mut cut: Vec<GmailHistoryRecord> = vec![GmailHistoryRecord::empty(to_counter + 1)];
+            for event in &t.gmail_events {
+                let record = cut.last_mut().expect("cut starts non-empty");
+                match event {
+                    GmailEvent::Added(snapshot) => {
+                        if record
+                            .messages_deleted
+                            .iter()
+                            .any(|m| m.id == snapshot.email.id)
+                        {
+                            cut.push(GmailHistoryRecord::empty(to_counter + 1));
+                        }
+                        cut.last_mut()
+                            .expect("cut starts non-empty")
+                            .messages_added
+                            .push(snapshot.clone());
+                    }
+                    GmailEvent::Deleted { message, .. } => {
+                        record.messages_deleted.push(message.clone());
+                    }
+                }
+            }
+            let last = cut.last_mut().expect("cut starts non-empty");
+            last.labels_added = t
                 .email_label_changes
                 .iter()
                 .filter(|c| !c.added.is_empty())
                 .map(|c| (c.message.id.clone(), c.added.clone()))
                 .collect();
-            let labels_removed = t
+            last.labels_removed = t
                 .email_label_changes
                 .iter()
                 .filter(|c| !c.removed.is_empty())
                 .map(|c| (c.message.id.clone(), c.removed.clone()))
                 .collect();
-            records.push(GmailHistoryRecord {
-                id: to_counter + 1,
-                messages_added: t.gmail_added.clone(),
-                messages_deleted: t.gmail_deleted.clone(),
-                labels_added,
-                labels_removed,
-                label_threads: t
-                    .email_label_changes
-                    .iter()
-                    .map(|c| (c.message.id.clone(), c.message.thread_id.clone()))
-                    .collect(),
-            });
+            last.label_threads = t
+                .email_label_changes
+                .iter()
+                .map(|c| (c.message.id.clone(), c.message.thread_id.clone()))
+                .collect();
+            records.extend(cut);
         }
         GmailHistory::Delta {
             records,
@@ -3515,9 +3651,7 @@ impl Transition {
     /// can find a record. Call it on a PER-ACCOUNT transition; the
     /// aggregate `record_transition` returns mixes accounts.
     pub fn carries_gmail_history(&self) -> bool {
-        !self.gmail_added.is_empty()
-            || !self.gmail_deleted.is_empty()
-            || !self.email_label_changes.is_empty()
+        !self.gmail_events.is_empty() || !self.email_label_changes.is_empty()
     }
 }
 
@@ -3548,6 +3682,45 @@ pub struct GmailHistoryRecord {
     pub label_threads: BTreeMap<String, String>,
 }
 
+impl GmailHistoryRecord {
+    fn empty(id: u64) -> Self {
+        Self {
+            id,
+            messages_added: Vec::new(),
+            messages_deleted: Vec::new(),
+            labels_added: Vec::new(),
+            labels_removed: Vec::new(),
+            label_threads: BTreeMap::new(),
+        }
+    }
+}
+
+/// One Gmail message lifetime beginning or ending inside a transition.
+/// A transition keeps them in lifetime order per id, which is what lets
+/// [`Fixture::gmail_history_since`] replay a reissued id correctly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GmailEvent {
+    /// A lifetime began; the snapshot is the message as Gmail would list
+    /// it (for a lifetime that also ended in the transition, as it was
+    /// when it ended).
+    Added(GmailMessageSnapshot),
+    /// A lifetime ended, owned by `account_id`.
+    Deleted {
+        message: GmailMessageRef,
+        account_id: String,
+    },
+}
+
+impl GmailEvent {
+    /// The account whose history the event belongs to.
+    pub fn account_id(&self) -> &str {
+        match self {
+            Self::Added(snapshot) => &snapshot.email.account_id,
+            Self::Deleted { account_id, .. } => account_id,
+        }
+    }
+}
+
 /// Build a [`Transition`] from a `MutationDiff` and its
 /// `(from_state, to_state)` token pair, moving every id list across
 /// and asserting the parallel destroyed-vectors stay aligned. Used
@@ -3562,12 +3735,7 @@ fn transition_from_diff(from_state: String, to_state: String, diff: MutationDiff
         email_destroyed: diff.email_destroyed,
         email_destroyed_accounts: diff.email_destroyed_accounts,
         email_label_changes: diff.email_label_changes,
-        gmail_added: diff.gmail_added,
-        gmail_deleted: diff
-            .gmail_deleted
-            .into_iter()
-            .map(|(message, _)| message)
-            .collect(),
+        gmail_events: diff.gmail_events,
         email_jmap: diff.email_jmap,
         mailbox_created: diff.mailbox_created,
         mailbox_updated: diff.mailbox_updated,
@@ -4305,6 +4473,10 @@ pub struct Event {
     /// so only wire writes set it; any write of the start or zone resets
     /// it.
     pub written_start: Option<jiff::civil::DateTime>,
+    /// CalDAV's explicit DTSTART spelling, including a bare clock or UTC TZID.
+    pub start_spelling: crate::recurrence::EndpointSpelling,
+    /// CalDAV's explicit DTEND spelling, independent of the start zone.
+    pub end_spelling: crate::recurrence::EndpointSpelling,
     /// Reminders / alarms. Projected as `VALARM` on CalDAV and JMAP
     /// `alerts`. Empty by default.
     pub reminders: Vec<Reminder>,
@@ -4354,10 +4526,17 @@ impl Event {
             occ.civil.first().copied().filter(|civil| {
                 occ.start == occ.slot && !e.is_all_day && *civil != e.local(e.start)
             });
-        let Some(ov) = self.overrides.get(&occ.stamp(self.is_all_day)) else {
+        let Some(ov) = self.overrides.get(&occ.stamp()) else {
             return e;
         };
+        if let Some(end) = &ov.end {
+            e.end_spelling = match end {
+                crate::recurrence::OverrideEnd::Instant(_, spelling) => spelling.clone(),
+                crate::recurrence::OverrideEnd::Duration(_) => Default::default(),
+            };
+        }
         if ov.start.is_some() {
+            e.start_spelling.clone_from(&ov.start_spelling);
             e.written_start = ov
                 .written_start
                 .filter(|w| !e.is_all_day && *w != e.local(e.start));
@@ -4404,22 +4583,14 @@ impl Event {
         if before.recurrence_rule.is_some() {
             let old = crate::recurrence::Series::of(before).slots_only();
             let new = crate::recurrence::Series::of(self).slots_only();
-            let stamp = |ts: Timestamp| {
-                if self.is_all_day {
-                    crate::recurrence::Stamp::Date(crate::timeutil::civil_utc(ts).date())
-                } else {
-                    crate::recurrence::Stamp::Utc(ts)
-                }
-            };
             let kept: Vec<Timestamp> = self
                 .recurrence_exdates
                 .iter()
                 .copied()
                 .filter(|ex| {
-                    let s = stamp(*ex);
                     before.is_all_day != self.is_all_day
-                        || new.slot_at(&s).is_some()
-                        || old.slot_at(&s).is_none()
+                        || new.slot_at(&new.stamp_at(*ex)).is_some()
+                        || old.slot_at(&old.stamp_at(*ex)).is_none()
                 })
                 .collect();
             self.recurrence_exdates = kept;
@@ -4448,7 +4619,28 @@ impl Event {
             }
         }
         let series = crate::recurrence::Series::of(self);
+        let floating = |s: &crate::recurrence::EndpointSpelling| {
+            *s == crate::recurrence::EndpointSpelling::Floating
+        };
         for (stamp, edit) in &self.overrides {
+            // An edited occurrence whose two ends differ in kind (a
+            // floating end on a zoned start, either way round, or one
+            // inherited from a mixed master) has no frame-free order:
+            // its order is the range reader's, which clamps.
+            let start_floating = if edit.start.is_some() {
+                floating(&edit.start_spelling)
+            } else {
+                self.start_is_floating()
+            };
+            let end_floating = match &edit.end {
+                Some(crate::recurrence::OverrideEnd::Instant(_, s)) => floating(s),
+                Some(crate::recurrence::OverrideEnd::Duration(_)) => start_floating,
+                None if self.duration.is_some() => start_floating,
+                None => self.end_is_floating(),
+            };
+            if start_floating != end_floating {
+                continue;
+            }
             if let Some(slot) = series.slot_at(stamp) {
                 let (start, end) = series.override_interval(&slot, edit);
                 let end = end.ok_or("an edited occurrence ends out of range")?;
@@ -4459,6 +4651,33 @@ impl Event {
         }
         Ok(())
     }
+    /// Whether the timed start is a floating civil label (its digits
+    /// held in `start` as UTC, no instant of its own; see
+    /// [`crate::recurrence::Series::in_frame`]).
+    pub fn start_is_floating(&self) -> bool {
+        !self.is_all_day && self.start_spelling == crate::recurrence::EndpointSpelling::Floating
+    }
+
+    /// Whether the timed end is a floating label: written so, or
+    /// inherited from a floating start. A DURATION end has no kind of
+    /// its own (it counts from the start).
+    pub fn end_is_floating(&self) -> bool {
+        use crate::recurrence::EndpointSpelling::{Floating, Inherited};
+        !self.is_all_day
+            && self.duration.is_none()
+            && match self.end_spelling {
+                Floating => true,
+                Inherited => self.start_is_floating(),
+                _ => false,
+            }
+    }
+
+    /// Whether the two endpoints differ in kind (one floating, one with
+    /// an instant): its interval depends on the frame and can invert.
+    pub fn mixed_endpoints(&self) -> bool {
+        self.duration.is_none() && self.start_is_floating() != self.end_is_floating()
+    }
+
     /// The resolved zone a timed event's wall clock renders in; `None`
     /// for a UTC or all-day event.
     pub fn zone(&self) -> Option<jiff::tz::TimeZone> {
@@ -4510,6 +4729,7 @@ impl Event {
     /// when it reads back differently (see [`Self::written_start`]).
     pub fn set_written_start(&mut self, at: Timestamp, written: Option<jiff::civil::DateTime>) {
         self.start = at;
+        self.start_spelling = Default::default();
         self.written_start = written.filter(|w| !self.is_all_day && *w != self.local(at));
     }
 
@@ -4564,7 +4784,10 @@ impl Event {
             self.is_all_day,
             &self.recurrence_exdates,
         )?;
-        if self.end < self.start {
+        // A mixed floating / zoned pair has no frame-free order (bifrost
+        // writes it unchecked); two labels or two instants compare as
+        // stored.
+        if !self.mixed_endpoints() && self.end < self.start {
             return Err("the event ends before it starts".into());
         }
         if self.is_all_day {
@@ -7578,8 +7801,10 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         synthetic_contact_seq,
         synthetic_mailbox_seq,
         uploaded_blobs: BTreeMap::new(),
-        gmail_label_colors: BTreeMap::new(),
+        gmail_labels: BTreeMap::new(),
     };
+    let ids: Vec<String> = fixture.emails.iter().map(|e| e.id.clone()).collect();
+    fixture.gmail_register_keywords(ids.iter());
     // Record where every loaded mailbox lives so a later delete (or
     // rename away) knows which path it vacated. See
     // `MailboxIncarnations`.
@@ -7887,6 +8112,8 @@ fn authored_event(raw: RawEvent, account_id: String) -> Result<Event, String> {
         time_zone: time_zone.clone(),
         duration: None,
         written_start: None,
+        start_spelling: Default::default(),
+        end_spelling: Default::default(),
         reminders: raw.reminders.into_iter().map(Reminder::from).collect(),
         raw_ical: raw.raw_ical,
         overrides: BTreeMap::new(),
@@ -7964,7 +8191,7 @@ pub(crate) fn replace_authored_occurrence_edits(
             (Some(_), Some(_)) => {
                 return Err("give either end or duration for the occurrence edit".into());
             }
-            (Some(value), None) => Some(OverrideEnd::Instant(instant(value)?)),
+            (Some(value), None) => Some(OverrideEnd::Instant(instant(value)?, Default::default())),
             (None, Some(value)) => Some(OverrideEnd::Duration(
                 Nominal::parse(value)
                     .filter(|d| !event.is_all_day || d.is_whole_days())
@@ -8455,6 +8682,7 @@ pub(crate) fn apply_change_event_patch(
                 )?;
                 // An end written as an instant replaces a written duration.
                 event.duration = None;
+                event.end_spelling = Default::default();
                 end_written = true;
             }
             "location" => {

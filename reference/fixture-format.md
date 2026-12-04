@@ -487,7 +487,8 @@ extension part, `COUNT` with `UNTIL`, an `UNTIL` of another value kind
 than the start (a DATE for all-day, UTC or floating for timed) or an RFC 5545
 MUST-NOT combination is a load error (and a step error for a change
 script), as every write path refuses it. An event id shaped
-`{x}_{YYYYMMDD}` or `{x}_{YYYYMMDDTHHMMSSZ}` is reserved for recurrence
+`{x}_{YYYYMMDD}`, `{x}_{YYYYMMDDTHHMMSSZ}` or `{x}_{YYYYMMDDTHHMMSS}`
+(a floating series' civil slot) is reserved for recurrence
 instance ids and is refused the same way. A recurring event's `start`
 and every `recurrence_exdates` entry must name a whole second: a
 fraction is refused before the authored parser would drop it (which

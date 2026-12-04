@@ -57,16 +57,6 @@ From the ratatoskr A5 / B8-groups gap report:
 
 The A5 / B8 report is now cleared.
 
-## Gmail list `includeSpamTrash`
-
-- [ ] The Gmail list routes validate `includeSpamTrash` but list Spam
-  and Trash whatever its value. Real Gmail leaves them out when it is
-  absent or `false`, unless the query names them (`in:spam`,
-  `in:trash`, `in:anywhere`). bifrost always sends `true`, so no
-  consumer path differs today; honouring it moves the base set every
-  sync-path list reads, so it needs its own pass over the tests that
-  list without the parameter.
-
 ## From the Gmail bulk-mutation slice
 
 Landed: the fixture identity digest
@@ -86,37 +76,9 @@ reconciliation, and coverage of the previously-untested `batchModify`
   documented at both decision sites plus in the two surface notes;
   IMAP (`EXPUNGE` destroys) and Graph (always one non-empty parent)
   were already correct.
-- **Gmail user labels have no durable catalog.** Writes now refuse
-  every id `writable_label` rejects (`src/gmail/mail.rs`), but a
-  `Label_<x>` that names no roleless mailbox still lands as a user
-  keyword, so a misspelt suffix (`Label_wrok`) mints a new label rather
-  than 400ing. Keyword labels exist only while some message carries
-  them, and a roleless mailbox `foo` plus a keyword `foo` list as two
-  `Label_foo` entries; modify then picks the mailbox while the keyword
-  keeps the label visible. `labels.create`'s id allocator checks
-  mailbox ids only, so it can mint that collision, and keyword labels
-  cannot be patched or deleted through the mailbox-backed handlers.
-  Fix by giving user labels one identity used by list, modify, patch
-  and delete alike. `CATEGORY_*` labels are unmodelled (refused on
-  write, never listed).
-- **Gmail thread / batch modify can apply part of a request.** The
-  label-id and container checks run once per request, but the
-  missing-archive refusal (`NoArchiveMailbox`) is found per message
-  inside the loop, so the messages before it are already committed when
-  the request 400s. Preflight every target's resulting membership
-  before the first per-message transition.
-
-## Auth and request-log follow-ups
-
-- **[gaps] Same-transition delete and recreate of one Gmail message
-  id orders wrong for bifrost.** A step that destroys a message and
-  recreates the same id lands both in one history record
-  (`messagesDeleted` and `messagesAdded`); bifrost emits every create
-  of a record before every destroy, so its batch ends `Destroyed`
-  while the replacement is live. Separate transitions order
-  correctly. Fix belongs in the record projection
-  (`Fixture::gmail_history_since`) or by splitting such a step's
-  Gmail record.
+- **Gmail `CATEGORY_*` labels are unmodelled.** Refused on write and
+  never listed; no consumer path sends one it did not learn from
+  `labels.list`.
 
 ## Microsoft Graph (other future work)
 
@@ -132,74 +94,52 @@ EWS-streaming push) is landed as its own listener (`src/ews/`).
 
 ## CalDAV (future work)
 
-v0 surface is complete (see `AGENTS.md` "Status" and
-`reference/ratatoskr-caldav-surface.md`). Beyond RFC 6638 RSVP
-discovery and outbox reply logging, the scheduling gaps are the inbox,
-schedule-response XML, and delivery to the organizer. Also out of
-scope until a fixture needs them: PROPPATCH, ACLs, delegation,
-free-busy, VALARM content beyond the stored subset (a PUT refuses
-it), structured attachments, per-event VTIMEZONE blocks (a PUT reads
-TZID by name from the bundled tzdb), and calendar-query `param-filter` /
-property `time-range` (refused 403 `supported-filter`).
+The refused surface (scheduling inbox / delivery, PROPPATCH, ACLs,
+free-busy, `param-filter`, ...) is listed in
+`reference/ratatoskr-caldav-surface.md` "Out of scope for v0"; bifrost
+drives none of it. Two pieces bifrost does drive:
+
+- **RDATE is refused on PUT.** bifrost reads and writes RDATE, so a
+  series it writes with one is 400, and a raw body with one falls back
+  to structured timing on REPORT.
+- **VALARM content beyond the stored subset is refused on PUT.**
+  bifrost splices an authored raw body's alarms back into its PUT, so a
+  scalar edit of such an event is 400.
 
 ## Lua dynamic surface
 
 Phase 2 callbacks (`on(protocol, command, fn)`) are wired across all
 five protocols, mapped via `Override::Tagged { status, message }`.
-The Gmail `send_as` hook is wired alongside the SendAs handlers
-(`list_send_as` / `get_send_as` / `patch_send_as` consult
-`maybe_override` with command `"send_as"`). The Gmail
-`get_attachment` hook is wired too (`maybe_override` with command
-`"get_attachment"`, surfacing `req.message_id` + `req.attachment_id`).
-The gcal mutating verbs are hooked too (`create_event`, `patch_event`,
-`delete_event`, `move_event`; see `reference/ratatoskr-gcal-surface.md`).
-What's left:
-
-- The Gmail mutating verbs (modify, thread modify / delete,
-  batchModify / batchDelete, send, label CRUD, watch / stop) consult no
-  callback, so a script cannot stage a failure on the consumer's own
-  write.
-
-## Cross-project follow-ups (ratatoskr-side)
-
-- `RATATOSKR_TEST_PEOPLE_ENDPOINT` and `RATATOSKR_TEST_GCAL_ENDPOINT`
-  overrides parallel to `RATATOSKR_TEST_GMAIL_ENDPOINT`. Today
-  ratatoskr's `PEOPLE_API_BASE` and `GOOGLE_CALENDAR_API_BASE` are
-  hardcoded consts (`crates/gmail/src/contacts/mod.rs:112`,
-  `crates/calendar/src/lib.rs:12`). Sæhrimnir's listeners are in
-  place; ratatoskr just needs the env-driven base URL plumbing.
+Every Gmail route but co-mounted Drive consults a hook (see
+`reference/ratatoskr-gmail-surface.md` § "Lua hooks"), and so do the
+gcal mutating verbs (`create_event`, `patch_event`, `delete_event`,
+`move_event`; see `reference/ratatoskr-gcal-surface.md`).
 
 ## Calendar time zones and durations
 
-Stored event times are real instants and `Event::time_zone` is the
-written zone every projection anchors to (every protocol's write
+Stored event times are real instants, except floating CalDAV
+endpoints, which are civil labels each reader frames; `Event::time_zone`
+is the written zone every projection anchors to (every protocol's write
 stores it, CalDAV PUT included). UNTIL and EXDATE keep their value
 kinds, a written duration and a gap-written start clock are kept, and
 every range read (Graph `calendarView/delta` included) expands
 occurrences. What is left:
 
-- **[gaps] Google unexpanded exception rows.** The unexpanded event
-  list serves masters only, so an occurrence edit advances the
-  master's ETag without serving a separate exception row. Exception
-  rows need per-sync withdrawal history to remove an old exception
-  row without suppressing the restored occurrence. Bifrost reads
-  Google with `singleEvents=true`.
-- **[gaps] A start on the second side of a DST fold is served as the
-  first.** CalDAV `DTSTART;TZID=` and JMAP `start` spell an instant by
-  its wall clock in the event's zone, and a later-fold instant reads
-  back as the earlier one an hour off. It applies to single events
-  today and to a Google-moved edited occurrence. Emit such a time in
-  UTC (CalDAV) or keep the written side (JMAP has no offset slot).
-- **Graph `calendarView/delta` replay.** A round reports only the net
-  difference between two snapshots of its window, never Graph's extra
-  tombstones for activity outside the window nor replays of
-  intermediate changes. No consumer flow is known to depend on either.
-- **[gaps] Floating CalDAV date-times are read as UTC.** A floating
-  DTSTART / DTEND (no TZID, no `Z`) on PUT is stored as a UTC instant,
-  and an authored `raw_ical` master or override with floating times is
-  timed as UTC by the REPORT evaluator (`vevent_timings` in
-  `src/caldav/ical.rs`). RFC 4791 reads floating times in the
-  collection zone (`Calendar::time_zone`, now the REPORT fallback for
-  DATE values). Needs a floating value kind on the stored event (it
-  must stay floating on read back, not turn into a zoned event).
-  bifrost writes TZID or DATE values, never floating ones.
+- **[gaps] Later-fold instants can read back on the earlier side.**
+  CalDAV retains each written endpoint's zone. An instant imported on
+  the later side of a fold in its own named zone remains ambiguous on
+  CalDAV and JMAP (see the CalDAV "DST folds" and JMAP "Durations"
+  surface docs).
+- **[gaps] A zoned series' floating UNTIL disagrees across a fold.**
+  A timed series written with a local `until` (JMAP) keeps it as
+  `Until::Floating`. The expander admits up to
+  `Until::last_instant` (the latest instant whose wall clock reads at
+  or before it), but `Until::lowered` puts the earlier fold side on the
+  iCalendar wire (CalDAV RRULE, Google `recurrence`). For an Oslo
+  autumn UNTIL of 02:30, a 02:45 first-side occurrence is generated
+  structurally but excluded by the served UTC UNTIL. Since CalDAV
+  REPORTs now evaluate the served body, CalDAV and the structured
+  readers (Graph, Google, JMAP) can disagree on that one occurrence.
+  Pick one cutoff for both (`src/recurrence.rs`). A floating SERIES is
+  unaffected (its UNTIL is compared civilly), and committing one in a
+  zone already stores the `last_instant` bound.
