@@ -578,3 +578,56 @@ async fn raw_body_rdate_drives_report() {
             .contains("ev-redundant")
     );
 }
+
+/// bifrost replaces the override map when it writes recurrence. Drop a
+/// floating inclusion in the same request that moves it into an Oslo gap.
+#[tokio::test]
+async fn jmap_moves_floating_series_and_drops_gap_inclusion() {
+    let r = routers();
+    let id = "ev-move";
+    let uri = "/calendars/account-1/cal-1/ev-move.ics";
+    let (s, b) = dav(
+        &r.caldav,
+        "PUT",
+        uri,
+        &ics(
+            "UID:ev-move\r\nDTSTART:20260328T023000\r\nDURATION:PT30M\r\n\
+             RDATE:20260329T023000,20260330T023000\r\n",
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    let before = jmap_event(&r, id).await;
+    assert_eq!(before["timeZone"], Value::Null);
+    assert_eq!(
+        before["recurrenceOverrides"],
+        json!({"2026-03-29T02:30:00": {}, "2026-03-30T02:30:00": {}})
+    );
+    let set = jmap(
+        &r,
+        "CalendarEvent/set",
+        json!({"accountId": "account-1", "update": {(id): {"timeZone": "Europe/Oslo"}}}),
+    )
+    .await;
+    assert_eq!(set["notUpdated"][id]["type"], "invalidProperties", "{set}");
+    assert_eq!(jmap_event(&r, id).await, before);
+
+    let set = jmap(
+        &r,
+        "CalendarEvent/set",
+        json!({"accountId": "account-1", "update": {(id): {
+            "timeZone": "Europe/Oslo",
+            "recurrenceOverrides": {"2026-03-30T02:30:00": {}},
+        }}}),
+    )
+    .await;
+    assert!(set["updated"].get(id).is_some(), "{set}");
+    let after = jmap_event(&r, id).await;
+    assert_eq!(after["timeZone"], "Europe/Oslo");
+    assert_eq!(after["start"], "2026-03-28T02:30:00");
+    assert_eq!(
+        after["recurrenceOverrides"],
+        json!({"2026-03-30T02:30:00": {}})
+    );
+}

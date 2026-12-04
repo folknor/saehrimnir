@@ -22,7 +22,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use saehrimnir::shared::{FixtureHandle, SharedHandles};
-use saehrimnir::{caldav, fixture, gcal, graph};
+use saehrimnir::{caldav, fixture, gcal, graph, routes, smtp};
 
 const CAL: &str = "/calendars/account-1/";
 
@@ -30,6 +30,7 @@ struct Apps {
     caldav: axum::Router,
     graph: axum::Router,
     gcal: axum::Router,
+    jmap: axum::Router,
     handle: FixtureHandle,
 }
 
@@ -43,6 +44,11 @@ fn apps() -> Apps {
         }),
         graph: graph::router(graph::AppState {
             shared: shared.clone(),
+        }),
+        jmap: routes::router(routes::AppState {
+            shared: shared.clone(),
+            submission_log: smtp::SubmissionLog::default(),
+            base_url: "http://localhost".into(),
         }),
         gcal: gcal::router(gcal::AppState::for_test(shared)),
     }
@@ -770,4 +776,98 @@ async fn concretizing_refuses_to_lose_an_edited_occurrence() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(get(&app, "cal-oslo", "ev-seed").await, before);
+}
+
+/// The old rule loses its 03:00 slot when the gap start becomes 03:30.
+/// The replacement rule generates that same 03:00 slot, so its edit
+/// can survive the conversion.
+#[tokio::test]
+async fn google_replaces_floating_rule_and_keeps_edited_slot() {
+    let app = apps();
+    mkcalendar(&app, "cal-oslo", Some("Europe/Oslo")).await;
+    let body = ics(
+        "BEGIN:VEVENT\r\nUID:ev-replace\r\nSUMMARY:Series\r\nDTSTART:20260329T023000\r\n\
+         DURATION:PT10M\r\nRRULE:FREQ=DAILY;BYHOUR=2,3;BYMINUTE=0,30;COUNT=3\r\nEND:VEVENT\r\n\
+         BEGIN:VEVENT\r\nUID:ev-replace\r\nSUMMARY:Edited\r\nRECURRENCE-ID:20260329T030000\r\n\
+         DTSTART:20260329T040000\r\nDURATION:PT10M\r\nEND:VEVENT\r\n",
+    );
+    assert_eq!(
+        put(&app, "cal-oslo", "ev-replace", &body).await,
+        StatusCode::CREATED
+    );
+    let (s, b) = send(
+        &app.gcal,
+        "PATCH",
+        "/calendar/v3/calendars/cal-oslo/events/ev-replace",
+        &[("content-type", "application/json")],
+        r#"{"start":{"dateTime":"2026-03-28T03:00:00+01:00","timeZone":"Europe/Oslo"},
+            "end":{"dateTime":"2026-03-28T03:10:00+01:00","timeZone":"Europe/Oslo"},
+            "recurrence":["RRULE:FREQ=DAILY;COUNT=2"]}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let (s, v) = json(
+        &app.gcal,
+        "GET",
+        "/calendar/v3/calendars/cal-oslo/events?singleEvents=true&showDeleted=true&orderBy=startTime&timeMin=2026-03-29T00:00:00Z&timeMax=2026-03-30T00:00:00Z",
+        "",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let rows = v["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{v}");
+    assert_eq!(rows[0]["id"], "ev-replace_20260329T010000Z", "{v}");
+    assert_eq!(rows[0]["summary"], "Edited", "{v}");
+    assert_eq!(rows[0]["start"]["dateTime"], "2026-03-29T02:00:00Z", "{v}");
+}
+
+/// Both civil keys read as 01:30Z. The mixed master forces a JMAP read
+/// to project them onto one key, taking the live slot's moved start.
+#[tokio::test]
+async fn jmap_projects_live_slot_when_its_colliding_neighbor_is_excluded() {
+    let app = apps();
+    mkcalendar(&app, "cal-oslo", Some("Europe/Oslo")).await;
+    let body = ics(
+        "BEGIN:VEVENT\r\nUID:ev-collision\r\nDTSTART:20260329T023000\r\n\
+         DTEND;TZID=Europe/Oslo:20260329T034000\r\n\
+         RRULE:FREQ=DAILY;BYHOUR=2,3;BYMINUTE=30;COUNT=2\r\nEXDATE:20260329T023000\r\nEND:VEVENT\r\n\
+         BEGIN:VEVENT\r\nUID:ev-collision\r\nRECURRENCE-ID:20260329T033000\r\n\
+         DTSTART:20260329T040000\r\nDTEND:20260329T043000\r\nEND:VEVENT\r\n",
+    );
+    assert_eq!(
+        put(&app, "cal-oslo", "ev-collision", &body).await,
+        StatusCode::CREATED
+    );
+    let before = get(&app, "cal-oslo", "ev-collision").await;
+    let (s, v) = json(
+        &app.jmap,
+        "POST",
+        "/jmap/api",
+        r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:calendars"],
+            "methodCalls":[
+                ["CalendarEvent/get",{"accountId":"account-1","ids":["ev-collision"]},"read"],
+                ["CalendarEvent/set",{"accountId":"account-1","update":{"ev-collision":{"title":"Rename"}}},"write"]
+            ]}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let event = &v["methodResponses"][0][1]["list"][0];
+    assert_eq!(event["timeZone"], "Europe/Oslo", "{v}");
+    assert_eq!(event["start"], "2026-03-29T02:30:00", "{v}");
+    assert_eq!(
+        event["recurrenceOverrides"],
+        serde_json::json!({"2026-03-29T02:30:00": {"start": "2026-03-29T04:00:00"}}),
+        "{v}"
+    );
+    let rejected = &v["methodResponses"][1][1]["notUpdated"]["ev-collision"];
+    assert_eq!(rejected["type"], "invalidProperties", "{v}");
+    assert!(
+        rejected["description"]
+            .as_str()
+            .unwrap()
+            .contains("land on one slot"),
+        "{v}"
+    );
+    assert_eq!(get(&app, "cal-oslo", "ev-collision").await, before);
 }

@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-use super::{EndpointSpelling, OverrideEnd, Series, Stamp, Until};
+use super::{EndpointSpelling, EventOverride, OverrideEnd, Series, Stamp, Until};
 use crate::fixture::Event;
 
 /// A floating label (civil digits stored as UTC) read in `tz` by the
@@ -312,8 +312,8 @@ fn convert(
     // key into the zoned series. Slots that land on one zoned slot are
     // judged as a unit: a strict conversion refuses them; a projection
     // takes the first LIVE source in civil order (stateless sources, such
-    // as a plain generated reading, included), carries that source's edit,
-    // and excludes the slot only when every source was excluded. Only the
+    // as a plain generated reading, included) and excludes the slot only
+    // when every source was excluded. Only the
     // start and liveness of the winner survive such a collision: the
     // interval is the zoned slot's.
     let old_series = Series::of(old);
@@ -410,7 +410,19 @@ fn convert(
             let Some(ov) = old.overrides.get(&winner) else {
                 continue;
             };
-            let mut ov = ov.clone();
+            let mut ov = if sources.len() == 1 {
+                ov.clone()
+            } else {
+                if ov.start.is_none() {
+                    continue;
+                }
+                EventOverride {
+                    start: ov.start,
+                    start_spelling: ov.start_spelling.clone(),
+                    written_start: ov.written_start,
+                    ..EventOverride::default()
+                }
+            };
             if ov.start.is_some() && ov.start_spelling == EndpointSpelling::Floating {
                 let civil = crate::timeutil::civil_utc(ov.start.unwrap_or(old.start));
                 let (at, written) = crate::timeutil::written_instant(civil, Some(tz))
