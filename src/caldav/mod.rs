@@ -1226,6 +1226,8 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
         // A DURATION stays a duration and a gap DTSTART keeps its
         // written clock, so occurrences follow what was written.
         duration: parsed.duration,
+        start_spelling: parsed.start_spelling,
+        end_spelling: parsed.end_spelling,
         written_start: parsed.written_start,
         reminders: parsed.reminders,
         raw_ical: None,

@@ -313,9 +313,23 @@ async fn rsvp_impl(
         // occurrence's effective attendee list answers nothing, as for a
         // stored event.
         Ok(Target::Instance { master, occ }) => {
-            let e = &fix.events[master];
+            // An exception on a mixed floating / zoned series would
+            // inherit a frame-dependent end: the series is committed in
+            // its calendar zone first (`recurrence::floating`).
+            let mut base = fix.events[master].clone();
+            let mut stamp = occ.stamp();
+            if crate::recurrence::floating::must_concretize(&base, false) {
+                let zone = calendar_zone(&fix, &base);
+                stamp = match crate::recurrence::floating::concretize_at(&mut base, &zone, stamp) {
+                    Ok(s) => s,
+                    Err(m) => return error(StatusCode::BAD_REQUEST, "ErrorInvalidRequest", &m),
+                };
+            }
+            let Some(occ) = crate::recurrence::Series::of(&base).occurrence_at(&stamp) else {
+                return event_not_found(event);
+            };
+            let e = &base;
             let me = self_email.to_ascii_lowercase();
-            let stamp = occ.stamp(e.is_all_day);
             let listed = e
                 .materialize(&occ)
                 .attendees
@@ -872,13 +886,13 @@ fn all_day_frame(fix: &Fixture, e: &Event) -> jiff::tz::TimeZone {
     e.time_zone
         .as_deref()
         .and_then(|z| crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana))
-        .or_else(|| {
-            fix.calendars
-                .iter()
-                .find(|c| c.id == e.calendar_id && c.account_id == e.account_id)
-                .map(crate::fixture::Calendar::zone)
-        })
-        .unwrap_or(jiff::tz::TimeZone::UTC)
+        .unwrap_or_else(|| calendar_zone(fix, e))
+}
+
+/// The frame a floating time is read in on Graph, which has no floating
+/// time of its own: the calendar's zone.
+fn calendar_zone(fix: &Fixture, e: &Event) -> jiff::tz::TimeZone {
+    crate::recurrence::floating::calendar_zone(fix, e)
 }
 
 /// Every row a `calendarView` window `[lo, hi)` holds, in start order
@@ -913,7 +927,7 @@ fn window_rows(
             )));
         }
         let frame = all_day_frame(fix, e);
-        let series = crate::recurrence::Series::of(e);
+        let series = crate::recurrence::Series::of(e).in_frame(&calendar_zone(fix, e));
         let from = series
             .max_span()
             .and_then(|span| lo.checked_sub(span).ok())
@@ -930,7 +944,7 @@ fn window_rows(
                 rows.push((span.0, e.id.clone(), serialize_event(fix, e)));
                 continue;
             }
-            let id = crate::recurrence::instance_id(&e.id, &occ, e.is_all_day);
+            let id = crate::recurrence::instance_id(&e.id, &occ);
             rows.push((span.0, id, serialize_occurrence(fix, e, &occ)));
         }
     }
@@ -970,7 +984,13 @@ fn parse_view_dt(s: &str) -> Option<jiff::Timestamp> {
 /// budget is 507. Occurrence rows only, never a series master, as on
 /// real Graph. Graph's own extra tombstones for activity outside the
 /// window and its replays of intermediate changes are not modelled: a
-/// round reports the net difference between two snapshots.
+/// round reports the net difference between two snapshots. That is the
+/// contract for checkpoint-based reconciliation, which is what bifrost
+/// does: a client that holds the previous round's window and applies the
+/// whole new round reaches the same final rows either way. What it does
+/// not exercise is the client's change STREAM (an extra tombstone or a
+/// remove / re-add pair is a client-visible event) nor a tombstone for an
+/// id the client holds from another source; deliberately not built.
 async fn delta_events_impl(
     state: AppState,
     account_id: &str,
@@ -1360,7 +1380,26 @@ fn patch_occurrence(
     let obj = parsed
         .as_object()
         .ok_or_else(|| bad("BadRequest", "patch body must be a JSON object"))?;
-    let master = &fix.events[idx];
+    // A time edit, or any edit of a mixed floating / zoned series, first
+    // commits the series in its calendar zone (`recurrence::floating`):
+    // the client edits the reading it was served, and the slot it names
+    // is re-resolved there.
+    let original = &fix.events[idx];
+    let timing = obj.contains_key("start") || obj.contains_key("end");
+    let (base, resolved) = if crate::recurrence::floating::must_concretize(original, timing) {
+        let mut b = original.clone();
+        let zone = calendar_zone(fix, original);
+        let stamp = crate::recurrence::floating::concretize_at(&mut b, &zone, occ.stamp())
+            .map_err(|m| bad("ErrorInvalidRequest", &m))?;
+        let o = crate::recurrence::Series::of(&b)
+            .occurrence_at(&stamp)
+            .filter(|o| !o.excluded)
+            .ok_or_else(|| bad("ErrorInvalidRequest", "the occurrence left its series"))?;
+        (b, o)
+    } else {
+        (original.clone(), occ.clone())
+    };
+    let (master, occ) = (&base, &resolved);
     if obj
         .get("isAllDay")
         .is_some_and(|v| v.as_bool() != Some(master.is_all_day))
@@ -1386,18 +1425,19 @@ fn patch_occurrence(
         .and_then(|c| c.time_zone.clone());
     let mut eff = master.materialize(occ);
     apply_event_patch(&mut eff, &Value::Object(body), calendar_zone)?;
-    let stamp = occ.stamp(master.is_all_day);
+    let stamp = occ.stamp();
     let mut ov = master.overrides.get(&stamp).cloned().unwrap_or_default();
     let (start_given, end_given) = (obj.contains_key("start"), obj.contains_key("end"));
     if start_given {
         ov.start = Some(eff.start);
+        ov.start_spelling = Default::default();
         // A written clock is kept only when read in the series' zone.
         ov.written_start = eff
             .written_start
             .filter(|_| eff.time_zone == master.time_zone);
     }
     if start_given || end_given {
-        ov.end = Some(OverrideEnd::Instant(eff.end));
+        ov.end = Some(OverrideEnd::Instant(eff.end, eff.end_spelling));
     }
     if obj.contains_key("subject") {
         ov.subject = Some(eff.subject.clone());
@@ -1416,6 +1456,8 @@ fn patch_occurrence(
     // Judged only when the start actually moves (the rule reads start
     // days; an end-only edit cannot cross into a neighbour's day).
     if eff.start != occ.start {
+        // A time edit of a floating series concretized it above, so the
+        // series and the new start share one zone here.
         let series = crate::recurrence::Series::of(master);
         let day = |ts: jiff::Timestamp| master.local(ts).date();
         let (prev, next) = series.neighbours(&stamp);
@@ -1631,19 +1673,33 @@ async fn patch_event_impl(
             }
             Err(resp) => return resp,
         };
-        let mut clone = fix.events[idx].clone();
-        let calendar_zone = fix
+        // A timing write to a floating event (any write to a mixed one)
+        // first commits the projection the client saw: the event as it
+        // reads in its calendar's zone (`recurrence::floating`). A
+        // metadata-only patch of a uniformly floating event keeps the kind.
+        let mut base = fix.events[idx].clone();
+        let timing = ["start", "end", "isAllDay", "recurrence"]
+            .iter()
+            .any(|k| parsed.get(*k).is_some());
+        let zone = calendar_zone(&fix, &base);
+        if crate::recurrence::floating::must_concretize(&base, timing)
+            && let Err(m) = crate::recurrence::floating::concretize(&mut base, &zone)
+        {
+            return error(StatusCode::BAD_REQUEST, "ErrorInvalidRequest", &m);
+        }
+        let mut clone = base.clone();
+        let zone_name = fix
             .calendars
             .iter()
             .find(|c| c.id == clone.calendar_id && c.account_id == clone.account_id)
             .and_then(|c| c.time_zone.clone());
-        if let Err(resp) = apply_event_patch(&mut clone, &parsed, calendar_zone) {
+        if let Err(resp) = apply_event_patch(&mut clone, &parsed, zone_name) {
             return *resp;
         }
-        if let Err(resp) = check_graph_series(Some(&fix.events[idx]), &clone) {
+        if let Err(resp) = check_graph_series(Some(&base), &clone) {
             return resp;
         }
-        if let Err(m) = clone.settle_overrides(&fix.events[idx]) {
+        if let Err(m) = clone.settle_overrides(&base) {
             return error(StatusCode::BAD_REQUEST, "ErrorInvalidRequest", &m);
         }
         let updated_id = clone.id.clone();
@@ -1695,7 +1751,9 @@ async fn delete_event_impl(
             Ok(Target::Stored(_)) => {}
             Ok(Target::Instance { master, occ }) => {
                 let master_id = fix.events[master].id.clone();
-                let stamp = occ.stamp(fix.events[master].is_all_day);
+                // `occ` is the unframed slot: a floating series excludes
+                // its civil label.
+                let stamp = occ.stamp();
                 let _ = fix.mutate(|f| {
                     // An edited occurrence becomes an exclusion: the slot
                     // holds one state.
@@ -1828,6 +1886,8 @@ fn build_event_from_create(
         // never a duration.
         time_zone,
         duration: None,
+        start_spelling: Default::default(),
+        end_spelling: Default::default(),
         written_start: times.written,
         reminders: Vec::new(),
         raw_ical: None,
@@ -1869,7 +1929,9 @@ fn apply_event_patch(
                 event.time_zone = None;
             }
             event.written_start = None;
+            event.start_spelling = Default::default();
             event.duration = None;
+            event.end_spelling = Default::default();
         }
         event.is_all_day = all_day;
     }
@@ -1917,6 +1979,7 @@ fn apply_event_patch(
             event.set_written_start(s, times.written);
         } else if zone_moved {
             event.written_start = None;
+            event.start_spelling = Default::default();
         }
         // Graph writes ends as instants: one in the patch replaces a
         // written duration, a start moved alone carries it along.
@@ -1924,6 +1987,7 @@ fn apply_event_patch(
             Some(e) => {
                 event.end = e;
                 event.duration = None;
+                event.end_spelling = Default::default();
             }
             None if start_given || zone_moved => {
                 event
@@ -2280,7 +2344,10 @@ fn serialize_calendar(_fixture: &Fixture, c: &Calendar) -> Value {
     })
 }
 
-fn serialize_event(_fixture: &Fixture, e: &Event) -> Value {
+fn serialize_event(fixture: &Fixture, e: &Event) -> Value {
+    // Graph has no floating time: a floating event reads as it does in
+    // its calendar's zone (`recurrence::floating`).
+    let e = &*crate::recurrence::floating::projected(e, &calendar_zone(fixture, e));
     let mut out = Map::new();
     out.insert("id".to_string(), Value::String(e.id.clone()));
     out.insert(
@@ -2385,13 +2452,28 @@ fn serialize_event(_fixture: &Fixture, e: &Event) -> Value {
 /// `recurrence`, which bifrost would otherwise attach to every
 /// occurrence and turn a time move into a series restart.
 fn serialize_occurrence(fix: &Fixture, e: &Event, occ: &crate::recurrence::Occurrence) -> Value {
-    let eff = e.materialize(occ);
+    // A floating series' occurrence is served as it reads in the calendar
+    // zone; its id keeps the civil slot key.
+    let framed;
+    let (eff, occ) = if crate::recurrence::floating::has_floating(e) {
+        let zone = calendar_zone(fix, e);
+        framed = crate::recurrence::Series::of(e)
+            .in_frame(&zone)
+            .occurrence_at(&occ.stamp())
+            .unwrap_or_else(|| occ.clone());
+        (
+            crate::recurrence::floating::materialize_framed(e, &framed, &zone),
+            &framed,
+        )
+    } else {
+        (e.materialize(occ), occ)
+    };
     let mut v = serialize_event(fix, &eff);
     if let Value::Object(out) = &mut v {
         out.remove("recurrence");
         out.insert(
             "id".to_string(),
-            Value::String(crate::recurrence::instance_id(&e.id, occ, e.is_all_day)),
+            Value::String(crate::recurrence::instance_id(&e.id, occ)),
         );
         let kind = if occ.overridden {
             "exception"

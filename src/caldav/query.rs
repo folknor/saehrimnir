@@ -321,15 +321,23 @@ fn series_hits(
 ) -> bool {
     let day = jiff::SignedDuration::from_hours(48);
     let from = lo.and_then(|l| l.checked_sub(day).ok());
+    let series = series.clone().in_frame(frame);
     for occ in series.occurrences(from) {
         if let Some(h) = hi
             && occ.start.checked_sub(day).is_ok_and(|s| s >= h)
         {
             return false;
         }
+        // Claims compare identities, never framed instants: a civil key
+        // with the slot's generated readings, a UTC or DATE key with the
+        // slot of a zoned / all-day series.
         let taken = claimed.iter().any(|id| match id {
-            ical::RecurrenceId::Civil(c) => occ.civil.contains(c),
-            ical::RecurrenceId::Instant(t) | ical::RecurrenceId::Date(t) => *t == occ.start,
+            ical::RecurrenceId::Instant(t) | ical::RecurrenceId::Date(t) => {
+                !series.floating && *t == occ.slot
+            }
+            _ => id
+                .civil_key(series.floating)
+                .is_some_and(|c| occ.civil.contains(&c)),
         });
         let span = crate::recurrence::framed(&occ, series.all_day, frame);
         if !occ.excluded
@@ -376,22 +384,22 @@ fn selects(selection: &Selection, frame: &jiff::tz::TimeZone, ev: &crate::fixtur
         (0..all_props.len().max(1))
             .any(|i| props_hold(i) && range.is_none_or(|r| series_hits(&series, &[], frame, r)))
     };
-    if ev.raw_ical.is_none() {
-        // The projection's VEVENT order: the master, then one detached
-        // VEVENT per live override in slot order.
-        let series = crate::recurrence::Series::of(ev);
-        let detached = series.live_overrides();
-        return props_hold(0) && range.is_none_or(|r| series_hits(&series, &[], frame, r))
-            || detached.iter().enumerate().any(|(i, occ)| {
-                props_hold(i + 1)
-                    && range.is_none_or(|r| {
-                        let span = crate::recurrence::framed(occ, ev.is_all_day, frame);
-                        crate::recurrence::overlaps_caldav(span, r.0, r.1)
-                    })
-            });
-    }
-    let Ok(timings) = ical::vevent_timings(&body) else {
-        return fallback();
+    // Every resource, structured or raw, is timed by the bytes it serves,
+    // so a REPORT match never disagrees with the body a client reads: a
+    // detached VEVENT by its own DTSTART / DTEND, the master by its
+    // series. The structured projection always parses (an authored rule
+    // the expander does not model is the one construct it can carry that
+    // the evaluator refuses); only an authored raw body can be malformed.
+    let timings = match ical::vevent_timings(&body) {
+        Ok(t) => t,
+        Err(e) => {
+            debug_assert!(
+                ev.raw_ical.is_some() || matches!(e, ical::TimingError::Unsupported(_)),
+                "the structured projection of {} does not reparse: {e:?}",
+                ev.id
+            );
+            return fallback();
+        }
     };
     let claimed: Vec<&ical::RecurrenceId> = timings
         .iter()
@@ -406,13 +414,15 @@ fn selects(selection: &Selection, frame: &jiff::tz::TimeZone, ev: &crate::fixtur
         props_hold(i)
             && range.is_none_or(|r| match t.recurrence_id {
                 Some(_) => {
+                    let (start, end) = t.own_interval(frame);
                     let own = crate::recurrence::Occurrence {
-                        start: t.start,
-                        end: t.end,
-                        slot: t.start,
+                        start,
+                        end,
+                        slot: start,
                         civil: Vec::new(),
                         excluded: false,
                         overridden: false,
+                        key: crate::recurrence::Stamp::Utc(start),
                     };
                     let span = crate::recurrence::framed(&own, t.all_day, frame);
                     crate::recurrence::overlaps_caldav(span, r.0, r.1)
@@ -432,21 +442,13 @@ fn claims_collide(master: &ical::VeventTiming, claimed: &[&ical::RecurrenceId]) 
     let series = master.series();
     let mut seen: Vec<jiff::Timestamp> = Vec::new();
     for id in claimed {
+        // Identities in the label domain (the series is unframed).
         let key = match id {
             ical::RecurrenceId::Instant(t) | ical::RecurrenceId::Date(t) => Some(*t),
-            ical::RecurrenceId::Civil(c) => {
-                let at = match &master.zone {
-                    Some(tz) => crate::timeutil::local_to_instant(*c, tz),
-                    None => crate::timeutil::utc(*c),
-                };
-                at.and_then(|at| {
-                    series
-                        .occurrences(at.checked_sub(jiff::SignedDuration::from_hours(48)).ok())
-                        .take_while(|o| o.start <= at)
-                        .find(|o| o.civil.contains(c))
-                        .map(|o| o.start)
-                })
-            }
+            _ => id
+                .civil_key(series.floating)
+                .and_then(|c| series.slot_at_civil(c))
+                .map(|o| o.slot),
         };
         if let Some(k) = key {
             if seen.contains(&k) {

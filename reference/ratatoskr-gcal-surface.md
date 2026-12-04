@@ -237,8 +237,9 @@ after COUNT, exact span per instance):
 
 - An instance is listed when it ends after `timeMin` and starts before
   `timeMax` (an absent bound is open). Its id is
-  `{masterId}_{YYYYMMDDTHHMMSSZ}` (UTC start) or `{masterId}_{YYYYMMDD}`
-  (all-day), Google's convention, naming the generated SLOT; it carries
+  `{masterId}_{YYYYMMDDTHHMMSSZ}` (UTC start), `{masterId}_{YYYYMMDD}`
+  (all-day) or `{masterId}_{YYYYMMDDTHHMMSS}` (a floating series' civil
+  slot), Google's convention, naming the generated SLOT; it carries
   `recurringEventId`, `originalStartTime` (the slot's start in the
   master's shape, unchanged by a move), the instance's effective
   `start` / `end` and fields (an edited instance's own, see below), the
@@ -260,8 +261,8 @@ after COUNT, exact span per instance):
 The instance id shape is reserved: a stored event may not carry an id
 that splits as `{x}_{stamp}`. Lookup routes such an id only through
 the series, so a stale instance id never reaches a stored record; a
-fixture event holding one is a 500 on list and lookup (the fixture
-loader does not refuse it yet).
+fixture event holding one is refused at load and by the change script
+(the 500 on list and lookup is a second line of defence).
 
 - `GET .../events/{instanceId}` serves the instance; an excluded one
   the cancelled stub. A stamp the series does not generate is 404.
@@ -290,6 +291,21 @@ compare exactly; a PATCH flipping a series between timed and all-day
 must restate `recurrence` when it has exclusions; an RRULE the
 expander does not model (a sub-daily `FREQ`, `RSCALE`, an extension
 part, RFC 5545 MUST-NOT combinations) is 400.
+
+Floating events (only CalDAV writes one; see the CalDAV surface,
+"Floating times") read as they do in the calendar's zone (item 1's
+`time_zone`, else UTC): list, GET, window membership and instance
+rows alike. A floating series' instance ids keep its civil slot,
+`{id}_{YYYYMMDDTHHMMSS}` (no `Z`), the same whatever the calendar
+zone. A metadata patch or an instance DELETE keeps the event
+floating; a write touching timing (`start`, `end`, `recurrence`, or
+an instance's `start` / `end`), and any write to an event mixing a
+floating and a zoned endpoint, first commits the event as it reads in
+the calendar zone (`src/recurrence/floating.rs`), re-keying exclusions
+and edits by their civil slot; an instance write then answers with
+the zoned instance id. It is 400 rather than losing an edit or
+exclusion (two landing on one zoned slot, an edit's slot gone, or the
+addressed instance landing on another one's edit).
 
 ## What v0 doesn't surface
 

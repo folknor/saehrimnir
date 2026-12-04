@@ -32,10 +32,24 @@ use jiff::Timestamp;
 
 use crate::fixture::{EventAttendee, ParticipationStatus, Reminder};
 
+/// How CalDAV spells a timed endpoint. Inherited endpoints use the
+/// event's zone (an inherited end of a floating start is floating). A
+/// `Floating` endpoint is a civil label, its clock digits kept in a UTC
+/// timestamp with no instant of its own: every range read frames it
+/// ([`super::Series::in_frame`]), never reads the digits as UTC.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum EndpointSpelling {
+    #[default]
+    Inherited,
+    Utc,
+    Named(String),
+    Floating,
+}
+
 /// How an overridden occurrence's end is pinned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverrideEnd {
-    Instant(Timestamp),
+    Instant(Timestamp, EndpointSpelling),
     Duration(super::Nominal),
 }
 
@@ -43,6 +57,7 @@ pub enum OverrideEnd {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventOverride {
     pub start: Option<Timestamp>,
+    pub start_spelling: EndpointSpelling,
     /// The written wall clock of a moved start that landed in a DST gap
     /// (as [`crate::fixture::Event::written_start`]); only with `start`.
     pub written_start: Option<jiff::civil::DateTime>,

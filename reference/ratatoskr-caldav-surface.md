@@ -172,23 +172,23 @@ href naming no member of the calendar is a status-only 404 row.
   carrying DTSTART, TZOFFSETFROM and TZOFFSETTO (lines unfolded, names
   case-insensitive); its TZID is resolved against the bundled tzdb and
   its own observances are not evaluated. A malformed definition or an unknown TZID is 403
-  `<C:valid-calendar-data/>`. A floating DATE-TIME (no TZID, no `Z`)
-  is still read as UTC, not in the collection zone.
+  `<C:valid-calendar-data/>`. Floating DATE-TIMEs (no TZID, no `Z`)
+  are read in the same frame (see "Floating times").
 - The time-range and the prop-filters are judged on the same VEVENT.
-  A structured event's master VEVENT is timed by its series minus the
-  edited instances, and each detached `RECURRENCE-ID` VEVENT (see
-  "Edited instances") by that instance's effective interval, so an
-  edited title matches only where the edited instance lies.
-  An authored raw body is timed by its own VEVENTs: the master's
-  instances minus those its `RECURRENCE-ID` overrides claim (a TZID
-  or floating id by wall clock, a UTC one by instant, a DATE by date),
-  each override by its own interval; `STATUS` is not consulted (the
+  Every resource is timed by the bytes it SERVES, structured or raw,
+  so a match never disagrees with the body a client reads: the
+  master's instances minus those its `RECURRENCE-ID` VEVENTs claim (a
+  TZID id by wall clock in the master's zone, a bare id by civil
+  reading, a UTC one by instant, a DATE by date), each detached VEVENT
+  by its own DTSTART / DTEND / DURATION; so an edited title matches
+  only where the edited instance lies. `STATUS` is not consulted (the
   time-range tests instances). A raw body the evaluator cannot read -
   malformed, or holding RDATE, EXRULE, a `RANGE` override, several
-  RRULEs or masters, an RRULE the expander does not model, or two
-  overrides claiming one instance - is timed by the event's
-  structured `start` / `end` / rule instead (its generated instances,
-  structured edits ignored: the bytes served are the raw ones).
+  RRULEs or masters, an RRULE the expander does not model, two
+  overrides claiming one instance, or a floating master's override
+  keyed by an instant - is timed by the event's structured `start` /
+  `end` / rule instead (its generated instances, structured edits
+  ignored: the bytes served are the raw ones).
 - `<C:prop-filter name="...">` with no test (the property is
   defined), `<C:is-not-defined/>`, or `<C:text-match>` with
   `collation` and `negate-condition` - the four legs bifrost's event
@@ -215,6 +215,35 @@ href naming no member of the calendar is a status-only 404 row.
 
 A calendar flagged `caldav_empty_report` answers every
 calendar-query with an empty 207 (see `reference/fixture-format.md`).
+
+### Floating times
+
+A floating DTSTART / DTEND / EXDATE / RECURRENCE-ID / `UNTIL` is a civil
+reading with no instant of its own (RFC 4791 7.3 reads it in the
+REPORT's `C:timezone`, else the collection zone). The rules, all in
+`src/recurrence/expand.rs` and `src/recurrence/floating.rs`:
+
+- A floating-start series recurs in the civil domain: `UNTIL`, `COUNT`,
+  exclusions and detached edits all apply to civil readings, so its
+  set of occurrences (and each one's identity) is the same in every
+  frame. Oslo's spring-forward 02:30 and 03:30 stay two occurrences
+  even though both read 01:30Z there.
+- A range read then frames each occurrence: a floating start is its
+  clock read in the frame; a DTEND pair lasts the exact span between
+  the master's two endpoints, each resolved by its own kind in that
+  frame (so a floating end beside a zoned start, or the reverse, is
+  framed alone); a `DURATION` counts from the framed start, nominal in
+  the frame.
+- A frame that inverts an interval (a mixed pair, or a gap) makes it a
+  zero-length point at its start, matched by the point rule; it is
+  never dropped or swapped.
+- Served bytes never depend on the frame, so the body and ETag are the
+  same under any REPORT. MOVE carries the bytes unchanged and the
+  destination's zone frames the next read.
+- On a mixed master (one floating endpoint, one zoned), every detached
+  VEVENT's end is stored as written, never inherited: an inherited
+  end would last a frame-dependent span no single served DTEND
+  reproduces.
 
 ## Collection synchronization
 
@@ -317,12 +346,22 @@ body (which would otherwise go on serving the bytes it replaced).
 - Times resolve against their own parameters. `TZID` names an IANA
   or Windows zone, read from the bundled tzdb; a `VTIMEZONE` in the
   body is not consulted (the bundled rules win), and an unknown TZID
-  is 400 whether or not the body defines it. The DTSTART zone is
-  stored as the event's zone and served back as `TZID`. A `TZID`
-  DTSTART in a DST gap is stored at the resolved instant with the
-  written clock kept: GET serves the written clock, and the series
-  recurs at it. `VALUE=DATE` (or a bare date) is all-day; a `Z` value
-  is UTC; a floating value is read as UTC.
+  is 400 whether or not the body defines it. A timed DTSTART and DTEND
+  each keep their own spelling: a resolved named zone (including an
+  explicit `TZID=Etc/UTC`), a UTC `Z` value, or a floating clock.
+  Structured endpoints without an explicit spelling use the event
+  zone, or UTC when there is no event zone. The DTSTART zone anchors
+  the series. A `TZID` DTSTART in a DST gap resolves to an instant
+  and retains the written clock for GET and recurrence. `VALUE=DATE`
+  (or a bare date) is all-day. Floating clocks are stored and served
+  bare, never refused, and framed by every reader (see "Floating
+  times"). A floating endpoint beside a zoned one (bifrost writes such
+  a pair unchecked) is stored without an order check; two floating
+  clocks compare civilly, two zoned ones as instants.
+- On a floating DTSTART, EXDATE values must be bare (civil keys; a `Z`
+  or `TZID` value is 400), and a detached VEVENT is claimed by a bare
+  `RECURRENCE-ID` only. On a zoned DTSTART a bare EXDATE is read in the
+  DTSTART's zone, as a bare `RECURRENCE-ID` is.
 - DTEND has DTSTART's value type, else 400. An absent end follows
   RFC 5545: `DURATION` (whole days nominal, added to the written start
   clock in its zone; a DATE start takes whole days only), else one day
@@ -349,7 +388,8 @@ body (which would otherwise go on serving the bytes it replaced).
   does not model (a sub-daily `FREQ`, `RSCALE`, an extension part, an
   RFC 5545 MUST-NOT combination) is 400. A recurring event must start
   on a whole second and its exclusions name whole seconds.
-- The resource name `{x}_{YYYYMMDD}` / `{x}_{YYYYMMDDTHHMMSSZ}` is
+- The resource name `{x}_{YYYYMMDD}` / `{x}_{YYYYMMDDTHHMMSSZ}` /
+  `{x}_{YYYYMMDDTHHMMSS}` (a floating series' civil slot) is
   reserved for recurrence instance ids (the Google and Graph listeners
   address occurrences by it): a PUT to such a name is 403.
 
@@ -505,7 +545,29 @@ Bearer header, 401 `invalid_token` for a rejected token); see
 - Delegation (`calendar-proxy-read-for` / `-write-for`).
 - Free-busy queries.
 - Scheduling inbox, scheduling delivery, and iMIP.
-- RDATE, and storing RECURRENCE-ID VEVENTs a PUT writes (see "Edited
-  instances").
-- Structured VEVENT attachments, per-event VTIMEZONE blocks (read
-  or written), and VALARM content beyond the stored subset.
+- RDATE (a PUT carrying one is 400, although bifrost writes RDATE), and
+  of the detached VEVENTs a PUT writes, the shapes "Edited instances"
+  refuses (`RANGE`, a slot claimed twice, no master).
+- Structured VEVENT attachments, and VALARM content beyond the stored
+  subset (a PUT carrying it is 400; bifrost splices an authored raw
+  body's alarms back into its PUT). A body's VTIMEZONE is accepted but
+  never evaluated: its TZID is resolved from the bundled tzdb, and none
+  is emitted.
+- The schedule-response XML (the outbox answers with its status only).
+
+None of the above is driven by bifrost except RDATE and the VALARM
+carry: bifrost sends no PROPPATCH, ACL, free-busy, schedule-inbox or
+`param-filter` request.
+
+## DST folds
+
+CalDAV serves a zoned time in that endpoint's written zone. A DTEND
+under a different TZID keeps that zone, including in a detached VEVENT.
+Range REPORTs use the stored instants and expand recurrence in the
+DTSTART zone.
+
+RFC 5545 chooses the earlier side when a local time is ambiguous in
+its own zone. A later-side instant supplied by another source can
+therefore still read back an hour earlier. The mock keeps the zoned
+form. A mixed zoned / UTC pair would fail bifrost's end validation,
+and a UTC DTSTART would move recurrence expansion out of its zone.

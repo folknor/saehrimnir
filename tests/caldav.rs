@@ -1578,6 +1578,49 @@ END:VCALENDAR\r\n";
     assert_eq!(again, edited);
 }
 
+/// Each endpoint is spelled by its own written clock. On the Oslo
+/// spring-forward night 02:30 (in the gap) and 03:30 are both 01:30Z,
+/// so the event is zero-length: the served DTEND must stay 03:30, not
+/// take the gap-written DTSTART clock just because the instants agree.
+/// The stored instants alone cannot catch this - both clocks resolve to
+/// the same one.
+#[tokio::test]
+async fn caldav_dtend_keeps_its_own_clock_beside_a_gap_start() {
+    let app = recurrence_router();
+    let ical = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-gap\r\nSUMMARY:Gap\r\n\
+DTSTART;TZID=Europe/Oslo:20260329T023000\r\n\
+DTEND;TZID=Europe/Oslo:20260329T033000\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/calendars/account-1/cal-work/ev-gap.ics")
+                .body(Body::from(ical))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let (_, served) = send_with(
+        app,
+        "GET",
+        "/calendars/account-1/cal-work/ev-gap.ics",
+        None,
+        "",
+    )
+    .await;
+    assert!(
+        served.contains("DTSTART;TZID=Europe/Oslo:20260329T023000\r\n"),
+        "{served}"
+    );
+    assert!(
+        served.contains("DTEND;TZID=Europe/Oslo:20260329T033000\r\n"),
+        "{served}"
+    );
+}
+
 // ── Multi-account principal scoping ─────────────────────────────────
 
 fn multi_account_router() -> axum::Router {
@@ -3052,4 +3095,93 @@ async fn detached_put_keeps_inherited_fields_and_replaces_the_resource() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
     let (_, rendered) = send_with(app, "GET", uri, None, "").await;
     assert!(!rendered.contains("RECURRENCE-ID"));
+}
+
+#[tokio::test]
+async fn caldav_cross_zone_fold_end_survives_reads_move_and_echo() {
+    let (app, _) = shared_router();
+    let calendar = "/calendars/account-1/cal-work/";
+    let uri = "/calendars/account-1/cal-work/ev-fold.ics";
+    let destination = "/calendars/account-1/cal-personal/ev-fold.ics";
+    let end = "DTEND;TZID=Atlantic/Reykjavik:20261025T011500";
+    let input = format!(
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:ev-fold\r\nSUMMARY:Fold\r\n\
+         DTSTART;TZID=Europe/Oslo:20261025T024500\r\n{end}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    let (status, error) = send_with(app.clone(), "PUT", uri, None, &input).await;
+    assert_eq!(status, StatusCode::CREATED, "{error}");
+    let (status, served) = send_with(app.clone(), "GET", uri, None, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(served.contains(end), "{served}");
+
+    let multiget = format!(
+        r#"<C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+        <D:prop><C:calendar-data/></D:prop><D:href>{uri}</D:href></C:calendar-multiget>"#
+    );
+    let range = r#"<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+        <D:prop><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR">
+        <C:comp-filter name="VEVENT">
+        <C:time-range start="20261025T010000Z" end="20261025T011000Z"/>
+        </C:comp-filter></C:comp-filter></C:filter></C:calendar-query>"#;
+    for report in [&multiget, range] {
+        let (status, result) = send_with(app.clone(), "REPORT", calendar, Some("1"), report).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS);
+        assert!(result.contains(end), "{result}");
+    }
+
+    assert_eq!(
+        call_with(&app, "MOVE", uri, &[("Destination", destination)], "").await,
+        StatusCode::CREATED
+    );
+    let (status, moved) = send_with(app.clone(), "GET", destination, None, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(moved, served);
+    let edited = moved.replace("SUMMARY:Fold", "SUMMARY:Edited");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(destination)
+                .body(Body::from(edited.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let validator = &response.headers()[header::ETAG];
+    assert!(validator.to_str().unwrap().starts_with('"'));
+    assert_eq!(
+        send_with(app, "GET", destination, None, "").await,
+        (StatusCode::OK, edited)
+    );
+}
+
+#[tokio::test]
+async fn caldav_detached_equal_instant_end_can_change_its_spelling() {
+    let app = recurrence_router();
+    let uri = "/calendars/account-1/cal-work/ev-fold-edit.ics";
+    let original_end = "DTEND;TZID=Atlantic/Reykjavik:20261025T011500";
+    let input = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:ev-fold-edit\r\nSUMMARY:Fold\r\n\
+         DTSTART;TZID=Europe/Oslo:20261018T024500\r\n\
+         DTEND;TZID=Europe/Oslo:20261018T034500\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\nEND:VEVENT\r\n\
+         BEGIN:VEVENT\r\nUID:ev-fold-edit\r\nSUMMARY:Fold\r\n\
+         RECURRENCE-ID;TZID=Europe/Oslo:20261025T024500\r\n\
+         DTSTART;TZID=Europe/Oslo:20261025T024500\r\nDTEND;TZID=Greenwich Standard Time:20261025T011500\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let (status, error) = send_with(app.clone(), "PUT", uri, None, input).await;
+    assert_eq!(status, StatusCode::CREATED, "{error}");
+    let (_, served) = send_with(app.clone(), "GET", uri, None, "").await;
+    assert!(served.contains(original_end), "{served}");
+
+    for end in [
+        "DTEND;TZID=Etc/UTC:20261025T011500",
+        "DTEND:20261025T011500Z",
+        "DTEND:20261025T011500",
+    ] {
+        let edited = served.replace(original_end, end);
+        let (status, error) = send_with(app.clone(), "PUT", uri, None, &edited).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
+        let (_, echoed) = send_with(app.clone(), "GET", uri, None, "").await;
+        assert_eq!(echoed, edited);
+    }
 }

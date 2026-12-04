@@ -148,6 +148,20 @@ fn require_event_write(fix: &Fixture, account_id: &str, calendar_id: &str) -> Re
 /// own copy. A write carrying `isOrigin` is ignored, as for every
 /// server-set property.
 fn serialize_event_for(fixture: &Fixture, e: &Event) -> Value {
+    // JSCalendar spells a floating event (`timeZone: null`), but not one
+    // whose two ends differ in kind (it has one `timeZone` and a
+    // duration): such an event, and any whose edited occurrences mix
+    // kinds, is served as it reads in its calendar's zone.
+    let projected;
+    let e = if !crate::recurrence::floating::uniform(e) {
+        projected = crate::recurrence::floating::projected(
+            e,
+            &crate::recurrence::floating::calendar_zone(fixture, e),
+        );
+        &*projected
+    } else {
+        e
+    };
     let mut v = serialize_event(e);
     let own = fixture.account(&e.account_id).map(|a| a.name.as_str());
     let origin = e
@@ -361,10 +375,10 @@ impl EventFilter {
         // matches when one of its live occurrences ends after `after` and
         // starts before `before` (JMAP Calendars query filters). An
         // all-day occurrence is a floating date, made concrete in the
-        // query's `timeZone`.
+        // query's `timeZone`, and so is a floating time.
         if (self.after.is_some() || self.before.is_some())
             && !crate::recurrence::any_occurrence(
-                &crate::recurrence::Series::of(e),
+                &crate::recurrence::Series::of(e).in_frame(&self.frame),
                 &self.frame,
                 self.after,
                 self.before,
@@ -724,6 +738,8 @@ fn build_event_from_create(
         time_zone: time_zone.filter(|_| !is_all_day),
         // JSCalendar writes a duration, kept as written.
         duration: Some(times.duration),
+        start_spelling: Default::default(),
+        end_spelling: Default::default(),
         written_start: times.written,
         reminders: Vec::new(),
         raw_ical: None,
@@ -750,6 +766,36 @@ fn apply_event_patch(
     let obj = body
         .as_object()
         .ok_or_else(|| crate::jmap::invalid_patch("patch must be an object"))?;
+    // A timing write to a floating event (any write to one JMAP was served
+    // projected, `recurrence::floating::uniform`) first commits it as it
+    // reads in its calendar's zone (`recurrence::floating`): the occurrence
+    // codecs read an override start in the event's zone, and a
+    // `timeZone: null` write is read as UTC (bifrost's JMAP writer never
+    // sends a floating time; it anchors one to UTC itself), so an echo of
+    // a served `timeZone: null` with a new start lands on UTC. A
+    // metadata-only patch, or one that only excludes or retitles
+    // occurrences, keeps a uniformly floating event floating.
+    let moves_time = |v: &Value| {
+        v.as_object().is_some_and(|o| {
+            ["start", "duration", "timeZone", "showWithoutTime"]
+                .iter()
+                .any(|k| o.contains_key(*k))
+        })
+    };
+    let timing = obj.iter().any(|(k, v)| match k.as_str() {
+        "start" | "duration" | "timeZone" | "showWithoutTime" | "recurrenceRules" => true,
+        "recurrenceOverrides" => v.as_object().is_some_and(|m| m.values().any(moves_time)),
+        key if key.starts_with("recurrenceOverrides/") => {
+            key.matches('/').count() > 1 || moves_time(v)
+        }
+        _ => false,
+    });
+    if crate::recurrence::floating::must_concretize(event, timing) {
+        let zone = crate::recurrence::floating::calendar_zone(fix, event);
+        crate::recurrence::floating::concretize(event, &zone).map_err(|m| {
+            set_error_with_properties("invalidProperties", &m, &["start", "recurrenceRules"])
+        })?;
+    }
     // `calendarIds` in either spelling - the whole map or the
     // `calendarIds/<id>` member paths a move sends - through the same
     // fold `ContactCard/set` uses: exactly one calendar, of the
@@ -982,6 +1028,7 @@ fn apply_time_patch(
                 ));
             }
             event.duration = Some(duration);
+            event.end_spelling = Default::default();
             event
                 .recompute_end()
                 .ok_or_else(|| invalid_property("duration", "duration out of range"))?;
@@ -1017,7 +1064,9 @@ fn apply_time_patch(
             event.start = start;
             event.end = end;
             event.written_start = None;
+            event.start_spelling = Default::default();
             event.duration = None;
+            event.end_spelling = Default::default();
             return Ok(());
         }
     } else {
@@ -1053,6 +1102,7 @@ fn apply_time_patch(
     event.set_written_start(times.start, times.written);
     event.end = times.end;
     event.duration = Some(times.duration);
+    event.end_spelling = Default::default();
     Ok(())
 }
 

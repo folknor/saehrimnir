@@ -19,12 +19,13 @@
 //! emits a rule only where it can say the same series.
 
 mod expand;
+pub mod floating;
 mod overrides;
 pub use expand::{
     NO_OVERRIDES, Occurrence, Occurrences, Series, Stamp, any_occurrence, framed, instance_id,
     is_reserved_instance_id, overlaps, overlaps_caldav, rule_generates_start, split_instance_id,
 };
-pub use overrides::{EventOverride, OverrideEnd};
+pub use overrides::{EndpointSpelling, EventOverride, OverrideEnd};
 
 use jiff::Timestamp;
 
@@ -425,12 +426,16 @@ pub fn exdate_line(
 /// different exclusion); a value is a DATE when `VALUE=DATE` says so, or
 /// with no `VALUE` when it is eight digits; a `TZID` value is
 /// that zone's wall clock (IANA or Windows id); a `Z` value is UTC; a
-/// floating value is read as UTC, as a floating DTSTART is. Any value
-/// that does not parse refuses the whole write.
+/// bare (floating) value is read in the caller's `bare` frame, and kept
+/// as its digits (a civil label, UTC digits) without one: the caller
+/// decides, since a floating series keys its exclusions civilly and a
+/// zoned one reads a bare value in its own zone. Any value that does not
+/// parse refuses the whole write.
 pub fn parse_exdate(
     params: &[(String, &str)],
     value: &str,
     all_day: bool,
+    bare: Option<&jiff::tz::TimeZone>,
 ) -> Result<Vec<Timestamp>, String> {
     // An explicit VALUE decides the kind; with none, a bare eight-digit
     // value is a DATE (the form bifrost's Google writer sends).
@@ -474,7 +479,11 @@ pub fn parse_exdate(
         let at = match (&tz, utc) {
             (Some(_), true) => return Err(bad()),
             (Some(tz), false) => crate::timeutil::local_to_instant(dt, tz),
-            (None, _) => crate::timeutil::utc(dt),
+            (None, false) => match bare {
+                Some(tz) => crate::timeutil::local_to_instant(dt, tz),
+                None => crate::timeutil::utc(dt),
+            },
+            (None, true) => crate::timeutil::utc(dt),
         };
         out.push(at.ok_or_else(bad)?);
     }
@@ -1268,6 +1277,9 @@ mod tests {
             duration: None,
             written: None,
             overrides: &NO_OVERRIDES,
+            floating: false,
+            end_floating: false,
+            frame: None,
         };
         any_occurrence(&series, &jiff::tz::TimeZone::UTC, rs, re, overlaps)
     }
@@ -1406,6 +1418,9 @@ mod tests {
             duration: None,
             written: None,
             overrides: &NO_OVERRIDES,
+            floating: false,
+            end_floating: false,
+            frame: None,
         }
     }
 
@@ -1527,6 +1542,9 @@ mod tests {
             duration: None,
             written: None,
             overrides: &NO_OVERRIDES,
+            floating: false,
+            end_floating: false,
+            frame: None,
         };
         assert_eq!(
             starts(&utc("FREQ=MONTHLY;COUNT=3"), 5),
@@ -1582,6 +1600,9 @@ mod tests {
             duration: None,
             written: None,
             overrides: &NO_OVERRIDES,
+            floating: false,
+            end_floating: false,
+            frame: None,
         };
         // Week 1 of 2025 is 2024-12-30 .. 2025-01-05; in calendar 2024 its
         // last day there is the 31st, in 2025 the 5th; week 1 of 2026
@@ -1624,6 +1645,9 @@ mod tests {
             duration: None,
             written: None,
             overrides: &NO_OVERRIDES,
+            floating: false,
+            end_floating: false,
+            frame: None,
         };
         assert_eq!(starts(&s, 5), vec![at(2026, 1, 5, 9, 0)]);
         assert!(!matches(
@@ -1656,7 +1680,7 @@ mod tests {
             "FREQ=WEEKLY",
         );
         let third = s.occurrences(None).nth(2).unwrap();
-        let id = instance_id("ev-1", &third, false);
+        let id = instance_id("ev-1", &third);
         assert_eq!(id, "ev-1_20260328T220000Z");
         let (master, stamp) = split_instance_id(&id).unwrap();
         assert_eq!(master, "ev-1");
@@ -1668,6 +1692,14 @@ mod tests {
         assert!(is_reserved_instance_id("a_b_20260101"));
         assert!(!is_reserved_instance_id("mock-event-3"));
         assert!(!is_reserved_instance_id("_20260101"));
+        // A floating series' slot is its civil key, without `Z`.
+        assert_eq!(
+            split_instance_id("ev-1_20261025T023000"),
+            Some((
+                "ev-1",
+                Stamp::Floating(jiff::civil::date(2026, 10, 25).at(2, 30, 0, 0))
+            ))
+        );
     }
 
     #[test]

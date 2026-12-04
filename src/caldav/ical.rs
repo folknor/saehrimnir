@@ -9,6 +9,7 @@
 use jiff::Timestamp;
 
 use crate::fixture::{Address, Event, EventAttendee, ParticipationStatus};
+use crate::recurrence::EndpointSpelling::{self, Floating, Inherited, Named, Utc};
 
 /// Format `dt` as an RFC 5545 UTC date-time:
 /// `YYYYMMDDTHHMMSSZ`.
@@ -55,10 +56,10 @@ pub(crate) fn event_to_ical(event: &Event) -> String {
         let mut instance = event.materialize(&occ);
         if let Some(crate::recurrence::OverrideEnd::Duration(duration)) = event
             .overrides
-            .get(&occ.stamp(event.is_all_day))
-            .and_then(|edit| edit.end)
+            .get(&occ.stamp())
+            .and_then(|edit| edit.end.as_ref())
         {
-            instance.duration = Some(duration);
+            instance.duration = Some(*duration);
         }
         write_vevent(&mut out, &instance, Some((event, &occ)));
     }
@@ -74,7 +75,10 @@ fn write_recurrence_id(out: &mut String, master: &Event, occ: &crate::recurrence
     if master.is_all_day {
         out.push_str("RECURRENCE-ID;VALUE=DATE:");
         out.push_str(&occ.slot.strftime("%Y%m%d").to_string());
-    } else if let (Some(tz), Some(_)) = (master.time_zone.as_deref(), master.zone()) {
+    } else if let crate::recurrence::Stamp::Floating(civil) = occ.stamp() {
+        out.push_str("RECURRENCE-ID:");
+        out.push_str(&civil.strftime("%Y%m%dT%H%M%S").to_string());
+    } else if let Some(tz) = endpoint_zone(master, &master.start_spelling) {
         let civil = occ
             .civil
             .first()
@@ -129,7 +133,11 @@ fn write_vevent(
         // Its UNTIL is lowered to the kind of the DTSTART written above
         // (`recurrence::lower_rrule`); the stored rule keeps the kind
         // the client authored.
-        let lowered = crate::recurrence::lower_rrule(rrule, event.is_all_day, zone.as_ref());
+        let lowered = if event.start_spelling == Floating {
+            rrule.clone()
+        } else {
+            crate::recurrence::lower_rrule(rrule, event.is_all_day, zone.as_ref())
+        };
         let safe = lowered
             .chars()
             .filter(|c| *c != '\r' && *c != '\n')
@@ -138,14 +146,18 @@ fn write_vevent(
         out.push_str(&safe);
         out.push_str("\r\n");
     }
-    let named_zone = event.time_zone.as_deref().zip(zone.as_ref());
+    let named_zone = endpoint_zone(event, &event.start_spelling).zip(zone.as_ref());
     for ex in &event.recurrence_exdates {
-        out.push_str(&crate::recurrence::exdate_line(
-            *ex,
-            event.is_all_day,
-            named_zone,
-        ));
-        out.push_str("\r\n");
+        if event.start_spelling == Floating {
+            write_line(out, "EXDATE", &ex.strftime("%Y%m%dT%H%M%S").to_string());
+        } else {
+            out.push_str(&crate::recurrence::exdate_line(
+                *ex,
+                event.is_all_day,
+                named_zone,
+            ));
+            out.push_str("\r\n");
+        }
     }
     if let Some(org) = &event.organizer {
         write_address_line(out, "ORGANIZER", org);
@@ -176,23 +188,62 @@ fn write_datetime(out: &mut String, name: &str, event: &Event, dt: Timestamp) {
         out.push_str(";VALUE=DATE:");
         out.push_str(&dt.strftime("%Y%m%d").to_string());
         out.push_str("\r\n");
-    } else if let (Some(tz), Some(_)) = (event.time_zone.as_deref(), event.zone()) {
+        return;
+    }
+    let is_start = name == "DTSTART";
+    let spelling = if is_start {
+        &event.start_spelling
+    } else {
+        &event.end_spelling
+    };
+    let floating = if is_start {
+        event.start_is_floating()
+    } else {
+        event.end_is_floating()
+    };
+    let zone_name = endpoint_zone(event, spelling).filter(|_| !floating);
+    if let Some((tzid, zone)) = zone_name.and_then(|name| {
+        crate::timeutil::resolve_zone(name, crate::timeutil::ZoneIds::Iana).map(|zone| (name, zone))
+    }) {
+        // The gap clock belongs to DTSTART even if DTEND is the same instant.
+        let civil = is_start
+            .then_some(event.written_start)
+            .flatten()
+            .unwrap_or_else(|| crate::timeutil::instant_to_local(dt, &zone));
         out.push_str(name);
         out.push_str(";TZID=");
-        out.push_str(&tzid_param(tz));
+        out.push_str(&tzid_param(tzid));
         out.push(':');
-        // DTSTART is the clock as written (a gap start keeps its written
-        // clock, which the reader resolves to the same instant).
-        let civil = if dt == event.start {
-            event.anchor_civil()
-        } else {
-            event.local(dt)
-        };
         out.push_str(&civil.strftime("%Y%m%dT%H%M%S").to_string());
         out.push_str("\r\n");
+    } else if floating {
+        write_line(out, name, &dt.strftime("%Y%m%dT%H%M%S").to_string());
     } else {
         write_line(out, name, &format_dt(dt));
     }
+}
+
+fn endpoint_zone<'a>(event: &'a Event, spelling: &'a EndpointSpelling) -> Option<&'a str> {
+    match spelling {
+        Inherited => event.time_zone.as_deref(),
+        Named(name) => Some(name),
+        Utc | Floating => None,
+    }
+}
+
+/// An inherited spelling can echo as an explicit one on the wire.
+fn same_spelling(event: &Event, stored: &EndpointSpelling, incoming: &EndpointSpelling) -> bool {
+    event.is_all_day
+        || stored == incoming
+        || match (stored, incoming) {
+            (Inherited, Named(name)) => event.time_zone.as_deref() == Some(name),
+            (Inherited, Utc) => event.time_zone.is_none(),
+            _ => false,
+        }
+}
+
+fn end_spelling_matches(event: &Event, incoming: &EndpointSpelling) -> bool {
+    same_spelling(event, &event.end_spelling, incoming)
 }
 
 /// Frame a TZID parameter value. RFC 5545 param values carrying `:`,
@@ -551,6 +602,8 @@ pub(crate) struct ParsedEvent {
     pub duration: Option<crate::recurrence::Nominal>,
     /// The DTSTART wall clock when it resolved elsewhere (a gap).
     pub written_start: Option<jiff::civil::DateTime>,
+    pub start_spelling: EndpointSpelling,
+    pub end_spelling: EndpointSpelling,
     pub organizer: Option<Address>,
     pub attendees: Vec<EventAttendee>,
     pub recurrence_rule: Option<String>,
@@ -562,13 +615,26 @@ pub(crate) struct ParsedEvent {
 struct DateTimeValue {
     at: Timestamp,
     kind: crate::recurrence::StartKind,
-    /// The resolved `TZID` zone, if any.
+    /// The resolved `TZID` zone and its name, if written.
     zone: Option<jiff::tz::TimeZone>,
+    tzid: Option<String>,
     /// The written `TZID` wall clock when it resolved elsewhere (a gap).
     written: Option<jiff::civil::DateTime>,
 }
 
 impl DateTimeValue {
+    fn spelling(&self, is_all_day: bool) -> EndpointSpelling {
+        if is_all_day {
+            Inherited
+        } else if let Some(tzid) = &self.tzid {
+            Named(tzid.clone())
+        } else if self.kind == crate::recurrence::StartKind::Floating {
+            Floating
+        } else {
+            Utc
+        }
+    }
+
     /// The value's wall clock in its own zone, as written.
     fn civil(&self) -> jiff::civil::DateTime {
         self.written.unwrap_or_else(|| match &self.zone {
@@ -584,7 +650,8 @@ impl DateTimeValue {
 /// the bundled tzdb, so a VTIMEZONE the body carries is not consulted
 /// (an unknown TZID is refused, defined in the body or not); a `Z`
 /// value, or a strict RFC 3339 value with an offset some clients send,
-/// is UTC; a floating value is read as UTC.
+/// is UTC; a floating value is kept as its civil label (its digits as a
+/// UTC timestamp, kind `Floating`), which readers frame.
 fn parse_date_time(name: &str, cl: &ContentLine<'_>) -> Result<DateTimeValue, String> {
     use crate::recurrence::StartKind;
     let value = cl.value.trim();
@@ -597,6 +664,7 @@ fn parse_date_time(name: &str, cl: &ContentLine<'_>) -> Result<DateTimeValue, St
         at,
         kind,
         zone: None,
+        tzid: None,
         written: None,
     };
     if date_valued || value.len() == 8 {
@@ -611,10 +679,18 @@ fn parse_date_time(name: &str, cl: &ContentLine<'_>) -> Result<DateTimeValue, St
             .ok_or_else(|| format!("{name} TZID {z:?} is not a known time zone"))?;
         let dt = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", value).map_err(|_| bad())?;
         let (at, written) = crate::timeutil::written_instant(dt, Some(&tz)).ok_or_else(bad)?;
+        // Resolve Windows aliases before comparing endpoints, but keep
+        // the named UTC form the client used (the resolver maps both to UTC).
+        let name = match *z {
+            "UTC" | "Etc/UTC" => *z,
+            _ => tz.iana_name().unwrap_or(z),
+        };
+        let tzid = Some(name.to_string());
         return Ok(DateTimeValue {
             at,
             kind: StartKind::Utc,
             zone: Some(tz),
+            tzid,
             written,
         });
     }
@@ -959,6 +1035,12 @@ fn parse_component(
     let date_start = start.kind == crate::recurrence::StartKind::Date;
     // A DURATION is stored as written (`Event::duration`): its days are
     // nominal, counted from the WRITTEN start clock in its zone.
+    let start_spelling = start.spelling(is_all_day);
+    let end_spelling = match &end {
+        Some(e) => e.spelling(is_all_day),
+        None if duration.is_none() => start_spelling.clone(),
+        None => Inherited,
+    };
     let (end_at, duration) = match (end, duration) {
         (Some(_), Some(_)) => return Err("VEVENT carries both DTEND and DURATION".into()),
         // RFC 5545 3.8.2.2: DTEND has DTSTART's value type.
@@ -985,19 +1067,33 @@ fn parse_component(
         ),
         (None, None) => (start.at, None),
     };
-    if end_at < start.at {
+    // A floating endpoint beside one with an instant has no order until a
+    // reader frames it (bifrost writes such a pair unchecked, and a
+    // floating PUT is stored, never refused); two labels or two instants
+    // compare as stored.
+    let mixed = !is_all_day
+        && duration.is_none()
+        && (start_spelling == Floating) != (end_spelling == Floating);
+    if !mixed && end_at < start.at {
         return Err("VEVENT ends before it starts".into());
     }
     if let Some(r) = &rrule {
         crate::recurrence::check_written_rule(r, start.kind)?;
     }
+    let floating_start = !is_all_day && start_spelling == Floating;
     let mut recurrence_exdates = Vec::new();
     for (params, value) in &exdates {
         let params: Vec<(String, &str)> = params
             .iter()
             .map(|(p, v)| (p.clone(), v.as_str()))
             .collect();
-        recurrence_exdates.extend(crate::recurrence::parse_exdate(&params, value, is_all_day)?);
+        recurrence_exdates.extend(exdate_values(
+            &params,
+            value,
+            is_all_day,
+            floating_start,
+            start.zone.as_ref(),
+        )?);
     }
     let time_zone = start
         .zone
@@ -1013,6 +1109,8 @@ fn parse_component(
         location,
         start: start.at,
         end: end_at,
+        start_spelling,
+        end_spelling,
         is_all_day,
         written_start: start.written.filter(|_| !is_all_day && time_zone.is_some()),
         time_zone,
@@ -1041,16 +1139,35 @@ pub(crate) struct VeventTiming {
     pub duration: Option<crate::recurrence::Nominal>,
     /// The DTSTART wall clock when it resolved elsewhere (a gap).
     pub written: Option<jiff::civil::DateTime>,
+    /// DTSTART is floating (`start` a civil label).
+    pub floating: bool,
+    /// DTEND is floating (`end` a civil label; never with `duration`).
+    pub end_floating: bool,
 }
 
-/// A `RECURRENCE-ID` value: a TZID or floating reading claims the
-/// master occurrence by its civil key, a UTC one by instant, a DATE by
-/// date label.
+/// A `RECURRENCE-ID` value: a TZID reading (`Civil`) or a bare one
+/// (`Floating`) claims the master occurrence by its civil key, a UTC one
+/// by instant, a DATE by date label. A floating master's slots are
+/// claimed by bare values only: a TZID or UTC key names an instant, and
+/// a floating slot has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RecurrenceId {
     Civil(jiff::civil::DateTime),
+    Floating(jiff::civil::DateTime),
     Instant(Timestamp),
     Date(Timestamp),
+}
+
+impl RecurrenceId {
+    /// The civil key this id claims a slot of a master that is
+    /// `floating` (or zoned) by, if it claims one by civil key at all.
+    pub(crate) fn civil_key(&self, floating: bool) -> Option<jiff::civil::DateTime> {
+        match self {
+            Self::Floating(c) => Some(*c),
+            Self::Civil(c) if !floating => Some(*c),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn apply_detached(
@@ -1087,17 +1204,20 @@ pub(crate) fn apply_detached(
         if !series.recurs() {
             return Err("detached VEVENT requires a recurring master".into());
         }
-        let slot = match edit.recurrence_id.ok_or("missing RECURRENCE-ID")? {
-            RecurrenceId::Civil(civil) if !master.is_all_day => series.slot_at_civil(civil),
+        let id = edit.recurrence_id.ok_or("missing RECURRENCE-ID")?;
+        let slot = match id {
             RecurrenceId::Instant(at) => series.slot_at(&Stamp::Utc(at)),
             RecurrenceId::Date(at) => {
                 series.slot_at(&Stamp::Date(crate::timeutil::civil_utc(at).date()))
             }
-            RecurrenceId::Civil(_) => None,
+            _ if master.is_all_day => None,
+            _ => id
+                .civil_key(series.floating)
+                .and_then(|civil| series.slot_at_civil(civil)),
         }
         .filter(|slot| !slot.excluded)
         .ok_or("RECURRENCE-ID must name a generated, non-excluded slot")?;
-        let stamp = slot.stamp(master.is_all_day);
+        let stamp = slot.stamp();
         if !seen.insert(stamp) {
             return Err("two detached VEVENTs claim the same slot".into());
         }
@@ -1160,6 +1280,7 @@ pub(crate) fn apply_detached(
                 result.attendees = Some(edit.attendees);
             }
         }
+        let edit_start_floating = edit.start_spelling == Floating;
         let written = edit
             .written_start
             .filter(|_| edit.time_zone == master.time_zone);
@@ -1168,14 +1289,21 @@ pub(crate) fn apply_detached(
             .first()
             .copied()
             .filter(|c| *c != master.local(slot.start));
-        if !previous
-            .as_ref()
-            .is_some_and(|event| event.start == edit.start && event.written_start == written)
-        {
+        if !previous.as_ref().is_some_and(|event| {
+            event.start == edit.start
+                && event.written_start == written
+                && same_spelling(event, &event.start_spelling, &edit.start_spelling)
+        }) {
             result.start = (stored.start.is_some()
-                || (edit.start, written) != (slot.start, slot_clock))
-                .then_some(edit.start);
+                || (edit.start, written) != (slot.start, slot_clock)
+                || !same_spelling(&base, &base.start_spelling, &edit.start_spelling))
+            .then_some(edit.start);
             result.written_start = result.start.and(written);
+            result.start_spelling = if result.start.is_some() {
+                edit.start_spelling
+            } else {
+                Inherited
+            };
         }
         let prior_end = result.end.take();
         let (_, inherited_end) = series.override_interval(&slot, &result);
@@ -1183,22 +1311,39 @@ pub(crate) fn apply_detached(
         if !previous.as_ref().is_some_and(|event| {
             event.end == edit.end
                 && (stored.end.is_some() || event.start == edit.start)
-                && edit
-                    .duration
-                    .is_none_or(|d| stored.end == Some(OverrideEnd::Duration(d)))
+                && match (&stored.end, edit.duration) {
+                    (Some(OverrideEnd::Duration(old)), Some(new)) => *old == new,
+                    (Some(OverrideEnd::Duration(_)), None) => false,
+                    (_, None) => end_spelling_matches(event, &edit.end_spelling),
+                    (_, Some(_)) => false,
+                }
         }) {
+            // A DURATION counts from the detached start in that start's
+            // own frame: kept when the start is floating (the read frame)
+            // or in the master zone; a start named in another zone pins
+            // the end it reaches. On a mixed master every end is pinned:
+            // an inherited one would last a frame-dependent span, which
+            // no single served DTEND reproduces in every frame.
             result.end = match edit.duration {
-                Some(duration) if edit.time_zone == master.time_zone => {
+                Some(duration) if edit.time_zone == master.time_zone || edit_start_floating => {
                     Some(OverrideEnd::Duration(duration))
                 }
-                _ if stored.end.is_some()
+                _ if master.mixed_endpoints()
+                    || stored.end.is_some()
                     || slot.end != edit.end
-                    || inherited_end != Some(edit.end) =>
+                    || inherited_end != Some(edit.end)
+                    || !end_spelling_matches(&base, &edit.end_spelling) =>
                 {
-                    Some(OverrideEnd::Instant(edit.end))
+                    Some(OverrideEnd::Instant(edit.end, edit.end_spelling.clone()))
                 }
                 _ => None,
             };
+        }
+        if master.mixed_endpoints() && result.end.is_none() && !result.is_empty() {
+            result.end = Some(match edit.duration {
+                Some(duration) => OverrideEnd::Duration(duration),
+                None => OverrideEnd::Instant(edit.end, edit.end_spelling),
+            });
         }
         if !result.is_empty() {
             overrides.insert(stamp, result);
@@ -1207,6 +1352,29 @@ pub(crate) fn apply_detached(
     master.overrides = overrides;
     let snapshot = master.clone();
     master.settle_overrides(&snapshot)
+}
+
+/// One EXDATE property's values for a master whose DTSTART is
+/// `floating` or zoned in `zone`. A floating master's exclusions are
+/// civil keys: bare values only, kept as labels; a `Z` or `TZID` value
+/// names an instant no floating slot has, and is refused. A zoned
+/// master reads a bare value as its own zone's wall clock (the frame
+/// its slots are generated in, as a bare `RECURRENCE-ID` is read).
+fn exdate_values(
+    params: &[(String, &str)],
+    value: &str,
+    all_day: bool,
+    floating: bool,
+    zone: Option<&jiff::tz::TimeZone>,
+) -> Result<Vec<Timestamp>, String> {
+    if floating
+        && (params.iter().any(|(p, _)| p == "TZID")
+            || value.split(',').any(|v| v.trim().ends_with('Z')))
+    {
+        return Err("a floating series takes floating EXDATE values".into());
+    }
+    let bare = zone.filter(|_| !floating && !all_day);
+    crate::recurrence::parse_exdate(params, value, all_day, bare)
 }
 
 fn parse_recurrence_id(cl: &ContentLine<'_>) -> Result<RecurrenceId, String> {
@@ -1218,7 +1386,7 @@ fn parse_recurrence_id(cl: &ContentLine<'_>) -> Result<RecurrenceId, String> {
     Ok(match value.kind {
         StartKind::Date => RecurrenceId::Date(value.at),
         _ if cl.params.iter().any(|(k, _)| k == "TZID") => RecurrenceId::Civil(value.civil()),
-        StartKind::Floating => RecurrenceId::Civil(crate::timeutil::civil_utc(value.at)),
+        StartKind::Floating => RecurrenceId::Floating(crate::timeutil::civil_utc(value.at)),
         StartKind::Utc => RecurrenceId::Instant(value.at),
     })
 }
@@ -1235,7 +1403,45 @@ impl VeventTiming {
             duration: self.duration,
             written: self.written,
             overrides: &crate::recurrence::NO_OVERRIDES,
+            floating: self.floating,
+            end_floating: self.end_floating,
+            frame: None,
         }
+    }
+
+    /// This VEVENT's own `[start, end)` in `frame` (a detached override,
+    /// timed by its own properties): each endpoint by its kind, a
+    /// DURATION from the framed start, clamped to a point when the frame
+    /// inverts it.
+    pub fn own_interval(&self, frame: &jiff::tz::TimeZone) -> (Timestamp, Timestamp) {
+        let label = |ts: Timestamp| {
+            crate::timeutil::local_to_instant(crate::timeutil::civil_utc(ts), frame).unwrap_or(ts)
+        };
+        if self.all_day {
+            return (self.start, self.end);
+        }
+        let start = if self.floating {
+            label(self.start)
+        } else {
+            self.start
+        };
+        let end = match self.duration {
+            Some(d) => {
+                let civil = self.written.unwrap_or_else(|| match &self.zone {
+                    Some(tz) => crate::timeutil::instant_to_local(self.start, tz),
+                    None => crate::timeutil::civil_utc(self.start),
+                });
+                let zone = if self.floating {
+                    Some(frame)
+                } else {
+                    self.zone.as_ref()
+                };
+                d.end_from(start, civil, zone).unwrap_or(start)
+            }
+            None if self.end_floating => label(self.end),
+            None => self.end,
+        };
+        (start, end.max(start))
     }
 }
 
@@ -1309,6 +1515,20 @@ pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingErro
     if out.iter().filter(|t| t.recurrence_id.is_none()).count() > 1 {
         return Err(Unsupported("more than one master VEVENT".into()));
     }
+    // A floating master's slots have no instant, so an override keyed by
+    // one (UTC or TZID) claims nothing the evaluator can name.
+    if out.iter().any(|t| t.recurrence_id.is_none() && t.floating)
+        && out.iter().any(|t| {
+            matches!(
+                t.recurrence_id,
+                Some(RecurrenceId::Civil(_) | RecurrenceId::Instant(_))
+            )
+        })
+    {
+        return Err(Unsupported(
+            "a floating master's override keyed by an instant".into(),
+        ));
+    }
     return Ok(out);
 
     fn view(p: &OwnedProperty) -> ContentLine<'_> {
@@ -1358,6 +1578,12 @@ pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingErro
         }
         let start = start.ok_or_else(|| Malformed("VEVENT missing DTSTART".into()))?;
         let all_day = start.kind == crate::recurrence::StartKind::Date;
+        let floating = start.kind == crate::recurrence::StartKind::Floating;
+        let end_floating = match (&end, &duration) {
+            (Some(e), None) => e.kind == crate::recurrence::StartKind::Floating,
+            (None, None) => floating,
+            _ => false,
+        };
         // The same end rule `parse_vevent` stores: a DURATION ends every
         // occurrence by itself, counted from the written start clock.
         let zone = start.zone.clone().filter(|_| !all_day);
@@ -1389,7 +1615,9 @@ pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingErro
             (None, None) => (start.at, None),
             (Some(_), Some(_)) => return Err(Malformed("DTEND and DURATION".into())),
         };
-        if end_at < start.at {
+        // A mixed floating / zoned pair is ordered only by a frame (the
+        // reader clamps an inverted one); the PUT stored it unchecked.
+        if floating == end_floating && end_at < start.at {
             return Err(Malformed("VEVENT ends before it starts".into()));
         }
         if let Some(r) = &rrule {
@@ -1402,11 +1630,18 @@ pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingErro
         for p in exdates {
             let params: Vec<(String, &str)> =
                 p.1.iter().map(|(k, v)| (k.clone(), v.as_str())).collect();
-            ex.extend(crate::recurrence::parse_exdate(&params, &p.2, all_day).map_err(Malformed)?);
+            ex.extend(
+                exdate_values(&params, &p.2, all_day, floating, zone.as_ref())
+                    .map_err(Unsupported)?,
+            );
         }
         Ok(VeventTiming {
             start: start.at,
-            end: end_at.max(start.at),
+            end: if floating == end_floating {
+                end_at.max(start.at)
+            } else {
+                end_at
+            },
             all_day,
             written: start.written.filter(|_| zone.is_some()),
             zone,
@@ -1414,6 +1649,8 @@ pub(crate) fn vevent_timings(body: &str) -> Result<Vec<VeventTiming>, TimingErro
             exdates: ex,
             recurrence_id,
             duration,
+            floating,
+            end_floating,
         })
     }
 }
@@ -1642,6 +1879,8 @@ mod tests {
             raw_ical: None,
             overrides: Default::default(),
             duration: None,
+            start_spelling: Default::default(),
+            end_spelling: Default::default(),
             written_start: None,
         }
     }
@@ -1857,6 +2096,8 @@ mod tests {
             raw_ical: None,
             overrides: Default::default(),
             duration: None,
+            start_spelling: Default::default(),
+            end_spelling: Default::default(),
             written_start: None,
         };
         let ical = event_to_ical(&event);
@@ -1928,6 +2169,8 @@ mod tests {
             raw_ical: None,
             overrides: Default::default(),
             duration: None,
+            start_spelling: Default::default(),
+            end_spelling: Default::default(),
             written_start: None,
         };
         let ical = event_to_ical(&event);
@@ -2009,6 +2252,8 @@ mod tests {
             raw_ical: None,
             overrides: Default::default(),
             duration: None,
+            start_spelling: Default::default(),
+            end_spelling: Default::default(),
             written_start: None,
         };
         let ical = event_to_ical(&event);

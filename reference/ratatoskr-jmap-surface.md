@@ -1456,8 +1456,21 @@ objects. The wire shape needs:
   follow-up Graph `calendarView/delta`. Source:
   `<ratatoskr>/crates/jmap/src/calendar_sync/protocol.rs`.
   `timeZone` is stored (a known IANA id, else `invalidProperties`;
-  `null`, JSCalendar's floating time, reads as UTC since the fixture
-  has no floating events) and a timed `start` is read in it. A
+  `null`, JSCalendar's floating time, reads as UTC on write: bifrost's
+  JMAP writer anchors a floating time to UTC itself and never sends
+  it) and a timed `start` is read in it. Floating events: only CalDAV
+  writes one; `/get` serves it with `timeZone: null` and its civil
+  `start` when every endpoint floats, and as it reads in its
+  calendar's zone when it mixes a floating and a zoned endpoint
+  (JSCalendar has one `timeZone` and a duration, so it cannot spell
+  the pair). `CalendarEvent/query` frames floating times in the
+  query's `timeZone`. A write touching timing (`start`, `duration`,
+  `timeZone`, `showWithoutTime`, `recurrenceRules`, or an override
+  entry that moves time), and any write to a mixed event, first
+  commits the event as it reads in its calendar's zone
+  (`src/recurrence/floating.rs`); a title, participant or
+  exclusion-only patch keeps it floating. An echo of a served
+  `timeZone: null` with a new start therefore lands on UTC. A
   zone-only patch keeps the local `start` and moves the instant; a
   duration-only patch keeps the start instant exactly. A path patch
   `participants/{id}/participationStatus` resolves `{id}` through
@@ -1516,6 +1529,15 @@ before a spring-forward ends at noon (23 elapsed hours) and `PT24H` at
 13:00, and `P1D` from 02:30 on the spring-forward day itself ends at
 02:30 the next day. With no days the exact time is added to the stored
 start instant, so a start on a fold's second side keeps that side.
+
+A `start` on the second side of a DST fold cannot be served as that
+side: `start` is a LocalDateTime read in the named `timeZone`, and the
+two sides show the same digits, which RFC 8984 resolves to the earlier
+instant. The mock keeps the event's named zone and serves those digits,
+so such a start reads back an hour early. No JMAP write creates one (a
+written `start` resolves to the earlier side); it arrives from an
+authored fixture or another protocol's write. An END on the second side
+is exact on the wire, since it is served as `start` plus `duration`.
 
 The duration is kept as written (`Event.duration`): `/get` serves it
 back unchanged (`PT24H` stays `PT24H`, `P1W` reads `P7D`), and every

@@ -76,12 +76,31 @@
 //!   by effective start (ties by slot). So a range read that walks
 //!   `occurrences` sees a moved occurrence at its new time and never at
 //!   its slot. An excluded slot ignores any override it holds.
+//! - Floating times (a DTSTART or DTEND with no zone and no `Z`) are
+//!   civil readings with no intrinsic instant; storage keeps their
+//!   digits as a UTC timestamp (a LABEL, as all-day dates are). A
+//!   floating-start series generates, applies UNTIL / COUNT / EXDATE and
+//!   keys its slots ([`Stamp::Floating`]) in that civil domain, so its
+//!   identity never depends on a reader. A range read then FRAMES each
+//!   occurrence ([`Series::in_frame`]: CalDAV the REPORT zone, Graph and
+//!   Google the calendar zone, JMAP the query zone): a floating start is
+//!   its label read in the frame, a DTEND pair lasts the exact span
+//!   between the two master endpoints each resolved by its own kind in
+//!   that frame (so a floating DTEND beside a named DTSTART, which
+//!   bifrost writes, is framed alone), a DURATION counts from the framed
+//!   start. An interval the frame inverts (a mixed pair, or a gap) is a
+//!   zero-length point at its start, which CalDAV matches by the RFC 4791
+//!   point rule: never dropped, never swapped. Framed occurrences leave in
+//!   framed start order (every frame offset is under 26 hours, which
+//!   bounds the reordering). Without a frame every lookup works in the
+//!   label domain, which is what writes and identity lookups use.
 
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use super::floating::label_in;
 use super::{ByDay, EventOverride, Frequency, OverrideEnd, ParsedRule};
 
 /// The override map of a series that has none (raw iCalendar timings,
@@ -106,6 +125,15 @@ pub struct Series<'a> {
     pub written: Option<DateTime>,
     /// Edited occurrences by slot ([`NO_OVERRIDES`] for none).
     pub overrides: &'a BTreeMap<Stamp, EventOverride>,
+    /// DTSTART is a floating label: the series generates and keys its
+    /// slots in the civil domain (see the module docs).
+    pub floating: bool,
+    /// The master end is a floating DTEND label (ignored with a
+    /// `duration`).
+    pub end_floating: bool,
+    /// The frame floating labels resolve in for a range read; `None`
+    /// keeps the label domain.
+    pub frame: Option<TimeZone>,
 }
 
 impl<'a> Series<'a> {
@@ -124,7 +152,114 @@ impl<'a> Series<'a> {
             } else {
                 &NO_OVERRIDES
             },
+            floating: e.start_is_floating(),
+            end_floating: e.end_is_floating(),
+            frame: None,
         }
+    }
+
+    /// The same series read in `frame`: every floating label it holds
+    /// resolves there (a range read; identity stays civil).
+    #[must_use]
+    pub fn in_frame(mut self, frame: &TimeZone) -> Self {
+        self.frame = Some(frame.clone());
+        self
+    }
+
+    /// The identity of a stored slot instant (an EXDATE, a generated
+    /// slot): its date label, its civil label, or its instant.
+    pub fn stamp_at(&self, ts: Timestamp) -> Stamp {
+        stamp_for(self.all_day, self.floating, ts)
+    }
+
+    /// Whether framing can move anything of this series.
+    fn frames(&self) -> bool {
+        self.frame.is_some()
+            && !self.all_day
+            && (self.floating
+                || (self.end_floating && self.duration.is_none())
+                || self.overrides.values().any(|o| {
+                    o.start_spelling == super::EndpointSpelling::Floating
+                        || matches!(
+                            &o.end,
+                            Some(OverrideEnd::Instant(_, super::EndpointSpelling::Floating))
+                        )
+                }))
+    }
+
+    /// The exact span a DTEND pair lasts in `tz`: each master endpoint
+    /// resolved by its own kind, clamped at zero.
+    fn framed_span(&self, tz: &TimeZone) -> SignedDuration {
+        let start = if self.floating {
+            label_in(self.start, tz)
+        } else {
+            self.start
+        };
+        let end = if self.end_floating {
+            label_in(self.end, tz)
+        } else {
+            self.end
+        };
+        end.duration_since(start).max(SignedDuration::ZERO)
+    }
+
+    /// `occ` (label domain, override applied) with its instants resolved
+    /// in the frame: see the module docs. Identity (`key`, `civil`) is
+    /// untouched.
+    fn frame_occ(&self, mut occ: Occurrence) -> Occurrence {
+        let Some(tz) = self.frame.as_ref().filter(|_| self.frames()) else {
+            return occ;
+        };
+        let ov = if occ.overridden {
+            self.overrides.get(&occ.key)
+        } else {
+            None
+        };
+        let moved = ov.is_some_and(|o| o.start.is_some());
+        let start_floating = match ov.filter(|o| o.start.is_some()) {
+            Some(o) => o.start_spelling == super::EndpointSpelling::Floating,
+            None => self.floating,
+        };
+        // A floating start's civil clock is its label's digits, never
+        // their reading in the master's zone.
+        let civil = if moved && start_floating {
+            crate::timeutil::civil_utc(occ.start)
+        } else if moved {
+            ov.and_then(|o| o.written_start)
+                .unwrap_or_else(|| self.civil(occ.start))
+        } else {
+            occ.civil
+                .first()
+                .copied()
+                .unwrap_or_else(|| self.civil(occ.start))
+        };
+        let start = if start_floating {
+            label_in(occ.start, tz)
+        } else {
+            occ.start
+        };
+        let start_zone = if start_floating {
+            Some(tz)
+        } else {
+            self.zone.as_ref()
+        };
+        let end = match ov.and_then(|o| o.end.as_ref()) {
+            Some(OverrideEnd::Instant(t, super::EndpointSpelling::Floating)) => {
+                Some(label_in(*t, tz))
+            }
+            Some(OverrideEnd::Instant(t, _)) => Some(*t),
+            Some(OverrideEnd::Duration(d)) => d.end_from(start, civil, start_zone),
+            None => match self.duration {
+                Some(d) => d.end_from(start, civil, start_zone),
+                None => start.checked_add(self.framed_span(tz)).ok(),
+            },
+        };
+        if self.floating {
+            occ.slot = label_in(occ.slot, tz);
+        }
+        occ.start = start;
+        occ.end = end.unwrap_or(start).max(start);
+        occ
     }
 
     /// The same series with its overrides ignored: the generated slots.
@@ -141,7 +276,7 @@ impl<'a> Series<'a> {
         if occ.excluded {
             return occ;
         }
-        let Some(ov) = self.overrides.get(&occ.stamp(self.all_day)) else {
+        let Some(ov) = self.overrides.get(&occ.key) else {
             return occ;
         };
         occ.overridden = true;
@@ -167,8 +302,8 @@ impl<'a> Series<'a> {
                     .flatten()
             })
             .unwrap_or_else(|| self.civil(start));
-        let end = match ov.end {
-            Some(OverrideEnd::Instant(t)) => Some(t),
+        let end = match &ov.end {
+            Some(OverrideEnd::Instant(t, _)) => Some(*t),
             Some(OverrideEnd::Duration(d)) => d.end_from(start, civil, self.zone.as_ref()),
             None if ov.start.is_none() => Some(occ.end),
             None => match self.duration {
@@ -211,16 +346,17 @@ impl<'a> Series<'a> {
     /// needs occurrences ending after it, which lets an unbounded series
     /// seek instead of walking from DTSTART; earlier ones may still be
     /// yielded and are the caller's to skip.
-    pub fn occurrences(&self, from: Option<Timestamp>) -> Occurrences {
+    pub fn occurrences(&self, from: Option<Timestamp>) -> Occurrences<'_, 'a> {
         Occurrences::new(self, from)
     }
 
     /// The generated slot an instance id's stamp names (an all-day
-    /// series by date label, a timed one by its exact whole-second
-    /// start), with its override applied. `None` when the series
-    /// generates no such slot.
+    /// series by date label, a floating one by civil label, a timed one
+    /// by its exact whole-second start), with its override applied and
+    /// framed. `None` when the series generates no such slot.
     pub fn occurrence_at(&self, stamp: &Stamp) -> Option<Occurrence> {
-        self.slot_at(stamp).map(|o| self.effective(o))
+        self.slot_at(stamp)
+            .map(|o| self.frame_occ(self.effective(o)))
     }
 
     /// Every live edited occurrence (an override whose slot the series
@@ -239,8 +375,9 @@ impl<'a> Series<'a> {
         let key = match stamp {
             Stamp::Date(d) => crate::timeutil::utc_midnight(*d)?,
             Stamp::Utc(t) => *t,
+            Stamp::Floating(dt) => crate::timeutil::utc(*dt)?,
         };
-        if self.all_day != matches!(stamp, Stamp::Date(_)) {
+        if stamp_for(self.all_day, self.floating, key) != *stamp {
             return None;
         }
         let from = self.max_span().and_then(|span| key.checked_sub(span).ok());
@@ -256,6 +393,8 @@ impl<'a> Series<'a> {
                 return None;
             }
             Stamp::Date(civil.date())
+        } else if self.floating {
+            Stamp::Floating(civil)
         } else {
             let at = match &self.zone {
                 Some(zone) => crate::timeutil::local_to_instant(civil, zone),
@@ -280,15 +419,15 @@ impl<'a> Series<'a> {
             }
             if o.slot > at.slot {
                 if !o.excluded {
-                    return (prev, Some(self.effective(o)));
+                    return (prev, Some(self.frame_occ(self.effective(o))));
                 }
                 continue;
             }
             if !o.excluded {
-                prev = Some(self.effective(o));
+                prev = Some(o);
             }
         }
-        (prev, None)
+        (prev.map(|o| self.frame_occ(self.effective(o))), None)
     }
 }
 
@@ -310,38 +449,50 @@ pub struct Occurrence {
     pub excluded: bool,
     /// Carries an override ([`super::EventOverride`]).
     pub overridden: bool,
+    /// The slot's identity, which framing never changes.
+    pub key: Stamp,
 }
 
 impl Occurrence {
     /// The slot's identity: its date label for an all-day series, its
-    /// UTC start for a timed one.
-    pub fn stamp(&self, all_day: bool) -> Stamp {
-        if all_day {
-            Stamp::Date(crate::timeutil::civil_utc(self.slot).date())
-        } else {
-            Stamp::Utc(self.slot)
-        }
+    /// civil label for a floating one, its UTC start otherwise.
+    pub fn stamp(&self) -> Stamp {
+        self.key
     }
 }
 
-/// An instance id's suffix: `_YYYYMMDD` for an all-day occurrence,
-/// `_YYYYMMDDTHHMMSSZ` for a timed one (its UTC start).
+fn stamp_for(all_day: bool, floating: bool, ts: Timestamp) -> Stamp {
+    if all_day {
+        Stamp::Date(crate::timeutil::civil_utc(ts).date())
+    } else if floating {
+        Stamp::Floating(crate::timeutil::civil_utc(ts))
+    } else {
+        Stamp::Utc(ts)
+    }
+}
+
+/// A slot's identity, and an instance id's suffix: `_YYYYMMDD` for an
+/// all-day occurrence, `_YYYYMMDDTHHMMSS` for a floating one (its civil
+/// key, the same in every frame), `_YYYYMMDDTHHMMSSZ` otherwise (its UTC
+/// start).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stamp {
     Date(Date),
     Utc(Timestamp),
+    Floating(DateTime),
 }
 
 /// The instance id of `occ` of the series `master`: Google's
-/// `{id}_{YYYYMMDDTHHMMSSZ}` / `{id}_{YYYYMMDD}` convention. Graph uses
-/// the same shape (its real ids are opaque). The shape is RESERVED: no
-/// stored event may carry an id that splits by [`split_instance_id`].
-/// It names the SLOT, so it survives an override moving the occurrence.
-pub fn instance_id(master: &str, occ: &Occurrence, all_day: bool) -> String {
-    if all_day {
-        format!("{master}_{}", occ.slot.strftime("%Y%m%d"))
-    } else {
-        format!("{master}_{}", occ.slot.strftime("%Y%m%dT%H%M%SZ"))
+/// `{id}_{YYYYMMDDTHHMMSSZ}` / `{id}_{YYYYMMDD}` convention, plus
+/// `{id}_{YYYYMMDDTHHMMSS}` for a floating series. Graph uses the same
+/// shapes (its real ids are opaque). The shapes are RESERVED: no stored
+/// event may carry an id that splits by [`split_instance_id`]. It names
+/// the SLOT, so it survives an override moving the occurrence.
+pub fn instance_id(master: &str, occ: &Occurrence) -> String {
+    match occ.key {
+        Stamp::Date(d) => format!("{master}_{}", d.strftime("%Y%m%d")),
+        Stamp::Utc(t) => format!("{master}_{}", t.strftime("%Y%m%dT%H%M%SZ")),
+        Stamp::Floating(dt) => format!("{master}_{}", dt.strftime("%Y%m%dT%H%M%S")),
     }
 }
 
@@ -357,11 +508,18 @@ pub fn split_instance_id(id: &str) -> Option<(&str, Stamp)> {
         let d = Date::strptime("%Y%m%d", stamp).ok()?;
         return Some((master, Stamp::Date(d)));
     }
-    let digits = stamp.strip_suffix('Z')?;
+    let (digits, utc) = match stamp.strip_suffix('Z') {
+        Some(d) => (d, true),
+        None => (stamp, false),
+    };
     if digits.len() != 15 {
         return None;
     }
     let dt = DateTime::strptime("%Y%m%dT%H%M%S", digits).ok()?;
+    if !utc {
+        crate::timeutil::utc(dt)?;
+        return Some((master, Stamp::Floating(dt)));
+    }
     Some((master, Stamp::Utc(crate::timeutil::utc(dt)?)))
 }
 
@@ -462,6 +620,9 @@ pub fn rule_generates_start(raw: &str, anchor: DateTime, all_day: bool) -> bool 
         duration: None,
         written: None,
         overrides: &NO_OVERRIDES,
+        floating: false,
+        end_floating: false,
+        frame: None,
     };
     let seed = Occurrence {
         start,
@@ -470,6 +631,7 @@ pub fn rule_generates_start(raw: &str, anchor: DateTime, all_day: bool) -> bool 
         civil: vec![anchor],
         excluded: false,
         overridden: false,
+        key: series.stamp_at(start),
     };
     let g = Generator::new(&series, rule, seed, None);
     let want = if all_day {
@@ -499,9 +661,69 @@ fn gcd(a: i64, b: i64) -> i64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
-/// Iterator over a series' effective occurrences, in effective start
-/// order (ties by slot); see the module docs.
-pub struct Occurrences {
+/// Iterator over a series' effective occurrences, in effective (framed)
+/// start order (ties by slot); see the module docs.
+pub struct Occurrences<'s, 'a> {
+    series: &'s Series<'a>,
+    inner: LabelOccurrences,
+    /// Framed occurrences not yet safe to emit, by (start, slot key).
+    framed: BTreeMap<(Timestamp, Stamp), Occurrence>,
+    /// Framed starts below this can no longer be preceded.
+    watermark: Option<Timestamp>,
+    done: bool,
+}
+
+impl<'s, 'a> Occurrences<'s, 'a> {
+    fn new(s: &'s Series<'a>, from: Option<Timestamp>) -> Self {
+        // Framing moves a start by under 26 hours and can lengthen an
+        // occurrence by as much again, so seek that much earlier.
+        let from = if s.frames() {
+            from.and_then(|f| f.checked_sub(SignedDuration::from_hours(52)).ok())
+        } else {
+            from
+        };
+        Self {
+            series: s,
+            inner: LabelOccurrences::new(s, from),
+            framed: BTreeMap::new(),
+            watermark: None,
+            done: false,
+        }
+    }
+}
+
+impl Iterator for Occurrences<'_, '_> {
+    type Item = Occurrence;
+
+    fn next(&mut self) -> Option<Occurrence> {
+        if !self.series.frames() {
+            return self.inner.next();
+        }
+        loop {
+            if let Some(first) = self.framed.keys().next().copied()
+                && (self.done || self.watermark.is_some_and(|w| first.0 < w))
+            {
+                return self.framed.remove(&first);
+            }
+            if self.done {
+                return None;
+            }
+            match self.inner.next() {
+                None => self.done = true,
+                Some(occ) => {
+                    // Every later label-domain start is at least this one,
+                    // and a frame moves it no more than 26 hours earlier.
+                    self.watermark = occ.start.checked_sub(SignedDuration::from_hours(26)).ok();
+                    let f = self.series.frame_occ(occ);
+                    self.framed.insert((f.start, f.key), f);
+                }
+            }
+        }
+    }
+}
+
+/// The effective occurrences in the label domain, in label start order.
+struct LabelOccurrences {
     base: Slots,
     /// Slots whose effective occurrence comes from `moved` instead.
     skip: BTreeSet<Timestamp>,
@@ -510,7 +732,7 @@ pub struct Occurrences {
     peeked: Option<Occurrence>,
 }
 
-impl Occurrences {
+impl LabelOccurrences {
     fn new(s: &Series<'_>, from: Option<Timestamp>) -> Self {
         let mut moved: Vec<Occurrence> = Vec::new();
         let mut skip = BTreeSet::new();
@@ -534,7 +756,7 @@ impl Occurrences {
     }
 }
 
-impl Iterator for Occurrences {
+impl Iterator for LabelOccurrences {
     type Item = Occurrence;
 
     fn next(&mut self) -> Option<Occurrence> {
@@ -570,6 +792,7 @@ impl Slots {
             civil: vec![s.anchor()],
             excluded: s.exdates.contains(&s.start),
             overridden: false,
+            key: s.stamp_at(s.start),
         };
         let rule = s.rule.map(ParsedRule::parse);
         let Some(rule) = rule.filter(|r| r.freq.is_some() && r.unmodelled.is_empty()) else {
@@ -603,6 +826,7 @@ struct Generator {
     anchor: DateTime,
     seed: Timestamp,
     all_day: bool,
+    floating: bool,
     zone: Option<TimeZone>,
     /// The exact span every occurrence lasts, unless `duration` is set.
     span: SignedDuration,
@@ -662,6 +886,7 @@ impl Generator {
             anchor,
             seed: s.start,
             all_day: s.all_day,
+            floating: s.floating,
             zone: s.zone.clone(),
             span: s.end.duration_since(s.start),
             duration: s.duration.filter(|_| !s.all_day),
@@ -957,6 +1182,7 @@ impl Generator {
             civil,
             excluded: self.exdates.contains(&at),
             overridden: false,
+            key: stamp_for(self.all_day, self.floating, at),
         })
     }
 }

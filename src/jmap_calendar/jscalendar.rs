@@ -36,6 +36,12 @@ pub(super) fn serialize_event(e: &Event) -> Value {
         out.insert("description".into(), Value::String(d.clone()));
     }
 
+    // `start` is the wall clock in the named zone, so a start on the
+    // second side of a DST fold is served with the same digits as the
+    // first and reads back an hour early (RFC 8984 resolves an ambiguous
+    // LocalDateTime to the earlier instant). Kept deliberately: the named
+    // zone is the series frame, and no JMAP write creates such a start.
+    // See reference/ratatoskr-jmap-surface.md "Durations".
     let (start_str, duration_str) = format_jscalendar_times(e);
     out.insert("start".into(), Value::String(start_str));
     out.insert("duration".into(), Value::String(duration_str));
@@ -44,10 +50,16 @@ pub(super) fn serialize_event(e: &Event) -> Value {
     // the right instant and expands any recurrence in the written zone.
     // UTC when the event has none. An all-day event's stored zone is
     // only the frame Graph placed its dates in, not a JSCalendar zone.
+    // A floating event (CalDAV wrote it so) is JSCalendar's floating
+    // time: `timeZone: null`, `start` its civil label.
     let zone = e.time_zone.clone().filter(|_| !e.is_all_day);
     out.insert(
         "timeZone".into(),
-        Value::String(zone.unwrap_or_else(|| "UTC".into())),
+        if e.start_is_floating() {
+            Value::Null
+        } else {
+            Value::String(zone.unwrap_or_else(|| "UTC".into()))
+        },
     );
     if e.is_all_day {
         out.insert("showWithoutTime".into(), Value::Bool(true));
@@ -307,14 +319,9 @@ pub(super) fn parse_jscalendar_recurrence_rules(
 }
 
 pub(super) fn slot_key(event: &Event, at: Timestamp) -> civil::DateTime {
-    use crate::recurrence::{Series, Stamp};
-    let stamp = if event.is_all_day {
-        Stamp::Date(crate::timeutil::civil_utc(at).date())
-    } else {
-        Stamp::Utc(at)
-    };
-    Series::of(event)
-        .slot_at(&stamp)
+    let series = crate::recurrence::Series::of(event);
+    series
+        .slot_at(&series.stamp_at(at))
         .and_then(|slot| slot.civil.first().copied())
         .unwrap_or_else(|| event.local(at))
 }
@@ -338,7 +345,7 @@ pub(super) fn write_overrides<'a>(
             .map_err(|_| bad("an override key must be a LocalDateTime"))?;
         let slot = override_slot(event, local)
             .ok_or_else(|| bad("override key does not name a generated slot"))?;
-        let stamp = slot.stamp(event.is_all_day);
+        let stamp = slot.stamp();
         if !seen.insert(stamp) {
             return Err(bad("two override keys name the same slot"));
         }
@@ -406,6 +413,7 @@ fn parse_occurrence_patch(
                     .ok_or_else(|| bad("invalid occurrence start"))?;
                     edit.start = Some(times.start);
                     edit.written_start = times.written;
+                    edit.start_spelling = Default::default();
                 }
                 "duration" => {
                     let duration = Nominal::parse(text()?)
@@ -533,7 +541,7 @@ pub(super) fn serialize_recurrence_overrides(e: &Event) -> Option<Value> {
     }
     let mut map = Map::new();
     for occ in &edited {
-        let Some(ov) = e.overrides.get(&occ.stamp(e.is_all_day)) else {
+        let Some(ov) = e.overrides.get(&occ.stamp()) else {
             continue;
         };
         let key = if e.is_all_day {
@@ -547,8 +555,8 @@ pub(super) fn serialize_recurrence_overrides(e: &Event) -> Option<Value> {
                 .unwrap_or_else(|| e.local(occ.slot))
         };
         let mut eff = e.materialize(occ);
-        if let Some(crate::recurrence::OverrideEnd::Duration(duration)) = ov.end {
-            eff.duration = Some(duration);
+        if let Some(crate::recurrence::OverrideEnd::Duration(duration)) = &ov.end {
+            eff.duration = Some(*duration);
         }
         let full = serialize_event(&eff);
         let mut patch = Map::new();
@@ -1075,9 +1083,13 @@ pub(super) fn parse_jscalendar_times(
 }
 
 /// A `CalendarEvent/set` `timeZone` value: the stored zone name (`None`
-/// for UTC) and its rules. `null` is a floating time in JSCalendar; the
-/// fixture has no floating events, so it reads as UTC, the zone the
-/// read projection then reports. Anything but a known IANA id string is
+/// for UTC) and its rules. `null` is a floating time in JSCalendar, but
+/// a JMAP write never makes one: it reads as UTC, the zone the read
+/// projection then reports (bifrost's JMAP writer anchors a floating
+/// time to UTC itself and never sends `null`). Only CalDAV writes a
+/// floating event, served here with `timeZone: null`; an echo of that
+/// `null` alongside a timing change therefore lands on UTC
+/// (`recurrence::floating`). Anything but a known IANA id string is
 /// `invalidProperties`.
 pub(super) type WrittenZone = (Option<String>, Option<jiff::tz::TimeZone>);
 
@@ -1134,6 +1146,8 @@ mod tests {
             recurrence_exdates: vec![],
             time_zone: tz.and_then(|t| t.iana_name()).map(str::to_string),
             duration,
+            start_spelling: Default::default(),
+            end_spelling: Default::default(),
             written_start: None,
             reminders: vec![],
             raw_ical: None,
@@ -1371,6 +1385,8 @@ mod tests {
             recurrence_exdates: vec![],
             time_zone: Some("Europe/Oslo".into()),
             duration: None,
+            start_spelling: Default::default(),
+            end_spelling: Default::default(),
             written_start: None,
             reminders: vec![
                 crate::fixture::Reminder {
