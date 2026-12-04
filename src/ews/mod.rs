@@ -1790,6 +1790,7 @@ fn public_to_mailbox(
             import_blob_id: None,
             extra_headers: Vec::new(),
             reaction_type: None,
+            gmail_category: None,
             graph_extended_properties: Vec::new(),
             reaction_count: None,
         },

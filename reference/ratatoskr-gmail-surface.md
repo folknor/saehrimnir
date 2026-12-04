@@ -480,7 +480,7 @@ container in real Gmail, but the mock models it as membership in a
 that mailbox it would be the same silent no-op.
 
 Every form judges the WHOLE request first: the target set is resolved,
-each target's final mailbox and keyword sets are planned, and only if
+each target's final label memberships are planned, and only if
 every target is representable is anything committed, all under one
 fixture write guard (so no concurrent step can land between choosing
 the thread's messages and changing them). A thread or batch whose
@@ -497,15 +497,13 @@ Before any message is touched, every id in BOTH `addLabelIds` and
 invalid label id:
 
 - the system labels `INBOX`, `TRASH`, `SPAM`, `UNREAD`, `STARRED`,
-  `IMPORTANT`;
+  `IMPORTANT` and the five categories listed under "Label semantics";
 - any `Label_<x>` naming an existing user label of the account (see
   "User labels" under "Label semantics").
 
 `SENT` and `DRAFT` are refused: real Gmail treats them as read-only
 projections of a message's structure, and bifrost's flag translator
-never sends them. `CATEGORY_*` is refused because the mock neither
-models nor lists category labels, so no client reading `labels.list`
-can have learned one here. Any other spelling (`Labl_work`) is refused,
+never sends them. Unknown label ids (for example, `Labl_work`) are refused,
 and so is a misspelt user-label suffix (`Label_wrok`): a new label is
 made with `labels.create`, never by writing an unknown id. A user
 label stays writable after its last carrier loses it, as on real
@@ -515,6 +513,13 @@ arrays of strings (absent or `null` is empty); a non-string entry is a
 
 Adding a user label the message already carries is a no-op; removing
 one clears every backing that projects it (see "User labels").
+
+Every modify form accepts category IDs. Adding a category replaces the
+message's current category. If several category IDs appear in
+`addLabelIds`, the last one wins. Removals run after additions and clear
+the category only if it matches. A replacement reports the old ID in
+`labelsRemoved` and the new ID in `labelsAdded`, subject to the request's
+`historyTypes` filter.
 
 `fixtures/gmail-bulk-move.lua` stages every container the bulk paths
 can name, which is what a source-carrying bulk-move gate should point
@@ -753,6 +758,16 @@ Mapping from saehrimnir's fixture:
   - `$draft` -> add `DRAFT`.
   - non-empty, non-`$`-prefixed keywords -> become user labels with id
     `Label_<keyword>`.
+
+### Categories
+
+`labels.list` always includes `CATEGORY_PERSONAL`, `CATEGORY_SOCIAL`,
+`CATEGORY_PROMOTIONS`, `CATEGORY_UPDATES`, and `CATEGORY_FORUMS` with the
+same name as ID and type `system`. A message may carry one category via the
+fixture's optional `gmail_category` field. Category membership contributes to
+Gmail label counts and filters. It is independent of mailbox membership and
+keywords, so category-only writes do not produce JMAP email changes or IMAP
+flag changes.
 
 ### User labels
 

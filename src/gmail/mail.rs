@@ -16,8 +16,8 @@ use serde_json::{Map, Value, json};
 
 use super::{AppState, error, ok_json};
 use crate::fixture::{
-    Address, Attachment, Email, Fixture, GmailLabelColor, GmailUserLabel, Mailbox, MutationDiff,
-    Role,
+    Address, Attachment, Email, Fixture, GmailCategory, GmailLabelColor, GmailUserLabel, Mailbox,
+    MutationDiff, Role,
 };
 
 /// Resolve the request's bearer to the account it authorizes.
@@ -195,7 +195,7 @@ async fn list_labels(State(state): State<AppState>, headers: HeaderMap) -> Respo
 
     // System labels are always present, even if no fixture mailbox
     // carries the corresponding role - matches Gmail's behaviour.
-    for sys in SYSTEM_LABELS {
+    for sys in system_labels() {
         labels.push(label_value(sys, sys, "system", &fixture, &account_id, None));
     }
 
@@ -243,7 +243,7 @@ fn hook(
     })
 }
 
-pub(super) const SYSTEM_LABELS: &[&str] = &[
+const SYSTEM_LABELS: &[&str] = &[
     "INBOX",
     "SENT",
     "DRAFT",
@@ -253,6 +253,13 @@ pub(super) const SYSTEM_LABELS: &[&str] = &[
     "STARRED",
     "UNREAD",
 ];
+
+pub(super) fn system_labels() -> impl Iterator<Item = &'static str> {
+    SYSTEM_LABELS
+        .iter()
+        .copied()
+        .chain(GmailCategory::ALL.map(GmailCategory::label_id))
+}
 
 fn label_value(
     id: &str,
@@ -1676,13 +1683,15 @@ async fn batch_modify(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// One message's final mailbox and keyword sets under a label patch.
+/// One message's final label backing under a label patch.
 #[derive(Debug)]
 struct PlannedPatch {
     account_id: String,
     message_id: String,
     mailboxes: Vec<String>,
     keywords: Vec<String>,
+    category: Option<GmailCategory>,
+    shared_changed: bool,
 }
 
 /// Plan one label patch over every id, judging the WHOLE request before
@@ -1745,7 +1754,15 @@ fn plan_patch(
             a.iter().collect::<std::collections::BTreeSet<_>>()
                 == b.iter().collect::<std::collections::BTreeSet<_>>()
         };
-        if same(&mailboxes, &e.mailbox_ids) && same(&keywords, &e.keywords) {
+        // The last category add wins, then removing that category clears it.
+        let category = add
+            .iter()
+            .rev()
+            .find_map(|label| GmailCategory::from_label_id(label))
+            .or(e.gmail_category)
+            .filter(|category| !remove.iter().any(|label| label == category.label_id()));
+        let shared_changed = !same(&mailboxes, &e.mailbox_ids) || !same(&keywords, &e.keywords);
+        if !shared_changed && category == e.gmail_category {
             continue;
         }
         plans.push(PlannedPatch {
@@ -1753,6 +1770,8 @@ fn plan_patch(
             message_id: id.clone(),
             mailboxes,
             keywords,
+            category,
+            shared_changed,
         });
     }
     Ok(plans)
@@ -1773,6 +1792,13 @@ fn commit_plans(fix: &mut Fixture, plans: Vec<PlannedPatch>) {
             else {
                 return MutationDiff::default();
             };
+            f.emails[idx].gmail_category = p.category;
+            if !p.shared_changed {
+                return MutationDiff {
+                    gmail_category_updated: vec![p.message_id],
+                    ..Default::default()
+                };
+            }
             let old = std::mem::replace(&mut f.emails[idx].mailbox_ids, p.mailboxes.clone());
             f.emails[idx].keywords = p.keywords;
             f.sync_mailbox_uids(&p.message_id, &old, &p.mailboxes);
@@ -1819,9 +1845,7 @@ fn check_containers(
 /// `removeLabelIds`. Real Gmail answers 400 on an invalid label id, and
 /// on `SENT` / `DRAFT`, which are read-only projections of a message's
 /// structure (bifrost's flag translator never sends them for that
-/// reason). `CATEGORY_*` is refused because the mock neither models nor
-/// lists category labels, so no client that reads `labels.list` can
-/// have learned one from here.
+/// reason). The five catalogued category ids are writable.
 ///
 /// A `Label_<x>` id must name an existing user label of the account
 /// ([`Fixture::gmail_user_label`]): a live roleless mailbox `<x>`, or a
@@ -1835,6 +1859,9 @@ fn check_containers(
 /// `labels.list` advertises) is still a label, and writing it toggles
 /// only the membership.
 pub(super) fn writable_label(fix: &Fixture, account_id: &str, label: &str) -> bool {
+    if GmailCategory::from_label_id(label).is_some() {
+        return true;
+    }
     match label {
         "INBOX" | "TRASH" | "SPAM" | "UNREAD" | "STARRED" | "IMPORTANT" => true,
         other => other

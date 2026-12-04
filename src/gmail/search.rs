@@ -154,8 +154,7 @@ impl Query {
         account_id: &str,
         emails: impl Iterator<Item = &'a Email>,
     ) -> Self {
-        let mut labels: Vec<(String, String)> = super::mail::SYSTEM_LABELS
-            .iter()
+        let mut labels: Vec<(String, String)> = super::mail::system_labels()
             .map(|s| (s.to_string(), s.to_string()))
             .collect();
         // Every user label under its effective name (a renamed keyword

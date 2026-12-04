@@ -2535,6 +2535,7 @@ fn create_draft_core(
             import_blob_id: None,
             extra_headers: Vec::new(),
             reaction_type: None,
+            gmail_category: None,
             graph_extended_properties: properties.into_iter().map(|p| (p.id, p.value)).collect(),
             reaction_count: None,
         };

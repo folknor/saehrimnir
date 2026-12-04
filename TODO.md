@@ -76,15 +76,6 @@ reconciliation, and coverage of the previously-untested `batchModify`
   documented at both decision sites plus in the two surface notes;
   IMAP (`EXPUNGE` destroys) and Graph (always one non-empty parent)
   were already correct.
-- **Gmail `CATEGORY_*` labels are unmodelled.** Refused on write and
-  never listed, so bifrost's category paths go untested: it resolves a
-  `CATEGORY_*` id it learned from `labels.list` for an explicit flag
-  Add or Remove (`research/bifrost/crates/google/src/account/flags.rs`
-  `user_label_id_from_flag`) and leaves categories alone on an exact
-  Set. Model the catalog (the five category labels, listed always) with
-  per-message membership, at most one category per message, adding one
-  replacing the previous, each change reported in `history.list`.
-  Design: notes/CALLAST-design.md, link 3.
 
 ## Microsoft Graph (other future work)
 

@@ -841,6 +841,8 @@ pub struct MutationDiff {
     pub raw_accounts: BTreeMap<(RecordKind, RawMutation, usize), String>,
     pub email_created: Vec<String>,
     pub email_updated: Vec<String>,
+    /// Live messages whose only change was Gmail category membership.
+    pub gmail_category_updated: Vec<String>,
     pub email_destroyed: Vec<String>,
     /// Parallel to `email_destroyed`: account_id of each destroyed
     /// email. Producers must push to both vectors at the same time
@@ -927,6 +929,7 @@ impl MutationDiff {
     pub fn is_empty(&self) -> bool {
         self.email_created.is_empty()
             && self.email_updated.is_empty()
+            && self.gmail_category_updated.is_empty()
             && self.email_destroyed.is_empty()
             && self.mailbox_created.is_empty()
             && self.mailbox_updated.is_empty()
@@ -2321,8 +2324,10 @@ impl Fixture {
             .email_created
             .iter()
             .chain(&diff.email_updated)
-            .chain(&diff.email_destroyed);
-        for id in touched {
+            .chain(&diff.email_destroyed)
+            .map(|id| (id, true))
+            .chain(diff.gmail_category_updated.iter().map(|id| (id, false)));
+        for (id, shared_changed) in touched {
             if !seen_ids.insert(id.as_str()) {
                 continue;
             }
@@ -2352,22 +2357,26 @@ impl Fixture {
                 ledger.push((id.clone(), Some(EmailSeen::of(e, &roles))));
                 continue;
             }
-            let (account_id, thread_id) = match (now, before) {
-                (Some(e), _) => (e.account_id.clone(), e.thread_id.clone()),
-                (None, Some(seen)) => (seen.account_id.clone(), seen.thread_id.clone()),
-                (None, None) => (
-                    gone.get(id.as_str())
-                        .map_or_else(|| self.primary_account().id.clone(), |a| (*a).to_string()),
-                    id.clone(),
-                ),
-            };
-            visibility.push(JmapVisibility {
-                id: id.clone(),
-                account_id,
-                thread_id,
-                before: before.is_some_and(|s| s.visible),
-                after: now.is_some_and(Email::jmap_visible),
-            });
+            if shared_changed {
+                let (account_id, thread_id) = match (now, before) {
+                    (Some(e), _) => (e.account_id.clone(), e.thread_id.clone()),
+                    (None, Some(seen)) => (seen.account_id.clone(), seen.thread_id.clone()),
+                    (None, None) => (
+                        gone.get(id.as_str()).map_or_else(
+                            || self.primary_account().id.clone(),
+                            |a| (*a).to_string(),
+                        ),
+                        id.clone(),
+                    ),
+                };
+                visibility.push(JmapVisibility {
+                    id: id.clone(),
+                    account_id,
+                    thread_id,
+                    before: before.is_some_and(|s| s.visible),
+                    after: now.is_some_and(Email::jmap_visible),
+                });
+            }
             let seen = now.map(|e| EmailSeen::of(e, &roles));
             if !retired.contains(id.as_str())
                 && let (Some(b), Some(a)) = (before, &seen)
@@ -3405,6 +3414,9 @@ fn gmail_labels_with(roles: &HashMap<String, Option<Role>>, email: &Email) -> Ve
         if gmail_keyword_label(keyword) {
             out.push(format!("Label_{keyword}"));
         }
+    }
+    if let Some(category) = email.gmail_category {
+        out.push(category.label_id().to_string());
     }
     out.sort();
     out.dedup();
@@ -5507,6 +5519,42 @@ impl Role {
     }
 }
 
+/// A Gmail inbox category. Each message can carry at most one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GmailCategory {
+    Personal,
+    Social,
+    Promotions,
+    Updates,
+    Forums,
+}
+
+impl GmailCategory {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Personal,
+        Self::Social,
+        Self::Promotions,
+        Self::Updates,
+        Self::Forums,
+    ];
+
+    pub(crate) fn label_id(self) -> &'static str {
+        match self {
+            Self::Personal => "CATEGORY_PERSONAL",
+            Self::Social => "CATEGORY_SOCIAL",
+            Self::Promotions => "CATEGORY_PROMOTIONS",
+            Self::Updates => "CATEGORY_UPDATES",
+            Self::Forums => "CATEGORY_FORUMS",
+        }
+    }
+
+    pub(crate) fn from_label_id(id: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|category| category.label_id() == id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Email {
     pub id: String,
@@ -5515,6 +5563,7 @@ pub struct Email {
     pub thread_id: String,
     pub mailbox_ids: Vec<String>,
     pub keywords: Vec<String>,
+    pub gmail_category: Option<GmailCategory>,
     pub received_at: Timestamp,
     pub sent_at: Timestamp,
     pub from: Vec<Address>,
@@ -5616,6 +5665,7 @@ impl Email {
             account_id,
             mailbox_ids,
             keywords,
+            gmail_category: None,
             received_at,
             sent_at: parsed.sent_at.unwrap_or(received_at),
             from: parsed.from,
@@ -6797,6 +6847,7 @@ pub(crate) struct RawEmail {
     pub(crate) mailbox_ids: Vec<String>,
     #[serde(default)]
     pub(crate) keywords: Vec<String>,
+    pub(crate) gmail_category: Option<String>,
     #[serde(default)]
     pub(crate) size: Option<i64>,
     pub(crate) received_at: String,
@@ -9099,6 +9150,15 @@ pub(crate) fn normalize_email(
         ));
     }
 
+    let gmail_category = em
+        .gmail_category
+        .as_deref()
+        .map(|id| {
+            GmailCategory::from_label_id(id)
+                .ok_or_else(|| format!("email {:?}: unknown gmail_category {id:?}", em.id))
+        })
+        .transpose()?;
+
     if let Some(path) = em.body_path {
         if em.body_text.is_some()
             || em.body_html.is_some()
@@ -9126,6 +9186,7 @@ pub(crate) fn normalize_email(
         if em.sent_at.is_some() {
             email.sent_at = sent_at;
         }
+        email.gmail_category = gmail_category;
         email.preview = em.preview;
         email.reaction_type = em.reaction_type;
         email.reaction_count = em.reaction_count;
@@ -9171,6 +9232,7 @@ pub(crate) fn normalize_email(
         account_id: derived_account,
         mailbox_ids: em.mailbox_ids,
         keywords: em.keywords,
+        gmail_category,
         received_at,
         sent_at,
         from: em.from.into_addresses(),

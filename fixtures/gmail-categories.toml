@@ -1,0 +1,21 @@
+name = "gmail-categories"
+state = "gc-0"
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "inbox"
+name = "Inbox"
+role = "inbox"
+sort_order = 0
+
+[[email]]
+id = "a"
+mailbox_ids = ["inbox"]
+gmail_category = "CATEGORY_FORUMS"
+received_at = "2026-04-01T09:00:00Z"
+from = "a@example.com"
+body_text = "A category example."

@@ -214,7 +214,7 @@ async fn labels_include_system_and_fixture_user_labels() {
         .filter(|l| l["type"] == "system")
         .map(|l| l["id"].as_str().unwrap())
         .collect();
-    // All eight system labels should be advertised, even if the
+    // All system labels should be advertised, even if the
     // fixture has no Sent/Trash/etc. mailbox.
     for must in [
         "INBOX",
@@ -225,6 +225,11 @@ async fn labels_include_system_and_fixture_user_labels() {
         "IMPORTANT",
         "STARRED",
         "UNREAD",
+        "CATEGORY_PERSONAL",
+        "CATEGORY_SOCIAL",
+        "CATEGORY_PROMOTIONS",
+        "CATEGORY_UPDATES",
+        "CATEGORY_FORUMS",
     ] {
         assert!(system.contains(&must), "missing {must}: {system:?}");
     }
@@ -2075,9 +2080,108 @@ async fn history_types_filter_and_cursor_validation() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn gmail_categories_replace_and_remove_per_message() {
+    let app = threads_router();
+    let (status, msg) = post_json(
+        app.clone(),
+        "/gmail/v1/users/me/messages/msg-a/modify",
+        serde_json::json!({ "addLabelIds": ["CATEGORY_SOCIAL", "CATEGORY_PROMOTIONS"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        msg["labelIds"],
+        serde_json::json!(["CATEGORY_PROMOTIONS", "INBOX"])
+    );
+    assert!(!has_label(app.clone(), "msg-b", "CATEGORY_PROMOTIONS").await);
+
+    let (status, thread) = post_json(
+        app.clone(),
+        "/gmail/v1/users/me/threads/thread-multi/modify",
+        serde_json::json!({ "addLabelIds": ["CATEGORY_UPDATES"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for id in ["msg-a", "msg-b", "msg-c"] {
+        assert!(thread_labels(&thread, id).contains(&"CATEGORY_UPDATES".into()));
+    }
+
+    let (status, history) = get_json_with(
+        app.clone(),
+        "/gmail/v1/users/me/history?startHistoryId=2&historyTypes=labelRemoved",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        history_label_entries(&history, "labelsRemoved"),
+        vec![("msg-a".into(), vec!["CATEGORY_PROMOTIONS".into()])],
+    );
+    assert!(history_label_entries(&history, "labelsAdded").is_empty());
+
+    let (status, _) = post_json(
+        app.clone(),
+        "/gmail/v1/users/me/messages/batchModify",
+        serde_json::json!({ "ids": ["msg-a", "msg-b"], "removeLabelIds": ["CATEGORY_UPDATES"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(!has_label(app.clone(), "msg-a", "CATEGORY_UPDATES").await);
+    assert!(!has_label(app.clone(), "msg-b", "CATEGORY_UPDATES").await);
+    assert!(has_label(app, "msg-c", "CATEGORY_UPDATES").await);
+}
+
+#[tokio::test]
+async fn gmail_category_can_be_authored_in_toml_and_lua() {
+    let fixture = fixture::load(std::path::Path::new("fixtures/gmail-categories.toml")).unwrap();
+    let handles = SharedHandles::for_test(fixture);
+    let app = bulk_router(&handles);
+    let lua_app = router_with_lua_scenario(
+        r#"
+        fixture({ name = "categories", state = "gc-0" })
+        account({ id = "account-1", name = "test@example.com" })
+        mailbox({ id = "inbox", name = "Inbox", role = "inbox" })
+        email({ id = "a", mailbox_ids = { "inbox" }, gmail_category = "CATEGORY_FORUMS",
+            received_at = "2026-04-01T09:00:00Z", from = "a@example.com", body_text = "A." })
+    "#,
+    );
+    for app in [app.clone(), lua_app] {
+        assert!(has_label(app.clone(), "a", "CATEGORY_FORUMS").await);
+        let (status, list) = get_json_with(app.clone(), "/gmail/v1/users/me/labels").await;
+        assert_eq!(status, StatusCode::OK);
+        let label = label_by_name(&list, "CATEGORY_FORUMS").unwrap();
+        assert_eq!(label["type"], "system");
+        assert_eq!(label["messagesTotal"], 1);
+
+        for filter in ["labelIds=CATEGORY_FORUMS", "q=label%3ACATEGORY_FORUMS"] {
+            let (status, list) = get_json_with(
+                app.clone(),
+                &format!("/gmail/v1/users/me/messages?{filter}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(list["messages"][0]["id"], "a");
+        }
+    }
+
+    let (status, _) = post_json(
+        app,
+        "/gmail/v1/users/me/messages/a/modify",
+        serde_json::json!({ "addLabelIds": ["CATEGORY_PERSONAL"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let fix = handles.fixture.read().unwrap();
+    assert_eq!(fix.email_modseq("account-1", "a"), 1);
+    let changes = fix
+        .jmap_changes(fixture::JmapChangesKind::Email, "gc-0", "account-1", None)
+        .unwrap();
+    assert_eq!(changes.delta, fixture::DeltaSet::default());
+}
+
 /// Label ids a client may not write are refused 400 before any message
 /// is touched, on the single, thread and batch forms alike: a misspelt
-/// prefix, an unmodelled category, the read-only `SENT` / `DRAFT`, an
+/// prefix, an unknown category, the read-only `SENT` / `DRAFT`, an
 /// internal flag keyword smuggled through `Label_`, and a non-string
 /// entry. The valid half of each patch must not have been applied.
 #[tokio::test]
@@ -2085,7 +2189,7 @@ async fn invalid_label_ids_refuse_the_whole_patch() {
     let app = threads_router();
     let bad: [Value; 6] = [
         serde_json::json!(["STARRED", "Labl_work"]),
-        serde_json::json!(["STARRED", "CATEGORY_PERSONAL"]),
+        serde_json::json!(["STARRED", "CATEGORY_UNKNOWN"]),
         serde_json::json!(["STARRED", "SENT"]),
         serde_json::json!(["STARRED", "DRAFT"]),
         serde_json::json!(["STARRED", "Label_$draft"]),
