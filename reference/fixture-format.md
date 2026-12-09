@@ -30,7 +30,8 @@ name = "test@example.com"
 # false = a foreign / shared mailbox the user merely has access to;
 # the JMAP session reports it as `isPersonal: false`. Nothing else in
 # the mock branches on the flag - a non-personal account is served
-# exactly like a personal one.
+# exactly like a personal one. Optional; defaults to true in both the
+# TOML and Lua loaders.
 is_personal = true
 # primary = true     # optional for single-account fixtures (the lone
                      # entry is auto-promoted); required when more than

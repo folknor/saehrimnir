@@ -77,6 +77,12 @@ so the next person can re-verify after the client drifts.
   its own auth policy (bifrost's `allow_cleartext_without_tls`), not a
   capability probe; the mock never advertises `LOGINDISABLED`, so it
   accepts credentials over either transport.
+- Advertised mechanisms: `CAPABILITY` (pre- and post-STARTTLS alike)
+  lists `AUTH=PLAIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR`, so a
+  client that picks a SASL mechanism from the capability list does
+  not have to fall back to `LOGIN`. `AUTH=LOGIN` is NOT advertised:
+  `AUTHENTICATE LOGIN` is still accepted, but its second round trip
+  is not modelled, so a client must not be steered onto it.
 
 ## Capabilities
 

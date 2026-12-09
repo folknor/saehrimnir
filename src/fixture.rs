@@ -6835,10 +6835,16 @@ pub(crate) struct RawAutoconfig {
     pub(crate) raw_content_type: Option<String>,
 }
 
+fn default_is_personal() -> bool {
+    true
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct RawAccount {
     pub(crate) id: String,
     pub(crate) name: String,
+    /// Optional, defaulting to `true` (the Lua builder's default).
+    #[serde(default = "default_is_personal")]
     pub(crate) is_personal: bool,
     /// Marks this entry as the v0 protocol-scoped account when the
     /// fixture declares more than one. Optional; for single-account
@@ -9831,6 +9837,10 @@ mod tests {
         assert!(!fix.accounts[0].is_personal);
         // The default (personal) path still reads back as personal.
         assert!(parse(MINIMAL).unwrap().accounts[0].is_personal);
+        // Omitting the key defaults to personal, as the Lua builder does.
+        let s = MINIMAL.replace("is_personal = true\n", "");
+        assert_ne!(s, MINIMAL);
+        assert!(parse(&s).unwrap().accounts[0].is_personal);
     }
 
     /// A public folder that declares neither `folder_class` nor

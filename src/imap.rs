@@ -34,9 +34,12 @@ pub const GREETING: &str = "* OK saehrimnir IMAP4rev1 ready\r\n";
 /// `OK [CAPABILITY ...]` resp-text. The pre-auth `CAPABILITY` reply
 /// appends `STARTTLS` when it is on offer (`Conn::offers_starttls`);
 /// nothing is ever `LOGINDISABLED`, since auth accepts anything over
-/// either transport.
-pub const CAPABILITIES: &str =
-    "IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400";
+/// either transport. The `AUTH=` mechanisms are the ones
+/// `cmd_authenticate` completes in one round trip (with or without
+/// `SASL-IR`); `AUTH=LOGIN` is withheld because its second `+`
+/// exchange is not modelled.
+pub const CAPABILITIES: &str = "IMAP4REV1 AUTH=PLAIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR \
+     IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400";
 
 /// Other-users namespace prefix (RFC 2342). Mailboxes another account
 /// has shared with the authenticated one (via a fixture `[[acl]]`
@@ -6079,14 +6082,14 @@ mod tests {
         assert!(out.contains(GREETING));
         assert!(
             out.contains(
-                "* CAPABILITY IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400\r\n"
+                "* CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400\r\n"
             ),
             "got: {out:?}"
         );
         assert!(out.contains("a1 OK CAPABILITY completed\r\n"));
         // STARTTLS is banned only because this connection has no TLS
         // acceptor; `tests/imap_tls.rs` covers the advertised case.
-        for k in ["STARTTLS", "COMPRESS", "NOTIFY", "APPEND"] {
+        for k in ["STARTTLS", "COMPRESS", "NOTIFY", "APPEND", "AUTH=LOGIN"] {
             assert!(
                 !out.split_ascii_whitespace().any(|word| word == k),
                 "advertised banned capability {k}: {out:?}"
@@ -6141,7 +6144,7 @@ mod tests {
         let out = run_script(b"a LOGIN \"alice\" \"hunter2\"\r\n").await;
         assert!(
             out.contains(
-                "a OK [CAPABILITY IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] LOGIN completed"
+                "a OK [CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] LOGIN completed"
             ),
             "got: {out:?}"
         );
@@ -6161,7 +6164,7 @@ mod tests {
         let out = run_script(b"a AUTHENTICATE PLAIN AGFsaWNlAGh1bnRlcg==\r\n").await;
         assert!(
             out.contains(
-                "a OK [CAPABILITY IMAP4REV1 IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] PLAIN authentication accepted"
+                "a OK [CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] PLAIN authentication accepted"
             ),
             "got: {out:?}"
         );

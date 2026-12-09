@@ -51,6 +51,10 @@ pub fn make_identity() -> Result<Identity, String> {
     // Idempotent: install_default returns Err if a provider is already
     // installed. We swallow that - the test suite spins many TLS
     // instances over the lifetime of one process.
+    // rustls deprecated the ring provider for lacking post-quantum key
+    // exchange; a loopback test mock does not need it, and switching
+    // to aws-lc-rs would add a C toolchain dependency for nothing.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let subjects = vec![

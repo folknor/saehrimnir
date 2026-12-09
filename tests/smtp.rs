@@ -488,15 +488,18 @@ mod starttls {
             Ok(HandshakeSignatureValid::assertion())
         }
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![
-                SignatureScheme::RSA_PSS_SHA256,
-                SignatureScheme::ECDSA_NISTP256_SHA256,
-                SignatureScheme::ED25519,
-            ]
+            // Every scheme the installed provider can verify, so the
+            // handshake does not hinge on which key type rcgen mints.
+            rustls::crypto::CryptoProvider::get_default()
+                .expect("provider installed by insecure_client_config")
+                .signature_verification_algorithms
+                .supported_schemes()
         }
     }
 
     fn insecure_client_config() -> Arc<ClientConfig> {
+        // Same provider as `src/tls.rs`; see the deprecation note there.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let cfg = ClientConfig::builder()
             .dangerous()
