@@ -85,12 +85,12 @@ async fn full_initial_sync_transcript() {
     // Capability + auth.
     assert!(
         out.contains(
-            "* CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400\r\n"
+            "* CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400\r\n"
         )
     );
     assert!(out.contains("a1 OK CAPABILITY completed\r\n"));
     assert!(out.contains(
-        "a2 OK [CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] LOGIN completed\r\n"
+        "a2 OK [CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] LOGIN completed\r\n"
     ));
     assert!(out.contains("* ENABLED QRESYNC\r\n"));
     assert!(out.contains("a3 OK ENABLE completed\r\n"));
@@ -1689,6 +1689,90 @@ async fn authenticate_plain_with_ordinary_password_succeeds() {
         out.contains("a2 OK [READ-WRITE] SELECT completed"),
         "SELECT after ordinary PLAIN auth should work: {out}"
     );
+}
+
+/// `AUTHENTICATE LOGIN` is the two-step mechanism: `Username:` then
+/// `Password:` prompts (base64), one answer each, and the username binds
+/// the account. The secondary is named so a missing binding (which stays
+/// on primary) cannot pass.
+#[tokio::test]
+async fn authenticate_login_two_step_binds_username() {
+    let user = base64_encode(b"secondary@example.com");
+    let pass = base64_encode(b"hunter2");
+    let script = format!(
+        "a1 AUTHENTICATE LOGIN\r\n\
+         {user}\r\n\
+         {pass}\r\n\
+         a2 SELECT INBOX\r\n\
+         a3 UID FETCH 1:* (ENVELOPE)\r\n\
+         a4 LOGOUT\r\n"
+    );
+    let out =
+        run_with_multi_account(script.as_bytes(), saehrimnir::oauth::TokenStore::default()).await;
+    let prompts = out.find("+ VXNlcm5hbWU6\r\n").zip(out.find("+ UGFzc3dvcmQ6\r\n"));
+    assert!(
+        matches!(prompts, Some((u, p)) if u < p),
+        "expected Username: then Password: prompts: {out}"
+    );
+    assert!(out.contains("a1 OK [CAPABILITY"), "{out}");
+    assert!(out.contains("Hello secondary"), "{out}");
+    assert!(!out.contains("Hello primary"), "{out}");
+}
+
+/// Under SASL-IR the username rides the command line, so only the
+/// password is prompted for.
+#[tokio::test]
+async fn authenticate_login_initial_response_prompts_only_password() {
+    let user = base64_encode(b"alice");
+    let pass = base64_encode(b"hunter2");
+    let script = format!(
+        "a1 AUTHENTICATE LOGIN {user}\r\n\
+         {pass}\r\n\
+         a2 SELECT \"INBOX\"\r\n\
+         a3 LOGOUT\r\n"
+    );
+    let out = run_with_fixture(script.as_bytes()).await;
+    assert!(!out.contains("+ VXNlcm5hbWU6"), "{out}");
+    assert!(out.contains("+ UGFzc3dvcmQ6\r\n"), "{out}");
+    assert!(out.contains("a1 OK [CAPABILITY"), "{out}");
+    assert!(out.contains("a2 OK [READ-WRITE] SELECT completed"), "{out}");
+}
+
+/// The reserved rejection sentinel fails `AUTHENTICATE LOGIN` too, read
+/// from the answer to the `Password:` prompt.
+#[tokio::test]
+async fn authenticate_login_with_reject_sentinel_fails() {
+    let user = base64_encode(b"alice");
+    let pass = base64_encode(b"saehrimnir-reject-auth");
+    let script = format!(
+        "a1 AUTHENTICATE LOGIN\r\n\
+         {user}\r\n\
+         {pass}\r\n\
+         a2 SELECT \"INBOX\"\r\n\
+         a3 LOGOUT\r\n"
+    );
+    let out = run_with_fixture(script.as_bytes()).await;
+    assert!(out.contains("a1 NO [AUTHENTICATIONFAILED]"), "{out}");
+    assert!(out.contains("a2 BAD"), "{out}");
+}
+
+/// A `*` answer to the `Password:` prompt cancels the exchange (RFC 3501
+/// 6.2.2): tagged BAD, still unauthenticated, and the `*` is not read as
+/// the next command.
+#[tokio::test]
+async fn authenticate_login_cancelled_at_password() {
+    let user = base64_encode(b"alice");
+    let script = format!(
+        "a1 AUTHENTICATE LOGIN\r\n\
+         {user}\r\n\
+         *\r\n\
+         a2 SELECT \"INBOX\"\r\n\
+         a3 LOGOUT\r\n"
+    );
+    let out = run_with_fixture(script.as_bytes()).await;
+    assert!(out.contains("a1 BAD AUTHENTICATE aborted"), "{out}");
+    assert!(!out.contains("a1 OK"), "{out}");
+    assert!(out.contains("a2 BAD"), "{out}");
 }
 
 // ── Shared folders (NAMESPACE / ACL / #user namespace) ──────────────

@@ -34,11 +34,9 @@ pub const GREETING: &str = "* OK saehrimnir IMAP4rev1 ready\r\n";
 /// `OK [CAPABILITY ...]` resp-text. The pre-auth `CAPABILITY` reply
 /// appends `STARTTLS` when it is on offer (`Conn::offers_starttls`);
 /// nothing is ever `LOGINDISABLED`, since auth accepts anything over
-/// either transport. The `AUTH=` mechanisms are the ones
-/// `cmd_authenticate` completes in one round trip (with or without
-/// `SASL-IR`); `AUTH=LOGIN` is withheld because its second `+`
-/// exchange is not modelled.
-pub const CAPABILITIES: &str = "IMAP4REV1 AUTH=PLAIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR \
+/// either transport. The `AUTH=` mechanisms are every one
+/// `cmd_authenticate` completes.
+pub const CAPABILITIES: &str = "IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR \
      IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400";
 
 /// Other-users namespace prefix (RFC 2342). Mailboxes another account
@@ -955,37 +953,23 @@ impl Conn {
         let mech = parts.next().unwrap_or("").to_ascii_uppercase();
         let initial_response = parts.next().map(|s| s.trim().to_string());
         match mech.as_str() {
-            "PLAIN" | "XOAUTH2" | "OAUTHBEARER" | "LOGIN" => {
+            "LOGIN" => self.authenticate_login(tag, initial_response).await,
+            "PLAIN" | "XOAUTH2" | "OAUTHBEARER" => {
                 // SASL-IR: if the client sent the response on the same
                 // line, no continuation needed. Otherwise prompt with
                 // `+\r\n` and read one continuation line.
                 let response_b64 = match initial_response {
-                    Some(s) => Some(s),
-                    None => {
-                        self.write_line("+").await?;
-                        let cont = self.read_line().await?;
-                        if cont.is_none() {
-                            return Ok(()); // peer closed mid-handshake
-                        }
-                        let cont = cont.unwrap_or_default();
-                        if cont.trim() == "*" {
-                            return self
-                                .write_line(&format!("{tag} BAD AUTHENTICATE aborted"))
-                                .await;
-                        }
-                        Some(cont)
-                    }
+                    Some(s) => s,
+                    None => match self.sasl_continuation(tag, "+").await? {
+                        Some(cont) => cont,
+                        None => return Ok(()),
+                    },
                 };
                 // Parse the SASL response for an account-binding hint.
                 // PLAIN: base64(`\0user\0pass`).
                 // XOAUTH2 / OAUTHBEARER: base64 of a key-value blob
                 //   containing `user=<email>` and `auth=Bearer <tok>`.
-                // LOGIN: the first continuation carries `user` (we
-                //   don't model the second `+` round-trip; tests
-                //   that need it can extend later).
-                if let Some(b64) = response_b64
-                    && let Some(decoded) = sasl_decode_b64(&b64)
-                {
+                if let Some(decoded) = sasl_decode_b64(&response_b64) {
                     // Reserved rejection sentinel: a PLAIN response
                     // carrying `REJECT_AUTH_PASSWORD` fails auth so a
                     // harness script can drive the same bad-password
@@ -1029,6 +1013,77 @@ impl Conn {
                     .await
             }
         }
+    }
+
+    /// Send a SASL continuation `prompt` and read the client's answer.
+    /// `Ok(None)` means the exchange is over and nothing more may be
+    /// written for this tag: the peer closed, or it cancelled with `*`
+    /// (already answered `BAD` here, RFC 3501 6.2.2).
+    async fn sasl_continuation(
+        &mut self,
+        tag: &str,
+        prompt: &str,
+    ) -> std::io::Result<Option<String>> {
+        self.write_line(prompt).await?;
+        let Some(cont) = self.read_line().await? else {
+            return Ok(None); // peer closed mid-handshake
+        };
+        if cont.trim() == "*" {
+            self.write_line(&format!("{tag} BAD AUTHENTICATE aborted"))
+                .await?;
+            return Ok(None);
+        }
+        Ok(Some(cont))
+    }
+
+    /// `AUTHENTICATE LOGIN`: the de facto two-step mechanism
+    /// (draft-murchison-sasl-login). The server prompts `Username:` then
+    /// `Password:` (each base64), and the client answers each with a
+    /// base64 line. Under SASL-IR the username may ride the command line,
+    /// in which case only the password is prompted for. The username binds
+    /// the account like `LOGIN`; the password is accepted unless it is the
+    /// reserved rejection sentinel.
+    async fn authenticate_login(
+        &mut self,
+        tag: &str,
+        initial_response: Option<String>,
+    ) -> std::io::Result<()> {
+        // base64("Username:") and base64("Password:").
+        const USERNAME_PROMPT: &str = "+ VXNlcm5hbWU6";
+        const PASSWORD_PROMPT: &str = "+ UGFzc3dvcmQ6";
+        let user_b64 = match initial_response {
+            Some(s) => s,
+            None => match self.sasl_continuation(tag, USERNAME_PROMPT).await? {
+                Some(cont) => cont,
+                None => return Ok(()),
+            },
+        };
+        let Some(pass_b64) = self.sasl_continuation(tag, PASSWORD_PROMPT).await? else {
+            return Ok(());
+        };
+        let (Some(user), Some(pass)) = (sasl_decode_b64(&user_b64), sasl_decode_b64(&pass_b64))
+        else {
+            return self
+                .write_line(&format!("{tag} BAD AUTHENTICATE LOGIN response is not base64"))
+                .await;
+        };
+        if is_reject_password(&String::from_utf8_lossy(&pass)) {
+            return self
+                .write_line(&format!(
+                    "{tag} NO [AUTHENTICATIONFAILED] LOGIN failed: invalid credentials"
+                ))
+                .await;
+        }
+        if let Some(user) = sasl_extract_username("LOGIN", &user)
+            && let Some(id) = self.account_id_for_username(&user)
+        {
+            self.account_id = id;
+        }
+        self.state = State::Authenticated;
+        self.write_line(&format!(
+            "{tag} OK [CAPABILITY {CAPABILITIES}] LOGIN authentication accepted"
+        ))
+        .await
     }
 
     async fn cmd_enable(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
@@ -3868,8 +3923,8 @@ pub(crate) fn sasl_extract_username(mech: &str, decoded: &[u8]) -> Option<String
             None
         }
         "LOGIN" => {
-            // The (single) continuation in our implementation IS the
-            // base64-encoded username. Drop trailing whitespace.
+            // The decoded answer to the `Username:` prompt. Drop
+            // trailing whitespace.
             let t = s.trim();
             if t.is_empty() {
                 None
@@ -6082,14 +6137,14 @@ mod tests {
         assert!(out.contains(GREETING));
         assert!(
             out.contains(
-                "* CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400\r\n"
+                "* CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400\r\n"
             ),
             "got: {out:?}"
         );
         assert!(out.contains("a1 OK CAPABILITY completed\r\n"));
         // STARTTLS is banned only because this connection has no TLS
         // acceptor; `tests/imap_tls.rs` covers the advertised case.
-        for k in ["STARTTLS", "COMPRESS", "NOTIFY", "APPEND", "AUTH=LOGIN"] {
+        for k in ["STARTTLS", "COMPRESS", "NOTIFY", "APPEND"] {
             assert!(
                 !out.split_ascii_whitespace().any(|word| word == k),
                 "advertised banned capability {k}: {out:?}"
@@ -6144,7 +6199,7 @@ mod tests {
         let out = run_script(b"a LOGIN \"alice\" \"hunter2\"\r\n").await;
         assert!(
             out.contains(
-                "a OK [CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] LOGIN completed"
+                "a OK [CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] LOGIN completed"
             ),
             "got: {out:?}"
         );
@@ -6164,7 +6219,7 @@ mod tests {
         let out = run_script(b"a AUTHENTICATE PLAIN AGFsaWNlAGh1bnRlcg==\r\n").await;
         assert!(
             out.contains(
-                "a OK [CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] PLAIN authentication accepted"
+                "a OK [CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] PLAIN authentication accepted"
             ),
             "got: {out:?}"
         );

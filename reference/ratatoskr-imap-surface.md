@@ -62,9 +62,13 @@ so the next person can re-verify after the client drifts.
     case-insensitively, loader-enforced).
   - **AUTHENTICATE PLAIN**: base64 of `\0user\0pass`. `user` is
     matched as above.
-  - **AUTHENTICATE LOGIN**: the single continuation line is
-    treated as the username (the second `Password:` round-trip
-    isn't modelled today; extend when a fixture forces it).
+  - **AUTHENTICATE LOGIN**: two prompts, `+ VXNlcm5hbWU6`
+    (`Username:`) then `+ UGFzc3dvcmQ6` (`Password:`), each answered
+    with one base64 line; under SASL-IR the username rides the
+    command line and only the password is prompted for. The
+    username is matched as above; the password fails only on the
+    rejection sentinel, as for PLAIN. A `*` answer to either prompt
+    cancels with a tagged `BAD`.
   - **AUTHENTICATE XOAUTH2 / OAUTHBEARER**: the `\x01`-separated
     SASL blob is scanned for `auth=Bearer <token>` (looked up in
     the OAuth `TokenStore`, same store the Google-family
@@ -78,11 +82,10 @@ so the next person can re-verify after the client drifts.
   capability probe; the mock never advertises `LOGINDISABLED`, so it
   accepts credentials over either transport.
 - Advertised mechanisms: `CAPABILITY` (pre- and post-STARTTLS alike)
-  lists `AUTH=PLAIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR`, so a
-  client that picks a SASL mechanism from the capability list does
-  not have to fall back to `LOGIN`. `AUTH=LOGIN` is NOT advertised:
-  `AUTHENTICATE LOGIN` is still accepted, but its second round trip
-  is not modelled, so a client must not be steered onto it.
+  lists `AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR`,
+  every mechanism `AUTHENTICATE` completes, so a client that picks a
+  SASL mechanism from the capability list does not have to fall back
+  to the `LOGIN` command.
 
 ## Capabilities
 
