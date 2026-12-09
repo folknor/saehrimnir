@@ -1629,6 +1629,29 @@ prefer `POST /test/latency` (per-protocol or `global` knob) over an
 `on()` hook - it skips the dispatcher mutex entirely. See
 `reference/orchestration.md` "Test / admin control plane".
 
+## Ambiguous SMTP submission (Lua-only)
+
+A callback can also return `{ action = "drop", record = <bool> }`:
+close the connection with no reply. SMTP honours it at every hook; the
+HTTP, IMAP and JMAP dispatch sites ignore it. The SMTP `DATA_END` hook
+fires after the message payload is read and before the final reply, so
+a drop there leaves the client unsure whether the message was taken,
+and `record` decides whether it was (`true` by default; it lands in
+`GET /test/smtp/submissions`). `req.payload` is the Message-ID without
+angle brackets. `wait(ms)` in the same callback stalls the outcome past
+a client deadline instead. Full contract:
+`reference/ratatoskr-smtp-surface.md` § "Fault injection (Lua hooks)".
+
+```lua
+-- First attempt of the reply: taken, but the client never hears so.
+-- The resend after reconciliation goes through normally.
+on("smtp", "DATA_END", function(req)
+    if req.payload == "reply-1@example.com" and req.call_index == 1 then
+        return { action = "drop", record = true }
+    end
+end)
+```
+
 ## Reserved for v1+
 
 - Per-mailbox `rights` overrides.

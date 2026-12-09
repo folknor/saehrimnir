@@ -120,6 +120,39 @@ Errors are not exercised by the happy path. v0 may emit `500` /
 `501` / `503` on protocol violations, but no test currently asserts
 on them.
 
+## Fault injection (Lua hooks)
+
+Lua fixtures register `on("smtp", <command>, fn)` for `AUTH`, `MAIL`,
+`RCPT`, `DATA` and `DATA_END`. `DATA` fires before the `354` prompt,
+with nothing read; `DATA_END` fires after the payload's terminating
+`.` and before the final reply, the one point where a client has
+handed the message over but cannot yet know whether it was taken.
+`DATA_END`'s `req.payload` is the message's `Message-ID` without angle
+brackets (empty when it has none); `req.call_index` counts attempts, so
+a script can fault a first send and let a resend through.
+
+A callback returns one of:
+
+- `nil`: the default response.
+- `{ status = "<code>", message = "..." }`: reply `<code> <message>`
+  instead (a non-numeric status becomes `550`). At `DATA_END` the
+  submission is logged iff the code is 2xx, so what the client is told
+  and what `GET /test/smtp/submissions` holds never disagree.
+- `{ action = "drop", record = <bool> }`: send nothing and close the
+  connection. At `DATA_END` this is the ambiguous ending:
+  `record = true` (the default) logs the submission, so the message
+  counts as received; `record = false` loses it. At the earlier hooks
+  nothing was read, so nothing is logged whatever `record` says.
+
+An unknown `action`, or a non-boolean `record`, is a misshapen script
+and gets the default response rather than a guessed outcome.
+
+A stalled final reply is `wait(ms)` inside the `DATA_END` callback,
+before it returns: the reply (or the drop) goes out after the delay, so
+a client with a shorter deadline gives up first and sees the same
+ambiguity. `wait` blocks the Lua dispatcher for its duration (see the
+fixture-format reference), so other connections' hooks queue behind it.
+
 ## What the mock must capture
 
 For tests to verify:

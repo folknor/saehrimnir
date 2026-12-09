@@ -1211,7 +1211,7 @@ name = "saehrimnir"
 version = "0.0.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "dellingr",
  "form_urlencoded",

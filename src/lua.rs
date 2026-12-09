@@ -3033,6 +3033,16 @@ pub enum Override {
         /// Human-readable message tail.
         message: String,
     },
+    /// `{ action = "drop", record = <bool> }`: close the connection
+    /// without sending any reply. SMTP only (every SMTP hook honours
+    /// it); the HTTP and IMAP / JMAP dispatch sites treat it as no
+    /// override. `record` decides whether a submission whose payload
+    /// was already read counts as received, so it only has an effect
+    /// at `DATA_END`; it defaults to `true`.
+    Drop {
+        /// Whether the read submission lands in the submission log.
+        record: bool,
+    },
 }
 
 /// Holds the dellingr `State` after fixture loading so reactive
@@ -3203,6 +3213,22 @@ fn decode_override(state: &mut State) -> Override {
             // is safe.
             #[allow(clippy::cast_possible_wrap)]
             let table_idx = state.get_top() as isize;
+            match field_string(state, table_idx, "action").as_deref() {
+                None => {}
+                Some("drop") => {
+                    return match read_bool_opt(state, table_idx, "record") {
+                        Ok(record) => Override::Drop {
+                            record: record.unwrap_or(true),
+                        },
+                        // A non-boolean `record` is a misshapen script:
+                        // fall back to the default response rather than
+                        // guess which outcome it meant.
+                        Err(_) => Override::None,
+                    };
+                }
+                // An unknown action is not a status override either.
+                Some(_) => return Override::None,
+            }
             let status =
                 field_string(state, table_idx, "status").unwrap_or_else(|| "BAD".to_string());
             let message =

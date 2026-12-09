@@ -289,6 +289,7 @@ where
         latency,
         account_id: primary_account_id,
         connection_id: crate::connection_id::next(),
+        dropped: false,
     };
     conn.write_str(GREETING).await?;
     loop {
@@ -347,6 +348,18 @@ struct Conn {
     /// so harness scripts can group `EHLO` / `MAIL FROM` /
     /// `RCPT TO` / `DATA` by session.
     connection_id: u64,
+    /// Set when a Lua hook returned `{ action = "drop" }`: the command
+    /// wrote nothing, and `dispatch` closes the connection.
+    dropped: bool,
+}
+
+/// What a Lua hook asked the SMTP layer to do instead of its default.
+enum SmtpOverride {
+    /// Write `<code> <message>\r\n`.
+    Reply(u16, String),
+    /// Write nothing and close the connection. `record` is whether a
+    /// submission whose payload was read is logged (`DATA_END` only).
+    Drop { record: bool },
 }
 
 enum ReadOutcome {
@@ -362,15 +375,13 @@ impl Conn {
             .expect("smtp stream consumed outside upgrade window")
     }
 
-    /// Consult the Lua dispatcher for `("smtp", command)`. Returns
-    /// `Some((code, message))` if the script overrode the response;
-    /// the SMTP-side caller should write `<code> <message>\r\n`
-    /// and skip the default behaviour. `code` is parsed from the
-    /// override's `status` field (which is the SMTP numeric code as
-    /// a string, e.g. `"452"`); a non-numeric status falls back to
-    /// `550` (permanent server error) so the client at least gets
-    /// a sensible-shaped failure.
-    fn maybe_override(&self, command: &str, payload: &str) -> Option<(u16, String)> {
+    /// Consult the Lua dispatcher for `("smtp", command)`. `None` means
+    /// the default behaviour runs. A `Reply` code is parsed from the
+    /// override's `status` field (the SMTP numeric code as a string,
+    /// e.g. `"452"`); a non-numeric status falls back to `550`
+    /// (permanent server error) so the client at least gets a
+    /// sensible-shaped failure.
+    fn maybe_override(&self, command: &str, payload: &str) -> Option<SmtpOverride> {
         let d = self.dispatcher.as_ref()?;
         let payload_owned = payload.to_string();
         let result = d.dispatch("smtp", command, move |s| {
@@ -379,9 +390,22 @@ impl Conn {
         match result {
             crate::lua::Override::Tagged { status, message } => {
                 let code = status.parse::<u16>().unwrap_or(550);
-                Some((code, message))
+                Some(SmtpOverride::Reply(code, message))
             }
+            crate::lua::Override::Drop { record } => Some(SmtpOverride::Drop { record }),
             crate::lua::Override::None => None,
+        }
+    }
+
+    /// Carry out an override at a hook with no submission in hand:
+    /// write the reply, or mark the connection for a silent close.
+    async fn apply_override(&mut self, ov: SmtpOverride) -> std::io::Result<()> {
+        match ov {
+            SmtpOverride::Reply(code, msg) => self.write_str(&format!("{code} {msg}\r\n")).await,
+            SmtpOverride::Drop { .. } => {
+                self.dropped = true;
+                Ok(())
+            }
         }
     }
 
@@ -443,7 +467,7 @@ impl Conn {
             serde_json::json!({ "args": logged_args }),
             Some(self.connection_id),
         );
-        match upper.as_str() {
+        let quit = match upper.as_str() {
             "EHLO" | "HELO" => self.cmd_ehlo(rest).await.map(|_| false),
             "STARTTLS" => self.cmd_starttls().await.map(|_| false),
             "AUTH" => self.cmd_auth(rest).await.map(|_| false),
@@ -462,7 +486,9 @@ impl Conn {
                 .write_line(500, &format!("unknown command {other}"))
                 .await
                 .map(|_| false),
-        }
+        }?;
+        // A scripted `drop` ends the connection with no reply.
+        Ok(quit || self.dropped)
     }
 
     // ── Commands ────────────────────────────────────────────────────
@@ -577,8 +603,8 @@ impl Conn {
                 // `"535"` for invalid credentials, `"454"` for a
                 // temporary problem); the override skips both the
                 // account binding and the 235 success line.
-                if let Some((code, msg)) = self.maybe_override("AUTH", &mech) {
-                    return self.write_str(&format!("{code} {msg}\r\n")).await;
+                if let Some(ov) = self.maybe_override("AUTH", &mech) {
+                    return self.apply_override(ov).await;
                 }
                 if let Some(b64) = response_b64
                     && let Some(decoded) = crate::imap::sasl_decode_b64(&b64)
@@ -628,8 +654,8 @@ impl Conn {
             Some(p) => p.trim().to_string(),
             None => return self.write_line(501, "expected MAIL FROM:<addr>").await,
         };
-        if let Some((code, msg)) = self.maybe_override("MAIL", &payload) {
-            return self.write_str(&format!("{code} {msg}\r\n")).await;
+        if let Some(ov) = self.maybe_override("MAIL", &payload) {
+            return self.apply_override(ov).await;
         }
         let (addr, params) = match split_envelope_payload(&payload) {
             Ok(t) => t,
@@ -654,8 +680,8 @@ impl Conn {
             Some(p) => p.trim().to_string(),
             None => return self.write_line(501, "expected RCPT TO:<addr>").await,
         };
-        if let Some((code, msg)) = self.maybe_override("RCPT", &payload) {
-            return self.write_str(&format!("{code} {msg}\r\n")).await;
+        if let Some(ov) = self.maybe_override("RCPT", &payload) {
+            return self.apply_override(ov).await;
         }
         let (addr, params) = match split_envelope_payload(&payload) {
             Ok(t) => t,
@@ -676,8 +702,8 @@ impl Conn {
                 .write_line(503, "DATA requires MAIL FROM + at least one RCPT TO")
                 .await;
         }
-        if let Some((code, msg)) = self.maybe_override("DATA", "") {
-            return self.write_str(&format!("{code} {msg}\r\n")).await;
+        if let Some(ov) = self.maybe_override("DATA", "") {
+            return self.apply_override(ov).await;
         }
         self.write_line(354, "send data, terminate with <CRLF>.<CRLF>")
             .await?;
@@ -701,8 +727,40 @@ impl Conn {
         self.state.rcpts.clear();
         self.state.rcpt_params.clear();
 
-        self.log.push(submission);
-        self.write_line(250, "OK queued").await
+        // `DATA_END` fires with the whole payload read and before the
+        // final reply: the one point where a client has handed the
+        // message over but cannot yet know whether it was taken. A
+        // `drop` closes with no reply (the ambiguous ending), logging
+        // the submission or not per `record`; a reply override logs it
+        // iff its code is 2xx, so what the client is told and what the
+        // log holds never disagree. A `wait(ms)` in the callback stalls
+        // the reply past a client deadline either way.
+        // `req.payload` is the message's Message-ID (no angle brackets,
+        // empty when absent), so a script can pick which message to
+        // fault; `req.call_index` tells a first attempt from a resend.
+        let message_id = mail_parser::MessageParser::default()
+            .parse_headers(&submission.data)
+            .and_then(|m| m.message_id().map(str::to_string))
+            .unwrap_or_default();
+        match self.maybe_override("DATA_END", &message_id) {
+            None => {
+                self.log.push(submission);
+                self.write_line(250, "OK queued").await
+            }
+            Some(SmtpOverride::Reply(code, msg)) => {
+                if (200..300).contains(&code) {
+                    self.log.push(submission);
+                }
+                self.write_str(&format!("{code} {msg}\r\n")).await
+            }
+            Some(SmtpOverride::Drop { record }) => {
+                if record {
+                    self.log.push(submission);
+                }
+                self.dropped = true;
+                Ok(())
+            }
+        }
     }
 
     async fn read_data_body(&mut self) -> std::io::Result<Vec<u8>> {

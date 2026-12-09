@@ -76,7 +76,8 @@ pub fn maybe_override(
             let (code, reason) = override_status(&status);
             Some(error(code, &message, reason.unwrap_or(&status)))
         }
-        crate::lua::Override::None => None,
+        // `drop` is SMTP-only.
+        crate::lua::Override::None | crate::lua::Override::Drop { .. } => None,
     }
 }
 

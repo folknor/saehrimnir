@@ -2071,7 +2071,7 @@ for `Override::Tagged { status, message }`:
   anything else is HTTP 400 with the status as `errors[0].reason`.
   A write hook fires before any change, with the request's account and
   targets on `req`.
-- **SMTP** (`MAIL`, `RCPT`, `DATA`, `AUTH`): wire response
+- **SMTP** (`MAIL`, `RCPT`, `DATA`, `DATA_END`, `AUTH`): wire response
   `<code> <message>\r\n` where `code` is parsed from the `status`
   field as a `u16` (e.g. `"452"` for rate-limited rejection,
   `"552"` for body-too-large, `"535"` for invalid credentials,
@@ -2083,7 +2083,14 @@ for `Override::Tagged { status, message }`:
   `XOAUTH2`, `OAUTHBEARER`) so the script can fail selectively.
   The decoded SASL response is deliberately NOT passed to the
   callback - it carries credentials and the request log already
-  redacts them.
+  redacts them. `DATA_END` fires after the payload is read and before
+  the final reply (`req.payload` is the Message-ID); a reply override
+  there logs the submission iff its code is 2xx. SMTP alone also
+  honours `Override::Drop` (`{ action = "drop", record = <bool> }`):
+  no reply, connection closed, and at `DATA_END` `record` (default
+  true) decides whether the submission counts as received - the
+  ambiguous ending a client's send reconciliation is tested against.
+  See `reference/ratatoskr-smtp-surface.md` § "Fault injection".
 
 Per-(protocol, command) `call_index` is a built-in `req` field;
 protocol-specific extras (`uid_set`, `attrs`, `mailbox`, `folder`,

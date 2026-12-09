@@ -76,7 +76,7 @@ fn dispatcher_invokes_registered_callback() {
             assert_eq!(status, "PONG");
             assert_eq!(message, "hello");
         }
-        lua::Override::None => panic!("dispatch returned None - handler never fired"),
+        other => panic!("expected a Tagged override, got {other:?}"),
     }
 }
 
@@ -123,9 +123,28 @@ fn dispatcher_call_index_increments_per_protocol_command() {
         let result = dispatcher.dispatch("test", "ping", |_state| Ok(()));
         match result {
             lua::Override::Tagged { status, .. } => assert_eq!(status, want),
-            lua::Override::None => panic!("dispatch returned None"),
+            other => panic!("expected a Tagged override, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn dispatcher_decodes_drop_action() {
+    let (_fixture, dispatcher) = lua::load_source_with_dispatcher(
+        r#"
+        fixture({ name = "drop" })
+        account({ id = "a", name = "a@b" })
+        on("test", "kept", function(req) return { action = "drop" } end)
+        on("test", "lost", function(req) return { action = "drop", record = false } end)
+        on("test", "typo", function(req) return { action = "dorp" } end)
+        "#,
+        "@drop",
+    )
+    .unwrap();
+    let decode = |cmd| dispatcher.dispatch("test", cmd, |_state| Ok(()));
+    assert!(matches!(decode("kept"), lua::Override::Drop { record: true }));
+    assert!(matches!(decode("lost"), lua::Override::Drop { record: false }));
+    assert!(matches!(decode("typo"), lua::Override::None));
 }
 
 #[test]

@@ -301,6 +301,180 @@ async fn data_callback_can_reject_submission() {
     assert!(log.snapshot().is_empty());
 }
 
+// ── DATA_END: the ambiguous ending ─────────────────────────────────
+
+const AMBIGUOUS_SUBMIT: &[u8] = b"EHLO me\r\n\
+    MAIL FROM:<a@b>\r\n\
+    RCPT TO:<c@d>\r\n\
+    DATA\r\n\
+    Message-ID: <reply-1@example.com>\r\n\
+    Subject: re\r\n\
+    \r\n\
+    body\r\n\
+    .\r\n\
+    QUIT\r\n";
+
+/// The output a client sees when the connection was dropped after the
+/// payload: the `354` prompt, then nothing - no final reply, and the
+/// pipelined `QUIT` never answered.
+fn assert_dropped_after_payload(out: &str) {
+    assert!(out.contains("354 "), "{out:?}");
+    assert!(
+        out.ends_with("354 send data, terminate with <CRLF>.<CRLF>\r\n"),
+        "nothing may follow the DATA prompt: {out:?}"
+    );
+}
+
+#[tokio::test]
+async fn data_end_drop_recorded_leaves_client_unsure_but_message_taken() {
+    let scenario = r#"
+        fixture({ name = "cb" })
+        account({ id = "a", name = "a@b" })
+        on("smtp", "DATA_END", function(req)
+            return { action = "drop", record = true }
+        end)
+    "#;
+    let (out, log) = run_with_dispatcher(scenario, AMBIGUOUS_SUBMIT).await;
+    assert_dropped_after_payload(&out);
+    let snap = log.snapshot();
+    assert_eq!(snap.len(), 1, "record = true keeps the submission");
+    let parsed = snap[0].parse_mime().unwrap();
+    assert_eq!(parsed.subject.as_deref(), Some("re"));
+}
+
+#[tokio::test]
+async fn data_end_drop_unrecorded_leaves_client_unsure_and_message_lost() {
+    let scenario = r#"
+        fixture({ name = "cb" })
+        account({ id = "a", name = "a@b" })
+        on("smtp", "DATA_END", function(req)
+            return { action = "drop", record = false }
+        end)
+    "#;
+    let (out, log) = run_with_dispatcher(scenario, AMBIGUOUS_SUBMIT).await;
+    assert_dropped_after_payload(&out);
+    assert!(log.snapshot().is_empty(), "record = false drops the submission");
+}
+
+/// `record` defaults to true: the payload was fully handed over.
+#[tokio::test]
+async fn data_end_drop_records_by_default() {
+    let scenario = r#"
+        fixture({ name = "cb" })
+        account({ id = "a", name = "a@b" })
+        on("smtp", "DATA_END", function(req)
+            return { action = "drop" }
+        end)
+    "#;
+    let (out, log) = run_with_dispatcher(scenario, AMBIGUOUS_SUBMIT).await;
+    assert_dropped_after_payload(&out);
+    assert_eq!(log.snapshot().len(), 1);
+}
+
+/// `req.payload` is the Message-ID without angle brackets, so a script
+/// can fault one message only. A non-matching message gets the default
+/// `250` and is logged.
+#[tokio::test]
+async fn data_end_payload_is_the_message_id() {
+    let scenario = r#"
+        fixture({ name = "cb" })
+        account({ id = "a", name = "a@b" })
+        on("smtp", "DATA_END", function(req)
+            if req.payload == "someone-else@example.com" then
+                return { action = "drop", record = false }
+            end
+        end)
+    "#;
+    let (out, log) = run_with_dispatcher(scenario, AMBIGUOUS_SUBMIT).await;
+    assert!(out.contains("250 OK queued"), "{out:?}");
+    assert!(out.contains("221 "), "{out:?}");
+    assert_eq!(log.snapshot().len(), 1);
+
+    let scenario = r#"
+        fixture({ name = "cb" })
+        account({ id = "a", name = "a@b" })
+        on("smtp", "DATA_END", function(req)
+            if req.payload == "reply-1@example.com" then
+                return { action = "drop", record = false }
+            end
+        end)
+    "#;
+    let (out, log) = run_with_dispatcher(scenario, AMBIGUOUS_SUBMIT).await;
+    assert_dropped_after_payload(&out);
+    assert!(log.snapshot().is_empty());
+}
+
+/// A reply override at `DATA_END` logs the submission iff its code is
+/// 2xx, so the reply and the log never disagree.
+#[tokio::test]
+async fn data_end_reply_logs_only_on_success_code() {
+    let scenario = r#"
+        fixture({ name = "cb" })
+        account({ id = "a", name = "a@b" })
+        on("smtp", "DATA_END", function(req)
+            return { status = "451", message = "try again later" }
+        end)
+    "#;
+    let (out, log) = run_with_dispatcher(scenario, AMBIGUOUS_SUBMIT).await;
+    assert!(out.contains("451 try again later"), "{out:?}");
+    assert!(out.contains("221 "), "the connection stays open: {out:?}");
+    assert!(log.snapshot().is_empty());
+
+    let scenario = r#"
+        fixture({ name = "cb" })
+        account({ id = "a", name = "a@b" })
+        on("smtp", "DATA_END", function(req)
+            return { status = "250", message = "taken late" }
+        end)
+    "#;
+    let (out, log) = run_with_dispatcher(scenario, AMBIGUOUS_SUBMIT).await;
+    assert!(out.contains("250 taken late"), "{out:?}");
+    assert_eq!(log.snapshot().len(), 1);
+}
+
+/// `drop` at a pre-payload hook closes the connection without a reply
+/// too; nothing was read, so nothing is logged whatever `record` says.
+#[tokio::test]
+async fn drop_at_rcpt_closes_without_reply() {
+    let scenario = r#"
+        fixture({ name = "cb" })
+        account({ id = "a", name = "a@b" })
+        on("smtp", "RCPT", function(req)
+            return { action = "drop", record = true }
+        end)
+    "#;
+    let (out, log) = run_with_dispatcher(scenario, AMBIGUOUS_SUBMIT).await;
+    assert!(
+        out.ends_with("250 OK\r\n"),
+        "the MAIL reply is the last line: {out:?}"
+    );
+    assert!(!out.contains("\r\n354 "), "{out:?}");
+    assert!(log.snapshot().is_empty());
+}
+
+/// An action the mock does not know, or a non-boolean `record`, is a
+/// misshapen script: the default response runs rather than a guess.
+#[tokio::test]
+async fn data_end_misshapen_action_falls_back_to_default() {
+    for ret in [
+        r#"{ action = "explode" }"#,
+        r#"{ action = "drop", record = "yes" }"#,
+    ] {
+        let scenario = format!(
+            r#"
+            fixture({{ name = "cb" }})
+            account({{ id = "a", name = "a@b" }})
+            on("smtp", "DATA_END", function(req)
+                return {ret}
+            end)
+        "#
+        );
+        let (out, log) = run_with_dispatcher(&scenario, AMBIGUOUS_SUBMIT).await;
+        assert!(out.contains("250 OK queued"), "{ret}: {out:?}");
+        assert_eq!(log.snapshot().len(), 1, "{ret}");
+    }
+}
+
 #[tokio::test]
 async fn parse_mime_extracts_subject_and_attachment() {
     let script = b"\
