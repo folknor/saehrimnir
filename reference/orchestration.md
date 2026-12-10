@@ -326,6 +326,11 @@ feature gate guards these. All routes are scoped under `/test/`.
   seconds. Absent, numbering starts at 1 and transcripts are
   byte-stable; with it they are not.
 
+  `--time-anchor <RFC 3339|now>` fixes the instant relative authored
+  timestamps (`start-2d3h`) resolve against; absent, it is the process
+  start. Pass a fixed instant for reproducible runs of a relative
+  fixture. See `reference/fixture-format.md` § "Timestamps".
+
   Push state: reset drops every push registration except live
   connections - Gmail watches and push endpoints, the Pub/Sub sink,
   Graph and EWS subscriptions (with queued EWS events) and the

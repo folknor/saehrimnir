@@ -74,6 +74,10 @@ fn same_location(a: &std::path::Path, b: &std::path::Path) -> bool {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = cli::Args::parse();
+    // Pinned before the fixture loads: relative timestamps resolve once,
+    // against this or (absent) the process start.
+    let anchor = args.time_anchor.unwrap_or_else(jiff::Timestamp::now);
+    saehrimnir::timeutil::set_time_anchor(anchor).map_err(|e| format!("--time-anchor: {e}"))?;
 
     let scenario = scenario::load(&args.fixture).map_err(|e| format!("fixture: {e}"))?;
     if let Some(epoch) = args.uidvalidity_epoch {

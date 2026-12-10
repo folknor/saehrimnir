@@ -204,12 +204,98 @@ pub fn parse_parts(s: &str) -> Result<Parts, String> {
 /// `date-time` and drop any fraction, so every authored instant is a
 /// whole second. Any fraction digit count is accepted (RFC 3339 sets
 /// no limit; the digits are discarded anyway); an offset is required.
+///
+/// An authored timestamp may instead be RELATIVE to the process time
+/// anchor ([`time_anchor`]): `start`, or `start` followed by `-` / `+`
+/// and one or more `<digits><unit>` terms with units `w` (7 days), `d`
+/// (24 hours), `h`, `m`, `s`, each at most once and in that order -
+/// `start-2d3h` is two days and three hours before the anchor. Days are
+/// fixed 24-hour spans (the anchor is an instant, it has no zone).
 pub fn parse_authored(s: &str) -> Result<Timestamp, String> {
+    if s.starts_with("start") {
+        return parse_relative(s, time_anchor());
+    }
     let p = parse_parts(s)?;
     let ts = p
         .instant()
         .ok_or_else(|| "offset must be Z or +HH:MM / -HH:MM".to_string())?;
     Timestamp::from_second(ts.as_second()).map_err(|e| e.to_string())
+}
+
+/// The instant relative authored timestamps resolve against, fixed once
+/// per process. `--time-anchor` sets it before the fixture loads; if
+/// nothing set it, the first relative timestamp read pins it to the
+/// current time, whole seconds. A fixture with only absolute timestamps
+/// never reads it, so its output stays byte-stable.
+static TIME_ANCHOR: std::sync::OnceLock<Timestamp> = std::sync::OnceLock::new();
+
+/// Pin the time anchor (fraction dropped). Fails if it was already fixed
+/// - by an earlier call or by a relative timestamp read before it.
+pub fn set_time_anchor(ts: Timestamp) -> Result<(), String> {
+    let whole = Timestamp::from_second(ts.as_second()).map_err(|e| e.to_string())?;
+    TIME_ANCHOR
+        .set(whole)
+        .map_err(|_| "time anchor already fixed".to_string())
+}
+
+/// The process time anchor; see [`TIME_ANCHOR`].
+pub fn time_anchor() -> Timestamp {
+    *TIME_ANCHOR.get_or_init(|| {
+        Timestamp::from_second(Timestamp::now().as_second()).expect("current time in range")
+    })
+}
+
+/// Resolve a relative authored timestamp (see [`parse_authored`])
+/// against `anchor`.
+pub fn parse_relative(s: &str, anchor: Timestamp) -> Result<Timestamp, String> {
+    let rest = s
+        .strip_prefix("start")
+        .ok_or_else(|| "relative timestamp must begin with `start`".to_string())?;
+    if rest.is_empty() {
+        return Ok(anchor);
+    }
+    let (sign, mut terms) = match rest.split_at(1) {
+        ("-", t) => (-1i64, t),
+        ("+", t) => (1i64, t),
+        _ => return Err("expected `-` or `+` after `start`".into()),
+    };
+    if terms.is_empty() {
+        return Err("expected an offset such as 2d3h after the sign".into());
+    }
+    const UNITS: [(char, i64); 5] = [('w', 604_800), ('d', 86_400), ('h', 3_600), ('m', 60), ('s', 1)];
+    let mut next_unit = 0;
+    let mut total: i64 = 0;
+    while !terms.is_empty() {
+        let n_len = terms.bytes().take_while(u8::is_ascii_digit).count();
+        if n_len == 0 {
+            return Err(format!("expected digits in relative offset at {terms:?}"));
+        }
+        let n: i64 = terms[..n_len]
+            .parse()
+            .map_err(|_| format!("relative offset {:?} too large", &terms[..n_len]))?;
+        let unit = terms[n_len..]
+            .chars()
+            .next()
+            .ok_or_else(|| "relative offset term missing its unit (w, d, h, m, s)".to_string())?;
+        let idx = UNITS[next_unit..]
+            .iter()
+            .position(|(u, _)| *u == unit)
+            .map(|i| i + next_unit)
+            .ok_or_else(|| {
+                format!("unit {unit:?} unknown, repeated or out of order (w, d, h, m, s)")
+            })?;
+        total = n
+            .checked_mul(UNITS[idx].1)
+            .and_then(|v| total.checked_add(v))
+            .ok_or_else(|| "relative offset too large".to_string())?;
+        next_unit = idx + 1;
+        terms = &terms[n_len + unit.len_utf8()..];
+    }
+    let secs = anchor
+        .as_second()
+        .checked_add(sign * total)
+        .ok_or_else(|| "relative timestamp out of range".to_string())?;
+    Timestamp::from_second(secs).map_err(|e| e.to_string())
 }
 
 /// [`parse_parts`] for CLIENT wire input: at most nine fraction digits
@@ -400,6 +486,28 @@ mod tests {
         assert_eq!(wall_clock(sub), "2026-01-15T10:00:00.100000000Z");
         // Fixed width sorts as text in instant order.
         assert!(wall_clock(ts) < wall_clock(sub));
+    }
+
+    #[test]
+    fn parse_relative_offsets_from_the_anchor() {
+        let a = ymd_hms(2026, 1, 15, 10, 0, 0).unwrap();
+        let at = |s| parse_relative(s, a);
+        assert_eq!(at("start"), Ok(a));
+        assert_eq!(at("start-2d3h"), ymd_hms(2026, 1, 13, 7, 0, 0).ok_or(String::new()));
+        assert_eq!(at("start+1w30s"), ymd_hms(2026, 1, 22, 10, 0, 30).ok_or(String::new()));
+        assert_eq!(at("start-90m"), ymd_hms(2026, 1, 15, 8, 30, 0).ok_or(String::new()));
+        for bad in [
+            "start-", "start2d", "start-2", "start-h", "start-3h2d", "start-1d1d", "start-1y",
+            "start -1d", "start-99999999999999999999s",
+        ] {
+            assert!(at(bad).is_err(), "{bad}");
+        }
+        // Through parse_authored: resolved against the process anchor.
+        let anchor = time_anchor();
+        assert_eq!(
+            parse_authored("start-1h"),
+            Ok(Timestamp::from_second(anchor.as_second() - 3600).unwrap())
+        );
     }
 
     #[test]

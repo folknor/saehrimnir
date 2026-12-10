@@ -271,7 +271,9 @@ there.
   superset) that every timestamp the mock reads goes through; what
   the pieces mean is each caller's protocol rule, layered on top:
   `parse_authored` (fixtures, change scripts, Lua `start_at`: offset
-  required, fraction dropped), and for client wire input
+  required, fraction dropped; or the relative `start-2d3h` form,
+  resolved against the process time anchor - `--time-anchor`, else
+  process start - so only fixtures using it depend on the clock), and for client wire input
   `parse_wire_instant` (offset required, fraction kept, at most nine
   digits), `parse_utc_date` (RFC 8620 `UTCDate`, `Z` only) and
   `parse_local_date_time` (RFC 8984 `LocalDateTime`, no suffix).

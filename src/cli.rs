@@ -136,6 +136,23 @@ pub struct Args {
     /// starting at 1. See `reference/orchestration.md`.
     #[arg(long, value_parser = parse_uidvalidity_epoch)]
     pub uidvalidity_epoch: Option<u32>,
+
+    /// The instant relative authored timestamps (`start-2d3h`, in
+    /// fixtures, Lua builders and change scripts) resolve against: an
+    /// RFC 3339 date-time with offset, or `now`. Absent, it is the
+    /// process start. Pass a fixed instant to keep a relative fixture's
+    /// output reproducible across runs. See `reference/fixture-format.md`.
+    #[arg(long, value_parser = parse_time_anchor)]
+    pub time_anchor: Option<jiff::Timestamp>,
+}
+
+fn parse_time_anchor(s: &str) -> Result<jiff::Timestamp, String> {
+    if s == "now" {
+        return Ok(jiff::Timestamp::now());
+    }
+    crate::timeutil::parse_parts(s)?
+        .instant()
+        .ok_or_else(|| "expected an RFC 3339 date-time with offset, or `now`".to_string())
 }
 
 fn parse_uidvalidity_epoch(s: &str) -> Result<u32, String> {

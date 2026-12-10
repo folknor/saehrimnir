@@ -360,6 +360,18 @@ comes from the fixture or from a client write. The request log and the
 SMTP submission log carry a wall-clock `received_at` (see
 `reference/request-log.md`).
 
+Relative form: anywhere an authored timestamp goes, the string may
+instead be `start`, or `start` followed by `-` / `+` and one or more
+`<digits><unit>` terms, units `w` (7 days), `d` (24 hours), `h`, `m`,
+`s`, each at most once and in that order: `start-2d3h` is two days and
+three hours before the time anchor. It resolves once, at load (or, for
+a change script / `POST /test/email`, when read), against the
+process-wide anchor: `--time-anchor <RFC 3339|now>` when given, else
+the process start in whole seconds. A reset rewinds to the values
+resolved at load; it does not re-resolve. A fixture that uses the
+relative form is byte-stable only under a fixed `--time-anchor`; one
+that uses only absolute timestamps is unaffected by the anchor.
+
 Client-sent timestamps go through the same strict shape check (no
 jiff superset), but under each protocol's own rule for the offset and
 the fraction, documented in the per-protocol surface docs. Unlike an
