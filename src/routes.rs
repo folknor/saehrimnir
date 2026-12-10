@@ -99,6 +99,9 @@ impl AppState {
 ///   - `POST /oauth/token`, `GET /oauth/userinfo`,
 ///     `POST /test/oauth/invalidate` - OAuth bootstrap, must not
 ///     be bearer-gated or the client cannot mint a token.
+///   - `GET /files/{id}[/{name}]` - fixture `[[download]]` files,
+///     public like the link-hosted files they stand in for
+///     (`crate::downloads`).
 ///   - `GET /test/smtp/submissions`, `DELETE /test/smtp/submissions`,
 ///     `GET /test/requests`, `DELETE /test/requests`,
 ///     `POST /test/fixture/reset`, `POST /test/fixture/step` -
@@ -165,6 +168,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/{*discovery_path}", get(crate::discovery::dispatch))
         .with_state(state.clone())
+        .merge(crate::downloads::router(state.clone()))
         .merge(crate::test_admin::router(state))
         .merge(oauth_token_router)
         .merge(oauth_userinfo_router)
@@ -875,7 +879,7 @@ async fn jmap_ws_loop(
 /// unescaped; everything else (including space, `"`, `'`, `*`, `,`,
 /// `;`, `=`, CTLs, and any non-ASCII byte) is `%HH` encoded against
 /// the UTF-8 byte stream.
-fn rfc5987_encode(s: &str) -> String {
+pub(crate) fn rfc5987_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for &b in s.as_bytes() {
         let pass_through = b.is_ascii_alphanumeric()

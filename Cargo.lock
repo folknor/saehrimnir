@@ -1216,6 +1216,7 @@ dependencies = [
  "clap",
  "dellingr",
  "form_urlencoded",
+ "http-body",
  "http-body-util",
  "icu_normalizer",
  "jiff",

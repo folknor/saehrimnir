@@ -216,6 +216,8 @@ struct Builder {
     public_items: Vec<crate::fixture::RawPublicItem>,
     /// Autodiscover redirects accumulated via `autodiscover_redirect({...})`.
     autodiscover_redirects: Vec<crate::fixture::RawAutodiscoverRedirect>,
+    /// Served files accumulated via `download({...})`.
+    downloads: Vec<crate::downloads::RawDownload>,
 }
 
 impl Builder {
@@ -237,6 +239,7 @@ impl Builder {
             announce: self.announce,
             discovery: self.discovery,
             autodiscover_redirects: self.autodiscover_redirects,
+            downloads: self.downloads,
             calendars: self.calendars,
             events: self.events,
             contact_folders: self.contact_folders,
@@ -291,6 +294,7 @@ fn install_builders(state: &mut State) -> dellingr::Result<()> {
         ("public_item", builder_public_item),
         ("autodiscover_redirect", builder_autodiscover_redirect),
         ("discovery", builder_discovery),
+        ("download", builder_download),
         ("wait", builder_wait),
         ("mock_done", builder_mock_done),
         ("mock_fail", builder_mock_fail),
@@ -545,6 +549,45 @@ fn builder_public_folder(state: &mut State) -> dellingr::Result<u8> {
         effective_rights,
     };
     builder_mut(state)?.public_folders.push(pf);
+    Ok(0)
+}
+
+/// `download { id, name?, data_path? | size?, content_type?, latency_ms?,
+/// status? | truncate_at? }`. The Lua mirror of TOML `[[download]]`;
+/// validation happens in `crate::downloads::normalize`, shared with the
+/// TOML path.
+fn builder_download(state: &mut State) -> dellingr::Result<u8> {
+    require_one_table_arg(state, "download")?;
+    let nonneg =|state: &mut State, key: &str| -> dellingr::Result<Option<u64>> {
+        match read_int_opt(state, 1, key)? {
+            None => Ok(None),
+            Some(n) => match u64::try_from(n) {
+                Ok(v) => Ok(Some(v)),
+                Err(_) => fail(state, format!("field {key:?} must not be negative")),
+            },
+        }
+    };
+    let size = nonneg(state, "size")?;
+    let latency_ms = nonneg(state, "latency_ms")?;
+    let truncate_at = nonneg(state, "truncate_at")?;
+    let status = match nonneg(state, "status")? {
+        None => None,
+        Some(s) => match u16::try_from(s) {
+            Ok(v) => Some(v),
+            Err(_) => return fail(state, format!("field \"status\" {s} is out of range")),
+        },
+    };
+    let d = crate::downloads::RawDownload {
+        id: read_string(state, 1, "id")?,
+        name: read_string_opt(state, 1, "name")?,
+        data_path: read_string_opt(state, 1, "data_path")?,
+        size,
+        content_type: read_string_opt(state, 1, "content_type")?,
+        latency_ms,
+        status,
+        truncate_at,
+    };
+    builder_mut(state)?.downloads.push(d);
     Ok(0)
 }
 

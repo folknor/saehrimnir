@@ -51,6 +51,10 @@ form_urlencoded = "1.2.3"
 # Standard base64 behind `src/b64.rs`. Already in Cargo.lock as a
 # transitive dependency.
 base64 = "0.23.1"
+# The `Body` trait behind `src/downloads.rs`, whose truncated body sends
+# a prefix and then errors so the connection drops mid-transfer. Already
+# in Cargo.lock as an axum transitive dependency.
+http-body = "1.1.0"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

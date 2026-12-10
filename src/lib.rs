@@ -19,6 +19,7 @@ pub mod cloud;
 pub mod connection_id;
 pub mod delta_rounds;
 pub mod discovery;
+pub mod downloads;
 pub mod ews;
 pub mod fixture;
 pub mod gcal;

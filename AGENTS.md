@@ -49,6 +49,9 @@ resource modules), and `reference/` for the per-protocol surface docs.
   multi-stage discovery cascade.
 - `reference/ratatoskr-carddav-surface.md` - CardDAV discovery,
   address book listing, vCard reports and writes, and authentication.
+- `reference/downloads.md` - fixture-declared file downloads
+  (`[[download]]`, `/files/{id}/{name}` on the JMAP listener), a
+  stand-in for link-hosted large files such as Mail Drop.
 - `reference/request-log.md` - cross-protocol request log
   (`/test/requests`): per-protocol command / detail-key
   contract harness scripts can rely on.
@@ -338,6 +341,13 @@ there.
   Path-relative URLs in fixture docs get prefixed with the live
   listener base URL at emit time; absolute URLs pass through
   verbatim so negative tests can stage non-HTTPS hrefs.
+- `src/downloads.rs` - fixture `[[download]]` files served
+  unauthenticated at `GET /files/{id}[/{name}]` on the JMAP listener:
+  bytes from a file or synthesized from a fixed pattern (`size`),
+  single-range 206 / 416, and staged failures (`latency_ms` plus the
+  latency knob's `download` tag, a 4xx / 5xx `status`, a `truncate_at`
+  offset that drops the connection short of the announced length).
+  Static: nothing mutates them. See `reference/downloads.md`.
 - `src/oauth.rs` - mock OAuth 2.0 / OIDC provider. `TokenStore` is
   the analogous `Arc<Mutex<...>>` handle for active tokens, also
   cleared by `POST /test/fixture/reset`. Endpoints
@@ -773,6 +783,11 @@ there.
   negative-test escape hatches (404, raw_body, http:// href,
   issuer mismatch), and the catch-all's non-interference with
   the existing JMAP routes.
+- `tests/downloads.rs` - `[[download]]` files against
+  `fixtures/downloads.toml` (and its `.lua` twin, asserted equal):
+  file-backed and synthesized bytes, ranges, a staged status and delay,
+  the request log, and a truncation over real TCP that announces the
+  full length, closes short, and completes on a range resume.
 - `tests/people.rs` - People API integration tests via
   `tower::ServiceExt::oneshot`. Covers the no-token bootstrap
   + paging via `nextPageToken`, the same-token empty-delta

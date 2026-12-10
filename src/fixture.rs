@@ -155,6 +155,10 @@ pub struct Fixture {
     /// account-setup cascade can omit the section. See
     /// `DiscoveryConfig`.
     pub discovery: DiscoveryConfig,
+    /// `[[download]]` files served at `/files/{id}/...` on the JMAP
+    /// listener, keyed by id. Static: no protocol mutates them. See
+    /// `crate::downloads`.
+    pub downloads: BTreeMap<String, crate::downloads::Download>,
     /// Calendars projected over the Microsoft Graph
     /// `/v1.0/me/calendars/...` surface (and, eventually, the
     /// CalDAV listener). Empty by default; fixtures that don't need
@@ -6088,6 +6092,8 @@ pub(crate) struct RawFixture {
     pub(crate) discovery: std::collections::BTreeMap<String, RawDiscoveryEntry>,
     #[serde(default, rename = "autodiscover_redirect")]
     pub(crate) autodiscover_redirects: Vec<RawAutodiscoverRedirect>,
+    #[serde(default, rename = "download")]
+    pub(crate) downloads: Vec<crate::downloads::RawDownload>,
     #[serde(default, rename = "calendar")]
     pub(crate) calendars: Vec<RawCalendar>,
     #[serde(default, rename = "event")]
@@ -7421,6 +7427,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         });
     }
 
+    let downloads = crate::downloads::normalize(raw.downloads, fixture_dir)?;
     let mut discovery = normalize_discovery(raw.discovery)?;
     discovery.autodiscover_redirects =
         normalize_autodiscover_redirects(raw.autodiscover_redirects)?;
@@ -7946,6 +7953,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         caldav,
         announce,
         discovery,
+        downloads,
         calendars,
         events,
         contact_folders,

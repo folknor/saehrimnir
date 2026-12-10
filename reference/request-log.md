@@ -322,6 +322,18 @@ described above.
 carry an empty `detail` object, including on the Graph co-mount.
 An on-disk response row uses the listener's tag.
 
+### File downloads (`src/downloads.rs`)
+
+`download` rows record every `GET /files/{id}[/{name}]` before any
+staged delay, with `command` `"GET /files/{id}"` (the name segment
+dropped) and `detail`:
+
+- `id`: the requested download id.
+- `range`: the raw `Range` header, or `null`.
+- `outcome`: `"ok"`, `"not_found"`, `"status <n>"` or
+  `"truncate_at <n>"` - what the fixture row stages, logged even when
+  a range makes a truncation not apply.
+
 ## Adding a new protocol or detail key
 
 The contract is purely conventional - `RequestLog::record`
