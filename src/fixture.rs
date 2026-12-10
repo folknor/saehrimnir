@@ -146,6 +146,9 @@ pub struct Fixture {
     /// "advertises RFC 6638 scheduling", which is what every fixture
     /// authored before the block existed gets. See [`CalDavConfig`].
     pub caldav: CalDavConfig,
+    /// SMTP provider behaviour. Defaults to "a submission is captured
+    /// and filed nowhere". See [`SmtpConfig`].
+    pub smtp: SmtpConfig,
     /// Request-ordered change-script triggers. Empty by default. See
     /// [`AnnounceTrigger`].
     pub announce: Vec<AnnounceTrigger>,
@@ -4139,6 +4142,25 @@ impl Default for CalDavConfig {
     }
 }
 
+/// Fixture-side SMTP provider behaviour.
+///
+/// One knob today: whether an accepted submission is filed into the
+/// submitting account's Sent mailbox, as Gmail and Exchange do. A
+/// client that leaves Sent filing to the provider can only reconcile
+/// an ambiguous ending (a dropped `DATA_END` reply) by finding that
+/// copy, so a scenario testing that path needs a provider that files
+/// one. Defaults to off: every fixture authored before the block
+/// existed captures submissions without touching any mailbox.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SmtpConfig {
+    /// When true, every submission the SMTP listener logs (including
+    /// one a `DATA_END` drop records) from an `AUTH`-ed connection is
+    /// also stored byte for byte as a `$seen` email in that account's
+    /// `role = "sent"` mailbox, through one `email_create` transition.
+    /// An account with no Sent mailbox files nothing.
+    pub file_sent: bool,
+}
+
 /// Account-discovery surface served on the JMAP HTTP listener.
 ///
 /// Mirrors ratatoskr's multi-stage discovery cascade: WebFinger
@@ -5730,8 +5752,9 @@ impl Email {
 
     /// The one projection of a delivered RFC 822 message into a fixture
     /// `Email`, shared by every raw delivery path (JMAP `Email/import`,
-    /// Graph raw-MIME draft create, Gmail `messages.send`, and
-    /// `POST /test/email`). The stored message and parsed MIME tree
+    /// Graph raw-MIME draft create, Gmail `messages.send`,
+    /// `POST /test/email`, and the SMTP Sent filing under
+    /// `[smtp] file_sent`). The stored message and parsed MIME tree
     /// serve the raw and part-oriented protocol surfaces respectively.
     /// `thread_id` defaults to the id; a server that owns threading can
     /// follow up with [`Fixture::reply_thread`].
@@ -6080,6 +6103,8 @@ pub(crate) struct RawFixture {
     pub(crate) oauth: Option<RawOAuth>,
     #[serde(default)]
     pub(crate) caldav: Option<RawCalDav>,
+    #[serde(default)]
+    pub(crate) smtp: Option<RawSmtp>,
     #[serde(default, rename = "announce")]
     pub(crate) announce: Vec<RawAnnounce>,
     /// `[discovery."prefix"]` table. Iteration order matters
@@ -6837,6 +6862,14 @@ pub(crate) struct RawCalDav {
     pub(crate) scheduling: Option<bool>,
 }
 
+/// TOML form: `[smtp] file_sent = true`. See [`SmtpConfig`].
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawSmtp {
+    #[serde(default)]
+    pub(crate) file_sent: Option<bool>,
+}
+
 /// TOML form: `[discovery."prefix"]` map. The bare table is the
 /// path-prefix key; nested `webfinger` / `oidc` / `autoconfig`
 /// are the per-shape docs. Authoring shape mirrors the user-
@@ -7384,6 +7417,9 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
                 .unwrap_or(CalDavConfig::default().scheduling),
         },
         None => CalDavConfig::default(),
+    };
+    let smtp = SmtpConfig {
+        file_sent: raw.smtp.and_then(|s| s.file_sent).unwrap_or(false),
     };
 
     let mut announce = Vec::with_capacity(raw.announce.len());
@@ -7951,6 +7987,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         emails,
         oauth,
         caldav,
+        smtp,
         announce,
         discovery,
         downloads,

@@ -2103,6 +2103,7 @@ fn sample_submission(from: &str, attachment_size: usize) -> saehrimnir::smtp::Su
         account_id: "account-1".to_string(),
         data: body.into_bytes(),
         received_at: jiff::Timestamp::now(),
+        sent_email_id: None,
     }
 }
 

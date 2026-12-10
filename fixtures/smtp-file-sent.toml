@@ -1,0 +1,51 @@
+# A provider that files every accepted SMTP submission into the
+# submitting account's Sent mailbox, as Gmail and Exchange do
+# (`[smtp] file_sent`). The secondary account has no Sent mailbox, so
+# its submissions are captured but filed nowhere. Drives
+# `tests/smtp_sent.rs`.
+name = "smtp-file-sent"
+
+[smtp]
+file_sent = true
+
+[[account]]
+id = "account-1"
+name = "alice@example.com"
+is_personal = true
+primary = true
+
+[[account]]
+id = "account-2"
+name = "bob@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "mbx-inbox"
+account_id = "account-1"
+name = "Inbox"
+role = "inbox"
+sort_order = 0
+
+[[mailbox]]
+id = "mbx-sent"
+account_id = "account-1"
+name = "Sent"
+role = "sent"
+sort_order = 1
+
+[[mailbox]]
+id = "mbx-b-inbox"
+account_id = "account-2"
+name = "Inbox"
+role = "inbox"
+sort_order = 0
+
+[[email]]
+id = "email-001"
+mailbox_ids = ["mbx-inbox"]
+from = "carol@example.com"
+to = ["alice@example.com"]
+subject = "Hello"
+received_at = "2026-01-15T10:00:00Z"
+message_id = ["<email-001@example.com>"]
+body_text = "First message body."

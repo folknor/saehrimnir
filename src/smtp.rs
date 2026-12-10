@@ -62,6 +62,11 @@ pub struct Submission {
     /// submission contents (from / recipients / data), not the
     /// timestamp.
     pub received_at: Timestamp,
+    /// Id of the email this submission was filed as in the account's
+    /// Sent mailbox, when the fixture sets `[smtp] file_sent = true`.
+    /// `None` when filing is off, the connection never `AUTH`-ed, or
+    /// the account has no `role = "sent"` mailbox.
+    pub sent_email_id: Option<String>,
 }
 
 /// Server-side MIME projection of a captured submission. Returned by
@@ -215,6 +220,7 @@ pub async fn serve(
     tls_acceptor: Option<Arc<TlsAcceptor>>,
     request_log: crate::request_log::RequestLog,
     latency: crate::latency::LatencyKnob,
+    push: crate::push::PushHub,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     loop {
@@ -231,9 +237,10 @@ pub async fn serve(
                         let tls = tls_acceptor.clone();
                         let req_log = request_log.clone();
                         let lat = latency.clone();
+                        let hub = push.clone();
                         let mut sd = shutdown.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = serve_connection(stream, log, disp, fix, store, tls, req_log, lat, &mut sd).await {
+                            if let Err(e) = serve_connection(stream, log, disp, fix, store, tls, req_log, lat, hub, &mut sd).await {
                                 eprintln!("saehrimnir: smtp connection {peer}: {e}");
                             }
                         });
@@ -264,6 +271,7 @@ pub async fn serve_connection<S>(
     tls_acceptor: Option<Arc<TlsAcceptor>>,
     request_log: crate::request_log::RequestLog,
     latency: crate::latency::LatencyKnob,
+    push: crate::push::PushHub,
     shutdown: &mut watch::Receiver<bool>,
 ) -> std::io::Result<()>
 where
@@ -287,6 +295,7 @@ where
         tls_active: false,
         request_log,
         latency,
+        push,
         account_id: primary_account_id,
         connection_id: crate::connection_id::next(),
         dropped: false,
@@ -338,6 +347,9 @@ struct Conn {
     tls_active: bool,
     request_log: crate::request_log::RequestLog,
     latency: crate::latency::LatencyKnob,
+    /// Push hub a Sent filing (`[smtp] file_sent`) announces on, so IMAP
+    /// IDLE, JMAP WebSocket and the other push surfaces observe it.
+    push: crate::push::PushHub,
     /// Account this connection's pending submission belongs to.
     /// Initialised to the fixture's primary at connect; `AUTH`
     /// rebinds when a SASL response names (PLAIN / LOGIN) or
@@ -718,6 +730,7 @@ impl Conn {
             account_id: self.account_id.clone(),
             data,
             received_at: Timestamp::now(),
+            sent_email_id: None,
         };
         // Reset envelope state - even though v0 only handles one
         // submission per connection, leaving the slate clean keeps
@@ -744,21 +757,80 @@ impl Conn {
             .unwrap_or_default();
         match self.maybe_override("DATA_END", &message_id) {
             None => {
-                self.log.push(submission);
+                self.accept(submission);
                 self.write_line(250, "OK queued").await
             }
             Some(SmtpOverride::Reply(code, msg)) => {
                 if (200..300).contains(&code) {
-                    self.log.push(submission);
+                    self.accept(submission);
                 }
                 self.write_str(&format!("{code} {msg}\r\n")).await
             }
             Some(SmtpOverride::Drop { record }) => {
                 if record {
-                    self.log.push(submission);
+                    self.accept(submission);
                 }
                 self.dropped = true;
                 Ok(())
+            }
+        }
+    }
+
+    /// Record an accepted submission: file it into the account's Sent
+    /// mailbox when the fixture asks (`[smtp] file_sent`), then log it.
+    /// Every path that logs a submission comes through here, so "counts
+    /// as received" and "filed" never disagree.
+    fn accept(&self, mut submission: Submission) {
+        submission.sent_email_id = self.file_sent(&submission);
+        self.log.push(submission);
+    }
+
+    /// File `submission` byte for byte as a `$seen` email in its
+    /// account's `role = "sent"` mailbox, as Gmail and Exchange file a
+    /// relayed message. Only for an `AUTH`-ed connection: without AUTH
+    /// there is no sender whose Sent the copy belongs in. Lands as a
+    /// one-op `email_create` step through `test_admin::commit_step`
+    /// (the `POST /test/email` transaction), so it is one transition
+    /// every protocol observes, and pushes like one.
+    fn file_sent(&self, submission: &Submission) -> Option<String> {
+        use crate::fixture::{ChangeOp, ChangeStep, Email, Role};
+        submission.auth_mechanism.as_ref()?;
+        let mut fix = self.fixture.write().expect("fixture lock poisoned");
+        if !fix.smtp.file_sent {
+            return None;
+        }
+        let account_id = submission.account_id.clone();
+        let sent = fix
+            .mailboxes_for(&account_id)
+            .find(|m| m.role == Some(Role::Sent))
+            .map(|m| m.id.clone())?;
+        let id = fix.mint_email_id();
+        let received_at = fix.delivery_anchor();
+        let mut email = Email::from_raw_rfc822(
+            id.clone(),
+            account_id,
+            None,
+            vec![sent],
+            vec!["$seen".to_string()],
+            received_at,
+            &submission.data,
+        );
+        if let Some(thread) = fix.reply_thread(&email) {
+            email.thread_id = thread;
+        }
+        let step = ChangeStep {
+            id: format!("smtp:{id}"),
+            ops: vec![ChangeOp::EmailCreate(Box::new(email))],
+        };
+        match crate::test_admin::commit_step(&mut fix, &step) {
+            Ok(committed) => {
+                drop(fix);
+                self.push.emit_state_advance(&committed.pushes);
+                Some(id)
+            }
+            Err((_, payload)) => {
+                eprintln!("saehrimnir: smtp Sent filing refused: {payload}");
+                None
             }
         }
     }
@@ -888,6 +960,7 @@ mod tests {
                 None,
                 crate::request_log::RequestLog::default(),
                 crate::latency::LatencyKnob::default(),
+                crate::push::PushHub::new(),
                 &mut rx,
             )
             .await
@@ -1124,6 +1197,7 @@ mod tests {
                 None,
                 crate::request_log::RequestLog::default(),
                 crate::latency::LatencyKnob::default(),
+                crate::push::PushHub::new(),
                 &mut rx,
             )
             .await

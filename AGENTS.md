@@ -621,6 +621,11 @@ there.
   `tls::make_identity` returns (the bytes `main.rs` publishes) and
   verifying it against `127.0.0.1` rather than skipping verification.
 - `tests/smtp.rs` - SMTP integration tests over a duplex stream.
+- `tests/smtp_sent.rs` - `[smtp] file_sent` against
+  `fixtures/smtp-file-sent.toml`: an accepted submission filed into
+  Sent and served byte for byte over IMAP, a recorded drop filed and an
+  unrecorded one not, nothing filed for a refused reply, an
+  unauthenticated connection, an account without Sent, or the default.
 - `tests/limits.rs` - the advertised JMAP limits: advertised equals
   enforced, `maxCallsInRequest`, `requestTooLarge` on `/get` (explicit
   and `ids: null`) and `/set`, `maxChanges` validation and paging
@@ -2111,6 +2116,13 @@ for `Override::Tagged { status, message }`:
   true) decides whether the submission counts as received - the
   ambiguous ending a client's send reconciliation is tested against.
   See `reference/ratatoskr-smtp-surface.md` § "Fault injection".
+  Under the opt-in fixture `[smtp] file_sent = true` (Lua
+  `smtp({...})`), every submission that is logged - a recorded
+  `DATA_END` drop included - is also filed byte for byte into the
+  AUTH-bound account's Sent mailbox as one `email_create` transition
+  through `test_admin::commit_step` (the `POST /test/email`
+  transaction, with its push fan-out); the submission JSON carries the
+  filed `sent_email_id`. See § "Filing into Sent (opt-in)".
 
 Per-(protocol, command) `call_index` is a built-in `req` field;
 protocol-specific extras (`uid_set`, `attrs`, `mailbox`, `folder`,

@@ -1176,6 +1176,24 @@ Defaults to `true`, so a fixture without the block behaves exactly as
 it did before the block existed. Canonical fixture:
 `fixtures/calendar-no-scheduling.toml`.
 
+## SMTP provider behaviour (optional)
+
+```toml
+[smtp]
+file_sent = false   # default
+```
+
+```lua
+smtp({ file_sent = true })
+```
+
+When true, every submission the SMTP listener records is also filed
+byte for byte into the authenticated account's `role = "sent"` mailbox
+as one `email_create` transition, as Gmail and Exchange file a relayed
+message. Defaults to off. Full contract:
+`reference/ratatoskr-smtp-surface.md` § "Filing into Sent (opt-in)".
+Canonical fixture: `fixtures/smtp-file-sent.toml`.
+
 ## Request-ordered change triggers (optional)
 
 ```toml
@@ -1650,7 +1668,8 @@ fires after the message payload is read and before the final reply, so
 a drop there leaves the client unsure whether the message was taken,
 and `record` decides whether it was (`true` by default; it lands in
 `GET /test/smtp/submissions`). `req.payload` is the Message-ID without
-angle brackets. `wait(ms)` in the same callback stalls the outcome past
+angle brackets. Under `[smtp] file_sent` a recorded drop is also filed
+into Sent. `wait(ms)` in the same callback stalls the outcome past
 a client deadline instead. Full contract:
 `reference/ratatoskr-smtp-surface.md` § "Fault injection (Lua hooks)".
 

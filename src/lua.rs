@@ -176,6 +176,8 @@ struct Builder {
     oauth: Option<RawOAuth>,
     /// CalDAV server-capability block set via `caldav({...})`.
     caldav: Option<crate::fixture::RawCalDav>,
+    /// SMTP provider block set via `smtp({...})`.
+    smtp: Option<crate::fixture::RawSmtp>,
     /// Request-ordered change-script triggers via `announce({...})`.
     announce: Vec<crate::fixture::RawAnnounce>,
     /// Discovery entries accumulated via `discovery({...})`. Keyed
@@ -236,6 +238,7 @@ impl Builder {
             emails: self.emails,
             oauth: self.oauth,
             caldav: self.caldav,
+            smtp: self.smtp,
             announce: self.announce,
             discovery: self.discovery,
             autodiscover_redirects: self.autodiscover_redirects,
@@ -271,6 +274,7 @@ fn install_builders(state: &mut State) -> dellingr::Result<()> {
         ("account", builder_account),
         ("oauth", builder_oauth),
         ("caldav", builder_caldav),
+        ("smtp", builder_smtp),
         ("announce", builder_announce),
         ("mailbox", builder_mailbox),
         ("email", builder_email),
@@ -444,6 +448,20 @@ fn builder_caldav(state: &mut State) -> dellingr::Result<u8> {
         return fail(state, "caldav { ... } may only be called once");
     }
     builder.caldav = Some(crate::fixture::RawCalDav { scheduling });
+    Ok(0)
+}
+
+/// `smtp({ file_sent = true|false })`. Optional; the Lua twin of the
+/// TOML `[smtp]` block (see `fixture::SmtpConfig`). Omitting it keeps
+/// submissions out of every mailbox. Rejected on a second call.
+fn builder_smtp(state: &mut State) -> dellingr::Result<u8> {
+    require_one_table_arg(state, "smtp")?;
+    let file_sent = read_bool_opt(state, 1, "file_sent")?;
+    let builder = builder_mut(state)?;
+    if builder.smtp.is_some() {
+        return fail(state, "smtp { ... } may only be called once");
+    }
+    builder.smtp = Some(crate::fixture::RawSmtp { file_sent });
     Ok(0)
 }
 

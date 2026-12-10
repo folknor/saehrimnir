@@ -183,7 +183,8 @@ HTTP listener as a test-only route:
 - `GET /test/smtp/submissions` -> JSON array of submissions in the
   order they were received. Each entry carries the connection-level
   fields (`from`, `recipients`, `from_params`, `rcpt_params`,
-  `auth_mechanism`, `received_at`, `raw_size`) plus an optional
+  `auth_mechanism`, `account_id`, `received_at`, `raw_size`,
+  `sent_email_id` - see "Filing into Sent" below) plus an optional
   `parsed` object derived from `Submission::parse_mime()`
   (`subject`, `text_body_count`, `html_body_count`, and an
   `attachments` array of `{filename, content_type, size}`). Raw
@@ -199,6 +200,32 @@ binary.
 
 The client never reads back a Message-ID or any DSN handle, so the
 mock does not have to generate one.
+
+## Filing into Sent (opt-in)
+
+By default a submission is captured and filed in no mailbox. A fixture
+setting `[smtp] file_sent = true` (Lua `smtp({ file_sent = true })`)
+stages a provider that files its own Sent copy, as Gmail and Exchange
+do, so a client that leaves Sent filing to the provider can find the
+message after an ambiguous ending. Every submission that is logged -
+the default `250`, a 2xx reply override, and a `DATA_END` drop with
+`record = true` - is also stored as one email:
+
+- in the `role = "sent"` mailbox of the account the connection's
+  `AUTH` bound (the submission's `account_id`);
+- byte for byte: the captured octets (dot-stuffing reversed) are
+  projected by the same raw-delivery path as `POST /test/email`, so
+  IMAP `BODY[]`, the JMAP blob, Graph `$value` and Gmail `raw` serve
+  them unchanged;
+- keyword `$seen`, `received_at` the fixture's delivery anchor, threaded
+  by the server through `In-Reply-To` / `References`;
+- as one `email_create` transition with the usual push fan-out, so
+  every protocol's change feed and IDLE observe it.
+
+Nothing is filed for a connection that never `AUTH`-ed (there is no
+sender whose Sent it belongs in) or an account without a Sent mailbox;
+`sent_email_id` is then `null`. A refused reply or `record = false`
+drop logs nothing and files nothing.
 
 ## Out of scope for v0
 

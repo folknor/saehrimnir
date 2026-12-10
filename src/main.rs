@@ -303,6 +303,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Arc::clone(&tls_identity.acceptor)),
         request_log.clone(),
         shared.latency.clone(),
+        shared.push.clone(),
         shutdown_rx.clone(),
     )));
     // The HTTP listeners. Each is its module's router, wrapped in the

@@ -257,6 +257,8 @@ pub struct SubmissionJson {
     #[serde(serialize_with = "crate::timeutil::serialize_wall_clock")]
     pub received_at: Timestamp,
     pub raw_size: usize,
+    /// The Sent copy's email id under `[smtp] file_sent`, else null.
+    pub sent_email_id: Option<String>,
     pub parsed: Option<ParsedJson>,
 }
 
@@ -321,6 +323,7 @@ impl SubmissionJson {
             account_id: s.account_id.clone(),
             received_at: s.received_at,
             raw_size: s.data.len(),
+            sent_email_id: s.sent_email_id.clone(),
             parsed,
         }
     }
@@ -1051,10 +1054,10 @@ pub(crate) fn advance_change_cursor_locked(
 /// A step applied and recorded under the caller's fixture guard, with
 /// the push snapshots its touched accounts need. The caller drops the
 /// guard and then hands `pushes` to `PushHub::emit_state_advance`.
-struct CommittedStep {
+pub(crate) struct CommittedStep {
     trans: crate::fixture::Transition,
     moved: Vec<String>,
-    pushes: Vec<crate::push::AccountPush>,
+    pub(crate) pushes: Vec<crate::push::AccountPush>,
 }
 
 /// The one transaction every admin-side mutation runs: atomic apply of
@@ -1063,9 +1066,10 @@ struct CommittedStep {
 /// per-account push snapshots. Used by the change-script cursor
 /// (`advance_change_cursor`) and by `POST /test/email`, which wraps
 /// its message in a one-op step, so an injected email is applied by
-/// exactly the code a scripted `email_create` is. Never touches the
-/// change cursor.
-fn commit_step(
+/// exactly the code a scripted `email_create` is, and by the SMTP
+/// listener's Sent filing (`[smtp] file_sent`) the same way. Never
+/// touches the change cursor.
+pub(crate) fn commit_step(
     fix: &mut crate::fixture::Fixture,
     step: &crate::fixture::ChangeStep,
 ) -> Result<CommittedStep, (StatusCode, Value)> {
