@@ -207,6 +207,14 @@ contract harness scripts can rely on.
   mechanism token (e.g. `"PLAIN"`); the SASL initial-response is
   redacted. The 334 continuation line is read inside `cmd_auth`
   and never reaches the recorder.
+- `DATA_END`: one extra row per received DATA payload, appended after
+  the terminating `.` is read and before any `DATA_END` Lua override
+  decides the reply (so a dropped or refused message is logged too).
+  `detail.message_id` is the Message-ID without angle brackets (`""`
+  when absent - the same value the hook's `req.payload` carries),
+  `detail.size` the payload octet count after dot-unstuffing, and
+  `detail.subject` the decoded Subject (`null` when absent). The body
+  is never logged.
 
 ### Microsoft Graph (`src/listener.rs::with_request_tap`)
 

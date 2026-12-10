@@ -601,6 +601,7 @@ async fn smtp_dispatch_records_request_log_entries() {
         RCPT TO:<c@d>\r\n\
         DATA\r\n\
         Subject: hi\r\n\
+        Message-ID: <m1@natle>\r\n\
         \r\n\
         body\r\n\
         .\r\n\
@@ -619,7 +620,16 @@ async fn smtp_dispatch_records_request_log_entries() {
             e.command.as_str()
         })
         .collect();
-    assert_eq!(commands, ["EHLO", "MAIL", "RCPT", "DATA", "QUIT"]);
+    assert_eq!(
+        commands,
+        ["EHLO", "MAIL", "RCPT", "DATA", "DATA_END", "QUIT"]
+    );
+    // The DATA_END row names the message without carrying its body.
+    let end = &snapshot[4].detail;
+    assert_eq!(end["message_id"], "m1@natle");
+    assert_eq!(end["subject"], "hi");
+    assert_eq!(end["size"], log.snapshot()[0].data.len());
+    assert!(!end.to_string().contains("body"));
 }
 
 // STARTTLS test: spin up a real TCP listener with TLS, drive it with a

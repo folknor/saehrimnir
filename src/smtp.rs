@@ -751,10 +751,27 @@ impl Conn {
         // `req.payload` is the message's Message-ID (no angle brackets,
         // empty when absent), so a script can pick which message to
         // fault; `req.call_index` tells a first attempt from a resend.
-        let message_id = mail_parser::MessageParser::default()
-            .parse_headers(&submission.data)
+        let headers = mail_parser::MessageParser::default().parse_headers(&submission.data);
+        let message_id = headers
+            .as_ref()
             .and_then(|m| m.message_id().map(str::to_string))
             .unwrap_or_default();
+        let subject = headers
+            .as_ref()
+            .and_then(|m| m.subject().map(str::to_string));
+        // One `DATA_END` row per received payload, before any override
+        // judges it: what the client handed over, never the body. The
+        // `DATA` row only carries the (empty) command args.
+        self.request_log.record_with_conn(
+            "smtp",
+            "DATA_END".to_string(),
+            serde_json::json!({
+                "message_id": message_id,
+                "size": submission.data.len(),
+                "subject": subject,
+            }),
+            Some(self.connection_id),
+        );
         match self.maybe_override("DATA_END", &message_id) {
             None => {
                 self.accept(submission);
