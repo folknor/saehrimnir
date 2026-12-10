@@ -310,7 +310,8 @@ there.
   request-log row, latency), and the Google-family error envelope.
   Bearer wraps the tap, so a denied request is never logged to the
   ring nor fires an announce. `main.rs` binds every listener from one
-  table in readiness-sentinel order and drains one task list.
+  table in readiness-sentinel order and drains one task list;
+  `--listeners` drops entries from that table (JMAP always stays).
 - `src/lib.rs` - library surface; `main.rs` keeps just the runtime.
 - `src/request_log.rs` - cross-protocol request log. `RequestLog`
   is a cheap-to-clone `Arc<Mutex<Vec<RequestEntry>>>` threaded into

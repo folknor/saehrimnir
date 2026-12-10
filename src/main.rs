@@ -4,6 +4,7 @@ use std::time::Duration;
 use clap::Parser;
 use saehrimnir::listener::serve_http;
 use saehrimnir::lua::MockExit;
+use saehrimnir::cli::Listener;
 use saehrimnir::oauth::TokenStore;
 use saehrimnir::request_log::{RequestLog, with_response_sink};
 use saehrimnir::sentinel::ProtocolPort;
@@ -121,16 +122,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the co-mount on the Graph listener, which is the whole reason that
     // co-mount exists. Announce it only together with brokkr learning
     // the name.
+    //
+    // `--listeners` drops entries from this table: an unselected
+    // listener is neither bound nor announced. JMAP is always bound
+    // (control plane, OAuth, discovery, downloads live on it).
     let jmap = bind("jmap", args.jmap_port, Some("JMAP")).await?;
-    let imap = bind("imap", args.imap_port, Some("IMAP")).await?;
-    let smtp = bind("smtp", args.smtp_port, Some("SMTP")).await?;
-    let graph = bind("graph", args.graph_port, Some("GRAPH")).await?;
-    let gmail = bind("gmail", args.gmail_port, Some("GMAIL")).await?;
-    let caldav = bind("caldav", args.caldav_port, Some("CALDAV")).await?;
-    let carddav = bind("carddav", args.carddav_port, Some("CARDDAV")).await?;
-    let people = bind("people", args.people_port, Some("PEOPLE")).await?;
-    let gcal = bind("gcal", args.gcal_port, Some("GCAL")).await?;
-    let ews = bind("ews", args.ews_port, None).await?;
+    let opt = async |l: Listener, tag: &str, port: u16, sentinel: Option<&'static str>| {
+        if args.binds(l) {
+            bind(tag, port, sentinel).await.map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+    let imap = opt(Listener::Imap, "imap", args.imap_port, Some("IMAP")).await?;
+    let smtp = opt(Listener::Smtp, "smtp", args.smtp_port, Some("SMTP")).await?;
+    let graph = opt(Listener::Graph, "graph", args.graph_port, Some("GRAPH")).await?;
+    let gmail = opt(Listener::Gmail, "gmail", args.gmail_port, Some("GMAIL")).await?;
+    let caldav = opt(Listener::Caldav, "caldav", args.caldav_port, Some("CALDAV")).await?;
+    let carddav = opt(Listener::Carddav, "carddav", args.carddav_port, Some("CARDDAV")).await?;
+    let people = opt(Listener::People, "people", args.people_port, Some("PEOPLE")).await?;
+    let gcal = opt(Listener::Gcal, "gcal", args.gcal_port, Some("GCAL")).await?;
+    let ews = opt(Listener::Ews, "ews", args.ews_port, None).await?;
     // Opt-in implicit-TLS IMAP listener; bound (and announced) only
     // when `--imaps-port` asked for it, so a harness whose reader does
     // not know the name never sees the line.
@@ -164,11 +176,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tls_cert_path.display()
     );
 
-    let ready: Vec<ProtocolPort> = [
-        &jmap, &imap, &smtp, &graph, &gmail, &caldav, &carddav, &people, &gcal, &ews,
-    ]
-    .into_iter()
-    .chain(imaps.as_ref())
+    let ready: Vec<ProtocolPort> = std::iter::once(&jmap)
+        .chain(
+            [
+                &imap, &smtp, &graph, &gmail, &caldav, &carddav, &people, &gcal, &ews, &imaps,
+            ]
+            .into_iter()
+            .flatten(),
+        )
     .filter_map(|b| {
         b.sentinel.map(|name| ProtocolPort {
             name,
@@ -276,12 +291,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         push: shared.push.clone(),
         tls: Some(Arc::clone(&tls_identity.acceptor)),
     };
-    tasks.push(spawn_unit(imap::serve(
-        imap.listener,
-        imap_handles.clone(),
-        imap::Transport::Plain,
-        shutdown_rx.clone(),
-    )));
+    if let Some(b) = imap {
+        tasks.push(spawn_unit(imap::serve(
+            b.listener,
+            imap_handles.clone(),
+            imap::Transport::Plain,
+            shutdown_rx.clone(),
+        )));
+    }
     if let Some(b) = imaps {
         tasks.push(spawn_unit(imap::serve(
             b.listener,
@@ -294,18 +311,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // SMTP server. The submission log is the same handle exposed to
     // the JMAP HTTP router above, so harness scripts can read
     // captured submissions via `GET /test/smtp/submissions`.
-    tasks.push(spawn_unit(smtp::serve(
-        smtp.listener,
-        smtp_log.clone(),
-        dispatcher.clone(),
-        Arc::clone(&fixture),
-        shared.token_store.clone(),
-        Some(Arc::clone(&tls_identity.acceptor)),
-        request_log.clone(),
-        shared.latency.clone(),
-        shared.push.clone(),
-        shutdown_rx.clone(),
-    )));
+    if let Some(b) = smtp {
+        tasks.push(spawn_unit(smtp::serve(
+            b.listener,
+            smtp_log.clone(),
+            dispatcher.clone(),
+            Arc::clone(&fixture),
+            shared.token_store.clone(),
+            Some(Arc::clone(&tls_identity.acceptor)),
+            request_log.clone(),
+            shared.latency.clone(),
+            shared.push.clone(),
+            shutdown_rx.clone(),
+        )));
+    }
     // The HTTP listeners. Each is its module's router, wrapped in the
     // response-status sink (tagged by listener), served under the shared
     // graceful-shutdown watch, all over the same `SharedHandles` so the
@@ -339,7 +358,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             base_url: format!("http://{base}"),
         })
     };
-    let (graph_addr, gmail_addr, ews_addr) = (graph.addr, gmail.addr, ews.addr);
     // Graph and Gmail also host cloud uploads (OneDrive, Google Drive),
     // whose session URLs must name the listener's own origin: each mount
     // carries its bound address as the `MountBase` those URLs are built
@@ -347,54 +365,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mount_base = |addr: std::net::SocketAddr| {
         axum::Extension(saehrimnir::cloud::MountBase(format!("http://{addr}")))
     };
-    let http: Vec<(Bound, &str, axum::Router)> = vec![
-        (
-            graph,
-            "graph",
-            graph::router(graph::AppState {
+    // Each router is built only for a bound listener (`--listeners`).
+    let http: Vec<(Bound, &str, axum::Router)> = [
+        graph.map(|b| {
+            let app = graph::router(graph::AppState {
                 shared: shared.clone(),
             })
-            .merge(ews_app(graph_addr))
-            .layer(mount_base(graph_addr)),
-        ),
-        (
-            gmail,
-            "gmail",
-            gmail::router(gmail::AppState {
+            .merge(ews_app(b.addr))
+            .layer(mount_base(b.addr));
+            (b, "graph", app)
+        }),
+        gmail.map(|b| {
+            let app = gmail::router(gmail::AppState {
                 shared: shared.clone(),
             })
-            .layer(mount_base(gmail_addr)),
-        ),
-        (
-            caldav,
-            "caldav",
-            caldav::router(caldav::AppState {
+            .layer(mount_base(b.addr));
+            (b, "gmail", app)
+        }),
+        caldav.map(|b| {
+            let app = caldav::router(caldav::AppState {
                 shared: shared.clone(),
-            }),
-        ),
-        (
-            carddav,
-            "carddav",
-            carddav::router(carddav::AppState {
+            });
+            (b, "caldav", app)
+        }),
+        carddav.map(|b| {
+            let app = carddav::router(carddav::AppState {
                 shared: shared.clone(),
-            }),
-        ),
-        (
-            people,
-            "people",
-            people::router(people::AppState {
+            });
+            (b, "carddav", app)
+        }),
+        people.map(|b| {
+            let app = people::router(people::AppState {
                 shared: shared.clone(),
-            }),
-        ),
-        (
-            gcal,
-            "gcal",
-            gcal::router(gcal::AppState {
+            });
+            (b, "people", app)
+        }),
+        gcal.map(|b| {
+            let app = gcal::router(gcal::AppState {
                 shared: shared.clone(),
-            }),
-        ),
-        (ews, "ews", ews_app(ews_addr)),
-    ];
+            });
+            (b, "gcal", app)
+        }),
+        ews.map(|b| {
+            let app = ews_app(b.addr);
+            (b, "ews", app)
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     for (bound, tag, app) in http {
         tasks.push(spawn_unit(serve_http(
             bound.listener,

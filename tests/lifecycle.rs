@@ -338,6 +338,47 @@ fn tls_cert_beside_the_sentinel_and_imaps_line_is_opt_in() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+/// Without `--listeners` every announced listener is written, in
+/// order; with it only the named ones are, JMAP always first (it is
+/// bound whether named or not), and the IMAP / SMTP sockets serve.
+#[test]
+fn listeners_flag_binds_only_the_named_listeners() {
+    let scratch = unique_scratch_dir("listeners-default");
+    let ready = scratch.join("ready");
+    let guard = spawn_with(&ready, &[]);
+    let body = std::fs::read_to_string(&ready).expect("read sentinel");
+    let names: Vec<&str> = body.lines().filter_map(|l| l.split(' ').next()).collect();
+    assert_eq!(
+        names,
+        ["JMAP", "IMAP", "SMTP", "GRAPH", "GMAIL", "CALDAV", "CARDDAV", "PEOPLE", "GCAL"],
+    );
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    let scratch = unique_scratch_dir("listeners-some");
+    let ready = scratch.join("ready");
+    let guard = spawn_with(
+        &ready,
+        &[
+            std::ffi::OsStr::new("--listeners"),
+            std::ffi::OsStr::new("smtp,imap"),
+        ],
+    );
+    let body = std::fs::read_to_string(&ready).expect("read sentinel");
+    let names: Vec<&str> = body.lines().filter_map(|l| l.split(' ').next()).collect();
+    assert_eq!(names, ["JMAP", "IMAP", "SMTP"]);
+    for name in ["IMAP", "SMTP"] {
+        let port = parse_port(&body, name);
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = [0u8; 64];
+        let n = std::io::Read::read(&mut s, &mut buf).expect("greeting");
+        assert!(n > 0, "{name} sent no greeting");
+    }
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 /// `--request-log-file` overrides the default location;
 /// `--no-request-log` writes nothing.
 #[test]

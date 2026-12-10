@@ -60,6 +60,18 @@ extension when both files share a stem.
   that supports `IMAPS`. The ratatoskr harness parser currently
   rejects it. The plain `IMAP` listener offers STARTTLS.
 
+  `--listeners <list>` (comma-separated: `jmap`, `imap`, `smtp`,
+  `graph`, `gmail`, `caldav`, `carddav`, `people`, `gcal`, `ews`)
+  binds only the named listeners; the sentinel then lists only
+  those, in the order above. JMAP is bound and announced whether
+  named or not, because the test / admin control plane, OAuth,
+  discovery and downloads live on it. The EWS co-mount follows the
+  Graph listener; `ews` controls only the dedicated listener.
+  `--imaps-port` stays its own opt-in. Absent, every listener binds
+  as described above. A harness parser that requires every name
+  (the ratatoskr one does) must not be given this flag; it serves
+  consumers with their own reader that need only a subset.
+
 - **TLS certificate:** every TLS-capable listener (SMTP and IMAP
   STARTTLS, the implicit-TLS IMAP port) serves one self-signed
   certificate generated fresh per process, with subject alt names

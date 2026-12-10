@@ -90,6 +90,17 @@ pub struct Args {
     #[arg(long = "imaps-port")]
     pub imaps_port: Option<u16>,
 
+    /// Bind only these listeners (comma-separated, e.g.
+    /// `--listeners imap,smtp`). Absent (the default) binds every one.
+    /// The JMAP listener is always bound whether named or not: it
+    /// carries the test / admin control plane, OAuth, discovery and
+    /// downloads. An unselected listener is neither bound nor written
+    /// to the readiness file. The EWS co-mount on the Graph listener
+    /// follows Graph, independent of `ews`. `--imaps-port` stays its
+    /// own opt-in.
+    #[arg(long, value_enum, value_delimiter = ',')]
+    pub listeners: Option<Vec<Listener>>,
+
     /// Path to write the readiness sentinel once every listener is
     /// bound. One `<NAME> <port>` line per announced protocol, e.g.
     /// `JMAP 12345\nIMAP 23456\n...`; `reference/orchestration.md`
@@ -176,7 +187,28 @@ fn parse_uidvalidity_epoch(s: &str) -> Result<u32, String> {
         })
 }
 
+/// A listener `--listeners` can select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Listener {
+    Jmap,
+    Imap,
+    Smtp,
+    Graph,
+    Gmail,
+    Caldav,
+    Carddav,
+    People,
+    Gcal,
+    Ews,
+}
+
 impl Args {
+    /// Whether `l` is bound: every listener without `--listeners`, else
+    /// the named ones plus JMAP (always bound, see `--listeners`).
+    pub fn binds(&self, l: Listener) -> bool {
+        l == Listener::Jmap || self.listeners.as_ref().is_none_or(|v| v.contains(&l))
+    }
+
     /// The request-log file to write, if any: the explicit
     /// `--request-log-file`, else `requests.jsonl` in the readiness
     /// file's directory; `None` under `--no-request-log`.
