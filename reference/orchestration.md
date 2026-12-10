@@ -308,11 +308,23 @@ feature gate guards these. All routes are scoped under `/test/`.
 
   Every IMAP session that had a mailbox selected before the reset
   is closed with `* BYE` on its next command, and an idling one at
-  once (the reset wakes every IDLE waiter). The rewind restores the
-  baseline UIDVALIDITYs, so it is not an incarnation change a
-  reconnecting client can detect: quiesce the consumer, clear its
-  sync state, reset, then resume it. See
+  once (the reset wakes every IDLE waiter). By default the rewind
+  restores the baseline UIDVALIDITYs, so it is not an incarnation
+  change a reconnecting client can detect: quiesce the consumer, clear
+  its sync state, reset, then resume it. Under the opt-in
+  `--uidvalidity-epoch` (below) the reset IS one: every mailbox comes
+  back above any UIDVALIDITY the run reported. See
   `reference/ratatoskr-imap-surface.md` § "UID-space reset".
+
+  `--uidvalidity-epoch <N|now>` offsets every IMAP UIDVALIDITY by `N`
+  (`now` = process start in unix seconds; at most `2^31 - 1`), so a
+  consumer that keeps a UID cache across mock restarts resyncs through
+  its normal UIDVALIDITY handling instead of silently reading new
+  messages under old UIDs. Across restarts it is only as good as the
+  epoch is strictly growing past what the previous run reported: `now`
+  is, unless a run recreated or reset mailboxes more times than it ran
+  seconds. Absent, numbering starts at 1 and transcripts are
+  byte-stable; with it they are not.
 
   Push state: reset drops every push registration except live
   connections - Gmail watches and push endpoints, the Pub/Sub sink,

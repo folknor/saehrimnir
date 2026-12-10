@@ -454,8 +454,13 @@ async fn reset_fixture(State(state): State<AppState>) -> StatusCode {
         // that swaps the image, so an IMAP session that SELECTed before
         // it is stale even when every UIDVALIDITY came back unchanged.
         let epoch = fix.reset_epoch + 1;
+        let high_water = fix.uidvalidity_high_water();
         *fix = (*state.shared.baseline).clone();
         fix.reset_epoch = epoch;
+        // Under `--uidvalidity-epoch` the rewind is also a new
+        // incarnation of every mailbox: report strictly above anything
+        // the run handed out, so a client's cache resyncs on its own.
+        fix.advance_uidvalidity_epoch(high_water);
         state.shared.token_store.clear();
         state.shared.announce_barriers.reset();
     }

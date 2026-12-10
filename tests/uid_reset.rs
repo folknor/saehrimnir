@@ -328,3 +328,67 @@ async fn fixture_reset_rewinds_the_uidvalidity() {
     assert_eq!(fix.imap_uidvalidity("mbx-inbox"), 1);
     assert_eq!(fix.uidnext("mbx-inbox"), 4);
 }
+
+/// Harness whose fixture (and so its reset baseline) carries a
+/// `--uidvalidity-epoch`, as `main.rs` sets it.
+fn harness_with_epoch(epoch: u32) -> Harness {
+    let mut fix = fixture::load(std::path::Path::new(FIXTURE)).unwrap();
+    assert!(fix.set_uidvalidity_epoch(epoch));
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let state = routes::AppState::for_test(handles);
+    let push = state.shared.push.clone();
+    Harness {
+        router: routes::router(state),
+        handle,
+        push,
+    }
+}
+
+/// Under an epoch every mailbox reports epoch + its ledger value on
+/// every surface, and in-run movers still move strictly upward.
+#[tokio::test]
+async fn epoch_offsets_every_reported_uidvalidity() {
+    let h = harness_with_epoch(1000);
+    let mut c = connect(&h);
+    let out = exchange(
+        &mut c,
+        "a1 LOGIN u p\r\na2 STATUS Archive (UIDVALIDITY)\r\na3 SELECT INBOX\r\n",
+        "a3 OK",
+    )
+    .await;
+    assert!(out.contains("UIDVALIDITY 1001)"), "{out}");
+    assert!(out.contains("[UIDVALIDITY 1001]"), "{out}");
+    step(&h.router, "expunge-middle").await;
+    step(&h.router, "rebuild-inbox").await;
+    assert_eq!(h.handle.read().unwrap().imap_uidvalidity("mbx-inbox"), 1002);
+}
+
+/// A reset under an epoch is a new incarnation of every mailbox: each
+/// reports strictly above anything the run handed out, so a client's
+/// cached UIDs are discarded through normal UIDVALIDITY handling.
+#[tokio::test]
+async fn reset_under_an_epoch_presents_new_incarnations() {
+    let h = harness_with_epoch(1000);
+    step(&h.router, "expunge-middle").await;
+    step(&h.router, "rebuild-inbox").await;
+    assert_eq!(h.handle.read().unwrap().imap_uidvalidity("mbx-inbox"), 1002);
+    fixture_reset(&h.router).await;
+    {
+        let fix = h.handle.read().unwrap();
+        assert_eq!(fix.imap_uidvalidity("mbx-inbox"), 1003);
+        assert_eq!(fix.imap_uidvalidity("mbx-archive"), 1003);
+        assert_eq!(fix.uidnext("mbx-inbox"), 4);
+    }
+    // A reset with nothing moved in between still moves.
+    fixture_reset(&h.router).await;
+    assert_eq!(h.handle.read().unwrap().imap_uidvalidity("mbx-inbox"), 1004);
+}
+
+/// The epoch is bounded so in-run movers keep their headroom.
+#[test]
+fn epoch_above_the_cap_is_refused() {
+    let mut fix = fixture::load(std::path::Path::new(FIXTURE)).unwrap();
+    assert!(!fix.set_uidvalidity_epoch(fixture::MAX_UIDVALIDITY_EPOCH + 1));
+    assert_eq!(fix.uidvalidity_epoch(), 0);
+}

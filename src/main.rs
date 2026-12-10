@@ -76,6 +76,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = cli::Args::parse();
 
     let scenario = scenario::load(&args.fixture).map_err(|e| format!("fixture: {e}"))?;
+    if let Some(epoch) = args.uidvalidity_epoch {
+        // Before the reset baseline is cloned, so a rewind keeps it.
+        let mut f = scenario.fixture.write().expect("fixture lock poisoned");
+        if !f.set_uidvalidity_epoch(epoch) {
+            return Err(format!("--uidvalidity-epoch {epoch}: out of range").into());
+        }
+    }
     {
         let f = scenario.fixture.read().expect("fixture lock poisoned");
         eprintln!(

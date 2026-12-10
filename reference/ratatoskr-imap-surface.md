@@ -512,7 +512,7 @@ and the Graph / Gmail folder CRUD alike.
   code and `UID MOVE`'s `COPYUID` (destination incarnation) all read
   the ledger.
 - `POST /test/fixture/reset` rewinds the ledger with the rest of the
-  fixture image.
+  fixture image (and moves the opt-in epoch, see below).
 
 ### UID-space reset
 
@@ -564,9 +564,14 @@ endpoint then wakes every IDLE waiter on every account, so an idling
 session is closed at once. A session with nothing selected holds no
 UIDs and is left open.
 
-Across sessions the rewind is deliberately NOT an incarnation change:
+Across sessions the rewind is by default NOT an incarnation change:
 the baseline comes back with its original UIDVALIDITYs, so post-reset
-transcripts stay byte-identical to a fresh process. A client that
+transcripts stay byte-identical to a fresh process. The opt-in
+`--uidvalidity-epoch` (`reference/orchestration.md`) changes that:
+every reported UIDVALIDITY is the ledger value plus the epoch, and a
+reset moves the epoch to the highest value the run reported, so each
+rewound mailbox is a new incarnation a reconnecting client detects.
+Without it: A client that
 reconnects and kept its UID cache from before the reset would see
 expunged UIDs return under the same UIDVALIDITY. A harness that
 resets the fixture must therefore quiesce its consumer (no reconnect

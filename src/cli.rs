@@ -126,6 +126,37 @@ pub struct Args {
     /// Do not write the request log to disk at all.
     #[arg(long)]
     pub no_request_log: bool,
+
+    /// Opt-in IMAP UIDVALIDITY epoch, added to every mailbox's
+    /// UIDVALIDITY: a decimal number, or `now` for the process start in
+    /// unix seconds. A client that keeps its UID cache across restarts
+    /// then sees every mailbox as a new incarnation when the epoch grows,
+    /// and `POST /test/fixture/reset` moves it past every value the run
+    /// reported. Absent (the default) keeps the deterministic numbering
+    /// starting at 1. See `reference/orchestration.md`.
+    #[arg(long, value_parser = parse_uidvalidity_epoch)]
+    pub uidvalidity_epoch: Option<u32>,
+}
+
+fn parse_uidvalidity_epoch(s: &str) -> Result<u32, String> {
+    let n: u64 = if s == "now" {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| format!("system clock before 1970: {e}"))?
+            .as_secs()
+    } else {
+        s.parse()
+            .map_err(|_| format!("expected a number or `now`, got {s:?}"))?
+    };
+    u32::try_from(n)
+        .ok()
+        .filter(|&n| n <= crate::fixture::MAX_UIDVALIDITY_EPOCH)
+        .ok_or_else(|| {
+            format!(
+                "epoch {n} is above {}",
+                crate::fixture::MAX_UIDVALIDITY_EPOCH
+            )
+        })
 }
 
 impl Args {

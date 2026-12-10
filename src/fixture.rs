@@ -409,6 +409,12 @@ impl std::ops::DerefMut for AccountLogs {
     }
 }
 
+/// Largest accepted `--uidvalidity-epoch`. Leaves the upper half of the
+/// u32 space as headroom for in-run recreates, UID-space resets and
+/// epoch moves on `/test/fixture/reset`; a unix-seconds epoch stays
+/// below it until 2038.
+pub const MAX_UIDVALIDITY_EPOCH: u32 = i32::MAX as u32;
+
 /// IMAP mailbox incarnations (RFC 3501 2.3.1.1 / RFC 9051 2.3.1.1).
 ///
 /// A UID is only meaningful under the `(mailbox name, UIDVALIDITY)` it
@@ -427,6 +433,14 @@ impl std::ops::DerefMut for AccountLogs {
 /// mailbox stays live and takes the next value above its own and its
 /// path's high-water marks.
 ///
+/// Opt-in epoch: under `--uidvalidity-epoch` every reported value is the
+/// ledger value plus the epoch, and `/test/fixture/reset` moves the epoch
+/// to the highest value reported so far, so neither a fresh process nor a
+/// rewind can hand out a UIDVALIDITY a client already holds with
+/// different UID contents (given a strictly growing epoch across
+/// restarts). Without it the epoch is 0 and the numbering is the
+/// deterministic one above.
+///
 /// Bookkeeping runs inside `Fixture::record_transition`, the one point
 /// every mailbox mutation passes through. Paths are resolved against the
 /// snapshot taken after the previous mailbox-touching transition (or at
@@ -443,6 +457,12 @@ pub struct MailboxIncarnations {
     /// `mailbox id -> (account_id, lowercased IMAP path)` as of the
     /// last observation.
     paths: HashMap<String, (String, String)>,
+    /// Opt-in UIDVALIDITY epoch (`--uidvalidity-epoch`): added to every
+    /// ledger value on the wire, so a process start or a
+    /// `/test/fixture/reset` presents every mailbox as a new incarnation
+    /// a client detects through its normal UIDVALIDITY handling. `0`
+    /// (the default) keeps the deterministic 1-based numbering.
+    epoch: u32,
 }
 
 /// Bounded ring of recent state transitions.
@@ -1659,12 +1679,58 @@ impl Fixture {
     /// path (or under an id) an earlier incarnation held. See
     /// [`MailboxIncarnations`].
     pub fn imap_uidvalidity(&self, mailbox_id: &str) -> u32 {
-        self.account_logs
-            .incarnations
-            .uidvalidity
-            .get(mailbox_id)
-            .copied()
-            .unwrap_or(1)
+        let inc = &self.account_logs.incarnations;
+        inc.epoch
+            + inc
+                .uidvalidity
+                .get(mailbox_id)
+                .copied()
+                .unwrap_or(1)
+    }
+
+    /// The opt-in UIDVALIDITY epoch every reported value is offset by
+    /// (see [`MailboxIncarnations`]); `0` unless set.
+    pub fn uidvalidity_epoch(&self) -> u32 {
+        self.account_logs.incarnations.epoch
+    }
+
+    /// Set the UIDVALIDITY epoch. Refused (returning `false`, nothing
+    /// changed) when the offset would leave the ledger too little
+    /// headroom for later resets and recreates; `main.rs` checks the CLI
+    /// value against [`MAX_UIDVALIDITY_EPOCH`] up front.
+    pub fn set_uidvalidity_epoch(&mut self, epoch: u32) -> bool {
+        if epoch > MAX_UIDVALIDITY_EPOCH {
+            return false;
+        }
+        self.account_logs.incarnations.epoch = epoch;
+        true
+    }
+
+    /// Move a nonzero epoch past `high_water` (a reset's rewind: the
+    /// value [`Self::uidvalidity_high_water`] read before the image was
+    /// swapped). No-op without an epoch, keeping resets deterministic.
+    pub fn advance_uidvalidity_epoch(&mut self, high_water: u32) {
+        let inc = &mut self.account_logs.incarnations;
+        if inc.epoch != 0 {
+            inc.epoch = inc.epoch.max(high_water);
+        }
+    }
+
+    /// Highest UIDVALIDITY this fixture has ever reported for any
+    /// mailbox or path (live, destroyed or vacated), epoch included. A
+    /// reset under an epoch moves the epoch to this value, so every
+    /// rewound mailbox reports strictly above anything the previous run
+    /// handed out.
+    pub fn uidvalidity_high_water(&self) -> u32 {
+        let inc = &self.account_logs.incarnations;
+        inc.epoch
+            + inc
+                .uidvalidity
+                .values()
+                .chain(inc.vacated.values())
+                .copied()
+                .max()
+                .unwrap_or(1)
     }
 
     /// `mailbox id -> (account_id, lowercased IMAP path)` for every live
@@ -1797,7 +1863,7 @@ impl Fixture {
         inc.uidvalidity
             .values()
             .chain(inc.vacated.values())
-            .all(|&uv| uv <= u32::MAX - 2)
+            .all(|&uv| uv <= u32::MAX - 2 - inc.epoch)
     }
 
     /// Allocate the next UID slot in `mailbox_id` for `email_id`.

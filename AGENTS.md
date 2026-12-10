@@ -1272,7 +1272,10 @@ FETCH path. UIDVALIDITY is per mailbox incarnation
 (`Fixture::imap_uidvalidity`): a mailbox that was never recreated
 reports 1, and one created at a path (or under an id) a deleted or
 renamed-away mailbox held gets one more than the highest value ever
-held there, with a fresh UID space. The change script's
+held there, with a fresh UID space. The opt-in `--uidvalidity-epoch <N|now>`
+offsets every reported value by `N`, and `/test/fixture/reset` then
+moves it past every value the run reported, so a restart or rewind is an
+incarnation change a caching client detects. The change script's
 `mailbox_reset_uids` op moves it on a mailbox that stays live (an
 index rebuild): next UIDVALIDITY, live messages renumbered from 1,
 committed inside `record_transition` so a failed step leaves no
