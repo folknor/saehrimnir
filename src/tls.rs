@@ -1,12 +1,14 @@
 //! The process-wide TLS identity shared by every TLS-capable listener:
-//! SMTP STARTTLS, IMAP STARTTLS, and the opt-in implicit-TLS IMAP port.
+//! SMTP STARTTLS, IMAP STARTTLS, the opt-in implicit-TLS IMAP port, and
+//! the opt-in HTTPS downloads port.
 //!
 //! Each saehrimnir process generates one fresh ephemeral self-signed
 //! cert at startup and wraps it in a `tokio_rustls::TlsAcceptor`. The
 //! subject alt names cover `localhost`, `saehrimnir.test` and the IP
 //! `127.0.0.1` (every listener binds `127.0.0.1`, and the harness
 //! endpoint variables name that IP, so a client verifying the host
-//! name against the endpoint it dialled needs the IP SAN). The cert
+//! name against the endpoint it dialled needs the IP SAN), plus any
+//! `--tls-san` names (see [`make_identity_with`]). The cert
 //! is a plain self-signed leaf, not a CA: a client trusts it by adding
 //! that exact cert as a root (OpenSSL / native-tls and rustls both
 //! accept a self-signed leaf as an explicit trust anchor), or by
@@ -48,6 +50,14 @@ pub struct Identity {
 /// Installs the `ring` crypto provider as the rustls default if one is
 /// not already installed.
 pub fn make_identity() -> Result<Identity, String> {
+    make_identity_with(&[])
+}
+
+/// [`make_identity`] with extra DNS-name (or IP literal) subject alt
+/// names on top of the defaults: `--tls-san`, which lets a client that
+/// pins a real host name (a Mail Drop file host, say) be pointed at the
+/// mock by a development resolve override and still verify the cert.
+pub fn make_identity_with(extra_sans: &[String]) -> Result<Identity, String> {
     // Idempotent: install_default returns Err if a provider is already
     // installed. We swallow that - the test suite spins many TLS
     // instances over the lifetime of one process.
@@ -57,13 +67,18 @@ pub fn make_identity() -> Result<Identity, String> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let subjects = vec![
+    let mut subjects = vec![
         "localhost".to_string(),
         "saehrimnir.test".to_string(),
         // rcgen parses an IP literal into an IP-address SAN, not a
         // DNS name.
         "127.0.0.1".to_string(),
     ];
+    for san in extra_sans {
+        if !subjects.contains(san) {
+            subjects.push(san.clone());
+        }
+    }
     let certified =
         rcgen::generate_simple_self_signed(subjects).map_err(|e| format!("rcgen: {e}"))?;
 

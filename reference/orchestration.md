@@ -60,6 +60,10 @@ extension when both files share a stem.
   that supports `IMAPS`. The ratatoskr harness parser currently
   rejects it. The plain `IMAP` listener offers STARTTLS.
 
+  `--files-tls-port <PORT>` binds an HTTPS listener serving only the
+  fixture downloads (`reference/downloads.md`). It has no sentinel
+  entry, so give it a fixed port.
+
   `--listeners <list>` (comma-separated: `jmap`, `imap`, `smtp`,
   `graph`, `gmail`, `caldav`, `carddav`, `people`, `gcal`, `ews`)
   binds only the named listeners; the sentinel then lists only
@@ -73,9 +77,10 @@ extension when both files share a stem.
   consumers with their own reader that need only a subset.
 
 - **TLS certificate:** every TLS-capable listener (SMTP and IMAP
-  STARTTLS, the implicit-TLS IMAP port) serves one self-signed
-  certificate generated fresh per process, with subject alt names
-  `localhost`, `saehrimnir.test` and IP `127.0.0.1`. Its PEM is
+  STARTTLS, the implicit-TLS IMAP port, the HTTPS downloads port)
+  serves one self-signed certificate generated fresh per process, with
+  subject alt names `localhost`, `saehrimnir.test` and IP `127.0.0.1`,
+  plus each repeatable `--tls-san <NAME>`. Its PEM is
   written atomically to `tls-cert.pem` beside the readiness file
   (`--tls-cert-out <PATH>` moves it) BEFORE the sentinel, so once the
   sentinel exists the cert does too. A client trusts the mock by

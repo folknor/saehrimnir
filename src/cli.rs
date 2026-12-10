@@ -90,6 +90,24 @@ pub struct Args {
     #[arg(long = "imaps-port")]
     pub imaps_port: Option<u16>,
 
+    /// HTTPS port serving the fixture downloads (`/files/...`, the same
+    /// routes the JMAP listener serves over plain HTTP) with the
+    /// process TLS certificate. Opt-in: absent means not bound. Never
+    /// written to the readiness file (a sentinel reader that does not
+    /// know the name would reject the run), so pass a fixed port and
+    /// point the client at it; `0` picks an ephemeral port, reported on
+    /// stderr only.
+    #[arg(long = "files-tls-port")]
+    pub files_tls_port: Option<u16>,
+
+    /// Extra subject alt name on the TLS certificate, on top of
+    /// `localhost`, `saehrimnir.test` and `127.0.0.1`. Repeatable. For a
+    /// client that pins a real host name (e.g.
+    /// `cvws.icloud-content.com`) and is pointed at the mock by a
+    /// development resolve override.
+    #[arg(long = "tls-san")]
+    pub tls_sans: Vec<String>,
+
     /// Bind only these listeners (comma-separated, e.g.
     /// `--listeners imap,smtp`). Absent (the default) binds every one.
     /// The JMAP listener is always bound whether named or not: it

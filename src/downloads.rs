@@ -15,7 +15,12 @@
 //! `Content-Length`, sends the first `truncate_at` bytes, then drops the
 //! connection. Single `bytes=` ranges are honoured (206 / 416); the cut
 //! is a file offset, so only a response spanning it is cut and a resume
-//! from the cut point completes the file. See `reference/downloads.md`.
+//! from the cut point completes the file. Every file carries a strong,
+//! content-derived `ETag`, and a `Range` under a non-matching `If-Range`
+//! is served whole, so a client resumes only the file it started. The
+//! same routes are also served over TLS on the opt-in
+//! `--files-tls-port` listener (`main.rs`). A query string is ignored.
+//! See `reference/downloads.md`.
 
 use std::collections::BTreeMap;
 use std::path::Path as FsPath;
@@ -60,6 +65,31 @@ pub struct Download {
     /// `download` tag.
     pub latency_ms: u64,
     pub failure: Option<DownloadFailure>,
+    /// Strong entity tag (quoted), derived from the content alone, so it
+    /// is the same on every run and moves only when the bytes would.
+    pub etag: String,
+}
+
+/// The strong ETag of `content`: SHA-256 of the file bytes, or of the
+/// size plus the fixed pattern for a synthesized file (hashing a
+/// multi-gigabyte pattern would cost load time for nothing; the size
+/// and pattern determine every byte).
+fn content_etag(content: &DownloadContent) -> String {
+    let digest = match content {
+        DownloadContent::Bytes(b) => ring::digest::digest(&ring::digest::SHA256, b),
+        DownloadContent::Synthetic(n) => {
+            let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+            ctx.update(b"synthetic\0");
+            ctx.update(&n.to_be_bytes());
+            ctx.update(PATTERN);
+            ctx.finish()
+        }
+    };
+    let hex: String = digest.as_ref()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("\"{hex}\"")
 }
 
 /// Where a download's bytes come from.
@@ -205,6 +235,7 @@ pub(crate) fn normalize(
             id: id.clone(),
             name,
             content_type,
+            etag: content_etag(&content),
             content,
             latency_ms: raw.latency_ms.unwrap_or(0),
             failure,
@@ -337,6 +368,15 @@ async fn serve(state: AppState, conn: Option<u64>, headers: &HeaderMap, id: Stri
         "attachment; filename*=UTF-8''{}",
         crate::routes::rfc5987_encode(&dl.name)
     );
+    // RFC 9110 13.1.5: a Range under an If-Range that does not name the
+    // current representation by its strong ETag is ignored, and the
+    // whole file is sent. There is no Last-Modified, so a date never
+    // matches; a weak tag never matches a strong comparison.
+    let if_range = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok());
+    let range_header = match if_range {
+        Some(v) if v.trim() != dl.etag => None,
+        _ => range_header,
+    };
     let (status, start, end) = match parse_range(range_header, total) {
         RangeAsk::Whole => (StatusCode::OK, 0, total),
         RangeAsk::Span(s, e) => (StatusCode::PARTIAL_CONTENT, s, e),
@@ -346,6 +386,7 @@ async fn serve(state: AppState, conn: Option<u64>, headers: &HeaderMap, id: Stri
                 [
                     (header::CONTENT_RANGE, format!("bytes */{total}")),
                     (header::ACCEPT_RANGES, "bytes".to_string()),
+                    (header::ETAG, dl.etag.clone()),
                 ],
             )
                 .into_response();
@@ -377,6 +418,7 @@ async fn serve(state: AppState, conn: Option<u64>, headers: &HeaderMap, id: Stri
     put(header::CONTENT_TYPE, dl.content_type.clone());
     put(header::CONTENT_DISPOSITION, disposition);
     put(header::ACCEPT_RANGES, "bytes".to_string());
+    put(header::ETAG, dl.etag.clone());
     put(header::CONTENT_LENGTH, (end - start).to_string());
     if status == StatusCode::PARTIAL_CONTENT {
         put(

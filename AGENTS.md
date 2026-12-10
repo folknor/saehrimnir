@@ -347,8 +347,12 @@ there.
   bytes from a file or synthesized from a fixed pattern (`size`),
   single-range 206 / 416, and staged failures (`latency_ms` plus the
   latency knob's `download` tag, a 4xx / 5xx `status`, a `truncate_at`
-  offset that drops the connection short of the announced length).
-  Static: nothing mutates them. See `reference/downloads.md`.
+  offset that drops the connection short of the announced length), a
+  strong content-derived `ETag` gating ranges through `If-Range`, and
+  the same routes over TLS on the opt-in, unannounced
+  `--files-tls-port` (`listener::serve_https`; `--tls-san` adds
+  certificate names). Static: nothing mutates them. See
+  `reference/downloads.md`.
 - `src/oauth.rs` - mock OAuth 2.0 / OIDC provider. `TokenStore` is
   the analogous `Arc<Mutex<...>>` handle for active tokens, also
   cleared by `POST /test/fixture/reset`. Endpoints
@@ -792,8 +796,10 @@ there.
 - `tests/downloads.rs` - `[[download]]` files against
   `fixtures/downloads.toml` (and its `.lua` twin, asserted equal):
   file-backed and synthesized bytes, ranges, a staged status and delay,
-  the request log, and a truncation over real TCP that announces the
-  full length, closes short, and completes on a range resume.
+  the request log, a truncation over real TCP that announces the
+  full length, closes short, and completes on a range resume, ignored
+  query strings, the ETag and `If-Range`, and the HTTPS listener
+  verified against an extra `--tls-san` name.
 - `tests/people.rs` - People API integration tests via
   `tower::ServiceExt::oneshot`. Covers the no-token bootstrap
   + paging via `nextPageToken`, the same-token empty-delta

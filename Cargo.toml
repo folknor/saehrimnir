@@ -55,6 +55,11 @@ base64 = "0.23.1"
 # a prefix and then errors so the connection drops mid-transfer. Already
 # in Cargo.lock as an axum transitive dependency.
 http-body = "1.1.0"
+# The TLS HTTP listener (`listener::serve_https`): axum::serve takes
+# plain TCP only, so the TLS stream is handed to hyper directly. Both
+# already in Cargo.lock as axum transitive dependencies.
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "service"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

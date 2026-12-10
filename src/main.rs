@@ -150,14 +150,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(port) => Some(bind("imaps", port, Some("IMAPS")).await?),
         None => None,
     };
+    // Opt-in HTTPS downloads listener. Never announced, like EWS: the
+    // consumer (a client staging a Mail Drop file host) names the port
+    // itself, and a sentinel reader that does not know the name would
+    // reject the run.
+    let files_tls = match args.files_tls_port {
+        Some(port) => Some(bind("files-tls", port, None).await?),
+        None => None,
+    };
 
     // The one TLS identity every TLS-capable listener serves (SMTP and
-    // IMAP STARTTLS, implicit-TLS IMAP). Generated and its certificate
+    // IMAP STARTTLS, implicit-TLS IMAP, HTTPS downloads), with any
+    // `--tls-san` names added. Generated and its certificate
     // published BEFORE the sentinel, so a harness that waits on
     // readiness can load the cert as a trust root. Failure is fatal: a
     // harness configured for TLS would otherwise fail later with a
     // far less legible handshake error.
-    let tls_identity = tls::make_identity().map_err(|e| format!("tls: {e}"))?;
+    let tls_identity = tls::make_identity_with(&args.tls_sans).map_err(|e| format!("tls: {e}"))?;
     let tls_cert_path = args.tls_cert_path();
     if same_location(&tls_cert_path, &args.readiness_file) {
         // The sentinel would overwrite the cert, and readiness would
@@ -256,15 +265,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         announce_barriers: saehrimnir::announce::Barriers::default(),
         cloud: saehrimnir::cloud::CloudStore::default(),
     };
-    let app = with_response_sink(
-        routes::router(routes::AppState {
-            shared: shared.clone(),
-            submission_log: smtp_log.clone(),
-            base_url,
-        }),
-        request_log.clone(),
-        "jmap",
-    );
+    let jmap_state = routes::AppState {
+        shared: shared.clone(),
+        submission_log: smtp_log.clone(),
+        base_url,
+    };
+    // The HTTPS downloads listener serves only `/files/...`, over the
+    // same handles, so its requests land in the one request log.
+    let files_tls_app = files_tls.as_ref().map(|_| {
+        with_response_sink(
+            saehrimnir::downloads::router(jmap_state.clone()),
+            request_log.clone(),
+            "files-tls",
+        )
+    });
+    let app = with_response_sink(routes::router(jmap_state), request_log.clone(), "jmap");
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -278,6 +293,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         app,
         shutdown_rx.clone(),
     )));
+    if let (Some(b), Some(app)) = (files_tls, files_tls_app) {
+        tasks.push(spawn_unit(saehrimnir::listener::serve_https(
+            b.listener,
+            app,
+            Arc::clone(&tls_identity.acceptor),
+            shutdown_rx.clone(),
+        )));
+    }
 
     // IMAP servers: the plain listener (STARTTLS-capable) and, when
     // asked for, the implicit-TLS one. Both thread the optional Lua

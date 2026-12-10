@@ -49,6 +49,59 @@ pub async fn serve_http(
     .await
 }
 
+/// Serve one HTTP listener over implicit TLS (HTTP/1.1 only; the shared
+/// acceptor offers no ALPN, which a client reads as HTTP/1.1) until the shutdown watch flips to `true`. `axum::serve`
+/// takes plain TCP alone, so this is its TLS twin: accept, handshake
+/// under [`crate::tls::HANDSHAKE_TIMEOUT`], then hand the stream to
+/// hyper with the same per-connection `ConnInfo` the plain path inserts.
+/// A failed handshake drops that connection only. Connections still open
+/// at shutdown are left to the process exit, as the plain listeners'
+/// graceful budget would be anyway.
+pub async fn serve_https(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    acceptor: std::sync::Arc<tokio_rustls::TlsAcceptor>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    loop {
+        let accepted = tokio::select! {
+            r = listener.accept() => r,
+            () = async {
+                while shutdown_rx.changed().await.is_ok() {
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+                std::future::pending::<()>().await;
+            } => return Ok(()),
+        };
+        // A transient accept error (fd exhaustion, a reset in the
+        // backlog) is not fatal to the listener.
+        let Ok((tcp, peer)) = accepted else {
+            continue;
+        };
+        let acceptor = std::sync::Arc::clone(&acceptor);
+        let app = app.clone();
+        tokio::spawn(async move {
+            let Ok(Ok(tls)) =
+                tokio::time::timeout(crate::tls::HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
+            else {
+                return;
+            };
+            let info = crate::connection_id::ConnInfo {
+                peer,
+                id: crate::connection_id::next(),
+            };
+            let svc = hyper_util::service::TowerToHyperService::new(
+                app.layer(axum::Extension(axum::extract::ConnectInfo(info))),
+            );
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
+                .await;
+        });
+    }
+}
+
 /// Builds a listener's deny response body for a bearer failure. The
 /// status and `WWW-Authenticate` challenge are applied on top by
 /// [`BearerFailure::apply`], so the body is all a listener decides.
