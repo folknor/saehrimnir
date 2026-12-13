@@ -6,10 +6,11 @@ dependencies = {}
 
 [package]
 name = "saehrimnir"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
-description = "Deterministic mock JMAP server for testing ratatoskr's sync code."
+description = "Deterministic mock email-protocol server for testing mail clients."
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/folknor/saehrimnir"
 rust-version = "1.99"
 
 [[bin]]

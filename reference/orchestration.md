@@ -98,8 +98,7 @@ and lets the mock choose the listener ports.
 
 - `--readiness-file <PATH>` names the sentinel. The harness uses
   `<artefact>/mock/readiness`.
-- Logs go to stderr by default. Use `--log-file <PATH>` to send them
-  to a file in a manual run.
+- Diagnostics go to stderr; redirect it to keep them.
 - `requests.jsonl` is streamed beside the readiness file by default.
   It includes a status line per HTTP response. Use
   `--request-log-file <PATH>` to move it or `--no-request-log` to

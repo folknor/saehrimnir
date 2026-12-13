@@ -4,174 +4,124 @@ use clap::Parser;
 
 /// Deterministic mock email-protocol server.
 ///
-/// Loads a fixture, binds one TCP port per protocol, writes a readiness
-/// sentinel, and serves until SIGTERM. Designed to be spawned by brokkr's
-/// `[ratatoskr]` sync commands.
+/// Loads a fixture (TOML or Lua), binds one TCP port per protocol, writes
+/// a readiness file of `<NAME> <port>` lines, and serves until SIGTERM.
+/// Every port defaults to 0 (ephemeral); read the chosen ports from the
+/// readiness file. See `reference/orchestration.md`.
 #[derive(Debug, Parser)]
-#[command(version, about, long_about = None)]
+#[command(version)]
 pub struct Args {
-    /// JMAP HTTP port. `0` (default) picks an ephemeral port; the
-    /// chosen port lands in the readiness file under `JMAP <port>`.
-    #[arg(long = "jmap-port", alias = "port", default_value_t = 0)]
-    pub jmap_port: u16,
-
-    /// IMAP TCP port. `0` (default) picks an ephemeral port; the
-    /// chosen port lands in the readiness file under `IMAP <port>`.
-    #[arg(long = "imap-port", default_value_t = 0)]
-    pub imap_port: u16,
-
-    /// SMTP submission port. `0` (default) picks an ephemeral port;
-    /// the chosen port lands in the readiness file under `SMTP <port>`.
-    #[arg(long = "smtp-port", default_value_t = 0)]
-    pub smtp_port: u16,
-
-    /// Microsoft Graph mock port. `0` (default) picks an ephemeral
-    /// port; the chosen port lands in the readiness file under
-    /// `GRAPH <port>`. Mounts `/v1.0/me/...` mail-sync endpoints.
-    #[arg(long = "graph-port", default_value_t = 0)]
-    pub graph_port: u16,
-
-    /// Gmail mock port. `0` (default) picks an ephemeral port; the
-    /// chosen port lands in the readiness file under `GMAIL <port>`.
-    /// Mounts `/gmail/v1/users/me/...` endpoints.
-    #[arg(long = "gmail-port", default_value_t = 0)]
-    pub gmail_port: u16,
-
-    /// Google Calendar mock port. `0` (default) picks an ephemeral
-    /// port; the chosen port lands in the readiness file under
-    /// `GCAL <port>`. Mounts `/calendar/v3/users/me/calendarList`
-    /// and `/calendar/v3/calendars/{id}/events[/...]`.
-    #[arg(long = "gcal-port", default_value_t = 0)]
-    pub gcal_port: u16,
-
-    /// Google People API mock port. `0` (default) picks an ephemeral
-    /// port; the chosen port lands in the readiness file under
-    /// `PEOPLE <port>`. Mounts `/v1/people/me/connections` and
-    /// `/v1/otherContacts` for ratatoskr's contacts client (real
-    /// Google People API lives on a separate host from Gmail, so we
-    /// host it as a sibling listener rather than a path mount).
-    #[arg(long = "people-port", default_value_t = 0)]
-    pub people_port: u16,
-
-    /// CalDAV mock port. `0` (default) picks an ephemeral port; the
-    /// chosen port lands in the readiness file under `CALDAV <port>`.
-    /// Mounts the WebDAV/CalDAV verb surface (PROPFIND, REPORT, GET,
-    /// PUT, DELETE) under `/`, `/principals/{user}/`, and
-    /// `/calendars/{user}/...`.
-    #[arg(long = "caldav-port", default_value_t = 0)]
-    pub caldav_port: u16,
-
-    /// CardDAV mock port. `0` (default) picks an ephemeral port; the
-    /// chosen port lands in the readiness file under `CARDDAV <port>`.
-    /// Mounts the WebDAV/CardDAV verb surface (PROPFIND, REPORT, GET,
-    /// PUT, DELETE) under `/`, `/principals/{user}/`, and
-    /// `/addressbooks/{user}/...`.
-    #[arg(long = "carddav-port", default_value_t = 0)]
-    pub carddav_port: u16,
-
-    /// Exchange Web Services (EWS) mock port. `0` (default) picks an
-    /// ephemeral port. No readiness-file line (the harness-side reader
-    /// rejects the name; see `reference/orchestration.md`), so a
-    /// harness reaches EWS through the Graph listener's co-mount.
-    /// Mounts the SOAP Autodiscover endpoint
-    /// (`/autodiscover/autodiscover.svc`) and the EWS operation
-    /// endpoint (`/EWS/Exchange.asmx`: FindFolder / FindItem / GetItem
-    /// over public folders + Subscribe / GetStreamingEvents /
-    /// Unsubscribe streaming notifications).
-    #[arg(long = "ews-port", default_value_t = 0)]
-    pub ews_port: u16,
-
-    /// Implicit-TLS IMAP port (the `imaps` / 993 shape: TLS handshake
-    /// before the greeting). Opt-in: absent means the listener is not
-    /// bound and no sentinel line is written. When given (`0` picks an
-    /// ephemeral port) the chosen port lands in the readiness file
-    /// under `IMAPS <port>`. The plain IMAP port offers STARTTLS either
-    /// way.
-    #[arg(long = "imaps-port")]
-    pub imaps_port: Option<u16>,
-
-    /// HTTPS port serving the fixture downloads (`/files/...`, the same
-    /// routes the JMAP listener serves over plain HTTP) with the
-    /// process TLS certificate. Opt-in: absent means not bound. Never
-    /// written to the readiness file (a sentinel reader that does not
-    /// know the name would reject the run), so pass a fixed port and
-    /// point the client at it; `0` picks an ephemeral port, reported on
-    /// stderr only.
-    #[arg(long = "files-tls-port")]
-    pub files_tls_port: Option<u16>,
-
-    /// Extra subject alt name on the TLS certificate, on top of
-    /// `localhost`, `saehrimnir.test` and `127.0.0.1`. Repeatable. For a
-    /// client that pins a real host name (e.g.
-    /// `cvws.icloud-content.com`) and is pointed at the mock by a
-    /// development resolve override.
-    #[arg(long = "tls-san")]
-    pub tls_sans: Vec<String>,
-
-    /// Bind only these listeners (comma-separated, e.g.
-    /// `--listeners imap,smtp`). Absent (the default) binds every one.
-    /// The JMAP listener is always bound whether named or not: it
-    /// carries the test / admin control plane, OAuth, discovery and
-    /// downloads. An unselected listener is neither bound nor written
-    /// to the readiness file. The EWS co-mount on the Graph listener
-    /// follows Graph, independent of `ews`. `--imaps-port` stays its
-    /// own opt-in.
-    #[arg(long, value_enum, value_delimiter = ',')]
-    pub listeners: Option<Vec<Listener>>,
-
-    /// Path to write the readiness sentinel once every listener is
-    /// bound. One `<NAME> <port>` line per announced protocol, e.g.
-    /// `JMAP 12345\nIMAP 23456\n...`; `reference/orchestration.md`
-    /// lists which names appear.
-    #[arg(long)]
-    pub readiness_file: PathBuf,
-
-    /// Where to write the PEM certificate the TLS listeners serve
-    /// (an OUTPUT path; the cert is generated fresh per process). A
-    /// client trusts it by adding this file as a root. Written before
-    /// the readiness sentinel, so readiness implies it exists.
-    /// Defaults to `tls-cert.pem` beside the readiness file.
-    #[arg(long)]
-    pub tls_cert_out: Option<PathBuf>,
-
-    /// Path to the TOML fixture file.
-    #[arg(long)]
+    /// Fixture to load: `.lua` runs the Lua loader, anything else is TOML.
+    #[arg(long, value_name = "PATH", help_heading = "Required")]
     pub fixture: PathBuf,
 
-    /// Optional log file path. Logs go to stderr if absent.
-    #[arg(long)]
-    pub log_file: Option<PathBuf>,
+    /// Readiness file, written once every listener is bound.
+    ///
+    /// One `<NAME> <port>` line per announced listener. Its directory is
+    /// also the default home of the TLS cert and the request log.
+    #[arg(long, value_name = "PATH", help_heading = "Required")]
+    pub readiness_file: PathBuf,
 
-    /// Where to stream the request log as JSON Lines, one line per
-    /// recorded request plus one per HTTP response status (see
-    /// `reference/request-log.md`). Each line is written as it
-    /// happens, so a killed mock still leaves the file. Defaults to
-    /// `requests.jsonl` beside the readiness file, which is how a
-    /// consumer harness that only passes `--readiness-file <run
-    /// dir>/...` gets it into its per-run artefacts unasked.
-    #[arg(long, conflicts_with = "no_request_log")]
+    /// JMAP HTTP port; also serves the test / admin control plane, OAuth,
+    /// discovery and downloads.
+    #[arg(long = "jmap-port", alias = "port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    pub jmap_port: u16,
+
+    /// IMAP port (plain, with STARTTLS).
+    #[arg(long = "imap-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    pub imap_port: u16,
+
+    /// SMTP submission port (plain, with STARTTLS).
+    #[arg(long = "smtp-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    pub smtp_port: u16,
+
+    /// Microsoft Graph port; also co-mounts EWS.
+    #[arg(long = "graph-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    pub graph_port: u16,
+
+    /// Gmail REST port; also co-mounts Google Drive uploads.
+    #[arg(long = "gmail-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    pub gmail_port: u16,
+
+    /// Google Calendar v3 port.
+    #[arg(long = "gcal-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    pub gcal_port: u16,
+
+    /// Google People API port.
+    #[arg(long = "people-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    pub people_port: u16,
+
+    /// CalDAV port.
+    #[arg(long = "caldav-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    pub caldav_port: u16,
+
+    /// CardDAV port.
+    #[arg(long = "carddav-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    pub carddav_port: u16,
+
+    /// EWS SOAP + Autodiscover port. Not written to the readiness file.
+    ///
+    /// The harness-side reader rejects unknown names, so a harness
+    /// reaches EWS through the Graph listener's co-mount instead.
+    #[arg(long = "ews-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    pub ews_port: u16,
+
+    /// Also bind an implicit-TLS IMAP listener (announced as `IMAPS`).
+    #[arg(long = "imaps-port", value_name = "PORT", help_heading = "Ports")]
+    pub imaps_port: Option<u16>,
+
+    /// Also serve the fixture downloads over HTTPS. Not written to the
+    /// readiness file; `0` reports the port on stderr only.
+    #[arg(long = "files-tls-port", value_name = "PORT", help_heading = "Ports")]
+    pub files_tls_port: Option<u16>,
+
+    /// Bind only these listeners (comma-separated). Default: all.
+    ///
+    /// JMAP is always bound. An unselected listener is neither bound nor
+    /// announced. The EWS co-mount follows `graph`, not `ews`;
+    /// `--imaps-port` and `--files-tls-port` stay their own opt-ins.
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "NAME,...", help_heading = "Ports")]
+    pub listeners: Option<Vec<Listener>>,
+
+    /// Where to write the per-process TLS certificate (PEM) for clients
+    /// to trust. Default: `tls-cert.pem` beside the readiness file.
+    #[arg(long, value_name = "PATH", help_heading = "Output")]
+    pub tls_cert_out: Option<PathBuf>,
+
+    /// Extra subject alt name on the TLS certificate (repeatable).
+    ///
+    /// Added to `localhost`, `saehrimnir.test` and `127.0.0.1`, for a
+    /// client that pins a real host name and is pointed at the mock by a
+    /// resolve override.
+    #[arg(long = "tls-san", value_name = "NAME", help_heading = "Output")]
+    pub tls_sans: Vec<String>,
+
+    /// Stream the request log here as JSON Lines. Default:
+    /// `requests.jsonl` beside the readiness file.
+    ///
+    /// One line per recorded request plus one per HTTP response status,
+    /// written as it happens (see `reference/request-log.md`).
+    #[arg(long, value_name = "PATH", conflicts_with = "no_request_log", help_heading = "Output")]
     pub request_log_file: Option<PathBuf>,
 
-    /// Do not write the request log to disk at all.
-    #[arg(long)]
+    /// Do not write the request log to disk.
+    #[arg(long, help_heading = "Output")]
     pub no_request_log: bool,
 
-    /// Opt-in IMAP UIDVALIDITY epoch, added to every mailbox's
-    /// UIDVALIDITY: a decimal number, or `now` for the process start in
-    /// unix seconds. A client that keeps its UID cache across restarts
-    /// then sees every mailbox as a new incarnation when the epoch grows,
-    /// and `POST /test/fixture/reset` moves it past every value the run
-    /// reported. Absent (the default) keeps the deterministic numbering
-    /// starting at 1. See `reference/orchestration.md`.
-    #[arg(long, value_parser = parse_uidvalidity_epoch)]
+    /// Offset every IMAP UIDVALIDITY by N (a number, or `now` for unix
+    /// time). Default: none, numbering starts at 1.
+    ///
+    /// A client caching UIDs across restarts then sees a new incarnation
+    /// when the epoch grows; `POST /test/fixture/reset` moves it past
+    /// every value the run reported.
+    #[arg(long, value_name = "N|now", value_parser = parse_uidvalidity_epoch, help_heading = "Determinism")]
     pub uidvalidity_epoch: Option<u32>,
 
-    /// The instant relative authored timestamps (`start-2d3h`, in
-    /// fixtures, Lua builders and change scripts) resolve against: an
-    /// RFC 3339 date-time with offset, or `now`. Absent, it is the
-    /// process start. Pass a fixed instant to keep a relative fixture's
-    /// output reproducible across runs. See `reference/fixture-format.md`.
-    #[arg(long, value_parser = parse_time_anchor)]
+    /// Instant that relative fixture timestamps (`start-2d3h`) resolve
+    /// against: RFC 3339 with offset, or `now`. Default: process start.
+    ///
+    /// Pass a fixed instant to keep a relative fixture reproducible.
+    #[arg(long, value_name = "TIME|now", value_parser = parse_time_anchor, help_heading = "Determinism")]
     pub time_anchor: Option<jiff::Timestamp>,
 }
 
