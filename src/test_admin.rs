@@ -94,7 +94,7 @@ async fn list_cloud_files(State(state): State<AppState>) -> Json<Value> {
                 "name": f.name,
                 "mime_type": f.mime_type,
                 "size": f.bytes.len(),
-                "sha256": hex_lower(ring::digest::digest(&ring::digest::SHA256, &f.bytes).as_ref()),
+                "sha256": hex_lower(<graviola::hashing::Sha256 as graviola::hashing::Hash>::hash(&f.bytes).as_ref()),
                 "shares": f.shares,
             })
         })

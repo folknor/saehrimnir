@@ -75,10 +75,11 @@ pub struct Download {
 /// multi-gigabyte pattern would cost load time for nothing; the size
 /// and pattern determine every byte).
 fn content_etag(content: &DownloadContent) -> String {
+    use graviola::hashing::{Hash as _, HashContext as _, Sha256};
     let digest = match content {
-        DownloadContent::Bytes(b) => ring::digest::digest(&ring::digest::SHA256, b),
+        DownloadContent::Bytes(b) => Sha256::hash(b),
         DownloadContent::Synthetic(n) => {
-            let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+            let mut ctx = Sha256::new();
             ctx.update(b"synthetic\0");
             ctx.update(&n.to_be_bytes());
             ctx.update(PATTERN);

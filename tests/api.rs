@@ -4628,7 +4628,8 @@ async fn mailbox_set_create_move_round_trips_through_mailbox_get() {
 /// production path's helper so the test would catch a hex-encoding or
 /// wrong-input regression rather than agreeing with itself.
 fn reference_sha256(bytes: &[u8]) -> String {
-    let d = ring::digest::digest(&ring::digest::SHA256, bytes);
+    use graviola::hashing::{Hash as _, Sha256};
+    let d = Sha256::hash(bytes);
     d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 

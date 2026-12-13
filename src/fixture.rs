@@ -71,7 +71,8 @@ impl FixtureIdentity {
 
 /// Lowercase-hex SHA-256 of `bytes`.
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    use graviola::hashing::{Hash as _, Sha256};
+    let digest = Sha256::hash(bytes);
     let mut out = String::with_capacity(digest.as_ref().len() * 2);
     for byte in digest.as_ref() {
         use std::fmt::Write as _;

@@ -46,9 +46,68 @@ pub struct Identity {
     pub cert_pem: String,
 }
 
-/// Generate the self-signed cert and wrap it in a `TlsAcceptor`.
-/// Installs the `ring` crypto provider as the rustls default if one is
-/// not already installed.
+/// The certificate key: a fresh graviola P-256 ECDSA key, signing for
+/// rcgen (which runs with no crypto backend of its own).
+struct CertKey {
+    key: graviola::signing::ecdsa::SigningKey<graviola::signing::ecdsa::P256>,
+    /// The uncompressed public point (`04 || X || Y`), what rcgen
+    /// expects as an EC key's `der_bytes`.
+    public_point: Vec<u8>,
+}
+
+/// Length of an uncompressed P-256 point.
+const P256_POINT_LEN: usize = 65;
+
+impl CertKey {
+    fn generate() -> Result<Self, String> {
+        let key = graviola::signing::ecdsa::SigningKey::generate()
+            .map_err(|e| format!("graviola keygen: {e:?}"))?;
+        // graviola does not export the point encoder, but the SPKI DER
+        // ends with the BIT STRING holding exactly that point.
+        let mut buf = [0u8; 128];
+        let spki = key
+            .to_spki_der(&mut buf)
+            .map_err(|e| format!("graviola spki: {e:?}"))?;
+        let public_point = spki
+            .get(spki.len().saturating_sub(P256_POINT_LEN)..)
+            .filter(|p| p.len() == P256_POINT_LEN && p[0] == 0x04)
+            .ok_or("graviola spki: no uncompressed P-256 point")?
+            .to_vec();
+        Ok(Self { key, public_point })
+    }
+
+    fn pkcs8_der(&self) -> Result<Vec<u8>, String> {
+        let mut buf = [0u8; 256];
+        self.key
+            .to_pkcs8_der(&mut buf)
+            .map(<[u8]>::to_vec)
+            .map_err(|e| format!("graviola pkcs8: {e:?}"))
+    }
+}
+
+impl rcgen::PublicKeyData for CertKey {
+    fn der_bytes(&self) -> &[u8] {
+        &self.public_point
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ECDSA_P256_SHA256
+    }
+}
+
+impl rcgen::SigningKey for CertKey {
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        let mut sig = [0u8; 128];
+        self.key
+            .sign_asn1::<graviola::hashing::Sha256>(&[msg], &mut sig)
+            .map(<[u8]>::to_vec)
+            .map_err(|_| rcgen::Error::RemoteKeyError)
+    }
+}
+
+/// Generate the self-signed cert and wrap it in a `TlsAcceptor` on the
+/// graviola crypto provider (passed explicitly; no process default is
+/// installed).
 pub fn make_identity() -> Result<Identity, String> {
     make_identity_with(&[])
 }
@@ -58,15 +117,6 @@ pub fn make_identity() -> Result<Identity, String> {
 /// pins a real host name (a Mail Drop file host, say) be pointed at the
 /// mock by a development resolve override and still verify the cert.
 pub fn make_identity_with(extra_sans: &[String]) -> Result<Identity, String> {
-    // Idempotent: install_default returns Err if a provider is already
-    // installed. We swallow that - the test suite spins many TLS
-    // instances over the lifetime of one process.
-    // rustls deprecated the ring provider for lacking post-quantum key
-    // exchange; a loopback test mock does not need it, and switching
-    // to aws-lc-rs would add a C toolchain dependency for nothing.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let mut subjects = vec![
         "localhost".to_string(),
         "saehrimnir.test".to_string(),
@@ -79,16 +129,24 @@ pub fn make_identity_with(extra_sans: &[String]) -> Result<Identity, String> {
             subjects.push(san.clone());
         }
     }
-    let certified =
-        rcgen::generate_simple_self_signed(subjects).map_err(|e| format!("rcgen: {e}"))?;
+    let key = CertKey::generate()?;
+    let mut params = rcgen::CertificateParams::new(subjects).map_err(|e| format!("rcgen: {e}"))?;
+    // rcgen derives a serial only through its own crypto backend, which
+    // is off; RFC 5280 wants a positive integer of at most 20 octets.
+    let mut serial = [0u8; 16];
+    graviola::random::fill(&mut serial).map_err(|e| format!("graviola random: {e:?}"))?;
+    serial[0] &= 0x7f;
+    params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
+    let cert = params.self_signed(&key).map_err(|e| format!("rcgen: {e}"))?;
 
-    let cert_pem = certified.cert.pem();
-    let cert_der: CertificateDer<'static> = CertificateDer::from(certified.cert.der().to_vec());
-    let key_der: PrivateKeyDer<'static> = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-        certified.signing_key.serialize_der(),
-    ));
+    let cert_pem = cert.pem();
+    let cert_der: CertificateDer<'static> = CertificateDer::from(cert.der().to_vec());
+    let key_der: PrivateKeyDer<'static> =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.pkcs8_der()?));
 
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(Arc::new(rustls_graviola::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("rustls: {e}"))?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
         .map_err(|e| format!("rustls: {e}"))?;

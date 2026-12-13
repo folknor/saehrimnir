@@ -300,8 +300,12 @@ async fn https_listener_serves_with_extra_san_and_resumes() {
         .add(CertificateDer::from_pem_slice(identity.cert_pem.as_bytes()).unwrap())
         .unwrap();
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls_graviola::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
             .with_no_client_auth(),
     ));
     let fetch = async |req: String| -> Vec<u8> {

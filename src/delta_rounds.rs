@@ -348,7 +348,8 @@ impl Inner {
 /// Lowercase-hex SHA-256 over length-prefixed parts (so no two part
 /// lists collide by concatenation).
 fn digest(parts: &[&[u8]]) -> String {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    use graviola::hashing::{Hash as _, HashContext as _, Sha256};
+    let mut ctx = Sha256::new();
     for p in parts {
         ctx.update(&(p.len() as u64).to_be_bytes());
         ctx.update(p);

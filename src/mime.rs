@@ -554,7 +554,8 @@ fn multipart(subtype: &'static str, children: Vec<Entity>) -> Entity {
 fn mint_boundary(subtype: &str, children: &[Vec<u8>]) -> String {
     let mut counter: u32 = 0;
     loop {
-        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        use graviola::hashing::{Hash as _, HashContext as _, Sha256};
+        let mut ctx = Sha256::new();
         ctx.update(subtype.as_bytes());
         ctx.update(&counter.to_be_bytes());
         for c in children {
