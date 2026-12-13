@@ -108,6 +108,19 @@ pub struct Args {
     #[arg(long, help_heading = "Output")]
     pub no_request_log: bool,
 
+    /// Write every logged SMTP submission here as `<n>.eml` + `<n>.json`.
+    /// Default: `smtp/` beside the readiness file.
+    ///
+    /// Spool files left by an earlier run are removed at startup; other
+    /// files in the directory are left alone. See
+    /// `reference/ratatoskr-smtp-surface.md` § "Submission spool".
+    #[arg(long, value_name = "PATH", conflicts_with = "no_smtp_spool", help_heading = "Output")]
+    pub smtp_spool_dir: Option<PathBuf>,
+
+    /// Do not write SMTP submissions to disk.
+    #[arg(long, help_heading = "Output")]
+    pub no_smtp_spool: bool,
+
     /// Offset every IMAP UIDVALIDITY by N (a number, or `now` for unix
     /// time). Default: none, numbering starts at 1.
     ///
@@ -190,6 +203,20 @@ impl Args {
         Some(self.readiness_dir().join(DEFAULT_REQUEST_LOG_FILE))
     }
 
+    /// The SMTP spool directory, if any: the explicit
+    /// `--smtp-spool-dir`, else `smtp/` in the readiness file's
+    /// directory; `None` under `--no-smtp-spool`.
+    pub fn smtp_spool_path(&self) -> Option<PathBuf> {
+        if self.no_smtp_spool {
+            return None;
+        }
+        Some(
+            self.smtp_spool_dir
+                .clone()
+                .unwrap_or_else(|| self.readiness_dir().join(DEFAULT_SMTP_SPOOL_DIR)),
+        )
+    }
+
     /// The TLS certificate file to write: the explicit
     /// `--tls-cert-out`, else `tls-cert.pem` in the readiness file's
     /// directory.
@@ -214,3 +241,7 @@ pub const DEFAULT_TLS_CERT_FILE: &str = "tls-cert.pem";
 /// File name of the default on-disk request log, beside the readiness
 /// file.
 pub const DEFAULT_REQUEST_LOG_FILE: &str = "requests.jsonl";
+
+/// Directory name of the default SMTP submission spool, beside the
+/// readiness file.
+pub const DEFAULT_SMTP_SPOOL_DIR: &str = "smtp";

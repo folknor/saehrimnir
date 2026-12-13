@@ -379,6 +379,126 @@ fn listeners_flag_binds_only_the_named_listeners() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+/// The SMTP spool, through the real binary: it claims `smtp/` beside
+/// the sentinel before readiness (an earlier run's spool files gone,
+/// foreign files kept, the `SPOOL` status line already in the request
+/// log), and a submission's pair is on disk once its `250` arrives -
+/// checked on the still-open connection, before `QUIT` is sent.
+#[test]
+fn smtp_spool_is_claimed_before_readiness_and_published_before_the_reply() {
+    use std::io::{Read, Write};
+    let scratch = unique_scratch_dir("spool");
+    let spool = scratch.join("smtp");
+    std::fs::create_dir_all(&spool).unwrap();
+    std::fs::write(spool.join("0001.eml"), b"stale").unwrap();
+    std::fs::write(spool.join("0001.json"), b"stale").unwrap();
+    std::fs::write(spool.join("notes.txt"), b"keep").unwrap();
+    let ready = scratch.join("ready");
+    let guard = spawn_with(&ready, &[]);
+    // At readiness: the stale pair is gone and the status is logged.
+    assert!(!spool.join("0001.eml").exists());
+    assert!(!spool.join("0001.json").exists());
+    assert!(spool.join("notes.txt").exists());
+    assert!(
+        jsonl(&scratch.join("requests.jsonl"))
+            .iter()
+            .any(|l| l["command"] == "SPOOL" && l["detail"]["dir"].is_string()),
+    );
+
+    let body = std::fs::read_to_string(&ready).expect("read sentinel");
+    let port = parse_port(&body, "SMTP");
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(
+        b"EHLO me\r\nMAIL FROM:<a@b>\r\nRCPT TO:<c@d>\r\nDATA\r\n\
+          Subject: spooled\r\n\r\nbody\r\n.\r\n",
+    )
+    .unwrap();
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 512];
+    while !String::from_utf8_lossy(&seen).contains("250 OK queued") {
+        let n = s.read(&mut buf).expect("read reply");
+        assert!(n > 0, "closed early: {}", String::from_utf8_lossy(&seen));
+        seen.extend_from_slice(&buf[..n]);
+    }
+    // The reply is in; the connection is still open. The pair is there.
+    assert_eq!(
+        std::fs::read(spool.join("0001.eml")).unwrap(),
+        b"Subject: spooled\r\n\r\nbody\r\n"
+    );
+    assert!(spool.join("0001.json").exists());
+    s.write_all(b"QUIT\r\n").unwrap();
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Every other output that would land on a spool-owned name in the
+/// spool directory is refused at startup, before anything is written:
+/// the readiness file, the TLS cert, and the request log, including one
+/// reached through a symlink whose target does not exist yet.
+#[test]
+fn outputs_on_spool_names_are_refused_at_startup() {
+    let scratch = unique_scratch_dir("spool-collide");
+    let spool = scratch.join("out");
+    std::fs::create_dir_all(&spool).unwrap();
+    std::os::unix::fs::symlink(spool.join("0007.json"), spool.join("requests.jsonl")).unwrap();
+    // A spool-named entry that is a link to a foreign name: the entry is
+    // what cleanup deletes and an atomic rename replaces.
+    std::os::unix::fs::symlink(scratch.join("foreign"), spool.join("0003.eml")).unwrap();
+    let cases: [(PathBuf, Vec<std::ffi::OsString>); 4] = [
+        (spool.join("0001.eml"), vec![]),
+        (spool.join("0003.eml"), vec![]),
+        (
+            scratch.join("ready"),
+            vec!["--tls-cert-out".into(), spool.join("0002.json").into()],
+        ),
+        (
+            scratch.join("ready"),
+            vec!["--request-log-file".into(), spool.join("requests.jsonl").into()],
+        ),
+    ];
+    for (ready, extra) in cases {
+        let child = Command::new(binary())
+            .arg("--readiness-file")
+            .arg(&ready)
+            .arg("--fixture")
+            .arg(fixture_path())
+            .arg("--smtp-spool-dir")
+            .arg(&spool)
+            .args(&extra)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn saehrimnir");
+        let status = wait_with_timeout(child, Duration::from_secs(10)).expect("exits");
+        assert!(!status.success(), "{ready:?} {extra:?} must be refused");
+        assert!(!ready.is_file(), "{ready:?} {extra:?}: no readiness");
+    }
+    assert!(!spool.join("0002.json").exists(), "no cert written");
+    assert!(!spool.join("0007.json").exists(), "no log through the link");
+
+    // A spool dir that does not exist yet, named relatively, against a
+    // readiness file spelled absolutely inside it.
+    let fresh = scratch.join("fresh");
+    let cwd = std::env::current_dir().unwrap();
+    if let Ok(rel) = fresh.strip_prefix(&cwd) {
+        let ready = fresh.join("0001.eml");
+        let child = Command::new(binary())
+            .arg("--readiness-file")
+            .arg(&ready)
+            .arg("--fixture")
+            .arg(fixture_path())
+            .arg("--smtp-spool-dir")
+            .arg(rel)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn saehrimnir");
+        let status = wait_with_timeout(child, Duration::from_secs(10)).expect("exits");
+        assert!(!status.success(), "relative absent spool dir must be refused");
+        assert!(!ready.exists());
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 /// `--request-log-file` overrides the default location;
 /// `--no-request-log` writes nothing.
 #[test]

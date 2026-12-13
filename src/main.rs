@@ -72,6 +72,70 @@ fn same_location(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
+/// Whether writing `path` would touch a name the SMTP spool owns in
+/// `spool_dir`, judged at both places a write can land: the directory
+/// entry itself (an atomic rename replaces a symlink rather than
+/// following it, and cleanup would delete that entry) and the file a
+/// symlink chain leads to (`File::create` follows it).
+fn spool_owns(spool_dir: &std::path::Path, path: &std::path::Path) -> bool {
+    spool_owns_at(spool_dir, path, false) || spool_owns_at(spool_dir, path, true)
+}
+
+/// One of [`spool_owns`]'s two judgements: `path`'s own entry (its
+/// parent canonicalized, its name kept), or with `follow` the end of its
+/// symlink chain (dangling links included). `spool_dir` is compared in
+/// canonical form when it exists, else literally.
+fn spool_owns_at(spool_dir: &std::path::Path, path: &std::path::Path, follow: bool) -> bool {
+    if !follow {
+        let parent = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let same_dir = match (std::fs::canonicalize(parent), std::fs::canonicalize(spool_dir)) {
+            (Ok(p), Ok(d)) => p == d,
+            _ => parent == spool_dir,
+        };
+        return same_dir
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(saehrimnir::smtp_spool::is_spool_name);
+    }
+    // Follow symlinks by hand first: a dangling link (its target not yet
+    // created) defeats `canonicalize` but is still where a write lands.
+    let mut followed = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::read_link(&followed) {
+            Ok(next) => {
+                followed = match followed.parent() {
+                    Some(base) if next.is_relative() => base.join(next),
+                    _ => next,
+                };
+            }
+            Err(_) => break,
+        }
+    }
+    let path = followed.as_path();
+    let target = std::fs::canonicalize(path).ok().or_else(|| {
+        let parent = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        Some(std::fs::canonicalize(parent).ok()?.join(path.file_name()?))
+    });
+    let dir = std::fs::canonicalize(spool_dir).ok();
+    let (parent, name) = match &target {
+        Some(t) => (t.parent().map(std::path::Path::to_path_buf), t.file_name()),
+        None => (path.parent().map(std::path::Path::to_path_buf), path.file_name()),
+    };
+    let in_dir = match (&dir, parent) {
+        (Some(d), Some(p)) => *d == p,
+        (None, Some(p)) => p == spool_dir,
+        _ => false,
+    };
+    in_dir && name.and_then(|n| n.to_str()).is_some_and(saehrimnir::smtp_spool::is_spool_name)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = cli::Args::parse();
@@ -166,8 +230,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // readiness can load the cert as a trust root. Failure is fatal: a
     // harness configured for TLS would otherwise fail later with a
     // far less legible handshake error.
-    let tls_identity = tls::make_identity_with(&args.tls_sans).map_err(|e| format!("tls: {e}"))?;
     let tls_cert_path = args.tls_cert_path();
+
+    // No other output may land on a name the SMTP spool owns inside its
+    // directory: startup cleanup would delete it (the cert, an open
+    // request log) or a publication would replace it (the sentinel).
+    // Checked before any of them is written, against the file each will
+    // really open (symlinks followed).
+    let spool_path = args.smtp_spool_path().filter(|_| args.binds(Listener::Smtp));
+    if let Some(dir) = &spool_path {
+        // Created (never cleaned) first, so every spelling of a path into
+        // it canonicalizes and compares. Failing here is not fatal: the
+        // claim below fails the same way and turns the spool off.
+        let _ = std::fs::create_dir_all(dir);
+        let outputs = [
+            Some(("readiness file", args.readiness_file.clone())),
+            Some(("tls cert", tls_cert_path.clone())),
+            args.request_log_path().map(|p| ("request log", p)),
+        ];
+        for (what, path) in outputs.into_iter().flatten() {
+            if spool_owns(dir, &path) {
+                return Err(format!(
+                    "{what} {} is a name the SMTP spool in {} owns; move one of them",
+                    path.display(),
+                    dir.display()
+                )
+                .into());
+            }
+        }
+    }
+
+    let tls_identity = tls::make_identity_with(&args.tls_sans).map_err(|e| format!("tls: {e}"))?;
     if same_location(&tls_cert_path, &args.readiness_file) {
         // The sentinel would overwrite the cert, and readiness would
         // then claim a certificate that is no longer on disk.
@@ -200,18 +293,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     })
     .collect();
-    sentinel::write_ready(&args.readiness_file, &ready).await?;
-    eprintln!(
-        "saehrimnir: readiness sentinel written: {}",
-        args.readiness_file.display()
-    );
-
-    // SMTP submission log. Shared between the SMTP listener (writer)
-    // and the JMAP HTTP router (reader, via the test-only
-    // `/test/smtp/submissions` route). Process-scoped: cleared on
-    // restart, otherwise grows for the life of the binary.
-    let smtp_log = smtp::SubmissionLog::new();
-
     // Cross-protocol request log. Cloned into every protocol layer
     // so a single `GET /test/requests` snapshot covers everything.
     // Mirrored to a JSON Lines file (default: beside the readiness
@@ -235,6 +316,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         None => RequestLog::new(),
     };
+
+    // SMTP submission log, plus its on-disk spool. Shared between the
+    // SMTP listener (writer) and the JMAP HTTP router (reader, via the
+    // test-only `/test/smtp/submissions` route). The spool claims its
+    // directory (removing an earlier run's spool files) and its status
+    // row lands in the request log BEFORE the readiness sentinel, so a
+    // consumer that sees readiness sees neither a stale pair nor an
+    // unannounced spool failure. A failure turns the spool off; it
+    // never stops startup.
+    let spool_status = |detail: serde_json::Value| request_log.record("smtp", "SPOOL", detail);
+    let smtp_log = match &spool_path {
+        Some(dir) => match saehrimnir::smtp_spool::Spool::claim(dir) {
+            Ok(spool) => {
+                eprintln!("saehrimnir: smtp spool writing to {}", dir.display());
+                spool_status(serde_json::json!({ "dir": dir.display().to_string() }));
+                smtp::SubmissionLog::with_spool(spool)
+            }
+            Err(e) => {
+                eprintln!("saehrimnir: smtp spool {} not used: {e}", dir.display());
+                spool_status(serde_json::json!({
+                    "dir": dir.display().to_string(),
+                    "error": e.to_string(),
+                }));
+                smtp::SubmissionLog::new()
+            }
+        },
+        None => {
+            spool_status(serde_json::json!({ "disabled": true }));
+            smtp::SubmissionLog::new()
+        }
+    };
+
+    sentinel::write_ready(&args.readiness_file, &ready).await?;
+    eprintln!(
+        "saehrimnir: readiness sentinel written: {}",
+        args.readiness_file.display()
+    );
 
     // OAuth token store. Cloned into every HTTP-based listener so
     // bearer enforcement (when the fixture asks for it) sees the

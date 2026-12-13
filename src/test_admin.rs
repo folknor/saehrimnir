@@ -31,12 +31,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use jiff::Timestamp;
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::routes::AppState;
-use crate::smtp::Submission;
 
 /// `/test/*` route family. Merged into `crate::routes::router`.
 pub fn router(state: AppState) -> Router {
@@ -242,92 +239,7 @@ async fn set_pubsub_endpoint(State(state): State<AppState>, body: Option<Json<Va
 
 // ── Test-only SMTP submission log ───────────────────────────────────
 
-/// JSON view of a captured SMTP submission. Mirrors `Submission`'s
-/// connection-level fields plus a parsed projection of the RFC 822
-/// body. Raw bytes are deliberately not serialized; tests assert on
-/// `parsed.attachments[].size` and `raw_size` instead.
-#[derive(Debug, Serialize)]
-pub struct SubmissionJson {
-    pub from: String,
-    pub recipients: Vec<String>,
-    pub from_params: std::collections::BTreeMap<String, String>,
-    pub rcpt_params: Vec<std::collections::BTreeMap<String, String>>,
-    pub auth_mechanism: Option<String>,
-    pub account_id: String,
-    #[serde(serialize_with = "crate::timeutil::serialize_wall_clock")]
-    pub received_at: Timestamp,
-    pub raw_size: usize,
-    /// The Sent copy's email id under `[smtp] file_sent`, else null.
-    pub sent_email_id: Option<String>,
-    pub parsed: Option<ParsedJson>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ParsedJson {
-    pub subject: Option<String>,
-    pub text_body_count: usize,
-    pub html_body_count: usize,
-    pub attachments: Vec<AttachmentJson>,
-    /// Every top-level RFC 822 header on the submitted message as
-    /// `{ name, value }` objects, in document order. Lets a harness
-    /// gate assert the outgoing `Disposition-Notification-To` (or any
-    /// other header) bifrost emits without the projection enumerating
-    /// a fixed allowlist.
-    pub headers: Vec<HeaderJson>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct HeaderJson {
-    pub name: String,
-    pub value: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AttachmentJson {
-    pub filename: Option<String>,
-    pub content_type: String,
-    pub size: usize,
-    /// The attachment part's `Content-ID` (angle brackets stripped),
-    /// when present. An inline-attachment gate asserts this is set.
-    pub content_id: Option<String>,
-}
-
-impl SubmissionJson {
-    fn from_submission(s: &Submission) -> Self {
-        let parsed = s.parse_mime().map(|p| ParsedJson {
-            subject: p.subject,
-            text_body_count: p.text_bodies.len(),
-            html_body_count: p.html_bodies.len(),
-            attachments: p
-                .attachments
-                .into_iter()
-                .map(|a| AttachmentJson {
-                    filename: a.filename,
-                    content_type: a.content_type,
-                    size: a.data.len(),
-                    content_id: a.content_id,
-                })
-                .collect(),
-            headers: p
-                .headers
-                .into_iter()
-                .map(|(name, value)| HeaderJson { name, value })
-                .collect(),
-        });
-        SubmissionJson {
-            from: s.from.clone(),
-            recipients: s.recipients.clone(),
-            from_params: s.from_params.clone(),
-            rcpt_params: s.rcpt_params.clone(),
-            auth_mechanism: s.auth_mechanism.clone(),
-            account_id: s.account_id.clone(),
-            received_at: s.received_at,
-            raw_size: s.data.len(),
-            sent_email_id: s.sent_email_id.clone(),
-            parsed,
-        }
-    }
-}
+use crate::smtp::SubmissionJson;
 
 async fn list_smtp_submissions(State(state): State<AppState>) -> Json<Vec<SubmissionJson>> {
     let snapshot = state.submission_log.snapshot();

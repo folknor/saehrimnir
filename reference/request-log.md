@@ -213,8 +213,14 @@ contract harness scripts can rely on.
   `detail.message_id` is the Message-ID without angle brackets (`""`
   when absent - the same value the hook's `req.payload` carries),
   `detail.size` the payload octet count after dot-unstuffing, and
-  `detail.subject` the decoded Subject (`null` when absent). The body
-  is never logged.
+  `detail.subject` the decoded Subject (`null` when absent), and
+  `detail.attempt` the process-wide attempt number. The body is never
+  logged.
+- `SUBMISSION`: the attempt's one terminal row, `{ attempt, outcome }`
+  (`"accepted"` with `seq` and one of `file` / `spool_error` /
+  `spool: "off"`; `"refused"` with `code`; `"dropped"`). `SPOOL`: one
+  row at startup giving the spool's state. Both are specified in
+  `reference/ratatoskr-smtp-surface.md` § "Submission spool".
 
 ### Microsoft Graph (`src/listener.rs::with_request_tap`)
 

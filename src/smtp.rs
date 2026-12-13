@@ -67,6 +67,11 @@ pub struct Submission {
     /// `None` when filing is off, the connection never `AUTH`-ed, or
     /// the account has no `role = "sent"` mailbox.
     pub sent_email_id: Option<String>,
+    /// 1-based acceptance order, assigned by [`SubmissionLog::push`]
+    /// and never reused within the process (not by
+    /// `DELETE /test/smtp/submissions`, not by a fixture reset). The
+    /// spool's file stem. 0 until logged.
+    pub seq: u64,
 }
 
 /// Server-side MIME projection of a captured submission. Returned by
@@ -168,37 +173,185 @@ impl Submission {
     }
 }
 
-/// Shared in-memory submission log. Cheap to clone.
+/// JSON view of a captured SMTP submission, served by
+/// `GET /test/smtp/submissions` and written as the spool's `<n>.json`
+/// (one projection, so the two never disagree). Connection-level
+/// fields plus a parsed projection of the RFC 822 body; raw bytes are
+/// not serialized (the spool's `.eml` carries them).
+#[derive(Debug, serde::Serialize)]
+pub struct SubmissionJson {
+    pub seq: u64,
+    pub from: String,
+    pub recipients: Vec<String>,
+    pub from_params: BTreeMap<String, String>,
+    pub rcpt_params: Vec<BTreeMap<String, String>>,
+    pub auth_mechanism: Option<String>,
+    pub account_id: String,
+    #[serde(serialize_with = "crate::timeutil::serialize_wall_clock")]
+    pub received_at: Timestamp,
+    pub raw_size: usize,
+    /// The Sent copy's email id under `[smtp] file_sent`, else null.
+    /// Names the copy as filed; a later fixture reset may have removed
+    /// it.
+    pub sent_email_id: Option<String>,
+    pub parsed: Option<ParsedJson>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ParsedJson {
+    pub subject: Option<String>,
+    pub text_body_count: usize,
+    pub html_body_count: usize,
+    pub attachments: Vec<AttachmentJson>,
+    /// Every top-level RFC 822 header on the submitted message as
+    /// `{ name, value }` objects, in document order. Lets a harness
+    /// gate assert the outgoing `Disposition-Notification-To` (or any
+    /// other header) bifrost emits without the projection enumerating
+    /// a fixed allowlist.
+    pub headers: Vec<HeaderJson>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct HeaderJson {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct AttachmentJson {
+    pub filename: Option<String>,
+    pub content_type: String,
+    /// Length of the transfer-decoded bytes.
+    pub size: usize,
+    /// Lowercase hex SHA-256 of the same transfer-decoded bytes `size`
+    /// counts (best-effort decoding of a malformed encoding included),
+    /// so a test can check content without a MIME parser.
+    pub sha256: String,
+    /// The attachment part's `Content-ID` (angle brackets stripped),
+    /// when present. An inline-attachment gate asserts this is set.
+    pub content_id: Option<String>,
+}
+
+impl SubmissionJson {
+    pub fn from_submission(s: &Submission) -> Self {
+        let parsed = s.parse_mime().map(|p| ParsedJson {
+            subject: p.subject,
+            text_body_count: p.text_bodies.len(),
+            html_body_count: p.html_bodies.len(),
+            attachments: p
+                .attachments
+                .into_iter()
+                .map(|a| AttachmentJson {
+                    filename: a.filename,
+                    content_type: a.content_type,
+                    size: a.data.len(),
+                    sha256: sha256_hex(&a.data),
+                    content_id: a.content_id,
+                })
+                .collect(),
+            headers: p
+                .headers
+                .into_iter()
+                .map(|(name, value)| HeaderJson { name, value })
+                .collect(),
+        });
+        SubmissionJson {
+            seq: s.seq,
+            from: s.from.clone(),
+            recipients: s.recipients.clone(),
+            from_params: s.from_params.clone(),
+            rcpt_params: s.rcpt_params.clone(),
+            auth_mechanism: s.auth_mechanism.clone(),
+            account_id: s.account_id.clone(),
+            received_at: s.received_at,
+            raw_size: s.data.len(),
+            sent_email_id: s.sent_email_id.clone(),
+            parsed,
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use graviola::hashing::{Hash, Sha256};
+    use std::fmt::Write;
+    let digest = <Sha256 as Hash>::hash(bytes);
+    digest.as_ref().iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// Shared submission log: the in-memory list the HTTP route serves,
+/// the process-lifetime acceptance and attempt counters, and the
+/// optional on-disk spool. Cheap to clone.
 #[derive(Debug, Clone, Default)]
-pub struct SubmissionLog(Arc<Mutex<Vec<Submission>>>);
+pub struct SubmissionLog {
+    inner: Arc<Mutex<LogInner>>,
+    spool: Option<Arc<crate::smtp_spool::Spool>>,
+}
+
+#[derive(Debug, Default)]
+struct LogInner {
+    entries: Vec<Submission>,
+    /// Last assigned [`Submission::seq`]. Never reset.
+    last_seq: u64,
+    /// Last assigned DATA attempt number. Never reset.
+    last_attempt: u64,
+}
 
 impl SubmissionLog {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn push(&self, s: Submission) {
-        self.0
-            .lock()
-            .expect("submission log mutex poisoned")
-            .push(s);
+    /// A log that also publishes every pushed submission to `spool`.
+    pub fn with_spool(spool: crate::smtp_spool::Spool) -> Self {
+        Self {
+            inner: Arc::default(),
+            spool: Some(Arc::new(spool)),
+        }
+    }
+
+    pub fn spool(&self) -> Option<&Arc<crate::smtp_spool::Spool>> {
+        self.spool.as_ref()
+    }
+
+    /// Append `s`, assigning its [`Submission::seq`] under the same lock,
+    /// so acceptance order and list order are one order. Returns the seq.
+    pub fn push(&self, mut s: Submission) -> u64 {
+        let mut g = self.inner.lock().expect("submission log mutex poisoned");
+        g.last_seq += 1;
+        s.seq = g.last_seq;
+        g.entries.push(s);
+        g.last_seq
+    }
+
+    /// Next DATA attempt number: one per fully received payload,
+    /// accepted or not. Joins the `DATA_END` request-log row to its
+    /// terminal `SUBMISSION` row.
+    pub fn next_attempt(&self) -> u64 {
+        let mut g = self.inner.lock().expect("submission log mutex poisoned");
+        g.last_attempt += 1;
+        g.last_attempt
     }
 
     /// Return a copy of every submission so far.
     pub fn snapshot(&self) -> Vec<Submission> {
-        self.0
+        self.inner
             .lock()
             .expect("submission log mutex poisoned")
+            .entries
             .clone()
     }
 
     /// Drop every captured submission. Used by the test-only HTTP
     /// route so harness scripts can assert on a clean window without
-    /// restarting the binary.
+    /// restarting the binary. The counters and the spool are untouched.
     pub fn clear(&self) {
-        self.0
+        self.inner
             .lock()
             .expect("submission log mutex poisoned")
+            .entries
             .clear();
     }
 }
@@ -720,7 +873,13 @@ impl Conn {
         self.write_line(354, "send data, terminate with <CRLF>.<CRLF>")
             .await?;
 
-        let data = self.read_data_body().await?;
+        let Some(data) = self.read_data_body().await? else {
+            // Peer closed before the terminator: no payload was handed
+            // over, so no attempt, no row, no submission. Close.
+            self.dropped = true;
+            return Ok(());
+        };
+        let attempt = self.log.next_attempt();
         let submission = Submission {
             from: self.state.from.clone().unwrap_or_default(),
             recipients: std::mem::take(&mut self.state.rcpts),
@@ -731,6 +890,7 @@ impl Conn {
             data,
             received_at: Timestamp::now(),
             sent_email_id: None,
+            seq: 0,
         };
         // Reset envelope state - even though v0 only handles one
         // submission per connection, leaving the slate clean keeps
@@ -766,6 +926,7 @@ impl Conn {
             "smtp",
             "DATA_END".to_string(),
             serde_json::json!({
+                "attempt": attempt,
                 "message_id": message_id,
                 "size": submission.data.len(),
                 "subject": subject,
@@ -774,18 +935,29 @@ impl Conn {
         );
         match self.maybe_override("DATA_END", &message_id) {
             None => {
-                self.accept(submission);
+                self.accept(submission, attempt).await;
                 self.write_line(250, "OK queued").await
             }
             Some(SmtpOverride::Reply(code, msg)) => {
                 if (200..300).contains(&code) {
-                    self.accept(submission);
+                    self.accept(submission, attempt).await;
+                } else {
+                    self.record_outcome(serde_json::json!({
+                        "attempt": attempt,
+                        "outcome": "refused",
+                        "code": code,
+                    }));
                 }
                 self.write_str(&format!("{code} {msg}\r\n")).await
             }
             Some(SmtpOverride::Drop { record }) => {
                 if record {
-                    self.accept(submission);
+                    self.accept(submission, attempt).await;
+                } else {
+                    self.record_outcome(serde_json::json!({
+                        "attempt": attempt,
+                        "outcome": "dropped",
+                    }));
                 }
                 self.dropped = true;
                 Ok(())
@@ -793,13 +965,62 @@ impl Conn {
         }
     }
 
+    /// The attempt's one terminal `SUBMISSION` request-log row.
+    fn record_outcome(&self, detail: serde_json::Value) {
+        self.request_log
+            .record_with_conn("smtp", "SUBMISSION", detail, Some(self.connection_id));
+    }
+
     /// Record an accepted submission: file it into the account's Sent
-    /// mailbox when the fixture asks (`[smtp] file_sent`), then log it.
-    /// Every path that logs a submission comes through here, so "counts
-    /// as received" and "filed" never disagree.
-    fn accept(&self, mut submission: Submission) {
+    /// mailbox when the fixture asks (`[smtp] file_sent`), log it, then
+    /// publish it to the spool and write the attempt's terminal
+    /// `SUBMISSION` row. Every path that logs a submission comes through
+    /// here, and every caller awaits it before its reply or recorded-drop
+    /// close, so a client told its send succeeded can read the files.
+    ///
+    /// The spool write and the row share one blocking job, so a
+    /// published pair is never left without its row by a cancelled
+    /// connection task. A spool failure is reported in the row and on
+    /// stderr and does not change the SMTP outcome.
+    // `&mut self`: `Conn` is not `Sync`, so a shared borrow held across
+    // the await would make the connection future `!Send`.
+    async fn accept(&mut self, mut submission: Submission, attempt: u64) {
         submission.sent_email_id = self.file_sent(&submission);
-        self.log.push(submission);
+        let spool = self.log.spool().cloned();
+        let copy = spool.as_ref().map(|_| submission.clone());
+        let seq = self.log.push(submission);
+        let request_log = self.request_log.clone();
+        let conn = Some(self.connection_id);
+        let job = move || {
+            let mut detail = serde_json::json!({
+                "attempt": attempt,
+                "outcome": "accepted",
+                "seq": seq,
+            });
+            match (spool, copy) {
+                (Some(spool), Some(mut copy)) => {
+                    copy.seq = seq;
+                    let published = serde_json::to_vec_pretty(&SubmissionJson::from_submission(&copy))
+                        .map_err(std::io::Error::other)
+                        .and_then(|json| spool.publish(seq, &json, &copy.data));
+                    match published {
+                        Ok(stem) => detail["file"] = stem.into(),
+                        Err(e) => {
+                            eprintln!(
+                                "saehrimnir: smtp spool {} submission {seq}: {e}",
+                                spool.dir().display()
+                            );
+                            detail["spool_error"] = e.to_string().into();
+                        }
+                    }
+                }
+                _ => detail["spool"] = "off".into(),
+            }
+            request_log.record_with_conn("smtp", "SUBMISSION", detail, conn);
+        };
+        if let Err(e) = tokio::task::spawn_blocking(job).await {
+            eprintln!("saehrimnir: smtp spool job failed: {e}");
+        }
     }
 
     /// File `submission` byte for byte as a `$seen` email in its
@@ -852,27 +1073,28 @@ impl Conn {
         }
     }
 
-    async fn read_data_body(&mut self) -> std::io::Result<Vec<u8>> {
+    /// Read the DATA payload as octets, up to the `.` terminator line.
+    /// Every octet is kept as sent (bare CR, bare LF, non-UTF-8, each
+    /// line's own ending) except that one leading `.` is removed from a
+    /// dot-stuffed line (RFC 5321 4.5.2). The terminator is a line that
+    /// is exactly `.CRLF` (or `.LF`, leniently), checked before
+    /// unstuffing so `..CRLF` stays a data line holding one dot. `None`
+    /// when the peer closes before the terminator: an incomplete
+    /// transaction, never a submission.
+    async fn read_data_body(&mut self) -> std::io::Result<Option<Vec<u8>>> {
         let mut out = Vec::new();
-        let mut line = String::new();
+        let mut line = Vec::new();
         loop {
             line.clear();
-            let n = self.stream_mut().read_line(&mut line).await?;
-            if n == 0 {
-                // Peer closed mid-DATA; treat as truncated body and
-                // return what we have. The submission log will reflect
-                // it; the surrounding loop will return on the next
-                // read.
-                return Ok(out);
+            let n = self.stream_mut().read_until(b'\n', &mut line).await?;
+            if n == 0 || line.last() != Some(&b'\n') {
+                return Ok(None);
             }
-            let stripped = strip_crlf(&line);
-            if stripped == "." {
-                return Ok(out);
+            if line == b".\r\n" || line == b".\n" {
+                return Ok(Some(out));
             }
-            // Reverse dot-stuffing: a leading `..` becomes `.`.
-            let body_line = stripped.strip_prefix('.').unwrap_or(stripped);
-            out.extend_from_slice(body_line.as_bytes());
-            out.extend_from_slice(b"\r\n");
+            let body = line.strip_prefix(&b"."[..]).unwrap_or(&line);
+            out.extend_from_slice(body);
         }
     }
 

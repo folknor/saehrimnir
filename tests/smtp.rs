@@ -622,10 +622,12 @@ async fn smtp_dispatch_records_request_log_entries() {
         .collect();
     assert_eq!(
         commands,
-        ["EHLO", "MAIL", "RCPT", "DATA", "DATA_END", "QUIT"]
+        ["EHLO", "MAIL", "RCPT", "DATA", "DATA_END", "SUBMISSION", "QUIT"]
     );
     // The DATA_END row names the message without carrying its body.
     let end = &snapshot[4].detail;
+    assert_eq!(end["attempt"], snapshot[5].detail["attempt"]);
+    assert_eq!(snapshot[5].detail["outcome"], "accepted");
     assert_eq!(end["message_id"], "m1@natle");
     assert_eq!(end["subject"], "hi");
     assert_eq!(end["size"], log.snapshot()[0].data.len());

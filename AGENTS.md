@@ -487,7 +487,11 @@ there.
 - `src/imap.rs` - IMAP listener, connection state machine, command
   dispatcher, RFC 822 emit.
 - `src/smtp.rs` - SMTP submission listener + in-memory submission
-  capture log.
+  capture log, and `SubmissionJson`, the one projection the
+  `/test/smtp/submissions` route and the spool both serve.
+- `src/smtp_spool.rs` - on-disk submission spool (`<n>.eml` +
+  `<n>.json`, claimed at startup by its name grammar). See
+  `reference/ratatoskr-smtp-surface.md` § "Submission spool".
 - `src/graph/` - Microsoft Graph mock. `mod.rs` (router, AppState,
   catchall 404, bearer middleware), `odata.rs` (query parsing,
   pagination cursors, envelope), `search.rs` (message-list `$filter`
@@ -631,6 +635,12 @@ there.
   Sent and served byte for byte over IMAP, a recorded drop filed and an
   unrecorded one not, nothing filed for a refused reply, an
   unauthenticated connection, an account without Sent, or the default.
+- `tests/smtp_spool.rs` - the submission spool: octet-exact `.eml`
+  (dot-unstuffing, bare LF, non-UTF-8) and the `.json` with attachment
+  `sha256`, published before the reply; one terminal `SUBMISSION` row
+  per attempt (accepted, refused, dropped); numbering across a clear;
+  EOF before the terminator as no submission; a write failure reported
+  without changing the reply; the startup claim by name grammar.
 - `tests/limits.rs` - the advertised JMAP limits: advertised equals
   enforced, `maxCallsInRequest`, `requestTooLarge` on `/get` (explicit
   and `ids: null`) and `/set`, `maxChanges` validation and paging
@@ -1335,10 +1345,15 @@ captured in an in-memory `SubmissionLog` that tests read directly.
 The same `SubmissionLog` handle is also exposed to harness scripts
 over the JMAP HTTP listener: `GET /test/smtp/submissions` returns a
 parsed-projection JSON array (connection envelope plus subject /
-body counts / attachment metadata; raw bytes deliberately not
+body counts / attachment metadata with `sha256`; raw bytes not
 serialized), and `DELETE /test/smtp/submissions` returns 204 and
 clears the log so tests can assert on a clean window without
-restarting the binary. Integration tests in `tests/smtp.rs`,
+restarting the binary. For filesystem-only consumers every logged
+submission is also spooled to `smtp/` beside the readiness file as
+`<n>.eml` (octet-exact capture) + `<n>.json` (the route's object),
+published before the reply, with one terminal `SUBMISSION`
+request-log row per DATA attempt (`src/smtp_spool.rs`; see
+`reference/ratatoskr-smtp-surface.md` § "Submission spool"). Integration tests in `tests/smtp.rs`,
 including a TCP-level STARTTLS round-trip; the route shape is
 covered in `tests/api.rs`.
 

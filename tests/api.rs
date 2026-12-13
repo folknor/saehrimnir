@@ -2104,6 +2104,7 @@ fn sample_submission(from: &str, attachment_size: usize) -> saehrimnir::smtp::Su
         data: body.into_bytes(),
         received_at: jiff::Timestamp::now(),
         sent_email_id: None,
+        seq: 0,
     }
 }
 
@@ -2159,6 +2160,9 @@ async fn test_smtp_submissions_returns_parsed_view() {
             .unwrap()
             .contains_key("content_id")
     );
+    assert_eq!(s["seq"], 1);
+    let sha = attachments[0]["sha256"].as_str().unwrap();
+    assert_eq!(sha.len(), 64, "sha256: {sha}");
 }
 
 #[tokio::test]

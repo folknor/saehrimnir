@@ -180,23 +180,92 @@ For tests to verify:
 Captured submissions are exposed to harness scripts over the JMAP
 HTTP listener as a test-only route:
 
-- `GET /test/smtp/submissions` -> JSON array of submissions in the
-  order they were received. Each entry carries the connection-level
-  fields (`from`, `recipients`, `from_params`, `rcpt_params`,
-  `auth_mechanism`, `account_id`, `received_at`, `raw_size`,
-  `sent_email_id` - see "Filing into Sent" below) plus an optional
-  `parsed` object derived from `Submission::parse_mime()`
-  (`subject`, `text_body_count`, `html_body_count`, and an
-  `attachments` array of `{filename, content_type, size}`). Raw
-  message bytes are deliberately not serialized; tests assert on
-  `raw_size` and per-attachment `size` instead.
+- `GET /test/smtp/submissions` -> JSON array of submissions in
+  acceptance order. Each entry carries `seq` (see "Submission spool"),
+  the connection-level fields (`from`, `recipients`, `from_params`,
+  `rcpt_params`, `auth_mechanism`, `account_id`, `received_at`,
+  `raw_size`, `sent_email_id` - see "Filing into Sent" below) plus an
+  optional `parsed` object derived from `Submission::parse_mime()`
+  (`subject`, `text_body_count`, `html_body_count`, `headers` as
+  `{name, value}` in document order, and an `attachments` array of
+  `{filename, content_type, size, sha256, content_id}`, where `size`
+  and `sha256` are both over the transfer-decoded bytes, best-effort
+  decoding of a malformed encoding included). Raw message bytes are
+  not serialized here; the spool's `.eml` carries them.
 - `DELETE /test/smtp/submissions` -> `204 No Content`; clears the
   log so tests can assert "no other submission landed in this
-  window" without restarting the binary.
+  window" without restarting the binary. It does not reset `seq` and
+  does not touch the spool.
 
 Process-scoped: a fresh sæhrimnir start is always an empty log.
 No auth or feature gate guards the route - sæhrimnir is a test-only
-binary.
+binary. `sent_email_id` names the Sent copy as filed; a later
+`POST /test/fixture/reset` may already have removed it.
+
+## Submission spool
+
+For consumers that can read files but cannot make HTTP calls, every
+logged submission (the set the route holds: the default `250`, a 2xx
+`DATA_END` reply override, a `DATA_END` drop with `record = true`) is
+also written to disk:
+
+- `<dir>/<n>.eml` - the captured octets, byte for byte (see "Wire
+  format strictness" for what capture keeps).
+- `<dir>/<n>.json` - the same object `GET /test/smtp/submissions`
+  serves for it (one projection, `SubmissionJson`).
+
+`<n>` is the submission's `seq`: its 1-based acceptance order,
+zero-padded to at least four digits (`0001`, ..., `9999`, `10000`),
+never reused in the process - not by `DELETE /test/smtp/submissions`,
+not by `POST /test/fixture/reset`, neither of which removes files.
+
+Publication: `<n>.json` then `<n>.eml`, each written to a hidden temp
+name (`.<n>.json.tmp`) and renamed into place, both before the final
+reply goes out (or, for a recorded drop, before the close). An `.eml`
+present therefore means its pair is complete, and when capture
+succeeded (its `SUBMISSION` row names a `file`) a client told its send
+succeeded can read its pair at once. Publication can be out of
+order across concurrent connections: `0002` may appear before `0001`,
+and a `250` promises only its own transaction's pair. A reader
+enumerates the `.eml` files present, sorts numerically when order
+matters, and identifies the message it asserts on by content
+(Message-ID, recipients), never by position.
+
+Location: `smtp/` beside the readiness file by default;
+`--smtp-spool-dir <PATH>` moves it, `--no-smtp-spool` disables it, and
+an unbound SMTP listener (`--listeners`) has none. At startup, before
+the readiness sentinel, the spool claims its directory: it creates it
+and removes every entry matching its own name grammar
+(`<digits>.eml`, `<digits>.json`, `.<digits>.{eml,json}.tmp`, four or
+more digits), leaving other files alone. So when the claim succeeded (the
+startup `SPOOL` row carries no `error`) no pair from an earlier run is
+visible once readiness exists; a claim that fails partway leaves the
+directory in an unknown state and the spool off. Any other output (the
+readiness file, the TLS cert, the request log, a symlink followed to
+where it leads) on a spool name inside the spool directory is refused
+at startup, before anything is written.
+
+The spool is a best-effort mirror: it never changes an SMTP outcome.
+A directory that cannot be created or cleaned turns it off (reported
+on stderr); a failed write is reported on stderr and the reply is
+unchanged. Both are recorded in the request log, so a filesystem-only
+consumer reading `requests.jsonl` (which must itself be on and
+writable) can tell "nothing accepted" from "accepted, not captured":
+
+- one `smtp` `SPOOL` row at startup, before readiness: `{ dir }`,
+  `{ dir, error }` (spool off) or `{ disabled: true }`;
+- every fully received DATA payload gets an `attempt` number on its
+  `DATA_END` row and exactly one terminal `SUBMISSION` row:
+  `{ attempt, outcome }` with `outcome` `"accepted"`, `"refused"`
+  (plus `code`) or `"dropped"` (`record = false`); an accepted one adds
+  `seq` and one of `file` (the stem, `"0001"`), `spool_error`, or
+  `spool: "off"`. The accepted row is written in the same step as the
+  files, after them; the others before their reply or close. A missing
+  terminal row means unknown (still in flight, or the process died),
+  never refused.
+
+A scripted 2xx reply at the earlier `DATA` hook is not a submission:
+nothing was read, so nothing is logged or spooled.
 
 The client never reads back a Message-ID or any DSN handle, so the
 mock does not have to generate one.
@@ -252,6 +321,11 @@ drop logs nothing and files nothing.
 - Response continuation: a multi-line reply uses `<code>-text` for
   each line except the last, which uses `<code> text`. The mock's
   EHLO reply is the only multi-line response we emit.
-- DATA terminator: a line containing only `.\r\n` ends the message.
-  Dot-stuffing (a leading `..` on a body line) is reversed by the
-  receiver - we will reverse it during capture.
+- DATA terminator: a line containing only `.\r\n` ends the message
+  (`.\n` is accepted leniently). Capture is octet-exact: every byte of
+  the payload is kept as sent - each line's own ending, bare CR, bare
+  LF, non-UTF-8 - except that every line that is not the terminator and
+  starts with `.` loses that one leading `.` (RFC 5321 4.5.2; the
+  terminator is recognised first, so `..\r\n` is a data line holding
+  one dot). A peer that closes before the terminator has submitted
+  nothing: no `DATA_END` row, no attempt, no submission.

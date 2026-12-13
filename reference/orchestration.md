@@ -105,6 +105,12 @@ and lets the mock choose the listener ports.
   disable it. See `reference/request-log.md` for the format.
 - `tls-cert.pem` is written beside the sentinel by default. Use
   `--tls-cert-out <PATH>` to move it.
+- `smtp/` beside the sentinel receives every logged SMTP submission as
+  `<n>.eml` + `<n>.json`, each pair published before the client's
+  reply. Use `--smtp-spool-dir <PATH>` to move it or `--no-smtp-spool`
+  to disable it. Claimed (earlier spool files removed) before the
+  sentinel is written. See `reference/ratatoskr-smtp-surface.md`
+  § "Submission spool".
 
 On SIGTERM, sæhrimnir gives in-flight requests up to one second to
 drain. Each run starts from the fixture with fresh process state.
