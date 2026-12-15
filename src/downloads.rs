@@ -19,7 +19,7 @@
 //! content-derived `ETag`, and a `Range` under a non-matching `If-Range`
 //! is served whole, so a client resumes only the file it started. The
 //! same routes are also served over TLS on the opt-in
-//! `--files-tls-port` listener (`main.rs`). A query string is ignored.
+//! `--files-tls-port` listener (`run.rs`). A query string is ignored.
 //! See `reference/downloads.md`.
 
 use std::collections::BTreeMap;

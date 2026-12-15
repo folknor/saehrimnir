@@ -225,9 +225,13 @@ there.
 
 ## Layout
 
-- `src/main.rs` - runtime entry. Loads fixture, binds listener,
-  writes sentinel, serves until SIGTERM with a 1-second graceful
-  budget.
+- `src/run.rs` - process entry, `run::run(args) -> ExitCode`. Parses
+  argv, loads fixture, binds listeners, writes sentinel, serves until
+  SIGTERM with a 1-second graceful budget, on its own runtime. In the
+  library so a consumer depending on the crate by git (Cargo builds
+  only a dependency's library) can build the binary from a one-line
+  `main`.
+- `src/main.rs` - calls `run::run(std::env::args_os())`, nothing else.
 - `src/cli.rs` - clap CLI flags.
 - `src/fixture.rs` - canonical types (`Fixture`, `Account`, `Mailbox`,
   `Email`, ...), shared `RawFixture`-shaped intermediate, the
@@ -294,7 +298,7 @@ there.
   `tokio_rustls::TlsAcceptor` every TLS listener shares (SMTP and
   IMAP STARTTLS, the opt-in `--imaps-port` implicit-TLS IMAP
   listener), the shared `Stream` bound that lets a connection swap to
-  TLS mid-session, and the bounded handshake. `main.rs` writes the
+  TLS mid-session, and the bounded handshake. `run.rs` writes the
   cert PEM beside the readiness file before the sentinel so a client
   can trust it as a root (`reference/orchestration.md`).
 - `src/b64.rs` - padded standard and unpadded URL-safe base64 over
@@ -309,10 +313,10 @@ there.
   tap the REST listeners run (`with_request_tap`: announce trigger,
   request-log row, latency), and the Google-family error envelope.
   Bearer wraps the tap, so a denied request is never logged to the
-  ring nor fires an announce. `main.rs` binds every listener from one
+  ring nor fires an announce. `run.rs` binds every listener from one
   table in readiness-sentinel order and drains one task list;
   `--listeners` drops entries from that table (JMAP always stays).
-- `src/lib.rs` - library surface; `main.rs` keeps just the runtime.
+- `src/lib.rs` - library surface, the process entry included.
 - `src/request_log.rs` - cross-protocol request log. `RequestLog`
   is a cheap-to-clone `Arc<Mutex<Vec<RequestEntry>>>` threaded into
   every protocol layer; each command/dispatch event appends one
@@ -529,7 +533,7 @@ there.
   overlaps refused, a replayed window answered with the ack it earned,
   one file per session. Volatile; reset clears entries but never
   rewinds the id counters. `MountBase` is the listener base URL
-  `main.rs` layers onto the Graph and Gmail mounts, from which upload
+  `run.rs` layers onto the Graph and Gmail mounts, from which upload
   URLs are built (never the request `Host`). Listed on
   `GET /test/cloud/files`.
 - `src/announce.rs` - request-ordered change-script triggers. A
@@ -609,7 +613,7 @@ there.
   gcal are their own listeners.
 - `src/ews/` - Exchange Web Services SOAP + Autodiscover mock
   (own listener, `--ews-port`, AND merged into the Graph
-  listener's router by `main.rs` - the harness has no EWS
+  listener's router by `run.rs` - the harness has no EWS
   endpoint variable, so co-mounting is what makes the surface
   reachable from a harness run). `mod.rs` (router, AppState with
   its own `base_url` for the Autodiscover ExternalEwsUrl, SOAP
@@ -627,7 +631,7 @@ there.
 - `tests/imap.rs` - IMAP integration tests over a duplex stream.
 - `tests/imap_tls.rs` - IMAP STARTTLS and implicit TLS over real TCP
   through `imap::serve`, with the client trusting only the cert PEM
-  `tls::make_identity` returns (the bytes `main.rs` publishes) and
+  `tls::make_identity` returns (the bytes `run.rs` publishes) and
   verifying it against `127.0.0.1` rather than skipping verification.
 - `tests/smtp.rs` - SMTP integration tests over a duplex stream.
 - `tests/smtp_sent.rs` - `[smtp] file_sent` against
@@ -2095,7 +2099,7 @@ safe under the dispatcher mutex - other connections queue briefly
 on the lock but unrelated protocol handling continues on other
 tokio workers); `mock_done()` and `mock_fail("reason")` record a
 `MockExit` signal that `Dispatcher::wait_for_exit` resolves on,
-which `main.rs` races against `wait_for_signal()` to drive a
+which `run.rs` races against `wait_for_signal()` to drive a
 clean (`Done` -> exit 0) or fault (`Fail` -> reason on stderr,
 non-zero exit) shutdown. First call wins, so a chatty script
 can't override an earlier `mock_fail` with a later `mock_done`.

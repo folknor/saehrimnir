@@ -13,7 +13,7 @@
 //! request-log ring or an announce trigger; the router fallback sits
 //! inside both, so an authorised 404 is still logged. The response-status
 //! sink (`request_log::with_response_sink`) wraps the whole listener in
-//! `main.rs` and so does see denials.
+//! `run.rs` and so does see denials.
 
 use axum::{
     Json, Router,

@@ -2,7 +2,7 @@
 //!
 //! Split out of `src/routes.rs` so the JMAP HTTP / OAuth router glue
 //! stays scrollable. Every route here is a test-only entry point
-//! exposed by the same listener as the JMAP API; `main.rs` only
+//! exposed by the same listener as the JMAP API; `run.rs` only
 //! binds the listener on `127.0.0.1`, so these are not reachable
 //! off-loopback. See the `SECURITY TODO` block on
 //! `crate::routes::router` for the full reachability rationale.

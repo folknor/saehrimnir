@@ -12,7 +12,7 @@
 //! is a plain self-signed leaf, not a CA: a client trusts it by adding
 //! that exact cert as a root (OpenSSL / native-tls and rustls both
 //! accept a self-signed leaf as an explicit trust anchor), or by
-//! turning verification off. `main.rs` writes its PEM to a file before
+//! turning verification off. `run.rs` writes its PEM to a file before
 //! the readiness sentinel, so the first case has something to load;
 //! see `reference/orchestration.md`.
 

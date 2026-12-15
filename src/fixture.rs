@@ -1704,7 +1704,7 @@ impl Fixture {
 
     /// Set the UIDVALIDITY epoch. Refused (returning `false`, nothing
     /// changed) when the offset would leave the ledger too little
-    /// headroom for later resets and recreates; `main.rs` checks the CLI
+    /// headroom for later resets and recreates; `run.rs` checks the CLI
     /// value against [`MAX_UIDVALIDITY_EPOCH`] up front.
     pub fn set_uidvalidity_epoch(&mut self, epoch: u32) -> bool {
         if epoch > MAX_UIDVALIDITY_EPOCH {

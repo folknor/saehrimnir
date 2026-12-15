@@ -35,7 +35,7 @@ case-sensitively. A fixture can add redirect-target paths under
 ### Also mounted on the Graph listener
 
 The same router is merged into the Graph listener's router
-(`main.rs`), so every path above answers identically on the Graph
+(`run.rs`), so every path above answers identically on the Graph
 port. The reason is harness plumbing, not protocol modelling: brokkr
 injects a fixed set of `RATATOSKR_TEST_*_ENDPOINT` variables into the
 process under test and there is no EWS slot among them, so a harness

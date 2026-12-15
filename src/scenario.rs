@@ -1,6 +1,6 @@
 //! Scenario = fixture data + optional reactive-callback dispatcher.
 //!
-//! `scenario::load(path)` is the main entry point used by `main.rs`.
+//! `scenario::load(path)` is the main entry point used by `run.rs`.
 //! It dispatches by extension: `.lua` files go through the dellingr
 //! loader (which retains the VM as a [`Dispatcher`] for callbacks);
 //! everything else parses as TOML and produces a static-only

@@ -40,7 +40,7 @@ pub struct AppState {
     /// Externally-visible base URL (`scheme://host[:port]`)
     /// advertised in the JMAP session resource for `apiUrl` /
     /// `downloadUrl` / `uploadUrl` / `eventSourceUrl`. Sourced
-    /// from the bound listener in `main.rs`; tests can pass
+    /// from the bound listener in `run.rs`; tests can pass
     /// `"http://localhost".into()`. We deliberately do NOT
     /// derive this from the inbound `Host` header - a client
     /// sending `Host: evil.com` would otherwise rewrite every
@@ -105,7 +105,7 @@ impl AppState {
 ///   - `GET /test/smtp/submissions`, `DELETE /test/smtp/submissions`,
 ///     `GET /test/requests`, `DELETE /test/requests`,
 ///     `POST /test/fixture/reset`, `POST /test/fixture/step` -
-///     test-only admin routes; safe because `main.rs` binds the
+///     test-only admin routes; safe because `run.rs` binds the
 ///     listener on `127.0.0.1` only.
 ///
 /// 404-via-axum-default (no bypass risk):

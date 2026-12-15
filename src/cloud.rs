@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 /// The externally visible base URL (`http://host:port`) of the listener
-/// a request arrived on. `main.rs` layers it onto the Graph and Gmail
+/// a request arrived on. `run.rs` layers it onto the Graph and Gmail
 /// mounts from the bound socket address; upload URLs, session `Location`s
 /// and share links are built from it, never from the request `Host`
 /// header (the client admits these URLs only on its configured origin).

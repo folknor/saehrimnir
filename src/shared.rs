@@ -36,7 +36,7 @@ use crate::request_log::RequestLog;
 pub type FixtureHandle = Arc<RwLock<Fixture>>;
 
 /// Construct a `FixtureHandle` around an owned `Fixture`. Centralised
-/// so test helpers and `main.rs` don't have to spell `Arc::new(
+/// so test helpers and `run.rs` don't have to spell `Arc::new(
 /// RwLock::new(...))` themselves.
 pub fn handle(fixture: Fixture) -> FixtureHandle {
     Arc::new(RwLock::new(fixture))

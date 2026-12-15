@@ -1,9 +1,9 @@
 //! Library surface for `saehrimnir`.
 //!
-//! `main.rs` keeps the runtime entry (signal handling, sentinel,
-//! graceful shutdown). Everything else lives here so integration tests
-//! can drive the router via `tower::ServiceExt::oneshot` without
-//! binding a port.
+//! Everything lives here, the process entry included ([`run::run`];
+//! `main.rs` only calls it), so integration tests can drive the router
+//! via `tower::ServiceExt::oneshot` without binding a port, and a
+//! consumer depending on this crate can build the binary itself.
 
 // `unwrap_used` is denied at the crate level for production safety, but
 // in test code panicking is the assertion mechanism - keep it
@@ -46,6 +46,7 @@ pub mod push;
 pub mod recurrence;
 pub mod request_log;
 pub mod routes;
+pub mod run;
 pub mod scenario;
 pub mod sentinel;
 pub mod shared;

@@ -22,7 +22,7 @@
 //!   streaming-notification lifecycle `Subscribe`
 //!   (StreamingSubscription) / `GetStreamingEvents` / `Unsubscribe`.
 //!
-//! The same router is mounted twice by `main.rs`: on the dedicated
+//! The same router is mounted twice by `run.rs`: on the dedicated
 //! `--ews-port` listener, and (merged) on the Graph listener. The
 //! harness that drives this mock injects a fixed set of endpoint
 //! environment variables into the process under test and has no EWS
@@ -71,7 +71,7 @@ pub struct AppState {
     pub shared: SharedHandles,
     /// Base URL of this EWS listener (`http://127.0.0.1:PORT`), spliced
     /// into the Autodiscover `ExternalEwsUrl`. Set from the bound
-    /// socket in `main.rs`; a placeholder in tests.
+    /// socket in `run.rs`; a placeholder in tests.
     pub base_url: String,
 }
 
@@ -96,7 +96,7 @@ impl AppState {
 /// Build the EWS / Autodiscover router. Returned fully-stated
 /// (`Router<()>`) so it can either be served on its own listener or
 /// merged into another listener's router - the Graph one, which is
-/// what `main.rs` does to make the surface reachable through the
+/// what `run.rs` does to make the surface reachable through the
 /// harness's Graph endpoint variable.
 ///
 /// Autodiscover is registered under both the lower-case path
@@ -108,7 +108,7 @@ impl AppState {
 /// When `fixture.oauth.enforce` is true, EWS and Autodiscover requests
 /// without a valid `Authorization: Bearer` header are refused before
 /// dispatch. The layer lives on THIS router, not the Graph one,
-/// because `main.rs` merges this router into the Graph listener after
+/// because `run.rs` merges this router into the Graph listener after
 /// Graph's own layers are applied: without it, an enforcing fixture
 /// had an unauthenticated hole on the Graph port (every Graph path,
 /// even the 404 fallback, 401s, while the EWS paths answered 200),
