@@ -83,12 +83,12 @@ async fn full_initial_sync_transcript() {
     // Capability + auth.
     assert!(
         out.contains(
-            "* CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400\r\n"
+            "* CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE ENABLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400\r\n"
         )
     );
     assert!(out.contains("a1 OK CAPABILITY completed\r\n"));
     assert!(out.contains(
-        "a2 OK [CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] LOGIN completed\r\n"
+        "a2 OK [CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE ENABLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] LOGIN completed\r\n"
     ));
     assert!(out.contains("* ENABLED QRESYNC\r\n"));
     assert!(out.contains("a3 OK ENABLE completed\r\n"));
@@ -648,7 +648,8 @@ async fn imap_uid_fetch_log_distinguishes_body_from_metadata() {
         a5 UID FETCH 1 (UID FLAGS) (CHANGEDSINCE 0)\r\n\
         a6 UID FETCH 1 (body.peek[]<00.4> BODY[]<4.4>)\r\n\
         a7 UID FETCH 1 (FLAGS BODY.PEEK[]<0.0>)\r\n\
-        a8 LOGOUT\r\n";
+        a8 UID FETCH 1 (rfc822 rfc822.header rfc822.text BODY.PEEK[] BODY.PEEK[HEADER] BODY.PEEK[TEXT])\r\n\
+        a9 LOGOUT\r\n";
     client.write_all(script).await.unwrap();
     client.shutdown().await.unwrap();
     let mut buf = Vec::new();
@@ -660,7 +661,7 @@ async fn imap_uid_fetch_log_distinguishes_body_from_metadata() {
         .into_iter()
         .filter(|e| e.command == "UID FETCH")
         .collect();
-    assert_eq!(fetches.len(), 5);
+    assert_eq!(fetches.len(), 6);
 
     // Metadata-only fetch.
     let attrs0: Vec<&str> = fetches[0].detail["attrs"]
@@ -699,6 +700,28 @@ async fn imap_uid_fetch_log_distinguishes_body_from_metadata() {
     assert_eq!(fetches[3].detail["body"], serde_json::json!(true));
     assert_eq!(fetches[4].detail["attrs"], serde_json::json!([]));
     assert_eq!(fetches[4].detail["body"], serde_json::json!(false));
+
+    let names = [
+        "RFC822",
+        "RFC822.HEADER",
+        "RFC822.TEXT",
+        "BODY[]",
+        "BODY[HEADER]",
+        "BODY[TEXT]",
+    ];
+    assert_eq!(fetches[5].detail["attrs"], serde_json::json!(names));
+    assert_eq!(fetches[5].detail["body"], serde_json::json!(true));
+    let out = String::from_utf8(buf).unwrap();
+    let (_, response) = out.split_once("a7 BAD").unwrap();
+    let (response, _) = response.split_once("a8 OK UID FETCH completed").unwrap();
+    for (alias, body) in names[..3].iter().zip(&names[3..]) {
+        let literal = |name| {
+            let (_, rest) = response.split_once(&format!(" {name} {{")).unwrap();
+            let (size, bytes) = rest.split_once("}\r\n").unwrap();
+            &bytes.as_bytes()[..size.parse::<usize>().unwrap()]
+        };
+        assert_eq!(literal(alias), literal(body), "{alias}");
+    }
 }
 
 // ── UID STORE / COPY / EXPUNGE persistence ─────────────────────────

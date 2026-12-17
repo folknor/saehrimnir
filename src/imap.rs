@@ -37,7 +37,7 @@ pub const GREETING: &str = "* OK saehrimnir IMAP4rev1 ready\r\n";
 /// either transport. The `AUTH=` mechanisms are every one
 /// `cmd_authenticate` completes.
 pub const CAPABILITIES: &str = "IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR \
-     IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400";
+     IDLE ENABLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400";
 
 /// Other-users namespace prefix (RFC 2342). Mailboxes another account
 /// has shared with the authenticated one (via a fixture `[[acl]]`
@@ -4997,6 +4997,9 @@ enum BodySection {
     Full,
     Header,
     Text,
+    Rfc822,
+    Rfc822Header,
+    Rfc822Text,
     /// `BODY[section]` where section is a dotted path of 1-based part
     /// numbers into the MIME tree (`1`, `1.2`). For single-part
     /// messages, only `BODY[1]` is valid (and equivalent to
@@ -5014,6 +5017,9 @@ impl BodySection {
             Self::Full => "BODY[]".into(),
             Self::Header => "BODY[HEADER]".into(),
             Self::Text => "BODY[TEXT]".into(),
+            Self::Rfc822 => "RFC822".into(),
+            Self::Rfc822Header => "RFC822.HEADER".into(),
+            Self::Rfc822Text => "RFC822.TEXT".into(),
             Self::Part(path) => format!("BODY[{}]", section_string(path)),
             Self::PartMime(path) => format!("BODY[{}.MIME]", section_string(path)),
         }
@@ -5105,15 +5111,22 @@ fn fetch_attr_name(attr: &FetchAttr) -> String {
 /// Parse an upper-cased BODY section with an optional partial suffix,
 /// or an exact RFC822 alias.
 fn parse_body_attr(token: &str) -> Option<FetchAttr> {
-    let (section, suffix) = match token {
-        "RFC822" => ("", ""),
-        "RFC822.HEADER" => ("HEADER", ""),
-        "RFC822.TEXT" => ("TEXT", ""),
-        other => other
-            .strip_prefix("BODY[")
-            .or_else(|| other.strip_prefix("BODY.PEEK["))?
-            .split_once(']')?,
+    let alias = match token {
+        "RFC822" => Some(BodySection::Rfc822),
+        "RFC822.HEADER" => Some(BodySection::Rfc822Header),
+        "RFC822.TEXT" => Some(BodySection::Rfc822Text),
+        _ => None,
     };
+    if let Some(section) = alias {
+        return Some(FetchAttr::Body {
+            section,
+            partial: None,
+        });
+    }
+    let (section, suffix) = token
+        .strip_prefix("BODY[")
+        .or_else(|| token.strip_prefix("BODY.PEEK["))?
+        .split_once(']')?;
     // A section path is one or more non-zero part numbers joined by `.`.
     let path = |s: &str| -> Option<Vec<u32>> {
         s.split('.')
@@ -5476,14 +5489,17 @@ fn fetch_response_line(
                 use std::fmt::Write as _;
 
                 let bytes = match section {
-                    BodySection::Full | BodySection::Header | BodySection::Text => {
+                    BodySection::Full | BodySection::Rfc822 => {
                         let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
-                        let bytes = match section {
-                            BodySection::Full => &r.full,
-                            BodySection::Header => &r.headers,
-                            _ => &r.text,
-                        };
-                        Some(Cow::Borrowed(bytes.as_ref()))
+                        Some(Cow::Borrowed(r.full.as_ref()))
+                    }
+                    BodySection::Header | BodySection::Rfc822Header => {
+                        let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
+                        Some(Cow::Borrowed(r.headers.as_ref()))
+                    }
+                    BodySection::Text | BodySection::Rfc822Text => {
+                        let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
+                        Some(Cow::Borrowed(r.text.as_ref()))
                     }
                     BodySection::Part(p) => render_part_n(email, p).map(Cow::Owned),
                     BodySection::PartMime(p) => render_part_n_mime(email, p).map(Cow::Owned),
@@ -6199,7 +6215,7 @@ mod tests {
         assert!(out.contains(GREETING));
         assert!(
             out.contains(
-                "* CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400\r\n"
+                "* CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE ENABLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400\r\n"
             ),
             "got: {out:?}"
         );
@@ -6261,7 +6277,7 @@ mod tests {
         let out = run_script(b"a LOGIN \"alice\" \"hunter2\"\r\n").await;
         assert!(
             out.contains(
-                "a OK [CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] LOGIN completed"
+                "a OK [CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE ENABLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] LOGIN completed"
             ),
             "got: {out:?}"
         );
@@ -6281,7 +6297,7 @@ mod tests {
         let out = run_script(b"a AUTHENTICATE PLAIN AGFsaWNlAGh1bnRlcg==\r\n").await;
         assert!(
             out.contains(
-                "a OK [CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] PLAIN authentication accepted"
+                "a OK [CAPABILITY IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE ENABLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400] PLAIN authentication accepted"
             ),
             "got: {out:?}"
         );
@@ -6955,7 +6971,7 @@ mod tests {
                 "BODY[]<0.4>",
                 "BODY[HEADER]<2.1>",
                 "BODY[TEXT]<3.1>",
-                "BODY[]"
+                "RFC822"
             ]
         );
         for bad in [

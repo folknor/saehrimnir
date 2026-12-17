@@ -187,7 +187,8 @@ contract harness scripts can rely on.
   and not recorded.
 - `detail.attrs` (UID FETCH only): the parsed FETCH item list as a
   JSON array of stable string labels (`"UID"`, `"FLAGS"`,
-  `"INTERNALDATE"`, `"RFC822.SIZE"`, `"BODY[]"`, `"BODY[HEADER]"`,
+  `"INTERNALDATE"`, `"RFC822.SIZE"`, `"RFC822"`, `"RFC822.HEADER"`,
+  `"RFC822.TEXT"`, `"BODY[]"`, `"BODY[HEADER]"`,
   `"BODY[TEXT]"`, `"BODYSTRUCTURE"`, `"BODY[N]"`, `"BODY[N.MIME]"`).
   Partial body fetches include the parsed `<offset.count>` suffix,
   for example `"BODY[]<0.4194304>"`.

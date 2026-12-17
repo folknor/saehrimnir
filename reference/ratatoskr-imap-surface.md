@@ -96,9 +96,9 @@ The mock advertises:
   `CHANGEDSINCE` modifier in FETCH. Probed in `connection.rs`,
   used in `client/commands.rs`.
 - `QRESYNC` (RFC 7162) - efficient resync. The mock advertises
-  `QRESYNC` and answers `ENABLE QRESYNC` with `* ENABLED QRESYNC`.
-  The mock currently omits `ENABLE` from `CAPABILITY`, so the client
-  uses CONDSTORE against it.
+  `ENABLE` and `QRESYNC` in CAPABILITY and post-authentication
+  capability responses. It answers `ENABLE QRESYNC` with
+  `* ENABLED QRESYNC`.
 - `NAMESPACE` (RFC 2342) - advertised and implemented. Returns the
   personal namespace (`("" "/")`), the other-users namespace
   (`("#user/" "/")`) that surfaces shared folders, and a NIL shared
@@ -358,10 +358,10 @@ the requested origin as `BODY[section]<offset>` and serves up to
 `count` octets of that section's usual bytes. Offsets at or beyond EOF
 yield a zero-length literal. A missing MIME section yields `NIL` under
 the requested section and origin. Malformed ranges and partial suffixes
-on `RFC822` aliases cause `BAD`. The mock currently returns
-`RFC822`, `RFC822.HEADER` and `RFC822.TEXT` under the corresponding
-`BODY[]`, `BODY[HEADER]` and `BODY[TEXT]` response names. The client's
-decoder recognizes both spellings.
+on `RFC822` aliases cause `BAD`. The mock returns `RFC822`,
+`RFC822.HEADER` and `RFC822.TEXT` under their own response names, with
+the same literal bytes as `BODY[]`, `BODY[HEADER]` and `BODY[TEXT]`,
+respectively. A FETCH can request both names for a section.
 
 ## Message fetching - delta / CONDSTORE
 
