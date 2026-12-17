@@ -11,21 +11,6 @@ can run side by side.
 
 ## Mock divergences (code)
 
-### B-1 IMAP partial body FETCH is not parsed
-
-- Status: verified (client side in bifrost, parser read in the mock).
-- The client reads raw bodies in chunks: `UID FETCH <uid>
-  (BODY.PEEK[]<0.4194304>)`, then later ranged chunks, expecting
-  `BODY[]<0>` replies (`research/bifrost/crates/imap/src/account/scripted/blob.rs`,
-  `account/blob.rs`). A whole `BODY.PEEK[]` is still used for small
-  messages.
-- The mock's `parse_fetch_attrs` / `parse_part_section` only accept
-  `BODY[]`, `BODY.PEEK[]` and `BODY[section]` with no `<origin.count>`
-  suffix, so the first ranged read most likely replies `BAD`.
-- The raw-read test (`uid_fetch_body_peek_always_carries_uid` in
-  `tests/imap.rs`) pins only the whole-body form.
-- Footprint: `src/imap.rs`, `tests/imap.rs`, `reference/ratatoskr-imap-surface.md`.
-
 ### B-2 Graph directory search ignores `$search`
 
 - Status: unverified.

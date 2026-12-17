@@ -753,16 +753,7 @@ impl Conn {
                 .join(" ");
             let (attrs_str, _modifiers) = split_attrs_and_modifiers(&attr_tail);
             let attrs = parse_fetch_attrs(attrs_str).unwrap_or_default();
-            let body = attrs.iter().any(|a| {
-                matches!(
-                    a,
-                    FetchAttr::BodyFull
-                        | FetchAttr::BodyHeader
-                        | FetchAttr::BodyText
-                        | FetchAttr::BodyPart(_)
-                        | FetchAttr::BodyPartMime(_)
-                )
-            });
+            let body = attrs.iter().any(|a| matches!(a, FetchAttr::Body { .. }));
             let attr_names: Vec<String> = attrs.iter().map(fetch_attr_name).collect();
             detail["attrs"] = serde_json::json!(attr_names);
             detail["body"] = serde_json::json!(body);
@@ -2353,7 +2344,10 @@ impl Conn {
         // several fast ones. Body leaves (plain / HTML) are not gated.
         for (seq, uid, modseq, email) in snapshot {
             for attr in &attrs {
-                if let FetchAttr::BodyPart(p) = attr
+                if let FetchAttr::Body {
+                    section: BodySection::Part(p),
+                    ..
+                } = attr
                     && let Some(att) = section_attachment(&email, p)
                 {
                     self.latency.sleep_for_attachment(&att.blob_id).await;
@@ -4994,24 +4988,74 @@ enum FetchAttr {
     /// appends it whenever CONDSTORE is enabled (we advertise
     /// `CONDSTORE QRESYNC`), and rejects a value of 0.
     ModSeq,
-    /// `BODY[]` or `BODY.PEEK[]`. We treat them identically because
-    /// v0 does not implement flag side-effects.
-    BodyFull,
-    /// `BODY[HEADER]` or `.PEEK[HEADER]`.
-    BodyHeader,
-    /// `BODY[TEXT]` or `.PEEK[TEXT]`.
-    BodyText,
+    /// BODY and BODY.PEEK both read without flag side effects.
+    Body {
+        section: BodySection,
+        partial: Option<PartialRange>,
+    },
     /// `BODYSTRUCTURE`. Nested IMAP body structure per RFC 3501 §7.4.2.
     BodyStructure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BodySection {
+    Full,
+    Header,
+    Text,
     /// `BODY[section]` where section is a dotted path of 1-based part
     /// numbers into the MIME tree (`1`, `1.2`). For single-part
     /// messages, only `BODY[1]` is valid (and equivalent to
     /// `BODY[TEXT]`).
-    BodyPart(Vec<u32>),
+    Part(Vec<u32>),
     /// `BODY[section.MIME]` - the MIME headers of that part (the
     /// part-level Content-Type / Content-Transfer-Encoding /
     /// Content-Disposition block) without the part body itself.
-    BodyPartMime(Vec<u32>),
+    PartMime(Vec<u32>),
+}
+
+impl BodySection {
+    fn fetch_name(&self) -> String {
+        match self {
+            Self::Full => "BODY[]".into(),
+            Self::Header => "BODY[HEADER]".into(),
+            Self::Text => "BODY[TEXT]".into(),
+            Self::Part(path) => format!("BODY[{}]", section_string(path)),
+            Self::PartMime(path) => format!("BODY[{}.MIME]", section_string(path)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PartialRange {
+    origin: u32,
+    count: u32,
+}
+
+impl PartialRange {
+    fn parse(suffix: &str) -> Option<Self> {
+        let (origin, count) = suffix
+            .strip_prefix('<')?
+            .strip_suffix('>')?
+            .split_once('.')?;
+        // RFC 3501 section 9 uses number for origin and nz-number for count.
+        if !origin.as_bytes().iter().all(u8::is_ascii_digit)
+            || !count.as_bytes().iter().all(u8::is_ascii_digit)
+            || count.starts_with('0')
+        {
+            return None;
+        }
+        Some(Self {
+            origin: origin.parse().ok()?,
+            count: count.parse().ok()?,
+        })
+    }
+
+    fn slice(self, bytes: &[u8]) -> &[u8] {
+        let origin = usize::try_from(self.origin).unwrap_or(usize::MAX);
+        let count = usize::try_from(self.count).unwrap_or(usize::MAX);
+        let remainder = bytes.get(origin..).unwrap_or_default();
+        &remainder[..count.min(remainder.len())]
+    }
 }
 
 fn parse_fetch_attrs(s: &str) -> Option<Vec<FetchAttr>> {
@@ -5031,11 +5075,8 @@ fn parse_fetch_attrs(s: &str) -> Option<Vec<FetchAttr>> {
             "RFC822.SIZE" => FetchAttr::Rfc822Size,
             "ENVELOPE" => FetchAttr::Envelope,
             "MODSEQ" => FetchAttr::ModSeq,
-            "RFC822" | "BODY[]" | "BODY.PEEK[]" => FetchAttr::BodyFull,
-            "BODY[HEADER]" | "BODY.PEEK[HEADER]" | "RFC822.HEADER" => FetchAttr::BodyHeader,
-            "BODY[TEXT]" | "BODY.PEEK[TEXT]" | "RFC822.TEXT" => FetchAttr::BodyText,
             "BODYSTRUCTURE" => FetchAttr::BodyStructure,
-            other => parse_part_section(other)?,
+            other => parse_body_attr(other)?,
         };
         if !out.contains(&attr) {
             out.push(attr);
@@ -5055,34 +5096,50 @@ fn fetch_attr_name(attr: &FetchAttr) -> String {
         FetchAttr::Rfc822Size => "RFC822.SIZE".into(),
         FetchAttr::Envelope => "ENVELOPE".into(),
         FetchAttr::ModSeq => "MODSEQ".into(),
-        FetchAttr::BodyFull => "BODY[]".into(),
-        FetchAttr::BodyHeader => "BODY[HEADER]".into(),
-        FetchAttr::BodyText => "BODY[TEXT]".into(),
+        FetchAttr::Body { section, partial } => {
+            let name = section.fetch_name();
+            match partial {
+                Some(range) => format!("{name}<{}.{}>", range.origin, range.count),
+                None => name,
+            }
+        }
         FetchAttr::BodyStructure => "BODYSTRUCTURE".into(),
-        FetchAttr::BodyPart(p) => format!("BODY[{}]", section_string(p)),
-        FetchAttr::BodyPartMime(p) => format!("BODY[{}.MIME]", section_string(p)),
     }
 }
 
-/// Parse `BODY[N]` / `BODY.PEEK[N]` / `BODY[N.MIME]` /
-/// `BODY.PEEK[N.MIME]` into the matching `FetchAttr`. Caller passes
-/// the upper-cased token. Returns `None` for anything else.
-fn parse_part_section(token: &str) -> Option<FetchAttr> {
-    let after = token
-        .strip_prefix("BODY[")
-        .or_else(|| token.strip_prefix("BODY.PEEK["))?;
-    let inner = after.strip_suffix(']')?;
+/// Parse an upper-cased BODY section with an optional partial suffix,
+/// or an exact RFC822 alias.
+fn parse_body_attr(token: &str) -> Option<FetchAttr> {
+    let (section, suffix) = match token {
+        "RFC822" => ("", ""),
+        "RFC822.HEADER" => ("HEADER", ""),
+        "RFC822.TEXT" => ("TEXT", ""),
+        other => other
+            .strip_prefix("BODY[")
+            .or_else(|| other.strip_prefix("BODY.PEEK["))?
+            .split_once(']')?,
+    };
     // A section path is one or more non-zero part numbers joined by `.`.
     let path = |s: &str| -> Option<Vec<u32>> {
         s.split('.')
             .map(|n| n.parse::<u32>().ok().filter(|&n| n != 0))
             .collect()
     };
-    if let Some(num) = inner.strip_suffix(".MIME") {
-        Some(FetchAttr::BodyPartMime(path(num)?))
+    let section = match section {
+        "" => BodySection::Full,
+        "HEADER" => BodySection::Header,
+        "TEXT" => BodySection::Text,
+        other => match other.strip_suffix(".MIME") {
+            Some(num) => BodySection::PartMime(path(num)?),
+            None => BodySection::Part(path(other)?),
+        },
+    };
+    let partial = if suffix.is_empty() {
+        None
     } else {
-        Some(FetchAttr::BodyPart(path(inner)?))
-    }
+        Some(PartialRange::parse(suffix)?)
+    };
+    Some(FetchAttr::Body { section, partial })
 }
 
 /// Returns `Ok((Some(modseq), vanished))` if the modifiers contained
@@ -5416,38 +5473,37 @@ fn fetch_response_line(
                 // cache advances.
                 write!(out, "MODSEQ ({modseq})").expect("writing to Vec succeeds");
             }
-            FetchAttr::BodyFull => {
-                let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
-                push_fetch_literal(&mut out, "BODY[]", &r.full);
-            }
-            FetchAttr::BodyHeader => {
-                let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
-                push_fetch_literal(&mut out, "BODY[HEADER]", &r.headers);
-            }
-            FetchAttr::BodyText => {
-                let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
-                push_fetch_literal(&mut out, "BODY[TEXT]", &r.text);
-            }
             FetchAttr::BodyStructure => {
                 write!(out, "BODYSTRUCTURE {}", render_bodystructure(email))
                     .expect("writing to Vec succeeds");
             }
-            FetchAttr::BodyPart(p) => {
-                let n = section_string(p);
-                match render_part_n(email, p) {
-                    Some(bytes) => {
-                        push_fetch_literal(&mut out, &format!("BODY[{n}]"), &bytes);
+            FetchAttr::Body { section, partial } => {
+                use std::borrow::Cow;
+                use std::fmt::Write as _;
+
+                let bytes = match section {
+                    BodySection::Full | BodySection::Header | BodySection::Text => {
+                        let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
+                        let bytes = match section {
+                            BodySection::Full => &r.full,
+                            BodySection::Header => &r.headers,
+                            _ => &r.text,
+                        };
+                        Some(Cow::Borrowed(bytes.as_ref()))
                     }
-                    None => write!(out, "BODY[{n}] NIL").expect("writing to Vec succeeds"),
+                    BodySection::Part(p) => render_part_n(email, p).map(Cow::Owned),
+                    BodySection::PartMime(p) => render_part_n_mime(email, p).map(Cow::Owned),
+                };
+                let mut name = section.fetch_name();
+                if let Some(range) = partial {
+                    write!(name, "<{}>", range.origin).expect("writing to String succeeds");
                 }
-            }
-            FetchAttr::BodyPartMime(p) => {
-                let n = section_string(p);
-                match render_part_n_mime(email, p) {
+                match bytes {
                     Some(bytes) => {
-                        push_fetch_literal(&mut out, &format!("BODY[{n}.MIME]"), &bytes);
+                        let bytes = partial.map_or(bytes.as_ref(), |range| range.slice(&bytes));
+                        push_fetch_literal(&mut out, &name, bytes);
                     }
-                    None => write!(out, "BODY[{n}.MIME] NIL").expect("writing to Vec succeeds"),
+                    None => write!(out, "{name} NIL").expect("writing to Vec succeeds"),
                 }
             }
         }
@@ -6878,7 +6934,10 @@ mod tests {
                 FetchAttr::Uid,
                 FetchAttr::Flags,
                 FetchAttr::InternalDate,
-                FetchAttr::BodyFull
+                FetchAttr::Body {
+                    section: BodySection::Full,
+                    partial: None
+                }
             ]
         );
         // De-duplicated.
@@ -6887,6 +6946,44 @@ mod tests {
         // Bare attribute (no parens) also works.
         let a = parse_fetch_attrs("FLAGS").unwrap();
         assert_eq!(a, vec![FetchAttr::Flags]);
+    }
+
+    #[test]
+    fn parse_fetch_attrs_validates_partial_ranges() {
+        let attrs = parse_fetch_attrs(
+            "(BODY.PEEK[]<00.4> body[]<0.4> BODY[HEADER]<2.1> BODY.PEEK[TEXT]<3.1> RFC822)",
+        )
+        .unwrap();
+        let names: Vec<_> = attrs.iter().map(fetch_attr_name).collect();
+        assert_eq!(
+            names,
+            [
+                "BODY[]<0.4>",
+                "BODY[HEADER]<2.1>",
+                "BODY[TEXT]<3.1>",
+                "BODY[]"
+            ]
+        );
+        for bad in [
+            "BODY[]<0.0>",
+            "BODY[]<0.01>",
+            "BODY[]<0>",
+            "BODY[]<.4>",
+            "BODY[]<0.>",
+            "BODY[]<0.4.5>",
+            "BODY[]<-1.4>",
+            "BODY[]<+0.4>",
+            "BODY[]<0.+4>",
+            "BODY[]<0.4>junk",
+            "BODY[]<4294967296.1>",
+            "BODY[]<0.4294967296>",
+            "BODY<0.4>",
+            "RFC822<0.4>",
+            "RFC822.HEADER<0.4>",
+            "RFC822.TEXT<0.4>",
+        ] {
+            assert!(parse_fetch_attrs(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

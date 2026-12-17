@@ -314,10 +314,9 @@ CONDSTORE is enabled. Two consequences for the mock:
   `MODSEQ` to the response even if the client did not list it
   (RFC 7162 3.1.4.1).
 - The client's raw body read is a `UID FETCH <uid> (BODY.PEEK[]<offset.count>)`
-  PARTIAL fetch, in chunks (the first is `<0.4194304>`), answered by
-  `BODY[]<offset>` data. The mock's FETCH attribute parser does not
-  model the `<offset.count>` partial suffix, so such a FETCH is `BAD`
-  today. The request carries NO `UID` item, and the client keys
+  in chunks (the first is `<0.4194304>`), answered by `BODY[]<offset>`
+  data. The client also uses whole-message `BODY.PEEK[]` reads. The
+  request can omit the `UID` item, and the client keys
   each response on its UID: a response without one counts as "no
   answer for that UID", which it reports as a missing message (an
   expunged message). RFC 3501 6.4.8 / RFC 9051 6.4.9 require the UID
@@ -360,6 +359,16 @@ same part tree with its original MIME boundaries, transfer encodings
 and part slices. The opaque `body_raw_bytes` fixture override
 answers `BODYSTRUCTURE` with one text/plain leaf and only section `1`
 (see `reference/fixture-format.md`).
+
+Every supported `BODY[...]` and `BODY.PEEK[...]` section accepts
+`<offset.count>` (RFC 3501 sections 6.4.5 and 9). The offset is a
+zero-based unsigned 32-bit octet position and the count is a positive
+unsigned 32-bit decimal with a nonzero first digit. The response names
+the requested origin as `BODY[section]<offset>` and serves up to
+`count` octets of that section's usual bytes. Offsets at or beyond EOF
+yield a zero-length literal. A missing MIME section yields `NIL` under
+the requested section and origin. Malformed ranges and partial suffixes
+on `RFC822` aliases cause `BAD`.
 
 ## Message fetching - delta / CONDSTORE
 

@@ -189,6 +189,8 @@ contract harness scripts can rely on.
   JSON array of stable string labels (`"UID"`, `"FLAGS"`,
   `"INTERNALDATE"`, `"RFC822.SIZE"`, `"BODY[]"`, `"BODY[HEADER]"`,
   `"BODY[TEXT]"`, `"BODYSTRUCTURE"`, `"BODY[N]"`, `"BODY[N.MIME]"`).
+  Partial body fetches include the parsed `<offset.count>` suffix,
+  for example `"BODY[]<0.4194304>"`.
   Empty array when the attribute list fails to parse; the raw line
   is still in `detail.args` for debugging.
 - `detail.body` (UID FETCH only): `true` when any item in `attrs`

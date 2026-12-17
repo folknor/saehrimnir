@@ -648,7 +648,9 @@ async fn imap_uid_fetch_log_distinguishes_body_from_metadata() {
         a3 UID FETCH 1:* (UID FLAGS INTERNALDATE)\r\n\
         a4 UID FETCH 1 (UID BODY.PEEK[])\r\n\
         a5 UID FETCH 1 (UID FLAGS) (CHANGEDSINCE 0)\r\n\
-        a6 LOGOUT\r\n";
+        a6 UID FETCH 1 (body.peek[]<00.4> BODY[]<4.4>)\r\n\
+        a7 UID FETCH 1 (FLAGS BODY.PEEK[]<0.0>)\r\n\
+        a8 LOGOUT\r\n";
     client.write_all(script).await.unwrap();
     client.shutdown().await.unwrap();
     let mut buf = Vec::new();
@@ -660,7 +662,7 @@ async fn imap_uid_fetch_log_distinguishes_body_from_metadata() {
         .into_iter()
         .filter(|e| e.command == "UID FETCH")
         .collect();
-    assert_eq!(fetches.len(), 3);
+    assert_eq!(fetches.len(), 5);
 
     // Metadata-only fetch.
     let attrs0: Vec<&str> = fetches[0].detail["attrs"]
@@ -691,6 +693,14 @@ async fn imap_uid_fetch_log_distinguishes_body_from_metadata() {
         .collect();
     assert_eq!(attrs2, ["UID", "FLAGS"]);
     assert_eq!(fetches[2].detail["body"], serde_json::json!(false));
+
+    assert_eq!(
+        fetches[3].detail["attrs"],
+        serde_json::json!(["BODY[]<0.4>", "BODY[]<4.4>"])
+    );
+    assert_eq!(fetches[3].detail["body"], serde_json::json!(true));
+    assert_eq!(fetches[4].detail["attrs"], serde_json::json!([]));
+    assert_eq!(fetches[4].detail["body"], serde_json::json!(false));
 }
 
 // ── UID STORE / COPY / EXPUNGE persistence ─────────────────────────
@@ -2117,6 +2127,34 @@ async fn uid_fetch_body_peek_always_carries_uid() {
     assert!(out.contains("A003 OK UID FETCH completed\r\n"), "{out}");
 }
 
+#[tokio::test]
+async fn uid_fetch_partial_body_peek_uses_rfc822_octets() {
+    let script = b"\
+        a1 LOGIN u p\r\n\
+        a2 SELECT INBOX\r\n\
+        a3 UID FETCH 2 (BODY.PEEK[])\r\n\
+        a4 UID FETCH 2 (BODY.PEEK[]<0.4194304>)\r\n\
+        a5 UID FETCH 2 (BODY.PEEK[]<0.4> BODY.PEEK[]<4.4294967295>)\r\n\
+        a6 UID FETCH 2 BODY.PEEK[]<4294967295.4294967295>\r\n\
+        a7 UID FETCH 2 (FLAGS BODY.PEEK[]<0.0>)\r\n\
+        a8 LOGOUT\r\n";
+    let out = run_with_imap_small(script).await;
+    let (_, whole) = out.split_once("* 2 FETCH (UID 2 BODY[] {").unwrap();
+    let (len, whole) = whole.split_once("}\r\n").unwrap();
+    let len: usize = len.parse().unwrap();
+    let full = &whole[..len];
+    assert!(out.contains(&format!(
+        "* 2 FETCH (UID 2 BODY[]<0> {{{len}}}\r\n{full})\r\na4 OK UID FETCH completed\r\n"
+    )));
+    let (head, tail) = full.split_at(4);
+    assert!(out.contains(&format!(
+        "* 2 FETCH (UID 2 BODY[]<0> {{4}}\r\n{head} BODY[]<4> {{{}}}\r\n{tail})\r\na5 OK UID FETCH completed\r\n",
+        tail.len()
+    )));
+    assert!(out.contains("* 2 FETCH (UID 2 BODY[]<4294967295> {0}\r\n)\r\na6 OK"));
+    assert!(out.contains("a7 BAD UID FETCH bad attribute list\r\n"));
+}
+
 /// After an expunge the remaining message's sequence number and UID
 /// differ. The raw read must answer under the UID it was asked for.
 #[tokio::test]
@@ -3165,6 +3203,24 @@ async fn raw_mime_fetch_preserves_encoded_part_sections() {
 }
 
 #[tokio::test]
+async fn uid_fetch_partial_mime_sections_slice_the_selected_section() {
+    let out = run_with_fixture_path(
+        "fixtures/body-raw.toml",
+        b"\
+        a1 LOGIN test@example.com pass\r\n\
+        a2 SELECT INBOX\r\n\
+        a3 UID FETCH 1 (BODY.PEEK[1.1]<5.3> BODY[2]<1.9> BODY.PEEK[2.MIME]<0.7> BODY[99]<3.1>)\r\n\
+        a4 UID FETCH 1 (BODY.PEEK[2]<4.1>)\r\n\
+        a5 LOGOUT\r\n",
+    )
+    .await;
+    assert!(out.contains(
+        "* 1 FETCH (UID 1 BODY[1.1]<5> {3}\r\n=20 BODY[2]<1> {3}\r\nAH/ BODY[2.MIME]<0> {7}\r\nContent BODY[99]<3> NIL)\r\na3 OK"
+    ));
+    assert!(out.contains("* 1 FETCH (UID 1 BODY[2]<4> {0}\r\n)\r\na4 OK"));
+}
+
+#[tokio::test]
 async fn append_limit_and_large_eight_bit_message_round_trip() {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -3214,12 +3270,11 @@ async fn append_limit_and_large_eight_bit_message_round_trip() {
     client.read_line(&mut line).await.unwrap();
     assert_eq!(line, "d OK [APPENDUID 1 2] APPEND completed\r\n");
 
-    client
-        .write_all(
-            b"e SELECT INBOX\r\nf UID FETCH 2 (RFC822.SIZE BODY.PEEK[] BODY.PEEK[TEXT] BODY.PEEK[1])\r\ng LOGOUT\r\n",
-        )
-        .await
-        .unwrap();
+    let origin = headers.len() - 1;
+    let script = format!(
+        "e SELECT INBOX\r\nf UID FETCH 2 (RFC822.SIZE BODY.PEEK[] BODY.PEEK[TEXT] BODY.PEEK[1])\r\ng UID FETCH 2 (BODY.PEEK[]<{origin}.2>)\r\nh LOGOUT\r\n"
+    );
+    client.write_all(script.as_bytes()).await.unwrap();
     let mut output = Vec::new();
     client.read_to_end(&mut output).await.unwrap();
     task.await.unwrap().unwrap();
@@ -3241,5 +3296,8 @@ async fn append_limit_and_large_eight_bit_message_round_trip() {
         .strip_prefix(format!(" BODY[1] {{{}}}\r\n", body.len()).as_bytes())
         .unwrap();
     let remaining = remaining.strip_prefix(body.as_slice()).unwrap();
-    assert!(remaining.starts_with(b")\r\nf OK UID FETCH completed\r\n"));
+    let prefix =
+        format!(")\r\nf OK UID FETCH completed\r\n* 2 FETCH (UID 2 BODY[]<{origin}> {{2}}\r\n");
+    let remaining = remaining.strip_prefix(prefix.as_bytes()).unwrap();
+    assert!(remaining.starts_with(b"\n\xff)\r\ng OK UID FETCH completed\r\n"));
 }
