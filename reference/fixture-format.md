@@ -1521,6 +1521,9 @@ The mock refuses to start (non-zero exit, stderr message) if:
   These ids occupy complete DAV URL path segments. The same rule
   applies to MKCALENDAR's decoded id and to `contact_folder_create`
   when its change step runs.
+- A contact folder uses the exact id `default` without `is_default = true`.
+  Graph reserves that name for the account's default contact folder.
+  Scripted creation applies the same rule when its change step runs.
 - An event or contact id is empty, `.` or `..`. These ids also appear
   as bare URL segments in other protocols. The same rule applies to
   `event_create` and `contact_create` in a change script.
@@ -1713,8 +1716,13 @@ Op contracts:
   ids, missing or foreign parents, unknown accounts, and a second
   default in the resolved account.
 - **`contact_folder_update`**: array of `{ id, display_name?,
-  parent_folder_id? }`. At least one field must be set. A new parent
-  must exist in the same account and preserve an acyclic hierarchy.
+  parent_folder_id?, clear_parent_folder_id? }`. A new parent must exist
+  in the same account and preserve an acyclic hierarchy. In Lua and TOML,
+  set `clear_parent_folder_id = true` by itself or alongside a display
+  name to clear the stored parent. Omit both parent fields to keep the
+  existing parent. The clear flag defaults to false. A parentless folder
+  appears under the current default in Graph, or top-level without a
+  default. At least one change field is required.
 - **`contact_folder_destroy`**: array of folder-id strings. Apply
   rejects destruction while any contact or child folder references
   the folder.

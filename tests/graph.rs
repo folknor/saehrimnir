@@ -3256,6 +3256,193 @@ async fn graph_default_book_contacts_delta_walk() {
     assert_eq!(v3["value"].as_array().unwrap().len(), 3);
 }
 
+#[tokio::test]
+async fn graph_default_contact_delta_reconciles_a_retired_and_reissued_folder() {
+    let fix = saehrimnir::lua::load_source(
+        r#"
+        fixture({ name = "contact-handoff" })
+        account({ id = "a", name = "a@example.com" })
+        contact_folder({ id = "old-book", display_name = "Old", is_default = true })
+        contact({ id = "departed", folder_id = "old-book", emails = {} })
+        contact({ id = "reused", folder_id = "old-book", emails = {} })
+        change({ id = "empty", contact_destroy = { "departed", "reused" } })
+        change({ id = "retire", contact_folder_destroy = { "old-book" } })
+        change({
+            id = "replace",
+            contact_folder_create = {
+                { id = "new-book", display_name = "New", is_default = true },
+                { id = "old-book", display_name = "Reissued" },
+            },
+            contact_create = {
+                { id = "new-contact", folder_id = "new-book", emails = {} },
+                { id = "reused", folder_id = "old-book", emails = {} },
+            },
+        })
+        "#,
+        "@contact-handoff",
+    )
+    .unwrap();
+    let shared = SharedHandles::for_test(fix);
+    let admin = saehrimnir::routes::router(saehrimnir::routes::AppState::for_test(shared.clone()));
+    let graph = graph::router(graph::AppState::for_test(shared));
+    let bare = "/v1.0/me/contacts/delta";
+    let alias = "/v1.0/users/a/contactFolders/default/contacts/delta";
+    let path = |body: &Value, key: &str| {
+        let link = body[key].as_str().unwrap();
+        format!("/v1.0/{}", link.split_once("/v1.0/").unwrap().1)
+    };
+
+    let (_, bare_first) = get_json_with(graph.clone(), bare).await;
+    let (_, alias_first) = get_json_with(graph.clone(), alias).await;
+    let (_, page_one) = get_json_with(graph.clone(), &format!("{alias}?$top=1")).await;
+    assert_eq!(page_one["value"][0]["id"], "departed");
+
+    for step in ["empty", "retire"] {
+        let (status, body) = send_json(
+            &admin,
+            "POST",
+            "/test/fixture/step",
+            Some(json!({"expect": step})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, gap) = get_json_with(graph.clone(), &path(&alias_first, "@odata.deltaLink")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        gap["value"],
+        json!([
+            {"id": "departed", "@removed": {"reason": "deleted"}},
+            {"id": "reused", "@removed": {"reason": "deleted"}},
+        ])
+    );
+    assert_eq!(
+        get_json_with(graph.clone(), alias).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let (status, body) = send_json(
+        &admin,
+        "POST",
+        "/test/fixture/step",
+        Some(json!({"expect": "replace"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, page_two) =
+        get_json_with(graph.clone(), &path(&page_one, "@odata.nextLink")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page_two["value"], json!([]));
+
+    for prior in [&bare_first, &alias_first, &page_two] {
+        let (status, body) = get_json_with(graph.clone(), &path(prior, "@odata.deltaLink")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["value"][0]["id"], "new-contact");
+        assert_eq!(body["value"][0]["parentFolderId"], "new-book");
+        assert_eq!(
+            body["value"].as_array().unwrap()[1..],
+            gap["value"].as_array().unwrap()[..]
+        );
+        let (_, steady) = get_json_with(graph.clone(), &path(&body, "@odata.deltaLink")).await;
+        assert_eq!(steady["value"], json!([]));
+    }
+    let (_, from_empty) = get_json_with(graph, &path(&gap, "@odata.deltaLink")).await;
+    assert_eq!(from_empty["value"].as_array().unwrap().len(), 1);
+    assert_eq!(from_empty["value"][0]["id"], "new-contact");
+}
+
+#[tokio::test]
+async fn paged_default_contact_bootstrap_accounts_for_rows_created_between_pages() {
+    let app = router_contacts();
+    let (_, first) = get_json_with(app.clone(), "/v1.0/me/contacts/delta?$top=2").await;
+    let (status, created) = send_json(
+        &app,
+        "POST",
+        "/v1.0/me/contacts",
+        Some(json!({"displayName": "Late"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap();
+    let follow = |body: &Value, key: &str| {
+        format!(
+            "/v1.0/{}",
+            body[key].as_str().unwrap().split_once("/v1.0/").unwrap().1
+        )
+    };
+    let (status, last) = get_json_with(app.clone(), &follow(&first, "@odata.nextLink")).await;
+    assert_eq!(status, StatusCode::OK, "{last}");
+    assert_eq!(last["value"][1]["id"], id);
+    let (status, _) = send_json(&app, "DELETE", &format!("/v1.0/me/contacts/{id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, next) = get_json_with(app, &follow(&last, "@odata.deltaLink")).await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(
+        next["value"],
+        json!([{"id": id, "@removed": {"reason": "deleted"}}])
+    );
+}
+
+#[tokio::test]
+async fn scripted_contact_parent_clear_and_reserved_default_id() {
+    let fix = saehrimnir::lua::load_source(
+        r#"
+        fixture({ name = "contact-folder-authoring" })
+        account({ id = "a", name = "a@example.com" })
+        contact_folder({ id = "default", display_name = "Contacts", is_default = true })
+        contact_folder({ id = "parent", display_name = "Parent" })
+        contact_folder({ id = "child", display_name = "Child", parent_folder_id = "parent" })
+        change({
+            id = "rename", contact_folder_update = {{ id = "child", display_name = "Renamed" }},
+        })
+        change({ id = "clear", contact_folder_update = {{ id = "child", clear_parent_folder_id = true }} })
+        change({ id = "retire", contact_folder_destroy = { "default" } })
+        change({ id = "invalid", contact_folder_create = {{ id = "default", display_name = "Reserved" }} })
+        "#,
+        "@contact-folder-authoring",
+    )
+    .unwrap();
+    let shared = SharedHandles::for_test(fix);
+    let admin = saehrimnir::routes::router(saehrimnir::routes::AppState::for_test(shared.clone()));
+    let graph = graph::router(graph::AppState::for_test(shared));
+    for (step, parent) in [("rename", "parent"), ("clear", "default")] {
+        let (status, body) = send_json(
+            &admin,
+            "POST",
+            "/test/fixture/step",
+            Some(json!({"expect": step})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, child) = get_json_with(graph.clone(), "/v1.0/me/contactFolders/child").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(child["parentFolderId"], parent);
+    }
+    for (step, expected) in [
+        ("retire", StatusCode::OK),
+        ("invalid", StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let (status, body) = send_json(
+            &admin,
+            "POST",
+            "/test/fixture/step",
+            Some(json!({"expect": step})),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+        if step == "invalid" {
+            assert_eq!(body["kind"], "invalidProperties");
+        }
+    }
+    assert_eq!(
+        get_json_with(graph, "/v1.0/me/contactFolders/default")
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
 /// A mail-only fixture (no contact folders at all - the shape of the
 /// consumer's `graph-initial`) still has the default book that is
 /// always discovered, so its delta is an empty page plus deltaLink.

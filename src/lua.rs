@@ -2144,11 +2144,16 @@ fn read_contact_folder_update(
         let id = read_string(state, entry_idx, "id")?;
         let display_name = read_string_opt(state, entry_idx, "display_name")?;
         let parent_folder_id = read_string_opt(state, entry_idx, "parent_folder_id")?;
+        let clear_parent_folder_id =
+            read_bool_opt(state, entry_idx, "clear_parent_folder_id")?.unwrap_or(false);
         state.pop(1)?;
-        let op = crate::fixture::contact_folder_update_op(id, display_name, parent_folder_id)
-            .map_err(|e| {
-                state.error(host_error(format!("contact_folder_update entry {i}: {e}")))
-            })?;
+        let op = crate::fixture::contact_folder_update_op(
+            id,
+            display_name,
+            parent_folder_id,
+            clear_parent_folder_id,
+        )
+        .map_err(|e| state.error(host_error(format!("contact_folder_update entry {i}: {e}"))))?;
         ops.push(op);
     }
     state.pop(1)?;

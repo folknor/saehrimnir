@@ -849,6 +849,50 @@ async fn name_boundary_updates_change_the_etag_and_survive_same_display_writes()
 }
 
 #[tokio::test]
+async fn people_name_writes_preserve_fetched_spelling_and_refuse_conflicts() {
+    let app = people_router();
+    let create = "/v1/people:createContact";
+    let (status, refused) = send_json(
+        &app,
+        "POST",
+        create,
+        &serde_json::json!({
+            "names": [{"givenName": "Ada", "familyName": "Lovelace", "displayName": "Grace Hopper"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+
+    let (status, before) = send_json(
+        &app,
+        "POST",
+        create,
+        &serde_json::json!({
+            "names": [{"displayName": "Ada  Lovelace"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert_eq!(before["names"][0]["givenName"], "Ada");
+    assert_eq!(before["names"][0]["familyName"], "Lovelace");
+    let person = before["resourceName"].as_str().unwrap();
+    let update = format!("/v1/{person}:updateContact?updatePersonFields=names");
+    assert_eq!(
+        send_json(&app, "PATCH", &update, &before).await,
+        (StatusCode::OK, before.clone())
+    );
+
+    let mut conflict = before.clone();
+    conflict["names"][0]["givenName"] = serde_json::json!("Grace");
+    let (status, body) = send_json(&app, "PATCH", &update, &conflict).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, after) = get(&app, &format!("/v1/{person}?personFields=names")).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["names"], before["names"]);
+    assert_eq!(after["etag"], before["etag"]);
+}
+
+#[tokio::test]
 async fn writes_refuse_what_the_fixture_cannot_store() {
     let r = people_router();
     let refused = [

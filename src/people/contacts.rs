@@ -1100,7 +1100,7 @@ fn decode_write(
                             // it through the unsupported field check.
                             &["displayNameLastFirst"],
                         )?;
-                        WrittenName::parse(n)
+                        WrittenName::parse(n)?
                     }
                     None => WrittenName::default(),
                 });
@@ -1310,23 +1310,39 @@ struct WrittenName {
 }
 
 impl WrittenName {
-    fn parse(entry: &Value) -> Self {
+    fn parse(entry: &Value) -> Result<Self, String> {
         let parts = ContactNameParts {
             given: opt_str(entry, "givenName"),
             family: opt_str(entry, "familyName"),
         };
-        let display = parts.display_name();
-        if display.is_empty() {
-            Self {
-                display: opt_str(entry, "displayName"),
+        let supplied = opt_str(entry, "displayName");
+        let composed = parts.display_name();
+        if parts.given.is_none() && parts.family.is_none() {
+            return Ok(Self {
+                display: supplied,
                 parts: None,
+            });
+        }
+        if let Some(display) = supplied {
+            // A display-only name can project a whitespace-normalized split
+            // that does not compose back to the exact stored spelling.
+            if parts == ContactNameParts::from_display_name(&display) {
+                return Ok(Self {
+                    display: Some(display),
+                    parts: None,
+                });
             }
-        } else {
-            Self {
-                display: Some(display),
-                parts: Some(parts),
+            if display != composed {
+                return Err("names.displayName conflicts with givenName or familyName".into());
             }
         }
+        if composed.is_empty() {
+            return Ok(Self::default());
+        }
+        Ok(Self {
+            display: Some(composed),
+            parts: Some(parts),
+        })
     }
 }
 

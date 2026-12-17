@@ -11,40 +11,37 @@ can run side by side.
 
 ## Mock divergences (code)
 
-### B-347 Graph contact delta loses tombstones when the default folder changes
+### B-351 Graph calendar alias shadows a literal id
 
-- A bare or default-alias contact delta continuation carries an account
-  state but resolves its folder against the live fixture. If a script
-  deletes the old default's contacts and replaces the folder, the next
-  delta walks the new folder and misses the old contacts' tombstones.
-- Define how continuations bind the default folder across changes to
-  its identity, and cover the handoff from a previously synced default.
+- The calendar loader accepts the id `default` on a calendar that is
+  not the account's default. Graph lists the literal id but resolves
+  it as an alias to the marked default, or to the first calendar.
+- Decide how to keep the listed id addressable and cover the account
+  with and without a marked default.
 
-### B-348 Change scripts cannot clear a contact-folder parent
+### B-352 Graph contact delta can lose rows during reset and bootstrap
 
-- The patch applier accepts a null `parent_folder_id`, but both Lua and
-  TOML authoring collapse an omitted parent to "leave unchanged" and have
-  no way to emit null. An existing child cannot be moved to the root.
-- Give change scripts an explicit way to clear the parent and retain
-  the omission semantics.
+- Unknown or evicted contact delta tokens return a fresh dump on the
+  continuation URL. The dump cannot retract previously synced contacts.
+  Check the consumer's reset behavior and define an explicit reset signal.
+- A contact deleted between offset-paged bootstrap requests can shift
+  a later untouched contact before the next offset and skip it. Cover
+  this separately from a change to the default folder's identity.
 
-### B-349 People writes accept a display name they silently replace
+### B-353 TOML group updates cannot clear mail
 
-- When given or family name is supplied, `WrittenName::parse` composes
-  the display name from those fields. The writer also accepts an
-  independently supplied `displayName`, so a conflicting display name
-  is discarded even though the write succeeds.
-- Decide how to handle conflicting display-name input while preserving
-  writes that echo a fetched name.
+- Lua accepts `mail = false` as an explicit clear. TOML group updates
+  deserialize `mail` as `Option<Option<String>>`, with no way to author the
+  inner absence. Add an explicit TOML clear while retaining omission.
 
-### B-350 Graph's default contact-folder alias shadows a literal id
+### B-354 JMAP surface still describes a Graph tombstone gap for moves
 
-- The fixture accepts a folder whose id is `default`. Graph advertises
-  that literal id in folder discovery when the folder is unmarked,
-  then interprets it exclusively as the default alias on child and
-  contact routes. Such a folder cannot be addressed through its listed id.
-- Resolve the conflict between legal fixture ids and reserved aliases.
-
+- The account-scoping section says Graph deltas for the source calendar or
+  contact folder cannot report a record moved through JMAP as gone. The
+  container delta walks recorded placement, so it can report a tombstone
+  when the record's placement leaves that container.
+- Verify both JMAP move paths against the Graph projections and correct the
+  stale gap description in the JMAP surface.
 
 ## Docs
 

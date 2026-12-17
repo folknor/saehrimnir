@@ -1908,13 +1908,10 @@ fn apply_change_step(
                 diff.event_destroyed_parents.push(record.calendar_id);
             }
             ChangeOp::ContactFolderCreate(folder) => {
-                if !crate::fixture::valid_collection_segment(&folder.id) {
-                    return Err(step_apply_error(
-                        &step.id,
-                        i,
-                        "invalidProperties",
-                        "contact_folder_create id must be a non-empty DAV path segment other than . or ..",
-                    ));
+                if let Err(message) =
+                    crate::fixture::check_contact_folder_id(&folder.id, folder.is_default)
+                {
+                    return Err(step_apply_error(&step.id, i, "invalidProperties", &message));
                 }
                 let mut folder = (**folder).clone();
                 if fix.contact_folders.iter().any(|f| f.id == folder.id) {

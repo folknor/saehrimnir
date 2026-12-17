@@ -319,7 +319,7 @@ store or refuse; omitted = untouched, `null` = clear:
 | Endpoint | Notes |
 |----------|-------|
 | `GET /v1.0/me/contactFolders` | The folders directly inside the default Contacts folder, as real Graph lists them: never the `is_default` folder itself (the client synthesises it as the `contacts` book and syncs it via `/contacts/delta`, so listing it here made it discovered twice), never a grandchild (reached via `childFolders`). A fixture folder with no `parent_folder_id` is a child of the account's default folder and reports it as `parentFolderId`; with no default declared, parentless folders are listed top-level with no `parentFolderId`. Paged via `$top` / `$skiptoken`; default top 100, max 250. Order = fixture declaration order. |
-| `GET /v1.0/me/contactFolders/{id}` | `id` accepts the literal id or the alias `default` (resolves to the folder with `is_default = true`). |
+| `GET /v1.0/me/contactFolders/{id}` | `id` accepts the literal id or the alias `default` (resolves to the folder with `is_default = true`). A literal id of `default` is reserved for a folder marked `is_default = true`. |
 | `GET /v1.0/me/contactFolders/{id}/contacts` | Paged via `$top` / `$skiptoken`; default top 50, max 999 (matches ratatoskr's `?$top=999`). `$select` is parsed and ignored; we always emit the full contact projection above. |
 | `GET /v1.0/me/contactFolders/{id}/contacts/{cid}` | Single contact scoped to a folder. 404 if id mismatches the folder. |
 | `GET /v1.0/me/contacts/{cid}` | Folder-agnostic single-contact resolver. |
@@ -333,6 +333,22 @@ store or refuse; omitted = untouched, `null` = clear:
 | `GET /v1.0/me/contactFolders/{id}/contacts/delta` | First call (no `$deltatoken`) paginates the full contact dump for the folder, emitting `@odata.deltaLink` only on the final page. Follow-ups walk `Fixture::change_log` between the supplied state and the current state. Created/updated contacts project as full bodies; destroyed contacts emit Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`), as does a contact that has moved out of the folder since the token's state (the calendar delta's rule). `$deltatoken=latest` returns an empty page with a fresh deltaLink (no contact dump). Unknown / evicted token falls back to bootstrap (real Graph emits 410 Gone; ratatoskr handles that by retriggering full sync, so an immediate bootstrap is a coherent v0 stand-in). |
 | `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. The client syncs its synthetic default book (id `contacts`) through this, on every Graph account, so an account with no declared default answers an empty page plus deltaLink rather than 404 (a 404 here terminates the consumer's sync stream at open). The static `delta` segment outranks `/me/contacts/{cid}`. |
 | `GET /v1.0/me/contactFolders/{id}/childFolders` | Folders whose wire parent (see the list row above) is `{id}` - so the default folder's children equal the top-level listing, `$top` / `$skiptoken` paged. The client's address-book discovery walks this for every folder `/contactFolders` lists, so a leaf answers an empty collection; an unknown `{id}` 404s `ErrorItemNotFound`. |
+
+Delta links for the bare and `default` alias routes remember the
+account, route, resolved folder (or no folder) and account state.
+A continuation compares membership in the previous folder at that
+state with membership in the current default. It emits full rows for
+contacts in the new default and tombstones for contacts missing from
+it that belonged to the old default. A reissued contact id present in
+the new default appears once as a live row. Continuations are unpaged.
+The alias accepts a valid continuation through a period with no
+default folder. Alias bootstrap and `latest` return 404 in that case.
+
+A default-route bootstrap with multiple pages pins the starting
+folder and state in its next links. Its first delta also retracts
+contacts that appeared in the pinned folder during paging and are
+absent from the current default. Subsequent delta links describe the
+current folder and state.
 
 Live contact reads and create/PATCH responses carry `@odata.etag`.
 PATCH and DELETE accept an absent `If-Match`, `*` for an existing
@@ -348,8 +364,11 @@ Change-script ops (Lua `change({...})`):
   ids, missing or foreign parents, unknown accounts, and a second
   default in the resolved account.
 - `contact_folder_update`: array of `{ id, display_name?,
-  parent_folder_id? }`. At least one field must be set. A new parent
-  must exist in the same account and preserve an acyclic hierarchy.
+  parent_folder_id?, clear_parent_folder_id? }`. At least one change
+  field is required. A new parent must exist in the same account and
+  preserve an acyclic hierarchy. `clear_parent_folder_id = true` clears
+  the stored parent and cannot accompany a parent id. Omission keeps
+  the existing parent.
 - `contact_folder_destroy`: array of folder-id strings. Apply
   rejects destruction while any contact or child folder references
   the folder.

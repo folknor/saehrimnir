@@ -202,12 +202,21 @@ pub fn decode_deltatoken(token: &str) -> Option<&str> {
 /// Build an `@odata.nextLink` absolute URL by re-using the request's
 /// path and replacing/inserting `$skiptoken` and `$skip`.
 pub fn build_next_link(host: &str, path: &str, raw_query: Option<&str>, offset: u32) -> String {
+    build_next_link_with_token(host, path, raw_query, encode_skiptoken(offset))
+}
+
+pub(super) fn build_next_link_with_token(
+    host: &str,
+    path: &str,
+    raw_query: Option<&str>,
+    token: String,
+) -> String {
     let mut pairs = match raw_query {
         Some(s) => parse_query_pairs(s),
         None => Vec::new(),
     };
     pairs.retain(|(k, _)| k != "$skip" && k != "$skiptoken");
-    pairs.push(("$skiptoken".to_string(), encode_skiptoken(offset)));
+    pairs.push(("$skiptoken".to_string(), token));
     let qs = pairs
         .iter()
         .map(|(k, v)| format!("{}={}", encode_form(k), encode_form(v)))

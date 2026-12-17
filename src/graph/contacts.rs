@@ -33,7 +33,7 @@ use serde_json::{Map, Value, json};
 use super::{AppState, error, odata, ok_json};
 use crate::fixture::{
     Contact, ContactAddress, ContactEmail, ContactFolder, ContactOrganization, ContactPhone,
-    ContactPhoto, Fixture, MutationDiff, carry_hidden,
+    ContactPhoto, DeltaSet, Fixture, MutationDiff, carry_hidden,
 };
 
 const CONTACTS_DEFAULT_TOP: u32 = 50;
@@ -807,24 +807,62 @@ async fn delta_contacts_impl(
         return o;
     }
     let fixture = state.fixture();
-    // An empty folder id matches no contact, which is exactly the
-    // empty default book.
-    let folder_id = match folder {
-        Some(folder) => match resolve_folder(&fixture, folder, account_id) {
-            Some(f) => f.id.clone(),
-            None => {
-                return error(
-                    StatusCode::NOT_FOUND,
-                    "ResourceNotFound",
-                    &format!("contact folder {folder:?} not declared in fixture"),
-                );
-            }
-        },
-        None => resolve_folder(&fixture, "default", account_id)
-            .map(|f| f.id.clone())
-            .unwrap_or_default(),
+    let folder_id =
+        resolve_folder(&fixture, folder.unwrap_or("default"), account_id).map(|f| f.id.as_str());
+    let current = match folder {
+        None | Some("default") => Some(DefaultContactCursor {
+            account_id: account_id.to_owned(),
+            alias: folder.is_some(),
+            folder_id: folder_id.map(str::to_owned),
+            state: fixture.state_for(account_id).to_owned(),
+            offset: None,
+            paged: false,
+        }),
+        Some(_) => None,
     };
     let q = odata::OdataQuery::parse(raw_query.as_deref());
+    let pinned = match (&current, q.skiptoken.as_deref()) {
+        (Some(current), Some(token)) => match current.decode(token) {
+            Some(cursor) if cursor.paged && cursor.offset.is_some() => Some(cursor),
+            _ => return invalid_contact_skiptoken(),
+        },
+        _ => None,
+    };
+    let delta = if pinned.is_some() {
+        None
+    } else {
+        q.deltatoken
+            .as_deref()
+            .and_then(odata::decode_deltatoken)
+            .and_then(|token| {
+                if let Some(current) = &current {
+                    let prior = current.decode(token)?;
+                    if prior.offset.is_some() {
+                        return None;
+                    }
+                    fixture.graph_contact_delta_since(
+                        &prior.state,
+                        account_id,
+                        prior.folder_id.as_deref(),
+                        folder_id,
+                        prior.paged,
+                    )
+                } else {
+                    let id = folder_id?;
+                    fixture.graph_contact_delta_since(token, account_id, Some(id), Some(id), false)
+                }
+            })
+    };
+    if let (Some(folder), None, None, None) = (folder, folder_id, &delta, &pinned) {
+        return error(
+            StatusCode::NOT_FOUND,
+            "ResourceNotFound",
+            &format!("contact folder {folder:?} not declared in fixture"),
+        );
+    }
+    let page_folder = pinned
+        .as_ref()
+        .map_or(folder_id, |cursor| cursor.folder_id.as_deref());
     let host = host_or_default(&headers);
     let path = match (folder, me_path) {
         (Some(folder), true) => format!("/v1.0/me/contactFolders/{folder}/contacts/delta"),
@@ -835,109 +873,150 @@ async fn delta_contacts_impl(
         (None, false) => format!("/v1.0/users/{account_id}/contacts/delta"),
     };
     let context = if folder.is_some() {
-        format!(
-            "https://graph.microsoft.com/v1.0/$metadata#me/contactFolders(\"{folder_id}\")/contacts"
-        )
+        let id = page_folder.unwrap_or_default();
+        format!("https://graph.microsoft.com/v1.0/$metadata#me/contactFolders(\"{id}\")/contacts")
     } else {
         "https://graph.microsoft.com/v1.0/$metadata#contacts".to_string()
     };
 
-    if q.deltatoken.as_deref() == Some("latest") {
-        let delta_link = odata::build_delta_link(
+    let build_delta_link = |cursor: Option<&DefaultContactCursor>| {
+        let state = cursor.map(DefaultContactCursor::encode);
+        odata::build_delta_link(
             &host,
             &path,
             raw_query.as_deref(),
-            fixture.state_for(account_id),
-        );
-        return ok_json(json!({
-            "@odata.context": context,
-            "value": [],
-            "@odata.deltaLink": delta_link,
-        }));
+            state
+                .as_deref()
+                .unwrap_or_else(|| fixture.state_for(account_id)),
+        )
+    };
+    if pinned.is_none() && q.deltatoken.as_deref() == Some("latest") {
+        return ok_json(odata::collection_envelope(
+            &context,
+            vec![],
+            None,
+            Some(build_delta_link(current.as_ref())),
+            None,
+        ));
     }
-
-    if let Some(token) = q.deltatoken.as_deref() {
-        let raw = odata::decode_deltatoken(token).unwrap_or("");
-        if let Some(delta) = fixture.contact_delta_since(raw, &folder_id) {
-            let by_id: std::collections::HashMap<&str, &crate::fixture::Contact> = fixture
-                .contacts_for(account_id)
-                .filter(|c| c.folder_id == folder_id)
-                .map(|c| (c.id.as_str(), c))
-                .collect();
-            let mut value: Vec<Value> = Vec::new();
-            for id in delta.created.iter().chain(delta.updated.iter()) {
-                if let Some(c) = by_id.get(id.as_str()) {
-                    value.push(serialize_contact(&fixture, c));
-                }
-            }
-            for id in &delta.destroyed {
-                value.push(graph_contact_tombstone(id));
-            }
-            let delta_link = odata::build_delta_link(
-                &host,
-                &path,
-                raw_query.as_deref(),
-                fixture.state_for(account_id),
-            );
-            return ok_json(json!({
-                "@odata.context": context,
-                "value": value,
-                "@odata.deltaLink": delta_link,
-            }));
-        }
+    if let Some(delta) = delta {
+        let value = contact_delta_rows(&fixture, account_id, folder_id, &delta);
+        return ok_json(odata::collection_envelope(
+            &context,
+            value,
+            None,
+            Some(build_delta_link(current.as_ref())),
+            None,
+        ));
     }
 
     let top = q.page_size(CONTACTS_DEFAULT_TOP, CONTACTS_MAX_TOP);
-    let offset = match q.offset() {
-        Some(o) => o,
-        None => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "InvalidQueryParameter",
-                "$skiptoken did not decode - reset pagination by retrying without it",
-            );
-        }
+    let Some(offset) = pinned
+        .as_ref()
+        .map_or_else(|| q.offset(), |cursor| cursor.offset)
+    else {
+        return invalid_contact_skiptoken();
     };
-    let page: Vec<Value> = fixture
-        .contacts_for(account_id)
-        .filter(|c| c.folder_id == folder_id)
-        .skip(offset as usize)
-        .take(top as usize)
-        .map(|c| serialize_contact(&fixture, c))
-        .collect();
-    let next_offset_val = (offset as usize) + page.len();
-    let has_more = fixture
-        .contacts_for(account_id)
-        .filter(|c| c.folder_id == folder_id)
-        .nth(next_offset_val)
-        .is_some();
+    let (page, has_more) = {
+        let mut contacts = fixture
+            .contacts_for(account_id)
+            .filter(|c| Some(c.folder_id.as_str()) == page_folder)
+            .skip(offset as usize);
+        let page: Vec<Value> = contacts
+            .by_ref()
+            .take(top as usize)
+            .map(|c| serialize_contact(&fixture, c))
+            .collect();
+        (page, contacts.next().is_some())
+    };
 
-    let mut envelope = Map::new();
-    envelope.insert("@odata.context".to_string(), Value::String(context));
-    envelope.insert("value".to_string(), Value::Array(page));
+    let mut cursor = pinned.or(current);
     if has_more {
-        let next_off = u32::try_from(next_offset_val).unwrap_or(u32::MAX);
-        envelope.insert(
-            "@odata.nextLink".to_string(),
-            Value::String(odata::build_next_link(
-                &host,
-                &path,
-                raw_query.as_deref(),
-                next_off,
-            )),
-        );
+        let next_offset = offset.saturating_add(u32::try_from(page.len()).unwrap_or(u32::MAX));
+        let next_link = if let Some(cursor) = cursor.as_mut() {
+            cursor.paged = true;
+            cursor.offset = Some(next_offset);
+            odata::build_next_link_with_token(&host, &path, raw_query.as_deref(), cursor.encode())
+        } else {
+            odata::build_next_link(&host, &path, raw_query.as_deref(), next_offset)
+        };
+        ok_json(odata::collection_envelope(
+            &context,
+            page,
+            Some(next_link),
+            None,
+            None,
+        ))
     } else {
-        envelope.insert(
-            "@odata.deltaLink".to_string(),
-            Value::String(odata::build_delta_link(
-                &host,
-                &path,
-                raw_query.as_deref(),
-                fixture.state_for(account_id),
-            )),
-        );
+        if let Some(cursor) = cursor.as_mut() {
+            cursor.offset = None;
+        }
+        ok_json(odata::collection_envelope(
+            &context,
+            page,
+            None,
+            Some(build_delta_link(cursor.as_ref())),
+            None,
+        ))
     }
-    ok_json(Value::Object(envelope))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DefaultContactCursor {
+    account_id: String,
+    alias: bool,
+    folder_id: Option<String>,
+    state: String,
+    offset: Option<u32>,
+    // Only the first delta after a paged bootstrap can have delivered rows
+    // from several states. Later links describe one exact fixture image.
+    paged: bool,
+}
+
+impl DefaultContactCursor {
+    fn encode(&self) -> String {
+        let data = json!(self).to_string();
+        format!(
+            "contact-default.{}",
+            crate::b64::encode_url(data.as_bytes())
+        )
+    }
+
+    fn decode(&self, token: &str) -> Option<Self> {
+        let encoded = token.strip_prefix("contact-default.")?;
+        let bytes = crate::b64::decode_raw_mail(encoded)?;
+        let cursor: Self = serde_json::from_slice(&bytes).ok()?;
+        (cursor.account_id == self.account_id && cursor.alias == self.alias).then_some(cursor)
+    }
+}
+
+fn invalid_contact_skiptoken() -> Response {
+    error(
+        StatusCode::BAD_REQUEST,
+        "InvalidQueryParameter",
+        "$skiptoken did not decode - reset pagination by retrying without it",
+    )
+}
+
+fn contact_delta_rows(
+    fixture: &Fixture,
+    account_id: &str,
+    folder_id: Option<&str>,
+    delta: &DeltaSet,
+) -> Vec<Value> {
+    let by_id: std::collections::HashMap<_, _> = fixture
+        .contacts_for(account_id)
+        .filter(|c| Some(c.folder_id.as_str()) == folder_id)
+        .map(|c| (c.id.as_str(), c))
+        .collect();
+    delta
+        .created
+        .iter()
+        .chain(&delta.updated)
+        .filter_map(|id| by_id.get(id.as_str()))
+        .map(|c| serialize_contact(fixture, c))
+        .chain(delta.destroyed.iter().map(|id| graph_contact_tombstone(id)))
+        .collect()
 }
 
 // ── Serialisation + helpers ──────────────────────────────────────────

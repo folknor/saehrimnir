@@ -172,8 +172,11 @@ Refused:
 Output-only keys (`formattedType`, `canonicalForm`, the rest of an
 entry's `metadata`) are ignored. A selected field that is absent or
 empty clears. A name write composes the display name from its given
-and family parts when supplied, with `displayName` as a fallback for
-display-only writes.
+and family parts when supplied. A display-only write stores
+`displayName`, and a write that echoes its derived parts keeps the
+exact display spelling. The mock returns 400 `INVALID_ARGUMENT` for any
+other non-empty `displayName` that conflicts with the supplied parts.
+Google treats `displayName` as output-only.
 
 - **Create.** Every writable field present in the body is decoded
   before an id is minted, so a refusal mints nothing. The contact lands

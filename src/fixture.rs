@@ -1287,14 +1287,18 @@ where
 {
     let mut out = DeltaSet::default();
     for (id, before, after) in ends {
-        match (present(before), present(after)) {
-            (true, true) => out.updated.push(id.to_string()),
-            (false, true) => out.created.push(id.to_string()),
-            (true, false) => out.destroyed.push(id.to_string()),
-            (false, false) => {}
-        }
+        classify_membership(&mut out, id, present(before), present(after));
     }
     out
+}
+
+fn classify_membership(out: &mut DeltaSet, id: &str, before: bool, after: bool) {
+    match (before, after) {
+        (true, true) => out.updated.push(id.to_owned()),
+        (false, true) => out.created.push(id.to_owned()),
+        (true, false) => out.destroyed.push(id.to_owned()),
+        (false, false) => {}
+    }
 }
 
 impl Fixture {
@@ -3595,13 +3599,7 @@ impl Fixture {
         self.walk_account(since, account_id, RecordKind::Event)
     }
 
-    /// Contact-side analogue. Drives the Graph
-    /// `/v1.0/me/contactFolders/{id}/contacts/delta` surface. All three
-    /// sets are scoped to the named folder by the same rule as
-    /// [`Self::event_delta_since`], a contact that moved out included.
-    /// Tokens older than the seed (or evicted from the account's
-    /// bounded ring) return `None`; the Graph layer falls back to a full
-    /// dump.
+    /// Delta for a fixed contact folder in its owning account.
     pub fn contact_delta_since(&self, since: &str, folder_id: &str) -> Option<DeltaSet> {
         let account_id = self
             .contact_folders
@@ -3609,6 +3607,63 @@ impl Fixture {
             .find(|f| f.id == folder_id)
             .map(|f| f.account_id.as_str());
         self.walk_container(since, account_id, RecordKind::Contact, folder_id)
+    }
+
+    /// Graph contact delta compares the folder the cursor saw with the folder
+    /// the route selects now. The account log survives retirement of either
+    /// folder. A paged bootstrap can have served contacts from intermediate
+    /// states, so its first delta also retracts those rows if they left.
+    pub(crate) fn graph_contact_delta_since(
+        &self,
+        since: &str,
+        account_id: &str,
+        prior_folder: Option<&str>,
+        current_folder: Option<&str>,
+        paged_bootstrap: bool,
+    ) -> Option<DeltaSet> {
+        let Some(log) = self.account_logs.get(account_id) else {
+            return self.seed_only_delta(since);
+        };
+        let walked = log.transitions.iter().skip(log.window_start(since)?);
+        let in_folder = |placement: Option<&Placement>, folder: Option<&str>| {
+            folder.is_some_and(|id| placement.is_some_and(|p| p.in_container(id)))
+        };
+        let mut paged_members = HashSet::new();
+        if paged_bootstrap {
+            for row in walked.clone().flat_map(|t| &t.presence) {
+                if row.kind == RecordKind::Contact
+                    && (in_folder(row.before.as_ref(), prior_folder)
+                        || in_folder(row.after.as_ref(), prior_folder))
+                {
+                    paged_members.insert(row.id.as_str());
+                }
+            }
+        }
+        let ends = presence_ends(walked, RecordKind::Contact);
+        let mut delta = DeltaSet::default();
+        for &(id, before, after) in &ends {
+            classify_membership(
+                &mut delta,
+                id,
+                in_folder(before, prior_folder) || paged_members.contains(id),
+                in_folder(after, current_folder),
+            );
+        }
+        if prior_folder != current_folder {
+            let touched: HashSet<&str> = ends.into_iter().map(|(id, _, _)| id).collect();
+            for contact in self.contacts_for(account_id) {
+                if !touched.contains(contact.id.as_str()) {
+                    let folder = Some(contact.folder_id.as_str());
+                    classify_membership(
+                        &mut delta,
+                        &contact.id,
+                        folder == prior_folder,
+                        folder == current_folder,
+                    );
+                }
+            }
+        }
+        Some(delta)
     }
 
     /// Cross-folder contact delta for one account. Returns every
@@ -4473,6 +4528,14 @@ pub enum AutodiscoverTarget {
 /// protocol projections, even when DAV appends a file suffix.
 pub(crate) fn valid_collection_segment(id: &str) -> bool {
     !matches!(id, "" | "." | "..")
+}
+
+pub(crate) fn check_contact_folder_id(id: &str, is_default: bool) -> Result<(), String> {
+    check_resource_id("contact_folder", id)?;
+    if id == "default" && !is_default {
+        return Err("contact_folder id \"default\" requires is_default = true".into());
+    }
+    Ok(())
 }
 
 fn check_resource_id(kind: &str, id: &str) -> Result<(), String> {
@@ -7034,6 +7097,8 @@ pub(crate) struct RawContactFolderUpdate {
     pub(crate) display_name: Option<String>,
     #[serde(default)]
     pub(crate) parent_folder_id: Option<String>,
+    #[serde(default)]
+    pub(crate) clear_parent_folder_id: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -8421,7 +8486,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     let mut contact_folders = Vec::with_capacity(raw.contact_folders.len());
     let mut default_contact_folders_by_account = HashMap::new();
     for cf in raw.contact_folders {
-        check_resource_id("contact_folder", &cf.id)?;
+        check_contact_folder_id(&cf.id, cf.is_default)?;
         if contact_folder_accounts.contains_key(&cf.id) {
             return Err(format!("duplicate contact_folder id {:?}", cf.id));
         }
@@ -9476,13 +9541,21 @@ pub(crate) fn contact_folder_update_op(
     id: String,
     display_name: Option<String>,
     parent_folder_id: Option<String>,
+    clear_parent_folder_id: bool,
 ) -> Result<ChangeOp, &'static str> {
     let mut patch = serde_json::Map::new();
     if let Some(n) = display_name {
         patch.insert("display_name".into(), serde_json::Value::String(n));
     }
-    if let Some(p) = parent_folder_id {
-        patch.insert("parent_folder_id".into(), serde_json::Value::String(p));
+    match (parent_folder_id, clear_parent_folder_id) {
+        (Some(_), true) => return Err("give either parent_folder_id or clear_parent_folder_id"),
+        (Some(parent), false) => {
+            patch.insert("parent_folder_id".into(), serde_json::Value::String(parent));
+        }
+        (None, true) => {
+            patch.insert("parent_folder_id".into(), serde_json::Value::Null);
+        }
+        (None, false) => {}
     }
     if patch.is_empty() {
         return Err("at least one field must be set");
@@ -10041,7 +10114,13 @@ fn normalize_change_step(
     for u in raw.contact_folder_update {
         let entry_id = u.id.clone();
         ops.push(
-            contact_folder_update_op(u.id, u.display_name, u.parent_folder_id).map_err(|e| {
+            contact_folder_update_op(
+                u.id,
+                u.display_name,
+                u.parent_folder_id,
+                u.clear_parent_folder_id,
+            )
+            .map_err(|e| {
                 format!("change step {id:?}: contact_folder_update entry {entry_id:?}: {e}")
             })?,
         );
@@ -11467,6 +11546,46 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
         assert_eq!(
             error,
             "account \"a1\" has two default calendars: \"cal-1\" and \"cal-2\""
+        );
+    }
+
+    #[test]
+    fn toml_contact_folder_clear_and_reserved_default_id() {
+        let source = r#"
+            name = "contact-folder-authoring"
+            [[account]]
+            id = "a"
+            name = "a@example.com"
+            [[contact_folder]]
+            id = "default"
+            display_name = "Contacts"
+            is_default = true
+            [[contact_folder]]
+            id = "child"
+            display_name = "Child"
+            parent_folder_id = "default"
+            [[change]]
+            id = "detach"
+            [[change.contact_folder_update]]
+            id = "child"
+            clear_parent_folder_id = true
+        "#;
+        let fix = parse(source).unwrap();
+        match &fix.change_script[0].ops[0] {
+            ChangeOp::ContactFolderUpdate { patch, .. } => {
+                assert_eq!(*patch, serde_json::json!({"parent_folder_id": null}));
+            }
+            other => panic!("unexpected change: {other:?}"),
+        }
+        assert!(
+            parse(&source.replace("is_default = true", ""))
+                .unwrap_err()
+                .contains("requires is_default = true")
+        );
+        assert!(
+            parse(&format!("{source}\nparent_folder_id = 'default'"))
+                .unwrap_err()
+                .contains("give either parent_folder_id or clear_parent_folder_id")
         );
     }
 
