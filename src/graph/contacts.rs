@@ -1155,45 +1155,8 @@ async fn create_contact_impl(
     if let Some(o) = super::maybe_override(&state, "create_contact", |_| Ok(())) {
         return o;
     }
-    let folder_id = {
-        let fixture = state.fixture();
-        match &folder {
-            Some(f) => match resolve_folder(&fixture, f, account_id) {
-                Some(cf) => cf.id.clone(),
-                None => {
-                    return error(
-                        StatusCode::NOT_FOUND,
-                        "ResourceNotFound",
-                        &format!("contact folder {f:?} not found"),
-                    );
-                }
-            },
-            // No folder named: the default Contacts folder (or the
-            // first declared one).
-            None => match fixture
-                .contact_folders_for(account_id)
-                .find(|cf| cf.is_default)
-                .or_else(|| fixture.contact_folders_for(account_id).next())
-            {
-                Some(cf) => cf.id.clone(),
-                None => {
-                    return error(
-                        StatusCode::NOT_FOUND,
-                        "ResourceNotFound",
-                        "account has no contact folder",
-                    );
-                }
-            },
-        }
-    };
-    let projected = {
-        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        create_contact_core(&mut fix, account_id, &folder_id, &body)
-    };
-    match projected {
-        Ok(v) => (StatusCode::CREATED, axum::Json(v)).into_response(),
-        Err(msg) => error(StatusCode::BAD_REQUEST, "ErrorInvalidProperty", &msg),
-    }
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    create_contact_core(&mut fix, account_id, folder.as_deref(), &body)
 }
 
 async fn update_contact_impl(
@@ -1277,13 +1240,41 @@ fn contact_write_target(
 fn create_contact_core(
     fix: &mut Fixture,
     account_id: &str,
-    folder_id: &str,
+    folder: Option<&str>,
     body: &Value,
-) -> Result<Value, String> {
+) -> Response {
+    // Resolve the selector in the same fixture image the new contact
+    // will be published into.
+    let folder_id = match folder {
+        Some(key) => match resolve_folder(fix, key, account_id) {
+            Some(folder) => folder.id.clone(),
+            None => {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    "ResourceNotFound",
+                    &format!("contact folder {key:?} not found"),
+                );
+            }
+        },
+        None => match fix
+            .contact_folders_for(account_id)
+            .find(|folder| folder.is_default)
+            .or_else(|| fix.contact_folders_for(account_id).next())
+        {
+            Some(folder) => folder.id.clone(),
+            None => {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    "ResourceNotFound",
+                    "account has no contact folder",
+                );
+            }
+        },
+    };
     let base = Contact {
         id: String::new(),
         account_id: account_id.to_string(),
-        folder_id: folder_id.to_string(),
+        folder_id,
         created_at: None,
         updated_at: None,
         display_name: None,
@@ -1297,7 +1288,10 @@ fn create_contact_core(
         malformed_vcard: false,
         vcard: crate::fixture::VCardResidue::default(),
     };
-    let mut contact = apply_graph_body(&base, body)?;
+    let mut contact = match apply_graph_body(&base, body) {
+        Ok(contact) => contact,
+        Err(msg) => return error(StatusCode::BAD_REQUEST, "ErrorInvalidProperty", &msg),
+    };
     fix.mutate(|f| {
         let new_id = f.mint_contact_id();
         contact.id = new_id.clone();
@@ -1307,10 +1301,12 @@ fn create_contact_core(
             ..Default::default()
         }
     });
-    Ok(serialize_contact(
-        fix,
-        fix.contacts.last().expect("contact just created"),
-    ))
+    let contact = fix.contacts.last().expect("contact just created");
+    (
+        StatusCode::CREATED,
+        axum::Json(serialize_contact(fix, contact)),
+    )
+        .into_response()
 }
 
 fn update_contact_core(fix: &mut Fixture, idx: usize, body: &Value) -> Result<Value, String> {

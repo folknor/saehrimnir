@@ -676,3 +676,38 @@ fn lua_and_toml_contacts_load_the_same_dates() {
     assert_eq!(lua.contacts[1].created_at, None);
     assert_eq!(lua.contacts[1].updated_at, None);
 }
+
+#[tokio::test]
+async fn date_bounds_filter_before_paging_and_exclude_missing_dates() {
+    let (app, _) = app();
+    let created = "2025-12-01T10:00:00Z";
+    let updated = "2025-12-02T10:00:00.125Z";
+    let result = update(&app, "contact-full", json!({"updated": updated})).await;
+    assert_eq!(result["updated"]["contact-full"], Value::Null);
+
+    for (filter, ids) in [
+        (json!({"createdBefore": created}), json!([])),
+        (json!({"updatedBefore": updated}), json!([])),
+        (json!({"updatedAfter": updated}), json!(["contact-full"])),
+        (json!({"text": "plain"}), json!(["contact-plain"])),
+        (
+            json!({
+                "createdAfter": created,
+                "createdBefore": "2025-12-01T10:00:00.01Z",
+                "updatedBefore": "2025-12-02T10:00:00.126Z",
+                "inAddressBook": "cf-default",
+                "text": "ada"
+            }),
+            json!(["contact-full"]),
+        ),
+    ] {
+        let result = call(
+            &app,
+            "ContactCard/query",
+            json!({"accountId": ACCOUNT, "filter": filter, "limit": 1, "calculateTotal": true}),
+        )
+        .await;
+        assert_eq!(result["ids"], ids, "{filter}");
+        assert_eq!(result["total"], ids.as_array().unwrap().len(), "{filter}");
+    }
+}

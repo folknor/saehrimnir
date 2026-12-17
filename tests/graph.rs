@@ -3745,6 +3745,31 @@ async fn graph_users_contact_folders_scope_by_account() {
 }
 
 #[tokio::test]
+async fn graph_contact_create_distinguishes_default_alias_from_folder_fallback() {
+    let app = multi_account_graph_router();
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1.0/users/account-secondary/contactFolders/default/contacts",
+        Some(json!({"unsupported": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "ResourceNotFound");
+
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1.0/users/account-secondary/contacts",
+        Some(json!({"displayName": "New Contact"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["id"], "mock-contact-3");
+    assert_eq!(body["parentFolderId"], "cf-secondary");
+}
+
+#[tokio::test]
 async fn graph_users_contacts_scope_by_account() {
     let (status, v) = get_json_with(
         multi_account_graph_router(),

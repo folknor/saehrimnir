@@ -26,6 +26,7 @@
 //! advertises `urn:ietf:params:jmap:contacts`, which `routes::session`
 //! does whenever the fixture carries contacts.
 
+use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 
 use crate::fixture::{
@@ -359,10 +360,8 @@ fn card_map(c: &Contact) -> Map<String, Value> {
 // ── ContactCard/query ───────────────────────────────────────────────
 
 /// RFC 9610 §3.3 (a JMAP `/query`). Same envelope as `Email/query`.
-/// v0 supports the two filter conditions the client sends:
-/// `inAddressBook` (folder membership) and `text` (case-insensitive
-/// substring across display name + email addresses). Date comparators
-/// fall back to contact id ascending for byte-stable paging.
+/// Filter by address book, text, or timestamp bounds before sorting and
+/// resolving the result window.
 pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
     let filter = parse_filter(args.get("filter"))?;
@@ -372,9 +371,17 @@ pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Valu
     let sort = Comparator::parse_sort(args.get("sort"))?
         .into_iter()
         .map(|key| {
-            let date: fn(&Contact) -> Option<jiff::Timestamp> = match key.property {
+            let date: fn(&Contact) -> Option<Timestamp> = match key.property {
                 "created" => |c| c.created_at,
                 "updated" => |c| c.updated_at,
+                "name/given" | "name/surname" | "name/surname2" => {
+                    // The shared contact stores a display name. CardDAV's N
+                    // residue would give only CardDAV-authored names sort keys,
+                    // and its family slot does not identify a second surname.
+                    return Err(unsupported_sort(
+                        "structured name sorting requires shared name components",
+                    ));
+                }
                 property => {
                     return Err(unsupported_sort(&format!(
                         "unsupported contact sort {property:?}"
@@ -427,16 +434,36 @@ pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Valu
 }
 
 /// v0 `ContactCard/query` filter. Condition keys are AND-ed; the
-/// FilterOperator form (`operator` + `conditions`) is rejected because
-/// the client never sends one.
+/// FilterOperator form (`operator` + `conditions`) is unsupported.
 #[derive(Default)]
 struct Filter {
     in_address_book: Option<String>,
     text: Option<String>,
+    created: DateRange,
+    updated: DateRange,
+}
+
+#[derive(Default)]
+struct DateRange {
+    after: Option<Timestamp>,
+    before: Option<Timestamp>,
+}
+
+impl DateRange {
+    fn matches(&self, date: Option<Timestamp>) -> bool {
+        self.after
+            .is_none_or(|after| date.is_some_and(|d| d >= after))
+            && self
+                .before
+                .is_none_or(|before| date.is_some_and(|d| d < before))
+    }
 }
 
 impl Filter {
     fn matches(&self, c: &Contact) -> bool {
+        if !self.created.matches(c.created_at) || !self.updated.matches(c.updated_at) {
+            return false;
+        }
         if let Some(book) = &self.in_address_book
             && &c.folder_id != book
         {
@@ -483,6 +510,10 @@ fn parse_filter(raw: Option<&Value>) -> Result<Filter, Value> {
                     .ok_or_else(|| invalid_args("filter.text must be a string"))?;
                 f.text = Some(s.to_string());
             }
+            "createdAfter" => f.created.after = Some(parse_date_bound(key, val)?),
+            "createdBefore" => f.created.before = Some(parse_date_bound(key, val)?),
+            "updatedAfter" => f.updated.after = Some(parse_date_bound(key, val)?),
+            "updatedBefore" => f.updated.before = Some(parse_date_bound(key, val)?),
             other => {
                 return Err(json!({
                     "type": "unsupportedFilter",
@@ -492,6 +523,14 @@ fn parse_filter(raw: Option<&Value>) -> Result<Filter, Value> {
         }
     }
     Ok(f)
+}
+
+fn parse_date_bound(key: &str, value: &Value) -> Result<Timestamp, Value> {
+    let date = value
+        .as_str()
+        .ok_or_else(|| invalid_args(&format!("filter.{key} must be a UTCDate string")))?;
+    crate::timeutil::parse_utc_date(date)
+        .map_err(|err| invalid_args(&format!("filter.{key}: {err}")))
 }
 
 // `ContactCard/changes` (RFC 9610 section 2.5) is served by the shared

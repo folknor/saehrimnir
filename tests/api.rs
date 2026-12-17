@@ -1394,6 +1394,8 @@ async fn jmap_queries_validate_common_arguments() {
 
     for (sort, expected) in [
         (json!([{"property": "name/given"}]), "unsupportedSort"),
+        (json!([{"property": "name/surname"}]), "unsupportedSort"),
+        (json!([{"property": "name/surname2"}]), "unsupportedSort"),
         (json!([{"property": "created"}]), "ContactCard/query"),
         (json!([]), "ContactCard/query"),
         (Value::Null, "ContactCard/query"),
@@ -1408,6 +1410,29 @@ async fn jmap_queries_validate_common_arguments() {
         assert_eq!(
             result[1]["type"].as_str().or_else(|| result[0].as_str()),
             Some(expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn contact_query_date_bounds_require_utc_date_strings() {
+    for (field, invalid) in [
+        ("createdAfter", Value::Null),
+        ("createdBefore", json!(1735689600)),
+        ("updatedAfter", json!("2025-01-01T00:00:00+00:00")),
+        ("updatedBefore", json!("2025-01-01T00:00:00.10Z")),
+    ] {
+        let v = contacts_jmap_call(
+            "ContactCard/query",
+            json!({"accountId": "account-1", "filter": {field: invalid}}),
+            "q",
+        )
+        .await;
+        let error = &v["methodResponses"][0][1];
+        assert_eq!(error["type"], "invalidArguments", "{v}");
+        assert!(
+            error["description"].as_str().unwrap().contains(field),
+            "{v}"
         );
     }
 }
