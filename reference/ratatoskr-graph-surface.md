@@ -55,6 +55,10 @@ message = "..." }` sends HTTP 403 with that Graph error code. Other tagged
 responses use HTTP 400. For example, return `Request_UnsupportedQuery` when
 `req.search` is present and return nil on the client's filter retry.
 
+A callback execution failure at this or any other Graph hook returns
+HTTP 500 `ErrorInternalServerError` before the operation runs. See
+[Lua callback execution failures](fixture-format.md#lua-callback-execution-failures).
+
 ## Calendar (`src/graph/calendar.rs`)
 
 GET endpoints project from `[[calendar]]` and `[[event]]` fixture

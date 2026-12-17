@@ -91,6 +91,11 @@ pub fn maybe_override(
         crate::lua::Override::Tagged {
             status, message, ..
         } => Some(error(StatusCode::BAD_REQUEST, &message, &status)),
+        crate::lua::Override::Failed => Some(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::lua::DISPATCH_FAILURE_MESSAGE,
+            "internalError",
+        )),
         // `drop` is SMTP-only.
         crate::lua::Override::None | crate::lua::Override::Drop { .. } => None,
     }

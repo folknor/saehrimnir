@@ -8,8 +8,8 @@ use axum::{
     routing::get,
 };
 
-use super::{AppState, error, odata, ok_json, profile::serialize_user};
-use crate::lua::{Override, req_set_str};
+use super::{AppState, error, maybe_override, odata, ok_json, profile::serialize_user};
+use crate::lua::req_set_str;
 
 const CONTEXT: &str = "https://graph.microsoft.com/v1.0/$metadata#users";
 
@@ -34,27 +34,19 @@ async fn list_users(
     let eventual = level.is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"eventual"))
         && consistency.next().is_none();
 
-    if let Some(dispatcher) = &state.shared.dispatcher
-        && let Override::Tagged {
-            status, message, ..
-        } = dispatcher.dispatch("graph", "list_users", |req| {
-            for (key, value) in [
-                ("search", search.as_deref()),
-                ("filter", filter),
-                ("consistency_level", level.and_then(|h| h.to_str().ok())),
-            ] {
-                if let Some(value) = value {
-                    req_set_str(req, key, value)?;
-                }
+    if let Some(response) = maybe_override(&state, "list_users", |req| {
+        for (key, value) in [
+            ("search", search.as_deref()),
+            ("filter", filter),
+            ("consistency_level", level.and_then(|h| h.to_str().ok())),
+        ] {
+            if let Some(value) = value {
+                req_set_str(req, key, value)?;
             }
-            Ok(())
-        })
-    {
-        let http_status = match status.as_str() {
-            "Authorization_RequestDenied" => StatusCode::FORBIDDEN,
-            _ => StatusCode::BAD_REQUEST,
-        };
-        return error(http_status, &status, &message);
+        }
+        Ok(())
+    }) {
+        return response;
     }
 
     let pairs = odata::parse_query_pairs(raw.as_deref().unwrap_or_default());

@@ -1777,6 +1777,26 @@ camelCase wire form directly; the fields are the friendly Lua names
 loader rewrites them into the JMAP-shape patch the apply layer
 expects.
 
+## Lua callback execution failures
+
+When the dispatcher cannot build the request table or a registered
+callback raises an error, the listener refuses that operation before
+its default handler runs. Stderr records the protocol, command,
+`call_index` and Lua error. The client gets fixed diagnostic text in
+the listener's own error format:
+
+- JMAP returns a method-level `serverFail`. Later method calls in the
+  envelope still run.
+- IMAP returns tagged `NO`, subject to the stale-selection check.
+- SMTP returns `454` for `AUTH` and `451` for other hooks.
+- Gmail and People return HTTP 500 `internalError`, Calendar returns
+  HTTP 500 `backendError`, and Graph returns HTTP 500
+  `ErrorInternalServerError`.
+
+The next dispatch still runs its callback, with the next `call_index`
+for that protocol and command. A successful callback returning `nil`
+passes through as usual.
+
 ## Slow-paging recipe (Lua-only)
 
 Tests that need to assert client behaviour under a slow server -

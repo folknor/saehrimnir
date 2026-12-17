@@ -3238,6 +3238,9 @@ pub enum Override {
     /// No handler matched (or the handler returned `nil`). Caller
     /// uses the default behaviour.
     None,
+    /// Dispatch failed. REST listeners render this in their HTTP error
+    /// envelope. JMAP, IMAP and SMTP use a synthetic tagged refusal.
+    Failed,
     /// Replace the response with a protocol-specific status and message.
     Tagged {
         /// Status token, e.g. `"NO"`, `"BAD"`, or `"OK"` for IMAP.
@@ -3258,6 +3261,8 @@ pub enum Override {
         record: bool,
     },
 }
+
+pub(crate) const DISPATCH_FAILURE_MESSAGE: &str = "Lua callback dispatch failed";
 
 /// The state of the Gmail-only `reason` field on a tagged override.
 #[derive(Debug, Clone)]
@@ -3335,7 +3340,29 @@ impl Dispatcher {
         let anchor = &inner.handlers[&key];
         let result = run_dispatch(&mut inner.state, anchor, protocol, call_index, build_req);
         DispatcherInner::drain_exit(inner);
-        result
+        match result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                eprintln!(
+                    "saehrimnir: {DISPATCH_FAILURE_MESSAGE} for {protocol} {command} (call {call_index}): {err}"
+                );
+                // These protocols already know how to stop the operation and
+                // emit a tagged refusal. REST listeners select their own
+                // HTTP error envelope for Failed.
+                let status = match (protocol, command) {
+                    ("jmap", _) => "serverFail",
+                    ("imap", _) => "NO",
+                    ("smtp", "AUTH") => "454",
+                    ("smtp", _) => "451",
+                    _ => return Override::Failed,
+                };
+                Override::Tagged {
+                    status: status.to_string(),
+                    message: DISPATCH_FAILURE_MESSAGE.to_string(),
+                    reason: OverrideReason::Omitted,
+                }
+            }
+        }
     }
 
     /// Reset per-(protocol, command) call counts so the next
@@ -3395,16 +3422,12 @@ fn run_dispatch<F>(
     protocol: &str,
     call_index: u64,
     build_req: F,
-) -> Override
+) -> dellingr::Result<Override>
 where
     F: FnOnce(&mut State) -> dellingr::Result<()>,
 {
-    // Build the `req` table, hand it to the script's callback, and
-    // run the call. Every step is fallible at the VM level (stack
-    // overflow, bad index, a Lua error inside the callback); any of
-    // them failing means "no override" - the mock falls back to its
-    // default response rather than propagating the fault onto the
-    // wire.
+    // Building req and calling the hook can both fail. Keep those
+    // failures distinct from a successful call returning nil.
     #[allow(clippy::cast_possible_wrap)]
     let stack_top = state.get_top() as isize;
     let called = (|| -> dellingr::Result<()> {
@@ -3420,14 +3443,11 @@ where
         // the 1 arg, then runs the call - so net effect is f(req).
         state.call_anchor(anchor, ArgCount::Fixed(1), RetCount::Fixed(1))
     })();
-    let out = if called.is_ok() {
-        decode_override(state, protocol)
-    } else {
-        Override::None
-    };
-    // Remove the result and any temporary values left by field reads.
-    let _ = state.set_top(stack_top);
-    out
+    let out = called.map(|()| decode_override(state, protocol));
+    // Unwind temporary values on every path and keep the original
+    // error if stack restoration also fails.
+    let restored = state.set_top(stack_top);
+    out.and_then(|value| restored.map(|()| value))
 }
 
 fn decode_override(state: &mut State, protocol: &str) -> Override {
@@ -3572,6 +3592,46 @@ pub fn into_arc(d: Dispatcher) -> Arc<Dispatcher> {
 #[cfg(test)]
 mod override_tests {
     use super::{Override, OverrideReason, load_source_with_dispatcher};
+
+    #[test]
+    fn dispatch_errors_restore_the_stack_and_consume_call_indices() {
+        let (_, dispatcher) = load_source_with_dispatcher(
+            r#"
+            fixture({ name = "dispatch fault" })
+            account({ id = "a", name = "a@b" })
+            on("gmail", "profile", function(req)
+                if req.call_index == 2 then
+                    error("script diagnostic")
+                end
+                return { status = "403", message = tostring(req.call_index) }
+            end)
+            "#,
+            "@dispatch_fault",
+        )
+        .expect("load scenario");
+
+        let setup_failure = dispatcher.dispatch("gmail", "profile", |state| {
+            state.push_string("temporary")?;
+            state.set_top(-100)
+        });
+        let execution_failure = dispatcher.dispatch("gmail", "profile", |_| Ok(()));
+        for result in [setup_failure, execution_failure] {
+            assert!(matches!(result, Override::Failed));
+        }
+        assert_eq!(
+            dispatcher
+                .inner
+                .lock()
+                .expect("dispatcher lock")
+                .state
+                .get_top(),
+            0
+        );
+        assert!(matches!(
+            dispatcher.dispatch("gmail", "profile", |_| Ok(())),
+            Override::Tagged { message, .. } if message == "3"
+        ));
+    }
 
     #[test]
     fn gmail_override_reason_reads_leave_the_dispatch_stack_balanced() {

@@ -75,9 +75,8 @@ impl AppState {
 }
 
 /// Consult the Lua dispatcher for `("graph", command)` and convert
-/// any `Override::Tagged` into a Graph 400 error response. Returns
-/// `None` when no override fired (caller proceeds with default
-/// behaviour).
+/// a tagged override or dispatch failure into a Graph error response.
+/// Returns `None` when the default operation should run.
 ///
 /// `build_req` populates the `req` table with command-specific
 /// fields. The dispatcher pre-populates `call_index`.
@@ -90,7 +89,19 @@ pub fn maybe_override(
     match d.dispatch("graph", command, build_req) {
         crate::lua::Override::Tagged {
             status, message, ..
-        } => Some(error(StatusCode::BAD_REQUEST, &status, &message)),
+        } => {
+            let code = if command == "list_users" && status == "Authorization_RequestDenied" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            Some(error(code, &status, &message))
+        }
+        crate::lua::Override::Failed => Some(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ErrorInternalServerError",
+            crate::lua::DISPATCH_FAILURE_MESSAGE,
+        )),
         // `drop` is SMTP-only.
         crate::lua::Override::None | crate::lua::Override::Drop { .. } => None,
     }

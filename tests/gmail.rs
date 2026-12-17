@@ -2191,6 +2191,42 @@ async fn gmail_batch_delete_hook_selects_reason_and_rejects_malformed_values() {
 }
 
 #[tokio::test]
+async fn gmail_batch_delete_callback_error_preserves_message_until_retry() {
+    let scenario = format!(
+        "{}{}",
+        std::fs::read_to_string("fixtures/gmail-bulk-move.lua").unwrap(),
+        r#"
+        on("gmail", "batch_delete", function(req)
+            if req.call_index == 1 then
+                error("script diagnostic")
+            end
+        end)
+        "#
+    );
+    let app = router_with_lua_scenario(&scenario);
+    let path = "/gmail/v1/users/me/messages/batchDelete";
+    let ids = serde_json::json!({ "ids": ["msg-1"] });
+    let (status, body) = post_json(app.clone(), path, ids.clone()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"]["errors"][0]["reason"], "internalError");
+    assert_eq!(body["error"]["message"], "Lua callback dispatch failed");
+    assert_eq!(message_labels(app.clone(), "msg-1").await, vec!["INBOX"]);
+    let (_, profile) = get_json_with(app.clone(), "/gmail/v1/users/me/profile").await;
+    assert_eq!(profile["historyId"], "1");
+
+    assert_eq!(
+        post_json(app.clone(), path, ids).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        get_json_with(app, "/gmail/v1/users/me/messages/msg-1")
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn gmail_batch_delete_destroys_the_listed_ids_only() {
     let handle = bulk_fixture();
     let app = bulk_router(&handle);

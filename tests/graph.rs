@@ -967,6 +967,9 @@ async fn graph_directory_hook_stages_filter_fallback_and_permission_refusal() {
         account({ id = "match", name = "o'hara@example.test", primary = true })
         account({ id = "decoy", name = "oscar@example.test" })
         on("graph", "list_users", function(req)
+            if req.call_index == 4 then
+                error("script diagnostic")
+            end
             if req.search == '"mail:R&D"' and req.consistency_level == "eventual" then
                 return { status = "Authorization_RequestDenied", message = "Consent required" }
             end
@@ -1002,6 +1005,9 @@ async fn graph_directory_hook_stages_filter_fallback_and_permission_refusal() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(v["error"]["code"], "Authorization_RequestDenied");
     assert_eq!(v["error"]["message"], "Consent required");
+    let (status, v) = get_json_with(app.clone(), "/v1.0/users").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(v["error"]["code"], "ErrorInternalServerError");
     assert_eq!(get_json_with(app, "/v1.0/me").await.0, StatusCode::OK);
 }
 

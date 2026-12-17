@@ -83,6 +83,53 @@ fn dispatcher_invokes_registered_callback() {
 }
 
 #[test]
+fn jmap_callback_error_refuses_write_and_allows_next_call_in_batch() {
+    let (fixture, dispatcher) = lua::load_source_with_dispatcher(
+        r#"
+        fixture({ name = "cb" })
+        account({ id = "a", name = "a@b" })
+        mailbox({ id = "mb", name = "Inbox", role = "inbox" })
+        email({
+            id = "e1",
+            mailbox_ids = {"mb"},
+            received_at = "2026-01-15T10:00:00Z",
+            body_text = "x",
+        })
+        on("jmap", "Email/set", function()
+            error("script diagnostic")
+        end)
+        "#,
+        "@cb",
+    )
+    .unwrap();
+    let fixture = saehrimnir::shared::handle(fixture);
+    let dispatcher = lua::into_arc(dispatcher);
+    let response = saehrimnir::jmap::handle(
+        &fixture,
+        Some(&dispatcher),
+        serde_json::from_value(serde_json::json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [
+                ["Email/set", {"accountId": "a", "destroy": ["e1"]}, "write"],
+                ["Email/get", {"accountId": "a", "ids": ["e1"]}, "read"]
+            ],
+        }))
+        .unwrap(),
+    );
+    let [write, read] = response.method_responses.as_slice() else {
+        panic!(
+            "expected two method responses: {:?}",
+            response.method_responses
+        );
+    };
+    assert_eq!(write.0, "error");
+    assert_eq!(write.1["type"], "serverFail");
+    assert_eq!(write.2, "write");
+    assert_eq!(read.0, "Email/get");
+    assert_eq!(read.1["list"][0]["id"], "e1");
+}
+
+#[test]
 fn dispatcher_returns_none_when_no_handler_registered() {
     let (_fixture, dispatcher) = lua::load_source_with_dispatcher(
         r#"

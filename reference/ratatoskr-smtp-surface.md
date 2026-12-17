@@ -156,6 +156,10 @@ A callback returns one of:
 An unknown `action`, or a non-boolean `record`, is a misshapen script
 and gets the default response rather than a guessed outcome.
 
+A callback execution failure returns `454` at `AUTH` or `451` at
+the other hooks. At `DATA_END` the attempt is refused and no
+submission is accepted. See [Lua callback execution failures](fixture-format.md#lua-callback-execution-failures).
+
 A stalled final reply is `wait(ms)` inside the `DATA_END` callback,
 before it returns: the reply (or the drop) goes out after the delay, so
 a client with a shorter deadline gives up first and sees the same

@@ -664,6 +664,9 @@ with reason `internalError` before the operation runs. The mock also
 writes a diagnostic naming the hook and field to stderr. Co-mounted
 Drive hosting is not hooked.
 
+A callback execution failure also returns HTTP 500 `internalError`
+before the operation runs. See [Lua callback execution failures](fixture-format.md#lua-callback-execution-failures).
+
 - Reads: `profile`, `list_labels`, `list_threads`, `get_thread`,
   `list_messages`, `get_message` (`req.message_id`), `history`,
   `get_attachment` (`req.message_id`, `req.attachment_id`),

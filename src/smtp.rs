@@ -566,6 +566,10 @@ impl Conn {
                 Some(SmtpOverride::Reply(code, message))
             }
             crate::lua::Override::Drop { record } => Some(SmtpOverride::Drop { record }),
+            crate::lua::Override::Failed => Some(SmtpOverride::Reply(
+                451,
+                crate::lua::DISPATCH_FAILURE_MESSAGE.to_string(),
+            )),
             crate::lua::Override::None => None,
         }
     }

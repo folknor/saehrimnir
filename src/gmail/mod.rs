@@ -59,8 +59,8 @@ impl AppState {
 }
 
 /// Consult the Lua dispatcher for `("gmail", command)` and convert
-/// a tagged override into a Gmail error response. Returns
-/// `None` when no override fired.
+/// a tagged override or dispatch failure into a Gmail error response.
+/// Returns `None` when the default operation should run.
 pub fn maybe_override(
     state: &AppState,
     command: &str,
@@ -110,6 +110,11 @@ pub fn maybe_override(
                 reason,
             ))
         }
+        Override::Failed => Some(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::lua::DISPATCH_FAILURE_MESSAGE,
+            "internalError",
+        )),
         // `drop` is SMTP-only.
         Override::None | Override::Drop { .. } => None,
     }

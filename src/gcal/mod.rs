@@ -78,6 +78,11 @@ pub fn maybe_override(
             let (code, reason) = override_status(&status);
             Some(error(code, &message, reason.unwrap_or(&status)))
         }
+        crate::lua::Override::Failed => Some(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::lua::DISPATCH_FAILURE_MESSAGE,
+            "backendError",
+        )),
         // `drop` is SMTP-only.
         crate::lua::Override::None | crate::lua::Override::Drop { .. } => None,
     }

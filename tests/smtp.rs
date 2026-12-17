@@ -328,6 +328,25 @@ fn assert_dropped_after_payload(out: &str) {
 }
 
 #[tokio::test]
+async fn data_end_callback_error_refuses_submission() {
+    let scenario = r#"
+        fixture({ name = "cb" })
+        account({ id = "a", name = "a@b" })
+        on("smtp", "DATA_END", function()
+            error("script diagnostic")
+        end)
+    "#;
+    let (out, log) = run_with_dispatcher(scenario, AMBIGUOUS_SUBMIT).await;
+    assert!(out.contains("354 send data"), "{out:?}");
+    assert!(
+        out.contains("451 Lua callback dispatch failed\r\n"),
+        "{out:?}"
+    );
+    assert!(!out.contains("250 OK queued"), "{out:?}");
+    assert!(log.snapshot().is_empty());
+}
+
+#[tokio::test]
 async fn data_end_drop_recorded_leaves_client_unsure_but_message_taken() {
     let scenario = r#"
         fixture({ name = "cb" })

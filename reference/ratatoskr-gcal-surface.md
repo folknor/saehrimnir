@@ -189,6 +189,9 @@ as the reason. That is how a script stages the rate-limit and auth
 failures the client must recover from on the PATCH leg after a committed
 move.
 
+A callback execution failure returns HTTP 500 `backendError` before
+the operation runs. See [Lua callback execution failures](fixture-format.md#lua-callback-execution-failures).
+
 ## Event JSON shape
 
 Per `google.rs` (`GoogleCalendarEvent` deserialiser):
