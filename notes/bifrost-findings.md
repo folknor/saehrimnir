@@ -42,16 +42,6 @@ can run side by side.
   `reference/ratatoskr-ews-surface.md`.
 
 
-## Test gaps
-
-### B-9 `BifrostSendDraft` marker string
-
-- Status: unverified.
-- `tests/graph.rs` still carries `Name BifrostSendDraft` as a wire
-  property name (const and assertion). Check the client still sends that
-  exact property.
-- Footprint: `tests/graph.rs`.
-
 ## Unverified claims (reworded, not checked)
 
 Each of these now reads as client behaviour with its original content.

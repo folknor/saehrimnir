@@ -4749,7 +4749,7 @@ async fn graph_filter_evaluates_message_search_shapes() {
 async fn graph_recovers_a_json_draft_by_its_send_marker() {
     let app = router();
     let collection = "/v1.0/me/messages";
-    let marker = "String {d284110e-3aad-4110-a8c2-7d6bfe324147} Name BifrostSendDraft";
+    let marker = SEND_MARKER_ID;
     let other = "String {d284110e-3aad-4110-a8c2-7d6bfe324147} Name Other";
     let token = "AAAAAAAAAAAAAAAAAAAAAA";
     let (status, _) = send_json(
@@ -4808,6 +4808,8 @@ async fn graph_recovers_a_json_draft_by_its_send_marker() {
 
 const IN_REPLY_TO_ID: &str = "String 0x1042";
 const REFERENCES_ID: &str = "String 0x1039";
+// The Graph client writes this exact property id on draft creation and
+// uses it again in the OData filter when recovering the draft.
 const SEND_MARKER_ID: &str = "String {d284110e-3aad-4110-a8c2-7d6bfe324147} Name BifrostSendDraft";
 
 fn send_router() -> (axum::Router, saehrimnir::shared::FixtureHandle) {
