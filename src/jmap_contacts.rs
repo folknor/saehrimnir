@@ -34,6 +34,7 @@ use crate::fixture::{
     ContactPhoto, Fixture, MutationDiff, carry_hidden,
 };
 use crate::jmap::{invalid_property, parse_patch, set_error};
+use crate::jmap_filter::Filter;
 use crate::jmap_query::{Comparator, QueryKind, QueryWindow, unsupported_sort};
 use crate::jmap_scope::{CreatedIds, SINGLE_MEMBERSHIP_LIMIT, SetScope};
 
@@ -364,7 +365,7 @@ fn card_map(c: &Contact) -> Map<String, Value> {
 /// resolving the result window.
 pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
-    let filter = parse_filter(args.get("filter"))?;
+    let filter = Filter::parse(args.get("filter"), ContactCondition::parse)?;
 
     let window = QueryWindow::parse(args, QueryKind::Records)?;
     let calculate_total = window.calculate_total;
@@ -375,9 +376,9 @@ pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Valu
                 "created" => |c| c.created_at,
                 "updated" => |c| c.updated_at,
                 "name/given" | "name/surname" | "name/surname2" => {
-                    // The shared contact stores a display name. CardDAV's N
-                    // residue would give only CardDAV-authored names sort keys,
-                    // and its family slot does not identify a second surname.
+                    // People name parts and CardDAV's retained N are
+                    // protocol-specific. Neither supplies portable sort keys
+                    // for the shared contact's name.
                     return Err(unsupported_sort(
                         "structured name sorting requires shared name components",
                     ));
@@ -394,7 +395,7 @@ pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Valu
 
     let mut matches: Vec<&Contact> = fixture
         .contacts_for(account_id)
-        .filter(|c| filter.matches(c))
+        .filter(|c| filter.matches(&|condition| condition.matches(c)))
         .collect();
     matches.sort_by(|a, b| {
         sort.iter()
@@ -433,96 +434,53 @@ pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Valu
     Ok(Value::Object(out))
 }
 
-/// v0 `ContactCard/query` filter. Condition keys are AND-ed; the
-/// FilterOperator form (`operator` + `conditions`) is unsupported.
-#[derive(Default)]
-struct Filter {
-    in_address_book: Option<String>,
-    text: Option<String>,
-    created: DateRange,
-    updated: DateRange,
+enum ContactCondition {
+    InAddressBook(String),
+    Text(String),
+    CreatedAfter(Timestamp),
+    CreatedBefore(Timestamp),
+    UpdatedAfter(Timestamp),
+    UpdatedBefore(Timestamp),
 }
 
-#[derive(Default)]
-struct DateRange {
-    after: Option<Timestamp>,
-    before: Option<Timestamp>,
-}
-
-impl DateRange {
-    fn matches(&self, date: Option<Timestamp>) -> bool {
-        self.after
-            .is_none_or(|after| date.is_some_and(|d| d >= after))
-            && self
-                .before
-                .is_none_or(|before| date.is_some_and(|d| d < before))
+impl ContactCondition {
+    fn parse(key: &str, value: &Value) -> Result<Self, Value> {
+        let string = || {
+            value
+                .as_str()
+                .ok_or_else(|| invalid_args(&format!("filter.{key} must be a string")))
+        };
+        match key {
+            "inAddressBook" => Ok(Self::InAddressBook(string()?.to_owned())),
+            "text" => Ok(Self::Text(string()?.to_lowercase())),
+            "createdAfter" => Ok(Self::CreatedAfter(parse_date_bound(key, value)?)),
+            "createdBefore" => Ok(Self::CreatedBefore(parse_date_bound(key, value)?)),
+            "updatedAfter" => Ok(Self::UpdatedAfter(parse_date_bound(key, value)?)),
+            "updatedBefore" => Ok(Self::UpdatedBefore(parse_date_bound(key, value)?)),
+            other => Err(json!({
+                "type": "unsupportedFilter",
+                "description": format!("v0 does not support filter.{other:?}"),
+            })),
+        }
     }
-}
 
-impl Filter {
     fn matches(&self, c: &Contact) -> bool {
-        if !self.created.matches(c.created_at) || !self.updated.matches(c.updated_at) {
-            return false;
-        }
-        if let Some(book) = &self.in_address_book
-            && &c.folder_id != book
-        {
-            return false;
-        }
-        if let Some(text) = &self.text {
-            let needle = text.to_lowercase();
-            let in_name = c
-                .display_name
-                .as_deref()
-                .is_some_and(|n| n.to_lowercase().contains(&needle));
-            let in_email = c
-                .emails
-                .iter()
-                .any(|e| e.address.to_lowercase().contains(&needle));
-            if !in_name && !in_email {
-                return false;
+        match self {
+            Self::InAddressBook(book) => c.folder_id == *book,
+            Self::Text(needle) => {
+                c.display_name
+                    .as_deref()
+                    .is_some_and(|name| name.to_lowercase().contains(needle))
+                    || c.emails
+                        .iter()
+                        .any(|email| email.address.to_lowercase().contains(needle))
             }
-        }
-        true
-    }
-}
-
-fn parse_filter(raw: Option<&Value>) -> Result<Filter, Value> {
-    let mut f = Filter::default();
-    let Some(v) = raw else { return Ok(f) };
-    if v.is_null() {
-        return Ok(f);
-    }
-    let obj = v
-        .as_object()
-        .ok_or_else(|| invalid_args("filter must be an object"))?;
-    for (key, val) in obj {
-        match key.as_str() {
-            "inAddressBook" => {
-                let s = val
-                    .as_str()
-                    .ok_or_else(|| invalid_args("filter.inAddressBook must be a string"))?;
-                f.in_address_book = Some(s.to_string());
-            }
-            "text" => {
-                let s = val
-                    .as_str()
-                    .ok_or_else(|| invalid_args("filter.text must be a string"))?;
-                f.text = Some(s.to_string());
-            }
-            "createdAfter" => f.created.after = Some(parse_date_bound(key, val)?),
-            "createdBefore" => f.created.before = Some(parse_date_bound(key, val)?),
-            "updatedAfter" => f.updated.after = Some(parse_date_bound(key, val)?),
-            "updatedBefore" => f.updated.before = Some(parse_date_bound(key, val)?),
-            other => {
-                return Err(json!({
-                    "type": "unsupportedFilter",
-                    "description": format!("v0 does not support filter.{other:?}"),
-                }));
-            }
+            Self::CreatedAfter(bound) => c.created_at.is_some_and(|date| date >= *bound),
+            Self::CreatedBefore(bound) => c.created_at.is_some_and(|date| date < *bound),
+            Self::UpdatedAfter(bound) => c.updated_at.is_some_and(|date| date >= *bound),
+            Self::UpdatedBefore(bound) => c.updated_at.is_some_and(|date| date < *bound),
         }
     }
-    Ok(f)
 }
 
 fn parse_date_bound(key: &str, value: &Value) -> Result<Timestamp, Value> {
@@ -697,6 +655,7 @@ fn build_contact_from_create(
         created_at: parse_card_date(obj.get("created"), "created")?,
         updated_at: parse_card_date(obj.get("updated"), "updated")?,
         display_name: None,
+        name_parts: None,
         emails: Vec::new(),
         phones: Vec::new(),
         organizations: Vec::new(),

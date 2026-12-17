@@ -5405,6 +5405,8 @@ pub struct Contact {
     pub account_id: String,
     pub folder_id: String,
     pub display_name: Option<String>,
+    /// People-authored parts that the display name alone cannot recover.
+    pub name_parts: Option<ContactNameParts>,
     pub emails: Vec<ContactEmail>,
     /// Phone numbers. Threaded through every provider projection
     /// (JMAP JSContact `phones`, Graph `homePhones` /
@@ -5441,6 +5443,32 @@ pub struct Contact {
     /// for. CardDAV-only: every other writer carries it untouched and
     /// the next `PUT` replaces it whole.
     pub vcard: VCardResidue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactNameParts {
+    pub given: Option<String>,
+    pub family: Option<String>,
+}
+
+impl ContactNameParts {
+    pub(crate) fn display_name(&self) -> String {
+        let given = self.given.as_deref().unwrap_or_default();
+        let family = self.family.as_deref().unwrap_or_default();
+        format!("{given} {family}").trim().to_owned()
+    }
+
+    /// The People projection for a contact authored with a display name alone.
+    pub(crate) fn from_display_name(display: &str) -> Self {
+        let mut words: Vec<_> = display.split_whitespace().collect();
+        let family = if words.len() > 1 {
+            words.pop().map(str::to_owned)
+        } else {
+            None
+        };
+        let given = (!words.is_empty()).then(|| words.join(" "));
+        Self { given, family }
+    }
 }
 
 /// The CardDAV-only remainder of a written vCard. A CardDAV server
@@ -5630,11 +5658,25 @@ impl ContactPhoto {
 }
 
 impl Contact {
+    /// A different display ends ownership of the saved parts. Parts that
+    /// reproduce the display-only projection need no storage or revision.
+    pub(crate) fn normalize_name_parts(&mut self) {
+        if let Some(parts) = &self.name_parts {
+            let display = parts.display_name();
+            if self.display_name.as_deref() != Some(display.as_str())
+                || ContactNameParts::from_display_name(&display) == *parts
+            {
+                self.name_parts = None;
+            }
+        }
+    }
+
     /// A supplied revision can set or explicitly clear the instant. An
     /// omitted or echoed revision becomes unknown when card data changes.
     /// Creation metadata and address-book placement are independent of
     /// the revision of the card data.
     pub(crate) fn settle_revision(&mut self, before: &Self, supplied: Option<Option<Timestamp>>) {
+        self.normalize_name_parts();
         let revision = supplied.unwrap_or(before.updated_at);
         self.updated_at = if revision == before.updated_at && !self.same_card_data(before) {
             None
@@ -5645,6 +5687,7 @@ impl Contact {
 
     fn same_card_data(&self, other: &Self) -> bool {
         self.display_name == other.display_name
+            && self.name_parts == other.name_parts
             && self.emails == other.emails
             && self.phones == other.phones
             && self.organizations == other.organizations
@@ -9490,6 +9533,7 @@ pub(crate) fn build_contact(raw: RawContact, account_id: String) -> Result<Conta
         account_id,
         folder_id: raw.folder_id,
         display_name: raw.display_name,
+        name_parts: None,
         emails: raw.emails.into_iter().map(ContactEmail::from).collect(),
         phones: raw.phones.into_iter().map(ContactPhone::from).collect(),
         organizations,

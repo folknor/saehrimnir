@@ -1134,6 +1134,7 @@ mod tests {
             account_id: "acct".to_string(),
             folder_id: "book".to_string(),
             display_name: Some("Ada Lovelace".to_string()),
+            name_parts: None,
             emails: vec![ContactEmail {
                 address: "ada@example.test".to_string(),
                 ..Default::default()

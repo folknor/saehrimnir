@@ -1278,6 +1278,7 @@ fn create_contact_core(
         created_at: None,
         updated_at: None,
         display_name: None,
+        name_parts: None,
         emails: Vec::new(),
         phones: Vec::new(),
         organizations: Vec::new(),

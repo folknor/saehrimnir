@@ -814,6 +814,7 @@ fn merge_put(
         account_id: account_id.to_string(),
         folder_id: book.to_string(),
         display_name: parsed.display_name,
+        name_parts: existing.and_then(|c| c.name_parts.clone()),
         emails,
         phones: parsed.phones,
         organizations: parsed.organizations,

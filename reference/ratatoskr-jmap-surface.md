@@ -1288,7 +1288,8 @@ Where it sits in the client flow:
   (paged, `calculateTotal`, optional `inAddressBook` / `text`
   filter) -> `ContactCard/get` (by ids) -> upsert; write-back uses
   `ContactCard/set`. The client never issues `ContactCard/changes`, so
-  there is no contacts delta call.
+  there is no contacts delta call. A search scoped to one address
+  book combines `text` and `inAddressBook` in an AND FilterOperator.
 - The client reaches the contacts account only when the session
   advertises `urn:ietf:params:jmap:contacts` in both
   `accounts[].accountCapabilities` and `primaryAccounts`. The mock
@@ -1397,18 +1398,17 @@ move alone preserves the revision.
   A date bound must be a UTCDate string or the method returns
   `invalidArguments`. Before is exclusive and After is inclusive.
   A missing date fails any bound on that property. This includes
-  `updated` after a content edit clears the revision. FilterOperator
-  objects return `unsupportedFilter`.
+  `updated` after a content edit clears the revision. Nested
+  FilterOperators support AND, OR and NOT. An unknown condition
+  returns `unsupportedFilter`.
   Supports `position`, `limit`, `calculateTotal`, and anchor continuation.
   Sort keys `created` and `updated` compare instants in the requested
   direction. Missing dates sort last in either direction. Ties fall
   through to the next key, then to ascending id, the default order.
   Collation is ignored for dates. Other sort properties return
   `unsupportedSort`, including `name/given`, `name/surname` and
-  `name/surname2`. The shared model stores a display name. Using
-  CardDAV's retained `N` would give sort keys only to cards with
-  CardDAV-authored components, and its family slot has no second
-  surname field. The anchor resolves against the filtered and
+  `name/surname2`. People name parts and CardDAV's retained `N`
+  are protocol-specific. The anchor resolves against the filtered and
   sorted result set. A missing anchor returns `anchorNotFound`.
 - `ContactCard/changes` - the account-wide walk
   (`contact_delta_since_any`; JMAP has no per-address-book filter on

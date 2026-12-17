@@ -20,7 +20,7 @@ use tower::ServiceExt;
 use std::sync::Arc;
 
 use saehrimnir::shared::SharedHandles;
-use saehrimnir::{fixture, lua, people, routes, smtp};
+use saehrimnir::{carddav, fixture, graph, lua, people, routes, smtp};
 
 fn router() -> axum::Router {
     let fix = fixture::load(Path::new("fixtures/graph-contacts-small.toml")).unwrap();
@@ -754,7 +754,7 @@ async fn create_contact_stores_every_field_and_reads_back() {
     let r = people_router();
     // The body a client's create builds.
     let body = serde_json::json!({
-        "names": [{ "givenName": "Grace Brewster", "familyName": "Hopper" }],
+        "names": [{ "givenName": "Mary Ann", "familyName": "van der Berg" }],
         "emailAddresses": [{ "value": "grace@navy.example" }],
         "phoneNumbers": [{ "value": "+15550001", "type": "work" }],
         "organizations": [{ "name": "Navy", "title": "Rear Admiral" }],
@@ -777,8 +777,8 @@ async fn create_contact_stores_every_field_and_reads_back() {
     let (status, v) = get(&r, &format!("/v1/{id}?personFields={CLIENT_PERSON_FIELDS}")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v, created);
-    assert_eq!(v["names"][0]["givenName"], "Grace Brewster");
-    assert_eq!(v["names"][0]["familyName"], "Hopper");
+    assert_eq!(v["names"][0]["givenName"], "Mary Ann");
+    assert_eq!(v["names"][0]["familyName"], "van der Berg");
     assert_eq!(v["phoneNumbers"][0]["type"], "work");
     assert_eq!(v["organizations"][0]["title"], "Rear Admiral");
     assert_eq!(v["biographies"][0]["value"], "COBOL");
@@ -790,8 +790,70 @@ async fn create_contact_stores_every_field_and_reads_back() {
     assert!(v["emailAddresses"][0].get("type").is_none());
 
     // Searchable straight away.
-    let (_, s) = get(&r, "/v1/people:searchContacts?query=hopper&readMask=names").await;
+    let (_, s) = get(&r, "/v1/people:searchContacts?query=berg&readMask=names").await;
     assert_eq!(s["results"][0]["person"]["resourceName"], id.as_str());
+}
+
+#[tokio::test]
+async fn name_boundary_updates_change_the_etag_and_survive_same_display_writes() {
+    let fix = fixture::load(Path::new("fixtures/jmap-contacts-model.toml")).unwrap();
+    let shared = SharedHandles::for_test(fix);
+    let people = people::router(people::AppState::for_test(shared.clone()));
+    let carddav = carddav::router(carddav::AppState {
+        shared: shared.clone(),
+    });
+    let graph = graph::router(graph::AppState::for_test(shared.clone()));
+    let person = "/v1/people/contact-full?personFields=names,metadata";
+    let update = "/v1/people/contact-full:updateContact?updatePersonFields=names&personFields=names,metadata";
+    let revision = || shared.fixture.read().unwrap().contacts[0].updated_at;
+    let original_revision = revision();
+    assert!(original_revision.is_some());
+
+    let (status, before) = get(&people, person).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, echo) = send_json(&people, "PATCH", update, &before).await;
+    assert_eq!(status, StatusCode::OK, "{echo}");
+    assert_eq!(echo, before);
+    assert_eq!(revision(), original_revision);
+
+    let mut body = echo;
+    body["names"] = serde_json::json!([{ "familyName": "Ada Lovelace" }]);
+    let (status, after) = send_json(&people, "PATCH", update, &body).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["names"][0]["displayName"], "Ada Lovelace");
+    assert_eq!(after["names"][0]["familyName"], "Ada Lovelace");
+    assert!(after["names"][0].get("givenName").is_none());
+    assert_ne!(after["etag"], before["etag"]);
+    assert_eq!(revision(), None);
+    assert_eq!(get(&people, person).await, (StatusCode::OK, after.clone()));
+
+    let resp = carddav
+        .oneshot(
+            Request::put("/addressbooks/account-1/cf-default/contact-full.vcf")
+                .header("content-type", "text/vcard")
+                .body(Body::from(
+                    "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:contact-full\r\nFN:Ada Lovelace\r\nEND:VCARD\r\n",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(get(&people, person).await.1["names"], after["names"]);
+
+    for display in ["Someone Else", "Ada Lovelace"] {
+        let (status, body) = send_json(
+            &graph,
+            "PATCH",
+            "/v1.0/me/contacts/contact-full",
+            &serde_json::json!({"displayName": display}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, restored) = get(&people, person).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(restored["names"], before["names"]);
 }
 
 #[tokio::test]

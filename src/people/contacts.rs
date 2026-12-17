@@ -46,8 +46,9 @@ use serde_json::{Map, Value, json};
 
 use super::{AppState, error, ok_json};
 use crate::fixture::{
-    Contact, ContactAddress, ContactEmail, ContactOrganization, ContactPhone, ContactPhoto,
-    Fixture, MutationDiff, OtherContact, carry_hidden, check_single_primary, effective_primary,
+    Contact, ContactAddress, ContactEmail, ContactNameParts, ContactOrganization, ContactPhone,
+    ContactPhoto, Fixture, MutationDiff, OtherContact, carry_hidden, check_single_primary,
+    effective_primary,
 };
 
 /// Resolve the request's bearer to the account it authorizes,
@@ -999,7 +1000,7 @@ fn organizations_value(orgs: &[ContactOrganization]) -> Value {
 /// touch the field; `Some` = replace it (an empty value clears).
 #[derive(Default)]
 struct PersonWrite {
-    display_name: Option<Option<String>>,
+    name: Option<WrittenName>,
     emails: Option<Vec<ContactEmail>>,
     phones: Option<Vec<ContactPhone>>,
     organizations: Option<Vec<ContactOrganization>>,
@@ -1015,8 +1016,9 @@ impl PersonWrite {
     /// entry with the same address. The final contact must hold at most
     /// one primary per list.
     fn apply(self, c: &mut Contact) -> Result<(), String> {
-        if let Some(v) = self.display_name {
-            c.display_name = v;
+        if let Some(name) = self.name {
+            c.display_name = name.display;
+            c.name_parts = name.parts;
         }
         if let Some(mut v) = self.emails {
             carry_hidden(
@@ -1091,7 +1093,7 @@ fn decode_write(
         match field.as_str() {
             "names" => {
                 single(field, &entries)?;
-                w.display_name = Some(match entries.first() {
+                w.name = Some(match entries.first() {
                     Some(n) => {
                         allow_keys(
                             field,
@@ -1099,9 +1101,9 @@ fn decode_write(
                             &["givenName", "familyName", "displayName"],
                             &["displayNameLastFirst", "unstructuredName"],
                         )?;
-                        name_display(n)
+                        WrittenName::parse(n)
                     }
-                    None => None,
+                    None => WrittenName::default(),
                 });
             }
             "emailAddresses" => {
@@ -1301,17 +1303,31 @@ fn opt_str(entry: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The stored display name of a written `Name`: given + family joined
-/// (the client writes those, `displayName` being output-only on the real
-/// API), else a supplied `displayName`.
-fn name_display(n: &Value) -> Option<String> {
-    let given = opt_str(n, "givenName").unwrap_or_default();
-    let family = opt_str(n, "familyName").unwrap_or_default();
-    let joined = format!("{given} {family}").trim().to_string();
-    if joined.is_empty() {
-        opt_str(n, "displayName")
-    } else {
-        Some(joined)
+/// The name mask replaces both the display and the supplied name parts.
+#[derive(Default)]
+struct WrittenName {
+    display: Option<String>,
+    parts: Option<ContactNameParts>,
+}
+
+impl WrittenName {
+    fn parse(entry: &Value) -> Self {
+        let parts = ContactNameParts {
+            given: opt_str(entry, "givenName"),
+            family: opt_str(entry, "familyName"),
+        };
+        let display = parts.display_name();
+        if display.is_empty() {
+            Self {
+                display: opt_str(entry, "displayName"),
+                parts: None,
+            }
+        } else {
+            Self {
+                display: Some(display),
+                parts: Some(parts),
+            }
+        }
     }
 }
 
@@ -1419,6 +1435,7 @@ async fn create_contact(
         account_id: account_id.clone(),
         folder_id,
         display_name: None,
+        name_parts: None,
         emails: Vec::new(),
         phones: Vec::new(),
         organizations: Vec::new(),
@@ -1432,6 +1449,7 @@ async fn create_contact(
     if let Err(msg) = write.apply(&mut contact) {
         return invalid_argument(&msg);
     }
+    contact.normalize_name_parts();
     let mut created_id = String::new();
     fix.mutate(|f| {
         let id = f.mint_contact_id();
@@ -2001,18 +2019,21 @@ fn person_body(c: &Contact) -> Value {
     obj.insert("metadata".into(), Value::Object(metadata));
 
     if let Some(name) = &c.display_name {
-        // Split the stored name the way a client composes it from
-        // given + family (last word is the family name), so a written
-        // name reads back as written.
-        let mut parts: Vec<&str> = name.split_whitespace().collect();
+        let fallback;
+        let parts = match &c.name_parts {
+            Some(parts) => parts,
+            None => {
+                fallback = ContactNameParts::from_display_name(name);
+                &fallback
+            }
+        };
         let mut entry = Map::new();
         entry.insert("displayName".into(), Value::String(name.clone()));
-        if parts.len() > 1 {
-            let family = parts.pop().unwrap_or_default();
-            entry.insert("familyName".into(), Value::String(family.into()));
+        if let Some(given) = &parts.given {
+            entry.insert("givenName".into(), Value::String(given.clone()));
         }
-        if !parts.is_empty() {
-            entry.insert("givenName".into(), Value::String(parts.join(" ")));
+        if let Some(family) = &parts.family {
+            entry.insert("familyName".into(), Value::String(family.clone()));
         }
         obj.insert("names".into(), Value::Array(vec![Value::Object(entry)]));
     }

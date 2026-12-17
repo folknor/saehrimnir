@@ -85,9 +85,12 @@ the record does not hold is absent.
   and masks. Being content-derived, a write that restores earlier
   content revalidates the earlier token: a precondition against the
   current value, not a revision counter.
-- `names[0]`: `displayName` plus `givenName` / `familyName`, split the
-  way a client composes a name (the last word is the family name), so
-  a written name reads back as written.
+- `names[0]` includes `displayName` and preserves the supplied
+  `givenName` and `familyName`, including a family name on its own.
+  With a display name alone, the last word supplies the family name
+  when there are at least two words. A write through another protocol
+  keeps the People name parts if the display name is unchanged.
+  Changing or clearing the display name discards those parts.
 - `emailAddresses[]`: `value`, and `type` only when a label is stored
   (a fabricated one would read back as a label nobody wrote).
 - `phoneNumbers[]`: `value`, `type` = the stored kind when present.
@@ -166,7 +169,9 @@ Refused:
 
 Output-only keys (`formattedType`, `canonicalForm`, the rest of an
 entry's `metadata`) are ignored. A selected field that is absent or
-empty clears.
+empty clears. A name write composes the display name from its given
+and family parts when supplied, with `displayName` as a fallback for
+display-only writes.
 
 - **Create.** Every writable field present in the body is decoded
   before an id is minted, so a refusal mints nothing. The contact lands

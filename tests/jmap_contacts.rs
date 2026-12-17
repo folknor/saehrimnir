@@ -711,3 +711,29 @@ async fn date_bounds_filter_before_paging_and_exclude_missing_dates() {
         assert_eq!(result["total"], ids.as_array().unwrap().len(), "{filter}");
     }
 }
+
+#[tokio::test]
+async fn scoped_search_composes_text_and_address_book_before_paging() {
+    let (app, _) = app();
+    for (book, expected) in [
+        ("cf-default", json!(["contact-full"])),
+        ("another-book", json!([])),
+    ] {
+        let result = call(
+            &app,
+            "ContactCard/query",
+            json!({
+                "accountId": ACCOUNT,
+                "filter": {"operator": "AND", "conditions": [
+                    {"text": "ADA"},
+                    {"inAddressBook": book}
+                ]},
+                "limit": 1,
+                "calculateTotal": true
+            }),
+        )
+        .await;
+        assert_eq!(result["ids"], expected);
+        assert_eq!(result["total"], expected.as_array().unwrap().len());
+    }
+}
