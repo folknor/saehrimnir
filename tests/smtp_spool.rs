@@ -121,7 +121,8 @@ async fn accepted_submission_is_published_byte_for_byte() {
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("0001.json")).unwrap()).unwrap();
     assert_eq!(json["seq"], 1);
-    assert_eq!(json["recipients"][0], "<c@d>");
+    assert_eq!(json["from"], "a@b", "the bare mailbox, no angle brackets");
+    assert_eq!(json["recipients"][0], "c@d");
     assert_eq!(json["raw_size"], expected.len());
     let att = &json["parsed"]["attachments"][0];
     assert_eq!(att["filename"], "pic.svg");

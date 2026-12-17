@@ -502,6 +502,11 @@ there.
 - `src/smtp_spool.rs` - on-disk submission spool (`<n>.eml` +
   `<n>.json`, claimed at startup by its name grammar). See
   `reference/ratatoskr-smtp-surface.md` § "Submission spool".
+- `src/smtp_path.rs` - the RFC 5321 `MAIL FROM:` / `RCPT TO:`
+  argument grammar: the path parsed component by component into the
+  bare mailbox `Submission::from` / `recipients` hold (`""` for the
+  null reverse path), plus the extension parameters. See
+  `reference/ratatoskr-smtp-surface.md` § "What the mock must capture".
 - `src/graph/` - Microsoft Graph mock. `mod.rs` (router, AppState,
   catchall 404, bearer middleware), `odata.rs` (query parsing,
   pagination cursors, envelope), `search.rs` (message-list `$filter`
@@ -1343,6 +1348,10 @@ uses (`Conn::selection_is_stale`). See
 SMTP: complete for v0's submission path (greeting, EHLO,
 AUTH PLAIN/LOGIN/XOAUTH2/OAUTHBEARER, MAIL FROM, RCPT TO, DATA with
 dot-stuffing reversal, RSET, NOOP, QUIT). MAIL FROM / RCPT TO
+paths are parsed per RFC 5321 (`src/smtp_path.rs`) and captured as
+bare mailboxes, angle brackets and source route removed, `""` for
+`MAIL FROM:<>`; a bracketless or malformed path is `501` and the Lua
+`MAIL` / `RCPT` hooks still see the raw argument. Their
 extension parameters (SIZE, BODY, ENVID, NOTIFY, ORCPT, ...) are
 parsed and surfaced as `Submission::from_params` /
 `Submission::rcpt_params` (BTreeMaps keyed upper-case). STARTTLS is

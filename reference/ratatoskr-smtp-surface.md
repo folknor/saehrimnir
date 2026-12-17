@@ -116,9 +116,9 @@ after the code is informational. Codes ratatoskr's path needs:
 - `354` DATA prompt.
 - `221` QUIT goodbye.
 
-Errors are not exercised by the happy path. v0 may emit `500` /
-`501` / `503` on protocol violations, but no test currently asserts
-on them.
+Errors are not exercised by the happy path. The mock emits `500` /
+`501` / `503` on protocol violations (`501` for a refused path or
+parameter, see "What the mock must capture").
 
 ## Fault injection (Lua hooks)
 
@@ -157,15 +157,53 @@ fixture-format reference), so other connections' hooks queue behind it.
 
 For tests to verify:
 
-- Sender address (from MAIL FROM, with extension parameters stripped).
-- Recipient addresses (from RCPT TO commands, also stripped).
+- Sender and recipient addresses, as `from` and `recipients`: the
+  mailbox each `MAIL FROM` / `RCPT TO` path names, spelled as sent
+  (quoting, escapes, case and UTF-8 kept, nothing canonicalised) but
+  without the path's angle brackets, its obsolete source route
+  (`<@a,@b:user@x>` is captured as `user@x`) or its extension
+  parameters. `MAIL FROM:<x@y> SIZE=5` is captured as `from: "x@y"`;
+  the null reverse path `MAIL FROM:<>` as `from: ""` (a mailbox is never
+  empty, so `""` means that and only that, the spelling RFC 8621 gives
+  a JMAP envelope's null reverse path); the domainless
+  `RCPT TO:<Postmaster>` as `"Postmaster"`, spelled as sent.
+- The argument grammar is RFC 5321 4.1.2 / 4.1.3, parsed component by
+  component (`src/smtp_path.rs`), separators included: the path starts
+  right after the colon (`MAIL FROM:<x@y>`, no space), and each
+  parameter is preceded by exactly one space; trailing spaces and tabs
+  at the end of the line are tolerated. The client under test emits
+  exactly this form, so anything looser would only hide a regression in
+  it. An argument that reaches the parser (the command is in sequence
+  and no Lua hook replied in its place) and is refused gets
+  `501 malformed MAIL FROM path: <reason>` (or `RCPT TO`) for its path,
+  `501 malformed MAIL FROM extension parameter: <reason>` for a
+  parameter, and neither changes the envelope. The reason is fixed
+  ASCII text; nothing from the client is echoed. Refused paths include a path without angle
+  brackets, an empty forward path `RCPT TO:<>`, text directly after the
+  closing `>`, and a mailbox, route or address literal the grammar does
+  not produce (IPv4 and IPv6 literals by RFC 5321's own grammar, not a
+  platform address parser). Refused parameters: a keyword that is not
+  RFC 5321 `esmtp-keyword` (letters, digits, `-`, not leading), and a
+  value that is empty (`KEY=`) or holds `=`, an ASCII space or an ASCII
+  control character. Deliberately lenient: a non-ASCII character counts as a
+  letter in a local part, a domain label and a parameter value
+  (RFC 6531; `SMTPUTF8` is not advertised or required, and IDNA
+  validity is not checked), and a general address literal's tag is not
+  checked against the IANA registry.
+- What a Lua `MAIL` / `RCPT` hook sees in `req.payload` is not this
+  capture: it is the whole argument after the colon, trimmed, angle
+  brackets and parameters included (`<x@y> SIZE=5`), because the hook
+  fires before the argument is parsed, so a script can fault a
+  malformed path too. (A line whose verb is not followed by exactly one
+  space and `FROM:` / `TO:` is refused before any hook.) The request log's `detail.args` is likewise the raw line
+  tail (see `reference/request-log.md`).
 - Extension parameters: `MAIL FROM` params land in
   `Submission::from_params` (BTreeMap, keys upper-cased: `SIZE`,
   `BODY`, `ENVID`, `RET`, ...); `RCPT TO` params land in
   `Submission::rcpt_params` parallel to `recipients` (one BTreeMap
   per recipient with `NOTIFY`, `ORCPT`, ...). Bare flags without `=`
-  are stored with empty string values. Unknown keys are accepted
-  silently.
+  are stored with empty string values. Unknown keywords are accepted
+  silently; a malformed parameter is refused as above.
 - Raw message bytes between DATA and the terminator (the full RFC
   822 message). `Submission::parse_mime()` projects these into a
   flat `ParsedSubmission { subject, text_bodies, html_bodies,

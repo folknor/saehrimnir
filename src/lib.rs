@@ -52,6 +52,7 @@ pub mod sentinel;
 pub mod shared;
 pub mod shutdown;
 pub mod smtp;
+pub mod smtp_path;
 pub mod smtp_spool;
 pub mod templates;
 pub mod test_admin;

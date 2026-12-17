@@ -109,12 +109,12 @@ async fn full_submission_round_trip() {
     let snap = log.snapshot();
     assert_eq!(snap.len(), 1);
     let s = &snap[0];
-    assert_eq!(s.from, "<alice@example.com>");
+    assert_eq!(s.from, "alice@example.com");
     assert_eq!(
         s.recipients,
         vec![
-            "<bob@example.com>".to_string(),
-            "<carol@example.com>".to_string()
+            "bob@example.com".to_string(),
+            "carol@example.com".to_string()
         ]
     );
     assert_eq!(s.auth_mechanism.as_deref(), Some("PLAIN"));
@@ -774,8 +774,8 @@ mod starttls {
 
         let snap = log.snapshot();
         assert_eq!(snap.len(), 1);
-        assert_eq!(snap[0].from, "<a@b>");
-        assert_eq!(snap[0].recipients, vec!["<c@d>".to_string()]);
+        assert_eq!(snap[0].from, "a@b");
+        assert_eq!(snap[0].recipients, vec!["c@d".to_string()]);
 
         server_task.abort();
         let _ = server_task.await;

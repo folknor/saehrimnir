@@ -5,10 +5,11 @@
 //! `AsyncRead + AsyncWrite`. Captured submissions land in the shared
 //! [`SubmissionLog`] which the test harness reads directly.
 //!
-//! v0 scope: plaintext only, accept any credential, one message per
-//! connection. STARTTLS, CHUNKING, DSN, and PIPELINING are
-//! deliberately not advertised. See
-//! `reference/ratatoskr-smtp-surface.md` for the wire surface.
+//! v0 scope: plaintext with STARTTLS when the listener holds an
+//! acceptor, accept any credential, one message per connection.
+//! CHUNKING, DSN, and PIPELINING are deliberately not advertised. The
+//! `MAIL FROM:` / `RCPT TO:` argument grammar is [`crate::smtp_path`].
+//! See `reference/ratatoskr-smtp-surface.md` for the wire surface.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,8 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
+use crate::smtp_path::{EnvelopeError, PathKind};
+
 /// The per-connection stream bound, shared with IMAP (see
 /// [`crate::tls::Stream`]).
 pub use crate::tls::Stream as AsyncStream;
@@ -27,14 +30,15 @@ pub use crate::tls::Stream as AsyncStream;
 /// [`SubmissionLog::snapshot`].
 #[derive(Debug, Clone)]
 pub struct Submission {
-    /// Address bytes from `MAIL FROM:` - typically `<addr@example.com>`,
-    /// angle brackets included. Extension parameters (SIZE, BODY, etc.)
-    /// are stripped before storage and surfaced separately as
-    /// [`Self::from_params`].
+    /// The mailbox `MAIL FROM:` named, spelled as sent without the angle
+    /// brackets (`addr@example.com`), or `""` for the null reverse path
+    /// `<>`. Extension parameters (SIZE, BODY, etc.) are surfaced
+    /// separately as [`Self::from_params`]. See [`crate::smtp_path`].
     pub from: String,
-    /// Address bytes from each `RCPT TO:` in submission order. Like
-    /// [`Self::from`] this is the address-only portion; per-recipient
-    /// extension parameters land in [`Self::rcpt_params`].
+    /// The mailbox of each `RCPT TO:` in submission order, in the same
+    /// bare form as [`Self::from`] (never empty: a forward path names a
+    /// mailbox, or the domainless `Postmaster`); per-recipient extension
+    /// parameters land in [`Self::rcpt_params`].
     pub recipients: Vec<String>,
     /// Extension parameters that followed the `MAIL FROM:` address.
     /// Keys are upper-cased for case-insensitive lookup
@@ -478,6 +482,8 @@ where
 struct SmtpState {
     ehlo: Option<String>,
     auth: Option<String>,
+    /// `None` until a `MAIL FROM:` is accepted; `Some("")` is an
+    /// accepted null reverse path.
     from: Option<String>,
     from_params: BTreeMap<String, String>,
     rcpts: Vec<String>,
@@ -815,23 +821,21 @@ impl Conn {
         if self.state.ehlo.is_none() {
             return self.write_line(503, "send EHLO first").await;
         }
-        let payload = match strip_prefix_ci(rest.trim(), "FROM:") {
-            Some(p) => p.trim().to_string(),
-            None => return self.write_line(501, "expected MAIL FROM:<addr>").await,
+        // The hook sees the argument trimmed, as it always has; the
+        // parser sees it untrimmed, since the RFC form puts the path
+        // right after the colon.
+        let Some(argument) = strip_prefix_ci(rest, "FROM:") else {
+            return self.write_line(501, "expected MAIL FROM:<addr>").await;
         };
-        if let Some(ov) = self.maybe_override("MAIL", &payload) {
+        if let Some(ov) = self.maybe_override("MAIL", argument.trim()) {
             return self.apply_override(ov).await;
         }
-        let (addr, params) = match split_envelope_payload(&payload) {
-            Ok(t) => t,
-            Err(_) => {
-                return self
-                    .write_line(501, "malformed MAIL FROM extension parameter")
-                    .await;
-            }
+        let envelope = match crate::smtp_path::parse(argument, PathKind::Reverse) {
+            Ok(e) => e,
+            Err(e) => return self.write_envelope_error("MAIL FROM", e).await,
         };
-        self.state.from = Some(addr);
-        self.state.from_params = params;
+        self.state.from = Some(envelope.mailbox);
+        self.state.from_params = envelope.params;
         self.state.rcpts.clear();
         self.state.rcpt_params.clear();
         self.write_line(250, "OK").await
@@ -841,32 +845,50 @@ impl Conn {
         if self.state.from.is_none() {
             return self.write_line(503, "send MAIL FROM first").await;
         }
-        let payload = match strip_prefix_ci(rest.trim(), "TO:") {
-            Some(p) => p.trim().to_string(),
-            None => return self.write_line(501, "expected RCPT TO:<addr>").await,
+        let Some(argument) = strip_prefix_ci(rest, "TO:") else {
+            return self.write_line(501, "expected RCPT TO:<addr>").await;
         };
-        if let Some(ov) = self.maybe_override("RCPT", &payload) {
+        if let Some(ov) = self.maybe_override("RCPT", argument.trim()) {
             return self.apply_override(ov).await;
         }
-        let (addr, params) = match split_envelope_payload(&payload) {
-            Ok(t) => t,
-            Err(_) => {
-                return self
-                    .write_line(501, "malformed RCPT TO extension parameter")
-                    .await;
-            }
+        let envelope = match crate::smtp_path::parse(argument, PathKind::Forward) {
+            Ok(e) => e,
+            Err(e) => return self.write_envelope_error("RCPT TO", e).await,
         };
-        self.state.rcpts.push(addr);
-        self.state.rcpt_params.push(params);
+        self.state.rcpts.push(envelope.mailbox);
+        self.state.rcpt_params.push(envelope.params);
         self.write_line(250, "OK").await
     }
 
+    /// `501` for a refused `MAIL FROM:` / `RCPT TO:` argument, naming
+    /// whether the path or a parameter failed and why. Nothing was
+    /// committed to the envelope.
+    async fn write_envelope_error(
+        &mut self,
+        command: &str,
+        error: EnvelopeError,
+    ) -> std::io::Result<()> {
+        let text = match error {
+            EnvelopeError::Path(why) => format!("malformed {command} path: {why}"),
+            EnvelopeError::Param(why) => {
+                format!("malformed {command} extension parameter: {why}")
+            }
+        };
+        self.write_line(501, &text).await
+    }
+
     async fn cmd_data(&mut self) -> std::io::Result<()> {
-        if self.state.from.is_none() || self.state.rcpts.is_empty() {
-            return self
-                .write_line(503, "DATA requires MAIL FROM + at least one RCPT TO")
-                .await;
-        }
+        // Bound here, not defaulted at construction: `Some("")` is an
+        // accepted null reverse path, so an absent sender must never
+        // turn into one.
+        let from = match &self.state.from {
+            Some(from) if !self.state.rcpts.is_empty() => from.clone(),
+            _ => {
+                return self
+                    .write_line(503, "DATA requires MAIL FROM + at least one RCPT TO")
+                    .await;
+            }
+        };
         if let Some(ov) = self.maybe_override("DATA", "") {
             return self.apply_override(ov).await;
         }
@@ -881,7 +903,7 @@ impl Conn {
         };
         let attempt = self.log.next_attempt();
         let submission = Submission {
-            from: self.state.from.clone().unwrap_or_default(),
+            from,
             recipients: std::mem::take(&mut self.state.rcpts),
             from_params: std::mem::take(&mut self.state.from_params),
             rcpt_params: std::mem::take(&mut self.state.rcpt_params),
@@ -1124,50 +1146,13 @@ fn split_verb(line: &str) -> (&str, &str) {
     }
 }
 
-/// Split a `MAIL FROM:` / `RCPT TO:` payload into its address bytes
-/// and any RFC 5321 / RFC 3461 extension parameters. The payload looks
-/// like `<addr@example.com> SIZE=1234 BODY=8BITMIME NOTIFY=SUCCESS,FAILURE`
-/// where the address is everything up to the first whitespace and the
-/// remaining tokens are `KEY[=VALUE]` pairs (case-insensitive on the
-/// key). A bare token without `=` is stored with an empty value;
-/// truly malformed input (a token that starts with `=` or has no key
-/// before the `=`) is rejected so the client gets a `501`. Unknown
-/// parameter keys are accepted silently - the mock just records them.
-fn split_envelope_payload(payload: &str) -> Result<(String, BTreeMap<String, String>), String> {
-    let trimmed = payload.trim();
-    let (addr, rest) = match trimmed.find(|c: char| c.is_ascii_whitespace()) {
-        Some(i) => (&trimmed[..i], trimmed[i..].trim_start()),
-        None => (trimmed, ""),
-    };
-    let mut params = BTreeMap::new();
-    if !rest.is_empty() {
-        for tok in rest.split_ascii_whitespace() {
-            match tok.split_once('=') {
-                Some((k, v)) => {
-                    let k = k.trim();
-                    if k.is_empty() {
-                        return Err(format!("empty parameter key in {tok:?}"));
-                    }
-                    params.insert(k.to_ascii_uppercase(), v.to_string());
-                }
-                None => {
-                    if tok.starts_with('=') {
-                        return Err(format!("malformed parameter token {tok:?}"));
-                    }
-                    params.insert(tok.to_ascii_uppercase(), String::new());
-                }
-            }
-        }
-    }
-    Ok((addr.to_string(), params))
-}
-
+/// `s` without an ASCII `prefix` matched case-insensitively. Boundary
+/// safe: a multi-byte character straddling the prefix length is no
+/// match, never a panic (`MAIL FROM\u{e9}` gets its `501`).
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
 }
 
 #[cfg(test)]
@@ -1296,12 +1281,12 @@ mod tests {
         let snap = log.snapshot();
         assert_eq!(snap.len(), 1);
         let s = &snap[0];
-        assert_eq!(s.from, "<alice@example.com>");
+        assert_eq!(s.from, "alice@example.com");
         assert_eq!(
             s.recipients,
             vec![
-                "<bob@example.com>".to_string(),
-                "<carol@example.com>".to_string()
+                "bob@example.com".to_string(),
+                "carol@example.com".to_string()
             ]
         );
         assert_eq!(s.auth_mechanism.as_deref(), Some("PLAIN"));
@@ -1350,7 +1335,7 @@ mod tests {
         assert!(out.contains("250 OK queued"));
         let snap = log.snapshot();
         let s = &snap[0];
-        assert_eq!(s.from, "<a@b>");
+        assert_eq!(s.from, "a@b");
         assert_eq!(s.from_params.get("SIZE").map(String::as_str), Some("1234"));
         assert_eq!(
             s.from_params.get("BODY").map(String::as_str),
@@ -1362,7 +1347,7 @@ mod tests {
             Some("2030-01-01T00:00:00Z")
         );
 
-        assert_eq!(s.recipients, vec!["<c@d>".to_string(), "<e@f>".to_string()]);
+        assert_eq!(s.recipients, vec!["c@d".to_string(), "e@f".to_string()]);
         assert_eq!(s.rcpt_params.len(), 2);
         assert_eq!(
             s.rcpt_params[0].get("NOTIFY").map(String::as_str),
@@ -1416,7 +1401,74 @@ mod tests {
             MAIL FROM:<a@b> =bogus\r\n\
             QUIT\r\n";
         let (out, _) = run_script(script).await;
-        assert!(out.contains("501 malformed MAIL FROM"));
+        assert!(out.contains("501 malformed MAIL FROM extension parameter"));
+    }
+
+    /// The captured envelope is the mailbox each path names: brackets
+    /// gone, `""` for the null reverse path, a quoted local part kept
+    /// whole even with a space and a `>` in it.
+    #[tokio::test]
+    async fn envelope_captures_bare_mailboxes() {
+        let script = b"\
+            EHLO me\r\n\
+            MAIL FROM:<> BODY=8BITMIME\r\n\
+            RCPT TO:<\"john >doe\"@example.com> NOTIFY=NEVER\r\n\
+            RCPT TO:<Postmaster>\r\n\
+            DATA\r\n\
+            hi\r\n\
+            .\r\n\
+            QUIT\r\n";
+        let (out, log) = run_script(script).await;
+        assert!(out.contains("250 OK queued"), "{out}");
+        let snap = log.snapshot();
+        assert_eq!(snap[0].from, "");
+        assert_eq!(
+            snap[0].from_params.get("BODY").map(String::as_str),
+            Some("8BITMIME")
+        );
+        assert_eq!(
+            snap[0].recipients,
+            vec![
+                "\"john >doe\"@example.com".to_string(),
+                "Postmaster".to_string()
+            ]
+        );
+        assert_eq!(
+            snap[0].rcpt_params[0].get("NOTIFY").map(String::as_str),
+            Some("NEVER")
+        );
+    }
+
+    /// A refused path is `501` naming the path, and commits nothing: the
+    /// envelope stays as it was, so DATA still has no recipient.
+    #[tokio::test]
+    async fn malformed_paths_are_501_and_commit_nothing() {
+        let script = "\
+            EHLO me\r\n\
+            MAIL FROM:a@b\r\n\
+            MAIL FROM: <a@b>\r\n\
+            MAIL FROM\u{e9}\r\n\
+            MAIL FROM:<a@b>\r\n\
+            RCPT TO:<>\r\n\
+            RCPT TO:c@d\r\n\
+            DATA\r\n\
+            QUIT\r\n";
+        let (out, log) = run_script(script.as_bytes()).await;
+        assert_eq!(
+            out.matches("501 malformed MAIL FROM path: ").count(),
+            2,
+            "{out}"
+        );
+        // A multi-byte character where the colon belongs is a plain
+        // syntax error, not a panic that drops the connection.
+        assert!(out.contains("501 expected MAIL FROM:<addr>"), "{out}");
+        assert_eq!(
+            out.matches("501 malformed RCPT TO path: ").count(),
+            2,
+            "{out}"
+        );
+        assert!(out.contains("503 DATA requires"), "{out}");
+        assert!(log.snapshot().is_empty());
     }
 
     #[tokio::test]
