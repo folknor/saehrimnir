@@ -418,6 +418,16 @@ there.
   Mutations land via `Fixture::mutate` and append the same
   `event_*` transitions Graph and CalDAV write. `Calendar/changes`
   and `CalendarEvent/changes` are the shared `/changes` handler.
+- Calendar status and participants: a cancelled event is still live
+  and an occurrence's cancellation is separate from its exclusion.
+  The shared roster holds decoded mailboxes and other absolute URIs,
+  participant roles and responses. The same calendar address key
+  identifies JMAP participant ids and occurrence replies. Matching a
+  mailbox to the account keeps the case-insensitive account convention.
+  CalDAV and JMAP carry URI-only rows. Graph and Google preserve them
+  through mailbox roster writes. JMAP omits VALARMs it cannot express
+  and retains CalDAV alarm lines when matching visible alerts are
+  echoed.
 - Calendar time zones: every stored timed `Event` endpoint is a real
   instant except a FLOATING one (CalDAV writes it: no TZID, no `Z`),
   which is a civil label read in a frame per reader - CalDAV the
@@ -1069,7 +1079,8 @@ JMAP sync terminated with `CapabilityChanged`), `Mailbox/queryChanges`
 comparators `receivedAt` / `sentAt` / `size` / `from` / `to` /
 `subject` / `hasKeyword` / `allInThreadHaveKeyword` /
 `someInThreadHaveKeyword` with `isAscending`, advertised
-`i;ascii-casemap` and `i;octet` for text keys, and an `id` tiebreak;
+`i;ascii-casemap`, `i;octet` and `i;unicode-casemap` for text keys,
+and an `id` tiebreak;
 unsupported comparators return `unsupportedSort`;
 no `sort` keeps the `receivedAt`-desc default the consumer's walk uses),
 `Email/get`, `Thread/get`, `Mailbox/changes` + `Email/changes` walking
@@ -1185,7 +1196,7 @@ in `src/jmap_contacts.rs`. Session advertises
 `AddressBook/get` (projects each `ContactFolder` - `id` / `name` /
 `isDefault` / `myRights` all-true), `ContactCard/get` (no-ids list +
 filtered + notFound), `ContactCard/query` (`inAddressBook` + `text`
-filters, position and anchor paging over id-sorted matches),
+filters, date sorting, position and anchor paging),
 `ContactCard/changes` (the account-wide `contact_delta_since_any`
 walk; JMAP carries no address-book filter on `/changes`, and a union
 of the per-folder walks would report a moved card destroyed), and `ContactCard/set` create /
@@ -1207,8 +1218,9 @@ scope by `accountId`. It drives the consumer's contacts sync flow
 write-back via `ContactCard/set`). `ContactCard/changes` is RFC
 surface kept for completeness, like `Thread/changes`.
 `AddressBook/set` and `ContactCard/copy` return `unknownMethod`.
-`ContactCard/query` returns `unsupportedSort` for nonempty comparator
-lists and uses ascending ids for the default order.
+`ContactCard/query` sorts by `created` and `updated`, then ascending id.
+Both dates are optional, and content edits without a new revision clear
+`updated` across providers. CardDAV projects the same revision as `REV`.
 
 JMAP calendars: complete for v0. Session advertises
 `urn:ietf:params:jmap:calendars` whenever the fixture has any
@@ -1455,9 +1467,9 @@ delete from inside Deleted Items is permanent, destroying the subtree
 and its messages - see `reference/ratatoskr-graph-surface.md`), `/v1.0/me/mailFolders/{id}/messages` (with `$top` /
 `$skip` / `$skiptoken` / `$filter`), `/v1.0/me/mailFolders/{id}/
 messages/delta` (initial dump; follow-up `$deltatoken` calls walk the
-account's change log between the supplied state and the current state -
-created/updated messages currently in the folder as full bodies,
-destroyed ones as Graph `@removed` tombstones - ending on a fresh
+account's change log and compare the folder's committed message memberships
+at the two ends of the window. Added and updated items are full bodies.
+Moves out and deletes are Graph `@removed` tombstones. Each walk ends on a fresh
 deltaLink; `$deltatoken=latest` shortcut; unknown/evicted token falls
 back to a full dump), `/v1.0/me/messages/{id}` (single-message GET projecting
 the email - the per-id read the client hydrates through `$batch`; 404
@@ -1543,8 +1555,8 @@ folder counterparts) routed through `Fixture::mutate`; tombstones
 use the Graph `{ id, "@removed": { reason: "deleted" } }` shape.
 Direct wire verbs too: `POST /me/contacts` (default folder) +
 `POST /me/contactFolders/{id}/contacts` create, `PATCH
-/me/contacts/{id}` sparse update (`displayName` / `emailAddresses`;
-other Graph contact fields accepted but not stored), `DELETE
+/me/contacts/{id}` sparse update of modelled fields (read-only dates
+are accepted as echoes), `DELETE
 /me/contacts/{id}`, all through `Fixture::mutate` with `contact_*`
 transitions. The contact list `$filter` is exactly
 `emailAddresses/any(a:a/address eq '...')` (OData-unescaped); any
