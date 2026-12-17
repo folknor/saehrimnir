@@ -1104,8 +1104,8 @@ What the mock serves:
   thread resource - threads are derived from each email's
   `thread_id` (which defaults to the email's own id when the fixture
   doesn't set one, so an un-threaded fixture is all single-message
-  threads). A message the server creates - `Email/set` create or
-  `Email/import` - joins a thread by its reply headers instead
+  threads). Server-created replies in the paths listed under "Threading"
+  in `reference/fixture-format.md` can join their parent's thread
   (`Fixture::reply_thread`, the v0 form of the RFC 8621 §3 suggestion):
   its `inReplyTo` ids, then its `references` last to first, are looked
   up as Message-IDs in the same account, and the first match whose

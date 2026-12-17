@@ -2817,8 +2817,9 @@ impl Fixture {
     ///
     /// Used where the protocol leaves threading to the server and the
     /// caller named no thread: JMAP `Email/set` create and `Email/import`,
-    /// the Graph raw-MIME draft, `POST /test/email`. Never for authored
-    /// fixture mail (explicit `thread_id`, `reference/fixture-format.md`)
+    /// Graph JSON and raw-MIME draft creation, and `POST /test/email`.
+    /// Never for authored fixture mail (explicit `thread_id`,
+    /// `reference/fixture-format.md`)
     /// or Gmail `messages.send` (Gmail joins a thread only on an explicit
     /// `threadId`).
     pub fn reply_thread(&self, email: &Email) -> Option<String> {

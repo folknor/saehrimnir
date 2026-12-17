@@ -358,9 +358,9 @@ singleton thread. Multi-message threads share a `thread_id`. Authored
 mail (fixture tables, Lua builders, change-script `email_create`) is
 never threaded from `in_reply_to`; explicit `thread_id` keeps fixtures
 debuggable. Only a message the server creates at run time with no
-thread named - JMAP `Email/set` create and `Email/import`, the Graph
-raw-MIME draft, `POST /test/email` without `thread_id` - joins the
-thread its reply headers name (see the `Thread/get` section of
+thread named - JMAP `Email/set` create and `Email/import`, Graph JSON
+and raw-MIME draft creation, `POST /test/email` without `thread_id` -
+joins the thread its reply headers name (see the `Thread/get` section of
 `reference/ratatoskr-jmap-surface.md`). Gmail `messages.send` joins a
 thread only on the client's explicit `threadId`, as real Gmail does.
 

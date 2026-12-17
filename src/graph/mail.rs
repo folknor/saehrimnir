@@ -1796,7 +1796,14 @@ async fn patch_message_impl(
     }
     let outcome = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        patch_message_core(&mut fix, account_id, message_id, &body, if_match.as_deref())
+        patch_message_core(
+            &mut fix,
+            account_id,
+            message_id,
+            &body,
+            if_match.as_deref(),
+            true,
+        )
     };
     // Scheduled-send acknowledgement: bifrost's Graph deferred send
     // PATCHes `PidTagDeferredSendTime` (`SystemTime 0x3FEF`) onto the
@@ -1930,6 +1937,7 @@ fn patch_message_core(
     message_id: &str,
     body: &Value,
     if_match: Option<&str>,
+    allow_deferred_send: bool,
 ) -> WriteOutcome {
     if let Some(outcome) = check_if_match(fix, account_id, message_id, if_match) {
         return outcome;
@@ -1943,19 +1951,42 @@ fn patch_message_core(
     else {
         return WriteOutcome::NotFound;
     };
-    let writes = match body_extended_properties(body).and_then(xprops::plan) {
-        Ok((writes, _ignored)) => writes,
+    let (writes, properties) = match body_extended_properties(body).and_then(xprops::plan) {
+        Ok(planned) => planned,
         Err(r) => return WriteOutcome::Refused(r),
     };
-    if let Err(r) = xprops::check(&fix.emails[idx], &writes) {
+    let mut deferred_seen = false;
+    for (id, _) in &properties {
+        if xprops::Property::parse_id(id).is_some() {
+            continue;
+        }
+        if allow_deferred_send && is_deferred_send_property(id) && !deferred_seen {
+            deferred_seen = true;
+            continue;
+        }
+        return WriteOutcome::Refused(xprops::Refusal::invalid(format!(
+            "singleValueExtendedProperties PATCH does not support {id}"
+        )));
+    }
+    let stored = &fix.emails[idx];
+    if let Err(r) = xprops::check(stored, &writes) {
         return WriteOutcome::Refused(r);
     }
+    let mut email = stored.clone();
+    let content_edit = match apply_draft_content_patch(&mut email, body) {
+        Ok(edit) => edit,
+        Err(r) => return WriteOutcome::Refused(r),
+    };
+    let threading_changed = writes.apply(&mut email);
+    let bytes_changed = (content_edit || threading_changed)
+        && crate::imap::assembled_rfc822(stored) != crate::imap::assembled_rfc822(&email);
+    apply_graph_message_patch(&mut email, body);
     let mut projected = None;
     let _ = fix.mutate(|f| {
-        let mut email = f.emails[idx].clone();
-        apply_graph_message_patch(&mut email, body);
         f.emails[idx] = email;
-        xprops::apply(f, idx, writes);
+        if bytes_changed {
+            xprops::reissue_uids(f, idx);
+        }
         let email = &f.emails[idx];
         let parent = email.mailbox_ids.first().cloned().unwrap_or_default();
         let etag = email_etag(f, &acct, &mid);
@@ -2146,19 +2177,124 @@ fn apply_graph_message_patch(email: &mut Email, body: &Value) {
     // `importance` has no fixture slot; accepted and ignored.
 }
 
+/// Validate and apply the draft fields to a proposed copy. All gates
+/// run before the keyword patch, using the stored draft status.
+fn apply_draft_content_patch(email: &mut Email, patch: &Value) -> Result<bool, xprops::Refusal> {
+    if patch.get("attachments").is_some() {
+        return Err(xprops::Refusal::invalid(
+            "attachments cannot be written through a message PATCH".to_string(),
+        ));
+    }
+    let invalid = |field| xprops::Refusal::invalid(format!("invalid draft {field}"));
+    let mut edited = false;
+    if let Some(subject) = patch.get("subject") {
+        xprops::check_structured_draft(email, "subject")?;
+        xprops::check_header_slot(email, "Subject")?;
+        email.subject = Some(
+            subject
+                .as_str()
+                .filter(|s| valid_header_text(s))
+                .ok_or_else(|| invalid("subject"))?
+                .to_string(),
+        );
+        edited = true;
+    }
+    if let Some(body) = patch.get("body") {
+        xprops::check_structured_draft(email, "body")?;
+        xprops::check_header_slot(email, "Content-Type")?;
+        xprops::check_header_slot(email, "Content-Transfer-Encoding")?;
+        if body.get("content").and_then(Value::as_str).is_none()
+            || !body
+                .get("contentType")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| {
+                    kind.eq_ignore_ascii_case("text") || kind.eq_ignore_ascii_case("html")
+                })
+        {
+            return Err(invalid("body"));
+        }
+        let body = graph_item_body(Some(body));
+        if email.body != body {
+            email.body = body;
+            email.preview = None;
+        }
+        edited = true;
+    }
+    for (field, header) in [
+        ("from", "From"),
+        ("toRecipients", "To"),
+        ("ccRecipients", "Cc"),
+        ("bccRecipients", "Bcc"),
+        ("replyTo", "Reply-To"),
+    ] {
+        let Some(value) = patch.get(field) else {
+            continue;
+        };
+        xprops::check_structured_draft(email, field)?;
+        xprops::check_header_slot(email, header)?;
+        let parse = |value: &Value| {
+            let address = parse_graph_recipient(Some(value)).ok_or_else(|| invalid(field))?;
+            let name = &value["emailAddress"]["name"];
+            if address.email.is_empty()
+                || !valid_header_text(&address.email)
+                || (!name.is_null() && !name.as_str().is_some_and(valid_header_text))
+            {
+                return Err(invalid(field));
+            }
+            Ok(address)
+        };
+        if field == "from" {
+            email.from = if value.is_null() {
+                Vec::new()
+            } else {
+                vec![parse(value)?]
+            };
+        } else {
+            let addresses = value
+                .as_array()
+                .ok_or_else(|| invalid(field))?
+                .iter()
+                .map(parse)
+                .collect::<Result<Vec<_>, _>>()?;
+            match field {
+                "toRecipients" => email.to = addresses,
+                "ccRecipients" => email.cc = addresses,
+                "bccRecipients" => email.bcc = addresses,
+                _ => email.reply_to = addresses,
+            }
+        }
+        edited = true;
+    }
+    Ok(edited)
+}
+
+fn valid_header_text(value: &str) -> bool {
+    !value.chars().any(|c| c.is_control() && c != '\t')
+}
+
+fn is_deferred_send_property(id: &str) -> bool {
+    let mut parts = id.split_ascii_whitespace();
+    parts
+        .next()
+        .is_some_and(|part| part.eq_ignore_ascii_case("SystemTime"))
+        && parts
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case("0x3FEF"))
+        && parts.next().is_none()
+}
+
 /// Extract a `PidTagDeferredSendTime` hold-until value from a Graph
 /// message PATCH body, if present. bifrost's scheduled send stamps a
 /// `singleValueExtendedProperties` entry whose `id` is the MAPI proptag
 /// `SystemTime 0x3FEF`; the value is the ISO-8601 UTC release time. The
-/// proptag id is matched case-insensitively on the `0x3fef` suffix so a
-/// liberal client spelling still resolves.
+/// proptag id is matched case-insensitively by type and tag.
 fn deferred_send_time(body: &Value) -> Option<String> {
     let props = body
         .get("singleValueExtendedProperties")
         .and_then(Value::as_array)?;
     for prop in props {
         let id = prop.get("id").and_then(Value::as_str).unwrap_or("");
-        if id.to_ascii_lowercase().contains("0x3fef") {
+        if is_deferred_send_property(id) {
             return prop
                 .get("value")
                 .and_then(Value::as_str)
@@ -2519,12 +2655,7 @@ fn send_core(fix: &mut Fixture, account_id: &str, message_id: &str) -> bool {
 /// `super::extended_properties`). Every other pair is kept verbatim in
 /// `graph_extended_properties` for the recovery `$filter`.
 ///
-/// The draft does NOT join its parent's conversation: `thread_id` is its
-/// own id, unlike the raw-MIME create, which threads through
-/// `Fixture::reply_thread`. That is an open gap, not a ruling: the
-/// contract listing which server-created messages join a thread
-/// (`reference/fixture-format.md` "Threading") does not include this
-/// create yet, so joining here would contradict it.
+/// The reply headers and subject choose the conversation at create.
 fn create_draft_core(
     fix: &mut Fixture,
     account_id: &str,
@@ -2544,6 +2675,7 @@ fn create_draft_core(
     let to = parse_graph_recipients(body.get("toRecipients"));
     let cc = parse_graph_recipients(body.get("ccRecipients"));
     let bcc = parse_graph_recipients(body.get("bccRecipients"));
+    let reply_to = parse_graph_recipients(body.get("replyTo"));
     let stored_body = graph_item_body(body.get("body"));
     let acct = account_id.to_string();
     let fid = folder_id.to_string();
@@ -2562,7 +2694,7 @@ fn create_draft_core(
                     .parse::<jiff::Timestamp>()
                     .expect("hardcoded RFC3339")
             });
-        let email = Email {
+        let mut email = Email {
             id: id.clone(),
             account_id: acct.clone(),
             thread_id: id.clone(),
@@ -2574,7 +2706,7 @@ fn create_draft_core(
             to,
             cc,
             bcc,
-            reply_to: vec![],
+            reply_to,
             subject,
             preview: None,
             message_id: vec![],
@@ -2592,6 +2724,9 @@ fn create_draft_core(
             graph_extended_properties: properties,
             reaction_count: None,
         };
+        if let Some(thread) = f.reply_thread(&email) {
+            email.thread_id = thread;
+        }
         f.emails.push(email.clone());
         f.assign_uid(&fid, id.clone());
         let etag = email_etag(f, &acct, &id);
@@ -2865,8 +3000,14 @@ fn dispatch_batch_request(
         }
         ("PATCH", None) => {
             let body = body.cloned().unwrap_or(Value::Null);
-            let outcome =
-                patch_message_core(fix, &account_id, message_id, &body, if_match.as_deref());
+            let outcome = patch_message_core(
+                fix,
+                &account_id,
+                message_id,
+                &body,
+                if_match.as_deref(),
+                false,
+            );
             batch_write_outcome(outcome, message_id, 200)
         }
         ("DELETE", None) => {

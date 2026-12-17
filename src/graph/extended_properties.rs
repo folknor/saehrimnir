@@ -263,7 +263,7 @@ pub(super) struct Refusal {
 }
 
 impl Refusal {
-    fn invalid(message: String) -> Self {
+    pub(super) fn invalid(message: String) -> Self {
         Self {
             code: "ErrorInvalidRequest",
             message,
@@ -377,24 +377,33 @@ fn threading_ids(property: Property, value: &str) -> Result<Vec<String>, Refusal
 fn gate(e: &Email, property: Property) -> Result<(), Refusal> {
     let name = property.header().unwrap_or_default();
     let id = property.canonical_id();
+    check_structured_draft(e, &id)?;
+    check_header_slot(e, name)
+}
+
+pub(super) fn check_structured_draft(e: &Email, field: &str) -> Result<(), Refusal> {
     if !e.keywords.iter().any(|k| k == "$draft") {
         return Err(Refusal {
             code: "ErrorInvalidPropertyUpdateSentMessage",
-            message: format!("{id} can only be written on a draft"),
+            message: format!("{field} can only be written on a draft"),
         });
     }
     if e.raw_bytes.is_some() {
         return Err(Refusal::invalid(format!(
-            "{id} cannot be written on a draft imported as raw MIME; the mock serves its \
+            "{field} cannot be written on a draft imported as raw MIME; the mock serves its \
              header block verbatim"
         )));
     }
+    Ok(())
+}
+
+pub(super) fn check_header_slot(e: &Email, name: &str) -> Result<(), Refusal> {
     if e.extra_headers
         .iter()
         .any(|(n, _)| n.eq_ignore_ascii_case(name))
     {
         return Err(Refusal::invalid(format!(
-            "{id} cannot be written on a draft whose {name} field was given raw"
+            "{name} cannot be written on a draft whose field was given raw"
         )));
     }
     Ok(())
@@ -411,27 +420,24 @@ pub(super) fn check(e: &Email, writes: &ThreadingWrites) -> Result<(), Refusal> 
     Ok(())
 }
 
-/// Apply checked `writes` to the email at `idx`, inside the caller's
-/// transition. Returns whether the rendered bytes changed.
-pub(super) fn apply(fix: &mut Fixture, idx: usize, writes: ThreadingWrites) -> bool {
-    let email = &mut fix.emails[idx];
-    let mut changed = false;
-    if let Some(ids) = writes.in_reply_to
-        && email.in_reply_to != ids
-    {
-        email.in_reply_to = ids;
-        changed = true;
+impl ThreadingWrites {
+    /// Apply the checked header writes to a proposed message.
+    pub(super) fn apply(self, email: &mut Email) -> bool {
+        let mut changed = false;
+        if let Some(ids) = self.in_reply_to
+            && email.in_reply_to != ids
+        {
+            email.in_reply_to = ids;
+            changed = true;
+        }
+        if let Some(ids) = self.references
+            && email.references != ids
+        {
+            email.references = ids;
+            changed = true;
+        }
+        changed
     }
-    if let Some(ids) = writes.references
-        && email.references != ids
-    {
-        email.references = ids;
-        changed = true;
-    }
-    if changed {
-        reissue_uids(fix, idx);
-    }
-    changed
 }
 
 /// What clearing `property` on `e` does: `Ok(false)` when the item does
@@ -466,7 +472,7 @@ pub(super) fn clear(fix: &mut Fixture, idx: usize, property: Property) {
     }
 }
 
-/// A threading write changes the message's bytes, and IMAP content is
+/// When a Graph write changes the message's bytes, IMAP content is
 /// immutable per UID (RFC 9051 section 2.3.1.1): a client that cached
 /// the old bytes under a UID must never see new ones there. So the
 /// message gets a fresh UID in every mailbox it is in, the old slot
@@ -474,7 +480,7 @@ pub(super) fn clear(fix: &mut Fixture, idx: usize, property: Property) {
 /// one appended - the EXPUNGE + APPEND an IMAP client's own draft
 /// replace is. The Email id stays, which is what lets Graph keep
 /// addressing the draft by the id its create returned.
-fn reissue_uids(fix: &mut Fixture, idx: usize) {
+pub(super) fn reissue_uids(fix: &mut Fixture, idx: usize) {
     let id = fix.emails[idx].id.clone();
     let mailboxes = fix.emails[idx].mailbox_ids.clone();
     for mailbox in &mailboxes {

@@ -1102,7 +1102,7 @@ never end up empty" before touching either path.
 account-scoped); bifrost's JMAP `Account::open` probes it during
 discovery, so without it the account fails to open with
 `Wire(Jmap(UnknownMethod))`. A server-created message (`Email/set`
-create, `Email/import`, Graph raw-MIME draft, `POST /test/email`
+create, `Email/import`, Graph JSON and raw-MIME drafts, `POST /test/email`
 without `thread_id`) joins the thread its `inReplyTo` / `references`
 name when the subjects match (`Fixture::reply_thread`); authored mail
 keeps its explicit `thread_id`. `Thread/changes` projects each touched
@@ -1560,9 +1560,10 @@ judged on the stored message (no `$draft`: 400
 `ErrorInvalidPropertyUpdateSentMessage`; raw-MIME draft or raw JMAP
 `header:` field: 400), never a 404 for a present property. A write
 that changes the bytes gives the message a fresh IMAP UID in each of
-its mailboxes. The JSON draft does not join its parent's
-conversation, and JMAP / Gmail see the edited bytes under the same id;
-see `reference/ratatoskr-graph-surface.md` § "Reply threading".
+its mailboxes. A JSON draft joins its parent's conversation at create
+when the reply headers and subject match. PATCH keeps the conversation
+fixed, and JMAP / Gmail see the edited bytes under the same id. See
+`reference/ratatoskr-graph-surface.md` § "Reply threading".
 
 Message reactions: per-email `reaction_type` / `reaction_count`
 fixture slots project onto the `singleValueExtendedProperties`

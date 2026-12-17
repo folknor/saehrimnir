@@ -4585,19 +4585,23 @@ async fn threading_props(app: &axum::Router, id: &str) -> Vec<(String, String)> 
 #[tokio::test]
 async fn graph_json_draft_threading_reaches_the_sent_headers() {
     let (app, _) = send_router();
-    let (status, created) =
-        send_json(&app, "POST", "/v1.0/me/messages", Some(threaded_draft())).await;
+    let mut reply = threaded_draft();
+    reply["singleValueExtendedProperties"][0]["value"] = json!("<email-001@example.com>");
+    reply["singleValueExtendedProperties"][1]["value"] =
+        json!("<root@example.org> <email-001@example.com>");
+    let (status, created) = send_json(&app, "POST", "/v1.0/me/messages", Some(reply)).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["conversationId"], "email-001");
     let id = created["id"].as_str().unwrap().to_string();
 
     // The draft's own header block already carries both fields, verbatim.
     let draft = message_bytes(&app, &id).await;
     assert!(
-        draft.contains("\r\nIn-Reply-To: <parent@example.org>\r\n"),
+        draft.contains("\r\nIn-Reply-To: <email-001@example.com>\r\n"),
         "{draft}"
     );
     assert!(
-        draft.contains("\r\nReferences: <root@example.org> <parent@example.org>\r\n"),
+        draft.contains("\r\nReferences: <root@example.org> <email-001@example.com>\r\n"),
         "{draft}"
     );
     // And the properties read back exactly; the lookup marker is not a
@@ -4607,11 +4611,11 @@ async fn graph_json_draft_threading_reaches_the_sent_headers() {
         vec![
             (
                 IN_REPLY_TO_ID.to_string(),
-                "<parent@example.org>".to_string()
+                "<email-001@example.com>".to_string()
             ),
             (
                 REFERENCES_ID.to_string(),
-                "<root@example.org> <parent@example.org>".to_string()
+                "<root@example.org> <email-001@example.com>".to_string()
             ),
         ]
     );
@@ -4620,7 +4624,7 @@ async fn graph_json_draft_threading_reaches_the_sent_headers() {
     // threading pairs, and a threading pair is searchable by its value.
     for (prop, value) in [
         (SEND_MARKER_ID, "TOKEN"),
-        (REFERENCES_ID, "<root@example.org> <parent@example.org>"),
+        (REFERENCES_ID, "<root@example.org> <email-001@example.com>"),
     ] {
         let filter = enc(&format!(
             "singleValueExtendedProperties/any(ep:ep/id eq '{prop}' and ep/value eq '{value}')"
@@ -4643,6 +4647,7 @@ async fn graph_json_draft_threading_reaches_the_sent_headers() {
     let (_, sent) = get_json_with(app.clone(), &format!("/v1.0/me/messages/{id}")).await;
     assert_eq!(sent["parentFolderId"], "mbx-sent");
     assert_eq!(sent["isDraft"], false);
+    assert_eq!(sent["conversationId"], "email-001");
     let header = |name: &str| {
         sent["internetMessageHeaders"]
             .as_array()
@@ -4651,14 +4656,17 @@ async fn graph_json_draft_threading_reaches_the_sent_headers() {
             .find(|h| h["name"] == name)
             .map(|h| h["value"].clone())
     };
-    assert_eq!(header("In-Reply-To"), Some(json!("<parent@example.org>")));
+    assert_eq!(
+        header("In-Reply-To"),
+        Some(json!("<email-001@example.com>"))
+    );
     assert_eq!(
         header("References"),
-        Some(json!("<root@example.org> <parent@example.org>"))
+        Some(json!("<root@example.org> <email-001@example.com>"))
     );
     let delivered = message_bytes(&app, &id).await;
     assert!(
-        delivered.contains("\r\nIn-Reply-To: <parent@example.org>\r\n"),
+        delivered.contains("\r\nIn-Reply-To: <email-001@example.com>\r\n"),
         "{delivered}"
     );
 }
@@ -4686,11 +4694,11 @@ async fn graph_draft_threading_updates_and_clears_with_fresh_uids() {
     // draft_update's PATCH: a new In-Reply-To and a References.
     let threading = json!({
         "singleValueExtendedProperties": [
-            { "id": IN_REPLY_TO_ID, "value": "<parent@example.org>" },
-            { "id": REFERENCES_ID, "value": "<root@example.org> <parent@example.org>" },
+            { "id": IN_REPLY_TO_ID, "value": "<email-001@example.com>" },
+            { "id": REFERENCES_ID, "value": "<root@example.org> <email-001@example.com>" },
         ],
     });
-    let (status, _) = send_json(
+    let (status, patched) = send_json(
         &app,
         "PATCH",
         &format!("/v1.0/me/messages/{id}"),
@@ -4698,9 +4706,10 @@ async fn graph_draft_threading_updates_and_clears_with_fresh_uids() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(patched["conversationId"], id);
     let bytes = message_bytes(&app, &id).await;
     assert!(
-        bytes.contains("\r\nIn-Reply-To: <parent@example.org>\r\n"),
+        bytes.contains("\r\nIn-Reply-To: <email-001@example.com>\r\n"),
         "{bytes}"
     );
     assert!(!bytes.contains("<old@example.org>"), "{bytes}");
@@ -4733,7 +4742,7 @@ async fn graph_draft_threading_updates_and_clears_with_fresh_uids() {
         threading_props(&app, &id).await,
         vec![(
             REFERENCES_ID.to_string(),
-            "<root@example.org> <parent@example.org>".to_string()
+            "<root@example.org> <email-001@example.com>".to_string()
         )]
     );
     let bytes = message_bytes(&app, &id).await;
@@ -4751,6 +4760,111 @@ async fn graph_draft_threading_updates_and_clears_with_fresh_uids() {
     .await;
     assert_eq!(v["responses"][0]["status"], 204, "{v}");
     assert!(threading_props(&app, &id).await.is_empty());
+}
+
+#[tokio::test]
+async fn graph_draft_content_patch_stores_or_refuses_atomically() {
+    let (app, handle) = send_router();
+    let path = "/v1.0/me/messages/draft-001";
+    let uid = || {
+        handle
+            .read()
+            .unwrap()
+            .live_uid("mbx-drafts", "draft-001")
+            .unwrap()
+    };
+    let initial_uid = uid();
+    let recipient = json!({ "emailAddress": { "address": "new@example.com", "name": "New" } });
+    let edit = json!({
+        "subject": "Edited subject",
+        "body": { "contentType": "HTML", "content": "<p>Edited body</p>" },
+        "from": recipient,
+        "toRecipients": [recipient],
+        "ccRecipients": [recipient],
+        "bccRecipients": [recipient],
+        "replyTo": [recipient],
+        "singleValueExtendedProperties": [{ "id": IN_REPLY_TO_ID, "value": "<email-001@example.com>" }],
+    });
+    let (status, _) = send_json(&app, "PATCH", path, Some(edit.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    let edited_uid = uid();
+    assert_eq!(
+        edited_uid,
+        initial_uid + 1,
+        "one UID for content and threading together"
+    );
+    let (_, saved) = get_json_with(app.clone(), path).await;
+    assert_eq!(saved["subject"], edit["subject"]);
+    assert_eq!(
+        saved["body"],
+        json!({ "contentType": "html", "content": "<p>Edited body</p>" })
+    );
+    assert_eq!(saved["from"], recipient);
+    for field in ["toRecipients", "ccRecipients", "bccRecipients", "replyTo"] {
+        assert_eq!(saved[field], edit[field], "{field}");
+    }
+    assert_eq!(saved["conversationId"], "draft-001");
+    let bytes = message_bytes(&app, "draft-001").await;
+    assert!(bytes.contains("\r\nSubject: Edited subject\r\n"), "{bytes}");
+    assert!(
+        bytes.contains("\r\nReply-To: New <new@example.com>\r\n"),
+        "{bytes}"
+    );
+
+    let (_, batch) = post_batch(app.clone(), &json!({ "requests": [
+        { "id": "replay", "method": "PATCH", "url": "/me/messages/draft-001", "body": edit },
+        { "id": "unsupported", "method": "PATCH", "url": "/me/messages/draft-001",
+          "body": { "subject": "Dropped", "isRead": true,
+                    "singleValueExtendedProperties": [{ "id": SEND_MARKER_ID, "value": "x" }] } },
+    ]})).await;
+    assert_eq!(batch["responses"][0]["status"], 200, "{batch}");
+    assert_eq!(batch["responses"][1]["status"], 400, "{batch}");
+    assert_eq!(uid(), edited_uid);
+
+    let (status, _) = send_json(
+        &app,
+        "PATCH",
+        path,
+        Some(json!({
+            "subject": "Dropped", "toRecipients": [recipient, null],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, saved) = get_json_with(app.clone(), path).await;
+    assert_eq!(saved["subject"], "Edited subject");
+    assert_eq!(saved["isRead"], false);
+    assert_eq!(uid(), edited_uid);
+
+    let (status, sent) = send_json(
+        &app,
+        "PATCH",
+        "/v1.0/me/messages/email-001",
+        Some(json!({
+            "categories": ["$draft"], "subject": "Dropped",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        sent["error"]["code"],
+        "ErrorInvalidPropertyUpdateSentMessage"
+    );
+
+    let (status, cleared) = send_json(&app, "PATCH", path, Some(json!({
+        "from": null, "toRecipients": [], "ccRecipients": [], "bccRecipients": [], "replyTo": [],
+        "subject": "", "body": { "contentType": "Text", "content": "" },
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert!(cleared["from"].is_null());
+    assert_eq!(cleared["subject"], "");
+    assert_eq!(
+        cleared["body"],
+        json!({ "contentType": "text", "content": "" })
+    );
+    for field in ["toRecipients", "ccRecipients", "bccRecipients", "replyTo"] {
+        assert_eq!(cleared[field], json!([]), "{field}");
+    }
 }
 
 #[tokio::test]
@@ -4805,18 +4919,39 @@ async fn graph_threading_writes_refuse_what_they_cannot_store() {
     assert_eq!(msg["isRead"], false);
     assert_eq!(msg["isDraft"], false);
 
-    // An extended property the mock does not model is ignored on PATCH,
-    // as every other unmodelled PATCH field is.
+    // Arbitrary ids fail, including a tag of the wrong MAPI type.
     let (status, _) = send_json(
         &app,
         "PATCH",
         "/v1.0/me/messages/email-001",
         Some(json!({
-            "singleValueExtendedProperties": [{ "id": "String 0x0E1D", "value": "x" }],
+            "singleValueExtendedProperties": [{ "id": "String 0x3FEF", "value": "x" }],
         })),
     )
     .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let stamp = json!({
+        "singleValueExtendedProperties": [
+            { "id": "SystemTime 0x3FEF", "value": "2026-03-01T12:00:00Z" },
+        ],
+    });
+    let (status, _) = send_json(
+        &app,
+        "PATCH",
+        "/v1.0/me/messages/draft-001",
+        Some(stamp.clone()),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
+    let (_, batch) = post_batch(
+        app.clone(),
+        &json!({ "requests": [
+            { "id": "stamp", "method": "PATCH", "url": "/me/messages/draft-001", "body": stamp },
+        ]}),
+    )
+    .await;
+    assert_eq!(batch["responses"][0]["status"], 400, "{batch}");
 
     // Once sent, a present threading property cannot be cleared: a 400,
     // never the 404 the consumer reads as "already clear".

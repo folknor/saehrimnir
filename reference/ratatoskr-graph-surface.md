@@ -457,12 +457,24 @@ v0 serves:
   `$flagged`, `categories[]` <-> user keywords) through
   `Fixture::mutate`, recording an `email_updated` transition.
   `importance` is accepted but not durably stored (no fixture slot).
-  The reply-threading extended properties (`String 0x1042` /
-  `String 0x1039`) are written as described in "Reply threading"
-  below; every other `singleValueExtendedProperties` entry, like every
-  other unmodelled field, is ignored. A malformed
-  `singleValueExtendedProperties` array or a refused threading write
-  is a 400 that applies nothing from the body. An `If-Match` header is
+  Draft content PATCH accepts `subject`, `body`, `from`,
+  `toRecipients`, `ccRecipients`, `bccRecipients`, and `replyTo`.
+  An omitted field keeps its value. A null `from` clears the sender,
+  and an empty recipient array clears that list. A body replaces the
+  stored representations with its single `text` or `html` representation
+  (case-insensitive, including empty content). Content writes require
+  a structured draft, judged on the stored message before applying
+  any field. A sent message gets 400 `ErrorInvalidPropertyUpdateSentMessage`.
+  A raw-MIME draft, a raw header shadowing the edit, malformed content,
+  and an `attachments` PATCH get 400 `ErrorInvalidRequest`. A byte change
+  reissues the IMAP UID in every mailbox. The conversation stays fixed.
+
+  The reply-threading extended properties are written as described
+  in "Reply threading" below. Reaction writes are ignored as described
+  in "Message reactions". A direct PATCH of `SystemTime 0x3FEF` acknowledges
+  the scheduled-send time in the request log. Arbitrary property
+  writes (including a deferred-send stamp in `$batch`) are refused.
+  Any refusal applies nothing from the body. An `If-Match` header is
   honoured against `@odata.etag` (412 `ErrorPreconditionFailed` on a
   mismatch). bifrost drives this both directly and as `$batch`
   sub-requests (both wired through the shared cores).
@@ -484,16 +496,15 @@ v0 serves:
   and any `send_raw`) POSTs `Content-Type: text/plain` with the
   STANDARD base64 of the RFC822 octets. The create handler branches on
   the content type: JSON parses the Graph shape (subject, from, to /
-  cc / bcc recipients, body, and `singleValueExtendedProperties`, whose
-  reply-threading properties set In-Reply-To / References as described
-  in "Reply threading" below; a JSON draft does not join its parent's
-  conversation), text/plain decodes the
-  base64 and parses the MIME (subject / from / to / message-id /
-  in-reply-to / references / body; a reply joins the conversation its
-  headers name, see the `Thread/get` section of
-  `reference/ratatoskr-jmap-surface.md`), filing either as a
-  `$draft`-keyworded Email in the Drafts-role
-  mailbox (or the first mailbox if none), recording `email_created`;
+  cc / bcc recipients, reply-to, body, and `singleValueExtendedProperties`,
+  whose reply-threading properties set In-Reply-To / References as
+  described in "Reply threading" below). The text/plain path decodes
+  the base64 and parses the MIME (subject / from / to / message-id /
+  in-reply-to / references / body). Both paths join the reply's parent
+  conversation at create when the headers and subject match, as
+  described in `reference/fixture-format.md` ("Threading"), and file
+  the result as a `$draft`-keyworded Email in the Drafts-role mailbox
+  (or the first mailbox if none), recording `email_created`;
   returns 201 with a real id (GET/PATCH find it). Send returns 202 and
   moves the draft into the Sent-role mailbox (dropping `$draft`) when
   one exists, so a follow-up `messages/delta` returns the sent copy
@@ -558,8 +569,8 @@ v0 serves:
   `{ responses: [{id, status, headers, body}] }`. Holds one write
   guard for the batch and routes each sub-request through the shared
   message cores: GET (hydration) plus the writes bifrost batches -
-  PATCH (flags, reply threading), DELETE, POST `.../move`, and the
-  extended-property collection GET / property DELETE. URLs are relative
+  PATCH (flags, draft content and reply threading), DELETE, POST
+  `.../move`, and the extended-property collection GET / property DELETE. URLs are relative
   (`/me/...` or `/users/{u}/...`, with or without the `/v1.0`
   prefix). A sub-request it doesn't model gets a per-item error (404
   unknown route, 501 unmodelled method), so a batch degrades
@@ -956,10 +967,6 @@ silent one:
 - Exchange stores the string verbatim; the mock refuses a valid value
   it cannot reproduce byte for byte, such as a parent Message-ID
   carrying a comment with a double space.
-- A JSON draft does not join its parent's conversation: its
-  `conversationId` is its own id, unlike the raw-MIME draft's (see
-  `reference/fixture-format.md` "Threading" for which server-created
-  messages join a thread).
 - The edited draft keeps its id on every protocol, so JMAP and Gmail
   see new bytes under the same Email / message id, and Gmail history
   records no event for a header-only edit. Only IMAP's UID moves.
