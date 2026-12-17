@@ -1902,12 +1902,11 @@ fn check_if_match(
 
 /// Apply a Graph message PATCH with an optional `If-Match` precondition.
 ///
-/// The reply-threading extended properties (`String 0x1042` /
-/// `String 0x1039`) are validated and gated
-/// against the stored message before anything applies, so a refused
-/// PATCH changes nothing. Reaction property PATCHes are accepted
-/// without storage. A direct PATCH can acknowledge a deferred-send
-/// stamp. Other extended property ids are refused.
+/// The reply-threading write plan validates and gates its properties
+/// against the stored message before anything applies. A direct PATCH
+/// can also acknowledge a deferred-send stamp. Every property left over
+/// from the plan is refused, including the two reaction properties
+/// exposed for reads and clears.
 fn patch_message_core(
     fix: &mut Fixture,
     account_id: &str,
@@ -1930,9 +1929,6 @@ fn patch_message_core(
     };
     let mut deferred_seen = false;
     for (id, _) in &properties {
-        if xprops::Property::parse_id(id).is_some() {
-            continue;
-        }
         if allow_deferred_send && is_deferred_send_property(id) && !deferred_seen {
             deferred_seen = true;
             continue;

@@ -4782,6 +4782,62 @@ fn svep<'a>(msg: &'a Value, id: &str) -> Option<&'a Value> {
 }
 
 #[tokio::test]
+async fn graph_reaction_patch_refuses_the_whole_message_update() {
+    let app = reactions_router();
+    let batch_path = "/me/messages/email-001";
+    let path = format!("/v1.0{batch_path}");
+    let expanded = format!("{path}?{}", reactions_expand_query());
+    let (status, before) = get_json_with(app.clone(), &expanded).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before["isRead"], true);
+    let etag = before["@odata.etag"].as_str().unwrap();
+
+    let patch = |id, value| {
+        json!({
+            "isRead": false,
+            "singleValueExtendedProperties": [{ "id": id, "value": value }],
+        })
+    };
+    let owner = patch(OWNER_REACTION_TYPE_ID, "heart");
+    let count = patch(REACTIONS_COUNT_ID, "4");
+    let (status, batch) = post_batch(
+        app.clone(),
+        &json!({ "requests": [
+            { "id": "owner", "method": "PATCH", "url": batch_path,
+              "headers": { "If-Match": etag }, "body": owner },
+            { "id": "count", "method": "PATCH", "url": batch_path,
+              "headers": { "If-Match": "*" }, "body": count },
+        ]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let responses = batch["responses"].as_array().unwrap();
+    for (request_id, property_id) in [
+        ("owner", OWNER_REACTION_TYPE_ID),
+        ("count", REACTIONS_COUNT_ID),
+    ] {
+        let response = responses.iter().find(|r| r["id"] == request_id).unwrap();
+        assert_eq!(response["status"], 400, "{batch}");
+        let error = &response["body"]["error"];
+        assert_eq!(error["code"], "ErrorInvalidRequest");
+        assert!(error["message"].as_str().unwrap().contains(property_id));
+    }
+    assert_eq!(
+        get_json_with(app.clone(), &expanded).await,
+        (StatusCode::OK, before.clone())
+    );
+
+    let (status, direct) =
+        send_json_with_headers(&app, "PATCH", &path, Some(owner), &[("If-Match", etag)]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{direct}");
+    assert_eq!(direct["error"]["code"], "ErrorInvalidRequest");
+    assert_eq!(
+        get_json_with(app, &expanded).await,
+        (StatusCode::OK, before)
+    );
+}
+
+#[tokio::test]
 async fn graph_reactions_expand_serves_both_extended_properties() {
     let q = reactions_expand_query();
 
