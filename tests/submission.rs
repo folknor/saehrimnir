@@ -150,6 +150,77 @@ async fn submission_query_sorts_before_resolving_an_anchor() {
     }
 }
 
+#[tokio::test]
+async fn submission_query_filters_stored_rows_and_validates_every_branch() {
+    let app = app();
+    let created = call(
+        &app,
+        "EmailSubmission/set",
+        json!({"accountId": "account-1", "create": {
+            "first": {"identityId": IDENTITY, "emailId": "draft-001",
+                "envelope": held_envelope("2026-03-01T10:00:00.5+01:00")},
+            "second": {"identityId": IDENTITY, "emailId": "draft-001",
+                "envelope": held_envelope("2026-03-01T09:00:00.7Z")}
+        }}),
+    )
+    .await;
+    let first = &created[0][1]["created"]["first"]["id"];
+    let second = &created[0][1]["created"]["second"]["id"];
+    assert!(first.is_string() && second.is_string(), "{created}");
+
+    for (filter, expected) in [
+        (json!({}), json!([first, second])),
+        (
+            json!({"identityIds": [IDENTITY], "emailIds": ["draft-001"],
+                "threadIds": ["draft-001"], "undoStatus": "pending",
+                "after": "2026-03-01T09:00:00.5Z", "before": "2026-03-01T09:00:00.7Z"}),
+            json!([first]),
+        ),
+        (
+            json!({"operator": "NOT", "conditions": [
+                {"before": "2026-03-01T09:00:00.7Z"}, {"undoStatus": "canceled"}
+            ]}),
+            json!([second]),
+        ),
+        (json!({"identityIds": ["other"]}), json!([])),
+        (json!({"threadIds": ["other"]}), json!([])),
+        (json!({"emailIds": []}), json!([])),
+        (json!({"undoStatus": "PENDING"}), json!([])),
+    ] {
+        let result = call(
+            &app,
+            "EmailSubmission/query",
+            json!({"accountId": "account-1", "filter": filter}),
+        )
+        .await;
+        assert_eq!(result[0][1]["ids"], expected, "filter {filter}: {result}");
+    }
+
+    for (condition, error) in [
+        (json!({"emailIds": [1]}), "invalidArguments"),
+        (json!({"undoStatus": null}), "invalidArguments"),
+        (
+            json!({"before": "2026-03-01T10:00:00+01:00"}),
+            "invalidArguments",
+        ),
+        (
+            json!({"operator": "XOR", "conditions": []}),
+            "invalidArguments",
+        ),
+        (json!({"unimplemented": true}), "unsupportedFilter"),
+    ] {
+        let result = call(
+            &app,
+            "EmailSubmission/query",
+            json!({"accountId": "account-1", "filter": {
+                "operator": "OR", "conditions": [{}, condition]
+            }}),
+        )
+        .await;
+        assert_eq!(result[0][1]["type"], error, "{result}");
+    }
+}
+
 /// The reschedule preflight reads the row by id and requires
 /// it pending, with an identity, the email, an envelope and recipients;
 /// it then cancels with `ifInState` set to the read's state. A stale

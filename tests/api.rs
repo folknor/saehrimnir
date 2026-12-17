@@ -1309,7 +1309,7 @@ async fn session_advertises_contacts_when_fixture_has_address_books() {
     );
     assert_eq!(
         caps["urn:ietf:params:jmap:core"]["collationAlgorithms"],
-        json!(["i;ascii-casemap", "i;octet"]),
+        json!(["i;ascii-casemap", "i;octet", "i;unicode-casemap"]),
     );
     assert_eq!(
         v["primaryAccounts"]["urn:ietf:params:jmap:contacts"],
@@ -5772,12 +5772,27 @@ async fn email_query_honours_sort_comparators_with_id_tiebreak() {
 }
 
 #[tokio::test]
+async fn email_query_sorts_with_the_registered_unicode_casemap() {
+    let scenario = email_sort_scenario()
+        .replace("Re: banana", "Re: \u{00e9}clair")
+        .replace("apple", "e\u{0301}clair")
+        .replace("Fwd: cherry", "Fwd: Zebra")
+        .replace("cherry", "\u{ff26}ish");
+    let app = router_with_lua_scenario(&scenario);
+    let ids = sorted_email_ids(
+        &app,
+        Some(json!([{ "property": "subject", "collation": "I;UNICODE-CASEMAP" }])),
+    )
+    .await;
+    assert_eq!(ids, json!(["e-a", "e-b", "e-d", "e-c"]));
+}
+
+#[tokio::test]
 async fn email_query_rejects_unsupported_sort() {
     let app = router_with_lua_scenario(&email_sort_scenario());
     for sort in [
         json!([{ "property": "preview" }]),
         json!([{ "property": "subject", "collation": "i;basic" }]),
-        json!([{ "property": "subject", "collation": "i;unicode-casemap" }]),
     ] {
         let v = jmap_call_on(
             &app,

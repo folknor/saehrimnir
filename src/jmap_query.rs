@@ -4,6 +4,8 @@ use std::{cmp::Ordering, ops::Range};
 
 use serde_json::{Map, Value, json};
 
+use crate::collation::{Collation as RegisteredCollation, NAMED_COLLATIONS};
+
 const MAX_JMAP_INT: i64 = (1 << 53) - 1;
 const QUERY_LIMIT_CAP: u64 = 256;
 const QUERY_LIMIT_DEFAULT: u64 = 50;
@@ -11,24 +13,14 @@ const QUERY_LIMIT_DEFAULT: u64 = 50;
 #[derive(Clone, Copy)]
 pub(crate) enum Collation {
     UnicodeLowercase,
-    AsciiCasemap,
-    Octet,
+    Registered(RegisteredCollation),
 }
-
-pub(crate) const NAMED_COLLATIONS: [(&str, Collation); 2] = [
-    ("i;ascii-casemap", Collation::AsciiCasemap),
-    ("i;octet", Collation::Octet),
-];
 
 impl Collation {
     pub(crate) fn compare(self, a: &str, b: &str) -> Ordering {
         match self {
             Self::UnicodeLowercase => a.to_lowercase().cmp(&b.to_lowercase()),
-            Self::AsciiCasemap => a
-                .bytes()
-                .map(|byte| byte.to_ascii_uppercase())
-                .cmp(b.bytes().map(|byte| byte.to_ascii_uppercase())),
-            Self::Octet => a.cmp(b),
+            Self::Registered(collation) => collation.compare(a, b),
         }
     }
 }
@@ -83,7 +75,9 @@ impl<'a> Comparator<'a> {
         NAMED_COLLATIONS
             .into_iter()
             .find_map(|(supported, collation)| {
-                supported.eq_ignore_ascii_case(name).then_some(collation)
+                supported
+                    .eq_ignore_ascii_case(name)
+                    .then_some(Collation::Registered(collation))
             })
             .ok_or_else(|| unsupported_sort(&format!("unsupported collation {name:?}")))
     }
@@ -217,17 +211,4 @@ impl<'a> QueryWindow<'a> {
 
 fn invalid(description: &str) -> Value {
     json!({"type": "invalidArguments", "description": description})
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Collation;
-
-    #[test]
-    fn ascii_casemap_uppercases_only_ascii_before_ordering() {
-        let ascii = Collation::AsciiCasemap;
-        assert!(ascii.compare("a", "_").is_lt());
-        assert!(ascii.compare("A", "a").is_eq());
-        assert!(ascii.compare("\u{c9}", "\u{e9}").is_lt());
-    }
 }

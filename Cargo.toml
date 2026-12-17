@@ -43,7 +43,7 @@ mail-parser = "1.0.0"
 # NFC for JMAP `header:*:asText` (RFC 8621 section 4.1.2.2). Already in
 # Cargo.lock as a transitive dependency.
 icu_normalizer = "2"
-# Simple titlecase for DAV RFC 5051 comparison keys.
+# Simple titlecase for RFC 5051 comparison keys.
 icu_casemap = "2"
 # SHA-256 (fixture identity, MIME boundaries, ETags, delta digests) and
 # the certificate key. Already in the tree under rustls-graviola.

@@ -309,9 +309,10 @@ All five queries accept a comparator array or null for `sort`. A comparator requ
 `collation` requires a string when sent. Malformed fields return
 `invalidArguments`. Unsupported sort properties or text collations
 return `unsupportedSort`. The session advertises `i;ascii-casemap`
-(ASCII letters mapped to uppercase before byte comparison) and
-`i;octet` (byte comparison). Omitting a text collation selects the
-mock's Unicode lowercase ordering. A collation name affects only
+(ASCII letters mapped to uppercase before byte comparison),
+`i;octet` (byte comparison) and `i;unicode-casemap` (RFC 5051 simple
+titlecase and NFKD, then byte comparison). Omitting a text collation
+selects the mock's Unicode lowercase ordering. A collation name affects only
 `String` keys. Dates, times, numbers, booleans and opaque ids keep
 their type-specific order.
 
@@ -570,8 +571,15 @@ re-reads, sees `canceled` and stops.
 Before replacing a draft, the client also calls `EmailSubmission/query`
 with `limit: 1` and a filter matching the draft's `emailIds` and either
 `pending` or `final` `undoStatus`. The query walks the account's
-submission ledger in creation order by default and supports `AND` and
-`OR` over those two conditions. It sorts by `emailId`, `threadId` and
+submission ledger in creation order by default. Filters accept nested
+`AND`, `OR` and `NOT` (`NOT` matches when none of its children match).
+Conditions accept `identityIds`, `emailIds`, `threadIds`, `undoStatus`,
+`after` and `before`. All keys in a condition must match, and an empty
+condition matches every row. `after` is inclusive and `before` is
+exclusive, both comparing UTCDate bounds to the stored `sendAt` at full
+precision. Every branch is validated before evaluation. Malformed
+filters return `invalidArguments` and unsupported condition keys return
+`unsupportedFilter`. The query sorts by `emailId`, `threadId` and
 `sentAt` in comparator order, retaining ledger order for ties. The
 `sentAt` comparator uses the row's `sendAt` instant, including scheduled
 holds. Anchors resolve against the filtered, sorted result set. Its query

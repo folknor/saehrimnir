@@ -416,7 +416,7 @@ fn session_document(
             "maxCallsInRequest": jmap_limits::MAX_CALLS_IN_REQUEST,
             "maxObjectsInGet": jmap_limits::MAX_OBJECTS_IN_GET,
             "maxObjectsInSet": jmap_limits::MAX_OBJECTS_IN_SET,
-            "collationAlgorithms": crate::jmap_query::NAMED_COLLATIONS.map(|(name, _)| name),
+            "collationAlgorithms": crate::collation::NAMED_COLLATIONS.map(|(name, _)| name),
         }),
     );
     top_caps.insert("urn:ietf:params:jmap:mail".to_string(), json!({}));

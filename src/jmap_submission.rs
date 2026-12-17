@@ -46,6 +46,7 @@ use crate::jmap::{
     apply_email_patch, deleted_keyword_refusal, invalid_property, parse_destroy_ids,
     patch_sets_deleted_keyword, require_account, set_error, set_response,
 };
+use crate::jmap_filter::Filter;
 use crate::jmap_scope::{CreatedIds, SetScope};
 use crate::sending_identity::{Coverage, identity_permits};
 
@@ -157,42 +158,59 @@ fn state(fix: &Fixture, account_id: &str) -> String {
     format!("{}.sub{revision}", fix.state_seed)
 }
 
-/// The filter subset the client uses to check draft editability.
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
-enum SubmissionFilter {
-    Operator {
-        operator: FilterOperator,
-        conditions: Vec<Self>,
-    },
-    Email {
-        email_ids: Vec<String>,
-    },
-    Status {
-        undo_status: UndoStatus,
-    },
+/// Conditions evaluate against the submission snapshot in the ledger.
+enum SubmissionCondition {
+    IdentityIds(Vec<String>),
+    EmailIds(Vec<String>),
+    ThreadIds(Vec<String>),
+    UndoStatus(String),
+    Before(Timestamp),
+    After(Timestamp),
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
-enum FilterOperator {
-    And,
-    Or,
-}
+impl SubmissionCondition {
+    fn parse(key: &str, value: &Value) -> Result<Self, Value> {
+        let ids = || -> Result<Vec<String>, Value> {
+            let invalid =
+                || invalid_arguments(&format!("filter.{key} must be an array of strings"));
+            value
+                .as_array()
+                .ok_or_else(invalid)?
+                .iter()
+                .map(|id| id.as_str().map(str::to_owned).ok_or_else(invalid))
+                .collect()
+        };
+        let bound = || {
+            value
+                .as_str()
+                .and_then(|date| crate::timeutil::parse_utc_date(date).ok())
+                .ok_or_else(|| invalid_arguments(&format!("filter.{key} must be a UTCDate")))
+        };
+        match key {
+            "identityIds" => ids().map(Self::IdentityIds),
+            "emailIds" => ids().map(Self::EmailIds),
+            "threadIds" => ids().map(Self::ThreadIds),
+            "undoStatus" => value
+                .as_str()
+                .map(|status| Self::UndoStatus(status.to_owned()))
+                .ok_or_else(|| invalid_arguments("filter.undoStatus must be a string")),
+            "before" => bound().map(Self::Before),
+            "after" => bound().map(Self::After),
+            _ => Err(json!({
+                "type": "unsupportedFilter",
+                "description": format!("EmailSubmission/query does not support filter.{key}")
+            })),
+        }
+    }
 
-impl SubmissionFilter {
     fn matches(&self, row: &Submission) -> bool {
         match self {
-            Self::Operator {
-                operator: FilterOperator::And,
-                conditions,
-            } => conditions.iter().all(|filter| filter.matches(row)),
-            Self::Operator {
-                operator: FilterOperator::Or,
-                conditions,
-            } => conditions.iter().any(|filter| filter.matches(row)),
-            Self::Email { email_ids } => email_ids.contains(&row.email_id),
-            Self::Status { undo_status } => *undo_status == row.undo_status,
+            Self::IdentityIds(ids) => ids.contains(&row.identity_id),
+            Self::EmailIds(ids) => ids.contains(&row.email_id),
+            Self::ThreadIds(ids) => ids.contains(&row.thread_id),
+            Self::UndoStatus(status) => status == row.undo_status.as_str(),
+            Self::Before(bound) => row.send_at < *bound,
+            Self::After(bound) => row.send_at >= *bound,
         }
     }
 }
@@ -220,8 +238,7 @@ pub(crate) fn email_submission_query(fix: &Fixture, args: &Value) -> Result<Valu
             Ok((compare, comparator.ascending))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let filter: Option<SubmissionFilter> = serde_json::from_value(args["filter"].clone())
-        .map_err(|_| json!({ "type": "unsupportedFilter" }))?;
+    let filter = Filter::parse(args.get("filter"), SubmissionCondition::parse)?;
     let window = QueryWindow::parse(args, QueryKind::Submission)?;
     let mut matches: Vec<_> = fix
         .account_logs
@@ -229,7 +246,7 @@ pub(crate) fn email_submission_query(fix: &Fixture, args: &Value) -> Result<Valu
         .get(account_id)
         .into_iter()
         .flat_map(|ledger| &ledger.rows)
-        .filter(|row| filter.as_ref().is_none_or(|filter| filter.matches(row)))
+        .filter(|row| filter.matches(&|condition| condition.matches(row)))
         .collect();
     if !sort.is_empty() {
         // A stable sort keeps ledger order when all comparators tie.

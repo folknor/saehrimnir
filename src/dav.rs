@@ -120,38 +120,17 @@ fn authority_parts(authority: &Authority) -> Option<(&str, u16)> {
     Some((host, port))
 }
 
-pub(crate) enum Collation {
-    Octet,
-    Ascii,
-    Unicode,
-}
+pub(crate) struct Collation(crate::collation::Collation);
 
 impl Collation {
     pub(crate) fn parse(name: &str) -> Option<Self> {
-        match name {
-            "i;octet" => Some(Self::Octet),
-            "i;ascii-casemap" => Some(Self::Ascii),
-            "i;unicode-casemap" => Some(Self::Unicode),
-            _ => None,
-        }
+        crate::collation::NAMED_COLLATIONS
+            .into_iter()
+            .find_map(|(registered, collation)| (registered == name).then_some(Self(collation)))
     }
 
     pub(crate) fn key(&self, value: &str) -> String {
-        match self {
-            Self::Octet => value.to_owned(),
-            Self::Ascii => value.to_ascii_lowercase(),
-            Self::Unicode => {
-                // RFC 5051 uses the simple titlecase field from UnicodeData
-                // before compatibility decomposition. Full casing and
-                // locale-sensitive titlecasing produce different keys.
-                let case = icu_casemap::CaseMapperBorrowed::new();
-                let titlecased: String =
-                    value.chars().map(|ch| case.simple_titlecase(ch)).collect();
-                icu_normalizer::DecomposingNormalizerBorrowed::new_nfkd()
-                    .normalize(&titlecased)
-                    .into_owned()
-            }
-        }
+        self.0.key(value)
     }
 }
 
@@ -161,7 +140,8 @@ mod tests {
 
     #[test]
     fn collation_keys_use_simple_titlecase_then_nfkd() {
-        let key = |value| Collation::Unicode.key(value);
+        let collation = Collation::parse("i;unicode-casemap").unwrap();
+        let key = |value| collation.key(value);
         // RFC 5051 section 2's titlecase digraph example.
         assert_eq!(key("\u{01C4}"), "Dz\u{030C}");
         assert_eq!(key("\u{01C4}"), key("\u{01C5}"));

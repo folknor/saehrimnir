@@ -17,6 +17,7 @@ pub mod caldav;
 pub mod carddav;
 pub mod cli;
 pub mod cloud;
+mod collation;
 pub mod connection_id;
 mod dav;
 pub mod delta_rounds;
