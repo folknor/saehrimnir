@@ -1195,8 +1195,8 @@ in `src/jmap_contacts.rs`. Session advertises
 `[[contact_folder]]` (the JMAP AddressBook). Surface:
 `AddressBook/get` (projects each `ContactFolder` - `id` / `name` /
 `isDefault` / `myRights` all-true), `ContactCard/get` (no-ids list +
-filtered + notFound), `ContactCard/query` (`inAddressBook` + `text`
-filters, date sorting, position and anchor paging),
+filtered + notFound), `ContactCard/query` (`inAddressBook`, `text` and
+date filters, date sorting, position and anchor paging),
 `ContactCard/changes` (the account-wide `contact_delta_since_any`
 walk; JMAP carries no address-book filter on `/changes`, and a union
 of the per-folder walks would report a moved card destroyed), and `ContactCard/set` create /
@@ -1398,8 +1398,9 @@ renamed-away mailbox held gets one more than the highest value ever
 held there, with a fresh UID space. The opt-in `--uidvalidity-epoch <N|now>`
 offsets every reported value by `N`, and `/test/fixture/reset` then
 moves it past every value the run reported, so a restart or rewind is an
-incarnation change a caching client detects. The change script's
-`mailbox_reset_uids` op moves it on a mailbox that stays live (an
+incarnation change a caching client detects. A rewind that would exceed
+the wire limit returns HTTP 409 and preserves the live state.
+The change script's `mailbox_reset_uids` op moves it on a mailbox that stays live (an
 index rebuild): next UIDVALIDITY, live messages renumbered from 1,
 committed inside `record_transition` so a failed step leaves no
 trace. A session whose selected mailbox changed incarnation (reset,

@@ -11,67 +11,83 @@ can run side by side.
 
 ## Mock divergences (code)
 
-### B-266 ContactCard/query lacks structured-name comparators
+### B-311 Graph draft creation resolves its mailbox before locking
 
-- RFC 9610 section 3.3.2 recommends support for `name/given`,
-  `name/surname`, and `name/surname2`. ContactCard/query rejects
-  all three. The shared contact has a display name and
-  CardDAV-specific N residue, with no shared structured-name model.
+- `create_draft_impl` in `src/graph/mail.rs` resolves the Drafts-role
+  mailbox or the first account mailbox under a read guard. JSON and raw
+  MIME creation each take a later write guard and use the old id. A
+  mailbox deletion or fixture reset between the guards can leave the
+  draft and its UID assigned to a mailbox absent from the live fixture.
+- Keep mailbox resolution inside the draft creation write guard for
+  both body types.
 
-### B-267 ContactCard/query lacks date filters
+### B-312 ContactCard/query rejects the AND filter sent by scoped contact search
 
-- RFC 9610 section 3.3.1 defines `createdBefore`, `createdAfter`,
-  `updatedBefore`, and `updatedAfter`. The query parser rejects them.
-  Use the same optional instants as the date comparators, with
-  exclusive Before, inclusive After, and missing dates matching neither.
+- The JMAP contact search builds an AND FilterOperator over `text` and
+  `inAddressBook` when given an address book. `src/jmap_contacts.rs`
+  treats the operator's keys as unsupported filter conditions, so
+  the scoped search fails with `unsupportedFilter`.
+- Handle the operator shape and compose it with the supported
+  conditions. Cover the address-book-scoped search request.
 
-### B-257 Synthesized CalDAV email alarms omit required delivery fields
+### B-313 People contact writes lose given and family name boundaries
 
-- Fixture and JMAP email alerts can synthesize `ACTION:EMAIL` and a
-  trigger, but carry no recipient or message fields. The generated
-  VALARM has no ATTENDEE, DESCRIPTION or SUMMARY. CalDAV-authored
-  alarms can carry these fields and already round-trip them verbatim.
-- Define how the fixture can author those fields and how an email
-  alert from a surface without those fields should project to CalDAV.
+- `src/people/contacts.rs` joins given and family names into
+  `display_name` on write and splits on the last word on read. Given
+  `Mary Ann` and family `van der Berg` return as given `Mary Ann van der`
+  and family `Berg`. A family-only `Smith` returns as a given name.
+- Preserve the supplied name parts through a People write and read.
 
-### B-286 IMAP mailbox names lack modified UTF-7 on the wire
+### B-314 Default contact folder rules disagree across account and mutation paths
 
-- The IMAP4rev1 mock frames UTF-8 mailbox names as astrings, while the
-  client decodes mailbox names as modified UTF-7. A literal ampersand
-  also needs an escape in modified UTF-7, even in an ASCII name.
-- Carry one codec through the mailbox arguments and replies without
-  changing which projected names own the UIDVALIDITY keys.
+- Fixture normalization allows one default across the entire fixture,
+  so two accounts cannot each declare one. Scripted contact-folder
+  creation accepts another default without the load-time check.
+- Bare Graph creation falls back to the first folder when there is no
+  default, while the explicit `default` alias returns 404 and bare
+  `contacts/delta` returns an empty page. The contact can be created
+  successfully without appearing in that delta feed.
+- Decide the per-account resolution rule and apply it consistently to
+  loading, scripted mutations and the relevant Graph routes.
 
-### B-287 Graph contact creation resolves the default folder before locking
+### B-307 Explicit zero disables the opt-in IMAP UIDVALIDITY rewind epoch
 
-- The folder lookup in `create_contact_impl` drops its read guard
-  before the write. A change of the default or deletion of the selected
-  folder between the two guards can detach lookup from the write's
-  fixture image.
-- Keep folder resolution and contact creation under one write guard.
+- The CLI accepts `--uidvalidity-epoch 0` and promises reset will advance
+  UIDVALIDITY. `Fixture::rewound` treats zero as the disabled sentinel,
+  so a reconnecting client can see the same validity with different UIDs.
+- Distinguish absence from an explicit zero and pin the resulting reset
+  behavior on the wire.
 
-### B-288 Whole-fixture rewind can exhaust the UIDVALIDITY epoch
+### B-308 IMAP LIST ignores the hierarchy reference and percent wildcard
 
-- Advance of the opt-in epoch on `POST /test/fixture/reset` uses the
-  pre-rewind high-water value. Once that value reaches the largest
-  wire integer, the baseline validity cannot be added to it.
-- Preflight the rewind before resetting the cursor, fixture or other
-  volatile state, and return an exhaustion error if no value fits.
+- `cmd_list` discards the reference operand. `pattern_matches` supports
+  exact and leading or trailing star matching, with no percent wildcard.
+- Implement the RFC 3501 LIST reference and pattern semantics on decoded
+  paths, preserving personal and other-users namespace boundaries.
 
 ## DAV follow-ups
 
-### B-245 CalDAV scheduling capability in the OPTIONS DAV header
+### B-303 Mock outbox cannot stage a per-recipient scheduling response
 
-- RFC 6638 section 2 advertises `calendar-auto-schedule` on resources
-  with scheduling operations or properties. The mock exposes a subset
-  of scheduling through principal properties and the outbox POST.
-  Its OPTIONS DAV header only advertises `1, calendar-access`.
-  Decide what capability can be advertised for this subset and which
-  resources should carry it.
-- Footprint: CalDAV OPTIONS, scheduling discovery tests and the CalDAV
-  surface contract.
+- The explicit CalDAV RSVP outbox always returns an empty HTTP 200.
+  The client also reads per-recipient `schedule-response` XML and
+  can stop before persisting PARTSTAT when the organizer's delivery
+  fails. The mock can currently exercise only the empty-success path.
+- Stage per-recipient response bodies for explicit outbox tests.
 
 ## Docs
+
+### B-291 Source comments cite client crate paths that do not resolve
+
+- `src/jmap_calendar/jscalendar.rs` names
+  `crates/jmap/src/calendar_sync/payload.rs`, which neither the bifrost
+  checkout nor the sibling ratatoskr tree has. `src/gcal/events.rs`
+  (twice), `src/gcal/mod.rs` and `src/templates.rs` cite
+  `<ratatoskr>/crates/...` files the same way. `src/graph/drive.rs`
+  cites a path that exists today.
+- Reword each to name the client behaviour directly, per the B-16
+  ruling, and check the surviving citations before keeping any.
+- Footprint: those four source files.
 
 ### B-17 Remaining "the client" density
 
