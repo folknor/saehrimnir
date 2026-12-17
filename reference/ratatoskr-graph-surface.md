@@ -1,17 +1,14 @@
 # Ratatoskr's Microsoft Graph client surface
 
-What the v0 Graph mock has to satisfy. Distilled from
-`<ratatoskr>/crates/graph/` on 2026-05-06. Source-of-truth lives
-there; this file is a cheat sheet so we don't have to fan out every
-turn.
+This document describes the Microsoft Graph behavior Sæhrimnir supports for
+ratatoskr.
 
 One section per resource family the mock serves, each naming its
 `src/graph/` file; the module layout is at the end.
 
 ## Profile / account-open (`src/graph/profile.rs`)
 
-Opening a Graph account (ratatoskr's client, `crates/graph/src/account/mod.rs`
-in `research/bifrost`) issues `GET /me?$select=displayName,mail,userPrincipalName` as its
+When ratatoskr opens a Graph account, it issues `GET /me?$select=displayName,mail,userPrincipalName` as its
 FIRST request, then derives the account's own address from
 `profile.mail.or(profile.user_principal_name)`. This must succeed or
 the account never opens (the bare `/v1.0/me` path used to fall to the

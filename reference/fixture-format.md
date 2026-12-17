@@ -427,8 +427,7 @@ shows only on `/test/snapshot-state`.
 
 ### Address shape
 
-Per `crates/jmap/src/parse.rs`, the client expects each
-address as `{name, email}`. Fixtures accept two forms:
+Ratatoskr's JMAP client expects each address as `{name, email}`. Fixtures accept two forms:
 
 - A bare string `"alice@example.com"` - interpreted as
   `{name: null, email: "alice@example.com"}`.

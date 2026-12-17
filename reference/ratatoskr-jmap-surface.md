@@ -1,11 +1,7 @@
 # Ratatoskr's JMAP client surface
 
-What the v0 mock has to satisfy. Distilled from `<ratatoskr>/crates/jmap/`
-on 2026-05-06. Source-of-truth lives there; this file is a cheat sheet
-so we don't have to fan out every turn.
-
-Each entry below names the file/line where the behavior is observable,
-so the next person can re-verify after the client drifts.
+This document describes the JMAP behavior Sæhrimnir supports for
+ratatoskr.
 
 ## Connection
 
@@ -14,7 +10,6 @@ so the next person can re-verify after the client drifts.
   No `.well-known/jmap` probe in the ratatoskr path. **v0 mock does
   not need a `.well-known` route**; the configured endpoint is hit as
   the session URL.
-  Source: `crates/jmap/src/client.rs` (`Client::connect`).
 - Auth is bearer (OAuth) or basic. v0 ignores credentials entirely;
   the listener accepts any header.
 
@@ -25,7 +20,6 @@ What ratatoskr reads off the session object:
 - `session.accounts()` - iterated; one account is enough.
 - `account.is_personal()` - must be `true` for the only account, or
   the shared-account branches fire.
-  Source: `crates/jmap/src/sync/`.
 - `account.name()` - used as a fallback owner email when the account
   advertises no owner principal. Should be the account's email address
   (every mock surface follows that convention).
@@ -44,8 +38,7 @@ Capabilities the session MUST advertise:
 - `urn:ietf:params:jmap:mail`
 - `urn:ietf:params:jmap:calendars` - advertised iff the fixture
   carries any `[[calendar]]` entry. Pulls the client into the
-  calendar sync flow at `<ratatoskr>/crates/jmap/src/calendar_sync/
-  mod.rs:sync_calendars`.
+  calendar sync flow through `sync_calendars`.
 
 - `urn:ietf:params:jmap:principals` - advertised unconditionally.
   Principals are a property of the server, not of what the fixture
@@ -99,8 +92,7 @@ right):
 8. `jmap_contacts_initial_sync` - fails soft, just logs a warning.
    Plan 2 can ignore.
 9. Calendar sync flows through a separate `CalendarRuntime` (the
-   JMAP arm calls `<ratatoskr>/crates/jmap/src/calendar_sync/mod.rs::
-   sync_calendars`); see "Calendar surface" below.
+   JMAP arm calls `sync_calendars`); see "Calendar surface" below.
 
 ## `Email/get` property list
 
@@ -204,7 +196,7 @@ two of them spell the same string (`reference/fixture-format.md`
 
 ## What ratatoskr reads off `Email/get` responses
 
-Per email (`crates/jmap/src/parse.rs`):
+What ratatoskr reads per email:
 
 - `id` - required, errors if missing.
 - `threadId` - required, errors if missing.
@@ -234,7 +226,7 @@ Per email (`crates/jmap/src/parse.rs`):
 
 ## What ratatoskr reads off `Mailbox/get` responses
 
-Per mailbox (`crates/jmap/src/sync/mailbox.rs`):
+What ratatoskr reads per mailbox:
 
 - `id` - required.
 - `name` - string, falls back to `"(unnamed)"`.
@@ -262,7 +254,7 @@ email in Trash does for Trash.
 
 ## `Email/query` shape
 
-What the client sends (`crates/jmap/src/sync/`):
+What ratatoskr sends:
 
 - `accountId` - defaulted to the session's primary mail account.
 - `filter` - omitted in primary and account-wide foreign inventory.
@@ -1377,9 +1369,8 @@ always orders by id).
 ## Constants worth knowing
 
 - `BATCH_SIZE = 50` - `Email/query` limit, `Email/get` chunk size.
-  `crates/jmap/src/sync/mod.rs`.
 - `JMAP_MAX_CHANGES = 500` - `Email/changes` / `Mailbox/changes`
-  batch cap. `crates/jmap/src/lib.rs`. v1+ concern.
+  batch cap. v1+ concern.
 - `MAILBOX_CACHE_TTL = 60s` - client-side TTL on the mailbox list.
   Doesn't affect the wire protocol.
 
@@ -1470,8 +1461,7 @@ family.
 
 ## Calendar surface
 
-ratatoskr's JMAP calendar arm
-(`<ratatoskr>/crates/jmap/src/calendar_sync/`) drives a small subset
+Ratatoskr's JMAP calendar sync drives a small subset
 of the JMAP Calendars spec backed by JSCalendar (RFC 8984) event
 objects. The wire shape needs:
 
@@ -1528,8 +1518,7 @@ objects. The wire shape needs:
   false for an invitation from anyone else. The client's RSVP sends
   `sendSchedulingMessages` only when it reads false, so the organizer's
   own copy must say true.
-  ratatoskr reads back via
-  `<ratatoskr>/crates/jmap/src/calendar_sync/payload.rs` -
+  Ratatoskr reads these fields back through
   `extract_location`, `resolve_calendar_id`,
   `extract_organizer_email`, `extract_attendees_json`,
   `parse_jscalendar_times`.
@@ -1584,8 +1573,7 @@ objects. The wire shape needs:
 - `CalendarEvent/set` - create / update / destroy. Mutations bump
   `Fixture::state` and record `event_*` transitions (same shape
   Graph and CalDAV writes use), so a JMAP create surfaces in a
-  follow-up Graph `calendarView/delta`. Source:
-  `<ratatoskr>/crates/jmap/src/calendar_sync/protocol.rs`.
+  follow-up Graph `calendarView/delta`.
   `timeZone` is stored (a known IANA id, else `invalidProperties`;
   `null`, JSCalendar's floating time, reads as UTC on write: the client's
   JMAP writer anchors a floating time to UTC itself and never sends

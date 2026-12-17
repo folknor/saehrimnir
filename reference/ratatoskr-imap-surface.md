@@ -1,11 +1,7 @@
 # Ratatoskr's IMAP client surface
 
-What the v0 IMAP mock has to satisfy. Distilled from
-`<ratatoskr>/crates/imap/` on 2026-05-06. Source-of-truth lives there;
-this file is a cheat sheet so we don't have to fan out every turn.
-
-Each entry below names the file/line where the behavior is observable,
-so the next person can re-verify after the client drifts.
+This document describes the IMAP behavior Sæhrimnir supports for
+ratatoskr.
 
 ## Connection lifecycle
 

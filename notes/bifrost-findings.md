@@ -102,16 +102,6 @@ can run side by side.
 
 ## Docs
 
-### B-16 Stale source headers in reference docs
-
-- `reference/ratatoskr-jmap-surface.md` and `reference/fixture-format.md`
-  cite `crates/jmap/src/...` in "Source:" lines beside
-  `<ratatoskr>/crates/jmap/...` paths; unclear whether ratatoskr's old
-  crate or bifrost's is meant. The imap and graph surface docs carry
-  "Distilled from `<ratatoskr>/crates/...` 2026-05-06" headers that are
-  likely stale. Reword so no drifting path or date is hard-coded.
-- Footprint: `reference/ratatoskr-jmap-surface.md`, `reference/fixture-format.md`, `reference/ratatoskr-imap-surface.md`, `reference/ratatoskr-graph-surface.md`.
-
 ### B-17 Remaining "the client" density
 
 - Several dozen "the client" mentions remain across `src/` and `tests/`,
