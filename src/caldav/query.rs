@@ -76,6 +76,9 @@ impl PropFilter {
     /// Judge one VEVENT's properties. A text-match needs the property
     /// present under either polarity; `negate-condition` applies to each
     /// occurrence, and any occurrence satisfying the test satisfies it.
+    /// ATTENDEE is a URI-valued property. Matching a decoded mailbox here
+    /// would hide a false negative in a client that treats the URI search
+    /// as a complete prefilter for its later mailbox search.
     fn holds(&self, vevent: &[(String, String)]) -> bool {
         let mut values = vevent
             .iter()
@@ -479,7 +482,7 @@ pub(super) fn report(
         Ok(p) => p.unwrap_or_else(ReportProps::etag_and_data),
         Err(m) => return malformed(&m),
     };
-    let mut ms = Multistatus::new();
+    let mut ms = Multistatus::new(xml::CALDAV);
     // Empty-207 mode: a calendar flagged `caldav_empty_report` returns
     // an empty-but-successful multistatus (zero `<D:response>` rows)
     // regardless of the events it holds, exercising the consumer's

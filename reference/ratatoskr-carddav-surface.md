@@ -23,11 +23,20 @@ line.
 | other | any | Returns 405 with `Allow`. |
 
 `{user}` is a fixture account id, `{book}` a contact folder id, and
-`{contact}` a contact id. Path segments are percent-decoded. The
-listener emits card hrefs with the `.vcf` suffix and accepts paths
-with or without it. Books and cards resolve within the named account.
+`{contact}` a contact id. Generated resource hrefs percent-encode each
+path segment before XML escaping. Incoming paths are decoded per
+segment. The listener emits card hrefs with the `.vcf` suffix and accepts
+paths with or without it. Books and cards resolve within the named account.
 
 ## Discovery flow
+
+PROPFIND selects namespace-qualified properties directly under
+`DAV:prop`. A malformed body or conflicting selector returns 400.
+An empty body and `DAV:allprop` return the resource's available base DAV
+properties. `DAV:include` can add properties to allprop, and
+`DAV:propname` returns all available property names without values.
+Explicitly requested unavailable properties appear in a 404 propstat.
+Depth defaults to 0, and the mock lists at most one level of members.
 
 1. PROPFIND on `/` or `/.well-known/carddav` returns 207 with the
    requested `current-user-principal` or `principal-URL` pointing to
@@ -48,19 +57,40 @@ A Depth 1 PROPFIND on an address book returns the book and its
 cards. Cards expose `getetag` and `getcontenttype` when requested.
 A Depth 0 PROPFIND on the book can check its CTag before listing.
 
-`REPORT addressbook-multiget` takes a list of `href` elements.
-The listener matches the path of each href within the requested
-book and returns a 207 with one response per href. Each match
-includes `getetag` and `address-data`. Missing or out-of-book
-hrefs receive a per-resource 404.
+`REPORT addressbook-multiget` takes direct `DAV:href` children.
+The listener resolves the path within the requested book and returns a
+207 with one response per href, echoing the request href. Each match
+includes `getetag` and full `address-data` regardless of property
+selection. Missing or out-of-book hrefs receive a per-resource 404.
 
-`REPORT addressbook-query` accepts a single `prop-filter` with
-a `text-match`. It matches case-insensitive substrings in FN or N
-(display name), EMAIL, TEL, ORG (name or department), TITLE, ADR
-(any structured component), or NOTE. Unsupported
-properties match no cards. Without a usable text filter it returns
-the whole book. Results carry the same properties as multiget.
-Other REPORT bodies on an existing book return 400.
+`REPORT addressbook-query` requires a CardDAV filter. An empty filter
+matches the whole book. A nonempty filter combines its `prop-filter`
+children with `anyof` (the default) or `allof`. The supported vCard
+properties are FN, N, EMAIL, TEL, ADR, ORG, TITLE, NOTE, NICKNAME,
+CATEGORIES, UID and URL. Filters check for presence, absence, or one
+or more `text-match` conditions on an occurrence of the named
+property. Text matching decodes XML entities and vCard text escapes,
+and searches individual structured components or list entries where
+applicable. It supports `contains`, `equals`, `starts-with` and
+`ends-with`, with optional negation. The default `i;unicode-casemap`
+uses Rust's Unicode lowercase mapping. `i;ascii-casemap` and
+`i;octet` are also supported.
+
+Query results use the requested DAV property selection. The text
+search requests `DAV:resourcetype` and `DAV:getetag`; requesting
+`C:address-data` includes the entire vCard. Omitting the selector
+returns the ETag and full card. Malformed query bodies return 400.
+Unsupported filter properties or parameter tests, collations, and
+address-data projections return 403 with the corresponding CardDAV
+precondition. A deliberately malformed fixture card remains a
+candidate so hydration can report its failed id.
+
+Matches are ordered by contact id. `C:limit/C:nresults` keeps up to
+the requested unsigned count. When more cards match, the 207
+includes a response-level 507 for the request URI with
+`DAV:number-of-matches-within-limits`. Ordinary books accept the
+directory query's any-of filter over FN, EMAIL, N and NICKNAME.
+The listener currently advertises no directory gateway.
 
 GET returns the vCard with `Content-Type: text/vcard; charset=utf-8`
 and an ETag.

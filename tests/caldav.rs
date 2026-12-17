@@ -2135,8 +2135,12 @@ async fn scheduling_can_be_switched_off_per_fixture() {
         body.contains("<C:calendar-home-set><D:href>/calendars/self/</D:href>"),
         "{body}"
     );
-    assert!(!body.contains("calendar-user-address-set"), "{body}");
-    assert!(!body.contains("schedule-outbox-URL"), "{body}");
+    let (found, missing) = body.split_once("</D:propstat>").unwrap();
+    assert!(!found.contains("calendar-user-address-set"), "{body}");
+    assert!(!found.contains("schedule-outbox-URL"), "{body}");
+    assert!(missing.contains("calendar-user-address-set"), "{body}");
+    assert!(missing.contains("schedule-outbox-URL"), "{body}");
+    assert!(missing.contains("404 Not Found"), "{body}");
 
     let resp = app
         .clone()
@@ -2698,7 +2702,8 @@ async fn empty_report_calendar_advertises_no_sync_token() {
     )
     .await;
     assert_eq!(status, StatusCode::MULTI_STATUS);
-    assert!(!body.contains("sync-token"), "{body}");
+    assert!(!body.contains("<D:sync-token>"), "{body}");
+    assert!(body.contains("404 Not Found"), "{body}");
     let (status, body) = send_with(app, "REPORT", &url, Some("0"), &sync_body("")).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(body.contains("<D:supported-report/>"), "{body}");
@@ -3125,4 +3130,94 @@ async fn caldav_detached_equal_instant_end_can_change_its_spelling() {
         let (_, echoed) = send_with(app.clone(), "GET", uri, None, "").await;
         assert_eq!(echoed, edited);
     }
+}
+
+#[tokio::test]
+async fn attendee_text_match_uses_the_served_uri() {
+    let mut fixture =
+        fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+    fixture
+        .events
+        .iter_mut()
+        .find(|e| e.id == "ev-001")
+        .unwrap()
+        .raw_ical = Some(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-001\r\n\
+         DTSTART:20260501T090000Z\r\nDTEND:20260501T100000Z\r\n\
+         ATTENDEE:mailto:ops%2Bday@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            .into(),
+    );
+    let app = caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fixture)));
+    for (needle, collation, matches) in [
+        ("ops+day", "i;unicode-casemap", false),
+        ("ops%2Bday", "i;unicode-casemap", true),
+        ("%2b", "i;ascii-casemap", true),
+        ("%2b", "i;octet", false),
+        ("ops", "i;unicode-casemap", true),
+    ] {
+        let body = text_query("ATTENDEE", needle, "").replace("i;unicode-casemap", collation);
+        let (status, hits) = query_hits(app.clone(), &body).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS);
+        assert_eq!(hits.iter().any(|id| id == "ev-001"), matches, "{needle}");
+    }
+}
+
+#[tokio::test]
+async fn propfind_missing_properties_keep_their_namespace() {
+    let (status, body) = send(
+        "PROPFIND",
+        "/",
+        Some("0"),
+        r#"<propfind xmlns="DAV:" xmlns:X="urn:foreign"><prop>
+            <X:current-user-principal/><current-user-principal xmlns=""/>
+        </prop></propfind>"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(
+        body.contains(r#"<current-user-principal xmlns="urn:foreign"/>"#),
+        "{body}"
+    );
+    assert!(
+        body.contains(r#"<current-user-principal xmlns=""/>"#),
+        "{body}"
+    );
+    assert!(body.contains("404 Not Found"), "{body}");
+    assert!(!body.contains("200 OK"), "{body}");
+}
+
+#[tokio::test]
+async fn discovery_hrefs_round_trip_escaped_account_ids() {
+    let mut fixture =
+        fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+    let user = "a/b &<>%?#é";
+    let encoded = "a%2Fb%20%26%3C%3E%25%3F%23%C3%A9";
+    fixture.accounts[0].id = user.into();
+    let app = caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fixture)));
+    let (_, root) = send_with(app.clone(), "PROPFIND", "/", Some("0"), PROPFIND_PRINCIPAL).await;
+    let principal = format!("/principals/{encoded}/");
+    assert!(
+        root.contains(&format!("<D:href>{principal}</D:href>")),
+        "{root}"
+    );
+    let (status, props) = send_with(
+        app.clone(),
+        "PROPFIND",
+        &principal,
+        Some("0"),
+        PROPFIND_ACCOUNT,
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    let home = format!("/calendars/{encoded}/");
+    assert!(
+        props.contains(&format!("<D:href>{home}</D:href>")),
+        "{props}"
+    );
+    assert!(
+        props.contains(&format!("<D:href>{home}outbox/</D:href>")),
+        "{props}"
+    );
+    let (status, _) = send_with(app, "PROPFIND", &home, Some("0"), "").await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
 }

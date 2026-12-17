@@ -35,9 +35,10 @@ backends.
 the event resource always serves at `<id>.ics` regardless of
 whether the fixture's id includes a UUID. (Real servers usually
 use UUID-shaped names; v0 is happy with whatever the fixture
-declared.) Every emitted href percent-encodes each segment outside
-RFC 3986 `unreserved`, and request paths are decoded per segment, so
-an id holding `/`, `%`, `?` or `#` still names one resource.
+declared.) Generated resource hrefs percent-encode each segment
+outside RFC 3986 `unreserved` before XML escaping. Request paths are
+decoded per segment, so an id holding `/`, `%`, `?` or `#` still
+names one resource. Multiget responses echo the request hrefs.
 
 A calendar's members are the events whose calendar id AND owning
 account match the URL. `DELETE` on a calendar keeps its events, so
@@ -48,6 +49,14 @@ whose retained events belong to another principal is refused 403
 events are not resources: `GET` on them is 404.
 
 ## Discovery flow
+
+PROPFIND uses namespace-qualified properties directly under
+`DAV:prop`. A malformed body or conflicting selector returns 400.
+An empty body and `DAV:allprop` return the resource's available base DAV
+properties. Use `DAV:include` with allprop to request additional
+properties, or `DAV:propname` for the names of all available properties.
+Explicitly requested unavailable properties appear in a 404 propstat.
+Depth defaults to 0, and the mock lists at most one level of members.
 
 1. PROPFIND on `/` (or `/.well-known/caldav` as fallback) with body:
 
@@ -218,7 +227,9 @@ href naming no member of the calendar is a status-only 404 row.
   with full Unicode case mapping, as in the client's local search.
   The values can differ between the two stages. For example, the report
   matches a served ATTENDEE URI and the hydrated client matches the
-  percent-decoded mailbox of a `mailto:` attendee. An unknown collation is 403
+  percent-decoded mailbox of a `mailto:` attendee. For example, a
+  served `mailto:ops%2Bday@example.test` matches `ops%2Bday` and
+  misses `ops+day`. An unknown collation returns 403
   `<C:supported-collation/>`.
 - A comp-filter naming another component (VTODO, ...) matches
   nothing. Shapes not modelled (`param-filter`, a time-range on a
@@ -451,8 +462,9 @@ returns the requested `calendar-user-address-set` (the account's
 (`/calendars/{user}/outbox/`). Each property is selected independently.
 The client needs a scheduling address and an outbox URL to offer RSVP.
 A configured Basic login mailbox can supply the address if discovery
-returns none. With scheduling disabled, both scheduling properties are
-omitted and the outbox POST returns 404.
+returns none. With scheduling disabled, an explicit request for either
+scheduling property receives a 404 propstat for that property, and the
+outbox POST returns 404.
 
 The outbox accepts the client's iTIP REPLY and returns an empty
 HTTP 200. The request log captures the Originator and Recipient

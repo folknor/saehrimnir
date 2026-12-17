@@ -28,6 +28,7 @@
 //! to parse it, and records its id as failed rather than
 //! treating the absence as a deletion.
 
+mod query;
 pub mod vcard;
 
 use axum::{
@@ -41,8 +42,10 @@ use axum::{
 use serde_json::json;
 
 use crate::caldav::etag::{IfMatchOutcome, if_match, if_match_field};
-use crate::caldav::xml;
-use crate::caldav::{bad_request, body_to_str, depth_header, multistatus};
+use crate::caldav::xml::{self, Multistatus, Properties, PropertySelection};
+use crate::caldav::{
+    bad_request, body_to_str, depth_header, href_property, principal_href, segment,
+};
 use crate::shared::SharedHandles;
 
 #[derive(Clone)]
@@ -213,23 +216,27 @@ async fn handle_propfind(
         Ok(s) => s,
         Err(r) => return r,
     };
+    let requested = match PropertySelection::propfind(body_str) {
+        Ok(p) => p,
+        Err(message) => return bad_request(&message),
+    };
     let depth = depth_header(headers);
     let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
     let auth_user = account_from_basic_auth(&fixture, headers);
     match parse_path(&fixture, path) {
         ResourcePath::Root | ResourcePath::WellKnown => {
-            propfind_root(&fixture, auth_user.as_deref(), body_str)
+            propfind_root(&fixture, auth_user.as_deref(), &requested)
         }
-        ResourcePath::Principal { user } => propfind_principal(&fixture, &user, body_str),
-        ResourcePath::AddressBookHome { user } => propfind_home(&fixture, &user, body_str, depth),
+        ResourcePath::Principal { user } => propfind_principal(&fixture, &user, &requested),
+        ResourcePath::AddressBookHome { user } => propfind_home(&fixture, &user, &requested, depth),
         ResourcePath::AddressBook { user, book } => {
-            propfind_addressbook(&fixture, &user, &book, body_str, depth)
+            propfind_addressbook(&fixture, &user, &book, &requested, depth)
         }
         ResourcePath::Contact {
             user,
             book,
             contact_id,
-        } => propfind_contact(&fixture, &user, &book, &contact_id, body_str),
+        } => propfind_contact(&fixture, &user, &book, &contact_id, &requested),
         ResourcePath::Unknown => not_found(path),
     }
 }
@@ -237,132 +244,104 @@ async fn handle_propfind(
 fn propfind_root(
     fixture: &crate::fixture::Fixture,
     auth_user: Option<&str>,
-    body: &str,
+    requested: &PropertySelection,
 ) -> Response {
-    let requested = xml::requested_props(body);
-    let primary_id = fixture.primary_account().id.clone();
-    let user = auth_user.unwrap_or(&primary_id);
-    let principal_url = format!("/principals/{user}/");
-    let mut props = String::new();
-    if requested.contains("current-user-principal") {
-        props.push_str(&format!(
-            "<D:current-user-principal><D:href>{}</D:href></D:current-user-principal>",
-            xml::escape(&principal_url),
-        ));
-    }
-    if requested.contains("principal-URL") {
-        props.push_str(&format!(
-            "<D:principal-URL><D:href>{}</D:href></D:principal-URL>",
-            xml::escape(&principal_url),
-        ));
-    }
-    multistatus(wrap_responses(&[Response207 {
-        href: "/",
-        ok_props: &props,
-    }]))
+    let user = auth_user.unwrap_or(&fixture.primary_account().id);
+    let mut props = Properties::new(requested);
+    props.add(xml::DAV, "current-user-principal", || {
+        href_property("D:current-user-principal", &principal_href(user))
+    });
+    props.add(xml::DAV, "principal-URL", || {
+        href_property("D:principal-URL", &principal_href(user))
+    });
+    let mut ms = Multistatus::new(xml::CARDDAV);
+    props.write(&mut ms, "/");
+    ms.respond()
 }
 
-fn propfind_principal(fixture: &crate::fixture::Fixture, user: &str, body: &str) -> Response {
+fn propfind_principal(
+    fixture: &crate::fixture::Fixture,
+    user: &str,
+    requested: &PropertySelection,
+) -> Response {
     let account = fixture
         .account(user)
-        .expect("principal account validated by parse_path");
-    let requested = xml::requested_props(body);
-    let home_url = format!("/addressbooks/{user}/");
-    let mut props = String::new();
-    if requested.contains("addressbook-home-set") {
-        props.push_str(&format!(
-            "<C:addressbook-home-set><D:href>{}</D:href></C:addressbook-home-set>",
-            xml::escape(&home_url),
-        ));
-    }
-    if requested.contains("current-user-principal") {
-        props.push_str(&format!(
-            "<D:current-user-principal><D:href>/principals/{}/</D:href></D:current-user-principal>",
-            xml::escape(user),
-        ));
-    }
-    if requested.contains("displayname") {
-        props.push_str(&format!(
+        .expect("principal validated by parse_path");
+    let href = principal_href(user);
+    let mut props = Properties::new(requested);
+    props.add(xml::CARDDAV, "addressbook-home-set", || {
+        href_property("C:addressbook-home-set", &home_href(user))
+    });
+    props.add(xml::DAV, "current-user-principal", || {
+        href_property("D:current-user-principal", &href)
+    });
+    props.add(xml::DAV, "displayname", || {
+        format!(
             "<D:displayname>{}</D:displayname>",
-            xml::escape(&account.name),
-        ));
-    }
-    multistatus(wrap_responses(&[Response207 {
-        href: &format!("/principals/{user}/"),
-        ok_props: &props,
-    }]))
+            xml::escape(&account.name)
+        )
+    });
+    let mut ms = Multistatus::new(xml::CARDDAV);
+    props.write(&mut ms, &href);
+    ms.respond()
 }
 
-/// PROPFIND on `/addressbooks/{user}/`. Depth=0 returns just the home
-/// collection; Depth=1 lists every address book (the account's contact
-/// folders) plus the home. Each book carries its resourcetype
-/// (collection + addressbook), displayname, and CS:getctag.
-fn propfind_home(fixture: &crate::fixture::Fixture, user: &str, body: &str, depth: u8) -> Response {
-    let requested = xml::requested_props(body);
-    let home_href = format!("/addressbooks/{user}/");
-    let home_props = home_collection_props(&requested);
-    let mut entries = vec![Response207 {
-        href: &home_href,
-        ok_props: &home_props,
-    }];
-    let mut book_hrefs = Vec::new();
-    let mut book_props = Vec::new();
+fn home_href(user: &str) -> String {
+    format!("/addressbooks/{}/", segment(user))
+}
+
+fn book_href(user: &str, book: &str) -> String {
+    format!("{}{}/", home_href(user), segment(book))
+}
+
+fn contact_href(user: &str, book: &str, id: &str) -> String {
+    format!("{}{}.vcf", book_href(user, book), segment(id))
+}
+
+fn propfind_home(
+    fixture: &crate::fixture::Fixture,
+    user: &str,
+    requested: &PropertySelection,
+    depth: u8,
+) -> Response {
+    let mut ms = Multistatus::new(xml::CARDDAV);
+    let mut props = Properties::new(requested);
+    props.add(xml::DAV, "resourcetype", || {
+        "<D:resourcetype><D:collection/></D:resourcetype>".into()
+    });
+    props.add(xml::DAV, "displayname", || {
+        "<D:displayname>Address Books</D:displayname>".into()
+    });
+    props.write(&mut ms, &home_href(user));
     if depth >= 1 {
         for folder in fixture.contact_folders_for(user) {
-            book_hrefs.push(format!("/addressbooks/{user}/{}/", folder.id));
-            book_props.push(addressbook_props(
-                fixture,
-                &folder.id,
-                &folder.display_name,
-                &requested,
-            ));
+            addressbook_props(fixture, folder, requested)
+                .write(&mut ms, &book_href(user, &folder.id));
         }
     }
-    for (i, href) in book_hrefs.iter().enumerate() {
-        entries.push(Response207 {
-            href,
-            ok_props: &book_props[i],
-        });
-    }
-    multistatus(wrap_responses(&entries))
+    ms.respond()
 }
 
-/// PROPFIND on `/addressbooks/{user}/{book}/`. Depth=0 returns the
-/// book's own props (including CS:getctag for the short-circuit);
-/// Depth=1 also lists each vCard resource (getetag + getcontenttype).
 fn propfind_addressbook(
     fixture: &crate::fixture::Fixture,
     user: &str,
     book: &str,
-    body: &str,
+    requested: &PropertySelection,
     depth: u8,
 ) -> Response {
-    let requested = xml::requested_props(body);
-    let folder = match fixture.contact_folders_for(user).find(|f| f.id == book) {
-        Some(f) => f,
-        None => return not_found(&format!("/addressbooks/{user}/{book}/")),
+    let href = book_href(user, book);
+    let Some(folder) = fixture.contact_folders_for(user).find(|f| f.id == book) else {
+        return not_found(&href);
     };
-    let book_href = format!("/addressbooks/{user}/{book}/");
-    let book_props = addressbook_props(fixture, &folder.id, &folder.display_name, &requested);
-    let mut entries = vec![Response207 {
-        href: &book_href,
-        ok_props: &book_props,
-    }];
-    let mut contact_hrefs = Vec::new();
-    let mut contact_props = Vec::new();
+    let mut ms = Multistatus::new(xml::CARDDAV);
+    addressbook_props(fixture, folder, requested).write(&mut ms, &href);
     if depth >= 1 {
         for c in fixture.contacts_for(user).filter(|c| c.folder_id == book) {
-            contact_hrefs.push(format!("/addressbooks/{user}/{book}/{}.vcf", c.id));
-            contact_props.push(contact_resource_props(fixture, &c.id, &requested));
+            contact_resource_props(fixture, &c.id, requested)
+                .write(&mut ms, &contact_href(user, book, &c.id));
         }
     }
-    for (i, href) in contact_hrefs.iter().enumerate() {
-        entries.push(Response207 {
-            href,
-            ok_props: &contact_props[i],
-        });
-    }
-    multistatus(wrap_responses(&entries))
+    ms.respond()
 }
 
 fn propfind_contact(
@@ -370,118 +349,63 @@ fn propfind_contact(
     user: &str,
     book: &str,
     contact_id: &str,
-    body: &str,
+    requested: &PropertySelection,
 ) -> Response {
-    let requested = xml::requested_props(body);
-    let exists = fixture
+    let href = contact_href(user, book, contact_id);
+    if !fixture
         .contacts_for(user)
-        .any(|c| c.id == contact_id && c.folder_id == book);
-    if !exists {
-        return not_found(&format!("/addressbooks/{user}/{book}/{contact_id}.vcf"));
+        .any(|c| c.id == contact_id && c.folder_id == book)
+    {
+        return not_found(&href);
     }
-    let href = format!("/addressbooks/{user}/{book}/{contact_id}.vcf");
-    let props = contact_resource_props(fixture, contact_id, &requested);
-    multistatus(wrap_responses(&[Response207 {
-        href: &href,
-        ok_props: &props,
-    }]))
+    let mut ms = Multistatus::new(xml::CARDDAV);
+    contact_resource_props(fixture, contact_id, requested).write(&mut ms, &href);
+    ms.respond()
 }
 
-// ── Property serialization ──────────────────────────────────────────
-
-fn home_collection_props(requested: &std::collections::HashSet<String>) -> String {
-    let mut props = String::new();
-    if requested.contains("resourcetype") {
-        props.push_str("<D:resourcetype><D:collection/></D:resourcetype>");
-    }
-    if requested.contains("displayname") {
-        props.push_str("<D:displayname>Address Books</D:displayname>");
-    }
-    props
-}
-
-fn addressbook_props(
+fn addressbook_props<'a>(
     fixture: &crate::fixture::Fixture,
-    book: &str,
-    display_name: &str,
-    requested: &std::collections::HashSet<String>,
-) -> String {
-    let mut props = String::new();
-    if requested.contains("resourcetype") {
-        props.push_str("<D:resourcetype><D:collection/><C:addressbook/></D:resourcetype>");
-    }
-    if requested.contains("displayname") {
-        props.push_str(&format!(
+    folder: &crate::fixture::ContactFolder,
+    requested: &'a PropertySelection,
+) -> Properties<'a> {
+    let mut props = Properties::new(requested);
+    props.add(xml::DAV, "resourcetype", || {
+        "<D:resourcetype><D:collection/><C:addressbook/></D:resourcetype>".into()
+    });
+    props.add(xml::DAV, "displayname", || {
+        format!(
             "<D:displayname>{}</D:displayname>",
-            xml::escape(display_name),
-        ));
-    }
-    if requested.contains("getctag") {
-        props.push_str(&format!(
+            xml::escape(&folder.display_name)
+        )
+    });
+    props.add(xml::CALENDARSERVER, "getctag", || {
+        format!(
             "<CS:getctag>{}</CS:getctag>",
-            xml::escape(&addressbook_ctag(fixture, book)),
-        ));
-    }
+            xml::escape(&addressbook_ctag(fixture, &folder.id))
+        )
+    });
     props
 }
 
-fn contact_resource_props(
+fn contact_resource_props<'a>(
     fixture: &crate::fixture::Fixture,
     contact_id: &str,
-    requested: &std::collections::HashSet<String>,
-) -> String {
-    let mut props = String::new();
-    if requested.contains("resourcetype") {
-        props.push_str("<D:resourcetype/>");
-    }
-    if requested.contains("getetag") {
-        props.push_str(&format!(
+    requested: &'a PropertySelection,
+) -> Properties<'a> {
+    let mut props = Properties::new(requested);
+    props.add(xml::DAV, "resourcetype", || "<D:resourcetype/>".into());
+    props.add(xml::DAV, "getetag", || {
+        format!(
             "<D:getetag>{}</D:getetag>",
-            xml::escape(&contact_etag(fixture, contact_id)),
-        ));
-    }
-    if requested.contains("getcontenttype") {
-        props.push_str("<D:getcontenttype>text/vcard; charset=utf-8</D:getcontenttype>");
-    }
+            xml::escape(&contact_etag(fixture, contact_id))
+        )
+    });
+    props.add(xml::DAV, "getcontenttype", || {
+        "<D:getcontenttype>text/vcard; charset=utf-8</D:getcontenttype>".into()
+    });
     props
 }
 
-struct Response207<'a> {
-    href: &'a str,
-    ok_props: &'a str,
-}
-
-fn wrap_responses(entries: &[Response207<'_>]) -> String {
-    let mut out = String::new();
-    out.push_str(r#"<?xml version="1.0" encoding="utf-8"?>"#);
-    out.push('\n');
-    out.push_str(
-        r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/">"#,
-    );
-    for e in entries {
-        out.push_str("<D:response>");
-        out.push_str(&format!("<D:href>{}</D:href>", xml::escape(e.href)));
-        out.push_str("<D:propstat>");
-        out.push_str("<D:prop>");
-        out.push_str(e.ok_props);
-        out.push_str("</D:prop>");
-        out.push_str("<D:status>HTTP/1.1 200 OK</D:status>");
-        out.push_str("</D:propstat>");
-        out.push_str("</D:response>");
-    }
-    out.push_str("</D:multistatus>");
-    out
-}
-
-// ── CTag / ETag (change_log-derived, deterministic) ─────────────────
-
-/// Deterministic CTag for an address book: `Fixture::dav_collection_tag`
-/// over the folder's own lifecycle and every contact placed in it at
-/// either end of a transition, so it advances only when the book's
-/// contents change (mirrors CalDAV's calendar ctag) and, being read from
-/// the durable touch maps, never returns to an earlier value. Feeds
-/// a Depth:0 short-circuit, which pairs a ctag with a LATER
-/// listing: a ctag that could repeat would strand it on a stale one.
 fn addressbook_ctag(fixture: &crate::fixture::Fixture, book: &str) -> String {
     let account = fixture
         .contact_folders
@@ -525,155 +449,77 @@ async fn handle_report(state: &AppState, path: &str, body: &[u8]) -> Response {
     if !fixture.contact_folders_for(&user).any(|f| f.id == book) {
         return not_found(path);
     }
-    if xml::body_requests_prop(body_str, "addressbook-multiget") {
-        return report_multiget(&fixture, &user, &book, body_str);
+    let root = match xml::parse_tree(body_str) {
+        Ok(root) => root,
+        Err(message) => return bad_request(&message),
+    };
+    if root.is(xml::CARDDAV, "addressbook-multiget") {
+        return report_multiget(&fixture, &user, &book, &root);
     }
-    if xml::body_requests_prop(body_str, "addressbook-query") {
-        return report_query(&fixture, &user, &book, body_str);
+    if root.is(xml::CARDDAV, "addressbook-query") {
+        return query::report(&fixture, &user, &book, path, &root);
     }
     bad_request("REPORT body must be addressbook-multiget or addressbook-query")
 }
 
-/// `addressbook-multiget`: the request lists `<href>` elements; we
-/// return one `<response>` per href carrying getetag + `<C:address-data>`
-/// (the raw vCard body). Hrefs not resolving to a contact in this book
-/// get a 404 propstat.
+/// Multiget keeps its getetag and full address-data response and echoes
+/// each client href, including absolute URIs.
 fn report_multiget(
     fixture: &crate::fixture::Fixture,
     user: &str,
     book: &str,
-    body: &str,
+    root: &xml::Element,
 ) -> Response {
-    let hrefs = xml::collect_hrefs(body);
-    let mut out = report_prelude();
-    for href in hrefs {
-        // Hrefs may arrive as resolved absolute URIs; match on the path.
-        let contact_id = match parse_path(fixture, xml::href_path(&href)) {
+    let mut ms = Multistatus::new(xml::CARDDAV);
+    let selection =
+        PropertySelection::explicit(&[(xml::DAV, "getetag"), (xml::CARDDAV, "address-data")]);
+    for el in root.children_named(xml::DAV, "href") {
+        let href = match el.pcdata() {
+            Ok(href) if !href.trim().is_empty() => href.trim(),
+            _ => return bad_request("multiget href must contain a URI"),
+        };
+        let contact = match parse_path(fixture, xml::href_path(href)) {
             ResourcePath::Contact {
                 user: u,
                 book: b,
                 contact_id,
-            } if u == user && b == book => Some(contact_id),
+            } if u == user && b == book => fixture
+                .contacts_for(user)
+                .find(|c| c.id == contact_id && c.folder_id == book),
             _ => None,
         };
-        let contact = contact_id.as_deref().and_then(|id| {
-            fixture
-                .contacts_for(user)
-                .find(|c| c.id == id && c.folder_id == book)
-        });
         match contact {
-            Some(c) => push_card_response(
-                &mut out,
-                &href,
-                &contact_etag(fixture, &c.id),
-                &vcard::contact_to_vcard(c),
-            ),
-            None => {
-                out.push_str("<D:response>");
-                out.push_str(&format!("<D:href>{}</D:href>", xml::escape(&href)));
-                out.push_str("<D:status>HTTP/1.1 404 Not Found</D:status>");
-                out.push_str("</D:response>");
+            Some(c) => {
+                write_card(
+                    &mut ms,
+                    href,
+                    fixture,
+                    c,
+                    &selection,
+                    &vcard::contact_to_vcard(c),
+                );
             }
+            None => ms.status(href, "HTTP/1.1 404 Not Found"),
         }
     }
-    out.push_str("</D:multistatus>");
-    multistatus(out)
+    ms.respond()
 }
 
-/// `addressbook-query`: the CardDAV client issues one text-match `prop-filter` per
-/// vCard property (FN / N / EMAIL / TEL / ADR / ORG / TITLE / NOTE),
-/// deduping results client-side. We honour the `<C:prop-filter
-/// name="X">` + `<C:text-match>` shape by matching the named property's
-/// value against the text substring (case-insensitive).
-fn report_query(fixture: &crate::fixture::Fixture, user: &str, book: &str, body: &str) -> Response {
-    let filter = parse_query_filter(body);
-    let mut out = report_prelude();
-    for c in fixture.contacts_for(user).filter(|c| c.folder_id == book) {
-        if let Some((property, needle)) = &filter
-            && !contact_property_matches(c, property, needle)
-        {
-            continue;
-        }
-        let href = format!("/addressbooks/{user}/{book}/{}.vcf", c.id);
-        push_card_response(
-            &mut out,
-            &href,
-            &contact_etag(fixture, &c.id),
-            &vcard::contact_to_vcard(c),
-        );
+fn write_card(
+    ms: &mut Multistatus,
+    href: &str,
+    fixture: &crate::fixture::Fixture,
+    contact: &crate::fixture::Contact,
+    requested: &PropertySelection,
+    body: &str,
+) {
+    let mut props = contact_resource_props(fixture, &contact.id, requested);
+    if requested.requests(xml::CARDDAV, "address-data") {
+        props.add(xml::CARDDAV, "address-data", || {
+            format!("<C:address-data>{}</C:address-data>", xml::escape(body))
+        });
     }
-    out.push_str("</D:multistatus>");
-    multistatus(out)
-}
-
-fn report_prelude() -> String {
-    let mut out = String::new();
-    out.push_str(r#"<?xml version="1.0" encoding="utf-8"?>"#);
-    out.push('\n');
-    out.push_str(r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">"#);
-    out
-}
-
-fn push_card_response(out: &mut String, href: &str, etag: &str, vcard_body: &str) {
-    out.push_str("<D:response>");
-    out.push_str(&format!("<D:href>{}</D:href>", xml::escape(href)));
-    out.push_str("<D:propstat><D:prop>");
-    out.push_str(&format!("<D:getetag>{}</D:getetag>", xml::escape(etag)));
-    out.push_str(&format!(
-        "<C:address-data>{}</C:address-data>",
-        xml::escape(vcard_body),
-    ));
-    out.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>");
-    out.push_str("</D:response>");
-}
-
-/// Parse the `<C:prop-filter name="X"><C:text-match>needle` shape into
-/// `(property, needle)`. Returns `None` when absent (match-all).
-fn parse_query_filter(body: &str) -> Option<(String, String)> {
-    let idx = body.find("prop-filter")?;
-    let tail = &body[idx..];
-    let name_key = "name=\"";
-    let name_start = tail.find(name_key)? + name_key.len();
-    let name_end = tail[name_start..].find('"')?;
-    let property = tail[name_start..name_start + name_end].to_ascii_uppercase();
-    // Text between the text-match open tag and its close.
-    let tm = tail.find("text-match")?;
-    let after = &tail[tm..];
-    let gt = after.find('>')?;
-    let value_start = gt + 1;
-    let value_slice = &after[value_start..];
-    let close = value_slice.find("</")?;
-    let needle = value_slice[..close].trim().to_string();
-    if needle.is_empty() {
-        return None;
-    }
-    Some((property, needle))
-}
-
-fn contact_property_matches(c: &crate::fixture::Contact, property: &str, needle: &str) -> bool {
-    let n = needle.to_lowercase();
-    let has = |s: &str| s.to_lowercase().contains(&n);
-    match property {
-        "FN" | "N" => c.display_name.as_deref().is_some_and(has),
-        "EMAIL" => c.emails.iter().any(|e| has(&e.address)),
-        "TEL" => c.phones.iter().any(|p| has(&p.number)),
-        "ORG" => c.organizations.iter().any(|o| {
-            o.name.as_deref().is_some_and(has) || o.department.as_deref().is_some_and(has)
-        }),
-        "TITLE" => c
-            .organizations
-            .iter()
-            .any(|o| o.title.as_deref().is_some_and(has)),
-        // Only the structured addresses the card serves; a
-        // formatted-only address is not on the wire.
-        "ADR" => c
-            .addresses
-            .iter()
-            .filter(|a| !a.is_formatted_only())
-            .any(|a| a.structure().into_iter().flatten().any(has)),
-        "NOTE" => c.notes.as_deref().is_some_and(has),
-        _ => false,
-    }
+    props.write(ms, href);
 }
 
 // ── GET / PUT / DELETE ──────────────────────────────────────────────

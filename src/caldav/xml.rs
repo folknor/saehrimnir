@@ -5,22 +5,23 @@
 //! byte-stable by construction. Parsing goes through `quick-xml`, which
 //! reads in one linear pass and never expands a DTD or external entity.
 //!
-//! Two parsing tiers:
-//! - the lenient local-name helpers ([`requested_props`],
-//!   [`collect_hrefs`], [`text_value`]) for PROPFIND / multiget /
-//!   MKCALENDAR bodies, which match by local name, ignore namespaces and
-//!   keep whatever they read before a malformation;
-//! - [`parse_tree`], a strict namespace-resolved element tree for the
-//!   bodies whose structure carries meaning (the CalDAV REPORT root, the
-//!   calendar-query filter, sync-collection). A malformed body there is
-//!   an error the caller turns into a 400.
+//! PROPFIND and REPORT read namespace-resolved element trees. The legacy
+//! MKCALENDAR display name and color reader still uses local names.
 
+use axum::{
+    body::Body,
+    http::{HeaderValue, StatusCode},
+    response::Response,
+};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
 
 pub(crate) const DAV: &str = "DAV:";
+pub(crate) const CARDDAV: &str = "urn:ietf:params:xml:ns:carddav";
+pub(crate) const CALENDARSERVER: &str = "http://calendarserver.org/ns/";
+pub(crate) const APPLE_ICAL: &str = "http://apple.com/ns/ical/";
 pub(crate) const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
 
 /// Escape `s` for inclusion as XML element text or a quoted attribute
@@ -98,39 +99,6 @@ fn lenient_reader(body: &str) -> Reader<&[u8]> {
     reader
 }
 
-/// Every element local name in the body (namespace prefix stripped).
-/// PROPFIND handlers call this once at entry and check membership on
-/// the resulting set. Comments, CDATA sections, processing
-/// instructions, and `<!DOCTYPE>` declarations are not elements, so a
-/// comment containing `<some-prop>` is not a request for that prop.
-/// Wrapper elements (`propfind`, `prop`) are included too; harmless,
-/// since handlers only look up specific known names. Stops at the first
-/// malformation, keeping what it read before it.
-pub(crate) fn requested_props(body: &str) -> std::collections::HashSet<String> {
-    let mut out = std::collections::HashSet::new();
-    let mut reader = lenient_reader(body);
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e) | Event::Empty(e)) => {
-                let qname = e.name();
-                let name = local_of(qname.as_ref());
-                if !name.is_empty() {
-                    out.insert(name.to_string());
-                }
-            }
-            Ok(Event::Eof) | Err(_) => return out,
-            Ok(_) => {}
-        }
-    }
-}
-
-/// Returns true if the body contains an element with this local name,
-/// regardless of namespace prefix. Wrapper around [`requested_props`]
-/// for callers that only need to check one name.
-pub(crate) fn body_requests_prop(body: &str, local_name: &str) -> bool {
-    requested_props(body).contains(local_name)
-}
-
 /// Reduce a DAV `<href>` value to its absolute path.
 ///
 /// RFC 4918 allows an href to be either a path or a full absolute URI,
@@ -153,8 +121,7 @@ pub(crate) fn href_path(href: &str) -> &str {
 
 /// The decoded, trimmed text of every element with `local_name`, in
 /// document order. Empty values are skipped.
-fn element_texts(body: &str, local_name: &str, first_only: bool) -> Vec<String> {
-    let mut out = Vec::new();
+fn element_text(body: &str, local_name: &str) -> Option<String> {
     let mut reader = lenient_reader(body);
     // Depth inside a matching element; text is collected while > 0.
     let mut inside = 0usize;
@@ -174,34 +141,19 @@ fn element_texts(body: &str, local_name: &str, first_only: bool) -> Vec<String> 
                 if inside == 0 {
                     let value = text.trim();
                     if !value.is_empty() {
-                        out.push(value.to_string());
-                        if first_only {
-                            return out;
-                        }
+                        return Some(value.to_string());
                     }
                 }
             }
             Ok(Event::Text(t)) if inside > 0 => {
-                if push_text(&mut text, t.as_ref()).is_none() {
-                    return out;
-                }
+                push_text(&mut text, t.as_ref())?;
             }
-            Ok(Event::GeneralRef(r)) if inside > 0 => match resolve_reference(r.as_ref()) {
-                Some(c) => text.push(c),
-                None => return out,
-            },
+            Ok(Event::GeneralRef(r)) if inside > 0 => text.push(resolve_reference(r.as_ref())?),
             Ok(Event::CData(c)) if inside > 0 => text.push_str(c.as_ref()),
-            Ok(Event::Eof) | Err(_) => return out,
+            Ok(Event::Eof) | Err(_) => return None,
             Ok(_) => {}
         }
     }
-}
-
-/// Every `<href>` element value in the body, regardless of namespace
-/// prefix, entity-decoded and trimmed. Used by the multiget REPORTs to
-/// read the requested resource URLs.
-pub(crate) fn collect_hrefs(body: &str) -> Vec<String> {
-    element_texts(body, "href", false)
 }
 
 /// The entity-decoded, trimmed text of the first `local_name` element
@@ -209,7 +161,7 @@ pub(crate) fn collect_hrefs(body: &str) -> Vec<String> {
 /// absent, self-closing or empty. Used by MKCALENDAR to read
 /// `displayname` / `calendar-color` out of the request body.
 pub(crate) fn text_value(body: &str, local_name: &str) -> Option<String> {
-    element_texts(body, local_name, true).pop()
+    element_text(body, local_name)
 }
 
 /// One element of a strictly parsed request body: resolved namespace,
@@ -383,22 +335,244 @@ pub(crate) fn parse_tree(body: &str) -> Result<Element, String> {
     }
 }
 
+/// The direct DAV property selector shared by PROPFIND and CardDAV query.
+#[derive(Default)]
+pub(crate) enum PropertySelection {
+    #[default]
+    All,
+    Names,
+    Explicit(Vec<(String, String)>),
+    AllWith(Vec<(String, String)>),
+}
+
+impl PropertySelection {
+    pub(crate) fn propfind(body: &str) -> Result<Self, String> {
+        if body.is_empty() {
+            return Ok(Self::All);
+        }
+        let root = parse_tree(body)?;
+        if !root.is(DAV, "propfind")
+            || !root.text.trim().is_empty()
+            || root.children.is_empty()
+            || root.children.iter().any(|el| !Self::is_selector(el))
+        {
+            return Err("expected DAV:propfind with a property selector".into());
+        }
+        Ok(Self::from_root(&root)?.unwrap_or_default())
+    }
+
+    pub(crate) fn is_selector(el: &Element) -> bool {
+        el.ns.as_deref() == Some(DAV)
+            && matches!(
+                el.local.as_str(),
+                "prop" | "allprop" | "propname" | "include"
+            )
+    }
+
+    pub(crate) fn from_root(root: &Element) -> Result<Option<Self>, String> {
+        let prop = root.sole_child(DAV, "prop")?;
+        let all = root.sole_child(DAV, "allprop")?;
+        let names = root.sole_child(DAV, "propname")?;
+        let include = root.sole_child(DAV, "include")?;
+        let property_names = |el: &Element| -> Result<Vec<_>, String> {
+            if !el.text.trim().is_empty() {
+                return Err(format!("{} must hold property elements", el.local));
+            }
+            let mut names = Vec::new();
+            for child in &el.children {
+                let name = (child.ns.clone().unwrap_or_default(), child.local.clone());
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            Ok(names)
+        };
+        for el in [all, names].into_iter().flatten() {
+            if !el.pcdata()?.trim().is_empty() {
+                return Err(format!("{} must be empty", el.local));
+            }
+        }
+        match (prop, all, names, include) {
+            (None, None, None, None) => Ok(None),
+            (Some(el), None, None, None) => Ok(Some(Self::Explicit(property_names(el)?))),
+            (None, Some(_), None, None) => Ok(Some(Self::All)),
+            (None, Some(_), None, Some(el)) => Ok(Some(Self::AllWith(property_names(el)?))),
+            (None, None, Some(_), None) => Ok(Some(Self::Names)),
+            _ => Err("conflicting DAV property selectors".into()),
+        }
+    }
+
+    pub(crate) fn explicit(names: &[(&str, &str)]) -> Self {
+        Self::Explicit(
+            names
+                .iter()
+                .map(|(ns, name)| (ns.to_string(), name.to_string()))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn requests(&self, ns: &str, name: &str) -> bool {
+        self.requested().iter().any(|(n, l)| n == ns && l == name)
+    }
+
+    fn requested(&self) -> &[(String, String)] {
+        match self {
+            Self::Explicit(names) | Self::AllWith(names) => names,
+            Self::All | Self::Names => &[],
+        }
+    }
+}
+
+/// A resource's defined properties, rendered lazily when the selection needs
+/// their values. An unavailable property is simply never registered.
+pub(crate) struct Properties<'a> {
+    selection: &'a PropertySelection,
+    found: String,
+    registered: Vec<(&'static str, &'static str)>,
+}
+
+impl<'a> Properties<'a> {
+    pub(crate) fn new(selection: &'a PropertySelection) -> Self {
+        Self {
+            selection,
+            found: String::new(),
+            registered: Vec::new(),
+        }
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        ns: &'static str,
+        name: &'static str,
+        render: impl FnOnce() -> String,
+    ) {
+        self.registered.push((ns, name));
+        if matches!(self.selection, PropertySelection::Names) {
+            self.found.push_str(&empty_property(ns, name));
+            return;
+        }
+        // Base DAV properties are returned by allprop. Extension properties
+        // are selected explicitly or through DAV:include.
+        let allprop = ns == DAV
+            && !matches!(
+                name,
+                "current-user-privilege-set" | "supported-report-set" | "sync-token"
+            );
+        if (allprop
+            && matches!(
+                self.selection,
+                PropertySelection::All | PropertySelection::AllWith(_)
+            ))
+            || self.selection.requests(ns, name)
+        {
+            self.found.push_str(&render());
+        }
+    }
+
+    pub(crate) fn write(self, ms: &mut Multistatus, href: &str) {
+        let missing: String = self
+            .selection
+            .requested()
+            .iter()
+            .filter(|(ns, name)| !self.registered.contains(&(ns.as_str(), name.as_str())))
+            .map(|(ns, name)| empty_property(ns, name))
+            .collect();
+        ms.write_props(href, &self.found, &missing, false);
+    }
+}
+
+fn empty_property(ns: &str, name: &str) -> String {
+    format!(r#"<{name} xmlns="{}"/>"#, escape(ns))
+}
+
+/// A 207 Multi-Status body written row by row into one buffer. Three
+/// row shapes: properties found (a 200 propstat, plus a 404 propstat
+/// naming requested properties the resource does not have), and a
+/// status-only row (a multiget href that names nothing, a sync-collection
+/// member that is gone). Hrefs are XML-escaped here; callers pass them
+/// already percent-encoded.
+pub(crate) struct Multistatus {
+    out: String,
+}
+
+impl Multistatus {
+    pub(crate) fn new(namespace: &str) -> Self {
+        let mut out = String::new();
+        out.push_str(r#"<?xml version="1.0" encoding="utf-8"?>"#);
+        out.push('\n');
+        out.push_str(&format!(
+            r#"<D:multistatus xmlns:D="DAV:" xmlns:C="{namespace}" xmlns:CS="http://calendarserver.org/ns/" xmlns:IC="http://apple.com/ns/ical/">"#,
+        ));
+        Self { out }
+    }
+
+    pub(crate) fn props(&mut self, href: &str, found: &str, missing: &str) {
+        self.write_props(href, found, missing, true);
+    }
+
+    fn write_props(&mut self, href: &str, found: &str, missing: &str, legacy_empty_ok: bool) {
+        self.out.push_str("<D:response><D:href>");
+        self.out.push_str(&escape(href));
+        self.out.push_str("</D:href>");
+        if legacy_empty_ok || !found.is_empty() || missing.is_empty() {
+            self.out.push_str("<D:propstat><D:prop>");
+            self.out.push_str(found);
+            self.out
+                .push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>");
+        }
+        if !missing.is_empty() {
+            self.out.push_str("<D:propstat><D:prop>");
+            self.out.push_str(missing);
+            self.out
+                .push_str("</D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>");
+        }
+        self.out.push_str("</D:response>");
+    }
+
+    pub(crate) fn status(&mut self, href: &str, status: &str) {
+        self.out.push_str("<D:response><D:href>");
+        self.out.push_str(&escape(href));
+        self.out.push_str("</D:href><D:status>");
+        self.out.push_str(status);
+        self.out.push_str("</D:status></D:response>");
+    }
+
+    pub(crate) fn truncated(&mut self, href: &str) {
+        self.out.push_str("<D:response><D:href>");
+        self.out.push_str(&escape(href));
+        self.out.push_str(
+            "</D:href><D:status>HTTP/1.1 507 Insufficient Storage</D:status><D:error><D:number-of-matches-within-limits/></D:error></D:response>",
+        );
+    }
+
+    /// Close the envelope after a trailing document-level element (the
+    /// sync-collection `<D:sync-token>`).
+    pub(crate) fn respond_with(mut self, trailer: &str) -> Response {
+        self.out.push_str(trailer);
+        self.respond()
+    }
+
+    pub(crate) fn respond(mut self) -> Response {
+        self.out.push_str("</D:multistatus>");
+        multistatus(self.out)
+    }
+}
+
+/// Build a 207 Multi-Status response with the given XML body.
+pub(crate) fn multistatus(body: String) -> Response {
+    Response::builder()
+        .status(StatusCode::MULTI_STATUS)
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/xml; charset=utf-8"),
+        )
+        .body(Body::from(body))
+        .expect("static multistatus response builds")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn body_requests_prop_matches_self_closing_with_prefix() {
-        let body = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:current-user-principal/></D:prop></D:propfind>"#;
-        assert!(body_requests_prop(body, "current-user-principal"));
-        assert!(!body_requests_prop(body, "calendar-home-set"));
-    }
-
-    #[test]
-    fn body_requests_prop_matches_bare_open_close() {
-        let body = r#"<propfind xmlns="DAV:"><prop><current-user-principal></current-user-principal></prop></propfind>"#;
-        assert!(body_requests_prop(body, "current-user-principal"));
-    }
 
     #[test]
     fn href_path_strips_scheme_and_authority() {
@@ -415,23 +589,6 @@ mod tests {
             "/addressbooks/u/book/c.vcf"
         );
         assert_eq!(href_path("https://dav.example.test"), "/");
-    }
-
-    #[test]
-    fn collect_hrefs_returns_each_href_in_order() {
-        let body = r#"<C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
-  <D:prop><D:getetag/><C:calendar-data/></D:prop>
-  <D:href>/calendars/u/cal/a.ics</D:href>
-  <D:href>/calendars/u/cal/b&amp;c.ics</D:href>
-</C:calendar-multiget>"#;
-        let hrefs = collect_hrefs(body);
-        assert_eq!(
-            hrefs,
-            vec![
-                "/calendars/u/cal/a.ics".to_string(),
-                "/calendars/u/cal/b&c.ics".to_string(),
-            ]
-        );
     }
 
     #[test]
@@ -454,51 +611,17 @@ mod tests {
     }
 
     #[test]
-    fn requested_props_skips_xml_comments() {
-        // Substring-only matchers used to false-positive when a
-        // prop name appeared inside a comment.
-        let body = r#"<D:propfind xmlns:D="DAV:">
-            <!-- earlier draft asked for <D:current-user-principal/> -->
-            <D:prop><D:displayname/></D:prop>
-        </D:propfind>"#;
-        let props = requested_props(body);
-        assert!(props.contains("displayname"));
-        assert!(
-            !props.contains("current-user-principal"),
-            "comment-resident prop name leaked into the requested set: {props:?}"
-        );
-    }
-
-    #[test]
-    fn requested_props_skips_processing_instructions_and_doctype() {
-        let body = r#"<?xml version="1.0"?>
-            <!DOCTYPE propfind PUBLIC "ignored" "ignored">
-            <D:propfind xmlns:D="DAV:"><D:prop><D:displayname/></D:prop></D:propfind>"#;
-        let props = requested_props(body);
-        assert!(props.contains("displayname"));
-    }
-
-    #[test]
-    fn requested_props_handles_namespace_prefixes_and_no_prefix() {
-        let body = r#"<propfind xmlns="DAV:"><prop>
-            <displayname/>
-            <D:getctag xmlns:D="DAV:"/>
-        </prop></propfind>"#;
-        let props = requested_props(body);
-        assert!(props.contains("displayname"));
-        assert!(props.contains("getctag"));
-    }
-
-    /// The old scanners searched for a namespace colon from every `<`
-    /// to the next colon anywhere in the body, so a colon-free run of
-    /// `<` cost O(n^2). The reader is one pass; this would take minutes
-    /// on the old code and is instant now.
-    #[test]
-    fn colon_free_angle_runs_are_linear() {
-        let body = "<".repeat(2_000_000);
-        assert!(requested_props(&body).is_empty());
-        assert!(collect_hrefs(&body).is_empty());
-        assert!(parse_tree(&body).is_err());
+    fn selector_rejects_conflicts_and_wrong_namespaces() {
+        for body in [
+            r#"<propfind xmlns="DAV:"><prop/><allprop/></propfind>"#,
+            r#"<propfind xmlns="DAV:"><include/></propfind>"#,
+            r#"<propfind xmlns="DAV:"><propname/><include/></propfind>"#,
+            r#"<propfind xmlns="DAV:"><prop xmlns=""/></propfind>"#,
+            r#"<propfind xmlns="DAV:"><prop>text</prop></propfind>"#,
+            r#"<propfind xmlns="DAV:"><prop></propfind>"#,
+        ] {
+            assert!(PropertySelection::propfind(body).is_err(), "{body}");
+        }
     }
 
     #[test]

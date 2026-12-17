@@ -177,7 +177,7 @@ pub(super) fn report(
         );
     }
 
-    let mut ms = Multistatus::new();
+    let mut ms = Multistatus::new(xml::CALDAV);
     match &delta {
         // Initial synchronization: every member, in fixture order.
         None => {

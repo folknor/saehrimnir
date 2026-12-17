@@ -975,8 +975,29 @@ fn split_content_line(line: &str) -> Result<ContentLine, String> {
     })
 }
 
+/// Text values of the served card, grouped by property occurrence.
+pub(super) fn search_values(body: &str) -> Option<Vec<(String, Vec<String>)>> {
+    unfold(body)
+        .into_iter()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let line = split_content_line(&line).ok()?;
+            let values = match line.name.as_str() {
+                "N" | "ADR" | "ORG" => split_components(&line.value),
+                "NICKNAME" | "CATEGORIES" => split_values(&line.value, ','),
+                _ => vec![unescape_text(&line.value)],
+            };
+            Some((line.name, values))
+        })
+        .collect()
+}
+
 /// Split a structured value on unescaped `;`, unescaping each component.
 fn split_components(value: &str) -> Vec<String> {
+    split_values(value, ';')
+}
+
+fn split_values(value: &str, delimiter: char) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut escaped = false;
@@ -987,7 +1008,7 @@ fn split_components(value: &str) -> Vec<String> {
             escaped = false;
         } else if ch == '\\' {
             escaped = true;
-        } else if ch == ';' {
+        } else if ch == delimiter {
             out.push(unescape_text(&current));
             current.clear();
         } else {

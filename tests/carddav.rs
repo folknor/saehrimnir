@@ -907,3 +907,270 @@ async fn put_refuses_what_neither_the_model_nor_the_residue_can_hold() {
     );
     assert_eq!(put(&app, C1, &photo).await.0, StatusCode::BAD_REQUEST);
 }
+
+async fn dav_xml(app: &axum::Router, method: &str, href: &str, body: &str) -> (StatusCode, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(href)
+                .header("Depth", "1")
+                .body(Body::from(body.to_owned()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+const BOOK: &str = "/addressbooks/account-1/cf-default/";
+
+fn query_body(properties: &str, test: &str, filters: &str, limit: &str) -> String {
+    format!(
+        r#"<C:addressbook-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+      <D:prop>{properties}</D:prop><C:filter test="{test}">{filters}</C:filter>{limit}
+    </C:addressbook-query>"#
+    )
+}
+
+fn text_filter(name: &str, text: &str) -> String {
+    format!(
+        "<C:prop-filter name='{name}'><C:text-match match-type='contains'>{text}</C:text-match></C:prop-filter>"
+    )
+}
+
+#[tokio::test]
+async fn query_projects_metadata_and_decodes_xml_and_vcard_text() {
+    let (app, _) = shared_router();
+    let href = format!("{BOOK}escapes.vcf");
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &href,
+            &[],
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:AT&T\\, Labs\r\nEND:VCARD\r\n"
+        )
+        .await,
+        StatusCode::CREATED
+    );
+    let body = query_body(
+        "<D:resourcetype/><D:getetag/>",
+        "anyof",
+        &text_filter("FN", "at&amp;T&#44; <![CDATA[labs]]>"),
+        "",
+    );
+    let (status, response) = dav_xml(&app, "REPORT", BOOK, &body).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert_eq!(response.matches("<D:response>").count(), 1, "{response}");
+    assert!(
+        response.contains(&href)
+            && response.contains("<D:resourcetype/>")
+            && response.contains("<D:getetag>"),
+        "{response}"
+    );
+    assert!(!response.contains("address-data"), "{response}");
+
+    for (filter, status, condition) in [
+        (
+            "<C:prop-filter name='FN'><C:param-filter name='TYPE'/></C:prop-filter>",
+            StatusCode::FORBIDDEN,
+            "supported-filter",
+        ),
+        (
+            "<C:prop-filter name='FN'><C:text-match collation='unknown'>a</C:text-match></C:prop-filter>",
+            StatusCode::FORBIDDEN,
+            "supported-collation",
+        ),
+        (
+            "<C:prop-filter name='FN'><C:text-match><D:prop/></C:text-match></C:prop-filter>",
+            StatusCode::BAD_REQUEST,
+            "",
+        ),
+    ] {
+        let (actual, response) = dav_xml(
+            &app,
+            "REPORT",
+            BOOK,
+            &query_body("<D:getetag/>", "anyof", filter, ""),
+        )
+        .await;
+        assert_eq!(actual, status, "{response}");
+        if !condition.is_empty() {
+            assert!(
+                response.contains(&format!("<C:{condition}/>")),
+                "{response}"
+            );
+            assert!(
+                response.contains(r#"xmlns:C="urn:ietf:params:xml:ns:carddav""#),
+                "{response}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn query_directory_filter_matches_each_property_and_signals_truncation() {
+    let (app, handles) = shared_router();
+    for (id, fields) in [
+        ("dir-a", "FN:needle\r\n"),
+        ("dir-b", "FN:Email hit\r\nEMAIL:needle@example.test\r\n"),
+        ("dir-c", "FN:Structured hit\r\nN:needle;Given;;;\r\n"),
+        (
+            "dir-d",
+            "FN:Nickname hit\r\nitem1.NICKNAME:unrelated,needle\r\n",
+        ),
+    ] {
+        let card = format!("BEGIN:VCARD\r\nVERSION:3.0\r\n{fields}END:VCARD\r\n");
+        assert_eq!(
+            call(&app, "PUT", &format!("{BOOK}{id}.vcf"), &[], &card).await,
+            StatusCode::CREATED
+        );
+    }
+    let filters: String = ["FN", "EMAIL", "N", "NICKNAME"]
+        .map(|name| text_filter(name, "needle"))
+        .join("");
+    for (limit, count, truncated) in [(0, 0, true), (3, 3, true), (4, 4, false)] {
+        let body = query_body(
+            "<D:resourcetype/><C:address-data/>",
+            "anyof",
+            &filters,
+            &format!("<C:limit><C:nresults>{limit}</C:nresults></C:limit>"),
+        );
+        let (status, response) = dav_xml(&app, "REPORT", BOOK, &body).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS);
+        assert_eq!(
+            response.matches("<C:address-data>").count(),
+            count,
+            "{response}"
+        );
+        assert_eq!(
+            response.contains("507 Insufficient Storage"),
+            truncated,
+            "{response}"
+        );
+        assert!(!response.contains("<D:getetag>"), "{response}");
+        for (index, id) in ["dir-a", "dir-b", "dir-c", "dir-d"].into_iter().enumerate() {
+            assert_eq!(
+                response.contains(&format!("{BOOK}{id}.vcf")),
+                index < count,
+                "{response}"
+            );
+        }
+        if truncated {
+            assert!(response.contains(&format!("<D:href>{BOOK}</D:href><D:status>HTTP/1.1 507")));
+            assert!(response.contains("<D:number-of-matches-within-limits/>"));
+        }
+    }
+    let filters = text_filter("NICKNAME", "needle") + &text_filter("FN", "hit");
+    let body = query_body("<D:getetag/>", "allof", &filters, "");
+    let (_, response) = dav_xml(&app, "REPORT", BOOK, &body).await;
+    assert_eq!(response.matches("<D:response>").count(), 1, "{response}");
+    assert!(response.contains("dir-d.vcf"));
+
+    handles
+        .fixture
+        .write()
+        .unwrap()
+        .contacts
+        .iter_mut()
+        .find(|c| c.id == "dir-b")
+        .unwrap()
+        .malformed_vcard = true;
+    let body = query_body(
+        "<C:address-data/>",
+        "anyof",
+        &text_filter("EMAIL", "needle"),
+        "",
+    );
+    let (_, response) = dav_xml(&app, "REPORT", BOOK, &body).await;
+    assert!(
+        response.contains("dir-b.vcf") && response.contains("unterminated"),
+        "{response}"
+    );
+    for nresults in ["-1", "x", "1</C:nresults><C:nresults>2"] {
+        let body = query_body(
+            "<D:getetag/>",
+            "anyof",
+            &filters,
+            &format!("<C:limit><C:nresults>{nresults}</C:nresults></C:limit>"),
+        );
+        assert_eq!(
+            dav_xml(&app, "REPORT", BOOK, &body).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+}
+
+#[tokio::test]
+async fn propfind_selectors_and_href_round_trips() {
+    let mut fixture =
+        fixture::load(std::path::Path::new("fixtures/graph-contacts-small.toml")).unwrap();
+    let user = "u/a &<>é";
+    let book = "b/%?#";
+    let id = "x/y &%?#";
+    fixture.accounts[0].id = user.into();
+    let folder = fixture
+        .contact_folders
+        .iter_mut()
+        .find(|f| f.id == "cf-default")
+        .unwrap();
+    folder.id = book.into();
+    folder.account_id = user.into();
+    let contact = fixture
+        .contacts
+        .iter_mut()
+        .find(|c| c.id == "contact-001")
+        .unwrap();
+    contact.id = id.into();
+    contact.account_id = user.into();
+    contact.folder_id = book.into();
+    let app = router(&SharedHandles::for_test(fixture));
+    let principal = "/principals/u%2Fa%20%26%3C%3E%C3%A9/";
+    let home = "/addressbooks/u%2Fa%20%26%3C%3E%C3%A9/";
+    let book = format!("{home}b%2F%25%3F%23/");
+    let contact = format!("{book}x%2Fy%20%26%25%3F%23.vcf");
+    let (status, body) = dav_xml(&app, "PROPFIND", "/", "").await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(
+        body.contains(&format!("<D:href>{principal}</D:href>")),
+        "{body}"
+    );
+    let (status, body) = dav_xml(&app, "PROPFIND", principal,
+        r#"<D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:allprop/><D:include><C:addressbook-home-set/></D:include></D:propfind>"#).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(
+        body.contains(&format!("<C:addressbook-home-set><D:href>{home}</D:href>")),
+        "{body}"
+    );
+    let (_, body) = dav_xml(&app, "PROPFIND", home, "").await;
+    assert!(body.contains(&format!("<D:href>{book}</D:href>")), "{body}");
+    let (_, body) = dav_xml(
+        &app,
+        "PROPFIND",
+        &book,
+        r#"<propfind xmlns="DAV:"><propname/></propfind>"#,
+    )
+    .await;
+    assert!(
+        body.contains(&format!("<D:href>{contact}</D:href>")),
+        "{body}"
+    );
+    assert!(body.contains(r#"<getetag xmlns="DAV:"/>"#), "{body}");
+    assert!(!body.contains("<D:getetag>"), "{body}");
+    let (_, body) = dav_xml(
+        &app,
+        "REPORT",
+        &book,
+        &query_body("<D:resourcetype/>", "anyof", "", ""),
+    )
+    .await;
+    assert!(
+        body.contains(&format!("<D:href>{contact}</D:href>")),
+        "{body}"
+    );
+    assert_eq!(call(&app, "GET", &contact, &[], "").await, StatusCode::OK);
+}
