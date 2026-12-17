@@ -27,6 +27,7 @@ use axum::body::Body as AxumBody;
 use axum::http::header;
 use axum::response::IntoResponse;
 
+use super::extended_properties as xprops;
 use super::{AppState, error, odata, ok_json, search};
 use crate::fixture::{
     Address, Attachment, Body, Disposition, Email, Fixture, Mailbox, MemberPolicy, MutationDiff,
@@ -740,7 +741,10 @@ async fn list_messages_impl(
     };
     let q = odata::OdataQuery::parse(raw.as_deref());
     let host = host_or_default(&headers);
-    let expand = Expand::parse(q.expand.as_deref());
+    let expand = match Expand::parse(q.expand.as_deref()) {
+        Ok(x) => x,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "BadRequest", &e),
+    };
 
     let list = match search::ListQuery::parse(&q) {
         Ok(l) => l,
@@ -807,7 +811,10 @@ async fn list_messages_collection_impl(
     let fixture = state.fixture();
     let q = odata::OdataQuery::parse(raw.as_deref());
     let host = host_or_default(&headers);
-    let expand = Expand::parse(q.expand.as_deref());
+    let expand = match Expand::parse(q.expand.as_deref()) {
+        Ok(x) => x,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "BadRequest", &e),
+    };
 
     let list = match search::ListQuery::parse(&q) {
         Ok(l) => l,
@@ -885,7 +892,10 @@ async fn delta_messages_impl(
     };
     let q = odata::OdataQuery::parse(raw.as_deref());
     let host = host_or_default(&headers);
-    let expand = Expand::parse(q.expand.as_deref());
+    let expand = match Expand::parse(q.expand.as_deref()) {
+        Ok(x) => x,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "BadRequest", &e),
+    };
     let path = if me_path {
         format!("/v1.0/me/mailFolders/{}/messages/delta", m.id)
     } else {
@@ -1664,7 +1674,10 @@ async fn get_message_impl(
     }
     let fixture = state.fixture();
     let q = odata::OdataQuery::parse(raw.as_deref());
-    let expand = Expand::parse(q.expand.as_deref());
+    let expand = match Expand::parse(q.expand.as_deref()) {
+        Ok(x) => x,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "BadRequest", &e),
+    };
     match message_get_value(&fixture, account_id, message_id, expand) {
         Some(mut v) => {
             // Real Graph also returns the etag in an `ETag` HTTP header
@@ -1711,7 +1724,11 @@ async fn get_message_extended_properties_impl(
 ) -> Response {
     let fixture = state.fixture();
     let q = odata::OdataQuery::parse(raw.as_deref());
-    match message_extended_properties_value(&fixture, account_id, message_id, q.filter.as_deref()) {
+    let selection = match collection_selection(q.filter.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "BadRequest", &e),
+    };
+    match message_extended_properties_value(&fixture, account_id, message_id, selection) {
         Some(v) => ok_json(v),
         None => error(
             StatusCode::NOT_FOUND,
@@ -1777,13 +1794,20 @@ async fn patch_message_impl(
     }) {
         return o;
     }
+    let outcome = {
+        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+        patch_message_core(&mut fix, account_id, message_id, &body, if_match.as_deref())
+    };
     // Scheduled-send acknowledgement: bifrost's Graph deferred send
     // PATCHes `PidTagDeferredSendTime` (`SystemTime 0x3FEF`) onto the
     // draft before sending. The mock has no scheduler, so it accepts and
     // acknowledges the hold time, recording it as a distinct request-log
     // entry so a harness can gate the delegated scheduled path on the
-    // exact hold-until value transmitted.
-    if let Some(hold_until) = deferred_send_time(&body) {
+    // exact hold-until value transmitted. Recorded only once the PATCH
+    // applied: a refused or failed one acknowledged nothing.
+    if matches!(outcome, WriteOutcome::Applied(_))
+        && let Some(hold_until) = deferred_send_time(&body)
+    {
         state.shared.request_log.record_with_conn(
             "graph",
             "deferred-send".to_string(),
@@ -1791,10 +1815,6 @@ async fn patch_message_impl(
             None,
         );
     }
-    let outcome = {
-        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        patch_message_core(&mut fix, account_id, message_id, &body, if_match.as_deref())
-    };
     write_outcome_response(outcome, message_id, StatusCode::OK)
 }
 
@@ -1819,6 +1839,7 @@ fn write_outcome_response(
             "ErrorPreconditionFailed",
             &format!("If-Match precondition failed for message {message_id:?}"),
         ),
+        WriteOutcome::Refused(r) => error(StatusCode::BAD_REQUEST, r.code, &r.message),
     }
 }
 
@@ -1844,6 +1865,11 @@ enum WriteOutcome {
     /// etag (Graph 412 `ErrorPreconditionFailed`). bifrost maps a 412
     /// to a concurrency conflict (never a silent skip).
     PreconditionFailed,
+    /// The request names a write the mock refuses rather than store
+    /// inexactly (a reply-threading value or target it cannot hold; see
+    /// `super::extended_properties`). 400 with the refusal's code;
+    /// nothing was changed.
+    Refused(xprops::Refusal),
 }
 
 /// Read an `If-Match` value from an axum request header map. HTTP
@@ -1892,6 +1918,12 @@ fn check_if_match(
 
 /// Apply a Graph message PATCH, honouring the optional `If-Match`
 /// precondition bifrost's `SetFlags` mutation always supplies.
+///
+/// The reply-threading extended properties (`String 0x1042` /
+/// `String 0x1039`, bifrost's `draft_update`) are validated and gated
+/// against the stored message before anything applies, so a refused
+/// PATCH changes nothing; every other extended property in the body is
+/// ignored, as every other unmodelled PATCH field is.
 fn patch_message_core(
     fix: &mut Fixture,
     account_id: &str,
@@ -1904,21 +1936,30 @@ fn patch_message_core(
     }
     let acct = account_id.to_string();
     let mid = message_id.to_string();
+    let Some(idx) = fix
+        .emails
+        .iter()
+        .position(|e| e.account_id == acct && e.id == mid)
+    else {
+        return WriteOutcome::NotFound;
+    };
+    let writes = match body_extended_properties(body).and_then(xprops::plan) {
+        Ok((writes, _ignored)) => writes,
+        Err(r) => return WriteOutcome::Refused(r),
+    };
+    if let Err(r) = xprops::check(&fix.emails[idx], &writes) {
+        return WriteOutcome::Refused(r);
+    }
     let mut projected = None;
     let _ = fix.mutate(|f| {
-        let Some(idx) = f
-            .emails
-            .iter()
-            .position(|e| e.account_id == acct && e.id == mid)
-        else {
-            return MutationDiff::default();
-        };
         let mut email = f.emails[idx].clone();
         apply_graph_message_patch(&mut email, body);
+        f.emails[idx] = email;
+        xprops::apply(f, idx, writes);
+        let email = &f.emails[idx];
         let parent = email.mailbox_ids.first().cloned().unwrap_or_default();
         let etag = email_etag(f, &acct, &mid);
-        projected = Some(message_value(&email, &parent, Expand::default(), &etag));
-        f.emails[idx] = email;
+        projected = Some(message_value(email, &parent, Expand::default(), &etag));
         MutationDiff {
             email_updated: vec![mid.clone()],
             ..Default::default()
@@ -1979,53 +2020,48 @@ fn delete_message_core(
 ///
 /// Three of those cases exist and all three are real Graph behaviour:
 /// the message is not in the account; the property id names nothing
-/// the fixture models; or the named slot is already empty (real Graph
-/// has no navigation entry to delete, so it 404s). Property-id
-/// matching reuses [`svep_selection`], so it is the same liberal
-/// name-substring rule the `$filter` read path uses - a consumer's
-/// GUID casing or spacing variant resolves identically on read and
-/// clear.
+/// the fixture models; or the item does not carry the property (real
+/// Graph has no navigation entry to delete, so it 404s). Property ids
+/// resolve through `xprops::Property::parse_id`, the same rule the
+/// `$filter` read path uses, so a consumer's casing or spacing variant
+/// resolves identically on read and clear.
+///
+/// The reply-threading properties are also cleared here: bifrost's
+/// `draft_update` clears In-Reply-To / References by DELETE after its
+/// PATCH (an empty value would still be a header), and reads a 404 as
+/// "already clear" once a GET shows the draft exists. So a PRESENT
+/// threading property the mock may not clear (the message is not a
+/// structured draft, see `xprops::check_clear`) is a 400, never a 404:
+/// a 404 there would let the consumer report a clear while the header
+/// survives.
 fn delete_extended_property_core(
     fix: &mut Fixture,
     account_id: &str,
     message_id: &str,
     property_id: &str,
 ) -> WriteOutcome {
-    let target = svep_selection(Some(property_id));
-    let acct = account_id.to_string();
-    let mid = message_id.to_string();
-    let Some(email) = fix
-        .emails_for(account_id)
-        .find(|e| e.id == message_id)
-        .cloned()
+    let Some(idx) = fix
+        .emails
+        .iter()
+        .position(|e| e.account_id == account_id && e.id == message_id)
     else {
         return WriteOutcome::NotFound;
     };
-    // Only the slots this property id actually names, and only when
-    // they hold something. Clearing an absent property is a 404.
-    let clear_owner = target.owner_reaction_type && email.reaction_type.is_some();
-    let clear_count = target.reactions_count && email.reaction_count.is_some();
-    if !clear_owner && !clear_count {
+    let Some(property) = xprops::Property::parse_id(property_id) else {
         return WriteOutcome::NotFound;
+    };
+    match xprops::check_clear(&fix.emails[idx], property) {
+        Ok(true) => {}
+        Ok(false) => return WriteOutcome::NotFound,
+        Err(r) => return WriteOutcome::Refused(r),
     }
+    let mid = message_id.to_string();
     let _ = fix.mutate(|f| {
-        let Some(idx) = f
-            .emails
-            .iter()
-            .position(|e| e.account_id == acct && e.id == mid)
-        else {
-            return MutationDiff::default();
-        };
-        if clear_owner {
-            f.emails[idx].reaction_type = None;
-        }
-        if clear_count {
-            f.emails[idx].reaction_count = None;
-        }
-        // Membership and keywords are untouched, so no UID sync and no
-        // Gmail label delta - just the update marker that makes the
-        // next delta cycle re-hydrate the message. Mirrors the
-        // `email_reaction` change-script op.
+        xprops::clear(f, idx, property);
+        // Membership and keywords are untouched, so no Gmail label
+        // delta - just the update marker that makes the next delta
+        // cycle re-hydrate the message. Mirrors the `email_reaction`
+        // change-script op.
         MutationDiff {
             email_updated: vec![mid.clone()],
             ..Default::default()
@@ -2332,24 +2368,17 @@ async fn create_draft_impl(
             );
         }
     };
-    let properties: Vec<ExtendedProperty> = match body
-        .get(SVEP)
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-    {
-        Ok(properties) => properties.unwrap_or_default(),
-        Err(_) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "InvalidRequest",
-                "singleValueExtendedProperties must be an array of string id and value pairs",
-            );
-        }
+    // Validated whole before the write guard, so a refused create mints
+    // no id and assigns no UID.
+    let (threading, properties) = match body_extended_properties(&body).and_then(xprops::plan) {
+        Ok(planned) => planned,
+        Err(r) => return error(StatusCode::BAD_REQUEST, r.code, &r.message),
     };
     let projected = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        create_draft_core(&mut fix, account_id, &folder_id, &body, properties)
+        create_draft_core(
+            &mut fix, account_id, &folder_id, &body, threading, properties,
+        )
     };
     (StatusCode::CREATED, axum::Json(projected)).into_response()
 }
@@ -2358,6 +2387,22 @@ async fn create_draft_impl(
 struct ExtendedProperty {
     id: String,
     value: String,
+}
+
+/// The `singleValueExtendedProperties` pairs of a create or PATCH body,
+/// in order (none when the body does not carry the key). Anything but an
+/// array of string `id` / `value` pairs is refused before any change.
+fn body_extended_properties(body: &Value) -> Result<Vec<(String, String)>, xprops::Refusal> {
+    let Some(raw) = body.get(SVEP) else {
+        return Ok(Vec::new());
+    };
+    let properties: Vec<ExtendedProperty> =
+        serde_json::from_value(raw.clone()).map_err(|_| xprops::Refusal {
+            code: "InvalidRequest",
+            message: "singleValueExtendedProperties must be an array of string id and value pairs"
+                .to_string(),
+        })?;
+    Ok(properties.into_iter().map(|p| (p.id, p.value)).collect())
 }
 
 /// Build a `$draft`-keyworded `Email` from raw RFC822 octets and file it
@@ -2463,24 +2508,32 @@ fn send_core(fix: &mut Fixture, account_id: &str, message_id: &str) -> bool {
     true
 }
 
-/// The structured (JSON) draft create. It never joins a conversation:
-/// its `thread_id` is its own id and `in_reply_to` / `references` stay
-/// empty, unlike the raw-MIME create, which threads by its headers
-/// through `Fixture::reply_thread`. That is deliberate, not a gap here:
-/// the consumer's structured compose body carries no reply information
-/// at all (bifrost's Graph draft serializer drops the request's
-/// In-Reply-To and References), and real Graph sets them on a JSON
-/// draft only through the `createReply` / `replyAll` actions, which
-/// take the parent's Graph id. Inventing a reply-header field here
-/// would serve a shape no client sends. A consumer that needs a
-/// threaded Graph send uses the raw-MIME create.
+/// The structured (JSON) draft create.
+///
+/// Reply threading arrives as the extended properties `String 0x1042`
+/// (In-Reply-To) and `String 0x1039` (References) - Graph refuses the
+/// standard headers in `internetMessageHeaders`, and `createReply` needs
+/// a parent Graph id the consumer does not have - and lands in the
+/// canonical `in_reply_to` / `references`, so the draft's header block,
+/// and the Sent copy its send files, carry the fields (see
+/// `super::extended_properties`). Every other pair is kept verbatim in
+/// `graph_extended_properties` for the recovery `$filter`.
+///
+/// The draft does NOT join its parent's conversation: `thread_id` is its
+/// own id, unlike the raw-MIME create, which threads through
+/// `Fixture::reply_thread`. That is an open gap, not a ruling: the
+/// contract listing which server-created messages join a thread
+/// (`reference/fixture-format.md` "Threading") does not include this
+/// create yet, so joining here would contradict it.
 fn create_draft_core(
     fix: &mut Fixture,
     account_id: &str,
     folder_id: &str,
     body: &Value,
-    properties: Vec<ExtendedProperty>,
+    threading: xprops::ThreadingWrites,
+    properties: Vec<(String, String)>,
 ) -> Value {
+    let (in_reply_to, references) = threading.into_vectors();
     let subject = body
         .get("subject")
         .and_then(Value::as_str)
@@ -2525,8 +2578,8 @@ fn create_draft_core(
             subject,
             preview: None,
             message_id: vec![],
-            in_reply_to: vec![],
-            references: vec![],
+            in_reply_to,
+            references,
             has_attachment: false,
             body: stored_body,
             attachments: vec![],
@@ -2536,7 +2589,7 @@ fn create_draft_core(
             extra_headers: Vec::new(),
             reaction_type: None,
             gmail_category: None,
-            graph_extended_properties: properties.into_iter().map(|p| (p.id, p.value)).collect(),
+            graph_extended_properties: properties,
             reaction_count: None,
         };
         f.emails.push(email.clone());
@@ -2606,12 +2659,12 @@ fn message_extended_properties_value(
     fixture: &Fixture,
     account_id: &str,
     message_id: &str,
-    filter: Option<&str>,
+    selection: xprops::Selection,
 ) -> Option<Value> {
     let e = fixture
         .emails_for(account_id)
         .find(|e| e.id == message_id)?;
-    let props = reaction_properties(e, svep_selection(filter));
+    let props = xprops::project(e, selection);
     Some(json!({
         "@odata.context": format!(
             "https://graph.microsoft.com/v1.0/$metadata#users('{account_id}')\
@@ -2619,6 +2672,16 @@ fn message_extended_properties_value(
         ),
         "value": props,
     }))
+}
+
+/// The selection of a nested-collection read: no `$filter` is every
+/// modelled property (the same rule as an unfiltered `$expand`), and a
+/// `$filter` goes through the one extended-property filter grammar.
+fn collection_selection(filter: Option<&str>) -> Result<xprops::Selection, String> {
+    match filter {
+        None => Ok(xprops::Selection::ALL),
+        Some(f) => xprops::parse_filter(f),
+    }
 }
 
 /// `POST /v1.0/$batch` (Microsoft Graph JSON batching). bifrost
@@ -2776,7 +2839,10 @@ fn dispatch_batch_request(
 
     match (method, suffix) {
         ("GET", None) => {
-            let expand = Expand::parse(odata::OdataQuery::parse(query).expand.as_deref());
+            let expand = match Expand::parse(odata::OdataQuery::parse(query).expand.as_deref()) {
+                Ok(x) => x,
+                Err(e) => return (400, batch_error("BadRequest", &e)),
+            };
             match message_get_value(fix, &account_id, message_id, expand) {
                 Some(v) => (200, v),
                 None => not_found(),
@@ -2788,8 +2854,11 @@ fn dispatch_batch_request(
         // and the whole read landed in the consumer's failed lane.
         ("GET", Some(SVEP)) => {
             let filter = odata::OdataQuery::parse(query).filter;
-            match message_extended_properties_value(fix, &account_id, message_id, filter.as_deref())
-            {
+            let selection = match collection_selection(filter.as_deref()) {
+                Ok(s) => s,
+                Err(e) => return (400, batch_error("BadRequest", &e)),
+            };
+            match message_extended_properties_value(fix, &account_id, message_id, selection) {
                 Some(v) => (200, v),
                 None => not_found(),
             }
@@ -2862,6 +2931,7 @@ fn batch_write_outcome(
                 &format!("If-Match precondition failed for message {message_id:?}"),
             ),
         ),
+        WriteOutcome::Refused(r) => (400, batch_error(r.code, &r.message)),
     }
 }
 
@@ -3000,7 +3070,7 @@ fn message_value(e: &Email, parent_folder_id: &str, expand: Expand, etag: &str) 
     // field unconditionally never has to special-case its absence.
     obj.insert(
         SVEP.to_string(),
-        Value::Array(reaction_properties(e, expand)),
+        Value::Array(xprops::project(e, expand.properties)),
     );
     Value::Object(obj)
 }
@@ -3124,160 +3194,90 @@ fn next_offset(offset: u32, top: u32, total: u64) -> Option<u32> {
 ///         singleValueExtendedProperties($filter=id eq '...' or id eq '...')
 /// ```
 ///
-/// Both inner options carry commas, so the top-level clause has to be
-/// split paren-aware ([`split_expand_clauses`]) - a naive `split(',')`
-/// shreds the `$select` list and the `$filter` disjunction into
-/// fragments, which is why the old attachments-only check happened to
-/// work (attachments is always first) but could not be extended.
+/// Both inner options carry commas, and a quoted property id may carry
+/// a parenthesis, so the top-level clause is split on commas outside
+/// both parentheses and quoted literals ([`split_expand_clauses`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Expand {
     attachments: bool,
-    /// `String {GUID} Name OwnerReactionType` was selected by the
-    /// `singleValueExtendedProperties` `$filter`.
-    owner_reaction_type: bool,
-    /// `Integer {GUID} Name ReactionsCount` was selected.
-    reactions_count: bool,
+    /// The extended properties a `singleValueExtendedProperties` clause
+    /// selected (none when no clause names it).
+    properties: xprops::Selection,
 }
 
 impl Expand {
-    fn parse(expand: Option<&str>) -> Self {
+    /// Parse a `$expand` value. A navigation clause is recognized by its
+    /// exact name; a malformed clause, or a `singleValueExtendedProperties`
+    /// option the mock does not model, is an error the caller answers
+    /// 400 rather than an empty or a full selection. A navigation
+    /// property the mock does not serve is ignored, as before.
+    fn parse(expand: Option<&str>) -> Result<Self, String> {
         let mut out = Self::default();
         let Some(expand) = expand else {
-            return out;
+            return Ok(out);
         };
-        for clause in split_expand_clauses(expand) {
-            let clause = clause.trim();
-            if clause.starts_with("attachments") {
+        for clause in split_expand_clauses(expand)? {
+            let (name, options) = split_clause(clause.trim())?;
+            if name == "attachments" {
                 out.attachments = true;
-            } else if clause.starts_with(SVEP) {
-                let selected = svep_selection(clause_options(clause));
-                out.owner_reaction_type |= selected.owner_reaction_type;
-                out.reactions_count |= selected.reactions_count;
+            } else if name == SVEP {
+                let selected = xprops::parse_expand_options(options)?;
+                out.properties = out.properties.union(selected);
             }
         }
-        out
+        Ok(out)
     }
 }
 
-/// Which reaction properties a `singleValueExtendedProperties`
-/// `$filter` selects. Shared by the `$expand` inner-option parse and
-/// the nested-collection read
-/// (`/messages/{id}/singleValueExtendedProperties?$filter=...`), so the
-/// two paths can never disagree about what a filter means.
-///
-/// No filter at all = "give me every extended property on the item",
-/// which puts both reaction props in scope. Matching is substring on
-/// the lower-cased property NAME rather than the full id, so a
-/// consumer's GUID casing or spacing variant still resolves.
-fn svep_selection(filter: Option<&str>) -> Expand {
-    let Some(filter) = filter else {
-        return Expand {
-            attachments: false,
-            owner_reaction_type: true,
-            reactions_count: true,
-        };
-    };
-    let filter = filter.to_ascii_lowercase();
-    Expand {
-        attachments: false,
-        owner_reaction_type: filter.contains(OWNER_REACTION_TYPE_NAME_LC),
-        reactions_count: filter.contains(REACTIONS_COUNT_NAME_LC),
-    }
-}
-
-/// Split a `$expand` clause on top-level commas only, leaving commas
-/// nested inside `(...)` options alone.
-fn split_expand_clauses(expand: &str) -> Vec<&str> {
+/// Split a `$expand` value on the commas outside parentheses and outside
+/// OData string literals (`'...'`, a doubled quote escaping one). An
+/// unbalanced parenthesis or an unterminated literal is an error.
+fn split_expand_clauses(expand: &str) -> Result<Vec<&str>, String> {
     let mut out = Vec::new();
     let mut depth = 0usize;
+    let mut quoted = false;
     let mut start = 0usize;
     for (i, c) in expand.char_indices() {
         match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
+            // A doubled quote inside a literal toggles twice, so it
+            // needs no special case.
+            '\'' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| format!("unbalanced ')' in $expand {expand:?}"))?;
+            }
+            ',' if !quoted && depth == 0 => {
                 out.push(&expand[start..i]);
                 start = i + c.len_utf8();
             }
             _ => {}
         }
     }
-    out.push(&expand[start..]);
-    out
-}
-
-/// The text between the outermost `(` and its matching `)` in one
-/// expand clause, e.g. the `$filter=...` of
-/// `singleValueExtendedProperties($filter=...)`. `None` when the
-/// clause carries no options at all.
-fn clause_options(clause: &str) -> Option<&str> {
-    let open = clause.find('(')?;
-    let close = clause.rfind(')')?;
-    if close <= open + 1 {
-        return None;
+    if quoted || depth != 0 {
+        return Err(format!("unterminated option in $expand {expand:?}"));
     }
-    Some(&clause[open + 1..close])
+    out.push(&expand[start..]);
+    Ok(out)
 }
 
-/// Named-property set GUID Exchange stores message reactions under.
-/// Documented in `reference/ratatoskr-graph-surface.md`; a consumer
-/// filtering on the real id must match what we serve, so this is the
-/// literal GUID real Graph uses, braces and upper case included.
-const REACTIONS_GUID: &str = "{41F28F13-83F4-4114-A584-EEDB5A6B0BFF}";
+/// One `$expand` clause as `(navigation name, options)`: the options are
+/// the text inside the clause's parentheses, `None` when it has none.
+/// The clause must end at the parenthesis that closes its options.
+fn split_clause(clause: &str) -> Result<(&str, Option<&str>), String> {
+    let Some(open) = clause.find('(') else {
+        return Ok((clause, None));
+    };
+    let name = clause[..open].trim_end();
+    let inner = clause[open + 1..]
+        .strip_suffix(')')
+        .ok_or_else(|| format!("$expand clause {clause:?} does not end with its options"))?;
+    Ok((name, Some(inner)))
+}
+
 /// The `$expand` navigation-property name.
 const SVEP: &str = "singleValueExtendedProperties";
-/// Lower-cased property names, for case-insensitive `$filter`
-/// matching. Real Graph is case-sensitive on the `Name` segment; we
-/// are deliberately liberal so a consumer spelling variant still
-/// resolves (same posture as the `0x3fef` proptag match in
-/// [`deferred_send_time`]).
-const OWNER_REACTION_TYPE_NAME_LC: &str = "ownerreactiontype";
-const REACTIONS_COUNT_NAME_LC: &str = "reactionscount";
-
-/// Canonical id of the owner-reaction-type property, as real Graph
-/// echoes it back in the response.
-fn owner_reaction_type_id() -> String {
-    format!("String {REACTIONS_GUID} Name OwnerReactionType")
-}
-
-/// Canonical id of the reactions-count property.
-fn reactions_count_id() -> String {
-    format!("Integer {REACTIONS_GUID} Name ReactionsCount")
-}
-
-/// Project the message's reaction state as Graph
-/// `singleValueExtendedProperties` entries, filtered to whatever the
-/// `$expand` clause selected.
-///
-/// Two absence rules, both load-bearing for a consumer reconciling
-/// reaction state:
-///
-/// - A property the `$expand` did not select is never emitted, even
-///   when the fixture stages a value.
-/// - A selected property whose fixture slot is `None` is omitted
-///   entirely rather than emitted with an empty / zero `value`. Real
-///   Graph does the same (the named property simply does not exist on
-///   the item), and "absent" is what tells the consumer the reaction
-///   was removed rather than set to nothing.
-///
-/// `value` is a string on both properties even though the count is an
-/// `Integer`-typed MAPI property - Graph's
-/// `singleValueLegacyExtendedProperty` resource types `value` as
-/// `String` regardless of the underlying MAPI type.
-fn reaction_properties(e: &Email, expand: Expand) -> Vec<Value> {
-    let mut out = Vec::new();
-    if expand.owner_reaction_type
-        && let Some(t) = &e.reaction_type
-    {
-        out.push(json!({ "id": owner_reaction_type_id(), "value": t }));
-    }
-    if expand.reactions_count
-        && let Some(c) = e.reaction_count
-    {
-        out.push(json!({ "id": reactions_count_id(), "value": c.to_string() }));
-    }
-    out
-}
 
 fn graph_attachment_value(message_id: &str, a: &Attachment, include_bytes: bool) -> Value {
     let mut obj = Map::new();

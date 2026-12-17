@@ -14,6 +14,7 @@ pub mod calendar;
 pub mod contacts;
 pub mod drive;
 pub mod exchange_ids;
+mod extended_properties;
 pub mod group_sync;
 pub mod label_sync;
 pub mod mail;

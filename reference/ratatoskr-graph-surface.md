@@ -457,8 +457,15 @@ v0 serves:
   `$flagged`, `categories[]` <-> user keywords) through
   `Fixture::mutate`, recording an `email_updated` transition.
   `importance` is accepted but not durably stored (no fixture slot).
-  `If-Match` not enforced in v0. bifrost drives this both directly
-  and as `$batch` sub-requests (both wired through the shared cores).
+  The reply-threading extended properties (`String 0x1042` /
+  `String 0x1039`) are written as described in "Reply threading"
+  below; every other `singleValueExtendedProperties` entry, like every
+  other unmodelled field, is ignored. A malformed
+  `singleValueExtendedProperties` array or a refused threading write
+  is a 400 that applies nothing from the body. An `If-Match` header is
+  honoured against `@odata.etag` (412 `ErrorPreconditionFailed` on a
+  mismatch). bifrost drives this both directly and as `$batch`
+  sub-requests (both wired through the shared cores).
 - `DELETE /v1.0/me/messages/{id}` (+ `/users/{u}` twin) - permanent
   delete. Retires the message's UID slots (IMAP stability) and
   records `email_destroyed` + the owning account, so the next
@@ -476,7 +483,11 @@ v0 serves:
   (`send_raw_message`, used by ratatoskr's MDN read-receipt dispatch
   and any `send_raw`) POSTs `Content-Type: text/plain` with the
   STANDARD base64 of the RFC822 octets. The create handler branches on
-  the content type: JSON parses the Graph shape, text/plain decodes the
+  the content type: JSON parses the Graph shape (subject, from, to /
+  cc / bcc recipients, body, and `singleValueExtendedProperties`, whose
+  reply-threading properties set In-Reply-To / References as described
+  in "Reply threading" below; a JSON draft does not join its parent's
+  conversation), text/plain decodes the
   base64 and parses the MIME (subject / from / to / message-id /
   in-reply-to / references / body; a reply joins the conversation its
   headers name, see the `Thread/get` section of
@@ -536,14 +547,19 @@ v0 serves:
   `receivedDateTime desc`, `contains()` on a sender or recipient (Graph
   refuses it), or any other property or lambda. For ambiguous-create
   draft recovery, JSON draft create stores each string id and value
-  pair in `singleValueExtendedProperties`. The filter
+  pair in `singleValueExtendedProperties` (the reply-threading pair is
+  not stored as a pair; it becomes the message's header field). The
+  filter
   `singleValueExtendedProperties/any(ep:ep/id eq '...' and ep/value eq '...')`
-  requires both exact comparisons to match the same pair.
+  requires both exact comparisons to match the same pair; for
+  `String 0x1042` / `String 0x1039` the value compared is the
+  property's value as "Reply threading" reads it.
 - `POST /v1.0/$batch` - `{ requests: [{id, method, url, body?}] }` ->
   `{ responses: [{id, status, headers, body}] }`. Holds one write
   guard for the batch and routes each sub-request through the shared
   message cores: GET (hydration) plus the writes bifrost batches -
-  PATCH (flags), DELETE, and POST `.../move`. URLs are relative
+  PATCH (flags, reply threading), DELETE, POST `.../move`, and the
+  extended-property collection GET / property DELETE. URLs are relative
   (`/me/...` or `/users/{u}/...`, with or without the `/v1.0`
   prefix). A sub-request it doesn't model gets a per-item error (404
   unknown route, 501 unmodelled method), so a batch degrades
@@ -580,11 +596,16 @@ v0 serves:
   `$batch` default arm, before this existed) is an unmodelled method
   and lands the item in the failed lane with the cached reaction
   stranded. So all three not-applicable cases answer 404 - unknown
-  message, a property id the fixture models nothing for, and a named
-  slot that is already empty (real Graph has no navigation entry to
-  delete either). Property-id matching reuses the read path's
-  `svep_selection`, so a consumer's GUID casing or spacing variant
-  resolves the same way on read and on clear.
+  message, a property id the fixture models nothing for, and a
+  property the item does not carry (real Graph has no navigation
+  entry to delete either). Property ids resolve through the same
+  parser as the read path's `$filter`, so a consumer's casing or
+  spacing variant resolves the same way on read and on clear. The
+  same verb clears a reply-threading property (bifrost's
+  `draft_update` clear, sent unbatched); a PRESENT threading property
+  on a message whose threading may not be written is a 400, never a
+  404, because the consumer reads that 404 as a completed clear (see
+  "Reply threading").
 
 ### Folder mutation (bifrost container pipeline)
 
@@ -746,7 +767,8 @@ immediate `@odata.deltaLink`.
 - `internetMessageId`: string.
 - `attachments`: array of attachment objects.
 - `singleValueExtendedProperties`: array of extended-property
-  objects. Carries Exchange reactions. See the section below.
+  objects. Carries Exchange reactions and the reply-threading
+  properties. See the sections below.
 
 Mapping from saehrimnir's fixture:
 
@@ -779,7 +801,8 @@ Mapping from saehrimnir's fixture:
 - fixture `message_id` -> the standalone `internetMessageId` (first
   entry), canonical even for a raw-bytes email, like the other
   convenience properties.
-- fixture `reaction_type`, `reaction_count` ->
+- fixture `reaction_type`, `reaction_count`, and the `In-Reply-To` /
+  `References` fields of the assembled header block ->
   `singleValueExtendedProperties` entries (below).
 
 ## Message reactions (`singleValueExtendedProperties`)
@@ -817,12 +840,23 @@ failure.
 
 Serving rules (both shapes):
 
-- The `$expand` clause is split paren-aware, so the inner `$select`
-  of a sibling `attachments(...)` clause and the `or`-joined
-  `$filter` disjunction survive intact.
+- The `$expand` value is split on commas outside parentheses and
+  outside quoted literals, so the inner `$select` of a sibling
+  `attachments(...)` clause, the `or`-joined `$filter` disjunction and
+  a parenthesis inside a quoted property id all survive intact.
+  Navigation clauses are recognized by their exact name.
+- The `$filter` grammar (expand option and nested collection alike)
+  is `id eq '<id>'`, any number joined by `or`. An id the mock does
+  not model selects nothing; anything outside the grammar (`ne`,
+  `and`, another expand option, an unbalanced clause) is a 400
+  `BadRequest` naming the unsupported piece - per route, per item in
+  `$batch` - never an empty or a full selection.
 - Only properties the `$filter` selected are emitted. A
-  `singleValueExtendedProperties` expand with no `(...)` options
-  means "every extended property on the item" and yields both.
+  `singleValueExtendedProperties` expand with no `(...)` options, or a
+  nested-collection read with no `$filter`, means "every extended
+  property on the item" and yields every modelled property the item
+  carries (the two reactions and the two reply-threading properties
+  below).
 - A selected property whose fixture slot is unset is OMITTED, not
   emitted with an empty value. "Absent" and "present but empty" are
   different states to a consumer reconciling reaction rows: absent is
@@ -833,9 +867,12 @@ Serving rules (both shapes):
 - The `singleValueExtendedProperties` key is always present on a
   projected message (an unexpanded read gets `[]`), so a consumer can
   read it unconditionally.
-- Property-name matching is case-insensitive on the `Name` segment,
-  deliberately more liberal than real Graph, so a consumer spelling
-  variant still resolves.
+- A property id matches by its parts: the type must be the property's
+  own (`Integer` for the count, `String` otherwise); the type, the
+  GUID, the `Name` keyword and the name compare case-insensitively and
+  any run of whitespace separates them - deliberately more liberal
+  than real Graph, which is case-sensitive on the name, so a consumer
+  spelling variant still resolves.
 - The same projection backs the folder message list and
   `messages/delta`, so an initial-sync page carries reactions without
   a per-message follow-up.
@@ -854,6 +891,83 @@ update so the change surfaces in the next delta cycle. See
 Tests: `tests/graph.rs` (standalone + batched reads, per-property
 filter, absent case) and
 `tests/step.rs::fixture_step_drives_reaction_add_change_and_clear`.
+
+The reaction properties are read and cleared here, never written: a
+JSON draft create stores a reaction id it carries as a plain recovery
+pair, and a PATCH ignores it.
+
+## Reply threading (`String 0x1042` / `String 0x1039`)
+
+Graph refuses standard headers in a JSON message's
+`internetMessageHeaders`, and `createReply` needs the parent's Graph id,
+so bifrost's Graph draft create, draft update and send carry reply
+threading as the MAPI properties Exchange converts to and from the
+header fields (MS-OXCMAIL):
+
+| Property id     | MAPI property              | Header field  |
+|-----------------|----------------------------|---------------|
+| `String 0x1042` | `PidTagInReplyToId`        | `In-Reply-To` |
+| `String 0x1039` | `PidTagInternetReferences` | `References`  |
+
+The property IS the header field. There is no separate stored pair:
+
+- Read: the value is the field as the message's assembled header block
+  carries it (the block `$value`, IMAP and `internetMessageHeaders`
+  serve): the first field of that name, folds unfolded (line break
+  dropped, the whitespace after it kept), the one space after the
+  colon stripped; a present empty field reads `""`. So a value written
+  here reads back exactly, and a received or raw-bytes message exposes
+  its own header (what MIME-to-MAPI conversion does). The id matches by
+  type and tag (`String`, hex `0x1042` / `0x1039`, case-insensitive).
+- Write, on a JSON draft create (`POST .../messages`, beside the
+  send's lookup pair) and on a PATCH (routed or `$batch`): the value
+  becomes the message's `In-Reply-To` / `References` field byte for
+  byte, so the draft's header block carries it and the Sent copy a
+  send files is delivered with it, on every surface that reads the
+  message. Nothing is ever normalized: a value is refused (400
+  `ErrorInvalidRequest`, nothing applied, no draft minted) when it
+  holds a control character, is blank, has a leading, trailing or
+  repeated space, or would not fit one 998-character header line with
+  its field name (the renderer does not fold); and when one body names
+  the same property twice. No message-id grammar is imposed beyond
+  that.
+- Clear: `DELETE .../singleValueExtendedProperties/String%200x1042`
+  (the PATCH-then-DELETE bifrost's `draft_update` sends; an empty value
+  would still be a header). 204; 404 when the message does not carry
+  the field.
+- Who may be written: a write or a clear needs a structured draft,
+  judged on the STORED message before any other field of the request
+  applies (a PATCH adding a `$draft` category cannot let itself
+  through). A message without `$draft` is refused 400
+  `ErrorInvalidPropertyUpdateSentMessage`; a raw-MIME draft (its header
+  block is served verbatim) and a draft whose field was given raw by a
+  JMAP `header:*` create are refused 400 `ErrorInvalidRequest`. A
+  present property that may not be cleared is that 400, never a 404.
+- Content identity: a write that changes the field changes the
+  message's bytes, so the message takes a fresh IMAP UID in every
+  mailbox it is in (the old one retired, reported expunged) - a client
+  never sees new bytes under a cached UID. A write that leaves the
+  bytes unchanged (a replayed PATCH) keeps the UID. A PATCH or a clear
+  records `email_updated` (a create, `email_created`).
+
+Coverage limits, each a visible difference from Exchange rather than a
+silent one:
+
+- Exchange stores the string verbatim; the mock refuses a valid value
+  it cannot reproduce byte for byte, such as a parent Message-ID
+  carrying a comment with a double space.
+- A JSON draft does not join its parent's conversation: its
+  `conversationId` is its own id, unlike the raw-MIME draft's (see
+  `reference/fixture-format.md` "Threading" for which server-created
+  messages join a thread).
+- The edited draft keeps its id on every protocol, so JMAP and Gmail
+  see new bytes under the same Email / message id, and Gmail history
+  records no event for a header-only edit. Only IMAP's UID moves.
+
+Tests: `tests/graph.rs` (`graph_json_draft_threading_reaches_the_sent_headers`,
+`graph_draft_threading_updates_and_clears_with_fresh_uids`,
+`graph_threading_writes_refuse_what_they_cannot_store`,
+`graph_threading_properties_read_any_message_header`).
 
 ## Attachment model
 

@@ -267,10 +267,9 @@ impl Pred {
                 }
             }
             Self::CategoryEq(c) => categories(e).any(|k| k == c),
-            Self::ExtendedPropertyEq { id, value } => e
-                .graph_extended_properties
-                .iter()
-                .any(|(entry_id, entry_value)| entry_id == id && entry_value == value),
+            Self::ExtendedPropertyEq { id, value } => {
+                super::extended_properties::search_matches(e, id, value)
+            }
             Self::Words(fields, term) => fields
                 .iter()
                 .any(|f| kql_values(e, *f).iter().any(|v| term_matches(term, v))),
@@ -357,8 +356,10 @@ fn term_matches(term: &Term, value: &str) -> bool {
 
 // ---------------------------------------------------------------- OData
 
+/// An OData `$filter` token. Shared with the extended-property `$filter`
+/// of `super::extended_properties`, so both read one lexical grammar.
 #[derive(Debug, Clone, PartialEq)]
-enum OTok {
+pub(super) enum OTok {
     LParen,
     RParen,
     Comma,
@@ -367,7 +368,7 @@ enum OTok {
     Word(String),
 }
 
-fn lex_odata(s: &str) -> Result<Vec<OTok>, String> {
+pub(super) fn lex_odata(s: &str) -> Result<Vec<OTok>, String> {
     let chars: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
