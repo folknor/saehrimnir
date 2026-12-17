@@ -536,8 +536,8 @@ there.
   `/v1.0/users/{id}/memberOf` [both + `/microsoft.graph.group`]),
   `profile.rs` (user profile -
   `/v1.0/me` + `/v1.0/users/{id}`, the first call
-  `GraphAccountFactory::open` makes - plus GAL directory search on
-  `/v1.0/users` + `/v1.0/me/users`), `settings.rs` (accept-and-ignore
+  `GraphAccountFactory::open` makes), `directory.rs` (GAL directory
+  search on `/v1.0/users` + `/v1.0/me/users`), `settings.rs` (accept-and-ignore
   stubs with no fixture slot: `mailboxSettings` vacation,
   `messageRules` inbox filters, `/subscriptions` webhook push),
   `drive.rs` (OneDrive attachment hosting: `createUploadSession`, the
@@ -1425,9 +1425,9 @@ named ids resolve declared accounts, unknown ids 404
 FIRST request `GraphAccountFactory::open` makes (to learn the
 account's own address); without it the bare `/v1.0/me` path fell to
 the catchall 404 and no Graph account could open. `GET /v1.0/users`
-+ `GET /v1.0/me/users` serve GAL directory search: match declared
-accounts by `startswith(displayName|mail,'...')`, projecting each as
-a user (no filter = all). Mail:
++ `GET /v1.0/me/users` serve GAL directory search over declared
+accounts with advanced `$search`, a `startswith` filter for fallback,
+and OData paging (see the Graph surface contract). Mail:
 `/v1.0/me/mailFolders` (list, by-id, by-well-known-alias,
 childFolders; plus CRUD - POST create [top-level + childFolders],
 PATCH rename, POST `/move` re-parent [`msgfolderroot` = top], DELETE,
@@ -2201,6 +2201,9 @@ for `Override::Tagged { status, message }`:
 - **Microsoft Graph** (`list_folders`, `get_folder`,
   `list_child_folders`, `list_messages`, `delta_messages`):
   HTTP 400 with `{"error": {"code": status, "message": message}}`.
+  The `list_users` directory hook also maps
+  `Authorization_RequestDenied` to HTTP 403 (see the Graph surface
+  contract for the request fields).
 - **Gmail** (every route but co-mounted Drive, reads and writes; the
   command names are listed in `reference/ratatoskr-gmail-surface.md`
   § "Lua hooks"): the Gmail error envelope with `message` as

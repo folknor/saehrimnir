@@ -12,6 +12,7 @@
 
 pub mod calendar;
 pub mod contacts;
+mod directory;
 pub mod drive;
 pub mod exchange_ids;
 mod extended_properties;
@@ -106,6 +107,7 @@ pub fn router(state: AppState) -> Router {
     let shared = state.shared.clone();
     let inner = Router::new()
         .merge(profile::router())
+        .merge(directory::router())
         .merge(mail::router())
         .merge(calendar::router())
         .merge(contacts::router())

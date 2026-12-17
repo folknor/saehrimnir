@@ -26,16 +26,24 @@ async fn get_json(uri: &str) -> (StatusCode, Value) {
 }
 
 async fn get_json_with(router: axum::Router, uri: &str) -> (StatusCode, Value) {
+    get_json_with_consistency(router, uri, None).await
+}
+
+async fn get_json_with_consistency(
+    router: axum::Router,
+    uri: &str,
+    consistency: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:9999")
+        .header(header::AUTHORIZATION, "Bearer doesnt-matter");
+    if let Some(level) = consistency {
+        request = request.header("ConsistencyLevel", level);
+    }
     let resp = router
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri(uri)
-                .header(header::HOST, "127.0.0.1:9999")
-                .header(header::AUTHORIZATION, "Bearer doesnt-matter")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(request.body(Body::empty()).unwrap())
         .await
         .unwrap();
     let status = resp.status();
@@ -850,6 +858,139 @@ async fn graph_directory_search_matches_accounts() {
             .await;
     assert_eq!(status, StatusCode::OK);
     assert!(v["value"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn graph_directory_advanced_search_matches_projected_fields() {
+    let app = multi_account_graph_router();
+    let path = "/v1.0/users?$search=%22displayName%3ASECOND%22%20OR%20%22givenName%3ASECOND%22%20OR%20%22surname%3ASECOND%22%20OR%20%22mail%3ASECOND%22%20OR%20%22userPrincipalName%3ASECOND%22";
+    let (status, v) = get_json_with_consistency(app.clone(), path, Some("eventual")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["value"].as_array().unwrap().len(), 1);
+    assert_eq!(v["value"][0]["id"], "account-secondary");
+
+    let (status, v) = get_json_with_consistency(
+        app.clone(),
+        "/v1.0/users?$search=%22displayName%3Aexample%22&$filter=startswith(mail,'primary')",
+        Some("eventual"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["value"].as_array().unwrap().len(), 1);
+    assert_eq!(v["value"][0]["id"], "account-primary");
+
+    for expression in [
+        "mail%3Aexample",
+        "userPrincipalName%3Aexample",
+        "givenName%3Aprimary",
+        "surname%3Asecondary",
+        "displayName%3A%26",
+    ] {
+        let path = format!("/v1.0/users?$search=%22{expression}%22");
+        let (status, v) = get_json_with_consistency(app.clone(), &path, Some("eventual")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["value"], json!([]), "{expression}");
+    }
+}
+
+#[tokio::test]
+async fn graph_directory_search_requires_eventual_and_rejects_bad_queries() {
+    let path = "/v1.0/users?$search=%22mail:test%22";
+    let (status, v) = get_json(path).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], "Request_UnsupportedQuery");
+
+    for suffix in [
+        "$search=",
+        "$search=%22mail:%22",
+        "$search=%22mail:test",
+        "$search=%22unknown:test%22",
+        "$search=%22mail:test%22%20OR",
+        "$search=%22mail:test%22&$search=%22mail:test%22",
+        "$filter=contains(mail,'t')",
+        "$filter=startswith(mail,'t')&$filter=startswith(mail,'t')",
+    ] {
+        let uri = format!("/v1.0/users?{suffix}");
+        let (status, v) = get_json_with_consistency(router(), &uri, Some("eventual")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{suffix}");
+        assert_eq!(v["error"]["code"], "BadRequest", "{suffix}");
+    }
+}
+
+#[tokio::test]
+async fn graph_directory_search_preserves_ampersand_and_header_on_next_page() {
+    let app = router_with_lua_scenario(
+        r#"
+        fixture({ name = "directory" })
+        account({ id = "one", name = "r&d.one@example.test", primary = true })
+        account({ id = "decoy", name = "rd@example.test" })
+        account({ id = "two", name = "r&d.two@example.test" })
+        "#,
+    );
+    let path = "/v1.0/me/users?$search=%22mail:R%2526D%22&$top=1&$select=mail";
+    let (status, v) = get_json_with_consistency(app.clone(), path, Some("eventual")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["value"].as_array().unwrap().len(), 1);
+    assert_eq!(v["value"][0]["id"], "one");
+
+    let next = v["@odata.nextLink"].as_str().unwrap();
+    assert!(next.starts_with("http://127.0.0.1:9999/v1.0/me/users?"));
+    assert!(next.contains("R%2526D"));
+    assert!(next.contains("$select=mail"));
+    let (status, v) = get_json_with(app.clone(), next).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], "Request_UnsupportedQuery");
+    let (status, v) = get_json_with_consistency(app, next, Some("eventual")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["value"].as_array().unwrap().len(), 1);
+    assert_eq!(v["value"][0]["id"], "two");
+    assert!(v.get("@odata.nextLink").is_none());
+}
+
+#[tokio::test]
+async fn graph_directory_hook_stages_filter_fallback_and_permission_refusal() {
+    let app = router_with_lua_scenario(
+        r#"
+        fixture({ name = "directory" })
+        account({ id = "match", name = "o'hara@example.test", primary = true })
+        account({ id = "decoy", name = "oscar@example.test" })
+        on("graph", "list_users", function(req)
+            if req.search == '"mail:R&D"' and req.consistency_level == "eventual" then
+                return { status = "Authorization_RequestDenied", message = "Consent required" }
+            end
+            if req.search then
+                return { status = "Request_UnsupportedQuery", message = "Advanced search unavailable" }
+            end
+        end)
+        "#,
+    );
+    let (status, v) = get_json_with_consistency(
+        app.clone(),
+        "/v1.0/users?$search=%22mail:o%27hara%22",
+        Some("eventual"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], "Request_UnsupportedQuery");
+
+    let (status, v) = get_json_with(
+        app.clone(),
+        "/v1.0/users?$filter=startswith(displayName,'O%27%27Hara')%20or%20startswith(mail,'O%27%27Hara')",
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["value"].as_array().unwrap().len(), 1);
+    assert_eq!(v["value"][0]["id"], "match");
+
+    let (status, v) = get_json_with_consistency(
+        app.clone(),
+        "/v1.0/users?$search=%22mail:R%2526D%22",
+        Some("eventual"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(v["error"]["code"], "Authorization_RequestDenied");
+    assert_eq!(v["error"]["message"], "Consent required");
+    assert_eq!(get_json_with(app, "/v1.0/me").await.0, StatusCode::OK);
 }
 
 #[tokio::test]

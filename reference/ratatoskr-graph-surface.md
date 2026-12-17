@@ -21,7 +21,42 @@ catchall 404).
 |---|---|
 | `GET /v1.0/me` | Bearer-resolved account (`oauth::account_from_bearer`, fallback-to-primary), projected as a Graph user: `id`, `displayName`, `mail`, `userPrincipalName` (all derived from `account.name` since the fixture `Account` carries only id + email). `$select` is ignored (we always emit the full set). |
 | `GET /v1.0/users/{id}` | The named declared account (id or name, see "Multi-account routing"); `me` aliases the primary; unknown user 404s `ResourceNotFound`. Same projection. |
-| `GET /v1.0/users` + `GET /v1.0/me/users` | GAL directory search (the client's directory search addresses `/me/users`). Matches declared accounts by `startswith(displayName,'X') or startswith(mail,'X')` (case-insensitive); no filter lists all. Returns a `value` collection of bare user entities. |
+| `GET /v1.0/users` + `GET /v1.0/me/users` | GAL directory collection. The client uses the tenant-root `/v1.0/users` even for shared mailboxes. Both routes project the declared accounts as bare user entities in fixture order. |
+
+Directory collection queries (`src/graph/directory.rs`):
+
+- With neither `$search` nor `$filter`, enumerate the directory.
+- `$search` requires one `ConsistencyLevel: eventual` header, including on
+  continuations. The supported expression is one or more `"field:term"`
+  clauses joined by `OR`, with backslash escaping for quotes and backslashes.
+  The directory search value decodes `%26` again after query decoding, so the
+  client's `%2526` workaround searches for a literal ampersand.
+- Searches are case-insensitive. `mail` and `userPrincipalName` match a prefix
+  of the full address. `displayName` also matches when each alphanumeric word
+  in the term prefixes a word of the account name, in any order. This is a
+  deterministic approximation of the provider's display-name tokenization.
+  The client also asks for `givenName` and `surname`, which have no fixture
+  value and match no account.
+- `$filter` accepts `startswith(displayName,'X')` and `startswith(mail,'X')`
+  joined by `or`, with a doubled apostrophe representing one apostrophe.
+  Both fields match a case-insensitive prefix of the full address. When both
+  query options are present, the row must satisfy both expressions.
+- Duplicate search or filter parameters and expressions outside the supported
+  syntax return 400 `BadRequest`. A search without the required header returns
+  400 `Request_UnsupportedQuery`, the response that triggers the client's
+  initial-request fallback to `$filter`.
+- `$top` defaults to 100 and is capped at 999. `$skip` and `$skiptoken` page
+  the filtered collection. The next link preserves the route and query.
+  `$select` is ignored, as for the single-user profile projection.
+
+A Lua fixture can stage a directory refusal or unsupported advanced search
+with `on("graph", "list_users", fn)` on either alias. The callback receives
+`req.search` (with the ampersand decoded), `req.filter` (URL-decoded), and
+`req.consistency_level` (the header as sent) when present. This hook runs
+before query validation. Returning `{ status = "Authorization_RequestDenied",
+message = "..." }` sends HTTP 403 with that Graph error code. Other tagged
+responses use HTTP 400. For example, return `Request_UnsupportedQuery` when
+`req.search` is present and return nil on the client's filter retry.
 
 ## Calendar (`src/graph/calendar.rs`)
 
@@ -1179,6 +1214,6 @@ separate SOAP wire paradigm. See `reference/ratatoskr-ews-surface.md`.
 
 `src/graph/` keeps one sibling file per resource family (`mail.rs`,
 `calendar.rs`, `contacts.rs`, `label_sync.rs`, `group_sync.rs`,
-`profile.rs`, `settings.rs`, `drive.rs`, `exchange_ids.rs`) with OData
+`profile.rs`, `directory.rs`, `settings.rs`, `drive.rs`, `exchange_ids.rs`) with OData
 plumbing in `odata.rs`; a new family is a new file merged in
 `graph::router`.

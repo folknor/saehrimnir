@@ -23,8 +23,7 @@ pub struct OdataQuery {
     pub select: Option<String>,
     pub expand: Option<String>,
     pub orderby: Option<String>,
-    /// KQL `$search`, read only by the message list routes
-    /// (`src/graph/search.rs`).
+    /// `$search`, interpreted using each resource's query grammar.
     pub search: Option<String>,
     pub count: Option<bool>,
     pub skiptoken: Option<String>,
