@@ -43,12 +43,23 @@ can run side by side.
 - Footprint: `src/jmap_calendar/mod.rs`, JMAP calendar query tests and
   reference. [JMAP Calendars draft-26](https://www.ietf.org/archive/id/draft-ietf-jmap-calendars-26.html#section-5.11)
 
-### B-113 EWS streaming success element order
+### B-162 EWS streaming polls silently ignore additional subscription ids
 
-- `GetStreamingEvents` success emits `ConnectionStatus` before
-  `Notifications`. The response type in MS-OXWSNTIF places
-  `Notifications` before `ConnectionStatus`.
-- Footprint: `src/ews/mod.rs`, `tests/ews.rs`.
+- `GetStreamingEvents` reads the first `SubscriptionId` and handles
+  only that subscription. MS-OXWSNTIF sections 3.1.4.2.3.1 and
+  3.1.4.2.3.4 allow multiple ids in a request. Decide how to process
+  multiple ids with per-subscription authorization and error reporting.
+- Footprint: `src/ews/mod.rs`, `tests/ews.rs`, EWS reference.
+
+### B-163 EWS NewMailEvent lacks required item and folder identity
+
+- The mock emits `NewMailEvent` with a watermark and timestamp.
+  Its `BaseObjectChangedEventType` in MS-OXWSNTIF section 7.2 also
+  requires an `ItemId` or `FolderId` followed by `ParentFolderId`.
+  The EWS surface intentionally wakes the client with an unscoped
+  hint because the push snapshot lacks the identities. Decide how
+  to stage schema-valid events without fabricating a folder match.
+- Footprint: `src/ews/mod.rs`, `src/push.rs`, `tests/ews.rs`, EWS reference.
 
 ## DAV follow-ups
 

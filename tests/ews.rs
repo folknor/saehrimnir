@@ -825,7 +825,11 @@ async fn streaming_subscription_delivers_events_on_state_advance() {
     ));
     let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &poll).await;
     assert!(
-        out.contains("<m:ConnectionStatus>OK</m:ConnectionStatus>"),
+        out.contains(concat!(
+            "<m:ResponseCode>NoError</m:ResponseCode>",
+            "<m:Notifications></m:Notifications>",
+            "<m:ConnectionStatus>OK</m:ConnectionStatus>"
+        )),
         "{out}"
     );
     assert!(!out.contains("<t:NewMailEvent>"), "unexpected event: {out}");
@@ -845,6 +849,10 @@ async fn streaming_subscription_delivers_events_on_state_advance() {
 
     // Now the poll drains the queued NewMailEvent.
     let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &poll).await;
+    assert!(
+        out.contains("</m:Notifications><m:ConnectionStatus>OK</m:ConnectionStatus>"),
+        "{out}"
+    );
     assert!(out.contains("<t:NewMailEvent>"), "event missing: {out}");
     assert!(out.contains("<t:Watermark>W"), "watermark missing: {out}");
 

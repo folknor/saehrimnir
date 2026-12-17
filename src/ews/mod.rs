@@ -1938,8 +1938,8 @@ fn get_streaming_events(state: &AppState, headers: &HeaderMap, body: &str) -> Re
     let message = format!(
         "<m:GetStreamingEventsResponseMessage ResponseClass=\"Success\">\
 <m:ResponseCode>NoError</m:ResponseCode>\
-<m:ConnectionStatus>OK</m:ConnectionStatus>\
 <m:Notifications>{notifications}</m:Notifications>\
+<m:ConnectionStatus>OK</m:ConnectionStatus>\
 </m:GetStreamingEventsResponseMessage>",
     );
     operation_response("GetStreamingEvents", &message)

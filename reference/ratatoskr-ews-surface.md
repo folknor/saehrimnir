@@ -492,7 +492,10 @@ webhook surfaces:
   fabricated one would steer it to the wrong folder; without one it
   wakes with an unscoped hint and resyncs. Draining
   is one-shot. Known subscription, no pending events -> `OK`
-  heartbeat with an empty `Notifications`. Unknown subscription ->
+  heartbeat with an empty `Notifications`. Both success responses emit
+  `ResponseCode`, then `Notifications`, then `ConnectionStatus`, in
+  [MS-OXWSNTIF](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxwsntif/fcc4a799-daf0-4fdf-be8f-ae0aa39ae6a9)
+  schema order. Unknown subscription ->
   `ConnectionStatus = Closed` + `ErrorInvalidSubscription`.
 - `Unsubscribe` - drops the subscription (and its queue).
 
