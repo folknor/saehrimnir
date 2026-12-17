@@ -1039,9 +1039,10 @@ impl Conn {
             match (spool, copy) {
                 (Some(spool), Some(mut copy)) => {
                     copy.seq = seq;
-                    let published = serde_json::to_vec_pretty(&SubmissionJson::from_submission(&copy))
-                        .map_err(std::io::Error::other)
-                        .and_then(|json| spool.publish(seq, &json, &copy.data));
+                    let published =
+                        serde_json::to_vec_pretty(&SubmissionJson::from_submission(&copy))
+                            .map_err(std::io::Error::other)
+                            .and_then(|json| spool.publish(seq, &json, &copy.data));
                     match published {
                         Ok(stem) => detail["file"] = stem.into(),
                         Err(e) => {

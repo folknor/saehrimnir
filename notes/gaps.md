@@ -1,8 +1,9 @@
 # sæhrimnir gap analysis: bifrost wire surface vs mock coverage
 
 What bifrost's client can put on the wire that the mock does not fully
-serve. Source of truth is the vendored `research/bifrost/crates/*`
-(gitignored). Only current gaps belong here; actionable ones are filed
+serve. Source of truth is bifrost's own repository; the vendored
+`research/bifrost/crates/*` (gitignored) is a convenience copy that can
+lag it, so check a claim against the real repository before acting on it. Only current gaps belong here; actionable ones are filed
 in `bz`.
 
 ## IMAP: only IDLE announces external mailbox changes (accepted)

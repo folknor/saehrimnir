@@ -24,46 +24,97 @@ pub struct Args {
 
     /// JMAP HTTP port; also serves the test / admin control plane, OAuth,
     /// discovery and downloads.
-    #[arg(long = "jmap-port", alias = "port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    #[arg(
+        long = "jmap-port",
+        alias = "port",
+        value_name = "PORT",
+        default_value_t = 0,
+        help_heading = "Ports"
+    )]
     pub jmap_port: u16,
 
     /// IMAP port (plain, with STARTTLS).
-    #[arg(long = "imap-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    #[arg(
+        long = "imap-port",
+        value_name = "PORT",
+        default_value_t = 0,
+        help_heading = "Ports"
+    )]
     pub imap_port: u16,
 
     /// SMTP submission port (plain, with STARTTLS).
-    #[arg(long = "smtp-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    #[arg(
+        long = "smtp-port",
+        value_name = "PORT",
+        default_value_t = 0,
+        help_heading = "Ports"
+    )]
     pub smtp_port: u16,
 
     /// Microsoft Graph port; also co-mounts EWS.
-    #[arg(long = "graph-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    #[arg(
+        long = "graph-port",
+        value_name = "PORT",
+        default_value_t = 0,
+        help_heading = "Ports"
+    )]
     pub graph_port: u16,
 
     /// Gmail REST port; also co-mounts Google Drive uploads.
-    #[arg(long = "gmail-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    #[arg(
+        long = "gmail-port",
+        value_name = "PORT",
+        default_value_t = 0,
+        help_heading = "Ports"
+    )]
     pub gmail_port: u16,
 
     /// Google Calendar v3 port.
-    #[arg(long = "gcal-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    #[arg(
+        long = "gcal-port",
+        value_name = "PORT",
+        default_value_t = 0,
+        help_heading = "Ports"
+    )]
     pub gcal_port: u16,
 
     /// Google People API port.
-    #[arg(long = "people-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    #[arg(
+        long = "people-port",
+        value_name = "PORT",
+        default_value_t = 0,
+        help_heading = "Ports"
+    )]
     pub people_port: u16,
 
     /// CalDAV port.
-    #[arg(long = "caldav-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    #[arg(
+        long = "caldav-port",
+        value_name = "PORT",
+        default_value_t = 0,
+        help_heading = "Ports"
+    )]
     pub caldav_port: u16,
 
     /// CardDAV port.
-    #[arg(long = "carddav-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    #[arg(
+        long = "carddav-port",
+        value_name = "PORT",
+        default_value_t = 0,
+        help_heading = "Ports"
+    )]
     pub carddav_port: u16,
 
     /// EWS SOAP + Autodiscover port. Not written to the readiness file.
     ///
     /// The harness-side reader rejects unknown names, so a harness
     /// reaches EWS through the Graph listener's co-mount instead.
-    #[arg(long = "ews-port", value_name = "PORT", default_value_t = 0, help_heading = "Ports")]
+    #[arg(
+        long = "ews-port",
+        value_name = "PORT",
+        default_value_t = 0,
+        help_heading = "Ports"
+    )]
     pub ews_port: u16,
 
     /// Also bind an implicit-TLS IMAP listener (announced as `IMAPS`).
@@ -80,7 +131,13 @@ pub struct Args {
     /// JMAP is always bound. An unselected listener is neither bound nor
     /// announced. The EWS co-mount follows `graph`, not `ews`;
     /// `--imaps-port` and `--files-tls-port` stay their own opt-ins.
-    #[arg(long, value_enum, value_delimiter = ',', value_name = "NAME,...", help_heading = "Ports")]
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        value_name = "NAME,...",
+        help_heading = "Ports"
+    )]
     pub listeners: Option<Vec<Listener>>,
 
     /// Where to write the per-process TLS certificate (PEM) for clients
@@ -101,7 +158,12 @@ pub struct Args {
     ///
     /// One line per recorded request plus one per HTTP response status,
     /// written as it happens (see `reference/request-log.md`).
-    #[arg(long, value_name = "PATH", conflicts_with = "no_request_log", help_heading = "Output")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "no_request_log",
+        help_heading = "Output"
+    )]
     pub request_log_file: Option<PathBuf>,
 
     /// Do not write the request log to disk.
@@ -114,7 +176,12 @@ pub struct Args {
     /// Spool files left by an earlier run are removed at startup; other
     /// files in the directory are left alone. See
     /// `reference/ratatoskr-smtp-surface.md` § "Submission spool".
-    #[arg(long, value_name = "PATH", conflicts_with = "no_smtp_spool", help_heading = "Output")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "no_smtp_spool",
+        help_heading = "Output"
+    )]
     pub smtp_spool_dir: Option<PathBuf>,
 
     /// Do not write SMTP submissions to disk.

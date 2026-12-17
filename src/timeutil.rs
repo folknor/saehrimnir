@@ -262,7 +262,13 @@ pub fn parse_relative(s: &str, anchor: Timestamp) -> Result<Timestamp, String> {
     if terms.is_empty() {
         return Err("expected an offset such as 2d3h after the sign".into());
     }
-    const UNITS: [(char, i64); 5] = [('w', 604_800), ('d', 86_400), ('h', 3_600), ('m', 60), ('s', 1)];
+    const UNITS: [(char, i64); 5] = [
+        ('w', 604_800),
+        ('d', 86_400),
+        ('h', 3_600),
+        ('m', 60),
+        ('s', 1),
+    ];
     let mut next_unit = 0;
     let mut total: i64 = 0;
     while !terms.is_empty() {
@@ -493,12 +499,28 @@ mod tests {
         let a = ymd_hms(2026, 1, 15, 10, 0, 0).unwrap();
         let at = |s| parse_relative(s, a);
         assert_eq!(at("start"), Ok(a));
-        assert_eq!(at("start-2d3h"), ymd_hms(2026, 1, 13, 7, 0, 0).ok_or(String::new()));
-        assert_eq!(at("start+1w30s"), ymd_hms(2026, 1, 22, 10, 0, 30).ok_or(String::new()));
-        assert_eq!(at("start-90m"), ymd_hms(2026, 1, 15, 8, 30, 0).ok_or(String::new()));
+        assert_eq!(
+            at("start-2d3h"),
+            ymd_hms(2026, 1, 13, 7, 0, 0).ok_or(String::new())
+        );
+        assert_eq!(
+            at("start+1w30s"),
+            ymd_hms(2026, 1, 22, 10, 0, 30).ok_or(String::new())
+        );
+        assert_eq!(
+            at("start-90m"),
+            ymd_hms(2026, 1, 15, 8, 30, 0).ok_or(String::new())
+        );
         for bad in [
-            "start-", "start2d", "start-2", "start-h", "start-3h2d", "start-1d1d", "start-1y",
-            "start -1d", "start-99999999999999999999s",
+            "start-",
+            "start2d",
+            "start-2",
+            "start-h",
+            "start-3h2d",
+            "start-1d1d",
+            "start-1y",
+            "start -1d",
+            "start-99999999999999999999s",
         ] {
             assert!(at(bad).is_err(), "{bad}");
         }

@@ -42,12 +42,13 @@ async fn start(transport: imap::Transport) -> Server {
     roots
         .add(CertificateDer::from_pem_slice(identity.cert_pem.as_bytes()).unwrap())
         .unwrap();
-    let config =
-        ClientConfig::builder_with_provider(std::sync::Arc::new(rustls_graviola::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls_graviola::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     Server {
         addr,
         connector: TlsConnector::from(Arc::new(config)),

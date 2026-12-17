@@ -1064,7 +1064,9 @@ impl Conn {
         let (Some(user), Some(pass)) = (sasl_decode_b64(&user_b64), sasl_decode_b64(&pass_b64))
         else {
             return self
-                .write_line(&format!("{tag} BAD AUTHENTICATE LOGIN response is not base64"))
+                .write_line(&format!(
+                    "{tag} BAD AUTHENTICATE LOGIN response is not base64"
+                ))
                 .await;
         };
         if is_reject_password(&String::from_utf8_lossy(&pass)) {

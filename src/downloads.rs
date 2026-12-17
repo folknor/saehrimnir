@@ -230,7 +230,9 @@ pub(crate) fn normalize(
             .content_type
             .unwrap_or_else(|| "application/octet-stream".to_string());
         if content_type.chars().any(char::is_control) {
-            return Err(format!("download {id:?}: content_type holds a control character"));
+            return Err(format!(
+                "download {id:?}: content_type holds a control character"
+            ));
         }
         let dl = Download {
             id: id.clone(),
@@ -512,12 +514,24 @@ mod tests {
             ("id = \"a/b\"\nsize = 1", "URL-safe"),
             ("id = \"..\"\nsize = 1", "URL-safe"),
             ("id = \"a\"", "exactly one of"),
-            ("id = \"a\"\nsize = 1\ndata_path = \"blobs/sample.txt\"", "exactly one of"),
+            (
+                "id = \"a\"\nsize = 1\ndata_path = \"blobs/sample.txt\"",
+                "exactly one of",
+            ),
             ("id = \"a\"\nsize = 1\nname = \"x/y\"", "no '/'"),
             ("id = \"a\"\nsize = 1\nstatus = 200", "4xx or 5xx"),
-            ("id = \"a\"\nsize = 10\ntruncate_at = 10", "below the file size"),
-            ("id = \"a\"\nsize = 10\ntruncate_at = 1\nstatus = 404", "exclusive"),
-            ("id = \"a\"\nsize = 1\n\n[[download]]\nid = \"a\"\nsize = 2", "duplicate"),
+            (
+                "id = \"a\"\nsize = 10\ntruncate_at = 10",
+                "below the file size",
+            ),
+            (
+                "id = \"a\"\nsize = 10\ntruncate_at = 1\nstatus = 404",
+                "exclusive",
+            ),
+            (
+                "id = \"a\"\nsize = 1\n\n[[download]]\nid = \"a\"\nsize = 2",
+                "duplicate",
+            ),
             ("id = \"a\"\ndata_path = \"blobs/missing.bin\"", "read "),
         ];
         for (body, want) in cases {

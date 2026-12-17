@@ -576,7 +576,7 @@ fn builder_public_folder(state: &mut State) -> dellingr::Result<u8> {
 /// TOML path.
 fn builder_download(state: &mut State) -> dellingr::Result<u8> {
     require_one_table_arg(state, "download")?;
-    let nonneg =|state: &mut State, key: &str| -> dellingr::Result<Option<u64>> {
+    let nonneg = |state: &mut State, key: &str| -> dellingr::Result<Option<u64>> {
         match read_int_opt(state, 1, key)? {
             None => Ok(None),
             Some(n) => match u64::try_from(n) {

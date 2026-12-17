@@ -17,7 +17,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A fresh, claimed spool directory under cargo's per-target temp dir.
 fn spool_dir(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("smtp-spool").join(name);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("smtp-spool")
+        .join(name);
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -31,7 +33,11 @@ fn fixture() -> saehrimnir::shared::FixtureHandle {
 /// Drive one connection; returns what the client read.
 async fn run(log: &SubmissionLog, req: &RequestLog, lua: Option<&str>, script: &[u8]) -> String {
     let dispatcher = lua.map(|src| {
-        Arc::new(saehrimnir::lua::load_source_with_dispatcher(src, "@cb").unwrap().1)
+        Arc::new(
+            saehrimnir::lua::load_source_with_dispatcher(src, "@cb")
+                .unwrap()
+                .1,
+        )
     });
     let (server, mut client) = tokio::io::duplex(64 * 1024);
     let (log, req) = (log.clone(), req.clone());
@@ -116,7 +122,11 @@ async fn accepted_submission_is_published_byte_for_byte() {
     expected.remove(pos);
     let eml = std::fs::read(dir.join("0001.eml")).unwrap();
     assert_eq!(eml, expected);
-    assert_eq!(log.snapshot()[0].data, expected, "log and spool share the bytes");
+    assert_eq!(
+        log.snapshot()[0].data,
+        expected,
+        "log and spool share the bytes"
+    );
 
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("0001.json")).unwrap()).unwrap();
@@ -166,13 +176,31 @@ async fn refused_and_unrecorded_attempts_write_nothing_but_their_terminal_row() 
         account({ id = "a", name = "a@b" })
         on("smtp", "DATA_END", function(req) return { action = "drop", record = true } end)
     "#;
-    run(&log, &req, Some(refuse), &submit(b"Subject: x\r\n\r\nx\r\n")).await;
+    run(
+        &log,
+        &req,
+        Some(refuse),
+        &submit(b"Subject: x\r\n\r\nx\r\n"),
+    )
+    .await;
     run(&log, &req, Some(drop), &submit(b"Subject: x\r\n\r\nx\r\n")).await;
-    assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "nothing published");
-    run(&log, &req, Some(recorded), &submit(b"Subject: x\r\n\r\nx\r\n")).await;
+    assert!(
+        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "nothing published"
+    );
+    run(
+        &log,
+        &req,
+        Some(recorded),
+        &submit(b"Subject: x\r\n\r\nx\r\n"),
+    )
+    .await;
 
     let terminal = rows(&req, "SUBMISSION");
-    let outcomes: Vec<_> = terminal.iter().map(|r| (r["attempt"].clone(), r["outcome"].clone())).collect();
+    let outcomes: Vec<_> = terminal
+        .iter()
+        .map(|r| (r["attempt"].clone(), r["outcome"].clone()))
+        .collect();
     assert_eq!(
         outcomes,
         vec![
@@ -286,7 +314,8 @@ async fn the_reply_waits_for_publication() {
         seen.extend_from_slice(&buf[..n]);
     };
     let mut early = seen[prompt_end..].to_vec();
-    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(300), client.read(&mut buf)).await {
+    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(300), client.read(&mut buf)).await
+    {
         early.extend_from_slice(&buf[..n]);
         seen.extend_from_slice(&buf[..n]);
     }
@@ -360,7 +389,14 @@ async fn without_a_spool_the_terminal_row_says_so() {
 fn claim_removes_only_spool_names() {
     let dir = spool_dir("claim");
     std::fs::create_dir_all(&dir).unwrap();
-    for name in ["0001.eml", "0001.json", "10000.eml", ".0003.json.tmp", "requests.jsonl", "notes.txt"] {
+    for name in [
+        "0001.eml",
+        "0001.json",
+        "10000.eml",
+        ".0003.json.tmp",
+        "requests.jsonl",
+        "notes.txt",
+    ] {
         std::fs::write(dir.join(name), b"old").unwrap();
     }
     Spool::claim(&dir).unwrap();

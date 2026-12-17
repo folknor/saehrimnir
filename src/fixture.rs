@@ -1708,12 +1708,7 @@ impl Fixture {
     /// [`MailboxIncarnations`].
     pub fn imap_uidvalidity(&self, mailbox_id: &str) -> u32 {
         let inc = &self.account_logs.incarnations;
-        inc.epoch
-            + inc
-                .uidvalidity
-                .get(mailbox_id)
-                .copied()
-                .unwrap_or(1)
+        inc.epoch + inc.uidvalidity.get(mailbox_id).copied().unwrap_or(1)
     }
 
     /// The opt-in UIDVALIDITY epoch every reported value is offset by
@@ -2023,8 +2018,7 @@ impl Fixture {
         loop {
             self.synthetic_email_seq += 1;
             let candidate = format!("mock-email-{}", self.synthetic_email_seq);
-            if !self.emails.iter().any(|e| e.id == candidate)
-                && self.id_alias(&candidate).is_none()
+            if !self.emails.iter().any(|e| e.id == candidate) && self.id_alias(&candidate).is_none()
             {
                 return candidate;
             }

@@ -9,7 +9,6 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::Parser;
 use crate::cli::Listener;
 use crate::listener::serve_http;
 use crate::lua::MockExit;
@@ -20,6 +19,7 @@ use crate::{
     caldav, carddav, cli, ews, gcal, gmail, graph, imap, people, routes, scenario, sentinel,
     shutdown, smtp, tls,
 };
+use clap::Parser;
 use tokio::sync::watch;
 
 /// Run the mock as the `saehrimnir` binary does: parse `args` (the
@@ -41,7 +41,10 @@ where
             return ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(1));
         }
     };
-    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("Error: runtime: {e}");
@@ -134,7 +137,10 @@ fn spool_owns_at(spool_dir: &std::path::Path, path: &std::path::Path, follow: bo
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."));
-        let same_dir = match (std::fs::canonicalize(parent), std::fs::canonicalize(spool_dir)) {
+        let same_dir = match (
+            std::fs::canonicalize(parent),
+            std::fs::canonicalize(spool_dir),
+        ) {
             (Ok(p), Ok(d)) => p == d,
             _ => parent == spool_dir,
         };
@@ -169,14 +175,20 @@ fn spool_owns_at(spool_dir: &std::path::Path, path: &std::path::Path, follow: bo
     let dir = std::fs::canonicalize(spool_dir).ok();
     let (parent, name) = match &target {
         Some(t) => (t.parent().map(std::path::Path::to_path_buf), t.file_name()),
-        None => (path.parent().map(std::path::Path::to_path_buf), path.file_name()),
+        None => (
+            path.parent().map(std::path::Path::to_path_buf),
+            path.file_name(),
+        ),
     };
     let in_dir = match (&dir, parent) {
         (Some(d), Some(p)) => *d == p,
         (None, Some(p)) => p == spool_dir,
         _ => false,
     };
-    in_dir && name.and_then(|n| n.to_str()).is_some_and(crate::smtp_spool::is_spool_name)
+    in_dir
+        && name
+            .and_then(|n| n.to_str())
+            .is_some_and(crate::smtp_spool::is_spool_name)
 }
 
 async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
@@ -244,7 +256,13 @@ async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
     let graph = opt(Listener::Graph, "graph", args.graph_port, Some("GRAPH")).await?;
     let gmail = opt(Listener::Gmail, "gmail", args.gmail_port, Some("GMAIL")).await?;
     let caldav = opt(Listener::Caldav, "caldav", args.caldav_port, Some("CALDAV")).await?;
-    let carddav = opt(Listener::Carddav, "carddav", args.carddav_port, Some("CARDDAV")).await?;
+    let carddav = opt(
+        Listener::Carddav,
+        "carddav",
+        args.carddav_port,
+        Some("CARDDAV"),
+    )
+    .await?;
     let people = opt(Listener::People, "people", args.people_port, Some("PEOPLE")).await?;
     let gcal = opt(Listener::Gcal, "gcal", args.gcal_port, Some("GCAL")).await?;
     let ews = opt(Listener::Ews, "ews", args.ews_port, None).await?;
@@ -278,7 +296,9 @@ async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
     // request log) or a publication would replace it (the sentinel).
     // Checked before any of them is written, against the file each will
     // really open (symlinks followed).
-    let spool_path = args.smtp_spool_path().filter(|_| args.binds(Listener::Smtp));
+    let spool_path = args
+        .smtp_spool_path()
+        .filter(|_| args.binds(Listener::Smtp));
     if let Some(dir) = &spool_path {
         // Created (never cleaned) first, so every spelling of a path into
         // it canonicalizes and compares. Failing here is not fatal: the
@@ -327,13 +347,13 @@ async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
             .into_iter()
             .flatten(),
         )
-    .filter_map(|b| {
-        b.sentinel.map(|name| ProtocolPort {
-            name,
-            port: b.addr.port(),
+        .filter_map(|b| {
+            b.sentinel.map(|name| ProtocolPort {
+                name,
+                port: b.addr.port(),
+            })
         })
-    })
-    .collect();
+        .collect();
     // Cross-protocol request log. Cloned into every protocol layer
     // so a single `GET /test/requests` snapshot covers everything.
     // Mirrored to a JSON Lines file (default: beside the readiness

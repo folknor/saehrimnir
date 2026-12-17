@@ -248,7 +248,10 @@ mod tests {
         assert_eq!(part_owner("x-text"), Some(("x", "-text")));
         assert_eq!(part_owner("x-html"), Some(("x", "-html")));
         assert_eq!(part_owner("x-raw-body-12"), Some(("x", "-raw-body")));
-        assert_eq!(part_owner("x-raw-attachment-0"), Some(("x", "-raw-attachment")));
+        assert_eq!(
+            part_owner("x-raw-attachment-0"),
+            Some(("x", "-raw-attachment"))
+        );
         assert_eq!(part_owner("x-raw-body-01"), None);
         assert_eq!(part_owner("x-raw-body-"), None);
         assert_eq!(part_owner("mock-email-3"), None);
@@ -297,7 +300,10 @@ mod tests {
     #[test]
     fn loader_refuses_an_authored_attachment_spelling_a_generated_id() {
         let f = attach_fixture();
-        assert!(load_alias(&f.emails).is_none(), "the shipped fixture is clean");
+        assert!(
+            load_alias(&f.emails).is_none(),
+            "the shipped fixture is clean"
+        );
         for spelled in [
             "blob-email-001",
             "blob-email-001-html",

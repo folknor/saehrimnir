@@ -40,7 +40,13 @@ async fn get_with(
         .unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
     (status, headers, bytes)
 }
 
@@ -95,7 +101,10 @@ async fn ranges_are_honoured() {
 
     let (status, h, body) = get_with(&s, "/files/clip", Some("bytes=-5")).await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
-    assert_eq!(hv(&h, header::CONTENT_RANGE), "bytes 3145723-3145727/3145728");
+    assert_eq!(
+        hv(&h, header::CONTENT_RANGE),
+        "bytes 3145723-3145727/3145728"
+    );
     assert_eq!(body.len(), 5);
 
     let (status, h, body) = get_with(&s, "/files/clip", Some("bytes=3145728-")).await;
@@ -124,7 +133,12 @@ async fn staged_latency_delays_the_response() {
 #[tokio::test]
 async fn truncated_body_errors_after_the_prefix() {
     let resp = routes::router(routes::AppState::for_test(shared()))
-        .oneshot(Request::builder().uri("/files/cut").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/files/cut")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -142,7 +156,15 @@ async fn truncated_body_errors_after_the_prefix() {
         }
     }
     assert!(errored, "a truncated body must end in an error");
-    assert_eq!(got, PATTERN.iter().cycle().take(40).copied().collect::<Vec<u8>>());
+    assert_eq!(
+        got,
+        PATTERN
+            .iter()
+            .cycle()
+            .take(40)
+            .copied()
+            .collect::<Vec<u8>>()
+    );
 }
 
 /// Over a real socket hyper announces the full length, sends the prefix,
@@ -182,7 +204,11 @@ async fn truncated_body_over_tcp_closes_short() {
     let split = text.find("\r\n\r\n").unwrap();
     assert!(text[..split].contains("content-range: bytes 40-99/100"));
     let want: Vec<u8> = (40..100).map(|i| PATTERN[i % PATTERN.len()]).collect();
-    assert_eq!(&raw[split + 4..], &want[..], "the resume from the cut completes");
+    assert_eq!(
+        &raw[split + 4..],
+        &want[..],
+        "the resume from the cut completes"
+    );
 }
 
 async fn get_hdrs(
@@ -200,7 +226,13 @@ async fn get_hdrs(
         .unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
     (status, headers, bytes)
 }
 
@@ -221,7 +253,10 @@ async fn strong_etag_is_content_derived_and_stable() {
     let (_, part, _) = get_with(&shared(), "/files/clip", Some("bytes=0-0")).await;
     let (_, other, _) = get("/files/sample").await;
     let t = tag(&a);
-    assert!(t.starts_with('"') && t.ends_with('"') && !t.starts_with("W/"), "{t}");
+    assert!(
+        t.starts_with('"') && t.ends_with('"') && !t.starts_with("W/"),
+        "{t}"
+    );
     assert_eq!(t, tag(&b));
     assert_eq!(t, tag(&part), "a 206 names the same representation");
     assert_ne!(t, tag(&other));
@@ -306,7 +341,7 @@ async fn https_listener_serves_with_extra_san_and_resumes() {
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
-            .with_no_client_auth(),
+        .with_no_client_auth(),
     ));
     let fetch = async |req: String| -> Vec<u8> {
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();

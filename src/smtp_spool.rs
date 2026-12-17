@@ -93,7 +93,13 @@ mod tests {
 
     #[test]
     fn name_grammar() {
-        for ok in ["0001.eml", "0001.json", "10000.eml", ".0042.json.tmp", ".0042.eml.tmp"] {
+        for ok in [
+            "0001.eml",
+            "0001.json",
+            "10000.eml",
+            ".0042.json.tmp",
+            ".0042.eml.tmp",
+        ] {
             assert!(is_spool_name(ok), "{ok}");
         }
         for no in [

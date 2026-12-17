@@ -142,8 +142,14 @@ fn dispatcher_decodes_drop_action() {
     )
     .unwrap();
     let decode = |cmd| dispatcher.dispatch("test", cmd, |_state| Ok(()));
-    assert!(matches!(decode("kept"), lua::Override::Drop { record: true }));
-    assert!(matches!(decode("lost"), lua::Override::Drop { record: false }));
+    assert!(matches!(
+        decode("kept"),
+        lua::Override::Drop { record: true }
+    ));
+    assert!(matches!(
+        decode("lost"),
+        lua::Override::Drop { record: false }
+    ));
     assert!(matches!(decode("typo"), lua::Override::None));
 }
 

@@ -1709,7 +1709,9 @@ async fn authenticate_login_two_step_binds_username() {
     );
     let out =
         run_with_multi_account(script.as_bytes(), saehrimnir::oauth::TokenStore::default()).await;
-    let prompts = out.find("+ VXNlcm5hbWU6\r\n").zip(out.find("+ UGFzc3dvcmQ6\r\n"));
+    let prompts = out
+        .find("+ VXNlcm5hbWU6\r\n")
+        .zip(out.find("+ UGFzc3dvcmQ6\r\n"));
     assert!(
         matches!(prompts, Some((u, p)) if u < p),
         "expected Username: then Password: prompts: {out}"

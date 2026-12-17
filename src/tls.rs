@@ -137,7 +137,9 @@ pub fn make_identity_with(extra_sans: &[String]) -> Result<Identity, String> {
     graviola::random::fill(&mut serial).map_err(|e| format!("graviola random: {e:?}"))?;
     serial[0] &= 0x7f;
     params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
-    let cert = params.self_signed(&key).map_err(|e| format!("rcgen: {e}"))?;
+    let cert = params
+        .self_signed(&key)
+        .map_err(|e| format!("rcgen: {e}"))?;
 
     let cert_pem = cert.pem();
     let cert_der: CertificateDer<'static> = CertificateDer::from(cert.der().to_vec());

@@ -111,8 +111,20 @@ fn sent_ids(fix: &FixtureHandle, account: &str) -> Vec<String> {
 
 #[test]
 fn file_sent_defaults_off_and_parses_in_both_formats() {
-    assert!(!load("fixtures/jmap-small.toml").read().unwrap().smtp.file_sent);
-    assert!(load("fixtures/smtp-file-sent.toml").read().unwrap().smtp.file_sent);
+    assert!(
+        !load("fixtures/jmap-small.toml")
+            .read()
+            .unwrap()
+            .smtp
+            .file_sent
+    );
+    assert!(
+        load("fixtures/smtp-file-sent.toml")
+            .read()
+            .unwrap()
+            .smtp
+            .file_sent
+    );
     let (fix, _) = lua::load_source_with_dispatcher(
         r#"
         fixture({ name = "s" })
@@ -197,7 +209,11 @@ async fn recorded_drop_is_filed_and_unrecorded_one_is_not() {
         )
         .await;
         assert_eq!(log.snapshot().len(), filed);
-        assert_eq!(sent_ids(&fix, "account-1").len(), filed, "record = {record}");
+        assert_eq!(
+            sent_ids(&fix, "account-1").len(),
+            filed,
+            "record = {record}"
+        );
     }
 }
 

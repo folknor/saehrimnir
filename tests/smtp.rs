@@ -355,7 +355,10 @@ async fn data_end_drop_unrecorded_leaves_client_unsure_and_message_lost() {
     "#;
     let (out, log) = run_with_dispatcher(scenario, AMBIGUOUS_SUBMIT).await;
     assert_dropped_after_payload(&out);
-    assert!(log.snapshot().is_empty(), "record = false drops the submission");
+    assert!(
+        log.snapshot().is_empty(),
+        "record = false drops the submission"
+    );
 }
 
 /// `record` defaults to true: the payload was fully handed over.
@@ -725,12 +728,13 @@ mod starttls {
     }
 
     fn insecure_client_config() -> Arc<ClientConfig> {
-        let cfg = ClientConfig::builder_with_provider(Arc::new(rustls_graviola::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAny))
-            .with_no_client_auth();
+        let cfg =
+            ClientConfig::builder_with_provider(Arc::new(rustls_graviola::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAny))
+                .with_no_client_auth();
         Arc::new(cfg)
     }
 

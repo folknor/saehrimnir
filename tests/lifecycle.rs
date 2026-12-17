@@ -350,7 +350,9 @@ fn listeners_flag_binds_only_the_named_listeners() {
     let names: Vec<&str> = body.lines().filter_map(|l| l.split(' ').next()).collect();
     assert_eq!(
         names,
-        ["JMAP", "IMAP", "SMTP", "GRAPH", "GMAIL", "CALDAV", "CARDDAV", "PEOPLE", "GCAL"],
+        [
+            "JMAP", "IMAP", "SMTP", "GRAPH", "GMAIL", "CALDAV", "CARDDAV", "PEOPLE", "GCAL"
+        ],
     );
     drop(guard);
     let _ = std::fs::remove_dir_all(&scratch);
@@ -454,7 +456,10 @@ fn outputs_on_spool_names_are_refused_at_startup() {
         ),
         (
             scratch.join("ready"),
-            vec!["--request-log-file".into(), spool.join("requests.jsonl").into()],
+            vec![
+                "--request-log-file".into(),
+                spool.join("requests.jsonl").into(),
+            ],
         ),
     ];
     for (ready, extra) in cases {
@@ -493,7 +498,10 @@ fn outputs_on_spool_names_are_refused_at_startup() {
             .spawn()
             .expect("spawn saehrimnir");
         let status = wait_with_timeout(child, Duration::from_secs(10)).expect("exits");
-        assert!(!status.success(), "relative absent spool dir must be refused");
+        assert!(
+            !status.success(),
+            "relative absent spool dir must be refused"
+        );
         assert!(!ready.exists());
     }
     let _ = std::fs::remove_dir_all(&scratch);
