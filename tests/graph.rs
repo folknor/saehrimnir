@@ -295,6 +295,142 @@ async fn graph_raw_mime_draft_create_then_send() {
 }
 
 #[tokio::test]
+async fn graph_raw_mime_reply_stays_in_parent_conversation_after_send() {
+    let (app, _) = send_router();
+    let (status, parent) = get_json_with(app.clone(), "/v1.0/me/messages/email-001").await;
+    assert_eq!(status, StatusCode::OK);
+    let conversation = parent["conversationId"].as_str().unwrap();
+    let raw = "From: test@example.com\r\n\
+               To: alice@example.com\r\n\
+               Subject: Re: Hello\r\n\
+               Message-ID: <reply@example.com>\r\n\
+               In-Reply-To: <email-001@example.com>\r\n\
+               References: <email-001@example.com>\r\n\
+               Content-Type: text/plain\r\n\r\n\
+               Reply body.\r\n";
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1.0/me/messages")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from(saehrimnir::b64::encode(raw.as_bytes())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let draft: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(draft["conversationId"], conversation);
+    assert_eq!(draft["parentFolderId"], "mbx-drafts");
+    let id = draft["id"].as_str().unwrap();
+
+    let (status, _) = send_json(&app, "POST", &format!("/v1.0/me/messages/{id}/send"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, sent) = get_json_with(app, &format!("/v1.0/me/messages/{id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sent["parentFolderId"], "mbx-sent");
+    assert_eq!(sent["isDraft"], false);
+    assert_eq!(sent["conversationId"], conversation);
+}
+
+#[tokio::test]
+async fn graph_json_draft_create_stores_file_attachments_and_refuses_unsupported_fields() {
+    let (app, fixture) = send_router();
+    let attachment = json!({
+        "@odata.type": "#microsoft.graph.fileAttachment",
+        "name": "sample.png",
+        "contentType": "image/png",
+        "contentBytes": "AAEC/w==",
+        "isInline": true,
+        "contentId": "sample@example.com",
+    });
+    let mut corrupt = attachment.clone();
+    corrupt["contentBytes"] = json!("!");
+    let (before_state, before_sequence) = {
+        let fixture = fixture.read().unwrap();
+        (
+            fixture.primary_state().to_string(),
+            fixture.synthetic_email_seq,
+        )
+    };
+    for (field, value) in [
+        (
+            "internetMessageHeaders",
+            json!([{ "name": "X-Test", "value": "test" }]),
+        ),
+        ("isReadReceiptRequested", json!(true)),
+        ("importance", json!("high")),
+        ("unmodelled", Value::Null),
+        (
+            "attachments",
+            json!([attachment.clone(), { "@odata.type": "#microsoft.graph.itemAttachment" }]),
+        ),
+        ("attachments", json!([corrupt])),
+        ("toRecipients", json!([{ "emailAddress": {} }])),
+    ] {
+        let mut body = json!({ "subject": "Refused draft" });
+        body[field] = value;
+        let (status, response) = send_json(&app, "POST", "/v1.0/me/messages", Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {response}");
+        assert_eq!(response["error"]["code"], "ErrorInvalidRequest");
+    }
+    {
+        let fixture = fixture.read().unwrap();
+        assert_eq!(fixture.primary_state(), before_state);
+        assert_eq!(fixture.synthetic_email_seq, before_sequence);
+    }
+
+    let (status, draft) = send_json(
+        &app,
+        "POST",
+        "/v1.0/me/messages",
+        Some(json!({
+            "subject": "With a file",
+            "attachments": [attachment],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    assert_eq!(draft["hasAttachments"], true);
+    let id = draft["id"].as_str().unwrap();
+
+    let (status, _) = send_json(&app, "POST", &format!("/v1.0/me/messages/{id}/send"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, sent) = get_json_with(
+        app.clone(),
+        &format!("/v1.0/me/messages/{id}?$expand=attachments"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sent["parentFolderId"], "mbx-sent");
+    let part = &sent["attachments"][0];
+    for field in [
+        "name",
+        "contentType",
+        "contentBytes",
+        "isInline",
+        "contentId",
+    ] {
+        assert_eq!(part[field], attachment[field], "{field}");
+    }
+    let bytes = message_bytes(&app, id).await;
+    assert!(bytes.contains("\r\nContent-ID: <sample@example.com>\r\n"));
+    assert!(bytes.contains("\r\nAAEC/w==\r\n"));
+
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/v1.0/users/account-1/messages",
+        Some(json!({ "attachments": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
 async fn graph_settings_stubs() {
     let app = router();
 
@@ -4869,7 +5005,11 @@ async fn graph_draft_content_patch_stores_or_refuses_atomically() {
 
 #[tokio::test]
 async fn graph_threading_writes_refuse_what_they_cannot_store() {
-    let (app, handle) = send_router();
+    let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
+    let handles = SharedHandles::for_test(fix);
+    let handle = Arc::clone(&handles.fixture);
+    let request_log = handles.request_log.clone();
+    let app = graph::router(graph::AppState::for_test(handles));
     let email_count = || handle.read().unwrap().emails.len();
     let before = email_count();
 
@@ -4952,6 +5092,20 @@ async fn graph_threading_writes_refuse_what_they_cannot_store() {
     )
     .await;
     assert_eq!(batch["responses"][0]["status"], 400, "{batch}");
+    let stamps: Vec<_> = request_log
+        .snapshot()
+        .into_iter()
+        .filter(|entry| entry.command == "deferred-send")
+        .collect();
+    assert_eq!(stamps.len(), 1);
+    assert_eq!(stamps[0].protocol, "graph");
+    assert_eq!(
+        stamps[0].detail,
+        json!({
+            "message_id": "draft-001",
+            "hold_until": "2026-03-01T12:00:00Z",
+        })
+    );
 
     // Once sent, a present threading property cannot be cleared: a 400,
     // never the 404 the consumer reads as "already clear".

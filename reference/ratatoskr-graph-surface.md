@@ -495,10 +495,19 @@ v0 serves:
   (`send_raw_message`, used by ratatoskr's MDN read-receipt dispatch
   and any `send_raw`) POSTs `Content-Type: text/plain` with the
   STANDARD base64 of the RFC822 octets. The create handler branches on
-  the content type: JSON parses the Graph shape (subject, from, to /
-  cc / bcc recipients, reply-to, body, and `singleValueExtendedProperties`,
-  whose reply-threading properties set In-Reply-To / References as
-  described in "Reply threading" below). The text/plain path decodes
+  the content type. JSON accepts an object with optional `subject`,
+  `body`, `from`, `toRecipients`, `ccRecipients`, `bccRecipients`,
+  `replyTo`, `singleValueExtendedProperties`, and `attachments`.
+  The content fields have the same value shapes as draft PATCH. The
+  reply-threading properties set In-Reply-To / References as described
+  in "Reply threading" below. An `attachments` array can be empty or
+  contain `#microsoft.graph.fileAttachment` objects (in `@odata.type`)
+  with `name`, `contentType`, standard-base64 `contentBytes`, optional
+  `isInline` (default false), and optional bare `contentId`. The files
+  are stored in the draft and remain on the Sent copy. Unsupported
+  fields (including `internetMessageHeaders`, `isReadReceiptRequested`,
+  and `importance`) and malformed fields or unsupported attachment
+  types return 400 before creating any draft. The text/plain path decodes
   the base64 and parses the MIME (subject / from / to / message-id /
   in-reply-to / references / body). Both paths join the reply's parent
   conversation at create when the headers and subject match, as

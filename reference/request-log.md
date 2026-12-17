@@ -235,6 +235,16 @@ the Graph router (the catchall 404 included).
   `"PATCH /v1.0/me/events/ev-001"`).
 - `detail.query`: the raw query string (or `null` if absent).
 
+A successful direct message PATCH on either `/v1.0/me/messages/{id}`
+or `/v1.0/users/{user}/messages/{id}` carrying the
+`SystemTime 0x3FEF` extended property also appends an acknowledgement.
+
+- `command` is `"deferred-send"` and `protocol` is `"graph"`.
+- `detail.message_id` is the path message id, and `detail.hold_until`
+  is the release-time string as supplied by the client.
+- The acknowledgement has a null `connection_id`. Failed PATCHes
+  and refused `$batch` stamps produce no acknowledgement row.
+
 Mutating endpoints in `src/graph/calendar.rs` additionally append
 their own row carrying the parsed body:
 

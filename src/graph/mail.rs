@@ -1806,8 +1806,9 @@ async fn patch_message_impl(
         )
     };
     // Scheduled-send acknowledgement: bifrost's Graph deferred send
-    // PATCHes `PidTagDeferredSendTime` (`SystemTime 0x3FEF`) onto the
-    // draft before sending. The mock has no scheduler, so it accepts and
+    // PATCHes `PidTagDeferredSendTime` (`SystemTime 0x3FEF`) directly
+    // onto the draft for send and reschedule. The batch core refuses
+    // this property. The mock has no scheduler, so it accepts and
     // acknowledges the hold time, recording it as a distinct request-log
     // entry so a harness can gate the delegated scheduled path on the
     // exact hold-until value transmitted. Recorded only once the PATCH
@@ -2504,19 +2505,121 @@ async fn create_draft_impl(
             );
         }
     };
-    // Validated whole before the write guard, so a refused create mints
-    // no id and assigns no UID.
+    let Some(fields) = body.as_object() else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "ErrorInvalidRequest",
+            "draft body must be an object",
+        );
+    };
+    // Reject unmodelled fields before projecting the draft. In particular,
+    // the fixture has no Graph read-receipt bit or importance slot, and
+    // structured reply headers enter through extended properties.
+    for field in fields.keys() {
+        if !matches!(
+            field.as_str(),
+            "subject"
+                | "body"
+                | "from"
+                | "toRecipients"
+                | "ccRecipients"
+                | "bccRecipients"
+                | "replyTo"
+                | "attachments"
+                | SVEP
+        ) {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "ErrorInvalidRequest",
+                &format!("unsupported draft field {field}"),
+            );
+        }
+    }
     let (threading, properties) = match body_extended_properties(&body).and_then(xprops::plan) {
         Ok(planned) => planned,
         Err(r) => return error(StatusCode::BAD_REQUEST, r.code, &r.message),
     };
+    let mut body = body;
+    let attachments = match body
+        .as_object_mut()
+        .and_then(|fields| fields.remove("attachments"))
+    {
+        Some(value) => match draft_attachments(value) {
+            Ok(attachments) => attachments,
+            Err(r) => return error(StatusCode::BAD_REQUEST, r.code, &r.message),
+        },
+        None => Vec::new(),
+    };
     let projected = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
         create_draft_core(
-            &mut fix, account_id, &folder_id, &body, threading, properties,
+            &mut fix,
+            account_id,
+            &folder_id,
+            &body,
+            threading,
+            properties,
+            attachments,
         )
     };
-    (StatusCode::CREATED, axum::Json(projected)).into_response()
+    match projected {
+        Ok(value) => (StatusCode::CREATED, axum::Json(value)).into_response(),
+        Err(r) => error(StatusCode::BAD_REQUEST, r.code, &r.message),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DraftFileAttachment {
+    #[serde(rename = "@odata.type")]
+    odata_type: String,
+    name: String,
+    content_type: String,
+    content_bytes: String,
+    #[serde(default)]
+    is_inline: bool,
+    content_id: Option<String>,
+}
+
+fn draft_attachments(value: Value) -> Result<Vec<Attachment>, xprops::Refusal> {
+    let invalid = || xprops::Refusal::invalid("invalid draft file attachment".to_string());
+    let files: Vec<DraftFileAttachment> = serde_json::from_value(value).map_err(|_| invalid())?;
+    files
+        .into_iter()
+        .map(|file| {
+            let media_type = file.content_type.split(';').next().unwrap_or("").trim();
+            if file.odata_type != "#microsoft.graph.fileAttachment"
+                || file.name.is_empty()
+                || !valid_header_text(&file.name)
+                || !valid_header_text(&file.content_type)
+                || !media_type
+                    .split_once('/')
+                    .is_some_and(|(kind, subtype)| !kind.is_empty() && !subtype.is_empty())
+                || file.content_id.as_deref().is_some_and(|cid| {
+                    cid.is_empty()
+                        || !valid_header_text(cid)
+                        || cid.contains(['<', '>'])
+                        || cid.chars().any(char::is_whitespace)
+                })
+            {
+                return Err(invalid());
+            }
+            let data = crate::b64::decode(&file.content_bytes).ok_or_else(invalid)?;
+            Ok(Attachment {
+                blob_id: String::new(),
+                name: file.name,
+                content_type: file.content_type,
+                size: i64::try_from(data.len()).map_err(|_| invalid())?,
+                disposition: if file.is_inline {
+                    Disposition::Inline
+                } else {
+                    Disposition::Attachment
+                },
+                cid: file.content_id,
+                data,
+            })
+        })
+        .collect()
 }
 
 #[derive(serde::Deserialize)]
@@ -2663,67 +2766,65 @@ fn create_draft_core(
     body: &Value,
     threading: xprops::ThreadingWrites,
     properties: Vec<(String, String)>,
-) -> Value {
+    attachments: Vec<Attachment>,
+) -> Result<Value, xprops::Refusal> {
     let (in_reply_to, references) = threading.into_vectors();
-    let subject = body
-        .get("subject")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let from = parse_graph_recipient(body.get("from"))
-        .into_iter()
-        .collect();
-    let to = parse_graph_recipients(body.get("toRecipients"));
-    let cc = parse_graph_recipients(body.get("ccRecipients"));
-    let bcc = parse_graph_recipients(body.get("bccRecipients"));
-    let reply_to = parse_graph_recipients(body.get("replyTo"));
-    let stored_body = graph_item_body(body.get("body"));
     let acct = account_id.to_string();
     let fid = folder_id.to_string();
+    let received_at = fix.delivery_anchor();
+    let mut email = Email {
+        id: String::new(),
+        account_id: acct.clone(),
+        thread_id: String::new(),
+        mailbox_ids: vec![fid.clone()],
+        keywords: vec!["$draft".to_string()],
+        received_at,
+        sent_at: received_at,
+        from: Vec::new(),
+        to: Vec::new(),
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        reply_to: Vec::new(),
+        subject: None,
+        preview: None,
+        message_id: vec![],
+        in_reply_to,
+        references,
+        has_attachment: !attachments.is_empty(),
+        body: Body::text(String::new()),
+        attachments,
+        raw_bytes: None,
+        raw_mime: None,
+        import_blob_id: None,
+        extra_headers: Vec::new(),
+        reaction_type: None,
+        gmail_category: None,
+        graph_extended_properties: properties,
+        reaction_count: None,
+    };
+    // Validate content with the same rules as draft PATCH before minting
+    // an id, allocating a UID or recording a transition.
+    apply_draft_content_patch(&mut email, body)?;
+
     let mut projected = Value::Null;
     let _ = fix.mutate(|f| {
         let id = f.mint_email_id();
-        // Determinism: anchor to the newest existing message, or a
-        // fixed epoch in an empty fixture (mirrors JMAP Email/set).
-        let received_at = f
-            .emails
-            .iter()
-            .map(|e| e.received_at)
-            .max()
-            .unwrap_or_else(|| {
-                "2026-01-01T00:00:00Z"
-                    .parse::<jiff::Timestamp>()
-                    .expect("hardcoded RFC3339")
-            });
-        let mut email = Email {
-            id: id.clone(),
-            account_id: acct.clone(),
-            thread_id: id.clone(),
-            mailbox_ids: vec![fid.clone()],
-            keywords: vec!["$draft".to_string()],
-            received_at,
-            sent_at: received_at,
-            from,
-            to,
-            cc,
-            bcc,
-            reply_to,
-            subject,
-            preview: None,
-            message_id: vec![],
-            in_reply_to,
-            references,
-            has_attachment: false,
-            body: stored_body,
-            attachments: vec![],
-            raw_bytes: None,
-            raw_mime: None,
-            import_blob_id: None,
-            extra_headers: Vec::new(),
-            reaction_type: None,
-            gmail_category: None,
-            graph_extended_properties: properties,
-            reaction_count: None,
-        };
+        email.id = id.clone();
+        email.thread_id = id.clone();
+        for (index, part) in email.attachments.iter_mut().enumerate() {
+            // Stay outside the generated message/body blob namespace and
+            // avoid a fixture-authored attachment with the same id.
+            let mut blob_id = format!("graph-attachment-{id}-{index}");
+            while f
+                .emails
+                .iter()
+                .flat_map(|e| &e.attachments)
+                .any(|a| a.blob_id == blob_id)
+            {
+                blob_id.push('-');
+            }
+            part.blob_id = blob_id;
+        }
         if let Some(thread) = f.reply_thread(&email) {
             email.thread_id = thread;
         }
@@ -2736,7 +2837,7 @@ fn create_draft_core(
             ..Default::default()
         }
     });
-    projected
+    Ok(projected)
 }
 
 /// Graph single recipient (`{ emailAddress: { address, name? } }`)
@@ -2746,16 +2847,6 @@ fn parse_graph_recipient(v: Option<&Value>) -> Option<Address> {
     let email = ea.get("address").and_then(Value::as_str)?.to_string();
     let name = ea.get("name").and_then(Value::as_str).map(str::to_string);
     Some(Address { email, name })
-}
-
-/// Graph recipient array -> fixture `Address`es.
-fn parse_graph_recipients(v: Option<&Value>) -> Vec<Address> {
-    let Some(arr) = v.and_then(Value::as_array) else {
-        return vec![];
-    };
-    arr.iter()
-        .filter_map(|r| parse_graph_recipient(Some(r)))
-        .collect()
 }
 
 /// Find a message by id within the account and project it via
