@@ -1339,21 +1339,16 @@ fn label_wrappers(
 
 // ── Mutations: modify / batchModify / batchDelete ───────────────────
 //
-// The Google client drives mark-read / star / move / permanent-delete by POSTing
-// `users.messages.batchModify` (addLabelIds / removeLabelIds over an
-// `ids` list) and `users.messages.batchDelete` (destroy an `ids`
-// list); the singular `users.messages.modify` is the per-message form
-// real clients use. Each mutates the shared fixture and records the
-// same change-log transition the read path observes (whose Gmail
-// label-set delta `record_transition` derives) - so a follow-up `history.list` / resync reflects it. Gmail label ids map
-// onto the fixture keyword / mailbox model via the inverse of
-// `Fixture::gmail_label_ids` (the read projection): the flag labels
-// UNREAD / STARRED / DRAFT toggle `$`-keywords, the folder-role labels
-// INBOX / SENT / TRASH / SPAM / IMPORTANT toggle the role-mailbox
-// membership, and `Label_<x>` toggles either a roleless mailbox
-// membership or a user keyword. The client expects a 2xx with no body it
-// reads, so batchModify / batchDelete return 204; the singular modify
-// returns 200 with the updated Message (matching real Gmail).
+// `batchModify` applies `addLabelIds` and `removeLabelIds` to `ids`.
+// Each label list can be empty, including in successive chunks of a
+// larger patch. `batchDelete` takes `ids` alone. Both batch handlers
+// return an empty HTTP 204. The client buffers the HTTP response and
+// uses only its status to judge success. Single-message and thread
+// modify return HTTP 200 with the updated Message or Thread.
+//
+// These writes use the same change log as `history.list`. Label writes
+// map Gmail ids back to fixture keywords and mailbox memberships,
+// reversing the `Fixture::gmail_label_ids` read projection.
 
 /// `POST /gmail/v1/users/me/messages/{id}/modify`.
 // ── messages.send ───────────────────────────────────────────────────

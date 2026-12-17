@@ -1529,19 +1529,9 @@ async fn gmail_thread_delete_destroys_every_message_and_reports_tombstones() {
 
 // ── Bulk mutation: combined add-and-remove, and archive ─────────────
 //
-// Gmail's bulk path has no
-// "move" verb to reach for: a move is `messages.batchModify` carrying
-// `addLabelIds` (the destination) and `removeLabelIds` (the container
-// being left) in ONE request. The source-carrying bulk-move work makes
-// `removeLabelIds` name the actual source instead of a blanket INBOX,
-// so the mock has to honour both halves of a single patch, in the
-// right order, including when the removed label is a mutually
-// exclusive system container (SPAM / TRASH).
-//
-// These paths were entirely untested before: `batchModify` and
-// `batchDelete` had no coverage at all, which is precisely the
-// wrong-shape trap - the mock could have served any shape and every
-// gate would still have passed.
+// A bulk move applies both label lists in one `messages.batchModify`:
+// add the destination, then remove the other exclusive containers
+// and the source label when it still needs removal.
 
 fn bulk_fixture() -> SharedHandles {
     let path = std::path::Path::new("fixtures/gmail-bulk-move.lua");
@@ -1589,21 +1579,25 @@ async fn gmail_batch_modify_applies_add_and_remove_in_one_request() {
     let handle = bulk_fixture();
     let app = bulk_router(&handle);
 
-    // The shape a source-carrying bulk move drives: destination and
-    // source in one patch, over several ids.
-    let (status, body) = post_json(
-        app.clone(),
-        "/gmail/v1/users/me/messages/batchModify",
-        serde_json::json!({
-            "ids": ["msg-1", "msg-2"],
-            "addLabelIds": ["Label_mb-work"],
-            "removeLabelIds": ["INBOX"],
-        }),
-    )
-    .await;
-    // Real Gmail answers batchModify with 204 and no body.
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(body, Value::Null);
+    let body = serde_json::json!({
+        "ids": ["msg-1", "msg-2"],
+        "addLabelIds": ["Label_mb-work"],
+        "removeLabelIds": ["INBOX", "SPAM", "TRASH"],
+    });
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/gmail/v1/users/me/messages/batchModify")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // Gmail documents an empty success body. The mock uses HTTP 204.
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(bytes.is_empty());
 
     for id in ["msg-1", "msg-2"] {
         let labels = message_labels(app.clone(), id).await;
@@ -1937,9 +1931,8 @@ async fn gmail_add_of_an_undeclared_system_container_is_refused() {
     );
 }
 
-/// `batchDelete` had no coverage either. It is the other bulk verb
-/// there is, and its 204-with-no-body contract is the same one
-/// `batchModify` relies on.
+/// A missing target aborts the label patch so the client can split its
+/// id list and retry the live subset.
 #[tokio::test]
 async fn gmail_batch_modify_missing_id_refuses_the_batch_until_split() {
     use serde_json::json;

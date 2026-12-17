@@ -405,10 +405,23 @@ the singular `messages/{id}/modify`, a thread target becomes
 `DELETE /threads/{id}` only when the thread already sits in TRASH
 (every other destroy is a move-to-trash through `modify`).
 
-The two `batch*` forms are driven too, by the client's bulk path: it
-posts `messages/batchModify` for bulk flag changes and moves and
-`messages/batchDelete` for bulk destroys, batching up to 1000 ids per
-request.
+The bulk path posts `messages/batchModify` for flag changes and moves,
+and `messages/batchDelete` for permanent deletion. The client batches
+up to 1000 message ids per request. For ordinary Gmail labels,
+`batchModify` sends three string arrays: `ids`, `addLabelIds`, and
+`removeLabelIds`. Either label array can be empty. For a larger patch,
+such as setting flags exactly in an account with many labels, the
+client splits each label array into chunks of up to 100. Each request
+applies its chunk to the current batch of ids. After 404 bisection,
+later chunks continue with the surviving ids.
+
+Gmail documents an empty success body for both batch methods. The mock
+returns HTTP 204 with zero body bytes. The client buffers the response
+in its HTTP transport, then judges success by status without decoding
+a success payload. Single-message and thread modify return HTTP 200
+with the updated Message or Thread respectively.
+[Gmail batchModify](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/batchModify) and
+[Gmail batchDelete](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/batchDelete).
 
 To stage the client's permanent-delete fallback, return
 `{ status = "403", message = "Permanent deletion is forbidden" }` from
@@ -420,13 +433,13 @@ fixture so the mock can apply the patch.
 
 #### Combined add-and-remove
 
-Gmail has no move verb, so a bulk move is ONE `batchModify` carrying
-both the destination in `addLabelIds` and the container being left in
-`removeLabelIds`. The mock honours both halves of a single patch on
-every mutating path (`messages/{id}/modify`, `threads/{id}/modify`,
-`messages/batchModify`), which matters as the bulk surface grows a
-SOURCE: the request shape stays one round trip rather than a move plus
-a per-message detach.
+Gmail has no move verb. For each batch of message ids, a bulk move
+uses one `batchModify` that adds the destination label and removes
+the other exclusive container labels (`INBOX`, `SPAM`, `TRASH`). If a
+source label is supplied and still needs removal, the same request
+removes it. An archive move has an empty `addLabelIds` array because
+All Mail has no label. Message, thread, and batch modify all apply
+both halves of the patch together.
 
 Ordering is adds first, then removes. That is what makes
 `add INBOX` + `remove [SPAM, TRASH]` - Gmail's un-spam / un-trash,
@@ -442,10 +455,9 @@ the real exclusive-container semantics rather than a no-op.
 
 #### Archive, and the two fixture-authoring gaps the mock refuses
 
-`removeLabelIds: ["INBOX"]` with nothing added is an ARCHIVE. Real
-Gmail answers 200 and the message keeps existing with no container
-label at all - it lives in All Mail, which is not a label. The fixture
-format spells that state as membership in a `role = "archive"`
+Removing a message's last container label with nothing added archives
+it. In Gmail the message stays in All Mail without a container label.
+The fixture format spells that state as membership in a `role = "archive"`
 mailbox, which `Fixture::gmail_label_ids` deliberately projects to no
 Gmail label, so an archived message round-trips to exactly the shape
 real Gmail serves.
