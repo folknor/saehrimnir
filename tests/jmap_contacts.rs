@@ -438,6 +438,86 @@ async fn update_leaves_unpatched_properties() {
     assert_eq!(after.notes, before.notes);
 }
 
+#[tokio::test]
+async fn sparse_patch_preserves_unmentioned_contact_data() {
+    let fix = fixture::load(std::path::Path::new(
+        "fixtures/jmap-contacts-sparse-patch.toml",
+    ))
+    .unwrap();
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let app = routes::router(routes::AppState::for_test(handles));
+
+    let mut moved = stored(&handle, "uppercase-photo");
+    let result = update(
+        &app,
+        "uppercase-photo",
+        json!({ "addressBookIds": { "cf-other": true } }),
+    )
+    .await;
+    assert_eq!(result["updated"].get("uppercase-photo"), Some(&Value::Null));
+    moved.folder_id = "cf-other".into();
+    assert_eq!(stored(&handle, "uppercase-photo"), moved);
+
+    for id in [
+        "duplicate-emails",
+        "duplicate-organizations",
+        "uppercase-photo",
+    ] {
+        let mut expected = stored(&handle, id);
+        expected.notes = Some("Edited note".into());
+        let revision_update = if expected.updated_at.take().is_some() {
+            json!({ "updated": null })
+        } else {
+            Value::Null
+        };
+        let result = update(
+            &app,
+            id,
+            json!({ "notes": { "n1": { "note": "Edited note" } } }),
+        )
+        .await;
+        assert_eq!(
+            result["updated"].get(id),
+            Some(&revision_update),
+            "{id}: {result}"
+        );
+        assert_eq!(stored(&handle, id), expected, "{id}");
+    }
+
+    for (id, property) in [
+        ("duplicate-emails", "emails"),
+        ("duplicate-organizations", "organizations"),
+    ] {
+        let current = card(&app, id).await;
+        assert_update_refused(
+            &app,
+            &handle,
+            id,
+            json!({ (property): current[property] }),
+            property,
+        )
+        .await;
+    }
+
+    let result = update(
+        &app,
+        "empty-organization-name",
+        json!({ "titles": { "t0001": { "name": "Analyst", "organizationId": "o0001" } } }),
+    )
+    .await;
+    assert_eq!(
+        result["updated"].get("empty-organization-name"),
+        Some(&Value::Null)
+    );
+    let contact = stored(&handle, "empty-organization-name");
+    assert_eq!(contact.organizations[0].title.as_deref(), Some("Analyst"));
+    assert_eq!(
+        contact.organizations[0].department.as_deref(),
+        Some("Research")
+    );
+}
+
 /// Email display name is carried by address; a changed address is a
 /// removal plus an addition, so nothing carries to it.
 #[tokio::test]
@@ -595,6 +675,7 @@ async fn unstorable_values_are_refused() {
             json!({ "nicknames": { "k1": { "name": "Ada" } } }),
             "nicknames",
         ),
+        (json!({ "nicknames": null }), "nicknames"),
         // A pointer below a stored map.
         (json!({ "emails/e1/pref": 1 }), "emails"),
     ];

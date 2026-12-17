@@ -262,39 +262,7 @@ fn card_map(c: &Contact) -> Map<String, Value> {
         obj.insert("phones".into(), Value::Object(phones));
     }
 
-    // `organizations` + `titles`: keys zero-padded so lexical order is
-    // list order. A title-only organization is an Organization with an
-    // empty name (JSContact titles must point at an organization to be
-    // read as one by the client). Department has no JSContact slot.
-    if !c.organizations.is_empty() {
-        let mut orgs = Map::new();
-        let mut titles = Map::new();
-        for (i, org) in c.organizations.iter().enumerate() {
-            let oid = format!("o{:04}", i + 1);
-            orgs.insert(
-                oid.clone(),
-                json!({
-                    "@type": "Organization",
-                    "name": org.name.clone().unwrap_or_default(),
-                }),
-            );
-            if let Some(title) = &org.title {
-                titles.insert(
-                    format!("t{:04}", i + 1),
-                    json!({
-                        "@type": "Title",
-                        "kind": "title",
-                        "name": title,
-                        "organizationId": oid,
-                    }),
-                );
-            }
-        }
-        obj.insert("organizations".into(), Value::Object(orgs));
-        if !titles.is_empty() {
-            obj.insert("titles".into(), Value::Object(titles));
-        }
-    }
+    fill_organization_properties(&mut obj, &c.organizations);
 
     // `addresses`: street lines as `name` components (one per line),
     // then locality / region / postcode / country; `full` is the stored
@@ -359,6 +327,45 @@ fn card_map(c: &Contact) -> Map<String, Value> {
     }
 
     obj
+}
+
+fn fill_organization_properties(
+    card: &mut Map<String, Value>,
+    organizations: &[ContactOrganization],
+) {
+    // `organizations` + `titles`: keys zero-padded so lexical order is
+    // list order. A title-only organization is an Organization with an
+    // empty name (JSContact titles must point at an organization to be
+    // read as one by the client). Department has no JSContact slot.
+    if !organizations.is_empty() {
+        let mut orgs = Map::new();
+        let mut titles = Map::new();
+        for (i, org) in organizations.iter().enumerate() {
+            let oid = format!("o{:04}", i + 1);
+            orgs.insert(
+                oid.clone(),
+                json!({
+                    "@type": "Organization",
+                    "name": org.name.clone().unwrap_or_default(),
+                }),
+            );
+            if let Some(title) = &org.title {
+                titles.insert(
+                    format!("t{:04}", i + 1),
+                    json!({
+                        "@type": "Title",
+                        "kind": "title",
+                        "name": title,
+                        "organizationId": oid,
+                    }),
+                );
+            }
+        }
+        card.entry("organizations").or_insert(Value::Object(orgs));
+        if !titles.is_empty() {
+            card.entry("titles").or_insert(Value::Object(titles));
+        }
+    }
 }
 
 // ── ContactCard/query ───────────────────────────────────────────────
@@ -536,7 +543,7 @@ fn parse_date_bound(key: &str, value: &Value) -> Result<Timestamp, Value> {
 /// `state`, and record `contact_*` transitions visible to the next
 /// `ContactCard/changes` (and Graph `contacts/delta`). Every property a
 /// create or update names is stored or refused (`invalidProperties`),
-/// never dropped; see [`parse_card`].
+/// never dropped; see [`apply_card_fields`].
 pub(crate) fn contact_card_set(
     fixture: &mut Fixture,
     args: &Value,
@@ -612,15 +619,14 @@ pub(crate) fn contact_card_set(
                 not_updated.insert(raw_id.clone(), set_error("notFound", "no such contact"));
                 continue;
             };
-            let mut clone = fix.contacts[idx].clone();
-            match apply_contact_patch(fix, scope, &mut clone, patch) {
-                Ok(()) => {
+            match apply_contact_patch(fix, scope, &fix.contacts[idx], patch) {
+                Ok(next) => {
                     // A folder move needs nothing extra: the change log
                     // derives where the contact sat at both ends.
                     let server_cleared_revision = fix.contacts[idx].updated_at.is_some()
-                        && clone.updated_at.is_none()
+                        && next.updated_at.is_none()
                         && !patch.get("updated").is_some_and(Value::is_null);
-                    fix.contacts[idx] = clone;
+                    fix.contacts[idx] = next;
                     diff.contact_updated.push(id.clone());
                     updated_out.insert(
                         id,
@@ -682,13 +688,12 @@ fn build_contact_from_create(
     }
     let raw_folder = SetScope::single_member(obj.get("addressBookIds"), "addressBookIds")?;
     let folder_id = scope.address_book(fix, &raw_folder, "addressBookIds")?;
-    let fields = parse_card(obj, None, None)?;
     let mut contact = Contact {
         id: String::new(),
         account_id: scope.account_id.to_string(),
         folder_id,
-        created_at: parse_card_date(obj.get("created"), "created")?,
-        updated_at: parse_card_date(obj.get("updated"), "updated")?,
+        created_at: None,
+        updated_at: None,
         display_name: None,
         name_parts: None,
         emails: Vec::new(),
@@ -701,7 +706,9 @@ fn build_contact_from_create(
         malformed_vcard: false,
         vcard: crate::fixture::VCardResidue::default(),
     };
-    fields.apply(&mut contact);
+    apply_card_fields(obj, None, &mut contact)?;
+    contact.created_at = parse_card_date(obj.get("created"), "created")?;
+    contact.updated_at = parse_card_date(obj.get("updated"), "updated")?;
     check_preferences(&contact)?;
     // Minted only once the card is known good, so a refused create never
     // burns an id.
@@ -710,19 +717,17 @@ fn build_contact_from_create(
     Ok((server_id, contact))
 }
 
-/// An update is the stored card with the patch's top-level properties
-/// replaced (or removed by `null`), re-read through the same codec a
-/// create uses. That keeps one parse rule for both, and lets a patch of
-/// `organizations` alone keep the stored `titles` (and vice versa)
-/// because the unpatched half is re-read from the stored projection.
+/// Start from the stored contact. Omitted properties can have no JMAP
+/// representation or an ambiguous one, so only named properties go
+/// through the write codec. Organizations and titles share one stored
+/// list, so a patch of one half takes the other from the read projection.
 fn apply_contact_patch(
     fix: &Fixture,
     scope: SetScope<'_>,
-    contact: &mut Contact,
+    contact: &Contact,
     patch: &Value,
-) -> Result<(), Value> {
+) -> Result<Contact, Value> {
     let entries = parse_patch(patch)?;
-    let writes_addresses = entries.iter().any(|entry| entry.path[0] == "addresses");
     // The client moves a card by replacing the whole `addressBookIds`
     // map with its destination. Member paths are also accepted. Either
     // patch shape must leave exactly one book in the fixture model.
@@ -730,7 +735,7 @@ fn apply_contact_patch(
         .fold_single_membership(&contact.folder_id, &entries, "addressBookIds")?
         .map(|id| scope.address_book(fix, &id, "addressBookIds"))
         .transpose()?;
-    let mut card = card_map(contact);
+    let mut card = Map::new();
     for e in &entries {
         let head = e.path[0].as_str();
         if head == "addressBookIds" {
@@ -748,32 +753,26 @@ fn apply_contact_patch(
                 ),
             ));
         }
-        if e.value.is_null() {
-            card.remove(head);
-        } else {
-            card.insert(head.to_string(), e.value.clone());
-        }
+        card.insert(head.to_string(), e.value.clone());
     }
-    let mut fields = parse_card(&card, Some(contact), Some(&contact.id))?;
-    // Both stored `private` and `home` project as the same context.
-    // Only an explicit addresses write should apply that canonicalization.
-    if !writes_addresses {
-        fields.addresses.clone_from(&contact.addresses);
+    if card.contains_key("organizations") != card.contains_key("titles") {
+        fill_organization_properties(&mut card, &contact.organizations);
     }
     let mut next = contact.clone();
-    fields.apply(&mut next);
+    apply_card_fields(&card, Some(contact), &mut next)?;
     if let Some(folder) = folder {
         next.folder_id = folder;
     }
-    next.created_at = parse_card_date(card.get("created"), "created")?;
-    let revised = patch
+    if let Some(created) = card.get("created") {
+        next.created_at = parse_card_date(Some(created), "created")?;
+    }
+    let revised = card
         .get("updated")
         .map(|v| parse_card_date(Some(v), "updated"))
         .transpose()?;
     next.settle_revision(contact, revised);
     check_preferences(&next)?;
-    *contact = next;
-    Ok(())
+    Ok(next)
 }
 
 fn parse_card_date(value: Option<&Value>, key: &str) -> Result<Option<jiff::Timestamp>, Value> {
@@ -792,29 +791,6 @@ fn check_preferences(c: &Contact) -> Result<(), Value> {
         let prop = msg.split_once(':').map_or("emails", |(p, _)| p);
         invalid_property(prop, &msg)
     })
-}
-
-/// Every stored property of a card, as read from the wire.
-struct CardFields {
-    display_name: Option<String>,
-    emails: Vec<ContactEmail>,
-    phones: Vec<ContactPhone>,
-    organizations: Vec<ContactOrganization>,
-    addresses: Vec<ContactAddress>,
-    notes: Option<String>,
-    photo: Option<ContactPhoto>,
-}
-
-impl CardFields {
-    fn apply(self, c: &mut Contact) {
-        c.display_name = self.display_name;
-        c.emails = self.emails;
-        c.phones = self.phones;
-        c.organizations = self.organizations;
-        c.addresses = self.addresses;
-        c.notes = self.notes;
-        c.photo = self.photo;
-    }
 }
 
 /// Top-level Card properties the mock stores or checks. Anything else
@@ -839,16 +815,16 @@ const CARD_PROPS: &[&str] = &[
     "media",
 ];
 
-/// Read a whole JSContact Card into the stored fields. `stored` is the
-/// contact being updated (the source of the parts JMAP cannot see: email
-/// display names, organization departments); `id` is its id, which an
-/// `id` / `uid` in the card must equal (a create has none, so any is
-/// refused: the server assigns both).
-fn parse_card(
+/// Apply the supplied JSContact properties to an empty contact on
+/// create, or to a copy of the stored contact on update. On update,
+/// `stored` supplies the hidden parts of any replaced list and the
+/// only acceptable `id` / `uid`.
+fn apply_card_fields(
     card: &Map<String, Value>,
     stored: Option<&Contact>,
-    id: Option<&str>,
-) -> Result<CardFields, Value> {
+    next: &mut Contact,
+) -> Result<(), Value> {
+    let id = stored.map(|c| c.id.as_str());
     for key in card.keys() {
         if !CARD_PROPS.contains(&key.as_str()) {
             return Err(invalid_property(
@@ -870,47 +846,54 @@ fn parse_card(
         }
     }
 
-    let display_name = parse_name(card.get("name"))?;
-    let mut emails = parse_emails(card.get("emails"))?;
-    let phones = parse_phones(card.get("phones"))?;
-    let mut organizations = parse_organizations(card.get("organizations"), card.get("titles"))?;
-    let addresses = parse_addresses(card.get("addresses"))?;
-    let notes = parse_notes(card.get("notes"))?;
-    let photo = parse_media(card.get("media"))?;
-
-    if let Some(stored) = stored {
-        // Email display name (Graph `emailAddress.name`) is hidden from
-        // JMAP: carried from the stored entry with the same address.
-        carry_hidden(
-            &stored.emails,
-            &mut emails,
-            |e| e.address.clone(),
-            |a, b| a.name == b.name,
-            |s, i| i.name.clone_from(&s.name),
-            "emails",
-        )
-        .map_err(|m| invalid_property("emails", &m))?;
-        // Department has no JSContact slot: carried by organization name.
-        carry_hidden(
-            &stored.organizations,
-            &mut organizations,
-            |o| o.name.clone(),
-            |a, b| a.department == b.department,
-            |s, i| i.department.clone_from(&s.department),
-            "organizations",
-        )
-        .map_err(|m| invalid_property("organizations", &m))?;
+    if let Some(name) = card.get("name") {
+        next.display_name = parse_name(name)?;
     }
-
-    Ok(CardFields {
-        display_name,
-        emails,
-        phones,
-        organizations,
-        addresses,
-        notes,
-        photo,
-    })
+    if let Some(emails) = card.get("emails") {
+        next.emails = parse_emails(emails)?;
+        if let Some(stored) = stored {
+            // JMAP has no email display name. Carry it by address.
+            carry_hidden(
+                &stored.emails,
+                &mut next.emails,
+                |e| e.address.clone(),
+                |a, b| a.name == b.name,
+                |s, i| i.name.clone_from(&s.name),
+                "emails",
+            )
+            .map_err(|m| invalid_property("emails", &m))?;
+        }
+    }
+    if let Some(phones) = card.get("phones") {
+        next.phones = parse_phones(phones)?;
+    }
+    let (organizations, titles) = (card.get("organizations"), card.get("titles"));
+    if organizations.is_some() || titles.is_some() {
+        next.organizations = parse_organizations(organizations, titles)?;
+        if let Some(stored) = stored {
+            // Department has no JSContact slot. Match empty and absent
+            // names the same way as the read projection.
+            carry_hidden(
+                &stored.organizations,
+                &mut next.organizations,
+                |o| o.name.as_ref().filter(|name| !name.is_empty()).cloned(),
+                |a, b| a.department == b.department,
+                |s, i| i.department.clone_from(&s.department),
+                "organizations",
+            )
+            .map_err(|m| invalid_property("organizations", &m))?;
+        }
+    }
+    if let Some(addresses) = card.get("addresses") {
+        next.addresses = parse_addresses(addresses)?;
+    }
+    if let Some(notes) = card.get("notes") {
+        next.notes = parse_notes(notes)?;
+    }
+    if let Some(media) = card.get("media") {
+        next.photo = parse_media(media)?;
+    }
+    Ok(())
 }
 
 /// A fixed-value property (`@type`, `version`, `kind`): absent or the one
@@ -1055,20 +1038,20 @@ fn parse_label(
     Ok(first)
 }
 
-fn parse_name(v: Option<&Value>) -> Result<Option<String>, Value> {
+fn parse_name(v: &Value) -> Result<Option<String>, Value> {
     match v {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Object(o)) => {
+        Value::Null => Ok(None),
+        Value::Object(o) => {
             check_keys(o, &["@type", "full"], "name")?;
             opt_str(o, "full", "name")
         }
-        Some(_) => Err(invalid_property("name", "name must be an object")),
+        _ => Err(invalid_property("name", "name must be an object")),
     }
 }
 
-fn parse_emails(v: Option<&Value>) -> Result<Vec<ContactEmail>, Value> {
+fn parse_emails(v: &Value) -> Result<Vec<ContactEmail>, Value> {
     const P: &str = "emails";
-    ordered_entries(v, P)?
+    ordered_entries(Some(v), P)?
         .into_iter()
         .map(|o| {
             check_keys(o, &["@type", "address", "contexts", "label", "pref"], P)?;
@@ -1082,9 +1065,9 @@ fn parse_emails(v: Option<&Value>) -> Result<Vec<ContactEmail>, Value> {
         .collect()
 }
 
-fn parse_phones(v: Option<&Value>) -> Result<Vec<ContactPhone>, Value> {
+fn parse_phones(v: &Value) -> Result<Vec<ContactPhone>, Value> {
     const P: &str = "phones";
-    ordered_entries(v, P)?
+    ordered_entries(Some(v), P)?
         .into_iter()
         .map(|o| {
             check_keys(
@@ -1167,10 +1150,10 @@ fn parse_organizations(
 /// scalars, `full` the formatted text. Any other component kind
 /// (post-office box, apartment, district, ...) has no slot and is
 /// refused, as is a scalar given twice.
-fn parse_addresses(v: Option<&Value>) -> Result<Vec<ContactAddress>, Value> {
+fn parse_addresses(v: &Value) -> Result<Vec<ContactAddress>, Value> {
     const P: &str = "addresses";
     let mut out = Vec::new();
-    for o in ordered_entries(v, P)? {
+    for o in ordered_entries(Some(v), P)? {
         check_keys(
             o,
             &[
@@ -1241,8 +1224,8 @@ fn parse_addresses(v: Option<&Value>) -> Result<Vec<ContactAddress>, Value> {
 }
 
 /// `notes`: one Note. More than one would need a list the model lacks.
-fn parse_notes(v: Option<&Value>) -> Result<Option<String>, Value> {
-    let entries = ordered_entries(v, "notes")?;
+fn parse_notes(v: &Value) -> Result<Option<String>, Value> {
+    let entries = ordered_entries(Some(v), "notes")?;
     if entries.len() > 1 {
         return Err(invalid_property("notes", "notes: the mock stores one note"));
     }
@@ -1258,9 +1241,9 @@ fn parse_notes(v: Option<&Value>) -> Result<Option<String>, Value> {
 /// `media`: at most one entry, of kind `photo`, read through
 /// `ContactPhoto::from_uri` (a base64 `data:` URI must decode). Other
 /// kinds (logo, sound) have no slot and are refused.
-fn parse_media(v: Option<&Value>) -> Result<Option<ContactPhoto>, Value> {
+fn parse_media(v: &Value) -> Result<Option<ContactPhoto>, Value> {
     const P: &str = "media";
-    let entries = ordered_entries(v, P)?;
+    let entries = ordered_entries(Some(v), P)?;
     if entries.len() > 1 {
         return Err(invalid_property(P, "media: the mock stores one photo"));
     }

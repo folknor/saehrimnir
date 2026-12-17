@@ -1363,12 +1363,13 @@ address write stores `home`.
 Preference: `pref: 1` marks the stored primary (at most one per list).
 
 Write rule: store or refuse, never drop. `ContactCard/set` create and
-update read the card through the same codec; an update is the stored
-card with the patch's top-level properties replaced (`null` removes),
-so a property the patch does not name is untouched (patching
-`organizations` alone keeps the stored `titles`, and vice versa).
-An omitted `addresses` property preserves the stored address list,
-including a literal `private` label.
+update use the same property codec. An update reads only the top-level
+properties the patch names. A supplied `null` removes that property.
+Omitted card data stays in its stored form, including the address labels
+and inline photo media type. Organizations and titles share one stored
+list. If the patch names just one, the other comes from the stored read
+projection and the two are interpreted together. An organizations-only
+patch must retain any keys referenced by the stored titles.
 Each of these is `invalidProperties` naming the property, with nothing
 written: a `pref` other than 1 (the model keeps a flag, not a rank);
 two `pref: 1` in one list (`Contact::check_preferences` on the final
@@ -1389,11 +1390,14 @@ unpadded `e0`..`e10` keys keep list order. A title with no
 `organizationId` is a title-only organization; an empty organization
 name reads back as none.
 
-Hidden parts JMAP cannot see are carried from the stored contact with
-`carry_hidden`: an email's display name (Graph `emailAddress.name`)
-by address, an organization's department by organization name. A
-changed address or organization name is a removal plus an addition, so
-nothing carries to it.
+For writes to emails or the organizations and titles pair, hidden
+parts are carried from the stored contact with `carry_hidden`: an
+email's display name (Graph `emailAddress.name`) by address, an
+organization's department by organization name. Empty and absent names
+share the same identity for this match. A changed address or organization
+identity is a removal plus an addition, so nothing carries to it. A
+write matching duplicate stored identities with different hidden values
+is ambiguous and returns `invalidProperties`.
 `ContactCard/get` emits known `created` and `updated` instants as
 UTCDateTime strings. Create and update accept either date as a
 UTCDateTime string or null. Dates are independent. A missing creation

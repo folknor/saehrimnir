@@ -1,0 +1,49 @@
+name = "jmap-contacts-sparse-patch"
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+is_personal = true
+
+[[mailbox]]
+id = "mbx-inbox"
+name = "Inbox"
+role = "inbox"
+sort_order = 0
+
+[[contact_folder]]
+id = "cf-default"
+display_name = "Contacts"
+
+[[contact_folder]]
+id = "cf-other"
+display_name = "Other contacts"
+
+[[contact]]
+id = "duplicate-emails"
+folder_id = "cf-default"
+emails = [
+    { address = "ada@example.com", name = "Ada (work)" },
+    { address = "ada@example.com", name = "Ada (home)" },
+]
+
+[[contact]]
+id = "duplicate-organizations"
+folder_id = "cf-default"
+organizations = [
+    { name = "Engines", department = "Research" },
+    { name = "Engines", department = "Engineering" },
+]
+
+[[contact]]
+id = "uppercase-photo"
+folder_id = "cf-default"
+updated_at = "2025-12-02T10:00:00Z"
+photo = { data = "YQ==", media_type = "IMAGE/PNG" }
+
+[[contact]]
+id = "empty-organization-name"
+folder_id = "cf-default"
+organizations = [
+    { name = "", title = "Assistant", department = "Research" },
+]
