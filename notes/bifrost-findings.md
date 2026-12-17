@@ -11,16 +11,6 @@ can run side by side.
 
 ## Mock divergences (code)
 
-### B-37 Gmail Lua hooks cannot select a reason for HTTP 403
-
-- A quoted `"403"` in a Gmail callback always produces `forbidden`.
-  A symbolic status such as `insufficientPermissions` selects that
-  reason on HTTP 400. This prevents a fixture from staging the other
-  fallback reason or a structured 403 such as `domainPolicy` that the
-  client should treat as a failure.
-- Footprint: `src/gmail/mod.rs`, `src/lua.rs`, `tests/gmail.rs`,
-  `reference/ratatoskr-gmail-surface.md`.
-
 ### B-89 JMAP calendar search cannot stage cancelled events
 
 - The event projection hardcodes `status: confirmed`. The client's
@@ -33,83 +23,116 @@ can run side by side.
   `src/jmap_calendar/jscalendar.rs`, calendar query tests, fixture and
   JMAP references.
 
-### B-117 JMAP calendar query silently ignores recurrence expansion
+### B-215 JMAP query support still differs from the standard beyond common field types
 
-- `CalendarEvent/query` always returns series ids, including when a
-  request explicitly sets `expandRecurrences: true`. The draft specifies
-  occurrence ids and a single matching occurrence for the expanded mode.
-  Return a clear error for an unsupported expansion request or implement
-  expanded ids and their corresponding get/set behavior.
-- Footprint: `src/jmap_calendar/mod.rs`, JMAP calendar query tests and
-  reference. [JMAP Calendars draft-26](https://www.ietf.org/archive/id/draft-ietf-jmap-calendars-26.html#section-5.11)
+- RFC 9610 section 3.3.2 requires `ContactCard/query` sort by `created`
+  and `updated`. The contact fixture has no timestamps. The mock
+  rejects both comparators as `unsupportedSort`.
+- `EmailSubmission/query` refuses anchors and reports an explicit sort
+  as `invalidArguments`. Shared query windows accept integers outside
+  RFC 8620's range and record queries refuse negative positions. Assess
+  the supported window semantics and the consumers before changing them.
 
-### B-162 EWS streaming polls silently ignore additional subscription ids
+### B-216 JMAP master event writes lose alerts and additional locations
 
-- `GetStreamingEvents` reads the first `SubscriptionId` and handles
-  only that subscription. MS-OXWSNTIF sections 3.1.4.2.3.1 and
-  3.1.4.2.3.4 allow multiple ids in a request. Decide how to process
-  multiple ids with per-subscription authorization and error reporting.
-- Footprint: `src/ews/mod.rs`, `tests/ews.rs`, EWS reference.
+- Master create and update keep only the first location. Master writes
+  also ignore alerts, even though reads emit them. Occurrence writes
+  already validate the one-location limit and codec for alerts.
+- Apply the supported mapping to master events and reject inputs the
+  shared event model cannot hold.
 
-### B-163 EWS NewMailEvent lacks required item and folder identity
+### B-217 JMAP participant projection loses role detail and rewrites keys
 
-- The mock emits `NewMailEvent` with a watermark and timestamp.
-  Its `BaseObjectChangedEventType` in MS-OXWSNTIF section 7.2 also
-  requires an `ItemId` or `FolderId` followed by `ParentFolderId`.
-  The EWS surface intentionally wakes the client with an unscoped
-  hint because the push snapshot lacks the identities. Decide how
-  to stage schema-valid events without fabricating a folder match.
-- Footprint: `src/ews/mod.rs`, `src/push.rs`, `tests/ews.rs`, EWS reference.
+- Whole participant writes retain an organizer and attendee roster.
+  Other role kinds, organizer status and participant metadata are
+  projected to fixture defaults. The set result omits the canonical
+  participant map even when the supplied keys are re-derived.
+- Decide which JSCalendar participant fields the shared event model
+  can retain and when set results must echo the projected map.
+
+### B-221 An empty email id cannot round-trip through Exchange id translation
+
+- Authored email ids can still be empty. Graph projects the empty
+  email id as the item id and translates it to `ews.`, which the
+  Exchange decoder rejects. Decide what ids mail messages should
+  admit across transports and enforce it at the shared entry points.
+- Footprint: `src/fixture.rs`, `src/graph/exchange_ids.rs`,
+  Graph message and EWS mixed-move routes.
+
+### B-222 Graph message move can assign an unknown or foreign destination
+
+- The shared Graph move core writes the supplied `destinationId`
+  directly into `mailbox_ids` and assigns a UID without resolving
+  the folder in the scoped account. The message can acquire a
+  membership in a nonexistent or foreign mailbox and the transition's
+  EWS move event can carry the corresponding invalid folder handle.
+- Footprint: `src/graph/mail.rs`, Graph move contract, EWS item events.
+
+### B-223 Graph subscription fan-out ignores the requested resource and change type
+
+- The hub uses account and namespace to select subscriptions, but
+  it does not filter by `changeType` or the subscribed message
+  collection. A contact-only transition sends a message-shaped
+  generic `updated` notification to a mail subscription. Decide
+  which subscription shapes the mock should model and where to
+  match them against committed changes.
+- Footprint: `src/push.rs`, `src/graph/settings.rs`, Graph subscription contract.
 
 ## DAV follow-ups
 
-### B-109 CalDAV attendee text search can omit encoded mailboxes
+### B-150 Coordinate the shared calendar address codec and URI model
 
-- The `calendar-query` ATTENDEE leg matches the served URI. The client
-  percent-decodes `mailto:` mailboxes before its local event match. An
-  event with `ATTENDEE:mailto:ops%2Bday@example.test` can be selected
-  locally for `ops+day` but be dropped before hydration. Decide how to
-  stage a conservative prefilter while preserving literal wire matching.
-- Footprint: `src/caldav/query.rs`, `src/caldav/ical.rs`, `tests/caldav.rs`.
+- CalDAV and JMAP both store the escaped text following a mailto
+  scheme in the same fields that fixture, Graph and Google writers
+  use for mailbox text. Changing one encoder double-encodes the
+  other writer's escapes. Move both to a shared decoded mailbox
+  codec, including principal and account discovery and JMAP
+  scheduling equality. Define a calendar-only model for other URI
+  schemes and how mailbox-only providers project and update them.
+- Footprint: CalDAV and JMAP calendar codecs and discovery, the
+  shared event model, Graph and Google calendar projections and writes.
 
-### B-110 DAV PROPFIND selects local names without checking XML structure
+### B-210 CalDAV scheduling outbox shadows an authored calendar
 
-- The shared `requested_props` scanner ignores namespaces and nesting.
-  CalDAV and CardDAV PROPFIND can accept malformed XML and omit missing
-  requested props from the multistatus. Evaluate a shared namespace-aware
-  selection and rendering path, including empty bodies, allprop and
-  missing-property propstats. Changing the scheduling omission behavior
-  would require updating its contract and tests.
-- Footprint: `src/caldav/xml.rs`, `src/caldav/mod.rs`, `src/carddav/mod.rs`.
+- A fixture calendar named `outbox` is accepted even with scheduling
+  enabled. The scheduling route wins for its collection URL, so an
+  advertised calendar cannot be opened there. Define how the reserved
+  routing name is validated or allocated.
+- Footprint: CalDAV path routing and fixture calendar validation.
 
-### B-111 CardDAV text-query reports ignore property selection and XML escapes
+### B-211 DAV member PUT can create an empty id
 
-- The client requests `DAV:resourcetype` and `DAV:getetag` in each text
-  search leg. The mock instead emits ETags and full card bodies, and
-  `parse_query_filter` reads escaped text literally, so a query containing
-  `&` can miss matching cards. Check namespace-aware filter parsing,
-  unsupported-filter responses and requested-property projection together.
-- Footprint: `src/carddav/mod.rs`, `tests/carddav.rs`, `reference/ratatoskr-carddav-surface.md`.
+- A DAV resource whose path ends in just `.ics` or `.vcf` can turn into
+  an empty record id. The suffix keeps the DAV URL distinct, but other
+  projections use the entire id as a key or segment. Check the
+  invariant at load and on all writes that can supply a member id.
+- Footprint: CalDAV and CardDAV PUT, event and contact fixture validation.
 
-### B-112 DAV discovery and report hrefs can contain raw path segments
+### B-212 CalDAV bootstrap falls back to primary under bearer auth
 
-- CalDAV principal discovery interpolates the account id directly into
-  principal, home and scheduling outbox URLs. CardDAV query REPORT does
-  the same with user, book and contact ids. Check href round trips for ids
-  containing URI delimiters and XML-sensitive characters, and use the
-  shared segment encoder before XML escaping.
-- Footprint: `src/caldav/mod.rs`, `src/carddav/mod.rs`, `tests/caldav.rs`, `tests/carddav.rs`.
+- The CalDAV root and well-known discovery use only Basic credentials
+  to pick the current principal. A recognized bearer bound to a
+  secondary account passes the bearer middleware but discovers the
+  primary. Reconcile principal discovery with token account binding.
+- Footprint: CalDAV root discovery and its OAuth integration tests.
 
-### B-122 CardDAV directory query uses an any-of filter over four properties
+### B-213 DAV href parsing accepts ambiguous inbound paths
 
-- The client's directory lookup sends one `addressbook-query` with
-  `test="anyof"`, prop-filters on FN, EMAIL, N and NICKNAME, a
-  `contains` match type and a `C:limit`. The mock applies a single
-  `(property, needle)` pair, and `reference/ratatoskr-carddav-surface.md`
-  says the query "accepts a single `prop-filter`", which fits only the
-  per-property text lane. Decide whether to evaluate the any-of filter
-  and the limit or document the refusal. Related to B-111.
-- Footprint: `src/carddav/mod.rs`, `tests/carddav.rs`, `reference/ratatoskr-carddav-surface.md`.
+- The DAV multiget href helper strips any authority even though the
+  CalDAV contract describes same-origin absolute URLs. Path parsing
+  also consumes repeated trailing slashes, and malformed percent
+  escapes can alias a valid encoded segment. Define the accepted URL
+  forms and check path and authority handling at the relevant entries.
+- Footprint: both DAV path parsers, multiget hrefs and MOVE Destination.
+
+### B-214 DAV Unicode casemap uses lowercase in place of the registered algorithm
+
+- CalDAV and CardDAV text-match use Unicode lowercase comparison under
+  the name `i;unicode-casemap`. RFC 5051 uses titlecase and compatibility
+  decomposition. Composed and decomposed forms can compare differently
+  in the mock even where their registered collation keys agree.
+- Implement one registered Unicode casemap and reuse it in DAV. JMAP
+  can advertise it once the implementation is available.
 
 ## Docs
 

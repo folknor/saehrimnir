@@ -122,11 +122,11 @@ there.
   PROPFIND / GET / PUT / DELETE scope listings + lookups
   through `Fixture::calendars_for`, so a cross-principal
   calendar reference 404s. Unknown principals 404 too.
-- One shared fixture per process, behind a single
-  `Arc<RwLock<Fixture>>` (`shared::FixtureHandle`). Read paths take
-  brief read guards; the JMAP `Email/set` / `Mailbox/set` mutators
-  take a write guard for the duration of the envelope. Guards are
-  never held across `.await` or dispatcher callbacks.
+- One shared fixture per process behind `shared::FixtureHandle`.
+  Its read and write guards protect the live image with a single
+  `RwLock`. A writer also holds the publication mutex through push
+  fan-out after releasing that lock. Guards are never held across
+  `.await` or Lua dispatcher callbacks.
 - Each protocol projects its own wire shape from the same canonical
   types in `src/fixture.rs`.
 - State is per-account (RFC 8620 §1.5.2). `Fixture` carries a shared
@@ -587,13 +587,14 @@ there.
 - `src/caldav/` - CalDAV mock. `mod.rs` (single-handler dispatch
   on PROPFIND / REPORT / GET / PUT / DELETE / MOVE / MKCALENDAR /
   POST / OPTIONS for the WebDAV verb surface ratatoskr's CalDAV client
-  exercises; the streaming `Multistatus` writer; REPORT dispatch on
-  the strictly parsed root element), `query.rs` (calendar-query
+  exercises; REPORT dispatch on the strictly parsed root element),
+  `query.rs` (calendar-query
   filter grammar: time-range, prop-filter / text-match per VEVENT),
   `sync.rs` (RFC 6578 sync-token + sync-collection over
-  `Fixture::event_delta_since`), `xml.rs` (hand-rolled emission;
-  request parsing on quick-xml - lenient local-name helpers shared
-  with CardDAV, plus a strict namespace-resolved `parse_tree`),
+  `Fixture::event_delta_since`), `xml.rs` (the strict
+  namespace-resolved `parse_tree`, DAV property selection and
+  `Multistatus` writer shared with CardDAV; MKCALENDAR still uses a
+  local-name reader for display name and color),
   `ical.rs` (VCALENDAR/VEVENT round-trip with the subset of RFC 5545
   v0 needs: UID / SUMMARY / DESCRIPTION / LOCATION / DTSTART / DTEND
   / ORGANIZER / ATTENDEE / RRULE / EXDATE / VALARM on read; line
@@ -602,6 +603,11 @@ there.
   `Calendar` / `Event` fixture types; PUT/DELETE mutate through
   `Fixture::mutate` so Graph `calendarView/delta` observes
   CalDAV writes.
+- `src/carddav/` - CardDAV projects personal address books and the
+  requesting account's read-only directory gateway. Both REPORTs share
+  DAV property selection with CalDAV. The directory gateway reuses the
+  People directory's permission and fixture rows and lives outside the
+  address book home. See `reference/ratatoskr-carddav-surface.md`.
 - `src/gcal/` - Google Calendar v3 mock (sibling listener to
   Gmail). `mod.rs` (router, AppState, bearer middleware,
   `serve` entry, catchall 404), `events.rs`
@@ -823,9 +829,10 @@ there.
   + unknown-folder error, GetItem body hydration (HTML preferred)
   + attachment metadata + per-item not-found, GetAttachment bytes
   + per-item invalid-id error, and the streaming lifecycle
-  (Subscribe -> GetStreamingEvents empty heartbeat -> state
-  advance -> NewMailEvent drain -> one-shot -> Unsubscribe ->
-  Closed).
+  (Subscribe -> GetStreamingEvents empty heartbeat -> raw delivery ->
+  NewMailEvent drain -> one-shot -> Unsubscribe -> Closed). Batch
+  polls exercise request order, duplicate ids and mixed-owner
+  rejection without draining. Move events carry both folder handles.
 - `tests/ews_mixed.rs` - against `fixtures/ews-mixed-moves.toml`:
   Graph `translateExchangeIds` (per-input verdicts, account scope, a
   mailbox and a message sharing a REST id), the lossless round trip
@@ -1061,8 +1068,9 @@ JMAP sync terminated with `CapabilityChanged`), `Mailbox/queryChanges`
 (always `cannotCalculateChanges`), `Email/query` (RFC 8621 §4.4.2
 comparators `receivedAt` / `sentAt` / `size` / `from` / `to` /
 `subject` / `hasKeyword` / `allInThreadHaveKeyword` /
-`someInThreadHaveKeyword` with `isAscending`, casemap / octet
-collation and an `id` tiebreak; anything else is `unsupportedSort`;
+`someInThreadHaveKeyword` with `isAscending`, advertised
+`i;ascii-casemap` and `i;octet` for text keys, and an `id` tiebreak;
+unsupported comparators return `unsupportedSort`;
 no `sort` keeps the `receivedAt`-desc default the consumer's walk uses),
 `Email/get`, `Thread/get`, `Mailbox/changes` + `Email/changes` walking
 the real per-state change log, plus `Email/set` and `Mailbox/set`
@@ -1198,8 +1206,9 @@ scope by `accountId`. It drives the consumer's contacts sync flow
 (`AddressBook/get` -> `ContactCard/query` -> `ContactCard/get`;
 write-back via `ContactCard/set`). `ContactCard/changes` is RFC
 surface kept for completeness, like `Thread/changes`.
-`AddressBook/set` + `ContactCard/query` sort comparators +
-`ContactCard/copy` stay out of scope (`unknownMethod`).
+`AddressBook/set` and `ContactCard/copy` return `unknownMethod`.
+`ContactCard/query` returns `unsupportedSort` for nonempty comparator
+lists and uses ascending ids for the default order.
 
 JMAP calendars: complete for v0. Session advertises
 `urn:ietf:params:jmap:calendars` whenever the fixture has any
@@ -1217,8 +1226,15 @@ a list rewrite),
 `CalendarEvent/query` (range reads send the viewer's `timeZone` and
 widened `after` / `before` labels with `inCalendar`; search supports
 `text`). Each civil time predicate can match a different live occurrence
-of the series. The mock returns start-sorted series ids and supports
-position and anchor paging. After hydration, the consumer prunes
+of the series. The mock sorts by start by default, supports
+`start` / `uid` / `recurrenceId` comparators, and applies position
+and anchor paging after sorting. The account advertises one calendar
+per event, up to 256 participants, inclusive UTC write bounds, and
+`mayCreateCalendar: false`. See the JMAP reference for the date
+bounds and how updates treat staged records beyond the limits.
+The account advertises `maxExpandedQueryDuration: "PT0S"`. An explicit
+`expandRecurrences: true` returns `cannotCalculateOccurrences`.
+After hydration, the consumer prunes
 candidates it can prove are outside the requested window.
 `CalendarEvent/changes` (the shared account-wide
 `/changes` walk; JMAP carries no per-calendar filter on `/changes`),
@@ -1809,13 +1825,14 @@ account state; Gmail-only flags record nothing. Catchall returns Gmail error env
 structure leaves room for People-API contacts and Drive sibling
 files.
 
-Push (JMAP WebSocket / Gmail Pub/Sub / Graph webhooks): complete for
-v0, in `src/push.rs` (`PushHub`, cloned into every HTTP `AppState` via
-`SharedHandles`). Emission is driven by the existing test-admin
-state-mutation path: `POST /test/fixture/step`, after
-`record_transition`, resolves the touched accounts
-(`Fixture::accounts_touched`) and calls `PushHub::emit_state_advance`
-once per account, so a mutation on account B never pushes account A.
+Push surfaces share the fixture handle's `PushHub` in `src/push.rs`.
+`Fixture::record_transition` stages one snapshot for each account log
+that advances on a live write. Direct protocol writes, fixture steps,
+raw mail deliveries and SMTP Sent filing use the same boundary. The
+write guard releases the fixture lock before publishing the staged
+snapshots in commit order. The announce path arms its hold before the
+guard releases. Graph and Gmail HTTP delivery tasks run asynchronously
+after dispatch.
 Per protocol:
 - JMAP: session advertises `urn:ietf:params:jmap:websocket`
   (`{ url: ws://.../jmap/ws, supportsPush: true }`). `GET /jmap/ws`
@@ -1866,12 +1883,13 @@ Per protocol:
   coalesced wakes still produce one correct diff. No observability
   log of its own (it is live wire transport only); assert via a live
   IMAP connection in tests.
-- EWS streaming: `Subscribe` (StreamingSubscription) registers a
-  subscription on the hub scoped to the bearer-resolved account. On
-  state advance, one `NewMailEvent` (Watermark + TimeStamp) is enqueued
-  per subscription bound to the touched account; the next
-  `GetStreamingEvents` drains the queue (one-shot). Poll-drain model,
-  not a held-open long-poll. See the EWS status section.
+- EWS streaming: `Subscribe` registers mailbox folders and event
+  types for the bearer-resolved account. Account transitions stage
+  item events from before/after mail memberships and folder-object events
+  from before/after mailbox records. Top-level folders use a per-account
+  root that Subscribe accepts as `msgfolderroot` or as its event handle.
+  `GetStreamingEvents` validates the whole id list before draining
+  any queues. See the EWS status section.
 Observability: every emitted JMAP frame and Graph notification is
 logged and every Pub/Sub message kept in a sink, exposed over
 `GET /test/push/jmap`, `GET /test/push/graph`,
@@ -2017,14 +2035,10 @@ URL. A configured Basic login mailbox can supply the address if
 the set is absent.
 
 `[caldav] scheduling = false` stages the other branch: a plain
-RFC 4791 store. It omits BOTH props (an empty element would be a
-half-answer real servers do not give, and would conflate "no
-scheduling" with "scheduling, address unknown") AND stops routing the
-schedule outbox, so a consumer that guessed the conventional URL
-cannot succeed against a server that reported no scheduling. The rest
-of the RFC 4791 surface is untouched - only `event_rsvp` moves. The
-switch defaults ON, so every fixture authored before it existed
-advertises exactly what it did before.
+RFC 4791 store. An explicit request for either scheduling property
+receives a 404 propstat, which the client excludes from discovery.
+POST to the scheduling outbox returns 404 as well. The switch defaults
+to enabled.
 `fixtures/calendar-no-scheduling.toml` mirrors
 `calendar-rsvp-small.toml` field for field so the advertised
 scheduling is the only difference between them.
@@ -2083,10 +2097,10 @@ Public content reads require the owning folder's `Read` right.
 Backed by the org-wide `[[public_folder]]` / `[[public_item]]`
 fixture tables (not account-scoped). Streaming lifecycle wired to
 `PushHub`: `Subscribe` mints a `SubscriptionId` bound to the
-bearer-resolved account; a fixture state advance enqueues a
-`NewMailEvent` per matching subscription; `GetStreamingEvents`
-drains it (one-shot poll-drain, not a held-open long-poll; unknown
-sub -> `ConnectionStatus Closed`); `Unsubscribe` drops it.
+bearer-resolved account and its requested folders and event types.
+`GetStreamingEvents` drains each requested subscription once in
+request order. A failed batch reports its failing ids and leaves
+all queues intact. `Unsubscribe` drops the subscription and its queue.
 `GetFolder` (per-id, the FindFolder folder shape plus the replica
 list when `PropertyTag="0x6698"` is requested; the replica GUID
 address resolves through Autodiscover `AutoDiscoverSMTPAddress` to
@@ -2117,9 +2131,9 @@ cleared; attachment ids are re-minted on both legs.
 Autodiscover request goes through one handler that serves the
 canonical paths plus any `/autodiscover/...` path a row names, picks
 SOAP vs POX from the body, and answers settings where no row matches,
-so a redirect target ends a chain. `NewMailEvent` carries no
-`ParentFolderId` (the push snapshot does not know the folder). XML is
-hand-rolled (`src/ews/xml.rs`), caldav-style. No CreateItem, no
+so a redirect target ends a chain. A `NewMailEvent` carries the
+translated item and parent folder handles. A `MovedEvent` also
+carries the previous parent folder handle. XML is hand-rolled (`src/ews/xml.rs`), caldav-style. No CreateItem, no
 sync-delta, no mailbox-to-mailbox move, no NTLM / Basic auth.
 `fixtures/ews-mixed-moves.toml` + `tests/ews_mixed.rs` cover the mixed
 moves and redirects.
@@ -2178,6 +2192,11 @@ command)) plus protocol-specific fields. Returning a table with
 `{ status = "...", message = "..." }` overrides the response; `nil`
 or no return = pass through.
 
+A callback execution failure or rejected return skips the default
+operation, logs the underlying error to stderr and returns a
+protocol-specific refusal.
+See `reference/fixture-format.md` § "Lua callback execution failures".
+
 Control helpers callable both at script load and inside callbacks:
 `wait(ms)` blocks the current dispatch turn (`std::thread::sleep`,
 safe under the dispatcher mutex - other connections queue briefly
@@ -2190,7 +2209,7 @@ non-zero exit) shutdown. First call wins, so a chatty script
 can't override an earlier `mock_fail` with a later `mock_done`.
 
 Wired across all five protocols. Per-protocol override semantics
-for `Override::Tagged { status, message }`:
+for `Override::Tagged`:
 
 - **IMAP** (`UID FETCH`): tagged response `<tag> <status> <message>`,
   no FETCH untagged emitted. Status is typically `NO`/`BAD`/`OK`.
@@ -2198,8 +2217,11 @@ for `Override::Tagged { status, message }`:
   `("error", {"type": status, "description": message}, callId)`
   inside `methodResponses`.
 - **Microsoft Graph** (`list_folders`, `get_folder`,
-  `list_child_folders`, `list_messages`, `delta_messages`):
-  HTTP 400 with `{"error": {"code": status, "message": message}}`.
+  `list_child_folders`, `list_messages`, `delta_messages` and other
+  hooks): HTTP 400 with `{"error": {"code": status, "message": message}}`.
+  Direct and batched message writes share the `patch_message`,
+  `move_message` and `delete_message` hooks. A refusal in a batch
+  is scoped to the sub-request.
   The `list_users` directory hook also maps
   `Authorization_RequestDenied` to HTTP 403 (see the Graph surface
   contract for the request fields).
@@ -2207,9 +2229,11 @@ for `Override::Tagged { status, message }`:
   command names are listed in `reference/ratatoskr-gmail-surface.md`
   § "Lua hooks"): the Gmail error envelope with `message` as
   `error.message`; a quoted 4xx / 5xx status is the HTTP status,
-  anything else is HTTP 400 with the status as `errors[0].reason`.
-  A write hook fires before any change, with the request's account and
-  targets on `req`.
+  anything else is HTTP 400 with the status as the default
+  `errors[0].reason`. An explicit Gmail-only `reason` sets that field
+  independently. A malformed reason returns HTTP 500 `internalError`
+  and logs a diagnostic to stderr. A write hook fires before any change,
+  with the request's account and targets on `req`.
 - **SMTP** (`MAIL`, `RCPT`, `DATA`, `DATA_END`, `AUTH`): wire response
   `<code> <message>\r\n` where `code` is parsed from the `status`
   field as a `u16` (e.g. `"452"` for rate-limited rejection,
