@@ -15,7 +15,6 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use saehrimnir::ews;
-use saehrimnir::push::{AccountPush, PushHub};
 use saehrimnir::shared::SharedHandles;
 
 fn fixture() -> SharedHandles {
@@ -790,90 +789,187 @@ async fn get_attachment_returns_the_bytes_and_a_per_item_error() {
     assert!(out.contains("ResponseClass=\"Success\""), "{out}");
 }
 
+fn streaming_subscribe(folders: &str, events: &[&str]) -> String {
+    let events: String = events
+        .iter()
+        .map(|event| format!("<t:EventType>{event}</t:EventType>"))
+        .collect();
+    envelope(&format!(
+        "<m:Subscribe><m:StreamingSubscriptionRequest><t:FolderIds>{folders}</t:FolderIds>\
+<t:EventTypes>{events}</t:EventTypes></m:StreamingSubscriptionRequest></m:Subscribe>"
+    ))
+}
+
+fn subscription_id(response: &str) -> &str {
+    response
+        .split_once("<m:SubscriptionId>")
+        .unwrap()
+        .1
+        .split_once("</m:SubscriptionId>")
+        .unwrap()
+        .0
+}
+
+fn streaming_poll(ids: &[&str]) -> String {
+    let ids: String = ids
+        .iter()
+        .map(|id| format!("<t:SubscriptionId>{id}</t:SubscriptionId>"))
+        .collect();
+    envelope(&format!(
+        "<m:GetStreamingEvents><m:SubscriptionIds>{ids}</m:SubscriptionIds>\
+<m:ConnectionTimeout>1</m:ConnectionTimeout></m:GetStreamingEvents>"
+    ))
+}
+
+async fn deliver_for_streaming(admin: &axum::Router, mailbox: &str) -> String {
+    let response = admin.clone().oneshot(Request::post("/test/email")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::json!({
+            "mailbox_ids": [mailbox],
+            "received_at": "2025-12-31T20:00:00Z",
+            "raw": "From: sender@example.com\r\nTo: user@example.com\r\nSubject: delivery\r\n\r\nHello"
+        }).to_string())).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["email_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
 #[tokio::test]
 async fn streaming_subscription_delivers_events_on_state_advance() {
-    // Build the AppState by hand so the test holds the same PushHub the
-    // router serves from, and can drive a state advance.
-    let state = ews::AppState::for_test(fixture());
-    let hub: PushHub = state.shared.push.clone();
-    let app = ews::router(state);
+    let shared = handle_for("fixtures/ews-mixed-moves.toml");
+    let admin = saehrimnir::routes::router(saehrimnir::routes::AppState::for_test(shared.clone()));
+    let app = ews::router(ews::AppState::for_test(shared));
 
-    // Subscribe (no bearer -> primary account).
-    let body = envelope(
-        "<m:Subscribe><m:StreamingSubscriptionRequest>\
-<t:FolderIds><t:DistinguishedFolderId Id=\"inbox\"/></t:FolderIds>\
-<t:EventTypes><t:EventType>NewMailEvent</t:EventType></t:EventTypes>\
-</m:StreamingSubscriptionRequest></m:Subscribe>",
+    let inbox = streaming_subscribe("<t:DistinguishedFolderId Id=\"inbox\"/>", &["NewMailEvent"]);
+    let archive = streaming_subscribe("<t:FolderId Id=\"ews.61726368697665\"/>", &["NewMailEvent"]);
+    let (_, first) = post(app.clone(), "/EWS/Exchange.asmx", &inbox).await;
+    let (_, second) = post(app.clone(), "/EWS/Exchange.asmx", &inbox).await;
+    let (_, other) = post(app.clone(), "/EWS/Exchange.asmx", &archive).await;
+    let (first, second, other) = (
+        subscription_id(&first),
+        subscription_id(&second),
+        subscription_id(&other),
     );
-    let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &body).await;
-    assert!(out.contains("<m:SubscriptionId>"), "{out}");
-    let sub_id = out
-        .split("<m:SubscriptionId>")
-        .nth(1)
-        .unwrap()
-        .split("</m:SubscriptionId>")
-        .next()
-        .unwrap()
-        .to_string();
 
-    // Before any state advance, GetStreamingEvents is an OK heartbeat
-    // with no notifications.
-    let poll = envelope(&format!(
-        "<m:GetStreamingEvents><m:SubscriptionIds>\
-<t:SubscriptionId>{sub_id}</t:SubscriptionId></m:SubscriptionIds>\
-<m:ConnectionTimeout>1</m:ConnectionTimeout></m:GetStreamingEvents>"
-    ));
+    let poll = streaming_poll(&[second, other, first, second]);
+    let heartbeat = concat!(
+        "<m:ResponseCode>NoError</m:ResponseCode>",
+        "<m:Notifications></m:Notifications>",
+        "<m:ConnectionStatus>OK</m:ConnectionStatus>"
+    );
     let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &poll).await;
-    assert!(
-        out.contains(concat!(
-            "<m:ResponseCode>NoError</m:ResponseCode>",
-            "<m:Notifications></m:Notifications>",
-            "<m:ConnectionStatus>OK</m:ConnectionStatus>"
-        )),
-        "{out}"
-    );
-    assert!(!out.contains("<t:NewMailEvent>"), "unexpected event: {out}");
+    assert!(out.contains(heartbeat), "{out}");
+    let item = deliver_for_streaming(&admin, "inbox").await;
 
-    // Drive a state advance on the subscription's account.
-    hub.emit_state_advance(&[AccountPush {
-        account_id: "account-primary".to_string(),
-        email_address: "user@example.com".to_string(),
-        state: "seed.1".to_string(),
-        history_id: 2,
-        gmail_history: true,
-        has_calendars: false,
-        has_contacts: false,
-        change_type: "created".to_string(),
-        resource_id: None,
-    }]);
-
-    // Now the poll drains the queued NewMailEvent.
     let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &poll).await;
     assert!(
         out.contains("</m:Notifications><m:ConnectionStatus>OK</m:ConnectionStatus>"),
         "{out}"
     );
-    assert!(out.contains("<t:NewMailEvent>"), "event missing: {out}");
-    assert!(out.contains("<t:Watermark>W"), "watermark missing: {out}");
-
-    // Draining is one-shot: the next poll is empty again.
+    let rows = ews::xml::blocks(&out, "Notification");
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|row| ews::xml::element_text(row, "SubscriptionId").unwrap())
+        .collect();
+    assert_eq!(ids, [second, first]);
+    let item = saehrimnir::graph::exchange_ids::encode(&item);
+    for row in rows {
+        assert!(row.contains("<t:NewMailEvent><t:Watermark>W"), "{row}");
+        assert!(
+            row.contains(&format!(
+                "<t:TimeStamp>2026-01-01T00:00:01Z</t:TimeStamp>\
+<t:ItemId Id=\"{item}\"/><t:ParentFolderId Id=\"ews.696e626f78\"/></t:NewMailEvent>"
+            )),
+            "{row}"
+        );
+        assert!(!row.contains("CreatedEvent"), "{row}");
+    }
     let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &poll).await;
-    assert!(
-        !out.contains("<t:NewMailEvent>"),
-        "event re-delivered: {out}"
-    );
+    assert!(out.contains(heartbeat), "{out}");
 
-    // Unsubscribe, then the subscription is gone (Closed).
     let unsub = envelope(&format!(
-        "<m:Unsubscribe><m:SubscriptionId>{sub_id}</m:SubscriptionId></m:Unsubscribe>"
+        "<m:Unsubscribe><m:SubscriptionId>{first}</m:SubscriptionId></m:Unsubscribe>"
     ));
     let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &unsub).await;
     assert!(out.contains("ResponseClass=\"Success\""), "{out}");
     let (_, out) = post(app, "/EWS/Exchange.asmx", &poll).await;
     assert!(
-        out.contains("<m:ConnectionStatus>Closed</m:ConnectionStatus>"),
+        out.contains(&format!(
+            "<m:ResponseCode>ErrorInvalidSubscription</m:ResponseCode>\
+<m:ErrorSubscriptionIds><t:SubscriptionId>{first}</t:SubscriptionId></m:ErrorSubscriptionIds>\
+<m:ConnectionStatus>Closed</m:ConnectionStatus>"
+        )),
         "{out}"
     );
+}
+
+#[tokio::test]
+async fn streaming_move_carries_both_folders_and_ignores_mailbox_only_steps() {
+    use saehrimnir::fixture::{ChangeOp, ChangeStep};
+    use saehrimnir::graph::exchange_ids;
+
+    let shared = handle_for("fixtures/ews-mixed-moves.toml");
+    let admin = saehrimnir::routes::router(saehrimnir::routes::AppState::for_test(shared.clone()));
+    let app = ews::router(ews::AppState::for_test(shared.clone()));
+    let id = deliver_for_streaming(&admin, "inbox").await;
+    shared.fixture.write().unwrap().change_script = vec![
+        ChangeStep {
+            id: "move".to_string(),
+            ops: vec![
+                ChangeOp::EmailMove {
+                    id: id.clone(),
+                    mailbox_ids: vec!["archive".to_string()],
+                },
+                ChangeOp::EmailUpdate {
+                    id: id.clone(),
+                    patch: serde_json::json!({"keywords/$seen": true}),
+                },
+            ],
+        },
+        ChangeStep {
+            id: "rename".to_string(),
+            ops: vec![ChangeOp::MailboxUpdate {
+                id: "archive".to_string(),
+                patch: serde_json::json!({"name": "Old Mail"}),
+            }],
+        },
+    ];
+    let subscribe = streaming_subscribe(
+        "<t:DistinguishedFolderId Id=\"inbox\"/>",
+        &["MovedEvent", "ModifiedEvent"],
+    );
+    let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &subscribe).await;
+    let poll = streaming_poll(&[subscription_id(&out)]);
+    let step = || {
+        admin.clone().oneshot(
+            Request::post("/test/fixture/step")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+    };
+
+    assert_eq!(step().await.unwrap().status(), StatusCode::OK);
+    let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &poll).await;
+    assert!(out.contains("<t:MovedEvent>"), "{out}");
+    let item = exchange_ids::encode(&id);
+    let inbox = exchange_ids::encode("inbox");
+    let archive = exchange_ids::encode("archive");
+    assert!(
+        out.contains(&format!(
+            "<t:ItemId Id=\"{item}\"/><t:ParentFolderId Id=\"{archive}\"/>\
+<t:OldItemId Id=\"{item}\"/><t:OldParentFolderId Id=\"{inbox}\"/></t:MovedEvent>"
+        )),
+        "{out}"
+    );
+    assert!(!out.contains("<t:ModifiedEvent>"), "{out}");
+
+    assert_eq!(step().await.unwrap().status(), StatusCode::OK);
+    let (_, out) = post(app, "/EWS/Exchange.asmx", &poll).await;
+    assert!(out.contains("<m:Notifications></m:Notifications>"), "{out}");
 }
 
 // ── Bearer enforcement ──────────────────────────────────────────────
@@ -1008,61 +1104,59 @@ async fn bearer_enforcement_covers_both_ews_mounts() {
 #[tokio::test]
 async fn streaming_subscription_is_owner_only_under_enforcement() {
     let store = saehrimnir::oauth::TokenStore::default();
-    let shared = enforcing_handles(store.clone());
+    let mut fixture =
+        saehrimnir::fixture::load(std::path::Path::new("fixtures/ews-mixed-moves.toml")).unwrap();
+    fixture.oauth.enforce = true;
+    let shared = SharedHandles::for_test(fixture).with_token_store(store.clone());
     let (app, _) = enforcing_mounts(&shared);
+    let admin = saehrimnir::routes::router(saehrimnir::routes::AppState::for_test(shared));
     let owner = store.mint("authorization_code", "account-primary");
     let other = store.mint("authorization_code", "account-shared");
+    let subscribe =
+        streaming_subscribe("<t:DistinguishedFolderId Id=\"inbox\"/>", &["NewMailEvent"]);
 
-    let subscribe = envelope(
-        "<m:Subscribe><m:StreamingSubscriptionRequest>\
-<t:FolderIds><t:DistinguishedFolderId Id=\"inbox\"/></t:FolderIds>\
-<t:EventTypes><t:EventType>NewMailEvent</t:EventType></t:EventTypes>\
-</m:StreamingSubscriptionRequest></m:Subscribe>",
+    let (_, _, local) = post_as(app.clone(), "/EWS/Exchange.asmx", &subscribe, Some(&owner)).await;
+    let (_, _, foreign) =
+        post_as(app.clone(), "/EWS/Exchange.asmx", &subscribe, Some(&other)).await;
+    let (local, foreign) = (subscription_id(&local), subscription_id(&foreign));
+    deliver_for_streaming(&admin, "inbox").await;
+    deliver_for_streaming(&admin, "shared-inbox").await;
+
+    let mixed = streaming_poll(&[local, "unknown&amp;id", foreign]);
+    let (status, _, out) = post_as(app.clone(), "/EWS/Exchange.asmx", &mixed, Some(&owner)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        out.contains(&format!(
+            "<m:ResponseCode>ErrorSubscriptionAccessDenied</m:ResponseCode><m:ErrorSubscriptionIds>\
+<t:SubscriptionId>unknown&amp;id</t:SubscriptionId><t:SubscriptionId>{foreign}</t:SubscriptionId>\
+</m:ErrorSubscriptionIds><m:ConnectionStatus>Closed</m:ConnectionStatus>"
+        )),
+        "{out}"
     );
-    let (_, _, out) = post_as(app.clone(), "/EWS/Exchange.asmx", &subscribe, Some(&owner)).await;
-    let sub_id = out
-        .split("<m:SubscriptionId>")
-        .nth(1)
-        .unwrap()
-        .split("</m:SubscriptionId>")
-        .next()
-        .unwrap()
-        .to_string();
+    assert!(!out.contains("<t:Notification>"), "{out}");
 
-    shared.push.emit_state_advance(&[AccountPush {
-        account_id: "account-primary".to_string(),
-        email_address: "user@example.com".to_string(),
-        state: "seed.1".to_string(),
-        history_id: 2,
-        gmail_history: true,
-        has_calendars: false,
-        has_contacts: false,
-        change_type: "created".to_string(),
-        resource_id: None,
-    }]);
+    let empty_id = streaming_poll(&[local, ""]);
+    let (_, _, out) = post_as(app.clone(), "/EWS/Exchange.asmx", &empty_id, Some(&owner)).await;
+    assert!(
+        out.contains("<m:ResponseCode>ErrorInvalidSubscription</m:ResponseCode>"),
+        "{out}"
+    );
+    assert!(!out.contains("<m:ErrorSubscriptionIds>"), "{out}");
 
-    let poll = envelope(&format!(
-        "<m:GetStreamingEvents><m:SubscriptionIds>\
-<t:SubscriptionId>{sub_id}</t:SubscriptionId></m:SubscriptionIds>\
-<m:ConnectionTimeout>1</m:ConnectionTimeout></m:GetStreamingEvents>"
-    ));
     let unsub = envelope(&format!(
-        "<m:Unsubscribe><m:SubscriptionId>{sub_id}</m:SubscriptionId></m:Unsubscribe>"
+        "<m:Unsubscribe><m:SubscriptionId>{local}</m:SubscriptionId></m:Unsubscribe>"
     ));
+    let (_, _, out) = post_as(app.clone(), "/EWS/Exchange.asmx", &unsub, Some(&other)).await;
+    assert!(
+        out.contains("<m:ResponseCode>ErrorSubscriptionAccessDenied</m:ResponseCode>"),
+        "{out}"
+    );
 
-    for body in [&poll, &unsub] {
-        let (status, _, out) = post_as(app.clone(), "/EWS/Exchange.asmx", body, Some(&other)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(
-            out.contains("<m:ResponseCode>ErrorSubscriptionAccessDenied</m:ResponseCode>"),
-            "{out}"
-        );
+    for (id, token) in [(local, &owner), (foreign, &other)] {
+        let poll = streaming_poll(&[id]);
+        let (_, _, out) = post_as(app.clone(), "/EWS/Exchange.asmx", &poll, Some(token)).await;
+        assert!(out.contains("<t:NewMailEvent>"), "{out}");
     }
-
-    // The foreign attempts neither drained the event nor dropped the
-    // subscription: the owner still receives it, then unsubscribes.
-    let (_, _, out) = post_as(app.clone(), "/EWS/Exchange.asmx", &poll, Some(&owner)).await;
-    assert!(out.contains("<t:NewMailEvent>"), "{out}");
     let (_, _, out) = post_as(app, "/EWS/Exchange.asmx", &unsub, Some(&owner)).await;
     assert!(out.contains("ResponseClass=\"Success\""), "{out}");
 }

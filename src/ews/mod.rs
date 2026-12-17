@@ -33,8 +33,8 @@
 //!
 //! Streaming subscriptions register on the shared [`crate::push::
 //! PushHub`]; a fixture state advance (`POST /test/fixture/step`)
-//! enqueues a notification per subscription bound to the touched
-//! account, which the next `GetStreamingEvents` drains - the same
+//! enqueues mail events for the affected folders, which the next
+//! `GetStreamingEvents` drains - the same
 //! mechanism the JMAP WebSocket / Gmail Pub/Sub / Graph webhook
 //! surfaces use.
 //!
@@ -44,9 +44,8 @@
 //! CalDAV module's small-well-known-bodies style. Public mail items are
 //! writable (read state, flag, categories, delete, move) with the
 //! folder's `EffectiveRights` enforced; see the public-item writes
-//! section. NewMail streaming
-//! events carry Watermark + TimeStamp only (no fabricated ItemId or
-//! ParentFolderId) - enough to prove the push fired.
+//! section. Streaming events identify the mailbox items and folders touched
+//! by a fixture step.
 
 mod item_read;
 mod public_mail;
@@ -62,7 +61,8 @@ use axum::{
     routing::post,
 };
 
-use crate::push::EwsSubscription;
+use crate::graph::exchange_ids;
+use crate::push::ews::{QueuedEvent, SubscriptionError};
 use crate::shared::SharedHandles;
 
 use self::public_read::{DENIED_CODE, DENIED_MESSAGE, ReadError};
@@ -138,34 +138,13 @@ pub fn router(state: AppState) -> Router {
     crate::listener::with_bearer(inner, &shared, crate::listener::empty_deny)
 }
 
-/// Under enforcement, whether the caller may touch subscription `sub`.
-/// A valid bearer only proves the caller is SOME account; without this
-/// check account B could drain or drop account A's streaming
-/// subscription by id. Real EWS answers that with
-/// `ErrorSubscriptionAccessDenied`. Accept-all mode (enforcement off)
-/// skips it: a client there may present no token at all, which
-/// resolves to the primary account and would wrongly deny a
-/// subscription bound to any other one.
-fn subscription_access_denied(
-    state: &AppState,
-    headers: &HeaderMap,
-    sub: &EwsSubscription,
-) -> bool {
+/// Resolve ownership before taking the subscription registry lock.
+fn subscription_owner(state: &AppState, headers: &HeaderMap) -> Option<String> {
     let fixture = state.fixture();
-    if !fixture.oauth.enforce {
-        return false;
-    }
-    crate::oauth::account_from_bearer(&fixture, &state.shared.token_store, headers)
-        != sub.account_id
-}
-
-/// The per-operation `ErrorSubscriptionAccessDenied` response for
-/// `op` (`GetStreamingEvents` / `Unsubscribe`).
-fn subscription_access_denied_response(op: &str) -> Response {
-    operation_response(
-        op,
-        &error_message(op, "ErrorSubscriptionAccessDenied", None, false, ""),
-    )
+    fixture
+        .oauth
+        .enforce
+        .then(|| crate::oauth::account_from_bearer(&fixture, &state.shared.token_store, headers))
 }
 
 /// Wrap an operation-response fragment in the SOAP envelope + emit as
@@ -1870,17 +1849,82 @@ fn public_to_mailbox(
 
 // ── Streaming subscription lifecycle ────────────────────────────────
 
-/// `Subscribe` (StreamingSubscription). Registers a subscription on the
-/// PushHub scoped to the bearer-resolved account and returns a minted
-/// `SubscriptionId`.
-fn subscribe(state: &AppState, headers: &HeaderMap, _body: &str) -> Response {
+/// Register the requested mailbox folders and notification types.
+fn subscribe(state: &AppState, headers: &HeaderMap, body: &str) -> Response {
+    use crate::fixture::Role;
+
+    let error = |code| {
+        operation_response(
+            "Subscribe",
+            &error_message("Subscribe", code, None, false, ""),
+        )
+    };
+    let Some(request) = xml::blocks(body, "StreamingSubscriptionRequest")
+        .into_iter()
+        .next()
+    else {
+        return error("ErrorInvalidArgument");
+    };
+    let event_names: std::collections::HashSet<_> = xml::blocks(request, "EventTypes")
+        .into_iter()
+        .flat_map(|block| xml::all_text_exact(block, "EventType"))
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    if event_names.is_empty() {
+        return error("ErrorInvalidArgument");
+    }
+
+    let fixture = state.fixture();
     let account_id =
-        crate::oauth::account_from_bearer(&state.fixture(), &state.shared.token_store, headers);
+        crate::oauth::account_from_bearer(&fixture, &state.shared.token_store, headers);
+    let all_folders = xml::element_attr(
+        body,
+        "StreamingSubscriptionRequest",
+        "SubscribeToAllFolders",
+    )
+    .is_some_and(|value| matches!(value.as_str(), "true" | "1"));
+    let mut folders = std::collections::HashSet::new();
+    if let Some(block) = xml::blocks(request, "FolderIds").into_iter().next() {
+        for id in xml::all_element_attr(block, "FolderId", "Id") {
+            let Some(id) = exchange_ids::decode(&xml::unescape(&id)).filter(|id| {
+                fixture
+                    .mailboxes_for(&account_id)
+                    .any(|folder| folder.id == *id)
+            }) else {
+                return error("ErrorFolderNotFound");
+            };
+            folders.insert(id);
+        }
+        for name in xml::all_element_attr(block, "DistinguishedFolderId", "Id") {
+            let role = match name.as_str() {
+                "sentitems" => Ok(Role::Sent),
+                "deleteditems" => Ok(Role::Trash),
+                "junkemail" => Ok(Role::Junk),
+                _ => Role::parse(&name),
+            };
+            let Some(folder) = role.ok().and_then(|role| {
+                fixture
+                    .mailboxes_for(&account_id)
+                    .find(|folder| folder.role == Some(role))
+            }) else {
+                return error("ErrorFolderNotFound");
+            };
+            folders.insert(folder.id.clone());
+        }
+    }
+    if !all_folders && folders.is_empty() {
+        return error("ErrorFolderNotFound");
+    }
+    drop(fixture);
+
     let id = format!("ews-sub-{}", state.shared.push.next_seq());
-    state.shared.push.ews_create_subscription(EwsSubscription {
-        id: id.clone(),
+    state.shared.push.ews().create(
+        id.clone(),
         account_id,
-    });
+        (!all_folders).then_some(folders),
+        event_names,
+    );
     let message = format!(
         "<m:SubscribeResponseMessage ResponseClass=\"Success\">\
 <m:ResponseCode>NoError</m:ResponseCode>\
@@ -1890,75 +1934,98 @@ fn subscribe(state: &AppState, headers: &HeaderMap, _body: &str) -> Response {
     operation_response("Subscribe", &message)
 }
 
-/// `GetStreamingEvents` - drain and return the notifications queued for
-/// the subscription since the last poll. Unknown subscription -> a
-/// `Closed` connection status; a known one with no pending events -> a
-/// heartbeat-shaped `OK` with an empty notifications set.
 fn get_streaming_events(state: &AppState, headers: &HeaderMap, body: &str) -> Response {
-    let sub_id = xml::element_text(body, "SubscriptionId").unwrap_or_default();
-    let Some(sub) = state.shared.push.ews_get_subscription(&sub_id) else {
-        return operation_response(
-            "GetStreamingEvents",
-            &error_message(
+    let ids: Vec<_> = xml::blocks(body, "GetStreamingEvents")
+        .into_iter()
+        .flat_map(|operation| xml::blocks(operation, "SubscriptionIds"))
+        .flat_map(|block| xml::all_text_exact(block, "SubscriptionId"))
+        .map(|id| id.trim().to_string())
+        .collect();
+    let owner = subscription_owner(state, headers);
+    let notifications = match state.shared.push.ews().poll(&ids, owner.as_deref()) {
+        Ok(notifications) => notifications,
+        Err(error) => {
+            let code = if error.denied {
+                "ErrorSubscriptionAccessDenied"
+            } else {
+                "ErrorInvalidSubscription"
+            };
+            let mut children = String::new();
+            if !error.failed_ids.is_empty() {
+                children.push_str("<m:ErrorSubscriptionIds>");
+                for id in error.failed_ids {
+                    children.push_str(&format!(
+                        "<t:SubscriptionId>{}</t:SubscriptionId>",
+                        xml::escape(id)
+                    ));
+                }
+                children.push_str("</m:ErrorSubscriptionIds>");
+            }
+            children.push_str("<m:ConnectionStatus>Closed</m:ConnectionStatus>");
+            return operation_response(
                 "GetStreamingEvents",
-                "ErrorInvalidSubscription",
-                None,
-                false,
-                "<m:ConnectionStatus>Closed</m:ConnectionStatus>",
-            ),
-        );
-    };
-    if subscription_access_denied(state, headers, &sub) {
-        return subscription_access_denied_response("GetStreamingEvents");
-    }
-    let events = state.shared.push.ews_drain_events(&sub_id);
-    let notifications = if events.is_empty() {
-        String::new()
-    } else {
-        let mut inner_events = String::new();
-        for ev in &events {
-            let watermark = ev.get("watermark").and_then(|v| v.as_str()).unwrap_or("");
-            let timestamp = ev.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
-            // No `ParentFolderId`: the push snapshot does not record which
-            // mailbox changed (email placements carry no container), and
-            // a fabricated one would steer the client to the wrong folder.
-            // Without it the client wakes with an unscoped hint and resyncs.
-            inner_events.push_str(&format!(
-                "<t:NewMailEvent><t:Watermark>{}</t:Watermark>\
-<t:TimeStamp>{}</t:TimeStamp></t:NewMailEvent>",
-                xml::escape(watermark),
-                xml::escape(timestamp),
-            ));
+                &error_message("GetStreamingEvents", code, None, false, &children),
+            );
         }
-        format!(
-            "<m:Notification><t:SubscriptionId>{}</t:SubscriptionId>{inner_events}</m:Notification>",
-            xml::escape(&sub_id)
-        )
     };
-    let message = format!(
+
+    let mut message = String::from(
         "<m:GetStreamingEventsResponseMessage ResponseClass=\"Success\">\
-<m:ResponseCode>NoError</m:ResponseCode>\
-<m:Notifications>{notifications}</m:Notifications>\
-<m:ConnectionStatus>OK</m:ConnectionStatus>\
-</m:GetStreamingEventsResponseMessage>",
+<m:ResponseCode>NoError</m:ResponseCode><m:Notifications>",
     );
+    for notification in notifications {
+        message.push_str(&format!(
+            "<t:Notification><t:SubscriptionId>{}</t:SubscriptionId>",
+            xml::escape(notification.id)
+        ));
+        for event in notification.events {
+            write_streaming_event(&mut message, &event);
+        }
+        message.push_str("</t:Notification>");
+    }
+    message.push_str("</m:Notifications><m:ConnectionStatus>OK</m:ConnectionStatus></m:GetStreamingEventsResponseMessage>");
     operation_response("GetStreamingEvents", &message)
 }
 
-/// `Unsubscribe` - drop the streaming subscription.
+fn write_streaming_event(out: &mut String, event: &QueuedEvent) {
+    let tag = event.item.kind.element_name();
+    let item_id = exchange_ids::encode(&event.item.item_id);
+    let folder_id = exchange_ids::encode(&event.item.folder_id);
+    let watermark = xml::escape(&event.watermark);
+    let timestamp = event.timestamp;
+    out.push_str(&format!(
+        "<t:{tag}><t:Watermark>{watermark}</t:Watermark><t:TimeStamp>{timestamp}</t:TimeStamp>\
+<t:ItemId Id=\"{item_id}\"/><t:ParentFolderId Id=\"{folder_id}\"/>"
+    ));
+    if let Some(old_folder_id) = &event.item.old_folder_id {
+        let old_folder_id = exchange_ids::encode(old_folder_id);
+        out.push_str(&format!(
+            "<t:OldItemId Id=\"{item_id}\"/><t:OldParentFolderId Id=\"{old_folder_id}\"/>"
+        ));
+    }
+    out.push_str(&format!("</t:{tag}>"));
+}
+
+/// `Unsubscribe` - drop the streaming subscription and its pending events.
 fn unsubscribe(state: &AppState, headers: &HeaderMap, body: &str) -> Response {
     let sub_id = xml::element_text(body, "SubscriptionId").unwrap_or_default();
-    if let Some(sub) = state.shared.push.ews_get_subscription(&sub_id)
-        && subscription_access_denied(state, headers, &sub)
+    let owner = subscription_owner(state, headers);
+    let message = match state
+        .shared
+        .push
+        .ews()
+        .remove(&xml::unescape(&sub_id), owner.as_deref())
     {
-        return subscription_access_denied_response("Unsubscribe");
-    }
-    let message = if state.shared.push.ews_delete_subscription(&sub_id) {
-        "<m:UnsubscribeResponseMessage ResponseClass=\"Success\">\
+        Ok(()) => "<m:UnsubscribeResponseMessage ResponseClass=\"Success\">\
 <m:ResponseCode>NoError</m:ResponseCode></m:UnsubscribeResponseMessage>"
-            .to_string()
-    } else {
-        error_message("Unsubscribe", "ErrorInvalidSubscription", None, false, "")
+            .to_string(),
+        Err(reason) => {
+            let code = match reason {
+                SubscriptionError::Unknown => "ErrorInvalidSubscription",
+                SubscriptionError::Denied => "ErrorSubscriptionAccessDenied",
+            };
+            error_message("Unsubscribe", code, None, false, "")
+        }
     };
     operation_response("Unsubscribe", &message)
 }
@@ -1977,7 +2044,7 @@ fn error_message(
     code: &str,
     text: Option<&str>,
     descriptive_link: bool,
-    children: &'static str,
+    children: &str,
 ) -> String {
     let message_text = text.map_or_else(String::new, |text| {
         format!("<m:MessageText>{}</m:MessageText>", xml::escape(text))

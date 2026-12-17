@@ -7,8 +7,9 @@ A5b (public folders + EWS-streaming push).
 The consumer is ratatoskr's Graph account client (vendored under
 `research/bifrost`, `crates/graph/src/ews/` for the SOAP client). The
 doc began from the published EWS / Autodiscover schemas; the sections
-below that name a client behavior were checked against that source, and
-the client is the authority where the two differ.
+below that name a client behavior were checked against that source.
+Streaming moves carry both folder handles as defined by EWS. The client
+currently routes by the destination handle.
 
 ## Listener
 
@@ -474,48 +475,50 @@ A loop is staged as written; detecting it is the client's job.
 
 ## Streaming notifications (wired to PushHub)
 
-Streaming-subscription lifecycle, wired through the shared
-`crate::push::PushHub` like the JMAP WebSocket / Gmail Pub/Sub / Graph
-webhook surfaces:
+Streaming subscriptions use the shared `crate::push::PushHub` and the same
+fixture step trigger as the JMAP, Gmail and Graph push surfaces.
 
-- `Subscribe` (StreamingSubscriptionRequest) - registers a
-  subscription scoped to the bearer-resolved account; returns a minted
-  `SubscriptionId`.
-- `GetStreamingEvents` - drains and returns the notifications queued
-  for the subscription since the last poll. A fixture state advance
-  (`POST /test/fixture/step` -> `PushHub::emit_state_advance`) enqueues
-  one `NewMailEvent` (Watermark + TimeStamp, no `ParentFolderId`) per
-  subscription bound to the touched account. The push snapshot does not
-  record which mailbox changed (email placements carry no container),
-  and the client matches a `ParentFolderId` against the translated folder
-  ids it subscribed, so a
-  fabricated one would steer it to the wrong folder; without one it
-  wakes with an unscoped hint and resyncs. Draining
-  is one-shot. Known subscription, no pending events -> `OK`
-  heartbeat with an empty `Notifications`. Both success responses emit
-  `ResponseCode`, then `Notifications`, then `ConnectionStatus`, in
-  [MS-OXWSNTIF](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxwsntif/fcc4a799-daf0-4fdf-be8f-ae0aa39ae6a9)
-  schema order. Unknown subscription ->
-  `ConnectionStatus = Closed` + `ErrorInvalidSubscription`.
-- `Unsubscribe` - drops the subscription (and its queue).
+- `Subscribe` registers the bearer-resolved account's mailbox folders and
+  event types and returns a minted `SubscriptionId`. Explicit folders use
+  the handles returned by Graph `translateExchangeIds` or distinguished
+  names backed by fixture mailbox roles (including `inbox`, `sentitems`,
+  `deleteditems`, and `junkemail`). Unknown, public and foreign folders
+  return `ErrorFolderNotFound`. `SubscribeToAllFolders="true"` covers the
+  account's mailbox folders.
+- `GetStreamingEvents` validates every requested id before draining queues.
+  Repeated ids count once at their first occurrence. A successful poll
+  emits `ResponseCode`, `Notifications` (one `t:Notification` per subscription
+  with queued events, in request order), then `ConnectionStatus=OK`. An
+  empty queue produces an empty `Notifications` heartbeat. A failing poll
+  leaves every queue intact and returns `ErrorSubscriptionIds` in request
+  order, followed by `ConnectionStatus=Closed`. Unknown ids and empty
+  collections give `ErrorInvalidSubscription`. Empty ids fail the poll
+  without being echoed. Under bearer enforcement, foreign subscriptions
+  fail with `ErrorSubscriptionAccessDenied`, which takes precedence if
+  the same poll also contains an invalid id.
+- `Unsubscribe` removes the subscription and its queue. With bearer
+  enforcement it also returns `ErrorSubscriptionAccessDenied` for another
+  account's subscription. With enforcement off, poll and unsubscribe
+  accept a subscription id from any account.
 
-Under `[oauth] enforce = true`, `GetStreamingEvents` and `Unsubscribe`
-on a subscription bound to a different account than the bearer's
-answer `ResponseClass="Error"` with `ErrorSubscriptionAccessDenied`
-(real EWS's code for another account's subscription) and neither
-drain nor drop it. With enforcement off there is no check: a
-token-less caller resolves to the primary account and would otherwise
-be denied every non-primary subscription.
+Committed fixture steps and raw mail injections stage item events from the
+mailbox memberships at the two ends of the step. Each event carries a
+watermark derived from the account state and event ordinal, a UTC timestamp
+at the mock epoch (2026-01-01) plus the account's transition count in seconds,
+and real `ItemId` and `ParentFolderId` handles. The item handle uses the
+Graph item id. A newly delivered item adds `NewMailEvent` to its
+`CreatedEvent` in each receiving folder other than Sent or Drafts, unless
+the message carries the draft flag. A single-folder move within an account
+produces `MovedEvent` with both folder ids. A move and flag change in the
+same step produce one move event. Other membership changes produce creates
+and deletes per affected folder, and an item still in a folder produces a
+modify event when the step touches it. Delivery is limited to requested event
+types and folders, matching either folder on a move. A step with no
+mailbox item event adds nothing to the queue.
 
-This is a poll-drain model, not a true held-open long-poll: it keeps
-the surface deterministic (step, then poll) and testable via
-`oneshot`. The client does not need the connection held: its stream loop
-reads a body that ends
-cleanly with no partial frame as a finished poll and polls again, and
-reports a loss only for a body cut mid-frame. NewMail events omit a
-fabricated `ItemId` - the Watermark + TimeStamp are enough to prove the
-push fired; add a real item id if a client reacts to the event by
-`GetItem`-ing it.
+This is a one-shot poll-drain model. The client sees a complete SOAP body
+and polls again. The response uses the
+[MS-OXWSNTIF messages schema](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxwsntif/8aa7c9c7-e3c3-4dd5-93d9-32b4a4981ce0).
 
 ## Out of scope
 
