@@ -131,7 +131,7 @@ fn deny(failure: BearerFailure) -> Response {
     error(failure.status(), failure.message(), "authError")
 }
 
-/// Google Calendar error envelope (the shape bifrost's Calendar client
+/// Google Calendar error envelope (the shape the Google Calendar client
 /// reads back); see `crate::listener::google_error`.
 pub fn error(status: StatusCode, message: &str, reason: &str) -> Response {
     crate::listener::google_error(status, message, reason, false)

@@ -17,7 +17,7 @@
 //! `$select` is parsed but ignored: we always emit the full contact
 //! projection (emails, the three phone buckets, the three address
 //! slots, `organizations[0]` as companyName / jobTitle / department,
-//! personalNotes). Real Graph honours $select, but bifrost always asks
+//! personalNotes). Real Graph honours $select, but the client always asks
 //! for that whole set, so the mock can omit the projection.
 
 use axum::{
@@ -112,7 +112,7 @@ pub fn router() -> Router<AppState> {
             "/v1.0/users/{user}/contacts",
             get(list_all_contacts_user).post(create_contact_default_user),
         )
-        // Contact photo. bifrost uploads through the two folder-agnostic
+        // Contact photo. The client uploads through the two folder-agnostic
         // forms only (`put_photo` in its Graph contacts module).
         .route(
             "/v1.0/me/contacts/{contact}/photo/$value",
@@ -316,8 +316,7 @@ async fn get_contact_user(
 
 // ── Contact photo ───────────────────────────────────────────────────
 
-/// Graph documents contact photo uploads as JPEG of at most 4 MB;
-/// bifrost enforces the same bound client-side (`GRAPH_PHOTO_MAX_BYTES`).
+/// Graph documents contact photo uploads as JPEG of at most 4 MB.
 const PHOTO_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 async fn get_photo_me(State(state): State<AppState>, Path(contact): Path<String>) -> Response {
@@ -394,7 +393,7 @@ fn get_photo_impl(state: &AppState, account_id: &str, contact: &str) -> Response
 /// than `image/jpeg`, an empty body, bytes without the JPEG
 /// start-of-image signature (the mock's sniffing rule), or more than
 /// 4 MB. Re-uploading the stored JPEG is a no-op (no transition), which
-/// is what makes bifrost's replay of the PUT idempotent; any other
+/// is what makes the client's replay of the PUT idempotent; any other
 /// accepted upload records `contact_updated`.
 async fn put_photo_impl(
     state: &AppState,
@@ -497,7 +496,7 @@ async fn list_folders_impl(
     // Real Graph's `/contactFolders` lists the folders directly inside
     // the default Contacts folder - never the default folder itself,
     // and never a grandchild (those are reached via `childFolders`).
-    // bifrost synthesises the default book (id `contacts`, synced via
+    // The client synthesises the default book (id `contacts`, synced via
     // `/contacts/delta`), so listing the default here made it discover
     // that book twice.
     let default_id = default_folder_id(&fixture, account_id);
@@ -557,7 +556,7 @@ async fn get_folder_impl(state: AppState, account_id: &str, folder: &str) -> Res
 }
 
 /// `GET .../contactFolders/{id}/childFolders`: the folders whose
-/// `parent_folder_id` is `{id}`. bifrost's address-book discovery
+/// `parent_folder_id` is `{id}`. The client's address-book discovery
 /// walks this for EVERY folder `/contactFolders` returns (nested
 /// books are only reachable that way on real Graph), so a leaf must
 /// answer an empty collection, not a 404 - a 404 fails discovery
@@ -722,7 +721,7 @@ async fn list_contacts_impl(
     ok_json(Value::Object(envelope))
 }
 
-/// `GET /v1.0/me/contacts` (account-wide, folder-agnostic). bifrost's
+/// `GET /v1.0/me/contacts` (account-wide, folder-agnostic). The client's
 /// `contacts_list(None)` / `contact_search(None)` hit this when no
 /// address book is named (the mock only had the folder-scoped
 /// `/contactFolders/{id}/contacts` and the single `/contacts/{id}`).
@@ -857,7 +856,7 @@ async fn get_contact_impl(state: AppState, account_id: &str, contact: &str) -> R
 
 /// Contact delta. `folder = Some(id)` is the folder-scoped
 /// `/contactFolders/{id}/contacts/delta`; `None` is the mailbox-level
-/// `/contacts/delta`, which bifrost drives for its synthetic default
+/// `/contacts/delta`, which the client drives for its synthetic default
 /// book (id `contacts`) since the default Contacts folder has no
 /// translated folder id on its side. Real Graph's `/me/contacts`
 /// collection is the default Contacts folder's items, so `None`
@@ -1053,7 +1052,7 @@ fn serialize_folder(folder: &ContactFolder, default_id: Option<&str>) -> Value {
 
 // ── Contact mutation (create / update / delete) ─────────────────────
 //
-// bifrost's contact pipeline: create POST .../contacts (default
+// The client's contact writes: create POST .../contacts (default
 // folder) or .../contactFolders/{id}/contacts; update PATCH (sparse)
 // .../contacts/{id}; delete DELETE .../contacts/{id}. Mutations land
 // on the shared `Contact` set through `Fixture::mutate`, recording
@@ -1696,7 +1695,7 @@ fn parse_graph_emails(v: &Value) -> Result<Vec<ContactEmail>, String> {
 
 /// The contact list `$filter`: absent is unfiltered; present, it must
 /// be exactly `emailAddresses/any(v:v/address eq '<address>')` - the
-/// one shape bifrost sends (`contact_search_path`, for an exact-address
+/// one shape the client sends (for an exact-address
 /// query, with `'` doubled per OData). Whitespace outside the literal is
 /// free, the lambda variable any identifier but the same on both sides.
 /// Anything else - another shape, an empty value, a repeated `$filter`

@@ -18,12 +18,13 @@
 //!   `contacts/delta` and the People listener observe, so a JMAP write
 //!   surfaces cross-protocol.
 //!
-//! bifrost's contacts sync (`crates/jmap/src/sync/contacts.rs`) drives
+//! The client's contacts sync drives
 //! `AddressBook/get` (all) -> `ContactCard/query` (paged) ->
-//! `ContactCard/get` (by ids); delta via `ContactCard/changes`;
-//! write-back via `ContactCard/set`. It reaches this surface only when
-//! the session advertises `urn:ietf:params:jmap:contacts`, which
-//! `routes::session` now does whenever the fixture carries contacts.
+//! `ContactCard/get` (by ids); write-back via `ContactCard/set`. It
+//! never issues `ContactCard/changes`, which this module serves as RFC
+//! surface only. It reaches this surface only when the session
+//! advertises `urn:ietf:params:jmap:contacts`, which `routes::session`
+//! does whenever the fixture carries contacts.
 
 use serde_json::{Map, Value, json};
 
@@ -43,7 +44,7 @@ const QUERY_LIMIT_DEFAULT: u64 = 50;
 // ── AddressBook/get ─────────────────────────────────────────────────
 
 /// RFC 9610 §1.4 (a JMAP `/get`). Projects each fixture
-/// `ContactFolder` to an AddressBook. bifrost reads `id`, `name`,
+/// `ContactFolder` to an AddressBook. The client reads `id`, `name`,
 /// `isDefault`, and `myRights` (the write-capability gate).
 pub(crate) fn address_book_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
@@ -249,7 +250,7 @@ fn card_map(c: &Contact) -> Map<String, Value> {
     // `organizations` + `titles`: keys zero-padded so lexical order is
     // list order. A title-only organization is an Organization with an
     // empty name (JSContact titles must point at an organization to be
-    // read as one by bifrost). Department has no JSContact slot.
+    // read as one by the client). Department has no JSContact slot.
     if !c.organizations.is_empty() {
         let mut orgs = Map::new();
         let mut titles = Map::new();
@@ -282,7 +283,7 @@ fn card_map(c: &Contact) -> Map<String, Value> {
 
     // `addresses`: street lines as `name` components (one per line),
     // then locality / region / postcode / country; `full` is the stored
-    // formatted text (bifrost reads it as such).
+    // formatted text (the client reads it as such).
     if !c.addresses.is_empty() {
         let mut addrs = Map::new();
         for (i, a) in c.addresses.iter().enumerate() {
@@ -348,7 +349,7 @@ fn card_map(c: &Contact) -> Map<String, Value> {
 // ── ContactCard/query ───────────────────────────────────────────────
 
 /// RFC 9610 §2.4 (a JMAP `/query`). Same envelope as `Email/query`.
-/// v0 supports the two filter conditions bifrost sends:
+/// v0 supports the two filter conditions the client sends:
 /// `inAddressBook` (folder membership) and `text` (case-insensitive
 /// substring across display name + email addresses). Results sort by
 /// contact id ascending for byte-stable paging.
@@ -422,7 +423,7 @@ pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Valu
 
 /// v0 `ContactCard/query` filter. Condition keys are AND-ed; the
 /// FilterOperator form (`operator` + `conditions`) is rejected because
-/// bifrost never sends one.
+/// the client never sends one.
 #[derive(Default)]
 struct Filter {
     in_address_book: Option<String>,
@@ -494,7 +495,7 @@ fn parse_filter(raw: Option<&Value>) -> Result<Filter, Value> {
 // ── ContactCard/set ─────────────────────────────────────────────────
 
 /// RFC 9610 §2.6. v0 accepts the create / update / destroy maps
-/// bifrost's write-back drives. Mutations apply in-place, bump
+/// the client's write-back drives. Mutations apply in-place, bump
 /// `state`, and record `contact_*` transitions visible to the next
 /// `ContactCard/changes` (and Graph `contacts/delta`). Every property a
 /// create or update names is stored or refused (`invalidProperties`),
@@ -671,7 +672,7 @@ fn apply_contact_patch(
     patch: &Value,
 ) -> Result<(), Value> {
     let entries = parse_patch(patch)?;
-    // `addressBookIds` is an `Id[Boolean]` set (RFC 9610 §2): bifrost's
+    // `addressBookIds` is an `Id[Boolean]` set (RFC 9610 §2): the client's
     // move sends it as member paths, `addressBookIds/<old>: null` +
     // `addressBookIds/<new>: true`. RFC 9610 §2 also requires at least
     // one address book, and the fixture `Contact` holds exactly one, so
@@ -863,7 +864,7 @@ fn check_keys(obj: &Map<String, Value>, allowed: &[&str], prop: &str) -> Result<
 }
 
 /// Map entries in list order: keys compared as (prefix, numeric suffix),
-/// so `e2` precedes `e10` (bifrost keys from `e0` unpadded) and the
+/// so `e2` precedes `e10` (the client keys from `e0` unpadded) and the
 /// zero-padded keys the mock emits sort the same way.
 fn ordered_entries<'a>(
     v: Option<&'a Value>,

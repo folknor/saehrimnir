@@ -143,7 +143,7 @@ fn require_event_write(fix: &Fixture, account_id: &str, calendar_id: &str) -> Re
 /// (it came from no invitation) or the organizer the projection emits is
 /// the account's own address, its scheduling address
 /// (`ParticipantIdentity/get`); false for an invitation from elsewhere.
-/// bifrost sends `sendSchedulingMessages` on an RSVP only when it reads
+/// The client sends `sendSchedulingMessages` on an RSVP only when it reads
 /// false, so an absent value made it reply to itself on the organizer's
 /// own copy. A write carrying `isOrigin` is ignored, as for every
 /// server-set property.
@@ -177,9 +177,8 @@ fn serialize_event_for(fixture: &Fixture, e: &Event) -> Value {
 // ── ParticipantIdentity/get ─────────────────────────────────────────
 
 /// `ParticipantIdentity/get` (JMAP Calendars): the addresses the account
-/// takes part in scheduling as. bifrost's JMAP RSVP asks for them first
-/// and answers as the participant whose `calendarAddress` matches one
-/// (`calendar_ops.rs` `participant_identity_addresses`); with no
+/// takes part in scheduling as. The client's JMAP RSVP asks for them first
+/// and answers as the participant whose `calendarAddress` matches one; with no
 /// identity it cannot RSVP at all. Each account has exactly one, its own
 /// address: id `participant-<accountId>`, `calendarAddress`
 /// `mailto:<account name>` (the scheme the participant projection
@@ -268,12 +267,12 @@ pub(crate) fn calendar_event_get(fixture: &Fixture, args: &Value) -> Result<Valu
 // ── CalendarEvent/query ─────────────────────────────────────────────
 
 /// RFC 8621 (JMAP Calendars) `CalendarEvent/query`. Same envelope as
-/// `Email/query`. bifrost's calendar read (`sync/calendar_ops.rs`)
+/// `Email/query`. The client's calendar read
 /// sends an AND FilterOperator of `inCalendar` + `after` + `before`
 /// (and `text` for search). The time filter matches a series when one
 /// of its live occurrences overlaps the window (the shared expander in
 /// `crate::recurrence`); the result is still the stored event, since
-/// bifrost never asks for `expandRecurrences`. Results sort by
+/// the client never asks for `expandRecurrences`. Results sort by
 /// `start` ascending with `id` lexicographic as a deterministic
 /// tiebreak, for byte-stable paging.
 // `expect()` calls are bounds-checked one line above each use; they
@@ -352,7 +351,7 @@ pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Va
     Ok(Value::Object(out))
 }
 
-/// v0 `CalendarEvent/query` filter. Supports the conditions bifrost
+/// v0 `CalendarEvent/query` filter. Supports the conditions the client
 /// sends: `inCalendar`, `after`, `before`, `text`.
 struct EventFilter {
     in_calendar: Option<String>,
@@ -441,7 +440,7 @@ fn parse_event_conditions(
     let obj = v
         .as_object()
         .ok_or_else(|| invalid_args("filter must be an object"))?;
-    // FilterOperator form (`{ operator, conditions }`): bifrost only
+    // FilterOperator form (`{ operator, conditions }`): the client only
     // sends AND, so v0 ANDs every condition regardless of the operator
     // (OR / NOT are not used on the calendar read path).
     if obj.contains_key("operator") {
@@ -500,7 +499,7 @@ fn apply_event_condition(
 /// argument (default `Etc/UTC`), so that is the only form accepted:
 /// a `UTCDate` (`...Z`) or a unix-seconds integer is `invalidArguments`,
 /// as a real server would answer - the mock used to take both, which
-/// hid a client sending the wrong type. bifrost sends bare UTC clock
+/// hid a client sending the wrong type. The client sends bare UTC clock
 /// values with no `timeZone`, which is the default-zone case. The
 /// fraction is kept. The bound is a real instant, compared against each
 /// event's stored instants.
@@ -771,7 +770,7 @@ fn apply_event_patch(
     // projected, `recurrence::floating::uniform`) first commits it as it
     // reads in its calendar's zone (`recurrence::floating`): the occurrence
     // codecs read an override start in the event's zone, and a
-    // `timeZone: null` write is read as UTC (bifrost's JMAP writer never
+    // `timeZone: null` write is read as UTC (the client's JMAP writer never
     // sends a floating time; it anchors one to UTC itself), so an echo of
     // a served `timeZone: null` with a new start lands on UTC. A
     // metadata-only patch, or one that only excludes or retitles
@@ -899,13 +898,13 @@ fn apply_event_patch(
             }
         }
     }
-    // Path-based participant patch. bifrost's JMAP RSVP does NOT replace
+    // Path-based participant patch. The client's JMAP RSVP does NOT replace
     // the whole `participants` object; it sends a single path-keyed
     // property `participants/{id}/participationStatus` per RFC 8620 §5.3
     // (a PatchObject). It is applied from the DECODED path `parse_patch`
     // produced, and refused when it addresses nothing it could store,
     // since reporting `updated` for an RSVP that recorded no answer is a
-    // false success bifrost would trust.
+    // false success the client would trust.
     for entry in &entries {
         if entry.path.len() > 1 && entry.path[0] == "participants" {
             apply_participant_path_patch(event, &entry.path[1..], entry.value)?;

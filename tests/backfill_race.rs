@@ -692,7 +692,7 @@ async fn gmail_message_version_tracks_derived_label_changes_without_moving_other
 
     // The TOML spelling stages both the hold and the stale thread. The
     // affected message now sits in Trash, so the list opens it as
-    // bifrost's always does.
+    // the consumer's always does.
     let threads = get(
         &gmail_app,
         "/gmail/v1/users/me/threads?includeSpamTrash=true",

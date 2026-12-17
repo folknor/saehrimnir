@@ -3,11 +3,11 @@
 //! These three families have no fixture slot, so v0 services them
 //! with shaped-but-non-durable responses:
 //!
-//! - `mailboxSettings` (vacation / automaticReplies) - bifrost's
-//!   `vacation_get` / `vacation_set` (`pim.rs`). GET reports a
+//! - `mailboxSettings` (vacation / automaticReplies) - the client's
+//!   vacation reads and writes. GET reports a
 //!   disabled auto-reply; PATCH echoes the submitted setting.
-//! - `messageRules` (inbox server-side filters) - bifrost's
-//!   `filters_*`. GET lists none; create/patch/delete are stubs.
+//! - `messageRules` (inbox server-side filters) - the client's
+//!   inbox-filter calls. GET lists none; create/patch/delete are stubs.
 //!
 //! `mailboxSettings` and `messageRules` stay accept-and-ignore (no
 //! fixture slot, nothing durable changes, no change-log transition).
@@ -66,7 +66,7 @@ pub fn router() -> Router<AppState> {
 // ── mailboxSettings (vacation / automaticReplies) ───────────────────
 
 /// A disabled auto-reply - the fixture stores no vacation state, so
-/// the mock always reports "off". bifrost maps `status: disabled` to
+/// the mock always reports "off". The client maps `status: disabled` to
 /// "vacation not enabled".
 async fn mailbox_settings() -> Response {
     ok_json(json!({

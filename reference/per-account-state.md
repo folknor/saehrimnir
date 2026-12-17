@@ -87,17 +87,17 @@ retains it away - the `created`/`updated`/`destroyed` arrays come back
 empty. **Content isolation already works on the wire**, not just at
 the DB layer.
 
-So bifrost is not issuing the failing `Email/get` off a populated
+So the client is not issuing the failing `Email/get` off a populated
 `changed[]` array. The real trigger is the **state token** itself: the
 primary's `Email/changes` returns `oldState != newState` with empty
-arrays, or the session/account state bump drives bifrost to re-query.
+arrays, or the session/account state bump drives the client to re-query.
 Both are fixed by per-account tokens - but the value here is the
 token + eviction isolation, not content isolation.
 
 - If the failing assertion is literally `newState == oldState`, the
   token fix nails it.
 - If a non-empty `changed[]` has actually been observed reaching
-  bifrost, there is a second bug; capture that transcript before
+  the client, there is a second bug; capture that transcript before
   claiming this change closes it.
 
 ### Two implementation caveats

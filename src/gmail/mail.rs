@@ -51,9 +51,8 @@ pub fn router() -> Router<AppState> {
             axum::routing::patch(patch_label).delete(delete_label),
         )
         .route("/gmail/v1/users/me/threads", get(list_threads))
-        // Thread-target mutations. bifrost's mutation pipeline routes a
-        // `MutationTarget::Thread` here (`google pim.rs::modify_target`
-        // / `delete_thread`) and a `MutationTarget::Message` at
+        // Thread-target mutations. A client mutating a thread routes
+        // here, and one mutating a single message goes to
         // `messages/{id}/modify`; the static `modify` segment sits
         // under the `{thread_id}` param, which matchit resolves before
         // the shorter route.
@@ -201,7 +200,7 @@ async fn list_labels(State(state): State<AppState>, headers: HeaderMap) -> Respo
 
     // User labels: one per wire id from the registry (roleless
     // mailboxes, then durable keyword labels). A stored color is echoed
-    // so bifrost's `containers_list` reads it back across a resync.
+    // so the client's label listing reads it back across a resync.
     for l in fixture.gmail_user_labels(&account_id) {
         labels.push(user_label_value(&l, &fixture, &account_id));
     }
@@ -312,8 +311,8 @@ fn parse_label_color(body: &Value) -> Option<GmailLabelColor> {
 /// projection `list_labels` reads), so a follow-up `labels.list`
 /// reflects it. The minted id collides with no mailbox ever issued and
 /// no registered keyword label. An optional `color` is stored on the
-/// label's registry row, so it survives a resync - bifrost's
-/// `containers_list` reads it back off `labels.list`. bifrost sends
+/// label's registry row, so it survives a resync - the client reads
+/// it back off `labels.list`. The client sends
 /// `{ name, labelListVisibility, messageListVisibility, color? }`.
 async fn create_label(
     State(state): State<AppState>,
@@ -1017,7 +1016,7 @@ fn format_address_list(xs: &[Address]) -> String {
 
 // ── Messages ────────────────────────────────────────────────────────
 //
-// bifrost's GoogleAccount is message-centric: it backfills via
+// The Google client is message-centric: it backfills via
 // `messages.list` (page 1 of which is the very first backfill call)
 // and hydrates each result through `messages.get`. The legacy
 // thread-centric surface above does not satisfy it, so these two
@@ -1340,8 +1339,7 @@ fn label_wrappers(
 
 // ── Mutations: modify / batchModify / batchDelete ───────────────────
 //
-// bifrost's Gmail mutation pipeline (google `account/mutation.rs`)
-// drives mark-read / star / move / permanent-delete by POSTing
+// The Google client drives mark-read / star / move / permanent-delete by POSTing
 // `users.messages.batchModify` (addLabelIds / removeLabelIds over an
 // `ids` list) and `users.messages.batchDelete` (destroy an `ids`
 // list); the singular `users.messages.modify` is the per-message form
@@ -1353,14 +1351,14 @@ fn label_wrappers(
 // UNREAD / STARRED / DRAFT toggle `$`-keywords, the folder-role labels
 // INBOX / SENT / TRASH / SPAM / IMPORTANT toggle the role-mailbox
 // membership, and `Label_<x>` toggles either a roleless mailbox
-// membership or a user keyword. bifrost expects a 2xx with no body it
+// membership or a user keyword. The client expects a 2xx with no body it
 // reads, so batchModify / batchDelete return 204; the singular modify
 // returns 200 with the updated Message (matching real Gmail).
 
 /// `POST /gmail/v1/users/me/messages/{id}/modify`.
 // ── messages.send ───────────────────────────────────────────────────
 //
-// bifrost's Gmail send (`api.rs::send_message`) POSTs
+// The Google client's send POSTs
 // `{ raw: <base64url RFC822>, threadId? }`. Real Gmail decodes the
 // octets, delivers the message, and files the sent copy under the SENT
 // label. v0 decodes the raw, projects it into a fixture `Email`, lands
@@ -1368,7 +1366,7 @@ fn label_wrappers(
 // surfaces the `SENT` label), and records an `email_created` transition
 // so a follow-up `history.list` (messagesAdded) and `messages` /
 // `threads` listing reflect it. Returns the projected message, of which
-// bifrost reads only `id`.
+// the client reads only `id`.
 async fn send_message(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1553,8 +1551,8 @@ fn thread_message_ids(fix: &Fixture, account_id: &str, thread_id: &str) -> Vec<S
 /// thread-level record would make the two indistinguishable in
 /// `history.list`.
 ///
-/// Returns the updated thread, which is what bifrost deserializes
-/// (`GmailThread { id, messages }`).
+/// Returns the updated thread, which is what the client deserializes
+/// (`{ id, messages }`).
 async fn modify_thread(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1607,8 +1605,8 @@ async fn modify_thread(
 }
 
 /// `DELETE /gmail/v1/users/me/threads/{id}`. Permanently destroys every
-/// message in the thread; 204 No Content. bifrost only calls this when
-/// the thread is already in TRASH (`google pim.rs::delete_thread`) -
+/// message in the thread; 204 No Content. The client only calls this when
+/// the thread is already in TRASH -
 /// every other destroy is a move-to-trash through `modify`.
 async fn delete_thread(
     State(state): State<AppState>,
@@ -1700,7 +1698,7 @@ struct PlannedPatch {
 ///
 /// Unknown ids are a silent skip: real Gmail's `batchModify` is a bulk
 /// verb over a client-supplied id list and does not itemise per-id
-/// failures, and bifrost reads no body from it (the singular and thread
+/// failures, and the client reads no body from it (the singular and thread
 /// verbs 404 before planning). A gap in the FIXTURE is different in kind
 /// (it means the mock cannot express what was asked), so it surfaces as
 /// a request-level 400: an invalid label id or an undeclared system
@@ -1844,7 +1842,7 @@ fn check_containers(
 /// Whether a client may name `label` in `addLabelIds` /
 /// `removeLabelIds`. Real Gmail answers 400 on an invalid label id, and
 /// on `SENT` / `DRAFT`, which are read-only projections of a message's
-/// structure (bifrost's flag translator never sends them for that
+/// structure (the client never sends them for that
 /// reason). The five catalogued category ids are writable.
 ///
 /// A `Label_<x>` id must name an existing user label of the account
@@ -1992,7 +1990,7 @@ enum ModifyOutcome {
 /// `IMPORTANT` is in the set too, although real Gmail treats it as a
 /// flag rather than a container: the mock models it as membership in a
 /// `role = "important"` mailbox, so adding it to a fixture without one
-/// would be a silent no-op behind a 2xx, and bifrost emits it directly.
+/// would be a silent no-op behind a 2xx, and the client emits it directly.
 /// `SENT` is not here because it is not writable at all (see
 /// [`writable_label`]).
 const REQUIRED_CONTAINERS: [&str; 4] = ["INBOX", "TRASH", "SPAM", "IMPORTANT"];
@@ -2246,7 +2244,7 @@ async fn get_send_as(
     // Exact spelling, deliberately not mailbox equality: the spelling is
     // the resource key the loader keeps unique, rows spelling one mailbox
     // differently are distinct resources, and a client must send back the
-    // `sendAsEmail` the list gave it (bifrost stores it verbatim as the
+    // `sendAsEmail` the list gave it (the client stores it verbatim as the
     // identity id), so a mangled spelling is a 404 rather than a hit.
     let Some(sa) = fixture
         .send_as_for(&account_id)
@@ -2529,7 +2527,7 @@ fn hex(b: u8) -> Option<u8> {
 /// The list routes' selection parameters: `q` parsed and validated in
 /// full before any message is read (`src/gmail/search.rs`; an
 /// unmodelled piece is 400 `invalidQuery` naming it), and
-/// `includeSpamTrash` checked as a boolean. `true` (bifrost sends it on
+/// `includeSpamTrash` checked as a boolean. `true` (the client sends it on
 /// every list) lists Spam and Trash; `false` and omission leave them out
 /// unless the query opens them ([`list_base`]).
 fn parse_search(q: &GmailQuery) -> Result<Option<super::search::Query>, Response> {

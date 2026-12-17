@@ -412,8 +412,8 @@ struct Conn {
     /// Section 3.1). Gates the expunge-report shape on `UID MOVE` /
     /// `UID EXPUNGE`: a QRESYNC-enabled connection gets `* VANISHED`,
     /// otherwise `* N EXPUNGE` (RFC 6851 Section 3 / RFC 7162 Section
-    /// 3.2.10). bifrost's `MoveConsumer` selects which it reads from
-    /// the same enabled state, so the two must agree.
+    /// 3.2.10). The client's move code reads the same enabled state to
+    /// pick which, so the two must agree.
     qresync_enabled: bool,
     /// Whether a CONDSTORE-enabling command (RFC 7162 Section 3.1) has
     /// run on this connection: `ENABLE CONDSTORE` / `ENABLE QRESYNC`,
@@ -1182,7 +1182,7 @@ impl Conn {
     /// `NAMESPACE` (RFC 2342). Advertises the personal namespace
     /// (empty prefix, `/` delimiter), the other-users namespace
     /// (`#user/` prefix) that surfaces shared folders, and a NIL
-    /// shared namespace. bifrost walks the raw response line to learn
+    /// shared namespace. A client walks the raw response line to learn
     /// the other-users prefix before `LIST`ing shared folders.
     ///
     /// The other-users namespace is advertised only when the fixture
@@ -1550,12 +1550,11 @@ impl Conn {
             self.write_line("* OK [CLOSED] previous mailbox closed")
                 .await?;
         }
-        // RFC 7162 select-parameters ride after the mailbox name:
-        // bifrost sends `SELECT INBOX (CONDSTORE)`, and a QRESYNC-capable
-        // client may send `SELECT INBOX (QRESYNC (<uidvalidity> <modseq>
-        // [<known-uids>]))`. Parsing them (vs. the old name-only astring,
-        // which rejected the trailing paren group as junk and replied
-        // BAD) is what lets bifrost's real CONDSTORE SELECT land.
+        // RFC 7162 select-parameters ride after the mailbox name: a
+        // CONDSTORE client sends `SELECT INBOX (CONDSTORE)`, and a
+        // QRESYNC-capable client may send `SELECT INBOX (QRESYNC
+        // (<uidvalidity> <modseq> [<known-uids>]))`. A name-only parse
+        // would reject the trailing paren group and reply BAD.
         let select = match parse_select_args(args) {
             Some(s) => s,
             None => {
@@ -1566,7 +1565,7 @@ impl Conn {
         };
         // RFC 7162 3.2.3: the QRESYNC select-parameter is a protocol
         // error unless this connection ENABLEd QRESYNC, and it does not
-        // enable it implicitly. bifrost ENABLEs first; a client that
+        // enable it implicitly. A correct client ENABLEs first; one that
         // does not is a client bug this peer must surface.
         if select.qresync.is_some() && !self.qresync_enabled {
             return self
@@ -1624,7 +1623,7 @@ impl Conn {
                     // `FETCH (UID FLAGS MODSEQ)` per message whose modseq
                     // is above the client's, numbered in the mailbox as it
                     // is now, bounded to the known-UID set when the client
-                    // sent one (a SHOULD; bifrost always sends it). The
+                    // sent one (a SHOULD; the client always sends it). The
                     // filter is the one `UID FETCH (CHANGEDSINCE)` applies.
                     let changed: Vec<String> = qresync
                         .map(|qr| {
@@ -1769,7 +1768,7 @@ impl Conn {
     /// subsequent `LIST` reflects it. `/` is the hierarchy delimiter
     /// (matching our `LIST` output): the all-but-last segments resolve
     /// to the parent mailbox, the final segment is the new leaf name.
-    /// bifrost's `container_create` sends the fully qualified path.
+    /// A client creates with the fully qualified path.
     async fn cmd_create(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
         if !self.is_authenticated() {
             return self
@@ -1839,8 +1838,8 @@ impl Conn {
     /// `RENAME <old> <new>` (RFC 3501 6.3.5). Resolves the existing
     /// mailbox by path, then sets its leaf name and re-parents it to
     /// match the new path - so RENAME doubles as a move when the new
-    /// path has a different parent (this is exactly how bifrost's
-    /// `container_move` re-targets a folder: a RENAME to a sibling
+    /// path has a different parent (this is exactly how a client
+    /// moves a folder: a RENAME to a sibling
     /// path under a new parent). Children follow automatically since
     /// they reference the parent by id, not by path. Persisted into the
     /// fixture so a subsequent `LIST` reflects the change.
@@ -2204,7 +2203,7 @@ impl Conn {
         };
         // RFC 7162 3.1.4.1: when CHANGEDSINCE is present the server MUST
         // include MODSEQ in every FETCH response, even if the client did
-        // not list it. bifrost asks for `(FLAGS) (CHANGEDSINCE n)` and
+        // not list it. The client asks for `(FLAGS) (CHANGEDSINCE n)` and
         // relies on the SELECT-level HIGHESTMODSEQ, but emitting the
         // per-message MODSEQ keeps the wire RFC-correct for any client
         // that advances a per-message cache.
@@ -2219,7 +2218,7 @@ impl Conn {
         }
         // RFC 3501 6.4.8 / RFC 9051 6.4.9: every FETCH response caused by
         // a UID command MUST carry the UID data item, even when the client
-        // did not list it. bifrost's raw read sends a bare
+        // did not list it. The client's raw read sends a bare
         // `UID FETCH <uid> (BODY.PEEK[])` and keys each response on its
         // UID; a response without one reads as "no answer for that UID",
         // i.e. an expunged message (`NotFound(Message)`). Prepended so a
@@ -2403,7 +2402,7 @@ impl Conn {
             }
         };
         // RFC 7162 3.1.3: an optional `(UNCHANGEDSINCE <modseq>)` store
-        // modifier sits between the set and the flag operation. bifrost
+        // modifier sits between the set and the flag operation. The client
         // sends it on every STORE whose target it holds a cached MODSEQ
         // for (`UID STORE 2 (UNCHANGEDSINCE 100) +FLAGS.SILENT (\Deleted)`),
         // which is every message its CONDSTORE inventory fetched.
@@ -2670,7 +2669,7 @@ impl Conn {
     }
 
     /// `APPEND <mailbox> [(<flags>)] ["<date-time>"] <literal>` (RFC 3501
-    /// 6.3.11, one message; MULTIAPPEND is not advertised). bifrost drives
+    /// 6.3.11, one message; MULTIAPPEND is not advertised). The client drives
     /// it to save a draft (`(\Draft)` into the Drafts-role folder) and to
     /// file a sent message (`(\Seen)` into Sent), and reads the
     /// `[APPENDUID ...]` code UIDPLUS promises (RFC 4315 3).
@@ -2773,8 +2772,8 @@ impl Conn {
     /// `[HIGHESTMODSEQ n]` (RFC 6851 Sections 4.3 / 4.4, RFC 9051
     /// Section 6.4.8).
     ///
-    /// bifrost prefers `UID MOVE` whenever the server advertises the
-    /// `MOVE` capability; its `uid_move_messages` otherwise falls back
+    /// The client prefers `UID MOVE` whenever the server advertises the
+    /// `MOVE` capability; otherwise it falls back
     /// to COPY + STORE `\Deleted` + UID EXPUNGE, but only when UIDPLUS
     /// is advertised. Returns `NO [TRYCREATE]` when the target does not
     /// resolve.
@@ -3463,7 +3462,7 @@ fn resolve_mailbox_in(fix: &Fixture, viewer: &str, name: &str) -> Option<Resolve
 /// - a shared path naming a real mailbox the viewer holds no grant on
 ///   (typically one whose grant was revoked after discovery) is
 ///   `NO [NOPERM] <verb> access revoked`, never an unqualified NO:
-///   bifrost maps NOPERM on a previously shared scope to ScopeRevoked,
+///   the client maps NOPERM on a previously shared scope to ScopeRevoked,
 ///   which disables only that scope, while a bare NO loses the
 ///   permission class and turns the account terminal;
 /// - a grant without `r` is `NO [NOPERM]` naming the missing right;
@@ -3604,7 +3603,7 @@ fn keywords_settable<S: AsRef<str>>(keywords: &[S], rights: &str) -> Vec<String>
 
 /// A COPY / MOVE whose target is owned by another account than the
 /// selection's owner - a shared `#user/<owner>/...` selection copied into
-/// the borrower's own mailbox (bifrost's bulk move out of a shared
+/// the borrower's own mailbox (a client's bulk move out of a shared
 /// folder), or a personal selection copied into someone else's shared
 /// folder. A fixture `Email` belongs to exactly one account, so a
 /// membership add would build an email straddling two; instead the copy
@@ -4987,11 +4986,11 @@ enum FetchAttr {
     Rfc822Size,
     /// `ENVELOPE` - the RFC 3501 7.4.2 structured envelope (date,
     /// subject, from / sender / reply-to / to / cc / bcc,
-    /// in-reply-to, message-id). bifrost requests this in every full
+    /// in-reply-to, message-id). The client requests this in every full
     /// FETCH projection; without it the attr list parsed to `None`
     /// and the whole `UID FETCH` replied `BAD`.
     Envelope,
-    /// `MODSEQ` - RFC 4551 CONDSTORE per-message modseq. bifrost
+    /// `MODSEQ` - RFC 4551 CONDSTORE per-message modseq. The client
     /// appends it whenever CONDSTORE is enabled (we advertise
     /// `CONDSTORE QRESYNC`), and rejects a value of 0.
     ModSeq,
@@ -5088,7 +5087,7 @@ fn parse_part_section(token: &str) -> Option<FetchAttr> {
 
 /// Returns `Ok((Some(modseq), vanished))` if the modifiers contained
 /// `CHANGEDSINCE n` (optionally followed by the RFC 7162 3.2.6
-/// `VANISHED` modifier, which bifrost's QRESYNC delta sends as
+/// `VANISHED` modifier, which the client's QRESYNC delta sends as
 /// `(CHANGEDSINCE n VANISHED)`), `Ok((None, false))` if no modifiers
 /// were present, or `Err(())` on parse failure.
 fn parse_changedsince(modifiers: &str) -> Result<(Option<u64>, bool), ()> {
@@ -5118,7 +5117,7 @@ fn parse_changedsince(modifiers: &str) -> Result<(Option<u64>, bool), ()> {
 }
 
 /// Parsed `SELECT`/`EXAMINE` arguments: the mailbox name plus the
-/// optional RFC 7162 select-parameter list. bifrost sends
+/// optional RFC 7162 select-parameter list. The client sends
 /// `SELECT INBOX (CONDSTORE)`; a QRESYNC-capable client may send
 /// `SELECT INBOX (QRESYNC (<uidvalidity> <modseq> [<known-uids>]))`.
 #[derive(Debug)]
@@ -5411,9 +5410,9 @@ fn fetch_response_line(
             FetchAttr::ModSeq => {
                 // CONDSTORE per-message modseq: the change counter of
                 // this email's last create/update, plus one (see
-                // `Fixture::email_modseq`). Always >= 1 (bifrost rejects
+                // `Fixture::email_modseq`). Always >= 1 (the client rejects
                 // 0); a baseline message reports `MODSEQ (1)`, a mutated
-                // one reports its higher modseq so bifrost's CHANGEDSINCE
+                // one reports its higher modseq so the client's CHANGEDSINCE
                 // cache advances.
                 write!(out, "MODSEQ ({modseq})").expect("writing to Vec succeeds");
             }
@@ -5493,7 +5492,7 @@ fn flags_for(email: &Email) -> String {
 // message-id)`. Address structures are `(name adl mailbox host)`;
 // we always emit NIL for the (source-route) adl field. Per RFC 3501,
 // when the message has no Sender / Reply-To the server defaults both
-// to the From value - bifrost relies on that to resolve a sender.
+// to the From value - the client relies on that to resolve a sender.
 // v0 fixtures are ASCII, so quoted strings (no RFC 2047 / literals)
 // suffice; we escape `"` and `\` for safety.
 
@@ -6545,7 +6544,7 @@ mod tests {
                 SearchKey::Date(DateSource::Internal, DateCmp::Since, _)
             ]
         ));
-        // bifrost's shapes: quoted strings with escapes, left-nested OR
+        // Client-built shapes: quoted strings with escapes, left-nested OR
         // over parenthesised groups, NOT, unquoted SENT* dates.
         assert!(matches!(
             ok(r#"OR (OR (FROM "a \"b\"") (FROM "c")) (FROM "d")"#).as_slice(),

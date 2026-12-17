@@ -1,6 +1,6 @@
 //! OneDrive attachment hosting.
 //!
-//! bifrost hosts an over-limit attachment in the signed-in user's
+//! The client hosts an over-limit attachment in the signed-in user's
 //! OneDrive (`crates/graph/src/account/cloud.rs`, always through the
 //! primary `/me` client): `POST {prefix}/drive/root:/{path}:/createUploadSession`,
 //! anonymous ranged `PUT`s to the returned `uploadUrl` (202 with
@@ -10,9 +10,9 @@
 //!
 //! The byte-state machine is `crate::cloud`. The session routes
 //! ([`upload_router`]) sit outside the bearer layer: the `uploadUrl` is a
-//! pre-authenticated credential and bifrost sends it no token. The
+//! pre-authenticated credential so a request to it carries no token. The
 //! `uploadUrl` is built from the listener's [`crate::cloud::MountBase`],
-//! because bifrost admits a plain-http upload URL only on its configured
+//! because the client admits a plain-http upload URL only on its configured
 //! Graph origin. See `reference/ratatoskr-graph-surface.md` "OneDrive".
 
 use axum::{
@@ -32,7 +32,7 @@ use crate::cloud::{ChunkError, ChunkOutcome, CloudFile, MountBase, NewSession, P
 /// clock, and nothing expires a session.
 const SESSION_EXPIRY: &str = "2099-01-01T00:00:00Z";
 
-/// Upper bound on one chunk PUT body. bifrost sends 5 MiB chunks; axum's
+/// Upper bound on one chunk PUT body. The client sends 5 MiB chunks; axum's
 /// 2 MiB default would refuse the first one.
 pub const MAX_CHUNK: usize = 64 * 1024 * 1024;
 
@@ -149,7 +149,7 @@ fn create_upload_session(
             "empty path segment",
         );
     }
-    // Only `rename` (what bifrost sends) is modelled; another behaviour
+    // Only `rename` (what the client sends) is modelled; another behaviour
     // would need a commit-time conflict answer the mock does not give.
     let behaviour = body
         .get("@microsoft.graph.conflictBehavior")

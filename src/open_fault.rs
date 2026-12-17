@@ -1,7 +1,7 @@
 //! Forced JMAP session-open / account-establishment failure knob.
 //!
 //! Test-only fault injection so a harness can drive a consumer's
-//! account-reopen budget to exhaustion. bifrost establishes a JMAP
+//! account-reopen budget to exhaustion. The client establishes a JMAP
 //! account by fetching the session resource (`GET /jmap/session`,
 //! `crate::routes::session`); a mid-sync fatal condition drives the
 //! account into a restart that retries that open a bounded number of

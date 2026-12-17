@@ -3,8 +3,7 @@
 //! EWS `MoveItem` between the public tree and a mailbox, Graph
 //! `translateExchangeIds`, and staged Autodiscover redirects, against
 //! `fixtures/ews-mixed-moves.toml`. Request bodies are spelled the way
-//! bifrost builds them (`crates/graph/src/account/public_write.rs`,
-//! `translate.rs`, `autodiscover.rs`).
+//! a client builds them.
 
 use axum::{
     body::Body,
@@ -335,7 +334,7 @@ http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a\
     )
 }
 
-/// bifrost's chain: address redirect, URL redirect for the new address,
+/// The redirect chain: address redirect, URL redirect for the new address,
 /// settings at the redirect target.
 #[tokio::test]
 async fn autodiscover_redirect_chain_reaches_settings() {

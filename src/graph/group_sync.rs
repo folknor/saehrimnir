@@ -14,7 +14,7 @@
 //! - `/v1.0/groups/{id}` - single.
 //! - `/v1.0/groups/{id}/members` - users belonging to the group.
 //! - `/v1.0/groups/{id}/transitiveMembers[/microsoft.graph.user]` -
-//!   the transitive-closure twin bifrost's groups surface drives.
+//!   the transitive-closure twin the client's groups surface drives.
 //!   v0 has no nested groups, so the transitive closure equals the
 //!   direct `members` set, and every member is user-typed - the
 //!   `microsoft.graph.user` OData type-cast is therefore an all-pass

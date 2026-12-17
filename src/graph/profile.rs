@@ -1,10 +1,9 @@
 //! Graph user-profile surface (`/v1.0/me`, `/v1.0/users/{id}`).
 //!
 //! `GraphAccountFactory::open` issues `GET /me?$select=displayName,
-//! mail,userPrincipalName` as its FIRST request (bifrost
-//! `crates/graph/src/api.rs:6-12`); the returned `mail` /
-//! `userPrincipalName` becomes the account's own address
-//! (`account/mod.rs:298`). Without this route the bare `/v1.0/me`
+//! mail,userPrincipalName` as its FIRST request, to learn
+//! the account's own address: the returned `mail` /
+//! `userPrincipalName` becomes that address. Without this route the bare `/v1.0/me`
 //! path fell through to the Graph 404 catchall, so `open()` failed
 //! with a `Discover` error and no Graph account could open against
 //! the mock at all.
@@ -29,19 +28,21 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/v1.0/me", get(profile_me))
         .route("/v1.0/users/{user}", get(profile_user))
-        // GAL directory search. bifrost addresses it as `/me/users`
+        // GAL directory search. The client addresses it as `/me/users`
         // (real Graph uses `/users`); accept both.
         .route("/v1.0/users", get(list_users))
         .route("/v1.0/me/users", get(list_users))
 }
 
 /// `GET /v1.0/users` / `/v1.0/me/users` - directory (GAL) search.
-/// bifrost's `directory_search` filters with
-/// `startswith(displayName,'X') or startswith(mail,'X')`; v0 matches
+/// The client first sends a provider-side `$search` and retries with
+/// `startswith(displayName,'X') or startswith(mail,'X')` only when that is
+/// rejected; this handler reads only the `$filter` form, so a `$search`
+/// request lists every account. v0 matches
 /// declared accounts whose name starts with the term (case-
 /// insensitive), projecting each as a Graph user. No filter lists
-/// every account. (bifrost swallows a 403 on personal Gmail-style
-/// accounts; the mock simply returns the matches.)
+/// every account. (Real Graph answers 403 for a tenant that has not granted
+/// directory read; the mock simply returns the matches.)
 async fn list_users(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Response {
     if let Some(o) = super::maybe_override(&state, "list_users", |_| Ok(())) {
         return o;
@@ -108,7 +109,7 @@ async fn profile_user(State(state): State<AppState>, Path(user): Path<String>) -
 }
 
 /// Project an `Account` as a Graph user entity, matching the
-/// `$select=displayName,mail,userPrincipalName` shape bifrost's
+/// `$select=displayName,mail,userPrincipalName` shape the client's
 /// `get_profile` reads. The fixture `Account` carries only an id + a
 /// `name` (its email address), so `displayName` / `mail` /
 /// `userPrincipalName` all derive from `name` - the same convention

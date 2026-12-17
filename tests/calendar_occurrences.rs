@@ -510,7 +510,7 @@ fn report_zone(tzid: &str) -> String {
 }
 
 /// A REPORT naming no `C:timezone` reads DATE values in the collection's
-/// zone (RFC 4791 7.3, `Calendar::time_zone`), as bifrost's REPORTs do:
+/// zone (RFC 4791 7.3, `Calendar::time_zone`), as REPORTs do:
 /// Tokyo's 10 May has begun at 9 May 15:30Z. An explicit `C:timezone`
 /// still wins.
 #[tokio::test]
@@ -611,7 +611,7 @@ DTEND:20260301T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
-/// A GET with bifrost's delta `Prefer` (page size 2), returning the body
+/// A GET with a delta `Prefer` (page size 2), returning the body
 /// and the path of whichever link it carries.
 async fn delta_page(r: &axum::Router, uri: &str) -> (StatusCode, Value) {
     let req = Request::builder()
@@ -972,7 +972,7 @@ async fn all_day_dates_sit_in_their_frame() {
         .await;
         assert_eq!(ids(&v, "items"), want, "{single}");
     }
-    // Graph places the dates in Tokyo but serves the labels bifrost reads.
+    // Graph places the dates in Tokyo but serves the labels a client reads.
     let (_, v) = http(
         &gr,
         "GET",

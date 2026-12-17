@@ -1,7 +1,7 @@
 //! Floating events on the surfaces that cannot spell one.
 //!
 //! Only CalDAV writes a floating time (a DTSTART / DTEND with no zone and
-//! no `Z`; bifrost writes them and a floating PUT is stored, never
+//! no `Z`; a CalDAV client writes them and a floating PUT is stored, never
 //! refused). Graph and Google have no floating time at all, and JMAP
 //! reads one as `timeZone: null`; each frames it in a zone of its own
 //! (see [`super::Series::in_frame`] for the range rule).

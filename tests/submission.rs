@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 //! JMAP EmailSubmission records and the `Email/set` create body model:
-//! the scheduled-send lifecycle bifrost's reschedule drives (create held,
+//! the scheduled-send lifecycle a reschedule drives (create held,
 //! read back with `EmailSubmission/get`, cancel guarded by `ifInState`),
 //! envelope derivation, attachments from `Blob/upload`, the generated
 //! Message-ID, and `Email/queryChanges`.
@@ -111,7 +111,7 @@ async fn draft_guard(app: &axum::Router, id: &str) -> Value {
     response[0][1]["ids"].clone()
 }
 
-/// The reschedule preflight in bifrost reads the row by id and requires
+/// The reschedule preflight reads the row by id and requires
 /// it pending, with an identity, the email, an envelope and recipients;
 /// it then cancels with `ifInState` set to the read's state. A stale
 /// state is a method-level `stateMismatch` that changes nothing, which
@@ -333,7 +333,7 @@ async fn malformed_holds_and_empty_envelopes_are_refused() {
     assert_eq!(held_for[0][1]["created"]["s"]["undoStatus"], "pending");
 }
 
-/// Bifrost rebuilds a draft with fresh bodyValues for edited leaves and
+/// A client rebuilds a draft with fresh bodyValues for edited leaves and
 /// the old blob id plus raw Content-* fields for every untouched leaf.
 #[tokio::test]
 async fn structured_draft_replacement_carries_body_attachments_and_headers() {
@@ -506,11 +506,11 @@ async fn on_success_actions_run_after_every_submission_is_judged() {
     assert_eq!(res[1][1]["destroyed"], json!(["draft-001"]));
 }
 
-/// bifrost's create: `bodyStructure` of multipart/mixed holding a
+/// A create: `bodyStructure` of multipart/mixed holding a
 /// multipart/alternative text + html pair and one uploaded attachment.
 /// The attachment is stored and served; both the text/plain and the
 /// text/html values are stored and read back in their own lists (with
-/// bifrost's RFC spelling `fetchHTMLBodyValues`); a Message-ID is
+/// the RFC spelling `fetchHTMLBodyValues`); a Message-ID is
 /// generated.
 #[tokio::test]
 async fn email_set_create_stores_uploaded_attachments_and_generates_message_id() {
@@ -827,8 +827,8 @@ async fn duplicate_hold_parameters_are_refused() {
     );
 }
 
-/// RFC-shaped refusal instead of `unknownMethod` (which bifrost reads as
-/// a capability change): no query history is kept.
+/// RFC-shaped refusal instead of `unknownMethod` (which a client may read as
+/// a lost capability): no query history is kept.
 #[tokio::test]
 async fn email_query_changes_cannot_calculate() {
     let res = call(

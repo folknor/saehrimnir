@@ -173,7 +173,7 @@ impl<'a> SetScope<'a> {
     /// in exactly one container. Both spellings count: the whole map
     /// (judged by [`Self::single_member`]) and member paths
     /// (`<prop>/<id>: true` adds, `null` / `false` removes - the form
-    /// bifrost's move sends). Returns `None` when the patch does not
+    /// the client's move sends). Returns `None` when the patch does not
     /// touch `prop`, else the one container the set ends at, already
     /// creation-resolved; check it with [`Self::calendar`] /
     /// [`Self::address_book`]. A set that ends empty or with more than

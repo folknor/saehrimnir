@@ -64,13 +64,11 @@ In order, every method `jmap_initial_sync` reaches:
 1. Open/discovery: `Mailbox/get` (no ids, or `properties: [id, name]`)
    plus an empty-ids `Email/get` for the state tokens, then
    `Mailbox/changes` against the discovered state.
-   Source: `crates/jmap/src/sync/factory.rs`, `sync/discover.rs`.
 2. Mailbox inventory: `Mailbox/query` paged exactly like the
    `Email/query` walk below (see "`Mailbox/query` shape"), each page
    followed by a `Mailbox/get` of that page's ids. A server without
-   `Mailbox/query` answers `unknownMethod`, which bifrost maps to
-   `CapabilityChanged` and terminates the whole sync.
-   Source: `crates/jmap/src/sync/inventory.rs` (`mailbox_inventory`).
+   `Mailbox/query` answers `unknownMethod`, which the client treats as
+   a capability change and terminates the whole sync.
 3. `Email/query` in a loop until a page returns an EMPTY ids array.
    Per call: no filter for the primary account (`{ "inMailbox": id }`
    only on a legacy per-mailbox foreign scope), sort
@@ -119,14 +117,14 @@ MessageIds form (RFC 8621 §4.1.2.5), so bare ids without angle
 brackets, whatever spelling the fixture stores. `sender` is
 `header:Sender:asAddresses` by definition (§4.1.4); the Email has no
 Sender slot, so it is read from the assembled header block (`null`
-when the message has no Sender field). Current bifrost requests no
+when the message has no Sender field). The current client requests no
 custom `header:*` property on any `Email/get` (the legacy ratatoskr
 client asked for `header:List-Unsubscribe:asText` and two siblings, a
 form RFC 8621 §4.1.2.2 forbids on an RFC 2369 list header). Its only
 header use is writing `header:Disposition-Notification-To:asAddresses`
 on an `Email/set` create (see "`Email/set` create" below).
 
-For a structured draft replacement, bifrost requests `headers` and
+For a structured draft replacement, the client requests `headers` and
 `bodyStructure`. The first is the ordered message header list, with raw
 values including leading whitespace and folds. The second walks the
 shared MIME tree. Its root carries the message headers, nested parts
@@ -192,7 +190,7 @@ Body lists: `textBody` holds the plain leaf (`<id>:text`, blob
 `blob-<id>-text`) when one is stored and `htmlBody` the HTML leaf
 (`<id>:html`, blob `blob-<id>-html`) when one is stored; each list is
 empty otherwise. This departs from RFC 8621 §4.1.4's suggestion of
-listing a lone leaf in both, deliberately: bifrost reads each list's
+listing a lone leaf in both, deliberately: the client reads each list's
 values without checking `type`, so the RFC fallback would hand it HTML
 as plain text. A message with neither stored serves an empty plain
 leaf. A raw-bytes email serves its whole raw block as the plain value.
@@ -277,7 +275,7 @@ What the client sends (`crates/jmap/src/sync/`):
   For thread-scoped lookups (used outside initial sync):
   `{ "inThread": "<thread_id>" }`.
   v0 needs `after`/`before` only; `inThread` can be a v1 concern.
-- `sort` - bifrost's inventory walk and search both send
+- `sort` - the client's inventory walk and search both send
   `[{ "property": "receivedAt", "isAscending": false }]`. The mock
   honours the RFC 8621 §4.4.2 comparators its fixture data carries:
   `receivedAt`, `sentAt`, `size`, `from` / `to` (first address's name,
@@ -292,7 +290,7 @@ What the client sends (`crates/jmap/src/sync/`):
   property or collation is `unsupportedSort`; a missing `keyword` or a
   non-boolean `isAscending` is `invalidArguments`. **With no `sort`
   the order is `receivedAt` descending, `id` lexicographic tiebreak**,
-  the same order bifrost's explicit comparator yields.
+  the same order the client's explicit comparator yields.
 - `position` - `0` on the FIRST page only. Later pages omit it in
   favour of the anchor pair below.
 - `anchor` / `anchorOffset` - every page after the first anchors on
@@ -322,7 +320,7 @@ So the mock must:
 
 ## `Mailbox/query` shape
 
-What bifrost's mailbox inventory sends: `accountId`, `sort`
+What the client's mailbox inventory sends: `accountId`, `sort`
 `[{"property": "sortOrder", "isAscending": true}, {"property": "name",
 "isAscending": true}]`, `limit` = the account's `maxObjectsInGet`,
 `position: 0` on the first page and `anchor` (previous page's last id)
@@ -356,17 +354,15 @@ What the mock serves (RFC 8621 section 2.3 over RFC 8620 section 5.5):
   `total` only when asked.
 - `Mailbox/queryChanges` and `Email/queryChanges` always answer
   `cannotCalculateChanges` (no query history is kept, and both `/query`
-  responses say `canCalculateChanges: false`). bifrost defines both but
-  no sync path calls either: its sync refuses a query scope before the
-  wire.
+  responses say `canCalculateChanges: false`). The client's sync never calls
+  either: it refuses a query scope before the wire.
 
 ## Identities
 
 `Identity/get`, `Identity/changes`, `Identity/set` (RFC 8621 §6),
 served by `src/jmap_identity.rs`. They ride
 `urn:ietf:params:jmap:submission`, which every account advertises, so
-bifrost does issue them against the mock. Reached by (bifrost
-`sync/pim/settings.rs`, `pim/submission.rs`):
+the client does issue them against the mock. Reached by:
 
 - `identities_list` (settings): `Identity/get` with `properties`
   `id, name, email, replyTo, textSignature, htmlSignature`, no `ids`.
@@ -381,7 +377,7 @@ bifrost does issue them against the mock. Reached by (bifrost
   `textSignature`, `htmlSignature`, `replyTo`; it requires the id in
   `updated` (silence is an unanswered write).
 
-Every `EmailSubmission/set` create bifrost sends carries an
+Every `EmailSubmission/set` create the client sends carries an
 `identityId`, chosen on the CLIENT side and never by row order: an
 explicitly selected identity wins; else a structured send takes the
 identity covering its From (exact before wildcard, then by id), and a
@@ -392,7 +388,7 @@ concrete identity. Anything else is ambiguous and refused before any
 write (`Unsupported(IdentitySelection)`). A full listing the server
 refuses as `requestTooLarge` cannot be paged (JMAP has no
 `Identity/query`) and refuses `Unsupported(IdentityListingTooLarge)`;
-`fixtures/jmap-many-identities.lua` stages such an account. bifrost
+`fixtures/jmap-many-identities.lua` stages such an account. The client
 compares addresses as addr-specs the way the mock does (below). A From
 no identity covers still goes out under the default identity, and the
 server's `forbiddenFrom` is the expected answer. On `OnBehalfOf` the
@@ -459,7 +455,7 @@ Mock contract:
     message is judged by the bytes it sends - must be one the identity
     may send as, else `forbiddenFrom`. A message with no From fails.
     `Sender` is not consulted: From names the author, which is what the
-    identity has to cover. bifrost's foreign on-behalf-of send keeps the
+    identity has to cover. The client's foreign on-behalf-of send keeps the
     caller's From while naming the foreign identity, so a From that is
     not the foreign identity's address is refused here, as a real
     server enforcing the rule would.
@@ -502,8 +498,7 @@ Mock contract:
 
 `EmailSubmission/get` and `EmailSubmission/set` (RFC 8621 §7), served
 by `src/jmap_submission.rs`. The consumer flow that needs records is
-bifrost's scheduled-send reschedule (`pim/submission.rs`
-`reschedule_send`): `EmailSubmission/get` by id, require the row
+the client's scheduled-send reschedule: `EmailSubmission/get` by id, require the row
 `pending` with a non-empty `identityId`, an `emailId`, an envelope and
 recipients, then cancel it with an `update` of `undoStatus: canceled`
 guarded by `ifInState` (the read's `state`), then create a replacement
@@ -511,7 +506,7 @@ with the same identity and envelope and a new `holduntil`. Two
 reschedulers race on that guard; the loser gets `stateMismatch`,
 re-reads, sees `canceled` and stops.
 
-Before replacing a draft, bifrost also calls `EmailSubmission/query`
+Before replacing a draft, the client also calls `EmailSubmission/query`
 with `limit: 1` and a filter matching the draft's `emailIds` and either
 `pending` or `final` `undoStatus`. The query walks the account's
 submission ledger in creation order and supports `AND` and `OR` over
@@ -549,7 +544,7 @@ Mock contract:
   first spelling kept. A derived recipient must pass the explicit
   envelope's address rule (single line, `<` or `>` only inside a
   mailbox), so a stored envelope can always be replayed as an explicit
-  one (bifrost's reschedule does): one that fails it refuses the create
+  one (the client's reschedule does): one that fails it refuses the create
   with `invalidRecipients`, the SetError's `invalidRecipients` array
   listing every failing address (RFC 8621 §7.5). An envelope with no
   recipients is `noRecipients`. Stalwart derives MAIL FROM from the
@@ -587,26 +582,26 @@ Mock contract:
 - `EmailSubmission/changes` and `/query` stay `unknownMethod`; no flow
   issues them.
 
-## Methods bifrost-jmap can issue that the mock does not serve
+## Methods the client can issue that the mock does not serve
 
-Each answers `unknownMethod`, which bifrost maps to
-`CapabilityChanged`. None is reached by open, inventory, delta, the
+Each answers `unknownMethod`, which the client treats as a capability
+change. None is reached by open, inventory, delta, the
 flag / move / delete mutations, draft save, or a plain immediate send.
-Where bifrost gates a method on a capability the session does not
+Where the client gates a method on a capability the session does not
 advertise (vacation, quota), it refuses locally as unsupported and the
 method never reaches the wire against this mock.
 
-| Method | Reached by (bifrost `sync/`) |
+| Method | Reached by |
 |---|---|
 | `VacationResponse/get`, `/set` | settings; gated on `urn:ietf:params:jmap:vacationresponse`, not advertised |
 | `Quota/get` | settings; gated on `urn:ietf:params:jmap:quota`, not advertised |
-| `SieveScript/query`, `/get`, `/set`, `/validate` | server-side filters (`filters.rs`) |
+| `SieveScript/query`, `/get`, `/set`, `/validate` | server-side filters |
 | `Thread/changes` | served, but no current sync path calls it |
-| `Email/query` with search filters (`text`, `from`, `to`, `subject`, `body`, `hasAttachment`, `hasKeyword`, `sentBefore/After`, FilterOperator) and `collapseThreads` | server search (`pim/search.rs`) - the mock's `Email/query` answers `unsupportedFilter` |
+| `Email/query` with search filters (`text`, `from`, `to`, `subject`, `body`, `hasAttachment`, `hasKeyword`, `sentBefore/After`, FilterOperator) and `collapseThreads` | server search - the mock's `Email/query` answers `unsupportedFilter` |
 | `Email/copy`, `Email/parse`, `SearchSnippet/get`, `Blob/copy`, `Blob/get`, `Blob/lookup`, `Principal/getAvailability`, `CalendarEvent/parse`, `ContactCard/parse`, `Core/echo`, every `*/queryChanges` but Mailbox's and Email's, `AddressBook/set`, `Calendar/set`, `ShareNotification/*` | no sync path |
 
 The WebSocket upgrade sends `Sec-WebSocket-Protocol: jmap`
-(`client_ws.rs`) and rejects a response without it, so the mock's
+and the client rejects a response without it, so the mock's
 `ws.protocols(["jmap"])` echo is what the handshake needs.
 
 ## State tokens
@@ -785,7 +780,7 @@ ids are never reissued), `from`, `to`, `cc`, `bcc`,
 `replyTo`, `sender`, `subject`, the body properties and
 `header:*` properties.
 
-The body comes either as `bodyStructure` (what bifrost's `build_body`
+The body comes either as `bodyStructure` (what the client
 sends: a text/plain and / or text/html leaf, under
 `multipart/alternative` plain-first when both, inside `multipart/mixed`
 with one `blobId` leaf per attachment) or as the flat `textBody` /
@@ -834,7 +829,7 @@ Any other property, a server-set one (`id`,
 message id containing a line break is refused, so no value can start
 a header field of its own.
 
-`header:{name}[:as{Form}][:all]` (bifrost writes
+`header:{name}[:as{Form}][:all]` (the client writes
 `header:Disposition-Notification-To:asAddresses` on a read-receipt
 send):
 
@@ -876,7 +871,7 @@ send):
 
 Every JMAP `/set` update (Email, Mailbox, ContactCard, CalendarEvent)
 first runs its PatchObject through `jmap::parse_patch`. Keys are RFC
-6901 pointers: `~1` decodes to `/` and `~0` to `~`, so bifrost's
+6901 pointers: `~1` decodes to `/` and `~0` to `~`, so a client's
 `keywords/work~1urgent` sets the keyword `work/urgent`.
 
 `invalidPatch` (no `properties` member; the RFC defines none for it) -
@@ -897,15 +892,14 @@ RFC 8621 §4 lets only `keywords` and `mailboxIds` change), a
 server-set Mailbox counter (`totalEmails`), or a wrongly-typed value
 (`keywords/$seen: "yes"`).
 
-bifrost maps both types to the same request-malformed classification
+The client maps both types to the same request-malformed classification
 and keeps the wire code as evidence, so the split changes no consumer
 behaviour; it exists so the mock answers what a conforming server
 answers.
 
 `Mailbox/set` additionally accepts `shareWith` (RFC 9670 adds it to
 Mailbox as a client-mutable `Id[MailboxRights]|null`) whole or as
-`shareWith/<id>` / `shareWith/<id>/<right>` pointers. bifrost's
-`MailboxPatch` can emit all three forms. The mock models no share list,
+`shareWith/<id>` / `shareWith/<id>/<right>` pointers. The client can emit all three forms. The mock models no share list,
 so the value is type-checked and not stored.
 
 `CalendarEvent/set` keeps accepting unknown top-level keys (JSCalendar
@@ -988,7 +982,7 @@ Contrast with the other protocols, which genuinely disagree here:
 - **Graph** never reaches the case; a move always writes exactly one
   non-empty parent folder.
 
-A well-behaved client never produces the empty shape anyway (bifrost's
+A well-behaved client never produces the empty shape anyway (the client's
 bulk move REPLACES membership with the destination). The rejection
 exists so a buggy or hostile mutation gets the answer a conforming
 server gives, instead of the mock manufacturing an unmailboxed email
@@ -1100,20 +1094,21 @@ creates that wait on each other are refused as a cycle.
 
 The response carries `createdIds` iff the request did, holding the seed
 plus every creation. This is distinct from the RFC 8620 §3.7 result
-reference (`"#emailId": { resultOf, name, path }`) bifrost's send path
+reference (`"#emailId": { resultOf, name, path }`) the client's send path
 uses, which keeps resolving against earlier responses as before.
-bifrost sends no `createdIds` envelope today; its only creation
+The client's send requests carry an EMPTY `createdIds` object, asking
+the server to return the map, and read the response's entry for the
+submission creation id (`submit0`) as evidence of what was created
+when the per-method answer is missing or disagrees; its creation
 reference is the `#<submissionCreateId>` key of `onSuccessUpdateEmail`
 / `onSuccessDestroyEmail`.
 
 ## `Thread/get`
 
-RFC 8621 §3. Not part of `jmap_initial_sync`, but bifrost's JMAP
-`Account::open` probes it during account discovery (`discover`); if
-the method returns `unknownMethod` the open fails with
-`Wire(Jmap(UnknownMethod))` and no sync runs at all. The legacy
-client's open path never needed it, so this only surfaced once
-account-open was routed through bifrost's JMAP account.
+RFC 8621 §3. Not part of the initial sync, but the client probes it
+when it opens an account; if the method returns `unknownMethod` the
+open fails and no sync runs at all. The legacy client's open path
+never needed it.
 
 What the mock serves:
 
@@ -1141,8 +1136,8 @@ What the mock serves:
 - `state` reuses the fixture-level state token, like the other
   `/get` responses.
 
-`Thread/changes` (RFC 8621 §3.2) is implemented, though current
-bifrost defines the method type and never issues it. The mock has no
+`Thread/changes` (RFC 8621 §3.2) is implemented, though the
+client never issues it. The mock has no
 thread-specific change log, so it is projected from the same
 per-email JMAP visibility record `Email/changes` walks (below): a
 thread whose visible membership appeared in the window is `created`,
@@ -1199,8 +1194,7 @@ RFC 9610 (JMAP for Contacts) over RFC 9553 (JSContact). A
 projection of a contact folder. Handlers live in
 `src/jmap_contacts.rs`.
 
-Where it sits in the client flow (bifrost `crates/jmap/src/sync/
-contacts.rs`):
+Where it sits in the client flow:
 
 - Account open does NOT touch contacts. `factory.rs::open` resolves
   the contacts account with `client.primary_account::<Contacts>()
@@ -1209,23 +1203,23 @@ contacts.rs`):
 - Initial sync: `AddressBook/get` (all) -> `ContactCard/query`
   (paged, `calculateTotal`, optional `inAddressBook` / `text`
   filter) -> `ContactCard/get` (by ids) -> upsert; write-back uses
-  `ContactCard/set`. bifrost defines `ContactCard/changes` but never
-  issues it, so there is no contacts delta call.
-- bifrost reaches the contacts account only when the session
+  `ContactCard/set`. The client never issues `ContactCard/changes`, so
+  there is no contacts delta call.
+- The client reaches the contacts account only when the session
   advertises `urn:ietf:params:jmap:contacts` in both
   `accounts[].accountCapabilities` and `primaryAccounts`. The mock
   advertises it whenever the fixture carries any
   `[[contact_folder]]` (gated like `:calendars`).
 
-What bifrost reads off an AddressBook (`address_book_from_jmap`):
+What the client reads off an AddressBook:
 `id`, `name` (defaults to "Address Book"), `isDefault`, and
 `myRights` (`mayWrite` / `mayDelete` gate create/update/delete). The
 mock emits all `myRights` true.
 
-What bifrost reads off a card (`contact_from_jmap`):
+What the client reads off a card:
 
 - `id` - the JMAP record id (string).
-- `addressBookIds` - object; bifrost takes the FIRST key as the
+- `addressBookIds` - object; the client takes the FIRST key as the
   card's address book.
 - `name.full` - display name (falls back to `name.given`).
 - `emails` - `address`, kind from `label` then the first `contexts`
@@ -1236,7 +1230,7 @@ What bifrost reads off a card (`contact_from_jmap`):
   skipped) joined to `titles` by `organizationId`.
 - `addresses` - `components` (street kinds joined as lines, plus
   `locality` / `region` / `postcode` / `country`), `full` as the
-  formatted text, kind from the first `contexts` key ONLY (bifrost
+  formatted text, kind from the first `contexts` key ONLY (the client
   does not read an address `label`), `pref`.
 - `notes` (`note`), `media` (`kind == "photo"` -> `uri`).
 
@@ -1291,7 +1285,7 @@ not decode (`ContactPhoto::from_uri`); a Card property with no slot
 a `@type` / `version` / `kind` other than `Card` / `1.0` /
 `individual`; and a pointer below a stored map (`emails/e1/pref`),
 because map keys are derived from position and not kept. Map entries
-are read in numeric key order (`e2` before `e10`), so bifrost's
+are read in numeric key order (`e2` before `e10`), so a client's
 unpadded `e0`..`e10` keys keep list order. A title with no
 `organizationId` is a title-only organization; an empty organization
 name reads back as none.
@@ -1318,7 +1312,7 @@ nothing carries to it.
   `addressBookIds` folder, only once the card is known good (a refused
   create mints nothing). Every Card property applies per the write rule
   above. `addressBookIds` takes the full-replace object or member pointers -
-  bifrost's move is `addressBookIds/<old>: null` +
+  the client's move is `addressBookIds/<old>: null` +
   `addressBookIds/<new>: true` - folded into one set that must end with
   exactly one address book (the fixture `Contact` holds one), else
   `invalidProperties`. Create AND update require that address book to
@@ -1445,10 +1439,10 @@ objects. The wire shape needs:
   access_role`, Google's vocabulary): an owner holds every right; a
   writer every one but `mayShare` and `mayDelete` (rights over the
   calendar itself); a reader `mayReadFreeBusy` and `mayReadItems`; a
-  free/busy reader `mayReadFreeBusy` only. bifrost derives event
+  free/busy reader `mayReadFreeBusy` only. The client derives event
   create / update from `mayWriteAll` or `mayWriteOwn`, but event
   DELETE from `mayDelete`, so it reads a writer as unable to delete
-  events; that reading is bifrost's, and the mock serves the draft's
+  events; that reading is the client's, and the mock serves the draft's
   meaning. `CalendarEvent/set` refuses, per item with `forbidden`, a
   create in, an update of, a move out of or into, and a destroy in a
   calendar whose role writes no events (`CalendarRole::can_write_events`,
@@ -1472,7 +1466,7 @@ objects. The wire shape needs:
   "Participant", "email", "sendTo": {"imip": "mailto:<addr>"},
   "calendarAddress": "mailto:<addr>", "name", "roles":
   {"owner"|"attendee": true}}}`). `calendarAddress` is the JMAP
-  Calendars draft's scheduling URI and the field bifrost's RSVP
+  Calendars draft's scheduling URI and the field the client's RSVP
   matches the account's identities against; on write it is read
   first, then `sendTo.imip`, then `email`. The organizer's id is
   `org`; an attendee's is derived from its scheduling address (`att-`
@@ -1485,7 +1479,7 @@ objects. The wire shape needs:
   (server-set; a write naming it is ignored) is true when the event
   has no organizer or the organizer's address is the account's own
   (its `ParticipantIdentity` address, compared case-insensitively),
-  false for an invitation from anyone else. bifrost's RSVP sends
+  false for an invitation from anyone else. The client's RSVP sends
   `sendSchedulingMessages` only when it reads false, so the organizer's
   own copy must say true.
   ratatoskr reads back via
@@ -1493,8 +1487,8 @@ objects. The wire shape needs:
   `extract_location`, `resolve_calendar_id`,
   `extract_organizer_email`, `extract_attendees_json`,
   `parse_jscalendar_times`.
-- `CalendarEvent/query` - the read path bifrost's calendar sync
-  actually drives (`sync/calendar_ops.rs::events_in_range`): an
+- `CalendarEvent/query` - the read path the client's calendar sync
+  actually drives: an
   `Email/query`-shaped envelope. Supports an AND FilterOperator
   (`{ operator, conditions }`) of `inCalendar` + `after` + `before`
   (and `text` for search), plus `position` / `limit` /
@@ -1504,11 +1498,11 @@ objects. The wire shape needs:
   `src/recurrence.rs`: wall clock kept in the event's zone across DST,
   COUNT and UNTIL exact, excluded occurrences skipped, each occurrence
   lasting the exact span or the written duration); the result is still
-  the stored event, since bifrost
+  the stored event, since the client
   never sets `expandRecurrences`. `after` / `before` are JSCalendar
   `LocalDateTime`s (no suffix, upper-case `T`, normalised fraction
   kept) read in the query's `timeZone` argument (an IANA id; absent
-  or null = `Etc/UTC`, which is what bifrost relies on - it sends bare
+  or null = `Etc/UTC`, which is what the client relies on - it sends bare
   UTC clock values and no `timeZone`); an all-day occurrence's dates
   are read in that zone too. A `UTCDate`, a unix integer, an unknown
   zone, or `before` not after `after` is `invalidArguments`.
@@ -1529,7 +1523,7 @@ objects. The wire shape needs:
   follow-up Graph `calendarView/delta`. Source:
   `<ratatoskr>/crates/jmap/src/calendar_sync/protocol.rs`.
   `timeZone` is stored (a known IANA id, else `invalidProperties`;
-  `null`, JSCalendar's floating time, reads as UTC on write: bifrost's
+  `null`, JSCalendar's floating time, reads as UTC on write: the client's
   JMAP writer anchors a floating time to UTC itself and never sends
   it) and a timed `start` is read in it. Floating events: only CalDAV
   writes one; `/get` serves it with `timeZone: null` and its civil
@@ -1563,12 +1557,12 @@ objects. The wire shape needs:
   An inclusion is an RDATE (the series is the start, the rule's
   instances and every inclusion; `count` and `until` bound the rule
   alone; inclusions alone make a series): `/get` emits it as
-  `{ "<LocalDateTime>": {} }`, which bifrost reads as an RDATE. One key
+  `{ "<LocalDateTime>": {} }`, which the client reads as an RDATE. One key
   holds one value, so an excluded inclusion is served as the exclusion
   and an edited one as its patch. `/get` emits one
   `{ "<LocalDateTime>": { "excluded": true } }` per stored
   exclusion, keyed in the event's zone (midnight for all-day), which is
-  what bifrost reads, and one PatchObject per edited instance (the per-slot override every calendar listener
+  what the client reads, and one PatchObject per edited instance (the per-slot override every calendar listener
   shares, `src/recurrence/overrides.rs`), keyed by the slot's generated
   wall clock and naming only what the edit set, each with its
   effective value: `start`, `duration` (only when the edit pinned the
@@ -1610,7 +1604,7 @@ objects. The wire shape needs:
   every surface. `CalendarEvent/query`'s `text` is a
   series test: it searches the master and every edited instance, apart
   from the time range.
-- `ParticipantIdentity/get` (JMAP Calendars) - bifrost's RSVP asks it
+- `ParticipantIdentity/get` (JMAP Calendars) - the client's RSVP asks it
   for the account's scheduling addresses and answers as the
   participant whose `calendarAddress` matches one. Each account has
   one identity, `{ id: "participant-<accountId>", name, calendarAddress:
@@ -1692,13 +1686,13 @@ Things that WILL break calendar sync if wrong:
   names the Session object, so it moves only when the session content
   does (an account added, a calendar / contacts capability flipping),
   never on a mail / calendar / contacts mutation. It is NOT the
-  per-account data state (`{seed}.{N}`). bifrost compares the response
+  per-account data state (`{seed}.{N}`). The client compares the response
   value to the session's `state` by exact string equality and reopens
   the account on any difference (surfacing as
   `SyncState(CapabilityChanged)`), so reporting the data state here
   breaks every sync at start. The WebSocket push channel carries only
   `StateChange` frames, which have no `sessionState`.
-- bifrost's reqwest layer handles 401/redirects/retries - v0
+- The client's HTTP layer handles 401/redirects/retries - v0
   always returns 200 on the API endpoint.
 - The session URL accepts `GET` and returns `application/json`.
 

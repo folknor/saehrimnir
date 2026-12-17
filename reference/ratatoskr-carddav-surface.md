@@ -71,7 +71,7 @@ GET and REPORT emit vCard 3.0 with CRLF line endings, folded at 75
 octets. The card served is always the mock's own canonical
 interpretation of the contact, not a stored copy of the bytes a client
 PUT (they coincide only when the client sent that canonical card): every
-protocol then reads the same contact, including bifrost, whose vCard
+protocol then reads the same contact, including ratatoskr's client, whose vCard
 reader interprets some shapes (Apple labels, ORG / TITLE pairing, an
 FN-less N) differently from the mock. UID is the contact id. FN holds
 the display name; N is the stored structured name (below) while it
@@ -93,7 +93,7 @@ ADR, NOTE and PHOTO when present, then the stored residue.
   adjacent `itemN.ORG` / `itemN.TITLE` pairs, N from 1. On PUT a
   grouped TITLE pairs with the ORG of its group; an ungrouped TITLE
   pairs with the ungrouped ORG before it when that ORG has no title
-  yet; any other TITLE (including bifrost's `standalone.TITLE`) is a
+  yet; any other TITLE (including a `standalone.TITLE` the client writes) is a
   title-only organization. An ORG with more than two components is
   400. The ORG unit component is the department, so it round-trips.
 - ADR: `ADR;TYPE=<label>[,PREF]:;;street;locality;region;postal;country`,
@@ -126,9 +126,9 @@ the client's `failed_ids` path.
 
 ### Names
 
-An explicit empty `FN:` clears the display name (bifrost clears a name
+An explicit empty `FN:` clears the display name (the client clears a name
 that way, echoing the old N). A card with no FN takes its display name
-from N the way bifrost composes one: prefix, given, additional,
+from N the way the client composes one: prefix, given, additional,
 family, suffix, the non-empty ones space-joined. A non-empty N that is
 not the derived form (the display name in the family slot) is stored
 verbatim, bound to the display name the card produced, and served in
@@ -136,7 +136,7 @@ place of the derived N while the contact carries that name. A rename
 through any protocol therefore stops it being served; it serves again
 if the name returns, since it is retained source data for that name. A
 cleared name binds no N, and neither does a PUT that changes FN while
-echoing the N this server served for the old name (bifrost's rename
+echoing the N this server served for the old name (the client's rename
 keeps every line it did not edit).
 
 ### Properties the model has no slot for
@@ -148,7 +148,7 @@ PHOTO. Every other property a PUT carries (`BDAY`, `URL`, `NICKNAME`,
 - Stored as CardDAV-only residue (`Contact::vcard`), each unfolded
   line verbatim, and re-emitted after the modelled lines on every
   read. Graph, People and JMAP cannot see it and carry it through
-  their writes; CardDAV MOVE keeps it; the next PUT replaces it. bifrost
+  their writes; CardDAV MOVE keeps it; the next PUT replaces it. The client
   relies on this: its update re-sends the card it read with every
   property it does not model untouched.
 - A group of only residue lines (Apple's `item1.URL` +
@@ -185,7 +185,7 @@ strong ETag only when the card the mock now serves is byte for byte
 the request body (RFC 6352 section 6.3.2.3: a strong ETag on a PUT
 response promises a GET returns the octets sent). Otherwise there is
 no ETag header and the client reads the new one from GET, PROPFIND or
-REPORT; bifrost takes the PUT ETag as optional. A supplied UID that differs from the URL id returns 400.
+REPORT; the client takes the PUT ETag as optional. A supplied UID that differs from the URL id returns 400.
 A live id at another resource returns 409 before evaluating
 preconditions. The fixture stores one live contact per id.
 

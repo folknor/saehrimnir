@@ -133,7 +133,7 @@ async fn graph_create_draft_then_send() {
         "bob@example.com"
     );
 
-    // Send it (bifrost POSTs an empty body); unknown id 404s.
+    // Send it (an empty body is POSTed); unknown id 404s.
     let (status, _) = send_json(&app, "POST", &format!("/v1.0/me/messages/{id}/send"), None).await;
     assert_eq!(status, StatusCode::ACCEPTED);
     let (status, _) = send_json(&app, "POST", "/v1.0/me/messages/ghost/send", None).await;
@@ -142,7 +142,7 @@ async fn graph_create_draft_then_send() {
 
 /// Graph serves one `body`: the HTML representation whenever one is
 /// stored (with `contentType: html`), else the plain text. A structured
-/// draft create with bifrost's `contentType: "HTML"` stores HTML, which
+/// draft create with `contentType: "HTML"` stores HTML, which
 /// reads back as HTML and assembles into `$value` as a text/html leaf.
 #[tokio::test]
 async fn graph_body_prefers_html_and_draft_create_stores_it() {
@@ -229,7 +229,7 @@ async fn graph_send_records_the_draft_drop_in_its_transition() {
 
 #[tokio::test]
 async fn graph_raw_mime_draft_create_then_send() {
-    // bifrost's Graph `send_raw_message` (the raw-MIME import path
+    // The raw-message send (the raw-MIME import path
     // ratatoskr's MDN read-receipt dispatch uses) POSTs the base64 of the
     // RFC822 octets to `/me/messages` with `Content-Type: text/plain`,
     // creating a draft it then sends. The mock must accept that body
@@ -286,7 +286,7 @@ async fn graph_raw_mime_draft_create_then_send() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(got["isDraft"], true);
 
-    // Send it (bifrost POSTs an empty body to `.../send`). jmap-small has
+    // Send it (an empty body is POSTed to `.../send`). jmap-small has
     // no Sent-role mailbox, so the send acknowledges 202 without a Sent
     // transition; the ratatoskr-side MDN gate exercises the Sent filing
     // against a fixture that declares one.
@@ -568,7 +568,7 @@ async fn graph_mailfolder_crud_round_trip() {
 
 #[tokio::test]
 async fn graph_get_single_message_projects_email() {
-    // bifrost hydrates message metadata via $batch of GET
+    // Message metadata is hydrated via $batch of GET
     // /me/messages/{id}; before this route existed it 404'd.
     let (status, v) = get_json("/v1.0/me/messages/email-001?$select=subject,from").await;
     assert_eq!(status, StatusCode::OK);
@@ -585,7 +585,7 @@ async fn graph_get_single_message_projects_email() {
 
 #[tokio::test]
 async fn graph_message_value_returns_assembled_rfc822() {
-    // bifrost's open_raw_rfc822 defers real body bytes to $value.
+    // Real body bytes are deferred to $value.
     let (status, bytes, _headers) = get_raw(router(), "/v1.0/me/messages/email-001/$value").await;
     assert_eq!(status, StatusCode::OK);
     let body = String::from_utf8(bytes).unwrap();
@@ -607,8 +607,8 @@ async fn graph_messages_collection_filters_by_conversation() {
     assert_eq!(vals[0]["id"], "email-002"); // 11:00, newer
     assert_eq!(vals[1]["id"], "email-001");
 
-    // conversationId filter narrows to that thread (bifrost's
-    // message_values_for_thread path).
+    // conversationId filter narrows to that thread (the
+    // thread fetch).
     let (status, v) = get_json("/v1.0/me/messages?$filter=conversationId%20eq%20'email-002'").await;
     assert_eq!(status, StatusCode::OK);
     let vals = v["value"].as_array().unwrap();
@@ -713,7 +713,7 @@ async fn graph_move_message_changes_parent_folder() {
 
 #[tokio::test]
 async fn graph_batch_hydrates_messages() {
-    // bifrost batches per-id GET /me/messages/{id} to hydrate metadata.
+    // Per-id GET /me/messages/{id} is batched to hydrate metadata.
     let body = json!({
         "requests": [
             { "id": "1", "method": "GET", "url": "/me/messages/email-001?$select=subject" },
@@ -758,7 +758,7 @@ async fn graph_batch_hydrates_messages() {
 
 #[tokio::test]
 async fn graph_batch_routes_writes() {
-    // bifrost routes its message writes (mark-read, delete, move)
+    // Message writes (mark-read, delete, move) are routed
     // through $batch, not the direct endpoints.
     let app = router();
     let body = json!({
@@ -1391,7 +1391,7 @@ async fn graph_list_events_for_empty_calendar_returns_empty_array() {
     assert!(v.get("@odata.nextLink").is_none());
 }
 
-/// The bounded window bifrost's event inventory names.
+/// The bounded window an event inventory names.
 const CAL_WINDOW: &str = "startDateTime=2026-01-01T00:00:00Z&endDateTime=2027-01-01T00:00:00Z";
 
 /// The path and query of an `@odata.deltaLink` / `@odata.nextLink`.
@@ -1460,8 +1460,7 @@ async fn graph_get_event_projects_fixture() {
 
 #[tokio::test]
 async fn graph_calendar_view_filters_by_range() {
-    // A whole-year window: both cal-work events (the non-delta read
-    // bifrost's events_in_range drives).
+    // A whole-year window: both cal-work events (the non-delta read)
     let (status, v) = get_json_with(
         calendar_router(),
         &format!("/v1.0/me/calendars/cal-work/calendarView?{CAL_WINDOW}"),
@@ -1548,7 +1547,7 @@ fn graph_attendee_response(event: &Value, email: &str) -> Option<String> {
     })
 }
 
-/// The calendar-scoped event routes bifrost's Graph client actually
+/// The calendar-scoped event routes a Graph client actually
 /// addresses (`/calendars/{cal}/events/{id}` for GET / PATCH / DELETE)
 /// exist alongside the mailbox-scoped ones. The calendar-scoped GET
 /// serves the same body the update/delete pre-read (etag) expects.
@@ -2003,8 +2002,8 @@ async fn graph_event_write_stores_its_zone_as_the_recurrence_anchor() {
         serde_json::json!(["monday"])
     );
 
-    // bifrost reads in UTC, so the PATCH it sends to move a recurring
-    // event's start without restating the series carries a UTC start and
+    // A client reading in UTC moves a recurring event's start
+    // without restating the series with a PATCH that carries a UTC start and
     // the recurrence it read back (Oslo zone, new startDate). The series
     // keeps its Oslo anchor.
     let id = v["id"].as_str().unwrap().to_string();
@@ -2246,8 +2245,8 @@ fn router_contacts() -> axum::Router {
 }
 
 /// Real Graph's `/contactFolders` lists only the children of the
-/// default Contacts folder: never the default folder itself (bifrost
-/// synthesises that book as `contacts`), and a parentless fixture
+/// default Contacts folder: never the default folder itself (a client synthesises that book as
+/// `contacts`), and a parentless fixture
 /// folder reports the default folder as its `parentFolderId`.
 #[tokio::test]
 async fn graph_contact_folders_list_excludes_the_default_folder() {
@@ -2269,7 +2268,7 @@ async fn graph_contact_folders_list_excludes_the_default_folder() {
     assert!(v.get("@odata.nextLink").is_none());
 }
 
-/// bifrost's discovery walk in its exact request shape: list
+/// A discovery walk in its exact request shape: list
 /// `/contactFolders`, then `childFolders` of each folder returned.
 /// Over a default + child + grandchild tree it must see each real
 /// folder exactly once and never the default folder (which it
@@ -2425,7 +2424,7 @@ async fn graph_single_contact_folder_agnostic_resolves_by_id() {
 
 #[tokio::test]
 async fn graph_list_all_contacts_spans_folders() {
-    // bifrost's contacts_list(None) hits the folder-agnostic list.
+    // An unscoped contact listing hits the folder-agnostic list.
     let (status, v) = get_json_with(
         router_contacts(),
         "/v1.0/me/contacts?$select=id,displayName",
@@ -2541,14 +2540,14 @@ async fn graph_contacts_delta_initial_dump_then_latest_shortcut() {
     assert!(v3["@odata.deltaLink"].is_string());
 }
 
-/// bifrost's synthetic default address book (id `contacts`) syncs
+/// A synthetic default address book (id `contacts`) syncs
 /// through the MAILBOX-level `/me/contacts/delta`, in exactly this
 /// shape. Before the route existed the request matched
 /// `/me/contacts/{contact}` with id "delta" and 404'd, which failed
 /// the consumer's whole sync stream right after open. Serves the
 /// default Contacts folder's contacts only.
 #[tokio::test]
-async fn graph_default_book_contacts_delta_in_bifrost_shape() {
+async fn graph_default_book_contacts_delta_walk() {
     let app = router_contacts();
     let (status, v) = get_json_with(
         app.clone(),
@@ -2588,8 +2587,8 @@ async fn graph_default_book_contacts_delta_in_bifrost_shape() {
 }
 
 /// A mail-only fixture (no contact folders at all - the shape of the
-/// consumer's `graph-initial`) still has the default book bifrost
-/// always discovers, so its delta is an empty page plus deltaLink.
+/// consumer's `graph-initial`) still has the default book that is
+/// always discovered, so its delta is an empty page plus deltaLink.
 #[tokio::test]
 async fn graph_default_book_contacts_delta_without_contact_folders() {
     let (status, v) = get_json(
@@ -2601,11 +2600,11 @@ async fn graph_default_book_contacts_delta_without_contact_folders() {
     assert!(v["@odata.deltaLink"].is_string());
 }
 
-/// bifrost's address-book discovery walks `childFolders` of every
+/// Address-book discovery walks `childFolders` of every
 /// folder `/contactFolders` returns; a leaf answers an empty
 /// collection, an unknown folder 404s.
 #[tokio::test]
-async fn graph_contact_child_folders_in_bifrost_shape() {
+async fn graph_contact_child_folders_walk() {
     let (status, v) = get_json_with(
         router_contacts(),
         "/v1.0/me/contactFolders/cf-vendors/childFolders?$select=id,displayName,parentFolderId&$top=250",
@@ -3673,7 +3672,7 @@ async fn graph_patch_recurrence_clears_with_null() {
 /// `graph-container-crud` gate at the mock's own request layer: a parent
 /// and a child folder are created top-level, the child is MOVED under
 /// the parent, and the reparent must surface in a follow-up read. The
-/// gate's `containers_list` enumerates folders the way bifrost's Graph
+/// gate enumerates folders the way a Graph
 /// account does - the flat `/mailFolders` for top-level folders, then a
 /// recursive walk into each folder's `/childFolders` - so the moved
 /// (now-nested) child is read back through the parent's `childFolders`,
@@ -3729,7 +3728,7 @@ async fn folder_move_reparent_round_trips_through_list() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // The reparent surfaces through the parent's childFolders (bifrost's
+    // The reparent surfaces through the parent's childFolders (a
     // recursive enumeration), and the child leaves the top-level list.
     let find_child = |v: &Value| -> Option<Value> {
         v["value"]
@@ -3778,8 +3777,8 @@ async fn folder_move_reparent_round_trips_through_list() {
         "rename dropped the parent"
     );
 
-    // Delete both; neither appears in the top-level list. (bifrost sends a
-    // plain DELETE, which moves a folder to Deleted Items.)
+    // Delete both; neither appears in the top-level list. (A plain DELETE moves a
+    // folder to Deleted Items.)
     let (status, _) = send_json(
         &app,
         "DELETE",
@@ -3845,7 +3844,7 @@ const REACTIONS_COUNT_ID: &str =
     "Integer {41F28F13-83F4-4114-A584-EEDB5A6B0BFF} Name ReactionsCount";
 
 /// The `$expand` clause the consumer sends, percent-encoded for the
-/// request line. Mirrors bifrost's shape: `attachments(...)` first,
+/// request line. Mirrors a client's shape: `attachments(...)` first,
 /// then `singleValueExtendedProperties($filter=id eq '..' or id eq
 /// '..')` - both carrying commas / `=` inside their options.
 fn reactions_expand_query() -> String {
@@ -4190,7 +4189,7 @@ async fn graph_reactions_surface_in_folder_listing_and_delta() {
 
 // ── reaction clear (property-scoped DELETE) ─────────────────────────
 
-/// bifrost's reaction CLEAR: a `$batch` of
+/// A reaction CLEAR: a `$batch` of
 /// `DELETE .../messages/{id}/singleValueExtendedProperties/{propertyId}`
 /// per message (`graph pim.rs::delete_extended_property`), submitted
 /// with tolerate-404 on.
@@ -4311,8 +4310,8 @@ async fn graph_routed_extended_property_delete_matches_the_batch_arm() {
 const RESERVED_MESSAGE_ID: &str = "AAMkAGI2+9/xZ0=";
 
 /// The shared-mailbox owner (`shared@contoso.com`) and that message id
-/// as bifrost puts them on the wire.
-/// `bifrost_net::url::encode_component` escapes `@` -> `%40`,
+/// as they go on the wire.
+/// percent-encoding escapes `@` -> `%40`,
 /// `+` -> `%2B`, `/` -> `%2F`, `=` -> `%3D`.
 const SHARED_OWNER_ENC: &str = "shared%40contoso.com";
 const RESERVED_MESSAGE_ID_ENC: &str = "AAMkAGI2%2B9%2FxZ0%3D";
@@ -4341,8 +4340,8 @@ async fn post_batch(app: axum::Router, body: &Value) -> (StatusCode, Value) {
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
-/// A `$batch` sub-request URL is a JSON string bifrost builds with
-/// `bifrost_net::url::encode_component`, so the `/users/{owner}`
+/// A `$batch` sub-request URL is a JSON string built with
+/// percent-encoding, so the `/users/{owner}`
 /// segment and the message id both arrive percent-encoded. The mock
 /// parses those URLs by hand; without decoding, a shared-mailbox
 /// hydration GET misses `Fixture::account` and 404s on an account the
@@ -4387,7 +4386,7 @@ async fn graph_batch_decodes_percent_encoded_owner_and_message_id() {
     assert_eq!(r1["status"], 200, "{r1}");
     assert_eq!(r1["body"]["id"], RESERVED_MESSAGE_ID);
     assert_eq!(r1["body"]["subject"], "Hello shared");
-    // The etag derives from the DECODED id, which is the value bifrost
+    // The etag derives from the DECODED id, which is the value a client
     // will hand straight back as an `If-Match` on the next mutation.
     assert_eq!(
         r1["body"]["@odata.etag"],
@@ -4418,7 +4417,7 @@ async fn graph_batch_decodes_percent_encoded_owner_and_message_id() {
     assert_eq!(r5["body"]["id"], RESERVED_MESSAGE_ID);
 }
 
-/// The write half. bifrost routes PATCH / POST `.../move` through the
+/// The write half. PATCH / POST `.../move` through the
 /// same encoded URLs, gated on an `If-Match` it read from the encoded
 /// id's projection - so a decode bug shows up as a 404 (or, worse for
 /// `move`, as a 501 from the `{id}/move` split landing on the wrong
@@ -4469,7 +4468,7 @@ fn search_router() -> axum::Router {
 }
 
 /// Percent-encode everything but RFC 3986 unreserved characters, the
-/// way bifrost encodes a query value.
+/// way a query value is encoded.
 fn enc(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -4508,7 +4507,7 @@ async fn graph_search_quoted_values_match_whole_words_unquoted_match_prefixes() 
     assert_eq!(search(r#""subject:"plan"""#).await, ["m1"]);
     assert_eq!(search(r#""subject:plan""#).await, ["m1", "m2"]);
     // Categories: "Red", "Dark Red", "Redo". The quoted form is the
-    // shape bifrost sends; NOT must keep exactly the complement.
+    // shape a client sends; NOT must keep exactly the complement.
     assert_eq!(search(r#""category:"Red"""#).await, ["m1", "m2"]);
     assert_eq!(search(r#""NOT (category:"Red")""#).await, ["m3"]);
     assert_eq!(search(r#""category:red""#).await, ["m1", "m3", "m2"]);
@@ -4528,8 +4527,8 @@ async fn graph_search_recipient_properties_stay_distinct() {
         search(r#""recipients:"bob@example.com"""#).await,
         ["m1", "m3", "m2"]
     );
-    // bifrost's To leaf is `to OR cc`: the Bcc-only message is missed,
-    // faithfully, so a test can see the client's omission.
+    // A To leaf is `to OR cc`: the Bcc-only message is missed,
+    // faithfully, so a test can see that omission.
     assert_eq!(
         search(r#""(to:"bob@example.com" OR cc:"bob@example.com")""#).await,
         ["m1", "m2"]
@@ -4559,7 +4558,7 @@ async fn graph_search_orders_by_sent_time_and_bounds_by_utc_date() {
         ["m3"]
     );
     assert_eq!(search(r#""sent>=2026-01-12""#).await, ["m1"]);
-    // The raw provider leaf bifrost escapes before the outer quotes.
+    // The raw provider leaf escaped before the outer quotes.
     assert_eq!(
         search(r#""(subject:\"plan\") AND hasattachment:true""#).await,
         ["m1"]
@@ -4567,7 +4566,7 @@ async fn graph_search_orders_by_sent_time_and_bounds_by_utc_date() {
 }
 
 #[tokio::test]
-async fn graph_filter_evaluates_bifrost_search_shapes() {
+async fn graph_filter_evaluates_message_search_shapes() {
     assert_eq!(filter("contains(subject,'PLAN')").await, ["m2", "m1"]);
     assert_eq!(filter("categories/any(c:c eq 'Red')").await, ["m1"]);
     assert_eq!(
@@ -4660,7 +4659,7 @@ async fn graph_recovers_a_json_draft_by_its_send_marker() {
 
 // ── Reply threading as MAPI extended properties ─────────────────────
 //
-// bifrost's Graph draft create, draft update and send carry In-Reply-To
+// Graph draft create, draft update and send carry In-Reply-To
 // as `String 0x1042` (PidTagInReplyToId) and References as
 // `String 0x1039` (PidTagInternetReferences), the properties Exchange
 // converts to the header fields (MS-OXCMAIL). Literal ids here, not the
@@ -4677,7 +4676,7 @@ fn send_router() -> (axum::Router, saehrimnir::shared::FixtureHandle) {
     (graph::router(graph::AppState::for_test(handles)), handle)
 }
 
-/// A reply draft as bifrost's send posts it: the two threading
+/// A reply draft as a send posts it: the two threading
 /// properties plus the send's lookup marker in the same array.
 fn threaded_draft() -> Value {
     json!({

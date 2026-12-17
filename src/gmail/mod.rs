@@ -2,7 +2,7 @@
 //!
 //! axum router serving `/gmail/v1/users/me/...` over plain HTTP.
 //! Mail sync (`mail.rs`) plus Google Drive attachment hosting
-//! (`drive.rs`, co-mounted here because bifrost's Drive base is
+//! (`drive.rs`, co-mounted here because the Google client's Drive base is
 //! configurable and a listener of its own would need a sentinel name the
 //! harness rejects); everything else falls through to the Gmail error
 //! envelope on 404. See `reference/ratatoskr-gmail-surface.md`.

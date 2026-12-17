@@ -1,7 +1,7 @@
 //! CalDAV mock listener.
 //!
-//! Serves the WebDAV / CalDAV verb surface the bifrost CalDAV client
-//! (`bifrost-caldav`) exercises over plain HTTP: `PROPFIND`, `REPORT`
+//! Serves the WebDAV / CalDAV verb surface the CalDAV client
+//! exercises over plain HTTP: `PROPFIND`, `REPORT`
 //! (calendar-multiget, calendar-query, RFC 6578 sync-collection),
 //! `GET`, `PUT`, `DELETE`, `MOVE`, `MKCALENDAR`, and the scheduling
 //! outbox `POST`.
@@ -180,7 +180,7 @@ fn handle_propfind(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8
             event_id,
         } => propfind_event(&fixture, &user, &calendar_id, &event_id, body_str),
         // A PROPFIND on the outbox collection itself is not part of the
-        // RSVP flow (bifrost only POSTs there); v0 treats it as absent.
+        // RSVP flow (the client only POSTs there); v0 treats it as absent.
         ResourcePath::ScheduleOutbox => not_found(path),
         ResourcePath::Unknown => not_found(path),
     }
@@ -209,7 +209,7 @@ enum ResourcePath {
         event_id: String,
     },
     /// RFC 6638 scheduling outbox (`/calendars/{user}/outbox/`).
-    /// bifrost POSTs the iTIP REPLY here during an RSVP.
+    /// The client POSTs the iTIP REPLY here during an RSVP.
     ScheduleOutbox,
     Unknown,
 }
@@ -388,11 +388,11 @@ fn propfind_principal(fixture: &crate::fixture::Fixture, user: &str, body: &str)
     // RFC 6638 scheduling discovery gates the client RSVP capability.
     // `calendar-user-address-set` is the principal's own address (a
     // `mailto:` of `account.name` by the fixture convention). `schedule-outbox-URL`
-    // points at the collection bifrost POSTs the iTIP REPLY to during an
+    // points at the collection the client POSTs the iTIP REPLY to during an
     // RSVP.
     //
     // A client may DERIVE its RSVP capability from these rather than
-    // hardcoding it (bifrost's `scheduling_available` requires both
+    // hardcoding it (the CalDAV client requires both
     // non-empty), so what this block emits decides whether the
     // consumer reports RSVP as supported at all. `[caldav] scheduling
     // = false` omits both, which is how a fixture stages a plain
@@ -580,7 +580,7 @@ fn home_collection_props(requested: &std::collections::HashSet<String>) -> Strin
     props
 }
 
-/// The `current-user-privilege-set` a calendar role projects. bifrost
+/// The `current-user-privilege-set` a calendar role projects. The client
 /// reads `write` in it as its event-write capability, and every event
 /// write the set withholds is refused `need-privileges`. A reader keeps
 /// `read`; a free/busy reader holds only `C:read-free-busy` in the set,
@@ -873,7 +873,7 @@ fn calendar_ctag(fixture: &crate::fixture::Fixture, calendar_id: &str) -> String
 
 /// Deterministic strong ETag for an event: `Fixture::dav_record_tag`,
 /// which moves on every transition that touches the event (through any
-/// protocol) and survives change-log eviction. bifrost only checks
+/// protocol) and survives change-log eviction. The client only checks
 /// byte equality, so the format is free to evolve.
 fn event_etag(fixture: &crate::fixture::Fixture, event_id: &str) -> String {
     let account = fixture
@@ -1023,7 +1023,7 @@ fn report_multiget(
             Ok(text) => text.trim(),
             Err(msg) => return bad_request(&format!("calendar-multiget: {msg}")),
         };
-        // bifrost may send resolved absolute-URI hrefs; match on the path.
+        // A client may send resolved absolute-URI hrefs; match on the path.
         let event = match parse_path(fixture, xml::href_path(href)) {
             ResourcePath::Event {
                 user: u,
@@ -1184,7 +1184,7 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
             }
         }
     }
-    // `If-None-Match: *` is create-only (RFC 9110 13.1.2); bifrost's
+    // `If-None-Match: *` is create-only (RFC 9110 13.1.2); the client's
     // event create sends it.
     if if_none_match == Some("*") && existing_idx.is_some() {
         return precondition_failed("If-None-Match: * but event exists");
@@ -1392,7 +1392,7 @@ fn delete_calendar(
 }
 
 /// POST dispatch. The only POST target v0 models is the RFC 6638
-/// scheduling outbox (`/calendars/{user}/outbox/`), where bifrost
+/// scheduling outbox (`/calendars/{user}/outbox/`), where the client
 /// submits an iTIP REPLY during an RSVP.
 fn handle_post(
     state: &AppState,
@@ -1411,7 +1411,7 @@ fn handle_post(
     not_found(path)
 }
 
-/// Accept an iTIP REPLY POSTed to the scheduling outbox. bifrost's
+/// Accept an iTIP REPLY POSTed to the scheduling outbox. The client's
 /// CalDAV RSVP posts a `text/calendar` REPLY here carrying `Originator`
 /// (the replying user) and `Recipient` (the organizer) headers, and
 /// checks the HTTP status only - no schedule-response XML, no inbox, no
@@ -1608,7 +1608,7 @@ fn mkcalendar_timezone(body: &str) -> Result<Option<String>, Response> {
 }
 
 /// `MOVE` of an event resource to another calendar of the same
-/// principal (RFC 4918 section 9.9). This is how bifrost relocates an
+/// principal (RFC 4918 section 9.9). This is how the client relocates an
 /// event between calendars; it only falls back to PUT-then-DELETE on a
 /// 405 / 501, and the mock refuses that PUT anyway (see `handle_put`:
 /// the model holds one live record per id), so MOVE is the one
@@ -1777,7 +1777,7 @@ pub(crate) fn destination_path(headers: &HeaderMap) -> Result<String, Response> 
 }
 
 /// 405 for a verb the listener does not model, naming the ones it does
-/// (RFC 9110 section 15.5.6 requires `Allow`). bifrost reads 405 / 501
+/// (RFC 9110 section 15.5.6 requires `Allow`). The client reads 405 / 501
 /// as "the server does not implement this" and takes its fallback; a
 /// 404 would read as a missing resource and fail the operation instead.
 pub(crate) fn method_not_allowed(allow: &'static str) -> Response {

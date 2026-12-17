@@ -1,7 +1,7 @@
 //! Google Drive attachment hosting, co-mounted on the Gmail listener.
 //!
-//! bifrost hosts an over-limit Gmail attachment in Drive
-//! (`crates/google/src/account/cloud.rs`): a resumable session
+//! The Google client hosts an over-limit Gmail attachment in Drive:
+//! a resumable session
 //! `POST {drive_base}/upload/drive/v3/files?uploadType=resumable` (bearer,
 //! `X-Upload-Content-Type` / `X-Upload-Content-Length`, JSON
 //! `{name, mimeType}`) answered with the session URI in `Location`; chunk
@@ -10,11 +10,11 @@
 //! `499`); then `POST drive/v3/files/{id}/permissions` and
 //! `GET drive/v3/files/{id}?fields=webViewLink`.
 //!
-//! Real Drive lives on its own host. bifrost joins every Drive URL to a
-//! configurable `drive_base` (`GoogleAccount::with_drive_api_base`), so
+//! Real Drive lives on its own host. The client joins every Drive URL to a
+//! configurable `drive_base`, so
 //! the routes share the Gmail listener - the paths do not collide with
 //! `/gmail/v1` - instead of a listener whose sentinel name the harness
-//! would reject. bifrost admits a session URI only on the `drive_base`
+//! would reject. The client admits a session URI only on the `drive_base`
 //! origin and under its `upload/drive/v3/files` subtree; the mock's is
 //! `{base}/upload/drive/v3/files/session/{id}` (a subpath rather than
 //! Google's `?upload_id=` query, so the anonymous session verbs have a

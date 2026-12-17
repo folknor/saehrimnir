@@ -1,7 +1,7 @@
 name = "ews-mixed-moves"
 
-# EWS MoveItem across the public tree and a mailbox, the legs bifrost
-# drives after Graph translateExchangeIds, plus staged Autodiscover
+# EWS MoveItem across the public tree and a mailbox, the legs the
+# consumer drives after Graph translateExchangeIds, plus staged Autodiscover
 # redirects and the OneDrive / Google Drive upload surfaces.
 #
 #   primary   user@example.com   mailboxes inbox, archive
@@ -116,7 +116,7 @@ subject = "Read only"
 from = "ops@example.com"
 received_at = "2026-03-01T12:00:00Z"
 
-# Autodiscover: the bifrost chain - an address redirect at the canonical
+# Autodiscover: the redirect chain - an address redirect at the canonical
 # endpoint, then a URL redirect for the new address, then settings at
 # the redirect target - plus a two-row loop.
 [[autodiscover_redirect]]

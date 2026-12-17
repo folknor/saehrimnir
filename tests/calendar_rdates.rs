@@ -446,7 +446,7 @@ async fn jmap_creates_an_rdate_only_series() {
     assert_eq!(g["type"], "singleInstance");
 }
 
-/// CalDAV serves RDATE lines, stores bifrost's bare RDATE values, matches
+/// CalDAV serves RDATE lines, stores bare RDATE values, matches
 /// a REPORT by an inclusion, and refuses the shapes it cannot store.
 #[tokio::test]
 async fn caldav_stores_serves_and_matches_rdate() {
@@ -481,7 +481,7 @@ async fn caldav_stores_serves_and_matches_rdate() {
             "UID:{uid}\r\nSUMMARY:p\r\nDTSTART:20260602T120000Z\r\nDTEND:20260602T130000Z\r\n{lines}"
         ))
     };
-    // bifrost's shape: a bare UTC RDATE beside the rule.
+    // A bare UTC RDATE beside the rule.
     let body = put(
         "p1",
         "RRULE:FREQ=WEEKLY;COUNT=3\r\nRDATE:20260609T150000Z\r\nEXDATE:20260616T120000Z\r\n",
@@ -579,7 +579,7 @@ async fn raw_body_rdate_drives_report() {
     );
 }
 
-/// bifrost replaces the override map when it writes recurrence. Drop a
+/// A client may replace the override map when it writes recurrence. Drop a
 /// floating inclusion in the same request that moves it into an Oslo gap.
 #[tokio::test]
 async fn jmap_moves_floating_series_and_drops_gap_inclusion() {

@@ -143,7 +143,7 @@ there.
   `sessionState` and the session resource's `state` are NOT data
   state: both read `routes::session_state`, a hash of the session
   document that moves only when the session would (RFC 8620 §3.4);
-  bifrost reopens the account on any mismatch.
+  the consumer reopens the account on any mismatch.
   Every JMAP `/changes` walks the requesting account's log via
   `Fixture::jmap_changes` (`src/fixture/jmap_changes.rs`), which also
   pages by `maxChanges`: the longest prefix ending at a transition
@@ -485,7 +485,7 @@ there.
   EmailSubmission state token for `ifInState`. FUTURERELEASE holds make
   a row `pending` until canceled (no clock, no delivery); the
   `onSuccess*` implicit `Email/set` runs once after every operation is
-  judged. Drives bifrost's scheduled-send reschedule. See
+  judged. Drives the consumer's scheduled-send reschedule. See
   `reference/ratatoskr-jmap-surface.md` § "Submissions".
 - `src/jmap_principals.rs` - JMAP principals surface (RFC 9670),
   `Principal/get` only. Projects each fixture `Account` as its own
@@ -582,7 +582,7 @@ there.
   than `"<METHOD> <path>"`.
 - `src/caldav/` - CalDAV mock. `mod.rs` (single-handler dispatch
   on PROPFIND / REPORT / GET / PUT / DELETE / MOVE / MKCALENDAR /
-  POST / OPTIONS for the WebDAV verb surface bifrost's CalDAV client
+  POST / OPTIONS for the WebDAV verb surface ratatoskr's CalDAV client
   exercises; the streaming `Multistatus` writer; REPORT dispatch on
   the strictly parsed root element), `query.rs` (calendar-query
   filter grammar: time-range, prop-filter / text-match per VEVENT),
@@ -637,7 +637,7 @@ there.
   `drive.rs` (Google Drive attachment hosting co-mounted on this
   listener: resumable session POST, anonymous session PUT / DELETE
   under `/upload/drive/v3/files/session/`, permissions, `webViewLink`;
-  bifrost reaches it once its `drive_base` points here). People and
+  the client reaches it once its Drive base URL points here). People and
   gcal are their own listeners.
 - `src/ews/` - Exchange Web Services SOAP + Autodiscover mock
   (own listener, `--ews-port`, AND merged into the Graph
@@ -832,7 +832,7 @@ there.
   and the staged Autodiscover redirect chain (SOAP address then URL
   redirect then settings at the target, POX, a loop, unserved paths).
 - `tests/cloud.rs` - OneDrive (Graph) and Google Drive (Gmail)
-  attachment hosting walked as bifrost walks them: a two-window
+  attachment hosting walked as the client walks them: a two-window
   upload past axum's default body limit, replayed windows, rename on
   a name conflict, link / permission and `webViewLink`, cancel, the
   refusals, the session routes answering without a bearer under
@@ -992,7 +992,7 @@ there.
   identifiers a Graph `$batch` sub-request URL is built from: a
   shared-mailbox account id that is an SMTP address
   (`shared@contoso.com`) and a base64-shaped message id
-  (`AAMkAGI2+9/xZ0=`). bifrost percent-encodes both, so this is the
+  (`AAMkAGI2+9/xZ0=`). The client percent-encodes both, so this is the
   fixture that catches a missing (or mis-ordered) decode in the
   hand-rolled `$batch` URL parser; every other fixture uses
   hyphenated ASCII ids that survive no decoding at all. Drives the
@@ -1051,15 +1051,15 @@ JMAP: complete for v0 (session resource, `Mailbox/get`, `Mailbox/query`
 (RFC 8621 section 2.3: all five filter conditions plus AND / OR / NOT,
 `sortOrder` / `name` / `parentId` comparators with an `id` tiebreak,
 `sortAsTree` / `filterAsTree`, position incl. negative, anchor +
-anchorOffset with `anchorNotFound`, limit, calculateTotal; bifrost's
-mailbox inventory pages through it, and without it every JMAP sync
-terminated with `CapabilityChanged`), `Mailbox/queryChanges`
+anchorOffset with `anchorNotFound`, limit, calculateTotal; the
+consumer's mailbox inventory pages through it, and without it every
+JMAP sync terminated with `CapabilityChanged`), `Mailbox/queryChanges`
 (always `cannotCalculateChanges`), `Email/query` (RFC 8621 §4.4.2
 comparators `receivedAt` / `sentAt` / `size` / `from` / `to` /
 `subject` / `hasKeyword` / `allInThreadHaveKeyword` /
 `someInThreadHaveKeyword` with `isAscending`, casemap / octet
 collation and an `id` tiebreak; anything else is `unsupportedSort`;
-no `sort` keeps the `receivedAt`-desc default bifrost's walk uses),
+no `sort` keeps the `receivedAt`-desc default the consumer's walk uses),
 `Email/get`, `Thread/get`, `Mailbox/changes` + `Email/changes` walking
 the real per-state change log, plus `Email/set` and `Mailbox/set`
 mutators honouring the create / update / destroy maps and the patch
@@ -1072,10 +1072,10 @@ Every `/set` update parses its PatchObject through
 object, bad pointer, one path prefixing another, a pointer whose parent
 does not exist) is `invalidPatch`; a well-formed patch naming an
 unknown or immutable property, or carrying a wrongly-typed value, is
-`invalidProperties` naming the properties (RFC 8620 §5.3). bifrost
-classifies both identically (request malformed), keeping the wire code
-as evidence.
-The methods bifrost-jmap can issue that stay `unknownMethod`
+`invalidProperties` naming the properties (RFC 8620 §5.3). The
+consumer classifies both identically (request malformed), keeping the
+wire code as evidence.
+The methods the consumer can issue that stay `unknownMethod`
 (VacationResponse, Quota, SieveScript, search-filtered
 `Email/query`, ...) and which consumer flow reaches
 each are tabled in `reference/ratatoskr-jmap-surface.md`.
@@ -1084,7 +1084,7 @@ JMAP identities: `Identity/get`, `Identity/changes` and `Identity/set`
 (update only) in `src/jmap_identity.rs`, projecting the fixture's
 sending identities (`[[send_as]]` rows, shared with Gmail `sendAs`).
 They ride the `urn:ietf:params:jmap:submission` capability every
-account advertises, and bifrost reads them for settings, before every
+account advertises, and the consumer reads them for settings, before every
 send (by id, or the full listing it selects an identity from; a send
 through a shared / delegate account reads the FOREIGN account's) and
 for a scheduled send naming an identity but no From. Every account has
@@ -1119,9 +1119,8 @@ archive; see `reference/ratatoskr-jmap-surface.md` § "`mailboxIds` can
 never end up empty" before touching either path.
 `Thread/get` derives threads from each email's `thread_id`
 (`{ id, emailIds }`, emailIds sorted by `receivedAt` ascending,
-account-scoped); bifrost's JMAP `Account::open` probes it during
-discovery, so without it the account fails to open with
-`Wire(Jmap(UnknownMethod))`. A server-created message (`Email/set`
+account-scoped); the consumer's thread hydration and thread-keyed
+mutations call it. A server-created message (`Email/set`
 create, `Email/import`, Graph JSON and raw-MIME drafts, `POST /test/email`
 without `thread_id`) joins the thread its `inReplyTo` / `references`
 name when the subjects match (`Fixture::reply_thread`); authored mail
@@ -1129,11 +1128,9 @@ keeps its explicit `thread_id`. `Thread/changes` projects each touched
 email's JMAP visibility at both ends of the window onto its thread
 (visible membership appeared -> `created`, emptied -> `destroyed`,
 changed while it persisted -> `updated`; a member's keyword change
-reports nothing, a Thread being only its `emailIds`). Current bifrost
-defines the `Thread/changes` method type but never issues it (its
-delta cycle walks `Email/changes` / `Mailbox/changes` and drops
-Thread push state for want of a thread cursor), so this handler is
-RFC surface kept for completeness, not a consumer-driven path.
+reports nothing, a Thread being only its `emailIds`). The consumer's
+delta cycle walks `Email/changes` / `Mailbox/changes`, so this handler
+is RFC surface kept for completeness.
 A message carrying IMAP `\Deleted` (fixture keyword `$deleted`) is
 invisible to JMAP (RFC 8621 §4.1.1, a MUST): every JMAP read and id
 lookup goes through `Fixture::jmap_emails_for`, mailbox counts leave
@@ -1158,7 +1155,7 @@ owner email of a foreign / shared account. The session advertises
 (`currentUserPrincipalId` + `accountIdForPrincipal`) and every
 account advertises `urn:ietf:params:jmap:principals:owner`
 (`accountIdForPrincipal` = the caller's account, `principalId` =
-`principal-<that account's id>`); bifrost checks both levels before
+`principal-<that account's id>`); the client checks both levels before
 it will resolve an owner email at all. `Principal/get` returns the
 standard get envelope (`accountId` / `state` / `list` / `notFound`,
 all four required) with each principal as
@@ -1194,12 +1191,9 @@ entry with the same identity. See
 `contact_*` transitions Graph `contacts/delta` and the People
 listener observe, so a JMAP write surfaces cross-protocol.
 `ContactCard/set` create mints `mock-contact-<n>` ids. All reads
-scope by `accountId`. Unlike `Thread/get` this is NOT an
-account-open probe (open only probes email / mailbox / thread
-state); it drives bifrost's contacts sync flow (`AddressBook/get`
--> `ContactCard/query` -> `ContactCard/get`; write-back via
-`ContactCard/set`). bifrost defines
-`ContactCard/changes` but never issues it, so that handler is RFC
+scope by `accountId`. It drives the consumer's contacts sync flow
+(`AddressBook/get` -> `ContactCard/query` -> `ContactCard/get`;
+write-back via `ContactCard/set`). `ContactCard/changes` is RFC
 surface kept for completeness, like `Thread/changes`.
 `AddressBook/set` + `ContactCard/query` sort comparators +
 `ContactCard/copy` stay out of scope (`unknownMethod`).
@@ -1217,10 +1211,10 @@ JSCalendar (`@type: Event`, `id` / `uid`, `calendarIds`,
 `participants` with owner + attendee roles + `sendTo: {imip:
 mailto:...}`, attendee ids derived from the address so they survive
 a list rewrite),
-`CalendarEvent/query` (the read path bifrost actually drives -
+`CalendarEvent/query` (the read path the consumer drives -
 `Email/query`-shaped envelope with an AND FilterOperator of
 `inCalendar` + `after` + `before` plus `text`, `position` /
-`limit` / `calculateTotal` paging, start-sorted; bifrost
+`limit` / `calculateTotal` paging, start-sorted; the consumer
 re-filters the time range client-side so the mock's overlap
 test stays coarse), `CalendarEvent/changes` (the shared account-wide
 `/changes` walk; JMAP carries no per-calendar filter on `/changes`),
@@ -1234,7 +1228,7 @@ read-path projection, the changes envelope, the create /
 update / destroy round trip, and the cross-protocol
 visibility assertion.
 
-IMAP transport: all three of bifrost's security modes. The plain
+IMAP transport: all three security modes (plain, STARTTLS, implicit TLS). The plain
 listener offers `STARTTLS` pre-auth; `--imaps-port` binds an opt-in
 implicit-TLS listener announced as a conditional `IMAPS` sentinel
 line. Connections run over a type-erased `Box<dyn tls::Stream>` so
@@ -1268,20 +1262,18 @@ replaces a selection first sends `* OK [CLOSED]`. Client literals
 (`{n}`) are framed by octet count in the command reader and read by
 every astring and SEARCH string argument. A never-mutated fixture still reports
 `HIGHESTMODSEQ 1` / `MODSEQ (1)`, so baseline snapshots stay
-byte-stable. This closed the gap that made bifrost's real
-`SELECT INBOX (CONDSTORE)` reply `BAD` (the reason an MITM proxy was
-shimmed in upstream; it can now be deleted).
-bifrost's inventory FETCH is `(UID FLAGS ENVELOPE RFC822.SIZE
-MODSEQ)` - it always requests `ENVELOPE` and appends `MODSEQ`
-because we advertise `CONDSTORE QRESYNC`, so without those two the
-attr list parsed to nothing and the whole `UID FETCH` replied `BAD`,
-breaking initial mail sync. Message bytes come from the shared MIME
+byte-stable. The client's inventory
+FETCH is `(UID FLAGS ENVELOPE RFC822.SIZE MODSEQ)` - it always
+requests `ENVELOPE` and appends `MODSEQ` because we advertise
+`CONDSTORE QRESYNC`, so without those two the attr list parsed to
+nothing and the whole `UID FETCH` replied `BAD`, breaking initial mail
+sync. Message bytes come from the shared MIME
 tree in `src/mime.rs`: a single text/plain or text/html leaf,
 `multipart/alternative` (plain then HTML) when both are stored, inside
 `multipart/mixed` when the email has attachments; boundaries are
 content-derived, never the id; `BODY[section]` takes dotted paths.
 Plus a persistent mutation surface:
-`UID STORE`, `UID COPY`, `UID EXPUNGE`, and the mailbox-CRUD commands `CREATE` / `RENAME` / `DELETE` (`RENAME` re-parents to serve bifrost's container move; `DELETE` removes the mailbox with its messages - each loses the membership and one left in no mailbox is destroyed - refusing only `INBOX` and a mailbox with inferiors; the Graph and Gmail deletes share the same `Fixture::destroy_mailbox_cascade`, so no delete leaves an email naming a gone mailbox, and every protocol's create mints through `Fixture::mint_mailbox_id`, which never reissues a destroyed id). Each takes a brief
+`UID STORE`, `UID COPY`, `UID EXPUNGE`, and the mailbox-CRUD commands `CREATE` / `RENAME` / `DELETE` (`RENAME` re-parents to serve the client's container move; `DELETE` removes the mailbox with its messages - each loses the membership and one left in no mailbox is destroyed - refusing only `INBOX` and a mailbox with inferiors; the Graph and Gmail deletes share the same `Fixture::destroy_mailbox_cascade`, so no delete leaves an email naming a gone mailbox, and every protocol's create mints through `Fixture::mint_mailbox_id`, which never reissues a destroyed id). Each takes a brief
 write guard, mutates the shared `Fixture`, bumps `state`, and
 records a transition so the change surfaces in the next JMAP
 `Email/changes`. `UID STORE` translates IMAP wire flags
@@ -1451,7 +1443,7 @@ created/updated messages currently in the folder as full bodies,
 destroyed ones as Graph `@removed` tombstones - ending on a fresh
 deltaLink; `$deltatoken=latest` shortcut; unknown/evicted token falls
 back to a full dump), `/v1.0/me/messages/{id}` (single-message GET projecting
-the email - the per-id read bifrost hydrates through `$batch`; 404
+the email - the per-id read the client hydrates through `$batch`; 404
 `ErrorItemNotFound` on unknown id - plus PATCH writeback mapping
 `isRead` <-> `$seen`, `flag.flagStatus` <-> `$flagged`, `categories`
 <-> user keywords through `Fixture::mutate` with an `email_updated`
@@ -1460,15 +1452,15 @@ transition (`importance` accepted but not durably stored), DELETE
 and `POST /v1.0/me/messages/{id}/move` (re-parents to the body's
 `destinationId`, syncs UIDs, records `email_updated`)),
 `/v1.0/me/messages/{id}/$value`
-(assembled RFC 822 bytes - bifrost's `open_raw_rfc822` body-fetch
+(assembled RFC 822 bytes - the client's raw body-fetch
 path; reuses the IMAP module's `assembled_rfc822` so the two body
 surfaces agree byte-for-byte), `POST /v1.0/$batch` (Graph JSON
 batching: holds one write guard and routes each sub-request through
 the shared message cores - GET hydration plus the message writes
-bifrost batches: PATCH / DELETE / POST `.../move`; a sub-request it
+the client batches: PATCH / DELETE / POST `.../move`; a sub-request it
 doesn't model gets a per-item error, so a batch degrades per-item
 rather than batch-wide. Sub-request URLs are PERCENT-ENCODED by
-bifrost (`encode_component` escapes `@`, `/`, `+`, `=`), and this
+the client (`@`, `/`, `+`, `=` are escaped), and this
 parser is hand-rolled rather than axum-routed, so it splits the path
 on its RAW `/` separators and decodes each segment afterwards
 (`odata::decode_path_segment`). Both halves of that order matter: no
@@ -1477,18 +1469,17 @@ decoding and `/users/shared%40contoso.com` misses
 becomes a segment boundary. Only the path is decoded - the query
 keeps its own rules, where `+` is a space),
 `/v1.0/me/messages` (account-wide collection honouring
-`$filter=conversationId eq '...'` for bifrost's thread fetch, with
+`$filter=conversationId eq '...'` for the client's thread fetch, with
 `$top` / `$skiptoken` paging; it and the folder list evaluate
-bifrost's message-search `$filter` and KQL `$search` through
+the client's message-search `$filter` and KQL `$search` through
 `src/graph/search.rs`, answering 400 for anything unmodelled rather
 than the full list; plus POST = draft create -
 the handler branches on `Content-Type`: `application/json` stores a
 `$draft` Email from the structured Message [Drafts-role mailbox, or
 the first mailbox; its reply-threading extended properties become the
 draft's In-Reply-To / References, see "Reply threading" below], while
-`text/plain` is bifrost's raw-MIME import
-(`send_raw_message` - the channel ratatoskr's MDN read-receipt
-dispatch uses) carrying STANDARD base64 of the RFC822 octets, parsed
+`text/plain` is the client's raw-MIME import
+(the channel ratatoskr's MDN read-receipt dispatch uses) carrying STANDARD base64 of the RFC822 octets, parsed
 into the `$draft` via `create_draft_mime_core` and addressed per the
 MIME `To:`; either way GET/PATCH find it),
 `POST /v1.0/me/messages/{id}/send` (202; files the draft into the
@@ -1496,7 +1487,7 @@ Sent-role mailbox and drops `$draft`, so a follow-up `messages/delta`
 returns the sent copy). Calendar: `/v1.0/me/calendars` (list + by-id + `default`
 alias + events list with `$top`/`$skiptoken` pagination + delta
 view + non-delta `calendarView?startDateTime=&endDateTime=` range
-read bifrost's `events_in_range` drives, both bounds required,
+read the client drives, both bounds required,
 occurrences expanded),
 `/v1.0/me/events/{id}` GET / PATCH / DELETE, plus
 `POST /v1.0/me/calendars/{id}/events`, plus RSVP
@@ -1506,7 +1497,7 @@ per-attendee status slot). Calendar mutations are
 persistent: POST/PATCH/DELETE on `/v1.0/me/events` mutate the
 shared fixture, bump `Fixture::state`, and record `event_created`
 / `event_updated` / `event_destroyed` in the change log.
-`calendarView/delta` is bifrost's event inventory and change lane
+`calendarView/delta` is the client's event inventory and change lane
 (a bounded window): it serves the rows `calendarView` serves for its
 window (occurrences, never a master) out of frozen, window-scoped
 rounds of server-side sync state (`src/delta_rounds.rs`), each
@@ -1522,7 +1513,7 @@ projection ratatoskr's `CONTACT_SELECT` requests),
 `/v1.0/me/contactFolders/{id}/contacts/{cid}` (folder-scoped
 single), `/v1.0/me/contacts/{cid}` (folder-agnostic single),
 `/v1.0/me/contacts` (folder-agnostic list across the account -
-bifrost's `contacts_list(None)`; `$top` / `$skiptoken` paging),
+the client's unscoped contact listing; `$top` / `$skiptoken` paging),
 `/v1.0/me/contactFolders/{id}/contacts/delta` (initial dump
 paginated to a final-page deltaLink, follow-ups walk the change
 log, `$deltatoken=latest` shortcut, unknown / evicted token falls
@@ -1552,7 +1543,7 @@ either). Tests in `tests/graph.rs`.
 
 Reaction clear:
 `DELETE .../messages/{id}/singleValueExtendedProperties/{propId}`,
-served on both the `$batch` arm and the routed twin. bifrost sends it
+served on both the `$batch` arm and the routed twin. The client sends it
 batched with tolerate-404 on, so the distinction that matters is 404
 vs 501: a 404 reads as "already absent, nothing to clear" and still
 resolves the item Ok, while the 501 the `$batch` default arm used to
@@ -1562,7 +1553,7 @@ therefore answer 404 - unknown message, an unmodelled property id,
 and an already-empty slot (real Graph has no navigation entry to
 delete either).
 
-Reply threading: bifrost's Graph draft create, draft update and send
+Reply threading: the client's Graph draft create, draft update and send
 carry In-Reply-To as `String 0x1042` (PidTagInReplyToId) and
 References as `String 0x1039` (PidTagInternetReferences), since Graph
 refuses the standard headers in `internetMessageHeaders`. The property
@@ -1626,7 +1617,7 @@ projecting each member-account as a `#microsoft.graph.user` (id,
 displayName, mail, userPrincipalName populated from
 `account.name`), plus `/v1.0/me/memberOf` (bearer-resolved) and
 `/v1.0/users/{id}/memberOf` (path-resolved; `me` aliases the
-bearer's primary). The OData type-cast twins bifrost's groups
+bearer's primary). The OData type-cast twins the client's groups
 surface drives are wired too: `/v1.0/groups/{id}/transitiveMembers`
 (+ `/microsoft.graph.user`) and `/me`- / `/users/{id}`-`/memberOf/
 microsoft.graph.group`. v0 has no nested groups, so
@@ -1657,7 +1648,7 @@ Google Drive attachment hosting (`src/gmail/drive.rs`) is co-mounted
 on the Gmail listener rather than a listener of its own (whose
 sentinel name the harness would reject): resumable session POST,
 anonymous session PUT (308 `Range` resume) / DELETE (499), permissions,
-`webViewLink`. A harness reaches it once ratatoskr points bifrost's
+`webViewLink`. A harness reaches it once ratatoskr points the client's
 `drive_base` at the Gmail endpoint. See
 `reference/ratatoskr-gmail-surface.md`.
 
@@ -1679,7 +1670,7 @@ Graph / CalDAV / JMAP, so a Google-Calendar create surfaces in
 a Graph `calendarView/delta` follow-up. Sentinel grows
 `GCAL <port>`, which ratatoskr's harness maps to
 `RATATOSKR_TEST_GCAL_ENDPOINT` (parallel to
-`RATATOSKR_TEST_GMAIL_ENDPOINT`), the base bifrost's Google Calendar
+`RATATOSKR_TEST_GMAIL_ENDPOINT`), the base the Google Calendar
 client takes.
 
 Google People API: complete for v0's contacts read + write-back path. Sibling
@@ -1689,14 +1680,14 @@ listener to Gmail (real People API lives on a different host).
 `metadata.deleted`; `nextSyncToken` on final page only) +
 `/v1/otherContacts` (pages `[[other_contact]]`) +
 `GET /v1/otherContacts/{id}` + `GET /v1/people/{id}` (single
-Person; bifrost's `get_person` drives this for `contact_get` and
+Person; the client drives this for `contact_get` and
 the etag prefetch before `updateContact`, so without it both the
 read and the write-back 404 - the `{id}:verb` custom-verb forms
 still route to PATCH / DELETE). Sync-token recovery: an unknown
 token returns 410 with the People error envelope, matching the
 substrings ratatoskr's recovery path checks for ("syncToken").
 A token matching the current fixture state returns an empty
-delta + the same token. bifrost never sends a sync token; it
+delta + the same token. the client never sends a sync token; it
 full-pages connections. A single contact is addressed as
 `/v1/people/{id}[:verb]` (older callers percent-encoded
 `people%2F{id}`); `fixture_contact_id` strips the `people/` prefix
@@ -1725,13 +1716,13 @@ with no people an empty page. See
 `DELETE /v1/people/{id}:deleteContact` (removes the contact and
 records `contact_destroyed` so the next delta emits a
 `metadata.deleted` tombstone). `GET /v1/contactGroups` (drives
-bifrost's `address_books_list`) projects the fixture's
+the client's address-book listing) projects the fixture's
 `[[contact_group]]` rows; `serialize_person` emits the per-Person
 `memberships[]`. Catchall returns the People error
 envelope. Mounted on `--people-port`; sentinel grows a
 `PEOPLE <port>\n` line, which ratatoskr's harness maps to
 `RATATOSKR_TEST_PEOPLE_ENDPOINT` (parallel to
-`RATATOSKR_TEST_GMAIL_ENDPOINT`), the base bifrost's People client
+`RATATOSKR_TEST_GMAIL_ENDPOINT`), the base the People client
 takes.
 
 Gmail: complete for v0's mail-sync path. `/gmail/v1/users/me/profile`
@@ -1742,18 +1733,18 @@ keyword label outlives its last carrier, writes refuse an id the account
 has no label for, and the label's `color` round-trips through
 `labels.list`) + `/threads` (list paginated by `nextPageToken`, with
 `q` search evaluated by `src/gmail/search.rs` - the Gmail operators
-bifrost's search encoder builds, Gmail precedence, a thread matching
+the client's search encoder builds, Gmail precedence, a thread matching
 through any one message, anything unmodelled a 400 `invalidQuery`
 naming the piece; Spam and Trash listed only under
 `includeSpamTrash=true` or a query that opens them) + `/threads/{id}` (full MIME payload
 projection of fixture emails into Gmail's nested mimePart shape) +
-`/messages` (message-centric list - bifrost's `GoogleAccount`
+`/messages` (message-centric list - the Google account client
 backfills via `messages.list`, not `threads`; same `q` search and
 `t.<offset>` paging contract, `{id, threadId}` entries) +
 `/messages/{id}?format=metadata|full|minimal|raw` (per-message
 hydration; `metadata`/`full`/`minimal` reuse the thread surface's
 `message_value` projection, `raw` drops `payload` for a top-level
-base64url `raw` of the assembled RFC 822 bytes that bifrost's
+base64url `raw` of the assembled RFC 822 bytes that the client's
 `raw_bytes()` requires) +
 `/history` (real incremental projection - `historyId` is the
 per-account change-log counter + 1; the handler walks the account's
@@ -1780,11 +1771,11 @@ so does one past the head) +
 `POST /threads/{id}/modify` -> 200 + `GmailThread`,
 `DELETE /threads/{id}` -> 204 permanent destroy,
 `POST /messages/batchModify` + `/messages/batchDelete` -> 204).
-bifrost's mutation pipeline splits on target: a
+The client's mutation pipeline splits on target: a
 `MutationTarget::Message` goes to `messages/{id}/modify` and a
 `MutationTarget::Thread` to `threads/{id}/modify` (`delete_thread`
 issues `DELETE /threads/{id}` only for an already-trashed thread).
-The `batch*` forms are driven by bifrost's separate BULK driver
+The `batch*` forms are driven by the client's separate BULK driver
 (`google account/mutation.rs`: `bulk_set_flags` / `bulk_move` ->
 `batchModify`, `bulk_destroy` -> `batchDelete`). Every modify form
 plans the whole request under one write guard before committing
@@ -1965,7 +1956,7 @@ calendar zone that frames DATE values on REPORTs naming no
 returns the iCalendar body + ETag; `REPORT calendar-multiget`
 batch-fetches by href list (status-only 404 for unknown hrefs);
 `REPORT calendar-query` honours `<C:time-range>` on VEVENT and
-`prop-filter` / `text-match` (bifrost's four event-search legs)
+`prop-filter` / `text-match` (the client's four event-search legs)
 judged per VEVENT of the served body, refusing unmodelled filter
 shapes and collations with the named 403 rather than answering
 unfiltered; `REPORT sync-collection` (RFC 6578) walks
@@ -1991,7 +1982,7 @@ preconditions: a model limit, not RFC `no-uid-conflict` (which is
 per collection) - the record id is the resource name and every
 other surface and the change log address records by bare id, so a
 second live record would collapse into the first. `MOVE` relocates
-an event between two calendars of one principal (bifrost's
+an event between two calendars of one principal (the client's
 relocation; it falls back to PUT-then-DELETE only on 405 / 501) as
 one in-place calendar change recording `event_updated`, and an
 unmodelled verb answers 405 with `Allow`. The CardDAV listener
@@ -2016,12 +2007,12 @@ a `calendar_created` transition; Graph `/v1.0/me/calendars`
 principal. v0 explicitly does not implement PROPPATCH or ACLs.
 
 RFC 6638 scheduling is a deliberate slice, not a full
-implementation, and it is now CAPABILITY-BEARING: bifrost derives
+implementation, and it is now CAPABILITY-BEARING: the client derives
 `pim_methods.event_rsvp` from what discovery returns
 (`caldav capabilities.rs::scheduling_available`) instead of
 hardcoding it, so what the principal PROPFIND advertises decides
 whether the consumer's whole RSVP surface is reported as supported.
-Two facts must come back non-empty, and bifrost asks for them in
+Two facts must come back non-empty, and the client asks for them in
 SEPARATE single-prop PROPFINDs at Depth 0, each preceded by a root
 PROPFIND for `current-user-principal`:
 `CALDAV:calendar-user-address-set` (the `mailto:` of the account's
@@ -2046,8 +2037,8 @@ scheduling is the only difference between them.
 REPLY with a bare 2xx and records `schedule_reply` /
 `originator` / `recipient` / `itip` in the request log; there is no
 schedule-response XML, no inbox, and no delivery to the organizer.
-`tests/caldav.rs::scheduling_discovery_walk_matches_bifrost_single_prop_propfinds`
-pins the walk in bifrost's shape.
+`tests/caldav.rs::scheduling_discovery_walk_matches_single_prop_propfinds`
+pins the walk in the client's shape.
 
 EWS (Exchange Web Services SOAP + Autodiscover): complete for v0's
 public-folder read path + streaming push (drives ratatoskr A5b).
@@ -2101,7 +2092,7 @@ sub -> `ConnectionStatus Closed`); `Unsubscribe` drops it.
 list when `PropertyTag="0x6698"` is requested; the replica GUID
 address resolves through Autodiscover `AutoDiscoverSMTPAddress` to
 the public-folder mailbox, which `PublicFolderInformation` also
-names). Public MAIL items are writable with the bifrost write set:
+names). Public MAIL items are writable with the client's write set:
 `UpdateItem` (IsRead, Flag, Categories; `NeverOverwrite` guarded by
 the ChangeKey), `DeleteItem`, `MoveItem` (mints a never-reissued
 `pubitem-N`, returned under `ReturnNewItemIds`), each per item with
@@ -2109,10 +2100,10 @@ the folder's `EffectiveRights` enforced (`ErrorAccessDenied`). An
 item's `ChangeKey` is its id hash plus a write revision, so it moves
 only when that item does and never returns to an old value. Writes
 take the fixture write guard with no change-log transition (public
-items belong to no account, and bifrost polls rather than subscribes
+items belong to no account, and the client polls rather than subscribes
 public folders); a deleted or moved-away item stays in
 `public_items` retired, so its id stays reserved. `MoveItem` also
-crosses between the public tree and a mailbox (bifrost's legs after
+crosses between the public tree and a mailbox (the client's legs after
 Graph `translateExchangeIds`): an `ItemId` / `ToFolderId` that is a
 mailbox handle (`ews.` + hex of the REST id; public ids may not take
 that prefix) names a mailbox message / folder. Mailbox to public makes

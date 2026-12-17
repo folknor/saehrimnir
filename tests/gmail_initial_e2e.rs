@@ -6,12 +6,12 @@
 //!   1. mint an access token via the mock OAuth provider
 //!      (`POST /oauth/token`, `grant_type=authorization_code`,
 //!      `account_id=account-1`) on the JMAP/admin listener,
-//!   2. drive bifrost's Gmail initial-sync endpoint sequence against
+//!   2. drive the Gmail initial-sync endpoint sequence against
 //!      the Gmail listener with that bearer: profile -> labels.list ->
 //!      messages.list (no `q`) -> per-message `messages.get`
 //!      (metadata / raw / full),
 //!   3. assert the fixture's two messages come back and every label a
-//!      message carries is advertised by `labels.list` (bifrost's
+//!      message carries is advertised by `labels.list` (the
 //!      membership-scope resolution invariant).
 //!
 //! This is the socket-level twin of the `gmail.rs` oneshot replay: it
@@ -193,7 +193,7 @@ fn gmail_initial_sync_over_http_returns_fixture_mail() {
         "labels: {known:?}"
     );
 
-    // 4. messages.list with no `q` (bifrost's inventory backfill).
+    // 4. messages.list with no `q` (the inventory backfill).
     let (status, list) = get_json(
         &client,
         &gmail("/gmail/v1/users/me/messages?maxResults=500"),
@@ -222,7 +222,7 @@ fn gmail_initial_sync_over_http_returns_fixture_mail() {
             assert!(
                 known.contains(label),
                 "message {id} carries label {label:?} absent from labels.list \
-                 (bifrost cannot resolve the membership scope); known: {known:?}"
+                 (membership scope cannot be resolved); known: {known:?}"
             );
         }
         let (status, raw) = get_json(

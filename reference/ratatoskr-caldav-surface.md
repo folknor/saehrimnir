@@ -1,7 +1,7 @@
 # Ratatoskr's CalDAV client surface
 
 What the v0 CalDAV mock has to satisfy. The consuming client is
-bifrost's `bifrost-caldav` crate (vendored under `research/bifrost`);
+ratatoskr's CalDAV client (vendored under `research/bifrost`);
 source-of-truth lives there, and this file is a cheat sheet so we
 don't have to fan out every turn.
 
@@ -75,8 +75,8 @@ events are not resources: `GET` on them is 404.
 
 3. PROPFIND on `/calendars/{user}/` with Depth=1 listing
    `resourcetype`, `displayname`, `IC:calendar-color`,
-   `current-user-privilege-set` and `sync-token` (bifrost's
-   `PROPFIND_CALENDARS`; `CS:getctag`, `supported-report-set` and
+   `current-user-privilege-set` and `sync-token` (the client's
+   calendar-listing PROPFIND; `CS:getctag`, `supported-report-set` and
    `supported-calendar-component-set` are served too when asked).
    Returns one `<response>` per calendar plus the home collection
    itself (with `resourcetype = collection` only - no `calendar`
@@ -112,7 +112,7 @@ Google `accessRole` vocabulary) is projected as its
 `write-properties` / `write-content` /
 `read-current-user-privilege-set`, a reader `read` /
 `read-current-user-privilege-set`, a free/busy reader only
-`C:read-free-busy`. bifrost reads `write` in the set as its event-write
+`C:read-free-busy`. A client reads `write` in the set as its event-write
 capability. An event write the role withholds is 403 with
 `<D:need-privileges>` naming the privilege the write needs and the
 resource it needs it on (RFC 3744): a PUT update `write-content` on
@@ -164,7 +164,7 @@ href naming no member of the calendar is a status-only 404 row.
   occurrences skipped). DATE values are read in the zone the request's
   `<C:timezone>` names by TZID, else the collection's zone (RFC 4791
   7.3: the fixture `[[calendar]] time_zone`, or the zone a MKCALENDAR
-  `calendar-timezone` named), else UTC. bifrost's REPORTs carry no
+  `calendar-timezone` named), else UTC. The client's REPORTs carry no
   `<C:timezone>`, so the collection zone is what frames them. A
   `<C:timezone>` must be an iCalendar object holding exactly one
   VTIMEZONE and no other component, with one TZID and at least one
@@ -196,7 +196,7 @@ href naming no member of the calendar is a status-only 404 row.
   ignored: the bytes served are the raw ones).
 - `<C:prop-filter name="...">` with no test (the property is
   defined), `<C:is-not-defined/>`, or `<C:text-match>` with
-  `collation` and `negate-condition` - the four legs bifrost's event
+  `collation` and `negate-condition` - the four legs the client's event
   search sends (SUMMARY, DESCRIPTION, LOCATION, ATTENDEE). Matched
   against the SERVED iCalendar body, per VEVENT: every prop-filter
   must hold on the same VEVENT, a nested component's properties (a
@@ -207,7 +207,7 @@ href naming no member of the calendar is a status-only 404 row.
   under either polarity; `negate-condition` applies to each
   occurrence. Collations: `i;octet` exact, `i;ascii-casemap` (the
   default) ASCII fold, `i;unicode-casemap` lower-casing both sides
-  with full Unicode case mapping - deliberately the fold bifrost's
+  with full Unicode case mapping - deliberately the fold the client's
   local search applies rather than RFC 5051's titlecase +
   decomposition, so a server match covers everything the client's
   own re-filter would accept. An unknown collation is 403
@@ -278,7 +278,7 @@ takes exactly one `<D:sync-token>`, one `<D:sync-level>` (`1`, or
   (destroyed, or moved to another calendar) is a status-only 404 row.
   No change is a 207 with no rows.
 - Any other token (malformed, another collection's, pre-reset, or
-  evicted from the log) is 403 `<D:valid-sync-token/>`, which bifrost
+  evicted from the log) is 403 `<D:valid-sync-token/>`, which the client
   reads as an invalid cursor and answers by rebuilding the calendar.
 - A `<D:limit><D:nresults>` smaller than the result is 507
   `<D:number-of-matches-within-limits/>` (the whole result or none;
@@ -334,7 +334,7 @@ The structured projection emits one VCALENDAR with a master VEVENT:
   RFC 5545 has no fractional `UNTIL`, so the agreement is to the whole
   second, and a final start inside a DATE's last second is cut on this
   wire only.
-- `RDATE` then `EXDATE` (after `RRULE`, the order bifrost writes) -
+- `RDATE` then `EXDATE` (after `RRULE`, the order the client writes) -
   one line per inclusion and per exclusion: `VALUE=DATE` for an all-day
   series, `TZID=<zone>` wall clock for a zoned one, bare for a floating
   one, UTC otherwise and for a zoned exclusion whose wall clock a fold
@@ -368,7 +368,7 @@ body (which would otherwise go on serving the bytes it replaced).
   and retains the written clock for GET and recurrence. `VALUE=DATE`
   (or a bare date) is all-day. Floating clocks are stored and served
   bare, never refused, and framed by every reader (see "Floating
-  times"). A floating endpoint beside a zoned one (bifrost writes such
+  times"). A floating endpoint beside a zoned one (the client writes such
   a pair unchecked) is stored without an order check; two floating
   clocks compare civilly, two zoned ones as instants.
 - On a floating DTSTART, EXDATE and RDATE values must be bare (civil
@@ -412,7 +412,7 @@ body (which would otherwise go on serving the bytes it replaced).
   `UNTIL` is refused. An `EXDATE` must be a DATE for an all-day
   series and a DATE-TIME for a timed one.
 - VALARM: stored whole, its content lines kept in order and served
-  back verbatim, so an alarm bifrost splices back from an authored body
+  back verbatim, so an alarm the client splices back from an authored body
   (a DESCRIPTION, REPEAT / DURATION, ATTENDEE, an `X-` property, any
   parameter) passes. The fields JMAP projects are read from it, so the
   alarm needs exactly one `TRIGGER` (a duration, `RELATED=START|END`,
@@ -483,7 +483,7 @@ precondition. Relocation goes through `MOVE`. The CalDAV PUT also
 refuses a body `UID` other than the URL id (400).
 
 `MOVE` relocates an event between two calendars of one principal
-(RFC 4918 section 9.9), which is how bifrost moves an event; it only
+(RFC 4918 section 9.9), which is how the client moves an event; it only
 falls back to PUT-then-DELETE on 405 / 501, and that PUT would meet
 the 409 above. The move is one in-place calendar change recording
 `event_updated`, so the change log reports an update account-wide, a
@@ -507,13 +507,13 @@ A PUT response carries the new strong ETag only when the body it
 stored is the body a GET will now serve, byte for byte (RFC 4791
 section 5.3.4): the mock stores the parsed record and serves its own
 projection, so a body in any other form gets no ETag and the client
-GETs or PROPFINDs for the validator (bifrost does not read the PUT
+GETs or PROPFINDs for the validator (the client does not read the PUT
 response ETag). A PUT of the served bytes, edited in the server's own
 form, does get one. MOVE leaves the stored bytes unchanged and returns
 the destination's fresh tag.
 
 An unmodelled verb answers `405 Method Not Allowed` with the
-listener's `Allow` list, the status bifrost reads as "the server
+listener's `Allow` list, the status the client reads as "the server
 does not implement this"; a 404 would read as a missing resource.
 
 ## ETag / CTag derivation
@@ -529,7 +529,7 @@ updated, destroyed in it, or moved in or out). Untouched since load is
 bounded change-log ring, so neither falls back to its load-time value
 once the touching transition is evicted, and both are monotone, so a
 validator never returns to an earlier value while the bytes it stood
-for have changed: bifrost pairs a CTag with a LATER listing, and a
+for have changed: the client pairs a CTag with a LATER listing, and a
 repeating CTag would strand it on a stale one. A fixture reset bumps
 the epoch, so no pre-reset value is reissued. The tag names no
 resource: it is only ever compared with the same resource's current
@@ -537,7 +537,7 @@ tag, so two resources touched in one transition may share a value.
 
 Tests may rely on exactly this: the value changes whenever the
 resource is written (through any protocol) and stays stable when
-nothing has touched it. bifrost only checks byte equality.
+nothing has touched it. The client only checks byte equality.
 
 ## Edited instances
 
@@ -594,7 +594,7 @@ Bearer header, 401 `invalid_token` for a rejected token); see
   is emitted.
 - The schedule-response XML (the outbox answers with its status only).
 
-None of the above is driven by bifrost: it sends no PROPPATCH, ACL,
+None of the above is driven by the client: it sends no PROPPATCH, ACL,
 free-busy, schedule-inbox or `param-filter` request, and writes RDATE
 values bare, never as a PERIOD.
 
@@ -613,5 +613,5 @@ earlier by the fold's offset change, from GET and range REPORTs alike,
 while Graph and Google keep the stored instant; a GET-then-PUT of those bytes moves it there. This is an
 accepted wire limitation, not a defect to fix here: the
 mock keeps the zoned form, because a mixed zoned / UTC pair would fail
-bifrost's end validation and a UTC DTSTART would move recurrence
+the client's end validation and a UTC DTSTART would move recurrence
 expansion out of its zone.

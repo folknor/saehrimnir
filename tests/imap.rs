@@ -32,10 +32,10 @@ async fn run_with_fixture_path(path: &str, script: &[u8]) -> String {
     String::from_utf8(buf).unwrap()
 }
 
-/// bifrost's inventory FETCH is `(UID FLAGS ENVELOPE RFC822.SIZE
-/// MODSEQ)` - it always asks for ENVELOPE and appends MODSEQ because
-/// we advertise CONDSTORE. Before ENVELOPE/MODSEQ were parsed the
-/// whole UID FETCH replied BAD, breaking initial mail sync.
+/// An inventory FETCH of `(UID FLAGS ENVELOPE RFC822.SIZE MODSEQ)`: a
+/// client asks for ENVELOPE and appends MODSEQ because we advertise
+/// CONDSTORE. If ENVELOPE / MODSEQ do not parse the whole UID FETCH
+/// replies BAD, breaking initial mail sync.
 #[tokio::test]
 async fn uid_fetch_envelope_and_modseq() {
     let script = b"\
@@ -56,7 +56,7 @@ async fn uid_fetch_envelope_and_modseq() {
     assert!(out.contains("((NIL NIL \"bob\" \"example.com\"))"));
     assert!(out.contains("\"<email-001@example.com>\""));
 
-    // CONDSTORE per-message modseq, non-zero (bifrost rejects 0).
+    // CONDSTORE per-message modseq, non-zero (RFC 7162 mod-sequence values are non-zero).
     assert!(out.contains("MODSEQ (1)"));
 }
 
@@ -978,10 +978,9 @@ async fn uid_expunge_without_deleted_flag_is_noop() {
 
 // ── CONDSTORE / QRESYNC (RFC 7162) ─────────────────────────────────
 
-/// bifrost opens folders with `SELECT INBOX (CONDSTORE)` (RFC 7162
+/// A client opens folders with `SELECT INBOX (CONDSTORE)` (RFC 7162
 /// 3.1.1). The mock must accept the select-parameter group instead of
-/// rejecting the trailing parens as junk (which used to reply BAD and
-/// is the gap codex shimmed around with an MITM proxy). QRESYNC's
+/// rejecting the trailing parens as junk (replying BAD). QRESYNC's
 /// `(QRESYNC (<uidvalidity> <modseq>))` form is accepted too, but only
 /// once the connection has ENABLEd QRESYNC (RFC 7162 3.2.3): before
 /// that it is `BAD`, and the refusal does not enable it.
@@ -1187,12 +1186,12 @@ async fn non_utf8_command_is_a_tagged_bad() {
     assert!(out.contains("d OK"), "stream stays in step: {out}");
 }
 
-/// The criteria bifrost's `SearchMessages` compiles, against the
+/// The header and body search criteria a client compiles, against the
 /// imap-small pair (UID 1: alice, "Hello", \Seen, sent 09:59:50Z;
 /// UID 2: carol, "Re: Hello", \Flagged, sent 10:59:55Z, both
 /// 15-Jan-2026). Each line pins which UIDs match.
 #[tokio::test]
-async fn uid_search_serves_bifrost_search_criteria() {
+async fn uid_search_serves_from_to_subject_body_criteria() {
     let cases: &[(&str, &str)] = &[
         ("FROM \"ALICE\"", "* SEARCH 1"),
         ("TO \"bob@example.com\"", "* SEARCH 1 2"),
@@ -1565,7 +1564,7 @@ async fn rename_inbox_moves_messages_and_keeps_inbox_and_its_children() {
 }
 
 /// IMAP RENAME doubles as a re-parent (a move under a new parent), the
-/// path bifrost's `container_move` drives. Create a parent and a child
+/// path a client's folder move drives. Create a parent and a child
 /// at top level, then RENAME the child to `Parent/Child` and assert the
 /// follow-up LIST nests it under the parent.
 #[tokio::test]
@@ -1782,7 +1781,7 @@ async fn authenticate_login_cancelled_at_password() {
 // The imap-shared fixture makes bob's inbox visible to alice (primary)
 // via an `[[acl]]` grant. A default connection binds to alice.
 
-/// NAMESPACE advertises the personal + other-users prefixes bifrost
+/// NAMESPACE advertises the personal + other-users prefixes a client
 /// walks to discover shared folders.
 #[tokio::test]
 async fn namespace_advertises_personal_and_other_users() {
@@ -2091,16 +2090,15 @@ async fn shared_folder_rights_distinguish_readonly_from_writable() {
     assert!(out.contains("\\Seen"), "flag should have landed: {out}");
 }
 
-// -- bifrost wire forms: raw read, conditional STORE, discard --------
+// -- client wire forms: raw read, conditional STORE, discard --------
 
-/// bifrost's `open_raw_rfc822` sends exactly `UID FETCH <uid>
-/// (BODY.PEEK[])` - no UID item - and keys every response on its UID.
-/// RFC 3501 6.4.8 / RFC 9051 6.4.9 require the UID data item in every
-/// FETCH a UID command causes, listed or not. Without it bifrost reads
-/// the tagged OK as "no answer for that UID" and reports
-/// `NotFound(Message)`.
+/// A raw read sends `UID FETCH <uid> (BODY.PEEK[])` - no UID item - and
+/// keys every response on its UID. RFC 3501 6.4.8 / RFC 9051 6.4.9
+/// require the UID data item in every FETCH a UID command causes,
+/// listed or not. Without it a client reads the tagged OK as "no answer
+/// for that UID" and reports the message not found.
 #[tokio::test]
-async fn uid_fetch_always_carries_uid_for_bifrost_raw_read() {
+async fn uid_fetch_body_peek_always_carries_uid() {
     let script = b"\
         A001 LOGIN \"u\" \"p\"\r\n\
         A002 SELECT INBOX\r\n\
@@ -2208,7 +2206,7 @@ fn shared_copy_fixture() -> saehrimnir::shared::FixtureHandle {
 }
 
 /// A COPY / MOVE from a shared `#user/` selection into the borrower's
-/// own mailbox (bifrost's bulk move out of a shared folder) mints a new
+/// own mailbox (a client's bulk move out of a shared folder) mints a new
 /// message in the borrower's account, since one fixture email cannot
 /// belong to two accounts. COPY leaves the owner's message alone; MOVE
 /// then expunges it from the shared folder, and it is destroyed as its
@@ -2307,7 +2305,7 @@ async fn cross_owner_copy_keeps_only_the_flags_the_target_allows() {
     );
 }
 
-/// `APPEND` is how bifrost saves a draft (`(\Draft)` into Drafts) and
+/// `APPEND` is how a client saves a draft (`(\Draft)` into Drafts) and
 /// files a sent message (`(\Seen)` into Sent). The message lands as a
 /// new email with APPENDUID (RFC 4315) in the authenticated account's
 /// namespace, `#user/` targets included; refusals mirror COPY's target
@@ -2606,7 +2604,7 @@ async fn shared_copy_target_resolution_outcomes() {
     assert!(out.contains("a7 OK [HIGHESTMODSEQ "), "{out}");
 }
 
-/// bifrost guards every STORE with the MODSEQ its CONDSTORE inventory
+/// A client guards every STORE with the MODSEQ its CONDSTORE inventory
 /// cached: `UID STORE <uid> (UNCHANGEDSINCE <modseq>) <op> (<flags>)`.
 /// The draft discard is that STORE of `\Deleted` followed by
 /// `UID EXPUNGE`. Before the modifier parsed, the STORE replied BAD and
@@ -2650,7 +2648,7 @@ async fn uid_store_rejects_malformed_modifier() {
     assert!(out.contains("A003 BAD "), "{out}");
 }
 
-/// With QRESYNC enabled, bifrost's delta FETCH carries the VANISHED
+/// With QRESYNC enabled, a client's delta FETCH carries the VANISHED
 /// modifier (`(CHANGEDSINCE n VANISHED)`) and expunges must come back as
 /// `* VANISHED`, never `* n EXPUNGE` (RFC 7162 3.2.6 / 3.2.10).
 #[tokio::test]
@@ -2694,13 +2692,13 @@ fn window<'a>(out: &'a str, from: &str, to: &str) -> &'a str {
 
 /// RFC 3501 2.3.1.1: a mailbox deleted and recreated under the same name
 /// must not let the old `(UIDVALIDITY, UID)` names resolve. Staged in
-/// bifrost's command forms: the old incarnation holds UID 1, is emptied
+/// a client's command forms: the old incarnation holds UID 1, is emptied
 /// and DELETEd, and a CREATE of the same name comes back with a strictly
 /// greater UIDVALIDITY and a fresh UID space starting at 1. A QRESYNC
 /// SELECT carrying the OLD UIDVALIDITY is not answered with VANISHED
 /// (RFC 7162 3.2.5.1), and the old UID 1 fetches nothing. COPYUID names
-/// the destination incarnation. bifrost's folder registry treats the
-/// changed UIDVALIDITY at the same name as a recreate and drops the old
+/// the destination incarnation. A client treats the changed
+/// UIDVALIDITY at the same name as a recreate and drops the old
 /// incarnation's cursor and MODSEQ cache.
 #[tokio::test]
 async fn deleted_and_recreated_mailbox_gets_new_uidvalidity_and_uid_space() {

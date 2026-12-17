@@ -391,7 +391,7 @@ fn write_address_line(out: &mut String, name: &str, addr: &Address) {
 
 /// Emit an `ATTENDEE` property. Same `CN` framing as
 /// [`write_address_line`], plus a `PARTSTAT` parameter carrying the
-/// attendee's RSVP participation status - the observable bifrost's
+/// attendee's RSVP participation status - the observable the CalDAV client's
 /// CalDAV RSVP round-trip reads (it GETs the event, patches the self
 /// attendee's PARTSTAT, and PUTs it back). Shape:
 /// `ATTENDEE;CN=<name>;PARTSTAT=<status>:mailto:<email>`.
@@ -813,7 +813,7 @@ type OwnedProperty = (String, Vec<(String, String)>, String);
 
 /// One VALARM as a CalDAV PUT wrote it ([`crate::fixture::Reminder`]):
 /// the content lines are stored whole (`Reminder::ical`) and served back
-/// verbatim, so an alarm bifrost splices back from an authored body
+/// verbatim, so an alarm a client splices back from an authored body
 /// passes whatever else it carries. The modelled fields JMAP projects are
 /// derived from the one TRIGGER and the optional ACTION, so those two
 /// must be unambiguous and well formed; nothing else is judged. RFC 5545
@@ -1149,7 +1149,7 @@ fn parse_component(
         (None, None) => (start.at, None),
     };
     // A floating endpoint beside one with an instant has no order until a
-    // reader frames it (bifrost writes such a pair unchecked, and a
+    // reader frames it (a CalDAV client writes such a pair unchecked, and a
     // floating PUT is stored, never refused); two labels or two instants
     // compare as stored.
     let mixed = !is_all_day

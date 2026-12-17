@@ -13,7 +13,7 @@
 //! (older than the seed or simply not one we ever issued) returns
 //! HTTP 410 with the standard People error envelope; a client's
 //! recovery path drops the saved token and re-bootstraps via a
-//! token-less call. Current bifrost full-pages connections and never
+//! token-less call. The Google client full-pages connections and never
 //! sends a sync token; the machinery is kept for clients that do.
 //!
 //! Field masks are enforced, not echoed. Every Person-emitting
@@ -100,7 +100,7 @@ const PERSON_FIELDS: &[&str] = &[
 
 /// `otherContacts.list` accepts only this `readMask` subset for the
 /// CONTACT source. The single-resource `GET /v1/otherContacts/{id}`
-/// takes the full `PERSON_FIELDS` vocabulary, because bifrost reads an
+/// takes the full `PERSON_FIELDS` vocabulary, because the client reads an
 /// other-contact through the same `personFields` it uses for a
 /// personal contact.
 const OTHER_CONTACTS_LIST_FIELDS: &[&str] = &[
@@ -152,7 +152,7 @@ const UPDATABLE_FIELDS: &[&str] = &[
 /// Map an inbound People resource name onto the bare fixture contact id.
 ///
 /// `serialize_person` projects each contact outward as
-/// `resourceName: "people/{id}"`. Current bifrost keeps the slash
+/// `resourceName: "people/{id}"`. The client keeps the slash
 /// literal (`/v1/people/{id}[:verb]`, so the route captures the bare
 /// id); older callers percent-encoded it (`/v1/people/people%2F{id}`),
 /// which axum decodes back to `people/{id}`. Strip the `people/` prefix
@@ -170,11 +170,11 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/v1/people/me/connections", get(list_connections))
         .route("/v1/otherContacts", get(list_other_contacts))
-        // bifrost's `get` of an `otherContacts/{id}` card reads the
-        // resource name back with the literal slash.
+        // An `otherContacts/{id}` get reads the resource name back with
+        // the literal slash.
         .route("/v1/otherContacts/{id}", get(get_other_contact))
-        // Google People contact groups. bifrost-google's
-        // `address_books_list` fetches this UNCONDITIONALLY as step 1
+        // Google People contact groups. The Google client
+        // fetches this UNCONDITIONALLY as step 1
         // of the whole Google contact pull, so a 404 here breaks every
         // downstream contact operation. An empty-but-200 groups list is
         // acceptable when the fixture declares none.
@@ -258,8 +258,8 @@ struct GetParams {
     person_fields: Option<String>,
 }
 
-/// `GET /v1/people/{resourceName}` - a single Person. bifrost's
-/// `get_person` drives this for `contact_get` AND for the etag
+/// `GET /v1/people/{resourceName}` - a single Person. The client reads
+/// it for a contact get AND for the etag
 /// prefetch before `updateContact`. `personFields` is required. The
 /// `{id}:verb` custom-verb forms keep their PATCH / DELETE handlers,
 /// so a `spec` carrying a `:` is not a plain GET.
@@ -312,7 +312,7 @@ async fn get_person(
 }
 
 /// `GET /v1/otherContacts/{id}` - one auto-collected contact, the read
-/// bifrost's `get` issues for an `otherContacts/*` card id. Same
+/// the client issues for an `otherContacts/*` card id. Same
 /// required `personFields` as a personal-contact get.
 async fn get_other_contact(
     State(state): State<AppState>,
@@ -436,7 +436,7 @@ async fn list_connections(
         }));
     }
 
-    // Full listing (bifrost's path): sort once (refs only), then
+    // Full listing: sort once (refs only), then
     // serialize the requested page slice.
     let mut sorted: Vec<&Contact> = fixture.contacts_for(&account_id).collect();
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
@@ -554,7 +554,7 @@ async fn list_other_contacts(
 }
 
 /// `GET /v1/contactGroups` - the Google People contact groups list.
-/// bifrost fetches this unconditionally before any contact read, so it
+/// The client fetches this unconditionally before any contact read, so it
 /// must answer 200 (an empty list is fine). Groups are minimal
 /// `{ resourceName, name }` projections; the fixture drives them.
 async fn list_contact_groups(
@@ -619,9 +619,9 @@ struct DirectoryParams {
 }
 
 /// `GET /v1/people:listDirectoryPeople` - organization directory (GAL)
-/// enumeration (bifrost's empty-query directory path). An account
+/// enumeration (the empty-query directory path). An account
 /// `Fixture::directory_permitted` refuses answers 403
-/// (`PermissionDenied`), which current bifrost propagates as a terminal
+/// (`PermissionDenied`), which the client propagates as a terminal
 /// authorization refusal. A permitted account returns its directory
 /// people (possibly none), `pageSize` / `pageToken` paged.
 async fn list_directory_people(
@@ -639,9 +639,9 @@ async fn list_directory_people(
 
 /// `GET /v1/people:searchDirectoryPeople` - directory search. Filters
 /// the account's directory people by a case-insensitive substring over
-/// display name / email / organization. An empty `query` (bifrost's
+/// display name / email / organization. An empty `query` (the
 /// cache-priming warmup) matches everything. Refused accounts 403
-/// exactly as `listDirectoryPeople` does; bifrost treats the warmup's
+/// exactly as `listDirectoryPeople` does; the client treats the warmup's
 /// 403 as terminal and never sends the real query.
 async fn search_directory_people(
     State(state): State<AppState>,
@@ -679,8 +679,8 @@ fn directory_page(
         Ok(m) => m,
         Err(resp) => return resp,
     };
-    // Directory access refused -> 403 PermissionDenied, terminal in
-    // bifrost. Judged before search and paging, so a permitted account
+    // Directory access refused -> 403 PermissionDenied, terminal for
+    // the client. Judged before search and paging, so a permitted account
     // with no rows (or no matches) gets the normal empty page instead.
     if !fixture.directory_permitted(account_id) {
         return error(
@@ -753,7 +753,7 @@ struct SearchParams {
 }
 
 /// `GET /v1/people:searchContacts` - search the account's personal
-/// contacts. bifrost issues an empty-query warmup first, then the real
+/// contacts. The client issues an empty-query warmup first, then the real
 /// query. A missing `query` is 400; an empty one is a successful
 /// warmup with no results. Matching is the People rule: a
 /// case-insensitive phrase prefix starting at a word boundary of a
@@ -1302,7 +1302,7 @@ fn opt_str(entry: &Value, key: &str) -> Option<String> {
 }
 
 /// The stored display name of a written `Name`: given + family joined
-/// (bifrost writes those, `displayName` being output-only on the real
+/// (the client writes those, `displayName` being output-only on the real
 /// API), else a supplied `displayName`.
 fn name_display(n: &Value) -> Option<String> {
     let given = opt_str(n, "givenName").unwrap_or_default();
@@ -1323,7 +1323,7 @@ struct WriteParams {
     person_fields: Option<String>,
 }
 
-/// `POST /v1/people:createContact` - bifrost's contact create. Every
+/// `POST /v1/people:createContact` - contact create. Every
 /// writable field present in the body is decoded through
 /// `decode_write` before an id is minted; the contact lands in the
 /// account's default contact folder (else its first), mints
@@ -2032,7 +2032,7 @@ fn person_body(c: &Contact) -> Value {
     }
 
     // A provided photo: no `default` key (proto3 omits false), which
-    // bifrost reads as "someone provided this", not a letter avatar.
+    // the client reads as "someone provided this", not a letter avatar.
     if let Some(photo) = &c.photo {
         obj.insert(
             "photos".into(),

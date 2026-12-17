@@ -243,14 +243,14 @@ feature gate guards these. All routes are scoped under `/test/`.
   Body (all fields optional): `{"count": N, "sticky": false,
   "status": 503, "message": "..."}`. `count` fails the next N
   consecutive session opens then auto-clears (default 3, which
-  matches bifrost's reopen budget); `sticky: true` fails every open
+  matches the client's three-attempt reopen budget); `sticky: true` fails every open
   until cleared and overrides `count`; `status` is the HTTP code
   returned on a forced failure (default 503, constrained to
   400..=599); `message` is the error detail. An empty body / `{}`
   arms `count = 3` at status 503; `count = 0` clears. Returns 200 +
   `{"remaining": <null|"sticky"|N>}`. The `session` handler
-  (`GET /jmap/session`, the resource bifrost's `factory.open`
-  fetches) consumes one attempt from the knob before serving, so
+  (`GET /jmap/session`, the resource a client fetches
+  to open the account) consumes one attempt from the knob before serving, so
   each open attempt while armed fails with the chosen status and a
   JMAP-shaped `urn:ietf:params:jmap:error:serverUnavailable` body.
   This is the connection-establishment analogue of
@@ -276,8 +276,7 @@ feature gate guards these. All routes are scoped under `/test/`.
   "cannot verify".
 
   The route exists for drift detection across a repo boundary. A
-  consumer keeping its own copy of a fixture file (bifrost currently
-  keeps a byte-identical `gmail-incremental.lua`) has nothing
+  consumer keeping its own copy of a fixture file has nothing
   enforcing that the two copies stay in step, so the gate can quietly
   drift into proving something else. Hashing its own copy and
   comparing at setup turns that into a loud failure.

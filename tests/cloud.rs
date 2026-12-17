@@ -1,10 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
 //! Cloud attachment hosting: OneDrive on the Graph listener and Google
-//! Drive on the Gmail listener, walked the way bifrost walks them
-//! (`crates/graph/src/account/cloud.rs`,
-//! `crates/google/src/account/cloud.rs`), with the chunk shapes its
-//! resumable drivers send and the replays a lost response causes.
+//! Drive on the Gmail listener, walked the way a client walks them, with the chunk shapes
+//! its resumable drivers send and the replays a lost response causes.
 
 use axum::{
     Extension,
@@ -82,7 +80,7 @@ fn path_of(url: &str) -> &str {
     url.strip_prefix(BASE).unwrap()
 }
 
-/// A payload just over one 5 MiB bifrost chunk, so the first PUT is
+/// A payload just over one 5 MiB chunk, so the first PUT is
 /// past axum's default body limit and the upload takes two windows.
 fn payload() -> Vec<u8> {
     (0u32..5 * 1024 * 1024 + 7)
@@ -330,7 +328,7 @@ async fn google_drive_resumable_upload_then_share() {
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let location = r.headers[header::LOCATION].to_str().unwrap().to_string();
-    // bifrost admits only its drive base's upload subtree.
+    // Upload URLs stay inside the drive base's upload subtree.
     assert!(
         location.starts_with(&format!("{BASE}/upload/drive/v3/files/")),
         "{location}"

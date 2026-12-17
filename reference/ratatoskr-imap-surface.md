@@ -19,7 +19,7 @@ so the next person can re-verify after the client drifts.
 - The mock serves all three modes:
   - `"none"` and `"starttls"`: the plain IMAP listener (sentinel
     `IMAP`). Its pre-auth `CAPABILITY` reply appends `STARTTLS` to the
-    advertised set; bifrost refuses to upgrade unless it sees it, and
+    advertised set; the client refuses to upgrade unless it sees it, and
     re-issues `CAPABILITY` after the handshake, which no longer lists
     it. `STARTTLS` replies `OK Begin TLS negotiation now` and the next
     byte is the TLS handshake; the connection stays Not Authenticated.
@@ -27,7 +27,7 @@ so the next person can re-verify after the client drifts.
     client pipelined after the `STARTTLS` line (already in the
     server's read buffer, so they would be read as if sent over TLS)
     get `* BYE` and a close instead of an upgrade. A plaintext client
-    ignores the advertisement (bifrost upgrades only when its mode is
+    ignores the advertisement (the client upgrades only when its mode is
     `starttls`), and the post-auth `[CAPABILITY ...]` resp-texts on
     LOGIN / AUTHENTICATE never carry `STARTTLS`.
   - `"tls"`: the implicit-TLS listener, bound only under
@@ -78,7 +78,7 @@ so the next person can re-verify after the client drifts.
     listener applies, `oauth::declared_account_for_token`); a
     token bound to an undeclared id is treated like an unknown one.
 - On a plaintext path the client's decision to send credentials is
-  its own auth policy (bifrost's `allow_cleartext_without_tls`), not a
+  its own auth policy (an explicit allow-cleartext setting), not a
   capability probe; the mock never advertises `LOGINDISABLED`, so it
   accepts credentials over either transport.
 - Advertised mechanisms: `CAPABILITY` (pre- and post-STARTTLS alike)
@@ -180,7 +180,7 @@ NOT advertised in v0:
 ## SELECT / EXAMINE / folder state
 
 - Command: `SELECT folder` (read-write) before any UID FETCH or UID
-  SEARCH. `client/sync.rs`. bifrost opens with the RFC 7162
+  SEARCH. `client/sync.rs`. The current client opens with the RFC 7162
   CONDSTORE select-parameter: `SELECT INBOX (CONDSTORE)`. The mock
   parses the `(...)` select-parameter group (`parse_select_args`):
   `CONDSTORE` is accepted (and latches the connection's
@@ -188,7 +188,7 @@ NOT advertised in v0:
   `QRESYNC (<uidvalidity> <modseq> [<known-uids> [<seq-match-data>]])`
   is accepted too, but only on a connection that has issued
   `ENABLE QRESYNC`: before that it is `BAD` (RFC 7162 3.2.3), and the
-  refused parameter does not enable QRESYNC. bifrost ENABLEs before
+  refused parameter does not enable QRESYNC. The client ENABLEs before
   any QRESYNC SELECT. The seq-match element is validated but not acted
   on (VANISHED is resolved from UID history); `modseq` selects the
   changed messages the SELECT reports (below).
@@ -203,9 +203,7 @@ NOT advertised in v0:
   and a `uidvalidity` other than the mailbox's current one suppresses
   both entirely (RFC 7162 3.2.5.1: the client's UIDs belong to a
   previous incarnation).
-  An unknown select-param or any trailing junk replies `BAD`. Before
-  this, the name-only astring parser rejected the trailing parens and
-  replied `BAD` to bifrost's real SELECT.
+  An unknown select-param or any trailing junk replies `BAD`.
 - A SELECT / EXAMINE issued while a mailbox is selected closes it
   first and says so with `* OK [CLOSED] previous mailbox closed`
   before anything else it sends, even when the new mailbox then fails
@@ -215,7 +213,7 @@ NOT advertised in v0:
   - `* <n> EXISTS` - total messages.
   - `* OK [UIDVALIDITY <u32>]` - folder identity. Cached per-folder;
     mismatch on resync triggers full refetch (`sync_pipeline.rs`).
-    bifrost's folder registry treats a changed UIDVALIDITY at the same
+    The client treats a changed UIDVALIDITY at the same
     name as a recreate and drops the old incarnation's cursor and
     MODSEQ cache. Value: `Fixture::imap_uidvalidity`, see "Mailbox
     incarnations" below.
@@ -236,13 +234,13 @@ NOT advertised in v0:
     history slot has retired to `None` (expunged / moved out /
     destroyed), bounded to the client's known-UID set when supplied.
     Lets a QRESYNC client prune expunged messages without the
-    `UID SEARCH ALL` diff. bifrost's QRESYNC walk reads it (it
+    `UID SEARCH ALL` diff. The client's QRESYNC walk reads it (it
     downgrades to CONDSTORE when QRESYNC cannot be negotiated).
   - `* <seq> FETCH (UID <u> FLAGS (...) MODSEQ (<m>))` - after the
     VANISHED, one per live message whose `MODSEQ` is above the
     parameter's `modseq` (the filter `UID FETCH (CHANGEDSINCE)`
     applies), numbered in the mailbox as it now is (RFC 7162 3.2.5.1).
-    bifrost's QRESYNC walk reads these as `changed_messages`; without
+    The client's QRESYNC walk reads these as changed messages; without
     them a flag-only change on a UID it already holds is never seen on
     that path (arrivals reconcile through EXISTS and `UID SEARCH ALL`,
     expunges through VANISHED). Modseq is kept per email, not per
@@ -281,9 +279,8 @@ NOT advertised in v0:
   `client/mod.rs`, `CHUNK_SIZE` in `sync_pipeline.rs`. The batch size
   is the client's choice, expressed in the UID set it sends; the mock
   answers whatever set arrives with one FETCH response per matched
-  message and imposes no boundary of its own, and bifrost chunks by
-  its own constants, so there is no server-side batch boundary to
-  model.
+  message and imposes no boundary of its own, so there is no server-side batch
+  boundary to model.
 - Attributes:
   - `UID` - numeric message id.
   - `FLAGS` - `\Seen`, `\Flagged`, `\Draft`, plus custom keywords.
@@ -294,21 +291,18 @@ NOT advertised in v0:
 - `BODYSTRUCTURE` is not used; the client parses the raw RFC 822
   body itself via mail-parser.
 
-### bifrost note (the client we are migrating to)
+### The current client's fetch shape
 
-The sections above describe the OLD ratatoskr-direct IMAP client.
-bifrost's inventory FETCH is different and the mock must serve it:
-`UID FLAGS ENVELOPE RFC822.SIZE` plus `MODSEQ` whenever CONDSTORE is
-enabled (`inventory_attrs` in `account/inventory.rs`,
-`attrs_for_projection` in `account/get.rs`). Two consequences for the
-mock:
+The sections above describe an earlier ratatoskr-direct IMAP client.
+The current client's inventory FETCH is different and the mock must
+serve it: `UID FLAGS ENVELOPE RFC822.SIZE` plus `MODSEQ` whenever
+CONDSTORE is enabled. Two consequences for the mock:
 
-- `ENVELOPE` (RFC 3501 7.4.2) must parse and emit - bifrost reads
+- `ENVELOPE` (RFC 3501 7.4.2) must parse and emit - the client reads
   sender/subject/date from it instead of the raw headers. `src/imap.rs`
   serves it via `render_envelope`.
-- bifrost APPENDS `MODSEQ` to the attr list because we advertise
-  `CONDSTORE QRESYNC`, and rejects a value of 0
-  (`folder_registry.rs` "FETCH returned MODSEQ 0"). The mock emits a
+- The client appends `MODSEQ` to the attr list because we advertise
+  `CONDSTORE QRESYNC`, and rejects a value of 0. The mock emits a
   real per-message `MODSEQ (<n>)`: `Fixture::email_modseq` resolves to
   the change-log counter of the email's last create/update plus one
   (baseline 1 for an email untouched since load). It is kept per
@@ -319,14 +313,17 @@ mock:
   advances. When `CHANGEDSINCE` is present the mock also auto-appends
   `MODSEQ` to the response even if the client did not list it
   (RFC 7162 3.1.4.1).
-- bifrost's raw body read (`open_raw_rfc822`, `account/blob.rs`) is a
-  bare `UID FETCH <uid> (BODY.PEEK[])` with NO `UID` item, and it keys
+- The client's raw body read is a `UID FETCH <uid> (BODY.PEEK[]<offset.count>)`
+  PARTIAL fetch, in chunks (the first is `<0.4194304>`), answered by
+  `BODY[]<offset>` data. The mock's FETCH attribute parser does not
+  model the `<offset.count>` partial suffix, so such a FETCH is `BAD`
+  today. The request carries NO `UID` item, and the client keys
   each response on its UID: a response without one counts as "no
-  answer for that UID", which it reports as `NotFound(Message)` (an
+  answer for that UID", which it reports as a missing message (an
   expunged message). RFC 3501 6.4.8 / RFC 9051 6.4.9 require the UID
   data item in every FETCH response a UID command causes, so the mock
   always emits `UID` first, listed or not.
-- With QRESYNC enabled bifrost's delta FETCH carries the VANISHED
+- With QRESYNC enabled the client's delta FETCH carries the VANISHED
   modifier, `(CHANGEDSINCE <n> VANISHED)` (RFC 7162 3.2.6). The mock
   answers expunged UIDs in the set with `* VANISHED (EARLIER) <uids>`
   ahead of the FETCH responses (it keeps no per-expunge modseq, so it
@@ -337,9 +334,9 @@ mock:
   its tagged OK carries `[HIGHESTMODSEQ <n>]` (RFC 7162 3.2.9; the
   same account-wide value `UID MOVE` reports).
 
-Before both were parsed, the unknown attr made `parse_fetch_attrs`
-return `None` and the whole `UID FETCH` replied `BAD`, breaking
-bifrost's initial mail sync right after SELECT.
+An unknown FETCH attr makes `parse_fetch_attrs` return `None` and the
+whole `UID FETCH` replies `BAD`, so every attribute the client's
+inventory FETCH names must be parsed.
 
 ### Message bodies
 
@@ -357,7 +354,7 @@ tree (each multipart with its own `BOUNDARY`), and `BODY[section]` /
 `BODY[section.MIME]` take dotted paths (`1`, `1.2`): a leaf's section
 is its transfer-encoded payload, a nested multipart's its framed body,
 and for a single-leaf message `1` is the body itself. A path the tree
-does not hold answers `NIL`. bifrost hydrates through `BODY.PEEK[]`
+does not hold answers `NIL`. The client hydrates through `BODY.PEEK[]`
 and reads `BODYSTRUCTURE` for its attachment search filter. Parsed RFC 822 mail uses the
 same part tree with its original MIME boundaries, transfer encodings
 and part slices. The opaque `body_raw_bytes` fixture override
@@ -367,7 +364,7 @@ answers `BODYSTRUCTURE` with one text/plain leaf and only section `1`
 ## Message fetching - delta / CONDSTORE
 
 - New messages: a bounded `UID SEARCH UID <last_uid+1>:<hi>` to find
-  new UIDs, then the same FETCH as initial (bifrost `account/poll.rs`
+  new UIDs, then the same FETCH as initial (the client
   skips the search when the cursor is past UIDNEXT). Not `<n>:*`: `*`
   resolves to the last UID, and a range is order-insensitive, so past
   the end it would still name the newest message.
@@ -384,7 +381,7 @@ answers `BODYSTRUCTURE` with one text/plain leaf and only section `1`
 
 ## Search / UID SEARCH
 
-Client uses UID SEARCH only - no SORT, no plain SEARCH. bifrost's
+Client uses UID SEARCH only - no SORT, no plain SEARCH. The client's
 thread search (`UID THREAD REFERENCES`) is gated on a `THREAD=`
 capability the mock does not advertise, so it is never sent.
 
@@ -393,7 +390,7 @@ capability the mock does not advertise, so it is never sent.
   cursor.
 - `UID SEARCH SINCE <date>` - UIDs after a date (initial sync uses a
   `days_back` cutoff). `client/sync.rs`.
-- bifrost's `SearchMessages` compiles `FROM` / `TO` / `SUBJECT` /
+- The client's message search compiles `FROM` / `TO` / `SUBJECT` /
   `BODY` quoted strings, `KEYWORD <atom>`, `SENTSINCE` / `SENTBEFORE`
   unquoted dates, `NOT (...)` and left-nested `OR (...) (...)`, plus
   caller-written raw criteria.
@@ -409,7 +406,7 @@ forms, `KEYWORD` / `UNKEYWORD`, `FROM` / `TO` / `CC` / `BCC` /
 `ON` / `SINCE`, `SENTBEFORE` / `SENTON` / `SENTSINCE`, `LARGER` /
 `SMALLER`, `UID <set>` and a bare `<sequence-set>`. Unknown keys, a
 missing operand and an empty criteria list are `BAD`. A string operand
-may be a client literal (`{n}`, see "Wire format strictness"); bifrost
+may be a client literal (`{n}`, see "Wire format strictness"); the client
 sends one for an operand it cannot quote (control characters). Every
 content key reads the assembled RFC 822
 bytes `UID FETCH BODY[]` serves (raw-bytes fixtures included): header
@@ -588,7 +585,7 @@ carrying `CHANGEDSINCE`, a `UID STORE` carrying `UNCHANGEDSINCE`, or a
 FETCH a `UID STORE` causes carries `MODSEQ (<n>)` after `FLAGS`, and a
 `.SILENT` store still emits `* <seq> FETCH (UID <uid> MODSEQ (<n>))`.
 A connection that never enables CONDSTORE gets no per-message MODSEQ
-it did not ask for, so its transcripts are unchanged. (bifrost always
+it did not ask for, so its transcripts are unchanged. (The client always
 selects with `(CONDSTORE)`, so its STORE responses carry MODSEQ.)
 Solicited `UID FETCH` responses are unaffected: they carry MODSEQ when
 it is requested or `CHANGEDSINCE` is present, as before. `UID SEARCH`
@@ -609,7 +606,7 @@ has no `MODSEQ` criterion in the mock, so it is not an enabler here.
   LIST, CREATE, RENAME, DELETE, STATUS, MYRIGHTS, GETACL, the COPY /
   MOVE target) and every SEARCH string operand. A synchronizing `{n}`
   is answered `+ Ready for literal data` before its octets are read.
-  bifrost's command writer sends a literal for any string it cannot
+  The client's command writer sends a literal for any string it cannot
   quote. One command may occupy at most 1 MiB, lines and literals
   together: a `{n}` past that is refused with a tagged `BAD` instead
   of `+`, so the client sends nothing; a line past it closes the
@@ -641,7 +638,7 @@ delta on the same fixture.
   UID history (like `UID FETCH`), and each untagged response is
   `* <seq> FETCH (UID <uid> ...)` with the real sequence number.
 - `UID STORE <set> (UNCHANGEDSINCE <modseq>) <flag-op> <flags>`
-  (RFC 7162 3.1.3) is the form bifrost sends for every target it
+  (RFC 7162 3.1.3) is the form the client sends for every target it
   holds a cached MODSEQ for - in practice every message its CONDSTORE
   inventory fetched, including the `\Deleted` leg of a draft discard.
   A message whose `email_modseq` exceeds the value is left untouched
@@ -688,7 +685,7 @@ delta on the same fixture.
   boundaries derive from content alone (see "Message bodies"), so the
   copy's `BODY[]` is byte-equal to the source's.
 - `APPEND <mailbox> [(<flags>)] ["<date-time>"] <literal>` files one
-  message (bifrost: a draft as `(\Draft)` into Drafts, a sent message
+  message (the client files a draft as `(\Draft)` into Drafts, a sent message
   as `(\Seen)` into Sent). The target resolves for the authenticated
   account, personal or `#user/`, in Authenticated or Selected state
   (an `EXAMINE` selection included); unknown -> `NO [TRYCREATE]`, a
@@ -722,7 +719,7 @@ delta on the same fixture.
   COPYUID untagged and before the expunges (RFC 6851 section 4.3
   advises it), so a client learns the destination UIDs before hearing
   the sources are gone; RFC 6851 section 4.4 requires the
-  HIGHESTMODSEQ. bifrost's MOVE consumer reads the untagged COPYUID and
+  HIGHESTMODSEQ. The client's MOVE handling reads the untagged COPYUID and
   keeps a tagged HIGHESTMODSEQ alongside it. A MOVE that moved nothing
   sends neither code, only `OK UID MOVE completed`. COPY keeps COPYUID
   on its tagged OK.
@@ -759,7 +756,7 @@ delta on the same fixture.
 
 ## Out of scope for v0
 
-- Plain (non-`UID`) `MOVE` - bifrost moves with `UID MOVE`.
+- Plain (non-`UID`) `MOVE` - the client moves with `UID MOVE`.
   (`UID MOVE`, `APPEND` and `CREATE` / `RENAME` / `DELETE` are
   implemented.)
 - NOTIFY, COMPRESS - bandwidth / push-refinement optimisations
@@ -814,8 +811,8 @@ rights = "lr"                  # RFC 4314 rights; default "lr"
   override). A `#user/` path naming a real mailbox the account holds
   no grant on (typically one whose grant was revoked after discovery)
   returns `NO [NOPERM] SELECT access revoked`, not an unqualified NO:
-  bifrost maps NOPERM on a previously shared scope to ScopeRevoked and
-  disables only that scope, where a bare NO turns the account
+  the client maps NOPERM on a previously shared scope to a revoked
+  scope and disables only that scope, where a bare NO turns the account
   terminal. A path naming no mailbox at all is `NO SELECT unknown
   mailbox`. `STATUS` and `EXAMINE` answer the same way.
 - Writes are gated on the granted rights, not blanket-refused, by one
@@ -858,7 +855,7 @@ rights = "lr"                  # RFC 4314 rights; default "lr"
   Then the owner decides the shape. Same owner (`#user/bob/INBOX` ->
   `#user/bob/Archive`) is a plain in-account membership add. A target
   owned by a different account than the selection's owner (a shared
-  selection into the borrower's own mailbox - bifrost's bulk move out
+  selection into the borrower's own mailbox - the client's bulk move out
   of a shared folder - or a personal selection into someone's shared
   folder) gets a NEW message minted in the target's account (see
   "Mutation surface"), since a fixture `Email` belongs to exactly one
@@ -931,8 +928,8 @@ drives it.
 
 ## Constants worth knowing
 
-These are the OLD ratatoskr-direct client's; bifrost's live in its own
-`crates/imap` and differ.
+These are the earlier ratatoskr-direct client's; the current client's
+differ.
 
 - TCP_CONNECT_TIMEOUT: 30s. `connection.rs`.
 - IMAP_CMD_TIMEOUT: 30s (SELECT, STATUS, LIST, CAPABILITY).

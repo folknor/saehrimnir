@@ -286,7 +286,7 @@ fn search_router() -> axum::Router {
     gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
-/// Percent-encode a `q` value the way bifrost does: everything but
+/// Percent-encode a `q` value: everything but
 /// unreserved characters.
 fn enc(q: &str) -> String {
     q.bytes()
@@ -300,7 +300,7 @@ fn enc(q: &str) -> String {
         .collect()
 }
 
-/// Ids a bifrost-shaped search (`includeSpamTrash=true`, then `q`)
+/// Ids a search (`includeSpamTrash=true`, then `q`)
 /// returns on `kind` (`messages` / `threads`), sorted.
 async fn search(kind: &str, q: &str) -> Vec<String> {
     let uri = format!(
@@ -321,7 +321,7 @@ async fn search(kind: &str, q: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn search_evaluates_the_operators_bifrost_encodes() {
+async fn search_evaluates_the_gmail_operator_grammar() {
     let cases: &[(&str, &[&str])] = &[
         // Address equality: the plus address is a different mailbox.
         ("from:ada@example.com", &["m1"]),
@@ -340,7 +340,7 @@ async fn search_evaluates_the_operators_bifrost_encodes() {
         ("filename:pdf", &["m3"]),
         ("filename:\"q3 report\"", &["m3"]),
         ("in:trash", &["m4"]),
-        // bifrost's archive container query.
+        // The archive container query.
         (
             "-in:inbox -in:sent -in:drafts -in:trash -in:spam",
             &["m3", "m5"],
@@ -357,7 +357,7 @@ async fn search_evaluates_the_operators_bifrost_encodes() {
         ("-(from:ada@example.com)", &["m2", "m3", "m4", "m5"]),
         ("from:\"Ada Example\" larger:5M", &[]),
         ("smaller:1M", &["m1", "m2", "m3", "m4", "m5"]),
-        // bifrost's folded constants.
+        // Folded constants.
         (
             "(has:attachment OR -has:attachment)",
             &["m1", "m2", "m3", "m4", "m5"],
@@ -531,10 +531,10 @@ async fn history_endpoint_is_stable_no_op() {
     assert_eq!(v["historyId"], "1");
 }
 
-// ── Messages (bifrost's message-centric backfill) ──────────────────
+// ── Messages (message-centric backfill) ──────────────────
 //
-// bifrost lists `messages` (not `threads`) and hydrates each via
-// `messages.get`. These routes are what unblock its backfill.
+// A backfill lists `messages` (not `threads`) and hydrates each via
+// `messages.get`.
 
 #[tokio::test]
 async fn list_messages_returns_messages_in_recent_order() {
@@ -616,9 +616,8 @@ async fn get_message_default_format_emits_payload() {
 
 #[tokio::test]
 async fn get_message_raw_emits_top_level_raw_and_drops_payload() {
-    // bifrost's `raw_bytes()` reads a top-level base64url `raw` field
-    // and errors `ParseFailed` without it; `format=raw` swaps the
-    // structured payload for the assembled RFC 822 bytes.
+    // A top-level base64url `raw` field is required for raw reads;
+    // `format=raw` swaps the structured payload for the assembled RFC 822 bytes.
     let (status, v) = get_json("/gmail/v1/users/me/messages/email-001?format=raw").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["id"], "email-001");
@@ -1215,7 +1214,7 @@ fn repro_router() -> axum::Router {
     gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
-/// Replays bifrost's exact Gmail initial-sync endpoint sequence against
+/// Replays the Gmail initial-sync endpoint sequence against
 /// a fixture that carries a roleless "user label" mailbox (the shape the
 /// Gmail label-CRUD work models user labels with). Mirrors
 /// ratatoskr's `gmail-initial` gate at the mock's own request layer:
@@ -1223,7 +1222,7 @@ fn repro_router() -> axum::Router {
 ///   profile -> labels.list -> messages.list (no `q`) -> per-message
 ///   `messages.get` (metadata / raw / full).
 ///
-/// The load-bearing invariant is bifrost's membership-scope resolution:
+/// The load-bearing invariant is membership-scope resolution:
 /// `discover_memberships` learns the valid label scopes from
 /// `labels.list`, and every `labelId` a message carries must be one of
 /// those scopes. A message whose `labelIds` reference a label absent
@@ -1248,8 +1247,8 @@ async fn gmail_initial_sync_replay_message_labels_are_known_scopes() {
     );
     assert_eq!(profile["messagesTotal"], 2, "profile message count");
 
-    // 2. labels.list: collect the known label-scope ids (what bifrost's
-    //    discover_memberships treats as the valid membership universe).
+    // 2. labels.list: collect the known label-scope ids (what
+    //    is treated as the valid membership universe).
     let (status, labels) = get_json_with(app.clone(), "/gmail/v1/users/me/labels").await;
     assert_eq!(status, StatusCode::OK);
     let known_labels: std::collections::BTreeSet<String> = labels["labels"]
@@ -1258,14 +1257,14 @@ async fn gmail_initial_sync_replay_message_labels_are_known_scopes() {
         .iter()
         .map(|l| l["id"].as_str().unwrap().to_string())
         .collect();
-    // System folders bifrost maps (INBOX + IMPORTANT) must be present.
+    // System folders (INBOX + IMPORTANT) must be present.
     assert!(known_labels.contains("INBOX"), "labels: {known_labels:?}");
     assert!(
         known_labels.contains("IMPORTANT"),
         "labels: {known_labels:?}"
     );
 
-    // 3. messages.list with no `q` (bifrost's inventory backfill).
+    // 3. messages.list with no `q` (the inventory backfill).
     let (status, list) =
         get_json_with(app.clone(), "/gmail/v1/users/me/messages?maxResults=500").await;
     assert_eq!(status, StatusCode::OK);
@@ -1292,7 +1291,7 @@ async fn gmail_initial_sync_replay_message_labels_are_known_scopes() {
             assert!(
                 known_labels.contains(label),
                 "message {id} carries label {label:?} not advertised by labels.list \
-                 (bifrost cannot resolve the membership scope, so the message is dropped); \
+                 (membership scope cannot be resolved, so the message is dropped); \
                  known labels: {known_labels:?}"
             );
         }
@@ -1320,9 +1319,8 @@ async fn gmail_initial_sync_replay_message_labels_are_known_scopes() {
 
 // ── Multi-message threads: message-target vs thread-target ──────────
 //
-// bifrost's Gmail mutation pipeline (`google pim.rs::modify_target`)
-// splits on the mutation target: a `MutationTarget::Message` becomes
-// `POST /messages/{id}/modify`, a `MutationTarget::Thread` becomes
+// Gmail mutation splits on the mutation target: a message target becomes
+// `POST /messages/{id}/modify`, a thread target becomes
 // `POST /threads/{id}/modify`, and an already-trashed thread destroy
 // becomes `DELETE /threads/{id}`. A consumer gating "a label change on
 // ONE message of a multi-message thread leaves the other messages'
@@ -1365,7 +1363,7 @@ fn history_label_entries(history: &Value, key: &str) -> Vec<(String, Vec<String>
             let labels = entry["labelIds"]
                 .as_array()
                 .unwrap_or_else(|| {
-                    panic!("{key} entry has no labelIds array (bifrost's GmailHistoryLabelWrapper requires it): {entry}")
+                    panic!("{key} entry has no labelIds array (required): {entry}")
                 })
                 .iter()
                 .map(|v| v.as_str().unwrap().to_string())
@@ -1440,7 +1438,7 @@ async fn gmail_message_target_modify_leaves_thread_siblings_intact() {
 async fn gmail_thread_target_modify_touches_every_message_in_the_thread() {
     let app = threads_router();
 
-    // The same patch bifrost sends for a message target, aimed at the
+    // The same patch as for a message target, aimed at the
     // thread instead: every message in it must move.
     let (status, thread) = post_json(
         app.clone(),
@@ -1449,7 +1447,7 @@ async fn gmail_thread_target_modify_touches_every_message_in_the_thread() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    // The response is the shape bifrost deserializes (`GmailThread`).
+    // The response is a `GmailThread`.
     assert_eq!(thread["id"], "thread-multi");
     let messages = thread["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 3);
@@ -1533,7 +1531,7 @@ async fn gmail_thread_delete_destroys_every_message_and_reports_tombstones() {
 
 // ── Bulk mutation: combined add-and-remove, and archive ─────────────
 //
-// bifrost's Gmail bulk driver (`google account/mutation.rs`) has no
+// Gmail's bulk path has no
 // "move" verb to reach for: a move is `messages.batchModify` carrying
 // `addLabelIds` (the destination) and `removeLabelIds` (the container
 // being left) in ONE request. The source-carrying bulk-move work makes
@@ -1605,7 +1603,7 @@ async fn gmail_batch_modify_applies_add_and_remove_in_one_request() {
         }),
     )
     .await;
-    // bifrost reads no body from batchModify; real Gmail answers 204.
+    // Real Gmail answers batchModify with 204 and no body.
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(body, Value::Null);
 
@@ -1695,7 +1693,7 @@ async fn gmail_batch_modify_move_to_inbox_strips_spam_and_trash() {
 }
 
 /// The message-scoped modify is the same patch semantics as the bulk
-/// one, and returns the updated Message. bifrost's single-target path
+/// one, and returns the updated Message. The single-target path
 /// drives this; a divergence between the two would let a gate pass on
 /// one shape and ship the other.
 #[tokio::test]
@@ -1942,7 +1940,7 @@ async fn gmail_add_of_an_undeclared_system_container_is_refused() {
 }
 
 /// `batchDelete` had no coverage either. It is the other bulk verb
-/// bifrost drives, and its 204-with-no-body contract is the same one
+/// there is, and its 204-with-no-body contract is the same one
 /// `batchModify` relies on.
 #[tokio::test]
 async fn gmail_batch_delete_destroys_the_listed_ids_only() {

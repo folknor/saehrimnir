@@ -205,7 +205,7 @@ pub(super) fn project(e: &Email, selection: Selection) -> Vec<Value> {
 
 /// The selection a `singleValueExtendedProperties` `$filter` makes.
 ///
-/// The modelled grammar is the one bifrost sends: `id eq '<id>'`, any
+/// The modelled grammar is the one the client sends: `id eq '<id>'`, any
 /// number joined by `or`. An id that parses but names nothing the mock
 /// models selects nothing; anything outside the grammar is an error the
 /// caller answers 400, never an empty or full selection.
@@ -306,7 +306,7 @@ impl ThreadingWrites {
 /// - `<Field>: <value>` fits one RFC 5322 line, since the renderer does
 ///   not fold.
 ///
-/// No message-id grammar is imposed beyond that (bifrost imposes none,
+/// No message-id grammar is imposed beyond that (the client imposes none,
 /// and its compose ids may be bracketed or bare). The spacing rule is a
 /// mock coverage limit: Exchange stores the string verbatim, so a valid
 /// value such as a parent Message-ID carrying a comment with a double

@@ -5,10 +5,9 @@ state = "rid-0"
 # sub-request URL is built from: the `/users/{owner}` segment and the
 # message id.
 #
-# bifrost routes a shared-mailbox message through
+# The consumer routes a shared-mailbox message through
 # `/users/{owner}/messages/{id}` and percent-encodes both segments
-# (`bifrost_net::url::encode_component` escapes `@`, `/`, `+`, `=`,
-# `:` ...). Real Microsoft mailbox ids ARE SMTP addresses and real
+# (escaping `@`, `/`, `+`, `=`, `:` ...). Real Microsoft mailbox ids ARE SMTP addresses and real
 # Graph message ids are base64-shaped, so `shared@contoso.com` and
 # `AAMkAGI2+9/xZ0=` are the ordinary case on the wire, not an exotic
 # one. Every other fixture uses hyphenated ASCII ids that survive a

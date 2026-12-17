@@ -3,7 +3,7 @@
 -- A full Identity/get listing (ids null or absent) of account-1 is then
 -- requestTooLarge (RFC 8620 section 5.1), and JMAP has no Identity/query
 -- to page it with, so a client that must list identities to choose one
--- cannot (bifrost reports Unsupported IdentityListingTooLarge). A by-id
+-- cannot (the consumer reports Unsupported IdentityListingTooLarge). A by-id
 -- read still works, and so does a submission naming an identity, so the
 -- account stays send-capable: the draft is From the primary address.
 --

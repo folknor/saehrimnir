@@ -154,9 +154,9 @@ END:VCALENDAR\r\n"""
 
 # ── Per-resource CalDAV parse failure ────────────────────────────────
 # A resource that fetches with a 200 propstat but whose body is a
-# malformed VEVENT (unterminated quoted TZID param). bifrost fetches it
-# successfully, fails to tokenize it, and surfaces the href in
-# Page.failed_ids instead of treating it as a remote deletion. Sibling
+# malformed VEVENT (unterminated quoted TZID param). the consumer fetches it
+# successfully, fails to tokenize it, and reports the href as a failed
+# id instead of treating it as a remote deletion. Sibling
 # events in the same 207 still project.
 
 [[event]]

@@ -243,7 +243,7 @@ async fn get_all_over_the_limit_is_request_too_large_never_truncated() {
 }
 
 /// An account holding more identities than `maxObjectsInGet` cannot be
-/// listed: `Identity/get` without `ids` (bifrost's listing) is
+/// listed: `Identity/get` without `ids` (a full listing) is
 /// `requestTooLarge`, never a truncated list, and JMAP offers no
 /// `Identity/query` to page it. A by-id read and a submission naming an
 /// identity still work, so the account stays send-capable.

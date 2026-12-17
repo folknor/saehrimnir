@@ -136,7 +136,7 @@ fn serialize_calendar(c: &Calendar) -> Value {
 }
 
 /// 403 for a write the calendar's `accessRole` does not allow (Google
-/// answers `requiredAccessLevel`). bifrost derives its own write
+/// answers `requiredAccessLevel`). The Google client derives its own write
 /// capability from the role, so a mock that accepted the write would
 /// let a test pass that the real server fails.
 fn require_writable(fix: &Fixture, account_id: &str, calendar: &str) -> Result<(), Response> {
@@ -154,7 +154,7 @@ fn require_writable(fix: &Fixture, account_id: &str, calendar: &str) -> Result<(
 /// The event's strong ETag (quoted): the DAV record validator
 /// (`Fixture::dav_record_tag`), which moves on every transition touching
 /// the event through any protocol and never returns to an old value. It
-/// is what bifrost hands back as `If-Match` on PATCH and DELETE.
+/// is what the client hands back as `If-Match` on PATCH and DELETE.
 fn event_etag(fix: &Fixture, e: &Event) -> String {
     format!(
         "\"{}\"",
@@ -222,7 +222,7 @@ async fn list_events(
     // An incremental sync of EXPANDED instances is not modelled: the
     // change log records masters, and a master-only delta would hand out
     // ids a client holding instance ids cannot reconcile after a rule
-    // edit. bifrost never sends a syncToken here, so the combination is
+    // edit. The client never sends a syncToken here, so the combination is
     // refused rather than answered with masters.
     let single_events = params.single_events == Some(true);
     if single_events && params.sync_token.is_some() {
@@ -270,7 +270,7 @@ async fn list_events(
         }));
     }
 
-    // Non-delta windowed pull (bifrost's `events_in_range`): no
+    // Non-delta windowed pull (the client's range read): no
     // syncToken, `timeMin` / `timeMax` bound the window (Google: an
     // event's END is after `timeMin` and its start before `timeMax`; an
     // absent bound is open) and `orderBy=startTime` requests
@@ -354,7 +354,7 @@ async fn list_events(
                 // row. Serving one needs a per-sync history of the rows a
                 // client saw (to withdraw an exception whose edit was
                 // dropped without suppressing the restored instance).
-                // Deliberately not built: bifrost lists Google calendars
+                // Deliberately not built: the client lists Google calendars
                 // only with singleEvents=true, where edited and cancelled
                 // instances are served (the expanded branch above).
                 all.push((at, e.id.clone(), serialize_event(&fixture, e)));
@@ -475,12 +475,12 @@ fn serialize_event(fix: &Fixture, e: &Event) -> Value {
     // wire ordering is stable for byte-deterministic snapshots. The
     // RRULE UNTIL is lowered to the kind of the event's start
     // (`recurrence::lower_rrule`). Google echoes recurrence lines as the
-    // client wrote them, and bifrost writes (and reads back, by literal
+    // client wrote them, and the client writes (and reads back, by literal
     // `EXDATE:` / `RDATE:` prefix) parameter-less values, so exclusions
     // and inclusions are served in that form: a bare date for an all-day
     // series, else UTC, which is exact for a zoned series too. The
     // parameterised forms are accepted on write. Order: RRULE, RDATE,
-    // EXDATE, as bifrost writes them.
+    // EXDATE, as the client writes them.
     if e.recurs() || !e.recurrence_exdates.is_empty() {
         let zone = e.zone();
         let mut rec: Vec<Value> = Vec::new();
@@ -538,7 +538,7 @@ fn serialize_times(e: &Event, start: jiff::Timestamp, end: jiff::Timestamp) -> (
 
 /// Parse a Google Calendar range bound (`timeMin` / `timeMax`) as a
 /// strict RFC 3339 instant; Google requires the offset here, and
-/// bifrost always sends one (`Z` or `+HH:MM`). `None` - which the
+/// the client always sends one (`Z` or `+HH:MM`). `None` - which the
 /// caller turns into a 400 - for an offsetless value or any shape
 /// outside strict RFC 3339. Google documents that milliseconds on these
 /// bounds are ignored, so the fraction is dropped here (unlike the
@@ -587,7 +587,7 @@ const MAX_INSTANCES_PER_SERIES: usize = 1000;
 
 /// The `singleEvents=true` rows of the recurring event `e`: one instance
 /// per live occurrence overlapping the window, plus a cancelled stub per
-/// excluded one when `show_deleted` (the deletion notice bifrost reads
+/// excluded one when `show_deleted` (the deletion notice the client reads
 /// off `originalStartTime`).
 fn expanded_rows(
     fix: &Fixture,
@@ -873,7 +873,7 @@ fn patch_instance(
 // ── single-event get ────────────────────────────────────────────────
 
 /// `GET /calendar/v3/calendars/{calendar}/events/{event}` - the
-/// per-event read bifrost's `event_get` drives. 404 (`notFound`) when
+/// per-event read the client issues. 404 (`notFound`) when
 /// the event is absent from the calendar.
 async fn get_event(
     State(state): State<AppState>,
@@ -991,8 +991,8 @@ async fn patch_event(
         Ok(Target::Instance { master, occ }) => (master, Some(occ)),
         Err(resp) => return *resp,
     };
-    // Role, then version, under the guard that commits (bifrost's field
-    // patch and its RSVP both send `If-Match`). An instance's version is
+    // Role, then version, under the guard that commits (a field patch and an RSVP
+    // both send `If-Match`). An instance's version is
     // its series' (the etag it is served with).
     if let Err(resp) = require_writable(&fix, &account_id, &calendar)
         .and_then(|()| check_if_match(&headers, &fix, &fix.events[idx]))
@@ -1133,7 +1133,7 @@ struct MoveParams {
 }
 
 /// `POST /calendar/v3/calendars/{calendar}/events/{event}/move?destination=X`,
-/// Google `events.move`, which bifrost issues when an update names a
+/// Google `events.move`, which the client issues when an update names a
 /// different calendar, then PATCHes the event at the destination under
 /// the SAME event id. Returns the moved event.
 ///
@@ -1360,7 +1360,7 @@ fn build_event_from_create(
 /// start takes a DATE `UNTIL`, a timed one a UTC `UNTIL`). EXDATE lines
 /// are read with their parameters, `TZID` and `VALUE=DATE` included
 /// (`recurrence::parse_exdate`); RDATE lines the same way, a bare timed
-/// value read as UTC digits like a bare EXDATE (bifrost writes and reads
+/// value read as UTC digits like a bare EXDATE (the client writes and reads
 /// both by literal prefix). A malformed RRULE, EXDATE or RDATE refuses
 /// the write, as do an RDATE `VALUE=PERIOD`, an EXDATE with no RRULE or
 /// RDATE to exclude from, and an entry that is not exactly one
@@ -1654,7 +1654,7 @@ fn parse_address(v: &Value) -> Option<Address> {
 
 /// Parse a Google Calendar attendee: the `{email, displayName}`
 /// address plus `responseStatus` (`needsAction` / `accepted` /
-/// `declined` / `tentative`). This is the slot bifrost's RSVP round
+/// `declined` / `tentative`). This is the slot the client's RSVP round
 /// trip mutates: it GETs the event, flips the self attendee's
 /// `responseStatus`, and PATCHes the whole `attendees[]` back.
 fn parse_attendee(v: &Value) -> Option<EventAttendee> {

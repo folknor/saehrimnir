@@ -96,10 +96,10 @@ GET /gmail/v1/users/me/threads
 
 Query:
 
-- `includeSpamTrash`: bifrost sends `true` on every list. Must be
+- `includeSpamTrash`: the client sends `true` on every list. Must be
   `true` or `false` (else 400 `invalidArgument`). See "Spam and Trash
   in the list base" below.
-- `q`: Gmail search query. bifrost's inventory and history send none;
+- `q`: Gmail search query. the client's inventory and history send none;
   its search (thread-shaped on this route, message-shaped on the
   message list) sends the query its encoder builds plus any raw
   provider query. See "Search (`q`)" below.
@@ -148,7 +148,7 @@ Returns a `GmailThread` with nested `messages[]`. Each message has
 the wire shape described under "Message model" below
 (`api.rs`, `storage.rs`).
 
-### Message list (bifrost's message-centric backfill)
+### Message list (message-centric backfill)
 
 ```
 GET /gmail/v1/users/me/messages
@@ -158,7 +158,7 @@ GET /gmail/v1/users/me/messages
     &pageToken=<token>
 ```
 
-bifrost's `GoogleAccount` is message-centric, not thread-centric: it
+Ratatoskr's Google client is message-centric, not thread-centric: it
 backfills via `messages.list` (page 1 is the first backfill call) and
 hydrates each result through `messages.get`. The legacy `threads`
 surface does not satisfy it.
@@ -207,9 +207,9 @@ full-list dump. `resultSizeEstimate` and paging count matches only.
 - A thread is listed when one of its messages matches the whole query.
 
 `label:<id>` is a compatibility extension: Gmail documents display
-names for `label:`, while bifrost sends container ids there.
+names for `label:`, while the client sends container ids there.
 
-bifrost encoder shapes this grammar reads differently from their
+The client's query encoder builds shapes this grammar reads differently from their
 structured intent: an `Or` whose operand is a multi-term `And` (or a
 two-sided date range, or the archive expansion) is emitted ungrouped,
 so `(a b OR c)` means `a AND (b OR c)`; and a `Body` value is emitted
@@ -223,12 +223,12 @@ GET /gmail/v1/users/me/messages/{messageId}?format=metadata|full|minimal|raw
 ```
 
 `metadata` / `full` / `minimal` share the structured `message_value`
-projection (the "Message model" shape below); bifrost parses each
+projection (the "Message model" shape below); the client parses each
 leniently. `raw` is the exception: it drops the structured `payload`
 and emits a top-level base64url `raw` field carrying the assembled
 RFC 822 bytes (the same `assembled_rfc822` the IMAP `BODY[]` and
-Graph `$value` paths use). bifrost's `raw_bytes()` reads that field
-and errors `ParseFailed` without it. Default format is `full`.
+Graph `$value` paths use). The client reads that field and fails the
+message without it. Default format is `full`.
 Unknown id -> 404 (`reason: notFound`).
 
 ### Message attachment fetch
@@ -286,13 +286,12 @@ a requested type survives; more than one only for the reissue cut
 below), carrying:
 
 - A newly observed lifetime -> `messagesAdded` (full `message` body, so
-  bifrost's `changes_from_history` reads `labelIds` and emits a
-  `ScopeChange::Added` per label).
+  the client reads `labelIds` and treats each as a label added).
 - A retired lifetime -> `messagesDeleted` with the message id and
   the thread id observed for that lifetime.
 - A label-set delta on an updated email -> `labelsAdded` /
-  `labelsRemoved` with the precise `labelIds` that moved (bifrost
-  applies each as a `ScopeChange::Added` / `Removed`). Each wrapper
+  `labelsRemoved` with the precise `labelIds` that moved (the client
+  applies each as an added / removed label). Each wrapper
   carries the thread id observed when the label set changed.
 
 Each add or delete from a change step is logged under the account
@@ -304,7 +303,7 @@ with the add record's historyId.
 
 A transition keeps its lifetime events in order per id: the lifetime
 live before it ends, every lifetime begun and ended inside it is added
-then deleted, and the lifetime live after it is added. bifrost drains
+then deleted, and the lifetime live after it is added. the client drains
 each record in a fixed order (every add, then every delete, then label
 changes), so one record cannot say "delete X, then add X": the
 transition is cut into a new record exactly where an add follows a
@@ -313,7 +312,7 @@ that destroys and recreates an id therefore reads Destroyed, then
 Created. The cut records share the transition's id, a deliberate mock
 exception to Gmail's strictly increasing record ids: they are one
 atomic commit with no observable state between them, the response
-`historyId` is the cursor boundary (bifrost checkpoints only that), and
+`historyId` is the cursor boundary (the client checkpoints only that), and
 a nested message `historyId` inside a cut group is not a resume point.
 Real Gmail never reissues a message id, so the case is mock-only.
 
@@ -351,7 +350,7 @@ one change of a requested type, which is real Gmail's rule (history
 covers mailbox changes only, and `historyId` is monotonic but not
 dense). The top-level `historyId` stays the account head regardless, so
 a page whose records were all filtered still moves the client's
-checkpoint forward; bifrost checkpoints an empty final page by design.
+checkpoint forward; the client checkpoints an empty final page by design.
 `historyTypes` repeats; each named type keeps its half of a record
 (`messageAdded`, `messageDeleted`, `labelAdded`, `labelRemoved`),
 omitting the parameter keeps all four, and an unrecognised value is
@@ -377,7 +376,7 @@ explicit publish and is not gated.
 
 A message body carries the history counter of its last email or
 Gmail label change, with `1` for an untouched fixture message.
-Bifrost uses this value as the message's `ServerVersion`. A mailbox
+The client uses this value as the message's server version. A mailbox
 role change can advance the version of a message whose Gmail labels
 changed. The version survives change-log eviction. Messages embedded
 in `messagesAdded` carry the record's history id. The profile and thread
@@ -400,20 +399,16 @@ POST   /gmail/v1/users/me/messages/batchModify
 POST   /gmail/v1/users/me/messages/batchDelete
 ```
 
-bifrost's mutation pipeline (`google pim.rs::modify_target`) splits
-on the target: a `MutationTarget::Message` becomes the singular
-`messages/{id}/modify`, a `MutationTarget::Thread` becomes
-`threads/{id}/modify`, and `delete_thread` issues
+The client's mutations split on the target: a message target becomes
+the singular `messages/{id}/modify`, a thread target becomes
+`threads/{id}/modify`, and a thread delete issues
 `DELETE /threads/{id}` only when the thread already sits in TRASH
 (every other destroy is a move-to-trash through `modify`).
 
-The two `batch*` forms are driven too, by a different pipeline:
-bifrost's BULK driver (`google account/mutation.rs`) posts
-`messages/batchModify` for `bulk_set_flags` / `bulk_move` and
-`messages/batchDelete` for `bulk_destroy`, batching ids up to
-`GMAIL_BATCH_MODIFY_LIMIT`. (An earlier revision of this doc said
-bifrost did not drive them; that has not been true since the bulk
-driver landed.)
+The two `batch*` forms are driven too, by the client's bulk path: it
+posts `messages/batchModify` for bulk flag changes and moves and
+`messages/batchDelete` for bulk destroys, batching up to 1000 ids per
+request.
 
 #### Combined add-and-remove
 
@@ -476,7 +471,7 @@ Both are loud on purpose. Swallowing the second silently turns a
 consumer's move-to-trash into an archive: a 2xx, a passing gate, and
 the wrong state on the server. `IMPORTANT` is a flag rather than a
 container in real Gmail, but the mock models it as membership in a
-`role = "important"` mailbox and bifrost emits it directly, so without
+`role = "important"` mailbox and the client emits it directly, so without
 that mailbox it would be the same silent no-op.
 
 Every form judges the WHOLE request first: the target set is resolved,
@@ -502,8 +497,7 @@ invalid label id:
   "User labels" under "Label semantics").
 
 `SENT` and `DRAFT` are refused: real Gmail treats them as read-only
-projections of a message's structure, and bifrost's flag translator
-never sends them. Unknown label ids (for example, `Labl_work`) are refused,
+projections of a message's structure, and the client never sends them. Unknown label ids (for example, `Labl_work`) are refused,
 and so is a misspelt user-label suffix (`Label_wrok`): a new label is
 made with `labels.create`, never by writing an unknown id. A user
 label stays writable after its last carrier loses it, as on real
@@ -538,7 +532,7 @@ membership.
 Bodies are `{ addLabelIds: [...], removeLabelIds: [...] }` (plus
 `ids` for the batch forms). `messages/{id}/modify` answers 200 with
 the updated Message; `threads/{id}/modify` answers 200 with
-`{ id, historyId, messages: [...] }` (bifrost's `GmailThread`); the
+`{ id, historyId, messages: [...] }`; the
 `batch*` forms and `DELETE /threads/{id}` answer 204. A thread the
 account cannot see is a `notFound`, not a silent success.
 
@@ -575,7 +569,7 @@ nothing.
 
 ### Drafts
 
-Bifrost creates drafts with `POST /drafts` and a `message` containing
+The client creates drafts with `POST /drafts` and a `message` containing
 base64url RFC 822 `raw` and an optional `threadId`. The response includes
 a stable draft `id` and its current `message`. Draft handles are scoped
 to the bearer account and are issued when the API creates a draft.
@@ -588,7 +582,7 @@ to the bearer account and are issued when the API creates a draft.
   the existing message.
 - `DELETE /drafts/{id}` retires the draft and returns 204.
 - `POST /drafts/send` takes the draft `id` and optionally a replacement
-  `message`, which bifrost uses to restamp the Date header at send time.
+  `message`, which the client uses to restamp the Date header at send time.
   It retires the draft and returns a new message filed in Sent. A
   refused send leaves the draft readable under its original handle.
 
@@ -834,7 +828,7 @@ The thread and message lists use `nextPageToken` cursors. The client
 treats them as opaque strings (`api.rs`). v0 mock uses `t.<offset>`.
 `history.list` is not paged: it ignores `maxResults` and `pageToken`
 and returns the whole filtered walk in one response with no
-`nextPageToken`, which bifrost reads as the final page.
+`nextPageToken`, which the client reads as the final page.
 
 ## Wire-format strictness
 
@@ -860,11 +854,9 @@ and returns the whole filtered walk in one response with no
 
 ## Drive attachment hosting (`src/gmail/drive.rs`)
 
-bifrost hosts an over-limit Gmail attachment in Drive and sends a link
-(`crates/google/src/account/cloud.rs`, `drive/api.rs`). Real Drive is a
-separate host; bifrost joins every Drive URL to a configurable
-`drive_base` (`GoogleAccount::with_drive_api_base`, default
-`https://www.googleapis.com`), so the mock serves Drive on the Gmail
+Ratatoskr's client hosts an over-limit Gmail attachment in Drive and sends a link. Real Drive is a
+separate host; the client joins every Drive URL to a configurable
+Drive base (default `https://www.googleapis.com`), so the mock serves Drive on the Gmail
 listener - the paths do not collide with `/gmail/v1` - rather than on a
 listener of its own, whose sentinel name the harness would reject. A
 harness run reaches it only once the consumer points `drive_base` at the
@@ -874,8 +866,8 @@ Gmail endpoint.
   `uploadType` is 400), headers `X-Upload-Content-Type` /
   `X-Upload-Content-Length`, JSON `{ name, mimeType }`. 200 with the
   session URI in `Location`:
-  `{listener base}/upload/drive/v3/files/session/upload-N`. bifrost
-  admits a session URI only on the `drive_base` origin and under its
+  `{listener base}/upload/drive/v3/files/session/upload-N`. The client
+  admits a session URI only on the Drive base origin and under its
   `upload/drive/v3/files` subtree; the mock uses a subpath rather than
   Google's `?upload_id=` query so the anonymous session verbs have a
   path of their own outside the bearer layer. The base is the listener's
@@ -893,7 +885,7 @@ Gmail endpoint.
   unknown or committed session is 404.
 - `POST /drive/v3/files/{id}/permissions` (bearer)
   `{ role: reader | commenter | writer, type: anyone | domain (+domain)
-  | user / group (+emailAddress) }` -> 200 `{ kind, id }` (bifrost
+  | user / group (+emailAddress) }` -> 200 `{ kind, id }` (the client
   needs a JSON body before it reads the link). Recorded on the file.
 - `GET /drive/v3/files/{id}` (bearer, `fields` ignored) -> the file with
   `webViewLink` on the listener base. A file of another account is 404.

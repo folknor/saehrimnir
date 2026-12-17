@@ -211,7 +211,7 @@ async fn org_fields_edit_only_the_first_organization() {
     assert_eq!(c.organizations[1].name.as_deref(), Some("Royal Society"));
     assert!(v.get("department").is_none());
 
-    // bifrost's clear: companyName + jobTitle null. organizations[0]
+    // A clear: companyName + jobTitle null. organizations[0]
     // empties and goes; the second becomes the first.
     let (status, v) = send(
         &app,
@@ -289,7 +289,7 @@ async fn address_slot_write_keeps_label_primary_and_formatted_only_while_unchang
 async fn address_slot_appends_removes_and_refuses() {
     let (app, handle) = app();
     // Append into the empty other slot; null the business slot; a null
-    // on an empty slot is a no-op (bifrost sends all three).
+    // on an empty slot is a no-op (all three are sent).
     let (status, v) = send(
         &app,
         "PATCH",
@@ -387,7 +387,7 @@ fn ids(v: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The contact list `$filter` is exactly bifrost's exact-address shape,
+/// The contact list `$filter` is exactly the exact-address shape,
 /// OData-unescaped (a doubled `'` is one); any other filter is refused,
 /// never answered as the full list or a prefix match. The filter holds
 /// across pages.
@@ -405,7 +405,7 @@ async fn contact_filter_is_the_exact_address_shape_or_refused() {
             }
         }
     }
-    // As bifrost encodes it: quote doubled, then percent-encoded.
+    // As encoded on the wire: quote doubled, then percent-encoded.
     let filter =
         "emailAddresses%2Fany%28a%3Aa%2Faddress%20eq%20%27O%27%27Hara%2Bx%40example.test%27%29";
     for base in [
@@ -484,7 +484,7 @@ async fn put_photo(
     (status, v)
 }
 
-/// bifrost's contact photo upload: `PUT .../contacts/{id}/photo/$value`
+/// A contact photo upload: `PUT .../contacts/{id}/photo/$value`
 /// with JPEG bytes stores the photo every other protocol reads; a repeat
 /// of the same bytes is a no-op; what Graph would reject is refused with
 /// the photo untouched; the bytes read back from `$value`.

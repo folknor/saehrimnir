@@ -90,7 +90,7 @@ pub struct ParsedSubmission {
     /// Every top-level RFC 822 header on the root message part, in
     /// document order, as `(name, value)` pairs. Lets harness gates
     /// assert arbitrary outgoing headers - e.g. the MDN
-    /// `Disposition-Notification-To` bifrost's raw-MDN send emits -
+    /// `Disposition-Notification-To` the client's raw-MDN send emits -
     /// without the projection having to enumerate a fixed allowlist.
     /// Names keep their on-the-wire spelling; values are the raw
     /// bytes after the colon, trimmed but NOT RFC 2047-decoded or
@@ -210,7 +210,7 @@ pub struct ParsedJson {
     /// Every top-level RFC 822 header on the submitted message as
     /// `{ name, value }` objects, in document order. Lets a harness
     /// gate assert the outgoing `Disposition-Notification-To` (or any
-    /// other header) bifrost emits without the projection enumerating
+    /// other header) the client emits without the projection enumerating
     /// a fixed allowlist.
     pub headers: Vec<HeaderJson>,
 }
@@ -691,7 +691,7 @@ impl Conn {
             .write_all(b"250-saehrimnir greets you\r\n")
             .await?;
         // Advertise a SIZE limit well above any message a harness gate
-        // sends. bifrost-smtp parses this advertised limit and refuses
+        // sends. The SMTP client parses this advertised limit and refuses
         // (client-side, before DATA) any message whose octet length
         // exceeds it - so the old 50MB (52428800) limit fast-failed a
         // ~67MB send with a transport.network error in ~500ms. 256 MiB
@@ -1380,10 +1380,10 @@ mod tests {
 
     #[tokio::test]
     async fn large_size_param_is_accepted_and_buffered() {
-        // Regression for the bifrost-smtp large-message fast-fail: the
+        // Regression for the SMTP client large-message fast-fail: the
         // mock must accept a `MAIL FROM ... SIZE=NN` for NN well above
         // 67MB and buffer the full DATA. Here we assert the envelope-
-        // level acceptance (the EHLO advertises 256 MiB, so bifrost
+        // level acceptance (the EHLO advertises 256 MiB, so the client
         // never refuses client-side) plus a multi-line DATA body that
         // round-trips into the submission log.
         let script = b"\

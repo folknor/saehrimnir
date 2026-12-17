@@ -9,7 +9,7 @@
 //! replay a submission: `emailId`, `threadId`, `identityId`, the envelope
 //! with its SMTP parameters, `sendAt` and `undoStatus`.
 //!
-//! The consumer flow this exists for is bifrost's scheduled-send
+//! The consumer flow this exists for is the client's scheduled-send
 //! reschedule (`reschedule_send`): read the row with `EmailSubmission/get`,
 //! require it `pending` with an `identityId`, an envelope and recipients,
 //! cancel it with an `update` guarded by `ifInState` (the read's state),
@@ -31,7 +31,7 @@
 //! Every create must name an `identityId` of the request's account (RFC
 //! 8621 section 7 makes it required; Stalwart refuses an omitted one the
 //! same way), so every row has one and the From check runs on every
-//! submission. bifrost names one on every send, its raw-MIME lane
+//! submission. The client names one on every send, its raw-MIME lane
 //! included.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -157,7 +157,7 @@ fn state(fix: &Fixture, account_id: &str) -> String {
     format!("{}.sub{revision}", fix.state_seed)
 }
 
-/// The filter subset bifrost uses to check draft editability.
+/// The filter subset the client uses to check draft editability.
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
 enum SubmissionFilter {
@@ -750,7 +750,7 @@ fn hold(mail_from: &EnvelopeAddress, email: &Email) -> Result<(UndoStatus, Times
 /// the first spelling. `Sales@x` and `sales@x` may be two mailboxes and
 /// both stay. A derived recipient must pass the same address rule an
 /// explicit one does ([`is_envelope_email`]), so the stored envelope is
-/// one a client can replay as an explicit envelope (bifrost's reschedule
+/// one a client can replay as an explicit envelope (the client's reschedule
 /// does): a recipient that fails it refuses the create with RFC 8621
 /// section 7.5 `invalidRecipients`, listing every failing address.
 fn derive_envelope(email: &Email, identity: &str, from: &[String]) -> Result<Envelope, Value> {

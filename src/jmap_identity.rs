@@ -8,7 +8,7 @@
 //! The loader guarantees every account at least its own-address primary
 //! row, so an account always has one concrete identity.
 //!
-//! bifrost reaches `Identity/get` from settings (`identities_list`, the
+//! The client reaches `Identity/get` from settings (the
 //! full listing), before every send (one read of the submission
 //! account's identities that precedes any write: by id when the caller
 //! named an identity, else the full listing it selects from), and from a
@@ -24,7 +24,7 @@
 //! `maxObjectsInGet` is `requestTooLarge`, never truncated. That check is
 //! the dispatcher's (`jmap_limits::check_get_all`, applied after every
 //! `/get` handler), not this handler's, so [`identity_get`] itself has
-//! none. JMAP has no `Identity/query` to page with, so bifrost reports
+//! none. JMAP has no `Identity/query` to page with, so the client reports
 //! such an account as unlistable; `fixtures/jmap-many-identities.lua`
 //! stages one.
 //!

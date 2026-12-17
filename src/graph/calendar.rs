@@ -68,8 +68,8 @@ pub fn router() -> Router<AppState> {
                 .delete(delete_event_me),
         )
         .route("/v1.0/me/events/{event}/{action}", post(rsvp_me))
-        // Calendar-scoped event addressing. bifrost's Graph client
-        // (`event_update` / `event_delete` / `event_rsvp`) targets the
+        // Calendar-scoped event addressing. The client's event
+        // updates, deletes and RSVPs target the
         // calendar-scoped URL, so these mirror the mailbox-scoped
         // routes above. The inner handlers resolve the event by id
         // within the account, so the `{calendar}` segment is
@@ -207,7 +207,7 @@ async fn rsvp_user(
     .await
 }
 
-/// Calendar-scoped RSVP wrapper. bifrost's Graph client addresses
+/// Calendar-scoped RSVP wrapper. The client addresses
 /// event actions at the calendar-scoped URL
 /// (`/calendars/{cal}/events/{id}/{action}`), not the mailbox-scoped
 /// one. The event must live in that calendar (`resolve_target`).
@@ -252,7 +252,7 @@ async fn rsvp_cal_user(
 
 /// `POST /v1.0/me/events/{id}/{accept|decline|tentativelyAccept}` (and
 /// the calendar-scoped `/calendars/{cal}/events/{id}/{action}` form) -
-/// RSVP to a meeting invite (bifrost `calendar.rs::rsvp`). Durably
+/// RSVP to a meeting invite. Durably
 /// records the authenticated user's participation status against its
 /// own attendee record (the attendee whose address is the account's
 /// own, `account.name` per the Graph `mail` convention), so a
@@ -425,7 +425,7 @@ async fn delete_event_me(
 
 // ── Calendar-scoped /me/ wrappers ───────────────────────────────────
 //
-// bifrost addresses events this way. The `{calendar}` segment scopes
+// The client addresses events this way. The `{calendar}` segment scopes
 // the lookup (`resolve_target`): an event, or an occurrence, of another
 // calendar is 404 here. The calendar-scoped GET serves the same body
 // the mailbox-scoped GET does, which is what the update/delete
@@ -754,7 +754,7 @@ async fn list_events_impl(
 }
 
 /// `GET /v1.0/me/calendars/{id}/calendarView` with `startDateTime` /
-/// `endDateTime` - the non-delta time-range read bifrost drives via
+/// `endDateTime` - the non-delta time-range read the client drives via
 /// `events_in_range`. Serves every single
 /// event and every live OCCURRENCE of every series that ends after
 /// `startDateTime` and starts before `endDateTime`, start-ordered and
@@ -977,7 +977,7 @@ fn parse_view_dt(s: &str) -> Option<jiff::Timestamp> {
 /// - `$skiptoken=r.{round}.{position}`: the next page of a frozen round,
 ///   at the page size fixed when the round was built.
 ///
-/// An unknown or evicted token is 410 `syncStateNotFound` (bifrost
+/// An unknown or evicted token is 410 `syncStateNotFound` (the client
 /// restarts the scope through inventory); a full re-walk answered in its
 /// place would leave ids the client holds and the server no longer
 /// serves without a tombstone. A round that can never fit the retention
@@ -985,7 +985,7 @@ fn parse_view_dt(s: &str) -> Option<jiff::Timestamp> {
 /// real Graph. Graph's own extra tombstones for activity outside the
 /// window and its replays of intermediate changes are not modelled: a
 /// round reports the net difference between two snapshots. That is the
-/// contract for checkpoint-based reconciliation, which is what bifrost
+/// contract for checkpoint-based reconciliation, which is what the client
 /// does: a client that holds the previous round's window and applies the
 /// whole new round reaches the same final rows either way. What it does
 /// not exercise is the client's change STREAM (an extra tombstone or a
@@ -1215,7 +1215,7 @@ fn encode_segment(s: &str) -> String {
 }
 
 /// The page size a delta round is built with: `Prefer:
-/// odata.maxpagesize=N` (what bifrost sends), else `$top`, else the
+/// odata.maxpagesize=N` (what the client sends), else `$top`, else the
 /// default, clamped to the events maximum.
 fn delta_page_size(headers: &HeaderMap, raw: Option<&str>) -> usize {
     let prefer = headers
@@ -1238,7 +1238,7 @@ fn delta_page_size(headers: &HeaderMap, raw: Option<&str>) -> usize {
 }
 
 /// 507: a delta round that can never fit the server's retained sync
-/// state (Graph's storage-quota status, which bifrost does not read as
+/// state (Graph's storage-quota status, which the client does not read as
 /// an invalid cursor and so does not loop on).
 fn too_large() -> Response {
     error(
@@ -1320,7 +1320,7 @@ fn resolve_target(
 
 /// 403 for an event write in a calendar the account's role does not
 /// let it write (`CalendarRole::can_write_events`, the rule `canEdit`
-/// projects). bifrost reads `canEdit` as its write capability, so a mock
+/// projects). The client reads `canEdit` as its write capability, so a mock
 /// that accepted the write would let a test pass the real server fails.
 fn deny_unwritable(fix: &Fixture, account_id: &str, calendar_id: &str) -> Result<(), Response> {
     if fix.calendar_writes_events(account_id, calendar_id) {
@@ -2097,7 +2097,7 @@ struct GraphWhen {
 ///   anchor);
 /// - else on create, the start's zone;
 /// - else on a patch, a supplied start's zone when the event is not
-///   already a series, and the prior zone when it is. bifrost
+///   already a series, and the prior zone when it is. The client
 ///   reads Graph in UTC (`Prefer: outlook.timezone="UTC"`), so every
 ///   start it patches is spelled in UTC; taking that as the new zone of
 ///   a recurring event would re-anchor the series to UTC behind the
@@ -2384,10 +2384,10 @@ fn serialize_event(fixture: &Fixture, e: &Event) -> Value {
         }),
     );
     // `start` / `end` are UTC (the `Prefer: outlook.timezone="UTC"` read
-    // bifrost makes); the zone the event was written in rides
+    // the client makes); the zone the event was written in rides
     // `originalStartTimeZone` / `originalEndTimeZone` and the recurrence
-    // range, which is what bifrost anchors a recurrence patch on. The
-    // IANA name is emitted (bifrost resolves IANA as well as Windows).
+    // range, which is what the client anchors a recurrence patch on. The
+    // IANA name is emitted (the client resolves IANA as well as Windows).
     let zone = e.time_zone.as_deref().unwrap_or("UTC");
     out.insert(
         "originalStartTimeZone".to_string(),
@@ -2465,9 +2465,9 @@ fn serialize_event(fixture: &Fixture, e: &Event) -> Value {
 /// id serve it: the occurrence materialized from the master (its
 /// override applied, [`Event::materialize`]) with the slot's instance id,
 /// `type: occurrence` (`exception` when edited), `seriesMasterId`,
-/// `originalStart` (the SLOT's start in UTC, which bifrost reads as the
+/// `originalStart` (the SLOT's start in UTC, which the client reads as the
 /// recurrence id and which a time move leaves alone) and no
-/// `recurrence`, which bifrost would otherwise attach to every
+/// `recurrence`, which the client would otherwise attach to every
 /// occurrence and turn a time move into a series restart.
 fn serialize_occurrence(fix: &Fixture, e: &Event, occ: &crate::recurrence::Occurrence) -> Value {
     // A floating series' occurrence is served as it reads in the calendar

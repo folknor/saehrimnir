@@ -2,7 +2,7 @@ name = "gcal-roles"
 
 # One calendar per Google `accessRole` the account can hold, each with an
 # event, so every write verb can be driven against a calendar the role
-# allows and one it does not. bifrost reads the role as its write
+# allows and one it does not. the consumer reads the role as its write
 # capability on every calendar protocol (Google `accessRole`, Graph
 # `canEdit`, the CalDAV privilege set, JMAP `myRights`), and every
 # calendar listener refuses a write the role does not allow. Drives

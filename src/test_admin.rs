@@ -533,7 +533,7 @@ async fn set_latency(State(state): State<AppState>, body: Option<Json<Value>>) -
 /// ```text
 /// { "count": 3,           // fail the next N consecutive session
 ///                          //   opens then auto-clear (default 3,
-///                          //   which matches bifrost's reopen budget)
+///                          //   which matches the client's reopen budget)
 ///   "sticky": false,      // fail every open until cleared; overrides
 ///                          //   `count` when true
 ///   "status": 503,        // HTTP status returned on a forced failure
@@ -571,7 +571,7 @@ async fn arm_fail_open(State(state): State<AppState>, body: Option<Json<Value>>)
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    // `count` only consulted when not sticky. Default 3 = bifrost's
+    // `count` only consulted when not sticky. Default 3 = the client's
     // reopen budget, so an empty-body arm exhausts it exactly.
     let count = if sticky {
         None

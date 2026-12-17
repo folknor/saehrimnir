@@ -1,6 +1,6 @@
 //! Floating times (a DTSTART / DTEND with no zone and no `Z`) across the
 //! calendar listeners: a floating PUT is stored, never refused, including
-//! a floating endpoint beside a zoned one (bifrost writes such a pair);
+//! a floating endpoint beside a zoned one (clients write such a pair);
 //! a floating series keys its slots by civil reading, so its recurrence
 //! set (UNTIL, COUNT, EXDATE, overrides) is the same in every frame; a
 //! CalDAV REPORT frames it in the request's `C:timezone`, else the
@@ -166,7 +166,7 @@ async fn hits(app: &Apps, cal: &str, tzid: Option<&str>, lo: &str, hi: &str) -> 
         .contains("<D:response>")
 }
 
-/// bifrost's `validate_end` accepts a floating DTSTART beside a TZID
+/// A floating DTSTART beside a TZID
 /// DTEND with no ordering check, so the PUT is stored (it used to be
 /// refused, read as 10:00Z ending 09:30Z). Each endpoint is framed by its
 /// own kind: in Oslo the event is 09:00Z-09:30Z; in UTC its end precedes

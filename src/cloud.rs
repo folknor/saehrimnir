@@ -1,7 +1,7 @@
 //! Cloud attachment hosting: the resumable-upload state both cloud
 //! surfaces share.
 //!
-//! bifrost hosts an over-limit attachment in the account's cloud drive
+//! The client hosts an over-limit attachment in the account's cloud drive
 //! and sends a link instead of the bytes. Microsoft does it through
 //! OneDrive (`crate::graph::drive`: `createUploadSession`, ranged PUTs to
 //! the returned `uploadUrl`, `createLink`); Google through a Drive

@@ -6,8 +6,8 @@
 //! itself hold commas). If-Match uses strong comparison, so a weak tag
 //! never matches, and `"*"` in quotes is an ordinary tag, not the
 //! wildcard. A list member that is not an entity tag matches nothing.
-//! bifrost sends `*` bare and every tag quoted (`dav-core` `etag.rs`,
-//! and the Google client forwards the server's quoted `etag`).
+//! The CalDAV client sends `*` bare and every tag quoted (and the Google
+//! client forwards the server's quoted `etag`).
 
 /// Outcome of an If-Match precondition check.
 #[derive(Debug, PartialEq, Eq)]

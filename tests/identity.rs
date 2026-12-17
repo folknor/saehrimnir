@@ -48,7 +48,7 @@ async fn call(app: axum::Router, calls: Value) -> Value {
 }
 
 /// An account with no authored rows still has its own address as an
-/// identity, so bifrost's identity listing (and a send through that
+/// identity, so an identity listing (and a send through that
 /// account) has a concrete row to pick.
 #[tokio::test]
 async fn identity_get_lists_the_implicit_primary() {
@@ -76,7 +76,7 @@ async fn identity_get_lists_the_implicit_primary() {
     );
 }
 
-/// bifrost's shared-account send issues `Identity/get` with the FOREIGN
+/// A shared-account send issues `Identity/get` with the FOREIGN
 /// account's id. Each account sees exactly its own rows, and an id from
 /// another account is `notFound`.
 #[tokio::test]

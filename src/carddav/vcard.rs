@@ -5,7 +5,7 @@
 //! fields the model stores, refusing (rather than dropping) any value
 //! the model cannot hold.
 //!
-//! bifrost's own vCard projection (`crates/carddav/src/vcard.rs`)
+//! The CardDAV client's own vCard projection
 //! reads `FN` / `N` / `EMAIL` / `TEL` / `ORG` / `TITLE` / `ADR` /
 //! `NOTE` / `PHOTO`, so the serializer emits exactly those. The rules:
 //!
@@ -29,8 +29,8 @@
 //!
 //! Deliberate malformed affordance: a contact flagged
 //! `malformed_vcard` serializes to a body carrying an unterminated
-//! quoted parameter, which bifrost's tokenizer rejects (missing closing
-//! quote). bifrost then records the resource id in `Page::failed_ids`
+//! quoted parameter, which the client's tokenizer rejects (missing closing
+//! quote). The client then records the resource id as failed
 //! rather than treating the absence as a deletion.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,8 +43,8 @@ use crate::fixture::{
 /// Serialize a fixture [`Contact`] into a vCard 3.0 body (CRLF line
 /// endings, lines folded at 75 octets, RFC 6350 escaping on text
 /// values). When `contact.malformed_vcard` is set, the body is
-/// deliberately unparseable so bifrost routes the resource to
-/// `failed_ids`.
+/// deliberately unparseable so the client records the resource as
+/// failed.
 pub(crate) fn contact_to_vcard(contact: &Contact) -> String {
     if contact.malformed_vcard {
         return malformed_vcard(contact);
@@ -124,8 +124,8 @@ fn push_residue(out: &mut String, contact: &Contact) {
     }
 }
 
-/// A body bifrost cannot tokenize: the EMAIL parameter opens a quoted
-/// value that is never closed, which bifrost's `split_content_line`
+/// A body the client cannot tokenize: the EMAIL parameter opens a quoted
+/// value that is never closed, which the client's content-line splitter
 /// rejects with "missing a closing quote".
 fn malformed_vcard(contact: &Contact) -> String {
     let mut out = String::new();
@@ -360,7 +360,7 @@ pub(crate) fn parse_vcard(body: &str) -> Result<ParsedVCard, String> {
                 }
             }
             "N" if !content.value.is_empty() => {
-                // bifrost's own fallback composition, so an FN-less card
+                // The consumer's own fallback composition, so an FN-less card
                 // reads the same in the mock and in the consumer.
                 let name = display_name_from_n(&content.value);
                 if !name.is_empty() {
@@ -487,7 +487,7 @@ pub(crate) fn parse_vcard(body: &str) -> Result<ParsedVCard, String> {
             ));
         }
     }
-    // An explicit empty FN clears the name (bifrost clears a name that
+    // An explicit empty FN clears the name (the consumer clears a name that
     // way); only a card with no FN at all falls back to N.
     if !fn_seen {
         parsed.display_name = structured_name;
@@ -734,7 +734,7 @@ fn merge_label(
     }
 }
 
-/// bifrost's display name for an FN-less card: prefix, given,
+/// The consumer's display name for an FN-less card: prefix, given,
 /// additional, family, suffix, non-empty components space-joined.
 fn display_name_from_n(value: &str) -> String {
     let parts = split_components(value);
@@ -1146,7 +1146,7 @@ mod tests {
     }
 
     #[test]
-    fn parser_reads_bifrost_shapes() {
+    fn parser_reads_grouped_and_quoted_parameter_shapes() {
         let body = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\n\
             item1.EMAIL;TYPE=INTERNET;TYPE=work;TYPE=PREF:a@example.test\r\n\
             EMAIL;PREF=1;TYPE=\"a:b\":b@example.test\r\n\

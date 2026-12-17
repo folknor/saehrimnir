@@ -103,7 +103,7 @@ pub fn router() -> Router<AppState> {
             "/v1.0/me/messages",
             get(list_messages_collection_me).post(create_draft_me),
         )
-        // JSON batching. bifrost hydrates message metadata by batching
+        // JSON batching. The client hydrates message metadata by batching
         // per-id GET /me/messages/{id} sub-requests through here.
         .route("/v1.0/$batch", post(batch))
         // /v1.0/users/{userId}/...
@@ -273,7 +273,7 @@ async fn delete_message_extended_property_me(
     delete_message_extended_property_impl(&state, &account_id, &message_id, &property_id)
 }
 
-/// Routed twin of the `$batch` property-clear arm. bifrost only ever
+/// Routed twin of the `$batch` property-clear arm. The client only ever
 /// sends this batched, but every other message verb is served on both
 /// paths through one core, and a surface that exists on only one of
 /// them is the kind of asymmetry that hides a bug.
@@ -791,9 +791,9 @@ async fn list_messages_impl(
     ))
 }
 
-/// `GET /v1.0/me/messages` (account-wide, not folder-scoped). bifrost
+/// `GET /v1.0/me/messages` (account-wide, not folder-scoped). The client
 /// fetches a whole conversation here via `$filter=conversationId eq
-/// '<thread>'` (`pim.rs::message_values_for_thread`) and runs message
+/// '<thread>'` and runs message
 /// search via `$filter` or `$search`, both evaluated by
 /// `super::search` (an unmodelled shape is a 400, never the full
 /// list). Paginates with `$top` / `$skiptoken` like the folder-scoped
@@ -969,7 +969,7 @@ async fn delta_messages_impl(
         }
     }
 
-    // Tokenless delta is also bifrost's inventory walk. Tokened
+    // Tokenless delta is also the client's inventory walk. Tokened
     // delta (including its bootstrap fallback) uses live rows only.
     let mut messages = if q.deltatoken.is_none() {
         folder_messages(fixture.inventory_emails_for(account_id), &m.id)
@@ -1152,7 +1152,7 @@ fn well_known_name_for(role: Option<Role>) -> Option<&'static str> {
 
 // ── mailFolder mutation (create / rename / move / delete) ───────────
 //
-// bifrost's container pipeline (pim.rs): create POST .../mailFolders
+// The client's folder calls: create POST .../mailFolders
 // [/{parent}/childFolders] {displayName}; rename PATCH
 // .../mailFolders/{id} {displayName}; move POST .../mailFolders/{id}/
 // move {destinationId} (the literal `msgfolderroot` means top level);
@@ -1658,7 +1658,7 @@ fn folder_messages<'a>(
 }
 
 /// `GET /v1.0/me/messages/{id}` (and the `/users/{user}` twin).
-/// bifrost reads single messages here both directly and - via the
+/// The client reads single messages here both directly and - via the
 /// `$batch` envelope - for metadata hydration of every id surfaced by
 /// `messages/delta`. Without it the bare `/me/messages/{id}` path
 /// fell to the catchall 404 and hydration could not complete.
@@ -1684,7 +1684,7 @@ async fn get_message_impl(
         Some(mut v) => {
             // Real Graph also returns the etag in an `ETag` HTTP header
             // on a single-resource GET; mirror it alongside the
-            // `@odata.etag` body field bifrost actually reads.
+            // `@odata.etag` body field the client actually reads.
             let etag = v
                 .get("@odata.etag")
                 .and_then(Value::as_str)
@@ -1715,7 +1715,7 @@ async fn get_message_impl(
 
 /// `GET /v1.0/me/messages/{id}/singleValueExtendedProperties` (and the
 /// `/users/{user}` twin) - the nested-collection form of the extended
-/// property read. bifrost drives this shape batched; the direct route
+/// property read. The client drives this shape batched; the direct route
 /// exists so the surface is reachable unbatched too and the two share
 /// one projection.
 async fn get_message_extended_properties_impl(
@@ -1741,7 +1741,7 @@ async fn get_message_extended_properties_impl(
 }
 
 /// `GET /v1.0/me/messages/{id}/$value` - the assembled RFC 822
-/// message bytes. bifrost's `open_raw_rfc822` (blob.rs) defers real
+/// message bytes. The client defers real
 /// body bytes to this endpoint after metadata hydration. Reuses the
 /// IMAP module's `assembled_rfc822` so the Graph and IMAP body
 /// surfaces agree byte-for-byte (multipart/mixed when the email
@@ -1771,7 +1771,7 @@ async fn get_message_value_impl(state: AppState, account_id: &str, message_id: &
 }
 
 /// `PATCH /v1.0/me/messages/{id}` - the message-flag writeback
-/// bifrost's mutation pipeline drives (mark read, flag/star,
+/// the client's mutation pipeline drives (mark read, flag/star,
 /// categorize, set importance), both directly and as `$batch`
 /// sub-requests. Maps the Graph fields onto fixture keywords:
 /// `isRead` <-> `$seen`, `flag.flagStatus: flagged` <-> `$flagged`,
@@ -1806,7 +1806,7 @@ async fn patch_message_impl(
             true,
         )
     };
-    // Scheduled-send acknowledgement: bifrost's Graph deferred send
+    // Scheduled-send acknowledgement: the client's Graph deferred send
     // PATCHes `PidTagDeferredSendTime` (`SystemTime 0x3FEF`) directly
     // onto the draft for send and reschedule. The batch core refuses
     // this property. The mock has no scheduler, so it accepts and
@@ -1855,7 +1855,7 @@ fn write_outcome_response(
 // ── Message mutation cores ──────────────────────────────────────────
 //
 // Sync helpers operating on `&mut Fixture`, shared by the direct
-// PATCH/DELETE/move handlers and the `$batch` write path (bifrost
+// PATCH/DELETE/move handlers and the `$batch` write path (the client
 // routes message writes through `$batch`, so the batch path is the
 // one it actually exercises). Each runs the mutation under
 // `Fixture::mutate` to record the change-log transition. Returning
@@ -1871,7 +1871,7 @@ enum WriteOutcome {
     /// No message with that id in the account (404 `ErrorItemNotFound`).
     NotFound,
     /// `If-Match` was present and did not match the message's current
-    /// etag (Graph 412 `ErrorPreconditionFailed`). bifrost maps a 412
+    /// etag (Graph 412 `ErrorPreconditionFailed`). The client maps a 412
     /// to a concurrency conflict (never a silent skip).
     PreconditionFailed,
     /// The request names a write the mock refuses rather than store
@@ -1892,7 +1892,7 @@ fn if_match_header(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Read an `If-Match` value from a `$batch` sub-request's `headers`
-/// JSON object. bifrost serializes the key as `"If-Match"`; match it
+/// JSON object. The client serializes the key as `"If-Match"`; match it
 /// case-insensitively to be liberal in what we accept.
 fn if_match_json(headers: Option<&Value>) -> Option<String> {
     headers?
@@ -1926,10 +1926,10 @@ fn check_if_match(
 }
 
 /// Apply a Graph message PATCH, honouring the optional `If-Match`
-/// precondition bifrost's `SetFlags` mutation always supplies.
+/// precondition the client's flag mutations always supply.
 ///
 /// The reply-threading extended properties (`String 0x1042` /
-/// `String 0x1039`, bifrost's `draft_update`) are validated and gated
+/// `String 0x1039`, written by the client's draft update) are validated and gated
 /// against the stored message before anything applies, so a refused
 /// PATCH changes nothing; every other extended property in the body is
 /// ignored, as every other unmodelled PATCH field is.
@@ -2007,7 +2007,7 @@ fn patch_message_core(
 }
 
 /// Permanently delete a message, honouring the optional `If-Match`
-/// precondition (bifrost's `Destroy` sends one only when it has a
+/// precondition (the client's delete sends one only when it has a
 /// cached etag). Retires the message's UID slots and records
 /// `email_destroyed`.
 fn delete_message_core(
@@ -2043,8 +2043,8 @@ fn delete_message_core(
 /// Clear ONE extended property on a message:
 /// `DELETE .../messages/{id}/singleValueExtendedProperties/{propertyId}`.
 ///
-/// This is the sub-request bifrost's reaction CLEAR sends
-/// (`graph pim.rs::delete_extended_property`, batched with
+/// This is the sub-request the client's reaction CLEAR sends
+/// (batched with
 /// tolerate-404 on). The distinction that matters is 404 vs 501: the
 /// consumer treats a 404 as "the property was already absent, nothing
 /// to clear" and still resolves the item Ok, but a 501 (what the
@@ -2061,8 +2061,8 @@ fn delete_message_core(
 /// `$filter` read path uses, so a consumer's casing or spacing variant
 /// resolves identically on read and clear.
 ///
-/// The reply-threading properties are also cleared here: bifrost's
-/// `draft_update` clears In-Reply-To / References by DELETE after its
+/// The reply-threading properties are also cleared here: the client's
+/// draft update clears In-Reply-To / References by DELETE after its
 /// PATCH (an empty value would still be a header), and reads a 404 as
 /// "already clear" once a GET shows the draft exists. So a PRESENT
 /// threading property the mock may not clear (the message is not a
@@ -2100,7 +2100,7 @@ fn delete_extended_property_core(
 }
 
 /// Move a message to `dest` (single-folder membership replace),
-/// honouring the optional `If-Match` precondition bifrost's `Move`
+/// honouring the optional `If-Match` precondition the client's move
 /// mutation always supplies. Returns the projected moved message.
 fn move_message_core(
     fix: &mut Fixture,
@@ -2140,7 +2140,7 @@ fn move_message_core(
     WriteOutcome::Applied(projected)
 }
 
-/// Apply the Graph message-PATCH fields bifrost sends to a fixture
+/// Apply the Graph message-PATCH fields the client sends to a fixture
 /// `Email`'s keyword set. See `patch_message_impl` for the mapping.
 fn apply_graph_message_patch(email: &mut Email, body: &Value) {
     if let Some(read) = body.get("isRead").and_then(Value::as_bool) {
@@ -2284,7 +2284,7 @@ fn is_deferred_send_property(id: &str) -> bool {
 }
 
 /// Extract a `PidTagDeferredSendTime` hold-until value from a Graph
-/// message PATCH body, if present. bifrost's scheduled send stamps a
+/// message PATCH body, if present. The client's scheduled send stamps a
 /// `singleValueExtendedProperties` entry whose `id` is the MAPI proptag
 /// `SystemTime 0x3FEF`; the value is the ISO-8601 UTC release time. The
 /// proptag id is matched case-insensitively by type and tag.
@@ -2382,7 +2382,7 @@ async fn move_message_impl(
 
 // ── Draft create + send ─────────────────────────────────────────────
 //
-// bifrost's send path (pim.rs::send_message) creates a draft via
+// The client's send path creates a draft via
 // POST .../messages (reading its id), optionally PATCHes a deferred
 // send time, then POSTs .../messages/{id}/send. v0 stores the draft
 // as a `$draft`-keyworded Email in the account's Drafts folder (or
@@ -2461,9 +2461,9 @@ async fn create_draft_impl(
         }
     };
 
-    // bifrost has two POST /messages bodies. The structured-compose path
+    // There are two POST /messages bodies. The structured-compose path
     // (`Content-Type: application/json`) carries a JSON Message. The
-    // raw-MIME import path (`send_raw_message`, the channel ratatoskr's
+    // raw-MIME import path (the raw-message send, the channel ratatoskr's
     // MDN read-receipt dispatch uses) carries `Content-Type: text/plain`
     // with the STANDARD base64 of the RFC822 octets, which Graph imports
     // as a draft the caller then sends. Branch on the content type.
@@ -2645,7 +2645,7 @@ fn body_extended_properties(body: &Value) -> Result<Vec<(String, String)>, xprop
 
 /// Build a `$draft`-keyworded `Email` from raw RFC822 octets and file it
 /// in `folder_id` (Drafts), projecting the Graph message shape. This is
-/// the raw-MIME import half of bifrost's Graph `send_raw_message`: it
+/// the raw-MIME import half of the raw-message send: it
 /// creates the draft; a follow-up `POST /messages/{id}/send`
 /// (`send_message_impl`) moves it into the Sent-role mailbox and drops
 /// the `$draft` keyword, so the sent copy (addressed per the MIME `To:`,
@@ -2866,7 +2866,7 @@ fn message_get_value(
 /// `GET .../messages/{id}/singleValueExtendedProperties?$filter=...`
 /// as an OData collection read rather than an `$expand` on the message.
 ///
-/// This is the shape bifrost's reaction refresh actually drives: it
+/// This is the shape the client's reaction refresh actually drives: it
 /// batches one nested-collection GET per message id, so the message
 /// projection never enters the picture and only the property entries
 /// come back. Returns `None` when the id is not in the account (the
@@ -2904,7 +2904,7 @@ fn collection_selection(filter: Option<&str>) -> Result<xprops::Selection, Strin
     }
 }
 
-/// `POST /v1.0/$batch` (Microsoft Graph JSON batching). bifrost
+/// `POST /v1.0/$batch` (Microsoft Graph JSON batching). The client
 /// hydrates message metadata by batching per-id `GET /me/messages/{id}`
 /// sub-requests through here (`client.rs::post_batch`,
 /// `account/get.rs`); without it the hydration pass 404'd at the
@@ -2921,7 +2921,7 @@ async fn batch(State(state): State<AppState>, Json(body): Json<Value>) -> Respon
         .cloned()
         .unwrap_or_default();
     // One write guard for the whole batch: sub-requests are a mix of
-    // reads (hydration GETs) and writes (bifrost routes its message
+    // reads (hydration GETs) and writes (the client routes its message
     // mutations through `$batch`), all processed synchronously against
     // the same `&mut Fixture` - no await between them, so the guard is
     // never held across a suspension point.
@@ -2957,15 +2957,15 @@ fn batch_sub_response(fix: &mut Fixture, req: &Value) -> Value {
 }
 
 /// Route one `$batch` sub-request. v0 services message GET (the
-/// hydration path) and the message writes bifrost batches - PATCH,
+/// hydration path) and the message writes the client batches - PATCH,
 /// DELETE, and POST `.../move`. Sub-request URLs are relative
 /// (`/me/...` or `/users/{u}/...`) and may or may not carry the
 /// `/v1.0` prefix.
 ///
 /// The path is split on its RAW `/` separators and each segment is
 /// percent-decoded afterwards. Both halves of that order matter.
-/// bifrost builds every sub-request URL through
-/// `bifrost_net::url::encode_component`, which escapes `@`, `/`, `+`,
+/// The client percent-encodes every sub-request URL component,
+/// escaping `@`, `/`, `+`,
 /// `=`, `:` and friends - so a shared-mailbox hydration GET arrives as
 /// `/users/shared%40contoso.com/messages/AAMk%2Bx%2Fy%3D`. Without
 /// decoding, the `/users/{owner}` segment misses `Fixture::account`
@@ -3043,9 +3043,9 @@ fn dispatch_batch_request(
     };
 
     // `singleValueExtendedProperties/{propertyId}` - the property-scoped
-    // clear (bifrost's reaction remove). Pulled out of the match below
+    // clear (the client's reaction remove). Pulled out of the match below
     // because the property id is a trailing path segment, not a fixed
-    // suffix, and because bifrost tolerates a 404 here but NOT the 501
+    // suffix, and because the client tolerates a 404 here but NOT the 501
     // the default arm would otherwise return.
     if method == "DELETE"
         && let Some(property_id) = suffix
@@ -3068,7 +3068,7 @@ fn dispatch_batch_request(
                 None => not_found(),
             }
         }
-        // The reaction refresh's per-message read. bifrost sends it as
+        // The reaction refresh's per-message read. The client sends it as
         // a nested-collection GET (not an `$expand` on the message), so
         // without this arm every item fell through to the 501 default
         // and the whole read landed in the consumer's failed lane.
@@ -3133,7 +3133,7 @@ fn batch_error(code: &str, message: &str) -> Value {
 
 /// Map a [`WriteOutcome`] into a `$batch` sub-response `(status, body)`
 /// pair. Mirrors [`write_outcome_response`] for the batched write path
-/// bifrost actually drives (it routes message mutations through
+/// the client actually drives (it routes message mutations through
 /// `$batch`). A 412 degrades this one sub-request, not the whole batch.
 fn batch_write_outcome(
     outcome: WriteOutcome,
@@ -3161,21 +3161,21 @@ fn batch_write_outcome(
     }
 }
 
-/// Deterministic Graph weak ETag for a message. bifrost's mutation
+/// Deterministic Graph weak ETag for a message. The client's mutation
 /// pipeline reads this through `graph_etag` (which prefers `changeKey`,
 /// then `@odata.etag`) and gates its Graph SetFlags / Move / Delete
 /// `$batch` sub-requests on it via an `If-Match` precondition;
 /// `refresh_missing_etags` / hydration / inventory all hydrate the
 /// etag cache from the same projection field. Without an etag on the
-/// projection bifrost refuses to build any mutation request, so no
+/// projection the client refuses to build any mutation request, so no
 /// Graph mutation reaches the mock. The mock emits only `@odata.etag`
 /// (not `changeKey`), so `graph_etag` falls through to it and the
-/// `If-Match` bifrost later sends is byte-equal to what
+/// `If-Match` the client later sends is byte-equal to what
 /// [`check_if_match`] recomputes here.
 ///
 /// The etag is derived from the message id alone, i.e. it is stable
 /// for the message's lifetime rather than bumping per mutation. That
-/// is deliberate: bifrost caches etags at sync time and does NOT
+/// is deliberate: the client caches etags at sync time and does NOT
 /// refresh `etag_index` from a mutation's response, so two etag-gated
 /// ops on the same message within one sync window (e.g. SetFlags then
 /// Move for a "mark read + archive" action) both reuse the
@@ -3183,7 +3183,7 @@ fn batch_write_outcome(
 /// mutation would make the second `If-Match` stale and 412 - silently
 /// dropping the move. A stable etag still honours `If-Match` (a wrong
 /// or missing-message etag fails [`check_if_match`]) while never
-/// spuriously rejecting bifrost's cached value. `account_id` is part
+/// spuriously rejecting the client's cached value. `account_id` is part
 /// of the signature for symmetry with the read / check sites even
 /// though the id alone keys it. (Note: `Fixture::email_modseq` already
 /// backs the IMAP MODSEQ / CONDSTORE surface for the changes-driven
@@ -3193,7 +3193,7 @@ fn email_etag(_fixture: &Fixture, _account_id: &str, email_id: &str) -> String {
 }
 
 /// Project a message with its `@odata.etag` resolved from the fixture.
-/// The read paths bifrost hydrates etags from (single GET, list,
+/// The read paths the client hydrates etags from (single GET, list,
 /// `messages/delta`, and the `$batch` GET sub-requests) all route
 /// through here so the etag is consistent everywhere.
 fn message_value_for(
@@ -3211,7 +3211,7 @@ fn message_value(e: &Email, parent_folder_id: &str, expand: Expand, etag: &str) 
     // The Graph item id, which a draft content edit keeps while the
     // email under it is replaced (see `Email::graph_id`).
     obj.insert("id".to_string(), Value::String(e.graph_id().to_string()));
-    // `@odata.etag` is the `If-Match` precondition value bifrost's
+    // `@odata.etag` is the `If-Match` precondition value the client's
     // Graph mutations require; see [`email_etag`].
     obj.insert("@odata.etag".to_string(), Value::String(etag.to_string()));
     obj.insert(
@@ -3308,7 +3308,7 @@ fn message_value(e: &Email, parent_folder_id: &str, expand: Expand, etag: &str) 
 
 /// Graph's single `body` itemBody: the HTML representation whenever one
 /// is stored (empty included), else the plain text, each with its
-/// `contentType`. Real Graph serves HTML by default; bifrost's reader
+/// `contentType`. Real Graph serves HTML by default; the client's reader
 /// (`body_parts_from_graph_body`) routes the content by `contentType`.
 fn body_value(body: &Body) -> Value {
     match &body.html {
@@ -3324,7 +3324,7 @@ fn body_value(body: &Body) -> Value {
 }
 
 /// The stored body for a Graph itemBody (`{ contentType, content }`):
-/// `html` (case-insensitive, what bifrost sends as `HTML`) stores the
+/// `html` (case-insensitive, what the client sends as `HTML`) stores the
 /// HTML representation, anything else the plain text. An absent body
 /// stores an empty plain text.
 fn graph_item_body(item: Option<&Value>) -> Body {
@@ -3418,7 +3418,7 @@ fn next_offset(offset: u32, top: u32, total: u64) -> Option<u32> {
 
 /// Which navigation properties an OData `$expand` clause asked for.
 ///
-/// The clause bifrost sends on initial / delta sync names two:
+/// The clause the client sends on initial / delta sync names two:
 ///
 /// ```text
 /// $expand=attachments($select=id,name,contentType,size,isInline,contentId,contentBytes),

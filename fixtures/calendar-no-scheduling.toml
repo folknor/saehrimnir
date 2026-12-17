@@ -5,7 +5,7 @@ name = "calendar-no-scheduling"
 # organizer.
 #
 # This exists because a client may DERIVE its RSVP capability from
-# discovery rather than hardcoding it - bifrost computes
+# discovery rather than hardcoding it - the consumer computes
 # `pim_methods.event_rsvp` from whether the principal PROPFIND returns
 # BOTH a `CALDAV:schedule-outbox-URL` and a
 # `CALDAV:calendar-user-address-set`. Every other fixture advertises

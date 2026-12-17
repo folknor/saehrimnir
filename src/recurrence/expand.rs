@@ -98,7 +98,7 @@
 //!   its label read in the frame, a DTEND pair lasts the exact span
 //!   between the two master endpoints each resolved by its own kind in
 //!   that frame (so a floating DTEND beside a named DTSTART, which
-//!   bifrost writes, is framed alone), a DURATION counts from the framed
+//!   a CalDAV client writes, is framed alone), a DURATION counts from the framed
 //!   start. An interval the frame inverts (a mixed pair, or a gap) is a
 //!   zero-length point at its start, which CalDAV matches by the RFC 4791
 //!   point rule: never dropped, never swapped. Framed occurrences leave in

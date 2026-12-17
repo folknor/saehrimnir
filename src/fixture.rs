@@ -211,8 +211,8 @@ pub struct Fixture {
     /// fixtures that don't need sendAs coverage can omit the table.
     pub send_as: Vec<SendAs>,
     /// Google People contact groups (`contactGroups/*`). Served by
-    /// `GET /v1/contactGroups`, which bifrost-google fetches
-    /// unconditionally during `address_books_list`. May be empty; the
+    /// `GET /v1/contactGroups`, which the Google client fetches
+    /// unconditionally when listing address books. May be empty; the
     /// endpoint must still answer 200, not 404. Empty by default.
     pub contact_groups: Vec<ContactGroup>,
     /// Google People `otherContacts` corpus (auto-collected
@@ -310,7 +310,7 @@ pub struct Fixture {
     /// minted `blobId` (`uploadblob-N`), each entry holds the uploaded
     /// content type and bytes. JMAP `Email/import` reads from here to
     /// project the uploaded RFC 822 message into a fixture `Email`,
-    /// so bifrost's raw-send path (upload -> import-into-Drafts ->
+    /// so the JMAP client's raw-send path (upload -> import-into-Drafts ->
     /// `EmailSubmission/set`) round-trips. Empty at load; not part of
     /// the authored fixture, so `RawFixture` / `normalize` never touch
     /// it, and `POST /test/fixture/reset` clears it back to the
@@ -571,8 +571,8 @@ pub struct Transition {
     /// label set actually moved. The generic change log records only
     /// that an email was updated, not which labels changed; the Gmail
     /// `history.list` `labelsAdded` / `labelsRemoved` projection needs
-    /// the precise delta (bifrost applies each label add / remove as a
-    /// `ScopeChange`). Derived by `record_transition` from each email's
+    /// the precise delta (a client applies each label add / remove as a
+    /// scope change). Derived by `record_transition` from each email's
     /// label set at the previous transition ([`Observed::emails`]) and
     /// now for the same lifetime, so a multi-op step reports its net
     /// label change. See
@@ -1265,12 +1265,12 @@ impl Fixture {
     }
 
     /// CONDSTORE `HIGHESTMODSEQ` for an account: the per-account change
-    /// counter plus one. The `+ 1` keeps it `>= 1` (bifrost rejects a
-    /// MODSEQ of 0, `folder_registry.rs` "FETCH returned MODSEQ 0") and
+    /// counter plus one. The `+ 1` keeps it `>= 1` (the IMAP client rejects a
+    /// MODSEQ of 0) and
     /// matches the Gmail `historyId` convention (`counter + 1`), so a
     /// never-mutated account reports `HIGHESTMODSEQ 1`. Every mutation
     /// that advances the account's log advances this value, which is
-    /// what lets bifrost's `FETCH (CHANGEDSINCE <modseq>)` see a delta.
+    /// what lets a `FETCH (CHANGEDSINCE <modseq>)` see a delta.
     ///
     /// Deliberately account-wide, not per mailbox. RFC 7162 phrases
     /// HIGHESTMODSEQ per mailbox, but a mod-sequence space shared
@@ -4278,8 +4278,8 @@ pub struct AnnounceTrigger {
 ///
 /// One knob today: whether the server advertises RFC 6638 scheduling.
 /// It exists because a client can DERIVE a capability from discovery
-/// rather than hardcoding it - bifrost computes
-/// `pim_methods.event_rsvp` from whether the principal PROPFIND
+/// rather than hardcoding it - the CalDAV client computes
+/// whether it supports event RSVP from whether the principal PROPFIND
 /// returns both a `CALDAV:schedule-outbox-URL` and a
 /// `CALDAV:calendar-user-address-set`
 /// (`caldav capabilities.rs::scheduling_available`). A mock that
@@ -4550,12 +4550,12 @@ pub struct Calendar {
     /// REPORT returns an empty-but-successful 207 multistatus (zero
     /// `<D:response>` rows) regardless of the events the calendar
     /// holds. Exercises the consumer's empty-pull deletion guard
-    /// (bifrost's `diff_event_snapshots` suppresses a mass-delete when
+    /// (the CalDAV client suppresses a mass-delete when
     /// a populated previous snapshot diffs against an empty current
     /// one). Other protocols ignore it. False by default.
     pub caldav_empty_report: bool,
     /// The account's access to this calendar, in Google Calendar's
-    /// vocabulary. bifrost reads Google `accessRole` as a capability
+    /// vocabulary. The Google client reads `accessRole` as a capability
     /// (owner and writer may create, update and delete events), and the
     /// gcal listener refuses a write the role does not allow. Owner by
     /// default, which is also what MKCALENDAR creates.
@@ -4780,9 +4780,9 @@ pub struct Event {
     /// authors shapes the canonical single-VEVENT `Event` cannot
     /// represent: a multi-VEVENT resource (master + `RECURRENCE-ID`
     /// override instances + a `STATUS:CANCELLED` instance in one
-    /// `.ics`), or a deliberately malformed body that bifrost fetches
+    /// `.ics`), or a deliberately malformed body that the CalDAV client fetches
     /// successfully but fails to parse (surfacing the resource in
-    /// `Page.failed_ids` rather than deleting it). The calendar-query
+    /// the failed set rather than deleting it). The calendar-query
     /// time-range evaluates a readable body by its own VEVENTs (the
     /// master's occurrences, minus those its `RECURRENCE-ID` overrides
     /// claim, plus each override's own interval); a body that does not
@@ -5094,7 +5094,7 @@ impl Event {
         if !self.recurs() && !self.recurrence_exdates.is_empty() {
             return Err("an exclusion needs a recurring series (a rule or an inclusion)".into());
         }
-        // A mixed floating / zoned pair has no frame-free order (bifrost
+        // A mixed floating / zoned pair has no frame-free order (a CalDAV client
         // writes it unchecked); two labels or two instants compare as
         // stored.
         if !self.mixed_endpoints() && self.end < self.start {
@@ -5196,8 +5196,8 @@ pub struct Contact {
     pub groups: Vec<String>,
     /// CardDAV affordance: when true the CardDAV mock serves a
     /// deliberately unparseable vCard body for this resource, so
-    /// bifrost-carddav fetches it, fails to tokenize it, and records
-    /// its id in `Page::failed_ids` rather than treating the absence
+    /// the CardDAV client fetches it, fails to tokenize it, and records
+    /// its id as failed rather than treating the absence
     /// as a deletion. Ignored by every non-CardDAV projection.
     pub malformed_vcard: bool,
     /// What the last CardDAV `PUT` carried that the model has no slot
@@ -5462,8 +5462,8 @@ pub fn carry_hidden<T, K: PartialEq>(
 }
 
 /// A Google People contact group (`contactGroups/{id}`). Surfaced by
-/// `GET /v1/contactGroups`, which bifrost-google's `address_books_list`
-/// fetches unconditionally - so it must exist (empty-but-200 is fine)
+/// `GET /v1/contactGroups`, which the Google client's address-book
+/// listing fetches unconditionally - so it must exist (empty-but-200 is fine)
 /// or the whole Google contact pull fails at step 1. Cross-account:
 /// scoped to the owning account like every other resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5475,7 +5475,7 @@ pub struct ContactGroup {
 }
 
 /// A Google People `otherContacts` entry: an auto-collected address
-/// harvested from mail traffic, surfaced by bifrost-google as a
+/// harvested from mail traffic, surfaced by the Google client as a
 /// synthetic `OtherAutoCollected`-corpus address book. Served by
 /// `GET /v1/otherContacts` (read-mask limited to names / emails /
 /// phones / metadata).
@@ -5492,7 +5492,7 @@ pub struct OtherContact {
 /// A Google directory (Global Address List) person, served by
 /// `people:listDirectoryPeople` / `people:searchDirectoryPeople`.
 /// Distinct from personal contacts: these are the organization
-/// directory bifrost-google's `directory_search` enumerates. Scoped
+/// directory the Google client's directory search enumerates. Scoped
 /// to the account whose directory surfaces them. Whether an account
 /// may read its directory at all is [`Fixture::directory_permitted`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6622,7 +6622,7 @@ pub(crate) struct RawContact {
     #[serde(default)]
     pub(crate) groups: Vec<String>,
     /// When true the CardDAV mock serves an unparseable vCard body
-    /// for this resource (drives the `failed_ids` gate).
+    /// for this resource (drives the failed-resource gate).
     #[serde(default)]
     pub(crate) malformed_vcard: bool,
     /// Optional override; defaults to the parent folder's
@@ -9677,7 +9677,7 @@ pub(crate) fn normalize_email(
 
 /// Sending identities (`[[send_as]]`). Rows are the account's aliases
 /// plus its primary. Real Gmail and real JMAP servers always expose the
-/// account's own address as a sending identity, and bifrost's
+/// account's own address as a sending identity, and a client's
 /// shared-account send reads the foreign account's identities, so an
 /// account with no identity at all is not a state the mock stages.
 ///
@@ -9780,7 +9780,7 @@ where
     for account in accounts {
         // The name becomes the primary identity, which must be a From
         // address of its own. A wildcard is a pattern, not an address
-        // (bifrost skips one when choosing a sender), and a string that
+        // (a client skips one when choosing a sender), and a string that
         // is no mailbox covers nothing.
         let own = match Coverage::of(&account.name) {
             Coverage::Mailbox(own) => own,

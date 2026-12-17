@@ -369,7 +369,7 @@ async fn jmap_my_rights_follow_the_role_and_gate_event_set() {
 
 /// `isOrigin` is true for an event the account organizes (its address
 /// matched case-insensitively) or one with no organizer, false for an
-/// invitation from someone else: bifrost requests
+/// invitation from someone else: a client requests
 /// `sendSchedulingMessages` on an RSVP only when it reads false.
 #[tokio::test]
 async fn jmap_is_origin_follows_the_organizer() {

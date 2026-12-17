@@ -26,7 +26,7 @@
 //! `i;unicode-casemap` lower-cases both sides with Rust's full Unicode
 //! mapping. That last one deliberately is not RFC 5051's titlecase +
 //! decomposition: it is exactly the fold the consuming client's local
-//! search applies (bifrost re-runs its own match over what this report
+//! search applies (the CalDAV client re-runs its own match over what this report
 //! returns), so a positive server match covers every resource the
 //! client would have matched. An unknown collation is 403
 //! `CALDAV:supported-collation`.
@@ -279,7 +279,7 @@ fn parse_selection(root: &xml::Element) -> Result<Selection, Response> {
 /// The zone DATE values are read in for this REPORT (RFC 4791 7.3, 9.9):
 /// the request's `C:timezone` ([`vtimezone_zone`]), else the collection
 /// default (`Calendar::time_zone`, the zone RFC 4791 5.2.2
-/// `calendar-timezone` stands for), else UTC. bifrost's REPORTs name no
+/// `calendar-timezone` stands for), else UTC. The client's REPORTs name no
 /// `C:timezone`, so the collection default is what frames them. An
 /// unusable `C:timezone` is 403 `CALDAV:valid-calendar-data`.
 fn report_frame(

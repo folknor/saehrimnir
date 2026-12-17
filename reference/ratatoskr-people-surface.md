@@ -1,7 +1,7 @@
 # The People API client surface
 
 What the mock has to satisfy for the Google People API. The client is
-bifrost's `crates/google/src/account/contacts.rs` (with the URL
+the Google contacts client in `research/bifrost` (`crates/google/src/account/contacts.rs`, with the URL
 builders and field masks in `crates/google/src/people/api.rs`);
 that source is the truth, this file is the contract the mock keeps.
 The older ratatoskr People client (delta sync via `syncToken`) is
@@ -22,7 +22,7 @@ described where the mock still serves it.
 ## Resource names in paths
 
 `serialize_person` projects a contact as `resourceName:
-"people/{id}"`. bifrost keeps the slash literal when it puts a
+"people/{id}"`. The client keeps the slash literal when it puts a
 resource name in a path (`/v1/people/{id}[:verb]`,
 `/v1/otherContacts/{id}`); an older client percent-encoded it
 (`/v1/people/people%2F{id}`). `fixture_contact_id` strips a decoded
@@ -31,16 +31,16 @@ fixture id.
 
 ## Endpoints
 
-| Request | bifrost flow | Mock |
+| Request | Client flow | Mock |
 |---|---|---|
 | `GET /v1/people/me/connections?personFields=..&pageSize=1000[&pageToken]` | `contacts_list` | Every contact of the account, id-sorted, `p.<offset>` page tokens; final page carries `nextSyncToken`. |
-| same with `syncToken` | old ratatoskr delta | Current token: empty delta, same token. Known older token: created / updated as Persons, destroyed as tombstones. Unknown / evicted: 410 `expired`. bifrost never sends one. |
+| same with `syncToken` | old ratatoskr delta | Current token: empty delta, same token. Known older token: created / updated as Persons, destroyed as tombstones. Unknown / evicted: 410 `expired`. The client never sends one. |
 | `GET /v1/otherContacts?readMask=..&pageSize=1000[&pageToken]` | the synthetic other-contacts book | Pages `[[other_contact]]`. |
 | `GET /v1/otherContacts/{id}?personFields=..` | `contact_get` of an `otherContacts/*` card | One other contact, or 404. |
 | `GET /v1/people/{id}?personFields=..` | `contact_get`, and the prefetch before `updateContact` | One contact, or 404. |
 | `GET /v1/contactGroups?groupFields=..&pageSize=1000` | `address_books_list`, unconditionally | `[[contact_group]]` rows; empty-but-200 when none. A 404 here breaks the whole contact pull. |
 | `GET /v1/people:searchContacts?query=&readMask=..` then `?query=Q&readMask=..[&pageSize]` | `contacts_search` (warmup, then the query) | See "Search". |
-| `GET /v1/people:listDirectoryPeople` / `:searchDirectoryPeople` | `directory_search` | `[[directory_person]]` rows, substring search over name / email / organization names. Access is `Fixture::directory_permitted`, judged before search and paging: the account's `[[account]] directory = true / false`, else whether it has any directory rows. A refused account answers 403, which bifrost reports as a terminal authorization refusal; a permitted one with no rows or no matches gets the normal empty page. |
+| `GET /v1/people:listDirectoryPeople` / `:searchDirectoryPeople` | `directory_search` | `[[directory_person]]` rows, substring search over name / email / organization names. Access is `Fixture::directory_permitted`, judged before search and paging: the account's `[[account]] directory = true / false`, else whether it has any directory rows. A refused account answers 403, which the client reports as a terminal authorization refusal; a permitted one with no rows or no matches gets the normal empty page. |
 | `POST /v1/people:createContact?personFields=..` | `contact_create` | See "Writes". |
 | `PATCH /v1/people/{id}:updateContact?updatePersonFields=..&personFields=..` | `contact_update` | See "Writes". |
 | `DELETE /v1/people/{id}:deleteContact` | `contact_delete` | Removes the contact, records `contact_destroyed`, returns `{}`; the next delta carries a tombstone. |
@@ -65,7 +65,7 @@ the record does not hold is absent.
   otherContacts LIST takes only its documented subset
   (`emailAddresses`, `metadata`, `names`, `phoneNumbers`, `photos`);
   the single other-contact GET takes the full vocabulary because
-  bifrost reads it with the same `personFields` as a personal contact.
+  the client reads it with the same `personFields` as a personal contact.
 - Tombstones are never masked: `metadata.deleted: true` is the only
   signal a deleted Person carries. A live Person carries
   `metadata.deleted: false` when `metadata` is requested.
@@ -99,7 +99,7 @@ the record does not hold is absent.
   when stored.
 - `photos`: `[{ "url": <photo URI>, "metadata": { "primary": true } }]`
   when a photo is stored (an inline photo is a base64 `data:` URI), with
-  no `default` key, which bifrost reads as a provided photo rather than
+  no `default` key, which the client reads as a provided photo rather than
   a generated letter avatar. Omitted when none is stored.
 - `biographies[0].value`;
   `memberships[].contactGroupMembership.contactGroupResourceName`.
@@ -110,14 +110,14 @@ the record does not hold is absent.
 
 `people:searchContacts` searches the account's personal contacts
 (not other contacts, not the directory). A missing `query` is 400; an
-empty one is bifrost's warmup and answers `{ "results": [] }`. A
+empty one is the client's warmup and answers `{ "results": [] }`. A
 contact matches when the query is a case-insensitive phrase prefix
 starting at a word boundary of its name, an email address, a phone
 number or an organization name (`ada l` matches `Ada Lovelace`, `ovelace` does
 not). Results are `{ "results": [{ "person": Person }] }`, id-sorted.
 The real endpoint does not page: `pageSize` absent or 0 means 10, above
 30 is capped to 30, no `nextPageToken` is ever emitted, and a `pageToken` is
-refused rather than silently replaying page one. bifrost filters by
+refused rather than silently replaying page one. The client filters by
 group membership after the cap, as against real Google.
 
 ## Writes: store or refuse
@@ -171,13 +171,13 @@ empty clears.
   `Fixture::mint_contact_id`, and records `contact_created`, so it
   surfaces on every protocol.
 - **Update.** `updatePersonFields` is required and selects what is
-  written: bifrost re-sends the whole prefetched Person, and a field
+  written: the client re-sends the whole prefetched Person, and a field
   outside the mask is left alone even when the body carries it. An
   unknown mask entry is a 400, and so is selecting `memberships`
   without a membership. The precondition is the body's unique `CONTACT`
   source etag (or, when that source carries none, the top-level
   `etag`), compared under the same write guard as the write; a
-  mismatch is 400 with reason `failedPrecondition`, which bifrost
+  mismatch is 400 with reason `failedPrecondition`, which the client
   classifies as a concurrency conflict. No `CONTACT` source, or
   several, is a malformed request. The update records
   `contact_updated`.
@@ -191,7 +191,7 @@ empty clears.
   (`ContactPhoto::sniff`); anything else is 400 `INVALID_ARGUMENT`. The
   photo is stored inline, `contact_updated` is recorded, and the
   response is `{ "person": Person }`, projected through the body's
-  `personFields` when given (bifrost sends none and discards the
+  `personFields` when given (the client sends none and discards the
   response).
 - **`DELETE /v1/people/{id}:deleteContactPhoto[?personFields=..]`**
   clears the photo and records `contact_updated`; on a contact with no
@@ -208,5 +208,5 @@ empty clears.
 - A 200 instead of 410 on an unknown sync token (old ratatoskr path).
 - `{}` instead of `{"connections": [], ...}` on an empty delta.
 - A 404 on `/v1/contactGroups`.
-- A `CONTACT` source without an `etag`: bifrost falls back to the
+- A `CONTACT` source without an `etag`: the client falls back to the
   merged etag for unversioned updates and refuses versioned ones.

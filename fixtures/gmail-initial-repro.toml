@@ -3,7 +3,7 @@ name = "gmail-initial-repro"
 # Mirrors ratatoskr's `crates/app/tests/sync-fixtures/jmap-small.toml`
 # gate fixture, plus a roleless "user label" mailbox (the shape the
 # Gmail label-CRUD work models user labels with). Used by the initial-
-# sync replay test to exercise bifrost's exact endpoint sequence.
+# sync replay test to exercise the consumer's exact endpoint sequence.
 
 [[account]]
 id = "account-1"

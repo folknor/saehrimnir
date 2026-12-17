@@ -10,8 +10,8 @@ One section per resource family the mock serves, each naming its
 
 ## Profile / account-open (`src/graph/profile.rs`)
 
-`GraphAccountFactory::open` (bifrost `crates/graph/src/account/mod.rs`)
-issues `GET /me?$select=displayName,mail,userPrincipalName` as its
+Opening a Graph account (ratatoskr's client, `crates/graph/src/account/mod.rs`
+in `research/bifrost`) issues `GET /me?$select=displayName,mail,userPrincipalName` as its
 FIRST request, then derives the account's own address from
 `profile.mail.or(profile.user_principal_name)`. This must succeed or
 the account never opens (the bare `/v1.0/me` path used to fall to the
@@ -21,7 +21,7 @@ catchall 404).
 |---|---|
 | `GET /v1.0/me` | Bearer-resolved account (`oauth::account_from_bearer`, fallback-to-primary), projected as a Graph user: `id`, `displayName`, `mail`, `userPrincipalName` (all derived from `account.name` since the fixture `Account` carries only id + email). `$select` is ignored (we always emit the full set). |
 | `GET /v1.0/users/{id}` | The named declared account (id or name, see "Multi-account routing"); `me` aliases the primary; unknown user 404s `ResourceNotFound`. Same projection. |
-| `GET /v1.0/users` + `GET /v1.0/me/users` | GAL directory search (bifrost's `directory_search`, which addresses `/me/users`). Matches declared accounts by `startswith(displayName,'X') or startswith(mail,'X')` (case-insensitive); no filter lists all. Returns a `value` collection of bare user entities. |
+| `GET /v1.0/users` + `GET /v1.0/me/users` | GAL directory search (the client's directory search addresses `/me/users`). Matches declared accounts by `startswith(displayName,'X') or startswith(mail,'X')` (case-insensitive); no filter lists all. Returns a `value` collection of bare user entities. |
 
 ## Calendar (`src/graph/calendar.rs`)
 
@@ -32,16 +32,16 @@ fixture.
 
 | Endpoint | Notes |
 |----------|-------|
-| `GET /v1.0/me/calendars` | OData-shaped envelope. Order = fixture declaration order. `canEdit` projects the fixture calendar role (`[[calendar]] access_role`): true for owner and writer, which bifrost reads as its event-write capability. Every event write in a calendar whose `canEdit` is false - create, PATCH, DELETE (an occurrence's too) and the RSVP actions - is 403 `ErrorAccessDenied`, judged after the target resolves and before any occurrence-specific handling, through `CalendarRole::can_write_events`, the rule every calendar listener enforces. Reads are not gated by role. |
+| `GET /v1.0/me/calendars` | OData-shaped envelope. Order = fixture declaration order. `canEdit` projects the fixture calendar role (`[[calendar]] access_role`): true for owner and writer, which the client reads as its event-write capability. Every event write in a calendar whose `canEdit` is false - create, PATCH, DELETE (an occurrence's too) and the RSVP actions - is 403 `ErrorAccessDenied`, judged after the target resolves and before any occurrence-specific handling, through `CalendarRole::can_write_events`, the rule every calendar listener enforces. Reads are not gated by role. |
 | `GET /v1.0/me/calendars/{id}` | `id` accepts the literal id or the alias `default` (resolves to the first calendar with `is_default = true`, then the first declared calendar). |
 | `GET /v1.0/me/calendars/{id}/events` | `$top` / `$skiptoken` paginate; default top is 50, max 256. `@odata.nextLink` is emitted while a window remains. |
-| `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=` | The non-delta time-range read bifrost's `events_in_range` drives. Serves every single event (`type: singleInstance`) and every live OCCURRENCE of every series ending after `startDateTime` and starting before `endDateTime`, start-ordered; series masters are not listed. Occurrences come from the shared expander in `src/recurrence.rs` (wall clock kept in the series zone across DST, exact span per occurrence, deleted occurrences absent) and carry `type: occurrence` (`exception` once edited), id `{masterId}_{YYYYMMDDTHHMMSSZ}` (`_{YYYYMMDD}` all-day, the generated SLOT's start), `seriesMasterId`, `originalStart` (the slot's UTC start - the recurrence id bifrost reads, unchanged by a time move) and no `recurrence`. An edited occurrence is listed at its effective time, never at its slot, and found wherever it was moved (see "Edited occurrences" below). Both bounds are required, as on real Graph: a missing bound, one that is not a strict RFC 3339 date-time, or an end not after the start is 400 `ErrorInvalidParameter`. A window is never capped. An offsetless bound is UTC; the fraction is kept. An all-day event's dates are placed at the midnights of the zone a Graph write named for it (`UTC` kept explicit), else its calendar's fixture `time_zone`, else UTC; the row still emits the date labels at UTC midnight, the dates bifrost reads. An occurrence ends after the exact stored span, or by the duration written for the event (nominal days counted from that occurrence's wall clock). `$top` / `$skiptoken` paginate; the `@odata.nextLink` keeps every other request parameter. The `default` calendar alias resolves before filtering. |
-| `GET /v1.0/me/calendars/{id}/calendarView/delta` | bifrost's event inventory and change lane (`GraphScope::Events`: a `now-90d` to `now+365d` window, `Prefer: odata.maxpagesize=50, outlook.timezone="UTC"`). Rows are exactly what `calendarView` serves for the window: one-offs and occurrences, never a series master. Served from server-side sync state (`src/delta_rounds.rs`): the initial request needs both bounds (400 otherwise) and pages out one FROZEN round, so a write during the walk lands in the next round rather than shifting rows across pages; `@odata.nextLink` is `$skiptoken=r.{round}.{position}.{tag}` (an unkeyed digest binding the position to the round, so a mangled or edited link is 410 rather than skipping rows; it is no proof against a caller recomputing it, which a deterministic mock cannot keep a secret for) and replays the page size fixed when the round was built (`Prefer: odata.maxpagesize`, else `$top`). A request carrying both `$skiptoken` and `$deltatoken` is 400. The final page's `@odata.deltaLink` is `$deltatoken=s.{snapshot}`, a content id of the window and every row's digest. A follow-up round serves each row that is new or changed since that snapshot, then a tombstone (`{ id, "@removed": { reason: "deleted" } }`) for every id that left the window - deleted, excluded, moved to another calendar, moved out of the window, or replaced by a different instance id after a rule or start change - and an unchanged state hands back the same delta link. A token is bound to its calendar and window; a request naming other bounds is 400. An unknown or evicted token or round is 410 `syncStateNotFound` (bifrost restarts the scope); `$deltatoken=latest` is not served here. A round larger than the server retains is 507. Tokens survive `POST /test/fixture/reset` and are then diffed against the rewound fixture. An edited occurrence keeps its instance id, so an edit inside the window is one changed row (`type: exception`), a move out of the window its tombstone and a move in its row. Not modelled: Graph's extra tombstones for activity outside the window, replays of intermediate changes (a round reports the net difference). The contract is checkpoint-based reconciliation: a client holding the previous round's window that applies the whole new round reaches the same final rows; the change events it would emit for the missing rows, and a tombstone for an id it holds from another source, are not exercised. |
+| `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=` | The non-delta time-range read the client drives. Serves every single event (`type: singleInstance`) and every live OCCURRENCE of every series ending after `startDateTime` and starting before `endDateTime`, start-ordered; series masters are not listed. Occurrences come from the shared expander in `src/recurrence.rs` (wall clock kept in the series zone across DST, exact span per occurrence, deleted occurrences absent) and carry `type: occurrence` (`exception` once edited), id `{masterId}_{YYYYMMDDTHHMMSSZ}` (`_{YYYYMMDD}` all-day, the generated SLOT's start), `seriesMasterId`, `originalStart` (the slot's UTC start - the recurrence id the client reads, unchanged by a time move) and no `recurrence`. An edited occurrence is listed at its effective time, never at its slot, and found wherever it was moved (see "Edited occurrences" below). Both bounds are required, as on real Graph: a missing bound, one that is not a strict RFC 3339 date-time, or an end not after the start is 400 `ErrorInvalidParameter`. A window is never capped. An offsetless bound is UTC; the fraction is kept. An all-day event's dates are placed at the midnights of the zone a Graph write named for it (`UTC` kept explicit), else its calendar's fixture `time_zone`, else UTC; the row still emits the date labels at UTC midnight, the dates the client reads. An occurrence ends after the exact stored span, or by the duration written for the event (nominal days counted from that occurrence's wall clock). `$top` / `$skiptoken` paginate; the `@odata.nextLink` keeps every other request parameter. The `default` calendar alias resolves before filtering. |
+| `GET /v1.0/me/calendars/{id}/calendarView/delta` | The client's event inventory and change lane (a `now-90d` to `now+365d` window, `Prefer: odata.maxpagesize=50, outlook.timezone="UTC"`). Rows are exactly what `calendarView` serves for the window: one-offs and occurrences, never a series master. Served from server-side sync state (`src/delta_rounds.rs`): the initial request needs both bounds (400 otherwise) and pages out one FROZEN round, so a write during the walk lands in the next round rather than shifting rows across pages; `@odata.nextLink` is `$skiptoken=r.{round}.{position}.{tag}` (an unkeyed digest binding the position to the round, so a mangled or edited link is 410 rather than skipping rows; it is no proof against a caller recomputing it, which a deterministic mock cannot keep a secret for) and replays the page size fixed when the round was built (`Prefer: odata.maxpagesize`, else `$top`). A request carrying both `$skiptoken` and `$deltatoken` is 400. The final page's `@odata.deltaLink` is `$deltatoken=s.{snapshot}`, a content id of the window and every row's digest. A follow-up round serves each row that is new or changed since that snapshot, then a tombstone (`{ id, "@removed": { reason: "deleted" } }`) for every id that left the window - deleted, excluded, moved to another calendar, moved out of the window, or replaced by a different instance id after a rule or start change - and an unchanged state hands back the same delta link. A token is bound to its calendar and window; a request naming other bounds is 400. An unknown or evicted token or round is 410 `syncStateNotFound` (the client restarts the scope); `$deltatoken=latest` is not served here. A round larger than the server retains is 507. Tokens survive `POST /test/fixture/reset` and are then diffed against the rewound fixture. An edited occurrence keeps its instance id, so an edit inside the window is one changed row (`type: exception`), a move out of the window its tombstone and a move in its row. Not modelled: Graph's extra tombstones for activity outside the window, replays of intermediate changes (a round reports the net difference). The contract is checkpoint-based reconciliation: a client holding the previous round's window that applies the whole new round reaches the same final rows; the change events it would emit for the missing rows, and a tombstone for an id it holds from another source, are not exercised. |
 | `GET /v1.0/me/events/{id}` | Single event (`type` `singleInstance` or `seriesMaster`). 404 if not declared. An occurrence id serves that occurrence; a deleted or never-generated one is 404. Occurrence ids are a reserved namespace: they route only through the series, and a fixture event stored under one is a 500 here and on `calendarView`. `DELETE` of an occurrence adds an exclusion to the master (`event_updated`), replacing any edit of it. `PATCH` and the RSVP actions on one edit that occurrence alone (see "Edited occurrences" below). Every calendar-scoped form (`/calendars/{cal}/events/{id}[/{action}]`, `me` and `users/{user}`) addresses the event only inside that calendar. |
 | `POST /v1.0/me/calendars/{id}/events` | 201 with the freshly created event projected via `serialize_event`. Server id is `mock-event-N` from `Fixture::mint_event_id`, never reissued within a run. Mutates the fixture under a write guard, bumps `Fixture::state`, records `event_created` in the change log. Logs `(graph, "POST /v1.0/me/calendars/{id}/events", { body })` to the request log. |
 | `PATCH /v1.0/me/events/{id}` | 200 with the post-patch event. Honours `subject`, `start`, `end`, `body.content`, `location.displayName`, `isAllDay`, `attendees`. Records `event_updated`. |
 | `DELETE /v1.0/me/events/{id}` | 204 with no body. Removes the event and records `event_destroyed`. Logs `(graph, "DELETE /v1.0/me/events/{id}", { id })`. |
-| `POST /v1.0/me/events/{id}/{accept\|decline\|tentativelyAccept}` | RSVP (bifrost addresses it via `/me/events/{id}`, not the calendar-scoped path). 202 Accepted; accept-and-ignore - the fixture `Event` has no per-attendee response-status slot, so nothing durably changes and no transition is recorded. Unknown action -> 400, unknown event -> 404. |
+| `POST /v1.0/me/events/{id}/{accept\|decline\|tentativelyAccept}` | RSVP (the client addresses it via `/me/events/{id}`, not the calendar-scoped path). 202 Accepted; accept-and-ignore - the fixture `Event` has no per-attendee response-status slot, so nothing durably changes and no transition is recorded. Unknown action -> 400, unknown event -> 404. |
 
 Event writes (POST and PATCH) read `start` / `end` as Graph
 `dateTimeTimeZone`: `dateTime` is a strict RFC 3339 date-time,
@@ -60,7 +60,7 @@ so `W. Europe Standard Time` reads back as `Europe/Berlin`, and UTC is
 stored as no zone). An event keeps ONE zone: a
 `recurrence.range.recurrenceTimeZone` wins, else the start's on create
 and on a patch of a one-off, while a patch of an existing series keeps
-the series zone (bifrost spells every patched start in UTC). An end
+the series zone (the client spells every patched start in UTC). An end
 naming another zone resolves to its own instant. A start written as an
 offsetless wall clock that falls in a DST gap of the kept zone is
 stored at the resolved instant with the written clock kept as the
@@ -97,7 +97,7 @@ lands on another slot's edit.
 
 Event projection populates `subject`, `bodyPreview`, `body`
 (`contentType: "text"`), `start`/`end` (`{ dateTime, timeZone }`,
-always `UTC`, the `Prefer: outlook.timezone="UTC"` read bifrost
+always `UTC`, the `Prefer: outlook.timezone="UTC"` read the client
 makes), `originalStartTimeZone` / `originalEndTimeZone` (the stored
 zone's IANA name, `UTC` for none), `isAllDay`, `location.displayName`, `organizer.
 emailAddress`, and `attendees[].emailAddress` with `type =
@@ -106,7 +106,7 @@ emailAddress`, and `attendees[].emailAddress` with `type =
 it. A recurring event's `recurrence.range` carries
 `recurrenceTimeZone` (the same stored zone) and a `startDate` that is
 the series' LOCAL start date in it, and the implicit pattern defaults
-(weekday, day of month, month) are local too: bifrost anchors a
+(weekday, day of month, month) are local too: the client anchors a
 recurrence patch on `startDate` + `recurrenceTimeZone`, and a Monday
 00:30 Oslo series is a Monday series though it starts on Sunday UTC.
 `calendarView` expands occurrences in the anchor zone, keeping the
@@ -138,7 +138,7 @@ than a different series (`calendarView` still lists its occurrences).
 
 ### Edited occurrences
 
-bifrost inventories through `calendarView/delta`, so the event ids it
+The client inventories through `calendarView/delta`, so the event ids it
 holds are occurrence ids, and its update, RSVP and time move PATCH or
 POST whatever id it holds. An occurrence write therefore edits that
 occurrence alone: the master keeps a sparse per-slot override
@@ -203,7 +203,7 @@ the day before. That is exact for a fixed-clock series.
 GET endpoints project from `[[contact_folder]]` and `[[contact]]`
 fixture entries; the POST / PATCH / DELETE verbs below and the
 change-script ops mutate them. The contact projection is what
-bifrost's `GraphContact` reads (its `CONTACT_READ_SELECT`):
+the client reads when it opens a contact:
 
 - `id`, `parentFolderId`, `displayName`, `personalNotes`.
 - `emailAddresses`: `[{ address, name? }]`, the model's email
@@ -243,7 +243,7 @@ store or refuse; omitted = untouched, `null` = clear:
   kept only when the structure is unchanged) or appends a new address
   labelled `home` / `work` / `other`; an all-empty object counts as
   `null`, and `null` removes the matched address (no-op when none -
-  bifrost sends all three slots). Two or more stored addresses
+  the client sends all three slots). Two or more stored addresses
   matching a written or nulled slot is a 400 (ambiguous). A
   `physicalAddress` key outside the five with a non-empty value is a
   400.
@@ -253,21 +253,21 @@ store or refuse; omitted = untouched, `null` = clear:
 
 | Endpoint | Notes |
 |----------|-------|
-| `GET /v1.0/me/contactFolders` | The folders directly inside the default Contacts folder, as real Graph lists them: never the `is_default` folder itself (bifrost synthesises it as the `contacts` book and syncs it via `/contacts/delta`, so listing it here made it discovered twice), never a grandchild (reached via `childFolders`). A fixture folder with no `parent_folder_id` is a child of the account's default folder and reports it as `parentFolderId`; with no default declared, parentless folders are listed top-level with no `parentFolderId`. Paged via `$top` / `$skiptoken`; default top 100, max 250. Order = fixture declaration order. |
+| `GET /v1.0/me/contactFolders` | The folders directly inside the default Contacts folder, as real Graph lists them: never the `is_default` folder itself (the client synthesises it as the `contacts` book and syncs it via `/contacts/delta`, so listing it here made it discovered twice), never a grandchild (reached via `childFolders`). A fixture folder with no `parent_folder_id` is a child of the account's default folder and reports it as `parentFolderId`; with no default declared, parentless folders are listed top-level with no `parentFolderId`. Paged via `$top` / `$skiptoken`; default top 100, max 250. Order = fixture declaration order. |
 | `GET /v1.0/me/contactFolders/{id}` | `id` accepts the literal id or the alias `default` (resolves to the folder with `is_default = true`). |
 | `GET /v1.0/me/contactFolders/{id}/contacts` | Paged via `$top` / `$skiptoken`; default top 50, max 999 (matches ratatoskr's `?$top=999`). `$select` is parsed and ignored; we always emit the full contact projection above. |
 | `GET /v1.0/me/contactFolders/{id}/contacts/{cid}` | Single contact scoped to a folder. 404 if id mismatches the folder. |
 | `GET /v1.0/me/contacts/{cid}` | Folder-agnostic single-contact resolver. |
-| `GET /v1.0/me/contacts` | Folder-agnostic list across the whole account (bifrost's `contacts_list(None)` / `contact_search(None)` when no address book is named). `$top` / `$skiptoken` paginate; `$select` ignored (full projection always). |
+| `GET /v1.0/me/contacts` | Folder-agnostic list across the whole account (the client's contact list and search when no address book is named). `$top` / `$skiptoken` paginate; `$select` ignored (full projection always). |
 | `POST /v1.0/me/contacts` / `POST .../contactFolders/{id}/contacts` | Create (default folder vs named) under the write rules above. 201 with the contact; mints `mock-contact-N`; 400 stores nothing. |
 | `PATCH /v1.0/me/contacts/{id}` | Sparse update under the write rules above. 200 / 400 / 404. |
 | `DELETE /v1.0/me/contacts/{id}` | 204 / 404. Records `contact_destroyed`. |
-| `$filter=emailAddresses/any(a:a/address eq '...')` | The one contact-list filter, on both list endpoints and both prefixes: exactly this shape (any lambda variable, the same on both sides; optional whitespace around the parentheses and the `:`, at least one space either side of `eq`; none inside `emailAddresses/any` or `/address`), its literal OData-unescaped (`''` is one `'`; bifrost doubles a quote in the address), matched case-insensitively against each stored address. Any other filter, an empty one, or `$filter` given twice is 400 `BadRequest`, as on the message lists: never the full list or a different match. |
-| `PUT /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | bifrost's contact photo upload (`put_photo`, the photo leg after any field PATCH or move). Body: `Content-Type: image/jpeg`, JPEG start-of-image signature, at most 4 MB (Graph's documented bound, which bifrost enforces too); anything else is 400 `ErrorInvalidImage` with the photo untouched. Stores the bytes as the contact's photo (read by People, JMAP and CardDAV). 200, empty. Re-sending the stored JPEG is a no-op with no transition (bifrost replays it as idempotent); any other upload records `contact_updated`. No If-Match (none is documented), no DELETE (Graph documents photo deletion for users and groups, not contacts). |
-| `GET /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The stored inline photo bytes with their media type. 404 `ImageNotFound` when there is none or the stored photo is only a URI (Graph has no URI carrier). bifrost never reads it. |
+| `$filter=emailAddresses/any(a:a/address eq '...')` | The one contact-list filter, on both list endpoints and both prefixes: exactly this shape (any lambda variable, the same on both sides; optional whitespace around the parentheses and the `:`, at least one space either side of `eq`; none inside `emailAddresses/any` or `/address`), its literal OData-unescaped (`''` is one `'`; the client doubles a quote in the address), matched case-insensitively against each stored address. Any other filter, an empty one, or `$filter` given twice is 400 `BadRequest`, as on the message lists: never the full list or a different match. |
+| `PUT /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The client's contact photo upload (the photo leg after any field PATCH or move). Body: `Content-Type: image/jpeg`, JPEG start-of-image signature, at most 4 MB (Graph's documented bound, which the client enforces too); anything else is 400 `ErrorInvalidImage` with the photo untouched. Stores the bytes as the contact's photo (read by People, JMAP and CardDAV). 200, empty. Re-sending the stored JPEG is a no-op with no transition (the client replays it as idempotent); any other upload records `contact_updated`. No If-Match (none is documented), no DELETE (Graph documents photo deletion for users and groups, not contacts). |
+| `GET /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The stored inline photo bytes with their media type. 404 `ImageNotFound` when there is none or the stored photo is only a URI (Graph has no URI carrier). The client reads it on every contact open and treats a 404 as "no photo", a non-image or error answer as a photo outage that still opens the card. |
 | `GET /v1.0/me/contactFolders/{id}/contacts/delta` | First call (no `$deltatoken`) paginates the full contact dump for the folder, emitting `@odata.deltaLink` only on the final page. Follow-ups walk `Fixture::change_log` between the supplied state and the current state. Created/updated contacts project as full bodies; destroyed contacts emit Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`), as does a contact that has moved out of the folder since the token's state (the calendar delta's rule). `$deltatoken=latest` returns an empty page with a fresh deltaLink (no contact dump). Unknown / evicted token falls back to bootstrap (real Graph emits 410 Gone; ratatoskr handles that by retriggering full sync, so an immediate bootstrap is a coherent v0 stand-in). |
-| `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. bifrost syncs its synthetic default book (id `contacts`) through this, on every Graph account, so a fixture with no contact folders answers an empty page plus deltaLink rather than 404 (a 404 here terminates the consumer's sync stream at open). The static `delta` segment outranks `/me/contacts/{cid}`. |
-| `GET /v1.0/me/contactFolders/{id}/childFolders` | Folders whose wire parent (see the list row above) is `{id}` - so the default folder's children equal the top-level listing, `$top` / `$skiptoken` paged. bifrost's address-book discovery walks this for every folder `/contactFolders` lists, so a leaf answers an empty collection; an unknown `{id}` 404s `ErrorItemNotFound`. |
+| `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. The client syncs its synthetic default book (id `contacts`) through this, on every Graph account, so a fixture with no contact folders answers an empty page plus deltaLink rather than 404 (a 404 here terminates the consumer's sync stream at open). The static `delta` segment outranks `/me/contacts/{cid}`. |
+| `GET /v1.0/me/contactFolders/{id}/childFolders` | Folders whose wire parent (see the list row above) is `{id}` - so the default folder's children equal the top-level listing, `$top` / `$skiptoken` paged. The client's address-book discovery walks this for every folder `/contactFolders` lists, so a leaf answers an empty collection; an unknown `{id}` 404s `ErrorItemNotFound`. |
 
 Change-script ops (Lua `change({...})`):
 
@@ -440,14 +440,12 @@ inbox. v0 mock honours both.
 
 ## Mail-sync endpoints
 
-### Single-message read + `$batch` hydration (bifrost)
+### Single-message read + `$batch` hydration
 
-bifrost's NEW client (research/bifrost/crates/graph) hydrates message
-metadata differently from the delta-only path the rest of this doc
-describes: after `messages/delta` surfaces ids, it batches per-id
-`GET /me/messages/{id}?$select=...` sub-requests through
-`POST /v1.0/$batch` (`client.rs::post_batch`, `account/get.rs`).
-v0 serves:
+The client hydrates message metadata differently from the delta-only
+path the rest of this doc describes: after `messages/delta` surfaces
+ids, it batches per-id `GET /me/messages/{id}?$select=...`
+sub-requests through `POST /v1.0/$batch`. v0 serves:
 
 - `GET /v1.0/me/messages/{id}` + `/v1.0/users/{u}/messages/{id}` -
   single-message projection (reuses `message_value`), 404
@@ -484,7 +482,7 @@ v0 serves:
   writes (including a deferred-send stamp in `$batch`) are refused.
   Any refusal applies nothing from the body. An `If-Match` header is
   honoured against `@odata.etag` (412 `ErrorPreconditionFailed` on a
-  mismatch). bifrost drives this both directly and as `$batch`
+  mismatch). The client drives this both directly and as `$batch`
   sub-requests (both wired through the shared cores).
 - `DELETE /v1.0/me/messages/{id}` (+ `/users/{u}` twin) - permanent
   delete. Retires the message's UID slots (IMAP stability) and
@@ -496,12 +494,12 @@ v0 serves:
   Returns 201 with the moved message; 400 on missing `destinationId`,
   404 on unknown message.
 - `POST /v1.0/me/messages` (draft create) + `POST
-  /v1.0/me/messages/{id}/send` (+ `/users/{u}` twins) - bifrost has
-  TWO send paths, both create-draft-then-send (`pim.rs`), not
-  `/sendMail`. The structured compose (`send_message`) POSTs a JSON
+  /v1.0/me/messages/{id}/send` (+ `/users/{u}` twins) - the client has
+  TWO send paths, both create-draft-then-send, not
+  `/sendMail`. The structured compose POSTs a JSON
   Message (`Content-Type: application/json`); the raw-MIME import
-  (`send_raw_message`, used by ratatoskr's MDN read-receipt dispatch
-  and any `send_raw`) POSTs `Content-Type: text/plain` with the
+  (used by ratatoskr's MDN read-receipt dispatch
+  and any raw send) POSTs `Content-Type: text/plain` with the
   STANDARD base64 of the RFC822 octets. The create handler branches on
   the content type. JSON accepts an object with optional `subject`,
   `body`, `from`, `toRecipients`, `ccRecipients`, `bccRecipients`,
@@ -532,7 +530,7 @@ v0 serves:
   `DRAFT` label delta and the JMAP mailbox counts derived from it see
   the whole send. An unknown id is 404 `ErrorItemNotFound`.
 - `GET /v1.0/me/messages/{id}/$value` (+ `/users/{u}` twin) -
-  assembled RFC 822 bytes (`text/plain`), bifrost's `open_raw_rfc822`
+  assembled RFC 822 bytes (`text/plain`), the client's raw
   body-fetch path. Reuses `crate::imap::assembled_rfc822`, so the
   Graph `$value` and IMAP `BODY[]` surfaces are byte-identical (the
   shared MIME tree: `multipart/alternative` when both body
@@ -540,11 +538,10 @@ v0 serves:
   email carries attachments; see `reference/ratatoskr-imap-surface.md`
   "Message bodies").
 - `GET /v1.0/me/messages` (+ `/users/{u}` twin) - account-wide
-  message collection (not folder-scoped). bifrost fetches a whole
-  conversation here via `$filter=conversationId eq '<thread>'`
-  (`pim.rs::message_values_for_thread`); v0 maps `conversationId` to
-  the email's `thread_id`. `$top`/`$skiptoken` paginate. bifrost's
-  message search (`pim/search.rs`) drives this route and the folder
+  message collection (not folder-scoped). The client fetches a whole
+  conversation here via `$filter=conversationId eq '<thread>'`; v0 maps `conversationId` to
+  the email's `thread_id`. `$top`/`$skiptoken` paginate. The client's
+  message search drives this route and the folder
   list with EITHER `$filter` OR `$search`; see "Message search" below.
 - Message search (`src/graph/search.rs`), shared by `GET .../messages`
   and `GET .../mailFolders/{id}/messages` on `/me` and `/users/{u}`.
@@ -568,7 +565,7 @@ v0 serves:
   (`category:red` matches `Redo`). Graph's message-search docs do not
   list `category`; the AQS rule is the modelled stand-in. `$search`
   results sort by `sentDateTime` descending and stop at 1000 per
-  collection (Graph's ceiling, which bifrost reads as truncation); a
+  collection (Graph's ceiling, which the client reads as truncation); a
   `$filter` list keeps `receivedDateTime` descending, uncapped.
   Everything else is a 400 `BadRequest` naming the unmodelled piece,
   never a silent full list: `$search` with `$filter` or `$orderby`
@@ -586,18 +583,18 @@ v0 serves:
 - `POST /v1.0/$batch` - `{ requests: [{id, method, url, body?}] }` ->
   `{ responses: [{id, status, headers, body}] }`. Holds one write
   guard for the batch and routes each sub-request through the shared
-  message cores: GET (hydration) plus the writes bifrost batches -
+  message cores: GET (hydration) plus the writes the client batches -
   PATCH (flags, draft content and reply threading), DELETE, POST
   `.../move`, and the extended-property collection GET / property DELETE. URLs are relative
   (`/me/...` or `/users/{u}/...`, with or without the `/v1.0`
   prefix). A sub-request it doesn't model gets a per-item error (404
   unknown route, 501 unmodelled method), so a batch degrades
-  per-item, not batch-wide. NOTE: bifrost routes its message writes
+  per-item, not batch-wide. NOTE: the client routes its message writes
   through `$batch`, so this - not the direct PATCH/DELETE/move
   endpoints - is the path it actually exercises.
 
-  Sub-request URLs are PERCENT-ENCODED. bifrost builds them with
-  `bifrost_net::url::encode_component`, which escapes `@`, `/`, `+`,
+  Sub-request URLs are PERCENT-ENCODED. The client percent-encodes
+  each id component, escaping `@`, `/`, `+`,
   `=`, `:` and friends, so a shared-mailbox hydration GET arrives as
   `/users/shared%40contoso.com/messages/AAMk%2Bx%2Fy%3D` - real
   Microsoft mailbox ids are SMTP addresses and real message ids are
@@ -617,8 +614,8 @@ v0 serves:
   missing decode unchanged.
 
   `DELETE .../messages/{id}/singleValueExtendedProperties/{propId}` -
-  the sub-request bifrost's reaction CLEAR sends
-  (`pim.rs::delete_extended_property`, batched with tolerate-404 on).
+  the sub-request the client's reaction CLEAR sends
+  (batched with tolerate-404 on).
   Served on both the `$batch` arm and the routed twin. What matters
   here is 404 vs 501: the consumer reads a 404 as "already absent,
   nothing to clear" and still resolves the item Ok, but a 501 (the
@@ -630,16 +627,15 @@ v0 serves:
   entry to delete either). Property ids resolve through the same
   parser as the read path's `$filter`, so a consumer's casing or
   spacing variant resolves the same way on read and on clear. The
-  same verb clears a reply-threading property (bifrost's
-  `draft_update` clear, sent unbatched); a PRESENT threading property
+  same verb clears a reply-threading property (the client's
+  draft-update clear, sent unbatched); a PRESENT threading property
   on a message whose threading may not be written is a 400, never a
   404, because the consumer reads that 404 as a completed clear (see
   "Reply threading").
 
-### Folder mutation (bifrost container pipeline)
+### Folder mutation
 
-`src/graph/mail.rs` serves the mailFolder write surface
-(`pim.rs::container_*`): `POST .../mailFolders` (top-level) and
+`src/graph/mail.rs` serves the mailFolder write surface: `POST .../mailFolders` (top-level) and
 `POST .../mailFolders/{parent}/childFolders` create
 (`{ displayName }` -> 201 folder); `PATCH .../mailFolders/{id}`
 rename (`{ displayName }`); `POST .../mailFolders/{id}/move`
@@ -649,7 +645,7 @@ through `Fixture::mutate` (`mailbox_*` transitions, observed by JMAP
 `Mailbox/changes`). New folder ids are `mock-mailbox-N`, never reissued
 after a delete.
 
-`DELETE` follows Exchange's folder lifecycle (bifrost sends a plain
+`DELETE` follows Exchange's folder lifecycle (the client sends a plain
 `DELETE`, never `permanentDelete`):
 
 - A default folder (any role-bearing mailbox), or a folder with one in
@@ -810,10 +806,10 @@ Mapping from saehrimnir's fixture:
 - fixture `body_html` -> `body: {contentType: "html", content: "..."}`
   whenever an HTML representation is stored (empty included), else
   `body_text` -> `body: {contentType: "text", content: "..."}`. Graph
-  has one body, real Graph serves HTML by default, and bifrost
-  (`body_parts_from_graph_body`) routes the content by `contentType`.
+  has one body, real Graph serves HTML by default, and the client
+  routes the content by `contentType`.
   The structured draft create stores `body.content` as HTML when
-  `body.contentType` is `html` (any case; bifrost sends `HTML`), else
+  `body.contentType` is `html` (any case; the client sends `HTML`), else
   as plain text. `$filter` `contains(body/content, ...)` and KQL
   `body:` match either stored representation, so adding HTML never
   hides a plain-text match.
@@ -931,7 +927,7 @@ pair, and a PATCH ignores it.
 
 Graph refuses standard headers in a JSON message's
 `internetMessageHeaders`, and `createReply` needs the parent's Graph id,
-so bifrost's Graph draft create, draft update and send carry reply
+so the client's Graph draft create, draft update and send carry reply
 threading as the MAPI properties Exchange converts to and from the
 header fields (MS-OXCMAIL):
 
@@ -963,7 +959,7 @@ The property IS the header field. There is no separate stored pair:
   the same property twice. No message-id grammar is imposed beyond
   that.
 - Clear: `DELETE .../singleValueExtendedProperties/String%200x1042`
-  (the PATCH-then-DELETE bifrost's `draft_update` sends; an empty value
+  (the PATCH-then-DELETE the client's draft update sends; an empty value
   would still be a header). 204; 404 when the message does not carry
   the field.
 - Who may be written: a write or a clear needs a structured draft,
@@ -992,7 +988,7 @@ Tests: `tests/graph.rs` (`graph_json_draft_threading_reaches_the_sent_headers`,
 ### Draft content identity
 
 Exchange edits a draft in place: the Graph item id a create returned
-addresses the draft across every edit, and bifrost's `draft_update`
+addresses the draft across every edit, and the client's draft update
 relies on it (PATCH, then the property DELETE, then a GET of the same
 id). JMAP cannot see that as one message (RFC 8621 section 4: only
 `keywords` and `mailboxIds` of an Email change, and a `blobId` names
@@ -1082,7 +1078,7 @@ These routes do not advance the fixture change log. Mailbox settings
 and message rules return shaped responses without storing writes.
 
 - `GET /v1.0/me/mailboxSettings` (+ `/users/{u}`) -> a disabled
-  `automaticRepliesSetting` (bifrost reads it as "vacation off").
+  `automaticRepliesSetting` (the client reads it as "vacation off").
   `PATCH` echoes the submitted setting (`vacation_set` ignores the
   response body).
 - `GET /v1.0/me/mailFolders/{folder}/messageRules` -> empty `value`;
@@ -1110,22 +1106,22 @@ and message rules return shaped responses without storing writes.
 
 ## OneDrive attachment hosting (`src/graph/drive.rs`)
 
-bifrost hosts an over-limit attachment in the signed-in user's
-OneDrive and sends a link (`crates/graph/src/account/cloud.rs`). It
+The client hosts an over-limit attachment in the signed-in user's
+OneDrive and sends a link. It
 always uses the primary `/me` client, even for a shared mailbox.
 
 - `POST /v1.0/{me | users/{u}}/drive/root:/{path}:/createUploadSession`
-  (bearer) opens a session for `{path}` (bifrost:
+  (bearer) opens a session for `{path}` (the client sends
   `Attachments/{name}`, with `%`, `#`, `?` percent-encoded). Only
-  `@microsoft.graph.conflictBehavior: "rename"` (what bifrost sends) is
+  `@microsoft.graph.conflictBehavior: "rename"` (what the client sends) is
   modelled; any other value, or none, is 400. 200
   `{ uploadUrl, expirationDateTime, nextExpectedRanges: ["0-"] }`. The
   expiry is a constant; nothing expires a session.
 - `uploadUrl` is `{listener base}/upload/onedrive/upload-N`, built from
   the listener's bound address (`cloud::MountBase`), never the request
-  `Host`: bifrost admits a plain-http upload URL only on its configured
+  `Host`: the client admits a plain-http upload URL only on its configured
   Graph origin. The session routes sit OUTSIDE the bearer layer (the
-  URL is the credential, and bifrost sends no token there) but inside
+  URL is the credential, and the client sends no token there) but inside
   the request tap.
 - `PUT {uploadUrl}` with `Content-Range: bytes a-b/total`: 202
   `{ nextExpectedRanges: ["N-"] }` until the last byte, then 201 with the
@@ -1137,7 +1133,7 @@ always uses the primary `/me` client, even for a shared mailbox.
   chunk gets the answer it earned; a replay of the final window returns
   the same item, never a second one. A malformed range or a body whose
   length disagrees is 400; an unknown session 404. Chunk bodies up to
-  64 MiB are accepted (bifrost sends 5 MiB). `conflictBehavior: rename`
+  64 MiB are accepted (the client sends 5 MiB). `conflictBehavior: rename`
   resolves at commit: a name the account's drive already holds becomes
   `stem 1.ext`, `stem 2.ext`, ...
 - `DELETE {uploadUrl}` cancels a live session (204). A committed or
@@ -1155,7 +1151,7 @@ whose id counters never rewind (see `reference/orchestration.md`).
 ## `translateExchangeIds` (`src/graph/exchange_ids.rs`)
 
 `POST /v1.0/{me | users/{u}}/translateExchangeIds`
-`{ inputIds, sourceIdType, targetIdType }`, driven by bifrost before an
+`{ inputIds, sourceIdType, targetIdType }`, driven by the client before an
 EWS move between a public folder and a mailbox
 (`account/public_write.rs`) and before an EWS streaming `Subscribe` on
 mailbox folders (`account/push/ews.rs`).
@@ -1164,7 +1160,7 @@ mailbox folders (`account/push/ews.rs`).
   other pair is 400. More than 1000 inputs is 400.
 - The mock's EWS id of a mailbox record is `ews.` + the lowercase hex of
   its REST id: a pure function, always free of whitespace and control
-  characters (bifrost refuses a translated id holding either). It is
+  characters (the client refuses a translated id holding either). It is
   untyped - EWS types a handle by position, so a message and a mailbox
   may share a REST id. A public-folder id may never start `ews.`.
 - One answer per input, in input order: `{ sourceId, targetId }` when

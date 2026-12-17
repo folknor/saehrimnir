@@ -783,7 +783,7 @@ notes = "auto-collected note"
 groups = ["contactGroups/friends"]  # Google contactGroup membership
 malformed_vcard = false      # when true, the CardDAV mock serves an
                              # unparseable vCard body for this contact
-                             # (drives bifrost's Page::failed_ids path)
+                             # (a client that skips one bad card and keeps the page)
 ```
 
 Validation:
@@ -822,8 +822,8 @@ bare-string-or-table sugar as the TOML form.
 ### Google-only contact surfaces (optional)
 
 ```toml
-# Contact groups - GET /v1/contactGroups (bifrost-google fetches this
-# unconditionally during address_books_list, so it must exist).
+# Contact groups - GET /v1/contactGroups (the client fetches this
+# unconditionally when listing address books, so it must exist).
 [[contact_group]]
 id = "contactGroups/friends"   # People resource name
 name = "Friends"
@@ -838,7 +838,7 @@ phones = [{ number = "+15550000", kind = "work" }]  # optional
 # Directory (GAL) people - people:listDirectoryPeople /
 # searchDirectoryPeople. Whether an account may read its directory is
 # its `[[account]] directory` key: true = permitted (with no rows, an
-# empty page), false = refused (403, which bifrost reports as a
+# empty page), false = refused (403, which the client reports as a
 # terminal authorization refusal; declaring rows too is a load error),
 # absent = permitted exactly when the account has directory_person
 # rows. The gate is judged before search and paging, so a permitted
@@ -939,7 +939,7 @@ Validation:
   none, the appended row. `is_primary = true` on any other row is an
   error.
 - A row whose address is no mailbox is accepted and permits nothing
-  (a JMAP submission naming it is `forbiddenFrom`). bifrost refuses to
+  (a JMAP submission naming it is `forbiddenFrom`). A client may refuse to
   pick a default identity from a listing holding a row it cannot read,
   so such a row is a negative fixture for that path.
 - At most one `is_default = true` per account; with none, the primary
@@ -1134,7 +1134,7 @@ two stores at runtime. See `reference/ratatoskr-ews-surface.md`.
 ### Autodiscover redirects (optional)
 
 Staged EWS Autodiscover redirect answers, for a client that follows
-them (bifrost: loop detection, a five-hop cap, same-origin
+them (ratatoskr's client: loop detection, a five-hop cap, same-origin
 `RedirectUrl` only). Served on both EWS mounts.
 
 ```toml
@@ -1217,7 +1217,7 @@ caldav({ scheduling = false })
 
 Whether the CalDAV surface advertises RFC 6638 scheduling. It exists
 because a client can DERIVE a capability from discovery rather than
-hardcoding it: bifrost computes `pim_methods.event_rsvp` from whether
+hardcoding it: ratatoskr's client reports whether event RSVP is supported from whether
 the principal PROPFIND returns BOTH a `CALDAV:schedule-outbox-URL`
 and a `CALDAV:calendar-user-address-set`. A mock that always
 advertises them can only prove the TRUE branch of that derivation.

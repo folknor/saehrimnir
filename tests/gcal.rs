@@ -79,7 +79,7 @@ fn gcal_attendee_status(event: &Value, email: &str) -> Option<String> {
 
 /// Google Calendar RSVP round trip: the read projection serializes the
 /// real per-attendee `responseStatus` (not a hardcoded `needsAction`),
-/// and bifrost's RSVP shape - GET the event, flip the self attendee's
+/// and the RSVP shape - GET the event, flip the self attendee's
 /// `responseStatus`, PATCH the whole `attendees[]` back - durably
 /// stores it so a follow-up read observes the change.
 #[tokio::test]
@@ -99,7 +99,7 @@ async fn gcal_rsvp_round_trip_stores_response_status() {
         Some("declined")
     );
 
-    // bifrost's rsvp: take current attendees, flip self, PATCH them back.
+    // RSVP: take current attendees, flip self, PATCH them back.
     let mut attendees = ev["attendees"].as_array().unwrap().clone();
     for a in &mut attendees {
         if a["email"] == "self@example.test" {
@@ -748,7 +748,7 @@ async fn sync_token(r: &axum::Router, calendar: &str) -> String {
     v["nextSyncToken"].as_str().unwrap().to_string()
 }
 
-/// `events.move` as bifrost issues it: POST with `{}` and a
+/// `events.move` as a client issues it: POST with `{}` and a
 /// `destination` query, the event id kept. The move is a tombstone in
 /// the source calendar's sync delta and a live item in the
 /// destination's, the event reads back only at the destination, and
@@ -1001,8 +1001,8 @@ async fn http_if_match(
     r.clone().oneshot(req).await.unwrap().status()
 }
 
-/// The calendar list serves each calendar's fixture role (bifrost reads
-/// owner and writer as writable), and a write the role does not allow is
+/// The calendar list serves each calendar's fixture role (owner and writer read
+/// as writable), and a write the role does not allow is
 /// 403 `requiredAccessLevel` on every verb; a move needs write access at
 /// both ends.
 #[tokio::test]
@@ -1130,7 +1130,7 @@ async fn event_etag_moves_and_if_match_is_enforced() {
 /// EXDATE lines are read with their parameters: a `TZID` exclusion is
 /// that zone's wall clock and a DATE exclusion belongs to an all-day
 /// series (refused on a timed one, where it names no occurrence). They
-/// are served back parameter-less, the form bifrost reads. A raw UNTIL
+/// are served back parameter-less, the form clients read. A raw UNTIL
 /// whose kind disagrees with the start is refused, and the served RRULE
 /// lowers a DATE UNTIL beside a timed start to UTC.
 #[tokio::test]

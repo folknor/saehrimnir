@@ -1,8 +1,7 @@
 //! Graph `translateExchangeIds` and the EWS handle of a mailbox record.
 //!
 //! EWS cannot read a Graph REST id, so a client that moves a message
-//! between a mailbox and a public folder (bifrost's
-//! `account/public_write.rs`) or subscribes EWS streaming notifications on
+//! between a mailbox and a public folder or subscribes EWS streaming notifications on
 //! mailbox folders first converts the REST ids through
 //! `POST {me | users/{user}}/translateExchangeIds`, and converts a
 //! returned EWS id back.
@@ -11,7 +10,7 @@
 //! lowercase hex of the REST id: a pure function, so every surface agrees
 //! on one object's identity (a REST id a change script reissues aliases
 //! the same way on both sides). Hex keeps the handle free of whitespace
-//! and control characters whatever the fixture id holds, which bifrost
+//! and control characters whatever the fixture id holds, which the client
 //! requires of a translated id. The handle is untyped: a message and a
 //! mailbox may share a REST id, and EWS types the handle by position (an
 //! `ItemId` resolves only to a message, a `FolderId` only to a mailbox).

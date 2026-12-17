@@ -86,7 +86,7 @@ pub fn handle(
         }
     }
     // Session state, NOT data state: RFC 8620 §3.4 ties `sessionState`
-    // to the Session object, and bifrost reopens the account on any
+    // to the Session object, and the client reopens the account on any
     // mismatch with the session resource's `state`.
     let session_state =
         crate::routes::session_state(&fixture.read().expect("fixture lock poisoned"));
@@ -656,12 +656,12 @@ fn optional_bool(args: &Value, key: &str) -> Result<bool, Value> {
     }
 }
 
-/// RFC 8621 §2.3 on top of RFC 8620 §5.5. bifrost's mailbox inventory
+/// RFC 8621 §2.3 on top of RFC 8620 §5.5. The client's mailbox inventory
 /// pages through this (`sortOrder` asc, `name` asc, `limit`, first page
 /// `position: 0`, later pages `anchor` = previous page's last id +
 /// `anchorOffset: 1`, done on an empty `ids` page) and then
 /// `Mailbox/get`s each page. Before it existed the dispatcher answered
-/// `unknownMethod`, which bifrost maps to `CapabilityChanged`, so every
+/// `unknownMethod`, which the client maps to `CapabilityChanged`, so every
 /// JMAP initial sync terminated in mailbox inventory.
 // The `expect`s convert bounded mailbox counts / clamped indices; they
 // cannot fire and are not wire errors.
@@ -829,9 +829,9 @@ fn mailbox_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
 /// kept, so both are always `cannotCalculateChanges` (RFC 8620 section
 /// 5.6), the answer that tells a client to re-run the query. Both
 /// `/query` responses advertise `canCalculateChanges: false` to match.
-/// bifrost never sends `Email/queryChanges` (its sync refuses a query
+/// The client never sends `Email/queryChanges` (its sync refuses a query
 /// scope before the wire); the RFC-shaped refusal beats `unknownMethod`,
-/// which bifrost reads as a capability change.
+/// which the client reads as a capability change.
 fn query_changes(fixture: &Fixture, name: &str, args: &Value) -> Result<Value, Value> {
     require_account(fixture, args)?;
     let query = name.trim_end_matches("Changes");
@@ -1069,7 +1069,7 @@ fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
 
     // Filtered + sorted id list. With no `sort` the order is descending
     // by receivedAt with id-lexicographic tiebreak (the determinism
-    // contract in reference/fixture-format.md, and what bifrost's
+    // contract in reference/fixture-format.md, and what the client's
     // inventory walk anchors against). An explicit `sort` applies its
     // comparators in order, then `id` ascending as the final tiebreak.
     let mut matches: Vec<&crate::fixture::Email> = fixture
@@ -1102,7 +1102,7 @@ fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     // result set plus `anchorOffset` (clamped at the list head for a
     // negative overshoot). An anchor absent from the result set is a hard
     // `anchorNotFound` error, never a silent fallback to `position`:
-    // bifrost's inventory walk anchors every page after the first on the
+    // the client's inventory walk anchors every page after the first on the
     // previous page's last id, so a server that ignores the anchor serves
     // page one forever and the walk never terminates.
     let position = if let Some(anchor_id) = anchor {
@@ -1484,7 +1484,7 @@ fn parse_filter(raw: Option<&Value>) -> Result<Filter, Value> {
 /// RFC 8621 §4.2. Always returns the full standard RFC 8621 §4.1
 /// default property set, plus explicitly requested `headers`,
 /// `bodyStructure`, and validated `header:*` properties. Body parts
-/// always carry the fields bifrost requests for draft editing.
+/// always carry the fields the client requests for draft editing.
 fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = args
         .get("accountId")
@@ -1513,7 +1513,7 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     // RFC 8621 section 4.2 spells it `fetchHTMLBodyValues` (what
-    // bifrost sends); the mock long read `fetchHtmlBodyValues` only, so
+    // the client sends); the mock long read `fetchHtmlBodyValues` only, so
     // both are honoured.
     let fetch_html = ["fetchHTMLBodyValues", "fetchHtmlBodyValues"]
         .iter()
@@ -1897,7 +1897,7 @@ fn body_parts_and_values(
             (fetch_text || fetch_html || fetch_all).then_some(Value::Object(values)),
         );
     }
-    // Bifrost collects each list independently, so each lists only its own type.
+    // The client collects each list independently, so each lists only its own type.
     let [(text_slot, text_type, text), (html_slot, html_type, html)] = jmap_body_slots(e);
     let mut body_values = Map::new();
     let mut list = |slot: &str, mime: &str, value: Option<&str>, fetch: bool| -> Value {
@@ -1991,11 +1991,8 @@ fn serialize_address_list(xs: &[Address]) -> Value {
 // ── Thread/get ──────────────────────────────────────────────────────
 //
 // RFC 8621 §3. A Thread groups every Email that shares a `threadId`;
-// the object is `{ id, emailIds }`. Bifrost's JMAP `Account::open`
-// probes `Thread/get` during account discovery - before this landed
-// the dispatcher returned `unknownMethod` and the account failed to
-// open with `Wire(Jmap(UnknownMethod))`, so the whole sync never
-// started. The mock derives threads from the fixture's existing
+// the object is `{ id, emailIds }`. The client expands a thread-targeted
+// mutation through `Thread/get`; without it that mutation fails. The mock derives threads from the fixture's existing
 // per-email `thread_id`; there is no separate thread resource to
 // author. `state` reuses the fixture-level state token, like the
 // other `/get` responses. Reads scope to the request's `accountId`
@@ -2103,7 +2100,7 @@ fn serialize_thread(fixture: &Fixture, account_id: &str, thread_id: &str) -> Val
 
 // ── Thread/changes ──────────────────────────────────────────────────
 //
-// RFC 8621 section 3.2. Current bifrost does not drive it (its JMAP delta
+// RFC 8621 section 3.2. The client does not currently drive it (its JMAP delta
 // cycle rejects a Thread cursor and derives threads from the Email
 // inventory); it is RFC surface kept for completeness.
 //
@@ -2399,7 +2396,7 @@ fn build_email_from_create(
     // The new email lives in the request's account; every mailbox it
     // names was checked to belong there by `create_mailbox_ids`.
     let account_id = scope.account_id.to_string();
-    // Project the structured compose properties bifrost's client-send path
+    // Project the structured compose properties the client's send path
     // sets on the `Email/set` create (RFC 8621 section 4.6): subject, the
     // address lists, the threading ids, `sentAt`, `sender`, the body and
     // any `header:*` field. Every one reaches the assembled message, so
@@ -2535,7 +2532,7 @@ fn with_reply_thread(fix: &Fixture, mut email: Email) -> Email {
 }
 
 /// The non-`header:*` properties an `Email/set` create accepts. The body
-/// properties are read by [`create_body`]: bifrost sends `bodyStructure`
+/// properties are read by [`create_body`]: the client sends `bodyStructure`
 /// and `bodyValues` on every create.
 const EMAIL_CREATE_PROPERTIES: &[&str] = &[
     "mailboxIds",
@@ -3008,7 +3005,7 @@ fn create_core(part: &Value) -> Result<[Option<CreateLeaf<'_>>; 2], Value> {
 /// attachments.
 ///
 /// RFC 8621 section 4.6: the body comes either as `bodyStructure` (what
-/// bifrost's `build_body` sends) or as the flat `textBody` / `htmlBody`
+/// the client's compose sends) or as the flat `textBody` / `htmlBody`
 /// / `attachments` lists, never both. Either way it must have a shape
 /// the stored `Body` serves back unchanged, so a create stores it whole
 /// or is refused - never flattened:
@@ -3266,7 +3263,7 @@ fn create_body(
         };
         let disposition = match leaf.disposition {
             Some(d) if d.eq_ignore_ascii_case("inline") => Disposition::Inline,
-            // A cid with no disposition is an inline part (bifrost sends
+            // A cid with no disposition is an inline part (the client sends
             // CID-bearing parts without one).
             None if leaf.cid.is_some() => Disposition::Inline,
             _ => Disposition::Attachment,
@@ -3516,14 +3513,14 @@ fn empty_mailbox_ids_error() -> Value {
 
 // ── Email/import ────────────────────────────────────────────────────
 //
-// RFC 8621 §4.8. bifrost's raw-send path uploads the assembled RFC 822
+// RFC 8621 §4.8. The client's raw-send path uploads the assembled RFC 822
 // octets as a blob (`Blob/upload`), imports them into the Drafts
 // mailbox here, then submits via `EmailSubmission/set`. The mock pulls
 // the uploaded bytes back out of `Fixture::uploaded_blobs`, parses them
 // with `mail-parser` to project subject / from / to / message-id / body
 // onto the new `Email`, and keeps the raw octets on the email's
 // `raw_bytes` so the IMAP + JMAP body surfaces echo exactly what was
-// sent. Response shape mirrors `Email/set`'s created map so bifrost's
+// sent. Response shape mirrors `Email/set`'s created map so the client's
 // `EmailImportResponse` deserializes (`created.<id>.id`).
 fn email_import(
     fixture: &mut Fixture,
@@ -3596,7 +3593,7 @@ fn email_import(
 /// Build a fixture `Email` from an `Email/import` entry: resolve the
 /// `blobId` to previously-uploaded bytes, parse them, and project the
 /// structured fields. The mailboxIds / keywords come from the import
-/// entry (Drafts + `$draft` in bifrost's flow).
+/// entry (Drafts + `$draft` in the client's flow).
 fn build_email_from_import(
     fix: &mut Fixture,
     scope: SetScope<'_>,
@@ -4098,7 +4095,7 @@ pub(crate) fn apply_mailbox_patch(
                 // RFC 9670 (JMAP Sharing) adds `shareWith`
                 // (`Id[MailboxRights]|null`) to the Mailbox object as a
                 // client-mutable property, so a patch naming
-                // it is valid and must not be refused. bifrost's
+                // it is valid and must not be refused. The client's
                 // `MailboxPatch` can emit it whole or as
                 // `shareWith/<id>[/<right>]` paths. The mock models no
                 // per-mailbox share list, so it is accepted and not
@@ -4639,7 +4636,7 @@ mod tests {
     }
 
     /// RFC 8620 §3.4: `sessionState` names the Session object, so a data
-    /// mutation must not move it. bifrost reopens the account on any
+    /// mutation must not move it. The client reopens the account on any
     /// change, so a drifting value fails every sync at start.
     #[test]
     fn session_state_survives_email_set() {
@@ -4943,7 +4940,7 @@ mod tests {
 
     #[test]
     fn email_query_anchor_walk_terminates() {
-        // bifrost's inventory walk: page 1 is position 0, every later page
+        // The client's inventory walk: page 1 is position 0, every later page
         // anchors on the previous page's last id with anchorOffset 1. The
         // walk ends on an empty ids array; a server that ignores the anchor
         // serves page one forever.

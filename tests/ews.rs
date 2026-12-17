@@ -350,9 +350,9 @@ async fn find_folder_shallow_lists_top_level_and_deep_lists_all() {
     );
 }
 
-/// bifrost's `get_folder_body`, verbatim in shape: Default shape plus
+/// A GetFolder body, verbatim in shape: Default shape plus
 /// EffectiveRights, FolderClass and `PR_REPLICA_LIST` (0x6698).
-fn bifrost_get_folder(folder_id: &str) -> String {
+fn get_folder_with_replica_list_body(folder_id: &str) -> String {
     envelope(&format!(
         "<m:GetFolder>
   <m:FolderShape>
@@ -370,8 +370,8 @@ fn bifrost_get_folder(folder_id: &str) -> String {
     ))
 }
 
-/// bifrost's `build_get_user_settings_soap` shape.
-fn bifrost_get_user_settings(mailbox: &str, settings: &[&str]) -> String {
+/// A GetUserSettings SOAP body.
+fn get_user_settings_body(mailbox: &str, settings: &[&str]) -> String {
     let settings: String = settings
         .iter()
         .map(|s| format!("<a:Setting>{s}</a:Setting>"))
@@ -397,9 +397,9 @@ fn setting_value(out: &str, name: &str) -> Option<String> {
     Some(after.split("</a:Value>").next()?.to_string())
 }
 
-/// `GetFolder` in bifrost's request shape returns the folder with its
+/// `GetFolder` asking for the replica list returns the folder with its
 /// `PR_REPLICA_LIST`, whose GUID Autodiscover then resolves to the
-/// content mailbox - the whole content-routing chain bifrost walks per
+/// content mailbox - the whole content-routing chain walked per
 /// public folder. Before GetFolder was served, every folder fell back
 /// to hierarchy routing with a support-only warning.
 #[tokio::test]
@@ -408,7 +408,7 @@ async fn get_folder_replica_list_resolves_to_a_content_mailbox() {
     let (status, out) = post(
         app.clone(),
         "/EWS/Exchange.asmx",
-        &bifrost_get_folder("pf-root-eng"),
+        &get_folder_with_replica_list_body("pf-root-eng"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{out}");
@@ -445,13 +445,13 @@ async fn get_folder_replica_list_resolves_to_a_content_mailbox() {
     // Schema order: ExtendedProperty precedes EffectiveRights.
     assert!(out.find("<t:ExtendedProperty>") < out.find("<t:EffectiveRights>"));
 
-    // bifrost builds `<guid>@<domain>` (braces stripped) and asks for
+    // The address is `<guid>@<domain>` (braces stripped) and asks for
     // AutoDiscoverSMTPAddress.
     let replica_smtp = format!("{}@example.com", ews::PUBLIC_FOLDER_MAILBOX_GUID);
     let (_, out) = post(
         app.clone(),
         "/autodiscover/autodiscover.svc",
-        &bifrost_get_user_settings(&replica_smtp, &["AutoDiscoverSMTPAddress"]),
+        &get_user_settings_body(&replica_smtp, &["AutoDiscoverSMTPAddress"]),
     )
     .await;
     assert_eq!(
@@ -464,7 +464,7 @@ async fn get_folder_replica_list_resolves_to_a_content_mailbox() {
     let (_, out) = post(
         app.clone(),
         "/autodiscover/autodiscover.svc",
-        &bifrost_get_user_settings(
+        &get_user_settings_body(
             "user@example.com",
             &["PublicFolderInformation", "InternalRpcClientServer"],
         ),
@@ -479,7 +479,7 @@ async fn get_folder_replica_list_resolves_to_a_content_mailbox() {
     let (_, out) = post(
         app.clone(),
         "/autodiscover/autodiscover.svc",
-        &bifrost_get_user_settings("user@example.com", &["AutoDiscoverSMTPAddress"]),
+        &get_user_settings_body("user@example.com", &["AutoDiscoverSMTPAddress"]),
     )
     .await;
     assert_eq!(
@@ -489,7 +489,7 @@ async fn get_folder_replica_list_resolves_to_a_content_mailbox() {
     );
 
     // Unknown folder degrades that message, not the batch.
-    let (status, out) = post(app, "/EWS/Exchange.asmx", &bifrost_get_folder("pf-bogus")).await;
+    let (status, out) = post(app, "/EWS/Exchange.asmx", &get_folder_with_replica_list_body("pf-bogus")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(out.contains("ErrorFolderNotFound"), "{out}");
     assert!(!out.contains("<t:Folder>"), "{out}");
@@ -1043,8 +1043,8 @@ async fn streaming_subscription_is_owner_only_under_enforcement() {
 
 // ── Public-mail writes (UpdateItem / DeleteItem / MoveItem) ─────────
 //
-// Request bodies are spelled the way bifrost's public-folder write path
-// builds them (`account/public_write.rs`): fixed `m:` / `t:` prefixes,
+// Request bodies are spelled the way a client's public-folder write path
+// builds them: fixed `m:` / `t:` prefixes,
 // one item per request, `&` escaped in ids and values.
 
 fn writes_app() -> (saehrimnir::shared::FixtureHandle, axum::Router) {
@@ -1330,7 +1330,7 @@ async fn writes_enforce_rights_scope_and_shape() {
     let out = ews(&app, &move_body("pi-rw-1", "inbox")).await;
     assert_eq!(code(&out), "ErrorFolderNotFound", "{out}");
 
-    // Shapes bifrost never sends are refused whole.
+    // Shapes outside the supported write set are refused whole.
     for updates in [
         "<t:AppendToItemField><t:FieldURI FieldURI=\"item:Categories\"/></t:AppendToItemField>"
             .to_string(),

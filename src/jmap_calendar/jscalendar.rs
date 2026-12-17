@@ -20,7 +20,7 @@ use crate::recurrence::parse_iso8601_duration;
 /// `description`, `start`, `duration`, `showWithoutTime`, `timeZone`,
 /// `status`, `locations`, `participants`, `recurrenceRules`,
 /// `recurrenceOverrides`, `alerts`. `virtualLocations`
-/// is omitted; bifrost tolerates absence on every field.
+/// is omitted; the client tolerates absence on every field.
 pub(super) fn serialize_event(e: &Event) -> Value {
     let mut out = Map::new();
     out.insert("@type".into(), Value::String("Event".into()));
@@ -904,7 +904,7 @@ pub(super) fn serialize_participant(
     }
     p.insert("email".into(), Value::String(addr.email.clone()));
     // RFC 8984 `sendTo`, and the JMAP Calendars draft's
-    // `calendarAddress` (the URI bifrost's RSVP matches the account's
+    // `calendarAddress` (the URI the client's RSVP matches the account's
     // scheduling identities against; without it no participant is ever
     // recognised as the account's own).
     p.insert(
@@ -983,13 +983,13 @@ pub(super) fn parse_participants(v: Option<&Value>) -> (Option<Address>, Vec<Eve
 }
 
 /// Apply a JMAP path-based participant patch of the exact shape
-/// bifrost's RSVP sends: decoded path `{id}` / `participationStatus`,
+/// the client's RSVP sends: decoded path `{id}` / `participationStatus`,
 /// value a JSCalendar status string. `{id}` is resolved through the same
 /// [`attendee_ids`] the read projection keys participants by. Refused
 /// (`invalidProperties`) when it would store nothing: an id naming no
 /// attendee, the organizer (`org`, which has no fixture-side status
 /// slot), an id shared by several rows of one address (ambiguous, as
-/// bifrost's own match treats it), any other sub-property, or a status
+/// the client's own match treats it), any other sub-property, or a status
 /// value JSCalendar does not define.
 pub(super) fn apply_participant_path_patch(
     event: &mut Event,
@@ -1026,7 +1026,7 @@ pub(super) fn apply_participant_path_patch(
 }
 
 /// The scheduling-address identity of an attendee, the URI equality
-/// bifrost matches participants by (RFC 3986 6.2.2 over the `mailto:`
+/// the client matches participants by (RFC 3986 6.2.2 over the `mailto:`
 /// form): a `%XX` escape of an unreserved character decoded, every
 /// other escape's hex upper-cased, the domain compared
 /// case-insensitively, the local part as written (RFC 5321 leaves its
@@ -1169,7 +1169,7 @@ pub(super) fn parse_jscalendar_times(
     let duration = Nominal::parse(duration)?;
     if is_all_day {
         // RFC 8984 `start` is a LocalDateTime even under
-        // `showWithoutTime` (bifrost sends midnight that way); the bare
+        // `showWithoutTime` (the client sends midnight that way); the bare
         // date the read projection emits is accepted too. A time other
         // than midnight is not an all-day start.
         let date = match civil::Date::strptime("%Y-%m-%d", start) {
@@ -1210,7 +1210,7 @@ pub(super) fn parse_jscalendar_times(
 /// A `CalendarEvent/set` `timeZone` value: the stored zone name (`None`
 /// for UTC) and its rules. `null` is a floating time in JSCalendar, but
 /// a JMAP write never makes one: it reads as UTC, the zone the read
-/// projection then reports (bifrost's JMAP writer anchors a floating
+/// projection then reports (the client's JMAP writer anchors a floating
 /// time to UTC itself and never sends `null`). Only CalDAV writes a
 /// floating event, served here with `timeZone: null`; an echo of that
 /// `null` alongside a timing change therefore lands on UTC

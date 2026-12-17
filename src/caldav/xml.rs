@@ -134,7 +134,7 @@ pub(crate) fn body_requests_prop(body: &str, local_name: &str) -> bool {
 /// Reduce a DAV `<href>` value to its absolute path.
 ///
 /// RFC 4918 allows an href to be either a path or a full absolute URI,
-/// and bifrost's CardDAV multiget sends the RESOLVED form
+/// and the CardDAV client's multiget sends the RESOLVED form
 /// (`http://host:port/addressbooks/...`) because its listing resolves
 /// every href against the response URL. A path-only `parse_path` maps
 /// every such href to Unknown, which serves a 404 propstat per resource

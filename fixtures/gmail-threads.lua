@@ -9,12 +9,12 @@
 --                  exactly why the multi-message thread is needed)
 --   thread-trashed two messages already in Trash, so the permanent
 --                  `threads.delete` path has something to destroy
---                  (bifrost only issues it for an already-trashed
+--                  (the consumer only issues it for an already-trashed
 --                  thread; anything else is a move-to-trash)
 --   thread-spam    one message in Spam, for the un-spam path
 --
--- bifrost routes `MutationTarget::Message` to
--- `POST /messages/{id}/modify` and `MutationTarget::Thread` to
+-- The consumer sends a message-targeted mutation to
+-- `POST /messages/{id}/modify` and a thread-targeted one to
 -- `POST /threads/{id}/modify`. Both land here, and `history.list`
 -- projects one record per MESSAGE either way - so "I labelled one
 -- message" and "I labelled the whole thread" are distinguishable in

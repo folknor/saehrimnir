@@ -574,7 +574,7 @@ async fn session_resource_advertises_core_mail_and_principals() {
     assert_eq!(principals["accountIdForPrincipal"], "account-1");
     assert_eq!(principals["currentUserPrincipalId"], "principal-account-1");
     // jmap-small carries no contact folders, so contacts must NOT be
-    // advertised - otherwise bifrost enters the contacts sync flow.
+    // advertised - otherwise a client enters the contacts sync flow.
     assert!(!caps.contains_key("urn:ietf:params:jmap:contacts"));
 
     let accounts = v.get("accounts").unwrap().as_object().unwrap();
@@ -1047,7 +1047,7 @@ async fn email_get_refuses_a_header_form_the_rfc_forbids() {
 
 #[tokio::test]
 async fn thread_get_null_ids_lists_every_thread() {
-    // Bifrost's JMAP Account::open probes Thread/get during discovery;
+    // JMAP account open probes Thread/get during discovery;
     // before the method landed this returned an `unknownMethod` error
     // envelope and the account failed to open. Each fixture email
     // defaults its threadId to its own id, so the two emails are two
@@ -1220,7 +1220,7 @@ async fn contacts_jmap_call(method: &str, args: Value, call_id: &str) -> Value {
 #[tokio::test]
 async fn contact_card_get_null_ids_projects_jscontact_cards() {
     // RFC 9610 / RFC 9553: every fixture contact projects to a
-    // JSContact Card. bifrost's contacts sync reads back id,
+    // JSContact Card. A contacts sync reads back id,
     // addressBookIds (first key), name.full, and emails[*].address.
     let v = contacts_jmap_call("ContactCard/get", json!({ "accountId": "account-1" }), "c0").await;
     assert_eq!(v["methodResponses"][0][0], "ContactCard/get");
@@ -1317,7 +1317,7 @@ async fn address_book_get_projects_contact_folders() {
     let default = list.iter().find(|b| b["id"] == "cf-default").unwrap();
     assert_eq!(default["name"], "Contacts");
     assert_eq!(default["isDefault"], true);
-    // myRights gates write capability in bifrost's address_book_from_jmap.
+    // myRights gates write capability for an address book.
     assert_eq!(default["myRights"]["mayWrite"], true);
     assert_eq!(default["myRights"]["mayDelete"], true);
 
@@ -1663,7 +1663,7 @@ async fn attachment_latency_per_blob_override_targets_one_attachment() {
 
 #[tokio::test]
 async fn jmap_download_serves_whole_message_rfc822() {
-    // bifrost's `open_raw_rfc822` reads the `Email` object's own blobId
+    // A raw fetch reads the `Email` object's own blobId
     // (`blob-<id>`) and downloads it to scan the assembled message (e.g.
     // for `Disposition-Notification-To` MDN detection). The mock must
     // serve the assembled RFC822 for that blob, not 404 (it previously
@@ -1800,7 +1800,7 @@ async fn full_initial_sync_dispatch_in_a_single_request() {
 }
 
 /// RFC 8620 §2 / §3.4: `sessionState` identifies the Session object.
-/// It must equal the session resource's `state` (bifrost compares the
+/// It must equal the session resource's `state` (a client compares the
 /// two by exact string equality and reopens the account on mismatch)
 /// and must NOT move when mail data does.
 #[tokio::test]
@@ -2850,7 +2850,7 @@ async fn oauth_refresh_grant_resolves_account_from_refresh_token() {
 #[tokio::test]
 async fn oauth_invalidate_revokes_paired_refresh_so_refresh_grant_returns_invalid_grant() {
     // The unrecoverable-auth-failure gate: after a harness invalidates
-    // the access token, bifrost's OAuthRefresher tries a refresh_token
+    // the access token, a token refresher tries a refresh_token
     // grant. That grant must FAIL (400 invalid_grant) because the
     // paired refresh token was revoked alongside the access token -
     // otherwise the mock silently mints a fresh access token and the
@@ -4455,7 +4455,7 @@ async fn multi_account_oauth_userinfo_returns_primary_claims() {
 /// fresh mailbox is created (no parent), `Mailbox/set` updates its
 /// `parentId` to point at a second created mailbox, and a follow-up
 /// `Mailbox/get` must reflect the reparent. Drives the move patch
-/// exactly the way bifrost's `container_move` does - a lone
+/// exactly the way a client does - a lone
 /// `parentId` plus a `role: null` clear in the same update body.
 #[tokio::test]
 async fn mailbox_set_create_move_round_trips_through_mailbox_get() {
@@ -4513,9 +4513,9 @@ async fn mailbox_set_create_move_round_trips_through_mailbox_get() {
         .unwrap();
     assert_eq!(child["parentId"], Value::Null);
 
-    // Move the child under the parent. Current bifrost's
-    // `container_move` sends the lone `parentId` (its `MailboxPatch`
-    // omits unset fields); the `role: null` / `shareWith: null` riders
+    // Move the child under the parent. A client
+    // sends the lone `parentId` (unset fields are omitted); the `role: null` /
+    // `shareWith: null` riders
     // are valid RFC 8621 / RFC 9670 property clears an older builder
     // sent, kept here so the mock keeps accepting them.
     let mut move_update = serde_json::Map::new();
@@ -4562,7 +4562,7 @@ async fn mailbox_set_create_move_round_trips_through_mailbox_get() {
     );
 
     // The reparent must ALSO surface in the `Mailbox/changes` delta as an
-    // `updated` id. This is the path bifrost's resync actually consumes: a
+    // `updated` id. This is the path a resync actually consumes: a
     // steady-state delta cycle walks `Mailbox/changes` and only re-fetches the
     // ids it reports, rather than re-running a full `Mailbox/get` inventory. A
     // parentId-only move is a property change, so it is an `updated` (not a
@@ -4858,14 +4858,14 @@ fn ids_of(response: &Value) -> Vec<String> {
         .collect()
 }
 
-/// bifrost-jmap's mailbox inventory walk, request for request: sort
+/// A mailbox inventory walk, request for request: sort
 /// `sortOrder` asc then `name` asc, `limit` = page size, first page
 /// `position: 0`, later pages `anchor` = previous last id with
 /// `anchorOffset: 1`, each page followed by a `Mailbox/get` of its ids,
-/// stopping on an empty ids page. bifrost also refuses a page that
+/// stopping on an empty ids page. A client also refuses a page that
 /// re-serves the previous anchor, which this asserts too.
 #[tokio::test]
-async fn mailbox_query_serves_bifrost_inventory_walk_across_pages() {
+async fn mailbox_query_serves_sorted_inventory_walk_across_pages() {
     let app = router_with_lua_scenario(MAILBOX_QUERY_SCENARIO);
     let sort = json!([
         {"property": "sortOrder", "isAscending": true},
@@ -5161,8 +5161,8 @@ async fn mailbox_update(app: &axum::Router, patch: Value) -> Value {
     v["methodResponses"][0][1].clone()
 }
 
-/// `shareWith` (RFC 9670) is a real Mailbox property bifrost's
-/// `MailboxPatch` can emit whole or as `shareWith/<id>[/<right>]`
+/// `shareWith` (RFC 9670) is a real Mailbox property a client
+/// can emit whole or as `shareWith/<id>[/<right>]`
 /// paths; it is accepted. Genuinely unknown keys are refused, named.
 #[tokio::test]
 async fn mailbox_set_accepts_share_with_and_rejects_unknown_properties() {
@@ -5269,7 +5269,7 @@ async fn contact_card_set_update_refuses_another_accounts_address_book() {
     );
 }
 
-/// bifrost moves a card with member paths, never a whole-object value.
+/// A client moves a card with member paths, never a whole-object value.
 #[tokio::test]
 async fn contact_card_set_moves_via_address_book_member_paths() {
     let app = contacts_router();
@@ -5963,7 +5963,7 @@ async fn mailbox_destroy_refuses_a_parent_until_its_children_are_gone() {
     assert_eq!(body["destroyed"], json!([c, p]));
 }
 
-/// The create bifrost's read-receipt send makes: a `header:*` field, the
+/// The create a read-receipt send makes: a `header:*` field, the
 /// threading ids, `sentAt` and `sender` used to be dropped silently. Each
 /// now reaches the assembled message, so `Email/get` reads it back in the
 /// form it was written and the blob carries the same bytes.

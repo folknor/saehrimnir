@@ -217,13 +217,13 @@ async fn whole_card_echo_is_a_no_op() {
     assert_eq!(before.organizations[0].department.as_deref(), Some("R&D"));
 }
 
-/// The write shape bifrost sends (`crates/jmap/src/sync/contacts.rs`):
+/// The write shape the consumer's client sends:
 /// `e0`-keyed maps, `contexts` `private` / `work`, phone `features`,
 /// free-text `label`, `pref: 1`, `o0` / `t0` organization keys with a
 /// `kind: title` Title, `name` street components, `full`, a photo media
 /// entry. Every value is stored, in order.
 #[tokio::test]
-async fn bifrost_create_shape_is_stored() {
+async fn contact_card_set_create_with_indexed_keys_is_stored() {
     let (app, handle) = app();
     let emails: serde_json::Map<String, Value> = (0..11)
         .map(|i| {

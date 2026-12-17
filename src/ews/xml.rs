@@ -133,7 +133,7 @@ pub fn all_element_text(xml: &str, tag: &str) -> Vec<String> {
 
 /// Decode the five named XML entities and numeric character references,
 /// the inverse of [`escape`]. Request-side ids, ChangeKeys and category
-/// strings go through here: bifrost escapes `&` in an authored id
+/// strings go through here: the EWS client escapes `&` in an authored id
 /// (`a&b` arrives as `a&amp;b`), and the lookup must see the id the
 /// fixture declared. An unrecognised or malformed reference is kept
 /// verbatim.

@@ -474,7 +474,7 @@ pub fn parse_date_list(
     }
     let inclusion = prop == "RDATE";
     // An explicit VALUE decides the kind; with none, a bare eight-digit
-    // value is a DATE (the form bifrost's Google writer sends).
+    // value is a DATE (the form a Google client sends).
     let value_param = params.iter().find(|(p, _)| p == "VALUE").map(|(_, v)| *v);
     let date_valued = match value_param {
         None => None,

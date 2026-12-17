@@ -335,7 +335,7 @@ async fn report_calendar_multiget_returns_ical_for_each_href() {
 
 #[tokio::test]
 async fn report_calendar_multiget_accepts_absolute_uri_hrefs() {
-    // RFC 4918 allows an href to be a full absolute URI, and bifrost's DAV
+    // RFC 4918 allows an href to be a full absolute URI, and DAV
     // clients send the RESOLVED form. The mock must match on the path, not
     // 404 the whole batch.
     let body = r#"<?xml version="1.0" encoding="utf-8"?>
@@ -744,8 +744,7 @@ async fn put_if_match_wildcard_is_bare_and_tags_are_strong() {
         .to_string();
 
     // A quoted `"*"` is an ordinary entity tag (RFC 9110 13.1.1), not
-    // the wildcard, so it matches nothing; the bare `*` bifrost sends
-    // matches the existing resource.
+    // the wildcard, so it matches nothing; the bare `*` matches the existing resource.
     let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-001\r\nSUMMARY:V1\r\nDTSTART:20260115T090000Z\r\nDTEND:20260115T091500Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     for (condition, want) in [
         ("\"*\"", StatusCode::PRECONDITION_FAILED),
@@ -928,7 +927,7 @@ fn shared_router() -> (axum::Router, saehrimnir::shared::FixtureHandle) {
 
 const EV_001_ICAL: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-001\r\nSUMMARY:Again\r\nDTSTART:20260601T120000Z\r\nDTEND:20260601T130000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 
-/// bifrost relocates an event by MOVE (absolute-URI Destination,
+/// A client relocates an event by MOVE (absolute-URI Destination,
 /// `Overwrite: F`, same resource name). The move is one record changing
 /// calendar: an update account-wide, a tombstone in the calendar it
 /// left, a create in the one it joined, and the event is readable at
@@ -975,7 +974,7 @@ async fn move_relocates_an_event_between_calendars() {
     );
 }
 
-/// What MOVE refuses, each with the status bifrost reads as a real
+/// What MOVE refuses, each with a status a client reads as a real
 /// error rather than a fallback trigger, and none of them moving state.
 #[tokio::test]
 async fn move_refusals_leave_the_event_in_place() {
@@ -1084,7 +1083,7 @@ async fn put_of_an_id_live_in_another_calendar_is_refused() {
     assert_eq!(f.state_for("account-1"), s0);
 }
 
-/// `If-None-Match: *` is create-only, which bifrost's event create sends.
+/// `If-None-Match: *` is create-only, which a client's event create sends.
 #[tokio::test]
 async fn put_if_none_match_star_refuses_an_existing_event() {
     let (app, _handle) = shared_router();
@@ -1095,7 +1094,7 @@ async fn put_if_none_match_star_refuses_an_existing_event() {
     );
 }
 
-/// An unmodelled verb is 405 with `Allow`, the status bifrost reads as
+/// An unmodelled verb is 405 with `Allow`, the status a client reads as
 /// "not implemented"; a 404 would read as a missing resource.
 #[tokio::test]
 async fn unmodelled_verb_answers_405_with_allow() {
@@ -1513,7 +1512,7 @@ END:VCALENDAR\r\n";
 }
 
 /// A zoned event survives the GET -> edit -> PUT round trip a CalDAV
-/// client makes (bifrost patches the served body and PUTs it back): the
+/// client makes (patch the served body, PUT it back): the
 /// TZID wall clock is read in its zone, not as UTC digits, the zone is
 /// kept, and so are the alarms and the zoned exclusions.
 #[tokio::test]
@@ -1997,7 +1996,7 @@ fn rsvp_router_with_log(log: saehrimnir::request_log::RequestLog) -> axum::Route
 }
 
 /// The principal PROPFIND additionally serves the RFC 6638 scheduling
-/// props bifrost discovers before an RSVP: `calendar-user-address-set`
+/// props a client discovers before an RSVP: `calendar-user-address-set`
 /// (the principal's `mailto:` address) and `schedule-outbox-URL`.
 #[tokio::test]
 async fn propfind_principal_serves_scheduling_props() {
@@ -2028,7 +2027,7 @@ async fn propfind_principal_serves_scheduling_props() {
     );
 }
 
-/// The two single-prop PROPFIND bodies bifrost actually sends, verbatim
+/// The two single-prop PROPFIND bodies a client sends to discover scheduling, verbatim
 /// (`caldav client.rs::PROPFIND_CALENDAR_USER_ADDRESS` /
 /// `PROPFIND_SCHEDULE_OUTBOX`). It asks for ONE prop per request, not
 /// both together.
@@ -2046,20 +2045,19 @@ const PROPFIND_SCHEDULE_OUTBOX_ONLY: &str = r#"<?xml version="1.0" encoding="utf
   </D:prop>
 </D:propfind>"#;
 
-/// The scheduling discovery walk in the shape bifrost drives it: a root
+/// The scheduling discovery walk in the shape a client drives it: a root
 /// PROPFIND for `current-user-principal`, then ONE further PROPFIND per
 /// scheduling fact against that principal at Depth 0.
 ///
-/// This matters more than it used to. bifrost derives
-/// `pim_methods.event_rsvp` from whether both facts come back non-empty
-/// (`caldav capabilities.rs::scheduling_available`) rather than
+/// This matters more than it used to. A client derives
+/// RSVP support from whether both facts come back non-empty rather than
 /// hardcoding it, so a fixture that answers the combined two-prop body
 /// but not the single-prop ones would report the entire RSVP surface as
 /// unsupported - and a consumer's RSVP gate would go red without any
 /// request ever failing.
 #[tokio::test]
-async fn scheduling_discovery_walk_matches_bifrost_single_prop_propfinds() {
-    // 1. Root PROPFIND resolves the principal bifrost then asks.
+async fn scheduling_discovery_walk_matches_single_prop_propfinds() {
+    // 1. Root PROPFIND resolves the principal that the next PROPFINDs ask.
     let (status, body) = send_with(
         rsvp_router(),
         "PROPFIND",
@@ -2090,7 +2088,7 @@ async fn scheduling_discovery_walk_matches_bifrost_single_prop_propfinds() {
         "single-prop address PROPFIND: {body}"
     );
     // An empty element would parse to an empty href, which
-    // `scheduling_available` reads as absent.
+    // reads as absent.
     assert!(
         !body.contains("<C:calendar-user-address-set/>"),
         "address-set came back empty: {body}"
@@ -2131,8 +2129,8 @@ fn no_scheduling_router() -> axum::Router {
 /// Three things must hold together, and each one alone would be a
 /// misleading fixture:
 ///
-/// - neither scheduling prop comes back, so `scheduling_available`
-///   computes false and the consumer reports `event_rsvp = false`;
+/// - neither scheduling prop comes back, so a client
+///   computes scheduling as unavailable and reports no RSVP support;
 /// - the outbox is not routable either, so a consumer that GUESSED the
 ///   conventional URL cannot succeed against a server that reported no
 ///   scheduling (advertising nothing while still honouring the POST
@@ -2243,7 +2241,7 @@ async fn scheduling_defaults_on_for_fixtures_that_declare_no_caldav_block() {
 
 /// A POST of an iTIP REPLY to the schedule outbox is accepted (bare
 /// 2xx) and recorded in the request log with the Originator / Recipient
-/// headers - bifrost checks the HTTP status only.
+/// headers - only the HTTP status matters to a client.
 #[tokio::test]
 async fn schedule_outbox_post_accepts_itip_reply_and_logs_it() {
     let log = saehrimnir::request_log::RequestLog::default();
@@ -2300,8 +2298,8 @@ async fn caldav_rsvp_partstat_round_trip() {
         "other PARTSTAT missing: {body}"
     );
 
-    // PUT the event back with the self attendee accepted (bifrost's
-    // rsvp PUT patches only the self PARTSTAT).
+    // PUT the event back with the self attendee accepted (an RSVP
+    // PUT patches only the self PARTSTAT).
     let put_body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-rsvp\r\nSUMMARY:Planning\r\nDTSTART:20260302T090000Z\r\nDTEND:20260302T100000Z\r\nORGANIZER;CN=Organizer:mailto:organizer@example.test\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:self@example.test\r\nATTENDEE;CN=Other;PARTSTAT=DECLINED:mailto:other@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     let (status, _) = send_with(app.clone(), "PUT", uri, None, put_body).await;
     assert!(
@@ -2469,7 +2467,7 @@ async fn delete_calendar_cross_principal_404s_and_leaves_it_listed() {
 
 // ── RFC 6578 sync-collection ────────────────────────────────────────
 
-/// bifrost's `sync_collection_body`, verbatim in shape.
+/// A sync-collection body as a client sends it, verbatim in shape.
 fn sync_body(token: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -2521,7 +2519,7 @@ async fn propfind_token(app: &axum::Router, cal: &str) -> String {
     sync_token_of(&body)
 }
 
-/// The full cursor lifecycle bifrost drives: a token from the calendar
+/// The full cursor lifecycle: a token from the calendar
 /// PROPFIND, an initial sync, a no-change poll, then creates, updates,
 /// deletes and a MOVE reported as 200 rows and status-only 404s.
 #[tokio::test]
@@ -2636,7 +2634,7 @@ async fn sync_collection_reports_the_changes_since_the_token() {
 }
 
 /// A token is bound to its collection and its reset epoch; a malformed,
-/// foreign or rewound one is the RFC 6578 403 bifrost reads as an
+/// foreign or rewound one is the RFC 6578 403 a client reads as an
 /// invalid cursor (it rebuilds the calendar instead of failing).
 #[tokio::test]
 async fn sync_collection_refuses_a_token_from_another_collection_or_epoch() {
@@ -2871,7 +2869,7 @@ async fn mkcalendar_cannot_take_another_principals_deleted_calendar_id() {
 
 // ── calendar-query text-match / prop-filter ─────────────────────────
 
-/// bifrost's `calendar_text_query_body`, verbatim in shape.
+/// A text-match query body as a client sends it, verbatim in shape.
 fn text_query(property: &str, needle: &str, extra: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -2908,8 +2906,8 @@ async fn query_hits(app: axum::Router, body: &str) -> (StatusCode, Vec<String>) 
     (status, hits)
 }
 
-/// The four legs bifrost's event search sends, each filtering on its own
-/// property with the client's case fold, and returning only the etag it
+/// The four legs of an event search, each filtering on its own
+/// property with a case fold, and returning only the etag it
 /// asked for.
 #[tokio::test]
 async fn calendar_query_text_match_filters_each_property() {
@@ -2965,7 +2963,7 @@ async fn calendar_query_negation_and_definedness() {
 }
 
 /// An unknown collation and an unmodelled filter shape are refused with
-/// the condition bifrost falls back on, never answered unfiltered.
+/// the condition a client falls back on, never answered unfiltered.
 #[tokio::test]
 async fn calendar_query_refuses_what_it_cannot_evaluate() {
     let body = text_query("SUMMARY", "x", "").replace("i;unicode-casemap", "i;klingon");

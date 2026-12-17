@@ -68,8 +68,8 @@ async fn get(r: &axum::Router, uri: &str) -> (StatusCode, Value) {
 async fn get_single_person_returns_projection_and_404s_unknown() {
     let r = router();
 
-    // bifrost's get_person drives this for contact_get AND the
-    // etag-prefetch before updateContact; without it both 404. bifrost
+    // A single-person read serves both a contact get AND the
+    // etag-prefetch before updateContact; without it both 404. The client
     // addresses the contact by its full server id (`people/contact-001`,
     // read back from the connections listing) URL-encoded into the path,
     // so the `/` arrives as `%2F` and the handler must strip the
@@ -339,7 +339,7 @@ async fn update_contact_records_transition_and_returns_person() {
     .await;
     let token = bootstrap["nextSyncToken"].as_str().unwrap().to_string();
 
-    // bifrost prefetches the person, then PATCHes it back carrying the
+    // The client prefetches the person, then PATCHes it back carrying the
     // CONTACT source etag as its precondition.
     let (_, prefetch) = get(&r, "/v1/people/contact-001?personFields=metadata").await;
     let sources = prefetch["metadata"]["sources"].clone();
@@ -572,10 +572,9 @@ async fn people_update_cross_account_returns_404() {
 
 // ── Field masks, create, search, otherContacts get ───────────────────
 
-/// Field masks bifrost sends, verbatim (`PERSON_FIELDS` and the
-/// other-contacts list mask in its google crate).
-const BIFROST_PERSON_FIELDS: &str = "names,emailAddresses,phoneNumbers,addresses,organizations,photos,biographies,memberships,metadata";
-const BIFROST_OTHER_CONTACTS_MASK: &str = "names,emailAddresses,phoneNumbers,metadata";
+/// Field masks the consumer's client sends, verbatim.
+const CLIENT_PERSON_FIELDS: &str = "names,emailAddresses,phoneNumbers,addresses,organizations,photos,biographies,memberships,metadata";
+const CLIENT_OTHER_CONTACTS_MASK: &str = "names,emailAddresses,phoneNumbers,metadata";
 
 fn people_router() -> axum::Router {
     let fix = fixture::load(Path::new("fixtures/people-small.toml")).unwrap();
@@ -623,10 +622,10 @@ async fn masks_are_required_validated_and_projected() {
     let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["etag", "phoneNumbers", "resourceName"]);
 
-    // bifrost's full mask is accepted everywhere it sends it.
+    // The client's full mask is accepted everywhere it sends it.
     let (status, v) = get(
         &r,
-        &format!("/v1/people/me/connections?personFields={BIFROST_PERSON_FIELDS}&pageSize=1000"),
+        &format!("/v1/people/me/connections?personFields={CLIENT_PERSON_FIELDS}&pageSize=1000"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -636,25 +635,25 @@ async fn masks_are_required_validated_and_projected() {
     );
     let (status, v) = get(
         &r,
-        &format!("/v1/otherContacts?readMask={BIFROST_OTHER_CONTACTS_MASK}&pageSize=1000"),
+        &format!("/v1/otherContacts?readMask={CLIENT_OTHER_CONTACTS_MASK}&pageSize=1000"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["otherContacts"][0]["resourceName"], "otherContacts/oc1");
 }
 
-/// The full-page walk exactly as bifrost issues it: no `syncToken`, no
+/// The full-page walk exactly as the client issues it: no `syncToken`, no
 /// `requestSyncToken`, its own mask and page size, then the returned
 /// `pageToken`. Every contact arrives exactly once. A token the mock
 /// never issued is refused rather than restarting the walk.
 #[tokio::test]
-async fn connections_full_page_walk_in_bifrost_shape() {
+async fn connections_full_page_walk_without_sync_token() {
     let r = router();
     let mut seen = Vec::new();
     let mut token: Option<String> = None;
     loop {
         let base =
-            format!("/v1/people/me/connections?personFields={BIFROST_PERSON_FIELDS}&pageSize=3");
+            format!("/v1/people/me/connections?personFields={CLIENT_PERSON_FIELDS}&pageSize=3");
         let uri = match &token {
             Some(t) => format!("{base}&pageToken={t}"),
             None => base,
@@ -691,7 +690,7 @@ async fn other_contact_get_reads_back_with_full_person_fields() {
     let r = people_router();
     let (status, v) = get(
         &r,
-        &format!("/v1/otherContacts/oc1?personFields={BIFROST_PERSON_FIELDS}"),
+        &format!("/v1/otherContacts/oc1?personFields={CLIENT_PERSON_FIELDS}"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -706,7 +705,7 @@ async fn other_contact_get_reads_back_with_full_person_fields() {
 async fn search_contacts_matches_phrase_prefixes_at_word_boundaries() {
     let r = people_router();
     let search =
-        |q: &str| format!("/v1/people:searchContacts?query={q}&readMask={BIFROST_PERSON_FIELDS}");
+        |q: &str| format!("/v1/people:searchContacts?query={q}&readMask={CLIENT_PERSON_FIELDS}");
     // Warmup: empty query succeeds with nothing.
     let (status, v) = get(&r, &search("")).await;
     assert_eq!(status, StatusCode::OK);
@@ -744,7 +743,7 @@ async fn search_contacts_matches_phrase_prefixes_at_word_boundaries() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = get(
         &r,
-        &format!("/v1/people:searchContacts?readMask={BIFROST_PERSON_FIELDS}"),
+        &format!("/v1/people:searchContacts?readMask={CLIENT_PERSON_FIELDS}"),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -753,7 +752,7 @@ async fn search_contacts_matches_phrase_prefixes_at_word_boundaries() {
 #[tokio::test]
 async fn create_contact_stores_every_field_and_reads_back() {
     let r = people_router();
-    // The body bifrost's `person_from_create` builds.
+    // The body a client's create builds.
     let body = serde_json::json!({
         "names": [{ "givenName": "Grace Brewster", "familyName": "Hopper" }],
         "emailAddresses": [{ "value": "grace@navy.example" }],
@@ -767,7 +766,7 @@ async fn create_contact_stores_every_field_and_reads_back() {
     let (status, created) = send_json(
         &r,
         "POST",
-        &format!("/v1/people:createContact?personFields={BIFROST_PERSON_FIELDS}"),
+        &format!("/v1/people:createContact?personFields={CLIENT_PERSON_FIELDS}"),
         &body,
     )
     .await;
@@ -777,7 +776,7 @@ async fn create_contact_stores_every_field_and_reads_back() {
 
     let (status, v) = get(
         &r,
-        &format!("/v1/{id}?personFields={BIFROST_PERSON_FIELDS}"),
+        &format!("/v1/{id}?personFields={CLIENT_PERSON_FIELDS}"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -872,10 +871,10 @@ async fn update_writes_only_selected_fields_behind_the_etag() {
     let r = people_router();
     let (_, before) = get(
         &r,
-        &format!("/v1/people/contact-001?personFields={BIFROST_PERSON_FIELDS}"),
+        &format!("/v1/people/contact-001?personFields={CLIENT_PERSON_FIELDS}"),
     )
     .await;
-    // bifrost re-sends the whole fetched person; only `biographies`
+    // The client re-sends the whole fetched person; only `biographies`
     // is selected, so the emptied phone list must NOT clear phones.
     let mut body = before.clone();
     body["biographies"] = serde_json::json!([{ "value": "first programmer" }]);
@@ -884,7 +883,7 @@ async fn update_writes_only_selected_fields_behind_the_etag() {
         &r,
         "PATCH",
         &format!(
-            "/v1/people/contact-001:updateContact?updatePersonFields=biographies&personFields={BIFROST_PERSON_FIELDS}"
+            "/v1/people/contact-001:updateContact?updatePersonFields=biographies&personFields={CLIENT_PERSON_FIELDS}"
         ),
         &body,
     )
@@ -893,8 +892,8 @@ async fn update_writes_only_selected_fields_behind_the_etag() {
     assert_eq!(after["biographies"][0]["value"], "first programmer");
     assert_eq!(after["phoneNumbers"], before["phoneNumbers"]);
 
-    // The old token is now stale: a precondition failure bifrost
-    // classifies as a concurrency conflict.
+    // The old token is now stale: a precondition failure a
+    // client treats as a concurrency conflict.
     let (status, v) = send_json(
         &r,
         "PATCH",
@@ -906,7 +905,7 @@ async fn update_writes_only_selected_fields_behind_the_etag() {
     assert_eq!(v["error"]["errors"][0]["reason"], "failedPrecondition");
     assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
 
-    // bifrost drops the top-level etag when it sends a source token, and
+    // The client drops the top-level etag when it sends a source token, and
     // the source token is what is compared even beside a fresh top-level.
     let mut source_only = body.clone();
     source_only.as_object_mut().unwrap().remove("etag");
@@ -964,7 +963,7 @@ async fn create(r: &axum::Router, body: Value) -> Value {
     let (status, v) = send_json(
         r,
         "POST",
-        &format!("/v1/people:createContact?personFields={BIFROST_PERSON_FIELDS}"),
+        &format!("/v1/people:createContact?personFields={CLIENT_PERSON_FIELDS}"),
         &body,
     )
     .await;
@@ -1067,7 +1066,7 @@ async fn update_with_two_source_primaries_is_refused() {
     let r = people_router();
     let (_, before) = get(
         &r,
-        &format!("/v1/people/contact-001?personFields={BIFROST_PERSON_FIELDS}"),
+        &format!("/v1/people/contact-001?personFields={CLIENT_PERSON_FIELDS}"),
     )
     .await;
     let mut body = before.clone();
@@ -1086,7 +1085,7 @@ async fn update_with_two_source_primaries_is_refused() {
     assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
     let (_, after) = get(
         &r,
-        &format!("/v1/people/contact-001?personFields={BIFROST_PERSON_FIELDS}"),
+        &format!("/v1/people/contact-001?personFields={CLIENT_PERSON_FIELDS}"),
     )
     .await;
     assert_eq!(after, before, "a refused update changes nothing");
@@ -1103,7 +1102,7 @@ async fn photo_upload_reads_back_moves_the_etag_and_deletes() {
         async move {
             get(
                 &r,
-                &format!("/v1/people/contact-001?personFields={BIFROST_PERSON_FIELDS}"),
+                &format!("/v1/people/contact-001?personFields={CLIENT_PERSON_FIELDS}"),
             )
             .await
             .1
@@ -1112,7 +1111,7 @@ async fn photo_upload_reads_back_moves_the_etag_and_deletes() {
     let before = person(&r).await;
     assert!(before.get("photos").is_none());
 
-    // bifrost's request: bytes only, no personFields, no etag.
+    // A client's request: bytes only, no personFields, no etag.
     let (status, v) = send_json(
         &r,
         "PATCH",
@@ -1145,11 +1144,11 @@ async fn photo_upload_reads_back_moves_the_etag_and_deletes() {
     let keys: Vec<&String> = v["person"].as_object().unwrap().keys().collect();
     assert_eq!(keys, ["etag", "photos", "resourceName"]);
 
-    // Delete, as bifrost sends it (personFields in the query).
+    // Delete, as the client sends it (personFields in the query).
     let (status, v) = request(
         &r,
         "DELETE",
-        &format!("/v1/people/contact-001:deleteContactPhoto?personFields={BIFROST_PERSON_FIELDS}"),
+        &format!("/v1/people/contact-001:deleteContactPhoto?personFields={CLIENT_PERSON_FIELDS}"),
         Body::empty(),
         None,
     )

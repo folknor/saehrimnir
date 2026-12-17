@@ -41,7 +41,7 @@ are the only ways a refresh fails: an unknown, never-issued refresh
 string still succeeds (it falls back to the primary account,
 matching the permissive baseline). The revocation rejection is what
 makes an unrecoverable provider auth failure reachable - without it,
-bifrost's OAuthRefresher always recovers.
+the client's token refresher always recovers.
 
 Optional `account_id` field (form or JSON) binds the minted token
 to a specific declared `[[account]]`. Absent / empty: a
@@ -129,7 +129,7 @@ invalidating a refresh token revokes it directly. A revoked refresh
 token is rejected by the `refresh_token` grant with
 `400 invalid_grant` (see `/oauth/token` above). This is what lets a
 gate force an unrecoverable auth failure: the gate invalidates the
-account's access token, bifrost's OAuthRefresher then tries a
+account's access token, the client's token refresher then tries a
 `refresh_token` grant, and that grant now fails instead of silently
 minting a fresh access token. Only explicitly invalidated refresh
 tokens are revoked; an unknown-but-not-revoked refresh token keeps

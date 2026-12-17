@@ -1,7 +1,7 @@
 //! CardDAV contact mock listener.
 //!
-//! Serves the WebDAV / CardDAV verb surface bifrost-carddav
-//! (`<bifrost>/crates/carddav/src/`) drives: the PROPFIND discovery
+//! Serves the WebDAV / CardDAV verb surface the CardDAV client
+//! drives: the PROPFIND discovery
 //! chain (current-user-principal -> addressbook-home-set -> Depth:1
 //! addressbook collection listing carrying a CS:getctag), the
 //! `REPORT addressbook-multiget` returning raw vCard bodies, the
@@ -23,9 +23,9 @@
 //! `contacts/delta`, JMAP `ContactCard/changes`, and the People
 //! listener observe.
 //!
-//! A contact flagged `malformed_vcard` serves a body bifrost cannot
-//! tokenize (`vcard::contact_to_vcard`), so bifrost fetches it, fails
-//! to parse it, and records its id in `Page::failed_ids` rather than
+//! A contact flagged `malformed_vcard` serves a body the client cannot
+//! tokenize (`vcard::contact_to_vcard`), so the client fetches it, fails
+//! to parse it, and records its id as failed rather than
 //! treating the absence as a deletion.
 
 pub mod vcard;
@@ -480,7 +480,7 @@ fn wrap_responses(entries: &[Response207<'_>]) -> String {
 /// either end of a transition, so it advances only when the book's
 /// contents change (mirrors CalDAV's calendar ctag) and, being read from
 /// the durable touch maps, never returns to an earlier value. Feeds
-/// bifrost's Depth:0 short-circuit, which pairs a ctag with a LATER
+/// a Depth:0 short-circuit, which pairs a ctag with a LATER
 /// listing: a ctag that could repeat would strand it on a stale one.
 fn addressbook_ctag(fixture: &crate::fixture::Fixture, book: &str) -> String {
     let account = fixture
@@ -498,7 +498,7 @@ fn addressbook_ctag(fixture: &crate::fixture::Fixture, book: &str) -> String {
 
 /// Deterministic strong ETag for a contact resource:
 /// `Fixture::dav_record_tag`, moved by every write through any protocol
-/// and safe across change-log eviction. bifrost only checks
+/// and safe across change-log eviction. Clients only check
 /// byte-equality, so the format is free to evolve.
 fn contact_etag(fixture: &crate::fixture::Fixture, contact_id: &str) -> String {
     let account = fixture
@@ -534,7 +534,7 @@ async fn handle_report(state: &AppState, path: &str, body: &[u8]) -> Response {
     bad_request("REPORT body must be addressbook-multiget or addressbook-query")
 }
 
-/// `addressbook-multiget`: the client lists `<href>` elements; we
+/// `addressbook-multiget`: the request lists `<href>` elements; we
 /// return one `<response>` per href carrying getetag + `<C:address-data>`
 /// (the raw vCard body). Hrefs not resolving to a contact in this book
 /// get a 404 propstat.
@@ -547,7 +547,7 @@ fn report_multiget(
     let hrefs = xml::collect_hrefs(body);
     let mut out = report_prelude();
     for href in hrefs {
-        // bifrost sends resolved absolute-URI hrefs; match on the path.
+        // Hrefs may arrive as resolved absolute URIs; match on the path.
         let contact_id = match parse_path(fixture, xml::href_path(&href)) {
             ResourcePath::Contact {
                 user: u,
@@ -580,7 +580,7 @@ fn report_multiget(
     multistatus(out)
 }
 
-/// `addressbook-query`: bifrost issues one text-match `prop-filter` per
+/// `addressbook-query`: the CardDAV client issues one text-match `prop-filter` per
 /// vCard property (FN / N / EMAIL / TEL / ADR / ORG / TITLE / NOTE),
 /// deduping results client-side. We honour the `<C:prop-filter
 /// name="X">` + `<C:text-match>` shape by matching the named property's
@@ -880,7 +880,7 @@ fn merge_put(
     }
     let mut residue = parsed.residue;
     // A rename that echoes back the N this server served for the old
-    // name (bifrost's patch rewrites FN and keeps every other line) is
+    // name (a patch that rewrites FN and keeps every other line) is
     // not a structured name for the new one: binding it would reattach
     // the old name's components.
     if let (Some(stored), Some(name)) = (existing, residue.name.as_ref())

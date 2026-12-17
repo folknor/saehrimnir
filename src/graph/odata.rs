@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn path_segment_decodes_reserved_characters_and_keeps_plus() {
-        // The two segments bifrost percent-encodes on a `$batch`
+        // The two segments the client percent-encodes on a `$batch`
         // sub-request URL: the shared-mailbox owner and a base64-shaped
         // Graph message id.
         assert_eq!(

@@ -70,7 +70,7 @@ outbound message. That makes the surface small.
 - Capabilities the mock advertises (just enough for `lettre` to be
   happy):
   - `SIZE 268435456` (256 MiB) - well above any message a gate
-    sends. bifrost-smtp parses the advertised SIZE limit and refuses
+    sends. The client parses the advertised SIZE limit and refuses
     (client-side, before DATA) any message larger than it, so the
     old 50MB limit fast-failed a ~67MB send (50MB attachment) with a
     transport.network error. The mock never enforces this; it buffers

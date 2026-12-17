@@ -176,9 +176,9 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// Advertised JMAP `urn:ietf:params:jmap:submission` `maxDelayedSend`
-/// (seconds). Non-zero so bifrost enables `scheduled_send`; generous
+/// (seconds). Non-zero so the client enables scheduled send; generous
 /// (365 days) so a harness can stage a hold-until well into the future
-/// without tripping bifrost's `validate_scheduled` window check. The
+/// without tripping the client's scheduled-send window check. The
 /// mock has no clock: a held submission stays `pending` until canceled
 /// (`src/jmap_submission.rs`), and a `holdfor` above this value is
 /// refused.
@@ -204,7 +204,7 @@ async fn session(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, Response> {
-    // Forced session-open failure (test-only). bifrost establishes a
+    // Forced session-open failure (test-only). The client establishes a
     // JMAP account by fetching this resource; an armed `open_fault`
     // short-circuits the fetch with an HTTP error so the consumer's
     // account-open / reopen attempt fails. Checked before bearer
@@ -239,7 +239,7 @@ async fn session(
 /// resource's `state` and every `/jmap/api` response's `sessionState`
 /// read it here (the WebSocket channel carries only `StateChange` push
 /// frames, which have no `sessionState`), and the client compares them by exact
-/// string equality: any drift makes bifrost reopen the account
+/// string equality: any drift makes the client reopen the account
 /// (`SyncState(CapabilityChanged)`).
 ///
 /// Derived as FNV-1a 64 over the canonical session document - projected
@@ -289,7 +289,7 @@ fn session_document(
         // Every fixture account is submission-capable in v0 (the send
         // cut routes SEND / drafts / scheduled-send / raw-MDN through
         // this surface). `maxDelayedSend` advertises the deferred-send
-        // window; bifrost gates `scheduled_send` on it being non-zero.
+        // window; the client gates scheduled send on it being non-zero.
         caps.insert(
             "urn:ietf:params:jmap:submission".to_string(),
             json!({
@@ -312,7 +312,7 @@ fn session_document(
         }
         // Contacts advertise on accounts that own an address book
         // (contact folder). Gates the JMAP `AddressBook/*` +
-        // `ContactCard/*` surface; bifrost resolves the contacts
+        // `ContactCard/*` surface; the client resolves the contacts
         // account from this capability, so a fixture without contact
         // folders never enters the contacts sync flow.
         let has_contacts = fixture.contact_folders_for(&acct.id).next().is_some();
@@ -324,7 +324,7 @@ fn session_document(
         }
         // RFC 9670 account-level owner capability. This is what routes
         // a foreign / shared account's owner-email resolution through
-        // `Principal/get` rather than a name heuristic: bifrost reads
+        // `Principal/get` rather than a name heuristic: the client reads
         // `principalId` here and `Principal/get`s it against
         // `accountIdForPrincipal`. Advertised on every account (each
         // account has exactly one owner - itself), not just the
@@ -340,7 +340,7 @@ fn session_document(
         // RFC 9670 account-level principals capability, on the account
         // that holds the principal data - the one every owner block names
         // as `accountIdForPrincipal`. A client gates `Principal/get` on
-        // the TARGET account advertising this (bifrost's
+        // the TARGET account advertising this (the client's
         // `require_capability`), so without it the owner-email lookup is
         // refused locally and fails soft to no owner at all; the
         // session-level block alone is not enough.
@@ -388,7 +388,7 @@ fn session_document(
         "urn:ietf:params:jmap:mail".to_string(),
         Value::String(primary_id.clone()),
     );
-    // The submission account bifrost resolves
+    // The submission account the client resolves
     // (`client.primary_account::<Submission>()`) for every send path.
     primary.insert(
         "urn:ietf:params:jmap:submission".to_string(),
@@ -425,7 +425,7 @@ fn session_document(
         }),
     );
     top_caps.insert("urn:ietf:params:jmap:mail".to_string(), json!({}));
-    // Session-level submission capability. bifrost reads
+    // Session-level submission capability. The client reads
     // `maxDelayedSend` here to decide whether scheduled send is
     // supported (non-zero => enabled).
     top_caps.insert(
@@ -456,7 +456,7 @@ fn session_document(
             "supportsPush": true,
         }),
     );
-    // RFC 9670 principals. Level ONE of bifrost's owner-email gate: a
+    // RFC 9670 principals. Level ONE of the client's owner-email gate: a
     // session without this key makes no owner-email plan at all, so a
     // shared mailbox's owner address resolves to nothing no matter what
     // the per-account capability says. `accountIdForPrincipal` names
@@ -684,8 +684,8 @@ async fn download(
     let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
     for email in fixture.jmap_emails_for(&account_id) {
         // Whole-message RFC 822 blob. The Email reports either the
-        // generated id or the unchanged upload id; bifrost's
-        // `open_raw_rfc822` (`crates/jmap/src/sync/blob.rs`) reads that
+        // generated id or the unchanged upload id; the client's
+        // raw-message read takes that
         // `blobId` off an `Email/get` and downloads it to scan the
         // assembled message (e.g. for a `Disposition-Notification-To`
         // MDN request). Serve the same byte stream the IMAP `BODY[]` /
@@ -751,7 +751,7 @@ async fn download(
 /// Blob-upload endpoint per RFC 8620 §6.1. The session resource
 /// advertises the URL template `/jmap/upload/{accountId}`; the client
 /// POSTs raw octets with a `Content-Type` and receives
-/// `{ accountId, blobId, type, size }`. bifrost's raw-send path uploads
+/// `{ accountId, blobId, type, size }`. The client's raw-send path uploads
 /// the assembled RFC 822 message here, then references the returned
 /// `blobId` from an `Email/import`. The bytes are stashed in
 /// `Fixture::uploaded_blobs` so `Email/import` can project them. Bearer-

@@ -1,6 +1,6 @@
 //! Gmail `q` search evaluation for `messages.list` and `threads.list`.
 //!
-//! bifrost's Gmail search (`users.messages.list` for message-shaped
+//! The Google client's Gmail search (`users.messages.list` for message-shaped
 //! search, `users.threads.list` for thread-shaped) sends a Gmail query
 //! string built from its shared search filter, with a user-typed raw
 //! provider query appended verbatim. This module parses that string into
@@ -17,7 +17,7 @@
 //! binds tighter than juxtaposition, as in Gmail, so `a b OR c` is
 //! `a AND (b OR c)`; parentheses group; a leading `-` negates a term or
 //! a group. A quoted value is read with `\"` and `\\` escapes (the
-//! escaping bifrost's encoder emits); any other backslash escape is
+//! escaping the client's encoder emits); any other backslash escape is
 //! refused. Lower-case `or` is an ordinary word. Refused: `AND`, `{...}`
 //! OR groups, `+word`, field-scoped groups such as `subject:(a b)`, and
 //! every operator not listed below.
@@ -26,7 +26,7 @@
 //! - `from:` / `to:` - a bare mailbox address (one `@`, no whitespace,
 //!   no angle brackets) compares equal to an address, case-insensitively;
 //!   any other value is a word phrase over the addresses and display
-//!   names. `to:` covers To, Cc and Bcc: bifrost encodes its To, Cc and
+//!   names. `to:` covers To, Cc and Bcc: the client encodes its To, Cc and
 //!   Recipient conditions all as `to:`, and its To filter promises
 //!   To / Cc / Bcc.
 //! - `subject:`, `filename:` (each attachment name; an extension is a
@@ -46,7 +46,7 @@
 //!   value is a display name compared lower-cased with spaces and `/`
 //!   read as `-`, against every label `labels.list` would name, and
 //!   matches every label it names. Accepting an id is a compatibility
-//!   extension: Gmail documents display names for `label:`, and bifrost
+//!   extension: Gmail documents display names for `label:`, and the client
 //!   sends container ids.
 //! - `after:` (inclusive) / `before:` (exclusive) - all digits is Unix
 //!   seconds; otherwise `YYYY/M/D` at UTC midnight (Gmail uses Pacific
@@ -740,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn bifrost_encoder_shapes_parse() {
+    fn nested_boolean_and_quoted_query_shapes_parse() {
         for q in [
             "from:\"Ada Example\" (label:Archive OR -(has:attachment))",
             "(from:a OR from:b) subject:budget",

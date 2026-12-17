@@ -325,7 +325,7 @@ Every CalDAV request records a middleware-style row:
 - `detail.query`: the raw query string (or `null`).
 
 The RFC 6638 scheduling-outbox POST
-(`POST /calendars/{user}/outbox/`, the iTIP REPLY bifrost submits
+(`POST /calendars/{user}/outbox/`, the iTIP REPLY the client submits
 during an RSVP) additionally appends a second row:
 
 - `detail.schedule_reply`: `true`.

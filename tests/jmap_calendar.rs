@@ -85,8 +85,7 @@ async fn jmap_call(r: &axum::Router, method: &str, args: Value) -> Value {
 
 #[tokio::test]
 async fn calendar_event_query_filters_by_calendar_and_range() {
-    // bifrost's calendar read sends an AND of inCalendar + after +
-    // before, then re-filters client-side; before this method existed
+    // A calendar read is an AND of inCalendar + after + before; before this method existed
     // the JMAP calendar flow could not run.
     let r = router();
 
@@ -256,15 +255,15 @@ async fn calendar_event_get_emits_jscalendar_shape() {
     assert_eq!(parts.len(), 3); // organizer + 2 attendees
 }
 
-/// The JMAP RSVP path-patch trap. bifrost's RSVP does NOT replace the
-/// whole `participants` object; it sends a single path-keyed property
+/// The JMAP RSVP path-patch trap. An RSVP does NOT replace the
+/// whole `participants` object; the client sends a single path-keyed property
 /// `participants/{id}/participationStatus` inside `CalendarEvent/set`
 /// `update`. The mock's update handler used to match only a whole
 /// `participants` key and silently ignore unknown keys - returning
 /// `updated` success while recording nothing (a false success). This
 /// pins that the path patch is applied and round-trips: the addressed
 /// participant's status moves, and the untouched one does not. The id
-/// is read back from `/get`, as bifrost does, never assumed.
+/// is read back from `/get`, as a client does, never assumed.
 #[tokio::test]
 async fn calendar_event_set_applies_participant_path_patch() {
     let r = router();
@@ -320,7 +319,7 @@ async fn participant_id(r: &axum::Router, email: &str) -> String {
 }
 
 /// A participant id names the same attendee across a list rewrite: once
-/// an earlier attendee is removed, the id bifrost read before still
+/// an earlier attendee is removed, the id a client read before still
 /// addresses carol, not whoever moved into carol's position. Ids are in
 /// the RFC 8984 `Id` alphabet.
 #[tokio::test]

@@ -326,7 +326,7 @@ async fn ctag(app: &axum::Router, book: &str) -> String {
 
 const C1: &str = "/addressbooks/account-1/cf-default/contact-001.vcf";
 
-/// What bifrost writes into a 3.0 card (repeated TYPE params, `TYPE=PREF`,
+/// What a client writes into a 3.0 card (repeated TYPE params, `TYPE=PREF`,
 /// a `;`-structured ORG, a title-only organization under a group, a
 /// two-line street, an inline photo) is stored and served back in the
 /// mock's own shape.
@@ -772,7 +772,7 @@ async fn structured_name_follows_its_display_name() {
     let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:contact-001\r\n\
         N:Lovelace;Ada;;Countess;\r\nEND:VCARD\r\n";
     assert_eq!(put(&app, C1, card).await.0, StatusCode::NO_CONTENT);
-    // No FN: the display name is composed as bifrost composes it.
+    // No FN: the display name is composed from the structured name.
     assert_eq!(
         stored(&handle).display_name.as_deref(),
         Some("Countess Ada Lovelace")
@@ -781,7 +781,7 @@ async fn structured_name_follows_its_display_name() {
     assert!(body.contains("FN:Countess Ada Lovelace\r\n"), "{body}");
     assert!(body.contains("N:Lovelace;Ada;;Countess;\r\n"), "{body}");
 
-    // bifrost's rename: new FN, every other line (the served N) echoed.
+    // A rename: new FN, every other line (the served N) echoed.
     let renamed = body.replace("FN:Countess Ada Lovelace", "FN:Grace");
     assert_eq!(put(&app, C1, &renamed).await.0, StatusCode::NO_CONTENT);
     assert_eq!(stored(&handle).vcard.name, None);

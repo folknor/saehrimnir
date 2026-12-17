@@ -1,7 +1,7 @@
 //! JMAP principals surface (RFC 9670).
 //!
 //! Exists for exactly one consumer flow: resolving the OWNER EMAIL of a
-//! foreign / shared account. bifrost's container listing gates that
+//! foreign / shared account. The client's container listing gates that
 //! resolution on two levels of capability advertisement and then reads
 //! the answer out of `Principal/get`:
 //!

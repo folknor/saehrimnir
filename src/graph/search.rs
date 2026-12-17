@@ -2,7 +2,7 @@
 //!
 //! The two message list routes (`/messages` account-wide and
 //! `/mailFolders/{id}/messages`, each on `/me` and `/users/{id}`)
-//! answer bifrost's message search, which sends EITHER an OData
+//! answer the client's message search, which sends EITHER an OData
 //! `$filter` OR a KQL `$search`, never both (Graph answers 400 to the
 //! pair, and so does this module). Both languages parse into one
 //! predicate tree evaluated against the message as the route projects
@@ -688,7 +688,7 @@ enum KTok {
 
 /// Read a quoted value starting at `*i`: either a plain quote, closed by
 /// the next unescaped quote (an escaped one inside is literal), or an
-/// escaped quote `\"`, closed by the next escaped quote. bifrost escapes
+/// escaped quote `\"`, closed by the next escaped quote. The client escapes
 /// the quotes of a raw provider leaf, so `subject:\"plan\"` is the
 /// phrase `plan`.
 fn read_quoted(chars: &[char], i: &mut usize) -> Result<String, String> {
@@ -831,7 +831,7 @@ fn lex_kql(s: &str) -> Result<Vec<KTok>, String> {
 fn parse_kql(raw: &str) -> Result<Pred, String> {
     // Graph wants the whole `$search` value in one pair of double
     // quotes and strips them; quotes inside are taken literally, the
-    // way bifrost sends `"from:"a" AND subject:"b""`.
+    // way the client sends `"from:"a" AND subject:"b""`.
     let mut s = raw.trim();
     if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
         s = &s[1..s.len() - 1];
@@ -1006,7 +1006,7 @@ mod tests {
     }
 
     #[test]
-    fn bifrost_kql_shape_parses() {
+    fn quoted_grouped_kql_with_raw_leaf_parses() {
         // The exact wire shape: outer quotes, inner quoted values,
         // a grouped raw provider leaf with an escaped quote.
         let q = r#""(from:"alice") AND ((to:"bob" OR cc:"bob")) AND NOT (category:"Red") AND (sent>=2026-01-01 AND sent<2026-02-01) AND (subject:\"plan\")""#;
@@ -1014,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn bifrost_odata_shape_parses() {
+    fn grouped_odata_filter_with_not_any_and_date_range_parses() {
         let f = "(contains(subject,'it''s')) and (not (categories/any(c:c eq 'Red'))) \
                  and (sentDateTime ge 2026-01-01T00:00:00Z and sentDateTime lt 2026-02-01T00:00:00Z) \
                  and (hasAttachments eq true) and (parentFolderId eq 'inbox')";

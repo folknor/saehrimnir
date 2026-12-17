@@ -120,7 +120,7 @@ impl AppState {
 /// Online answers an OAuth client with; see
 /// `crate::oauth::BearerFailure`), not a SOAP fault and not Graph's
 /// JSON envelope: a SOAP client classifies the HTTP status before it
-/// parses any body. bifrost sends a bearer on both its EWS and
+/// parses any body. The EWS client sends a bearer on both its EWS and
 /// Autodiscover requests, so no route here is exempt.
 pub fn router(state: AppState) -> Router {
     let shared = state.shared.clone();
@@ -220,7 +220,7 @@ fn log(state: &AppState, detail: &str) {
 
 /// Deterministic opaque `ChangeKey` for one public item. EWS's
 /// `ChangeKey` is a per-item version: it moves when THAT item changes
-/// and never because something else in the store did. bifrost carries
+/// and never because something else in the store did. The client carries
 /// it as the item's server version (its fingerprint), so a key derived
 /// from a store-wide counter - as this once was, from the primary
 /// account's mail state - re-fingerprinted every public item on any
@@ -301,8 +301,7 @@ pub const PUBLIC_FOLDER_MAILBOX_GUID: &str = "5AE4B1D2-0000-4000-8000-5AE4B1D200
 pub const PUBLIC_FOLDER_MAILBOX_LOCAL: &str = "PFMailbox1";
 
 /// `PR_REPLICA_LIST` bytes: each replica GUID as an ASCII
-/// `{GUID}` string, NUL-terminated (the binary shape bifrost's
-/// `decode_replica_bytes` walks).
+/// `{GUID}` string, NUL-terminated (the binary shape a client decodes).
 fn replica_list_bytes() -> Vec<u8> {
     let mut out = format!("{{{PUBLIC_FOLDER_MAILBOX_GUID}}}").into_bytes();
     out.push(0);
@@ -392,7 +391,7 @@ async fn autodiscover_entry(
 }
 
 /// A redirect answer. SOAP carries it at the user level under a
-/// response-level `NoError` (how Exchange sends it, and the level bifrost
+/// response-level `NoError` (how Exchange sends it, and the level the client
 /// reads first); POX as the `Account` `Action`.
 fn autodiscover_redirect(
     state: &AppState,
@@ -743,7 +742,7 @@ fn folder_xml(
     )
 }
 
-/// `GetFolder` over the public-folder tree. bifrost calls it once per
+/// `GetFolder` over the public-folder tree. The client calls it once per
 /// discovered public folder, with the folder's `FolderId` and an
 /// `AdditionalProperties` block naming `PR_REPLICA_LIST`
 /// (`ExtendedFieldURI PropertyTag="0x6698" PropertyType="Binary"`), to
@@ -754,7 +753,7 @@ fn folder_xml(
 /// mailbox. Each requested id gets its own response message; an unknown
 /// id degrades that one to `ErrorFolderNotFound`, not the batch. The
 /// distinguished `publicfoldersroot` is not a fixture folder and so
-/// reports not-found here (bifrost never asks for it).
+/// reports not-found here (the client never asks for it).
 fn get_folder(state: &AppState, body: &str) -> Response {
     let ids: Vec<String> = xml::all_element_attr(body, "FolderId", "Id")
         .iter()
@@ -1102,13 +1101,13 @@ fn get_attachment(state: &AppState, body: &str) -> Response {
 // ── Public-item writes ──────────────────────────────────────────────
 //
 // `UpdateItem` / `DeleteItem` / `MoveItem` over public items: the write
-// set bifrost's public-folder mutation path issues (read state, flag and
+// set the client's public-folder mutation path issues (read state, flag and
 // categories; hard delete; move with `ReturnNewItemIds`). Each requested
 // item gets its own response message, in request order, so one refused
 // item never fails its siblings.
 //
 // Scope is public MAIL: an item whose folder projects to anything but
-// an `IPM.Note` class is refused `ErrorInvalidOperation`, because bifrost
+// an `IPM.Note` class is refused `ErrorInvalidOperation`, because the client
 // admits only mail items to these writes and its reply parser rejects a
 // calendar or contact element inside `Items`. A move must keep the
 // item's projected class (the mock derives class from the folder, so a
@@ -1118,14 +1117,14 @@ fn get_attachment(state: &AppState, body: &str) -> Response {
 // The folder's `EffectiveRights` are enforced, not just reported:
 // `Modify` for an update, `Delete` for a delete, `Delete` on the source
 // plus `CreateContents` on the destination for a move. A denial is
-// `ErrorAccessDenied`, kept distinct from `ErrorItemNotFound` (bifrost
+// `ErrorAccessDenied`, kept distinct from `ErrorItemNotFound` (the client
 // reads the latter as "missing OR denied", so conflating them would hide
 // a rights test behind an ambiguous code). Deleting an absent id is
 // `ErrorItemNotFound`, a chosen mock behavior.
 //
 // Writes land on the fixture under the write guard with no change-log
 // transition: public items belong to no account, so no account state
-// token, delta walk or push channel covers them (bifrost does not
+// token, delta walk or push channel covers them (the client does not
 // subscribe public folders to streaming). `POST /test/fixture/reset`
 // rewinds them with the rest of the image.
 
@@ -1170,7 +1169,7 @@ enum FieldEdit {
 
 /// Parse one `ItemChange`'s `Updates` into field edits, validating the
 /// whole change before any of it applies. Accepted forms are exactly the
-/// ones bifrost sends: `SetItemField` on `message:IsRead` (a `Message`
+/// ones the client sends: `SetItemField` on `message:IsRead` (a `Message`
 /// carrying `IsRead`), `item:Flag` (an `Item` carrying one
 /// `Flag/FlagStatus` of `Flagged` / `NotFlagged`) or `item:Categories`
 /// (an `Item` carrying `Categories/String`s), and `DeleteItemField` on
@@ -1237,8 +1236,8 @@ fn parse_item_change(change: &str) -> Result<Vec<FieldEdit>, &'static str> {
 /// `ConflictResolution="NeverOverwrite"` is a guarded write: a missing or
 /// blank `ChangeKey` is `ErrorChangeKeyRequiredForWriteOperations`, a key
 /// other than the item's current one is `ErrorIrresolvableConflict`
-/// (bifrost maps that to a concurrency conflict). `AlwaysOverwrite` and
-/// `AutoResolve` apply without a key, the flag path bifrost drives. The
+/// (the client maps that to a concurrency conflict). `AlwaysOverwrite` and
+/// `AutoResolve` apply without a key, the flag path the client drives. The
 /// key check and the apply share one write guard. The revision (and so
 /// the `ChangeKey`) advances only when the item actually changed; a
 /// no-op write answers the same key. The success message echoes the item
@@ -1363,7 +1362,7 @@ fn item_ids(body: &str) -> Vec<String> {
         .collect()
 }
 
-/// `DeleteItem` - permanently remove public items (bifrost sends
+/// `DeleteItem` - permanently remove public items (the client sends
 /// `HardDelete`; every `DeleteType` is treated the same, there being no
 /// recoverable-items store). The entry is retired, not removed, so its
 /// id stays reserved; its payload is dropped.
@@ -1431,13 +1430,13 @@ fn retire(item: &mut crate::fixture::PublicItem) {
 /// Exchange gives a moved item a new id; so does the mock, minting a
 /// `pubitem-N` that no item has held this run and retiring the source
 /// entry. With `ReturnNewItemIds` the new id comes back in `Items`
-/// (bifrost records it as the replacement); without it `Items` is empty.
+/// (the client records it as the replacement); without it `Items` is empty.
 /// A move into the folder the item already sits in is a no-op success
 /// that keeps the id. Every check - source, destination, class, both
 /// grants, id allocation - completes before anything changes.
 ///
 /// A move may also cross between the public tree and a mailbox, the legs
-/// bifrost drives after converting the mailbox side through Graph
+/// the client drives after converting the mailbox side through Graph
 /// `translateExchangeIds`: an `ItemId` or `FolderId` that is a mailbox
 /// handle (`crate::graph::exchange_ids`) names a mailbox message or
 /// folder. A public item moved into a mailbox becomes a mailbox message
@@ -1901,7 +1900,7 @@ fn get_streaming_events(state: &AppState, headers: &HeaderMap, body: &str) -> Re
             // No `ParentFolderId`: the push snapshot does not record which
             // mailbox changed (email placements carry no container), and
             // a fabricated one would steer the client to the wrong folder.
-            // Without it bifrost wakes with an unscoped hint and resyncs.
+            // Without it the client wakes with an unscoped hint and resyncs.
             inner_events.push_str(&format!(
                 "<t:NewMailEvent><t:Watermark>{}</t:Watermark>\
 <t:TimeStamp>{}</t:TimeStamp></t:NewMailEvent>",

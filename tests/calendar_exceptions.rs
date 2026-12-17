@@ -3,7 +3,7 @@
 //! Edited single occurrences (recurrence exceptions) across every
 //! calendar listener, against `fixtures/calendar-occurrences.toml`'s
 //! `ev-night` (an Oslo weekly series of four Saturday 23:00 shifts from
-//! 14 March 2026, the last excluded). bifrost's Graph inventory holds
+//! 14 March 2026, the last excluded). Graph inventory holds
 //! occurrence ids, so it edits, answers and time-moves occurrences by
 //! those ids; Google instance PATCH is the same flow. Every surface must
 //! then serve the one edited occurrence: Graph `type: exception` with the
