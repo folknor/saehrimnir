@@ -1057,7 +1057,7 @@ enum EmailSortKey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Collation {
+pub(crate) enum Collation {
     /// `i;unicode-casemap` (the RFC 8620 §5.5 default) and
     /// `i;ascii-casemap`: compared case-folded.
     CaseFold,
@@ -1218,7 +1218,7 @@ fn base_subject(subject: &str) -> String {
     s
 }
 
-fn collate(a: &str, b: &str, collation: Collation) -> std::cmp::Ordering {
+pub(crate) fn collate(a: &str, b: &str, collation: Collation) -> std::cmp::Ordering {
     match collation {
         Collation::CaseFold => a.to_lowercase().cmp(&b.to_lowercase()),
         Collation::Octet => a.cmp(b),

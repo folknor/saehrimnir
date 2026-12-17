@@ -302,14 +302,7 @@ fn session_document(
         if has_calendars {
             caps.insert(
                 "urn:ietf:params:jmap:calendars".to_string(),
-                json!({
-                    "minDateTime": "1970-01-01T00:00:00",
-                    "maxDateTime": "2099-12-31T23:59:59",
-                    // CalendarEvent/query serves the unexpanded mode only.
-                    "maxExpandedQueryDuration": "PT0S",
-                    "maxParticipantsPerEvent": 256,
-                    "mayCreateCalendar": true,
-                }),
+                crate::jmap_calendar::account_capabilities(),
             );
         }
         // Contacts advertise on accounts that own an address book

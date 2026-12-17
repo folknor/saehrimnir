@@ -84,6 +84,126 @@ async fn jmap_call(r: &axum::Router, method: &str, args: Value) -> Value {
 }
 
 #[tokio::test]
+async fn calendar_event_query_applies_comparators_before_paging() {
+    let r = router();
+    let page = jmap_call(
+        &r,
+        "CalendarEvent/query",
+        json!({
+            "accountId": "account-1",
+            "sort": [{"property": "start", "isAscending": false}],
+            "anchor": "ev-002",
+            "anchorOffset": 1,
+            "limit": 1,
+            "calculateTotal": true,
+        }),
+    )
+    .await;
+    assert_eq!(page[1]["position"], 1);
+    assert_eq!(page[1]["ids"], json!(["ev-001"]));
+    assert_eq!(page[1]["total"], 2);
+
+    let created = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({"accountId": "account-1", "create": {
+            "tie": {"calendarIds": {"cal-work": true}, "start": "2026-01-15T09:00:00"}
+        }}),
+    )
+    .await;
+    let id = created[1]["created"]["tie"]["id"].as_str().unwrap();
+    let sorted = jmap_call(
+        &r,
+        "CalendarEvent/query",
+        json!({
+            "accountId": "account-1",
+            "sort": [
+                {"property": "recurrenceId", "isAscending": false},
+                {"property": "start"},
+                {"property": "uid", "isAscending": false, "collation": "i;octet"},
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(sorted[1]["ids"], json!([id, "ev-001", "ev-002"]));
+
+    for sort in [Value::Null, json!([]), json!([{"property": "start"}])] {
+        let default_order = jmap_call(
+            &r,
+            "CalendarEvent/query",
+            json!({"accountId": "account-1", "sort": sort}),
+        )
+        .await;
+        assert_eq!(default_order[1]["ids"], json!(["ev-001", id, "ev-002"]));
+    }
+}
+
+#[tokio::test]
+async fn calendar_event_query_uid_sort_uses_collation_and_stable_ties() {
+    let mut fixture = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+    fixture.events[0].id = "A".into();
+    fixture.events[1].id = "a".into();
+    let r = routes::router(routes::AppState::for_test(SharedHandles::for_test(fixture)));
+    for (sort, ids) in [
+        (
+            json!({"property": "uid", "isAscending": false}),
+            json!(["A", "a"]),
+        ),
+        (
+            json!({"property": "uid", "isAscending": false, "collation": "i;octet"}),
+            json!(["a", "A"]),
+        ),
+    ] {
+        let resp = jmap_call(
+            &r,
+            "CalendarEvent/query",
+            json!({"accountId": "account-1", "sort": [sort]}),
+        )
+        .await;
+        assert_eq!(resp[1]["ids"], ids);
+    }
+}
+
+#[tokio::test]
+async fn calendar_event_query_rejects_malformed_arguments_and_unsupported_sort() {
+    let r = router();
+    for (argument, value, error) in [
+        ("timeZone", Value::Null, "invalidArguments"),
+        ("calculateTotal", Value::Null, "invalidArguments"),
+        ("calculateTotal", json!("true"), "invalidArguments"),
+        ("sort", json!({}), "invalidArguments"),
+        ("sort", json!(["start"]), "invalidArguments"),
+        ("sort", json!([{"property": false}]), "invalidArguments"),
+        (
+            "sort",
+            json!([{"property": "start", "isAscending": null}]),
+            "invalidArguments",
+        ),
+        (
+            "sort",
+            json!([{"property": "uid", "collation": 5}]),
+            "invalidArguments",
+        ),
+        (
+            "sort",
+            json!([{"property": "start"}, {"property": "created"}]),
+            "unsupportedSort",
+        ),
+        (
+            "sort",
+            json!([{"property": "uid", "collation": "unknown"}]),
+            "unsupportedSort",
+        ),
+    ] {
+        let mut args = json!({"accountId": "account-1"});
+        args[argument] = value;
+        let resp = jmap_call(&r, "CalendarEvent/query", args).await;
+        assert_eq!(resp[0], "error", "{argument}: {resp}");
+        assert_eq!(resp[1]["type"], error, "{argument}: {resp}");
+    }
+}
+
+#[tokio::test]
 async fn calendar_event_query_filters_by_calendar_and_range() {
     // Range reads combine the calendar and time predicates. The server
     // selects candidate ids before a client can hydrate and prune them.
@@ -368,11 +488,222 @@ async fn session_advertises_calendars_when_fixture_has_calendars() {
     let caps = v["capabilities"].as_object().unwrap();
     assert!(caps.contains_key("urn:ietf:params:jmap:calendars"));
     let acct = &v["accounts"]["account-1"]["accountCapabilities"]["urn:ietf:params:jmap:calendars"];
-    assert_eq!(acct["maxExpandedQueryDuration"], "PT0S");
+    assert_eq!(
+        acct,
+        &json!({
+            "minDateTime": "1970-01-01T00:00:00Z",
+            "maxDateTime": "2099-12-31T23:59:59Z",
+            "maxCalendarsPerEvent": 1,
+            "maxExpandedQueryDuration": "PT0S",
+            "maxParticipantsPerEvent": 256,
+            "mayCreateCalendar": false,
+        })
+    );
     assert_eq!(
         v["primaryAccounts"]["urn:ietf:params:jmap:calendars"],
         "account-1"
     );
+}
+
+#[tokio::test]
+async fn calendar_event_set_enforces_advertised_date_bounds() {
+    let r = router();
+    let mut create = json!({});
+    for (key, start, zone, all_day) in [
+        ("min", "1970-01-01T00:00:00", "Etc/UTC", false),
+        ("lastDay", "2099-12-31T00:00:00", "Etc/UTC", true),
+        ("early", "1970-01-01T00:00:00", "Asia/Tokyo", false),
+        ("late", "2099-12-31T23:59:59.5", "Etc/UTC", false),
+    ] {
+        create[key] = json!({
+            "calendarIds": {"cal-work": true}, "start": start, "timeZone": zone,
+            "showWithoutTime": all_day,
+        });
+    }
+    let call = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({"accountId": "account-1", "create": create}),
+    )
+    .await;
+    assert!(call[1]["created"]["lastDay"]["id"].is_string(), "{call}");
+    let min = call[1]["created"]["min"]["id"].as_str().unwrap();
+    for key in ["early", "late"] {
+        assert_eq!(
+            call[1]["notCreated"][key]["type"], "invalidProperties",
+            "{call}"
+        );
+        assert_eq!(call[1]["notCreated"][key]["properties"], json!(["start"]));
+    }
+    let update = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({"accountId": "account-1", "update": {
+            (min): {"timeZone": "Asia/Tokyo"},
+            "ev-001": {"recurrenceRules": [{"frequency": "daily", "until": "2100-01-01T00:00:00"}]},
+            "ev-002": {"recurrenceOverrides": {"2100-01-01T14:00:00": {}}},
+        }}),
+    )
+    .await;
+    assert_eq!(update[1]["oldState"], update[1]["newState"]);
+    for (id, property) in [
+        (min, "start"),
+        ("ev-001", "recurrenceRules"),
+        ("ev-002", "recurrenceOverrides"),
+    ] {
+        assert_eq!(
+            update[1]["notUpdated"][id]["type"], "invalidProperties",
+            "{update}"
+        );
+        assert_eq!(update[1]["notUpdated"][id]["properties"], json!([property]));
+    }
+}
+
+#[tokio::test]
+async fn calendar_event_set_keeps_out_of_range_data_editable() {
+    let mut fixture = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+    let event = fixture
+        .events
+        .iter_mut()
+        .find(|event| event.id == "ev-001")
+        .unwrap();
+    event.start = "1960-01-15T09:00:00Z".parse().unwrap();
+    event.end = "1960-01-15T09:15:00Z".parse().unwrap();
+    let extras = (0..256)
+        .map(|n| {
+            let mut attendee = event.attendees[0].clone();
+            attendee.address.email = format!("extra{n}@example.test");
+            attendee
+        })
+        .collect::<Vec<_>>();
+    event.attendees.extend(extras);
+    event.recurrence_rule = Some("FREQ=DAILY;COUNT=2".into());
+    event.overrides.insert(
+        saehrimnir::recurrence::Stamp::Utc(event.start),
+        saehrimnir::recurrence::EventOverride {
+            attendees: Some(Vec::new()),
+            ..Default::default()
+        },
+    );
+    let r = routes::router(routes::AppState::for_test(SharedHandles::for_test(fixture)));
+    let before = jmap_call(
+        &r,
+        "CalendarEvent/get",
+        json!({"accountId": "account-1", "ids": ["ev-001"]}),
+    )
+    .await;
+    let attendees = before[1]["list"][0]["participants"].as_object().unwrap();
+    let id = attendees
+        .iter()
+        .find(|(_, participant)| participant["calendarAddress"] == "mailto:bob@example.com")
+        .unwrap()
+        .0;
+    let rsp = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1", "update": {"ev-001": {
+                (format!("participants/{id}/participationStatus")): "declined"
+            }},
+        }),
+    )
+    .await;
+    assert!(
+        rsp[1]["updated"]
+            .as_object()
+            .unwrap()
+            .contains_key("ev-001"),
+        "{rsp}"
+    );
+    let move_date = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1", "update": {"ev-001": {"start": "1960-01-16T09:00:00"}},
+        }),
+    )
+    .await;
+    assert_eq!(
+        move_date[1]["notUpdated"]["ev-001"]["properties"],
+        json!(["start"])
+    );
+    let remove_override = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1", "update": {"ev-001": {"recurrenceOverrides": null}},
+        }),
+    )
+    .await;
+    assert_eq!(
+        remove_override[1]["notUpdated"]["ev-001"]["properties"],
+        json!(["recurrenceOverrides"])
+    );
+}
+
+fn participant_payload(count: usize) -> Value {
+    Value::Object(
+        (0..count)
+            .map(|n| {
+                let mut participant =
+                    json!({"calendarAddress": format!("mailto:p{n}@example.test")});
+                if n == 0 {
+                    participant["roles"] = json!({"owner": true});
+                }
+                (format!("p{n}"), participant)
+            })
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn calendar_event_set_limits_master_and_override_participants() {
+    let r = router();
+    let call = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1", "create": {
+                "atLimit": {
+                    "calendarIds": {"cal-work": true},
+                    "start": "2026-01-15T09:00:00",
+                    "participants": participant_payload(256),
+                },
+                "tooMany": {
+                    "calendarIds": {"cal-work": true},
+                    "start": "2026-01-15T09:00:00",
+                    "participants": participant_payload(257),
+                },
+            },
+        }),
+    )
+    .await;
+    let id = call[1]["created"]["atLimit"]["id"].as_str().unwrap();
+    assert_eq!(
+        call[1]["notCreated"]["tooMany"]["type"],
+        "invalidProperties"
+    );
+    assert_eq!(
+        call[1]["notCreated"]["tooMany"]["properties"],
+        json!(["participants"])
+    );
+
+    let mut attendees = participant_payload(257);
+    attendees["p0"].as_object_mut().unwrap().remove("roles");
+    let update = jmap_call(&r, "CalendarEvent/set", json!({
+        "accountId": "account-1", "update": {
+            (id): {"participants": participant_payload(257)},
+            "ev-002": {"recurrenceOverrides": {"2026-02-02T14:00:00": {"participants": attendees}}},
+        },
+    })).await;
+    assert_eq!(update[1]["oldState"], update[1]["newState"]);
+    for (id, property) in [(id, "participants"), ("ev-002", "recurrenceOverrides")] {
+        assert_eq!(
+            update[1]["notUpdated"][id]["type"], "invalidProperties",
+            "{update}"
+        );
+        assert_eq!(update[1]["notUpdated"][id]["properties"], json!([property]));
+    }
 }
 
 #[tokio::test]

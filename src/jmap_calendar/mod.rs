@@ -24,18 +24,21 @@
 //! codec in both directions.
 
 mod jscalendar;
+mod limits;
 
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
+use std::cmp::Ordering;
 
 use crate::fixture::{Calendar, Event, Fixture, MutationDiff};
-use crate::jmap::{invalid_property, set_error, set_error_with_properties};
+use crate::jmap::{Collation, collate, invalid_property, set_error, set_error_with_properties};
 use crate::jmap_query::{QueryKind, QueryWindow};
 use crate::jmap_scope::{CreatedIds, SetScope};
 use jscalendar::{
     Nominal, apply_participant_path_patch, parse_jscalendar_recurrence_rules,
     parse_jscalendar_times, parse_participants, parse_written_zone, serialize_event,
 };
+pub(crate) use limits::account_capabilities;
 
 // ── Calendar/get ────────────────────────────────────────────────────
 
@@ -273,7 +276,7 @@ pub(crate) fn calendar_event_get(fixture: &Fixture, args: &Value) -> Result<Valu
 /// This surface addresses stored events. Expanded ids would also need
 /// occurrence addressing in `CalendarEvent/get` and `CalendarEvent/set`.
 /// Each time predicate can match a different occurrence of the series.
-/// Results are stored event ids sorted by start, then id.
+/// Results are stored event ids, with start and id as the default order.
 pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
     match args.get("expandRecurrences") {
@@ -290,7 +293,7 @@ pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Va
     // The zone the filter's LocalDateTime bounds are read in (JMAP
     // Calendars `CalendarEvent/query` `timeZone`, default `Etc/UTC`).
     let tz = match args.get("timeZone") {
-        None | Some(Value::Null) => jiff::tz::TimeZone::UTC,
+        None => jiff::tz::TimeZone::UTC,
         Some(v) => v
             .as_str()
             .and_then(|z| crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana))
@@ -299,16 +302,32 @@ pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Va
     let filter = crate::jmap_filter::Filter::parse(args.get("filter"), EventCondition::parse)?;
 
     let window = QueryWindow::parse(args, QueryKind::Records)?;
-    let calculate_total = args
-        .get("calculateTotal")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let calculate_total = match args.get("calculateTotal") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(invalid_args("calculateTotal must be a boolean")),
+    };
+    let sort = parse_event_sort(args.get("sort"))?;
 
     let mut matches: Vec<&Event> = fixture
         .events_for(account_id)
         .filter(|e| filter.matches(&|condition| condition.matches(e, &tz)))
         .collect();
-    matches.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
+    matches.sort_by(|a, b| {
+        sort.iter()
+            .map(|(key, ascending)| {
+                let order = match key {
+                    EventSort::Start => a.start.cmp(&b.start),
+                    EventSort::Uid(collation) => collate(&a.id, &b.id, *collation),
+                    // The mock only serves stored series and singles.
+                    // None of them carries a recurrenceId.
+                    EventSort::RecurrenceId => Ordering::Equal,
+                };
+                if *ascending { order } else { order.reverse() }
+            })
+            .find(|order| *order != Ordering::Equal)
+            .unwrap_or_else(|| a.id.cmp(&b.id))
+    });
 
     let total = matches.len();
     let page = window.resolve(&matches, |e| e.id.as_str())?;
@@ -330,6 +349,58 @@ pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Va
         out.insert("total".into(), Value::Number(total.into()));
     }
     Ok(Value::Object(out))
+}
+
+enum EventSort {
+    Start,
+    Uid(Collation),
+    RecurrenceId,
+}
+
+fn parse_event_sort(value: Option<&Value>) -> Result<Vec<(EventSort, bool)>, Value> {
+    let comparators = match value {
+        None | Some(Value::Null) => return Ok(vec![(EventSort::Start, true)]),
+        Some(Value::Array(list)) if list.is_empty() => return Ok(vec![(EventSort::Start, true)]),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err(invalid_args("sort must be an array or null")),
+    };
+    comparators
+        .iter()
+        .map(|comparator| {
+            let property = comparator
+                .get("property")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid_args("comparator requires a string property"))?;
+            let ascending = match comparator.get("isAscending") {
+                None => true,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err(invalid_args("isAscending must be a boolean")),
+            };
+            let collation = match comparator.get("collation") {
+                None => Collation::CaseFold,
+                Some(Value::String(name)) if name == "i;octet" => Collation::Octet,
+                Some(Value::String(name)) => {
+                    return Err(unsupported_sort(&format!("unsupported collation {name:?}")));
+                }
+                Some(_) => return Err(invalid_args("collation must be a string")),
+            };
+            let key = match property {
+                "start" => EventSort::Start,
+                "uid" => EventSort::Uid(collation),
+                "recurrenceId" => EventSort::RecurrenceId,
+                _ => {
+                    return Err(unsupported_sort(&format!(
+                        "CalendarEvent/query cannot sort by {property:?}"
+                    )));
+                }
+            };
+            Ok((key, ascending))
+        })
+        .collect()
+}
+
+fn unsupported_sort(description: &str) -> Value {
+    json!({"type": "unsupportedSort", "description": description})
 }
 
 /// Each condition applies to the series id returned by the query.
@@ -519,7 +590,8 @@ pub(crate) fn calendar_event_set(
             // sits in, and (for a move) the one the patch places it in.
             let applied = require_event_write(fix, &account_id, &clone.calendar_id)
                 .and_then(|()| apply_event_patch(fix, scope, &mut clone, patch))
-                .and_then(|()| require_event_write(fix, &account_id, &clone.calendar_id));
+                .and_then(|()| require_event_write(fix, &account_id, &clone.calendar_id))
+                .and_then(|()| limits::validate_write(fix, &clone, Some(&fix.events[idx])));
             match applied {
                 Ok(()) => {
                     // A calendar move needs nothing extra: the change log
@@ -630,14 +702,13 @@ fn build_event_from_create(
 
     let (organizer, attendees) = parse_participants(obj.get("participants"));
 
-    let server_id = fix.mint_event_id();
     let account_id = scope.account_id.to_string();
     let recurrence_rule = match obj.get("recurrenceRules") {
         Some(v) => parse_jscalendar_recurrence_rules(v, is_all_day)?,
         None => None,
     };
     let mut event = Event {
-        id: server_id.clone(),
+        id: String::new(),
         account_id,
         calendar_id,
         subject: title,
@@ -671,6 +742,9 @@ fn build_event_from_create(
     let before = event.clone();
     settle_overrides(&mut event, &before)?;
     check_series(&event)?;
+    limits::validate_write(fix, &event, None)?;
+    let server_id = fix.mint_event_id();
+    event.id.clone_from(&server_id);
     Ok((server_id, event))
 }
 

@@ -1534,9 +1534,18 @@ objects. The wire shape needs:
   Search can use `text` and omit cancelled results after hydration.
 
   The mock accepts `position`, `limit`, `calculateTotal`, and
-  `anchor` / `anchorOffset`. It sorts by `start` ascending with an id
-  tiebreak and resolves the anchor against those filtered, sorted ids.
-  An absent anchor returns `anchorNotFound`.
+  `anchor` / `anchorOffset`. `calculateTotal` must be a boolean when
+  supplied. The sort accepts `start`, `uid`, and `recurrenceId` in
+  comparator order. `isAscending` defaults to true. Missing, null, or
+  empty `sort` defaults to ascending `start`. Sort by the stored start
+  of the series or single event, using instants for zoned events and
+  UTC readings of all-day and floating labels. `uid` is the event id,
+  compared in lowercase by default and bytewise with `i;octet`.
+  Every stored event ties on `recurrenceId`. When all comparators tie,
+  the smaller id sorts first. A malformed comparator returns
+  `invalidArguments` and an unsupported property or collation returns
+  `unsupportedSort`. Resolve the anchor against the filtered, sorted ids.
+  An anchor missing from those results returns `anchorNotFound`.
 
   Filters accept nested `AND`, `OR` and `NOT`. `NOT` matches
   when none of its children match. Every branch is validated before
@@ -1565,8 +1574,8 @@ objects. The wire shape needs:
   Floating endpoints and durations are evaluated in that zone. All-day
   events compare their date labels at midnight. Gap labels are valid
   thresholds, and the repeated readings of a fold compare by their
-  local digits. A `UTCDate`, a Unix integer or an unknown zone returns
-  `invalidArguments`.
+  local digits. A `UTCDate`, a Unix integer, an unknown zone, or a null
+  `timeZone` returns `invalidArguments`.
 - `recurrenceRules`: every JSCalendar `RecurrenceRule` property is
   stored or refused (`invalidProperties`): a sub-daily `frequency`, a
   non-Gregorian `rscale`, a `skip` other than `omit`, a leap month, an
@@ -1582,6 +1591,20 @@ objects. The wire shape needs:
   `Fixture::state` and record `event_*` transitions (same shape
   Graph and CalDAV writes use), so a JMAP create surfaces in a
   follow-up Graph `calendarView/delta`.
+  The account advertises `maxCalendarsPerEvent: 1`,
+  `mayCreateCalendar: false`, and `maxParticipantsPerEvent: 256`.
+  The participant limit includes the organizer and applies to the base
+  event and each occurrence's effective participant set.
+  `minDateTime` and `maxDateTime` are inclusive UTC bounds,
+  `1970-01-01T00:00:00Z` through `2099-12-31T23:59:59Z`.
+  They cover the stored JSCalendar dates in `start`, the recurrence
+  rule cutoff, explicit recurrence keys and override starts, and
+  absolute alerts. All-day and still-floating values use their labels
+  read as UTC. Durations and generated occurrences can extend beyond
+  the bounds. An update may retain a staged out-of-range date in its
+  original property or slot and may retain or reduce a staged
+  over-limit participant count. A write exceeding these limits returns
+  a per-item `invalidProperties` error.
   `timeZone` is stored (a known IANA id, else `invalidProperties`;
   `null`, JSCalendar's floating time, reads as UTC on write: the client's
   JMAP writer anchors a floating time to UTC itself and never sends
