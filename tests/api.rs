@@ -5139,6 +5139,47 @@ async fn mailbox_query_filter_conditions() {
 }
 
 #[tokio::test]
+async fn mailbox_query_distinguishes_malformed_and_unsupported_filters() {
+    for (filter, error) in [
+        (json!(false), "invalidArguments"),
+        (
+            json!({"operator": "XOR", "conditions": []}),
+            "invalidArguments",
+        ),
+        (
+            json!({"operator": "AND", "conditions": null}),
+            "invalidArguments",
+        ),
+        (
+            json!({"operator": "AND", "conditions": [], "name": "Inbox"}),
+            "invalidArguments",
+        ),
+        (json!({"conditions": []}), "invalidArguments"),
+        (
+            json!({"operator": "NOT", "conditions": [null]}),
+            "invalidArguments",
+        ),
+        (json!({"parentId": false}), "invalidArguments"),
+        (json!({"role": []}), "invalidArguments"),
+        (json!({"name": null}), "invalidArguments"),
+        (json!({"hasAnyRole": "true"}), "invalidArguments"),
+        (json!({"isSubscribed": 1}), "invalidArguments"),
+        (
+            json!({"operator": "OR", "conditions": [{}, {"name": false}]}),
+            "invalidArguments",
+        ),
+        (
+            json!({"operator": "OR", "conditions": [{}, {"myRights": true}]}),
+            "unsupportedFilter",
+        ),
+    ] {
+        let response = mailbox_query_call(json!({"filter": filter})).await;
+        assert_eq!(response[0], "error", "filter {filter}");
+        assert_eq!(response[1]["type"], error, "filter {filter}");
+    }
+}
+
+#[tokio::test]
 async fn mailbox_query_filter_as_tree_drops_descendants_of_non_matches() {
     let resp = mailbox_query_call(json!({
         "filter": {"name": "a"},

@@ -397,8 +397,12 @@ What the mock serves (RFC 8621 section 2.3 over RFC 8620 section 5.5):
 - `FilterCondition` keys `parentId` (string or null = top level),
   `name` (case-insensitive substring), `role` (string or null = no
   role), `hasAnyRole`, `isSubscribed`, AND-ed within a condition;
-  `FilterOperator` `AND` / `OR` / `NOT` nest arbitrarily. Any other key
-  -> `unsupportedFilter`.
+  `FilterOperator` `AND` / `OR` / `NOT` nest arbitrarily. A missing or
+  null filter matches every mailbox. Malformed operators and wrong
+  value types for known conditions return `invalidArguments`. Unknown
+  condition keys return `unsupportedFilter`. Every branch of a valid
+  operator is parsed before matching, including branches that would
+  short-circuit during evaluation.
 - Comparators `sortOrder` (absent sortOrder sorts as 0, matching what
   `Mailbox/get` emits), `name` (uses the common text collations, with
   a raw-byte tiebreak for the default), and `parentId` (opaque id).

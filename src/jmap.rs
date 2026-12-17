@@ -471,139 +471,58 @@ fn serialize_mailbox(m: &Mailbox, counts: crate::fixture::MailboxCounts) -> Valu
 
 // ── Mailbox/query ───────────────────────────────────────────────────
 
-/// RFC 8621 §2.3 `FilterCondition`, plus the RFC 8620 §5.5
-/// `FilterOperator` tree around it. A condition's present keys are
-/// AND-ed; `parentId` / `role` distinguish "absent" from "null".
-enum MailboxFilter {
-    Condition {
-        parent_id: Option<Option<String>>,
-        name: Option<String>,
-        role: Option<Option<String>>,
-        has_any_role: Option<bool>,
-        is_subscribed: Option<bool>,
-    },
-    And(Vec<MailboxFilter>),
-    Or(Vec<MailboxFilter>),
-    Not(Vec<MailboxFilter>),
+/// One RFC 8621 §2.3 condition. The shared tree ANDs the keys that
+/// are present, so a null parentId or role remains an explicit test.
+enum MailboxCondition {
+    ParentId(Option<String>),
+    Name(String),
+    Role(Option<String>),
+    HasAnyRole(bool),
+    IsSubscribed(bool),
 }
 
-impl MailboxFilter {
-    fn matches(&self, m: &Mailbox) -> bool {
+impl MailboxCondition {
+    fn parse(key: &str, value: &Value) -> Result<Self, Value> {
+        let invalid = |expected: &str| {
+            json!({
+                "type": "invalidArguments",
+                "description": format!("filter.{key} must be {expected}"),
+            })
+        };
+        let nullable_string = || match value {
+            Value::Null => Ok(None),
+            Value::String(s) => Ok(Some(s.clone())),
+            _ => Err(invalid("a string or null")),
+        };
+        let boolean = || value.as_bool().ok_or_else(|| invalid("a boolean"));
+        match key {
+            "parentId" => nullable_string().map(Self::ParentId),
+            "name" => value
+                .as_str()
+                .map(|name| Self::Name(name.to_lowercase()))
+                .ok_or_else(|| invalid("a string")),
+            "role" => nullable_string().map(Self::Role),
+            "hasAnyRole" => boolean().map(Self::HasAnyRole),
+            "isSubscribed" => boolean().map(Self::IsSubscribed),
+            other => Err(unsupported_filter(format!(
+                "Mailbox/query does not support filter.{other:?}"
+            ))),
+        }
+    }
+
+    fn matches(&self, mailbox: &Mailbox) -> bool {
         match self {
-            Self::Condition {
-                parent_id,
-                name,
-                role,
-                has_any_role,
-                is_subscribed,
-            } => {
-                if let Some(want) = parent_id
-                    && want.as_deref() != m.parent_id.as_deref()
-                {
-                    return false;
-                }
-                // RFC 8621 §2.3: `name` "contains the given string",
-                // matched case-insensitively.
-                if let Some(needle) = name
-                    && !m.name.to_lowercase().contains(&needle.to_lowercase())
-                {
-                    return false;
-                }
-                let actual_role = m.role.map(crate::fixture::Role::as_str);
-                if let Some(want) = role
-                    && want.as_deref() != actual_role
-                {
-                    return false;
-                }
-                if let Some(want) = has_any_role
-                    && *want != actual_role.is_some()
-                {
-                    return false;
-                }
-                if let Some(want) = is_subscribed
-                    && *want != m.is_subscribed
-                {
-                    return false;
-                }
-                true
-            }
-            Self::And(cs) => cs.iter().all(|c| c.matches(m)),
-            Self::Or(cs) => cs.iter().any(|c| c.matches(m)),
-            Self::Not(cs) => !cs.iter().any(|c| c.matches(m)),
+            Self::ParentId(want) => want.as_deref() == mailbox.parent_id.as_deref(),
+            Self::Name(needle) => mailbox.name.to_lowercase().contains(needle),
+            Self::Role(want) => want.as_deref() == mailbox.role.map(crate::fixture::Role::as_str),
+            Self::HasAnyRole(want) => *want == mailbox.role.is_some(),
+            Self::IsSubscribed(want) => *want == mailbox.is_subscribed,
         }
     }
 }
 
 fn unsupported_filter(description: impl Into<String>) -> Value {
     json!({"type": "unsupportedFilter", "description": description.into()})
-}
-
-fn parse_mailbox_filter(v: &Value) -> Result<MailboxFilter, Value> {
-    let obj = v
-        .as_object()
-        .ok_or_else(|| unsupported_filter("filter must be an object".to_string()))?;
-    if let Some(op) = obj.get("operator") {
-        let conditions = obj
-            .get("conditions")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                unsupported_filter("FilterOperator requires a conditions array".to_string())
-            })?
-            .iter()
-            .map(parse_mailbox_filter)
-            .collect::<Result<Vec<_>, _>>()?;
-        return match op.as_str() {
-            Some("AND") => Ok(MailboxFilter::And(conditions)),
-            Some("OR") => Ok(MailboxFilter::Or(conditions)),
-            Some("NOT") => Ok(MailboxFilter::Not(conditions)),
-            _ => Err(unsupported_filter(format!("unknown operator {op}"))),
-        };
-    }
-    let nullable_str = |key: &str, val: &Value| -> Result<Option<String>, Value> {
-        match val {
-            Value::Null => Ok(None),
-            Value::String(s) => Ok(Some(s.clone())),
-            _ => Err(unsupported_filter(format!(
-                "filter.{key} must be a string or null"
-            ))),
-        }
-    };
-    let boolean = |key: &str, val: &Value| -> Result<bool, Value> {
-        val.as_bool()
-            .ok_or_else(|| unsupported_filter(format!("filter.{key} must be a boolean")))
-    };
-    let mut parent_id = None;
-    let mut name = None;
-    let mut role = None;
-    let mut has_any_role = None;
-    let mut is_subscribed = None;
-    for (key, val) in obj {
-        match key.as_str() {
-            "parentId" => parent_id = Some(nullable_str(key, val)?),
-            "name" => {
-                name = Some(
-                    val.as_str()
-                        .ok_or_else(|| unsupported_filter("filter.name must be a string"))?
-                        .to_string(),
-                );
-            }
-            "role" => role = Some(nullable_str(key, val)?),
-            "hasAnyRole" => has_any_role = Some(boolean(key, val)?),
-            "isSubscribed" => is_subscribed = Some(boolean(key, val)?),
-            other => {
-                return Err(unsupported_filter(format!(
-                    "Mailbox/query does not support filter.{other:?}"
-                )));
-            }
-        }
-    }
-    Ok(MailboxFilter::Condition {
-        parent_id,
-        name,
-        role,
-        has_any_role,
-        is_subscribed,
-    })
 }
 
 #[derive(Clone, Copy)]
@@ -674,10 +593,7 @@ fn optional_bool(args: &Value, key: &str) -> Result<bool, Value> {
 /// JMAP initial sync terminated in mailbox inventory.
 fn mailbox_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
-    let filter = match args.get("filter") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(parse_mailbox_filter(v)?),
-    };
+    let filter = crate::jmap_filter::Filter::parse(args.get("filter"), MailboxCondition::parse)?;
     let sort = parse_mailbox_sort(args.get("sort"))?;
     let sort_as_tree = optional_bool(args, "sortAsTree")?;
     let filter_as_tree = optional_bool(args, "filterAsTree")?;
@@ -690,7 +606,7 @@ fn mailbox_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let by_id: std::collections::BTreeMap<&str, &Mailbox> =
         all.iter().map(|m| (m.id.as_str(), *m)).collect();
 
-    let passes = |m: &Mailbox| filter.as_ref().is_none_or(|f| f.matches(m));
+    let passes = |m: &Mailbox| filter.matches(&|condition| condition.matches(m));
     // filterAsTree: a mailbox is only in the results if every ancestor
     // also matches. The walk is bounded by the account's mailbox count
     // so a (loader-rejected, but defensively handled) cycle cannot spin.
