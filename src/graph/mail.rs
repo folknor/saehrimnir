@@ -317,7 +317,7 @@ async fn patch_message_me(
         state,
         &account_id,
         &message_id,
-        if_match_header(&headers),
+        super::version::if_match_header(&headers),
         body,
     )
     .await
@@ -329,7 +329,13 @@ async fn delete_message_me(
     headers: HeaderMap,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    delete_message_impl(state, &account_id, &message_id, if_match_header(&headers)).await
+    delete_message_impl(
+        state,
+        &account_id,
+        &message_id,
+        super::version::if_match_header(&headers),
+    )
+    .await
 }
 
 async fn move_message_me(
@@ -343,7 +349,7 @@ async fn move_message_me(
         state,
         &account_id,
         &message_id,
-        if_match_header(&headers),
+        super::version::if_match_header(&headers),
         body,
     )
     .await
@@ -516,7 +522,7 @@ async fn patch_message_user(
         state,
         &account_id,
         &message_id,
-        if_match_header(&headers),
+        super::version::if_match_header(&headers),
         body,
     )
     .await
@@ -531,7 +537,13 @@ async fn delete_message_user(
         Ok(id) => id,
         Err(r) => return r,
     };
-    delete_message_impl(state, &account_id, &message_id, if_match_header(&headers)).await
+    delete_message_impl(
+        state,
+        &account_id,
+        &message_id,
+        super::version::if_match_header(&headers),
+    )
+    .await
 }
 
 async fn move_message_user(
@@ -548,7 +560,7 @@ async fn move_message_user(
         state,
         &account_id,
         &message_id,
-        if_match_header(&headers),
+        super::version::if_match_header(&headers),
         body,
     )
     .await
@@ -1885,16 +1897,6 @@ enum WriteOutcome {
     Refused(xprops::Refusal),
 }
 
-/// Read an `If-Match` value from an axum request header map. HTTP
-/// header names are case-insensitive, so `HeaderMap::get` already
-/// normalizes; an absent header means "no precondition".
-fn if_match_header(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(axum::http::header::IF_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-}
-
 /// Read an `If-Match` value from a `$batch` sub-request's `headers`
 /// JSON object. The client serializes the key as `"If-Match"`; match it
 /// case-insensitively to be liberal in what we accept.
@@ -1920,11 +1922,8 @@ fn check_if_match(
     if fix.graph_email(account_id, message_id).is_none() {
         return Some(WriteOutcome::NotFound);
     }
-    if let Some(req) = if_match {
-        let req = req.trim();
-        if req != "*" && req != email_etag(fix, account_id, message_id) {
-            return Some(WriteOutcome::PreconditionFailed);
-        }
+    if !super::version::matches(if_match, || email_etag(fix, account_id, message_id)) {
+        return Some(WriteOutcome::PreconditionFailed);
     }
     None
 }
@@ -1992,8 +1991,7 @@ fn patch_message_core(
     // only touches flags, keeps the email, its id and its UIDs.
     let content_changed = !stored.same_content(&email);
     apply_graph_message_patch(&mut email, body);
-    let mut projected = None;
-    let _ = fix.mutate(|f| {
+    fix.mutate(|f| {
         let mut diff = MutationDiff::default();
         if content_changed {
             f.replace_email_content(idx, email, &mut diff);
@@ -2001,13 +1999,16 @@ fn patch_message_core(
             f.emails[idx] = email;
             diff.email_updated.push(f.emails[idx].id.clone());
         }
-        let email = &f.emails[idx];
-        let parent = email.mailbox_ids.first().cloned().unwrap_or_default();
-        let etag = email_etag(f, &acct, &mid);
-        projected = Some(message_value(email, &parent, Expand::default(), &etag));
         diff
     });
-    WriteOutcome::Applied(projected)
+    let email = &fix.emails[idx];
+    let parent = email.mailbox_ids.first().map_or("", String::as_str);
+    WriteOutcome::Applied(Some(message_value_for(
+        fix,
+        email,
+        parent,
+        Expand::default(),
+    )))
 }
 
 /// Permanently delete a message, honouring the optional `If-Match`
@@ -2105,32 +2106,25 @@ fn move_message_core(
     if let Some(outcome) = check_if_match(fix, account_id, message_id, if_match) {
         return outcome;
     }
-    let acct = account_id.to_string();
-    let gid = message_id.to_string();
-    let dest = dest.to_string();
-    let mut projected = None;
-    let _ = fix.mutate(|f| {
-        let Some(idx) = f.graph_email_index(&acct, &gid) else {
-            return MutationDiff::default();
-        };
+    let Some(idx) = fix.graph_email_index(account_id, message_id) else {
+        return WriteOutcome::NotFound;
+    };
+    fix.mutate(|f| {
         let mid = f.emails[idx].id.clone();
-        let old = f.emails[idx].mailbox_ids.clone();
-        let new = vec![dest.clone()];
-        f.emails[idx].mailbox_ids = new.clone();
+        let new = vec![dest.to_owned()];
+        let old = std::mem::replace(&mut f.emails[idx].mailbox_ids, new.clone());
         f.sync_mailbox_uids(&mid, &old, &new);
-        let etag = email_etag(f, &acct, &gid);
-        projected = Some(message_value(
-            &f.emails[idx],
-            &dest,
-            Expand::default(),
-            &etag,
-        ));
         MutationDiff {
-            email_updated: vec![mid.clone()],
+            email_updated: vec![mid],
             ..Default::default()
         }
     });
-    WriteOutcome::Applied(projected)
+    WriteOutcome::Applied(Some(message_value_for(
+        fix,
+        &fix.emails[idx],
+        dest,
+        Expand::default(),
+    )))
 }
 
 /// Apply the Graph message-PATCH fields the client sends to a fixture
@@ -2652,8 +2646,7 @@ fn create_draft_mime_core(
 ) -> Value {
     let acct = account_id.to_string();
     let fid = folder_id.to_string();
-    let mut projected = Value::Null;
-    let _ = fix.mutate(|f| {
+    fix.mutate(|f| {
         let id = f.mint_email_id();
         let received_at = f.delivery_anchor();
         let mut email = Email::from_raw_rfc822(
@@ -2669,16 +2662,15 @@ fn create_draft_mime_core(
         if let Some(thread) = f.reply_thread(&email) {
             email.thread_id = thread;
         }
-        f.emails.push(email.clone());
+        f.emails.push(email);
         f.assign_uid(&fid, id.clone());
-        let etag = email_etag(f, &acct, &id);
-        projected = message_value(&email, &fid, Expand::default(), &etag);
         MutationDiff {
             email_created: vec![id],
             ..Default::default()
         }
     });
-    projected
+    let email = fix.emails.last().expect("draft just created");
+    message_value_for(fix, email, &fid, Expand::default())
 }
 
 async fn send_message_impl(state: AppState, account_id: &str, message_id: &str) -> Response {
@@ -2797,8 +2789,7 @@ fn create_draft_core(
     // an id, allocating a UID or recording a transition.
     apply_draft_content_patch(&mut email, body)?;
 
-    let mut projected = Value::Null;
-    let _ = fix.mutate(|f| {
+    fix.mutate(|f| {
         let id = f.mint_email_id();
         email.id = id.clone();
         email.thread_id = id.clone();
@@ -2819,15 +2810,15 @@ fn create_draft_core(
         if let Some(thread) = f.reply_thread(&email) {
             email.thread_id = thread;
         }
-        f.emails.push(email.clone());
+        f.emails.push(email);
         f.assign_uid(&fid, id.clone());
-        let etag = email_etag(f, &acct, &id);
-        projected = message_value(&email, &fid, Expand::default(), &etag);
         MutationDiff {
             email_created: vec![id],
             ..Default::default()
         }
     });
+    let email = fix.emails.last().expect("draft just created");
+    let projected = message_value_for(fix, email, &fid, Expand::default());
     Ok(projected)
 }
 
@@ -3155,18 +3146,16 @@ fn batch_write_outcome(
     }
 }
 
-/// Deterministic, id-derived Graph weak ETag. The client hydrates its
-/// cache from read projections, preferring `@odata.etag` over
-/// `changeKey`, and can refresh it from a successful PATCH response.
-/// It invalidates cached entries after move, destroy, or a 404 or 412.
-/// PATCH and move require a validator in the client's write planner.
-/// Permanent delete can proceed without one.
-///
-/// The mock uses this token for matching and resource identity. The
-/// token stays stable across writes to the same Graph item, so a batch
-/// can use the same observed token for a PATCH and a subsequent move.
-fn email_etag(_fixture: &Fixture, _account_id: &str, email_id: &str) -> String {
-    format!("W/\"etag-{email_id}\"")
+/// The revision follows the Graph item even when an edit replaces its
+/// underlying native email id.
+fn email_etag(fixture: &Fixture, account_id: &str, graph_id: &str) -> String {
+    super::version::etag(&super::version::change_key(
+        fixture,
+        account_id,
+        crate::fixture::RecordKind::GraphMessage,
+        graph_id,
+        graph_id,
+    ))
 }
 
 /// Project a message with its `@odata.etag` resolved from the fixture.
@@ -3180,17 +3169,13 @@ fn message_value_for(
     expand: Expand,
 ) -> Value {
     let etag = email_etag(fixture, &e.account_id, e.graph_id());
-    message_value(e, parent_folder_id, expand, &etag)
-}
-
-fn message_value(e: &Email, parent_folder_id: &str, expand: Expand, etag: &str) -> Value {
     let mut obj = Map::new();
     // The Graph item id, which a draft content edit keeps while the
     // email under it is replaced (see `Email::graph_id`).
     obj.insert("id".to_string(), Value::String(e.graph_id().to_string()));
     // `@odata.etag` is the `If-Match` precondition value the client's
     // Graph mutations require; see [`email_etag`].
-    obj.insert("@odata.etag".to_string(), Value::String(etag.to_string()));
+    obj.insert("@odata.etag".to_string(), Value::String(etag));
     obj.insert(
         "conversationId".to_string(),
         Value::String(e.thread_id.clone()),

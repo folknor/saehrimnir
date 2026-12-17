@@ -140,7 +140,9 @@ async fn a_graph_draft_edit_replaces_the_message_for_jmap_and_gmail_only() {
         .to_string();
     let delta = drafts_delta_link(&apps).await;
 
+    let (_, before_edit) = send(&apps.graph, "GET", "/v1.0/me/messages/draft-001", None).await;
     let patched = edit_subject(&apps, "Edited").await;
+    assert_ne!(patched["@odata.etag"], before_edit["@odata.etag"]);
     assert_eq!(patched["id"], "draft-001");
     let new_id = email_under(&apps, "draft-001").unwrap();
     assert_ne!(new_id, "draft-001");
@@ -149,6 +151,8 @@ async fn a_graph_draft_edit_replaces_the_message_for_jmap_and_gmail_only() {
     let (status, got) = send(&apps.graph, "GET", "/v1.0/me/messages/draft-001", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(got["subject"], "Edited");
+    assert!(got["@odata.etag"].is_string());
+    assert_eq!(got["@odata.etag"], patched["@odata.etag"]);
     let (_, rows) = send(&apps.graph, "GET", &delta, None).await;
     let rows = rows["value"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");

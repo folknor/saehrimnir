@@ -688,7 +688,7 @@ async fn list_contacts_impl(
         .filter(|c| contact_email_matches(c, email.as_deref()))
         .skip(offset as usize)
         .take(top as usize)
-        .map(serialize_contact)
+        .map(|c| serialize_contact(&fixture, c))
         .collect();
     let next_offset_val = (offset as usize) + value.len();
     let has_more = fixture
@@ -768,7 +768,7 @@ async fn list_all_contacts_impl(
         .filter(|c| contact_email_matches(c, email.as_deref()))
         .skip(offset as usize)
         .take(top as usize)
-        .map(serialize_contact)
+        .map(|c| serialize_contact(&fixture, c))
         .collect();
     let next_offset_val = (offset as usize) + value.len();
     let has_more = fixture
@@ -827,7 +827,7 @@ async fn get_contact_in_folder_impl(
         .contacts_for(account_id)
         .find(|c| c.id == contact && c.folder_id == folder_id)
     {
-        Some(c) => ok_json(serialize_contact(c)),
+        Some(c) => ok_json(serialize_contact(&fixture, c)),
         None => error(
             StatusCode::NOT_FOUND,
             "ResourceNotFound",
@@ -845,7 +845,7 @@ async fn get_contact_impl(state: AppState, account_id: &str, contact: &str) -> R
     }
     let fixture = state.fixture();
     match fixture.contacts_for(account_id).find(|c| c.id == contact) {
-        Some(c) => ok_json(serialize_contact(c)),
+        Some(c) => ok_json(serialize_contact(&fixture, c)),
         None => error(
             StatusCode::NOT_FOUND,
             "ResourceNotFound",
@@ -939,7 +939,7 @@ async fn delta_contacts_impl(
             let mut value: Vec<Value> = Vec::new();
             for id in delta.created.iter().chain(delta.updated.iter()) {
                 if let Some(c) = by_id.get(id.as_str()) {
-                    value.push(serialize_contact(c));
+                    value.push(serialize_contact(&fixture, c));
                 }
             }
             for id in &delta.destroyed {
@@ -975,7 +975,7 @@ async fn delta_contacts_impl(
         .filter(|c| c.folder_id == folder_id)
         .skip(offset as usize)
         .take(top as usize)
-        .map(serialize_contact)
+        .map(|c| serialize_contact(&fixture, c))
         .collect();
     let next_offset_val = (offset as usize) + page.len();
     let has_more = fixture
@@ -1081,15 +1081,20 @@ async fn create_contact_in_folder_me(
 async fn update_contact_me(
     State(state): State<AppState>,
     Path(contact): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    update_contact_impl(state, &account_id, &contact, body).await
+    update_contact_impl(state, &account_id, &contact, headers, body).await
 }
 
-async fn delete_contact_me(State(state): State<AppState>, Path(contact): Path<String>) -> Response {
+async fn delete_contact_me(
+    State(state): State<AppState>,
+    Path(contact): Path<String>,
+    headers: HeaderMap,
+) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    delete_contact_impl(state, &account_id, &contact).await
+    delete_contact_impl(state, &account_id, &contact, headers).await
 }
 
 async fn create_contact_default_user(
@@ -1119,24 +1124,26 @@ async fn create_contact_in_folder_user(
 async fn update_contact_user(
     State(state): State<AppState>,
     Path((user, contact)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
         Ok(id) => id,
         Err(r) => return r,
     };
-    update_contact_impl(state, &account_id, &contact, body).await
+    update_contact_impl(state, &account_id, &contact, headers, body).await
 }
 
 async fn delete_contact_user(
     State(state): State<AppState>,
     Path((user, contact)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
         Ok(id) => id,
         Err(r) => return r,
     };
-    delete_contact_impl(state, &account_id, &contact).await
+    delete_contact_impl(state, &account_id, &contact, headers).await
 }
 
 async fn create_contact_impl(
@@ -1193,43 +1200,76 @@ async fn update_contact_impl(
     state: AppState,
     account_id: &str,
     contact: &str,
+    headers: HeaderMap,
     body: Value,
 ) -> Response {
     if let Some(o) = super::maybe_override(&state, "update_contact", |_| Ok(())) {
         return o;
     }
-    let projected = {
-        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        update_contact_core(&mut fix, account_id, contact, &body)
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    let idx = match contact_write_target(&fix, account_id, contact, &headers) {
+        Ok(idx) => idx,
+        Err(resp) => return resp,
     };
-    match projected {
-        Ok(Some(v)) => ok_json(v),
+    match update_contact_core(&mut fix, idx, &body) {
+        Ok(v) => ok_json(v),
         Err(msg) => error(StatusCode::BAD_REQUEST, "ErrorInvalidProperty", &msg),
-        Ok(None) => error(
-            StatusCode::NOT_FOUND,
-            "ResourceNotFound",
-            &format!("contact {contact:?} not found"),
-        ),
     }
 }
 
-async fn delete_contact_impl(state: AppState, account_id: &str, contact: &str) -> Response {
+async fn delete_contact_impl(
+    state: AppState,
+    account_id: &str,
+    contact: &str,
+    headers: HeaderMap,
+) -> Response {
     if let Some(o) = super::maybe_override(&state, "delete_contact", |_| Ok(())) {
         return o;
     }
-    let found = {
-        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        delete_contact_core(&mut fix, account_id, contact)
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    let idx = match contact_write_target(&fix, account_id, contact, &headers) {
+        Ok(idx) => idx,
+        Err(resp) => return resp,
     };
-    if found {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        error(
-            StatusCode::NOT_FOUND,
-            "ResourceNotFound",
-            &format!("contact {contact:?} not found"),
-        )
+    fix.mutate(|f| {
+        let removed = f.contacts.remove(idx);
+        MutationDiff {
+            contact_destroyed: vec![removed.id],
+            contact_destroyed_parents: vec![removed.folder_id],
+            ..Default::default()
+        }
+    });
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn contact_write_target(
+    fix: &Fixture,
+    account_id: &str,
+    id: &str,
+    headers: &HeaderMap,
+) -> Result<usize, Response> {
+    let idx = fix
+        .contacts
+        .iter()
+        .position(|c| c.account_id == account_id && c.id == id)
+        .ok_or_else(|| {
+            error(
+                StatusCode::NOT_FOUND,
+                "ResourceNotFound",
+                &format!("contact {id:?} not found"),
+            )
+        })?;
+    let if_match = super::version::if_match_header(headers);
+    if !super::version::matches(if_match.as_deref(), || {
+        contact_etag(fix, &fix.contacts[idx])
+    }) {
+        return Err(error(
+            StatusCode::PRECONDITION_FAILED,
+            "ErrorPreconditionFailed",
+            &format!("If-Match precondition failed for contact {id:?}"),
+        ));
     }
+    Ok(idx)
 }
 
 /// Create a contact from a Graph contact body. `Err` is the 400 message
@@ -1256,45 +1296,32 @@ fn create_contact_core(
         vcard: crate::fixture::VCardResidue::default(),
     };
     let mut contact = apply_graph_body(&base, body)?;
-    let mut projected = Value::Null;
-    let _ = fix.mutate(|f| {
+    fix.mutate(|f| {
         let new_id = f.mint_contact_id();
         contact.id = new_id.clone();
-        f.contacts.push(contact.clone());
-        projected = serialize_contact(&contact);
+        f.contacts.push(contact);
         MutationDiff {
             contact_created: vec![new_id],
             ..Default::default()
         }
     });
-    Ok(projected)
+    Ok(serialize_contact(
+        fix,
+        fix.contacts.last().expect("contact just created"),
+    ))
 }
 
-/// Sparse PATCH. `Ok(None)` = unknown contact (404); `Err` = 400.
-fn update_contact_core(
-    fix: &mut Fixture,
-    account_id: &str,
-    contact_id: &str,
-    body: &Value,
-) -> Result<Option<Value>, String> {
-    let Some(idx) = fix
-        .contacts
-        .iter()
-        .position(|c| c.account_id == account_id && c.id == contact_id)
-    else {
-        return Ok(None);
-    };
+fn update_contact_core(fix: &mut Fixture, idx: usize, body: &Value) -> Result<Value, String> {
     let updated = apply_graph_body(&fix.contacts[idx], body)?;
-    let cid = contact_id.to_string();
-    let projected = serialize_contact(&updated);
-    let _ = fix.mutate(|f| {
+    let cid = updated.id.clone();
+    fix.mutate(|f| {
         f.contacts[idx] = updated;
         MutationDiff {
-            contact_updated: vec![cid.clone()],
+            contact_updated: vec![cid],
             ..Default::default()
         }
     });
-    Ok(Some(projected))
+    Ok(serialize_contact(fix, &fix.contacts[idx]))
 }
 
 /// The Graph contact properties a write may carry. Read-only echoes
@@ -1633,29 +1660,6 @@ fn serialize_physical_address(a: &ContactAddress) -> Value {
     Value::Object(obj)
 }
 
-fn delete_contact_core(fix: &mut Fixture, account_id: &str, contact_id: &str) -> bool {
-    let acct = account_id.to_string();
-    let cid = contact_id.to_string();
-    let Some(folder) = fix
-        .contacts
-        .iter()
-        .find(|c| c.account_id == acct && c.id == cid)
-        .map(|c| c.folder_id.clone())
-    else {
-        return false;
-    };
-    let _ = fix.mutate(move |f| {
-        f.contacts
-            .retain(|c| !(c.account_id == acct && c.id == cid));
-        MutationDiff {
-            contact_destroyed: vec![cid.clone()],
-            contact_destroyed_parents: vec![folder.clone()],
-            ..Default::default()
-        }
-    });
-    true
-}
-
 /// Graph `emailAddresses` (`[{ address, name? }]`, or `null` = none) ->
 /// fixture `ContactEmail`s. An entry without an address, or with a
 /// property other than `name` / `address`, is refused.
@@ -1787,8 +1791,22 @@ fn contact_email_matches(c: &Contact, want: Option<&str>) -> bool {
     }
 }
 
-fn serialize_contact(contact: &Contact) -> Value {
+fn contact_etag(fixture: &Fixture, contact: &Contact) -> String {
+    super::version::etag(&super::version::change_key(
+        fixture,
+        &contact.account_id,
+        crate::fixture::RecordKind::Contact,
+        &contact.id,
+        &contact.id,
+    ))
+}
+
+fn serialize_contact(fixture: &Fixture, contact: &Contact) -> Value {
     let mut obj = Map::new();
+    obj.insert(
+        "@odata.etag".into(),
+        Value::String(contact_etag(fixture, contact)),
+    );
     obj.insert("id".to_string(), Value::String(contact.id.clone()));
     obj.insert(
         "parentFolderId".to_string(),

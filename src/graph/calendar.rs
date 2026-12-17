@@ -29,7 +29,7 @@
 use axum::{
     Router,
     body::Body as AxumBody,
-    extract::{Path, RawQuery, State},
+    extract::{Path, RawQuery, Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -390,9 +390,13 @@ async fn rsvp_impl(
     StatusCode::ACCEPTED.into_response()
 }
 
-async fn get_event_me(State(state): State<AppState>, Path(event): Path<String>) -> Response {
+async fn get_event_me(
+    State(state): State<AppState>,
+    Path(event): Path<String>,
+    headers: HeaderMap,
+) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    get_event_impl(state, &account_id, None, &event).await
+    get_event_impl(state, &account_id, None, &event, headers).await
 }
 
 async fn create_event_me(
@@ -409,19 +413,38 @@ async fn patch_event_me(
     State(state): State<AppState>,
     Path(event): Path<String>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: AxumBody,
+    request: Request,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    patch_event_impl(state, &account_id, None, &event, body, true, connection_id).await
+    patch_event_impl(
+        state,
+        &account_id,
+        None,
+        &event,
+        request,
+        true,
+        connection_id,
+    )
+    .await
 }
 
 async fn delete_event_me(
     State(state): State<AppState>,
     Path(event): Path<String>,
+    headers: HeaderMap,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    delete_event_impl(state, &account_id, None, &event, true, connection_id).await
+    delete_event_impl(
+        state,
+        &account_id,
+        None,
+        &event,
+        headers,
+        true,
+        connection_id,
+    )
+    .await
 }
 
 // ── Calendar-scoped /me/ wrappers ───────────────────────────────────
@@ -429,22 +452,23 @@ async fn delete_event_me(
 // The client addresses events this way. The `{calendar}` segment scopes
 // the lookup (`resolve_target`): an event, or an occurrence, of another
 // calendar is 404 here. The calendar-scoped GET serves the same body
-// the mailbox-scoped GET does. Bifrost uses this read for event content
-// before writing. The mock currently omits changeKey.
+// the mailbox-scoped GET does. The client uses this read for event content
+// and its changeKey before writing.
 
 async fn get_event_cal_me(
     State(state): State<AppState>,
     Path((calendar, event)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    get_event_impl(state, &account_id, Some(&calendar), &event).await
+    get_event_impl(state, &account_id, Some(&calendar), &event, headers).await
 }
 
 async fn patch_event_cal_me(
     State(state): State<AppState>,
     Path((calendar, event)): Path<(String, String)>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: AxumBody,
+    request: Request,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
     patch_event_impl(
@@ -452,7 +476,7 @@ async fn patch_event_cal_me(
         &account_id,
         Some(&calendar),
         &event,
-        body,
+        request,
         true,
         connection_id,
     )
@@ -462,6 +486,7 @@ async fn patch_event_cal_me(
 async fn delete_event_cal_me(
     State(state): State<AppState>,
     Path((calendar, event)): Path<(String, String)>,
+    headers: HeaderMap,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
@@ -470,6 +495,7 @@ async fn delete_event_cal_me(
         &account_id,
         Some(&calendar),
         &event,
+        headers,
         true,
         connection_id,
     )
@@ -542,12 +568,13 @@ async fn delta_events_user(
 async fn get_event_user(
     State(state): State<AppState>,
     Path((user, event)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
         Ok(id) => id,
         Err(r) => return r,
     };
-    get_event_impl(state, &account_id, None, &event).await
+    get_event_impl(state, &account_id, None, &event, headers).await
 }
 
 async fn create_event_user(
@@ -567,25 +594,44 @@ async fn patch_event_user(
     State(state): State<AppState>,
     Path((user, event)): Path<(String, String)>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: AxumBody,
+    request: Request,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
         Ok(id) => id,
         Err(r) => return r,
     };
-    patch_event_impl(state, &account_id, None, &event, body, false, connection_id).await
+    patch_event_impl(
+        state,
+        &account_id,
+        None,
+        &event,
+        request,
+        false,
+        connection_id,
+    )
+    .await
 }
 
 async fn delete_event_user(
     State(state): State<AppState>,
     Path((user, event)): Path<(String, String)>,
+    headers: HeaderMap,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
         Ok(id) => id,
         Err(r) => return r,
     };
-    delete_event_impl(state, &account_id, None, &event, false, connection_id).await
+    delete_event_impl(
+        state,
+        &account_id,
+        None,
+        &event,
+        headers,
+        false,
+        connection_id,
+    )
+    .await
 }
 
 // ── Calendar-scoped /users/{user}/ wrappers ─────────────────────────
@@ -593,19 +639,20 @@ async fn delete_event_user(
 async fn get_event_cal_user(
     State(state): State<AppState>,
     Path((user, calendar, event)): Path<(String, String, String)>,
+    headers: HeaderMap,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
         Ok(id) => id,
         Err(r) => return r,
     };
-    get_event_impl(state, &account_id, Some(&calendar), &event).await
+    get_event_impl(state, &account_id, Some(&calendar), &event, headers).await
 }
 
 async fn patch_event_cal_user(
     State(state): State<AppState>,
     Path((user, calendar, event)): Path<(String, String, String)>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: AxumBody,
+    request: Request,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
         Ok(id) => id,
@@ -616,7 +663,7 @@ async fn patch_event_cal_user(
         &account_id,
         Some(&calendar),
         &event,
-        body,
+        request,
         false,
         connection_id,
     )
@@ -626,6 +673,7 @@ async fn patch_event_cal_user(
 async fn delete_event_cal_user(
     State(state): State<AppState>,
     Path((user, calendar, event)): Path<(String, String, String)>,
+    headers: HeaderMap,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
@@ -637,6 +685,7 @@ async fn delete_event_cal_user(
         &account_id,
         Some(&calendar),
         &event,
+        headers,
         false,
         connection_id,
     )
@@ -719,7 +768,7 @@ async fn list_events_impl(
         .filter(|e| e.calendar_id == calendar_id)
         .skip(skip as usize)
         .take(top as usize)
-        .map(|e| serialize_event(&fixture, e))
+        .map(|e| versioned_event(&fixture, e, serialize_event(&fixture, e)))
         .collect();
     let next_skip = (skip as usize) + page.len();
     let has_more = fixture
@@ -1354,6 +1403,31 @@ fn resolve_write_target(
     Ok(target)
 }
 
+fn resolve_conditional_target(
+    fix: &Fixture,
+    account_id: &str,
+    calendar: Option<&str>,
+    event: &str,
+    headers: &HeaderMap,
+) -> Result<Target, Response> {
+    let target = resolve_write_target(fix, account_id, calendar, event)?;
+    let idx = match &target {
+        Target::Stored(i) => *i,
+        Target::Instance { master, .. } => *master,
+    };
+    let if_match = super::version::if_match_header(headers);
+    if !super::version::matches(if_match.as_deref(), || {
+        super::version::etag(&event_change_key(fix, &fix.events[idx], event))
+    }) {
+        return Err(error(
+            StatusCode::PRECONDITION_FAILED,
+            "ErrorPreconditionFailed",
+            &format!("If-Match precondition failed for event {event:?}"),
+        ));
+    }
+    Ok(target)
+}
+
 /// PATCH of one occurrence (`occ`, of the series at `idx`): makes or
 /// extends the slot's exception ([`crate::recurrence::EventOverride`]).
 /// The body is applied to the materialized occurrence through the same
@@ -1484,7 +1558,7 @@ fn patch_occurrence(
     let now = crate::recurrence::Series::of(e)
         .occurrence_at(&stamp)
         .ok_or_else(|| bad("ErrorInvalidRequest", "the occurrence left its series"))?;
-    Ok(serialize_occurrence(fix, e, &now))
+    Ok(versioned_event(fix, e, serialize_occurrence(fix, e, &now)))
 }
 
 /// The merged-record series checks every Graph event write runs: the
@@ -1538,6 +1612,7 @@ async fn get_event_impl(
     account_id: &str,
     calendar: Option<&str>,
     event: &str,
+    headers: HeaderMap,
 ) -> Response {
     let event_owned = event.to_string();
     if let Some(o) = super::maybe_override(&state, "get_event", move |s| {
@@ -1546,15 +1621,19 @@ async fn get_event_impl(
         return o;
     }
     let fixture = state.fixture();
-    match resolve_target(&fixture, account_id, calendar, event) {
-        Ok(Target::Stored(i)) => ok_json(serialize_event(&fixture, &fixture.events[i])),
-        Ok(Target::Instance { master, occ }) => ok_json(serialize_occurrence(
-            &fixture,
-            &fixture.events[master],
-            &occ,
-        )),
-        Err(resp) => resp,
-    }
+    let (stored, mut row) = match resolve_target(&fixture, account_id, calendar, event) {
+        Ok(Target::Stored(i)) => {
+            let e = &fixture.events[i];
+            (e, serialize_event(&fixture, e))
+        }
+        Ok(Target::Instance { master, occ }) => {
+            let e = &fixture.events[master];
+            (e, serialize_occurrence(&fixture, e, &occ))
+        }
+        Err(resp) => return resp,
+    };
+    apply_all_day_preference(&mut row, &headers);
+    ok_json(versioned_event(&fixture, stored, row))
 }
 
 async fn create_event_impl(
@@ -1623,7 +1702,11 @@ async fn create_event_impl(
                 ..Default::default()
             }
         });
-        Ok(serialize_event(&fix, &event_for_serialize))
+        Ok(versioned_event(
+            &fix,
+            &event_for_serialize,
+            serialize_event(&fix, &event_for_serialize),
+        ))
     };
     match result {
         Ok(v) => (StatusCode::CREATED, axum::Json(v)).into_response(),
@@ -1636,13 +1719,14 @@ async fn patch_event_impl(
     account_id: &str,
     calendar: Option<&str>,
     event: &str,
-    body: AxumBody,
+    request: Request,
     me_path: bool,
     connection_id: Option<u64>,
 ) -> Response {
     if let Err(resp) = resolve_write_target(&state.fixture(), account_id, calendar, event) {
         return resp;
     }
+    let (parts, body) = request.into_parts();
     let parsed = match parse_json_body(body).await {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1661,16 +1745,17 @@ async fn patch_event_impl(
 
     let result: Result<Value, Response> = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        let idx = match resolve_write_target(&fix, account_id, calendar, event) {
-            Ok(Target::Stored(i)) => i,
-            Ok(Target::Instance { master, occ }) => {
-                return match patch_occurrence(&mut fix, master, &occ, &parsed) {
-                    Ok(v) => ok_json(v),
-                    Err(resp) => *resp,
-                };
-            }
-            Err(resp) => return resp,
-        };
+        let idx =
+            match resolve_conditional_target(&fix, account_id, calendar, event, &parts.headers) {
+                Ok(Target::Stored(i)) => i,
+                Ok(Target::Instance { master, occ }) => {
+                    return match patch_occurrence(&mut fix, master, &occ, &parsed) {
+                        Ok(v) => ok_json(v),
+                        Err(resp) => *resp,
+                    };
+                }
+                Err(resp) => return resp,
+            };
         // A timing write to a floating event (any write to a mixed one)
         // first commits the projection the client saw: the event as it
         // reads in its calendar's zone (`recurrence::floating`). A
@@ -1712,7 +1797,7 @@ async fn patch_event_impl(
                 ..Default::default()
             }
         });
-        Ok(serialize_event(&fix, &view))
+        Ok(versioned_event(&fix, &view, serialize_event(&fix, &view)))
     };
     match result {
         Ok(v) => ok_json(v),
@@ -1725,6 +1810,7 @@ async fn delete_event_impl(
     account_id: &str,
     calendar: Option<&str>,
     event: &str,
+    headers: HeaderMap,
     me_path: bool,
     connection_id: Option<u64>,
 ) -> Response {
@@ -1748,7 +1834,7 @@ async fn delete_event_impl(
         // Deleting an occurrence removes it from the series (an exclusion
         // on the master, one `event_updated`), Graph's only way to drop
         // one; a second delete finds nothing.
-        match resolve_write_target(&fix, account_id, calendar, event) {
+        match resolve_conditional_target(&fix, account_id, calendar, event, &headers) {
             Ok(Target::Stored(_)) => {}
             Ok(Target::Instance { master, occ }) => {
                 let master_id = fix.events[master].id.clone();
@@ -2347,6 +2433,69 @@ fn serialize_calendar(_fixture: &Fixture, c: &Calendar) -> Value {
     })
 }
 
+fn event_change_key(fix: &Fixture, stored: &Event, id: &str) -> String {
+    super::version::change_key(
+        fix,
+        &stored.account_id,
+        crate::fixture::RecordKind::Event,
+        &stored.id,
+        id,
+    )
+}
+
+/// Window rows stay content-only so a series touch does not re-emit
+/// its unchanged slots or invalidate an otherwise identical frozen round.
+fn versioned_event(fix: &Fixture, stored: &Event, mut row: Value) -> Value {
+    let id = row["id"].as_str().expect("projected event id");
+    let key = event_change_key(fix, stored, id);
+    row["@odata.etag"] = Value::String(super::version::etag(&key));
+    row["changeKey"] = Value::String(key);
+    row
+}
+
+/// Use a Windows spelling only when the write resolver returns the
+/// same stored frame and the spelling is usable on writeback.
+fn all_day_zone_name(frame: &str) -> &str {
+    crate::windows_zones::WINDOWS_TO_IANA
+        .iter()
+        .find(|(windows, iana)| *iana == frame && windows.contains(' '))
+        .map_or(frame, |(windows, _)| *windows)
+}
+
+fn apply_all_day_preference(row: &mut Value, headers: &HeaderMap) {
+    if row["isAllDay"] != true {
+        return;
+    }
+    let zone = row["originalStartTimeZone"]
+        .as_str()
+        .expect("projected event zone");
+    let wants_own_zone = headers
+        .get_all("prefer")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|item| item.split_once('='))
+        .any(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("outlook.timezone")
+                && value
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    == Some(zone)
+        });
+    if wants_own_zone {
+        let zone = zone.to_owned();
+        for bound in ["start", "end"] {
+            // These UTC timestamps store date labels. Echo the civil
+            // midnight digits directly, including on DST gap dates.
+            let date = row[bound]["dateTime"]
+                .as_str()
+                .expect("projected event bound");
+            row[bound] = json!({ "dateTime": date.trim_end_matches('Z'), "timeZone": zone });
+        }
+    }
+}
+
 fn serialize_event(fixture: &Fixture, e: &Event) -> Value {
     // Graph has no floating time: a floating event reads as it does in
     // its calendar's zone (`recurrence::floating`).
@@ -2382,12 +2531,13 @@ fn serialize_event(fixture: &Fixture, e: &Event) -> Value {
             "timeZone": "UTC",
         }),
     );
-    // `start` / `end` are UTC (the `Prefer: outlook.timezone="UTC"` read
-    // the client makes); the zone the event was written in rides
-    // `originalStartTimeZone` / `originalEndTimeZone` and the recurrence
-    // range, which is what the client anchors a recurrence patch on. The
-    // IANA name is emitted (the client resolves IANA as well as Windows).
-    let zone = e.time_zone.as_deref().unwrap_or("UTC");
+    let frame;
+    let zone = if e.is_all_day {
+        frame = frame_name(&all_day_frame(fixture, e));
+        all_day_zone_name(&frame)
+    } else {
+        e.time_zone.as_deref().unwrap_or("UTC")
+    };
     out.insert(
         "originalStartTimeZone".to_string(),
         Value::String(zone.to_string()),

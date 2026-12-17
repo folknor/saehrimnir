@@ -23,6 +23,7 @@ pub mod odata;
 pub mod profile;
 pub mod search;
 pub mod settings;
+mod version;
 
 use std::sync::Arc;
 

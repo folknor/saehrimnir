@@ -91,8 +91,8 @@ read as UTC. The fraction is kept on the stored instant.
 
 The start's zone is stored as the event's anchor (the fixture
 `Event.time_zone`; a Windows id is stored as the IANA zone it maps to,
-so `W. Europe Standard Time` reads back as `Europe/Berlin`, and UTC is
-stored as no zone). An event keeps ONE zone: a
+so `W. Europe Standard Time` is stored as `Europe/Berlin`, and UTC is
+stored as no zone for timed events). An event keeps ONE zone: a
 `recurrence.range.recurrenceTimeZone` wins, else the start's on create
 and on a patch of a one-off, while a patch of an existing series keeps
 the series zone. The client can send UTC or a named time zone in a
@@ -133,18 +133,30 @@ lands on another slot's edit.
 
 Event projection populates `subject`, `bodyPreview`, `body`
 (`contentType: "text"`), `start`/`end` (`{ dateTime, timeZone }`,
-always `UTC`, matching the client's ordinary read preference),
-`originalStartTimeZone` / `originalEndTimeZone` (the stored zone's IANA
-name, `UTC` for none), `isAllDay`, `location.displayName`, `organizer.
+ordinarily `UTC`), `originalStartTimeZone` / `originalEndTimeZone`
+(the stored zone for timed events, `UTC` for none), `isAllDay`, `location.displayName`, `organizer.
 emailAddress`, and attendees with `emailAddress`, `type: "required"`
 and `status` (the response and a fixed timestamp). For an account on
 the effective attendee list, the same status is served as the event's
 `responseStatus`, which the client reads as its own RSVP answer.
 
-Event reads currently project UTC even when the client asks to
-reread an all-day event in its original zone. The mock omits event
-`changeKey` and has no event `If-Match` enforcement, so a client
-schedule edit requiring a pre-read validator cannot use that path.
+A single-event GET with `Prefer: outlook.timezone="<originalStartTimeZone>"`
+renders an all-day event's stored dates as offsetless civil midnights, with
+the requested zone in both bounds. Its original zone is the event's frame,
+inheriting the calendar's zone if the event has none. The mock emits a
+multiword CLDR territory-001 Windows name when it resolves back to the
+same stored frame. Other frames retain their IANA name, with `UTC` for UTC.
+The client's one-bound writeback requires a writable zone name.
+
+Single-event GETs, ordinary event lists and create/PATCH responses carry
+`changeKey` and its weak `@odata.etag` form. The key is unchanged by a
+timezone reread. Occurrence keys are bound to the addressed slot and
+advance with the series revision. PATCH and DELETE accept an absent
+`If-Match`, `*` for an existing writable target, or the exact weak tag.
+A mismatch returns 412 `ErrorPreconditionFailed` without mutating the
+fixture. Calendar view and calendar-view delta rows remain content-only,
+so an isolated occurrence edit reports one changed row. The client gets
+a version for a guarded write from the event itself.
 
 A recurring event's `recurrence.range` carries
 `recurrenceTimeZone` (the same stored zone) and a `startDate` that is
@@ -312,10 +324,12 @@ store or refuse; omitted = untouched, `null` = clear:
 | `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. The client syncs its synthetic default book (id `contacts`) through this, on every Graph account, so a fixture with no contact folders answers an empty page plus deltaLink rather than 404 (a 404 here terminates the consumer's sync stream at open). The static `delta` segment outranks `/me/contacts/{cid}`. |
 | `GET /v1.0/me/contactFolders/{id}/childFolders` | Folders whose wire parent (see the list row above) is `{id}` - so the default folder's children equal the top-level listing, `$top` / `$skiptoken` paged. The client's address-book discovery walks this for every folder `/contactFolders` lists, so a leaf answers an empty collection; an unknown `{id}` 404s `ErrorItemNotFound`. |
 
-The mock currently omits contact `@odata.etag` and has no contact
-`If-Match` enforcement. The client needs a validator from the source
-read or caller for a same-folder field edit performed as part of a
-move request.
+Live contact reads and create/PATCH responses carry `@odata.etag`.
+PATCH and DELETE accept an absent `If-Match`, `*` for an existing
+contact, or its exact weak tag. A mismatch returns 412
+`ErrorPreconditionFailed` without mutating the fixture. A changed photo
+also advances the contact's revision. The client uses the source read's
+tag for a same-folder field edit performed as part of a move request.
 
 Change-script ops (Lua `change({...})`):
 
@@ -530,11 +544,14 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   writes (including a deferred-send stamp in `$batch`) are refused.
   Any refusal applies nothing from the body. An `If-Match` header is
   honoured against `@odata.etag` (412 `ErrorPreconditionFailed` on a
-  mismatch). Direct and batched writes share the same check. The
-  id-derived tag stays stable over the Graph item's lifetime. The
-  client caches read validators and can refresh the cache from a
-  successful mutation's `ETag` header or body. It invalidates the
-  cached entry after move, permanent delete, 404 or 412.
+  mismatch). Direct and batched writes share the same check. Each batch
+  sub-request sees the revisions committed by preceding sub-requests, so
+  a PATCH followed by a move using the same pre-PATCH tag rejects the
+  move with 412. The tag follows the Graph item's durable revision across
+  native email replacement. Successful writes that return the item
+  project its committed tag. The client can refresh its cache from the
+  mutation response and invalidates the cached entry after move,
+  permanent delete, 404 or 412.
 - `POST /v1.0/me/messages/{id}/permanentDelete` (+ `/users/{u}` twin)
   and `DELETE /v1.0/me/messages/{id}` (+ `/users/{u}` twin) share the
   mock's permanent deletion. The client batches the parameterless
@@ -1057,7 +1074,7 @@ Graph message id is a handle over replaceable content
   header fields, the stored body strings, attachments, raw bytes), so
   a flag, category, reaction or `isReadReceiptRequested` write, and a
   replayed edit, replace nothing.
-- Graph keeps the item id on every read and write (`id`, `@odata.etag`,
+- Graph keeps the item id on every read and write (`id`,
   attachment `@odata.id`, `$filter=id eq`, the EWS handle
   `translateExchangeIds` returns), and its change feeds are keyed by it:
   `messages/delta` reports the edit as one updated row, a later delete

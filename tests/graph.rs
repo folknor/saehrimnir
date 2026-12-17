@@ -84,11 +84,24 @@ async fn send_json(
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    send_json_with_headers(app, method, uri, body, &[]).await
+}
+
+async fn send_json_with_headers(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
     let mut builder = Request::builder()
         .method(method)
         .uri(uri)
         .header(header::HOST, "127.0.0.1:9999")
         .header(header::AUTHORIZATION, "Bearer doesnt-matter");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
     let body = match body {
         Some(b) => {
             builder = builder.header(header::CONTENT_TYPE, "application/json");
@@ -1702,28 +1715,39 @@ async fn graph_calendar_scoped_event_routes_get_patch_delete() {
     assert_eq!(v["id"], "ev-001");
     assert_eq!(v["subject"], "Standup");
 
-    // PATCH is calendar-scoped and mutates the event.
-    let (status, v) = send_json(
+    let stale = format!("W/\"{}\"", v["changeKey"].as_str().unwrap());
+    let path = "/v1.0/me/calendars/cal-work/events/ev-001";
+    let (status, v) = send_json_with_headers(
         &app,
         "PATCH",
-        "/v1.0/me/calendars/cal-work/events/ev-001",
+        path,
         Some(json!({ "subject": "Standup (cal-scoped)" })),
+        &[("If-Match", &stale)],
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["subject"], "Standup (cal-scoped)");
+    let current = v["@odata.etag"].as_str().unwrap();
+    assert_ne!(current, stale);
+    assert_eq!(
+        get_json_with(app.clone(), "/v1.0/me/events/ev-001").await.1["@odata.etag"],
+        current,
+    );
 
-    // DELETE is calendar-scoped; a follow-up GET 404s.
-    let (status, _) = send_json(
-        &app,
-        "DELETE",
-        "/v1.0/me/calendars/cal-work/events/ev-001",
-        None,
-    )
-    .await;
+    let user_path = "/v1.0/users/account-1/calendars/cal-work/events/ev-001";
+    for (method, body) in [
+        ("PATCH", Some(json!({ "subject": "Stale" }))),
+        ("DELETE", None),
+    ] {
+        let (status, v) =
+            send_json_with_headers(&app, method, user_path, body, &[("If-Match", &stale)]).await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(v["error"]["code"], "ErrorPreconditionFailed");
+    }
+    let (status, _) =
+        send_json_with_headers(&app, "DELETE", user_path, None, &[("If-Match", current)]).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, _) = get_json_with(app, "/v1.0/me/calendars/cal-work/events/ev-001").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(get_json_with(app, path).await.0, StatusCode::NOT_FOUND);
 }
 
 /// Graph RSVP durably records the authenticated user's participation
@@ -2247,6 +2271,73 @@ async fn graph_event_write_stores_its_zone_as_the_recurrence_anchor() {
     assert_eq!(v["end"]["dateTime"], "2026-05-18T00:00:00Z");
 }
 
+#[tokio::test]
+async fn graph_all_day_reread_recovers_civil_bounds_with_the_same_change_key() {
+    let app = calendar_router();
+    for (written_zone, original_zone) in [
+        ("America/New_York", "Eastern Standard Time"),
+        ("Europe/Oslo", "Europe/Oslo"),
+        ("UTC", "UTC"),
+    ] {
+        let (status, created) = send_json(
+            &app,
+            "POST",
+            "/v1.0/me/calendars/cal-work/events",
+            Some(json!({
+                "isAllDay": true,
+                "start": { "dateTime": "2026-03-08T00:00:00", "timeZone": written_zone },
+                "end": { "dateTime": "2026-03-09T00:00:00", "timeZone": written_zone },
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_str().unwrap();
+        let path = format!("/v1.0/me/calendars/cal-work/events/{id}");
+        let (_, ordinary) = get_json_with(app.clone(), &path).await;
+        assert_eq!(ordinary["start"]["dateTime"], "2026-03-08T00:00:00Z");
+        assert_eq!(ordinary["originalStartTimeZone"], original_zone);
+        let prefer = format!("outlook.timezone=\"{original_zone}\"");
+        let (status, named) = send_json_with_headers(
+            &app,
+            "GET",
+            &path,
+            None,
+            &[("Prefer", "odata.maxpagesize=10"), ("Prefer", &prefer)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(named["id"], id);
+        assert_eq!(named["changeKey"], ordinary["changeKey"]);
+        assert_eq!(named["changeKey"], created["changeKey"]);
+        assert_eq!(named["originalEndTimeZone"], original_zone);
+        assert_eq!(
+            named["start"],
+            json!({ "dateTime": "2026-03-08T00:00:00", "timeZone": original_zone })
+        );
+        assert_eq!(
+            named["end"],
+            json!({ "dateTime": "2026-03-09T00:00:00", "timeZone": original_zone })
+        );
+
+        let old = named["@odata.etag"].as_str().unwrap();
+        let (status, updated) = send_json_with_headers(
+            &app,
+            "PATCH",
+            &path,
+            Some(json!({
+                "end": { "dateTime": "2026-03-10T00:00:00", "timeZone": original_zone },
+            })),
+            &[("If-Match", old)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_ne!(updated["changeKey"], named["changeKey"]);
+        assert_eq!(updated["originalStartTimeZone"], original_zone);
+        assert_eq!(updated["start"]["dateTime"], ordinary["start"]["dateTime"]);
+        assert_eq!(updated["end"]["dateTime"], "2026-03-10T00:00:00Z");
+    }
+}
+
 /// A fixture event authored with `time_zone` is served at its real
 /// instant on Graph: `ev-tzid` is 09:00 Oslo (07:00Z) on 2026-06-02.
 /// Graph used to read the authored digits as UTC and serve 09:00Z.
@@ -2612,16 +2703,37 @@ async fn graph_contact_crud_and_email_filter() {
     assert_eq!(v["parentFolderId"], "cf-default");
     let id = v["id"].as_str().unwrap().to_string();
 
-    // Sparse update.
-    let (status, v) = send_json(
+    let path = format!("/v1.0/me/contacts/{id}");
+    let etag = v["@odata.etag"].as_str().unwrap().to_owned();
+    let (_, from_folder) = get_json_with(
+        app.clone(),
+        &format!("/v1.0/me/contactFolders/cf-default/contacts/{id}"),
+    )
+    .await;
+    assert_eq!(from_folder["@odata.etag"], etag);
+    let patch = json!({ "displayName": "Renamed" });
+    let (status, v) = send_json_with_headers(
         &app,
         "PATCH",
-        &format!("/v1.0/me/contacts/{id}"),
-        Some(json!({ "displayName": "Renamed" })),
+        &path,
+        Some(patch.clone()),
+        &[("If-Match", &etag)],
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["displayName"], "Renamed");
+    let current = v["@odata.etag"].as_str().unwrap();
+    assert_ne!(current, etag);
+    for (method, body) in [("PATCH", Some(patch)), ("DELETE", None)] {
+        let (status, error) =
+            send_json_with_headers(&app, method, &path, body, &[("If-Match", &etag)]).await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(error["error"]["code"], "ErrorPreconditionFailed");
+    }
+    assert_eq!(
+        get_json_with(app.clone(), &path).await.1["@odata.etag"],
+        current
+    );
 
     // $filter by email narrows the list to the matching contact.
     let (status, v) = get_json_with(
@@ -2638,11 +2750,10 @@ async fn graph_contact_crud_and_email_filter() {
         .collect();
     assert_eq!(ids, vec!["contact-002"]);
 
-    // Delete; gone afterwards.
-    let (status, _) = send_json(&app, "DELETE", &format!("/v1.0/me/contacts/{id}"), None).await;
+    let (status, _) =
+        send_json_with_headers(&app, "DELETE", &path, None, &[("If-Match", current)]).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, _) = get_json_with(app, &format!("/v1.0/me/contacts/{id}")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(get_json_with(app, &path).await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -4529,12 +4640,14 @@ async fn graph_batch_decodes_percent_encoded_owner_and_message_id() {
     assert_eq!(r1["status"], 200, "{r1}");
     assert_eq!(r1["body"]["id"], RESERVED_MESSAGE_ID);
     assert_eq!(r1["body"]["subject"], "Hello shared");
-    // The etag derives from the DECODED id, which is the value a client
-    // will hand straight back as an `If-Match` on the next mutation.
-    assert_eq!(
-        r1["body"]["@odata.etag"],
-        format!("W/\"etag-{RESERVED_MESSAGE_ID}\"")
-    );
+    let direct = get_json_with(
+        reserved_ids_router(),
+        &format!("/v1.0/users/{SHARED_OWNER_ENC}/messages/{RESERVED_MESSAGE_ID_ENC}"),
+    )
+    .await
+    .1;
+    assert!(direct["@odata.etag"].is_string());
+    assert_eq!(r1["body"]["@odata.etag"], direct["@odata.etag"]);
 
     let r2 = by_id("2");
     assert_eq!(r2["status"], 200, "{r2}");
@@ -4568,7 +4681,9 @@ async fn graph_batch_decodes_percent_encoded_owner_and_message_id() {
 #[tokio::test]
 async fn graph_batch_writes_route_through_percent_encoded_ids() {
     let app = reserved_ids_router();
-    let etag = format!("W/\"etag-{RESERVED_MESSAGE_ID}\"");
+    let message = format!("/users/{SHARED_OWNER_ENC}/messages/{RESERVED_MESSAGE_ID_ENC}");
+    let (_, observed) = get_json_with(app.clone(), &format!("/v1.0{message}")).await;
+    let etag = &observed["@odata.etag"];
     let body = json!({
         "requests": [
             { "id": "1", "method": "PATCH",
@@ -4587,7 +4702,27 @@ async fn graph_batch_writes_route_through_percent_encoded_ids() {
     let by_id = |id: &str| responses.iter().find(|r| r["id"] == id).unwrap();
     assert_eq!(by_id("1")["status"], 200, "{}", by_id("1"));
     assert_eq!(by_id("1")["body"]["isRead"], true);
-    assert_eq!(by_id("2")["status"], 201, "{}", by_id("2"));
+    let patched_tag = &by_id("1")["body"]["@odata.etag"];
+    assert_ne!(patched_tag, etag);
+    assert_eq!(by_id("2")["status"], 412, "{}", by_id("2"));
+    assert_eq!(
+        by_id("2")["body"]["error"]["code"],
+        "ErrorPreconditionFailed"
+    );
+
+    let (_, moved) = post_batch(
+        app.clone(),
+        &json!({ "requests": [{
+        "id": "move", "method": "POST", "url": format!("{message}/move"),
+        "headers": { "If-Match": patched_tag },
+        "body": { "destinationId": "mbx-shared-archive" }
+    }] }),
+    )
+    .await;
+    let moved = &moved["responses"][0];
+    assert_eq!(moved["status"], 201, "{moved}");
+    let moved_tag = &moved["body"]["@odata.etag"];
+    assert_ne!(moved_tag, patched_tag);
 
     // Persisted, and visible on the direct (axum-decoded) route too -
     // the hand-rolled `$batch` parser and axum's `Path` extractor must
@@ -4602,17 +4737,18 @@ async fn graph_batch_writes_route_through_percent_encoded_ids() {
     assert_eq!(v["isRead"], true);
     assert_eq!(v["parentFolderId"], "mbx-shared-archive");
 
-    let message = format!("/users/{SHARED_OWNER_ENC}/messages/{RESERVED_MESSAGE_ID_ENC}");
+    assert_eq!(&v["@odata.etag"], moved_tag);
+
     let action = format!("{message}/permanentDelete");
     let (status, v) = post_batch(
         app.clone(),
         &json!({ "requests": [
             { "id": "stale", "method": "POST", "url": action,
-              "headers": { "If-Match": "stale" } },
+              "headers": { "If-Match": patched_tag } },
             { "id": "delete", "method": "POST", "url": action,
-              "headers": { "If-Match": etag } },
+              "headers": { "If-Match": moved_tag } },
             { "id": "absent", "method": "POST", "url": action,
-              "headers": { "If-Match": etag } },
+              "headers": { "If-Match": moved_tag } },
         ] }),
     )
     .await;
