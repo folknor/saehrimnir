@@ -1098,6 +1098,10 @@ data_path = "blobs/sample.txt"  # relative to the fixture file
 `create_contents`, `create_hierarchy`, `delete`, `modify`, `read`,
 `view_private_items`; omitted bits default to the read-only shape
 (`read = true`, everything else false).
+Set `read = false` to stage an EWS `ErrorAccessDenied` on public
+item listing and hydration, including attachment bytes. Folder
+discovery still reports the folder and its effective rights. The other
+rights bits independently control the corresponding item writes.
 
 Validation:
 

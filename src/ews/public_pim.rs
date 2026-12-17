@@ -7,82 +7,19 @@ use jiff::Timestamp;
 
 use crate::caldav::xml::Element;
 use crate::fixture::{
-    Fixture, PublicFolder,
+    PublicFolder,
     public_pim::{
         EventKind, Mailbox, PublicContact, PublicEvent, PublicPim, PublicPimData, Recurrence,
     },
 };
 
-use super::item_read::{IndexedPage, MESSAGES, Page, Shape, TYPES, operation, page_capacity};
+use super::item_read::{IndexedPage, MESSAGES, Page, Shape, TYPES, page_capacity};
 use super::{response_message_error, xml};
 
-pub(super) enum ItemSelector {
-    Item(String),
-    Master(String),
-    Invalid,
-}
-
-pub(super) struct GetRequest {
-    shape: Shape,
-    pub ids: Vec<ItemSelector>,
-}
-
-impl GetRequest {
-    pub fn read(body: &str) -> Result<Self, String> {
-        let op = operation(body, "GetItem")?;
-        let ids = op
-            .sole_child(MESSAGES, "ItemIds")?
-            .ok_or("missing ItemIds")?;
-        let ids = ids
-            .children
-            .iter()
-            .map(|node| {
-                if node.is(TYPES, "ItemId")
-                    && let Some(id) = node.attr("Id").filter(|id| !id.is_empty())
-                {
-                    ItemSelector::Item(id.to_string())
-                } else if node.is(TYPES, "RecurringMasterItemId")
-                    && let Some(id) = node.attr("OccurrenceId").filter(|id| !id.is_empty())
-                {
-                    ItemSelector::Master(id.to_string())
-                } else {
-                    ItemSelector::Invalid
-                }
-            })
-            .collect();
-        Ok(Self {
-            shape: Shape::read(&op)?,
-            ids,
-        })
-    }
-
-    pub fn item(&self, fixture: &Fixture, selector: &ItemSelector) -> Option<String> {
-        let (folder, item) = match selector {
-            ItemSelector::Item(id) => fixture.public_pim_item(id)?,
-            ItemSelector::Master(id) => {
-                let (folder, occurrence) = fixture.public_pim_item(id)?;
-                let PublicPimData::Event(event) = &occurrence.data else {
-                    return None;
-                };
-                let id = event.fields.master_id.as_deref()?;
-                (folder, folder.pim_items.iter().find(|item| item.id == id)?)
-            }
-            ItemSelector::Invalid => return None,
-        };
-        if !folder.effective_rights.read {
-            return Some(get_error("ErrorAccessDenied", "Read right not held"));
-        }
-        let row = project(item, &self.shape, true);
-        Some(format!(
-            "<m:GetItemResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{row}</m:Items></m:GetItemResponseMessage>"
-        ))
-    }
-}
-
-pub(super) fn get_error(code: &str, why: &str) -> String {
+pub(super) fn get(item: &PublicPim, shape: &Shape) -> String {
+    let row = project(item, shape, true);
     format!(
-        "<m:GetItemResponseMessage ResponseClass=\"Error\"><m:MessageText>{}</m:MessageText><m:ResponseCode>{code}</m:ResponseCode></m:GetItemResponseMessage>",
-        xml::escape(why)
+        "<m:GetItemResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{row}</m:Items></m:GetItemResponseMessage>"
     )
 }
 
@@ -255,9 +192,6 @@ impl FindRequest {
 }
 
 pub(super) fn find(folder: &PublicFolder, op: &Element) -> Response {
-    if !folder.effective_rights.read {
-        return response_message_error("FindItem", "ErrorAccessDenied", "Read right not held");
-    }
     let request = match FindRequest::read(op, folder) {
         Ok(request) => request,
         Err(why) => return response_message_error("FindItem", "ErrorInvalidRequest", &why),

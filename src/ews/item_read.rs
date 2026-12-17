@@ -44,6 +44,48 @@ pub(super) fn parent_folder_id(op: &Element) -> Result<&str, String> {
     Err("FindItem requires exactly one ParentFolderIds/FolderId".into())
 }
 
+pub(super) enum ItemSelector {
+    Item(String),
+    Master(String),
+    Invalid,
+}
+
+pub(super) struct GetRequest {
+    pub shape: Shape,
+    pub ids: Vec<ItemSelector>,
+}
+
+impl GetRequest {
+    pub fn read(body: &str) -> Result<Self, String> {
+        let op = operation(body, "GetItem")?;
+        let ids = op
+            .sole_child(MESSAGES, "ItemIds")?
+            .ok_or("missing ItemIds")?;
+        let ids = ids
+            .children
+            .iter()
+            .map(|node| {
+                if node.is(TYPES, "ItemId")
+                    && let Some(id) = node.attr("Id").filter(|id| !id.is_empty())
+                {
+                    ItemSelector::Item(id.to_string())
+                } else if node.is(TYPES, "RecurringMasterItemId")
+                    && let Some(id) = node.attr("OccurrenceId").filter(|id| !id.is_empty())
+                {
+                    ItemSelector::Master(id.to_string())
+                } else {
+                    ItemSelector::Invalid
+                }
+            })
+            .collect();
+        Ok(Self {
+            shape: Shape::read(&op)?,
+            ids,
+        })
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Shape {
     base: Option<String>,
     fields: BTreeSet<String>,
@@ -53,11 +95,7 @@ pub(super) struct Shape {
 impl Shape {
     pub fn read(op: &Element) -> Result<Self, String> {
         let Some(shape) = op.sole_child(MESSAGES, "ItemShape")? else {
-            return Ok(Self {
-                base: None,
-                fields: BTreeSet::new(),
-                extended: Vec::new(),
-            });
+            return Ok(Self::default());
         };
         let base = shape
             .sole_child(TYPES, "BaseShape")?

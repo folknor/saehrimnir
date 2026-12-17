@@ -51,6 +51,7 @@
 mod item_read;
 mod public_mail;
 mod public_pim;
+mod public_read;
 pub mod xml;
 
 use axum::{
@@ -63,6 +64,8 @@ use axum::{
 
 use crate::push::EwsSubscription;
 use crate::shared::SharedHandles;
+
+use self::public_read::{DENIED_CODE, DENIED_MESSAGE, ReadError};
 
 /// EWS/types namespace prefix `t:`.
 const NS: &str = "xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
@@ -854,8 +857,18 @@ fn find_item(state: &AppState, body: &str) -> Response {
         Err(why) => return invalid(&why),
     };
     let fixture = state.fixture();
-    let Some(folder) = fixture.public_folder(folder_id) else {
-        return response_message_error("FindItem", "ErrorFolderNotFound", "no such public folder");
+    let folder = match public_read::folder(&fixture, folder_id) {
+        Ok(folder) => folder,
+        Err(ReadError::Missing) => {
+            return response_message_error(
+                "FindItem",
+                "ErrorFolderNotFound",
+                "no such public folder",
+            );
+        }
+        Err(ReadError::Denied) => {
+            return response_message_error("FindItem", DENIED_CODE, DENIED_MESSAGE);
+        }
     };
     let class = &folder.folder_class;
     let typed_folder = crate::fixture::public_pim::is_folder_class(class, "IPF.Appointment")
@@ -950,49 +963,36 @@ fn attachments_xml(item: &crate::fixture::PublicItem) -> String {
 /// body (HTML when the fixture declares one, else text) plus the
 /// attachment metadata. Attachment *bytes* come from `GetAttachment`.
 fn get_item(state: &AppState, body: &str) -> Response {
-    use public_pim::{GetRequest, ItemSelector};
+    use item_read::{GetRequest, ItemSelector, Shape};
+    use public_read::Item;
 
     let request = GetRequest::read(body);
     let fixture = state.fixture();
-    let ids;
-    let selectors = match &request {
-        Ok(request) => &request.ids,
-        Err(why)
-            if xml::has_element(body, "RecurringMasterItemId")
-                || xml::all_element_attr(body, "ItemId", "Id")
-                    .iter()
-                    .any(|id| fixture.public_pim_item(&xml::unescape(id)).is_some()) =>
-        {
-            return response_message_error("GetItem", "ErrorInvalidRequest", why);
-        }
-        Err(_) => {
-            // Keep the tolerant legacy mailbox-item grammar for older harness bodies.
-            ids = xml::all_element_attr(body, "ItemId", "Id")
+    let (shape, selectors) = match request {
+        Ok(request) => (request.shape, request.ids),
+        Err(why) => {
+            let ids: Vec<_> = xml::all_element_attr(body, "ItemId", "Id")
                 .iter()
-                .map(|id| ItemSelector::Item(xml::unescape(id)))
-                .collect::<Vec<_>>();
-            &ids
+                .map(|id| xml::unescape(id))
+                .collect();
+            if xml::has_element(body, "RecurringMasterItemId")
+                || ids.iter().any(|id| fixture.public_pim_item(id).is_some())
+            {
+                return response_message_error("GetItem", "ErrorInvalidRequest", &why);
+            }
+            // Keep the tolerant legacy mail-item grammar for older harness bodies.
+            (
+                Shape::default(),
+                ids.into_iter().map(ItemSelector::Item).collect(),
+            )
         }
     };
 
     let mut messages = String::new();
-    for selector in selectors {
-        if let Ok(request) = &request
-            && let Some(row) = request.item(&fixture, selector)
-        {
-            messages.push_str(&row);
-            continue;
-        }
-        let ItemSelector::Item(id) = selector else {
-            let (code, why) = match selector {
-                ItemSelector::Master(_) => ("ErrorItemNotFound", "recurring master not found"),
-                _ => ("ErrorInvalidIdMalformed", "invalid item selector"),
-            };
-            messages.push_str(&public_pim::get_error(code, why));
-            continue;
-        };
-        match fixture.public_item(id) {
-            Some(it) => {
+    for selector in &selectors {
+        match public_read::item(&fixture, selector) {
+            Ok(Item::Pim(item)) => messages.push_str(&public_pim::get(item, &shape)),
+            Ok(Item::Mail(folder, it)) => {
                 let recipients: String = it
                     .to
                     .iter()
@@ -1003,10 +1003,7 @@ fn get_item(state: &AppState, body: &str) -> Response {
                         )
                     })
                     .collect();
-                let (class, element) = fixture
-                    .public_folder(&it.folder_id)
-                    .map(|f| item_class_for(&f.folder_class))
-                    .unwrap_or(("IPM.Note".to_string(), "Message"));
+                let (class, element) = item_class_for(&folder.folder_class);
                 let (categories, flag, is_read) = item_state_xml(it, element);
                 // Child order follows the EWS ItemType then MessageType
                 // sequence: ... Subject, Body, Attachments,
@@ -1033,20 +1030,28 @@ fn get_item(state: &AppState, body: &str) -> Response {
                     received = public_mail::timestamp_xml("DateTimeReceived", it.received_at),
                     created = public_mail::timestamp_xml("DateTimeCreated", it.created_at),
                     ck = item_change_key(it),
-                    pck = folder_ref_change_key(&fixture, &it.folder_id),
+                    pck = folder_change_key(folder),
                     body = body_xml(it),
                     attachments = attachments_xml(it),
                     has_attachments = !it.attachments.is_empty(),
                 ));
             }
-            None => {
-                messages.push_str(
-                    "<m:GetItemResponseMessage ResponseClass=\"Error\">\
+            Err(ReadError::Denied) => {
+                messages.push_str(&get_item_error(DENIED_CODE, DENIED_MESSAGE));
+            }
+            Err(ReadError::Missing) => messages.push_str(&match selector {
+                ItemSelector::Master(_) => {
+                    get_item_error("ErrorItemNotFound", "recurring master not found")
+                }
+                ItemSelector::Invalid => {
+                    get_item_error("ErrorInvalidIdMalformed", "invalid item selector")
+                }
+                ItemSelector::Item(_) => "<m:GetItemResponseMessage ResponseClass=\"Error\">\
 <m:ResponseCode>ErrorItemNotFound</m:ResponseCode>\
 <m:MessageText>item not found</m:MessageText>\
-<m:Items/></m:GetItemResponseMessage>",
-                );
-            }
+<m:Items/></m:GetItemResponseMessage>"
+                    .to_string(),
+            }),
         }
     }
     let inner = format!(
@@ -1054,6 +1059,13 @@ fn get_item(state: &AppState, body: &str) -> Response {
 </m:GetItemResponse>",
     );
     soap(&inner)
+}
+
+fn get_item_error(code: &str, why: &str) -> String {
+    format!(
+        "<m:GetItemResponseMessage ResponseClass=\"Error\"><m:MessageText>{}</m:MessageText><m:ResponseCode>{code}</m:ResponseCode></m:GetItemResponseMessage>",
+        xml::escape(why)
+    )
 }
 
 /// `GetAttachment` - serve attachment bytes by `AttachmentId`. This is
@@ -1075,8 +1087,8 @@ fn get_attachment(state: &AppState, body: &str) -> Response {
 
     let mut messages = String::new();
     for id in &ids {
-        match fixture.public_attachment(id) {
-            Some((_item, att)) => {
+        match public_read::attachment(&fixture, id) {
+            Ok(att) => {
                 let content_id = match &att.cid {
                     Some(cid) => format!("<t:ContentId>{}</t:ContentId>", xml::escape(cid)),
                     None => String::new(),
@@ -1099,13 +1111,17 @@ fn get_attachment(state: &AppState, body: &str) -> Response {
                     xml::base64_standard(&att.data),
                 ));
             }
-            None => {
-                messages.push_str(
+            Err(error) => {
+                let (code, why) = match error {
+                    ReadError::Missing => ("ErrorInvalidAttachmentId", "attachment not found"),
+                    ReadError::Denied => (DENIED_CODE, DENIED_MESSAGE),
+                };
+                messages.push_str(&format!(
                     "<m:GetAttachmentResponseMessage ResponseClass=\"Error\">\
-<m:ResponseCode>ErrorInvalidAttachmentId</m:ResponseCode>\
-<m:MessageText>attachment not found</m:MessageText>\
-<m:Attachments/></m:GetAttachmentResponseMessage>",
-                );
+<m:ResponseCode>{code}</m:ResponseCode>\
+<m:MessageText>{why}</m:MessageText>\
+<m:Attachments/></m:GetAttachmentResponseMessage>"
+                ));
             }
         }
     }

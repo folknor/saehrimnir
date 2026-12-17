@@ -2075,6 +2075,10 @@ id degrades that message to `ErrorItemNotFound`, not the batch),
 by AttachmentId alone - the loader enforces org-wide uniqueness of
 public attachment blob ids; unknown id ->
 `ErrorInvalidAttachmentId` per-item).
+Public content reads require the owning folder's `Read` right.
+`FindItem` checks it before selecting a projection. `GetItem` and
+`GetAttachment` return `ErrorAccessDenied` per denied selector.
+`FindFolder` and `GetFolder` expose the folder metadata and rights.
 Backed by the org-wide `[[public_folder]]` / `[[public_item]]`
 fixture tables (not account-scoped). Streaming lifecycle wired to
 `PushHub`: `Subscribe` mints a `SubscriptionId` bound to the

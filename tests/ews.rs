@@ -1104,12 +1104,119 @@ fn move_body(id: &str, to: &str) -> String {
 }
 
 fn code(out: &str) -> &str {
+    response_codes(out).next().unwrap()
+}
+
+fn response_codes(out: &str) -> impl Iterator<Item = &str> {
     out.split("<m:ResponseCode>")
-        .nth(1)
-        .unwrap()
-        .split('<')
-        .next()
-        .unwrap()
+        .skip(1)
+        .map(|message| message.split('<').next().unwrap())
+}
+
+#[tokio::test]
+async fn public_read_right_follows_moved_mail_and_its_attachment() {
+    let (fixture, app) = writes_app();
+    for folder in &mut fixture.write().unwrap().public_folders {
+        if matches!(folder.id.as_str(), "pf-rw2" | "pf-cal") {
+            folder.effective_rights.read = false;
+        }
+    }
+    let discover = ews(
+        &app,
+        r#"<m:GetFolder><m:FolderIds><t:FolderId Id="pf-rw2"/></m:FolderIds></m:GetFolder>"#,
+    )
+    .await;
+    assert_eq!(code(&discover), "NoError", "{discover}");
+    assert!(discover.contains("<t:Read>false</t:Read>"), "{discover}");
+
+    let attachment = r#"<m:GetAttachment><m:AttachmentIds>
+<t:AttachmentId Id="att-rw-1"/><t:AttachmentId Id="missing"/>
+</m:AttachmentIds></m:GetAttachment>"#;
+    let before = ews(&app, attachment).await;
+    assert_eq!(
+        response_codes(&before).collect::<Vec<_>>(),
+        ["NoError", "ErrorInvalidAttachmentId"],
+        "{before}"
+    );
+    assert!(before.contains("<t:Content>"), "{before}");
+
+    let moved = ews(&app, &move_body("pi-rw-1", "pf-rw2")).await;
+    assert_eq!(code(&moved), "NoError", "{moved}");
+    let (new_id, _) = change_keys(&moved).into_iter().next().unwrap();
+    let items = ews(
+        &app,
+        &format!(
+            r#"<m:GetItem><m:ItemIds><t:ItemId Id="{new_id}"/><t:ItemId Id="a&amp;b"/>
+<t:ItemId Id="pi-rw-1"/><t:ItemId Id="pi-cal-1"/></m:ItemIds></m:GetItem>"#
+        ),
+    )
+    .await;
+    assert_eq!(
+        response_codes(&items).collect::<Vec<_>>(),
+        [
+            "ErrorAccessDenied",
+            "NoError",
+            "ErrorItemNotFound",
+            "ErrorAccessDenied"
+        ],
+        "{items}"
+    );
+    assert!(!items.contains("Quarterly numbers"), "{items}");
+    assert!(!items.contains("Offsite"), "{items}");
+
+    for folder in ["pf-rw2", "pf-cal"] {
+        let found = ews(&app, &indexed_public_find(folder, 0, "", "")).await;
+        assert_eq!(code(&found), "ErrorAccessDenied", "{found}");
+        assert!(!found.contains("<t:ItemId"), "{found}");
+    }
+
+    let after = ews(&app, attachment).await;
+    assert_eq!(
+        response_codes(&after).collect::<Vec<_>>(),
+        ["ErrorAccessDenied", "ErrorInvalidAttachmentId"],
+        "{after}"
+    );
+    assert!(!after.contains("<t:Content>"), "{after}");
+}
+
+#[tokio::test]
+async fn public_read_right_gates_typed_items_and_master_selectors() {
+    let handles = handle_for("fixtures/ews-public-pim.toml");
+    for folder in &mut handles.fixture.write().unwrap().public_folders {
+        folder.effective_rights.read = false;
+    }
+    let app = ews::router(ews::AppState::for_test(handles));
+    for request in [
+        indexed_public_find("contacts", 0, "", ""),
+        r#"<m:FindItem>
+<m:CalendarView StartDate="2026-06-01T00:00:00Z" EndDate="2026-06-03T00:00:00Z" MaxEntriesReturned="2"/>
+<m:ParentFolderIds><t:FolderId Id="calendar"/></m:ParentFolderIds></m:FindItem>"#
+            .to_string(),
+    ] {
+        let found = ews(&app, &request).await;
+        assert_eq!(code(&found), "ErrorAccessDenied", "{found}");
+        assert!(!found.contains("<t:ItemId"), "{found}");
+    }
+
+    let items = ews(
+        &app,
+        r#"<m:GetItem><m:ItemIds><t:ItemId Id="ada"/><t:ItemId Id="all-day"/>
+<t:RecurringMasterItemId OccurrenceId="occ&amp;1"/><t:RecurringMasterItemId OccurrenceId="all-day"/>
+<t:RecurringMasterItemId OccurrenceId="missing"/></m:ItemIds></m:GetItem>"#,
+    )
+    .await;
+    assert_eq!(
+        response_codes(&items).collect::<Vec<_>>(),
+        [
+            "ErrorAccessDenied",
+            "ErrorAccessDenied",
+            "ErrorAccessDenied",
+            "ErrorAccessDenied",
+            "ErrorItemNotFound"
+        ],
+        "{items}"
+    );
+    assert!(!items.contains("<t:ItemId"), "{items}");
 }
 
 fn item_key(out: &str, id: &str) -> String {

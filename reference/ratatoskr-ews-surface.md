@@ -287,7 +287,16 @@ folder is read-only (`Read` alone) - what an org-wide public folder
 grants an ordinary user. `fixtures/shared-rights.toml` stages a
 read-only and a writable public folder in the same fixture.
 
-The rights are enforced by the write surface below: `Modify` for
+`FindFolder` and `GetFolder` expose folder metadata and rights even
+when `Read` is false. `FindItem` requires `Read` on the requested
+folder before selecting the mail, calendar, or contact projection.
+`GetItem` requires `Read` on the folder of each resolved item or
+recurring occurrence. `GetAttachment` checks the owning item's
+current folder, including after a move that retains the attachment id.
+A refusal returns `ErrorAccessDenied`, per selector for `GetItem` and
+per attachment id for `GetAttachment`.
+
+Writes enforce their own rights: `Modify` for
 `UpdateItem`, `Delete` for `DeleteItem`, `Delete` on the source plus
 `CreateContents` on the destination for `MoveItem`.
 `fixtures/ews-public-writes.toml` stages one folder per rights shape.
