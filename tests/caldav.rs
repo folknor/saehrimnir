@@ -1976,9 +1976,10 @@ async fn multi_account_put_under_secondary_principal_binds_event_to_secondary() 
 
 // ── RSVP / scheduling (RFC 6638 slice) ──────────────────────────────
 
-const PROPFIND_SCHEDULING: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+const PROPFIND_ACCOUNT: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
   <D:prop>
+    <C:calendar-home-set/>
     <C:calendar-user-address-set/>
     <C:schedule-outbox-URL/>
   </D:prop>
@@ -1995,42 +1996,48 @@ fn rsvp_router_with_log(log: saehrimnir::request_log::RequestLog) -> axum::Route
     caldav::router(caldav::AppState { shared })
 }
 
-/// The principal PROPFIND additionally serves the RFC 6638 scheduling
-/// props a client discovers before an RSVP: `calendar-user-address-set`
-/// (the principal's `mailto:` address) and `schedule-outbox-URL`.
+/// The client discovers the principal, then requests the calendar home and
+/// both scheduling properties in one Depth 0 principal PROPFIND.
 #[tokio::test]
-async fn propfind_principal_serves_scheduling_props() {
+async fn scheduling_discovery_walk_returns_home_address_and_outbox() {
+    let app = rsvp_router();
     let (status, body) = send_with(
-        rsvp_router(),
+        app.clone(),
         "PROPFIND",
-        "/principals/self/",
+        "/.well-known/caldav",
         Some("0"),
-        PROPFIND_SCHEDULING,
+        PROPFIND_PRINCIPAL,
     )
     .await;
     assert_eq!(status, StatusCode::MULTI_STATUS);
     assert!(
-        body.contains("calendar-user-address-set"),
-        "missing address-set: {body}"
+        body.contains("<D:href>/principals/self/</D:href>"),
+        "{body}"
+    );
+
+    let (status, body) = send_with(
+        app,
+        "PROPFIND",
+        "/principals/self/",
+        Some("0"),
+        PROPFIND_ACCOUNT,
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(
+        body.contains("<C:calendar-home-set><D:href>/calendars/self/</D:href>"),
+        "{body}"
     );
     assert!(
-        body.contains("mailto:self@example.test"),
-        "missing self mailto: {body}"
+        body.contains("<C:calendar-user-address-set><D:href>mailto:self@example.test</D:href>"),
+        "{body}"
     );
     assert!(
-        body.contains("schedule-outbox-URL"),
-        "missing outbox prop: {body}"
-    );
-    assert!(
-        body.contains("/calendars/self/outbox/"),
-        "missing outbox href: {body}"
+        body.contains("<C:schedule-outbox-URL><D:href>/calendars/self/outbox/</D:href>"),
+        "{body}"
     );
 }
 
-/// The two single-prop PROPFIND bodies a client sends to discover scheduling, verbatim
-/// (`caldav client.rs::PROPFIND_CALENDAR_USER_ADDRESS` /
-/// `PROPFIND_SCHEDULE_OUTBOX`). It asks for ONE prop per request, not
-/// both together.
 const PROPFIND_CALENDAR_USER_ADDRESS_ONLY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
   <D:prop>
@@ -2045,35 +2052,9 @@ const PROPFIND_SCHEDULE_OUTBOX_ONLY: &str = r#"<?xml version="1.0" encoding="utf
   </D:prop>
 </D:propfind>"#;
 
-/// The scheduling discovery walk in the shape a client drives it: a root
-/// PROPFIND for `current-user-principal`, then ONE further PROPFIND per
-/// scheduling fact against that principal at Depth 0.
-///
-/// This matters more than it used to. A client derives
-/// RSVP support from whether both facts come back non-empty rather than
-/// hardcoding it, so a fixture that answers the combined two-prop body
-/// but not the single-prop ones would report the entire RSVP surface as
-/// unsupported - and a consumer's RSVP gate would go red without any
-/// request ever failing.
+/// Principal PROPFIND selects each scheduling property independently.
 #[tokio::test]
-async fn scheduling_discovery_walk_matches_single_prop_propfinds() {
-    // 1. Root PROPFIND resolves the principal that the next PROPFINDs ask.
-    let (status, body) = send_with(
-        rsvp_router(),
-        "PROPFIND",
-        "/",
-        Some("0"),
-        PROPFIND_PRINCIPAL,
-    )
-    .await;
-    assert_eq!(status, StatusCode::MULTI_STATUS);
-    assert!(
-        body.contains("/principals/self/"),
-        "root PROPFIND did not name the principal: {body}"
-    );
-
-    // 2. The calendar-user-address, alone. This is the `Originator` of
-    // the outbox POST and the `ATTENDEE` of the iTIP REPLY.
+async fn principal_propfind_serves_only_requested_scheduling_props() {
     let (status, body) = send_with(
         rsvp_router(),
         "PROPFIND",
@@ -2098,7 +2079,6 @@ async fn scheduling_discovery_walk_matches_single_prop_propfinds() {
         "props are gated per request, not dumped wholesale: {body}"
     );
 
-    // 3. The schedule outbox, alone. This is where the REPLY is POSTed.
     let (status, body) = send_with(
         rsvp_router(),
         "PROPFIND",
@@ -2123,59 +2103,43 @@ fn no_scheduling_router() -> axum::Router {
     caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
-/// `[caldav] scheduling = false` stages a plain RFC 4791 store: the
-/// FALSE branch of a client's derived RSVP capability.
-///
-/// Three things must hold together, and each one alone would be a
-/// misleading fixture:
-///
-/// - neither scheduling prop comes back, so a client
-///   computes scheduling as unavailable and reports no RSVP support;
-/// - the outbox is not routable either, so a consumer that GUESSED the
-///   conventional URL cannot succeed against a server that reported no
-///   scheduling (advertising nothing while still honouring the POST
-///   would stage a shape no real server has);
-/// - the rest of the RFC 4791 surface is untouched - discovery,
-///   calendar-home-set, the calendar listing and the events still
-///   work. `event_rsvp` is the only capability that moves; a fixture
-///   that took the whole calendar surface down with it would pass a
-///   naive "rsvp is false" assertion while proving nothing.
+/// Disabled scheduling leaves the calendar home and events discoverable.
+/// An address from Basic credentials still needs an advertised outbox.
 #[tokio::test]
 async fn scheduling_can_be_switched_off_per_fixture() {
-    // 1. calendar-user-address-set: absent.
+    let app = no_scheduling_router();
     let (status, body) = send_with(
-        no_scheduling_router(),
+        app.clone(),
         "PROPFIND",
-        "/principals/self/",
+        "/.well-known/caldav",
         Some("0"),
-        PROPFIND_CALENDAR_USER_ADDRESS_ONLY,
+        PROPFIND_PRINCIPAL,
     )
     .await;
     assert_eq!(status, StatusCode::MULTI_STATUS);
     assert!(
-        !body.contains("calendar-user-address-set"),
-        "scheduling-less fixture advertised a calendar-user-address: {body}"
+        body.contains("<D:href>/principals/self/</D:href>"),
+        "{body}"
     );
-    assert!(!body.contains("mailto:"), "{body}");
 
-    // 2. schedule-outbox-URL: absent.
     let (status, body) = send_with(
-        no_scheduling_router(),
+        app.clone(),
         "PROPFIND",
         "/principals/self/",
         Some("0"),
-        PROPFIND_SCHEDULE_OUTBOX_ONLY,
+        PROPFIND_ACCOUNT,
     )
     .await;
     assert_eq!(status, StatusCode::MULTI_STATUS);
     assert!(
-        !body.contains("schedule-outbox-URL"),
-        "scheduling-less fixture advertised an outbox: {body}"
+        body.contains("<C:calendar-home-set><D:href>/calendars/self/</D:href>"),
+        "{body}"
     );
-    assert!(!body.contains("/outbox/"), "{body}");
+    assert!(!body.contains("calendar-user-address-set"), "{body}");
+    assert!(!body.contains("schedule-outbox-URL"), "{body}");
 
-    // 3. The outbox is not a resource at all.
-    let resp = no_scheduling_router()
+    let resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -2190,31 +2154,7 @@ async fn scheduling_can_be_switched_off_per_fixture() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-    // 4. The plain RFC 4791 surface is intact: principal discovery,
-    // calendar home, and the event listing all still resolve.
-    let (status, body) = send_with(
-        no_scheduling_router(),
-        "PROPFIND",
-        "/",
-        Some("0"),
-        PROPFIND_PRINCIPAL,
-    )
-    .await;
-    assert_eq!(status, StatusCode::MULTI_STATUS);
-    assert!(body.contains("/principals/self/"), "{body}");
-
-    let (status, body) = send_with(
-        no_scheduling_router(),
-        "PROPFIND",
-        "/principals/self/",
-        Some("0"),
-        PROPFIND_CALENDAR_HOME,
-    )
-    .await;
-    assert_eq!(status, StatusCode::MULTI_STATUS);
-    assert!(body.contains("/calendars/self/"), "{body}");
-
-    let resp = no_scheduling_router()
+    let resp = app
         .oneshot(
             Request::builder()
                 .method("GET")
@@ -2467,7 +2407,7 @@ async fn delete_calendar_cross_principal_404s_and_leaves_it_listed() {
 
 // ── RFC 6578 sync-collection ────────────────────────────────────────
 
-/// A sync-collection body as a client sends it, verbatim in shape.
+/// A level-1 sync report requesting validators and content types.
 fn sync_body(token: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -2869,12 +2809,12 @@ async fn mkcalendar_cannot_take_another_principals_deleted_calendar_id() {
 
 // ── calendar-query text-match / prop-filter ─────────────────────────
 
-/// A text-match query body as a client sends it, verbatim in shape.
+/// An event-search REPORT requesting href metadata.
 fn text_query(property: &str, needle: &str, extra: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
-  <D:prop><D:getetag/></D:prop>
+  <D:prop><D:resourcetype/><D:getetag/></D:prop>
   <C:filter>
     <C:comp-filter name="VCALENDAR">
       <C:comp-filter name="VEVENT">
@@ -2907,8 +2847,7 @@ async fn query_hits(app: axum::Router, body: &str) -> (StatusCode, Vec<String>) 
 }
 
 /// The four legs of an event search, each filtering on its own
-/// property with a case fold, and returning only the etag it
-/// asked for.
+/// property with a case fold and requesting href metadata.
 #[tokio::test]
 async fn calendar_query_text_match_filters_each_property() {
     for (property, needle, want) in [
@@ -2922,13 +2861,17 @@ async fn calendar_query_text_match_filters_each_property() {
         assert_eq!(status, StatusCode::MULTI_STATUS);
         assert_eq!(hits, want, "{property} ~ {needle}");
     }
-    let (_, response) = send(
+    let (status, response) = send(
         "REPORT",
         "/calendars/account-1/cal-work/",
         Some("1"),
         &text_query("SUMMARY", "standup", ""),
     )
     .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(response.contains("<D:resourcetype/>"), "{response}");
+    assert!(response.contains("</D:getetag>"), "{response}");
+    assert!(!response.contains("404 Not Found"), "{response}");
     assert!(!response.contains("calendar-data"), "{response}");
 }
 

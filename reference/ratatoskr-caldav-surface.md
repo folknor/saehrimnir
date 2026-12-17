@@ -60,17 +60,22 @@ events are not resources: `GET` on them is 404.
    responds identically; ratatoskr doesn't redirect so we don't
    either.
 
-2. PROPFIND on `/principals/{user}/` with body asking for
-   `caldav:calendar-home-set` (and the DAV namespace):
+2. Depth 0 PROPFIND on `/principals/{user}/`. The client requests the
+   calendar home and the scheduling properties together.
 
    ```xml
    <propfind xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
-     <prop><C:calendar-home-set/></prop>
+     <prop>
+       <C:calendar-home-set/>
+       <C:calendar-user-address-set/>
+       <C:schedule-outbox-URL/>
+     </prop>
    </propfind>
    ```
 
    Returns `<C:calendar-home-set><href>/calendars/{user}/</href></C:calendar-home-set>`.
-   When requested, `DAV:displayname` returns the fixture account name
+   See Scheduling for the scheduling properties. When requested,
+   `DAV:displayname` returns the fixture account name
    for the `{user}` in the principal URL.
 
 3. PROPFIND on `/calendars/{user}/` with Depth=1 listing
@@ -139,7 +144,8 @@ predefined ones or a character reference) is 400, and the report is
 chosen by the expanded name of the root element. A root naming no
 modelled report is 403 with `<D:supported-report/>`. Each member row
 carries exactly the properties the body's `<D:prop>` names among
-`getetag`, `getcontenttype` and `C:calendar-data`, plus a 404
+`resourcetype` (empty for an event), `getetag`, `getcontenttype` and
+`C:calendar-data`, plus a 404
 propstat for any other requested property; a body with no `<D:prop>`
 gets `getetag` and `calendar-data`.
 
@@ -196,8 +202,10 @@ href naming no member of the calendar is a status-only 404 row.
   ignored: the bytes served are the raw ones).
 - `<C:prop-filter name="...">` with no test (the property is
   defined), `<C:is-not-defined/>`, or `<C:text-match>` with
-  `collation` and `negate-condition` - the four legs the client's event
-  search sends (SUMMARY, DESCRIPTION, LOCATION, ATTENDEE). Matched
+  `collation` and `negate-condition`. The client's event search sends
+  four text-match reports, one each for SUMMARY, DESCRIPTION, LOCATION
+  and ATTENDEE. Each requests `DAV:resourcetype` and `DAV:getetag`,
+  then the client hydrates candidates and filters them locally. Matched
   against the SERVED iCalendar body, per VEVENT: every prop-filter
   must hold on the same VEVENT, a nested component's properties (a
   VALARM's DESCRIPTION) are not the event's, a raw multi-VEVENT
@@ -207,10 +215,10 @@ href naming no member of the calendar is a status-only 404 row.
   under either polarity; `negate-condition` applies to each
   occurrence. Collations: `i;octet` exact, `i;ascii-casemap` (the
   default) ASCII fold, `i;unicode-casemap` lower-casing both sides
-  with full Unicode case mapping - deliberately the fold the client's
-  local search applies rather than RFC 5051's titlecase +
-  decomposition, so a server match covers everything the client's
-  own re-filter would accept. An unknown collation is 403
+  with full Unicode case mapping, as in the client's local search.
+  The values can differ between the two stages. For example, the report
+  matches a served ATTENDEE URI and the hydrated client matches the
+  percent-decoded mailbox of a `mailto:` attendee. An unknown collation is 403
   `<C:supported-collation/>`.
 - A comp-filter naming another component (VTODO, ...) matches
   nothing. Shapes not modelled (`param-filter`, a time-range on a
@@ -278,8 +286,9 @@ takes exactly one `<D:sync-token>`, one `<D:sync-level>` (`1`, or
   (destroyed, or moved to another calendar) is a status-only 404 row.
   No change is a 207 with no rows.
 - Any other token (malformed, another collection's, pre-reset, or
-  evicted from the log) is 403 `<D:valid-sync-token/>`, which the client
-  reads as an invalid cursor and answers by rebuilding the calendar.
+  evicted from the log) is 403 `<D:valid-sync-token/>`. The client
+  surfaces `CursorInvalid` scoped to that calendar's events on this
+  response or on HTTP 410.
 - A `<D:limit><D:nresults>` smaller than the result is 507
   `<D:number-of-matches-within-limits/>` (the whole result or none;
   part of it with the head token would lose the rest). No report is
@@ -439,8 +448,11 @@ body (which would otherwise go on serving the bytes it replaced).
 With `[caldav] scheduling = true` (the default), principal PROPFIND
 returns the requested `calendar-user-address-set` (the account's
 `mailto:` address) and `schedule-outbox-URL`
-(`/calendars/{user}/outbox/`). With scheduling disabled, both
-properties are omitted and the outbox POST returns 404.
+(`/calendars/{user}/outbox/`). Each property is selected independently.
+The client needs a scheduling address and an outbox URL to offer RSVP.
+A configured Basic login mailbox can supply the address if discovery
+returns none. With scheduling disabled, both scheduling properties are
+omitted and the outbox POST returns 404.
 
 The outbox accepts the client's iTIP REPLY and returns an empty
 HTTP 200. The request log captures the Originator and Recipient
@@ -483,9 +495,10 @@ precondition. Relocation goes through `MOVE`. The CalDAV PUT also
 refuses a body `UID` other than the URL id (400).
 
 `MOVE` relocates an event between two calendars of one principal
-(RFC 4918 section 9.9), which is how the client moves an event; it only
-falls back to PUT-then-DELETE on 405 / 501, and that PUT would meet
-the 409 above. The move is one in-place calendar change recording
+(RFC 4918 section 9.9). The client attempts a create-only PUT followed
+by source cleanup when MOVE receives a confirmed 405 or 501 refusal.
+The destination PUT would meet the 409 above while the source exists.
+The move is one in-place calendar change recording
 `event_updated`, so the change log reports an update account-wide, a
 tombstone in the calendar it left and a create in the one it joined.
 `Destination` may be path-absolute or an absolute `http` URI on the
@@ -513,8 +526,7 @@ form, does get one. MOVE leaves the stored bytes unchanged and returns
 the destination's fresh tag.
 
 An unmodelled verb answers `405 Method Not Allowed` with the
-listener's `Allow` list, the status the client reads as "the server
-does not implement this"; a 404 would read as a missing resource.
+listener's `Allow` list.
 
 ## ETag / CTag derivation
 

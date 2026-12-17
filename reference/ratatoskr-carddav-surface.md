@@ -122,7 +122,8 @@ prefixes. What vCard cannot carry is preserved on update: email
 display names (by address) and groups. The merged contact must hold at
 most one primary per list, else 400. Setting `malformed_vcard = true`
 serves a card with an unterminated quoted EMAIL parameter to exercise
-the client's `failed_ids` path.
+the client's `failed_ids` path. Hydration records the fetched href
+when the card fails to parse.
 
 ### Names
 

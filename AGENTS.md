@@ -1952,7 +1952,8 @@ calendar zone that frames DATE values on REPORTs naming no
 returns the iCalendar body + ETag; `REPORT calendar-multiget`
 batch-fetches by href list (status-only 404 for unknown hrefs);
 `REPORT calendar-query` honours `<C:time-range>` on VEVENT and
-`prop-filter` / `text-match` (the client's four event-search legs)
+`prop-filter` / `text-match` (the client's four event-search legs
+for SUMMARY, DESCRIPTION, LOCATION and ATTENDEE)
 judged per VEVENT of the served body, refusing unmodelled filter
 shapes and collations with the named 403 rather than answering
 unfiltered; `REPORT sync-collection` (RFC 6578) walks
@@ -1978,10 +1979,10 @@ preconditions: a model limit, not RFC `no-uid-conflict` (which is
 per collection) - the record id is the resource name and every
 other surface and the change log address records by bare id, so a
 second live record would collapse into the first. `MOVE` relocates
-an event between two calendars of one principal (the client's
-relocation; it falls back to PUT-then-DELETE only on 405 / 501) as
-one in-place calendar change recording `event_updated`, and an
-unmodelled verb answers 405 with `Allow`. The CardDAV listener
+an event between two calendars of one principal as one in-place
+calendar change recording `event_updated`. A confirmed MOVE refusal
+with 405 or 501 lets the client attempt PUT followed by source cleanup.
+An unmodelled verb answers 405 with `Allow`. The CardDAV listener
 applies the same three rules to contacts. See
 `reference/ratatoskr-caldav-surface.md` § "Mutations". `DELETE` removes
 the event with the same If-Match semantics. Mutations land on
@@ -2002,20 +2003,16 @@ a `calendar_created` transition; Graph `/v1.0/me/calendars`
 405 on an existing calendar id and 404 under an unknown
 principal. v0 explicitly does not implement PROPPATCH or ACLs.
 
-RFC 6638 scheduling is a deliberate slice, not a full
-implementation, and it is now CAPABILITY-BEARING: the client derives
-`pim_methods.event_rsvp` from what discovery returns
-(`caldav capabilities.rs::scheduling_available`) instead of
-hardcoding it, so what the principal PROPFIND advertises decides
-whether the consumer's whole RSVP surface is reported as supported.
-Two facts must come back non-empty, and the client asks for them in
-SEPARATE single-prop PROPFINDs at Depth 0, each preceded by a root
-PROPFIND for `current-user-principal`:
+The client looks up `current-user-principal`, then requests
+`CALDAV:calendar-home-set` and both RFC 6638 scheduling properties
+in one Depth 0 PROPFIND on that principal.
 `CALDAV:calendar-user-address-set` (the `mailto:` of the account's
 own address - the `Originator` of the outbox POST and the
 `ATTENDEE` of the REPLY) and `CALDAV:schedule-outbox-URL`
-(`/calendars/{user}/outbox/`). `propfind_principal` serves both,
-gated per requested prop.
+(`/calendars/{user}/outbox/`) are selected independently. The
+client offers RSVP when it has a scheduling address and an outbox
+URL. A configured Basic login mailbox can supply the address if
+the set is absent.
 
 `[caldav] scheduling = false` stages the other branch: a plain
 RFC 4791 store. It omits BOTH props (an empty element would be a
@@ -2033,8 +2030,8 @@ scheduling is the only difference between them.
 REPLY with a bare 2xx and records `schedule_reply` /
 `originator` / `recipient` / `itip` in the request log; there is no
 schedule-response XML, no inbox, and no delivery to the organizer.
-`tests/caldav.rs::scheduling_discovery_walk_matches_single_prop_propfinds`
-pins the walk in the client's shape.
+`tests/caldav.rs` covers the combined discovery request with scheduling
+enabled and disabled, and separate requests for individual properties.
 
 EWS (Exchange Web Services SOAP + Autodiscover): complete for v0's
 public-folder read path + streaming push (drives ratatoskr A5b).

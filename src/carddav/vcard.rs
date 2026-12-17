@@ -28,10 +28,9 @@
 //!   neither the model nor the residue can hold is refused.
 //!
 //! Deliberate malformed affordance: a contact flagged
-//! `malformed_vcard` serializes to a body carrying an unterminated
-//! quoted parameter, which the client's tokenizer rejects (missing closing
-//! quote). The client then records the resource id as failed
-//! rather than treating the absence as a deletion.
+//! `malformed_vcard` serializes to a body carrying an unterminated quoted
+//! EMAIL parameter. The client's parser rejects the card and hydration
+//! records the resource in `failed_ids`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -124,9 +123,8 @@ fn push_residue(out: &mut String, contact: &Contact) {
     }
 }
 
-/// A body the client cannot tokenize: the EMAIL parameter opens a quoted
-/// value that is never closed, which the client's content-line splitter
-/// rejects with "missing a closing quote".
+/// Emit an EMAIL line whose TYPE parameter has an opening quote and no
+/// closing quote, so parsing fails at the parameter value.
 fn malformed_vcard(contact: &Contact) -> String {
     let mut out = String::new();
     push_line(&mut out, "BEGIN:VCARD");

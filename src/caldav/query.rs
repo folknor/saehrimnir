@@ -24,11 +24,10 @@
 //!
 //! Collations: `i;octet` is exact, `i;ascii-casemap` folds ASCII, and
 //! `i;unicode-casemap` lower-cases both sides with Rust's full Unicode
-//! mapping. That last one deliberately is not RFC 5051's titlecase +
-//! decomposition: it is exactly the fold the consuming client's local
-//! search applies (the CalDAV client re-runs its own match over what this report
-//! returns), so a positive server match covers every resource the
-//! client would have matched. An unknown collation is 403
+//! mapping. The CalDAV client uses the same fold when it filters hydrated
+//! events. It can search a different spelling, such as a percent-decoded
+//! attendee mailbox, while this report searches the served URI.
+//! An unknown collation is 403
 //! `CALDAV:supported-collation`.
 
 use axum::http::StatusCode;

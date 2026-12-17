@@ -385,22 +385,10 @@ fn propfind_principal(fixture: &crate::fixture::Fixture, user: &str, body: &str)
             xml::escape(&account.name),
         ));
     }
-    // RFC 6638 scheduling discovery gates the client RSVP capability.
-    // `calendar-user-address-set` is the principal's own address (a
-    // `mailto:` of `account.name` by the fixture convention). `schedule-outbox-URL`
-    // points at the collection the client POSTs the iTIP REPLY to during an
-    // RSVP.
-    //
-    // A client may DERIVE its RSVP capability from these rather than
-    // hardcoding it (the CalDAV client requires both
-    // non-empty), so what this block emits decides whether the
-    // consumer reports RSVP as supported at all. `[caldav] scheduling
-    // = false` omits both, which is how a fixture stages a plain
-    // RFC 4791 store - the FALSE branch of that derivation, and the
-    // case the derivation exists for. Omission is deliberate over
-    // emitting an empty element: a 207 that carries the property with
-    // no href is a half-answer real servers do not give, and it would
-    // conflate "no scheduling" with "scheduling, address unknown".
+    // The client's Depth 0 principal lookup requests calendar-home-set
+    // and both RFC 6638 properties together. Select each requested
+    // property independently. Omitting the outbox when scheduling is
+    // disabled keeps RSVP unavailable even with a configured address.
     if fixture.caldav.scheduling {
         if requested.contains("calendar-user-address-set") {
             props.push_str(&format!(
@@ -922,10 +910,11 @@ fn handle_report(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8])
     dav_error(StatusCode::FORBIDDEN, "<D:supported-report/>")
 }
 
-/// Which properties a REPORT's `<D:prop>` asked for, among the three a
+/// Which properties a REPORT's `<D:prop>` asked for, among the four a
 /// calendar member serves. Anything else requested is collected into
 /// `missing` for the 404 propstat, echoed under its own namespace.
 pub(crate) struct ReportProps {
+    resource_type: bool,
     pub etag: bool,
     pub content_type: bool,
     pub data: bool,
@@ -940,13 +929,16 @@ impl ReportProps {
             return Ok(None);
         };
         let mut out = Self {
+            resource_type: false,
             etag: false,
             content_type: false,
             data: false,
             missing: String::new(),
         };
         for p in &prop.children {
-            if p.is(xml::DAV, "getetag") {
+            if p.is(xml::DAV, "resourcetype") {
+                out.resource_type = true;
+            } else if p.is(xml::DAV, "getetag") {
                 out.etag = true;
             } else if p.is(xml::DAV, "getcontenttype") {
                 out.content_type = true;
@@ -967,6 +959,7 @@ impl ReportProps {
     /// and the iCalendar body.
     pub(crate) fn etag_and_data() -> Self {
         Self {
+            resource_type: false,
             etag: true,
             content_type: false,
             data: true,
@@ -984,6 +977,9 @@ impl ReportProps {
         ev: &crate::fixture::Event,
     ) {
         let mut found = String::new();
+        if self.resource_type {
+            found.push_str("<D:resourcetype/>");
+        }
         if self.etag {
             found.push_str(&format!(
                 "<D:getetag>{}</D:getetag>",
@@ -1608,11 +1604,10 @@ fn mkcalendar_timezone(body: &str) -> Result<Option<String>, Response> {
 }
 
 /// `MOVE` of an event resource to another calendar of the same
-/// principal (RFC 4918 section 9.9). This is how the client relocates an
-/// event between calendars; it only falls back to PUT-then-DELETE on a
-/// 405 / 501, and the mock refuses that PUT anyway (see `handle_put`:
-/// the model holds one live record per id), so MOVE is the one
-/// relocation path.
+/// principal (RFC 4918 section 9.9). A confirmed MOVE refusal with
+/// 405 or 501 lets the client attempt PUT then DELETE. The mock's
+/// one-live-record-per-id rule still refuses that PUT while the source
+/// exists (see `handle_put`), so relocation here requires MOVE.
 ///
 /// The move is one in-place `calendar_id` change inside one
 /// `Fixture::mutate` recording `event_updated`; the change log derives
@@ -1777,9 +1772,7 @@ pub(crate) fn destination_path(headers: &HeaderMap) -> Result<String, Response> 
 }
 
 /// 405 for a verb the listener does not model, naming the ones it does
-/// (RFC 9110 section 15.5.6 requires `Allow`). The client reads 405 / 501
-/// as "the server does not implement this" and takes its fallback; a
-/// 404 would read as a missing resource and fail the operation instead.
+/// (RFC 9110 section 15.5.6 requires `Allow`).
 pub(crate) fn method_not_allowed(allow: &'static str) -> Response {
     Response::builder()
         .status(StatusCode::METHOD_NOT_ALLOWED)
