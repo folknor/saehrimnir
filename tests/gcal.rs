@@ -539,6 +539,126 @@ fn recurrence_router() -> axum::Router {
 }
 
 #[tokio::test]
+async fn gcal_event_search_matches_fields_and_rejects_sync_tokens() {
+    let r = router();
+    let list = "/calendar/v3/calendars/cal-work/events";
+    for q in [
+        "STANDUP",
+        "agenda+in+the+deck",
+        "%20conf%20room%20a%20",
+        "ALICE",
+        "alice%40example.com",
+        "BOB",
+        "carol%40example.com",
+    ] {
+        let (status, page) = http(&r, "GET", &format!("{list}?q={q}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{q}: {page}");
+        assert_eq!(page["items"].as_array().unwrap().len(), 1, "{q}");
+        assert_eq!(page["items"][0]["id"], "ev-001");
+        assert!(page.get("nextSyncToken").is_none());
+    }
+    let (_, page) = http(&r, "GET", &format!("{list}?q=ev-001"), None).await;
+    assert_eq!(page["items"], json!([]));
+    let (_, page) = http(&r, "GET", &format!("{list}?q="), None).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    assert!(page.get("nextSyncToken").is_none());
+    let (status, error) = http(&r, "GET", &format!("{list}?q=&syncToken=x"), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["errors"][0]["reason"], "badRequest");
+}
+
+#[tokio::test]
+async fn gcal_event_search_pages_effective_instances() {
+    let r = recurrence_router();
+    let list = "/calendar/v3/calendars/cal-work/events";
+    let (status, _) = http(
+        &r,
+        "PATCH",
+        &format!("{list}/ev-weekly_20260119T090000Z"),
+        Some(json!({"summary": "Sprint demo"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, demo) = http(
+        &r,
+        "GET",
+        &format!("{list}?singleEvents=true&orderBy=startTime&q=SPRINT+DEMO"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(demo["items"].as_array().unwrap().len(), 1);
+    assert_eq!(demo["items"][0]["id"], "ev-weekly_20260119T090000Z");
+
+    let search = format!("{list}?singleEvents=true&orderBy=startTime&q=team+sync&maxResults=1");
+    let (_, first) = http(&r, "GET", &search, None).await;
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["items"][0]["id"], "ev-weekly_20260121T090000Z");
+    let token = first["nextPageToken"].as_str().unwrap();
+    let (_, second) = http(&r, "GET", &format!("{search}&pageToken={token}"), None).await;
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert_eq!(second["items"][0]["id"], "ev-weekly_20260123T090000Z");
+    assert!(second.get("nextSyncToken").is_none());
+
+    for (show_deleted, expected) in [("", 0), ("&showDeleted=true", 2)] {
+        let (_, page) = http(
+            &r,
+            "GET",
+            &format!("{list}?singleEvents=true&q=pay-day{show_deleted}"),
+            None,
+        )
+        .await;
+        let cancelled = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["status"] == "cancelled")
+            .count();
+        assert_eq!(cancelled, expected);
+    }
+}
+
+#[tokio::test]
+async fn gcal_event_search_finds_edits_beyond_the_open_ended_series_cap() {
+    let r = recurrence_router();
+    let list = "/calendar/v3/calendars/cal-work/events";
+    let (status, created) = http(
+        &r,
+        "POST",
+        list,
+        Some(json!({
+            "summary": "Routine check",
+            "start": {"dateTime": "2026-01-01T09:00:00Z"},
+            "end": {"dateTime": "2026-01-01T09:30:00Z"},
+            "recurrence": ["RRULE:FREQ=DAILY"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let master = created["id"].as_str().unwrap();
+    let late_slot = format!("{master}_20300101T090000Z");
+    let (status, _) = http(
+        &r,
+        "PATCH",
+        &format!("{list}/{late_slot}"),
+        Some(json!({"location": "Offsite"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, page) = http(
+        &r,
+        "GET",
+        &format!("{list}?singleEvents=true&orderBy=startTime&q=offsite&showDeleted=true"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["id"], late_slot);
+    assert!(page.get("nextPageToken").is_none());
+}
+
+#[tokio::test]
 async fn gcal_recurring_event_emits_rrule_array() {
     let r = recurrence_router();
     let (status, v) = http(&r, "GET", "/calendar/v3/calendars/cal-work/events", None).await;

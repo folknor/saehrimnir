@@ -35,6 +35,9 @@ In order:
    - Subsequent calls: `syncToken=<previous>` instead of
      `timeMin`/`timeMax`.
    - All calls: optional `pageToken` for mid-list paging.
+   - Event search: `singleEvents=true&orderBy=startTime&q=...` with
+     `showDeleted=true` when the caller requests cancelled events
+     (see "Event search" below).
    - Mock: a supplied `timeMin` / `timeMax` must be a strict RFC 3339
      date-time WITH an offset (Google requires it), else 400
      `badRequest`; an absent one is open. The sub-second part is
@@ -222,10 +225,27 @@ read.
   `"sync token"` (case-insensitive) and the `"410"` substring.
 - Token equals current `state` → empty `items[]`, same token
   echoed as `nextSyncToken`.
-- No token → full event list, paged via `nextPageToken`,
-  terminating page carries `nextSyncToken`. Mid-pages must NOT
-  emit `nextSyncToken` (ratatoskr would persist it before
-  reading the next page).
+- No token → event list, paged via `nextPageToken`. The terminating
+  page carries `nextSyncToken` for an unexpanded list without `q`.
+  Mid-pages never emit `nextSyncToken` (ratatoskr would persist it
+  before reading the next page).
+
+## Event search
+
+The mock treats `q` as a literal substring after trimming whitespace
+and lowercasing both the query and the candidate fields. Absent, empty
+and whitespace-only queries match all text. The substring must occur
+within one field: `summary`, `description`, `location`, or an
+organizer or attendee email address or display name.
+
+An expanded search matches each instance's effective fields, including
+edits. With `showDeleted=true`, a cancelled instance matches its
+master's text and is served as a stub. Without expansion, the
+search matches the master text. The range bounds still apply and
+pagination walks the sorted set of matches.
+
+Combining `q` with `syncToken` is 400 `badRequest`, even for
+`q=`. A search page carries no `nextSyncToken`.
 
 ## Tombstones
 
@@ -236,7 +256,8 @@ list walks the calendar's change-log presence (the same ledger
 Graph / CalDAV / JMAP writes feed): an event that left the calendar
 since the token - deleted, or moved to another calendar - comes back
 as that stub, and an event that arrived or changed comes back whole.
-A list without a token returns live events only.
+A list without a token returns live events and, for an expanded list
+with `showDeleted=true`, cancelled recurrence instances.
 
 ## Recurrence instances (`singleEvents=true`)
 
@@ -262,7 +283,7 @@ after COUNT, exact span per instance):
   cancelled stub `{id, status: "cancelled", recurringEventId,
   originalStartTime}`, the deletion notice the client reads.
 - With no `timeMax` each series yields at most 1000 instances (counted
-  after the window and `showDeleted` filters); a bounded window is
+  after the window, `showDeleted` and search filters); a bounded window is
   served whole.
 - An expanded list carries no `nextSyncToken`, and `syncToken` with
   `singleEvents=true` is 400: the change log records masters, so a

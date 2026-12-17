@@ -33,6 +33,7 @@ use super::{AppState, error, ok_json};
 use crate::fixture::{
     Address, Calendar, Event, EventAttendee, Fixture, MutationDiff, ParticipationStatus,
 };
+use crate::recurrence::{Occurrence, Series};
 
 /// Resolve the request's bearer to the account it authorizes,
 /// falling back to primary. See `gmail::mail::bearer_account` for
@@ -88,6 +89,7 @@ struct ListParams {
     max_results: Option<usize>,
     #[serde(default, rename = "orderBy")]
     order_by: Option<String>,
+    q: Option<String>,
 }
 
 // ── calendarList ────────────────────────────────────────────────────
@@ -181,6 +183,43 @@ fn check_if_match(headers: &HeaderMap, fix: &Fixture, e: &Event) -> Result<(), R
 
 // ── events list ─────────────────────────────────────────────────────
 
+struct ListRow<'a> {
+    start: jiff::Timestamp,
+    id: String,
+    event: ListedEvent<'a>,
+}
+
+enum ListedEvent<'a> {
+    Stored(&'a Event),
+    Instance(&'a Event, Occurrence),
+}
+
+impl ListRow<'_> {
+    fn serialize(self, fixture: &Fixture) -> Value {
+        match self.event {
+            ListedEvent::Stored(event) => serialize_event(fixture, event),
+            ListedEvent::Instance(master, occ) if occ.excluded => {
+                cancelled_instance(fixture, master, &occ, &self.id)
+            }
+            ListedEvent::Instance(master, occ) => {
+                serialize_instance(fixture, master, &occ, &self.id)
+            }
+        }
+    }
+}
+
+/// Match the lowercased literal against Google's searchable event fields.
+fn matches_event_text(event: &Event, query: &str) -> bool {
+    let matches = |text: &str| text.to_lowercase().contains(query);
+    let matches_address =
+        |address: &Address| matches(&address.email) || address.name.as_deref().is_some_and(matches);
+    matches(&event.subject)
+        || event.body_text.as_deref().is_some_and(matches)
+        || event.location.as_deref().is_some_and(matches)
+        || event.organizer.as_ref().is_some_and(matches_address)
+        || event.attendees.iter().any(|a| matches_address(&a.address))
+}
+
 async fn list_events(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -225,6 +264,13 @@ async fn list_events(
     // edit. The client never sends a syncToken here, so the combination is
     // refused rather than answered with masters.
     let single_events = params.single_events == Some(true);
+    if params.q.is_some() && params.sync_token.is_some() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "syncToken cannot be combined with q",
+            "badRequest",
+        );
+    }
     if single_events && params.sync_token.is_some() {
         return error(
             StatusCode::BAD_REQUEST,
@@ -309,8 +355,9 @@ async fn list_events(
     let events = fixture
         .events_for(&account_id)
         .filter(|e| e.calendar_id == calendar);
-    // Each row: its sort start, its id, its body.
-    let mut all: Vec<(jiff::Timestamp, String, Value)> = Vec::new();
+    let query = params.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let query = query.map(str::to_lowercase);
+    let mut all = Vec::new();
     for e in events {
         // A stored id in the instance namespace would be published here
         // and then routed as an occurrence on lookup: refuse loudly.
@@ -331,10 +378,13 @@ async fn list_events(
                 time_min,
                 time_max,
                 params.show_deleted == Some(true),
+                query.as_deref(),
             ));
         } else {
             let frame = calendar_frame(&fixture, e);
-            if event_in_window(&frame, e, time_min, time_max) {
+            if query.as_deref().is_none_or(|q| matches_event_text(e, q))
+                && event_in_window(&frame, e, time_min, time_max)
+            {
                 // `orderBy=startTime` orders an all-day date at its
                 // frame's midnight, as the window placed it.
                 let at = if e.is_all_day {
@@ -357,14 +407,18 @@ async fn list_events(
                 // Deliberately not built: the client lists Google calendars
                 // only with singleEvents=true, where edited and cancelled
                 // instances are served (the expanded branch above).
-                all.push((at, e.id.clone(), serialize_event(&fixture, e)));
+                all.push(ListRow {
+                    start: at,
+                    id: e.id.clone(),
+                    event: ListedEvent::Stored(e),
+                });
             }
         }
     }
     if params.order_by.as_deref() == Some("startTime") {
-        all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        all.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
     } else {
-        all.sort_by(|a, b| a.1.cmp(&b.1));
+        all.sort_by(|a, b| a.id.cmp(&b.id));
     }
     let total = all.len();
     let page_size = params
@@ -380,7 +434,10 @@ async fn list_events(
         );
     }
     let end = (offset + page_size).min(total);
-    let items: Vec<Value> = all.drain(offset..end).map(|(_, _, v)| v).collect();
+    let items: Vec<Value> = all
+        .drain(offset..end)
+        .map(|row| row.serialize(&fixture))
+        .collect();
 
     let mut body = Map::new();
     body.insert("kind".into(), Value::String("calendar#events".into()));
@@ -391,10 +448,8 @@ async fn list_events(
             "nextPageToken".into(),
             Value::String(encode_page_token(end)),
         );
-    } else if !single_events {
-        // No sync token for an expanded list: an incremental sync of
-        // instances is refused above, so one would be a promise the
-        // server cannot keep.
+    } else if !single_events && params.q.is_none() {
+        // Expanded lists and searches cannot be resumed as deltas.
         body.insert(
             "nextSyncToken".into(),
             Value::String(fixture.state_for(&account_id).to_string()),
@@ -580,8 +635,8 @@ fn calendar_frame(fix: &Fixture, e: &Event) -> jiff::tz::TimeZone {
 }
 
 /// How many instances one series contributes to a `singleEvents=true`
-/// list with no `timeMax`, counted after the window and `showDeleted`
-/// filters: an endless series still yields a finite list. A bounded
+/// list with no `timeMax`, counted after the window, `showDeleted` and
+/// search filters: an endless series still yields a finite list. A bounded
 /// window is never capped.
 const MAX_INSTANCES_PER_SERIES: usize = 1000;
 
@@ -589,15 +644,16 @@ const MAX_INSTANCES_PER_SERIES: usize = 1000;
 /// per live occurrence overlapping the window, plus a cancelled stub per
 /// excluded one when `show_deleted` (the deletion notice the client reads
 /// off `originalStartTime`).
-fn expanded_rows(
+fn expanded_rows<'a>(
     fix: &Fixture,
-    e: &Event,
+    e: &'a Event,
     min: Option<jiff::Timestamp>,
     max: Option<jiff::Timestamp>,
     show_deleted: bool,
-) -> Vec<(jiff::Timestamp, String, Value)> {
+    query: Option<&str>,
+) -> Vec<ListRow<'a>> {
     let frame = calendar_frame(fix, e);
-    let series = crate::recurrence::Series::of(e).in_frame(&frame);
+    let series = Series::of(e).in_frame(&frame);
     // A date label sits within a day of the instant its frame makes it.
     let day = jiff::SignedDuration::from_hours(26);
     let from = min.and_then(|m| {
@@ -606,8 +662,18 @@ fn expanded_rows(
             .and_then(|span| m.checked_sub(span).ok())
             .and_then(|t| t.checked_sub(day).ok())
     });
+    let master_matches = query.is_none_or(|q| matches_event_text(e, q));
+    let occurrences: Box<dyn Iterator<Item = Occurrence>> = if master_matches {
+        Box::new(series.occurrences(from))
+    } else {
+        // Only edits can match when the inherited text misses. Walking
+        // ordinary slots would starve late edits or exhaust an endless rule.
+        let mut edits = series.live_overrides();
+        edits.sort_by_key(|occ| (occ.start, occ.stamp()));
+        Box::new(edits.into_iter())
+    };
     let mut rows = Vec::new();
-    for occ in series.occurrences(from) {
+    for occ in occurrences {
         // A bounded window is served whole; only an open one is capped.
         if max.is_some_and(|m| occ.start.checked_sub(day).is_ok_and(|s| s >= m))
             || (max.is_none() && rows.len() >= MAX_INSTANCES_PER_SERIES)
@@ -621,15 +687,18 @@ fn expanded_rows(
         if occ.excluded && !show_deleted {
             continue;
         }
-        let id = crate::recurrence::instance_id(&e.id, &occ);
-        let row = if occ.excluded {
-            cancelled_instance(fix, e, &occ, &id)
-        } else {
-            serialize_instance(fix, e, &occ, &id)
-        };
+        // A cancelled slot has no edit and matches the master. A live
+        // edit can add, replace or clear searchable fields.
+        if occ.overridden && query.is_some_and(|q| !matches_event_text(&e.materialize(&occ), q)) {
+            continue;
+        }
         // Ordered where the window placed it (an all-day date at its
         // frame's midnight).
-        rows.push((span.0, id, row));
+        rows.push(ListRow {
+            start: span.0,
+            id: crate::recurrence::instance_id(&e.id, &occ),
+            event: ListedEvent::Instance(e, occ),
+        });
     }
     rows
 }
