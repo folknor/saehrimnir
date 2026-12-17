@@ -426,8 +426,11 @@ with the updated Message or Thread respectively.
 To stage the client's permanent-delete fallback, return
 `{ status = "403", message = "Permanent deletion is forbidden" }` from
 `on("gmail", "batch_delete", fn)`. The mock answers HTTP 403 with
-`error.errors[0].reason = "forbidden"` before deleting any messages. The
-client can then send `batchModify` with `addLabelIds: ["TRASH"]` and
+`error.errors[0].reason = "forbidden"` before deleting any messages.
+Set `reason = "insufficientPermissions"` to stage the other fallback
+reason, or `reason = "domainPolicy"` to stage a policy refusal the
+client surfaces as a failure. After a scope refusal the client can send
+`batchModify` with `addLabelIds: ["TRASH"]` and
 `removeLabelIds: ["INBOX", "SPAM"]`. Declare a trash-role mailbox in the
 fixture so the mock can apply the patch.
 
@@ -651,8 +654,15 @@ Every Gmail handler consults `on("gmail", <command>, fn)` once per
 request, before any semantic check or mutation, so an override means
 the operation did nothing (an independently triggered announce may
 still have advanced the fixture). Quoted 4xx or 5xx status strings
-select the HTTP status; symbolic status strings remain Gmail reasons on
-HTTP 400. Co-mounted Drive hosting is not hooked.
+select the HTTP status. Symbolic status strings select HTTP 400 and
+supply its default reason. The optional Gmail-only `reason` field sets
+`error.errors[0].reason` independently of how the status was selected.
+Omitting it or setting it to `nil` uses the existing reason for that
+status. A non-blank UTF-8 string is emitted verbatim. A non-string, an
+empty or whitespace-only string, or invalid UTF-8 returns HTTP 500
+with reason `internalError` before the operation runs. The mock also
+writes a diagnostic naming the hook and field to stderr. Co-mounted
+Drive hosting is not hooked.
 
 - Reads: `profile`, `list_labels`, `list_threads`, `get_thread`,
   `list_messages`, `get_message` (`req.message_id`), `history`,

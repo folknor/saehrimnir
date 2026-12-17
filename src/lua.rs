@@ -3238,14 +3238,14 @@ pub enum Override {
     /// No handler matched (or the handler returned `nil`). Caller
     /// uses the default behaviour.
     None,
-    /// Replace the response with a tagged status + message. For IMAP
-    /// this becomes `<tag> <status> <message>`. For HTTP protocols
-    /// it could map to a status code in v1.
+    /// Replace the response with a protocol-specific status and message.
     Tagged {
         /// Status token, e.g. `"NO"`, `"BAD"`, or `"OK"` for IMAP.
         status: String,
         /// Human-readable message tail.
         message: String,
+        /// Explicit Gmail reason, when supplied.
+        reason: OverrideReason,
     },
     /// `{ action = "drop", record = <bool> }`: close the connection
     /// without sending any reply. SMTP only (every SMTP hook honours
@@ -3257,6 +3257,14 @@ pub enum Override {
         /// Whether the read submission lands in the submission log.
         record: bool,
     },
+}
+
+/// The state of the Gmail-only `reason` field on a tagged override.
+#[derive(Debug, Clone)]
+pub enum OverrideReason {
+    Omitted,
+    Explicit(String),
+    Malformed,
 }
 
 /// Holds the dellingr `State` after fixture loading so reactive
@@ -3325,7 +3333,7 @@ impl Dispatcher {
         };
         let inner = &mut *inner;
         let anchor = &inner.handlers[&key];
-        let result = run_dispatch(&mut inner.state, anchor, call_index, build_req);
+        let result = run_dispatch(&mut inner.state, anchor, protocol, call_index, build_req);
         DispatcherInner::drain_exit(inner);
         result
     }
@@ -3381,7 +3389,13 @@ impl DispatcherInner {
     }
 }
 
-fn run_dispatch<F>(state: &mut State, anchor: &Anchor, call_index: u64, build_req: F) -> Override
+fn run_dispatch<F>(
+    state: &mut State,
+    anchor: &Anchor,
+    protocol: &str,
+    call_index: u64,
+    build_req: F,
+) -> Override
 where
     F: FnOnce(&mut State) -> dellingr::Result<()>,
 {
@@ -3391,6 +3405,8 @@ where
     // them failing means "no override" - the mock falls back to its
     // default response rather than propagating the fault onto the
     // wire.
+    #[allow(clippy::cast_possible_wrap)]
+    let stack_top = state.get_top() as isize;
     let called = (|| -> dellingr::Result<()> {
         state.new_table()?;
         // Built-in field call_index. dellingr's set_table_raw uses the
@@ -3404,19 +3420,17 @@ where
         // the 1 arg, then runs the call - so net effect is f(req).
         state.call_anchor(anchor, ArgCount::Fixed(1), RetCount::Fixed(1))
     })();
-    if called.is_err() {
-        // Best-effort unwind; a failing set_top leaves the next
-        // dispatch to clean up, and there is nothing better to do here.
-        let _ = state.set_top(0);
-        return Override::None;
-    }
-    // Stack: [result]
-    let out = decode_override(state);
-    let _ = state.pop(1);
+    let out = if called.is_ok() {
+        decode_override(state, protocol)
+    } else {
+        Override::None
+    };
+    // Remove the result and any temporary values left by field reads.
+    let _ = state.set_top(stack_top);
     out
 }
 
-fn decode_override(state: &mut State) -> Override {
+fn decode_override(state: &mut State, protocol: &str) -> Override {
     match state.typ(-1) {
         LuaType::Nil => Override::None,
         LuaType::Table => {
@@ -3447,12 +3461,37 @@ fn decode_override(state: &mut State) -> Override {
                 field_string(state, table_idx, "status").unwrap_or_else(|| "BAD".to_string());
             let message =
                 field_string(state, table_idx, "message").unwrap_or_else(|| "scripted".to_string());
-            Override::Tagged { status, message }
+            let reason = if protocol == "gmail" {
+                decode_override_reason(state, table_idx)
+            } else {
+                OverrideReason::Omitted
+            };
+            Override::Tagged {
+                status,
+                message,
+                reason,
+            }
         }
         // Anything else (number, string, bool, function) is treated
         // as "weird, don't override." The script is misshapen but
         // the test peer should not crash.
         _ => Override::None,
+    }
+}
+
+fn decode_override_reason(state: &mut State, table_idx: isize) -> OverrideReason {
+    // Leave lookup's value on the stack for run_dispatch to unwind.
+    match lookup(state, table_idx, "reason") {
+        Ok(LuaType::Nil) => OverrideReason::Omitted,
+        Ok(LuaType::String) => state
+            .to_bytes(-1)
+            .ok()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .filter(|reason| !reason.trim().is_empty())
+            .map_or(OverrideReason::Malformed, |reason| {
+                OverrideReason::Explicit(reason.to_owned())
+            }),
+        _ => OverrideReason::Malformed,
     }
 }
 
@@ -3528,4 +3567,47 @@ where
 /// listeners.
 pub fn into_arc(d: Dispatcher) -> Arc<Dispatcher> {
     Arc::new(d)
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::{Override, OverrideReason, load_source_with_dispatcher};
+
+    #[test]
+    fn gmail_override_reason_reads_leave_the_dispatch_stack_balanced() {
+        let (_, dispatcher) = load_source_with_dispatcher(
+            r#"
+            fixture({ name = "reason" })
+            account({ id = "a", name = "a@b" })
+            on("gmail", "profile", function(req)
+                if req.call_index == 4 then
+                    return { status = "403", reason = "domainPolicy" }
+                end
+                return { status = "403", reason = false }
+            end)
+            "#,
+            "@reason",
+        )
+        .expect("load reason scenario");
+
+        for _ in 0..3 {
+            let result = dispatcher.dispatch("gmail", "profile", |_| Ok(()));
+            assert!(matches!(
+                result,
+                Override::Tagged {
+                    reason: OverrideReason::Malformed,
+                    ..
+                }
+            ));
+            let inner = dispatcher.inner.lock().expect("dispatcher lock");
+            assert_eq!(inner.state.get_top(), 0);
+        }
+        assert!(matches!(
+            dispatcher.dispatch("gmail", "profile", |_| Ok(())),
+            Override::Tagged {
+                reason: OverrideReason::Explicit(reason),
+                ..
+            } if reason == "domainPolicy"
+        ));
+    }
 }

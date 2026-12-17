@@ -88,9 +88,9 @@ pub fn maybe_override(
 ) -> Option<Response> {
     let d = state.shared.dispatcher.as_ref()?;
     match d.dispatch("graph", command, build_req) {
-        crate::lua::Override::Tagged { status, message } => {
-            Some(error(StatusCode::BAD_REQUEST, &status, &message))
-        }
+        crate::lua::Override::Tagged {
+            status, message, ..
+        } => Some(error(StatusCode::BAD_REQUEST, &status, &message)),
         // `drop` is SMTP-only.
         crate::lua::Override::None | crate::lua::Override::Drop { .. } => None,
     }

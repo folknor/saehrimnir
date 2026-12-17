@@ -72,7 +72,9 @@ pub fn maybe_override(
 ) -> Option<Response> {
     let d = state.shared.dispatcher.as_ref()?;
     match d.dispatch("gcal", command, build_req) {
-        crate::lua::Override::Tagged { status, message } => {
+        crate::lua::Override::Tagged {
+            status, message, ..
+        } => {
             let (code, reason) = override_status(&status);
             Some(error(code, &message, reason.unwrap_or(&status)))
         }

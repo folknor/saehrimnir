@@ -2232,7 +2232,10 @@ impl Conn {
                 crate::lua::req_set_str(state, "mailbox", &mailbox)?;
                 Ok(())
             });
-            if let crate::lua::Override::Tagged { status, message } = result {
+            if let crate::lua::Override::Tagged {
+                status, message, ..
+            } = result
+            {
                 // The callback can sleep (`wait`), so a reset can land
                 // inside it; end the session on this command rather than
                 // answer one more from a stale selection.

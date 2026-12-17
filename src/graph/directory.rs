@@ -35,19 +35,20 @@ async fn list_users(
         && consistency.next().is_none();
 
     if let Some(dispatcher) = &state.shared.dispatcher
-        && let Override::Tagged { status, message } =
-            dispatcher.dispatch("graph", "list_users", |req| {
-                for (key, value) in [
-                    ("search", search.as_deref()),
-                    ("filter", filter),
-                    ("consistency_level", level.and_then(|h| h.to_str().ok())),
-                ] {
-                    if let Some(value) = value {
-                        req_set_str(req, key, value)?;
-                    }
+        && let Override::Tagged {
+            status, message, ..
+        } = dispatcher.dispatch("graph", "list_users", |req| {
+            for (key, value) in [
+                ("search", search.as_deref()),
+                ("filter", filter),
+                ("consistency_level", level.and_then(|h| h.to_str().ok())),
+            ] {
+                if let Some(value) = value {
+                    req_set_str(req, key, value)?;
                 }
-                Ok(())
-            })
+            }
+            Ok(())
+        })
     {
         let http_status = match status.as_str() {
             "Authorization_RequestDenied" => StatusCode::FORBIDDEN,

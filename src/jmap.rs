@@ -199,7 +199,10 @@ fn dispatch_unchecked(
             }
             Ok(())
         });
-        if let crate::lua::Override::Tagged { status, message } = result {
+        if let crate::lua::Override::Tagged {
+            status, message, ..
+        } = result
+        {
             return (
                 "error".to_string(),
                 json!({"type": status, "description": message}),

@@ -2140,6 +2140,57 @@ async fn gmail_batch_delete_forbidden_leaves_messages_available_for_trash_patch(
 }
 
 #[tokio::test]
+async fn gmail_batch_delete_hook_selects_reason_and_rejects_malformed_values() {
+    let scenario = format!(
+        "{}{}",
+        std::fs::read_to_string("fixtures/gmail-bulk-move.lua").unwrap(),
+        r#"
+        local reasons = { "domainPolicy", 403, false, {}, "", "  ", "\255",
+                          "insufficientPermissions", "rateLimitExceeded" }
+        on("gmail", "batch_delete", function(req)
+            if req.call_index == 9 then
+                return { status = "notFound", reason = reasons[9] }
+            end
+            return { status = "403", reason = reasons[req.call_index] }
+        end)
+        "#
+    );
+    let app = router_with_lua_scenario(&scenario);
+    let me = "/gmail/v1/users/me";
+    for (expected_status, expected_reason) in [
+        (StatusCode::FORBIDDEN, "domainPolicy"),
+        (StatusCode::INTERNAL_SERVER_ERROR, "internalError"),
+        (StatusCode::INTERNAL_SERVER_ERROR, "internalError"),
+        (StatusCode::INTERNAL_SERVER_ERROR, "internalError"),
+        (StatusCode::INTERNAL_SERVER_ERROR, "internalError"),
+        (StatusCode::INTERNAL_SERVER_ERROR, "internalError"),
+        (StatusCode::INTERNAL_SERVER_ERROR, "internalError"),
+        (StatusCode::FORBIDDEN, "insufficientPermissions"),
+        (StatusCode::BAD_REQUEST, "rateLimitExceeded"),
+        (StatusCode::FORBIDDEN, "forbidden"),
+    ] {
+        let (status, body) = post_json(
+            app.clone(),
+            &format!("{me}/messages/batchDelete"),
+            serde_json::json!({ "ids": ["msg-1"] }),
+        )
+        .await;
+        assert_eq!(status, expected_status, "{body}");
+        assert_eq!(body["error"]["code"], expected_status.as_u16());
+        assert_eq!(body["error"]["errors"][0]["reason"], expected_reason);
+        if status == StatusCode::INTERNAL_SERVER_ERROR {
+            assert_eq!(
+                body["error"]["message"],
+                "Lua override for gmail batch_delete: reason must be a non-blank UTF-8 string"
+            );
+        }
+        assert_eq!(message_labels(app.clone(), "msg-1").await, vec!["INBOX"]);
+    }
+    let (_, profile) = get_json_with(app, &format!("{me}/profile")).await;
+    assert_eq!(profile["historyId"], "1");
+}
+
+#[tokio::test]
 async fn gmail_batch_delete_destroys_the_listed_ids_only() {
     let handle = bulk_fixture();
     let app = bulk_router(&handle);

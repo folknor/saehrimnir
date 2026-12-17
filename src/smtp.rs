@@ -414,7 +414,7 @@ pub async fn serve(
 /// Drive a single SMTP connection. `dispatcher` is `None` for
 /// callback-free scenarios; when present, AUTH / MAIL / RCPT / DATA
 /// consult it before applying default behaviour. An
-/// `Override::Tagged { status, message }` becomes a wire response
+/// `Override::Tagged { status, message, .. }` becomes a wire response
 /// `<status> <message>`, where `status` is interpreted as the SMTP
 /// numeric code (e.g. `"452"`). When `tls_acceptor` is `Some`, EHLO
 /// advertises `STARTTLS` and the connection accepts a TLS upgrade.
@@ -559,7 +559,9 @@ impl Conn {
             crate::lua::req_set_str(s, "payload", &payload_owned)
         });
         match result {
-            crate::lua::Override::Tagged { status, message } => {
+            crate::lua::Override::Tagged {
+                status, message, ..
+            } => {
                 let code = status.parse::<u16>().unwrap_or(550);
                 Some(SmtpOverride::Reply(code, message))
             }

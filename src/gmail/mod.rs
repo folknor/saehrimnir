@@ -66,23 +66,43 @@ pub fn maybe_override(
     command: &str,
     build_req: impl FnOnce(&mut dellingr::State) -> dellingr::Result<()>,
 ) -> Option<Response> {
+    use crate::lua::{Override, OverrideReason};
+
     let d = state.shared.dispatcher.as_ref()?;
     match d.dispatch("gmail", command, build_req) {
-        crate::lua::Override::Tagged { status, message } => {
+        Override::Tagged {
+            status,
+            message,
+            reason,
+        } => {
             let code = status
                 .parse::<u16>()
                 .ok()
                 .filter(|code| (400..=599).contains(code))
                 .and_then(|code| StatusCode::from_u16(code).ok());
-            let reason = match code.map(|code| code.as_u16()) {
-                Some(401) => "authError",
-                Some(403) => "forbidden",
-                Some(404) => "notFound",
-                Some(409) => "conflict",
-                Some(429) => "rateLimitExceeded",
-                Some(500..=599) => "backendError",
-                Some(_) => "badRequest",
-                None => &status,
+            let reason = match &reason {
+                OverrideReason::Explicit(reason) => reason,
+                OverrideReason::Omitted => match code.map(|code| code.as_u16()) {
+                    Some(401) => "authError",
+                    Some(403) => "forbidden",
+                    Some(404) => "notFound",
+                    Some(409) => "conflict",
+                    Some(429) => "rateLimitExceeded",
+                    Some(500..=599) => "backendError",
+                    Some(_) => "badRequest",
+                    None => &status,
+                },
+                OverrideReason::Malformed => {
+                    let diagnostic = format!(
+                        "Lua override for gmail {command}: reason must be a non-blank UTF-8 string"
+                    );
+                    eprintln!("saehrimnir: {diagnostic}");
+                    return Some(error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &diagnostic,
+                        "internalError",
+                    ));
+                }
             };
             Some(error(
                 code.unwrap_or(StatusCode::BAD_REQUEST),
@@ -91,7 +111,7 @@ pub fn maybe_override(
             ))
         }
         // `drop` is SMTP-only.
-        crate::lua::Override::None | crate::lua::Override::Drop { .. } => None,
+        Override::None | Override::Drop { .. } => None,
     }
 }
 

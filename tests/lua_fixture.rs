@@ -72,7 +72,9 @@ fn dispatcher_invokes_registered_callback() {
 
     let result = dispatcher.dispatch("test", "ping", |_state| Ok(()));
     match result {
-        lua::Override::Tagged { status, message } => {
+        lua::Override::Tagged {
+            status, message, ..
+        } => {
             assert_eq!(status, "PONG");
             assert_eq!(message, "hello");
         }
