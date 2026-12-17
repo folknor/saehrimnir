@@ -1466,8 +1466,16 @@ fn move_item(state: &AppState, body: &str) -> Response {
         let source_email = if fixture.public_item(&id).is_some() {
             None
         } else {
-            crate::graph::exchange_ids::decode(&id)
-                .filter(|e| fixture.emails.iter().any(|em| em.id == *e))
+            // The handle encodes the Graph item id (`Email::graph_id`,
+            // unique among live emails); resolve it to the email under
+            // the item now.
+            crate::graph::exchange_ids::decode(&id).and_then(|g| {
+                fixture
+                    .emails
+                    .iter()
+                    .find(|em| em.graph_id() == g)
+                    .map(|em| em.id.clone())
+            })
         };
         if let Some(mailbox_id) = &dest_mailbox {
             messages.push_str(&match (&source_email, fixture.public_item(&id)) {
@@ -1793,6 +1801,7 @@ fn public_to_mailbox(
             gmail_category: None,
             graph_read_receipt_requested: false,
             graph_extended_properties: Vec::new(),
+            graph_id: None,
             reaction_count: None,
         },
     };
@@ -1809,6 +1818,9 @@ fn public_to_mailbox(
     email.reaction_type = None;
     email.reaction_count = None;
     email.import_blob_id = None;
+    // A new mailbox message is its own Graph item, not the Graph handle
+    // of the message the public item once carried.
+    email.graph_id = None;
     email.thread_id = fix.reply_thread(&email).unwrap_or_else(|| new_id.clone());
     let change_key = format!("CK-{:016x}-0", xml::fnv1a64(new_id.as_bytes()));
     let _ = fix.mutate(|f| {

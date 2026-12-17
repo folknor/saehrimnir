@@ -925,8 +925,10 @@ async fn delta_messages_impl(
     // walk `calendarView/delta` does). Created / updated ids whose live
     // email currently lives in this folder project as full message
     // bodies; destroyed ids become Graph `@removed` tombstones. An
-    // unknown / evicted token (`email_delta_since_account` -> `None`)
-    // falls through to a full bootstrap dump below.
+    // unknown / evicted token (`graph_message_delta_since_account` ->
+    // `None`) falls through to a full bootstrap dump below. Ids are
+    // Graph item ids (`Email::graph_id`), so a draft content edit, which
+    // replaces the email under the item, is one updated row.
     //
     // Note: an email update that *moved* the message out of this folder
     // is not surfaced as an `@removed` here - the change log records no
@@ -937,11 +939,11 @@ async fn delta_messages_impl(
     // silently. JMAP `Email/changes` has the same coarseness.
     if let Some(token) = q.deltatoken.as_deref() {
         let since = odata::decode_deltatoken(token).unwrap_or("");
-        if let Some(delta) = fixture.email_delta_since_account(since, account_id) {
+        if let Some(delta) = fixture.graph_message_delta_since_account(since, account_id) {
             let by_id: std::collections::HashMap<&str, &Email> = fixture
                 .emails_for(account_id)
                 .filter(|e| e.mailbox_ids.iter().any(|id| id == &m.id))
-                .map(|e| (e.id.as_str(), e))
+                .map(|e| (e.graph_id(), e))
                 .collect();
             let mut value: Vec<Value> = Vec::new();
             for id in delta.created.iter().chain(delta.updated.iter()) {
@@ -977,7 +979,7 @@ async fn delta_messages_impl(
     messages.sort_by(|a, b| {
         b.received_at
             .cmp(&a.received_at)
-            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.graph_id().cmp(b.graph_id()))
     });
     let total = messages.len() as u64;
     let top = q.page_size(MESSAGES_DEFAULT_TOP, MESSAGES_MAX_TOP);
@@ -1029,7 +1031,7 @@ async fn list_message_attachments_impl(
     message_id: &str,
 ) -> Response {
     let fixture = state.fixture();
-    let Some(email) = fixture.emails_for(account_id).find(|e| e.id == message_id) else {
+    let Some(email) = fixture.graph_email(account_id, message_id) else {
         return error(
             StatusCode::NOT_FOUND,
             "ResourceNotFound",
@@ -1039,7 +1041,7 @@ async fn list_message_attachments_impl(
     let value: Vec<Value> = email
         .attachments
         .iter()
-        .map(|a| graph_attachment_value(&email.id, a, true))
+        .map(|a| graph_attachment_value(email.graph_id(), a, true))
         .collect();
     ok_json(odata::collection_envelope(
         &format!("$metadata#users('me')/messages('{message_id}')/attachments"),
@@ -1071,7 +1073,7 @@ async fn get_message_attachment_impl(
             &format!("attachment {attachment_id:?} on message {message_id:?} not found"),
         );
     };
-    ok_json(graph_attachment_value(&email.id, att, true))
+    ok_json(graph_attachment_value(email.graph_id(), att, true))
 }
 
 async fn get_message_attachment_value_impl(
@@ -1752,7 +1754,7 @@ async fn get_message_value_impl(state: AppState, account_id: &str, message_id: &
         return r;
     }
     let fixture = state.fixture();
-    let Some(e) = fixture.emails_for(account_id).find(|e| e.id == message_id) else {
+    let Some(e) = fixture.graph_email(account_id, message_id) else {
         return error(
             StatusCode::NOT_FOUND,
             "ErrorItemNotFound",
@@ -1912,7 +1914,7 @@ fn check_if_match(
     message_id: &str,
     if_match: Option<&str>,
 ) -> Option<WriteOutcome> {
-    if !fix.emails_for(account_id).any(|e| e.id == message_id) {
+    if fix.graph_email(account_id, message_id).is_none() {
         return Some(WriteOutcome::NotFound);
     }
     if let Some(req) = if_match {
@@ -1945,11 +1947,7 @@ fn patch_message_core(
     }
     let acct = account_id.to_string();
     let mid = message_id.to_string();
-    let Some(idx) = fix
-        .emails
-        .iter()
-        .position(|e| e.account_id == acct && e.id == mid)
-    else {
+    let Some(idx) = fix.graph_email_index(&acct, &mid) else {
         return WriteOutcome::NotFound;
     };
     let (writes, properties) = match body_extended_properties(body).and_then(xprops::plan) {
@@ -1974,28 +1972,29 @@ fn patch_message_core(
         return WriteOutcome::Refused(r);
     }
     let mut email = stored.clone();
-    let content_edit = match apply_draft_content_patch(&mut email, body) {
-        Ok(edit) => edit,
-        Err(r) => return WriteOutcome::Refused(r),
-    };
-    let threading_changed = writes.apply(&mut email);
-    let bytes_changed = (content_edit || threading_changed)
-        && crate::imap::assembled_rfc822(stored) != crate::imap::assembled_rfc822(&email);
+    if let Err(r) = apply_draft_content_patch(&mut email, body) {
+        return WriteOutcome::Refused(r);
+    }
+    writes.apply(&mut email);
+    // A content change replaces the email under the Graph item (see
+    // `Fixture::replace_email_content`); a replayed edit, or one that
+    // only touches flags, keeps the email, its id and its UIDs.
+    let content_changed = !stored.same_content(&email);
     apply_graph_message_patch(&mut email, body);
     let mut projected = None;
     let _ = fix.mutate(|f| {
-        f.emails[idx] = email;
-        if bytes_changed {
-            xprops::reissue_uids(f, idx);
+        let mut diff = MutationDiff::default();
+        if content_changed {
+            f.replace_email_content(idx, email, &mut diff);
+        } else {
+            f.emails[idx] = email;
+            diff.email_updated.push(f.emails[idx].id.clone());
         }
         let email = &f.emails[idx];
         let parent = email.mailbox_ids.first().cloned().unwrap_or_default();
         let etag = email_etag(f, &acct, &mid);
         projected = Some(message_value(email, &parent, Expand::default(), &etag));
-        MutationDiff {
-            email_updated: vec![mid.clone()],
-            ..Default::default()
-        }
+        diff
     });
     WriteOutcome::Applied(projected)
 }
@@ -2014,12 +2013,9 @@ fn delete_message_core(
         return outcome;
     }
     let acct = account_id.to_string();
-    let mid = message_id.to_string();
-    let Some((mailboxes, owner)) = fix
-        .emails
-        .iter()
-        .find(|e| e.account_id == acct && e.id == mid)
-        .map(|e| (e.mailbox_ids.clone(), e.account_id.clone()))
+    let Some((mid, mailboxes, owner)) = fix
+        .graph_email(&acct, message_id)
+        .map(|e| (e.id.clone(), e.mailbox_ids.clone(), e.account_id.clone()))
     else {
         return WriteOutcome::NotFound;
     };
@@ -2072,11 +2068,7 @@ fn delete_extended_property_core(
     message_id: &str,
     property_id: &str,
 ) -> WriteOutcome {
-    let Some(idx) = fix
-        .emails
-        .iter()
-        .position(|e| e.account_id == account_id && e.id == message_id)
-    else {
+    let Some(idx) = fix.graph_email_index(account_id, message_id) else {
         return WriteOutcome::NotFound;
     };
     let Some(property) = xprops::Property::parse_id(property_id) else {
@@ -2087,17 +2079,15 @@ fn delete_extended_property_core(
         Ok(false) => return WriteOutcome::NotFound,
         Err(r) => return WriteOutcome::Refused(r),
     }
-    let mid = message_id.to_string();
     let _ = fix.mutate(|f| {
-        xprops::clear(f, idx, property);
-        // Membership and keywords are untouched, so no Gmail label
-        // delta - just the update marker that makes the next delta
-        // cycle re-hydrate the message. Mirrors the `email_reaction`
-        // change-script op.
-        MutationDiff {
-            email_updated: vec![mid.clone()],
-            ..Default::default()
-        }
+        // A reaction clear touches only Graph metadata: the update
+        // marker makes the next delta cycle re-hydrate the message
+        // (mirrors the `email_reaction` change-script op). A threading
+        // clear changes the header block, so the email is replaced
+        // under its Graph item.
+        let mut diff = MutationDiff::default();
+        xprops::clear(f, idx, property, &mut diff);
+        diff
     });
     WriteOutcome::Applied(None)
 }
@@ -2116,22 +2106,19 @@ fn move_message_core(
         return outcome;
     }
     let acct = account_id.to_string();
-    let mid = message_id.to_string();
+    let gid = message_id.to_string();
     let dest = dest.to_string();
     let mut projected = None;
     let _ = fix.mutate(|f| {
-        let Some(idx) = f
-            .emails
-            .iter()
-            .position(|e| e.account_id == acct && e.id == mid)
-        else {
+        let Some(idx) = f.graph_email_index(&acct, &gid) else {
             return MutationDiff::default();
         };
+        let mid = f.emails[idx].id.clone();
         let old = f.emails[idx].mailbox_ids.clone();
         let new = vec![dest.clone()];
         f.emails[idx].mailbox_ids = new.clone();
         f.sync_mailbox_uids(&mid, &old, &new);
-        let etag = email_etag(f, &acct, &mid);
+        let etag = email_etag(f, &acct, &gid);
         projected = Some(message_value(
             &f.emails[idx],
             &dest,
@@ -2724,11 +2711,7 @@ async fn send_message_impl(state: AppState, account_id: &str, message_id: &str) 
 /// When the account has no Sent-role mailbox the draft stays put and the
 /// send still succeeds. `false` when the message does not exist.
 fn send_core(fix: &mut Fixture, account_id: &str, message_id: &str) -> bool {
-    let Some(idx) = fix
-        .emails
-        .iter()
-        .position(|e| e.account_id == account_id && e.id == message_id)
-    else {
+    let Some(idx) = fix.graph_email_index(account_id, message_id) else {
         return false;
     };
     let Some(sent) = fix
@@ -2738,7 +2721,7 @@ fn send_core(fix: &mut Fixture, account_id: &str, message_id: &str) -> bool {
     else {
         return true;
     };
-    let mid = message_id.to_string();
+    let mid = fix.emails[idx].id.clone();
     let _ = fix.mutate(|f| {
         let old = f.emails[idx].mailbox_ids.clone();
         let new = vec![sent];
@@ -2807,6 +2790,7 @@ fn create_draft_core(
         gmail_category: None,
         graph_read_receipt_requested: false,
         graph_extended_properties: properties,
+        graph_id: None,
         reaction_count: None,
     };
     // Validate content with the same rules as draft PATCH before minting
@@ -2867,9 +2851,7 @@ fn message_get_value(
     message_id: &str,
     expand: Expand,
 ) -> Option<Value> {
-    let e = fixture
-        .emails_for(account_id)
-        .find(|e| e.id == message_id)?;
+    let e = fixture.graph_email(account_id, message_id)?;
     let parent = e.mailbox_ids.first().map(String::as_str).unwrap_or("");
     Some(message_value_for(fixture, e, parent, expand))
 }
@@ -2894,9 +2876,7 @@ fn message_extended_properties_value(
     message_id: &str,
     selection: xprops::Selection,
 ) -> Option<Value> {
-    let e = fixture
-        .emails_for(account_id)
-        .find(|e| e.id == message_id)?;
+    let e = fixture.graph_email(account_id, message_id)?;
     let props = xprops::project(e, selection);
     Some(json!({
         "@odata.context": format!(
@@ -3215,13 +3195,15 @@ fn message_value_for(
     parent_folder_id: &str,
     expand: Expand,
 ) -> Value {
-    let etag = email_etag(fixture, &e.account_id, &e.id);
+    let etag = email_etag(fixture, &e.account_id, e.graph_id());
     message_value(e, parent_folder_id, expand, &etag)
 }
 
 fn message_value(e: &Email, parent_folder_id: &str, expand: Expand, etag: &str) -> Value {
     let mut obj = Map::new();
-    obj.insert("id".to_string(), Value::String(e.id.clone()));
+    // The Graph item id, which a draft content edit keeps while the
+    // email under it is replaced (see `Email::graph_id`).
+    obj.insert("id".to_string(), Value::String(e.graph_id().to_string()));
     // `@odata.etag` is the `If-Match` precondition value bifrost's
     // Graph mutations require; see [`email_etag`].
     obj.insert("@odata.etag".to_string(), Value::String(etag.to_string()));
@@ -3301,7 +3283,7 @@ fn message_value(e: &Email, parent_folder_id: &str, expand: Expand, etag: &str) 
     let attachments_array: Vec<Value> = if expand.attachments {
         e.attachments
             .iter()
-            .map(|a| graph_attachment_value(&e.id, a, true))
+            .map(|a| graph_attachment_value(e.graph_id(), a, true))
             .collect()
     } else {
         Vec::new()
@@ -3571,9 +3553,7 @@ fn find_email_with_attachment<'a>(
     message_id: &str,
     attachment_id: &str,
 ) -> Option<(&'a Email, &'a Attachment)> {
-    let email = fixture
-        .emails_for(account_id)
-        .find(|e| e.id == message_id)?;
+    let email = fixture.graph_email(account_id, message_id)?;
     let att = email
         .attachments
         .iter()

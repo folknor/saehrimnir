@@ -109,13 +109,19 @@ impl ListQuery {
     /// Order and cap the matching rows. Rows arrive in any order.
     pub fn finish(&self, rows: &mut Vec<&Email>) {
         if self.search {
-            rows.sort_by(|a, b| b.sent_at.cmp(&a.sent_at).then_with(|| a.id.cmp(&b.id)));
+            rows.sort_by(|a, b| {
+                b.sent_at
+                    .cmp(&a.sent_at)
+                    .then_with(|| a.graph_id().cmp(b.graph_id()))
+            });
             rows.truncate(SEARCH_RESULT_CEILING);
         } else {
+            // Tie-break on the Graph item id, which a draft content edit
+            // keeps, so the edit cannot move a row across a page boundary.
             rows.sort_by(|a, b| {
                 b.received_at
                     .cmp(&a.received_at)
-                    .then_with(|| a.id.cmp(&b.id))
+                    .then_with(|| a.graph_id().cmp(b.graph_id()))
             });
         }
     }
@@ -228,7 +234,7 @@ impl Pred {
                 let have = match f {
                     StrField::ConversationId => Some(e.thread_id.as_str()),
                     StrField::ParentFolderId => Some(row.parent),
-                    StrField::Id => Some(e.id.as_str()),
+                    StrField::Id => Some(e.graph_id()),
                     StrField::Subject => e.subject.as_deref(),
                     StrField::FromAddress => e.from.first().map(|a| a.email.as_str()),
                 };

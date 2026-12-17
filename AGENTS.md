@@ -723,6 +723,12 @@ there.
   `changeType` follows each account's presence ends (a same-account
   reissue notifies `updated`), and `Email/import` projects Cc, Bcc,
   Reply-To and the Date-derived `sentAt`.
+- `tests/graph_draft_identity.rs` - a Graph draft content edit across
+  protocols against `fixtures/send-small.toml`: Graph keeps the item id
+  and its delta reports one update (and the item's tombstone when the
+  replacement is later deleted through JMAP), JMAP and Gmail see the
+  old message destroyed and a new one created, the old blob URL stops
+  resolving, and a retired id is never issued again.
 - `tests/inject.rs` - `POST /test/email` on-demand raw delivery:
   one transition visible through `Email/changes`, raw headers and
   MIME parts reaching `bodyValues`, the script cursor left alone,
@@ -1572,12 +1578,19 @@ character, blank, leading / trailing / repeated space, over one header
 line) is refused 400, and a write or clear needs a structured draft
 judged on the stored message (no `$draft`: 400
 `ErrorInvalidPropertyUpdateSentMessage`; raw-MIME draft or raw JMAP
-`header:` field: 400), never a 404 for a present property. A write
-that changes the bytes gives the message a fresh IMAP UID in each of
-its mailboxes. A JSON draft joins its parent's conversation at create
-when the reply headers and subject match. PATCH keeps the conversation
-fixed, and JMAP / Gmail see the edited bytes under the same id. See
-`reference/ratatoskr-graph-surface.md` § "Reply threading".
+`header:` field: 400), never a 404 for a present property. A JSON
+draft joins its parent's conversation at create when the reply headers
+and subject match; PATCH keeps the conversation fixed. A Graph write
+that changes a draft's content (content PATCH, threading write or
+clear; `Email::same_content`) replaces the email under the Graph item
+(`Fixture::replace_email_content`): Graph keeps addressing it by
+`Email::graph_id` (the first id of the chain) and its delta / push see
+one update (`RecordKind::GraphMessage` presences), while JMAP and Gmail
+see the old id destroyed and a newly minted one created, and IMAP new
+UIDs. The retired id is reserved for the run
+(`Fixture::replaced_email_ids`, enforced through
+`src/fixture/blob_ids.rs`). See `reference/ratatoskr-graph-surface.md`
+§ "Reply threading" and § "Draft content identity".
 
 Message reactions: per-email `reaction_type` / `reaction_count`
 fixture slots project onto the `singleValueExtendedProperties`

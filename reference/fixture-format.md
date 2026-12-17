@@ -195,6 +195,14 @@ no HTML. A fixture breaking one fails to load, a change-script
 `blobIdConflict`, and a minted `mock-email-<n>` skips any candidate an
 authored id or attachment already claims.
 
+An email id a Graph draft content edit retired (the email under the
+Graph item is replaced by a new one; see
+`reference/ratatoskr-graph-surface.md` § "Draft content identity")
+counts as held for the rest of the run, until `POST
+/test/fixture/reset`: a change-script `email_create` of that id fails
+with kind `reservedId`, the two rules above still apply against it, and
+the mint skips it. A client may still hold its JMAP blob URLs.
+
 ### Body sources
 
 An email declares `body_text`, `body_html`, or both (neither is a

@@ -329,6 +329,15 @@ pub struct Fixture {
     pub gmail_labels: BTreeMap<(String, String), GmailLabelRow>,
     /// The fixture as of the last recorded transition; see [`Observed`].
     pub observed: Observed,
+    /// Every email id a Graph content edit retired
+    /// ([`Self::replace_email_content`]). Reserved for the rest of the
+    /// fixture epoch: never minted, never authored, and its generated
+    /// blob ids never spelled by another email (see [`blob_ids`]), so an
+    /// old JMAP Email id or blob URL can never come to name different
+    /// bytes, and a Graph handle (always the first id of its chain, hence
+    /// in this set once edited) never collides with a live row's own id.
+    /// Reset rewinds it with the fixture.
+    pub(crate) replaced_email_ids: BTreeSet<String>,
 }
 
 /// A Gmail user-label color pair. Mirrors the Gmail API `color` object
@@ -676,6 +685,13 @@ pub enum RecordKind {
     Contact,
     ContactFolder,
     Category,
+    /// A Microsoft Graph message, keyed by [`Email::graph_id`] rather
+    /// than the email id: a Graph content edit retires one email and
+    /// creates another under the same Graph item, which Graph must see
+    /// as one item updated (and a later delete of the replacement as
+    /// that item destroyed). Derived from the email presences, never
+    /// named by a producer.
+    GraphMessage,
 }
 
 /// Where a record sat at one end of a transition: its owning account and,
@@ -820,6 +836,9 @@ pub struct Observed {
     /// Every live record of every [`RecordKind`] and where it sat: the
     /// `before` side of each [`Presence`].
     pub records: BTreeMap<(RecordKind, String), Placement>,
+    /// Every live email's [`Email::graph_id`], keyed by email id: the
+    /// Graph item a touched email belonged to before the transition.
+    pub graph_ids: BTreeMap<String, String>,
 }
 
 /// One email as of the last recorded transition.
@@ -1998,7 +2017,8 @@ impl Fixture {
     /// created (a change script may author one), and the live-id probe
     /// covers an authored id the high-water mark has not seen yet. A
     /// candidate whose generated blob ids an authored id or attachment
-    /// already spells is skipped too (see [`blob_ids`]).
+    /// already spells, or that a Graph content edit retired
+    /// ([`Self::replaced_email_ids`]), is skipped too (see [`blob_ids`]).
     pub fn mint_email_id(&mut self) -> String {
         loop {
             self.synthetic_email_seq += 1;
@@ -2509,6 +2529,51 @@ impl Fixture {
         });
     }
 
+    /// Put `proposed` in place of the email at `idx` as a NEW email, for
+    /// a write that changes content JMAP and Gmail serve as immutable
+    /// under one id (RFC 8621 section 4 lets only `keywords` and
+    /// `mailboxIds` change; a Gmail message id names fixed content). The
+    /// old email is retired (its UIDs too) and recorded destroyed; the
+    /// replacement gets a freshly minted id, fresh UIDs in each of its
+    /// mailboxes, the same fixture position (so `reply_thread`'s
+    /// fixture-order tie-break is unchanged) and the old row's
+    /// [`Email::graph_id`], so Graph keeps addressing the item by the id
+    /// its create returned and sees one update
+    /// ([`RecordKind::GraphMessage`]). The old id joins
+    /// [`Self::replaced_email_ids`]. A Gmail draft handle naming the old
+    /// message follows to the new one. Call inside the mutation; returns
+    /// the new email id.
+    pub(crate) fn replace_email_content(
+        &mut self,
+        idx: usize,
+        mut proposed: Email,
+        diff: &mut MutationDiff,
+    ) -> String {
+        let old = self.emails[idx].clone();
+        let new_id = self.mint_email_id();
+        for mb in &old.mailbox_ids {
+            self.retire_uid(mb, &old.id);
+        }
+        proposed.id.clone_from(&new_id);
+        proposed.graph_id = Some(old.graph_id().to_string());
+        proposed.import_blob_id = None;
+        proposed.account_id.clone_from(&old.account_id);
+        let mailboxes = proposed.mailbox_ids.clone();
+        self.emails[idx] = proposed;
+        for mb in &mailboxes {
+            self.assign_uid(mb, new_id.clone());
+        }
+        if let Some(gmail) = self.account_logs.gmail.get_mut(&old.account_id) {
+            gmail.repoint_draft_message(&old.id, &new_id);
+        }
+        self.replaced_email_ids.insert(old.id.clone());
+        diff.email_destroyed.push(old.id.clone());
+        diff.email_destroyed_accounts.push(old.account_id.clone());
+        diff.email_created.push(new_id.clone());
+        self.observe_email_retirement(old, diff);
+        new_id
+    }
+
     fn observe_gmail_lifetimes(&self, diff: &mut MutationDiff) {
         let presence: BTreeMap<_, _> = diff
             .presence
@@ -2631,6 +2696,11 @@ impl Fixture {
                 .iter()
                 .find(|c| c.id == id)
                 .map(|c| at(&c.account_id, "")),
+            RecordKind::GraphMessage => self
+                .emails
+                .iter()
+                .find(|e| e.graph_id() == id)
+                .map(|e| at(&e.account_id, "")),
         }
     }
 
@@ -2648,6 +2718,7 @@ impl Fixture {
         };
         for e in &self.emails {
             put(RecordKind::Email, &e.id, &e.account_id, "");
+            put(RecordKind::GraphMessage, e.graph_id(), &e.account_id, "");
         }
         for m in &self.mailboxes {
             put(RecordKind::Mailbox, &m.id, &m.account_id, "");
@@ -2759,6 +2830,75 @@ impl Fixture {
                 });
             }
         }
+        out.extend(self.observe_graph_messages(diff));
+        out
+    }
+
+    /// One [`RecordKind::GraphMessage`] presence per Graph item a touched
+    /// email belonged to before (the ledger) or belongs to now (the live
+    /// row), then move the ledger forward. A Graph content edit's
+    /// destroy of email `a` and create of email `b` under item `g` is
+    /// thus `g` present at both ends: one update, which is how Graph
+    /// sees an in-place draft edit. A present-to-present entry with an
+    /// unchanged placement is still emitted; it is the update.
+    fn observe_graph_messages(&mut self, diff: &MutationDiff) -> Vec<Presence> {
+        // In the order the diff names them, as the email presences are.
+        let mut touched: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for id in diff
+            .email_created
+            .iter()
+            .chain(&diff.email_updated)
+            .chain(&diff.email_destroyed)
+        {
+            let before = self.observed.graph_ids.get(id).cloned();
+            let after = self
+                .emails
+                .iter()
+                .find(|e| &e.id == id)
+                .map(|e| e.graph_id().to_string());
+            for g in before.into_iter().chain(after) {
+                if seen.insert(g.clone()) {
+                    touched.push(g);
+                }
+            }
+        }
+        for id in diff
+            .email_created
+            .iter()
+            .chain(&diff.email_updated)
+            .chain(&diff.email_destroyed)
+        {
+            match self.emails.iter().find(|e| &e.id == id) {
+                Some(e) => {
+                    let g = e.graph_id().to_string();
+                    self.observed.graph_ids.insert(id.clone(), g);
+                }
+                None => {
+                    self.observed.graph_ids.remove(id);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for g in touched {
+            let key = (RecordKind::GraphMessage, g.clone());
+            let before = self.observed.records.get(&key).cloned();
+            let after = self.placement_of(RecordKind::GraphMessage, &g);
+            match &after {
+                Some(p) => {
+                    self.observed.records.insert(key, p.clone());
+                }
+                None => {
+                    self.observed.records.remove(&key);
+                }
+            }
+            out.push(Presence {
+                kind: RecordKind::GraphMessage,
+                id: g,
+                before,
+                after,
+            });
+        }
         out
     }
 
@@ -2803,6 +2943,11 @@ impl Fixture {
             .flat_map(|a| self.jmap_mailbox_counts(a))
             .collect();
         self.observed.records = self.all_placements();
+        self.observed.graph_ids = self
+            .emails
+            .iter()
+            .map(|e| (e.id.clone(), e.graph_id().to_string()))
+            .collect();
     }
 
     /// The thread a message the SERVER is creating joins, from its reply
@@ -3311,18 +3456,40 @@ impl Fixture {
         }
     }
 
-    /// Per-account email delta. Walks the requesting account's own
-    /// log (created during its first mutation), so created / updated /
+    /// Per-account Graph message delta, keyed by Graph item id
+    /// ([`RecordKind::GraphMessage`], [`Email::graph_id`]), so a draft
+    /// content edit (one email retired, another created under the same
+    /// item) is one update and a later delete of the replacement a
+    /// tombstone for the item. Walks the requesting account's own log
+    /// (created during its first mutation), so created / updated /
     /// destroyed ids already belong to that account - no live-account
     /// retain pass is needed. Drives Graph `messages/delta` (JMAP
     /// `Email/changes` walks JMAP visibility instead; see
-    /// [`Self::jmap_changes`]). A mutation on a multi-account fixture's secondary never touches
-    /// the primary's log, so the primary's walk returns the empty
-    /// delta and its state token does not move (RFC 8620 §1.5.2).
-    /// `since` older than the seed (or evicted from the account's
-    /// bounded ring) returns `None` -> `cannotCalculateChanges`.
-    pub fn email_delta_since_account(&self, since: &str, account_id: &str) -> Option<DeltaSet> {
-        self.walk_account(since, account_id, RecordKind::Email)
+    /// [`Self::jmap_changes`]). A mutation on a multi-account fixture's
+    /// secondary never touches the primary's log, so the primary's walk
+    /// returns the empty delta and its state token does not move (RFC
+    /// 8620 §1.5.2). `since` older than the seed (or evicted from the
+    /// account's bounded ring) returns `None` -> a full bootstrap.
+    pub fn graph_message_delta_since_account(
+        &self,
+        since: &str,
+        account_id: &str,
+    ) -> Option<DeltaSet> {
+        self.walk_account(since, account_id, RecordKind::GraphMessage)
+    }
+
+    /// The live email Graph item `graph_id` names in `account_id`.
+    pub fn graph_email(&self, account_id: &str, graph_id: &str) -> Option<&Email> {
+        self.emails
+            .iter()
+            .find(|e| e.account_id == account_id && e.graph_id() == graph_id)
+    }
+
+    /// Index of [`Self::graph_email`] in `emails`.
+    pub fn graph_email_index(&self, account_id: &str, graph_id: &str) -> Option<usize> {
+        self.emails
+            .iter()
+            .position(|e| e.account_id == account_id && e.graph_id() == graph_id)
     }
 
     /// Per-calendar event delta. Drives the Microsoft Graph
@@ -5746,9 +5913,53 @@ pub struct Email {
     pub graph_read_receipt_requested: bool,
     /// Single-value extended properties supplied on Graph JSON draft create.
     pub(crate) graph_extended_properties: Vec<(String, String)>,
+    /// The Graph item id this row answers to when it differs from `id`:
+    /// set on the row a Graph content edit put in place of an earlier one
+    /// (see [`Fixture::replace_email_content`]), carrying the first row's
+    /// id forward. Never authored. See [`Email::graph_id`].
+    pub(crate) graph_id: Option<String>,
 }
 
 impl Email {
+    /// The id Microsoft Graph (and the EWS mailbox handle derived from
+    /// it) addresses this message by. Exchange edits a draft in place
+    /// under one item id, while JMAP (RFC 8621 section 4: only
+    /// `keywords` and `mailboxIds` may change) and Gmail (a message id
+    /// names fixed content) must see a content edit as a new message. So
+    /// a Graph content edit replaces the row with a freshly minted
+    /// `id` and keeps the Graph handle here.
+    pub fn graph_id(&self) -> &str {
+        self.graph_id.as_deref().unwrap_or(&self.id)
+    }
+
+    /// Whether `other` carries the same message content: every field
+    /// the Graph draft writers (content PATCH, threading write or clear)
+    /// can change that JMAP or Gmail serves as fixed under one id - the
+    /// header fields, the stored body strings (JMAP serves them as
+    /// `blob-<id>-text` / `-html` even where the assembled message
+    /// normalizes them), attachments and raw bytes. Flags, mailboxes,
+    /// reactions and Graph-only metadata are not content. The list is
+    /// for those writers: `thread_id` is absent because they keep it,
+    /// which is no licence for a future writer to move it under one id.
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.sent_at == other.sent_at
+            && self.from == other.from
+            && self.to == other.to
+            && self.cc == other.cc
+            && self.bcc == other.bcc
+            && self.reply_to == other.reply_to
+            && self.subject == other.subject
+            && self.preview == other.preview
+            && self.message_id == other.message_id
+            && self.in_reply_to == other.in_reply_to
+            && self.references == other.references
+            && self.has_attachment == other.has_attachment
+            && self.body == other.body
+            && self.attachments == other.attachments
+            && self.raw_bytes == other.raw_bytes
+            && self.extra_headers == other.extra_headers
+    }
+
     /// Whether JMAP may see this email: not when it carries IMAP
     /// `\Deleted` (RFC 8621 section 4.1.1). Keywords compare
     /// case-insensitively.
@@ -5818,6 +6029,7 @@ impl Email {
             reaction_type: None,
             graph_read_receipt_requested: false,
             graph_extended_properties: Vec::new(),
+            graph_id: None,
             reaction_count: None,
         }
     }
@@ -8029,6 +8241,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         synthetic_mailbox_seq,
         uploaded_blobs: BTreeMap::new(),
         gmail_labels: BTreeMap::new(),
+        replaced_email_ids: BTreeSet::new(),
     };
     let ids: Vec<String> = fixture.emails.iter().map(|e| e.id.clone()).collect();
     fixture.gmail_register_keywords(ids.iter());
@@ -9432,6 +9645,7 @@ pub(crate) fn normalize_email(
         reaction_type: em.reaction_type,
         graph_read_receipt_requested: em.graph_read_receipt_requested,
         graph_extended_properties: Vec::new(),
+        graph_id: None,
         reaction_count: em.reaction_count,
     })
 }

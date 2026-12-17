@@ -1462,12 +1462,26 @@ fn apply_change_step(
                         ),
                     ));
                 }
+                // An authored email is its own Graph item: a clone of a
+                // replaced row must not answer to that row's Graph handle.
+                email.graph_id = None;
                 if fix.emails.iter().any(|e| e.id == email.id) {
                     return Err(step_apply_error(
                         &step.id,
                         i,
                         "duplicate",
                         &format!("email_create email {:?}: id already exists", email.id),
+                    ));
+                }
+                if fix.replaced_email_ids.contains(&email.id) {
+                    return Err(step_apply_error(
+                        &step.id,
+                        i,
+                        "reservedId",
+                        &format!(
+                            "email_create email {:?}: a Graph content edit replaced the message under this id, which stays reserved",
+                            email.id
+                        ),
                     ));
                 }
                 if let Some(why) = fix.new_email_alias(&email) {

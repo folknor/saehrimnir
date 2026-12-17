@@ -100,7 +100,9 @@ pub(crate) fn graph_message_change(
     transition
         .presence
         .iter()
-        .filter(|p| p.kind == crate::fixture::RecordKind::Email)
+        // Keyed by Graph item id, so a draft content edit (one email
+        // replaced by another under the same item) notifies `updated`.
+        .filter(|p| p.kind == crate::fixture::RecordKind::GraphMessage)
         .filter_map(|p| {
             let before = p.before.as_ref().is_some_and(present);
             let after = p.after.as_ref().is_some_and(present);

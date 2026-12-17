@@ -24,6 +24,16 @@ impl GmailState {
     pub(crate) fn retire_draft_message(&mut self, message_id: &str) {
         self.drafts.retain(|_, current| current != message_id);
     }
+
+    /// Point every draft handle at `old` to `new`: the message under the
+    /// handle was replaced (a Graph content edit), not deleted.
+    pub(crate) fn repoint_draft_message(&mut self, old: &str, new: &str) {
+        for current in self.drafts.values_mut() {
+            if current == old {
+                *current = new.to_string();
+            }
+        }
+    }
 }
 
 pub(super) async fn list_filters(State(state): State<AppState>, headers: HeaderMap) -> Response {

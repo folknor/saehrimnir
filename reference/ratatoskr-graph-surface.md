@@ -467,9 +467,11 @@ v0 serves:
   a structured draft, judged on the stored message before applying
   any field. A sent message gets 400 `ErrorInvalidPropertyUpdateSentMessage`.
   A raw-MIME draft, a raw header shadowing the edit, malformed content,
-  and an `attachments` PATCH get 400 `ErrorInvalidRequest`. A byte change
-  reissues the IMAP UID in every mailbox. A receipt-only PATCH leaves
-  the rendered bytes and IMAP UIDs unchanged. The conversation stays fixed.
+  and an `attachments` PATCH get 400 `ErrorInvalidRequest`. A content
+  change replaces the email under the Graph id (see "Draft content
+  identity" below): the Graph id stays, the JMAP / Gmail id and the IMAP
+  UIDs are new. A receipt-only or flag-only PATCH, or a replayed edit,
+  replaces nothing. The conversation stays fixed.
 
   The reply-threading extended properties are written as described
   in "Reply threading" below. Reaction writes are ignored as described
@@ -968,27 +970,69 @@ The property IS the header field. There is no separate stored pair:
   block is served verbatim) and a draft whose field was given raw by a
   JMAP `header:*` create are refused 400 `ErrorInvalidRequest`. A
   present property that may not be cleared is that 400, never a 404.
-- Content identity: a write that changes the field changes the
-  message's bytes, so the message takes a fresh IMAP UID in every
-  mailbox it is in (the old one retired, reported expunged) - a client
-  never sees new bytes under a cached UID. A write that leaves the
-  bytes unchanged (a replayed PATCH) keeps the UID. A PATCH or a clear
-  records `email_updated` (a create, `email_created`).
+- Content identity: a write or clear that changes the field changes
+  the message's content, so the email under the Graph id is replaced
+  (see "Draft content identity" below). A write that leaves the field
+  as it was (a replayed PATCH) replaces nothing.
 
-Coverage limits, each a visible difference from Exchange rather than a
-silent one:
-
-- Exchange stores the string verbatim; the mock refuses a valid value
-  it cannot reproduce byte for byte, such as a parent Message-ID
-  carrying a comment with a double space.
-- The edited draft keeps its id on every protocol, so JMAP and Gmail
-  see new bytes under the same Email / message id, and Gmail history
-  records no event for a header-only edit. Only IMAP's UID moves.
+Coverage limit, a visible difference from Exchange rather than a
+silent one: Exchange stores the string verbatim; the mock refuses a
+valid value it cannot reproduce byte for byte, such as a parent
+Message-ID carrying a comment with a double space.
 
 Tests: `tests/graph.rs` (`graph_json_draft_threading_reaches_the_sent_headers`,
 `graph_draft_threading_updates_and_clears_with_fresh_uids`,
 `graph_threading_writes_refuse_what_they_cannot_store`,
 `graph_threading_properties_read_any_message_header`).
+
+### Draft content identity
+
+Exchange edits a draft in place: the Graph item id a create returned
+addresses the draft across every edit, and bifrost's `draft_update`
+relies on it (PATCH, then the property DELETE, then a GET of the same
+id). JMAP cannot see that as one message (RFC 8621 section 4: only
+`keywords` and `mailboxIds` of an Email change, and a `blobId` names
+fixed bytes), nor can Gmail (a message id names fixed content; Gmail's
+own draft edit mints a new message under the draft handle). So the
+Graph message id is a handle over replaceable content
+(`Email::graph_id`, `Fixture::replace_email_content`):
+
+- A Graph write that changes a draft's content - a content PATCH
+  (`subject`, `body`, `from`, recipients, `replyTo`), a threading
+  write, or a threading clear - retires the email under the item and
+  puts a new one, with a freshly minted `mock-email-<n>` id, in its
+  place, in one transition. "Changes content" is judged field by field
+  on what JMAP and Gmail serve as fixed (`Email::same_content`: the
+  header fields, the stored body strings, attachments, raw bytes), so
+  a flag, category, reaction or `isReadReceiptRequested` write, and a
+  replayed edit, replace nothing.
+- Graph keeps the item id on every read and write (`id`, `@odata.etag`,
+  attachment `@odata.id`, `$filter=id eq`, the EWS handle
+  `translateExchangeIds` returns), and its change feeds are keyed by it:
+  `messages/delta` reports the edit as one updated row, a later delete
+  of the replacement through any protocol as the item's tombstone.
+  Where a transition is pushed (the change-script path; a direct Graph
+  write publishes no push), the Graph notification classifies message
+  changes by the item, so a replacement there reads `updated`.
+- JMAP sees the old Email destroyed and a new one created
+  (`Email/changes`; a draft also carrying IMAP `\Deleted` is invisible
+  to JMAP at both ends, so neither is reported); the old id and its
+  `blob-<id>` URLs no longer resolve. Gmail history records `messagesDeleted` for the old message
+  and `messagesAdded` for the new one; a Gmail draft handle naming the
+  old message follows to the new one. IMAP sees the old UID expunged
+  and a new UID in each mailbox (a client never sees new bytes under a
+  cached UID). An `EmailSubmission` row keeps naming the old Email.
+- The retired id stays reserved until `POST /test/fixture/reset`: never
+  minted again, and a change-script `email_create` of it, or of an id
+  whose blob ids would alias its own, is refused (see
+  `reference/fixture-format.md`). The Graph item id is always the
+  first id of its chain, so it is reserved too and never collides with
+  another email's own id.
+- The conversation (`conversationId`, the JMAP thread) and the email's
+  position in fixture order are kept.
+
+Tests: `tests/graph_draft_identity.rs`, plus the threading and content
+PATCH tests in `tests/graph.rs`.
 
 ## Attachment model
 

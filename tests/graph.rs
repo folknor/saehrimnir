@@ -4815,7 +4815,19 @@ async fn graph_json_draft_threading_reaches_the_sent_headers() {
 #[tokio::test]
 async fn graph_draft_threading_updates_and_clears_with_fresh_uids() {
     let (app, handle) = send_router();
-    let uid = |id: &str| handle.read().unwrap().live_uid("mbx-drafts", id);
+    // The Graph id stays across an edit; the email under it is replaced.
+    let email_id = |graph_id: &str| {
+        let fix = handle.read().unwrap();
+        fix.emails
+            .iter()
+            .find(|e| e.graph_id() == graph_id)
+            .map(|e| e.id.clone())
+            .unwrap()
+    };
+    let uid = |id: &str| {
+        let email = email_id(id);
+        handle.read().unwrap().live_uid("mbx-drafts", &email)
+    };
     let (status, created) = send_json(
         &app,
         "POST",
@@ -4854,9 +4866,13 @@ async fn graph_draft_threading_updates_and_clears_with_fresh_uids() {
         "{bytes}"
     );
     assert!(!bytes.contains("<old@example.org>"), "{bytes}");
-    // New bytes never live under the UID that served the old ones.
+    // New bytes never live under the UID that served the old ones, nor
+    // under the JMAP / Gmail id: the email under the Graph item is new.
     let second_uid = uid(&id).unwrap();
     assert_ne!(second_uid, first_uid);
+    assert_eq!(patched["id"], id);
+    let second_email = email_id(&id);
+    assert_ne!(second_email, id);
 
     // The same PATCH again, batched: no byte change, no new UID.
     let (status, v) = post_batch(
@@ -4869,6 +4885,7 @@ async fn graph_draft_threading_updates_and_clears_with_fresh_uids() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["responses"][0]["status"], 200, "{v}");
     assert_eq!(uid(&id), Some(second_uid));
+    assert_eq!(email_id(&id), second_email, "a replay replaces nothing");
 
     // draft_update's clear: DELETE the property, which reads back absent.
     let property = format!(
@@ -4908,11 +4925,13 @@ async fn graph_draft_content_patch_stores_or_refuses_atomically() {
     let (app, handle) = send_router();
     let path = "/v1.0/me/messages/draft-001";
     let uid = || {
-        handle
-            .read()
-            .unwrap()
-            .live_uid("mbx-drafts", "draft-001")
-            .unwrap()
+        let fix = handle.read().unwrap();
+        let email = fix
+            .emails
+            .iter()
+            .find(|e| e.graph_id() == "draft-001")
+            .unwrap();
+        fix.live_uid("mbx-drafts", &email.id).unwrap()
     };
     let initial_uid = uid();
     let (_, original) = get_json_with(app.clone(), path).await;

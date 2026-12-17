@@ -17,6 +17,10 @@
 //! checked here: fixture load ([`load_alias`]), a change-script
 //! `email_create` ([`Fixture::new_email_alias`]) and
 //! [`Fixture::mint_email_id`], which skips a candidate that would alias.
+//! An email id a Graph content edit retired
+//! ([`Fixture::replaced_email_ids`]) counts as held for the rest of the
+//! fixture epoch, so no later email reuses it or spells its blob ids: a
+//! client may still hold its JMAP blob URLs.
 //! The rule is syntactic (it does not ask whether the other email
 //! really has an HTML part), so it holds whatever the email later becomes.
 //! An attachment carried into another email keeps its id along with its
@@ -163,14 +167,33 @@ impl Fixture {
     /// authored attachments spells a live email's (or its own).
     pub(crate) fn new_email_alias(&self, email: &Email) -> Option<String> {
         self.id_alias(&email.id)
-            .or_else(|| attachment_alias(email, |id| self.emails.iter().any(|e| e.id == id)))
+            .or_else(|| attachment_alias(email, |id| self.email_id_held(id)))
+    }
+
+    /// Whether `id` is a live email's id or one a Graph content edit
+    /// retired ([`Fixture::replaced_email_ids`]): either way its
+    /// generated blob ids already name bytes a client may hold.
+    fn email_id_held(&self, id: &str) -> bool {
+        self.replaced_email_ids.contains(id) || self.emails.iter().any(|e| e.id == id)
     }
 
     /// The id half of [`Self::new_email_alias`]; what
     /// [`Self::mint_email_id`] skips on.
     pub(crate) fn id_alias(&self, id: &str) -> Option<String> {
-        if let Some(why) = suffix_alias(id, |owner| self.emails.iter().any(|e| e.id == owner)) {
+        if self.replaced_email_ids.contains(id) {
+            return Some(format!(
+                "email {id:?}: the id named a message a Graph content edit replaced, and stays reserved"
+            ));
+        }
+        if let Some(why) = suffix_alias(id, |owner| self.email_id_held(owner)) {
             return Some(why);
+        }
+        for held in &self.replaced_email_ids {
+            if part_owner(held).is_some_and(|(owner, _)| owner == id) {
+                return Some(format!(
+                    "email {id:?}: a part blob id it would own is the whole-message blob id of replaced email {held:?}"
+                ));
+            }
         }
         for e in &self.emails {
             if part_owner(&e.id).is_some_and(|(owner, _)| owner == id) {
@@ -308,6 +331,28 @@ mod tests {
         let minted = f.mint_email_id();
         assert_ne!(minted, plain);
         assert!(f.id_alias(&minted).is_none());
+    }
+
+    #[test]
+    fn a_replaced_email_id_stays_held_for_its_blob_ids() {
+        let mut f = attach_fixture();
+        f.replaced_email_ids.insert("gone".to_string());
+        let mut e = f.emails[0].clone();
+        e.attachments.clear();
+        // The id itself, and an id whose whole message is a part of it.
+        e.id = "gone".to_string();
+        assert!(f.new_email_alias(&e).is_some());
+        e.id = "gone-text".to_string();
+        assert!(f.new_email_alias(&e).is_some());
+        // An id one of whose parts is the replaced id's whole message.
+        f.replaced_email_ids.insert("x-html".to_string());
+        e.id = "x".to_string();
+        assert!(f.new_email_alias(&e).is_some());
+        // An authored attachment spelling one of its blob ids.
+        e.id = "fresh".to_string();
+        e.attachments = f.emails[0].attachments.clone();
+        e.attachments[0].blob_id = "blob-gone-html".to_string();
+        assert!(f.new_email_alias(&e).is_some());
     }
 
     #[test]

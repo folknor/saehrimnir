@@ -3637,6 +3637,8 @@ fn mint_cross_account_copy(
     let mut copy = source.clone();
     copy.id = id.clone();
     copy.import_blob_id = None;
+    // The copy is a Graph item of its own, not the source's.
+    copy.graph_id = None;
     copy.account_id = target_account.to_string();
     copy.mailbox_ids = vec![target_id.to_string()];
     copy.keywords = keywords_settable(&source.keywords, target_rights);
@@ -5954,6 +5956,7 @@ mod tests {
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_labels: std::collections::BTreeMap::new(),
             observed: crate::fixture::Observed::default(),
+            replaced_email_ids: std::collections::BTreeSet::new(),
         })
     }
 
@@ -5989,6 +5992,7 @@ mod tests {
             gmail_category: None,
             graph_read_receipt_requested: false,
             graph_extended_properties: Vec::new(),
+            graph_id: None,
             reaction_count: None,
         };
         let mut fix = Fixture {
@@ -6076,6 +6080,7 @@ mod tests {
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_labels: std::collections::BTreeMap::new(),
             observed: crate::fixture::Observed::default(),
+            replaced_email_ids: std::collections::BTreeSet::new(),
         };
         // Test fixture - rebuild as if loaded.
         fix.rebuild_uid_history();
@@ -7012,6 +7017,7 @@ mod tests {
             gmail_category: None,
             graph_read_receipt_requested: false,
             graph_extended_properties: Vec::new(),
+            graph_id: None,
             reaction_count: None,
         };
         let r = String::from_utf8(assembled_rfc822(&e)).unwrap();

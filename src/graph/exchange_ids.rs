@@ -57,12 +57,10 @@ pub fn decode(ews: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Whether `rest_id` names a message or a mailbox of `account_id`.
+/// Whether `rest_id` names a message or a mailbox of `account_id`. A
+/// message's REST id is its Graph item id (`Email::graph_id`).
 fn names_record(fixture: &Fixture, account_id: &str, rest_id: &str) -> bool {
-    fixture
-        .emails
-        .iter()
-        .any(|e| e.id == rest_id && e.account_id == account_id)
+    fixture.graph_email(account_id, rest_id).is_some()
         || fixture
             .mailboxes
             .iter()

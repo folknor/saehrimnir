@@ -29,7 +29,7 @@
 use serde_json::{Value, json};
 
 use super::search::{OTok, lex_odata};
-use crate::fixture::{Email, Fixture};
+use crate::fixture::{Email, Fixture, MutationDiff};
 
 /// Named-property set GUID Exchange stores message reactions under. A
 /// consumer filtering on the real id must match what we serve, so this
@@ -455,37 +455,24 @@ pub(super) fn check_clear(e: &Email, property: Property) -> Result<bool, Refusal
 }
 
 /// Clear a checked `property` on the email at `idx`, inside the caller's
-/// transition.
-pub(super) fn clear(fix: &mut Fixture, idx: usize, property: Property) {
-    let email = &mut fix.emails[idx];
+/// transition, recording the change in `diff`. A reaction slot is Graph
+/// metadata, an update in place. A threading field is part of the
+/// header block, so clearing it replaces the email under its Graph item
+/// ([`Fixture::replace_email_content`]): a new email id for JMAP and
+/// Gmail, fresh UIDs for IMAP, the same Graph id.
+pub(super) fn clear(fix: &mut Fixture, idx: usize, property: Property, diff: &mut MutationDiff) {
+    let mut email = fix.emails[idx].clone();
     match property {
         Property::OwnerReactionType => email.reaction_type = None,
         Property::ReactionsCount => email.reaction_count = None,
-        Property::InReplyTo => {
-            email.in_reply_to.clear();
-            reissue_uids(fix, idx);
-        }
-        Property::References => {
-            email.references.clear();
-            reissue_uids(fix, idx);
-        }
+        Property::InReplyTo => email.in_reply_to.clear(),
+        Property::References => email.references.clear(),
     }
-}
-
-/// When a Graph write changes the message's bytes, IMAP content is
-/// immutable per UID (RFC 9051 section 2.3.1.1): a client that cached
-/// the old bytes under a UID must never see new ones there. So the
-/// message gets a fresh UID in every mailbox it is in, the old slot
-/// retired (reported as expunged, `VANISHED` under QRESYNC) and the new
-/// one appended - the EXPUNGE + APPEND an IMAP client's own draft
-/// replace is. The Email id stays, which is what lets Graph keep
-/// addressing the draft by the id its create returned.
-pub(super) fn reissue_uids(fix: &mut Fixture, idx: usize) {
-    let id = fix.emails[idx].id.clone();
-    let mailboxes = fix.emails[idx].mailbox_ids.clone();
-    for mailbox in &mailboxes {
-        fix.retire_uid(mailbox, &id);
-        fix.assign_uid(mailbox, id.clone());
+    if property.is_threading() {
+        fix.replace_email_content(idx, email, diff);
+    } else {
+        diff.email_updated.push(email.id.clone());
+        fix.emails[idx] = email;
     }
 }
 

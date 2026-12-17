@@ -2498,6 +2498,7 @@ fn build_email_from_create(
         gmail_category: None,
         graph_read_receipt_requested: false,
         graph_extended_properties: Vec::new(),
+        graph_id: None,
         reaction_count: None,
     };
     Ok((server_id, with_reply_thread(fix, email)))
@@ -4448,6 +4449,7 @@ mod tests {
                     gmail_category: None,
                     graph_read_receipt_requested: false,
                     graph_extended_properties: Vec::new(),
+                    graph_id: None,
                     reaction_count: None,
                 },
                 Email {
@@ -4479,6 +4481,7 @@ mod tests {
                     gmail_category: None,
                     graph_read_receipt_requested: false,
                     graph_extended_properties: Vec::new(),
+                    graph_id: None,
                     reaction_count: None,
                 },
             ],
@@ -4512,6 +4515,7 @@ mod tests {
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_labels: std::collections::BTreeMap::new(),
             observed: crate::fixture::Observed::default(),
+            replaced_email_ids: std::collections::BTreeSet::new(),
         }
     }
 
@@ -4718,6 +4722,7 @@ mod tests {
             gmail_category: None,
             graph_read_receipt_requested: false,
             graph_extended_properties: Vec::new(),
+            graph_id: None,
             reaction_count: None,
         }
     }
@@ -4796,6 +4801,7 @@ mod tests {
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_labels: std::collections::BTreeMap::new(),
             observed: crate::fixture::Observed::default(),
+            replaced_email_ids: std::collections::BTreeSet::new(),
         }
     }
 
@@ -5181,6 +5187,7 @@ mod tests {
                 gmail_category: None,
                 graph_read_receipt_requested: false,
                 graph_extended_properties: Vec::new(),
+                graph_id: None,
                 reaction_count: None,
             }],
             oauth: crate::fixture::OAuthConfig::default(),
@@ -5213,6 +5220,7 @@ mod tests {
             uploaded_blobs: std::collections::BTreeMap::new(),
             gmail_labels: std::collections::BTreeMap::new(),
             observed: crate::fixture::Observed::default(),
+            replaced_email_ids: std::collections::BTreeSet::new(),
         }
     }
 
