@@ -846,8 +846,7 @@ fn identities_app() -> axum::Router {
     routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
-/// One request of `calls`, with `createdIds` when given; returns its
-/// `methodResponses`.
+/// Send one request with optional `createdIds` and return the response envelope.
 async fn request(app: &axum::Router, calls: Value, created_ids: Option<Value>) -> Value {
     let mut envelope = json!({
         "using": [
@@ -873,7 +872,26 @@ async fn request(app: &axum::Router, calls: Value, created_ids: Option<Value>) -
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    body_json(resp).await["methodResponses"].clone()
+    body_json(resp).await
+}
+
+#[tokio::test]
+async fn empty_created_ids_echoes_the_created_submission() {
+    let response = request(
+        &app(),
+        json!([
+            ["EmailSubmission/set", {
+                "accountId": "account-1",
+                "create": { "submit0": { "emailId": "draft-001", "identityId": IDENTITY } },
+            }, "s"],
+        ]),
+        Some(json!({})),
+    )
+    .await;
+    let id = response["methodResponses"][0][1]["created"]["submit0"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{response}"));
+    assert_eq!(response["createdIds"], json!({ "submit0": id }));
 }
 
 /// Upload `headers` plus a body as a raw message, import it into Drafts
@@ -910,6 +928,7 @@ async fn submit_raw(
         None,
     )
     .await;
+    let res = &res["methodResponses"];
     assert!(res[0][1]["created"]["m"]["id"].is_string(), "{res}");
     res[1][1].clone()
 }
@@ -1160,7 +1179,7 @@ async fn identity_id_resolves_creation_ids_then_the_account() {
         })),
     )
     .await;
-    let set = &res[1][1];
+    let set = &res["methodResponses"][1][1];
     let err = &set["notCreated"]["foreign"];
     assert_eq!(err["type"], "invalidProperties", "{res}");
     assert_eq!(err["properties"], json!(["identityId"]));
