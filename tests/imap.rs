@@ -32,10 +32,8 @@ async fn run_with_fixture_path(path: &str, script: &[u8]) -> String {
     String::from_utf8(buf).unwrap()
 }
 
-/// An inventory FETCH of `(UID FLAGS ENVELOPE RFC822.SIZE MODSEQ)`: a
-/// client asks for ENVELOPE and appends MODSEQ because we advertise
-/// CONDSTORE. If ENVELOPE / MODSEQ do not parse the whole UID FETCH
-/// replies BAD, breaking initial mail sync.
+/// Inventory reads can request ENVELOPE and MODSEQ in the same FETCH
+/// after SELECT reports HIGHESTMODSEQ.
 #[tokio::test]
 async fn uid_fetch_envelope_and_modseq() {
     let script = b"\
@@ -60,7 +58,7 @@ async fn uid_fetch_envelope_and_modseq() {
     assert!(out.contains("MODSEQ (1)"));
 }
 
-/// Mirrors ratatoskr's initial-sync command sequence end-to-end.
+/// Exercises the legacy whole-message initial-sync transcript.
 #[tokio::test]
 async fn full_initial_sync_transcript() {
     let script = b"\
@@ -1196,21 +1194,25 @@ async fn non_utf8_command_is_a_tagged_bad() {
     assert!(out.contains("d OK"), "stream stays in step: {out}");
 }
 
-/// The header and body search criteria a client compiles, against the
+/// Core UID SEARCH keys and grouped conditions against the
 /// imap-small pair (UID 1: alice, "Hello", \Seen, sent 09:59:50Z;
 /// UID 2: carol, "Re: Hello", \Flagged, sent 10:59:55Z, both
 /// 15-Jan-2026). Each line pins which UIDs match.
 #[tokio::test]
-async fn uid_search_serves_from_to_subject_body_criteria() {
+async fn uid_search_serves_core_keys_and_grouped_conditions() {
     let cases: &[(&str, &str)] = &[
         ("FROM \"ALICE\"", "* SEARCH 1"),
         ("TO \"bob@example.com\"", "* SEARCH 1 2"),
+        (
+            r#"OR (TO "bob@example.com") (OR (CC "bob@example.com") (BCC "bob@example.com"))"#,
+            "* SEARCH 1 2",
+        ),
         ("SUBJECT \"re:\"", "* SEARCH 2"),
         ("BODY \"reply\"", "* SEARCH 2"),
         ("BODY \"Hello\"", "* SEARCH"),
         ("TEXT \"Hello\"", "* SEARCH 1 2"),
         ("HEADER In-Reply-To \"\"", "* SEARCH 2"),
-        ("NOT (FROM \"alice\")", "* SEARCH 2"),
+        ("NOT ((FROM \"alice\"))", "* SEARCH 2"),
         (
             "OR (OR (FROM \"alice\") (FROM \"nobody\")) (SUBJECT \"zzz\")",
             "* SEARCH 1",
@@ -1228,6 +1230,8 @@ async fn uid_search_serves_from_to_subject_body_criteria() {
         ("SMALLER 1", "* SEARCH"),
         ("LARGER 1", "* SEARCH 1 2"),
         ("NEW", "* SEARCH"),
+        ("DELETED", "* SEARCH"),
+        ("UID 2,99", "* SEARCH 2"),
         ("CHARSET UTF-8 OLD", "* SEARCH 1 2"),
     ];
     let mut script = String::from("a LOGIN \"u\" \"p\"\r\nb SELECT \"INBOX\"\r\n");
@@ -2686,9 +2690,9 @@ async fn uid_store_rejects_malformed_modifier() {
     assert!(out.contains("A003 BAD "), "{out}");
 }
 
-/// With QRESYNC enabled, a client's delta FETCH carries the VANISHED
-/// modifier (`(CHANGEDSINCE n VANISHED)`) and expunges must come back as
-/// `* VANISHED`, never `* n EXPUNGE` (RFC 7162 3.2.6 / 3.2.10).
+/// A QRESYNC session can request earlier removals with
+/// `(CHANGEDSINCE n VANISHED)`. Live expunges report `* VANISHED`
+/// (RFC 7162 3.2.6 / 3.2.10).
 #[tokio::test]
 async fn qresync_expunge_and_fetch_report_vanished() {
     let script = b"\

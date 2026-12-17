@@ -2194,10 +2194,7 @@ impl Conn {
         };
         // RFC 7162 3.1.4.1: when CHANGEDSINCE is present the server MUST
         // include MODSEQ in every FETCH response, even if the client did
-        // not list it. The client asks for `(FLAGS) (CHANGEDSINCE n)` and
-        // relies on the SELECT-level HIGHESTMODSEQ, but emitting the
-        // per-message MODSEQ keeps the wire RFC-correct for any client
-        // that advances a per-message cache.
+        // not list it.
         // RFC 7162 3.1: a FETCH naming MODSEQ or carrying CHANGEDSINCE is
         // CONDSTORE-enabling. Decided before the auto-append below so the
         // check reads the client's own request.
@@ -4980,13 +4977,11 @@ enum FetchAttr {
     Rfc822Size,
     /// `ENVELOPE` - the RFC 3501 7.4.2 structured envelope (date,
     /// subject, from / sender / reply-to / to / cc / bcc,
-    /// in-reply-to, message-id). The client requests this in every full
-    /// FETCH projection; without it the attr list parsed to `None`
-    /// and the whole `UID FETCH` replied `BAD`.
+    /// in-reply-to, message-id). Inventory reads use it to obtain
+    /// message metadata in one FETCH.
     Envelope,
-    /// `MODSEQ` - RFC 4551 CONDSTORE per-message modseq. The client
-    /// appends it whenever CONDSTORE is enabled (we advertise
-    /// `CONDSTORE QRESYNC`), and rejects a value of 0.
+    /// `MODSEQ` - RFC 7162 CONDSTORE per-message modseq. A message
+    /// starts at a nonzero modseq even on a never-mutated fixture.
     ModSeq,
     /// BODY and BODY.PEEK both read without flag side effects.
     Body {
@@ -5144,8 +5139,7 @@ fn parse_body_attr(token: &str) -> Option<FetchAttr> {
 
 /// Returns `Ok((Some(modseq), vanished))` if the modifiers contained
 /// `CHANGEDSINCE n` (optionally followed by the RFC 7162 3.2.6
-/// `VANISHED` modifier, which the client's QRESYNC delta sends as
-/// `(CHANGEDSINCE n VANISHED)`), `Ok((None, false))` if no modifiers
+/// `VANISHED` modifier), `Ok((None, false))` if no modifiers
 /// were present, or `Err(())` on parse failure.
 fn parse_changedsince(modifiers: &str) -> Result<(Option<u64>, bool), ()> {
     let m = modifiers.trim();
@@ -6600,7 +6594,7 @@ mod tests {
                 SearchKey::Date(DateSource::Internal, DateCmp::Since, _)
             ]
         ));
-        // Client-built shapes: quoted strings with escapes, left-nested OR
+        // Quoted strings with escapes, left-nested OR
         // over parenthesised groups, NOT, unquoted SENT* dates.
         assert!(matches!(
             ok(r#"OR (OR (FROM "a \"b\"") (FROM "c")) (FROM "d")"#).as_slice(),

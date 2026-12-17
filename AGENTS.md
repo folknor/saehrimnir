@@ -1261,12 +1261,9 @@ replaces a selection first sends `* OK [CLOSED]`. Client literals
 (`{n}`) are framed by octet count in the command reader and read by
 every astring and SEARCH string argument. A never-mutated fixture still reports
 `HIGHESTMODSEQ 1` / `MODSEQ (1)`, so baseline snapshots stay
-byte-stable. The client's inventory
-FETCH is `(UID FLAGS ENVELOPE RFC822.SIZE MODSEQ)` - it always
-requests `ENVELOPE` and appends `MODSEQ` because we advertise
-`CONDSTORE QRESYNC`, so without those two the attr list parsed to
-nothing and the whole `UID FETCH` replied `BAD`, breaking initial mail
-sync. Message bytes come from the shared MIME
+byte-stable. See `reference/ratatoskr-imap-surface.md` for the
+inventory FETCH projection and SEARCH criteria. Message bytes come
+from the shared MIME
 tree in `src/mime.rs`: a single text/plain or text/html leaf,
 `multipart/alternative` (plain then HTML) when both are stored, inside
 `multipart/mixed` when the email has attachments; boundaries are

@@ -39,8 +39,8 @@ so the next person can re-verify after the client drifts.
   - A handshake that has not completed within 10 seconds, or is
     interrupted by shutdown, drops the connection.
 - No compression.
-- After connection the client sends `CAPABILITY`, then authenticates,
-  then `ENABLE QRESYNC`.
+- After connection the client sends `CAPABILITY`, then authenticates.
+  QRESYNC negotiation also requires the `ENABLE` capability.
 
 ## Authentication
 
@@ -95,10 +95,10 @@ The mock advertises:
 - `CONDSTORE` (RFC 4551) - enables HIGHESTMODSEQ in SELECT and the
   `CHANGEDSINCE` modifier in FETCH. Probed in `connection.rs`,
   used in `client/commands.rs`.
-- `QRESYNC` (RFC 7162) - efficient resync. Client sends
-  `ENABLE QRESYNC` after LOGIN and expects `* ENABLED QRESYNC` in the
-  response. Without that line the client falls back to CONDSTORE-only.
-  `connection.rs`.
+- `QRESYNC` (RFC 7162) - efficient resync. The mock advertises
+  `QRESYNC` and answers `ENABLE QRESYNC` with `* ENABLED QRESYNC`.
+  The mock currently omits `ENABLE` from `CAPABILITY`, so the client
+  uses CONDSTORE against it.
 - `NAMESPACE` (RFC 2342) - advertised and implemented. Returns the
   personal namespace (`("" "/")`), the other-users namespace
   (`("#user/" "/")`) that surfaces shared folders, and a NIL shared
@@ -272,38 +272,28 @@ NOT advertised in v0:
   path. Resolution and every reported value come from one fixture
   read.
 
-## Message fetching - initial sync
+## Inventory and message FETCH
 
-- Per-folder (legacy client): `UID FETCH 1:* (UID FLAGS INTERNALDATE
-  BODY.PEEK[])` in client-side batches. `client/sync.rs`,
-  `client/mod.rs`, `CHUNK_SIZE` in `sync_pipeline.rs`. The batch size
-  is the client's choice, expressed in the UID set it sends; the mock
-  answers whatever set arrives with one FETCH response per matched
-  message and imposes no boundary of its own, so there is no server-side batch
-  boundary to model.
-- Attributes:
-  - `UID` - numeric message id.
-  - `FLAGS` - `\Seen`, `\Flagged`, `\Draft`, plus custom keywords.
-  - `INTERNALDATE` - server timestamp (fallback when Date: header
-    cannot be parsed).
-  - `BODY.PEEK[]` - full RFC 822 message. PEEK means do not set
-    `\Seen` as a side effect.
-- `BODYSTRUCTURE` is not used; the client parses the raw RFC 822
-  body itself via mail-parser.
+Bifrost's inventory builds `UID FETCH <set> (UID FLAGS ENVELOPE
+RFC822.SIZE)` from typed attributes. It adds `MODSEQ` when the selected
+mailbox reports a nonzero `HIGHESTMODSEQ`, yielding
+`(UID FLAGS ENVELOPE RFC822.SIZE MODSEQ)` against the mock. The client
+can also request native thread attributes on servers that advertise
+`OBJECTID` or `X-GM-EXT-1`. The mock advertises neither. See
+`account/inventory.rs` and `account/hydration.rs` in Bifrost's IMAP
+crate.
 
-### The current client's fetch shape
-
-The sections above describe an earlier ratatoskr-direct IMAP client.
-The current client's inventory FETCH is different and the mock must
-serve it: `UID FLAGS ENVELOPE RFC822.SIZE` plus `MODSEQ` whenever
-CONDSTORE is enabled. Two consequences for the mock:
+The mock serves one inventory FETCH row per matched UID and the client
+chooses the batch size through its UID set. The mock also supports
+`INTERNALDATE` for the server timestamp and `BODY.PEEK[]` for the
+whole RFC 822 message without setting `\Seen`. The legacy transcript
+combines these as `UID FETCH 1:* (UID FLAGS INTERNALDATE BODY.PEEK[])`.
 
 - `ENVELOPE` (RFC 3501 7.4.2) must parse and emit - the client reads
-  sender/subject/date from it instead of the raw headers. `src/imap.rs`
+  sender, subject and date from it for inventory. `src/imap.rs`
   serves it via `render_envelope`.
-- The client appends `MODSEQ` to the attr list because we advertise
-  `CONDSTORE QRESYNC`, and rejects a value of 0. The mock emits a
-  real per-message `MODSEQ (<n>)`: `Fixture::email_modseq` resolves to
+- The mock emits a nonzero per-message `MODSEQ (<n>)`.
+  `Fixture::email_modseq` resolves to
   the change-log counter of the email's last create/update plus one
   (baseline 1 for an email untouched since load). It is kept per
   account outside the bounded transition ring, so it never falls
@@ -322,8 +312,8 @@ CONDSTORE is enabled. Two consequences for the mock:
   expunged message). RFC 3501 6.4.8 / RFC 9051 6.4.9 require the UID
   data item in every FETCH response a UID command causes, so the mock
   always emits `UID` first, listed or not.
-- With QRESYNC enabled the client's delta FETCH carries the VANISHED
-  modifier, `(CHANGEDSINCE <n> VANISHED)` (RFC 7162 3.2.6). The mock
+- A session with QRESYNC enabled can request the VANISHED modifier,
+  `(CHANGEDSINCE <n> VANISHED)` (RFC 7162 3.2.6). The mock
   answers expunged UIDs in the set with `* VANISHED (EARLIER) <uids>`
   ahead of the FETCH responses (it keeps no per-expunge modseq, so it
   over-reports every retired slot in the set, which the RFC permits).
@@ -368,41 +358,51 @@ the requested origin as `BODY[section]<offset>` and serves up to
 `count` octets of that section's usual bytes. Offsets at or beyond EOF
 yield a zero-length literal. A missing MIME section yields `NIL` under
 the requested section and origin. Malformed ranges and partial suffixes
-on `RFC822` aliases cause `BAD`.
+on `RFC822` aliases cause `BAD`. The mock currently returns
+`RFC822`, `RFC822.HEADER` and `RFC822.TEXT` under the corresponding
+`BODY[]`, `BODY[HEADER]` and `BODY[TEXT]` response names. The client's
+decoder recognizes both spellings.
 
 ## Message fetching - delta / CONDSTORE
 
-- New messages: a bounded `UID SEARCH UID <last_uid+1>:<hi>` to find
-  new UIDs, then the same FETCH as initial (the client
-  skips the search when the cursor is past UIDNEXT). Not `<n>:*`: `*`
-  resolves to the last UID, and a range is order-insensitive, so past
-  the end it would still name the newest message.
-- Flag changes (CONDSTORE): `UID FETCH 1:* (FLAGS) (CHANGEDSINCE
-  <modseq>)`. Returns only flags for messages changed since cached
-  HIGHESTMODSEQ. `client/commands.rs`. The mock honours this
-  per-message: it keeps only emails whose `email_modseq` exceeds the
-  given value, so a message touched since the client's cached modseq
-  surfaces while untouched ones are filtered out.
-- Flag changes (no CONDSTORE): `UID FETCH 1:* (FLAGS)` - full sweep,
-  diffed client-side. `client/commands.rs`.
-- Deletion detection: `UID SEARCH ALL` to enumerate live UIDs; client
-  diffs against cache. `imap_delta_janitor.rs`, `client/commands.rs`.
+- The client's UID poller enumerates new UIDs in bounded windows
+  with `UID SEARCH UID <lo>:<hi>`.
+- CONDSTORE delta uses `UID FETCH 1:* (UID FLAGS MODSEQ) (CHANGEDSINCE
+  <modseq>)`. The mock keeps messages whose modseq exceeds the given
+  value. The basic flag sweep fetches `(UID FLAGS)` in batches.
+- A QRESYNC delta reads changed FETCH rows and earlier removals from
+  `SELECT (QRESYNC (...))`. The account-level delta does not issue a
+  second FETCH with `VANISHED`.
+- Membership reconciliation uses `UID SEARCH ALL` to enumerate live
+  UIDs and diff them against the client's cache.
+
+See `account/poll.rs` and `account/changes.rs` in Bifrost's IMAP crate.
 
 ## Search / UID SEARCH
 
-Client uses UID SEARCH only - no SORT, no plain SEARCH. The client's
-thread search (`UID THREAD REFERENCES`) is gated on a `THREAD=`
-capability the mock does not advertise, so it is never sent.
+The client's account operations use these UID SEARCH criteria:
 
-- `UID SEARCH ALL` - all UIDs.
-- `UID SEARCH UID <lo>:<hi>` - UIDs in the window past the cached
-  cursor.
-- `UID SEARCH SINCE <date>` - UIDs after a date (initial sync uses a
-  `days_back` cutoff). `client/sync.rs`.
-- The client's message search compiles `FROM` / `TO` / `SUBJECT` /
-  `BODY` quoted strings, `KEYWORD <atom>`, `SENTSINCE` / `SENTBEFORE`
-  unquoted dates, `NOT (...)` and left-nested `OR (...) (...)`, plus
-  caller-written raw criteria.
+- `ALL` enumerates live UIDs and is also the default message filter.
+  `UID <set>` covers numeric polling windows, subdivided inventory
+  searches and existence checks for a set of individual UIDs.
+- Message filters compile `FROM`, `SUBJECT`, `BODY`, `KEYWORD <atom>`
+  and the unquoted dates `SENTSINCE` and `SENTBEFORE`. A recipient
+  filter expands to `OR (TO "x") (OR (CC "x") (BCC "x"))`. Compound
+  filters use nested `NOT`, `OR` and parenthesised groups. The caller
+  can also supply raw criteria. Attachment filters get candidate
+  UIDs through SEARCH and inspect `BODYSTRUCTURE`.
+- `DELETED` is used before falling back to plain EXPUNGE when UID
+  EXPUNGE is unavailable. The mock supplies `UIDPLUS`.
+- If selection omits `UIDNEXT`, the client can probe the UID ceiling
+  with `UID SEARCH RETURN (MAX) ALL` on ESEARCH servers. Native thread
+  membership keys `THREADID` and `X-GM-THRID`, and the separate
+  `UID THREAD REFERENCES` command, also depend on capabilities the
+  mock does not advertise.
+
+See `account/search.rs`, `account/inventory.rs`, `account/poll.rs`,
+`account/changes.rs`, `account/get.rs`, `account/mutate.rs` and
+`account/message_targets.rs` in Bifrost's IMAP crate. The mock supports
+`SINCE` as a core search key, including for caller-supplied criteria.
 
 The mock parses the RFC 3501 6.4.4 grammar: an optional
 `CHARSET <astring>` (`US-ASCII` / `UTF-8`; any other is
@@ -415,10 +415,11 @@ forms, `KEYWORD` / `UNKEYWORD`, `FROM` / `TO` / `CC` / `BCC` /
 `ON` / `SINCE`, `SENTBEFORE` / `SENTON` / `SENTSINCE`, `LARGER` /
 `SMALLER`, `UID <set>` and a bare `<sequence-set>`. Unknown keys, a
 missing operand and an empty criteria list are `BAD`. A string operand
-may be a client literal (`{n}`, see "Wire format strictness"); the client
-sends one for an operand it cannot quote (control characters). Every
-content key reads the assembled RFC 822
-bytes `UID FETCH BODY[]` serves (raw-bytes fixtures included): header
+may be a client literal (`{n}`, see "Wire format strictness"). The
+client uses literals for typed operands with control characters and
+for non-ASCII operands in ASCII mode. Every content key reads the
+assembled RFC 822 bytes `UID FETCH BODY[]` serves (raw-bytes fixtures
+included): header
 keys match a case-insensitive substring of the unfolded field value
 (an empty string matches any message carrying the field), `BODY` the
 body, `TEXT` the whole message, `LARGER` / `SMALLER` its
@@ -431,8 +432,7 @@ live UID, the sequence-set rule below). Every number in a set is
 non-zero. The response always lists UIDs.
 
 Response: untagged `* SEARCH uid1 uid2 ...` (space-separated, may be
-empty). Order does not matter to the client (it sorts anyway), but
-the mock will emit them in ascending UID order for determinism.
+empty). The mock emits them in ascending UID order.
 
 ## State persistence
 
