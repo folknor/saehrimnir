@@ -11,51 +11,6 @@ can run side by side.
 
 ## Mock divergences (code)
 
-### B-2 Graph directory search ignores `$search`
-
-- Status: unverified.
-- The client's directory search (`research/bifrost/crates/graph/src/account/contacts.rs`)
-  sends an advanced `$search` with `ConsistencyLevel: eventual`, and only on
-  an unsupported-query rejection retries with a `startswith` `$filter`.
-  `list_users` reads only `$filter`, so a `$search` returns every account
-  unfiltered.
-- The client treats a 403 as a real `NoPermission` error (unlike Google,
-  where an unauthorized directory is empty). Decide whether the mock should
-  be able to stage a tenant without directory read.
-- Footprint: `src/graph/profile.rs`, `tests/graph.rs`, `reference/ratatoskr-graph-surface.md`.
-
-### B-3 EWS public calendar and contact folders
-
-- Status: unverified.
-- The client now has `ews/calendar.rs` and `ews/contacts.rs` (plus
-  `calendar_public.rs`, `contacts/public.rs`): `FindItem` with a
-  `CalendarView` start / end window, or a contacts `Restriction`
-  (`Contains`) with `IndexedPageItemView` paging, then `GetItem` with
-  calendar / contact property shapes.
-- `src/ews` handles neither `CalendarView` nor `Restriction`. The surface
-  doc now lists this as out of scope. Confirm the client reaches these
-  only over public folders, then decide scope.
-- Footprint: `src/ews/`, `tests/ews.rs`, `fixtures/ews-*.toml`, `reference/ratatoskr-ews-surface.md`.
-
-### B-4 Google Calendar event search `q=`
-
-- Status: unverified.
-- The client searches events with `events?singleEvents=true[&showDeleted=true]&orderBy=startTime&q=...`
-  (`research/bifrost/crates/google/src/account/calendar.rs`). No `q`
-  handling was found in `src/gcal`, so the search probably returns the
-  unfiltered range.
-- Footprint: `src/gcal/events.rs`, `tests/gcal.rs`, `reference/ratatoskr-gcal-surface.md`.
-
-### B-5 Gmail `batchDelete` refusal fallback and `batchModify` 404 bisect
-
-- Status: unverified.
-- The client falls back to a TRASH patch when `batchDelete` is refused,
-  and bisects a `batchModify` that 404s (`research/bifrost/crates/google/src/account/mutation.rs`),
-  up to 1000 ids per request. Check whether the mock can stage the refusal
-  and the 404 that drive these paths, and what it returns for a batch
-  naming an unknown id.
-- Footprint: `src/gmail/mail.rs`, `tests/gmail.rs`, `reference/ratatoskr-gmail-surface.md`.
-
 ### B-6 JMAP search-filtered `Email/query`
 
 - Status: verified by the reference agent against the client (known gap).
@@ -63,26 +18,31 @@ can run side by side.
   `unsupportedFilter`. Listed in the jmap-surface table already.
 - Footprint: `src/jmap.rs`, `tests/api.rs`, `reference/ratatoskr-jmap-surface.md`.
 
+### B-37 Gmail Lua hooks cannot select a reason for HTTP 403
+
+- A quoted `"403"` in a Gmail callback always produces `forbidden`.
+  A symbolic status such as `insufficientPermissions` selects that
+  reason on HTTP 400. This prevents a fixture from staging the other
+  fallback reason or a structured 403 such as `domainPolicy` that the
+  client should treat as a failure.
+- Footprint: `src/gmail/mod.rs`, `src/lua.rs`, `tests/gmail.rs`,
+  `reference/ratatoskr-gmail-surface.md`.
+
+### B-30 EWS public mail FindItem ignores mail walk controls
+
+- The client's public mail walker sends received/created-time restrictions,
+  numbered/un-numbered article-window restrictions, ascending sort order
+  and indexed page size and offset
+  (`research/bifrost/crates/graph/src/ews/ops.rs`). Its parser reads the
+  server's next offset on non-final pages.
+- The mock's mail lane enumerates the full folder in fixture order and
+  always marks the result final, regardless of those controls. This leaves
+  bounded and multi-page public mail polling untestable at the wire.
+- Footprint: `src/ews/mod.rs`, `tests/ews.rs`,
+  `reference/ratatoskr-ews-surface.md`.
+
+
 ## Test gaps
-
-### B-7 JMAP empty `createdIds` on send paths
-
-- Status: unverified.
-- The client now sends `createdIds: {}` on its send paths and reads the
-  `submit0` entry of the echoed map as evidence of what was created
-  (`research/bifrost/crates/jmap/src/sync/pim/submission.rs`). The mock
-  echoes `createdIds` iff the request carried one, so this probably works.
-  Pin that exact shape with a test.
-- Footprint: `tests/submission.rs`.
-
-### B-8 Graph contact photo read on every open
-
-- Status: unverified (doc fixed).
-- The client GETs `photo/$value` on every contact open: 404 means no
-  photo, any other failure or a non-image body is a photo outage. The
-  mock's 404 for no photo matches. Check there is a test for the no-photo
-  404 and for a URI-only photo.
-- Footprint: `tests/graph_contacts_model.rs`.
 
 ### B-9 `BifrostSendDraft` marker string
 
