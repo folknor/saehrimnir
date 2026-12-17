@@ -1696,7 +1696,9 @@ impl Fixture {
             .filter(move |c| c.account_id == account_id)
     }
 
-    /// Events scoped to one account.
+    /// Stored events scoped to one account, including rows retained for
+    /// CalDAV restoration. Wire lookups must restrict results to
+    /// listed calendars, including when filtering by a resolved id.
     pub fn events_for<'a>(&'a self, account_id: &'a str) -> impl Iterator<Item = &'a Event> + 'a {
         self.events
             .iter()
@@ -4809,9 +4811,9 @@ impl Fixture {
             .map(|c| c.access_role)
     }
 
-    /// Whether `account_id` may write events in `calendar_id`. An unknown
-    /// calendar answers true: resolving it is the caller's 404, not a
-    /// role refusal.
+    /// The write-role check for events in `calendar_id`. Callers must
+    /// resolve the calendar separately and report their protocol's
+    /// missing-resource error. An absent calendar passes this role check.
     pub fn calendar_writes_events(&self, account_id: &str, calendar_id: &str) -> bool {
         self.calendar_role(account_id, calendar_id)
             .is_none_or(CalendarRole::can_write_events)

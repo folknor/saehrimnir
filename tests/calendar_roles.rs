@@ -257,6 +257,77 @@ async fn graph_links_keep_the_calendar_selected_before_caldav_creates_literal_de
 }
 
 #[tokio::test]
+async fn graph_mailbox_events_disappear_until_caldav_restores_their_calendar() {
+    let fixture = saehrimnir::lua::load_source(
+        r#"
+        fixture({ name = "calendar-event-visibility" })
+        account({ id = "account-1", name = "test@example.com" })
+        calendar({ id = "active", name = "Active", is_default = true })
+        calendar({ id = "default", name = "Literal default" })
+        event({ id = "single", calendar_id = "default", subject = "Single",
+                start = "2026-03-10T09:00:00Z", ["end"] = "2026-03-10T10:00:00Z",
+                attendees = { "test@example.com" } })
+        event({ id = "series", calendar_id = "default", subject = "Series",
+                start = "2026-03-10T09:00:00Z", ["end"] = "2026-03-10T10:00:00Z",
+                recurrence_rule = "FREQ=DAILY;COUNT=2",
+                attendees = { "test@example.com" } })
+        "#,
+        "@calendar-event-visibility",
+    )
+    .unwrap();
+    let (graph, _, caldav) = calendar_routers(fixture);
+    let paths = [
+        "/v1.0/me/events/single",
+        "/v1.0/me/events/series_20260311T090000Z",
+        "/v1.0/users/account-1/events/single",
+        "/v1.0/users/account-1/events/series_20260311T090000Z",
+    ];
+    let mut originals = Vec::new();
+    for path in paths {
+        let (status, body) = json_call(&graph, "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        originals.push(body);
+    }
+
+    let collection = "/calendars/account-1/default/";
+    let (status, body) = send(&caldav, "DELETE", collection, &[], String::new()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    for path in paths {
+        for (method, target, request) in [
+            ("GET", path.to_string(), Value::Null),
+            ("PATCH", path.to_string(), json!({"subject": "Changed"})),
+            (
+                "POST",
+                format!("{path}/accept"),
+                json!({"sendResponse": false}),
+            ),
+            ("DELETE", path.to_string(), Value::Null),
+        ] {
+            let (status, body) = json_call(&graph, method, &target, request).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {target}: {body}");
+            assert_eq!(body["error"]["code"], "ResourceNotFound");
+        }
+    }
+
+    let (status, body) = send(&caldav, "MKCALENDAR", collection, &[], String::new()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    for (path, original) in paths.into_iter().zip(originals) {
+        let (status, body) = json_call(&graph, "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(body, original, "{path}");
+    }
+    let (status, body) = json_call(
+        &graph,
+        "PATCH",
+        paths[0],
+        json!({"subject": "Changed after restoration"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["subject"], "Changed after restoration");
+}
+
+#[tokio::test]
 async fn graph_deleted_literal_default_never_retargets_a_write_or_delta() {
     for prefix in ["/v1.0/me", "/v1.0/users/account-1"] {
         let fixture = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();

@@ -776,7 +776,8 @@ there.
   PUT / DELETE / MOVE, owner-only collection DELETE) and JMAP
   (`myRights`, `forbidden` per item), JMAP `isOrigin`, and the
   MKCALENDAR `calendar-timezone` round trip, against
-  `fixtures/gcal-roles.toml`.
+  `fixtures/gcal-roles.toml`. Also covers mailbox-scoped Graph event
+  visibility across CalDAV collection DELETE and MKCALENDAR.
 - `tests/calendar_exceptions.rs` - edited single occurrences against
   `fixtures/calendar-occurrences.toml`: Graph time move keeping the
   instance id, the adjacent-day boundary, live inheritance of unset
@@ -1201,9 +1202,10 @@ to a JSContact Card - `@type` / `version` / `uid` / `kind`, `id`,
 `name.full`, `emails` / `phones` (contexts or label, `pref: 1`),
 `addresses`, `organizations` + `titles`, `notes` and a photo
 `media` entry; `ContactCard/set` stores or refuses every one
-(`invalidProperties`), carrying what JSContact cannot express (an
-email's display name, an organization's department) from the stored
-entry with the same identity. See
+(`invalidProperties`). An update reads the named properties only,
+with `organizations` and `titles` interpreted together. Writes to
+these lists and `emails` carry a matching stored entry's hidden
+department or email display name. See
 `reference/ratatoskr-jmap-surface.md` contacts section. Mutations record the same
 `contact_*` transitions Graph `contacts/delta` and the People
 listener observe, so a JMAP write surfaces cross-protocol.

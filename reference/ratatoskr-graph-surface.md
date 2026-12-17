@@ -80,6 +80,12 @@ can assert on what the client sent.
 | `DELETE /v1.0/me/events/{id}` | 204 with no body. Removes the event and records `event_destroyed`. Logs `(graph, "DELETE /v1.0/me/events/{id}", { id })`. |
 | `POST /v1.0/me/events/{id}/{accept\|decline\|tentativelyAccept}` | RSVP. The client uses the calendar-scoped route for calendar-scoped event ids and the mailbox-scoped route for mailbox-scoped search hits. It sends `{"comment":null,"sendResponse":false}`. The mock returns 202 and changes the account's own attendee status, recording `event_updated` when the response changes (see "Edited occurrences" for per-slot answers). A caller absent from the attendee list gets 202 without a change. An ambiguous account match returns 400. Unknown action -> 400, unknown event -> 404. |
 
+Mailbox-scoped event GET, PATCH, DELETE and RSVP under both `me` and
+`users/{userId}` return 404 `ResourceNotFound` while the event's calendar
+is unlisted. The same applies to an occurrence when its series calendar
+is unlisted. CalDAV MKCALENDAR makes the retained events and their
+occurrences addressable again and preserves their ids and versions.
+
 Event writes (POST and PATCH) read `start` / `end` as Graph
 `dateTimeTimeZone`: `dateTime` is a strict RFC 3339 date-time,
 usually offsetless and often with a seven-digit fraction

@@ -18,8 +18,8 @@
 //! this surface: `/v1.0/me/...` scopes to the primary;
 //! `/v1.0/users/{userId}/...` scopes to the named declared
 //! account (`me` aliases primary; unknown user returns 404).
-//! Folder-agnostic `/events/{id}` looks up the event within the
-//! resolved account; mutations land on the calendar's account.
+//! Mailbox-scoped `/events/{id}` looks up the event in a listed
+//! calendar of the resolved account.
 //!
 //! Mutations land via `Fixture::mutate` and record
 //! `event_created` / `event_updated` / `event_destroyed`
@@ -1332,7 +1332,12 @@ fn resolve_target(
                 .ok_or_else(|| event_not_found(event))?,
         ),
     };
-    let placed = |e: &Event| calendar_id.as_ref().is_none_or(|c| &e.calendar_id == c);
+    // CalDAV unlists a deleted calendar and keeps its events for
+    // restoration. Mailbox paths must check the stored parent too.
+    let placed = |e: &Event| match &calendar_id {
+        Some(id) => &e.calendar_id == id,
+        None => resolve_calendar(fix, &e.calendar_id, account_id).is_some(),
+    };
     let stored = || {
         fix.events
             .iter()
