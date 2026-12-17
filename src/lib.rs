@@ -43,6 +43,7 @@ pub mod jmap_submission;
 pub mod latency;
 pub mod listener;
 pub mod lua;
+mod mailbox_tree;
 pub mod mime;
 pub mod oauth;
 pub mod open_fault;

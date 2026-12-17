@@ -1483,28 +1483,8 @@ fn move_folder_core(
                 "destination mailFolder {dest:?} not found in this account"
             ))
         })?;
-        // The move changes one edge. Only the prospective parent's
-        // ancestry can introduce a cycle through the source.
-        let mut visited = std::collections::HashSet::new();
-        let mut ancestor = parent;
-        loop {
-            if ancestor.id == source.id || !visited.insert(ancestor.id.as_str()) {
-                return Err(invalid(format!(
-                    "destination mailFolder {dest:?} would leave a parent cycle"
-                )));
-            }
-            let Some(next) = ancestor.parent_id.as_deref() else {
-                break;
-            };
-            ancestor = fix
-                .mailbox_by_id(next)
-                .filter(|mailbox| mailbox.account_id == account_id)
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "destination mailFolder {dest:?} has an invalid parent chain"
-                    ))
-                })?;
-        }
+        crate::mailbox_tree::check_reparent(fix, account_id, &source.id, Some(&parent.id))
+            .map_err(|reason| invalid(format!("destination mailFolder {dest:?} {reason}")))?;
         Some(parent.id.clone())
     };
 

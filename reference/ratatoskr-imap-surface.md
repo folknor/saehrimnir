@@ -504,9 +504,13 @@ and the Graph / Gmail folder CRUD alike.
   UIDVALIDITY moves regardless.
 - An ordinary RENAME keeps the moving mailbox's UIDVALIDITY and UIDs.
   Renaming onto a vacated path does not bump UIDVALIDITY.
+- An ordinary RENAME whose destination parent is the source mailbox
+  or one of its descendants returns tagged `NO` before changing the
+  tree or advancing account state.
 - RENAME INBOX creates a mailbox at the destination and moves the
   INBOX messages there in source UID order, with new destination UID
   assignments. INBOX retains its identity, UIDVALIDITY, UIDNEXT and
+  children, and the destination can be under INBOX or one of those
   children. Its old message UIDs are retired, and each moved message
   keeps its memberships in any other mailbox.
 - `STATUS ... (UIDVALIDITY)`, the SELECT / EXAMINE `[UIDVALIDITY]`

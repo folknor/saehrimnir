@@ -1867,24 +1867,35 @@ impl Conn {
                         };
                         match parent_resolved {
                             Err(e) => Err(e),
-                            Ok(parent_id) => {
-                                let leaf = leaf.to_string();
-                                if old_name.eq_ignore_ascii_case("INBOX") {
-                                    rename_inbox(&mut fix, &self.account_id, &id, leaf, parent_id);
-                                } else {
-                                    let _ = fix.mutate(move |f| {
-                                        let mut diff = crate::fixture::MutationDiff::default();
-                                        if let Some(m) = f.mailboxes.iter_mut().find(|m| m.id == id)
-                                        {
-                                            m.name = leaf;
-                                            m.parent_id = parent_id;
-                                            diff.mailbox_updated.push(id);
-                                        }
-                                        diff
-                                    });
-                                }
+                            Ok(parent_id) if old_name.eq_ignore_ascii_case("INBOX") => {
+                                rename_inbox(
+                                    &mut fix,
+                                    &self.account_id,
+                                    &id,
+                                    leaf.to_string(),
+                                    parent_id,
+                                );
                                 Ok(())
                             }
+                            Ok(parent_id) => crate::mailbox_tree::check_reparent(
+                                &fix,
+                                &self.account_id,
+                                &id,
+                                parent_id.as_deref(),
+                            )
+                            .map_err(|reason| format!("RENAME target {new_name:?} {reason}"))
+                            .map(|()| {
+                                let leaf = leaf.to_string();
+                                let _ = fix.mutate(move |f| {
+                                    let mut diff = crate::fixture::MutationDiff::default();
+                                    if let Some(m) = f.mailboxes.iter_mut().find(|m| m.id == id) {
+                                        m.name = leaf;
+                                        m.parent_id = parent_id;
+                                        diff.mailbox_updated.push(id);
+                                    }
+                                    diff
+                                });
+                            }),
                         }
                     }
                 }

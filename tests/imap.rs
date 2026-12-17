@@ -1565,6 +1565,60 @@ async fn create_rename_delete_round_trips_through_list() {
 }
 
 #[tokio::test]
+async fn rename_refuses_to_reparent_a_mailbox_under_itself_or_its_child() {
+    let fix = saehrimnir::shared::handle(
+        fixture::load(std::path::Path::new("fixtures/mailbox-delete.toml")).unwrap(),
+    );
+    let before = fix.read().unwrap().primary_state().to_string();
+    let out = run_session(
+        Arc::clone(&fix),
+        b"\
+        a1 LOGIN \"test@example.com\" \"p\"\r\n\
+        a2 LIST \"\" \"*\"\r\n\
+        a3 RENAME Work Work/New\r\n\
+        a4 RENAME Work Work/Sub/New\r\n\
+        a5 LIST \"\" \"*\"\r\n\
+        a6 LOGOUT\r\n",
+    )
+    .await;
+    for expected in [
+        "a3 NO RENAME target \"Work/New\" would leave a parent cycle",
+        "a4 NO RENAME target \"Work/Sub/New\" would leave a parent cycle",
+    ] {
+        assert!(out.contains(expected), "missing {expected:?}: {out}");
+    }
+    let (first, second) = out.split_once("a2 OK LIST completed").unwrap();
+    let list_rows = |part: &str| {
+        part.lines()
+            .filter(|line| line.starts_with("* LIST "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(list_rows(first), list_rows(second));
+    assert_eq!(fix.read().unwrap().primary_state(), before);
+}
+
+#[tokio::test]
+async fn rename_inbox_can_create_a_mailbox_under_an_inbox_child() {
+    let script = b"\
+        a1 LOGIN \"test@example.com\" \"p\"\r\n\
+        a2 CREATE INBOX/Child\r\n\
+        a3 RENAME INBOX INBOX/Child/OldInbox\r\n\
+        a4 STATUS INBOX (MESSAGES)\r\n\
+        a5 STATUS INBOX/Child/OldInbox (MESSAGES)\r\n\
+        a6 LOGOUT\r\n";
+    let out = run_with_fixture_path("fixtures/mailbox-delete.toml", script).await;
+    for expected in [
+        "a2 OK CREATE completed",
+        "a3 OK RENAME completed",
+        "* STATUS \"INBOX\" (MESSAGES 0)",
+        "* STATUS \"Inbox/Child/OldInbox\" (MESSAGES 2)",
+    ] {
+        assert!(out.contains(expected), "missing {expected:?}: {out}");
+    }
+}
+
+#[tokio::test]
 async fn rename_inbox_moves_messages_and_keeps_inbox_and_its_children() {
     let script = b"\
         a1 LOGIN \"test@example.com\" \"p\"\r\n\
