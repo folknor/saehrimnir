@@ -97,6 +97,10 @@ pub fn router() -> Router<AppState> {
                 .patch(patch_message_me)
                 .delete(delete_message_me),
         )
+        .route(
+            "/v1.0/me/messages/{message_id}/permanentDelete",
+            post(delete_message_me),
+        )
         .route("/v1.0/me/messages/{message_id}/move", post(move_message_me))
         .route("/v1.0/me/messages/{message_id}/send", post(send_message_me))
         .route(
@@ -162,6 +166,10 @@ pub fn router() -> Router<AppState> {
             get(get_message_user)
                 .patch(patch_message_user)
                 .delete(delete_message_user),
+        )
+        .route(
+            "/v1.0/users/{user}/messages/{message_id}/permanentDelete",
+            post(delete_message_user),
         )
         .route(
             "/v1.0/users/{user}/messages/{message_id}/move",
@@ -1854,13 +1862,9 @@ fn write_outcome_response(
 
 // ── Message mutation cores ──────────────────────────────────────────
 //
-// Sync helpers operating on `&mut Fixture`, shared by the direct
-// PATCH/DELETE/move handlers and the `$batch` write path (the client
-// routes message writes through `$batch`, so the batch path is the
-// one it actually exercises). Each runs the mutation under
-// `Fixture::mutate` to record the change-log transition. Returning
-// the projection (or a found flag) lets the caller shape the wire
-// response (direct HTTP vs batch sub-response).
+// Direct and batched writes share these fixture mutation cores.
+// Each mutation records its transition through `Fixture::mutate`.
+// The caller shapes the outcome as an HTTP response or batch item.
 
 /// Outcome of a Graph message mutation core after the optional
 /// `If-Match` precondition is evaluated.
@@ -2008,7 +2012,8 @@ fn patch_message_core(
 
 /// Permanently delete a message, honouring the optional `If-Match`
 /// precondition (the client's delete sends one only when it has a
-/// cached etag). Retires the message's UID slots and records
+/// cached etag). Shared by the permanentDelete action and DELETE.
+/// Retires the message's UID slots and records
 /// `email_destroyed`.
 fn delete_message_core(
     fix: &mut Fixture,
@@ -2043,23 +2048,11 @@ fn delete_message_core(
 /// Clear ONE extended property on a message:
 /// `DELETE .../messages/{id}/singleValueExtendedProperties/{propertyId}`.
 ///
-/// This is the sub-request the client's reaction CLEAR sends
-/// (batched with
-/// tolerate-404 on). The distinction that matters is 404 vs 501: the
-/// consumer treats a 404 as "the property was already absent, nothing
-/// to clear" and still resolves the item Ok, but a 501 (what the
-/// `$batch` default arm returned before this existed) is an unmodelled
-/// method, which lands the item in the failed lane and strands the
-/// cached reaction. So every not-applicable case here is deliberately
-/// a 404, never an error status.
-///
-/// Three of those cases exist and all three are real Graph behaviour:
-/// the message is not in the account; the property id names nothing
-/// the fixture models; or the item does not carry the property (real
-/// Graph has no navigation entry to delete, so it 404s). Property ids
-/// resolve through `xprops::Property::parse_id`, the same rule the
-/// `$filter` read path uses, so a consumer's casing or spacing variant
-/// resolves identically on read and clear.
+/// Bifrost batches reaction clears. An ordinary 404 eligible for
+/// absence inference settles the clear. A 501 fails the item. Return
+/// 404 when the account has no such message, the property id is
+/// unmodelled, or the message does not carry the property. The read
+/// and clear paths share `xprops::Property::parse_id`.
 ///
 /// The reply-threading properties are also cleared here: the client's
 /// draft update clears In-Reply-To / References by DELETE after its
@@ -2910,8 +2903,9 @@ fn collection_selection(filter: Option<&str>) -> Result<xprops::Selection, Strin
 /// `account/get.rs`); without it the hydration pass 404'd at the
 /// catchall. Every sub-request runs under one write guard through the
 /// same message cores the direct routes use: GET hydration, PATCH,
-/// DELETE, POST `.../move` and the extended-property GET / DELETE. A
-/// sub-request it does not model gets a per-item error (404 for an
+/// DELETE, POST `.../permanentDelete`, POST `.../move` and the
+/// extended-property GET / DELETE. Unmodelled sub-requests get
+/// per-item errors (404 for an
 /// unknown path, 501 for an unmodelled method on a modelled message
 /// path), so a batch degrades per item, never batch-wide.
 async fn batch(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
@@ -2957,8 +2951,8 @@ fn batch_sub_response(fix: &mut Fixture, req: &Value) -> Value {
 }
 
 /// Route one `$batch` sub-request. v0 services message GET (the
-/// hydration path) and the message writes the client batches - PATCH,
-/// DELETE, and POST `.../move`. Sub-request URLs are relative
+/// hydration path), message writes and extended-property operations.
+/// Sub-request URLs are relative
 /// (`/me/...` or `/users/{u}/...`) and may or may not carry the
 /// `/v1.0` prefix.
 ///
@@ -3095,7 +3089,7 @@ fn dispatch_batch_request(
             );
             batch_write_outcome(outcome, message_id, 200)
         }
-        ("DELETE", None) => {
+        ("DELETE", None) | ("POST", Some("permanentDelete")) => {
             let outcome = delete_message_core(fix, &account_id, message_id, if_match.as_deref());
             batch_write_outcome(outcome, message_id, 204)
         }
@@ -3161,33 +3155,16 @@ fn batch_write_outcome(
     }
 }
 
-/// Deterministic Graph weak ETag for a message. The client's mutation
-/// pipeline reads this through `graph_etag` (which prefers `changeKey`,
-/// then `@odata.etag`) and gates its Graph SetFlags / Move / Delete
-/// `$batch` sub-requests on it via an `If-Match` precondition;
-/// `refresh_missing_etags` / hydration / inventory all hydrate the
-/// etag cache from the same projection field. Without an etag on the
-/// projection the client refuses to build any mutation request, so no
-/// Graph mutation reaches the mock. The mock emits only `@odata.etag`
-/// (not `changeKey`), so `graph_etag` falls through to it and the
-/// `If-Match` the client later sends is byte-equal to what
-/// [`check_if_match`] recomputes here.
+/// Deterministic, id-derived Graph weak ETag. The client hydrates its
+/// cache from read projections, preferring `@odata.etag` over
+/// `changeKey`, and can refresh it from a successful PATCH response.
+/// It invalidates cached entries after move, destroy, or a 404 or 412.
+/// PATCH and move require a validator in the client's write planner.
+/// Permanent delete can proceed without one.
 ///
-/// The etag is derived from the message id alone, i.e. it is stable
-/// for the message's lifetime rather than bumping per mutation. That
-/// is deliberate: the client caches etags at sync time and does NOT
-/// refresh `etag_index` from a mutation's response, so two etag-gated
-/// ops on the same message within one sync window (e.g. SetFlags then
-/// Move for a "mark read + archive" action) both reuse the
-/// sync-time etag. A modseq-style etag that advanced on the first
-/// mutation would make the second `If-Match` stale and 412 - silently
-/// dropping the move. A stable etag still honours `If-Match` (a wrong
-/// or missing-message etag fails [`check_if_match`]) while never
-/// spuriously rejecting the client's cached value. `account_id` is part
-/// of the signature for symmetry with the read / check sites even
-/// though the id alone keys it. (Note: `Fixture::email_modseq` already
-/// backs the IMAP MODSEQ / CONDSTORE surface for the changes-driven
-/// case.)
+/// The mock uses this token for matching and resource identity. The
+/// token stays stable across writes to the same Graph item, so a batch
+/// can use the same observed token for a PATCH and a subsequent move.
 fn email_etag(_fixture: &Fixture, _account_id: &str, email_id: &str) -> String {
     format!("W/\"etag-{email_id}\"")
 }

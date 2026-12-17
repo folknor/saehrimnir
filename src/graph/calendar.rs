@@ -256,7 +256,8 @@ async fn rsvp_cal_user(
 /// records the authenticated user's participation status against its
 /// own attendee record (the attendee whose address is the account's
 /// own, `account.name` per the Graph `mail` convention), so a
-/// follow-up read observes `attendees[].status.response`. Records an
+/// follow-up read observes both `attendees[].status.response` and
+/// the caller's top-level `responseStatus.response`. Records an
 /// `event_updated` transition when the status actually moves. Returns
 /// 202 Accepted. Unknown action -> 400, unknown event -> 404.
 async fn rsvp_impl(
@@ -428,8 +429,8 @@ async fn delete_event_me(
 // The client addresses events this way. The `{calendar}` segment scopes
 // the lookup (`resolve_target`): an event, or an occurrence, of another
 // calendar is 404 here. The calendar-scoped GET serves the same body
-// the mailbox-scoped GET does, which is what the update/delete
-// pre-read (etag) expects.
+// the mailbox-scoped GET does. Bifrost uses this read for event content
+// before writing. The mock currently omits changeKey.
 
 async fn get_event_cal_me(
     State(state): State<AppState>,
@@ -2097,12 +2098,10 @@ struct GraphWhen {
 ///   anchor);
 /// - else on create, the start's zone;
 /// - else on a patch, a supplied start's zone when the event is not
-///   already a series, and the prior zone when it is. The client
-///   reads Graph in UTC (`Prefer: outlook.timezone="UTC"`), so every
-///   start it patches is spelled in UTC; taking that as the new zone of
-///   a recurring event would re-anchor the series to UTC behind the
-///   client's back, which real Graph does not do (the series keeps its
-///   `recurrenceTimeZone`).
+///   already a series, and the prior zone when it is. A PATCH can
+///   express the new start in UTC or another zone. The start determines
+///   the instant, while the series keeps its recurrence time zone
+///   unless the body explicitly changes it.
 ///
 /// An end in another zone still resolves to its own instant; only the
 /// kept zone is single. All-day values become UTC-midnight date labels
@@ -2422,14 +2421,22 @@ fn serialize_event(fixture: &Fixture, e: &Event) -> Value {
                     "address": a.address.email,
                 },
                 "type": "required",
-                "status": {
-                    "response": a.status.as_graph(),
-                    "time": "0001-01-01T00:00:00Z",
-                },
+                "status": graph_response_status(a.status),
             })
         })
         .collect();
     out.insert("attendees".to_string(), Value::Array(attendees));
+    if let Some(account) = fixture.account(&e.account_id)
+        && let Some(attendee) = e
+            .attendees
+            .iter()
+            .find(|attendee| attendee.email().eq_ignore_ascii_case(&account.name))
+    {
+        out.insert(
+            "responseStatus".to_string(),
+            graph_response_status(attendee.status),
+        );
+    }
     // A pattern is served only when the schedule adds no slot to it: an
     // RDATE the rule does not generate has no Graph carrier, and a pattern
     // beside its occurrences would tell the client the series is the
@@ -2459,6 +2466,13 @@ fn serialize_event(fixture: &Fixture, e: &Event) -> Value {
     };
     out.insert("type".to_string(), Value::String(kind.to_string()));
     Value::Object(out)
+}
+
+fn graph_response_status(status: ParticipationStatus) -> Value {
+    json!({
+        "response": status.as_graph(),
+        "time": "0001-01-01T00:00:00Z",
+    })
 }
 
 /// One occurrence of the series `e` as `calendarView` and a GET of its

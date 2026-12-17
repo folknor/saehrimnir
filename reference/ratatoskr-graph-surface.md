@@ -76,7 +76,7 @@ fixture.
 | `POST /v1.0/me/calendars/{id}/events` | 201 with the freshly created event projected via `serialize_event`. Server id is `mock-event-N` from `Fixture::mint_event_id`, never reissued within a run. Mutates the fixture under a write guard, bumps `Fixture::state`, records `event_created` in the change log. Logs `(graph, "POST /v1.0/me/calendars/{id}/events", { body })` to the request log. |
 | `PATCH /v1.0/me/events/{id}` | 200 with the post-patch event. Honours `subject`, `start`, `end`, `body.content`, `location.displayName`, `isAllDay`, `attendees`. Records `event_updated`. |
 | `DELETE /v1.0/me/events/{id}` | 204 with no body. Removes the event and records `event_destroyed`. Logs `(graph, "DELETE /v1.0/me/events/{id}", { id })`. |
-| `POST /v1.0/me/events/{id}/{accept\|decline\|tentativelyAccept}` | RSVP (the client addresses it via `/me/events/{id}`, not the calendar-scoped path). 202 Accepted; accept-and-ignore - the fixture `Event` has no per-attendee response-status slot, so nothing durably changes and no transition is recorded. Unknown action -> 400, unknown event -> 404. |
+| `POST /v1.0/me/events/{id}/{accept\|decline\|tentativelyAccept}` | RSVP. The client uses the calendar-scoped route for calendar-scoped event ids and the mailbox-scoped route for mailbox-scoped search hits. It sends `{"comment":null,"sendResponse":false}`. The mock returns 202 and changes the account's own attendee status, recording `event_updated` when the response changes (see "Edited occurrences" for per-slot answers). A caller absent from the attendee list gets 202 without a change. Unknown action -> 400, unknown event -> 404. |
 
 Event writes (POST and PATCH) read `start` / `end` as Graph
 `dateTimeTimeZone`: `dateTime` is a strict RFC 3339 date-time,
@@ -95,7 +95,8 @@ so `W. Europe Standard Time` reads back as `Europe/Berlin`, and UTC is
 stored as no zone). An event keeps ONE zone: a
 `recurrence.range.recurrenceTimeZone` wins, else the start's on create
 and on a patch of a one-off, while a patch of an existing series keeps
-the series zone (the client spells every patched start in UTC). An end
+the series zone. The client can send UTC or a named time zone in a
+PATCH. An end
 naming another zone resolves to its own instant. A start written as an
 offsetless wall clock that falls in a DST gap of the kept zone is
 stored at the resolved instant with the written clock kept as the
@@ -132,13 +133,20 @@ lands on another slot's edit.
 
 Event projection populates `subject`, `bodyPreview`, `body`
 (`contentType: "text"`), `start`/`end` (`{ dateTime, timeZone }`,
-always `UTC`, the `Prefer: outlook.timezone="UTC"` read the client
-makes), `originalStartTimeZone` / `originalEndTimeZone` (the stored
-zone's IANA name, `UTC` for none), `isAllDay`, `location.displayName`, `organizer.
-emailAddress`, and `attendees[].emailAddress` with `type =
-"required"`. Attendee tone (`required`/`optional`) and
-`responseStatus` are not yet projected; add when a fixture forces
-it. A recurring event's `recurrence.range` carries
+always `UTC`, matching the client's ordinary read preference),
+`originalStartTimeZone` / `originalEndTimeZone` (the stored zone's IANA
+name, `UTC` for none), `isAllDay`, `location.displayName`, `organizer.
+emailAddress`, and attendees with `emailAddress`, `type: "required"`
+and `status` (the response and a fixed timestamp). For an account on
+the effective attendee list, the same status is served as the event's
+`responseStatus`, which the client reads as its own RSVP answer.
+
+Event reads currently project UTC even when the client asks to
+reread an all-day event in its original zone. The mock omits event
+`changeKey` and has no event `If-Match` enforcement, so a client
+schedule edit requiring a pre-read validator cannot use that path.
+
+A recurring event's `recurrence.range` carries
 `recurrenceTimeZone` (the same stored zone) and a `startDate` that is
 the series' LOCAL start date in it, and the implicit pattern defaults
 (weekday, day of month, month) are local too: the client anchors a
@@ -303,6 +311,11 @@ store or refuse; omitted = untouched, `null` = clear:
 | `GET /v1.0/me/contactFolders/{id}/contacts/delta` | First call (no `$deltatoken`) paginates the full contact dump for the folder, emitting `@odata.deltaLink` only on the final page. Follow-ups walk `Fixture::change_log` between the supplied state and the current state. Created/updated contacts project as full bodies; destroyed contacts emit Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`), as does a contact that has moved out of the folder since the token's state (the calendar delta's rule). `$deltatoken=latest` returns an empty page with a fresh deltaLink (no contact dump). Unknown / evicted token falls back to bootstrap (real Graph emits 410 Gone; ratatoskr handles that by retriggering full sync, so an immediate bootstrap is a coherent v0 stand-in). |
 | `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. The client syncs its synthetic default book (id `contacts`) through this, on every Graph account, so a fixture with no contact folders answers an empty page plus deltaLink rather than 404 (a 404 here terminates the consumer's sync stream at open). The static `delta` segment outranks `/me/contacts/{cid}`. |
 | `GET /v1.0/me/contactFolders/{id}/childFolders` | Folders whose wire parent (see the list row above) is `{id}` - so the default folder's children equal the top-level listing, `$top` / `$skiptoken` paged. The client's address-book discovery walks this for every folder `/contactFolders` lists, so a leaf answers an empty collection; an unknown `{id}` 404s `ErrorItemNotFound`. |
+
+The mock currently omits contact `@odata.etag` and has no contact
+`If-Match` enforcement. The client needs a validator from the source
+read or caller for a same-folder field edit performed as part of a
+move request.
 
 Change-script ops (Lua `change({...})`):
 
@@ -517,12 +530,20 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   writes (including a deferred-send stamp in `$batch`) are refused.
   Any refusal applies nothing from the body. An `If-Match` header is
   honoured against `@odata.etag` (412 `ErrorPreconditionFailed` on a
-  mismatch). The client drives this both directly and as `$batch`
-  sub-requests (both wired through the shared cores).
-- `DELETE /v1.0/me/messages/{id}` (+ `/users/{u}` twin) - permanent
-  delete. Retires the message's UID slots (IMAP stability) and
-  records `email_destroyed` + the owning account, so the next
-  `messages/delta` tombstones it. 204 / 404.
+  mismatch). Direct and batched writes share the same check. The
+  id-derived tag stays stable over the Graph item's lifetime. The
+  client caches read validators and can refresh the cache from a
+  successful mutation's `ETag` header or body. It invalidates the
+  cached entry after move, permanent delete, 404 or 412.
+- `POST /v1.0/me/messages/{id}/permanentDelete` (+ `/users/{u}` twin)
+  and `DELETE /v1.0/me/messages/{id}` (+ `/users/{u}` twin) share the
+  mock's permanent deletion. The client batches the parameterless
+  POST action for message destroy and uses direct DELETE for draft
+  cleanup. Both retire the message's UID slots and record
+  `email_destroyed` with the owning account, so the next
+  `messages/delta` tombstones it. The mock returns 204 on success,
+  404 on an absent message, and 412 on a supplied mismatched
+  `If-Match`. Direct requests share the `delete_message` Lua hook.
 - `POST /v1.0/me/messages/{id}/move` (+ `/users/{u}` twin) - body
   `{ destinationId }`. Single-folder model: replaces `mailbox_ids`
   with `[destinationId]`, syncs UIDs, records `email_updated`.
@@ -615,18 +636,16 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   requires both exact comparisons to match the same pair; for
   `String 0x1042` / `String 0x1039` the value compared is the
   property's value as "Reply threading" reads it.
-- `POST /v1.0/$batch` - `{ requests: [{id, method, url, body?}] }` ->
+- `POST /v1.0/$batch` - `{ requests: [{id, method, url, headers?, body?}] }` ->
   `{ responses: [{id, status, headers, body}] }`. Holds one write
   guard for the batch and routes each sub-request through the shared
-  message cores: GET (hydration) plus the writes the client batches -
-  PATCH (flags, draft content and reply threading), DELETE, POST
-  `.../move`, and the extended-property collection GET / property DELETE. URLs are relative
-  (`/me/...` or `/users/{u}/...`, with or without the `/v1.0`
-  prefix). A sub-request it doesn't model gets a per-item error (404
-  unknown route, 501 unmodelled method), so a batch degrades
-  per-item, not batch-wide. NOTE: the client routes its message writes
-  through `$batch`, so this - not the direct PATCH/DELETE/move
-  endpoints - is the path it actually exercises.
+  message cores. The client batches GET hydration, PATCH, POST
+  `.../move`, POST `.../permanentDelete`, and extended-property
+  collection GET and property DELETE. The mock also accepts a
+  batched message DELETE. URLs are relative (`/me/...` or
+  `/users/{u}/...`, with or without the `/v1.0` prefix). Each
+  sub-request has its own status, including 404 for an unknown
+  route and 501 for an unmodelled method on a message path.
 
   Sub-request URLs are PERCENT-ENCODED. The client percent-encodes
   each id component, escaping `@`, `/`, `+`,
@@ -650,14 +669,11 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
 
   `DELETE .../messages/{id}/singleValueExtendedProperties/{propId}` -
   the sub-request the client's reaction CLEAR sends
-  (batched with tolerate-404 on).
-  Served on both the `$batch` arm and the routed twin. What matters
-  here is 404 vs 501: the consumer reads a 404 as "already absent,
-  nothing to clear" and still resolves the item Ok, but a 501 (the
-  `$batch` default arm, before this existed) is an unmodelled method
-  and lands the item in the failed lane with the cached reaction
-  stranded. So all three not-applicable cases answer 404 - unknown
-  message, a property id the fixture models nothing for, and a
+  (batched with an already-clear absence policy).
+  Served on both the `$batch` arm and the routed twin. The client
+  treats a 404 eligible for absence inference as an already-cleared
+  property and treats a 501 as a failure. The mock answers 404 for an
+  unknown message, a property id the fixture models nothing for, and a
   property the item does not carry (real Graph has no navigation
   entry to delete either). Property ids resolve through the same
   parser as the read path's `$filter`, so a consumer's casing or

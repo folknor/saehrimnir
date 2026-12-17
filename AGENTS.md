@@ -1446,8 +1446,9 @@ the email - the per-id read the client hydrates through `$batch`; 404
 `ErrorItemNotFound` on unknown id - plus PATCH writeback mapping
 `isRead` <-> `$seen`, `flag.flagStatus` <-> `$flagged`, `categories`
 <-> user keywords through `Fixture::mutate` with an `email_updated`
-transition (`importance` accepted but not durably stored), DELETE
-(permanent delete: retires UID slots + records `email_destroyed`),
+transition (including durable Graph importance), DELETE and POST
+`.../permanentDelete` (both retire UID slots and record
+`email_destroyed`),
 and `POST /v1.0/me/messages/{id}/move` (re-parents to the body's
 `destinationId`, syncs UIDs, records `email_updated`)),
 `/v1.0/me/messages/{id}/$value`
@@ -1455,10 +1456,10 @@ and `POST /v1.0/me/messages/{id}/move` (re-parents to the body's
 path; reuses the IMAP module's `assembled_rfc822` so the two body
 surfaces agree byte-for-byte), `POST /v1.0/$batch` (Graph JSON
 batching: holds one write guard and routes each sub-request through
-the shared message cores - GET hydration plus the message writes
-the client batches: PATCH / DELETE / POST `.../move`; a sub-request it
-doesn't model gets a per-item error, so a batch degrades per-item
-rather than batch-wide. Sub-request URLs are PERCENT-ENCODED by
+the shared message cores. The client batches GET hydration, PATCH,
+POST `.../move`, POST `.../permanentDelete`, and extended-property
+reads and clears. The mock also accepts message DELETE in a batch.
+Each sub-request has its own status. Sub-request URLs are PERCENT-ENCODED by
 the client (`@`, `/`, `+`, `=` are escaped), and this
 parser is hand-rolled rather than axum-routed, so it splits the path
 on its RAW `/` separators and decodes each segment afterwards
@@ -1491,8 +1492,10 @@ occurrences expanded),
 `/v1.0/me/events/{id}` GET / PATCH / DELETE, plus
 `POST /v1.0/me/calendars/{id}/events`, plus RSVP
 `POST /v1.0/me/events/{id}/{accept|decline|tentativelyAccept}`
-(returns 202; accept-and-ignore - the fixture `Event` has no
-per-attendee status slot). Calendar mutations are
+(202, also served under the calendar-scoped event path). RSVP writes
+the account's own attendee status, at the occurrence level when
+addressed by instance id, and the event projection exposes it as
+`responseStatus`. Calendar mutations are
 persistent: POST/PATCH/DELETE on `/v1.0/me/events` mutate the
 shared fixture, bump `Fixture::state`, and record `event_created`
 / `event_updated` / `event_destroyed` in the change log.
@@ -1542,15 +1545,10 @@ either). Tests in `tests/graph.rs`.
 
 Reaction clear:
 `DELETE .../messages/{id}/singleValueExtendedProperties/{propId}`,
-served on both the `$batch` arm and the routed twin. The client sends it
-batched with tolerate-404 on, so the distinction that matters is 404
-vs 501: a 404 reads as "already absent, nothing to clear" and still
-resolves the item Ok, while the 501 the `$batch` default arm used to
-return is an unmodelled method that lands the item in the failed lane
-with the cached reaction stranded. All three not-applicable cases
-therefore answer 404 - unknown message, an unmodelled property id,
-and an already-empty slot (real Graph has no navigation entry to
-delete either).
+served on both the `$batch` arm and the routed twin. The client
+batches clears. An ordinary 404 eligible for absence inference settles
+as already cleared. A 501 fails the item. The mock emits 404 for an
+unknown message, an unmodelled property id, or a missing property.
 
 Reply threading: the client's Graph draft create, draft update and send
 carry In-Reply-To as `String 0x1042` (PidTagInReplyToId) and

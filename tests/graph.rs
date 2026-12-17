@@ -766,13 +766,12 @@ async fn graph_batch_hydrates_messages() {
 
 #[tokio::test]
 async fn graph_batch_routes_writes() {
-    // Message writes (mark-read, delete, move) are routed
-    // through $batch, not the direct endpoints.
+    // Bifrost batches flag updates and the permanentDelete action.
     let app = router();
     let body = json!({
         "requests": [
             { "id": "1", "method": "PATCH", "url": "/me/messages/email-001", "body": { "isRead": true } },
-            { "id": "2", "method": "DELETE", "url": "/me/messages/email-002" },
+            { "id": "2", "method": "POST", "url": "/me/messages/email-002/permanentDelete" },
         ]
     });
     let resp = app
@@ -1691,7 +1690,7 @@ fn graph_attendee_response(event: &Value, email: &str) -> Option<String> {
 /// The calendar-scoped event routes a Graph client actually
 /// addresses (`/calendars/{cal}/events/{id}` for GET / PATCH / DELETE)
 /// exist alongside the mailbox-scoped ones. The calendar-scoped GET
-/// serves the same body the update/delete pre-read (etag) expects.
+/// serves the same event body as the mailbox-scoped GET.
 #[tokio::test]
 async fn graph_calendar_scoped_event_routes_get_patch_delete() {
     let app = calendar_router();
@@ -1744,6 +1743,7 @@ async fn graph_rsvp_records_participation_status() {
         graph_attendee_response(&v, "self@example.test").as_deref(),
         Some("notResponded")
     );
+    assert_eq!(v["responseStatus"]["response"], "notResponded");
     assert_eq!(
         graph_attendee_response(&v, "other@example.test").as_deref(),
         Some("declined")
@@ -1754,7 +1754,7 @@ async fn graph_rsvp_records_participation_status() {
         &app,
         "POST",
         "/v1.0/me/events/ev-rsvp/accept",
-        Some(json!({ "sendResponse": false })),
+        Some(json!({ "comment": null, "sendResponse": false })),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -1763,6 +1763,7 @@ async fn graph_rsvp_records_participation_status() {
         graph_attendee_response(&v, "self@example.test").as_deref(),
         Some("accepted")
     );
+    assert_eq!(v["responseStatus"]["response"], "accepted");
     assert_eq!(
         graph_attendee_response(&v, "other@example.test").as_deref(),
         Some("declined")
@@ -1773,7 +1774,7 @@ async fn graph_rsvp_records_participation_status() {
         &app,
         "POST",
         "/v1.0/me/calendars/cal-1/events/ev-rsvp/tentativelyAccept",
-        Some(json!({ "sendResponse": false })),
+        Some(json!({ "comment": null, "sendResponse": false })),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -1782,6 +1783,7 @@ async fn graph_rsvp_records_participation_status() {
         graph_attendee_response(&v, "self@example.test").as_deref(),
         Some("tentativelyAccepted")
     );
+    assert_eq!(v["responseStatus"]["response"], "tentativelyAccepted");
 
     // The RSVP is recorded in the request log with the resolved status.
     let snap = log.snapshot();
@@ -4591,7 +4593,7 @@ async fn graph_batch_writes_route_through_percent_encoded_ids() {
     // the hand-rolled `$batch` parser and axum's `Path` extractor must
     // agree on what the id is.
     let (status, v) = get_json_with(
-        app,
+        app.clone(),
         &format!("/v1.0/users/{SHARED_OWNER_ENC}/messages/{RESERVED_MESSAGE_ID_ENC}"),
     )
     .await;
@@ -4599,6 +4601,37 @@ async fn graph_batch_writes_route_through_percent_encoded_ids() {
     assert_eq!(v["id"], RESERVED_MESSAGE_ID);
     assert_eq!(v["isRead"], true);
     assert_eq!(v["parentFolderId"], "mbx-shared-archive");
+
+    let message = format!("/users/{SHARED_OWNER_ENC}/messages/{RESERVED_MESSAGE_ID_ENC}");
+    let action = format!("{message}/permanentDelete");
+    let (status, v) = post_batch(
+        app.clone(),
+        &json!({ "requests": [
+            { "id": "stale", "method": "POST", "url": action,
+              "headers": { "If-Match": "stale" } },
+            { "id": "delete", "method": "POST", "url": action,
+              "headers": { "If-Match": etag } },
+            { "id": "absent", "method": "POST", "url": action,
+              "headers": { "If-Match": etag } },
+        ] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let responses = v["responses"].as_array().unwrap();
+    let by_id = |id: &str| responses.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(by_id("stale")["status"], 412);
+    assert_eq!(by_id("delete")["status"], 204);
+    assert_eq!(by_id("absent")["status"], 404);
+    assert_eq!(get_json_with(app, &message).await.0, StatusCode::NOT_FOUND);
+
+    let (status, _) = send_json(
+        &reserved_ids_router(),
+        "POST",
+        &format!("/v1.0{action}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
 // ---------------------------------------------------------------- search
