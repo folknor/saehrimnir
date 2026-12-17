@@ -598,6 +598,8 @@ async fn smtp_dispatch_records_request_log_entries() {
     let script = b"\
         EHLO me\r\n\
         MAIL FROM:<a@b>\r\n\
+        MAIL FROM:<\xff@b>\r\n\
+        AUTH PLAIN secret\xff\r\n\
         RCPT TO:<c@d>\r\n\
         DATA\r\n\
         Subject: hi\r\n\
@@ -612,6 +614,16 @@ async fn smtp_dispatch_records_request_log_entries() {
     client.read_to_end(&mut buf).await.unwrap();
     task.await.unwrap().unwrap();
 
+    let replies = String::from_utf8(buf).unwrap();
+    assert_eq!(
+        replies
+            .matches("501 command line is not valid UTF-8\r\n")
+            .count(),
+        2
+    );
+    assert!(!replies.contains("secret"));
+    assert!(replies.ends_with("250 OK queued\r\n221 saehrimnir bye\r\n"));
+
     let snapshot = req_log.snapshot();
     let commands: Vec<&str> = snapshot
         .iter()
@@ -622,15 +634,35 @@ async fn smtp_dispatch_records_request_log_entries() {
         .collect();
     assert_eq!(
         commands,
-        ["EHLO", "MAIL", "RCPT", "DATA", "DATA_END", "SUBMISSION", "QUIT"]
+        [
+            "EHLO",
+            "MAIL",
+            "INVALID_COMMAND",
+            "INVALID_COMMAND",
+            "RCPT",
+            "DATA",
+            "DATA_END",
+            "SUBMISSION",
+            "QUIT"
+        ]
     );
+    assert!(snapshot[0].connection_id.is_some());
+    for rejected in &snapshot[2..4] {
+        assert_eq!(
+            rejected.detail,
+            serde_json::json!({ "reason": "invalid_utf8" })
+        );
+        assert_eq!(rejected.connection_id, snapshot[0].connection_id);
+    }
     // The DATA_END row names the message without carrying its body.
-    let end = &snapshot[4].detail;
-    assert_eq!(end["attempt"], snapshot[5].detail["attempt"]);
-    assert_eq!(snapshot[5].detail["outcome"], "accepted");
+    let end = &snapshot[6].detail;
+    assert_eq!(end["attempt"], snapshot[7].detail["attempt"]);
+    assert_eq!(snapshot[7].detail["outcome"], "accepted");
     assert_eq!(end["message_id"], "m1@natle");
     assert_eq!(end["subject"], "hi");
-    assert_eq!(end["size"], log.snapshot()[0].data.len());
+    let submissions = log.snapshot();
+    assert_eq!(submissions[0].from, "a@b");
+    assert_eq!(end["size"], submissions[0].data.len());
     assert!(!end.to_string().contains("body"));
 }
 

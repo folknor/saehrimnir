@@ -207,6 +207,9 @@ contract harness scripts can rely on.
   mechanism token (e.g. `"PLAIN"`); the SASL initial-response is
   redacted. The 334 continuation line is read inside `cmd_auth`
   and never reaches the recorder.
+- `INVALID_COMMAND`: one row for an undecodable UTF-8 command line, with
+  `detail` equal to `{ "reason": "invalid_utf8" }`. The line may contain
+  credentials, so its bytes are omitted.
 - `DATA_END`: one extra row per received DATA payload, appended after
   the terminating `.` is read and before any `DATA_END` Lua override
   decides the reply (so a dropped or refused message is logged too).

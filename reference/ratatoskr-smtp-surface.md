@@ -120,6 +120,11 @@ Errors are not exercised by the happy path. The mock emits `500` /
 `501` / `503` on protocol violations (`501` for a refused path or
 parameter, see "What the mock must capture").
 
+A command line containing invalid UTF-8 gets `501 command line is not valid
+UTF-8`. The server logs `INVALID_COMMAND` with `detail.reason` set to
+`invalid_utf8` and omits the input bytes from the log and reply. It keeps
+the session open and leaves the current envelope intact.
+
 ## Fault injection (Lua hooks)
 
 Lua fixtures register `on("smtp", <command>, fn)` for `AUTH`, `MAIL`,

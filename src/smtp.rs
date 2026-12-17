@@ -459,7 +459,7 @@ where
     };
     conn.write_str(GREETING).await?;
     loop {
-        let line = match conn.read_line(shutdown).await? {
+        let line = match conn.read_command(shutdown).await? {
             ReadOutcome::Line(l) => l,
             ReadOutcome::PeerClosed => return Ok(()),
             ReadOutcome::Shutdown => {
@@ -534,7 +534,7 @@ enum SmtpOverride {
 }
 
 enum ReadOutcome {
-    Line(String),
+    Line(Vec<u8>),
     PeerClosed,
     Shutdown,
 }
@@ -592,28 +592,40 @@ impl Conn {
         self.stream_mut().flush().await
     }
 
-    async fn read_line(
+    async fn read_command(
         &mut self,
         shutdown: &mut watch::Receiver<bool>,
     ) -> std::io::Result<ReadOutcome> {
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         tokio::select! {
             biased;
             _ = crate::shutdown::requested(shutdown) => Ok(ReadOutcome::Shutdown),
-            r = self.stream_mut().read_line(&mut buf) => {
+            r = self.stream_mut().read_until(b'\n', &mut buf) => {
                 let n = r?;
                 Ok(if n == 0 {
                     ReadOutcome::PeerClosed
                 } else {
-                    ReadOutcome::Line(strip_crlf(&buf).to_string())
+                    ReadOutcome::Line(buf)
                 })
             }
         }
     }
 
     /// Returns `true` if the connection should close (QUIT).
-    async fn dispatch(&mut self, line: &str) -> std::io::Result<bool> {
-        let (verb, rest) = split_verb(line);
+    async fn dispatch(&mut self, line: &[u8]) -> std::io::Result<bool> {
+        let Ok(line) = std::str::from_utf8(line) else {
+            // The undecodable line could contain an AUTH initial response.
+            self.request_log.record_with_conn(
+                "smtp",
+                "INVALID_COMMAND",
+                serde_json::json!({ "reason": "invalid_utf8" }),
+                Some(self.connection_id),
+            );
+            self.write_line(501, "command line is not valid UTF-8")
+                .await?;
+            return Ok(false);
+        };
+        let (verb, rest) = split_verb(strip_crlf(line));
         let upper = verb.to_ascii_uppercase();
         // Empty input still produces a "" verb that maps to a
         // 500 below; record it as well so the log captures
