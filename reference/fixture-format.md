@@ -836,7 +836,12 @@ Validation:
 - `organizations` and the `company` / `job_title` / `department`
   sugar are not given together.
 - `photo` is either `uri`, or `data` (non-empty standard base64) with
-  `media_type`; a base64 `data:` URI must decode.
+  `media_type`. Inline media types must be two HTTP tokens separated
+  by a slash, without parameters, and are stored in ASCII lowercase.
+  The `data:` scheme and `;base64` marker are case-insensitive. The
+  media type is percent-decoded on input and escaped as needed when
+  served in a URI. A base64 `data:` URI must decode to non-empty bytes.
+  An omitted type uses the mock default `application/octet-stream`.
 
 The change-script `contact_create` takes the same keys, and
 `contact_update` takes each as a full replacement (`emails`, `phones`,

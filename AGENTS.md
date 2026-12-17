@@ -169,14 +169,20 @@ there.
   moves the ledger forward. Every mutation must therefore land inside
   a transition: a write after `record_transition` is invisible to the
   next diff. Every record-lifecycle walk (the `*_delta_since*` family
-  behind Graph / gcal / People, the JMAP calendar, contact and mailbox
-  `/changes` walks, the per-calendar / per-folder
+  behind Graph / gcal / People, the JMAP `Calendar/changes`, contact
+  and mailbox `/changes` walks, the per-calendar / per-folder
   `ChangeLog::container_delta_since`, and the CalDAV / CardDAV CTags)
   reads `presence`, never the producer id lists; JMAP `Email/changes`
   and `Thread/changes` apply the same end-to-end rule to `email_jmap`
-  visibility instead, and a reissued
-  email that changes account or thread is recorded there as the old
-  message leaving and a new one arriving. An id is classified
+  visibility. A reissued email that changes account or thread is
+  recorded there as the old message leaving and a new one arriving.
+  JMAP `CalendarEvent/changes` and Graph event notifications read
+  `listed_events`, a projection of event and calendar presence at
+  both ends of the transition. An event is visible while its parent
+  calendar is listed in its account. CalDAV unlisting and restoration
+  respectively remove and restore the retained events on these feeds.
+  Per-calendar sync and event versions continue to follow stored
+  presence through both operations. An id is classified
   by its placement at the window's two ends (both = updated, end only
   = created, start only = destroyed, neither = omitted - the RFC 8620
   §5.2 net result), with "present" meaning "in this container" for a

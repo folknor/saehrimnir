@@ -242,7 +242,7 @@ async fn list_events(
 
     let account_id = bearer_account(&state, &headers);
     let fixture = state.fixture();
-    if !fixture.calendars_for(&account_id).any(|c| c.id == calendar) {
+    if !fixture.calendar_listed(&account_id, &calendar) {
         return error(
             StatusCode::NOT_FOUND,
             &format!("calendar {calendar:?} not declared in fixture"),
@@ -884,6 +884,9 @@ fn resolve_target(
     calendar: &str,
     event_id: &str,
 ) -> Result<Target, Box<Response>> {
+    if !fix.calendar_listed(account_id, calendar) {
+        return Err(Box::new(event_not_found(calendar, event_id)));
+    }
     let Some((master_id, stamp)) = crate::recurrence::split_instance_id(event_id) else {
         return event_index(fix, account_id, calendar, event_id)
             .map(Target::Stored)
@@ -1088,7 +1091,7 @@ async fn create_event(
     let account_id = bearer_account(&state, &headers);
 
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-    if !fix.calendars_for(&account_id).any(|c| c.id == calendar) {
+    if !fix.calendar_listed(&account_id, &calendar) {
         return error(
             StatusCode::NOT_FOUND,
             &format!("calendar {calendar:?} not declared in fixture"),
@@ -1358,7 +1361,7 @@ async fn move_event(
         }
         Err(resp) => return *resp,
     };
-    if !fix.calendars_for(&account_id).any(|c| c.id == destination) {
+    if !fix.calendar_listed(&account_id, &destination) {
         return error(
             StatusCode::NOT_FOUND,
             &format!("destination calendar {destination:?} not found"),

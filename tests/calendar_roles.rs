@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
-use saehrimnir::{caldav, fixture, graph, routes, smtp};
+use saehrimnir::{caldav, fixture, gcal, graph, routes, smtp};
 
 const FIXTURE: &str = "fixtures/gcal-roles.toml";
 
@@ -30,7 +30,10 @@ fn routers() -> (axum::Router, axum::Router, axum::Router) {
 }
 
 fn calendar_routers(fixture: fixture::Fixture) -> (axum::Router, axum::Router, axum::Router) {
-    let handles = SharedHandles::for_test(fixture);
+    routers_for_handles(SharedHandles::for_test(fixture))
+}
+
+fn routers_for_handles(handles: SharedHandles) -> (axum::Router, axum::Router, axum::Router) {
     (
         graph::router(graph::AppState {
             shared: handles.clone(),
@@ -256,9 +259,8 @@ async fn graph_links_keep_the_calendar_selected_before_caldav_creates_literal_de
     }
 }
 
-#[tokio::test]
-async fn graph_mailbox_events_disappear_until_caldav_restores_their_calendar() {
-    let fixture = saehrimnir::lua::load_source(
+fn restorable_calendar_fixture() -> fixture::Fixture {
+    saehrimnir::lua::load_source(
         r#"
         fixture({ name = "calendar-event-visibility" })
         account({ id = "account-1", name = "test@example.com" })
@@ -274,8 +276,12 @@ async fn graph_mailbox_events_disappear_until_caldav_restores_their_calendar() {
         "#,
         "@calendar-event-visibility",
     )
-    .unwrap();
-    let (graph, _, caldav) = calendar_routers(fixture);
+    .unwrap()
+}
+
+#[tokio::test]
+async fn graph_mailbox_events_disappear_until_caldav_restores_their_calendar() {
+    let (graph, _, caldav) = calendar_routers(restorable_calendar_fixture());
     let paths = [
         "/v1.0/me/events/single",
         "/v1.0/me/events/series_20260311T090000Z",
@@ -325,6 +331,171 @@ async fn graph_mailbox_events_disappear_until_caldav_restores_their_calendar() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["subject"], "Changed after restoration");
+}
+
+#[tokio::test]
+async fn retained_events_follow_calendar_visibility_without_losing_sync_history() {
+    let shared = SharedHandles::for_test(restorable_calendar_fixture());
+    let (graph, jmap_app, caldav) = routers_for_handles(shared.clone());
+    let google = gcal::router(gcal::AppState::for_test(shared.clone()));
+    let caldav_path = "/calendars/account-1/default/";
+    let events = "/calendar/v3/calendars/default/events";
+    let occurrence = format!("{events}/series_20260311T090000Z");
+    let single = format!("{events}/single");
+    let account = json!({"accountId": "account-1"});
+    let get = |args| json!(["CalendarEvent/get", args, "get"]);
+    let changes = |since: &Value| json!(["CalendarEvent/changes", {"accountId": "account-1", "sinceState": since}, "changes"]);
+
+    let (status, _) = json_call(
+        &graph,
+        "POST",
+        "/v1.0/subscriptions",
+        json!({
+            "resource": "me/events",
+            "changeType": "created,updated,deleted",
+            "notificationUrl": "http://127.0.0.1:9/none",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let before = jmap(&jmap_app, get(account.clone())).await;
+    assert_eq!(before["list"].as_array().unwrap().len(), 2);
+    let (status, initial) = json_call(&google, "GET", events, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let resume = format!(
+        "{events}?syncToken={}",
+        initial["nextSyncToken"].as_str().unwrap()
+    );
+    let (status, original_instance) = json_call(&google, "GET", &occurrence, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = send(&caldav, "DELETE", caldav_path, &[], String::new()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let hidden = jmap(&jmap_app, get(account.clone())).await;
+    assert_eq!(hidden["list"], json!([]));
+    let explicit = jmap(
+        &jmap_app,
+        get(json!({"accountId": "account-1", "ids": ["single", "series"]})),
+    )
+    .await;
+    assert_eq!(explicit["notFound"], json!(["single", "series"]));
+    for filter in [Value::Null, json!({"inCalendar": "default"})] {
+        let query = jmap(
+            &jmap_app,
+            json!(["CalendarEvent/query", {
+            "accountId": "account-1", "filter": filter,
+        }, "query"]),
+        )
+        .await;
+        assert_eq!(query["ids"], json!([]));
+    }
+    let write = jmap(
+        &jmap_app,
+        json!(["CalendarEvent/set", {
+        "accountId": "account-1",
+        "update": {
+            "single": {"title": "Hidden write"},
+            "series": {"calendarIds": {"active": true}},
+        },
+        "destroy": ["single", "series"],
+    }, "write"]),
+    )
+    .await;
+    for id in ["single", "series"] {
+        assert_eq!(write["notUpdated"][id]["type"], "notFound");
+        assert_eq!(write["notDestroyed"][id]["type"], "notFound");
+    }
+    let removed = jmap(&jmap_app, changes(&before["state"])).await;
+    assert_eq!(removed["destroyed"], json!(["single", "series"]));
+    assert_eq!(removed["newState"], hidden["state"]);
+    let capped = jmap(
+        &jmap_app,
+        json!(["CalendarEvent/changes", {
+        "accountId": "account-1",
+        "sinceState": before["state"],
+        "maxChanges": 1,
+    }, "changes"]),
+    )
+    .await;
+    assert_eq!(capped["type"], "cannotCalculateChanges");
+    for item in [&single, &occurrence] {
+        for (method, path, body) in [
+            ("GET", item.clone(), Value::Null),
+            ("PATCH", item.clone(), json!({"summary": "Hidden write"})),
+            ("DELETE", item.clone(), Value::Null),
+            (
+                "POST",
+                format!("{item}/move?destination=active"),
+                Value::Null,
+            ),
+        ] {
+            let (status, body) = json_call(&google, method, &path, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
+            assert_eq!(body["error"]["errors"][0]["reason"], "notFound");
+        }
+    }
+    let (status, _) = json_call(&google, "GET", &resume, Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A harness mutation can still change retained storage.
+    shared.fixture.write().unwrap().mutate(|f| {
+        f.events
+            .iter_mut()
+            .find(|e| e.id == "single")
+            .unwrap()
+            .subject = "Changed while hidden".into();
+        fixture::MutationDiff {
+            event_updated: vec!["single".into()],
+            ..Default::default()
+        }
+    });
+    let history = jmap(&jmap_app, changes(&hidden["state"])).await;
+    for key in ["created", "updated", "destroyed"] {
+        assert_eq!(history[key], json!([]));
+    }
+    assert_eq!(shared.push.graph_log().len(), 1);
+
+    let (status, _) = send(&caldav, "MKCALENDAR", caldav_path, &[], String::new()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let restored = jmap(&jmap_app, changes(&hidden["state"])).await;
+    assert_eq!(restored["created"], json!(["single", "series"]));
+    let spanning = jmap(&jmap_app, changes(&before["state"])).await;
+    assert_eq!(spanning["updated"], json!(["single", "series"]));
+    assert_eq!(spanning["created"], json!([]));
+    assert_eq!(spanning["destroyed"], json!([]));
+
+    let (status, delta) = json_call(&google, "GET", &resume, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{delta}");
+    assert_eq!(delta["items"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["items"][0]["id"], "single");
+    assert_eq!(delta["items"][0]["summary"], "Changed while hidden");
+    let (status, restored_instance) = json_call(&google, "GET", &occurrence, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(restored_instance, original_instance);
+
+    let log = shared.push.graph_log();
+    assert_eq!(log.len(), 2);
+    for (entry, kind) in log.iter().zip(["deleted", "created"]) {
+        let notes = entry["body"]["value"].as_array().unwrap();
+        assert_eq!(notes.len(), 2, "{entry}");
+        for (note, id) in notes.iter().zip(["single", "series"]) {
+            assert_eq!(note["changeType"], kind);
+            assert_eq!(note["resourceData"]["id"], id);
+        }
+    }
+
+    for collection in ["/calendars/account-1/active/", caldav_path] {
+        let (status, _) = send(&caldav, "DELETE", collection, &[], String::new()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let final_state = jmap(&jmap_app, get(account)).await;
+    let jmap_log = shared.push.jmap_log();
+    assert_eq!(
+        jmap_log.last().unwrap()["changed"]["account-1"]["CalendarEvent"],
+        final_state["state"]
+    );
 }
 
 #[tokio::test]

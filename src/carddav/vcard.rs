@@ -209,9 +209,8 @@ fn adr_line(a: &ContactAddress) -> String {
 }
 
 fn photo_line(photo: &ContactPhoto) -> String {
-    if let ContactPhoto::Inline { data, media_type } = photo
-        && let Some(subtype) = media_type.strip_prefix("image/")
-        && !subtype.is_empty()
+    if let ContactPhoto::Inline(inline) = photo
+        && let Some(subtype) = inline.media_type().strip_prefix("image/")
         && subtype
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
@@ -219,7 +218,7 @@ fn photo_line(photo: &ContactPhoto) -> String {
         return format!(
             "PHOTO;ENCODING=b;TYPE={}:{}",
             subtype.to_ascii_uppercase(),
-            crate::b64::encode(data)
+            crate::b64::encode(inline.data())
         );
     }
     // A URI value is not TEXT: no escaping.
@@ -931,33 +930,17 @@ fn parse_photo(line: &ContentLine) -> Result<ContactPhoto, String> {
         if hints.len() > 1 {
             return Err("PHOTO: more than one media type; the photo holds one".into());
         }
-        // The hint becomes the stored media type, served as a TYPE
-        // parameter, a `data:` URI and Graph's Content-Type: only a
-        // media-type token survives all three.
-        if let Some(h) = hints.first()
-            && (h.is_empty()
-                || !h
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "/+-.".contains(c)))
-        {
-            return Err(format!("PHOTO: media type {h:?} is not a media-type token"));
-        }
         let data = crate::b64::decode(&line.value)
             .filter(|d| !d.is_empty())
             .ok_or_else(|| "PHOTO: inline value is not valid base64".to_string())?;
-        let media_type = hints
-            .first()
-            .map(|t| {
-                let t = t.to_ascii_lowercase();
-                if t.contains('/') {
-                    t
-                } else {
-                    format!("image/{t}")
-                }
-            })
-            .or_else(|| ContactPhoto::sniff(&data).map(str::to_string))
-            .unwrap_or_else(|| "application/octet-stream".to_string());
-        return Ok(ContactPhoto::Inline { data, media_type });
+        let media_type = match hints.first() {
+            Some(hint) if !hint.contains('/') => format!("image/{hint}"),
+            Some(hint) => (*hint).clone(),
+            None => ContactPhoto::sniff(&data)
+                .unwrap_or("application/octet-stream")
+                .to_string(),
+        };
+        return ContactPhoto::inline(data, &media_type).map_err(|e| format!("PHOTO: {e}"));
     }
     if !hints.is_empty() {
         return Err("PHOTO: a media-type hint on a URI photo has no slot to be stored in".into());
@@ -1215,10 +1198,8 @@ mod tests {
             primary: true,
             ..Default::default()
         }];
-        c.photo = Some(ContactPhoto::Inline {
-            data: vec![0xff, 0xd8, 0xff, 1, 2, 3],
-            media_type: "image/jpeg".into(),
-        });
+        c.photo =
+            Some(ContactPhoto::inline(vec![0xff, 0xd8, 0xff, 1, 2, 3], "IMAGE/JPEG").unwrap());
         let body = contact_to_vcard(&c);
         assert!(
             body.contains("EMAIL;TYPE=work,PREF:w@example.test"),
@@ -1280,6 +1261,9 @@ mod tests {
             "EMAIL;PREF=2:a@x.test",
             "PHOTO;ENCODING=b;TYPE=PNG:!!!",
             "PHOTO:data:image/png;base64,!!!",
+            "PHOTO;ENCODING=b;TYPE=image/:YQ==",
+            "PHOTO;ENCODING=b;TYPE=image/png/extra:YQ==",
+            "PHOTO;VALUE=uri:data:image/png;charset=utf-8;base64,YQ==",
         ] {
             assert!(parse_vcard(&wrap(line)).is_err(), "{line}");
         }

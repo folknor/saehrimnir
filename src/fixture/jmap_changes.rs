@@ -107,7 +107,7 @@ trait Walk {
 }
 
 /// Every kind whose ids carry their own per-transition before / after:
-/// the [`super::Presence`] record kinds, JMAP email visibility, identities.
+/// stored record placement, event and email visibility, and identities.
 struct Lifecycle {
     order: Vec<String>,
     touches: HashMap<String, Touches>,
@@ -261,7 +261,9 @@ impl Fixture {
             JmapChangesKind::Thread => Box::new(self.thread_walk(&window, account_id)),
             JmapChangesKind::Mailbox => Box::new(record_walk(&window, RecordKind::Mailbox)),
             JmapChangesKind::Calendar => Box::new(record_walk(&window, RecordKind::Calendar)),
-            JmapChangesKind::CalendarEvent => Box::new(record_walk(&window, RecordKind::Event)),
+            JmapChangesKind::CalendarEvent => {
+                Box::new(presence_walk(&window, |t| t.listed_events.iter()))
+            }
             JmapChangesKind::ContactCard => Box::new(record_walk(&window, RecordKind::Contact)),
             JmapChangesKind::Identity => Box::new(identity_walk(&window)),
         };
@@ -339,16 +341,21 @@ impl Fixture {
     }
 }
 
-/// One record kind, account-wide. JMAP carries no calendar or address-book
-/// filter on `/changes`, so `CalendarEvent/changes` and
-/// `ContactCard/changes` are this walk, NOT a union of per-container
-/// walks: a record moved between containers is a tombstone in the one it
-/// left, so a union would report a moved record destroyed, and it would
-/// drop the tombstones of records whose container is itself gone.
+/// Stored presence for one record kind across the account. A record
+/// that moves between containers is an update here.
 fn record_walk(window: &[&Transition], kind: RecordKind) -> Lifecycle {
+    presence_walk(window, |t| {
+        t.presence.iter().filter(move |p| p.kind == kind)
+    })
+}
+
+fn presence_walk<'a, I: Iterator<Item = &'a super::Presence>>(
+    window: &[&'a Transition],
+    changes: impl Fn(&'a Transition) -> I,
+) -> Lifecycle {
     let mut w = Lifecycle::new();
     for (idx, t) in window.iter().enumerate() {
-        for p in t.presence.iter().filter(|p| p.kind == kind) {
+        for p in changes(t) {
             w.touch(&p.id, idx, p.before.is_some(), p.after.is_some());
         }
     }

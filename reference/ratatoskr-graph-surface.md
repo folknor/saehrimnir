@@ -337,7 +337,7 @@ store or refuse; omitted = untouched, `null` = clear:
 | `DELETE /v1.0/me/contacts/{id}` | 204 / 404. Records `contact_destroyed`. |
 | `$filter=emailAddresses/any(a:a/address eq '...')` | The one contact-list filter, on both list endpoints and both prefixes: exactly this shape (any lambda variable, the same on both sides; optional whitespace around the parentheses and the `:`, at least one space either side of `eq`; none inside `emailAddresses/any` or `/address`), its literal OData-unescaped (`''` is one `'`; the client doubles a quote in the address), matched case-insensitively against each stored address. Any other filter, an empty one, or `$filter` given twice is 400 `BadRequest`, as on the message lists: never the full list or a different match. |
 | `PUT /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The client's contact photo upload (the photo leg after any field PATCH or move). Body: `Content-Type: image/jpeg`, JPEG start-of-image signature, at most 4 MB (Graph's documented bound, which the client enforces too); anything else is 400 `ErrorInvalidImage` with the photo untouched. Stores the bytes as the contact's photo (read by People, JMAP and CardDAV). 200, empty. Re-sending the stored JPEG is a no-op with no transition (the client replays it as idempotent); any other upload records `contact_updated`. No If-Match (none is documented), no DELETE (Graph documents photo deletion for users and groups, not contacts). |
-| `GET /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The stored inline photo bytes with their media type. 404 `ImageNotFound` when there is none or the stored photo is only a URI (Graph has no URI carrier). The client reads it on every contact open and treats a 404 as "no photo", a non-image or error answer as a photo outage that still opens the card. |
+| `GET /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The stored inline photo bytes with their canonical lowercase media type. 404 `ImageNotFound` when there is none or the stored photo is only a URI (Graph has no URI carrier). The client reads it on every contact open and treats a 404 as "no photo", a non-image or error answer as a photo outage that still opens the card. |
 | `GET /v1.0/me/contactFolders/{id}/contacts/delta` | A fresh walk pages through the folder by contact id, emitting `@odata.deltaLink` on the final page. Follow-ups walk the account's retained transition history. Created/updated contacts project as full bodies; destroyed contacts emit Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`), as does a contact that has moved out of the folder since the token's state (the calendar delta's rule). `$deltatoken=latest` returns an empty page with a fresh deltaLink (no contact dump). An unknown or expired continuation returns 410 `syncStateNotFound`. The client restarts the affected scope. |
 | `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. The client syncs its synthetic default book (id `contacts`) through this route. An account without a declared default returns an empty page with a deltaLink. The static `delta` segment outranks `/me/contacts/{cid}`. |
 | `GET /v1.0/me/contactFolders/{id}/childFolders` | Folders whose wire parent (see the list row above) is `{id}` - so the default folder's children equal the top-level listing, `$top` / `$skiptoken` paged. The client's address-book discovery walks this for every folder `/contactFolders` lists, so a leaf answers an empty collection; an unknown `{id}` 404s `ErrorItemNotFound`. |
@@ -1279,8 +1279,11 @@ and message rules return shaped responses without storing writes.
   therefore be an update account-wide, a deletion in its source
   folder and a creation in its destination folder. Draft replacement
   retains its Graph item ID. Event and contact notifications use
-  their respective `resourceData.@odata.type`. Calendar unlisting
-  leaves the stored events present and produces no event notification.
+  their respective `resourceData.@odata.type`. CalDAV unlisting sends
+  `deleted` for the events that become hidden. Edits to retained
+  events while the calendar is unlisted are silent. Restoring the
+  collection sends `created` for its retained events. Per-calendar
+  delta links resume from stored event history on restoration.
 
 ## Constants worth knowing
 

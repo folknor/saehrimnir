@@ -1300,6 +1300,8 @@ fn handle_mkcalendar(state: &AppState, path: &str, body: &[u8]) -> Response {
             )))
             .expect("static 405 response builds");
     }
+    // MKCALENDAR is the sole runtime calendar creator. It shares the
+    // fixture loader's process-wide calendar id namespace.
     // A deleted calendar keeps its events so a MKCALENDAR by its owner
     // restores them. The id stays reserved for that owner: another
     // principal creating it would get a collection whose members are

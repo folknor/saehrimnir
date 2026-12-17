@@ -375,10 +375,7 @@ async fn contact_card_set_create_with_indexed_keys_is_stored() {
     assert_eq!(c.notes.as_deref(), Some("COBOL"));
     assert_eq!(
         c.photo,
-        Some(ContactPhoto::Inline {
-            data: b"\x89PNG\r\n\x1a\n".to_vec(),
-            media_type: "image/png".into(),
-        })
+        Some(ContactPhoto::inline(b"\x89PNG\r\n\x1a\n".to_vec(), "image/png").unwrap())
     );
     let served = card(&app, &id).await;
     let uri = served["media"]["p1"]["uri"].as_str().unwrap();
@@ -447,6 +444,17 @@ async fn sparse_patch_preserves_unmentioned_contact_data() {
     let handles = SharedHandles::for_test(fix);
     let handle = std::sync::Arc::clone(&handles.fixture);
     let app = routes::router(routes::AppState::for_test(handles));
+
+    let current = card(&app, "uppercase-photo").await;
+    assert_eq!(current["media"]["p1"]["uri"], "data:image/png;base64,YQ==");
+    assert_update_refused(
+        &app,
+        &handle,
+        "uppercase-photo",
+        json!({ "media": { "p1": { "kind": "photo", "uri": "data:image/png;charset=utf-8;base64,YQ==" } } }),
+        "media",
+    )
+    .await;
 
     let mut moved = stored(&handle, "uppercase-photo");
     let result = update(

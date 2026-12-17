@@ -235,7 +235,7 @@ pub(crate) fn calendar_event_get(fixture: &Fixture, args: &Value) -> Result<Valu
     let (list, not_found) = match args.get("ids") {
         None | Some(Value::Null) => {
             let all = fixture
-                .events_for(account_id)
+                .listed_events_for(account_id)
                 .map(|e| serialize_event_for(fixture, e))
                 .collect::<Vec<_>>();
             (Value::Array(all), Value::Array(vec![]))
@@ -247,7 +247,7 @@ pub(crate) fn calendar_event_get(fixture: &Fixture, args: &Value) -> Result<Valu
                 let Some(id) = v.as_str() else {
                     return Err(invalid_args("ids must be an array of strings"));
                 };
-                match fixture.events_for(account_id).find(|e| e.id == id) {
+                match fixture.listed_events_for(account_id).find(|e| e.id == id) {
                     Some(e) => list.push(serialize_event_for(fixture, e)),
                     None => not_found.push(Value::String(id.to_string())),
                 }
@@ -306,7 +306,7 @@ pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Va
     let sort = parse_event_sort(args.get("sort"))?;
 
     let mut matches: Vec<&Event> = fixture
-        .events_for(account_id)
+        .listed_events_for(account_id)
         .filter(|e| filter.matches(&|condition| condition.matches(e, &tz)))
         .collect();
     matches.sort_by(|a, b| {
@@ -546,13 +546,13 @@ pub(crate) fn calendar_event_set(
         }
 
         // RFC 8620 §5.3: update and destroy ids are scoped to the
-        // request's account, so another account's event is `notFound`.
+        // request's account and its listed calendars.
         let scope = SetScope::new(&account_id, created);
         let locate = |fix: &Fixture, raw: &str| {
             scope.record_id(raw).and_then(|id| {
                 fix.events
                     .iter()
-                    .position(|e| e.id == id && e.account_id == account_id)
+                    .position(|e| e.id == id && e.account_id == account_id && fix.event_listed(e))
                     .map(|idx| (id, idx))
             })
         };

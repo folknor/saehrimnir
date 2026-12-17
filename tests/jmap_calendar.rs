@@ -1539,15 +1539,9 @@ async fn mint_event_id_does_not_collide_after_unrelated_destroy() {
 
 #[tokio::test]
 async fn calendar_event_changes_does_not_leak_across_calendars() {
-    // Regression: pre-fix, `event_delta_since` filtered tombstones
-    // by parent calendar but left created/updated unfiltered, so a
-    // create in cal A surfaced in cal B's per-calendar walk and the
-    // JMAP cross-calendar union over-reported on multi-calendar
-    // fixtures. Post-fix, JMAP uses `event_delta_since_any` which
-    // deliberately skips per-calendar filtering, and Graph's
-    // per-calendar callers see only their own events because
-    // `event_delta_since` filters created/updated against the live
-    // event's `calendar_id` too.
+    // The account-wide walk reports each visible event once. A union
+    // of per-calendar walks would apply container membership semantics
+    // to what is an account-wide inventory.
     let r = router();
 
     // Create one event each in cal-work and cal-personal. Both

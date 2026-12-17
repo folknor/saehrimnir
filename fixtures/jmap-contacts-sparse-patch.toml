@@ -42,6 +42,11 @@ updated_at = "2025-12-02T10:00:00Z"
 photo = { data = "YQ==", media_type = "IMAGE/PNG" }
 
 [[contact]]
+id = "uppercase-jpeg"
+folder_id = "cf-default"
+photo = { data = "/9j/", media_type = "IMAGE/JPEG" }
+
+[[contact]]
 id = "empty-organization-name"
 folder_id = "cf-default"
 organizations = [

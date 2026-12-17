@@ -324,6 +324,25 @@ async fn ctag(app: &axum::Router, book: &str) -> String {
     body[start..start + end].to_string()
 }
 
+#[tokio::test]
+async fn uppercase_fixture_photo_uses_binary_vcard_form() {
+    let fix = fixture::load(std::path::Path::new(
+        "fixtures/jmap-contacts-sparse-patch.toml",
+    ))
+    .unwrap();
+    let app = router(&SharedHandles::for_test(fix));
+    let (status, _, body) = get(
+        &app,
+        "/addressbooks/account-1/cf-default/uppercase-photo.vcf",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("PHOTO;ENCODING=b;TYPE=PNG:YQ==\r\n"),
+        "{body}"
+    );
+}
+
 const C1: &str = "/addressbooks/account-1/cf-default/contact-001.vcf";
 
 /// A vCard 3.0 PUT (repeated TYPE params, `TYPE=PREF`,
@@ -366,7 +385,7 @@ async fn put_stores_labels_preference_organizations_addresses_and_photo() {
         assert!(c.addresses[0].primary);
         assert!(matches!(
             &c.photo,
-            Some(fixture::ContactPhoto::Inline { media_type, .. }) if media_type == "image/png"
+            Some(fixture::ContactPhoto::Inline(inline)) if inline.media_type() == "image/png"
         ));
     }
     let (status, _, body) = get(&app, C1).await;
@@ -416,10 +435,7 @@ async fn photo_round_trip_preserves_non_image_media_type() {
         .unwrap();
     assert_eq!(
         contact.photo,
-        Some(fixture::ContactPhoto::Inline {
-            data: vec![0, 1, 2],
-            media_type: "application/octet-stream".into(),
-        })
+        Some(fixture::ContactPhoto::inline(vec![0, 1, 2], "application/octet-stream").unwrap())
     );
 }
 

@@ -508,6 +508,35 @@ async fn contact_photo_read_reports_uri_only_photo_as_missing() {
     assert_eq!(stored(&handle, "contact-bare").photo, Some(photo));
 }
 
+#[tokio::test]
+async fn uppercase_fixture_photo_reads_canonically_and_replays_without_change() {
+    let fix = fixture::load(std::path::Path::new(
+        "fixtures/jmap-contacts-sparse-patch.toml",
+    ))
+    .unwrap();
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let app = graph::router(graph::AppState::for_test(handles));
+    let png_uri = "/v1.0/me/contacts/uppercase-photo/photo/$value";
+    let response = app
+        .clone()
+        .oneshot(Request::get(png_uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+
+    let jpeg_uri = "/v1.0/me/contacts/uppercase-jpeg/photo/$value";
+    let before = state(&handle);
+    assert_eq!(
+        put_photo(&app, jpeg_uri, "image/jpeg", vec![0xff, 0xd8, 0xff])
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(state(&handle), before);
+}
+
 /// A contact photo upload: `PUT .../contacts/{id}/photo/$value`
 /// with JPEG bytes stores the photo every other protocol reads; a repeat
 /// of the same bytes is a no-op; what Graph would reject is refused with
@@ -530,10 +559,7 @@ async fn contact_photo_upload_stores_reads_back_and_refuses() {
     assert_ne!(s0, s1, "an upload is a contact update");
     assert_eq!(
         stored(&handle, "contact-bare").photo,
-        Some(fixture::ContactPhoto::Inline {
-            data: jpeg.clone(),
-            media_type: "image/jpeg".into()
-        })
+        Some(fixture::ContactPhoto::inline(jpeg.clone(), "image/jpeg").unwrap())
     );
     // Replaying the same bytes leaves the same photo and records nothing.
     assert_eq!(
@@ -593,7 +619,7 @@ async fn contact_photo_upload_stores_reads_back_and_refuses() {
     );
     assert!(matches!(
         stored(&handle, "contact-rich").photo,
-        Some(fixture::ContactPhoto::Inline { ref data, .. }) if *data == max
+        Some(fixture::ContactPhoto::Inline(ref inline)) if inline.data() == max
     ));
     assert_eq!(
         put_photo(

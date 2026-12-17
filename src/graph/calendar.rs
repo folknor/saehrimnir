@@ -1336,7 +1336,7 @@ fn resolve_target(
     // restoration. Mailbox paths must check the stored parent too.
     let placed = |e: &Event| match &calendar_id {
         Some(id) => &e.calendar_id == id,
-        None => resolve_calendar(fix, &e.calendar_id, account_id).is_some(),
+        None => fix.event_listed(e),
     };
     let stored = || {
         fix.events

@@ -1379,8 +1379,9 @@ sources on one entry; an address component kind other than `name` /
 given twice; an organization key other than `name` (so `units`); a
 title of `kind` other than `title`, a title naming no organization, or
 two titles on one organization; more than one note; a `media` entry of
-any kind but `photo`, more than one photo, or a `data:` URI that does
-not decode (`ContactPhoto::from_uri`); a Card property with no slot
+any kind but `photo`, more than one photo, or a base64 `data:` URI
+with invalid bytes or an invalid inline media type (see
+[fixture photo rules](fixture-format.md)); a Card property with no slot
 (`nicknames`, `onlineServices`, ...); a client-chosen `id` / `uid`, or
 a `@type` / `version` / `kind` other than `Card` / `1.0` /
 `individual`; and a pointer below a stored map (`emails/e1/pref`),
@@ -1568,6 +1569,12 @@ objects. The wire shape needs:
 - `Calendar/changes` - the shared `/changes` handler over
   `Fixture::jmap_changes` (see § "`/changes` paging"), an
   account-wide walk of the requesting account's change log.
+- Event reads and writes resolve only events whose parent calendar is
+  listed in the event's account. CalDAV DELETE unlists the calendar,
+  so `CalendarEvent/get` and `/query` omit its events, and explicit
+  reads, updates and destroys report `notFound` for their ids. Moving
+  an event through `calendarIds` also requires a listed source.
+  MKCALENDAR restores access to the retained events.
 - `CalendarEvent/get` - no ids = list all. Returns JSCalendar
   objects with `id`, `uid`, `calendarIds`, `title`, `description`,
   `start` (LocalDateTime "%Y-%m-%dT%H:%M:%S" or "%Y-%m-%d" all-day:
@@ -1660,8 +1667,15 @@ objects. The wire shape needs:
 - `CalendarEvent/changes` - the shared `/changes` handler over
   `Fixture::jmap_changes`: one account-wide walk (JMAP carries no
   calendar-id filter on `/changes`, and a per-calendar union would
-  report a moved event destroyed). Returns `cannotCalculateChanges`
-  for unknown / evicted states.
+  report a moved event destroyed). Unlisting a calendar reports
+  its events as destroyed. Restoring it reports retained events as
+  created to a client that last synced while they were hidden.
+  A window spanning both steps reports surviving events as updated.
+  Returns `cannotCalculateChanges` for unknown or evicted states, or
+  when no safe transition boundary fits `maxChanges`. Unlisting
+  a calendar and hiding its events is one transition.
+  The final calendar's removal still sends the `CalendarEvent`
+  WebSocket state change when it hides events.
 - `CalendarEvent/set` - create / update / destroy. Mutations bump
   `Fixture::state` and record `event_*` transitions (same shape
   Graph and CalDAV writes use), so a JMAP create surfaces in a

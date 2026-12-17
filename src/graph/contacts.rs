@@ -370,10 +370,10 @@ fn get_photo_impl(state: &AppState, account_id: &str, contact: &str) -> Response
         );
     };
     match &c.photo {
-        Some(ContactPhoto::Inline { data, media_type }) => (
+        Some(ContactPhoto::Inline(inline)) => (
             StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, media_type.clone())],
-            data.clone(),
+            [(axum::http::header::CONTENT_TYPE, inline.media_type())],
+            inline.data().to_vec(),
         )
             .into_response(),
         _ => error(
@@ -431,10 +431,8 @@ async fn put_photo_impl(
             "the body is not a JPEG image",
         );
     }
-    let photo = ContactPhoto::Inline {
-        data: data.to_vec(),
-        media_type: "image/jpeg".to_string(),
-    };
+    let photo = ContactPhoto::inline(data.to_vec(), "image/jpeg")
+        .expect("JPEG media type and signature are valid");
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
     let Some(idx) = fix
         .contacts

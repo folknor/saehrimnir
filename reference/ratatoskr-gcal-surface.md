@@ -261,6 +261,11 @@ since the token - deleted, or moved to another calendar - comes back
 as that stub, and an event that arrived or changed comes back whole.
 A list without a token returns live events and, for an expanded list
 with `showDeleted=true`, cancelled recurrence instances.
+When a CalDAV DELETE unlists the calendar, its event list, item
+and occurrence URLs return 404 `notFound`. A move requires a
+listed source and destination. CalDAV MKCALENDAR restores the
+retained items and a previous list token resumes with the stored
+event changes made since that token.
 
 ## Recurrence instances (`singleEvents=true`)
 

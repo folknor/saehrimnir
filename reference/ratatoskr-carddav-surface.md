@@ -161,12 +161,14 @@ ADR, NOTE and PHOTO when present, then the stored residue.
   in stored order). A parsed address takes the stored `formatted` text
   of the stored address with the same structured components, else
   none.
-- PHOTO: inline images with a supported subtype use
-  `PHOTO;ENCODING=b;TYPE=<SUBTYPE>:` (e.g. `JPEG`). Other inline photos
+- PHOTO: inline `image/` types with a subtype made of ASCII letters,
+  digits or `+-.` use `PHOTO;ENCODING=b;TYPE=<SUBTYPE>:` (e.g. `JPEG`). Other inline photos
   use `PHOTO;VALUE=uri:` with a base64 `data:` URI preserving the stored
   media type. URI photos also use `PHOTO;VALUE=uri:`. PUT reads both
-  forms and returns 400 for base64 that does not decode. Inline binary
-  with no hint takes the sniffed image type or `application/octet-stream`
+  forms. Inline media types are stored lowercase and must be a
+  `type/subtype` token without parameters. A bare binary hint is read
+  as an `image/` subtype. Invalid inline types or base64 are 400.
+  Inline binary with no hint takes the sniffed image type or `application/octet-stream`
   if the bytes are unrecognized. Inline is `ENCODING=b` /
   `base64` or `VALUE=binary`, with at most one media-type hint (`TYPE`
   or `MEDIATYPE`); any other encoding or value type, two hints, or a

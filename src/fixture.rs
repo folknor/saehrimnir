@@ -668,6 +668,11 @@ pub struct Transition {
     /// there, and a window whose every surviving update came from here
     /// reports the count names as `updatedProperties`.
     pub mailbox_counts_moved: Vec<String>,
+    /// Event presence restricted to listed calendars, derived from
+    /// both ends of the transition. Used by CalendarEvent/changes and
+    /// Graph event subscriptions. Stored presence drives container sync
+    /// and record versions across CalDAV unlisting and restoration.
+    pub listed_events: Vec<Presence>,
     pub event_created: Vec<String>,
     pub event_updated: Vec<String>,
     pub event_destroyed: Vec<String>,
@@ -996,6 +1001,8 @@ pub struct MutationDiff {
     /// empty. Not counted by `is_empty`. See
     /// [`Transition::mailbox_counts_moved`].
     pub mailbox_counts_moved: Vec<String>,
+    /// Derived by `record_transition`. See [`Transition::listed_events`].
+    pub listed_events: Vec<Presence>,
     pub event_created: Vec<String>,
     pub event_updated: Vec<String>,
     pub event_destroyed: Vec<String>,
@@ -1705,6 +1712,23 @@ impl Fixture {
             .filter(move |e| e.account_id == account_id)
     }
 
+    /// Whether the account currently lists this calendar.
+    pub(crate) fn calendar_listed(&self, account_id: &str, calendar_id: &str) -> bool {
+        self.calendars_for(account_id).any(|c| c.id == calendar_id)
+    }
+
+    pub(crate) fn event_listed(&self, event: &Event) -> bool {
+        self.calendar_listed(&event.account_id, &event.calendar_id)
+    }
+
+    pub(crate) fn listed_events_for<'a>(
+        &'a self,
+        account_id: &'a str,
+    ) -> impl Iterator<Item = &'a Event> + 'a {
+        self.events_for(account_id)
+            .filter(|event| self.event_listed(event))
+    }
+
     /// Contact folders scoped to one account.
     pub fn contact_folders_for<'a>(
         &'a self,
@@ -2341,13 +2365,15 @@ impl Fixture {
                 && diff.email_label_changes.is_empty()
                 && diff.gmail_events.is_empty()
                 && diff.mailbox_counts_moved.is_empty()
-                && diff.presence.is_empty(),
+                && diff.presence.is_empty()
+                && diff.listed_events.is_empty(),
             "derived diff fields are filled by record_transition, not by a producer"
         );
         let (email_jmap, label_changes) = self.observe_emails(&diff);
         diff.email_jmap = email_jmap;
         diff.email_label_changes = label_changes;
         diff.presence = self.observe_presence(&diff);
+        diff.listed_events = self.observe_listed_events(&diff.presence);
         let mut ews_events = self.observed.ews.take().map(|mut observed| {
             let events = observed.observe(self, &diff.presence);
             self.observed.ews = Some(observed);
@@ -2427,18 +2453,19 @@ impl Fixture {
                         .presence
                         .iter()
                         .filter(|p| {
-                            matches!(
-                                p.kind,
-                                RecordKind::GraphMessage | RecordKind::Event | RecordKind::Contact
-                            )
+                            matches!(p.kind, RecordKind::GraphMessage | RecordKind::Contact)
                         })
+                        .chain(&trans.listed_events)
                         .cloned()
                         .collect(),
+                    !trans.listed_events.is_empty(),
                 )
             });
             log.push(trans);
-            if let Some((gmail_history, graph_changes)) = notification {
-                let has_calendars = self.calendars_for(&account_id).next().is_some();
+            if let Some((gmail_history, graph_changes, listed_events_changed)) = notification {
+                // Removing the last calendar can still change CalendarEvent state.
+                let has_calendars =
+                    listed_events_changed || self.calendars_for(&account_id).next().is_some();
                 let has_contacts = self.contact_folders_for(&account_id).next().is_some();
                 let push = crate::push::AccountPush {
                     email_address: self
@@ -2939,6 +2966,69 @@ impl Fixture {
             }
         }
         out.extend(self.observe_graph_messages(diff));
+        out
+    }
+
+    /// Project stored event touches into the account-wide wire inventory.
+    /// A calendar ownership change can also affect untouched children.
+    /// Calendar presences supply the previous owner when it differs from
+    /// the current fixture, so no second observed baseline is needed.
+    fn observe_listed_events(&self, presence: &[Presence]) -> Vec<Presence> {
+        let changed_calendars: BTreeMap<_, _> = presence
+            .iter()
+            .filter(|p| p.kind == RecordKind::Calendar && p.before != p.after)
+            .map(|p| (p.id.as_str(), p))
+            .collect();
+        let listed = |place: &Placement, before: bool| {
+            let calendar = &place.containers[0];
+            if before && let Some(change) = changed_calendars.get(calendar.as_str()) {
+                return change
+                    .before
+                    .as_ref()
+                    .is_some_and(|p| p.account_id == place.account_id);
+            }
+            self.calendar_listed(&place.account_id, calendar)
+        };
+
+        let touched = presence.iter().filter(|p| p.kind == RecordKind::Event);
+        let mut out: Vec<_> = touched
+            .clone()
+            .filter_map(|event| {
+                let before = event.before.as_ref().filter(|p| listed(p, true));
+                let after = event.after.as_ref().filter(|p| listed(p, false));
+                (before.is_some() || after.is_some()).then(|| Presence {
+                    kind: RecordKind::Event,
+                    id: event.id.clone(),
+                    before: before.cloned(),
+                    after: after.cloned(),
+                })
+            })
+            .collect();
+
+        if !changed_calendars.is_empty() {
+            let touched: HashSet<_> = touched.map(|event| event.id.as_str()).collect();
+            for event in &self.events {
+                if !changed_calendars.contains_key(event.calendar_id.as_str())
+                    || touched.contains(event.id.as_str())
+                {
+                    continue;
+                }
+                let place = Placement {
+                    account_id: event.account_id.clone(),
+                    containers: vec![event.calendar_id.clone()],
+                };
+                let before = listed(&place, true);
+                let after = listed(&place, false);
+                if before != after {
+                    out.push(Presence {
+                        kind: RecordKind::Event,
+                        id: event.id.clone(),
+                        before: before.then(|| place.clone()),
+                        after: after.then_some(place),
+                    });
+                }
+            }
+        }
         out
     }
 
@@ -3495,20 +3585,22 @@ impl Fixture {
         // record that changed account is destroyed in the one it left and
         // created in the one it joined. A presence with neither end (made
         // and unmade inside this diff) is nothing to any walk.
-        for p in diff.presence {
-            let mut accts: Vec<&str> = [&p.before, &p.after]
-                .into_iter()
-                .flatten()
-                .map(|e| e.account_id.as_str())
-                .collect();
-            accts.dedup();
-            for a in accts {
-                out.entry(a.to_string())
-                    .or_default()
-                    .presence
-                    .push(p.relative_to(a));
-            }
-        }
+        let mut route_presence =
+            |changes: Vec<Presence>, field: fn(&mut MutationDiff) -> &mut Vec<Presence>| {
+                for p in changes {
+                    let mut accts: Vec<&str> = [&p.before, &p.after]
+                        .into_iter()
+                        .flatten()
+                        .map(|e| e.account_id.as_str())
+                        .collect();
+                    accts.dedup();
+                    for a in accts {
+                        field(out.entry(a.to_string()).or_default()).push(p.relative_to(a));
+                    }
+                }
+            };
+        route_presence(diff.presence, |sub| &mut sub.presence);
+        route_presence(diff.listed_events, |sub| &mut sub.listed_events);
 
         out
     }
@@ -3601,10 +3693,9 @@ impl Fixture {
         self.walk_container(since, account_id, RecordKind::Event, calendar_id)
     }
 
-    /// Cross-calendar event delta for one account. Returns every event
-    /// change since `since` regardless of which of the account's
-    /// calendars it lives in (the walk JMAP `CalendarEvent/changes`
-    /// pages through [`Self::jmap_changes`]).
+    /// Cross-calendar storage delta for one account, including retained
+    /// events. JMAP `CalendarEvent/changes` tracks listed event visibility
+    /// through [`Self::jmap_changes`].
     pub fn event_delta_since_any(&self, since: &str, account_id: &str) -> Option<DeltaSet> {
         self.walk_account(since, account_id, RecordKind::Event)
     }
@@ -4124,6 +4215,7 @@ fn transition_from_diff(from_state: String, to_state: String, diff: MutationDiff
         mailbox_destroyed: diff.mailbox_destroyed,
         mailbox_destroyed_accounts: diff.mailbox_destroyed_accounts,
         mailbox_counts_moved: diff.mailbox_counts_moved,
+        listed_events: diff.listed_events,
         event_created: diff.event_created,
         event_updated: diff.event_updated,
         event_destroyed: diff.event_destroyed,
@@ -5665,50 +5757,107 @@ impl ContactAddress {
 /// picture lives at (vCard `PHOTO;VALUE=uri`, JSContact `media.uri`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContactPhoto {
-    Inline { data: Vec<u8>, media_type: String },
+    Inline(InlineContactPhoto),
     Uri(String),
 }
 
+/// Inline bytes paired with a validated, lowercase media type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineContactPhoto {
+    data: Vec<u8>,
+    media_type: String,
+}
+
+impl InlineContactPhoto {
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn media_type(&self) -> &str {
+        &self.media_type
+    }
+}
+
 impl ContactPhoto {
+    /// A parameter-free type/subtype fits the shared model and can be
+    /// served both in Graph's Content-Type and in a base64 data URI.
+    pub fn inline(data: Vec<u8>, media_type: &str) -> Result<Self, String> {
+        // HTTP Content-Type uses a token for each side of the slash.
+        let token = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&b))
+        };
+        if !media_type
+            .split_once('/')
+            .is_some_and(|(kind, subtype)| token(kind) && token(subtype))
+        {
+            return Err(format!(
+                "photo media type {media_type:?} must be a type/subtype token"
+            ));
+        }
+        if data.is_empty() {
+            return Err("inline photo carries no bytes".into());
+        }
+        Ok(Self::Inline(InlineContactPhoto {
+            data,
+            media_type: media_type.to_ascii_lowercase(),
+        }))
+    }
+
     /// The URI form every reader that wants a URL serves: the URI, or
     /// the inline bytes as a base64 `data:` URI (deterministic, and no
     /// route is needed to serve it).
     pub fn uri(&self) -> String {
         match self {
             Self::Uri(u) => u.clone(),
-            Self::Inline { data, media_type } => {
-                format!("data:{media_type};base64,{}", crate::b64::encode(data))
+            Self::Inline(photo) => {
+                // These token characters carry URI syntax or need escaping.
+                const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+                    .add(b'#')
+                    .add(b'%')
+                    .add(b'^')
+                    .add(b'`')
+                    .add(b'|');
+                let media_type = percent_encoding::utf8_percent_encode(photo.media_type(), ESCAPE);
+                format!(
+                    "data:{media_type};base64,{}",
+                    crate::b64::encode(photo.data())
+                )
             }
         }
     }
 
-    /// The one rule every codec reads a photo URI with: a `data:` URI
-    /// that declares `;base64` is inline and must decode (a corrupt one
-    /// is refused, never kept as an opaque URI); any other URI is kept
-    /// as a URI.
+    /// A base64 `data:` URI is read as inline bytes with an optional
+    /// type/subtype and no media-type parameters. Other URIs are opaque.
     pub fn from_uri(uri: &str) -> Result<Self, String> {
-        let Some(rest) = uri.strip_prefix("data:") else {
+        let Some((scheme, rest)) = uri.split_once(':') else {
             return Ok(Self::Uri(uri.to_string()));
         };
+        if !scheme.eq_ignore_ascii_case("data") {
+            return Ok(Self::Uri(uri.to_string()));
+        }
         let Some((meta, payload)) = rest.split_once(',') else {
             return Err("photo data: URI has no ',' separator".into());
         };
-        let Some(media_type) = meta.strip_suffix(";base64") else {
+        let Some((media_type, encoding)) = meta.rsplit_once(';') else {
             return Ok(Self::Uri(uri.to_string()));
         };
+        if !encoding.eq_ignore_ascii_case("base64") {
+            return Ok(Self::Uri(uri.to_string()));
+        }
         let data = crate::b64::decode(payload)
             .ok_or_else(|| "photo data: URI is not valid base64".to_string())?;
-        if data.is_empty() {
-            return Err("photo data: URI carries no bytes".into());
-        }
-        Ok(Self::Inline {
-            data,
-            media_type: if media_type.is_empty() {
-                "application/octet-stream".into()
-            } else {
-                media_type.to_ascii_lowercase()
-            },
-        })
+        let media_type = percent_encoding::percent_decode_str(media_type)
+            .decode_utf8()
+            .map_err(|_| "photo data: URI media type is not UTF-8".to_string())?;
+        let media_type = if media_type.is_empty() {
+            "application/octet-stream"
+        } else {
+            &media_type
+        };
+        Self::inline(data, media_type)
     }
 
     /// Classify uploaded image bytes by their signature: the mock's
@@ -7480,7 +7629,7 @@ impl RawContactPhoto {
                 let data = crate::b64::decode(&data)
                     .filter(|d| !d.is_empty())
                     .ok_or("photo.data is not non-empty standard base64")?;
-                Ok(ContactPhoto::Inline { data, media_type })
+                ContactPhoto::inline(data, &media_type)
             }
             _ => Err("photo takes either `uri`, or `data` with `media_type`".into()),
         }
@@ -10786,6 +10935,51 @@ fn is_email_shaped(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_contact_photo_type_survives_uri_round_trip() {
+        let photo = RawContactPhoto {
+            uri: None,
+            data: Some("YQ==".into()),
+            media_type: Some("IMAGE/X#^ICON".into()),
+        }
+        .resolve()
+        .unwrap();
+        assert_eq!(photo.uri(), "data:image/x%23%5Eicon;base64,YQ==");
+        assert_eq!(
+            ContactPhoto::from_uri("DATA:IMAGE/X%23%5EICON;BASE64,YQ==").unwrap(),
+            photo
+        );
+        assert_eq!(
+            ContactPhoto::from_uri("data:;base64,YQ==").unwrap().uri(),
+            "data:application/octet-stream;base64,YQ=="
+        );
+        assert!(ContactPhoto::from_uri("data:image/png;charset=x;BASE64,YQ==").is_err());
+        let uri = "data:image/png,opaque";
+        assert_eq!(
+            ContactPhoto::from_uri(uri).unwrap(),
+            ContactPhoto::Uri(uri.into())
+        );
+        for media_type in [
+            "",
+            "png",
+            "image/",
+            "image/pn\ng",
+            "image/pñg",
+            "image/png;x=y",
+        ] {
+            assert!(
+                RawContactPhoto {
+                    uri: None,
+                    data: Some("YQ==".into()),
+                    media_type: Some(media_type.into()),
+                }
+                .resolve()
+                .is_err(),
+                "{media_type:?}"
+            );
+        }
+    }
 
     #[test]
     fn toml_group_mail_patch_distinguishes_omission_replacement_and_clear() {

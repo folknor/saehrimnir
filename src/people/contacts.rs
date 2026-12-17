@@ -1698,10 +1698,7 @@ async fn update_contact_photo(
     let Some(media_type) = ContactPhoto::sniff(&data) else {
         return invalid_argument("photoBytes is not a JPEG, PNG, GIF or WebP image");
     };
-    let photo = ContactPhoto::Inline {
-        data,
-        media_type: media_type.to_string(),
-    };
+    let photo = ContactPhoto::inline(data, media_type).expect("sniffed image type is valid");
 
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
     if !fix.contacts_for(&account_id).any(|c| c.id == id) {

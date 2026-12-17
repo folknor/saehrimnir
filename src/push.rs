@@ -79,8 +79,8 @@ pub struct AccountPush {
     /// `historyId` but would hand the consumer a notification whose
     /// follow-up `history.list` finds no record.
     pub gmail_history: bool,
-    /// Whether the account owns calendars (gates `CalendarEvent` in the
-    /// JMAP `StateChange` map).
+    /// Whether JMAP `StateChange` includes `CalendarEvent`: the account
+    /// lists a calendar or this transition changed its visible events.
     pub has_calendars: bool,
     /// Whether the account owns contact folders (gates `ContactCard`).
     pub has_contacts: bool,
