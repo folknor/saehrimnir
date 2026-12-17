@@ -118,8 +118,8 @@ async fn calendar_defaults_scope_by_account_through_delete_recreate_and_reset() 
     )
     .unwrap();
     let (graph, admin, caldav) = calendar_routers(fixture);
-    let primary = "/v1.0/me/calendars/default";
-    let secondary = "/v1.0/users/secondary/calendars/default";
+    let primary = "/v1.0/me/calendar";
+    let secondary = "/v1.0/users/secondary/calendar";
     let collection = "/calendars/secondary/secondary-default/";
     let assert_alias = async |path: &str, id: &str, is_default: bool| {
         let (status, body) = json_call(&graph, "GET", path, Value::Null).await;
@@ -173,8 +173,7 @@ async fn graph_addresses_a_listed_default_id_with_or_without_a_marked_default() 
     assert_eq!(&calendar, listed);
     assert_eq!(calendar["isDefaultCalendar"], false);
 
-    let (status, calendar) =
-        json_call(&graph, "GET", "/v1.0/me/calendars/default", Value::Null).await;
+    let (status, calendar) = json_call(&graph, "GET", "/v1.0/me/calendar", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(calendar["id"], "primary-first");
 
@@ -193,15 +192,17 @@ async fn graph_addresses_a_listed_default_id_with_or_without_a_marked_default() 
 }
 
 #[tokio::test]
-async fn graph_alias_links_keep_their_calendar_when_caldav_creates_a_literal_default() {
+async fn graph_links_keep_the_calendar_selected_before_caldav_creates_literal_default() {
     let fixture = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
     let (graph, _, caldav) = calendar_routers(fixture);
-    let alias = "/v1.0/me/calendars/default";
+    let (status, calendar) = json_call(&graph, "GET", "/v1.0/me/calendar", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{calendar}");
+    let selected = format!("/v1.0/me/calendars/{}", calendar["id"].as_str().unwrap());
     let window = "startDateTime=2026-01-01T00:00:00Z&endDateTime=2027-01-01T00:00:00Z&$top=1";
     let requests = [
-        format!("{alias}/events?$top=1"),
-        format!("{alias}/calendarView?{window}"),
-        format!("{alias}/calendarView/delta?{window}"),
+        format!("{selected}/events?$top=1"),
+        format!("{selected}/calendarView?{window}"),
+        format!("{selected}/calendarView/delta?{window}"),
     ];
     let mut continuations = Vec::new();
     for request in &requests {
@@ -221,11 +222,11 @@ async fn graph_alias_links_keep_their_calendar_when_caldav_creates_a_literal_def
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    let events = format!("{alias}/events");
+    let events = "/v1.0/me/calendars/default/events";
     let (status, created) = json_call(
         &graph,
         "POST",
-        &events,
+        events,
         json!({
             "subject": "Literal calendar event",
             "start": {"dateTime": "2026-03-10T09:00:00", "timeZone": "UTC"},
@@ -234,7 +235,7 @@ async fn graph_alias_links_keep_their_calendar_when_caldav_creates_a_literal_def
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
-    let (status, page) = json_call(&graph, "GET", &events, Value::Null).await;
+    let (status, page) = json_call(&graph, "GET", events, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(page["value"].as_array().unwrap().len(), 1);
     assert_eq!(page["value"][0]["id"], created["id"]);
@@ -252,6 +253,105 @@ async fn graph_alias_links_keep_their_calendar_when_caldav_creates_a_literal_def
             assert_eq!(status, StatusCode::OK, "{page}");
             assert_eq!(page["value"], json!([]));
         }
+    }
+}
+
+#[tokio::test]
+async fn graph_deleted_literal_default_never_retargets_a_write_or_delta() {
+    for prefix in ["/v1.0/me", "/v1.0/users/account-1"] {
+        let fixture = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+        let (graph, _, caldav) = calendar_routers(fixture);
+        let collection = "/calendars/account-1/default/";
+        let literal = format!("{prefix}/calendars/default");
+        let events = format!("{literal}/events");
+        let delta_start = format!(
+            "{literal}/calendarView/delta?startDateTime=2026-01-01T00:00:00Z&endDateTime=2027-01-01T00:00:00Z"
+        );
+        let event = json!({
+            "subject": "Calendar address lifecycle",
+            "start": {"dateTime": "2026-03-10T09:00:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-03-10T10:00:00", "timeZone": "UTC"}
+        });
+
+        let (status, body) = send(&caldav, "MKCALENDAR", collection, &[], String::new()).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, original) = json_call(&graph, "POST", &events, event.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{original}");
+        let (status, page) = json_call(&graph, "GET", &delta_start, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["value"][0]["id"], original["id"]);
+        let (_, delta_resume) = page["@odata.deltaLink"]
+            .as_str()
+            .unwrap()
+            .split_once("/v1.0/")
+            .unwrap();
+        let delta_resume = format!("/v1.0/{delta_resume}");
+
+        // Pause a POST after its initial lookup so the collection is
+        // deleted before the handler acquires its write guard.
+        let (body_started, wait_for_body) = tokio::sync::oneshot::channel();
+        let (finish_body, wait_for_finish) = tokio::sync::oneshot::channel();
+        let body = http_body_util::Full::new(axum::body::Bytes::from(event.to_string()))
+            .with_trailers(async move {
+                body_started.send(()).unwrap();
+                wait_for_finish.await.unwrap();
+                None
+            });
+        let request = Request::post(&events).body(Body::new(body)).unwrap();
+        let in_flight = tokio::spawn(graph.clone().oneshot(request));
+        wait_for_body.await.unwrap();
+
+        let (status, body) = send(&caldav, "DELETE", collection, &[], String::new()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        finish_body.send(()).unwrap();
+        assert_eq!(
+            in_flight.await.unwrap().unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let (status, body) = json_call(&graph, "POST", &events, event.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "ResourceNotFound");
+        for path in [&literal, &events, &delta_start, &delta_resume] {
+            let (status, body) = json_call(&graph, "GET", path, Value::Null).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        }
+
+        let (status, selected) = json_call(
+            &graph,
+            "POST",
+            &format!("{prefix}/calendar/events"),
+            event.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{selected}");
+        let (status, page) = json_call(
+            &graph,
+            "GET",
+            &format!("{prefix}/calendars/cal-work/events"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["value"].as_array().unwrap().len(), 3);
+        assert_eq!(page["value"][2]["id"], selected["id"]);
+
+        let (status, body) = send(&caldav, "MKCALENDAR", collection, &[], String::new()).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, selected_calendar) =
+            json_call(&graph, "GET", &format!("{prefix}/calendar"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{selected_calendar}");
+        assert_eq!(selected_calendar["id"], "cal-work");
+        let (status, restored) = json_call(&graph, "POST", &events, event).await;
+        assert_eq!(status, StatusCode::CREATED, "{restored}");
+        let (status, page) = json_call(&graph, "GET", &events, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["value"].as_array().unwrap().len(), 2);
+        assert_eq!(page["value"][0]["id"], original["id"]);
+        assert_eq!(page["value"][1]["id"], restored["id"]);
+        let (status, delta) = json_call(&graph, "GET", &delta_resume, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{delta}");
+        assert_eq!(delta["value"].as_array().unwrap().len(), 1);
+        assert_eq!(delta["value"][0]["id"], restored["id"]);
     }
 }
 

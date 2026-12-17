@@ -326,7 +326,7 @@ async fn ctag(app: &axum::Router, book: &str) -> String {
 
 const C1: &str = "/addressbooks/account-1/cf-default/contact-001.vcf";
 
-/// What a client writes into a 3.0 card (repeated TYPE params, `TYPE=PREF`,
+/// A vCard 3.0 PUT (repeated TYPE params, `TYPE=PREF`,
 /// a `;`-structured ORG, a title-only organization under a group, a
 /// two-line street, an inline photo) is stored and served back in the
 /// mock's own shape.

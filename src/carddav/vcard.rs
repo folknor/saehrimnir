@@ -5,9 +5,9 @@
 //! fields the model stores, refusing (rather than dropping) any value
 //! the model cannot hold.
 //!
-//! The CardDAV client's own vCard projection
-//! reads `FN` / `N` / `EMAIL` / `TEL` / `ORG` / `TITLE` / `ADR` /
-//! `NOTE` / `PHOTO`, so the serializer emits exactly those. The rules:
+//! The canonical vCard projects the contact's name, email addresses,
+//! telephones, organizations and titles, postal addresses, notes, photo
+//! and revision. It also carries UID and retained vCard lines.
 //!
 //! - `EMAIL` / `TEL` / `ADR` carry the label as `TYPE` values plus
 //!   `TYPE=PREF` for the stored primary (`EMAIL;TYPE=work,PREF:`). On
@@ -386,8 +386,8 @@ pub(crate) fn parse_vcard(body: &str) -> Result<ParsedVCard, String> {
                 }
             }
             "N" if !content.value.is_empty() => {
-                // The consumer's own fallback composition, so an FN-less card
-                // reads the same in the mock and in the consumer.
+                // The mock and client compose a name from N in the same
+                // component order.
                 let name = display_name_from_n(&content.value);
                 if !name.is_empty() {
                     structured_name = Some(name);
@@ -516,8 +516,8 @@ pub(crate) fn parse_vcard(body: &str) -> Result<ParsedVCard, String> {
             ));
         }
     }
-    // An explicit empty FN clears the name (the consumer clears a name that
-    // way); only a card with no FN at all falls back to N.
+    // An empty FN from a rename or clear request explicitly sets an
+    // empty name, even if the request echoes the old N.
     if !fn_seen {
         parsed.display_name = structured_name;
     }

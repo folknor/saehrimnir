@@ -18,13 +18,10 @@
 //!   `contacts/delta` and the People listener observe, so a JMAP write
 //!   surfaces cross-protocol.
 //!
-//! The client's contacts sync drives
-//! `AddressBook/get` (all) -> `ContactCard/query` (paged) ->
-//! `ContactCard/get` (by ids); write-back via `ContactCard/set`. It
-//! never issues `ContactCard/changes`, which this module serves as RFC
-//! surface only. It reaches this surface only when the session
-//! advertises `urn:ietf:params:jmap:contacts`, which `routes::session`
-//! does whenever the fixture carries contacts.
+//! The client discovers address books with `AddressBook/get`, lists
+//! and searches cards with `ContactCard/query` followed by
+//! `ContactCard/get`, and writes through `ContactCard/set`.
+//! `ContactCard/changes` also exposes the account's contact changes.
 
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
@@ -726,11 +723,9 @@ fn apply_contact_patch(
     patch: &Value,
 ) -> Result<(), Value> {
     let entries = parse_patch(patch)?;
-    // `addressBookIds` is an `Id[Boolean]` set (RFC 9610 §2): the client's
-    // move sends it as member paths, `addressBookIds/<old>: null` +
-    // `addressBookIds/<new>: true`. RFC 9610 §2 also requires at least
-    // one address book, and the fixture `Contact` holds exactly one, so
-    // the shared fold refuses any other outcome.
+    // The client moves a card by replacing the whole `addressBookIds`
+    // map with its destination. Member paths are also accepted. Either
+    // patch shape must leave exactly one book in the fixture model.
     let folder = scope
         .fold_single_membership(&contact.folder_id, &entries, "addressBookIds")?
         .map(|id| scope.address_book(fix, &id, "addressBookIds"))

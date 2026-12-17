@@ -12,9 +12,8 @@
 //!   names, emails, `phoneNumbers`, `organizations`, `biographies`,
 //!   and `memberships` (contact-group membership).
 //! - `GET /v1/contactGroups` (the fixture's `[[contact_group]]`
-//!   rows; empty-but-200 when none). The Google client fetches this
-//!   unconditionally when listing address books, so a 404 breaks
-//!   the entire Google contact pull.
+//!   rows; empty-but-200 when none). The Google client lists groups
+//!   when discovering address books.
 //! - `GET /v1/otherContacts` (pages the fixture's `[[other_contact]]`
 //!   auto-collected corpus with readMask / pageToken) and
 //!   `GET /v1/otherContacts/{id}` (one of them).
@@ -23,8 +22,7 @@
 //!   `[[directory_person]]` rows). Access is
 //!   `Fixture::directory_permitted` (`[[account]] directory`, else
 //!   whether the account has directory people): a refused account
-//!   answers 403, a terminal refusal for the client; a permitted one with
-//!   no people answers an empty page.
+//!   answers 403. A permitted account with no people answers an empty page.
 //! - `people:searchContacts` (phrase-prefix search of the personal
 //!   contacts) and `POST /v1/people:createContact`.
 //! - `PATCH /v1/people/{id}:updateContact?updatePersonFields=...`

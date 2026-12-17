@@ -97,9 +97,11 @@ there.
   routes alongside `/v1.0/me/...` (`me` aliases the primary;
   unknown userIds return 404 `ResourceNotFound`). `/v1.0/me/...`
   filters reads by the primary account so multi-account
-  fixtures' secondary resources don't leak; folder + calendar +
-  contact-folder aliases (`inbox`, `default`) resolve within
-  the named account. OAuth tokens carry an `account_id` (via an
+  fixtures' secondary resources don't leak. Mail and contact-folder
+  aliases (`inbox`, `default`) resolve within the named account.
+  Graph calendar ids are literal, and the singular `/calendar` route
+  selects the account's marked default or its first calendar.
+  OAuth tokens carry an `account_id` (via an
   optional form field on `/oauth/token`); the Google-family
   listeners (Gmail, gcal, People) scope reads to the bearer
   token's account via `oauth::account_from_bearer`, falling
@@ -1507,11 +1509,12 @@ into the `$draft` via `create_draft_mime_core` and addressed per the
 MIME `To:`; either way GET/PATCH find it),
 `POST /v1.0/me/messages/{id}/send` (202; files the draft into the
 Sent-role mailbox and drops `$draft`, so a follow-up `messages/delta`
-returns the sent copy). Calendar: `/v1.0/me/calendars` (list + by-id + `default`
-alias + events list with `$top`/`$skiptoken` pagination + delta
-view + non-delta `calendarView?startDateTime=&endDateTime=` range
+returns the sent copy). Calendar: `/v1.0/me/calendars` (list +
+literal by-id + events list with `$top`/`$skiptoken` pagination +
+delta view + non-delta `calendarView?startDateTime=&endDateTime=` range
 read the client drives, both bounds required,
-occurrences expanded),
+occurrences expanded), `GET /v1.0/me/calendar` and
+`POST /v1.0/me/calendar/events` for default selection,
 `/v1.0/me/events/{id}` GET / PATCH / DELETE, plus
 `POST /v1.0/me/calendars/{id}/events`, plus RSVP
 `POST /v1.0/me/events/{id}/{accept|decline|tentativelyAccept}`
@@ -1532,17 +1535,17 @@ for every id that left the window; an unknown or evicted token is 410
 `syncStateNotFound`. See `reference/ratatoskr-graph-surface.md`.
 Contacts: `/v1.0/me/contactFolders` (paged list + by-id + `default`
 alias), `/v1.0/me/contactFolders/{id}/contacts` (paged list with
-`$top` / `$skiptoken`; `$select` parsed and ignored - we always
-emit the full `id, displayName, emailAddresses, parentFolderId`
-projection ratatoskr's `CONTACT_SELECT` requests),
+`$top` / `$skiptoken`; `$select` parsed and ignored, so the full
+contact projection is emitted),
 `/v1.0/me/contactFolders/{id}/contacts/{cid}` (folder-scoped
 single), `/v1.0/me/contacts/{cid}` (folder-agnostic single),
-`/v1.0/me/contacts` (folder-agnostic list across the account -
-the client's unscoped contact listing; `$top` / `$skiptoken` paging),
-`/v1.0/me/contactFolders/{id}/contacts/delta` (initial dump
-paginated to a final-page deltaLink, follow-ups walk the change
-log, `$deltatoken=latest` shortcut, unknown / evicted token falls
-back to bootstrap). Mutations land via change-script ops
+`/v1.0/me/contacts` (default folder list with `$top` / `$skiptoken`),
+`/v1.0/me/contactFolders/{id}/contacts/delta` and
+`/v1.0/me/contacts/delta` (bootstrap pages by contact id and pins
+the starting folder and state through the final-page deltaLink;
+follow-ups walk the account log, with a `$deltatoken=latest`
+shortcut). Unknown or expired continuation links return 410
+`syncStateNotFound`. Mutations land via change-script ops
 (`contact_create` / `contact_update` / `contact_destroy` plus
 folder counterparts) routed through `Fixture::mutate`; tombstones
 use the Graph `{ id, "@removed": { reason: "deleted" } }` shape.

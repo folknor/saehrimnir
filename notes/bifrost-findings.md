@@ -11,41 +11,42 @@ can run side by side.
 
 ## Mock divergences (code)
 
-### B-351 Graph calendar alias shadows a literal id
+### B-378 Graph refuses the reply and forward marker Bifrost writes
 
-- The calendar loader accepts the id `default` on a calendar that is
-  not the account's default. Graph lists the literal id but resolves
-  it as an alias to the marked default, or to the first calendar.
-- Decide how to keep the listed id addressable and cover the account
-  with and without a marked default.
+- Bifrost's Graph `mark_replied` and `mark_forwarded` conveniences
+  route through `set_extended_property` and send `Integer 0x1081`
+  (PidTagLastVerbExecuted) with values `102` and `104` in message
+  PATCH sub-requests. The mock refuses this property with
+  `ErrorInvalidRequest`.
+- Verify the provider's marker write and read behavior and decide how
+  to cover it.
 
-### B-352 Graph contact delta can lose rows during reset and bootstrap
+### B-379 Graph draft recovery search can find a reaction that DELETE cannot clear
 
-- Unknown or evicted contact delta tokens return a fresh dump on the
-  continuation URL. The dump cannot retract previously synced contacts.
-  Check the consumer's reset behavior and define an explicit reset signal.
-- A contact deleted between offset-paged bootstrap requests can shift
-  a later untouched contact before the next offset and skip it. Cover
-  this separately from a change to the default folder's identity.
+- JSON draft create puts named reaction properties into its opaque
+  recovery pairs. The recovery `$filter` sees those pairs, while the
+  property collection and DELETE inspect the canonical reaction
+  fields. DELETE can return 404 and the recovery search still matches.
+- Decide whether draft create should refuse these ids or give them one
+  representation shared by search, property reads and clears.
 
-## Docs
+### B-382 JMAP custom postal address kinds disappear on contact read
 
-### B-17 Remaining client rationale to verify
+- Bifrost writes a custom postal address kind as a true key in
+  `addresses.*.contexts` and reads the kind from that map. The mock
+  accepts and stores the context, but `project_label` emits custom
+  address kinds as `label`, which Bifrost's address projector does
+  not read. For example, `contexts: { "summer": true }` comes back
+  as `label: "summer"` and the hydrated contact loses the kind.
+- Verify the provider's address context rules and decide which kinds
+  the mock can round-trip in a form the client reads.
 
-- Review the remaining contact compatibility rationale in the Graph,
-  Google People, JMAP contacts and CardDAV source, tests and surface
-  docs against `research/bifrost`. The reserved integration files,
-  including `tests/graph.rs`, also retain client-use comments for their
-  owners to verify.
+### B-386 Graph mailbox-scoped routes expose events in a deleted calendar
 
-### B-355 Graph reaction property PATCH acknowledges a write it drops
-
-- Bifrost's `set_extended_property` builds a batched message PATCH for a
-  supplied property value. The mock's `patch_message_core` recognizes
-  `OwnerReactionType` and `ReactionsCount` and accepts them, but its
-  extended-property write plan stores only reply-threading properties.
-  A successful reaction PATCH therefore leaves the projected value unchanged.
-- Decide whether to store or explicitly refuse these writes, and cover
-  the chosen result through the batch route. Exchange behavior for
-  direct writes of these two properties is unverified. Other unmodelled
-  extended-property ids are already refused by the mock.
+- CalDAV collection DELETE unlists a calendar and retains its events
+  for MKCALENDAR restoration. Graph's mailbox-scoped event lookup
+  matches retained events by account and event id without checking
+  that the collection is live. Its write-role check allows an absent
+  calendar, so PATCH, DELETE and RSVP can change those retained rows.
+- Decide when mailbox-scoped Graph routes should hide events in an
+  unlisted calendar and cover what reappears after restoration.

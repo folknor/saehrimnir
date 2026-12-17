@@ -1,11 +1,7 @@
 # The People API client surface
 
-What the mock has to satisfy for the Google People API. The client is
-the Google contacts client in `research/bifrost` (`crates/google/src/account/contacts.rs`, with the URL
-builders and field masks in `crates/google/src/people/api.rs`);
-that source is the truth, this file is the contract the mock keeps.
-The older ratatoskr People client (delta sync via `syncToken`) is
-described where the mock still serves it.
+The Google contacts client pages connections with `pageToken`.
+The mock also serves the `syncToken` delta path for callers that use it.
 
 ## Connection
 
@@ -24,8 +20,8 @@ described where the mock still serves it.
 `serialize_person` projects a contact as `resourceName:
 "people/{id}"`. The client keeps the slash literal when it puts a
 resource name in a path (`/v1/people/{id}[:verb]`,
-`/v1/otherContacts/{id}`); an older client percent-encoded it
-(`/v1/people/people%2F{id}`). `fixture_contact_id` strips a decoded
+`/v1/otherContacts/{id}`). The People route also accepts an encoded
+prefix (`/v1/people/people%2F{id}`). `fixture_contact_id` strips a decoded
 or still-encoded `people/` prefix, so every form resolves the bare
 fixture id.
 
@@ -34,13 +30,13 @@ fixture id.
 | Request | Client flow | Mock |
 |---|---|---|
 | `GET /v1/people/me/connections?personFields=..&pageSize=1000[&pageToken]` | `contacts_list` | Every contact of the account, id-sorted, `p.<offset>` page tokens; final page carries `nextSyncToken`. |
-| same with `syncToken` | old ratatoskr delta | Current token: empty delta, same token. Known older token: created / updated as Persons, destroyed as tombstones. Unknown / evicted: 410 `expired`. The client never sends one. |
+| same with `syncToken` | sync-token delta | Current token: empty delta, same token. Known older token: created / updated as Persons, destroyed as tombstones. Unknown / evicted: 410 `expired`. The client never sends one. |
 | `GET /v1/otherContacts?readMask=..&pageSize=1000[&pageToken]` | the synthetic other-contacts book | Pages `[[other_contact]]`. |
 | `GET /v1/otherContacts/{id}?personFields=..` | `contact_get` of an `otherContacts/*` card | One other contact, or 404. |
 | `GET /v1/people/{id}?personFields=..` | `contact_get`, and the prefetch before `updateContact` | One contact, or 404. |
-| `GET /v1/contactGroups?groupFields=..&pageSize=1000` | `address_books_list`, unconditionally | `[[contact_group]]` rows; empty-but-200 when none. A 404 here breaks the whole contact pull. |
+| `GET /v1/contactGroups?groupFields=..&pageSize=1000` | address-book discovery | `[[contact_group]]` rows; an empty collection returns 200. |
 | `GET /v1/people:searchContacts?query=&readMask=..` then `?query=Q&readMask=..[&pageSize]` | `contacts_search` (warmup, then the query) | See "Search". |
-| `GET /v1/people:listDirectoryPeople` / `:searchDirectoryPeople` | `directory_search` | `[[directory_person]]` rows, substring search over name / email / organization names. Access is `Fixture::directory_permitted`, judged before search and paging: the account's `[[account]] directory = true / false`, else whether it has any directory rows. A refused account answers 403, which the client reports as a terminal authorization refusal; a permitted one with no rows or no matches gets the normal empty page. |
+| `GET /v1/people:listDirectoryPeople` / `:searchDirectoryPeople` | `directory_search` | `[[directory_person]]` rows, substring search over name / email / organization names. Access is `Fixture::directory_permitted`, judged before search and paging: the account's `[[account]] directory = true / false`, else whether it has any directory rows. A refused account answers 403. A permitted account with no matches gets an empty page. |
 | `POST /v1/people:createContact?personFields=..` | `contact_create` | See "Writes". |
 | `PATCH /v1/people/{id}:updateContact?updatePersonFields=..&personFields=..` | `contact_update` | See "Writes". |
 | `DELETE /v1/people/{id}:deleteContact` | `contact_delete` | Removes the contact, records `contact_destroyed`, returns `{}`; the next delta carries a tombstone. |
@@ -219,8 +215,9 @@ Google treats `displayName` as output-only.
 ## Things that WILL break sync if wrong
 
 - A pre-final connections page that emits `nextSyncToken`.
-- A 200 instead of 410 on an unknown sync token (old ratatoskr path).
+- A 200 instead of 410 on an unknown sync token.
 - `{}` instead of `{"connections": [], ...}` on an empty delta.
 - A 404 on `/v1/contactGroups`.
-- A `CONTACT` source without an `etag`: the client falls back to the
-  merged etag for unversioned updates and refuses versioned ones.
+- A versioned update requires a unique `CONTACT` source ETag. For an
+  unversioned update with CONTACT metadata and no source ETag, the
+  client can use the prefetched Person's top-level ETag.

@@ -736,8 +736,8 @@ async fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u
     // RFC 6352 6.3.2.3: a strong ETag on a PUT response promises that a
     // GET returns the octets just sent. The mock stores its own
     // canonical card, so it may promise that only when the card it now
-    // serves IS the request body; otherwise the client learns the new
-    // validator from GET / PROPFIND / REPORT.
+    // serves matches the request body. GET, PROPFIND and REPORT expose
+    // the validator for the stored representation.
     let mut response = Response::builder().status(status);
     if fixture
         .contacts

@@ -1337,6 +1337,14 @@ impl Fixture {
             .unwrap_or(&self.state_seed)
     }
 
+    /// Whether an account's transition log can still walk from this state.
+    pub(crate) fn retains_state(&self, account_id: &str, state: &str) -> bool {
+        match self.account_logs.get(account_id) {
+            Some(log) => log.window_start(state).is_some(),
+            None => state == self.state_seed,
+        }
+    }
+
     /// Current state token for the primary account. The few genuinely
     /// process-wide reporting sites (the `/test/snapshot-state` +
     /// `/test/fixture/step` admin endpoints) report this rather than any

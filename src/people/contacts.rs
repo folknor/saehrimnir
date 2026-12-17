@@ -11,10 +11,9 @@
 //! with a token that matches the current state returns an empty
 //! delta + the same token. A token the fixture doesn't recognize
 //! (older than the seed or simply not one we ever issued) returns
-//! HTTP 410 with the standard People error envelope; a client's
-//! recovery path drops the saved token and re-bootstraps via a
-//! token-less call. The Google client full-pages connections and never
-//! sends a sync token; the machinery is kept for clients that do.
+//! HTTP 410 with the standard People error envelope. A token-free
+//! connections walk pages via `pageToken`, which is the path the
+//! Google client uses.
 //!
 //! Field masks are enforced, not echoed. Every Person-emitting
 //! endpoint projects through `project`, keeping `resourceName` and
@@ -174,11 +173,8 @@ pub fn router() -> Router<AppState> {
         // An `otherContacts/{id}` get reads the resource name back with
         // the literal slash.
         .route("/v1/otherContacts/{id}", get(get_other_contact))
-        // Google People contact groups. The Google client
-        // fetches this UNCONDITIONALLY as step 1
-        // of the whole Google contact pull, so a 404 here breaks every
-        // downstream contact operation. An empty-but-200 groups list is
-        // acceptable when the fixture declares none.
+        // Address-book discovery lists contact groups. An account with
+        // no declared groups gets an empty list.
         .route("/v1/contactGroups", get(list_contact_groups))
         // Custom-verb collection methods arrive as a single
         // `people:{verb}` segment under `/v1/`.
@@ -552,9 +548,8 @@ async fn list_other_contacts(
 }
 
 /// `GET /v1/contactGroups` - the Google People contact groups list.
-/// The client fetches this unconditionally before any contact read, so it
-/// must answer 200 (an empty list is fine). Groups are minimal
-/// `{ resourceName, name }` projections; the fixture drives them.
+/// Address-book discovery fetches this list. Groups are minimal
+/// `{ resourceName, name }` projections and an empty list returns 200.
 async fn list_contact_groups(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -638,8 +633,7 @@ async fn list_directory_people(
 /// the account's directory people by a case-insensitive substring over
 /// display name / email / organization. An empty `query` (the
 /// cache-priming warmup) matches everything. Refused accounts 403
-/// exactly as `listDirectoryPeople` does; the client treats the warmup's
-/// 403 as terminal and never sends the real query.
+/// under the same access rules as `listDirectoryPeople`.
 async fn search_directory_people(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -676,9 +670,8 @@ fn directory_page(
         Ok(m) => m,
         Err(resp) => return resp,
     };
-    // Directory access refused -> 403 PermissionDenied, terminal for
-    // the client. Judged before search and paging, so a permitted account
-    // with no rows (or no matches) gets the normal empty page instead.
+    // Check access before search and paging. A permitted account with
+    // no matching rows gets an empty page.
     if !fixture.directory_permitted(account_id) {
         return error(
             StatusCode::FORBIDDEN,

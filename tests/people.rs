@@ -744,7 +744,7 @@ async fn search_contacts_matches_phrase_prefixes_at_word_boundaries() {
 #[tokio::test]
 async fn create_contact_stores_every_field_and_reads_back() {
     let r = people_router();
-    // The body a client's create builds.
+    // Exercise creation with name parts, contact fields and group membership.
     let body = serde_json::json!({
         "names": [{ "givenName": "Mary Ann", "familyName": "van der Berg" }],
         "emailAddresses": [{ "value": "grace@navy.example" }],

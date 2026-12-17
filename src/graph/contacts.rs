@@ -2,10 +2,9 @@
 //!
 //! Implements the subset of `/v1.0/me/contactFolders/...` and
 //! `/v1.0/me/contacts/...` (plus the parallel
-//! `/v1.0/users/{userId}/...` paths) ratatoskr's
-//! `graph_contacts_initial_sync` and `graph_contacts_delta_sync`
-//! exercise. v0 covers GET list / single / `contacts/delta`;
-//! mutations land via change-script ops.
+//! `/v1.0/users/{userId}/...` paths) for folder discovery, contact
+//! list and single reads, delta, and contact writes. Both wire writes
+//! and change-script operations update the shared fixture.
 //!
 //! Stage 3 of the multi-account refactor routes per-account on
 //! this surface: `/v1.0/me/...` scopes to the primary;
@@ -17,8 +16,8 @@
 //! `$select` is parsed but ignored: we always emit the full contact
 //! projection (emails, the three phone buckets, the three address
 //! slots, `organizations[0]` as companyName / jobTitle / department,
-//! personalNotes). Real Graph honours $select, but the client always asks
-//! for that whole set, so the mock can omit the projection.
+//! personalNotes). The client requests a narrower projection for delta
+//! than for list and single reads.
 
 use axum::{
     Json, Router,
@@ -112,8 +111,7 @@ pub fn router() -> Router<AppState> {
             "/v1.0/users/{user}/contacts",
             get(list_default_contacts_user).post(create_contact_default_user),
         )
-        // Contact photo. The client uploads through the two folder-agnostic
-        // forms only (`put_photo` in its Graph contacts module).
+        // Photo reads and uploads use a contact id without a folder id.
         .route(
             "/v1.0/me/contacts/{contact}/photo/$value",
             get(get_photo_me).put(put_photo_me),
@@ -497,8 +495,7 @@ async fn list_folders_impl(
     // the default Contacts folder - never the default folder itself,
     // and never a grandchild (those are reached via `childFolders`).
     // The client synthesises the default book (id `contacts`, synced via
-    // `/contacts/delta`), so listing the default here made it discover
-    // that book twice.
+    // `/contacts/delta`) independently of this folder walk.
     let default_id = default_folder_id(&fixture, account_id);
     let folders: Vec<&ContactFolder> = fixture
         .contact_folders_for(account_id)
@@ -556,12 +553,9 @@ async fn get_folder_impl(state: AppState, account_id: &str, folder: &str) -> Res
 }
 
 /// `GET .../contactFolders/{id}/childFolders`: the folders whose
-/// `parent_folder_id` is `{id}`. The client's address-book discovery
-/// walks this for EVERY folder `/contactFolders` returns (nested
-/// books are only reachable that way on real Graph), so a leaf must
-/// answer an empty collection, not a 404 - a 404 fails discovery
-/// and with it the whole account's sync stream. Unknown parent 404s
-/// `ErrorItemNotFound` as real Graph does.
+/// wire parent is `{id}`. The client visits this route for every
+/// discovered folder. A leaf returns an empty collection and an
+/// unknown parent returns 404.
 async fn list_child_folders_impl(
     state: AppState,
     account_id: &str,
@@ -782,16 +776,9 @@ async fn get_contact_impl(state: AppState, account_id: &str, contact: &str) -> R
     }
 }
 
-/// Contact delta. `folder = Some(id)` is the folder-scoped
-/// `/contactFolders/{id}/contacts/delta`; `None` is the mailbox-level
-/// `/contacts/delta`, which the client drives for its synthetic default
-/// book (id `contacts`) since the default Contacts folder has no
-/// translated folder id on its side. Real Graph's `/me/contacts`
-/// collection is the default Contacts folder's items, so `None`
-/// resolves to the account's `is_default` folder; an account with no
-/// default folder declared has an empty default book and gets an
-/// empty page ending on a deltaLink, never a 404 (a 404 there fails
-/// the consumer's whole sync stream).
+/// The bare delta route follows the account's default folder and serves
+/// an empty collection when there is none. The `default` alias also
+/// follows the default, but needs one to start a new walk.
 async fn delta_contacts_impl(
     state: AppState,
     account_id: &str,
@@ -809,93 +796,98 @@ async fn delta_contacts_impl(
     let fixture = state.fixture();
     let folder_id =
         resolve_folder(&fixture, folder.unwrap_or("default"), account_id).map(|f| f.id.as_str());
-    let current = match folder {
-        None | Some("default") => Some(DefaultContactCursor {
-            account_id: account_id.to_owned(),
-            alias: folder.is_some(),
-            folder_id: folder_id.map(str::to_owned),
-            state: fixture.state_for(account_id).to_owned(),
-            offset: None,
-            paged: false,
-        }),
-        Some(_) => None,
+    let current = ContactDeltaCursor {
+        account_id: account_id.to_owned(),
+        route_folder: folder.map(str::to_owned),
+        folder_id: folder_id.map(str::to_owned),
+        epoch: fixture.reset_epoch,
+        state: fixture.state_for(account_id).to_owned(),
+        after_id: None,
+        paged: false,
     };
     let q = odata::OdataQuery::parse(raw_query.as_deref());
-    let pinned = match (&current, q.skiptoken.as_deref()) {
-        (Some(current), Some(token)) => match current.decode(token) {
-            Some(cursor) if cursor.paged && cursor.offset.is_some() => Some(cursor),
-            _ => return invalid_contact_skiptoken(),
-        },
-        _ => None,
+    if q.skip.unwrap_or(0) != 0 || (q.skiptoken.is_some() && q.deltatoken.is_some()) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "InvalidQueryParameter",
+            "contact delta requires an opaque continuation link instead of an offset or mixed tokens",
+        );
+    }
+    let (mut cursor, delta) = match (q.skiptoken.as_deref(), q.deltatoken.as_deref()) {
+        (Some(token), _) => {
+            let Some(cursor) = current.decode(token).filter(|cursor| {
+                cursor.paged
+                    && cursor.after_id.is_some()
+                    && fixture.retains_state(account_id, &cursor.state)
+            }) else {
+                return invalid_contact_delta();
+            };
+            (cursor, None)
+        }
+        (None, None | Some("latest")) => (current, None),
+        (None, Some(token)) => {
+            let Some(prior) = odata::decode_deltatoken(token)
+                .and_then(|token| current.decode(token))
+                .filter(|cursor| cursor.after_id.is_none())
+            else {
+                return invalid_contact_delta();
+            };
+            let Some(delta) = fixture.graph_contact_delta_since(
+                &prior.state,
+                account_id,
+                prior.folder_id.as_deref(),
+                folder_id,
+                prior.paged,
+            ) else {
+                return invalid_contact_delta();
+            };
+            (current, Some(delta))
+        }
     };
-    let delta = if pinned.is_some() {
-        None
-    } else {
-        q.deltatoken
-            .as_deref()
-            .and_then(odata::decode_deltatoken)
-            .and_then(|token| {
-                if let Some(current) = &current {
-                    let prior = current.decode(token)?;
-                    if prior.offset.is_some() {
-                        return None;
-                    }
-                    fixture.graph_contact_delta_since(
-                        &prior.state,
-                        account_id,
-                        prior.folder_id.as_deref(),
-                        folder_id,
-                        prior.paged,
-                    )
-                } else {
-                    let id = folder_id?;
-                    fixture.graph_contact_delta_since(token, account_id, Some(id), Some(id), false)
-                }
-            })
-    };
-    if let (Some(folder), None, None, None) = (folder, folder_id, &delta, &pinned) {
+    if let (Some(folder), None) = (folder, folder_id)
+        && (folder != "default" || (delta.is_none() && cursor.after_id.is_none()))
+    {
         return error(
             StatusCode::NOT_FOUND,
             "ResourceNotFound",
             &format!("contact folder {folder:?} not declared in fixture"),
         );
     }
-    let page_folder = pinned
-        .as_ref()
-        .map_or(folder_id, |cursor| cursor.folder_id.as_deref());
+
+    const PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
     let host = host_or_default(&headers);
-    let path = match (folder, me_path) {
-        (Some(folder), true) => format!("/v1.0/me/contactFolders/{folder}/contacts/delta"),
-        (Some(folder), false) => {
-            format!("/v1.0/users/{account_id}/contactFolders/{folder}/contacts/delta")
-        }
-        (None, true) => "/v1.0/me/contacts/delta".to_string(),
-        (None, false) => format!("/v1.0/users/{account_id}/contacts/delta"),
+    let prefix = if me_path {
+        "/v1.0/me".to_owned()
+    } else {
+        let account = percent_encoding::utf8_percent_encode(account_id, PATH_SEGMENT);
+        format!("/v1.0/users/{account}")
+    };
+    let path = if let Some(folder) = folder {
+        let folder = percent_encoding::utf8_percent_encode(folder, PATH_SEGMENT);
+        format!("{prefix}/contactFolders/{folder}/contacts/delta")
+    } else {
+        format!("{prefix}/contacts/delta")
     };
     let context = if folder.is_some() {
-        let id = page_folder.unwrap_or_default();
+        let id = cursor.folder_id.as_deref().unwrap_or_default();
         format!("https://graph.microsoft.com/v1.0/$metadata#me/contactFolders(\"{id}\")/contacts")
     } else {
         "https://graph.microsoft.com/v1.0/$metadata#contacts".to_string()
     };
 
-    let build_delta_link = |cursor: Option<&DefaultContactCursor>| {
-        let state = cursor.map(DefaultContactCursor::encode);
-        odata::build_delta_link(
-            &host,
-            &path,
-            raw_query.as_deref(),
-            state
-                .as_deref()
-                .unwrap_or_else(|| fixture.state_for(account_id)),
-        )
+    let build_delta_link = |cursor: &ContactDeltaCursor| {
+        odata::build_delta_link(&host, &path, raw_query.as_deref(), &cursor.encode())
     };
-    if pinned.is_none() && q.deltatoken.as_deref() == Some("latest") {
+    if q.deltatoken.as_deref() == Some("latest") {
         return ok_json(odata::collection_envelope(
             &context,
             vec![],
             None,
-            Some(build_delta_link(current.as_ref())),
+            Some(build_delta_link(&cursor)),
             None,
         ));
     }
@@ -905,41 +897,32 @@ async fn delta_contacts_impl(
             &context,
             value,
             None,
-            Some(build_delta_link(current.as_ref())),
+            Some(build_delta_link(&cursor)),
             None,
         ));
     }
 
-    let top = q.page_size(CONTACTS_DEFAULT_TOP, CONTACTS_MAX_TOP);
-    let Some(offset) = pinned
-        .as_ref()
-        .map_or_else(|| q.offset(), |cursor| cursor.offset)
-    else {
-        return invalid_contact_skiptoken();
-    };
-    let (page, has_more) = {
-        let mut contacts = fixture
-            .contacts_for(account_id)
-            .filter(|c| Some(c.folder_id.as_str()) == page_folder)
-            .skip(offset as usize);
-        let page: Vec<Value> = contacts
-            .by_ref()
-            .take(top as usize)
-            .map(|c| serialize_contact(&fixture, c))
-            .collect();
-        (page, contacts.next().is_some())
-    };
-
-    let mut cursor = pinned.or(current);
-    if has_more {
-        let next_offset = offset.saturating_add(u32::try_from(page.len()).unwrap_or(u32::MAX));
-        let next_link = if let Some(cursor) = cursor.as_mut() {
-            cursor.paged = true;
-            cursor.offset = Some(next_offset);
-            odata::build_next_link_with_token(&host, &path, raw_query.as_deref(), cursor.encode())
-        } else {
-            odata::build_next_link(&host, &path, raw_query.as_deref(), next_offset)
-        };
+    let top = q.page_size(CONTACTS_DEFAULT_TOP, CONTACTS_MAX_TOP) as usize;
+    // An exclusive id boundary survives deletes before it. A contact
+    // inserted or moved behind it is covered by the delta from the start.
+    let mut contacts: Vec<&Contact> = fixture
+        .contacts_for(account_id)
+        .filter(|c| {
+            Some(c.folder_id.as_str()) == cursor.folder_id.as_deref()
+                && cursor.after_id.as_ref().is_none_or(|after| c.id > *after)
+        })
+        .collect();
+    contacts.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    let page = contacts
+        .iter()
+        .take(top)
+        .map(|c| serialize_contact(&fixture, c))
+        .collect();
+    if contacts.len() > top {
+        cursor.paged = true;
+        cursor.after_id = Some(contacts[top - 1].id.clone());
+        let next_link =
+            odata::build_next_link_with_token(&host, &path, raw_query.as_deref(), cursor.encode());
         ok_json(odata::collection_envelope(
             &context,
             page,
@@ -948,53 +931,53 @@ async fn delta_contacts_impl(
             None,
         ))
     } else {
-        if let Some(cursor) = cursor.as_mut() {
-            cursor.offset = None;
-        }
+        cursor.after_id = None;
         ok_json(odata::collection_envelope(
             &context,
             page,
             None,
-            Some(build_delta_link(cursor.as_ref())),
+            Some(build_delta_link(&cursor)),
             None,
         ))
     }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct DefaultContactCursor {
+#[serde(deny_unknown_fields)]
+struct ContactDeltaCursor {
     account_id: String,
-    alias: bool,
+    route_folder: Option<String>,
     folder_id: Option<String>,
+    epoch: u64,
     state: String,
-    offset: Option<u32>,
+    after_id: Option<String>,
     // Only the first delta after a paged bootstrap can have delivered rows
     // from several states. Later links describe one exact fixture image.
     paged: bool,
 }
 
-impl DefaultContactCursor {
+impl ContactDeltaCursor {
     fn encode(&self) -> String {
         let data = json!(self).to_string();
-        format!(
-            "contact-default.{}",
-            crate::b64::encode_url(data.as_bytes())
-        )
+        format!("contact-delta.{}", crate::b64::encode_url(data.as_bytes()))
     }
 
     fn decode(&self, token: &str) -> Option<Self> {
-        let encoded = token.strip_prefix("contact-default.")?;
+        let encoded = token.strip_prefix("contact-delta.")?;
         let bytes = crate::b64::decode_raw_mail(encoded)?;
         let cursor: Self = serde_json::from_slice(&bytes).ok()?;
-        (cursor.account_id == self.account_id && cursor.alias == self.alias).then_some(cursor)
+        (cursor.account_id == self.account_id
+            && cursor.route_folder == self.route_folder
+            && cursor.epoch == self.epoch)
+            .then_some(cursor)
     }
 }
 
-fn invalid_contact_skiptoken() -> Response {
+fn invalid_contact_delta() -> Response {
     error(
-        StatusCode::BAD_REQUEST,
-        "InvalidQueryParameter",
-        "$skiptoken did not decode - reset pagination by retrying without it",
+        StatusCode::GONE,
+        "syncStateNotFound",
+        "the contact sync state is unknown or expired; restart without a token",
     )
 }
 
@@ -1058,7 +1041,7 @@ fn serialize_folder(folder: &ContactFolder, default_id: Option<&str>) -> Value {
 
 // ── Contact mutation (create / update / delete) ─────────────────────
 //
-// The client's contact writes: create POST .../contacts (default
+// Contact creation is POST .../contacts (default
 // folder) or .../contactFolders/{id}/contacts; update PATCH (sparse)
 // .../contacts/{id}; delete DELETE .../contacts/{id}. Mutations land
 // on the shared `Contact` set through `Fixture::mutate`, recording

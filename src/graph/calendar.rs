@@ -6,11 +6,11 @@
 //! client exercises. v0 covers:
 //!
 //! - `GET    /calendars` (list).
-//! - `GET    /calendars/{id}` (single).
+//! - `GET    /calendars/{id}` (single), `GET /calendar` (default).
 //! - `GET    /calendars/{id}/events` (list events).
 //! - `GET    /calendars/{id}/calendarView/delta`.
 //! - `GET    /events/{id}` (single).
-//! - `POST   /calendars/{id}/events` (create).
+//! - `POST   /calendars/{id}/events` and `POST /calendar/events` (create).
 //! - `PATCH  /events/{id}` (update).
 //! - `DELETE /events/{id}` (drop).
 //!
@@ -34,6 +34,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{AppState, error, odata, ok_json};
@@ -48,10 +49,12 @@ pub fn router() -> Router<AppState> {
     Router::new()
         // /me/...
         .route("/v1.0/me/calendars", get(list_calendars_me))
-        .route("/v1.0/me/calendars/{calendar}", get(get_calendar_me))
+        .route("/v1.0/me/calendars/{calendar}", get(get_calendar))
+        .route("/v1.0/me/calendar", get(get_calendar))
+        .route("/v1.0/me/calendar/events", post(create_event))
         .route(
             "/v1.0/me/calendars/{calendar}/events",
-            get(list_events_me).post(create_event_me),
+            get(list_events_me).post(create_event),
         )
         .route(
             "/v1.0/me/calendars/{calendar}/calendarView/delta",
@@ -71,9 +74,7 @@ pub fn router() -> Router<AppState> {
         // Calendar-scoped event addressing. The client's event
         // updates, deletes and RSVPs target the
         // calendar-scoped URL, so these mirror the mailbox-scoped
-        // routes above. The inner handlers resolve the event by id
-        // within the account, so the `{calendar}` segment is
-        // informational.
+        // routes above, with the event scoped to the named calendar.
         .route(
             "/v1.0/me/calendars/{calendar}/events/{event}",
             get(get_event_cal_me)
@@ -86,13 +87,12 @@ pub fn router() -> Router<AppState> {
         )
         // /users/{user}/...
         .route("/v1.0/users/{user}/calendars", get(list_calendars_user))
-        .route(
-            "/v1.0/users/{user}/calendars/{calendar}",
-            get(get_calendar_user),
-        )
+        .route("/v1.0/users/{user}/calendars/{calendar}", get(get_calendar))
+        .route("/v1.0/users/{user}/calendar", get(get_calendar))
+        .route("/v1.0/users/{user}/calendar/events", post(create_event))
         .route(
             "/v1.0/users/{user}/calendars/{calendar}/events",
-            get(list_events_user).post(create_event_user),
+            get(list_events_user).post(create_event),
         )
         .route(
             "/v1.0/users/{user}/calendars/{calendar}/calendarView/delta",
@@ -133,11 +133,6 @@ async fn list_calendars_me(
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
     list_calendars_impl(state, &account_id, headers, q).await
-}
-
-async fn get_calendar_me(State(state): State<AppState>, Path(calendar): Path<String>) -> Response {
-    let account_id = state.fixture().primary_account().id.clone();
-    get_calendar_impl(state, &account_id, &calendar).await
 }
 
 async fn list_events_me(
@@ -410,16 +405,6 @@ async fn get_event_me(
     get_event_impl(state, &account_id, None, &event, headers).await
 }
 
-async fn create_event_me(
-    State(state): State<AppState>,
-    Path(calendar): Path<String>,
-    crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: AxumBody,
-) -> Response {
-    let account_id = state.fixture().primary_account().id.clone();
-    create_event_impl(state, &account_id, &calendar, body, true, connection_id).await
-}
-
 async fn patch_event_me(
     State(state): State<AppState>,
     Path(event): Path<String>,
@@ -528,17 +513,6 @@ async fn list_calendars_user(
     list_calendars_impl(state, &account_id, headers, q).await
 }
 
-async fn get_calendar_user(
-    State(state): State<AppState>,
-    Path((user, calendar)): Path<(String, String)>,
-) -> Response {
-    let account_id = match super::resolve_user_account(&state.fixture(), &user) {
-        Ok(id) => id,
-        Err(r) => return r,
-    };
-    get_calendar_impl(state, &account_id, &calendar).await
-}
-
 async fn list_events_user(
     State(state): State<AppState>,
     Path((user, calendar)): Path<(String, String)>,
@@ -586,19 +560,6 @@ async fn get_event_user(
         Err(r) => return r,
     };
     get_event_impl(state, &account_id, None, &event, headers).await
-}
-
-async fn create_event_user(
-    State(state): State<AppState>,
-    Path((user, calendar)): Path<(String, String)>,
-    crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: AxumBody,
-) -> Response {
-    let account_id = match super::resolve_user_account(&state.fixture(), &user) {
-        Ok(id) => id,
-        Err(r) => return r,
-    };
-    create_event_impl(state, &account_id, &calendar, body, false, connection_id).await
 }
 
 async fn patch_event_user(
@@ -726,21 +687,59 @@ async fn list_calendars_impl(
     }))
 }
 
-async fn get_calendar_impl(state: AppState, account_id: &str, calendar: &str) -> Response {
-    let cal_owned = calendar.to_string();
-    if let Some(o) = super::maybe_override(&state, "get_calendar", move |s| {
-        crate::lua::req_set_str(s, "calendar", &cal_owned)
+/// The route supplies a calendar id only under `/calendars/{calendar}`.
+#[derive(Deserialize)]
+struct CalendarPath {
+    user: Option<String>,
+    calendar: Option<String>,
+}
+
+impl CalendarPath {
+    #[allow(clippy::result_large_err)]
+    fn account_id(&self, state: &AppState) -> Result<String, Response> {
+        let fixture = state.fixture();
+        match self.user.as_deref() {
+            Some(user) => super::resolve_user_account(&fixture, user),
+            None => Ok(fixture.primary_account().id.clone()),
+        }
+    }
+
+    fn resolve<'a>(&self, fixture: &'a Fixture, account_id: &'a str) -> Option<&'a Calendar> {
+        match self.calendar.as_deref() {
+            Some(id) => resolve_calendar(fixture, id, account_id),
+            None => fixture
+                .calendars_for(account_id)
+                .find(|c| c.is_default)
+                .or_else(|| fixture.calendars_for(account_id).next()),
+        }
+    }
+
+    fn not_found(&self) -> Response {
+        let detail = match &self.calendar {
+            Some(id) => format!("calendar {id:?} not declared in fixture"),
+            None => "account has no calendars".to_owned(),
+        };
+        error(StatusCode::NOT_FOUND, "ResourceNotFound", &detail)
+    }
+}
+
+async fn get_calendar(State(state): State<AppState>, Path(path): Path<CalendarPath>) -> Response {
+    let account_id = match path.account_id(&state) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Some(o) = super::maybe_override(&state, "get_calendar", |s| {
+        if let Some(id) = &path.calendar {
+            crate::lua::req_set_str(s, "calendar", id)?;
+        }
+        Ok(())
     }) {
         return o;
     }
     let fixture = state.fixture();
-    match resolve_calendar(&fixture, calendar, account_id) {
+    match path.resolve(&fixture, &account_id) {
         Some(c) => ok_json(serialize_calendar(&fixture, c)),
-        None => error(
-            StatusCode::NOT_FOUND,
-            "ResourceNotFound",
-            &format!("calendar {calendar:?} not declared in fixture"),
-        ),
+        None => path.not_found(),
     }
 }
 
@@ -1067,7 +1066,6 @@ async fn delta_events_impl(
     let store = fixture.calendar_delta.clone();
     let raw = raw_query.as_deref();
     let host = host_or_default(&headers);
-    // Keep continuations on the selected calendar when the alias changes.
     let (cal_seg, acct_seg) = (encode_segment(&calendar_id), encode_segment(account_id));
     let path = if me_path {
         format!("/v1.0/me/calendars/{cal_seg}/calendarView/delta")
@@ -1325,7 +1323,7 @@ fn resolve_target(
     event: &str,
 ) -> Result<Target, Response> {
     // A calendar-scoped route (`/calendars/{cal}/events/{id}`) addresses
-    // the event only inside that calendar (the `default` alias resolved).
+    // the event only inside that calendar.
     let calendar_id = match calendar {
         None => None,
         Some(c) => Some(
@@ -1642,34 +1640,33 @@ async fn get_event_impl(
     ok_json(versioned_event(&fixture, stored, row))
 }
 
-async fn create_event_impl(
-    state: AppState,
-    account_id: &str,
-    calendar: &str,
+async fn create_event(
+    State(state): State<AppState>,
+    Path(path): Path<CalendarPath>,
+    crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     body: AxumBody,
-    me_path: bool,
-    connection_id: Option<u64>,
 ) -> Response {
-    let calendar_known = {
-        let fixture = state.fixture();
-        resolve_calendar(&fixture, calendar, account_id).is_some()
+    let account_id = match path.account_id(&state) {
+        Ok(id) => id,
+        Err(resp) => return resp,
     };
-    if !calendar_known {
-        return error(
-            StatusCode::NOT_FOUND,
-            "ResourceNotFound",
-            &format!("calendar {calendar:?} not declared in fixture"),
-        );
+    if path.resolve(&state.fixture(), &account_id).is_none() {
+        return path.not_found();
     }
     let parsed = match parse_json_body(body).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let log_path = if me_path {
-        format!("POST /v1.0/me/calendars/{calendar}/events")
+    let account_path = if path.user.is_some() {
+        format!("users/{account_id}")
     } else {
-        format!("POST /v1.0/users/{account_id}/calendars/{calendar}/events")
+        "me".to_owned()
     };
+    let calendar_path = match &path.calendar {
+        Some(id) => format!("calendars/{id}"),
+        None => "calendar".to_owned(),
+    };
+    let log_path = format!("POST /v1.0/{account_path}/{calendar_path}/events");
     state.shared.request_log.record_with_conn(
         "graph",
         log_path,
@@ -1679,20 +1676,16 @@ async fn create_event_impl(
 
     let result: Result<Value, Response> = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        let calendar_id = match resolve_calendar(&fix, calendar, account_id) {
-            Some(c) => c.id.clone(),
-            None => {
-                return error(
-                    StatusCode::NOT_FOUND,
-                    "ResourceNotFound",
-                    &format!("calendar {calendar:?} not declared in fixture"),
-                );
-            }
+        // Resolve again under the write guard: CalDAV may have changed
+        // the calendar inventory while the request body was being read.
+        let Some(calendar) = path.resolve(&fix, &account_id) else {
+            return path.not_found();
         };
-        if let Err(resp) = deny_unwritable(&fix, account_id, &calendar_id) {
+        let calendar_id = calendar.id.clone();
+        if let Err(resp) = deny_unwritable(&fix, &account_id, &calendar_id) {
             return resp;
         }
-        let event = match build_event_from_create(&mut fix, account_id, &calendar_id, &parsed) {
+        let event = match build_event_from_create(&mut fix, &account_id, &calendar_id, &parsed) {
             Ok(e) => e,
             Err(resp) => return *resp,
         };
@@ -2443,24 +2436,13 @@ async fn parse_json_body(body: AxumBody) -> Result<Value, Response> {
 
 // ── Serialisation ───────────────────────────────────────────────────
 
-/// Every listed id addresses its calendar within the account. When no
-/// calendar has the id `default`, that path selects the marked default
-/// or the first calendar in the account.
+/// Every id in a plural calendar route is literal, including `default`.
 fn resolve_calendar<'a>(
     fixture: &'a Fixture,
-    id_or_alias: &str,
+    id: &str,
     account_id: &'a str,
 ) -> Option<&'a Calendar> {
-    let literal = fixture
-        .calendars_for(account_id)
-        .find(|c| c.id == id_or_alias);
-    if literal.is_some() || id_or_alias != "default" {
-        return literal;
-    }
-    fixture
-        .calendars_for(account_id)
-        .find(|c| c.is_default)
-        .or_else(|| fixture.calendars_for(account_id).next())
+    fixture.calendars_for(account_id).find(|c| c.id == id)
 }
 
 fn serialize_calendar(_fixture: &Fixture, c: &Calendar) -> Value {

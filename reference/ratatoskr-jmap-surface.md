@@ -1281,37 +1281,32 @@ RFC 9610 (JMAP for Contacts) over RFC 9553 (JSContact). A
 projection of a contact folder. Handlers live in
 `src/jmap_contacts.rs`.
 
-Where it sits in the client flow:
+The client discovers address books with `AddressBook/get`. Listing
+and search page `ContactCard/query` with `calculateTotal` and load
+the returned ids with `ContactCard/get`. A search scoped to a book
+combines `text` and `inAddressBook` with AND. The client writes with
+`ContactCard/set`. Listing and search use the query and get methods
+above, independently of `ContactCard/changes`.
 
-- Account open does NOT touch contacts. `factory.rs::open` resolves
-  the contacts account with `client.primary_account::<Contacts>()
-  .ok()` and probes only email / mailbox / thread state. So unlike
-  `Thread/get`, a missing contacts surface does not block open.
-- Initial sync: `AddressBook/get` (all) -> `ContactCard/query`
-  (paged, `calculateTotal`, optional `inAddressBook` / `text`
-  filter) -> `ContactCard/get` (by ids) -> upsert; write-back uses
-  `ContactCard/set`. The client never issues `ContactCard/changes`, so
-  there is no contacts delta call. A search scoped to one address
-  book combines `text` and `inAddressBook` in an AND FilterOperator.
-- The client reaches the contacts account only when the session
-  advertises `urn:ietf:params:jmap:contacts` in both
-  `accounts[].accountCapabilities` and `primaryAccounts`. The mock
-  advertises it whenever the fixture carries any
-  `[[contact_folder]]` (gated like `:calendars`). An account that
-  advertises contacts exposes `maxAddressBooksPerCard: 1` and
-  `mayCreateAddressBook: false`.
+Contacts are optional at account open. The primary contacts route
+comes from the session's primary contact account, while shared
+contact routes come from the accounts that advertise contacts.
+The mock advertises `urn:ietf:params:jmap:contacts` when the fixture
+carries any `[[contact_folder]]`, with `maxAddressBooksPerCard: 1`
+and `mayCreateAddressBook: false`.
 
 What the client reads off an AddressBook:
 `id`, `name` (defaults to "Address Book"), `isDefault`, and
-`myRights`. The consumer gates card writes and deletes on
-`mayWrite`. The projection grants `mayRead` and `mayWrite`, reports
-`mayShare` and `mayDelete` as false, and serves `shareWith: null`.
+`myRights`. The client derives its card create, update and delete
+capability flags from `mayWrite`. The projection grants `mayRead` and
+`mayWrite`, reports `mayShare` and `mayDelete` as false, and serves
+`shareWith: null`.
 
 What the client reads off a card:
 
 - `id` - the JMAP record id (string).
-- `addressBookIds` - object; the client takes the FIRST key as the
-  card's address book.
+- `addressBookIds` - the client exposes the lexicographically smallest
+  member id as the card's address book.
 - `name.full` - display name (falls back to `name.given`).
 - `emails` - `address`, kind from `label` then the first `contexts`
   key, primary from the lowest `pref` rank.
@@ -1426,13 +1421,12 @@ move alone preserves the revision.
   mints `mock-contact-<n>` and pins the card's account from its
   `addressBookIds` folder, only once the card is known good (a refused
   create mints nothing). Every Card property applies per the write rule
-  above. `addressBookIds` takes the full-replace object or member pointers -
-  the client's move is `addressBookIds/<old>: null` +
-  `addressBookIds/<new>: true` - folded into one set that must end with
-  exactly one address book (the fixture `Contact` holds one), else
-  `invalidProperties`. Create AND update require that address book to
-  exist and belong to the request's `accountId`; a card in another
-  account is `notFound` to update and destroy.
+  above. `addressBookIds` accepts a replacement object or member
+  pointers. The client moves a card by replacing the map with the sole
+  destination. The result must contain exactly one address book for
+  the fixture `Contact`, else `invalidProperties`. Create and update
+  require an existing address book in the request's `accountId`.
+  Updating or destroying a card in another account returns `notFound`.
 
 All reads scope by `accountId`. Still out of scope
 (`unknownMethod`): `AddressBook/set`, `AddressBook/changes`,

@@ -219,7 +219,7 @@ async fn whole_card_echo_is_a_no_op() {
     assert_eq!(before.organizations[0].department.as_deref(), Some("R&D"));
 }
 
-/// The write shape the consumer's client sends:
+/// Exercise the indexed maps and values accepted by ContactCard/set:
 /// `e0`-keyed maps, `contexts` `private` / `work`, phone `features`,
 /// free-text `label`, `pref: 1`, `o0` / `t0` organization keys with a
 /// `kind: title` Title, `name` street components, `full`, a photo media

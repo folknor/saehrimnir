@@ -253,8 +253,11 @@ Mutating endpoints in `src/graph/calendar.rs` additionally append
 their own row carrying the parsed body:
 
 - `POST /v1.0/me/calendars/{calendar}/events`,
-  `PATCH /v1.0/me/events/{event}`: `detail.body` is the parsed
-  JSON body the client sent.
+  `POST /v1.0/me/calendar/events`, and `PATCH /v1.0/me/events/{event}`
+  (and their `/v1.0/users/{user}/...` forms): `detail.body` is the
+  parsed JSON body the client sent. The singular POST command records
+  the route addressed by the client, with the selected calendar id
+  absent from the row.
 - `DELETE /v1.0/me/events/{event}`: `detail.id` is the path id
   the client targeted.
 - `POST /v1.0/me/events/{event}/{accept|decline|tentativelyAccept}`

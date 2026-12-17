@@ -1597,15 +1597,11 @@ async fn malformed_skiptoken_returns_400_not_silent_restart() {
 
 #[tokio::test]
 async fn unimplemented_paths_return_graph_shaped_404() {
-    let (status, v) = get_json("/v1.0/me/calendar/events").await;
+    let path = "/v1.0/me/calendar/calendarView";
+    let (status, v) = get_json(path).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(v["error"]["code"], "ResourceNotImplemented");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("/v1.0/me/calendar/events")
-    );
+    assert!(v["error"]["message"].as_str().unwrap().contains(path));
 }
 
 #[tokio::test]
@@ -1903,8 +1899,8 @@ async fn graph_list_calendars_projects_fixture_in_declaration_order() {
 }
 
 #[tokio::test]
-async fn graph_get_calendar_resolves_default_alias_to_first_default() {
-    let (status, v) = get_json_with(calendar_router(), "/v1.0/me/calendars/default").await;
+async fn graph_get_calendar_selects_the_marked_default() {
+    let (status, v) = get_json_with(calendar_router(), "/v1.0/me/calendar").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["id"], "cal-work");
 }
@@ -3210,12 +3206,7 @@ async fn graph_contacts_delta_initial_dump_then_latest_shortcut() {
     assert!(v3["@odata.deltaLink"].is_string());
 }
 
-/// A synthetic default address book (id `contacts`) syncs
-/// through the MAILBOX-level `/me/contacts/delta`, in exactly this
-/// shape. Before the route existed the request matched
-/// `/me/contacts/{contact}` with id "delta" and 404'd, which failed
-/// the consumer's whole sync stream right after open. Serves the
-/// default Contacts folder's contacts only.
+/// The synthetic default book uses the mailbox-level delta route.
 #[tokio::test]
 async fn graph_default_book_contacts_delta_walk() {
     let app = router_contacts();
@@ -3333,7 +3324,8 @@ async fn graph_default_contact_delta_reconciles_a_retired_and_reissued_folder() 
     let (status, page_two) =
         get_json_with(graph.clone(), &path(&page_one, "@odata.nextLink")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(page_two["value"], json!([]));
+    assert_eq!(page_two["value"].as_array().unwrap().len(), 1);
+    assert_eq!(page_two["value"][0]["id"], "reused");
 
     for prior in [&bare_first, &alias_first, &page_two] {
         let (status, body) = get_json_with(graph.clone(), &path(prior, "@odata.deltaLink")).await;
@@ -3382,6 +3374,126 @@ async fn paged_default_contact_bootstrap_accounts_for_rows_created_between_pages
         next["value"],
         json!([{"id": id, "@removed": {"reason": "deleted"}}])
     );
+}
+
+#[tokio::test]
+async fn graph_contact_delta_bootstrap_keeps_untouched_rows_after_a_delete() {
+    for route in [
+        "/v1.0/me/contacts/delta",
+        "/v1.0/me/contactFolders/cf-default/contacts/delta",
+        "/v1.0/users/account-1/contactFolders/default/contacts/delta",
+    ] {
+        let app = router_contacts();
+        let (_, first) = get_json_with(app.clone(), &format!("{route}?$top=1")).await;
+        assert_eq!(first["value"][0]["id"], "contact-001");
+        let (status, _) = send_json(&app, "DELETE", "/v1.0/me/contacts/contact-001", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, second) =
+            get_json_with(app.clone(), &link_path(&first, "@odata.nextLink")).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {second}");
+        assert_eq!(second["value"][0]["id"], "contact-002");
+        let (status, last) =
+            get_json_with(app.clone(), &link_path(&second, "@odata.nextLink")).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {last}");
+        assert_eq!(last["value"][0]["id"], "contact-003");
+        let (status, delta) = get_json_with(app, &link_path(&last, "@odata.deltaLink")).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {delta}");
+        assert_eq!(
+            delta["value"],
+            json!([{"id": "contact-001", "@removed": {"reason": "deleted"}}])
+        );
+    }
+}
+
+#[tokio::test]
+async fn graph_contact_delta_reconciles_an_insert_behind_the_page_boundary() {
+    let fix = saehrimnir::lua::load_source(
+        r#"
+        fixture({ name = "contacts-before-boundary" })
+        account({ id = "a", name = "a@example.com" })
+        contact_folder({ id = "contacts/team", display_name = "Team", is_default = true })
+        contact({ id = "y-contact", folder_id = "contacts/team", emails = {} })
+        contact({ id = "z-contact", folder_id = "contacts/team", emails = {} })
+        "#,
+        "@contacts-before-boundary",
+    )
+    .unwrap();
+    let app = graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)));
+    let (status, first) = get_json_with(
+        app.clone(),
+        "/v1.0/users/a/contactFolders/contacts%2Fteam/contacts/delta?$top=1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["value"][0]["id"], "y-contact");
+
+    let (status, created) = send_json(
+        &app,
+        "POST",
+        "/v1.0/me/contacts",
+        Some(json!({"displayName": "Inserted"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let (status, last) = get_json_with(app.clone(), &link_path(&first, "@odata.nextLink")).await;
+    assert_eq!(status, StatusCode::OK, "{last}");
+    assert_eq!(last["value"].as_array().unwrap().len(), 1);
+    assert_eq!(last["value"][0]["id"], "z-contact");
+    let (status, delta) = get_json_with(app, &link_path(&last, "@odata.deltaLink")).await;
+    assert_eq!(status, StatusCode::OK, "{delta}");
+    assert_eq!(delta["value"], json!([created]));
+}
+
+#[tokio::test]
+async fn graph_contact_delta_refuses_unknown_and_evicted_links() {
+    let app = router_contacts();
+    let bare = "/v1.0/me/contacts/delta";
+    let fixed = "/v1.0/me/contactFolders/cf-default/contacts/delta";
+    for route in [bare, fixed] {
+        assert_contact_sync_state_gone(app.clone(), &format!("{route}?$deltatoken=d.unknown"))
+            .await;
+    }
+    let (_, first) = get_json_with(app.clone(), &format!("{bare}?$top=1")).await;
+    let (_, steady) = get_json_with(app.clone(), &format!("{fixed}?$deltatoken=latest")).await;
+    for change in 0..=fixture::ChangeLog::MAX_TRANSITIONS {
+        let (status, body) = send_json(
+            &app,
+            "PATCH",
+            "/v1.0/me/contacts/contact-003",
+            Some(json!({"displayName": format!("Edit {change}")})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_contact_sync_state_gone(app.clone(), &link_path(&first, "@odata.nextLink")).await;
+    assert_contact_sync_state_gone(app.clone(), &link_path(&steady, "@odata.deltaLink")).await;
+    let (status, restarted) = get_json_with(app, fixed).await;
+    assert_eq!(status, StatusCode::OK, "{restarted}");
+    assert_eq!(restarted["value"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn graph_contact_delta_refuses_links_from_before_fixture_reset() {
+    let fix = fixture::load(std::path::Path::new("fixtures/graph-contacts-small.toml")).unwrap();
+    let shared = SharedHandles::for_test(fix);
+    let admin = saehrimnir::routes::router(saehrimnir::routes::AppState::for_test(shared.clone()));
+    let graph = graph::router(graph::AppState::for_test(shared));
+    let route = "/v1.0/me/contacts/delta";
+    let (_, first) = get_json_with(graph.clone(), &format!("{route}?$top=1")).await;
+    let (_, steady) = get_json_with(graph.clone(), &format!("{route}?$deltatoken=latest")).await;
+    let (status, _) = send_json(&admin, "POST", "/test/fixture/reset", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_contact_sync_state_gone(graph.clone(), &link_path(&first, "@odata.nextLink")).await;
+    assert_contact_sync_state_gone(graph, &link_path(&steady, "@odata.deltaLink")).await;
+}
+
+async fn assert_contact_sync_state_gone(app: axum::Router, path: &str) {
+    let (status, body) = get_json_with(app, path).await;
+    assert_eq!(status, StatusCode::GONE, "{path}: {body}");
+    assert_eq!(body["error"]["code"], "syncStateNotFound");
+    assert!(body.get("value").is_none());
+    assert!(body.get("@odata.deltaLink").is_none());
 }
 
 #[tokio::test]

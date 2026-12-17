@@ -129,12 +129,8 @@ and an ETag.
 ## vCard projection
 
 GET and REPORT emit vCard 3.0 with CRLF line endings, folded at 75
-octets. The card served is always the mock's own canonical
-interpretation of the contact, not a stored copy of the bytes a client
-PUT (they coincide only when the client sent that canonical card): every
-protocol then reads the same contact, including ratatoskr's client, whose vCard
-reader interprets some shapes (Apple labels, ORG / TITLE pairing, an
-FN-less N) differently from the mock. UID is the contact id. FN holds
+octets. The server serializes the shared contact into its canonical
+vCard representation. UID is the contact id. FN holds
 the display name; N is the stored structured name (below) while it
 still belongs to that display name, else the display name repeated in
 the family-name slot. The projection emits EMAIL, TEL, ORG, TITLE,
@@ -188,10 +184,10 @@ when the card fails to parse.
 
 ### Names
 
-An explicit empty `FN:` clears the display name (the client clears a name
-that way, echoing the old N). A card with no FN takes its display name
-from N the way the client composes one: prefix, given, additional,
-family, suffix, the non-empty ones space-joined. A non-empty N that is
+An explicit empty `FN:` clears the display name, including when a client
+echoes the old N in a clear request. A card without FN gets its display
+name by joining the non-empty N components in this order, with spaces
+between them: prefix, given, additional, family, suffix. A non-empty N that is
 not the derived form (the display name in the family slot) is stored
 verbatim, bound to the display name the card produced, and served in
 place of the derived N while the contact carries that name. A rename
@@ -261,8 +257,9 @@ PUT returns 201 on create or 204 on update. It carries the resulting
 strong ETag only when the card the mock now serves is byte for byte
 the request body (RFC 6352 section 6.3.2.3: a strong ETag on a PUT
 response promises a GET returns the octets sent). Otherwise there is
-no ETag header and the client reads the new one from GET, PROPFIND or
-REPORT; the client takes the PUT ETag as optional. A supplied UID that differs from the URL id returns 400.
+no ETag header. The client accepts a successful PUT without an ETag.
+GET, PROPFIND and REPORT expose the current validator. A supplied UID
+that differs from the URL id returns 400.
 A live id at another resource returns 409 before evaluating
 preconditions. The fixture stores one live contact per id.
 

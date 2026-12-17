@@ -61,20 +61,21 @@ HTTP 500 `ErrorInternalServerError` before the operation runs. See
 
 ## Calendar (`src/graph/calendar.rs`)
 
-GET endpoints project from `[[calendar]]` and `[[event]]` fixture
-entries; mutating endpoints echo their request body so tests can
-assert on what the client tried to write without mutating the
-fixture.
+GET endpoints project calendars and events from the live fixture.
+Event writes update that fixture and record request details so tests
+can assert on what the client sent.
 
 | Endpoint | Notes |
 |----------|-------|
 | `GET /v1.0/me/calendars` | OData-shaped envelope. Order = fixture declaration order. `canEdit` projects the fixture calendar role (`[[calendar]] access_role`): true for owner and writer, which the client reads as its event-write capability. Every event write in a calendar whose `canEdit` is false - create, PATCH, DELETE (an occurrence's too) and the RSVP actions - is 403 `ErrorAccessDenied`, judged after the target resolves and before any occurrence-specific handling, through `CalendarRole::can_write_events`, the rule every calendar listener enforces. Reads are not gated by role. |
-| `GET /v1.0/me/calendars/{id}` | `id` accepts a literal id or the alias `default`. The alias resolves within the requested account (the primary account for `me`, the named account for `/v1.0/users/{userId}/calendars/{id}`). It picks the marked default, or the first calendar in declaration order if none is marked, and returns 404 if the account has no calendars. `isDefaultCalendar` reports the stored flag, so it is false for a fallback. |
+| `GET /v1.0/me/calendars/{id}` | Every id is literal, including `default`. A missing calendar returns 404 `ResourceNotFound`. Calendar-scoped event routes follow the same rule under both `me` and `users/{userId}`. Event list and calendarView continuation links, including delta links, address the literal calendar id. A link returns 404 while its calendar is unlisted. If CalDAV restores that collection with MKCALENDAR, a retained delta link can resume from its saved snapshot. |
+| `GET /v1.0/me/calendar` | Selects the account's marked default or its first calendar in declaration order. An empty account returns 404. `isDefaultCalendar` reports the stored flag. Also served under `/v1.0/users/{userId}/calendar`. The Lua `get_calendar` hook receives `req.calendar` for the plural route and an absent field for the singular route. |
 | `GET /v1.0/me/calendars/{id}/events` | `$top` / `$skiptoken` paginate; default top is 50, max 256. `@odata.nextLink` is emitted while a window remains. |
-| `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=` | The non-delta time-range read the client drives. Serves every single event (`type: singleInstance`) and every live OCCURRENCE of every series ending after `startDateTime` and starting before `endDateTime`, start-ordered; series masters are not listed. Occurrences come from the shared expander in `src/recurrence.rs` (wall clock kept in the series zone across DST, exact span per occurrence, deleted occurrences absent) and carry `type: occurrence` (`exception` once edited), id `{masterId}_{YYYYMMDDTHHMMSSZ}` (`_{YYYYMMDD}` all-day, the generated SLOT's start), `seriesMasterId`, `originalStart` (the slot's UTC start - the recurrence id the client reads, unchanged by a time move) and no `recurrence`. An edited occurrence is listed at its effective time, never at its slot, and found wherever it was moved (see "Edited occurrences" below). Both bounds are required, as on real Graph: a missing bound, one that is not a strict RFC 3339 date-time, or an end not after the start is 400 `ErrorInvalidParameter`. A window is never capped. An offsetless bound is UTC; the fraction is kept. An all-day event's dates are placed at the midnights of the zone a Graph write named for it (`UTC` kept explicit), else its calendar's fixture `time_zone`, else UTC; the row still emits the date labels at UTC midnight, the dates the client reads. An occurrence ends after the exact stored span, or by the duration written for the event (nominal days counted from that occurrence's wall clock). `$top` / `$skiptoken` paginate; the `@odata.nextLink` keeps every other request parameter. The `default` calendar alias resolves before filtering. |
+| `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=` | The non-delta time-range read the client drives. Serves every single event (`type: singleInstance`) and every live OCCURRENCE of every series ending after `startDateTime` and starting before `endDateTime`, start-ordered; series masters are not listed. Occurrences come from the shared expander in `src/recurrence.rs` (wall clock kept in the series zone across DST, exact span per occurrence, deleted occurrences absent) and carry `type: occurrence` (`exception` once edited), id `{masterId}_{YYYYMMDDTHHMMSSZ}` (`_{YYYYMMDD}` all-day, the generated SLOT's start), `seriesMasterId`, `originalStart` (the slot's UTC start - the recurrence id the client reads, unchanged by a time move) and no `recurrence`. An edited occurrence is listed at its effective time, never at its slot, and found wherever it was moved (see "Edited occurrences" below). Both bounds are required, as on real Graph: a missing bound, one that is not a strict RFC 3339 date-time, or an end not after the start is 400 `ErrorInvalidParameter`. A window is never capped. An offsetless bound is UTC; the fraction is kept. An all-day event's dates are placed at the midnights of the zone a Graph write named for it (`UTC` kept explicit), else its calendar's fixture `time_zone`, else UTC; the row still emits the date labels at UTC midnight, the dates the client reads. An occurrence ends after the exact stored span, or by the duration written for the event (nominal days counted from that occurrence's wall clock). `$top` / `$skiptoken` paginate; the `@odata.nextLink` keeps every other request parameter. |
 | `GET /v1.0/me/calendars/{id}/calendarView/delta` | The client's event inventory and change lane (a `now-90d` to `now+365d` window, `Prefer: odata.maxpagesize=50, outlook.timezone="UTC"`). Rows are exactly what `calendarView` serves for the window: one-offs and occurrences, never a series master. Served from server-side sync state (`src/delta_rounds.rs`): the initial request needs both bounds (400 otherwise) and pages out one FROZEN round, so a write during the walk lands in the next round rather than shifting rows across pages; `@odata.nextLink` is `$skiptoken=r.{round}.{position}.{tag}` (an unkeyed digest binding the position to the round, so a mangled or edited link is 410 rather than skipping rows; it is no proof against a caller recomputing it, which a deterministic mock cannot keep a secret for) and replays the page size fixed when the round was built (`Prefer: odata.maxpagesize`, else `$top`). A request carrying both `$skiptoken` and `$deltatoken` is 400. The final page's `@odata.deltaLink` is `$deltatoken=s.{snapshot}`, a content id of the window and every row's digest. A follow-up round serves each row that is new or changed since that snapshot, then a tombstone (`{ id, "@removed": { reason: "deleted" } }`) for every id that left the window - deleted, excluded, moved to another calendar, moved out of the window, or replaced by a different instance id after a rule or start change - and an unchanged state hands back the same delta link. A token is bound to its calendar and window; a request naming other bounds is 400. An unknown or evicted token or round is 410 `syncStateNotFound` (the client restarts the scope); `$deltatoken=latest` is not served here. A round larger than the server retains is 507. Tokens survive `POST /test/fixture/reset` and are then diffed against the rewound fixture. An edited occurrence keeps its instance id, so an edit inside the window is one changed row (`type: exception`), a move out of the window its tombstone and a move in its row. Not modelled: Graph's extra tombstones for activity outside the window, replays of intermediate changes (a round reports the net difference). The contract is checkpoint-based reconciliation: a client holding the previous round's window that applies the whole new round reaches the same final rows; the change events it would emit for the missing rows, and a tombstone for an id it holds from another source, are not exercised. |
 | `GET /v1.0/me/events/{id}` | Single event (`type` `singleInstance` or `seriesMaster`). 404 if not declared. An occurrence id serves that occurrence; a deleted or never-generated one is 404. Occurrence ids are a reserved namespace: they route only through the series, and a fixture event stored under one is a 500 here and on `calendarView`. `DELETE` of an occurrence adds an exclusion to the master (`event_updated`), replacing any edit of it. `PATCH` and the RSVP actions on one edit that occurrence alone (see "Edited occurrences" below). Every calendar-scoped form (`/calendars/{cal}/events/{id}[/{action}]`, `me` and `users/{user}`) addresses the event only inside that calendar. |
 | `POST /v1.0/me/calendars/{id}/events` | 201 with the freshly created event projected via `serialize_event`. Server id is `mock-event-N` from `Fixture::mint_event_id`, never reissued within a run. Mutates the fixture under a write guard, bumps `Fixture::state`, records `event_created` in the change log. Logs `(graph, "POST /v1.0/me/calendars/{id}/events", { body })` to the request log. |
+| `POST /v1.0/me/calendar/events` | Applies the same create rules to the default selection in the named account, also served under `/v1.0/users/{userId}/calendar/events`. Selects under the write guard. A selected calendar without write access returns 403. The request log records the singular route and parsed body. |
 | `PATCH /v1.0/me/events/{id}` | 200 with the post-patch event. Honours `subject`, `start`, `end`, `body.content`, `location.displayName`, `isAllDay`, `attendees`, `showAs` and `sensitivity`. Records `event_updated`. |
 | `DELETE /v1.0/me/events/{id}` | 204 with no body. Removes the event and records `event_destroyed`. Logs `(graph, "DELETE /v1.0/me/events/{id}", { id })`. |
 | `POST /v1.0/me/events/{id}/{accept\|decline\|tentativelyAccept}` | RSVP. The client uses the calendar-scoped route for calendar-scoped event ids and the mailbox-scoped route for mailbox-scoped search hits. It sends `{"comment":null,"sendResponse":false}`. The mock returns 202 and changes the account's own attendee status, recording `event_updated` when the response changes (see "Edited occurrences" for per-slot answers). A caller absent from the attendee list gets 202 without a change. An ambiguous account match returns 400. Unknown action -> 400, unknown event -> 404. |
@@ -263,8 +264,7 @@ the day before. That is exact for a fixed-clock series.
 
 GET endpoints project from `[[contact_folder]]` and `[[contact]]`
 fixture entries; the POST / PATCH / DELETE verbs below and the
-change-script ops mutate them. The contact projection is what
-the client reads when it opens a contact:
+change-script ops mutate them. The full mock projection includes:
 
 - `id`, `parentFolderId`, `displayName`, `personalNotes`.
 - `createdDateTime` and `lastModifiedDateTime` when the shared contact
@@ -318,24 +318,25 @@ store or refuse; omitted = untouched, `null` = clear:
 
 | Endpoint | Notes |
 |----------|-------|
-| `GET /v1.0/me/contactFolders` | The folders directly inside the default Contacts folder, as real Graph lists them: never the `is_default` folder itself (the client synthesises it as the `contacts` book and syncs it via `/contacts/delta`, so listing it here made it discovered twice), never a grandchild (reached via `childFolders`). A fixture folder with no `parent_folder_id` is a child of the account's default folder and reports it as `parentFolderId`; with no default declared, parentless folders are listed top-level with no `parentFolderId`. Paged via `$top` / `$skiptoken`; default top 100, max 250. Order = fixture declaration order. |
+| `GET /v1.0/me/contactFolders` | The folders directly inside the default Contacts folder, as real Graph lists them: never the `is_default` folder itself (the client adds its synthetic `contacts` book independently and syncs it via `/contacts/delta`), never a grandchild (reached via `childFolders`). A fixture folder with no `parent_folder_id` is a child of the account's default folder and reports it as `parentFolderId`; with no default declared, parentless folders are listed top-level with no `parentFolderId`. Paged via `$top` / `$skiptoken`; default top 100, max 250. Order = fixture declaration order. |
 | `GET /v1.0/me/contactFolders/{id}` | `id` accepts the literal id or the alias `default` (resolves to the folder with `is_default = true`). A literal id of `default` is reserved for a folder marked `is_default = true`. |
-| `GET /v1.0/me/contactFolders/{id}/contacts` | Paged via `$top` / `$skiptoken`; default top 50, max 999 (matches ratatoskr's `?$top=999`). `$select` is parsed and ignored; we always emit the full contact projection above. |
+| `GET /v1.0/me/contactFolders/{id}/contacts` | Paged via `$top` / `$skiptoken`; default top 50, max 999. `$select` is parsed and ignored; we always emit the full contact projection above. |
 | `GET /v1.0/me/contactFolders/{id}/contacts/{cid}` | Single contact scoped to a folder. 404 if id mismatches the folder. |
 | `GET /v1.0/me/contacts/{cid}` | Folder-agnostic single-contact resolver. |
-| `GET /v1.0/me/contacts` | Lists the account's declared default Contacts folder, or an empty collection when it has none. The client uses this route for contact list and search when no address book is named. `$top` / `$skiptoken` paginate; `$select` ignored (full projection always). |
+| `GET /v1.0/me/contacts` | Lists the account's declared default Contacts folder, or an empty collection when it has none. The client uses this route for contact list and search when the book is unspecified or is the synthetic `contacts` book. `$top` / `$skiptoken` paginate; `$select` ignored (full projection always). |
 | `POST /v1.0/me/contacts` / `POST .../contactFolders/{id}/contacts` | Resolves the folder and creates the contact under one fixture write guard. The bare route and the `default` alias use the account's declared default Contacts folder and return 404 when it has none. The folder route also accepts a folder id in the account. 201 with the contact; mints `mock-contact-N`; 400 stores nothing. |
 | `PATCH /v1.0/me/contacts/{id}` | Sparse update under the write rules above. 200 / 400 / 404. |
 | `DELETE /v1.0/me/contacts/{id}` | 204 / 404. Records `contact_destroyed`. |
 | `$filter=emailAddresses/any(a:a/address eq '...')` | The one contact-list filter, on both list endpoints and both prefixes: exactly this shape (any lambda variable, the same on both sides; optional whitespace around the parentheses and the `:`, at least one space either side of `eq`; none inside `emailAddresses/any` or `/address`), its literal OData-unescaped (`''` is one `'`; the client doubles a quote in the address), matched case-insensitively against each stored address. Any other filter, an empty one, or `$filter` given twice is 400 `BadRequest`, as on the message lists: never the full list or a different match. |
 | `PUT /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The client's contact photo upload (the photo leg after any field PATCH or move). Body: `Content-Type: image/jpeg`, JPEG start-of-image signature, at most 4 MB (Graph's documented bound, which the client enforces too); anything else is 400 `ErrorInvalidImage` with the photo untouched. Stores the bytes as the contact's photo (read by People, JMAP and CardDAV). 200, empty. Re-sending the stored JPEG is a no-op with no transition (the client replays it as idempotent); any other upload records `contact_updated`. No If-Match (none is documented), no DELETE (Graph documents photo deletion for users and groups, not contacts). |
 | `GET /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The stored inline photo bytes with their media type. 404 `ImageNotFound` when there is none or the stored photo is only a URI (Graph has no URI carrier). The client reads it on every contact open and treats a 404 as "no photo", a non-image or error answer as a photo outage that still opens the card. |
-| `GET /v1.0/me/contactFolders/{id}/contacts/delta` | First call (no `$deltatoken`) paginates the full contact dump for the folder, emitting `@odata.deltaLink` only on the final page. Follow-ups walk `Fixture::change_log` between the supplied state and the current state. Created/updated contacts project as full bodies; destroyed contacts emit Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`), as does a contact that has moved out of the folder since the token's state (the calendar delta's rule). `$deltatoken=latest` returns an empty page with a fresh deltaLink (no contact dump). Unknown / evicted token falls back to bootstrap (real Graph emits 410 Gone; ratatoskr handles that by retriggering full sync, so an immediate bootstrap is a coherent v0 stand-in). |
-| `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. The client syncs its synthetic default book (id `contacts`) through this, on every Graph account, so an account with no declared default answers an empty page plus deltaLink rather than 404 (a 404 here terminates the consumer's sync stream at open). The static `delta` segment outranks `/me/contacts/{cid}`. |
+| `GET /v1.0/me/contactFolders/{id}/contacts/delta` | A fresh walk pages through the folder by contact id, emitting `@odata.deltaLink` on the final page. Follow-ups walk the account's retained transition history. Created/updated contacts project as full bodies; destroyed contacts emit Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`), as does a contact that has moved out of the folder since the token's state (the calendar delta's rule). `$deltatoken=latest` returns an empty page with a fresh deltaLink (no contact dump). An unknown or expired continuation returns 410 `syncStateNotFound`. The client restarts the affected scope. |
+| `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. The client syncs its synthetic default book (id `contacts`) through this route. An account without a declared default returns an empty page with a deltaLink. The static `delta` segment outranks `/me/contacts/{cid}`. |
 | `GET /v1.0/me/contactFolders/{id}/childFolders` | Folders whose wire parent (see the list row above) is `{id}` - so the default folder's children equal the top-level listing, `$top` / `$skiptoken` paged. The client's address-book discovery walks this for every folder `/contactFolders` lists, so a leaf answers an empty collection; an unknown `{id}` 404s `ErrorItemNotFound`. |
 
-Delta links for the bare and `default` alias routes remember the
-account, route, resolved folder (or no folder) and account state.
+Contact delta links bind the account, folder selector, resolved folder,
+account state and fixture reset epoch. A fixed folder route returns 404
+when the folder is missing.
 A continuation compares membership in the previous folder at that
 state with membership in the current default. It emits full rows for
 contacts in the new default and tombstones for contacts missing from
@@ -344,11 +345,16 @@ the new default appears once as a live row. Continuations are unpaged.
 The alias accepts a valid continuation through a period with no
 default folder. Alias bootstrap and `latest` return 404 in that case.
 
-A default-route bootstrap with multiple pages pins the starting
-folder and state in its next links. Its first delta also retracts
-contacts that appeared in the pinned folder during paging and are
-absent from the current default. Subsequent delta links describe the
-current folder and state.
+A bootstrap with multiple pages pins the starting folder and state.
+Each next link resumes at contact ids strictly greater than the last
+one served, so deleting an earlier contact cannot skip an untouched
+row. The first delta reconciles from the starting state, upserting
+contacts inserted or moved behind the page boundary and retracting
+rows that appeared in the pinned folder during paging and since left
+the collection. Subsequent delta links describe the current folder
+and state. Both link types expire when their state leaves the account's
+retained history or the fixture resets. A request combining both token
+types or supplying a nonzero `$skip` is 400.
 
 Live contact reads and create/PATCH responses carry `@odata.etag`.
 PATCH and DELETE accept an absent `If-Match`, `*` for an existing
@@ -566,10 +572,10 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   replaces nothing. The conversation stays fixed.
 
   The reply-threading extended properties are written as described
-  in "Reply threading" below. Reaction writes are ignored as described
-  in "Message reactions". A direct PATCH of `SystemTime 0x3FEF` acknowledges
-  the scheduled-send time in the request log. Arbitrary property
-  writes (including a deferred-send stamp in `$batch`) are refused.
+  in "Reply threading" below. A direct PATCH of `SystemTime 0x3FEF`
+  acknowledges the scheduled-send time in the request log. Other
+  extended-property writes return 400 `ErrorInvalidRequest`, including
+  reaction properties on either route and a deferred-send stamp in `$batch`.
   Any refusal applies nothing from the body. An `If-Match` header is
   honoured against `@odata.etag` (412 `ErrorPreconditionFailed` on a
   mismatch). Direct and batched writes share the same check. Each batch
@@ -1061,9 +1067,11 @@ Tests: `tests/graph.rs` (standalone + batched reads, per-property
 filter, absent case) and
 `tests/step.rs::fixture_step_drives_reaction_add_change_and_clear`.
 
-The reaction properties are read and cleared here, never written: a
-JSON draft create stores a reaction id it carries as a plain recovery
-pair, and a PATCH ignores it.
+Graph serves reaction property reads and DELETE clears. Direct and
+batched message PATCH return 400 `ErrorInvalidRequest` when the body
+names either reaction property and leave the entire update unapplied.
+A JSON draft create stores a reaction id it carries as a plain recovery
+pair.
 
 ## Reply threading (`String 0x1042` / `String 0x1039`)
 
