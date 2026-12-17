@@ -1894,8 +1894,8 @@ async fn getacl_escapes_the_mailbox_and_identifiers() {
     let out = run_with_lua_scenario(
         r#"
         fixture({ name = "acl-astrings" })
-        account({ id = "owner", name = 'owner"one"\\test@example.com', primary = true })
-        account({ id = "reader", name = 'reader"two"\\test@example.com' })
+        account({ id = "owner", name = '"owner\\"one\\\\test"@example.com', primary = true })
+        account({ id = "reader", name = '"reader\\"two\\\\test"@example.com' })
         mailbox({ id = "shared", name = 'Shared "notes"\\here', account_id = "owner" })
         acl({ mailbox_id = "shared", identifier = "reader" })
         "#,
@@ -1904,7 +1904,7 @@ async fn getacl_escapes_the_mailbox_and_identifiers() {
     .await;
     assert!(
         out.contains(concat!(
-            r#"* ACL "Shared \"notes\"\\here" "owner\"one\"\\test@example.com" lrswipkxtea "reader\"two\"\\test@example.com" lr"#,
+            r#"* ACL "Shared \"notes\"\\here" "\"owner\\\"one\\\\test\"@example.com" lrswipkxtea "\"reader\\\"two\\\\test\"@example.com" lr"#,
             "\r\na2 OK GETACL completed"
         )),
         "{out}"

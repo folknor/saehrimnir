@@ -9431,23 +9431,42 @@ pub(crate) fn normalize_email(
 }
 
 /// Sending identities (`[[send_as]]`). Rows are the account's aliases
-/// plus its primary: an account whose rows do not name its own address
-/// (`Account::name`, compared case-insensitively) gets an implicit
-/// primary row for it, appended after the authored rows in account
-/// declaration order. Real Gmail and real JMAP servers always expose
-/// the account's own address as a sending identity, and bifrost's
+/// plus its primary. Real Gmail and real JMAP servers always expose the
+/// account's own address as a sending identity, and bifrost's
 /// shared-account send reads the foreign account's identities, so an
 /// account with no identity at all is not a state the mock stages.
 ///
-/// Rules: `(account_id, send_as_email)` is unique (Gmail addresses a
-/// row by its address in the URL path; real Gmail accepts the same
-/// address under different accounts). `is_primary` belongs to the
-/// own-address row only and is implied there. At most one
-/// `is_default` per account; with none authored the primary is the
-/// default. Identity ids are the authored `id` or
-/// `identity-<account_id>-<send_as_email>` with every character
-/// outside JMAP's Id charset (`A-Za-z0-9_-`) mapped to `_`, unique
-/// across the fixture.
+/// Every address judgement here is the one identity rule in
+/// [`crate::sending_identity`] (what an identity address covers), so the
+/// loader and the JMAP submission checks cannot disagree:
+///
+/// - `Account::name` must be a concrete mailbox (an RFC 5321 mailbox
+///   whose local part is not the bare `*` wildcard): it is the account's
+///   primary identity and must be a From address of its own: a wildcard
+///   is a pattern, not an address, and a string that is no mailbox
+///   permits nothing.
+/// - A row is the account's OWN address when it is concretely that
+///   mailbox: domain ASCII case-insensitively, local part exactly once
+///   unquoted, so `"sales"@x` is account `sales@x`'s own address and
+///   `Sales@x` is not, and a wildcard row never is. With no own row the
+///   loader appends an implicit primary for `Account::name`, after the
+///   authored rows in account declaration order. With one, that row is
+///   the primary (`is_primary = false` on it is an error). With several
+///   (personas of the one mailbox, spelled differently), exactly one must
+///   say `is_primary = true`.
+/// - `is_primary = true` on a row that is not the own address is an
+///   error.
+/// - `(account_id, send_as_email)` is unique by EXACT spelling: the
+///   spelling is the Gmail `sendAs/{email}` resource key, and nothing
+///   else needs one row per mailbox, so differently spelled rows for
+///   one mailbox may coexist. A row that is no mailbox is accepted (it
+///   covers nothing).
+///
+/// At most one `is_default` per account; with none authored the primary
+/// is the default. Identity ids are the authored `id` or
+/// `identity-<account_id>-<send_as_email>` with every character outside
+/// JMAP's Id charset (`A-Za-z0-9_-`) mapped to `_`, unique across the
+/// fixture.
 fn normalize_send_as<R>(
     raw: Vec<RawSendAs>,
     accounts: &[Account],
@@ -9456,44 +9475,21 @@ fn normalize_send_as<R>(
 where
     R: Fn(Option<&String>, &str, &str) -> Result<String, String>,
 {
-    let own_address = |acct: &str| {
-        accounts
-            .iter()
-            .find(|a| a.id == acct)
-            .map(|a| a.name.clone())
-            .unwrap_or_default()
-    };
-    let mut keys: HashMap<(String, String), ()> = HashMap::new();
+    use crate::sending_identity::Coverage;
+    let mut keys: BTreeSet<(String, String)> = BTreeSet::new();
     let mut out = Vec::with_capacity(raw.len() + accounts.len());
+    // The authored `is_primary` of each row in `out`, resolved per
+    // account below once every own-address row is known.
+    let mut authored_primary: Vec<Option<bool>> = Vec::with_capacity(raw.len());
     for sa in raw {
         let acct = resolve_account(sa.account_id.as_ref(), "send_as", &sa.send_as_email)?;
-        if keys
-            .insert((acct.clone(), sa.send_as_email.to_ascii_lowercase()), ())
-            .is_some()
-        {
+        if !keys.insert((acct.clone(), sa.send_as_email.clone())) {
             return Err(format!(
                 "duplicate send_as {:?} on account {:?}",
                 sa.send_as_email, acct,
             ));
         }
-        let is_own = sa.send_as_email.eq_ignore_ascii_case(&own_address(&acct));
-        match (is_own, sa.is_primary) {
-            (false, Some(true)) => {
-                return Err(format!(
-                    "send_as {:?} on account {:?}: is_primary is reserved for the account's own address {:?}",
-                    sa.send_as_email,
-                    acct,
-                    own_address(&acct),
-                ));
-            }
-            (true, Some(false)) => {
-                return Err(format!(
-                    "send_as {:?} on account {:?}: the account's own address is always its primary identity",
-                    sa.send_as_email, acct,
-                ));
-            }
-            _ => {}
-        }
+        authored_primary.push(sa.is_primary);
         if sa.reply_to_address.is_some() && sa.reply_to.is_some() {
             return Err(format!(
                 "send_as {:?}: set reply_to_address or reply_to, not both",
@@ -9531,25 +9527,81 @@ where
                 .collect(),
             signature: sa.signature.filter(|s| !s.is_empty()),
             text_signature: sa.text_signature.filter(|s| !s.is_empty()),
-            is_primary: is_own,
+            is_primary: false,
             is_default: sa.is_default.unwrap_or(false),
             treat_as_alias: sa.treat_as_alias.unwrap_or(true),
         });
     }
     for account in accounts {
-        // bifrost skips an identity whose address holds `*` (a wildcard
-        // cannot be a From), so a wildcard primary would leave the
-        // account with no usable identity.
-        if account.name.contains('*') {
-            return Err(format!(
-                "account {:?}: name {:?} holds `*`; it is the account's primary sending identity and must be a concrete address",
-                account.id, account.name
-            ));
+        // The name becomes the primary identity, which must be a From
+        // address of its own. A wildcard is a pattern, not an address
+        // (bifrost skips one when choosing a sender), and a string that
+        // is no mailbox covers nothing.
+        let own = match Coverage::of(&account.name) {
+            Coverage::Mailbox(own) => own,
+            Coverage::Domain(_) => {
+                return Err(format!(
+                    "account {:?}: name {:?} is a wildcard (bare `*` local part); it is the account's primary sending identity and must be a concrete mailbox",
+                    account.id, account.name
+                ));
+            }
+            Coverage::Nothing => {
+                return Err(format!(
+                    "account {:?}: name {:?} is not an RFC 5321 mailbox; it is the account's primary sending identity and must be a concrete mailbox",
+                    account.id, account.name
+                ));
+            }
+        };
+        let own_rows: Vec<usize> = (0..authored_primary.len())
+            .filter(|&i| {
+                out[i].account_id == account.id
+                    && Coverage::of(&out[i].send_as_email).is_mailbox(&own)
+            })
+            .collect();
+        for (i, row) in out.iter().enumerate().take(authored_primary.len()) {
+            if row.account_id == account.id
+                && authored_primary[i] == Some(true)
+                && !own_rows.contains(&i)
+            {
+                return Err(format!(
+                    "send_as {:?} on account {:?}: is_primary is reserved for the account's own address {:?} (local part compared exactly, and never a wildcard)",
+                    row.send_as_email, account.id, account.name,
+                ));
+            }
         }
-        if !out
-            .iter()
-            .any(|s| s.account_id == account.id && s.is_primary)
-        {
+        let primary = match own_rows.as_slice() {
+            [] => None,
+            &[only] => {
+                if authored_primary[only] == Some(false) {
+                    return Err(format!(
+                        "send_as {:?} on account {:?}: the account's own address is always its primary identity",
+                        out[only].send_as_email, account.id,
+                    ));
+                }
+                Some(only)
+            }
+            several => {
+                let marked: Vec<usize> = several
+                    .iter()
+                    .copied()
+                    .filter(|&i| authored_primary[i] == Some(true))
+                    .collect();
+                let &[chosen] = marked.as_slice() else {
+                    let spellings: Vec<&str> = several
+                        .iter()
+                        .map(|&i| out[i].send_as_email.as_str())
+                        .collect();
+                    return Err(format!(
+                        "account {:?}: send_as rows {spellings:?} all spell its own address {:?}; exactly one must set is_primary = true",
+                        account.id, account.name,
+                    ));
+                };
+                Some(chosen)
+            }
+        };
+        if let Some(i) = primary {
+            out[i].is_primary = true;
+        } else {
             out.push(SendAs {
                 id: derived_identity_id(&account.id, &account.name),
                 account_id: account.id.clone(),
@@ -10014,6 +10066,163 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
         let s = MINIMAL.replace(r#"name = "alice@example.com""#, r#"name = "Alice""#);
         let err = parse(&s).unwrap_err();
         assert!(err.contains("email-shaped"), "got: {err}");
+    }
+
+    /// `MINIMAL` with the account renamed and `rows` appended.
+    fn with_send_as(account_name: &str, rows: &str) -> Result<Fixture, String> {
+        let account = format!("name = {account_name:?}");
+        parse(&format!(
+            "{}\n{rows}",
+            MINIMAL.replace(r#"name = "alice@example.com""#, &account)
+        ))
+    }
+
+    fn send_as_rows(fix: &Fixture) -> Vec<(&str, bool)> {
+        fix.send_as
+            .iter()
+            .map(|s| (s.send_as_email.as_str(), s.is_primary))
+            .collect()
+    }
+
+    #[test]
+    fn the_own_address_is_matched_as_a_mailbox_not_a_folded_string() {
+        // A local part differing in case is another mailbox: an alias, and
+        // the account still gets its own primary.
+        let fix = with_send_as(
+            "Sales@example.com",
+            "[[send_as]]\nsend_as_email = \"sales@example.com\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            send_as_rows(&fix),
+            [("sales@example.com", false), ("Sales@example.com", true)]
+        );
+        // A quoted spelling, or another domain case, IS the own mailbox:
+        // that row is the primary and nothing is synthesized.
+        for spelling in ["\"sales\"@example.com", "sales@EXAMPLE.com"] {
+            let fix = with_send_as(
+                "sales@example.com",
+                &format!("[[send_as]]\nsend_as_email = {spelling:?}\n"),
+            )
+            .unwrap();
+            assert_eq!(send_as_rows(&fix), [(spelling, true)]);
+        }
+        let err = with_send_as(
+            "Sales@example.com",
+            "[[send_as]]\nsend_as_email = \"sales@example.com\"\nis_primary = true\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("is_primary is reserved"), "got: {err}");
+        let err = with_send_as(
+            "sales@example.com",
+            "[[send_as]]\nsend_as_email = '\"sales\"@example.com'\nis_primary = false\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("always its primary"), "got: {err}");
+    }
+
+    #[test]
+    fn a_wildcard_row_is_never_the_primary() {
+        // Account `"*"@x` is the literal mailbox named `*`; the row `*@x`
+        // is a wildcard over the domain, so it is an ordinary identity.
+        let fix = with_send_as(
+            "\"*\"@example.com",
+            "[[send_as]]\nsend_as_email = \"*@example.com\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            send_as_rows(&fix),
+            [("*@example.com", false), ("\"*\"@example.com", true)]
+        );
+        let err = with_send_as(
+            "\"*\"@example.com",
+            "[[send_as]]\nsend_as_email = \"*@example.com\"\nis_primary = true\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("is_primary is reserved"), "got: {err}");
+    }
+
+    #[test]
+    fn rows_are_unique_by_exact_spelling() {
+        // Rows that only share a mailbox coexist: they are distinct Gmail
+        // resources, and personas of one address are a JMAP state.
+        let fix = with_send_as(
+            "alice@example.com",
+            "[[send_as]]\nsend_as_email = \"Sales@example.com\"\n\
+             [[send_as]]\nsend_as_email = \"sales@example.com\"\n\
+             [[send_as]]\nsend_as_email = '\"sales\"@example.com'\n\
+             [[send_as]]\nsend_as_email = \"*@example.com\"\n\
+             [[send_as]]\nsend_as_email = '\"*\"@example.com'\n\
+             [[send_as]]\nsend_as_email = \"not a mailbox\"\n",
+        )
+        .unwrap();
+        assert_eq!(fix.send_as.len(), 7);
+        let err = with_send_as(
+            "alice@example.com",
+            "[[send_as]]\nsend_as_email = \"sales@example.com\"\n\
+             [[send_as]]\nsend_as_email = \"sales@example.com\"\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("duplicate send_as"), "got: {err}");
+    }
+
+    #[test]
+    fn several_own_address_rows_name_their_primary() {
+        let personas = "[[send_as]]\nid = \"p1\"\nsend_as_email = \"alice@example.com\"\n\
+             [[send_as]]\nid = \"p2\"\nsend_as_email = '\"alice\"@example.com'\n";
+        let err = with_send_as("alice@example.com", personas).unwrap_err();
+        assert!(
+            err.contains("exactly one must set is_primary"),
+            "got: {err}"
+        );
+        let fix = with_send_as(
+            "alice@example.com",
+            &format!("{personas}is_primary = true\nis_default = false\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            send_as_rows(&fix),
+            [
+                ("alice@example.com", false),
+                ("\"alice\"@example.com", true)
+            ]
+        );
+        // With no default authored, the chosen primary is the default.
+        assert!(fix.send_as.iter().all(|s| s.is_default == s.is_primary));
+        // An explicit default on the other persona wins.
+        let fix = with_send_as(
+            "alice@example.com",
+            "[[send_as]]\nid = \"p1\"\nsend_as_email = \"alice@example.com\"\nis_default = true\n\
+             [[send_as]]\nid = \"p2\"\nsend_as_email = '\"alice\"@example.com'\nis_primary = true\n",
+        )
+        .unwrap();
+        assert!(fix.send_as[0].is_default && !fix.send_as[1].is_default);
+        // `false` on one and nothing on the other promotes neither.
+        let err = with_send_as(
+            "alice@example.com",
+            "[[send_as]]\nid = \"p1\"\nsend_as_email = \"alice@example.com\"\nis_primary = false\n\
+             [[send_as]]\nid = \"p2\"\nsend_as_email = '\"alice\"@example.com'\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("exactly one must set is_primary"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn account_names_must_be_concrete_mailboxes() {
+        // A `*` inside a concrete local part, or a quoted `*`, is fine.
+        for name in ["a*b@example.com", "\"*\"@example.com"] {
+            let fix = with_send_as(name, "").unwrap();
+            assert_eq!(send_as_rows(&fix), [(name, true)]);
+        }
+        let err = with_send_as("*@example.com", "").unwrap_err();
+        assert!(err.contains("is a wildcard"), "got: {err}");
+        for name in ["a..b@example.com", "<a@example.com>", "a@[x]"] {
+            let err = with_send_as(name, "").unwrap_err();
+            assert!(err.contains("not an RFC 5321 mailbox"), "{name}: {err}");
+        }
     }
 
     #[test]

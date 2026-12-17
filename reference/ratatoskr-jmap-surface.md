@@ -408,8 +408,12 @@ Mock contract:
 
 - Identities are the fixture's sending identities (`[[send_as]]`,
   `reference/fixture-format.md`), the same rows Gmail `sendAs`
-  serves. Every account has at least its own address as a row, so a
-  shared-account send always finds a concrete identity.
+  serves. Every account has at least its own address as a row (the
+  loader requires the account name to be a concrete mailbox), so every
+  account holds one concrete primary identity. Several rows
+  may spell one mailbox (`sales@x`, `"sales"@x`): personas of one
+  address, the ambiguity a client's default-identity choice has to
+  refuse.
 - Every property is returned unless `properties` narrows it (`id`
   always). `name` / `textSignature` / `htmlSignature` default to `""`,
   `replyTo` is `null` when unset, `bcc` is always `null`,
@@ -461,22 +465,32 @@ Mock contract:
     server enforcing the rule would.
   - an explicit `envelope.mailFrom.email` must be one the identity may
     send as, else `forbiddenMailFrom`; the empty reverse-path is
-    allowed. An omitted or `null` envelope is never an error (the
-    server derives it, see "Submissions"). A malformed envelope - not
+    allowed. An omitted or `null` envelope is derived by the
+    server (see "Submissions"), which refuses only a derived recipient
+    the explicit rule below would refuse (`invalidRecipients`). A malformed envelope - not
     an object, an Address without a single-line string `email`, an
-    `email` holding `<` or `>` that is not an addr-spec (a bracketed
-    SMTP path; `"a>b"@x` is fine), `parameters` not an object of
+    `email` holding `<` or `>` that is not a mailbox (a bracketed
+    SMTP path; `"a>b"@x` is fine, `"a>b"@[x]` is not: `[x]` is no
+    RFC 5321 address literal), `parameters` not an object of
     string-or-null values, `rcptTo` not an array - is
     `invalidProperties` naming `envelope`. No other envelope address
     syntax is enforced.
-  - Addresses compare as addr-specs (`identity_permits` in
-    `src/jmap_identity.rs`): the domain ASCII case-insensitively, the
+  - Addresses are parsed by the one RFC 5321 `Mailbox` grammar
+    (`src/addr_spec.rs`, shared with the SMTP listener and the fixture
+    loader) and judged by the one identity rule
+    (`src/sending_identity.rs`, shared with the `[[send_as]]` loader):
+    they compare as mailboxes, the domain ASCII case-insensitively, the
     local part exactly once a quoted-string is unquoted, so an identity
     `alias@x` covers a From `"alias"@x` (RFC 5322 §3.4.1). A string
-    that is not an addr-spec covers and is covered by nothing. An
+    that is not a mailbox covers and is covered by nothing. An
     identity address with the BARE local part `*` is a wildcard
     `*@domain` (RFC 8621 §6) permitting any address at that domain; a
     quoted `"*"@domain` is the literal mailbox named `*`.
+  - The grammar is RFC 5321's, address literals checked strictly
+    (IPv4, RFC 5321 IPv6, tagged), not RFC 5322's looser header
+    `domain-literal`: a From `a@[x]` is no mailbox, so no identity
+    covers it and the submission is `forbiddenFrom`, even when the
+    client's own address parser accepts it.
   - The From is read from the raw header with `mail-parser`, which
     keeps a quoted local part as written. Known limit of mail-parser
     1.0.6: in the angle-addr form `Name <"a>b"@x>` it ends the address
@@ -528,10 +542,16 @@ Mock contract:
   (all covered, the From check having passed). More than one such field
   or address is accepted, not refused (the RFC's SHOULD; Stalwart does
   not refuse either). A present field with no address gives no
-  candidate. A derived envelope is never refused. RCPT TO is every To,
+  candidate. A derived MAIL FROM is never refused. RCPT TO is every To,
   Cc and Bcc mailbox in header order, deduplicated by mailbox (domain
   case-insensitively, unquoted local part exactly, so `Sales@x` and
-  `sales@x` both stay), first spelling kept. An envelope with no
+  `sales@x` both stay; a string that is no mailbox by exact spelling),
+  first spelling kept. A derived recipient must pass the explicit
+  envelope's address rule (single line, `<` or `>` only inside a
+  mailbox), so a stored envelope can always be replayed as an explicit
+  one (bifrost's reschedule does): one that fails it refuses the create
+  with `invalidRecipients`, the SetError's `invalidRecipients` array
+  listing every failing address (RFC 8621 §7.5). An envelope with no
   recipients is `noRecipients`. Stalwart derives MAIL FROM from the
   identity alone; the mock follows the RFC.
 - FUTURERELEASE (RFC 4865) on MAIL FROM, keyword case-insensitive:

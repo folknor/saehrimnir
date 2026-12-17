@@ -2243,6 +2243,11 @@ async fn get_send_as(
     }
     let account_id = bearer_account(&state, &headers);
     let fixture = state.fixture();
+    // Exact spelling, deliberately not mailbox equality: the spelling is
+    // the resource key the loader keeps unique, rows spelling one mailbox
+    // differently are distinct resources, and a client must send back the
+    // `sendAsEmail` the list gave it (bifrost stores it verbatim as the
+    // identity id), so a mangled spelling is a 404 rather than a hit.
     let Some(sa) = fixture
         .send_as_for(&account_id)
         .find(|s| s.send_as_email == send_as_email)
@@ -2305,6 +2310,7 @@ async fn patch_send_as(
         connection_id,
     );
     let mut fixture = state.shared.fixture.write().expect("fixture lock poisoned");
+    // Exact spelling, for the reason `get_send_as` gives.
     let Some(idx) = fixture
         .send_as
         .iter()

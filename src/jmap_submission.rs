@@ -40,13 +40,14 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::addr_spec::{AddrSpec, same_mailbox};
 use crate::fixture::{Email, Fixture, MutationDiff};
 use crate::jmap::{
     apply_email_patch, deleted_keyword_refusal, invalid_property, parse_destroy_ids,
     patch_sets_deleted_keyword, require_account, set_error, set_response,
 };
-use crate::jmap_identity::{AddrSpec, identity_permits, same_mailbox};
 use crate::jmap_scope::{CreatedIds, SetScope};
+use crate::sending_identity::{Coverage, identity_permits};
 
 /// One account's submissions plus the counters behind their ids and the
 /// EmailSubmission state token.
@@ -652,7 +653,7 @@ fn plan_create(
     let from = submission_sender_refusal(email, explicit.as_ref(), &identity.send_as_email)?;
     let envelope = match explicit {
         Some(envelope) => envelope,
-        None => derive_envelope(email, &identity.send_as_email, &from),
+        None => derive_envelope(email, &identity.send_as_email, &from)?,
     };
     if envelope.rcpt_to.is_empty() {
         return Err(set_error(
@@ -740,21 +741,26 @@ fn hold(mail_from: &EnvelopeAddress, email: &Email) -> Result<(UndoStatus, Times
 /// email MUST be used. A wildcard identity's email is a pattern, not a
 /// mailbox, so it falls back instead to the first address of the last
 /// From field, else the first From mailbox - addresses the identity was
-/// just shown to cover. A derived envelope is never refused.
+/// just shown to cover. Either way MAIL FROM is a mailbox or a concrete
+/// identity's address, never refused.
 ///
 /// RCPT TO is every To, Cc and Bcc mailbox in header order, deduplicated
 /// by mailbox (domain ASCII case-insensitively, local part exactly once
-/// unquoted; strings that are not addr-specs by exact spelling), keeping
+/// unquoted; strings that are not mailboxes by exact spelling), keeping
 /// the first spelling. `Sales@x` and `sales@x` may be two mailboxes and
-/// both stay.
-fn derive_envelope(email: &Email, identity: &str, from: &[String]) -> Envelope {
+/// both stay. A derived recipient must pass the same address rule an
+/// explicit one does ([`is_envelope_email`]), so the stored envelope is
+/// one a client can replay as an explicit envelope (bifrost's reschedule
+/// does): a recipient that fails it refuses the create with RFC 8621
+/// section 7.5 `invalidRecipients`, listing every failing address.
+fn derive_envelope(email: &Email, identity: &str, from: &[String]) -> Result<Envelope, Value> {
     use crate::jmap_headers::{field_addresses, last_field_first_address};
     let block = crate::imap::assembled_rfc822_headers(email);
     let last_from = || last_field_first_address(&block, "From").flatten();
     let candidate = last_field_first_address(&block, "Sender").unwrap_or_else(last_from);
     let mail_from = match candidate {
         Some(address) if identity_permits(identity, &address) => address,
-        _ if !AddrSpec::parse(identity).is_some_and(|a| a.is_wildcard()) => identity.to_string(),
+        _ if !matches!(Coverage::of(identity), Coverage::Domain(_)) => identity.to_string(),
         _ => last_from()
             .or_else(|| from.first().cloned())
             .unwrap_or_default(),
@@ -768,10 +774,37 @@ fn derive_envelope(email: &Email, identity: &str, from: &[String]) -> Envelope {
             rcpt_to.push(EnvelopeAddress::bare(address));
         }
     }
-    Envelope {
+    let invalid: Vec<Value> = rcpt_to
+        .iter()
+        .filter(|r| !is_envelope_email(&r.email))
+        .map(|r| Value::String(r.email.clone()))
+        .collect();
+    if !invalid.is_empty() {
+        let mut error = set_error(
+            "invalidRecipients",
+            "a recipient derived from the message headers is not a valid envelope address",
+        );
+        if let Value::Object(map) = &mut error {
+            map.insert("invalidRecipients".to_string(), Value::Array(invalid));
+        }
+        return Err(error);
+    }
+    Ok(Envelope {
         mail_from: EnvelopeAddress::bare(mail_from),
         rcpt_to,
-    }
+    })
+}
+
+/// Whether a string may stand as an envelope Address `email`, explicit or
+/// derived: a single line (no CR, LF or NUL), holding `<` or `>` only as
+/// part of a valid mailbox ([`AddrSpec`]). That catches a bracketed SMTP
+/// path (`<a@x>`) while admitting a quoted local part that contains one
+/// (`"a>b"@x`). No other address syntax is enforced: the sender checks
+/// judge MAIL FROM against the identity, and a string that is not a
+/// mailbox permits nothing.
+fn is_envelope_email(email: &str) -> bool {
+    !email.contains(['\r', '\n', '\0'])
+        && (!email.contains(['<', '>']) || AddrSpec::parse(email).is_some())
 }
 
 /// A create's explicit `envelope`: `Ok(None)` when omitted or `null`.
@@ -779,12 +812,7 @@ fn derive_envelope(email: &Email, identity: &str, from: &[String]) -> Envelope {
 /// string-or-null values, or null. A malformed envelope is
 /// `invalidProperties` naming `envelope`.
 ///
-/// An Address `email` is a single-line string. It may not carry `<` or
-/// `>` unless the whole string is an addr-spec: that catches a client
-/// sending a bracketed SMTP path (`<a@x>`) while still admitting a
-/// quoted local part that contains one (`"a>b"@x`). No other address
-/// syntax is enforced here; the sender checks judge MAIL FROM against
-/// the identity, and a string that is not an addr-spec permits nothing.
+/// An Address `email` is a string [`is_envelope_email`] admits.
 fn parse_envelope(sub: &Value) -> Result<Option<Envelope>, Value> {
     let envelope = match sub.get("envelope") {
         None | Some(Value::Null) => return Ok(None),
@@ -804,10 +832,7 @@ fn parse_envelope(sub: &Value) -> Result<Option<Envelope>, Value> {
         let email = obj
             .get("email")
             .and_then(Value::as_str)
-            .filter(|e| {
-                !e.contains(['\r', '\n', '\0'])
-                    && (!e.contains(['<', '>']) || AddrSpec::parse(e).is_some())
-            })
+            .filter(|e| is_envelope_email(e))
             .ok_or_else(|| bad(&format!("{what}.email must be a string")))?;
         let parameters = match obj.get("parameters") {
             None | Some(Value::Null) => None,
@@ -853,8 +878,9 @@ fn parse_envelope(sub: &Value) -> Result<Option<Envelope>, Value> {
 /// instance and every mailbox, so a raw message is judged by the bytes
 /// it will actually send. Coverage is [`identity_permits`]: addr-specs
 /// compared as mailboxes, so `"alias"@x` is the mailbox `alias@x`. An
-/// omitted envelope is never an error: [`derive_envelope`] falls back to
-/// an address the identity permits. The Sender field is not consulted -
+/// omitted envelope is not judged here: [`derive_envelope`] falls back to
+/// an address the identity permits (and refuses only an invalid derived
+/// recipient). The Sender field is not consulted -
 /// From names the author, which is what the identity has to cover.
 /// Returns the From mailboxes it judged.
 fn submission_sender_refusal(

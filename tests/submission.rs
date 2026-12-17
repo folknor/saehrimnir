@@ -1062,6 +1062,52 @@ async fn quoted_local_parts_are_the_mailbox_they_spell() {
     );
 }
 
+/// Envelope addresses are judged by the RFC 5321 mailbox grammar, address
+/// literals included: `[x]` is an RFC 5322 domain-literal but no RFC 5321
+/// address literal, so `"a>b"@[x]` holds a `>` outside any valid mailbox.
+/// An explicit envelope naming it is malformed, and a derived one refuses
+/// the create with `invalidRecipients` listing exactly the failing
+/// addresses, so a stored envelope is always one a client can replay.
+#[tokio::test]
+async fn envelope_addresses_use_the_rfc_5321_mailbox_grammar() {
+    let app = identities_app();
+    let headers = "From: alias@example.com\r\nTo: bob@example.com\r\n";
+    let explicit = |rcpt: &str| {
+        Some(json!({
+            "mailFrom": { "email": "alias@example.com" },
+            "rcptTo": [{ "email": rcpt }],
+        }))
+    };
+    let set = submit_raw(&app, headers, "identity-alias", explicit("\"a>b\"@[x]")).await;
+    assert_eq!(
+        set["notCreated"]["s"]["properties"],
+        json!(["envelope"]),
+        "{set}"
+    );
+    let set = submit_raw(
+        &app,
+        headers,
+        "identity-alias",
+        explicit("\"a>b\"@[192.0.2.1]"),
+    )
+    .await;
+    assert!(set["created"]["s"]["id"].is_string(), "{set}");
+
+    let set = submit_raw(
+        &app,
+        "From: alias@example.com\r\nTo: bob@example.com, \"a>b\"@[x]\r\nCc: \"c>d\"@[192.0.2.1]\r\n",
+        "identity-alias",
+        None,
+    )
+    .await;
+    assert_eq!(set["notCreated"]["s"]["type"], "invalidRecipients", "{set}");
+    assert_eq!(
+        set["notCreated"]["s"]["invalidRecipients"],
+        json!(["\"a>b\"@[x]"]),
+        "{set}"
+    );
+}
+
 /// A KNOWN LIMIT of the header parser, not a contract: mail-parser 1.0.6
 /// closes an angle-addr at the first `>` even inside its quoted local
 /// part, so the From below reads as a broken address and the submission

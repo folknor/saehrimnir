@@ -177,7 +177,10 @@ For tests to verify:
   a JMAP envelope's null reverse path); the domainless
   `RCPT TO:<Postmaster>` as `"Postmaster"`, spelled as sent.
 - The argument grammar is RFC 5321 4.1.2 / 4.1.3, parsed component by
-  component (`src/smtp_path.rs`), separators included: the path starts
+  component, separators included (`src/smtp_path.rs` for the path; the
+  `Mailbox` inside it is the one mailbox grammar in `src/addr_spec.rs`
+  that JMAP identity coverage, the JMAP envelope angle-bracket check and
+  fixture account names also parse with): the path starts
   right after the colon (`MAIL FROM:<x@y>`, no space), and each
   parameter is preceded by exactly one space; trailing spaces and tabs
   at the end of the line are tolerated. The client under test emits

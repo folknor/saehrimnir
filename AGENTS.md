@@ -503,10 +503,22 @@ there.
   `<n>.json`, claimed at startup by its name grammar). See
   `reference/ratatoskr-smtp-surface.md` § "Submission spool".
 - `src/smtp_path.rs` - the RFC 5321 `MAIL FROM:` / `RCPT TO:`
-  argument grammar: the path parsed component by component into the
-  bare mailbox `Submission::from` / `recipients` hold (`""` for the
-  null reverse path), plus the extension parameters. See
+  argument grammar: the path syntax (brackets, null path, source
+  route, `Postmaster`) around the mailbox, giving the bare mailbox
+  `Submission::from` / `recipients` hold (`""` for the null reverse
+  path), plus the extension parameters. See
   `reference/ratatoskr-smtp-surface.md` § "What the mock must capture".
+- `src/addr_spec.rs` - the one mailbox-address grammar (RFC 5321
+  `Mailbox`, strict address literals, UTF-8 lenient), parsed component
+  by component into the spelling as written plus the unquoted local
+  part, and mailbox equality (domain ASCII case-insensitive, local part
+  exact). SMTP paths, JMAP identity coverage and the envelope
+  angle-bracket check, and fixture account names all parse through it.
+- `src/sending_identity.rs` - what a sending identity's address covers
+  (`Coverage`: a concrete mailbox, a bare-`*` wildcard domain, or
+  nothing). The one rule behind the JMAP submission From / MAIL FROM
+  checks and the `[[send_as]]` loader's own-address and account-name
+  rules. See `reference/fixture-format.md` § "Sending identities".
 - `src/graph/` - Microsoft Graph mock. `mod.rs` (router, AppState,
   catchall 404, bearer middleware), `odata.rs` (query parsing,
   pagination cursors, envelope), `search.rs` (message-list `$filter`
@@ -1070,8 +1082,7 @@ account advertises, and bifrost reads them for settings, before every
 send (by id, or the full listing it selects an identity from; a send
 through a shared / delegate account reads the FOREIGN account's) and
 for a scheduled send naming an identity but no From. Every account has
-at least its own-address primary row, so a send always finds a
-concrete identity. Lookups and updates are scoped to the request's
+at least its own-address primary row, one concrete identity. Lookups and updates are scoped to the request's
 `accountId`. A listing over `maxObjectsInGet` is `requestTooLarge`
 (the dispatcher's check, as on every `/get`);
 `fixtures/jmap-many-identities.lua` stages one. Create, and destroy of
@@ -1083,11 +1094,14 @@ foreign is `invalidProperties` before any onSuccess action, a
 `#creationId` resolving first), and the message From (read from the
 assembled header block) must be an address the identity covers
 (`forbiddenFrom`), and so must an explicit envelope MAIL FROM
-(`forbiddenMailFrom`). Addresses compare as addr-specs
-(`jmap_identity::identity_permits`): domain case-insensitively, local
-part exactly once unquoted, a bare `*@domain` identity covering its
-whole domain. An omitted envelope derives MAIL FROM from Sender else
-From, falling back to the identity (RFC 8621 section 7). See
+(`forbiddenMailFrom`). Addresses compare as RFC 5321 mailboxes under
+the one identity rule (`sending_identity::Coverage`, which the
+`[[send_as]]` loader also judges own-address rows by): domain
+case-insensitively, local part exactly once unquoted, a bare
+`*@domain` identity covering its whole domain. An omitted envelope
+derives MAIL FROM from Sender else From, falling back to the identity
+(RFC 8621 section 7), and refuses a derived recipient the explicit
+envelope rule would (`invalidRecipients`). See
 `reference/ratatoskr-jmap-surface.md` § "Identities" and
 "Submissions".
 Any `Email/set` create or update whose result would be an EMPTY
@@ -1785,8 +1799,8 @@ bearer-resolved account; PATCH does a sparse merge on
 `treatAsAlias` (real Gmail's read-only `isPrimary` is silently
 ignored on write; `isDefault: true` clears the other rows' flag).
 The rows are the same sending identities JMAP `Identity` projects,
-and every account carries an implicit primary row for its own
-address, so the list is never empty. A PATCH that changes a
+and every account carries a primary row for its own address
+(authored, else appended by the loader), so the list is never empty. A PATCH that changes a
 JMAP-visible field (`displayName` / `replyToAddress` / `signature`)
 goes through `Fixture::mutate` with `identity_updated`, advancing the
 account state; Gmail-only flags record nothing. Catchall returns Gmail error envelope. Module

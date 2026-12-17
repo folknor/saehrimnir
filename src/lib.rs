@@ -10,6 +10,7 @@
 // idiomatic.
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+pub mod addr_spec;
 pub mod announce;
 pub mod b64;
 pub mod caldav;
@@ -48,6 +49,7 @@ pub mod request_log;
 pub mod routes;
 pub mod run;
 pub mod scenario;
+pub mod sending_identity;
 pub mod sentinel;
 pub mod shared;
 pub mod shutdown;

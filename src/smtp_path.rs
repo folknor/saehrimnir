@@ -6,7 +6,11 @@
 //! The path grammar (RFC 5321 4.1.2) is parsed component by component,
 //! never scanned for the first `>`: a `>` or `"` may sit inside a quoted
 //! local part or a general address literal, and a colon inside an IPv6
-//! literal is not a source route. What is kept:
+//! literal is not a source route. This module owns only the path syntax
+//! around the mailbox - the brackets, the null path, the source route and
+//! `Postmaster`; the `Mailbox` itself, address literals included, is the
+//! one grammar in [`crate::addr_spec`], shared with JMAP and the fixture
+//! loader. What is kept:
 //!
 //! - the mailbox exactly as spelled on the wire (quoting, escapes, case
 //!   and UTF-8 kept; no canonicalisation), without the angle brackets;
@@ -27,16 +31,16 @@
 //! 5321 4.1.1 recommends it); nothing else trailing is.
 //!
 //! Deliberate leniency, stated so it is not mistaken for a check: any
-//! non-ASCII character counts as a letter in a local part, a quoted
-//! string, a domain label and a parameter value (RFC 6531 allows UTF-8
-//! there; IDNA U-label validity is not checked, and `SMTPUTF8` is neither
-//! advertised nor required), and a general address literal's tag is not
-//! checked against the IANA registry.
+//! non-ASCII character counts as a letter in a parameter value (RFC 6531;
+//! `SMTPUTF8` is neither advertised nor required), as it does in the
+//! mailbox (see [`crate::addr_spec`] for the mailbox's own leniencies).
 //!
 //! Refusal reasons are fixed ASCII text: nothing from the client is
 //! echoed into a reply, which keeps it one short, 7-bit line.
 
 use std::collections::BTreeMap;
+
+use crate::addr_spec::{self, AddrSpec};
 
 /// Which path a payload carries: the reverse path of `MAIL FROM:` may be
 /// null (`<>`), the forward path of `RCPT TO:` may not, and only the
@@ -136,12 +140,6 @@ impl Cursor<'_> {
         self.s[self.pos..].chars().next()
     }
 
-    fn bump(&mut self) -> Option<char> {
-        let c = self.peek()?;
-        self.pos += c.len_utf8();
-        Some(c)
-    }
-
     fn eat(&mut self, want: char) -> bool {
         if self.peek() == Some(want) {
             self.pos += want.len_utf8();
@@ -179,197 +177,24 @@ impl Cursor<'_> {
         if self.peek() == Some('@') {
             self.source_route()?;
         }
-        let start = self.pos;
-        self.local_part()?;
-        self.expect('@', "the mailbox has no '@' after its local part")?;
-        if self.peek() == Some('[') {
-            self.address_literal()?;
-        } else {
-            self.domain()?;
-        }
-        let mailbox = self.s[start..self.pos].to_string();
+        let (spec, len) = AddrSpec::parse_prefix(&self.s[self.pos..])?;
+        self.pos += len;
+        let mailbox = spec.spelling().to_string();
         self.expect('>', "the mailbox is not followed by the closing '>'")?;
         Ok(mailbox)
     }
 
-    /// `A-d-l ":"` where `A-d-l = At-domain *( "," At-domain )`.
+    /// `A-d-l ":"` where `A-d-l = At-domain *( "," At-domain )`, each
+    /// `At-domain` a domain name (never an address literal).
     fn source_route(&mut self) -> Parsed<()> {
         loop {
             self.expect('@', "a source-route domain must start with '@'")?;
-            self.domain()?;
+            self.pos += addr_spec::domain_prefix(&self.s[self.pos..])?;
             if !self.eat(',') {
                 break;
             }
         }
         self.expect(':', "the source route is not ended by ':'")
-    }
-
-    /// `Dot-string / Quoted-string`.
-    fn local_part(&mut self) -> Parsed<()> {
-        if self.eat('"') {
-            loop {
-                match self.bump() {
-                    Some('"') => return Ok(()),
-                    Some('\\') => match self.bump() {
-                        Some(' '..='~') => {}
-                        _ => return Err("a backslash in a quoted local part escapes nothing"),
-                    },
-                    Some(c) if is_qtext(c) => {}
-                    Some(_) => return Err("a quoted local part holds a character it may not"),
-                    None => return Err("the quoted local part is not closed"),
-                }
-            }
-        }
-        loop {
-            let atom_start = self.pos;
-            while self.peek().is_some_and(is_atext) {
-                self.bump();
-            }
-            if self.pos == atom_start {
-                return Err("the local part is not a dot-string or a quoted string");
-            }
-            if !self.eat('.') {
-                return Ok(());
-            }
-        }
-    }
-
-    /// `sub-domain *("." sub-domain)`, each `Let-dig [Ldh-str]`.
-    fn domain(&mut self) -> Parsed<()> {
-        loop {
-            let label_start = self.pos;
-            let mut last = None;
-            while let Some(c) = self.peek().filter(|&c| is_let_dig(c) || c == '-') {
-                if self.pos == label_start && c == '-' {
-                    return Err("a domain label starts with '-'");
-                }
-                last = Some(c);
-                self.bump();
-            }
-            match last {
-                None => return Err("a domain label is empty"),
-                Some('-') => return Err("a domain label ends with '-'"),
-                Some(_) => {}
-            }
-            if !self.eat('.') {
-                return Ok(());
-            }
-        }
-    }
-
-    /// `"[" ( IPv4-address-literal / IPv6-address-literal /
-    /// General-address-literal ) "]"`. `dcontent` excludes `[`, `\` and
-    /// `]`, so the first `]` closes the literal.
-    fn address_literal(&mut self) -> Parsed<()> {
-        self.expect('[', "an address literal must start with '['")?;
-        let start = self.pos;
-        loop {
-            match self.bump() {
-                Some(']') => break,
-                Some(c) if is_dcontent(c) => {}
-                Some(_) => return Err("an address literal holds a character it may not"),
-                None => return Err("the address literal is not closed"),
-            }
-        }
-        let literal = &self.s[start..self.pos - 1];
-        if literal.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-            return if is_ipv4(literal) {
-                Ok(())
-            } else {
-                Err("a dotted address literal is not an IPv4 address")
-            };
-        }
-        let Some((tag, content)) = literal.split_once(':') else {
-            return Err("an address literal is neither an IP address nor tagged");
-        };
-        if tag.eq_ignore_ascii_case("IPv6") {
-            return if is_ipv6(content) {
-                Ok(())
-            } else {
-                Err("an IPv6 address literal is not an RFC 5321 IPv6 address")
-            };
-        }
-        // `Standardized-tag = Ldh-str = *( ALPHA / DIGIT / "-" ) Let-dig`.
-        let tag_ok = tag.ends_with(|c: char| c.is_ascii_alphanumeric())
-            && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-        if !tag_ok || content.is_empty() {
-            return Err("a general address literal is not tag ':' content");
-        }
-        Ok(())
-    }
-}
-
-/// RFC 5321 `atext` (RFC 5322 3.2.3), widened to non-ASCII by RFC 6531.
-fn is_atext(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "!#$%&'*+-/=?^_`{|}~".contains(c) || !c.is_ascii()
-}
-
-/// `qtextSMTP`: printable ASCII but `"` and `\`, plus space; non-ASCII
-/// per RFC 6531.
-fn is_qtext(c: char) -> bool {
-    matches!(c, ' '..='!' | '#'..='[' | ']'..='~') || !c.is_ascii()
-}
-
-/// `Let-dig`, with non-ASCII admitted for RFC 6531 U-labels.
-fn is_let_dig(c: char) -> bool {
-    c.is_ascii_alphanumeric() || !c.is_ascii()
-}
-
-/// `dcontent`: printable ASCII but `[`, `\` and `]`.
-fn is_dcontent(c: char) -> bool {
-    matches!(c, '!'..='Z' | '^'..='~')
-}
-
-/// `Snum 3("." Snum)`, `Snum` one to three digits worth at most 255.
-fn is_ipv4(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('.').collect();
-    parts.len() == 4
-        && parts.iter().all(|p| {
-            (1..=3).contains(&p.len())
-                && p.bytes().all(|b| b.is_ascii_digit())
-                && p.parse::<u16>().is_ok_and(|n| n <= 255)
-        })
-}
-
-/// RFC 5321 4.1.3 `IPv6-addr`: `IPv6-full / IPv6-comp / IPv6v4-full /
-/// IPv6v4-comp`. Each 1-4 digit hex group fills one 16-bit slot and a
-/// trailing IPv4 tail fills two. Without `::` the slots are exactly
-/// eight; with one `::` (which stands for at least two zero groups) at
-/// most six are written. The tail is only ever the last component.
-fn is_ipv6(s: &str) -> bool {
-    /// Slots a `:`-separated run of components fills, or `None` when a
-    /// component is empty or not a group (an IPv4 tail is allowed only
-    /// as the last component of the last run).
-    fn slots(run: &str, tail_allowed: bool) -> Option<usize> {
-        if run.is_empty() {
-            return Some(0);
-        }
-        let parts: Vec<&str> = run.split(':').collect();
-        let mut n = 0;
-        for (i, part) in parts.iter().enumerate() {
-            let is_group =
-                (1..=4).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_hexdigit());
-            if is_group {
-                n += 1;
-            } else if tail_allowed && i + 1 == parts.len() && is_ipv4(part) {
-                n += 2;
-            } else {
-                return None;
-            }
-        }
-        Some(n)
-    }
-    match s.split_once("::") {
-        None => slots(s, true) == Some(8),
-        Some((head, tail)) => {
-            if tail.contains("::") || head.ends_with(':') || tail.starts_with(':') {
-                return false;
-            }
-            match (slots(head, false), slots(tail, true)) {
-                (Some(h), Some(t)) => h + t <= 6,
-                _ => false,
-            }
-        }
     }
 }
 
@@ -478,37 +303,6 @@ mod tests {
 
     #[test]
     fn ipv6_literals_follow_the_rfc_5321_grammar() {
-        for ok in [
-            "1:2:3:4:5:6:7:8",
-            "2001:db8::1",
-            "::",
-            "::1",
-            "1::",
-            "1:2:3:4:5:6::",
-            "1:2:3:4:5:6:192.0.2.1",
-            "::ffff:192.000.2.1",
-            "1:2:3:4::192.0.2.1",
-            "FFFF::abcd",
-        ] {
-            assert!(is_ipv6(ok), "{ok:?} must be accepted");
-        }
-        for bad in [
-            "1:2:3:4:5:6:7",
-            "1:2:3:4:5:6:7:8:9",
-            "1:2:3:4:5:6:7::",
-            "1::2::3",
-            "1:::2",
-            ":1::2",
-            "1::2:",
-            "1:2:3:4:5::192.0.2.1",
-            "192.0.2.1::1",
-            "1:2:3:4:5:6:7:192.0.2.1",
-            "12345::",
-            "g::",
-            "",
-        ] {
-            assert!(!is_ipv6(bad), "{bad:?} must be refused");
-        }
         assert_eq!(
             mailbox("<a@[ipv6:2001:db8::1]>", PathKind::Forward).unwrap(),
             "a@[ipv6:2001:db8::1]"
@@ -581,6 +375,8 @@ mod tests {
             "<a@b@c>",
             "<@,bad:u@x>",
             "<@a.b u@x>",
+            // A source route names domains, never address literals.
+            "<@[127.0.0.1]:u@x>",
             "",
         ] {
             assert!(path_error(bad, Forward), "{bad:?} must be refused");

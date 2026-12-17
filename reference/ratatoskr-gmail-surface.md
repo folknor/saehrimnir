@@ -555,7 +555,12 @@ identities (`[[send_as]]`, see `reference/fixture-format.md`), the
 same rows JMAP `Identity` serves. The list is never empty: every
 account carries its own address as the primary (and, unless another
 row is authored default, the default) identity, as real Gmail does.
-PATCH is a sparse merge of `displayName` / `replyToAddress` /
+`{email}` is the row's `sendAsEmail` spelled exactly as the list
+returns it: the lookup is by exact string, so `sales@EXAMPLE.com` or
+`"sales"@example.com` does not find a `sales@example.com` row (and an
+authored primary spelled `"sales"@example.com` is listed under that
+spelling, not the profile's). Rows that spell one mailbox differently
+are distinct resources. PATCH is a sparse merge of `displayName` / `replyToAddress` /
 `signature` / `isDefault` / `treatAsAlias`; `isDefault: true` clears
 the flag on the account's other rows, and `isPrimary` is ignored. A
 non-object body, or a string field holding anything but a string or

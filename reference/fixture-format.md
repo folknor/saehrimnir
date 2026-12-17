@@ -18,9 +18,12 @@ state = "fixture-state"
 [[account]]
 id = "account-1"
 # Used as both the JMAP account name and the address ratatoskr stores
-# in its accounts row. Should be an email-shaped string - the client
-# falls back to it when principals lookup fails (out of scope for v0,
-# but cheap to satisfy). Unique across accounts, compared
+# in its accounts row, and the account's primary sending identity
+# (see "Sending identities"). Must be a concrete RFC 5321 mailbox: it
+# parses as one (`src/addr_spec.rs`), its local part is not the bare
+# `*` wildcard (`a*b@x` and `"*"@x` are fine), it holds exactly one
+# `@` and no whitespace (the OAuth userinfo `email` claim serves it).
+# Unique across accounts, compared
 # case-insensitively: IMAP LOGIN, SMTP AUTH, EWS Autodiscover and the
 # Graph `/users/{segment}` resolver look accounts up by name, and IMAP
 # spells a shared mailbox `#user/<name>/<path>`, so the loader rejects
@@ -881,23 +884,45 @@ is_primary = true                  # only on the account's own address
 
 One table for an account's sending identities, projected by Gmail
 `settings/sendAs` and JMAP `Identity`. Every account has its own
-address (`[[account]] name`) as its primary identity: if no row names
-it, the loader appends one (no name, no signatures) after the authored
-rows, in account order. So the identity list is never empty.
+address (`[[account]] name`) as its primary identity: if no row is
+that address, the loader appends one (no name, no signatures) after
+the authored rows, in account order. So the identity list is never
+empty.
+
+Addresses are judged by the one identity rule the JMAP submission
+checks also use (`src/sending_identity.rs`, see
+`reference/ratatoskr-jmap-surface.md` § "Identities"): a row is the
+account's OWN address when it is concretely the same mailbox - domain
+compared ASCII case-insensitively, local part exactly once a
+quoted-string is unquoted. So for account `sales@example.com` the rows
+`"sales"@example.com` and `sales@EXAMPLE.com` are its own address,
+while `Sales@example.com` is another mailbox (an alias, and the
+primary is still appended), and a wildcard `*@example.com` never is,
+even for account `"*"@example.com`.
 
 Validation:
 
-- `(account_id, send_as_email)` is unique (address compared
-  case-insensitively).
+- `(account_id, send_as_email)` is unique by exact spelling: the
+  spelling is the Gmail `sendAs/{email}` resource key. Rows that only
+  name the same mailbox (`sales@x`, `"sales"@x`) may coexist, which
+  stages several personas of one address.
 - `reply_to_address` and `reply_to` are mutually exclusive. Gmail
   shows the first reply-to address only.
 - An empty string in `display_name` / `signature` / `text_signature`
   is the same as leaving it out.
-- `[[account]] name` must not contain `*`: it is the account's
-  primary identity, and a wildcard is not a usable From.
-- `is_primary = true` on any other address is an error, and so is
-  `is_primary = false` on the account's own address (it is always the
-  primary).
+- `[[account]] name` must be a concrete mailbox (see `[[account]]`):
+  it is the account's primary identity, which must be a From address
+  of its own; a wildcard is a pattern, not an address, and a string
+  that is no mailbox permits nothing.
+- The primary is the own-address row: with one, that row (`is_primary
+  = false` on it is an error); with several, exactly one must say
+  `is_primary = true` (the others may say `false` or nothing); with
+  none, the appended row. `is_primary = true` on any other row is an
+  error.
+- A row whose address is no mailbox is accepted and permits nothing
+  (a JMAP submission naming it is `forbiddenFrom`). bifrost refuses to
+  pick a default identity from a listing holding a row it cannot read,
+  so such a row is a negative fixture for that path.
 - At most one `is_default = true` per account; with none, the primary
   is the default.
 - `id` defaults to `identity-<account_id>-<send_as_email>` with every
