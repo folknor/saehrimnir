@@ -478,9 +478,9 @@ pub(super) fn report(
         Ok(f) => f,
         Err(r) => return r,
     };
-    let props = match ReportProps::from_root(root) {
-        Ok(p) => p.unwrap_or_else(ReportProps::etag_and_data),
-        Err(m) => return malformed(&m),
+    let props = match ReportProps::parse(root, false) {
+        Ok(props) => props,
+        Err(response) => return response,
     };
     let mut ms = Multistatus::new(xml::CALDAV);
     // Empty-207 mode: a calendar flagged `caldav_empty_report` returns

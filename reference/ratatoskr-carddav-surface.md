@@ -1,7 +1,8 @@
 # Ratatoskr's CardDAV client surface
 
 The CardDAV listener (`src/carddav/`) projects the shared
-`[[contact_folder]]` and `[[contact]]` fixture records. Start it with
+`[[contact_folder]]` and `[[contact]]` fixture records and the
+account directory. Start it with
 `--carddav-port` and read the bound port from the `CARDDAV` readiness
 line.
 
@@ -9,13 +10,14 @@ line.
 
 | Verb | Path | Purpose |
 |---|---|---|
-| `OPTIONS` | any | Returns `DAV: 1, 3, addressbook` and `Allow`. |
+| `OPTIONS` | personal DAV routes | Returns `DAV: 1, 3, addressbook` and `Allow`. |
 | `PROPFIND` | `/` or `/.well-known/carddav` | Discover the current principal. |
 | `PROPFIND` | `/principals/{user}/` | Discover `addressbook-home-set`. |
 | `PROPFIND` | `/addressbooks/{user}/` | List address books with Depth 1. |
 | `PROPFIND` | `/addressbooks/{user}/{book}/` | Read the book's properties with Depth 0, or also list cards with Depth 1. |
 | `PROPFIND` | `/addressbooks/{user}/{book}/{contact}.vcf` | Read card properties. |
 | `REPORT` | `/addressbooks/{user}/{book}/` | Fetch cards by href or query by text. |
+| `PROPFIND`, `REPORT` | `/directory/{user}/` | Discover gateway properties or query the account directory. |
 | `GET` | card URL | Read vCard and ETag. |
 | `PUT` | card URL | Create or replace a card. |
 | `DELETE` | card URL | Remove a card. |
@@ -27,6 +29,7 @@ line.
 path segment before XML escaping. Incoming paths are decoded per
 segment. The listener emits card hrefs with the `.vcf` suffix and accepts
 paths with or without it. Books and cards resolve within the named account.
+Account and address book ids must be non-empty and cannot be `.` or `..`.
 
 ## Discovery flow
 
@@ -40,8 +43,9 @@ Depth defaults to 0, and the mock lists at most one level of members.
 
 1. PROPFIND on `/` or `/.well-known/carddav` returns 207 with the
    requested `current-user-principal` or `principal-URL` pointing to
-   `/principals/{user}/`. A Basic username matching an account id
-   selects that principal. Otherwise discovery uses the primary account.
+   `/principals/{user}/`. A recognized bearer token or a Basic username
+   matching an account id selects that principal. Otherwise discovery uses
+   the primary account.
 2. PROPFIND on that principal returns the requested
    `addressbook-home-set` pointing to `/addressbooks/{user}/`.
    The requested `displayname` is the URL principal's account name.
@@ -57,11 +61,10 @@ A Depth 1 PROPFIND on an address book returns the book and its
 cards. Cards expose `getetag` and `getcontenttype` when requested.
 A Depth 0 PROPFIND on the book can check its CTag before listing.
 
-`REPORT addressbook-multiget` takes direct `DAV:href` children.
-The listener resolves the path within the requested book and returns a
-207 with one response per href, echoing the request href. Each match
-includes `getetag` and full `address-data` regardless of property
-selection. Missing or out-of-book hrefs receive a per-resource 404.
+`REPORT addressbook-multiget` takes one or more direct `DAV:href` children.
+The listener resolves each path within the requested book and returns a
+207 with one response per href, echoing the request href including an
+absolute URI. Missing or out-of-book hrefs receive a per-resource 404.
 
 `REPORT addressbook-query` requires a CardDAV filter. An empty filter
 matches the whole book. A nonempty filter combines its `prop-filter`
@@ -76,7 +79,7 @@ applicable. It supports `contains`, `equals`, `starts-with` and
 uses Rust's Unicode lowercase mapping. `i;ascii-casemap` and
 `i;octet` are also supported.
 
-Query results use the requested DAV property selection. The text
+Query and multiget results use the same DAV property selection. The text
 search requests `DAV:resourcetype` and `DAV:getetag`; requesting
 `C:address-data` includes the entire vCard. Omitting the selector
 returns the ETag and full card. Malformed query bodies return 400.
@@ -90,7 +93,31 @@ the requested unsigned count. When more cards match, the 207
 includes a response-level 507 for the request URI with
 `DAV:number-of-matches-within-limits`. Ordinary books accept the
 directory query's any-of filter over FN, EMAIL, N and NICKNAME.
-The listener currently advertises no directory gateway.
+
+## Directory gateway
+
+Request `CARDDAV:directory-gateway` on the requesting account's
+principal. It returns one href, `/directory/{user}/`, when the account
+has directory access. `[[account]] directory = true` can stage an empty
+directory. With the field omitted, having any `[[directory_person]]` rows
+grants access. Without access the property returns a 404 propstat.
+Only the account selected by the listener's discovery rules can use its
+gateway. Requests to another account's gateway or one without access
+return 404.
+
+The gateway sits outside the address book home. Its PROPFIND
+`resourcetype` includes DAV collection, CardDAV address book and the
+CardDAV directory marker. PROPFIND lists just the collection at any
+depth. The gateway accepts `addressbook-query` with the same filters,
+selectors and limit as a personal book. An unmodeled report gets 403
+with `DAV:supported-report`. Other verbs on the collection return 405,
+and individual result hrefs are available only as query identities.
+
+Each row is a vCard 3.0 projection of a directory person with its
+fixture id as UID and a content-derived ETag. An id such as
+`people/a` has href `/directory/{user}/people%2Fa.vcf`. Directory
+rows are immutable for the lifetime of the fixture and never enter
+personal contact listings or writes.
 
 GET returns the vCard with `Content-Type: text/vcard; charset=utf-8`
 and an ETag.

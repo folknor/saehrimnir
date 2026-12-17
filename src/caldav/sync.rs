@@ -85,7 +85,6 @@ fn token_state(
 /// holding one numeric `nresults`.
 struct SyncRequest {
     token: String,
-    props: ReportProps,
     limit: Option<usize>,
 }
 
@@ -104,7 +103,6 @@ fn parse_request(root: &xml::Element) -> Result<SyncRequest, String> {
     if !matches!(level, "1" | "infinite") {
         return Err(format!("sync-level {level:?} is not 1 or infinite"));
     }
-    let props = ReportProps::from_root(root)?.ok_or("needs a DAV:prop")?;
     let limit = match root.sole_child(xml::DAV, "limit")? {
         None => None,
         Some(limit) => Some(
@@ -117,11 +115,7 @@ fn parse_request(root: &xml::Element) -> Result<SyncRequest, String> {
                 .map_err(|_| "nresults is not a number")?,
         ),
     };
-    Ok(SyncRequest {
-        token,
-        props,
-        limit,
-    })
+    Ok(SyncRequest { token, limit })
 }
 
 /// Serve `sync-collection` on `{user}`'s calendar `cal`.
@@ -147,6 +141,11 @@ pub(super) fn report(
     let request = match parse_request(root) {
         Ok(r) => r,
         Err(msg) => return bad_request(&format!("sync-collection: {msg}")),
+    };
+
+    let props = match ReportProps::parse(root, true) {
+        Ok(props) => props,
+        Err(response) => return response,
     };
 
     // The calendar's members, indexed once: a delta resolves each
@@ -183,14 +182,14 @@ pub(super) fn report(
         None => {
             for ev in calendar_events(fixture, user, &cal.id) {
                 let href = event_href(user, &cal.id, &ev.id);
-                request.props.write_row(&mut ms, fixture, &href, ev);
+                props.write_row(&mut ms, fixture, &href, ev);
             }
         }
         Some(delta) => {
             for id in delta.created.iter().chain(&delta.updated) {
                 let href = event_href(user, &cal.id, id);
                 match members.get(id.as_str()) {
-                    Some(ev) => request.props.write_row(&mut ms, fixture, &href, ev),
+                    Some(ev) => props.write_row(&mut ms, fixture, &href, ev),
                     None => ms.status(&href, "HTTP/1.1 404 Not Found"),
                 }
             }

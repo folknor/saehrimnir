@@ -85,7 +85,6 @@ pub struct Handles {
     pub token_store: crate::oauth::TokenStore,
     pub request_log: crate::request_log::RequestLog,
     pub latency: crate::latency::LatencyKnob,
-    pub push: crate::push::PushHub,
     /// The process TLS acceptor. `Some` makes a plaintext connection
     /// advertise and honour `STARTTLS`; it is also what the
     /// implicit-TLS listener handshakes with. `None` (the test
@@ -103,7 +102,6 @@ impl Handles {
             token_store: crate::oauth::TokenStore::default(),
             request_log: crate::request_log::RequestLog::default(),
             latency: crate::latency::LatencyKnob::default(),
-            push: crate::push::PushHub::new(),
             tls: None,
         }
     }
@@ -222,7 +220,6 @@ async fn run_connection(
         token_store,
         request_log,
         latency,
-        push,
         tls,
     } = handles;
     let primary_account_id = fixture
@@ -242,7 +239,6 @@ async fn run_connection(
         selection: None,
         account_id: primary_account_id,
         connection_id,
-        push,
         qresync_enabled: false,
         condstore_enabled: false,
         tls,
@@ -402,12 +398,6 @@ struct Conn {
     /// harness scripts group entries by session (one LOGIN +
     /// N SELECTs vs N LOGINs + N SELECTs).
     connection_id: u64,
-    /// Provider push hub. An `IDLE` command registers a waiter here for
-    /// the connection's account; the test-admin state-mutation trigger
-    /// (`POST /test/fixture/step` -> `PushHub::emit_state_advance`) wakes
-    /// it so the idling client observes the change. Shared with the
-    /// JMAP WebSocket / Gmail Pub/Sub / Graph webhook surfaces.
-    push: crate::push::PushHub,
     /// Whether the client has `ENABLE QRESYNC`d this session (RFC 7162
     /// Section 3.1). Gates the expunge-report shape on `UID MOVE` /
     /// `UID EXPUNGE`: a QRESYNC-enabled connection gets `* VANISHED`,
@@ -2005,7 +1995,8 @@ impl Conn {
         // Wake on the *owning* account's state advance (the shared
         // folder's owner for a shared selection, else our own).
         let mut idle_rx = self
-            .push
+            .fixture
+            .push()
             .register_imap_idle(self.effective_account().to_string());
         // Re-read the rights AFTER the waiter is registered: an ACL change
         // landing between the pre-command refresh and the registration

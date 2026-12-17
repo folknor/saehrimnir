@@ -476,7 +476,7 @@ A loop is staged as written; detecting it is the client's job.
 ## Streaming notifications (wired to PushHub)
 
 Streaming subscriptions use the shared `crate::push::PushHub` and the same
-fixture step trigger as the JMAP, Gmail and Graph push surfaces.
+account transitions as the JMAP, Gmail and Graph push surfaces.
 
 - `Subscribe` registers the bearer-resolved account's mailbox folders and
   event types and returns a minted `SubscriptionId`. Explicit folders use
@@ -504,8 +504,8 @@ fixture step trigger as the JMAP, Gmail and Graph push surfaces.
   account's subscription. With enforcement off, poll and unsubscribe
   accept a subscription id from any account.
 
-Committed fixture steps and raw mail injections stage item events from the
-mailbox memberships at the two ends of the step. Each event carries a
+Committed account transitions stage item events from the mailbox
+memberships at the two ends of each transition. Each event carries a
 watermark derived from the account state and event ordinal, a UTC timestamp
 at the mock epoch (2026-01-01) plus the account's transition count in seconds,
 and real `ItemId` and `ParentFolderId` handles. The item handle uses the
@@ -513,19 +513,19 @@ Graph item id. A newly delivered item adds `NewMailEvent` to its
 `CreatedEvent` in each receiving folder other than Sent or Drafts, unless
 the message carries the draft flag. A single-folder move within an account
 produces `MovedEvent` with both folder ids. A move and flag change in the
-same step produce one move event. Other membership changes produce creates
+same transition produce one move event. Other membership changes produce creates
 and deletes per affected folder, and an item still in a folder produces a
-modify event when the step touches it.
+modify event when the transition touches it.
 
 Folder-object events compare the committed mailbox records before and after
-the step. Creation emits `CreatedEvent`, deletion emits `DeletedEvent` with
+the transition. Creation emits `CreatedEvent`, deletion emits `DeletedEvent` with
 the previous parent, and a changed parent emits `MovedEvent` with
 `FolderId`, `ParentFolderId`, `OldFolderId`, and `OldParentFolderId`.
 A move with a simultaneous rename emits one move event. Other changed
 mailbox properties emit `ModifiedEvent`. Top-level folders use the
 account's mailbox root as the parent. Unchanged mailbox records, including
 count-only changes and UID resets, produce no folder event. Folder events
-follow item events from the same step and share their watermark sequence.
+follow item events from the same transition and share their watermark sequence.
 
 Delivery is limited to requested event types and folders. Explicit
 subscriptions match the immediate parent at either end of a move, and

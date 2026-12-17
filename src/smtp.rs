@@ -377,7 +377,6 @@ pub async fn serve(
     tls_acceptor: Option<Arc<TlsAcceptor>>,
     request_log: crate::request_log::RequestLog,
     latency: crate::latency::LatencyKnob,
-    push: crate::push::PushHub,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     loop {
@@ -394,10 +393,9 @@ pub async fn serve(
                         let tls = tls_acceptor.clone();
                         let req_log = request_log.clone();
                         let lat = latency.clone();
-                        let hub = push.clone();
                         let mut sd = shutdown.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = serve_connection(stream, log, disp, fix, store, tls, req_log, lat, hub, &mut sd).await {
+                            if let Err(e) = serve_connection(stream, log, disp, fix, store, tls, req_log, lat, &mut sd).await {
                                 eprintln!("saehrimnir: smtp connection {peer}: {e}");
                             }
                         });
@@ -428,7 +426,6 @@ pub async fn serve_connection<S>(
     tls_acceptor: Option<Arc<TlsAcceptor>>,
     request_log: crate::request_log::RequestLog,
     latency: crate::latency::LatencyKnob,
-    push: crate::push::PushHub,
     shutdown: &mut watch::Receiver<bool>,
 ) -> std::io::Result<()>
 where
@@ -452,7 +449,6 @@ where
         tls_active: false,
         request_log,
         latency,
-        push,
         account_id: primary_account_id,
         connection_id: crate::connection_id::next(),
         dropped: false,
@@ -506,9 +502,6 @@ struct Conn {
     tls_active: bool,
     request_log: crate::request_log::RequestLog,
     latency: crate::latency::LatencyKnob,
-    /// Push hub a Sent filing (`[smtp] file_sent`) announces on, so IMAP
-    /// IDLE, JMAP WebSocket and the other push surfaces observe it.
-    push: crate::push::PushHub,
     /// Account this connection's pending submission belongs to.
     /// Initialised to the fixture's primary at connect; `AUTH`
     /// rebinds when a SASL response names (PLAIN / LOGIN) or
@@ -1107,11 +1100,7 @@ impl Conn {
             ops: vec![ChangeOp::EmailCreate(Box::new(email))],
         };
         match crate::test_admin::commit_step(&mut fix, &step) {
-            Ok(committed) => {
-                drop(fix);
-                self.push.emit_state_advance(&committed.pushes);
-                Some(id)
-            }
+            Ok(_) => Some(id),
             Err((_, payload)) => {
                 eprintln!("saehrimnir: smtp Sent filing refused: {payload}");
                 None
@@ -1208,7 +1197,6 @@ mod tests {
                 None,
                 crate::request_log::RequestLog::default(),
                 crate::latency::LatencyKnob::default(),
-                crate::push::PushHub::new(),
                 &mut rx,
             )
             .await
@@ -1512,7 +1500,6 @@ mod tests {
                 None,
                 crate::request_log::RequestLog::default(),
                 crate::latency::LatencyKnob::default(),
-                crate::push::PushHub::new(),
                 &mut rx,
             )
             .await

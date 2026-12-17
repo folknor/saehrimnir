@@ -116,8 +116,7 @@ Advertised in v0:
   reply of an unencrypted connection. See "Connection lifecycle".
 
 - `IDLE` (RFC 2177) - advertised in CAPABILITY and implemented. The
-  test-admin state-mutation trigger (`POST /test/fixture/step` ->
-  `PushHub::emit_state_advance`) wakes an idling connection, which
+  shared fixture's account transition wakes an idling connection, which
   diffs the selected mailbox against the session's view (what SELECT
   and earlier IDLE reports told it) and emits, in this order: removals
   as `* VANISHED <uids>` once the connection has `ENABLE QRESYNC`d

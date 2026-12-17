@@ -438,7 +438,7 @@ async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
         request_log: request_log.clone(),
         token_store: token_store.clone(),
         latency: crate::latency::LatencyKnob::new(),
-        push: crate::push::PushHub::new(),
+        push: fixture.push().clone(),
         open_fault: crate::open_fault::OpenFault::new(),
         announce_counts: crate::announce::AnnounceCounters::default(),
         announce_barriers: crate::announce::Barriers::default(),
@@ -490,7 +490,6 @@ async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
         token_store: shared.token_store.clone(),
         request_log: request_log.clone(),
         latency: shared.latency.clone(),
-        push: shared.push.clone(),
         tls: Some(Arc::clone(&tls_identity.acceptor)),
     };
     if let Some(b) = imap {
@@ -523,7 +522,6 @@ async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
             Some(Arc::clone(&tls_identity.acceptor)),
             request_log.clone(),
             shared.latency.clone(),
-            shared.push.clone(),
             shutdown_rx.clone(),
         )));
     }

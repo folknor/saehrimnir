@@ -1098,9 +1098,9 @@ Graph message id is a handle over replaceable content
   `translateExchangeIds` returns), and its change feeds are keyed by it:
   `messages/delta` reports the edit as one updated row, a later delete
   of the replacement through any protocol as the item's tombstone.
-  Where a transition is pushed (the change-script path; a direct Graph
-  write publishes no push), the Graph notification classifies message
-  changes by the item, so a replacement there reads `updated`.
+  Both direct writes and scripted changes publish on account state
+  advances. The Graph notification classifies message changes by the
+  item, so a replacement there reads `updated`.
 - JMAP sees the old Email destroyed and a new one created
   (`Email/changes`; a draft also carrying IMAP `\Deleted` is invisible
   to JMAP at both ends, so neither is reported); the old id and its
@@ -1174,8 +1174,8 @@ and message rules return shaped responses without storing writes.
 - `POST /v1.0/subscriptions` -> 201 with a minted id + echoed
   `expirationDateTime` / `resource`; PATCH renew echoes the new
   expiration; DELETE 204. Only driven in
-  `PushMode::GraphSubscriptions`. A committed change step fans out
-  notifications to the touched accounts. Each account's `changeType`
+  `PushMode::GraphSubscriptions`. A direct or scripted account transition
+  fans out notifications to the touched accounts. Each account's `changeType`
   and representative `resourceData.id` use net message presence at the
   two ends of the transition. Precedence is `created`, `deleted`, then
   `updated`. A message reissued in the same account is an update. An
@@ -1249,7 +1249,8 @@ mailbox folders (`account/push/ews.rs`).
   its REST id: a pure function, always free of whitespace and control
   characters (the client refuses a translated id holding either). It is
   untyped - EWS types a handle by position, so a message and a mailbox
-  may share a REST id. A public-folder id may never start `ews.`.
+  may share a REST id. Authored mailbox ids are non-empty. A
+  public-folder id may never start `ews.`.
 - One answer per input, in input order: `{ sourceId, targetId }` when
   the id names a message or mailbox of the prefix's account, else
   `{ sourceId, errorDetails: { code: "ErrorInvalidIdMalformed",

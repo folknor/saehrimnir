@@ -354,7 +354,6 @@ async fn reset_fixture(State(state): State<AppState>) -> StatusCode {
     state.submission_log.clear();
     state.shared.request_log.clear();
     state.shared.latency.clear();
-    state.shared.push.clear();
     state.shared.open_fault.clear();
     // Uploaded cloud files and open upload sessions. Their id counters
     // keep counting, so an upload URL from before the reset 404s rather
@@ -365,6 +364,7 @@ async fn reset_fixture(State(state): State<AppState>) -> StatusCode {
     }
     {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+        state.shared.push.clear();
         // The epoch survives the rewind and moves, under the same guard
         // that swaps the image, so an IMAP session that SELECTed before
         // it is stale even when every UIDVALIDITY came back unchanged.
@@ -387,11 +387,9 @@ async fn reset_fixture(State(state): State<AppState>) -> StatusCode {
     // Deliberately no `emit_state_advance`: the rewind lands no
     // transition and every per-account state token returns to its
     // baseline value, one a consumer may already hold, so a push here
-    // would announce a token whose history has changed under it. Nor
-    // does reset fence pushes already emitted or in flight (a step
-    // emits after releasing its guard; Gmail / Graph deliveries are
-    // spawned). The harness quiesces around a reset instead; see the
-    // reset bullet in `reference/orchestration.md`.
+    // would announce a token whose history has changed under it. The
+    // writer guard orders the hub clear against committed publications.
+    // Already emitted frames and HTTP deliveries can still be in flight.
     state.shared.push.wake_all_imap();
     StatusCode::NO_CONTENT
 }
@@ -942,16 +940,17 @@ pub(crate) fn advance_change_cursor_locked(
 
     *cursor += 1;
     let cursor_after = *cursor;
-    on_commit(fix.reset_epoch, &committed.pushes);
+    on_commit(
+        fix.reset_epoch,
+        fix.account_logs
+            .pending_pushes
+            .as_deref()
+            .unwrap_or_default(),
+    );
 
     let new_state = fix.primary_state().to_string();
     let fixture_name = fix.name.clone();
     drop(fix);
-
-    // Fire the push surfaces (JMAP StateChange / Gmail Pub/Sub / Graph
-    // webhook) for the touched accounts. No-op for accounts with no
-    // registered subscriber. See `crate::push`.
-    shared.push.emit_state_advance(&committed.pushes);
 
     Ok(StepResult::Applied(Box::new(AppliedStep {
         step_id: step.id,
@@ -963,13 +962,10 @@ pub(crate) fn advance_change_cursor_locked(
     })))
 }
 
-/// A step applied and recorded under the caller's fixture guard, with
-/// the push snapshots its touched accounts need. The caller drops the
-/// guard and then hands `pushes` to `PushHub::emit_state_advance`.
+/// A step applied and recorded under the caller's fixture guard.
 pub(crate) struct CommittedStep {
     trans: crate::fixture::Transition,
     moved: Vec<String>,
-    pub(crate) pushes: Vec<crate::push::AccountPush>,
 }
 
 /// The one transaction every admin-side mutation runs: atomic apply of
@@ -1038,23 +1034,6 @@ pub(crate) fn commit_step(
         return Err((code, payload));
     }
 
-    // Snapshot which accounts this diff touches before `diff` is
-    // consumed by `record_transition`, so the push trigger below can
-    // fire per touched account (a mutation on account B must never
-    // push account A). `accounts_touched` resolves ownership the same
-    // way `record_transition` advances per-account logs.
-    let diff_for_push = diff.clone();
-    // Each touched account's Gmail counter before the commit, so the
-    // Pub/Sub gate below can tell this commit's transition from an
-    // older tail (see `Fixture::gmail_history_advanced`).
-    let counters_before: std::collections::BTreeMap<String, u64> = fix
-        .accounts_touched(&diff_for_push)
-        .into_iter()
-        .map(|a| {
-            let before = fix.gmail_history_id(&a) - 1;
-            (a, before)
-        })
-        .collect();
     let mut stale_windows: std::collections::HashMap<_, _> = step
         .ops
         .iter()
@@ -1080,52 +1059,7 @@ pub(crate) fn commit_step(
         fix.retain_retired_inventory(email, window);
     }
 
-    // Build the push snapshots while the fixture guard is held.
-    let mut ews_events = crate::push::ews::events(
-        saved_emails.as_deref().unwrap_or_default(),
-        saved_mailboxes.as_deref(),
-        fix,
-        &trans,
-    );
-    let pushes: Vec<crate::push::AccountPush> = fix
-        .accounts_touched(&diff_for_push)
-        .into_iter()
-        .map(|acct_id| {
-            let email_address = fix
-                .account(&acct_id)
-                .map(|a| a.name.clone())
-                .unwrap_or_default();
-            // Bind every borrow of `acct_id` to a local so its temporary
-            // ends here; otherwise the borrows live to the end of the
-            // closure block and collide with the `account_id: acct_id`
-            // move below (E0505).
-            let state = fix.state_for(&acct_id).to_string();
-            let history_id = fix.gmail_history_id(&acct_id);
-            let has_calendars = fix.calendars_for(&acct_id).next().is_some();
-            let has_contacts = fix.contact_folders_for(&acct_id).next().is_some();
-            let (change_type, resource_id) = crate::push::graph_message_change(&trans, &acct_id);
-            let gmail_history = counters_before
-                .get(&acct_id)
-                .is_some_and(|&before| fix.gmail_history_advanced(&acct_id, before));
-            crate::push::AccountPush {
-                state,
-                history_id,
-                gmail_history,
-                has_calendars,
-                has_contacts,
-                change_type,
-                resource_id,
-                email_address,
-                ews_events: ews_events.remove(&acct_id).unwrap_or_default(),
-                account_id: acct_id,
-            }
-        })
-        .collect();
-    Ok(CommittedStep {
-        trans,
-        moved,
-        pushes,
-    })
+    Ok(CommittedStep { trans, moved })
 }
 
 /// `POST /test/email` -> deliver one raw RFC 822 message into the
@@ -1245,10 +1179,9 @@ async fn inject_email(State(state): State<AppState>, body: Option<Json<Value>>) 
         id: format!("inject:{id}"),
         ops: vec![crate::fixture::ChangeOp::EmailCreate(Box::new(email))],
     };
-    let committed = match commit_step(&mut fix, &step) {
-        Ok(c) => c,
-        Err((code, payload)) => return (code, Json(payload)).into_response(),
-    };
+    if let Err((code, payload)) = commit_step(&mut fix, &step) {
+        return (code, Json(payload)).into_response();
+    }
     let uids: Map<String, Value> = mailbox_ids
         .iter()
         .map(|mb| {
@@ -1262,7 +1195,6 @@ async fn inject_email(State(state): State<AppState>, body: Option<Json<Value>>) 
         .collect();
     let new_state = fix.state_for(&account_id).to_string();
     drop(fix);
-    state.shared.push.emit_state_advance(&committed.pushes);
 
     Json(json!({
         "ok": true,
@@ -1974,6 +1906,14 @@ fn apply_change_step(
                 diff.event_destroyed_parents.push(record.calendar_id);
             }
             ChangeOp::ContactFolderCreate(folder) => {
+                if !crate::fixture::valid_collection_segment(&folder.id) {
+                    return Err(step_apply_error(
+                        &step.id,
+                        i,
+                        "invalidProperties",
+                        "contact_folder_create id must be a non-empty DAV path segment other than . or ..",
+                    ));
+                }
                 let mut folder = (**folder).clone();
                 if fix.contact_folders.iter().any(|f| f.id == folder.id) {
                     return Err(step_apply_error(

@@ -1078,12 +1078,8 @@ fn parse_component(
                         .ok_or_else(|| format!("DURATION {value:?} does not parse"))?,
                 );
             }
-            "ORGANIZER" => organizer = parse_address_cl(&cl),
-            "ATTENDEE" => {
-                if let Some(a) = parse_attendee_cl(&cl) {
-                    attendees.push(a);
-                }
-            }
+            "ORGANIZER" => organizer = Some(parse_address_cl(&cl)?),
+            "ATTENDEE" => attendees.push(parse_attendee_cl(&cl)?),
             "X-MICROSOFT-CDO-ALLDAYEVENT" if value.eq_ignore_ascii_case("TRUE") => {
                 all_day_hint = true;
             }
@@ -2027,28 +2023,47 @@ fn unfold_lines(body: &str) -> Vec<String> {
     out
 }
 
-/// Parse an `ORGANIZER` / `ATTENDEE` line: `NAME[;CN="..."]:mailto:address`.
-/// `mailto:` strip is case-insensitive: RFC 5545 examples and Apple
-/// Calendar emit `MAILTO:` uppercase, lowercase clients emit
-/// `mailto:`, both must round-trip without leaving the prefix
-/// embedded in `address.email`.
-fn parse_address_cl(cl: &ContentLine<'_>) -> Option<Address> {
-    let email = strip_mailto_prefix(cl.value).to_string();
+/// The shared event model exposes mailbox addresses to every protocol.
+fn parse_address_cl(cl: &ContentLine<'_>) -> Result<Address, String> {
+    let value = cl.value;
+    let email = match value.split_once(':') {
+        Some((scheme, mailbox)) if scheme.eq_ignore_ascii_case("mailto") => mailbox,
+        Some((scheme, _))
+            if scheme
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)) =>
+        {
+            return Err(format!(
+                "{} uses an unsupported calendar address scheme",
+                cl.name
+            ));
+        }
+        _ => value,
+    };
+    // JMAP and CalDAV currently carry mailto escape spelling through the
+    // shared field. Changing it to a decoded mailbox takes both codecs.
     let name = cl
         .params
         .iter()
         .find(|(p, v)| p == "CN" && !v.is_empty())
         .map(|(_, v)| unescape_param(v));
-    Some(Address { email, name })
+    Ok(Address {
+        email: email.to_string(),
+        name,
+    })
 }
 
 /// Parse an `ATTENDEE` line into an [`EventAttendee`]: the address
-/// (via [`parse_address`]) plus the `PARTSTAT` parameter carrying the
+/// (via [`parse_address_cl`]) plus the `PARTSTAT` parameter carrying the
 /// RSVP status (`NEEDS-ACTION` / `ACCEPTED` / `DECLINED` /
 /// `TENTATIVE`). An absent / unrecognised PARTSTAT defaults to
 /// needs-action. This is the read half of the CalDAV RSVP round trip;
 /// a PUT with the self attendee's PARTSTAT patched lands here.
-fn parse_attendee_cl(cl: &ContentLine<'_>) -> Option<EventAttendee> {
+fn parse_attendee_cl(cl: &ContentLine<'_>) -> Result<EventAttendee, String> {
     let address = parse_address_cl(cl)?;
     let status = cl
         .params
@@ -2056,20 +2071,7 @@ fn parse_attendee_cl(cl: &ContentLine<'_>) -> Option<EventAttendee> {
         .filter(|(p, _)| p == "PARTSTAT")
         .find_map(|(_, v)| ParticipationStatus::parse(v))
         .unwrap_or_default();
-    Some(EventAttendee { address, status })
-}
-
-/// Case-insensitive `mailto:` prefix strip. Apple Calendar emits
-/// `MAILTO:` uppercase per the RFC 5545 examples; lowercase clients
-/// emit `mailto:`. Both must produce the same `address.email` so a
-/// PUT round-trip doesn't surface `mailto:MAILTO:bob@x` (the
-/// re-emit unconditionally adds the lowercase prefix).
-fn strip_mailto_prefix(value: &str) -> &str {
-    if value.len() >= 7 && value[..7].eq_ignore_ascii_case("mailto:") {
-        &value[7..]
-    } else {
-        value
-    }
+    Ok(EventAttendee { address, status })
 }
 
 #[cfg(test)]
@@ -2475,6 +2477,23 @@ mod tests {
                 "{mailto} prefix not stripped"
             );
         }
+    }
+
+    #[test]
+    fn calendar_address_put_refuses_uri_schemes_other_than_mailto() {
+        for property in ["ORGANIZER", "ATTENDEE"] {
+            let body = vevent(&format!(
+                "DTSTART:20260101T090000Z\r\n{property}:urn:uuid:example\r\n"
+            ));
+            assert!(
+                parse_vevent(&body)
+                    .unwrap_err()
+                    .contains("unsupported calendar address scheme")
+            );
+        }
+        let body = vevent("DTSTART:20260101T090000Z\r\nATTENDEE:abcdefé@example.test\r\n");
+        let parsed = parse_vevent(&body).unwrap();
+        assert_eq!(parsed.attendees[0].address.email, "abcdefé@example.test");
     }
 
     #[test]

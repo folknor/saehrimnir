@@ -87,7 +87,7 @@ is_subscribed = true     # optional; defaults to true
 
 Validation at load time:
 
-- `id` is unique across mailboxes.
+- `id` is non-empty and unique across mailboxes.
 - `role`, if present, is one of the seven recognized values.
   Returning an unknown role is fine (client maps to "other") but
   rejecting at load time keeps fixtures honest.
@@ -834,14 +834,11 @@ display_name = "Auto Collected"  # optional
 emails = ["auto@example.test"]
 phones = [{ number = "+15550000", kind = "work" }]  # optional
 
-# Directory (GAL) people - people:listDirectoryPeople /
-# searchDirectoryPeople. Whether an account may read its directory is
-# its `[[account]] directory` key: true = permitted (with no rows, an
-# empty page), false = refused (403, which the client reports as a
-# terminal authorization refusal; declaring rows too is a load error),
-# absent = permitted exactly when the account has directory_person
-# rows. The gate is judged before search and paging, so a permitted
-# search with no matches is an empty page, never a 403.
+# Account directory (GAL) people, shared by People and CardDAV.
+# [[account]] directory = true permits lookup even with no rows.
+# false refuses lookup, and declaring rows with false is a load error.
+# With the key absent, the account can look up its directory if it
+# has any directory_person rows.
 [[directory_person]]
 id = "people/dir1"             # People resource name
 display_name = "Directory Person"
@@ -855,6 +852,12 @@ department = "Platform"
 All three carry an optional `account_id` (defaults to primary).
 Lua builders: `contact_group({...})`, `other_contact({...})`,
 `directory_person({...})`.
+
+People refuses unavailable directories with 403. CardDAV advertises
+the gateway only when the requesting account has directory access.
+Both apply the permission before filtering, so a permitted search
+with no matches succeeds with an empty result. Graph derives its
+directory from the declared accounts.
 
 ## Master categories (optional)
 
@@ -1457,6 +1460,10 @@ The mock refuses to start (non-zero exit, stderr message) if:
 - Two emails share an `id`.
 - No `[[account]]` block is declared.
 - Two declared accounts share an `id`.
+- An account, calendar, or contact folder id is empty, `.` or `..`.
+  These ids occupy complete DAV URL path segments. The same rule
+  applies to MKCALENDAR's decoded id and to `contact_folder_create`
+  when its change step runs.
 - More than one account is declared and either none or more than
   one is flagged `primary = true`.
 - An email has neither `body_text` nor `body_html`.
@@ -1608,8 +1615,8 @@ Op contracts:
   distinguish a move from a flag flip.
 - **`email_destroy`**: array of email-id strings.
 - **`mailbox_create`**: array of mailbox tables (same fields as
-  the top-level `mailbox` builder). Apply time validates the
-  declared `parent_id` and rejects duplicates.
+  the top-level `mailbox` builder). Loading rejects an empty `id`.
+  Apply time validates the declared `parent_id` and rejects duplicates.
 - **`mailbox_update`**: array of `{ id, name?, parent_id?,
   sort_order?, role?, is_subscribed? }`. Routes through
   `apply_mailbox_patch`.

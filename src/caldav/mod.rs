@@ -777,92 +777,53 @@ fn handle_report(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8])
     dav_error(StatusCode::FORBIDDEN, "<D:supported-report/>")
 }
 
-/// Which properties a REPORT's `<D:prop>` asked for, among the four a
-/// calendar member serves. Anything else requested is collected into
-/// `missing` for the 404 propstat, echoed under its own namespace.
-pub(crate) struct ReportProps {
-    resource_type: bool,
-    pub etag: bool,
-    pub content_type: bool,
-    pub data: bool,
-    pub missing: String,
-}
+/// The shared DAV selection, with calendar data registered only on REPORT rows.
+struct ReportProps(PropertySelection);
 
 impl ReportProps {
-    /// Read the root's `<D:prop>`; `None` when the body names none,
-    /// `Err` when it names two.
-    pub(crate) fn from_root(root: &xml::Element) -> Result<Option<Self>, String> {
-        let Some(prop) = root.sole_child(xml::DAV, "prop")? else {
-            return Ok(None);
-        };
-        let mut out = Self {
-            resource_type: false,
-            etag: false,
-            content_type: false,
-            data: false,
-            missing: String::new(),
-        };
-        for p in &prop.children {
-            if p.is(xml::DAV, "resourcetype") {
-                out.resource_type = true;
-            } else if p.is(xml::DAV, "getetag") {
-                out.etag = true;
-            } else if p.is(xml::DAV, "getcontenttype") {
-                out.content_type = true;
-            } else if p.is(xml::CALDAV, "calendar-data") {
-                out.data = true;
-            } else {
-                out.missing.push_str(&format!(
-                    r#"<{} xmlns="{}"/>"#,
-                    p.local,
-                    xml::escape(p.ns.as_deref().unwrap_or("")),
+    fn parse(root: &xml::Element, require_prop: bool) -> Result<Self, Response> {
+        let selection = PropertySelection::from_root(root).map_err(|msg| bad_request(&msg))?;
+        if require_prop && !matches!(selection, Some(PropertySelection::Explicit(_))) {
+            return Err(bad_request("sync-collection needs a DAV:prop"));
+        }
+        for data in xml::selected_properties(root).filter(|el| el.is(xml::CALDAV, "calendar-data"))
+        {
+            if data.attr("version").is_some_and(|v| v != "2.0")
+                || data
+                    .attr("content-type")
+                    .is_some_and(|t| !t.eq_ignore_ascii_case("text/calendar"))
+            {
+                return Err(dav_error(
+                    StatusCode::FORBIDDEN,
+                    "<C:supported-calendar-data/>",
+                ));
+            }
+            if !data.children.is_empty() || !data.text.trim().is_empty() {
+                return Err(bad_request(
+                    "calendar-data supports only the full calendar object",
                 ));
             }
         }
-        Ok(Some(out))
+        Ok(Self(selection.unwrap_or_else(|| {
+            PropertySelection::explicit(&[(xml::DAV, "getetag"), (xml::CALDAV, "calendar-data")])
+        })))
     }
 
-    /// The legacy shape for a REPORT body with no `<D:prop>`: the etag
-    /// and the iCalendar body.
-    pub(crate) fn etag_and_data() -> Self {
-        Self {
-            resource_type: false,
-            etag: true,
-            content_type: false,
-            data: true,
-            missing: String::new(),
-        }
-    }
-
-    /// Write `ev`'s row: the requested properties it has, and a 404
-    /// propstat for the ones no member has.
-    pub(crate) fn write_row(
+    fn write_row(
         &self,
         ms: &mut Multistatus,
         fixture: &crate::fixture::Fixture,
         href: &str,
         ev: &crate::fixture::Event,
     ) {
-        let mut found = String::new();
-        if self.resource_type {
-            found.push_str("<D:resourcetype/>");
-        }
-        if self.etag {
-            found.push_str(&format!(
-                "<D:getetag>{}</D:getetag>",
-                xml::escape(&event_etag(fixture, &ev.id))
-            ));
-        }
-        if self.content_type {
-            found.push_str("<D:getcontenttype>text/calendar; component=vevent</D:getcontenttype>");
-        }
-        if self.data {
-            found.push_str(&format!(
+        let mut props = event_resource_props(fixture, ev, &self.0);
+        props.add(xml::CALDAV, "calendar-data", || {
+            format!(
                 "<C:calendar-data>{}</C:calendar-data>",
                 xml::escape(&event_body(ev))
-            ));
-        }
-        ms.props(href, &found, &self.missing);
+            )
+        });
+        props.write(ms, href);
     }
 }
 
@@ -876,9 +837,9 @@ fn report_multiget(
     calendar_id: &str,
     root: &xml::Element,
 ) -> Response {
-    let props = match ReportProps::from_root(root) {
-        Ok(p) => p.unwrap_or_else(ReportProps::etag_and_data),
-        Err(msg) => return bad_request(&format!("calendar-multiget: {msg}")),
+    let props = match ReportProps::parse(root, false) {
+        Ok(props) => props,
+        Err(response) => return response,
     };
     let mut ms = Multistatus::new(xml::CALDAV);
     for href in root.children_named(xml::DAV, "href") {
@@ -1359,6 +1320,10 @@ fn handle_mkcalendar(state: &AppState, path: &str, body: &[u8]) -> Response {
             _ => return not_found(path),
         }
     };
+
+    if !crate::fixture::valid_collection_segment(&calendar_id) {
+        return bad_request("calendar id must be a non-empty DAV path segment other than . or ..");
+    }
 
     let display_name =
         xml::text_value(body_str, "displayname").unwrap_or_else(|| calendar_id.clone());

@@ -1,0 +1,28 @@
+name = "CardDAV account directories"
+
+[[account]]
+id = "first"
+name = "first@example.test"
+primary = true
+directory = true
+
+[[account]]
+id = "second"
+name = "second@example.test"
+
+[[account]]
+id = "refused"
+name = "refused@example.test"
+directory = false
+
+[[directory_person]]
+id = "people/z"
+account_id = "second"
+display_name = "Second Match"
+emails = ["two@corp.test"]
+
+[[directory_person]]
+id = "people/a"
+account_id = "second"
+display_name = "First Match"
+emails = ["one@corp.test"]

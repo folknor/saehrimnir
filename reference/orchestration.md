@@ -191,6 +191,16 @@ feature gate guards these. All routes are scoped under `/test/`.
 - `GET /test/push/jmap` / `GET /test/push/graph` -> what the push
   hub emitted: JMAP `StateChange` frames, and Graph change
   notifications as `{ "notification_url", "namespace", "body" }`.
+
+  Each account transition recorded on the live fixture, whether from a
+  direct protocol write, a scripted or announced step, a raw mail injection
+  or an SMTP Sent filing, supplies one snapshot for that account. The server
+  releases the fixture write lock before publishing snapshots in commit order
+  to the in-process queues, logs and sinks. Graph and Gmail HTTP callbacks are
+  scheduled in that order and run asynchronously. Gmail publishes only when
+  the account transition carries Gmail history. EWS queues only matching
+  mailbox item and folder events. A request that records no transition emits
+  no state push.
 - `GET /test/push/subscriptions` -> every registered Graph
   subscription as `{ "id", "account_id", "resource", "change_type",
   "notification_url", "namespace", "emits" }`, ordered by id.
@@ -361,11 +371,12 @@ feature gate guards these. All routes are scoped under `/test/`.
   event): per-account state tokens rewind with the image to their
   baseline values, which a consumer may already have seen, so any
   push would name a token that no longer means what it did.
-  Reset also does not cancel or fence a push already emitted or in
-  flight. Quiescing therefore means: no step, `/test/email`,
-  `/test/gmail/pubsub/*` or other admin request and no consumer
-  request in flight, and pending push deliveries landed or
-  discarded, before the reset.
+  Reset clears the push registries and logs after all earlier committed
+  transition snapshots reach the hub, before any new transition can publish.
+  It does not recall frames already queued to live connections or cancel
+  HTTP deliveries in flight. The harness still quiesces consumer and admin
+  requests, including subscriptions, and lets outstanding deliveries land
+  or be discarded before resetting.
 
   A connection that authenticated before the reset keeps the
   account it bound, including an IMAP or SMTP session bound through

@@ -909,16 +909,26 @@ async fn put_refuses_what_neither_the_model_nor_the_residue_can_hold() {
 }
 
 async fn dav_xml(app: &axum::Router, method: &str, href: &str, body: &str) -> (StatusCode, String) {
+    dav_xml_with_headers(app, method, href, &[], body).await
+}
+
+async fn dav_xml_with_headers(
+    app: &axum::Router,
+    method: &str,
+    href: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (StatusCode, String) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(href)
+        .header("Depth", "1");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
     let response = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(href)
-                .header("Depth", "1")
-                .body(Body::from(body.to_owned()))
-                .unwrap(),
-        )
+        .oneshot(request.body(Body::from(body.to_owned())).unwrap())
         .await
         .unwrap();
     let status = response.status();
@@ -1173,4 +1183,108 @@ async fn propfind_selectors_and_href_round_trips() {
         "{body}"
     );
     assert_eq!(call(&app, "GET", &contact, &[], "").await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn multiget_projects_selected_properties_and_preserves_each_href() {
+    let (app, _) = shared_router();
+    let absolute = format!("http://localhost{BOOK}contact-001.vcf");
+    let outside = "/addressbooks/account-1/cf-vendors/contact-100.vcf";
+    let body = format!(
+        r#"<C:addressbook-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+          <D:prop><D:getcontenttype/><C:unavailable/></D:prop>
+          <D:href>{absolute}</D:href><D:href>{outside}</D:href>
+        </C:addressbook-multiget>"#
+    );
+    let (status, xml) = dav_xml(&app, "REPORT", BOOK, &body).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(
+        xml.contains(&format!("<D:href>{absolute}</D:href>")),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(&format!(
+            "<D:href>{outside}</D:href><D:status>HTTP/1.1 404 Not Found"
+        )),
+        "{xml}"
+    );
+    assert!(xml.contains("<D:getcontenttype>"), "{xml}");
+    assert!(xml.contains("<unavailable xmlns="), "{xml}");
+    assert!(
+        !xml.contains("<D:getetag>") && !xml.contains("BEGIN:VCARD"),
+        "{xml}"
+    );
+
+    let unsupported = body.replace(
+        "<D:prop><D:getcontenttype/><C:unavailable/></D:prop>",
+        r#"<D:allprop/><D:include><C:address-data><C:prop name="EMAIL"/></C:address-data></D:include>"#,
+    );
+    let (status, xml) = dav_xml(&app, "REPORT", BOOK, &unsupported).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(xml.contains("supported-address-data"), "{xml}");
+}
+
+#[tokio::test]
+async fn directory_is_discovered_and_queried_under_the_requesting_account() {
+    let fixture = fixture::load(std::path::Path::new("fixtures/carddav-directory.toml")).unwrap();
+    let shared = SharedHandles::for_test(fixture);
+    let app = router(&shared);
+    let token = shared.token_store.mint("authorization_code", "second");
+    let bearer = format!("Bearer {token}");
+    let secondary = [("Authorization", bearer.as_str())];
+    let discovery = r#"<D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+      <D:prop><D:current-user-principal/><C:directory-gateway/></D:prop>
+    </D:propfind>"#;
+    let (_, xml) = dav_xml_with_headers(&app, "PROPFIND", "/", &secondary, discovery).await;
+    assert!(
+        xml.contains("<D:href>/principals/second/</D:href>"),
+        "{xml}"
+    );
+
+    let gateway = "/directory/second/";
+    let (_, xml) = dav_xml_with_headers(
+        &app,
+        "PROPFIND",
+        "/principals/second/",
+        &secondary,
+        discovery,
+    )
+    .await;
+    assert!(
+        xml.contains(&format!("<C:directory-gateway><D:href>{gateway}")),
+        "{xml}"
+    );
+    let (_, xml) = dav_xml_with_headers(&app, "PROPFIND", gateway, &secondary, "").await;
+    assert!(xml.contains("<C:directory/>"), "{xml}");
+    assert_eq!(xml.matches("<D:response>").count(), 1);
+
+    let query = query_body(
+        "<D:getetag/><C:address-data/>",
+        "anyof",
+        &text_filter("EMAIL", "corp.test"),
+        "<C:limit><C:nresults>1</C:nresults></C:limit>",
+    );
+    let (status, xml) = dav_xml_with_headers(&app, "REPORT", gateway, &secondary, &query).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(xml.contains("/directory/second/people%2Fa.vcf"), "{xml}");
+    assert!(
+        xml.contains("UID:people/a") && xml.contains("EMAIL:one@corp.test"),
+        "{xml}"
+    );
+    assert!(xml.contains("507 Insufficient Storage"), "{xml}");
+    assert!(!xml.contains("people%2Fz"), "{xml}");
+    assert_eq!(
+        call(&app, "REPORT", gateway, &[], &query).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&app, "PUT", gateway, &secondary, "").await,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    let (status, xml) = dav_xml(&app, "REPORT", "/directory/first/", &query).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(!xml.contains("<D:response"), "{xml}");
+    let (_, xml) = dav_xml(&app, "PROPFIND", "/principals/refused/", discovery).await;
+    assert!(!xml.contains("<C:directory-gateway>"), "{xml}");
 }

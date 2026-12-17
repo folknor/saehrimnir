@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::fixture::{
     Contact, ContactAddress, ContactEmail, ContactOrganization, ContactPhone, ContactPhoto,
-    VCardLine, VCardName, VCardResidue,
+    DirectoryPerson, VCardLine, VCardName, VCardResidue,
 };
 
 /// Serialize a fixture [`Contact`] into a vCard 3.0 body (CRLF line
@@ -48,36 +48,9 @@ pub(crate) fn contact_to_vcard(contact: &Contact) -> String {
     if contact.malformed_vcard {
         return malformed_vcard(contact);
     }
-    let mut out = String::new();
-    push_line(&mut out, "BEGIN:VCARD");
-    push_line(&mut out, "VERSION:3.0");
-    push_line(&mut out, &format!("UID:{}", escape_text(&contact.id)));
     let display = contact.display_name.as_deref().unwrap_or("");
-    push_line(&mut out, &format!("FN:{}", escape_text(display)));
-    // N is mandatory in vCard 3.0: the stored structured name while it
-    // still belongs to this display name, else the whole display name in
-    // the family-name slot so a 3.0-strict parser accepts the card.
-    push_line(&mut out, &format!("N:{}", served_n(contact)));
-    for email in &contact.emails {
-        push_line(
-            &mut out,
-            &format!(
-                "EMAIL{}:{}",
-                type_params(email.label.as_deref(), email.primary),
-                escape_text(&email.address)
-            ),
-        );
-    }
-    for phone in &contact.phones {
-        push_line(
-            &mut out,
-            &format!(
-                "TEL{}:{}",
-                type_params(phone.kind.as_deref(), phone.primary),
-                escape_text(&phone.number)
-            ),
-        );
-    }
+    let mut out = card_header(&contact.id, display, &served_n(contact));
+    push_channels(&mut out, &contact.emails, &contact.phones);
     push_organizations(&mut out, &contact.organizations);
     for address in contact.addresses.iter().filter(|a| !a.is_formatted_only()) {
         push_line(&mut out, &adr_line(address));
@@ -91,6 +64,49 @@ pub(crate) fn contact_to_vcard(contact: &Contact) -> String {
     push_residue(&mut out, contact);
     push_line(&mut out, "END:VCARD");
     out
+}
+
+/// The same vCard name, email, phone and organization projection for a directory row.
+pub(super) fn directory_to_vcard(person: &DirectoryPerson) -> String {
+    let display = person.display_name.as_deref().unwrap_or("");
+    let mut out = card_header(&person.id, display, &derived_n(display));
+    push_channels(&mut out, &person.emails, &person.phones);
+    push_organizations(&mut out, &person.organizations);
+    push_line(&mut out, "END:VCARD");
+    out
+}
+
+fn card_header(id: &str, display: &str, structured_name: &str) -> String {
+    let mut out = String::new();
+    push_line(&mut out, "BEGIN:VCARD");
+    push_line(&mut out, "VERSION:3.0");
+    push_line(&mut out, &format!("UID:{}", escape_text(id)));
+    push_line(&mut out, &format!("FN:{}", escape_text(display)));
+    push_line(&mut out, &format!("N:{structured_name}"));
+    out
+}
+
+fn push_channels(out: &mut String, emails: &[ContactEmail], phones: &[ContactPhone]) {
+    for email in emails {
+        push_line(
+            out,
+            &format!(
+                "EMAIL{}:{}",
+                type_params(email.label.as_deref(), email.primary),
+                escape_text(&email.address)
+            ),
+        );
+    }
+    for phone in phones {
+        push_line(
+            out,
+            &format!(
+                "TEL{}:{}",
+                type_params(phone.kind.as_deref(), phone.primary),
+                escape_text(&phone.number)
+            ),
+        );
+    }
 }
 
 /// The stored unmodelled lines, verbatim. A grouped line is regrouped as

@@ -3221,3 +3221,50 @@ async fn discovery_hrefs_round_trip_escaped_account_ids() {
     let (status, _) = send_with(app, "PROPFIND", &home, Some("0"), "").await;
     assert_eq!(status, StatusCode::MULTI_STATUS);
 }
+
+#[tokio::test]
+async fn mkcalendar_refuses_decoded_dot_segments() {
+    for id in [".", "..", "%2e", ".%2E", "%2e%2e"] {
+        let (status, _) = send(
+            "MKCALENDAR",
+            &format!("/calendars/account-1/{id}/"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn multiget_handles_dav_selectors_and_refuses_calendar_data_expansion() {
+    let collection = "/calendars/account-1/cal-work/";
+    for (selector, expected) in [
+        ("<D:allprop/>", StatusCode::MULTI_STATUS),
+        ("<D:propname/>", StatusCode::MULTI_STATUS),
+        (
+            r#"<D:prop><C:calendar-data><C:expand start="20260101T000000Z" end="20270101T000000Z"/></C:calendar-data></D:prop>"#,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let body = format!(
+            r#"<C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+              {selector}<D:href>{collection}ev-001.ics</D:href>
+            </C:calendar-multiget>"#
+        );
+        let (status, xml) = send("REPORT", collection, None, &body).await;
+        assert_eq!(status, expected, "{xml}");
+        assert!(!xml.contains("BEGIN:VCALENDAR"), "{xml}");
+        if selector == "<D:allprop/>" {
+            assert!(
+                xml.contains("<D:getetag>") && !xml.contains("calendar-data"),
+                "{xml}"
+            );
+        } else if selector == "<D:propname/>" {
+            assert!(
+                xml.contains("calendar-data") && xml.contains("<getetag"),
+                "{xml}"
+            );
+        }
+    }
+}

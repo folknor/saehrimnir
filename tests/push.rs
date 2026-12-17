@@ -158,6 +158,94 @@ async fn jmap_websocket_statechange_fires_on_step() {
     assert_eq!(log[0]["changed"]["account-1"]["Email"], "inc-0.1");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_graph_and_admin_writes_publish_in_commit_order() {
+    let (jmap, gmail, graph, shared) = routers();
+    let mut ws = shared.push.register_jmap_ws("account-1".to_string());
+    let mut idle = shared.push.register_imap_idle("account-1".to_string());
+    assert_eq!(
+        post(
+            &gmail,
+            "/gmail/v1/users/me/watch",
+            json!({
+                "topicName": "projects/p/topics/mail"
+            })
+        )
+        .await
+        .status(),
+        StatusCode::OK,
+    );
+
+    let mut writes = tokio::task::JoinSet::new();
+    for index in 0..12 {
+        let graph = graph.clone();
+        writes.spawn(async move {
+            let response = post(
+                &graph,
+                "/v1.0/me/mailFolders",
+                json!({
+                    "displayName": format!("Folder {index}")
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::CREATED);
+        });
+    }
+    let admin = jmap.clone();
+    writes.spawn(async move { step(&admin, "new").await });
+    while let Some(result) = writes.join_next().await {
+        result.unwrap();
+    }
+
+    let log = shared.push.jmap_log();
+    assert_eq!(log.len(), 13);
+    for (index, frame) in log.iter().enumerate() {
+        assert_eq!(
+            frame["changed"]["account-1"]["Email"],
+            format!("inc-0.{}", index + 1)
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&ws.try_recv().unwrap()).unwrap(),
+            *frame
+        );
+        idle.try_recv().unwrap();
+    }
+    assert!(ws.try_recv().is_err());
+    assert!(idle.try_recv().is_err());
+    // Only the message delivery advances Gmail history with content.
+    assert_eq!(shared.push.pubsub_messages().len(), 1);
+
+    let rejected = post(
+        &graph,
+        "/v1.0/me/messages/missing-message/move",
+        json!({
+            "destinationId": "mb-archive",
+        }),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::NOT_FOUND);
+    assert_eq!(shared.push.jmap_log().len(), 13);
+
+    let subscription = create_subscription(&graph, "me/messages", "direct-write").await;
+    let moved = post(
+        &graph,
+        "/v1.0/me/messages/email-001/move",
+        json!({
+            "destinationId": "mb-archive",
+        }),
+    )
+    .await;
+    assert_eq!(moved.status(), StatusCode::CREATED);
+    assert_eq!(shared.push.jmap_log().len(), 14);
+    assert_eq!(shared.push.pubsub_messages().len(), 2);
+    let notifications = shared.push.graph_log();
+    assert_eq!(notifications.len(), 1);
+    let change = &notifications[0]["body"]["value"][0];
+    assert_eq!(change["subscriptionId"], subscription);
+    assert_eq!(change["changeType"], "updated");
+    assert_eq!(change["resourceData"]["id"], "email-001");
+}
+
 #[tokio::test]
 async fn jmap_session_advertises_websocket_capability() {
     let (jmap, _gmail, _graph, _shared) = routers();
@@ -618,18 +706,9 @@ async fn imap_idle_observes_exists_and_expunge_on_step() {
     let (server, mut client) = tokio::io::duplex(32 * 1024);
     let (_tx, rx) = watch::channel(false);
     let fix = std::sync::Arc::clone(&shared.fixture);
-    let push = shared.push.clone();
     let task = tokio::spawn(async move {
         let mut rx = rx;
-        imap::serve_connection(
-            server,
-            imap::Handles {
-                push,
-                ..imap::Handles::new(fix)
-            },
-            &mut rx,
-        )
-        .await
+        imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
     });
 
     // LOGIN, SELECT INBOX (2 baseline emails), enter IDLE.
@@ -690,18 +769,9 @@ async fn imap_idle_under_qresync_reports_vanished_flags_and_pre_idle_arrivals() 
     let (server, mut client) = tokio::io::duplex(32 * 1024);
     let (_tx, rx) = watch::channel(false);
     let fix = std::sync::Arc::clone(&shared.fixture);
-    let push = shared.push.clone();
     let task = tokio::spawn(async move {
         let mut rx = rx;
-        imap::serve_connection(
-            server,
-            imap::Handles {
-                push,
-                ..imap::Handles::new(fix)
-            },
-            &mut rx,
-        )
-        .await
+        imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
     });
 
     client
@@ -754,18 +824,9 @@ async fn imap_silent_store_does_not_hide_an_external_flag_change_from_idle() {
     let (server, mut client) = tokio::io::duplex(32 * 1024);
     let (_tx, rx) = watch::channel(false);
     let fix = std::sync::Arc::clone(&shared.fixture);
-    let push = shared.push.clone();
     let task = tokio::spawn(async move {
         let mut rx = rx;
-        imap::serve_connection(
-            server,
-            imap::Handles {
-                push,
-                ..imap::Handles::new(fix)
-            },
-            &mut rx,
-        )
-        .await
+        imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
     });
 
     client

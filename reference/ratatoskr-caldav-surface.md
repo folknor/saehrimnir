@@ -39,6 +39,8 @@ declared.) Generated resource hrefs percent-encode each segment
 outside RFC 3986 `unreserved` before XML escaping. Request paths are
 decoded per segment, so an id holding `/`, `%`, `?` or `#` still
 names one resource. Multiget responses echo the request hrefs.
+Account and calendar ids must be non-empty and cannot be `.` or `..`.
+MKCALENDAR also rejects decoded dot segments.
 
 A calendar's members are the events whose calendar id AND owning
 account match the URL. `DELETE` on a calendar keeps its events, so
@@ -152,11 +154,16 @@ body (unbalanced, an undeclared prefix, an entity other than the five
 predefined ones or a character reference) is 400, and the report is
 chosen by the expanded name of the root element. A root naming no
 modelled report is 403 with `<D:supported-report/>`. Each member row
-carries exactly the properties the body's `<D:prop>` names among
-`resourcetype` (empty for an event), `getetag`, `getcontenttype` and
-`C:calendar-data`, plus a 404
-propstat for any other requested property; a body with no `<D:prop>`
-gets `getetag` and `calendar-data`.
+can select `resourcetype` (empty for an event), `getetag`,
+`getcontenttype` and `C:calendar-data` with `D:prop`. Unavailable
+properties get a 404 propstat. Query and multiget also accept
+`D:allprop` (base DAV properties, plus any `D:include`) and
+`D:propname` (available names). They default to `getetag` and
+`calendar-data` when the body has no selector. Sync-collection requires
+`D:prop`. Data is the full calendar object, as requested by the client
+with a bare `C:calendar-data` element. Component subsets and recurrence
+expansion return 400. Unsupported calendar data formats return 403
+with `C:supported-calendar-data`.
 
 `REPORT calendar-multiget` reads the root's `<D:href>` children and
 returns one row per href, echoing the href as sent. Hrefs may be
@@ -335,6 +342,10 @@ The structured projection emits one VCALENDAR with a master VEVENT:
 - `ORGANIZER` - `mailto:{email}` with optional `CN`.
 - `ATTENDEE` - one line per attendee with `mailto:{email}`, optional
   `CN`, and `PARTSTAT`. PUT reads back the attendee participation status.
+  PUT accepts mailto values (case-insensitive scheme) and legacy bare
+  mailbox values. URI schemes other than mailto return 400 because the
+  shared organizer and attendee fields hold mailbox addresses.
+  Escapes on a mailto value are carried through as written.
 - `CN` is a parameter value, not TEXT: RFC 6868 caret escapes (`^^`,
   `^'` for a quote, `^n` for a line break), quoted when it holds `:`,
   `;` or `,`. PUT reads content lines quote-aware, so a colon or

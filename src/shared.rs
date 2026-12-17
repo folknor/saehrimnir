@@ -1,20 +1,12 @@
-//! Shared protocol-handle bag.
+//! Shared process handles used by the protocol routers.
 //!
-//! `SharedHandles` is the four-handle bundle that every HTTP-based
-//! `AppState` needs: the fixture, the optional Lua dispatcher, the
-//! cross-protocol request log, and the OAuth token store. Each
-//! protocol's `AppState` embeds one of these as `pub shared` and
-//! adds protocol-specific extras alongside (e.g. `submission_log`
-//! and `base_url` on `routes::AppState`).
-//!
-//! Why not a single `AppState` for all three routers: axum's
-//! `State<T>` typing wants distinct types per-router so a Graph
-//! handler can't reach for a JMAP-only field by accident, and the
-//! protocol-specific extras genuinely don't belong on the others.
-//! Sharing only the four genuinely-shared handles is the minimum
-//! that keeps the construction sites readable.
+//! Each router keeps its own state type for protocol-specific fields and
+//! shares the live fixture, callback dispatcher and process services here.
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::ops::{Deref, DerefMut};
+use std::sync::{
+    Arc, LockResult, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 
 use crate::fixture::Fixture;
 use crate::latency::LatencyKnob;
@@ -24,22 +16,93 @@ use crate::open_fault::OpenFault;
 use crate::push::PushHub;
 use crate::request_log::RequestLog;
 
-/// Shared, mutex-protected handle to the live `Fixture`. Cloning is
-/// cheap (an `Arc` bump). Holders acquire `.read()` for the read
-/// paths and `.write()` for the JMAP `Email/set` / `Mailbox/set`
-/// mutators (see `reference/fixture-format.md`). The single fixture-level
-/// lock fits the read-heavy / narrow-mutation profile and avoids the
-/// locking discipline a per-resource scheme would demand. Guards are
-/// held only for the duration of an in-memory walk; never across a
-/// `.await` or a Lua dispatcher callback (those would deadlock on the
-/// next call).
-pub type FixtureHandle = Arc<RwLock<Fixture>>;
+/// The live fixture and its publication boundary. Writers take the
+/// publication mutex first. They release the fixture lock before publishing
+/// and keep the publication mutex until the hub has accepted every snapshot.
+pub type FixtureHandle = Arc<FixtureLock>;
 
-/// Construct a `FixtureHandle` around an owned `Fixture`. Centralised
-/// so test helpers and `run.rs` don't have to spell `Arc::new(
-/// RwLock::new(...))` themselves.
-pub fn handle(fixture: Fixture) -> FixtureHandle {
-    Arc::new(RwLock::new(fixture))
+pub struct FixtureLock {
+    fixture: RwLock<Fixture>,
+    publication: Mutex<()>,
+    push: PushHub,
+}
+
+impl FixtureLock {
+    pub fn read(&self) -> LockResult<RwLockReadGuard<'_, Fixture>> {
+        self.fixture.read()
+    }
+
+    pub fn write(&self) -> LockResult<FixtureWriteGuard<'_>> {
+        // The fixture lock reports failed mutations. A publication panic
+        // happens after the fixture has committed and must not poison it.
+        let publication = self
+            .publication
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (mut fixture, poisoned) = match self.fixture.write() {
+            Ok(fixture) => (fixture, false),
+            Err(error) => (error.into_inner(), true),
+        };
+        fixture.account_logs.pending_pushes = Some(Vec::new());
+        let guard = FixtureWriteGuard {
+            fixture: Some(fixture),
+            _publication: publication,
+            push: &self.push,
+        };
+        if poisoned {
+            Err(PoisonError::new(guard))
+        } else {
+            Ok(guard)
+        }
+    }
+
+    pub fn push(&self) -> &PushHub {
+        &self.push
+    }
+}
+
+/// Releases the fixture before forwarding snapshots. Neither the guard
+/// nor push publication runs across an await or a Lua callback.
+pub struct FixtureWriteGuard<'a> {
+    fixture: Option<RwLockWriteGuard<'a, Fixture>>,
+    _publication: MutexGuard<'a, ()>,
+    push: &'a PushHub,
+}
+
+impl Deref for FixtureWriteGuard<'_> {
+    type Target = Fixture;
+
+    fn deref(&self) -> &Fixture {
+        self.fixture.as_deref().expect("fixture guard released")
+    }
+}
+
+impl DerefMut for FixtureWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Fixture {
+        self.fixture.as_deref_mut().expect("fixture guard released")
+    }
+}
+
+impl Drop for FixtureWriteGuard<'_> {
+    fn drop(&mut self) {
+        let mut fixture = self.fixture.take().expect("fixture guard released");
+        let pushes = fixture.account_logs.pending_pushes.take();
+        drop(fixture);
+        if let Some(pushes) = pushes
+            && !std::thread::panicking()
+        {
+            self.push.emit_state_advance(&pushes);
+        }
+    }
+}
+
+pub fn handle(mut fixture: Fixture) -> FixtureHandle {
+    fixture.observed.ews = Some(crate::push::ews::MailState::new(&fixture));
+    Arc::new(FixtureLock {
+        fixture: RwLock::new(fixture),
+        publication: Mutex::new(()),
+        push: PushHub::new(),
+    })
 }
 
 #[derive(Clone)]
@@ -68,9 +131,8 @@ pub struct SharedHandles {
     pub latency: LatencyKnob,
     /// Provider push hub: the shared registry behind the JMAP
     /// WebSocket, Gmail Pub/Sub, and Graph webhook surfaces. Cloning
-    /// is an `Arc` bump. The test-admin step path fires it on every
-    /// state advance; the client-facing subscribe endpoints register
-    /// into it. See `crate::push`.
+    /// is an `Arc` bump. The fixture handle publishes transition snapshots
+    /// to the same hub the subscribe endpoints register with.
     pub push: PushHub,
     /// Forced JMAP session-open failure knob. Armed / cleared over the
     /// `/test/jmap/fail-open` control plane; the `session` handler
@@ -96,16 +158,18 @@ impl SharedHandles {
     /// Capture the loaded fixture as the reset baseline and create its live handle.
     /// Clone these handles for every router serving the same fixture.
     pub fn for_test(fixture: Fixture) -> Self {
-        let baseline = Arc::new(fixture.clone());
+        let fixture = handle(fixture);
+        let baseline = Arc::new(fixture.read().expect("fixture lock poisoned").clone());
+        let push = fixture.push().clone();
         Self {
-            fixture: handle(fixture),
+            fixture,
             baseline,
             change_cursor: Arc::new(Mutex::new(0)),
             dispatcher: None,
             request_log: RequestLog::default(),
             token_store: TokenStore::default(),
             latency: LatencyKnob::default(),
-            push: PushHub::new(),
+            push,
             open_fault: OpenFault::default(),
             announce_counts: crate::announce::AnnounceCounters::default(),
             announce_barriers: crate::announce::Barriers::default(),

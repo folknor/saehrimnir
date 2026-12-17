@@ -12,12 +12,9 @@
 //!
 //! ## Trigger
 //!
-//! Emission is driven by the *existing* test-admin state-mutation path:
-//! when `POST /test/fixture/step` applies a change-script step and
-//! `Fixture::record_transition` advances an account's state, the step
-//! handler calls [`PushHub::emit_state_advance`] once per touched
-//! account (resolved via `Fixture::accounts_touched`). A mutation on
-//! account B never pushes account A.
+//! Every recorded account transition supplies a push snapshot. The live
+//! fixture write guard releases the fixture lock and hands the snapshots to
+//! the hub in commit order. A mutation on account B never pushes account A.
 //!
 //! ## Wire contracts (real, so a real client consumes them unchanged)
 //!
@@ -62,10 +59,10 @@ use tokio::sync::mpsc;
 /// `data` payload, never on this field.
 const PUBLISH_TIME: &str = "2026-01-01T00:00:00Z";
 
-/// Per-account snapshot the trigger hands [`PushHub::emit_state_advance`].
-/// Built by the step handler while it still holds the fixture guard, so
+/// Per-account snapshot the fixture write guard hands to the push hub.
+/// Captured by the transition recorder under the fixture guard, so
 /// the hub never needs to re-lock the fixture.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountPush {
     /// The account whose state advanced.
     pub account_id: String,
@@ -92,7 +89,7 @@ pub struct AccountPush {
     /// A representative changed message id for the Graph notification's
     /// `resourceData`, when at least one message has a net change.
     pub resource_id: Option<String>,
-    /// Folder-scoped EWS events captured at this step boundary.
+    /// Folder-scoped EWS events captured at this transition boundary.
     pub ews_events: Vec<EwsEvent>,
 }
 
@@ -560,11 +557,11 @@ impl PushHub {
     // ── Emission ────────────────────────────────────────────────────
 
     /// Fire every push surface for each account whose state advanced.
-    /// Called by the test-admin step handler after `record_transition`.
+    /// Called by the fixture write guard after releasing the fixture lock.
     /// Synchronous: log/sink writes happen inline, live transport
     /// (WebSocket send is non-blocking; loopback POSTs are spawned) does
     /// not await under any lock.
-    pub fn emit_state_advance(&self, pushes: &[AccountPush]) {
+    pub(crate) fn emit_state_advance(&self, pushes: &[AccountPush]) {
         for p in pushes {
             self.emit_jmap(p);
             self.emit_imap(p);

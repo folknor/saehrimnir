@@ -68,7 +68,6 @@ async fn run_smtp(
             None,
             saehrimnir::request_log::RequestLog::default(),
             saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
             &mut rx,
         )
         .await

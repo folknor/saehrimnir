@@ -52,7 +52,6 @@ async fn run(log: &SubmissionLog, req: &RequestLog, lua: Option<&str>, script: &
             None,
             req,
             saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
             &mut rx,
         )
         .await
@@ -289,7 +288,6 @@ async fn the_reply_waits_for_publication() {
             None,
             req,
             saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
             &mut rx,
         )
         .await

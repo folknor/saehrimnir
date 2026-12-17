@@ -65,7 +65,6 @@ async fn run_with_log(script: &[u8]) -> (String, SubmissionLog) {
             None,
             saehrimnir::request_log::RequestLog::default(),
             saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
             &mut rx,
         )
         .await
@@ -189,7 +188,6 @@ async fn run_with_dispatcher(scenario: &str, script: &[u8]) -> (String, Submissi
             None,
             saehrimnir::request_log::RequestLog::default(),
             saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
             &mut rx,
         )
         .await
@@ -612,7 +610,6 @@ async fn smtp_dispatch_records_request_log_entries() {
             None,
             req_log_clone,
             saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
             &mut rx,
         )
         .await
@@ -776,7 +773,6 @@ mod starttls {
                 Some(acceptor),
                 saehrimnir::request_log::RequestLog::default(),
                 saehrimnir::latency::LatencyKnob::default(),
-                saehrimnir::push::PushHub::new(),
                 rx,
             )
             .await
@@ -866,7 +862,6 @@ async fn run_with_multi_account(
             None,
             saehrimnir::request_log::RequestLog::default(),
             saehrimnir::latency::LatencyKnob::default(),
-            saehrimnir::push::PushHub::new(),
             &mut rx,
         )
         .await

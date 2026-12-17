@@ -32,7 +32,7 @@
 //! the request arrived on.
 //!
 //! Streaming subscriptions register on the shared [`crate::push::
-//! PushHub`]; a fixture state advance (`POST /test/fixture/step`)
+//! PushHub`]; a committed account transition
 //! enqueues mail events for the affected folders, which the next
 //! `GetStreamingEvents` drains - the same
 //! mechanism the JMAP WebSocket / Gmail Pub/Sub / Graph webhook

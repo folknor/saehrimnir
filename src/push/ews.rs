@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use super::AccountPush;
-use crate::fixture::{Email, Fixture, Mailbox, RecordKind, Role, Transition};
+use crate::fixture::{Email, Fixture, Mailbox, Presence, RecordKind, Role};
 use crate::graph::exchange_ids;
 
 /// An item or folder change with its parent at the relevant transition end.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EwsEvent {
     pub(crate) kind: EwsEventKind,
     pub(crate) object: EventObject,
@@ -16,7 +16,7 @@ pub struct EwsEvent {
     pub(crate) old_parent: Option<FolderId>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EventObject {
     Item(String),
     Folder(FolderId),
@@ -39,7 +39,7 @@ impl FolderId {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EwsEventKind {
     NewMail,
     Created,
@@ -216,35 +216,60 @@ impl Subscriptions {
     }
 }
 
-/// Project from the step's committed endpoints, keeping item event ordinals
-/// stable and appending folder events to the same per-account queue.
-pub(crate) fn events(
-    before_emails: &[Email],
-    before_mailboxes: Option<&[Mailbox]>,
-    fixture: &Fixture,
-    transition: &Transition,
-) -> BTreeMap<String, Vec<EwsEvent>> {
-    let mut events = item_events(before_emails, fixture, transition);
-    if let Some(before) = before_mailboxes {
-        append_folder_events(&mut events, before, &fixture.mailboxes, transition);
+/// The EWS-visible mailbox inventory at the last transition. Keep only
+/// the item memberships and folder records needed to project net changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MailState {
+    items: BTreeMap<(String, String), Vec<String>>,
+    folders: BTreeMap<String, Mailbox>,
+}
+
+impl MailState {
+    pub(crate) fn new(fixture: &Fixture) -> Self {
+        Self {
+            items: fixture
+                .emails
+                .iter()
+                .map(|email| {
+                    (
+                        (email.graph_id().to_string(), email.account_id.clone()),
+                        email.mailbox_ids.clone(),
+                    )
+                })
+                .collect(),
+            folders: fixture
+                .mailboxes
+                .iter()
+                .map(|folder| (folder.id.clone(), folder.clone()))
+                .collect(),
+        }
     }
-    events
+
+    /// Keep item event ordinals stable and append folder events to the
+    /// same per-account queue.
+    pub(crate) fn observe(
+        &mut self,
+        fixture: &Fixture,
+        presence: &[Presence],
+    ) -> BTreeMap<String, Vec<EwsEvent>> {
+        let mut events = item_events(&mut self.items, fixture, presence);
+        append_folder_events(&mut events, &mut self.folders, &fixture.mailboxes, presence);
+        events
+    }
 }
 
 fn item_events(
-    before: &[Email],
+    prior: &mut BTreeMap<(String, String), Vec<String>>,
     fixture: &Fixture,
-    transition: &Transition,
+    presence: &[Presence],
 ) -> BTreeMap<String, Vec<EwsEvent>> {
-    let touched: Vec<_> = transition
-        .presence
+    let touched: Vec<_> = presence
         .iter()
         .filter(|presence| presence.kind == RecordKind::GraphMessage)
         .collect();
     if touched.is_empty() {
         return BTreeMap::new();
     }
-    let prior = by_graph_id(before);
     let current = by_graph_id(&fixture.emails);
     let outgoing: HashSet<_> = fixture
         .mailboxes
@@ -256,18 +281,26 @@ fn item_events(
 
     for change in touched {
         let item_id = change.id.as_str();
-        let old = change
+        let old_account = change
             .before
             .as_ref()
-            .and_then(|place| prior.get(&(item_id, place.account_id.as_str())))
-            .copied();
+            .map(|place| place.account_id.as_str());
+        let old =
+            old_account.and_then(|account| prior.remove(&(change.id.clone(), account.to_string())));
         let new = change
             .after
             .as_ref()
             .and_then(|place| current.get(&(item_id, place.account_id.as_str())))
             .copied();
-        let old_folders = memberships(old);
-        let new_folders = memberships(new);
+        if let Some(email) = new {
+            prior.insert(
+                (change.id.clone(), email.account_id.clone()),
+                email.mailbox_ids.clone(),
+            );
+        }
+        let old_folders = memberships(old_account.zip(old.as_deref()));
+        let new_folders =
+            memberships(new.map(|email| (email.account_id.as_str(), email.mailbox_ids.as_slice())));
         if old_folders.len() == 1
             && new_folders.len() == 1
             && let (Some(old), Some(new)) = (old_folders.first(), new_folders.first())
@@ -317,24 +350,30 @@ fn item_events(
 
 fn append_folder_events(
     events: &mut BTreeMap<String, Vec<EwsEvent>>,
-    before: &[Mailbox],
+    before: &mut BTreeMap<String, Mailbox>,
     after: &[Mailbox],
-    transition: &Transition,
+    presence: &[Presence],
 ) {
-    let before: HashMap<_, _> = before.iter().map(|m| (m.id.as_str(), m)).collect();
+    let mut changed = presence
+        .iter()
+        .filter(|change| change.kind == RecordKind::Mailbox)
+        .peekable();
+    if changed.peek().is_none() {
+        return;
+    }
     let after: HashMap<_, _> = after.iter().map(|m| (m.id.as_str(), m)).collect();
-    for change in &transition.presence {
-        if change.kind != RecordKind::Mailbox {
-            continue;
-        }
-        let old = before.get(change.id.as_str()).copied();
+    for change in changed {
+        let old = before.remove(&change.id);
         let new = after.get(change.id.as_str()).copied();
-        match (old, new) {
+        if let Some(folder) = new {
+            before.insert(change.id.clone(), folder.clone());
+        }
+        match (old.as_ref(), new) {
             (Some(old), Some(new)) if old.account_id != new.account_id => {
                 append_folder_event(events, Some(old), None);
                 append_folder_event(events, None, Some(new));
             }
-            _ => append_folder_event(events, old, new),
+            _ => append_folder_event(events, old.as_ref(), new),
         }
     }
 }
@@ -379,13 +418,9 @@ fn by_graph_id(emails: &[Email]) -> HashMap<(&str, &str), &Email> {
         .collect()
 }
 
-fn memberships(email: Option<&Email>) -> BTreeSet<(&str, &str)> {
-    let Some(email) = email else {
+fn memberships<'a>(item: Option<(&'a str, &'a [String])>) -> BTreeSet<(&'a str, &'a str)> {
+    let Some((account, folders)) = item else {
         return BTreeSet::new();
     };
-    email
-        .mailbox_ids
-        .iter()
-        .map(|id| (email.account_id.as_str(), id.as_str()))
-        .collect()
+    folders.iter().map(|id| (account, id.as_str())).collect()
 }

@@ -28,7 +28,6 @@ const FIXTURE: &str = "fixtures/imap-uid-reset.toml";
 struct Harness {
     router: axum::Router,
     handle: saehrimnir::shared::FixtureHandle,
-    push: saehrimnir::push::PushHub,
 }
 
 /// Admin router plus the fixture handle and push hub an IMAP connection
@@ -39,13 +38,8 @@ fn harness() -> Harness {
     let handles = SharedHandles::for_test(fix);
     let handle = std::sync::Arc::clone(&handles.fixture);
     let state = routes::AppState::for_test(handles);
-    let push = state.shared.push.clone();
     let router = routes::router(state);
-    Harness {
-        router,
-        handle,
-        push,
-    }
+    Harness { router, handle }
 }
 
 async fn step(router: &axum::Router, expect: &str) -> (StatusCode, Value) {
@@ -71,10 +65,7 @@ async fn step(router: &axum::Router, expect: &str) -> (StatusCode, Value) {
 fn connect(h: &Harness) -> tokio::io::DuplexStream {
     let (server, client) = tokio::io::duplex(64 * 1024);
     let (_tx, rx) = watch::channel(false);
-    let handles = imap::Handles {
-        push: h.push.clone(),
-        ..imap::Handles::new(std::sync::Arc::clone(&h.handle))
-    };
+    let handles = imap::Handles::new(std::sync::Arc::clone(&h.handle));
     tokio::spawn(async move {
         let _tx = _tx;
         let mut rx = rx;
@@ -337,11 +328,9 @@ fn harness_with_epoch(epoch: u32) -> Harness {
     let handles = SharedHandles::for_test(fix);
     let handle = std::sync::Arc::clone(&handles.fixture);
     let state = routes::AppState::for_test(handles);
-    let push = state.shared.push.clone();
     Harness {
         router: routes::router(state),
         handle,
-        push,
     }
 }
 

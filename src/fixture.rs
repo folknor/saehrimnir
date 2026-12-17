@@ -415,6 +415,9 @@ pub struct AccountLogs {
     pub(crate) submissions: BTreeMap<String, crate::jmap_submission::SubmissionLedger>,
     /// Gmail draft handles and settings, restored with the fixture baseline.
     pub(crate) gmail: BTreeMap<String, crate::gmail::settings::GmailState>,
+    /// Snapshots staged by the current live write guard, drained on release.
+    /// Absent on a detached fixture and in the reset baseline.
+    pub(crate) pending_pushes: Option<Vec<crate::push::AccountPush>>,
 }
 
 impl std::ops::Deref for AccountLogs {
@@ -842,6 +845,7 @@ pub struct Observed {
     /// Every live email's [`Email::graph_id`], keyed by email id: the
     /// Graph item a touched email belonged to before the transition.
     pub graph_ids: BTreeMap<String, String>,
+    pub(crate) ews: Option<crate::push::ews::MailState>,
 }
 
 /// One email as of the last recorded transition.
@@ -1655,7 +1659,7 @@ impl Fixture {
             .filter(move |c| c.account_id == account_id)
     }
 
-    /// Google directory (GAL) people scoped to one account.
+    /// Directory (GAL) people scoped to one account.
     pub fn directory_people_for<'a>(
         &'a self,
         account_id: &'a str,
@@ -1666,7 +1670,7 @@ impl Fixture {
         })
     }
 
-    /// Whether `account_id` may read its Google directory: its explicit
+    /// Whether `account_id` may read its directory: its explicit
     /// `[[account]] directory` declaration, else whether it has any
     /// directory people at all (judged on the unfiltered rows, so a
     /// permitted search with no matches is an empty page, not a 403).
@@ -2314,6 +2318,11 @@ impl Fixture {
         diff.email_jmap = email_jmap;
         diff.email_label_changes = label_changes;
         diff.presence = self.observe_presence(&diff);
+        let mut ews_events = self.observed.ews.take().map(|mut observed| {
+            let events = observed.observe(self, &diff.presence);
+            self.observed.ews = Some(observed);
+            events
+        });
         self.observe_gmail_lifetimes(&mut diff);
         let touched: Vec<String> = diff
             .email_created
@@ -2373,14 +2382,48 @@ impl Fixture {
         }
         let agg_diff = diff;
         let seed = self.state_seed.clone();
+        let capture_push = self.account_logs.pending_pushes.is_some();
         for (account_id, sub) in per_account {
             let log = self
                 .account_logs
-                .entry(account_id)
+                .entry(account_id.clone())
                 .or_insert_with(|| ChangeLog::seed(&seed));
             let (from, to) = log.advance();
             let trans = transition_from_diff(from, to, sub);
+            let notification = capture_push.then(|| {
+                (
+                    trans.carries_gmail_history(),
+                    crate::push::graph_message_change(&trans, &account_id),
+                )
+            });
             log.push(trans);
+            if let Some((gmail_history, (change_type, resource_id))) = notification {
+                let has_calendars = self.calendars_for(&account_id).next().is_some();
+                let has_contacts = self.contact_folders_for(&account_id).next().is_some();
+                let push = crate::push::AccountPush {
+                    email_address: self
+                        .account(&account_id)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_default(),
+                    state: self.state_for(&account_id).to_string(),
+                    history_id: self.gmail_history_id(&account_id),
+                    gmail_history,
+                    has_calendars,
+                    has_contacts,
+                    change_type,
+                    resource_id,
+                    ews_events: ews_events
+                        .as_mut()
+                        .and_then(|events| events.remove(&account_id))
+                        .unwrap_or_default(),
+                    account_id,
+                };
+                self.account_logs
+                    .pending_pushes
+                    .as_mut()
+                    .expect("write guard staging snapshots")
+                    .push(push);
+            }
         }
         let logs = &self.account_logs.logs;
         self.account_logs
@@ -2942,6 +2985,9 @@ impl Fixture {
     /// mutating it; never on a fixture with history, whose ledger is the
     /// "before" its next transition is diffed against.
     pub fn observe_all(&mut self) {
+        if self.observed.ews.is_some() {
+            self.observed.ews = Some(crate::push::ews::MailState::new(self));
+        }
         let roles = self.mailbox_roles();
         self.observed.emails = self
             .emails
@@ -3088,23 +3134,6 @@ impl Fixture {
         account_id: &'a str,
     ) -> impl Iterator<Item = &'a Email> + 'a {
         self.emails_for(account_id).filter(|e| e.jmap_visible())
-    }
-
-    /// The set of `account_id`s a `MutationDiff` touches, resolved with
-    /// the same per-resource ownership logic [`Self::record_transition`]
-    /// uses to advance each account's log. Lets the test-admin
-    /// state-mutation path learn exactly which accounts' state advanced
-    /// so it can fire push notifications for those accounts only (a
-    /// mutation on account B must not push account A). Call after the
-    /// mutation has been applied to the live fixture. An empty diff
-    /// yields an empty set.
-    pub fn accounts_touched(&self, diff: &MutationDiff) -> std::collections::BTreeSet<String> {
-        if diff.is_empty() {
-            return std::collections::BTreeSet::new();
-        }
-        self.split_diff_by_account(diff.clone())
-            .into_keys()
-            .collect()
     }
 
     /// Route each raw entry by its apply-time owner when supplied.
@@ -3716,22 +3745,6 @@ impl Fixture {
                     .get(&email.id)
                     .map_or(1, |counter| counter + 1),
             )
-        })
-    }
-
-    /// Whether `account_id`'s log advanced past `before_counter` (the
-    /// value [`Self::gmail_history_id`] reported, minus one, before a
-    /// commit) with a Gmail-bearing transition. Used by the push fan-out
-    /// right after `record_transition`, under the same guard, so the
-    /// newest transition is the one this commit appended and not an
-    /// older one that happens to end at the current state.
-    pub fn gmail_history_advanced(&self, account_id: &str, before_counter: u64) -> bool {
-        self.account_logs.get(account_id).is_some_and(|log| {
-            log.counter > before_counter
-                && log
-                    .transitions
-                    .back()
-                    .is_some_and(Transition::carries_gmail_history)
         })
     }
 
@@ -4407,6 +4420,22 @@ pub enum AutodiscoverTarget {
     Url(String),
 }
 
+/// A collection id occupies a complete URI path segment. Clients
+/// normalize dot segments even when escaped.
+pub(crate) fn valid_collection_segment(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+}
+
+fn check_collection_id(kind: &str, id: &str) -> Result<(), String> {
+    if valid_collection_segment(id) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{kind} id {id:?} must be a non-empty DAV path segment other than . or .."
+        ))
+    }
+}
+
 /// Validate a path-relative Autodiscover endpoint. It must survive URL
 /// serialization unchanged - the client parses the emitted URL and the
 /// mock routes and matches on the same string - so it is restricted to
@@ -4417,9 +4446,7 @@ fn autodiscover_path(context: &str, path: &str) -> Result<String, String> {
         .strip_prefix("/autodiscover/")
         .ok_or_else(|| format!("{context} {path:?} must start with /autodiscover/"))?;
     let stable = rest.split('/').all(|seg| {
-        !seg.is_empty()
-            && seg != "."
-            && seg != ".."
+        valid_collection_segment(seg)
             && seg
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
@@ -5513,12 +5540,9 @@ pub struct OtherContact {
     pub phones: Vec<ContactPhone>,
 }
 
-/// A Google directory (Global Address List) person, served by
-/// `people:listDirectoryPeople` / `people:searchDirectoryPeople`.
-/// Distinct from personal contacts: these are the organization
-/// directory the Google client's directory search enumerates. Scoped
-/// to the account whose directory surfaces them. Whether an account
-/// may read its directory at all is [`Fixture::directory_permitted`].
+/// An organization's directory person, distinct from personal contacts.
+/// People directory endpoints and the CardDAV gateway project the rows
+/// scoped to their account. [`Fixture::directory_permitted`] gates access.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryPerson {
     /// People resource name, e.g. `people/dir-1`.
@@ -7572,6 +7596,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     // the `[[directory_person]]` rows below.
     let mut directory_access: Vec<DirectoryEntry> = Vec::new();
     for raw_acct in accounts_raw {
+        check_collection_id("account", &raw_acct.id)?;
         if !is_email_shaped(&raw_acct.name) {
             return Err(format!(
                 "account {:?}: name must be email-shaped (got {:?}); the OAuth userinfo endpoint exposes it as the `email` claim",
@@ -7617,6 +7642,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
 
     let mut mb_ids: HashMap<String, ()> = HashMap::new();
     for mb in &raw.mailboxes {
+        check_mailbox_id(&mb.id)?;
         if mb_ids.insert(mb.id.clone(), ()).is_some() {
             return Err(format!("duplicate mailbox id {:?}", mb.id));
         }
@@ -7763,6 +7789,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     let mut calendars = Vec::with_capacity(raw.calendars.len());
     let mut default_seen: Option<String> = None;
     for cal in raw.calendars {
+        check_collection_id("calendar", &cal.id)?;
         if calendar_ids.insert(cal.id.clone(), ()).is_some() {
             return Err(format!("duplicate calendar id {:?}", cal.id));
         }
@@ -7848,6 +7875,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     let mut contact_folders = Vec::with_capacity(raw.contact_folders.len());
     let mut default_contact_folder_seen: Option<String> = None;
     for cf in raw.contact_folders {
+        check_collection_id("contact_folder", &cf.id)?;
         if contact_folder_ids.insert(cf.id.clone(), ()).is_some() {
             return Err(format!("duplicate contact_folder id {:?}", cf.id));
         }
@@ -8503,9 +8531,19 @@ pub(crate) fn email_move_op(
     Ok(ChangeOp::EmailMove { id, mailbox_ids })
 }
 
+// A mailbox id occupies a Graph path segment and must also be usable
+// as a JMAP id and as the payload of an Exchange handle.
+fn check_mailbox_id(id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err("mailbox id must be non-empty".into());
+    }
+    Ok(())
+}
+
 /// Build a `MailboxCreate` op. Role string is parsed into the
 /// canonical [`Role`] enum if present.
 pub(crate) fn mailbox_create_op(raw: RawMailbox) -> Result<ChangeOp, String> {
+    check_mailbox_id(&raw.id)?;
     let role = raw.role.as_deref().map(Role::parse).transpose()?;
     Ok(ChangeOp::MailboxCreate(Box::new(Mailbox {
         id: raw.id,
@@ -10556,6 +10594,28 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
     }
 
     #[test]
+    fn rejects_empty_authored_mailbox_ids() {
+        let initial = MINIMAL.replace(r#"id = "mb-inbox""#, r#"id = """#);
+        let scripted = format!(
+            r#"{MINIMAL}
+            [[change]]
+            id = "create"
+            mailbox_create = [{{ id = "", name = "Empty" }}]
+            "#
+        );
+        for source in [initial, scripted] {
+            let error = parse(&source).unwrap_err();
+            assert!(error.contains("mailbox id must be non-empty"), "{error}");
+        }
+        let lua = r#"
+            account({ id = "a", name = "a@example.com" })
+            change({ id = "create", mailbox_create = { { id = "", name = "Empty" } } })
+        "#;
+        let error = crate::lua::load_source(lua, "empty-mailbox").unwrap_err();
+        assert!(error.contains("mailbox id must be non-empty"), "{error}");
+    }
+
+    #[test]
     fn rejects_duplicate_mailbox_id() {
         let s = format!(
             r#"{MINIMAL}
@@ -10667,6 +10727,32 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
         "#;
         let err = parse(s).unwrap_err();
         assert!(err.contains("duplicate account id"), "got: {err}");
+    }
+
+    #[test]
+    fn dav_collection_ids_exclude_empty_and_dot_segments() {
+        for id in ["", ".", ".."] {
+            for kind in ["account", "calendar", "contact_folder"] {
+                let account = if kind == "account" { id } else { "acct" };
+                let mut source = format!(
+                    "name = \"ids\"\n[[account]]\nid = {account:?}\nname = \"user@example.test\"\n"
+                );
+                match kind {
+                    "calendar" => source
+                        .push_str(&format!("[[calendar]]\nid = {id:?}\nname = \"Calendar\"\n")),
+                    "contact_folder" => source.push_str(&format!(
+                        "[[contact_folder]]\nid = {id:?}\ndisplay_name = \"Book\"\n"
+                    )),
+                    _ => {}
+                }
+                let error = parse(&source).unwrap_err();
+                assert!(
+                    error.contains(&format!("{kind} id {id:?}"))
+                        && error.contains("DAV path segment"),
+                    "{error}"
+                );
+            }
+        }
     }
 
     /// A Graph `users/{user}` segment is an id or a name, so one

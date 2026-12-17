@@ -6,9 +6,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use super::{bad_request, contact_href, vcard, write_card};
+use super::{bad_request, contact_etag, segment, vcard, write_card};
 use crate::caldav::xml::{CARDDAV, DAV, Element, Multistatus, PropertySelection};
-use crate::fixture::Fixture;
+use crate::fixture::{Contact, DirectoryPerson, Fixture};
 
 enum QueryError {
     Malformed(String),
@@ -217,6 +217,42 @@ impl Filter {
     }
 }
 
+fn report_properties(root: &Element) -> Result<PropertySelection, QueryError> {
+    let selection = PropertySelection::from_root(root)?.unwrap_or_else(|| {
+        PropertySelection::explicit(&[(DAV, "getetag"), (CARDDAV, "address-data")])
+    });
+    for data in super::xml::selected_properties(root).filter(|el| el.is(CARDDAV, "address-data")) {
+        if !data.text.trim().is_empty()
+            || data.attr("version").is_some_and(|v| v != "3.0")
+            || data
+                .attr("content-type")
+                .is_some_and(|t| !t.eq_ignore_ascii_case("text/vcard"))
+            || data.children.len() > 1
+            || data.children.first().is_some_and(|el| {
+                !el.is(CARDDAV, "allprop") || !el.children.is_empty() || !el.text.trim().is_empty()
+            })
+        {
+            return Err(QueryError::Unsupported("supported-address-data"));
+        }
+    }
+    Ok(selection)
+}
+
+pub(super) fn multiget_properties(root: &Element) -> Result<PropertySelection, Response> {
+    if !root.text.trim().is_empty()
+        || root
+            .children
+            .iter()
+            .any(|el| !PropertySelection::is_selector(el) && !el.is(DAV, "href"))
+        || root.children_named(DAV, "href").next().is_none()
+    {
+        return Err(bad_request(
+            "addressbook-multiget requires direct DAV:href elements and optional property selection",
+        ));
+    }
+    report_properties(root).map_err(QueryError::respond)
+}
+
 struct Query {
     properties: PropertySelection,
     test: Test,
@@ -235,27 +271,7 @@ impl Query {
         {
             return Err(malformed("unexpected addressbook-query content"));
         }
-        let properties = PropertySelection::from_root(root)?.unwrap_or_else(|| {
-            PropertySelection::explicit(&[(DAV, "getetag"), (CARDDAV, "address-data")])
-        });
-        if let Some(prop) = root.sole_child(DAV, "prop")? {
-            for data in prop.children_named(CARDDAV, "address-data") {
-                if !data.text.trim().is_empty()
-                    || data.attr("version").is_some_and(|v| v != "3.0")
-                    || data
-                        .attr("content-type")
-                        .is_some_and(|t| !t.eq_ignore_ascii_case("text/vcard"))
-                    || data.children.len() > 1
-                    || data.children.first().is_some_and(|el| {
-                        !el.is(CARDDAV, "allprop")
-                            || !el.children.is_empty()
-                            || !el.text.trim().is_empty()
-                    })
-                {
-                    return Err(QueryError::Unsupported("supported-address-data"));
-                }
-            }
-        }
+        let properties = report_properties(root)?;
         let filter = root
             .sole_child(CARDDAV, "filter")?
             .ok_or_else(|| malformed("addressbook-query requires filter"))?;
@@ -315,10 +331,42 @@ fn parse_limit(limit: &Element) -> Result<usize, QueryError> {
         .map_err(|_| malformed("nresults must be an unsigned integer"))
 }
 
-pub(super) fn report(
+pub(super) enum Card<'a> {
+    Personal(&'a Contact),
+    Directory(&'a DirectoryPerson),
+}
+
+impl Card<'_> {
+    fn id(&self) -> &str {
+        match self {
+            Self::Personal(contact) => &contact.id,
+            Self::Directory(person) => &person.id,
+        }
+    }
+
+    fn body(&self) -> String {
+        match self {
+            Self::Personal(contact) => vcard::contact_to_vcard(contact),
+            Self::Directory(person) => vcard::directory_to_vcard(person),
+        }
+    }
+
+    fn etag(&self, fixture: &Fixture, body: &str) -> String {
+        match self {
+            Self::Personal(contact) => contact_etag(fixture, &contact.id),
+            Self::Directory(_) => {
+                use graviola::hashing::{Hash, Sha256};
+                let digest = Sha256::hash(body.as_bytes());
+                format!("\"directory-{}\"", crate::b64::encode_url(digest.as_ref()))
+            }
+        }
+    }
+}
+
+pub(super) fn report<'a>(
     fixture: &Fixture,
-    user: &str,
-    book: &str,
+    cards: impl IntoIterator<Item = Card<'a>>,
+    collection_href: &str,
     request_path: &str,
     root: &Element,
 ) -> Response {
@@ -326,15 +374,12 @@ pub(super) fn report(
         Ok(query) => query,
         Err(error) => return error.respond(),
     };
-    let mut contacts: Vec<_> = fixture
-        .contacts_for(user)
-        .filter(|c| c.folder_id == book)
-        .collect();
-    contacts.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    let mut cards: Vec<_> = cards.into_iter().collect();
+    cards.sort_unstable_by(|a, b| a.id().cmp(b.id()));
     let mut ms = Multistatus::new(CARDDAV);
     let mut remaining = query.limit.unwrap_or(usize::MAX);
-    for contact in contacts {
-        let body = vcard::contact_to_vcard(contact);
+    for card in cards {
+        let body = card.body();
         if !query.matches(&body) {
             continue;
         }
@@ -345,10 +390,9 @@ pub(super) fn report(
         remaining -= 1;
         write_card(
             &mut ms,
-            &contact_href(user, book, &contact.id),
-            fixture,
-            contact,
+            &format!("{collection_href}{}.vcf", segment(card.id())),
             &query.properties,
+            || card.etag(fixture, &body),
             &body,
         );
     }

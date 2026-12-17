@@ -423,6 +423,13 @@ impl PropertySelection {
     }
 }
 
+/// Walk explicitly requested property elements after validating the selector.
+pub(crate) fn selected_properties(root: &Element) -> impl Iterator<Item = &Element> {
+    root.children_named(DAV, "prop")
+        .chain(root.children_named(DAV, "include"))
+        .flat_map(|selector| &selector.children)
+}
+
 /// A resource's defined properties, rendered lazily when the selection needs
 /// their values. An unavailable property is simply never registered.
 pub(crate) struct Properties<'a> {
@@ -477,7 +484,7 @@ impl<'a> Properties<'a> {
             .filter(|(ns, name)| !self.registered.contains(&(ns.as_str(), name.as_str())))
             .map(|(ns, name)| empty_property(ns, name))
             .collect();
-        ms.write_props(href, &self.found, &missing, false);
+        ms.props(href, &self.found, &missing);
     }
 }
 
@@ -507,14 +514,10 @@ impl Multistatus {
     }
 
     pub(crate) fn props(&mut self, href: &str, found: &str, missing: &str) {
-        self.write_props(href, found, missing, true);
-    }
-
-    fn write_props(&mut self, href: &str, found: &str, missing: &str, legacy_empty_ok: bool) {
         self.out.push_str("<D:response><D:href>");
         self.out.push_str(&escape(href));
         self.out.push_str("</D:href>");
-        if legacy_empty_ok || !found.is_empty() || missing.is_empty() {
+        if !found.is_empty() || missing.is_empty() {
             self.out.push_str("<D:propstat><D:prop>");
             self.out.push_str(found);
             self.out
