@@ -1350,7 +1350,6 @@ fn label_wrappers(
 // map Gmail ids back to fixture keywords and mailbox memberships,
 // reversing the `Fixture::gmail_label_ids` read projection.
 
-/// `POST /gmail/v1/users/me/messages/{id}/modify`.
 // ── messages.send ───────────────────────────────────────────────────
 //
 // The Google client's send POSTs
@@ -1469,6 +1468,7 @@ fn deliver_sent_message(
     server_id
 }
 
+/// `POST /gmail/v1/users/me/messages/{id}/modify`.
 async fn modify_message(
     State(state): State<AppState>,
     headers: HeaderMap,

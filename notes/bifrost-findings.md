@@ -102,14 +102,6 @@ can run side by side.
 
 ## Docs
 
-### B-123 Dangling doc comment before the Gmail send section
-
-- `src/gmail/mail.rs` has a `///` line for `messages/{id}/modify`
-  directly above the `messages.send` section banner, so it attaches to
-  whatever item follows the banner, while `modify_message` is documented
-  elsewhere. Move or delete it.
-- Footprint: `src/gmail/mail.rs`.
-
 ### B-16 Stale source headers in reference docs
 
 - `reference/ratatoskr-jmap-surface.md` and `reference/fixture-format.md`
