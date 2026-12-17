@@ -884,6 +884,9 @@ async fn put_refuses_what_neither_the_model_nor_the_residue_can_hold() {
         wrap("PHOTO;ENCODING=quoted-printable:abc\r\n"),
         wrap("PHOTO;VALUE=uri;TYPE=JPEG:https://example.test/a.jpg\r\n"),
         wrap("PHOTO;VALUE=uri;ENCODING=b:/9j/\r\n"),
+        // Binary PHOTO accepts one hint, regardless of whether two hints agree.
+        wrap("PHOTO;ENCODING=b;TYPE=PNG;MEDIATYPE=image/png:iVBORw0KGgoAAQ==\r\n"),
+        wrap("PHOTO;ENCODING=b;TYPE=PNG;MEDIATYPE=image/jpeg:iVBORw0KGgoAAQ==\r\n"),
         // A comma inside one quoted TYPE token would read back as two.
         wrap("EMAIL;TYPE=\"work,PREF\":a@example.test\r\n"),
         // A parameter on a consumed Apple label would be lost with it.

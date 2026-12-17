@@ -171,8 +171,8 @@ ADR, NOTE and PHOTO when present, then the stored residue.
   Inline binary with no hint takes the sniffed image type or `application/octet-stream`
   if the bytes are unrecognized. Inline is `ENCODING=b` /
   `base64` or `VALUE=binary`, with at most one media-type hint (`TYPE`
-  or `MEDIATYPE`); any other encoding or value type, two hints, or a
-  hint on a URI photo is 400.
+  or `MEDIATYPE`). PUT returns 400 for any other encoding or value
+  type, two hints even when they agree, or a hint on a URI photo.
 
 A PUT is a full representation: a property the card omits is
 cleared, PHOTO and residue included. It accepts folded lines, escaped

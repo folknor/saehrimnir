@@ -895,9 +895,13 @@ fn parse_adr(line: &ContentLine) -> Result<Option<ContactAddress>, String> {
 }
 
 /// A `PHOTO` line. Inline is `ENCODING=b` (or `base64`, or
-/// `VALUE=binary`) with at most one media-type hint (`TYPE` or
-/// `MEDIATYPE`, not both); a URI carries no hint (the stored URI has no
-/// slot for one). Any other encoding or value type is refused.
+/// `VALUE=binary`). The CardDAV surface allows at most one binary hint,
+/// even when two hints agree. RFC 2426 §3.1.4 uses `TYPE` for the binary
+/// image format. RFC 6350 §§5.7 and 6.2.4 use `MEDIATYPE` to describe a
+/// URI resource, and a `data:` URI can carry its own media type. The
+/// sync client writes binary with an optional `TYPE` in vCard 3.0 and a
+/// `data:` URI in vCard 4.0, so it needs no combined form. A URI photo
+/// has no storage slot for a separate media-type hint.
 fn parse_photo(line: &ContentLine) -> Result<ContactPhoto, String> {
     if let Some(enc) = line
         .param_values("ENCODING")
