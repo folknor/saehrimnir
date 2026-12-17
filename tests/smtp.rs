@@ -476,10 +476,8 @@ async fn drop_at_rcpt_closes_without_reply() {
     assert!(log.snapshot().is_empty());
 }
 
-/// An action the mock does not know, or a non-boolean `record`, is a
-/// misshapen script: the default response runs rather than a guess.
 #[tokio::test]
-async fn data_end_misshapen_action_falls_back_to_default() {
+async fn data_end_misshapen_action_refuses_submission() {
     for ret in [
         r#"{ action = "explode" }"#,
         r#"{ action = "drop", record = "yes" }"#,
@@ -494,8 +492,11 @@ async fn data_end_misshapen_action_falls_back_to_default() {
         "#
         );
         let (out, log) = run_with_dispatcher(&scenario, AMBIGUOUS_SUBMIT).await;
-        assert!(out.contains("250 OK queued"), "{ret}: {out:?}");
-        assert_eq!(log.snapshot().len(), 1, "{ret}");
+        assert!(
+            out.contains("451 Lua callback dispatch failed"),
+            "{ret}: {out:?}"
+        );
+        assert!(log.snapshot().is_empty(), "{ret}");
     }
 }
 

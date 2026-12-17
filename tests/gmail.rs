@@ -2191,7 +2191,7 @@ async fn gmail_batch_delete_hook_selects_reason_and_rejects_malformed_values() {
 }
 
 #[tokio::test]
-async fn gmail_batch_delete_callback_error_preserves_message_until_retry() {
+async fn gmail_batch_delete_callback_failure_preserves_message_until_retry() {
     let scenario = format!(
         "{}{}",
         std::fs::read_to_string("fixtures/gmail-bulk-move.lua").unwrap(),
@@ -2199,6 +2199,14 @@ async fn gmail_batch_delete_callback_error_preserves_message_until_retry() {
         on("gmail", "batch_delete", function(req)
             if req.call_index == 1 then
                 error("script diagnostic")
+            elseif req.call_index == 2 then
+                return "NO"
+            elseif req.call_index == 3 then
+                return { action = "unknown" }
+            elseif req.call_index == 4 then
+                return { action = "drop", record = true }
+            elseif req.call_index == 5 then
+                return { action = false }
             end
         end)
         "#
@@ -2206,13 +2214,15 @@ async fn gmail_batch_delete_callback_error_preserves_message_until_retry() {
     let app = router_with_lua_scenario(&scenario);
     let path = "/gmail/v1/users/me/messages/batchDelete";
     let ids = serde_json::json!({ "ids": ["msg-1"] });
-    let (status, body) = post_json(app.clone(), path, ids.clone()).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    assert_eq!(body["error"]["errors"][0]["reason"], "internalError");
-    assert_eq!(body["error"]["message"], "Lua callback dispatch failed");
-    assert_eq!(message_labels(app.clone(), "msg-1").await, vec!["INBOX"]);
-    let (_, profile) = get_json_with(app.clone(), "/gmail/v1/users/me/profile").await;
-    assert_eq!(profile["historyId"], "1");
+    for _ in 0..5 {
+        let (status, body) = post_json(app.clone(), path, ids.clone()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["error"]["errors"][0]["reason"], "internalError");
+        assert_eq!(body["error"]["message"], "Lua callback dispatch failed");
+        assert_eq!(message_labels(app.clone(), "msg-1").await, vec!["INBOX"]);
+        let (_, profile) = get_json_with(app.clone(), "/gmail/v1/users/me/profile").await;
+        assert_eq!(profile["historyId"], "1");
+    }
 
     assert_eq!(
         post_json(app.clone(), path, ids).await.0,

@@ -561,7 +561,8 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   `email_destroyed` with the owning account, so the next
   `messages/delta` tombstones it. The mock returns 204 on success,
   404 on an absent message, and 412 on a supplied mismatched
-  `If-Match`. Direct requests share the `delete_message` Lua hook.
+  `If-Match`. Direct and batched requests share the `delete_message`
+  Lua hook.
 - `POST /v1.0/me/messages/{id}/move` (+ `/users/{u}` twin) - body
   `{ destinationId }`. Single-folder model: replaces `mailbox_ids`
   with `[destinationId]`, syncs UIDs, records `email_updated`.
@@ -655,15 +656,26 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   `String 0x1042` / `String 0x1039` the value compared is the
   property's value as "Reply threading" reads it.
 - `POST /v1.0/$batch` - `{ requests: [{id, method, url, headers?, body?}] }` ->
-  `{ responses: [{id, status, headers, body}] }`. Holds one write
-  guard for the batch and routes each sub-request through the shared
-  message cores. The client batches GET hydration, PATCH, POST
+  `{ responses: [{id, status, headers, body}] }`. Runs sub-requests in
+  input order through the shared message cores. Each item takes its
+  own fixture guard, so other requests can run between items. The
+  client batches GET hydration, PATCH, POST
   `.../move`, POST `.../permanentDelete`, and extended-property
   collection GET and property DELETE. The mock also accepts a
   batched message DELETE. URLs are relative (`/me/...` or
   `/users/{u}/...`, with or without the `/v1.0` prefix). Each
   sub-request has its own status, including 404 for an unknown
   route and 501 for an unmodelled method on a message path.
+
+  After resolving the account, a message PATCH, move, DELETE or
+  permanentDelete runs the same `patch_message`, `move_message` or
+  `delete_message` Lua hook as the direct route. Direct and batched
+  calls share the command's `call_index` and pass the decoded
+  `req.message_id`. The hook runs outside the fixture guard and
+  before the mutation's validation. A tagged refusal is a 400 for
+  that item. A callback dispatch failure is a 500
+  `ErrorInternalServerError` for that item. The batch returns 200
+  and continues with later items.
 
   Sub-request URLs are PERCENT-ENCODED. The client percent-encodes
   each id component, escaping `@`, `/`, `+`,

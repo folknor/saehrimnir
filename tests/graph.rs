@@ -1395,6 +1395,80 @@ async fn delta_messages_callback_call_index_increments() {
     assert_eq!(v2["error"]["code"], "Throttled");
 }
 
+#[tokio::test]
+async fn graph_batch_write_hooks_refuse_individual_items() {
+    let app = router_with_lua_scenario(
+        r#"
+        fixture({ name = "batch-hooks" })
+        account({ id = "a", name = "a@example.com" })
+        mailbox({ id = "inbox", name = "Inbox", role = "inbox" })
+        mailbox({ id = "archive", name = "Archive", role = "archive" })
+        email({
+            id = "e/1", mailbox_ids = {"inbox"},
+            received_at = "2026-01-15T10:00:00Z", body_text = "hello",
+        })
+        on("graph", "patch_message", function(req)
+            if req.call_index == 1 then
+                return { status = "BlockedPatch", message = req.message_id }
+            end
+        end)
+        on("graph", "move_message", function(req)
+            if req.call_index == 1 then
+                return { status = "BlockedMove", message = req.message_id }
+            end
+            return "NO"
+        end)
+        on("graph", "delete_message", function(req)
+            return { status = "BlockedDelete", message = req.message_id .. ":" .. req.call_index }
+        end)
+        "#,
+    );
+    let (status, batch) = post_batch(
+        app,
+        &json!({
+            "requests": [
+                { "id": "unknown", "method": "PATCH", "url": "/users/missing/messages/e%2F1" },
+                { "id": "patch", "method": "PATCH", "url": "/users/a%40example.com/messages/e%2F1", "body": { "isRead": true } },
+                { "id": "move-without-body", "method": "POST", "url": "/me/messages/e%2F1/move" },
+                { "id": "move", "method": "POST", "url": "/me/messages/e%2F1/move", "body": { "destinationId": "archive" } },
+                { "id": "permanent-delete", "method": "POST", "url": "/me/messages/e%2F1/permanentDelete" },
+                { "id": "delete", "method": "DELETE", "url": "/me/messages/e%2F1" },
+                { "id": "read", "method": "GET", "url": "/me/messages/e%2F1" },
+                { "id": "retry", "method": "PATCH", "url": "/me/messages/e%2F1", "body": { "isRead": true } },
+                { "id": "read-retry", "method": "GET", "url": "/me/messages/e%2F1" },
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let responses = batch["responses"].as_array().unwrap();
+    let item = |id: &str| responses.iter().find(|r| r["id"] == id).unwrap();
+    for (id, status, code, message) in [
+        ("patch", 400, "BlockedPatch", "e/1"),
+        ("move-without-body", 400, "BlockedMove", "e/1"),
+        (
+            "move",
+            500,
+            "ErrorInternalServerError",
+            "Lua callback dispatch failed",
+        ),
+        ("permanent-delete", 400, "BlockedDelete", "e/1:1"),
+        ("delete", 400, "BlockedDelete", "e/1:2"),
+    ] {
+        assert_eq!(item(id)["status"], status);
+        assert_eq!(
+            item(id)["body"]["error"],
+            json!({ "code": code, "message": message })
+        );
+    }
+    assert_eq!(item("unknown")["status"], 404);
+    assert_eq!(item("read")["status"], 200);
+    assert_eq!(item("read")["body"]["isRead"], false);
+    assert_eq!(item("read")["body"]["parentFolderId"], "inbox");
+    assert_eq!(item("retry")["status"], 200);
+    assert_eq!(item("read-retry")["body"]["isRead"], true);
+}
+
 /// HTTP middleware records `(protocol="graph", command="GET <path>",
 /// detail.query)` per request. Verifies path is captured without
 /// the query string and that the query lands in `detail`.

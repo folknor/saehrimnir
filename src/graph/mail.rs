@@ -27,6 +27,7 @@ use axum::body::Body as AxumBody;
 use axum::http::header;
 use axum::response::IntoResponse;
 
+use super::error_body as batch_error;
 use super::extended_properties as xprops;
 use super::{AppState, error, odata, ok_json, search};
 use crate::fixture::{
@@ -1809,11 +1810,8 @@ async fn patch_message_impl(
     if_match: Option<String>,
     body: Value,
 ) -> Response {
-    let message_owned = message_id.to_string();
-    if let Some(o) = super::maybe_override(&state, "patch_message", move |s| {
-        crate::lua::req_set_str(s, "message_id", &message_owned)
-    }) {
-        return o;
+    if let Some(reply) = message_write_override(&state, "patch_message", message_id) {
+        return reply.into_response();
     }
     let outcome = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
@@ -2314,11 +2312,8 @@ async fn delete_message_impl(
     message_id: &str,
     if_match: Option<String>,
 ) -> Response {
-    let message_owned = message_id.to_string();
-    if let Some(o) = super::maybe_override(&state, "delete_message", move |s| {
-        crate::lua::req_set_str(s, "message_id", &message_owned)
-    }) {
-        return o;
+    if let Some(reply) = message_write_override(&state, "delete_message", message_id) {
+        return reply.into_response();
     }
     let outcome = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
@@ -2343,11 +2338,8 @@ async fn move_message_impl(
     if_match: Option<String>,
     body: Value,
 ) -> Response {
-    let message_owned = message_id.to_string();
-    if let Some(o) = super::maybe_override(&state, "move_message", move |s| {
-        crate::lua::req_set_str(s, "message_id", &message_owned)
-    }) {
-        return o;
+    if let Some(reply) = message_write_override(&state, "move_message", message_id) {
+        return reply.into_response();
     }
     let Some(dest) = body
         .get("destinationId")
@@ -2888,13 +2880,36 @@ fn collection_selection(filter: Option<&str>) -> Result<xprops::Selection, Strin
     }
 }
 
+fn message_write_override(
+    state: &AppState,
+    command: &str,
+    message_id: &str,
+) -> Option<(StatusCode, Json<Value>)> {
+    super::override_error(state, command, |s| {
+        crate::lua::req_set_str(s, "message_id", message_id)
+    })
+}
+
+fn batch_message_write(
+    state: &AppState,
+    command: &str,
+    message_id: &str,
+    apply: impl FnOnce() -> (u16, Value),
+) -> (u16, Value) {
+    if let Some((status, Json(body))) = message_write_override(state, command, message_id) {
+        return (status.as_u16(), body);
+    }
+    apply()
+}
+
 /// `POST /v1.0/$batch` (Microsoft Graph JSON batching). The client
 /// hydrates message metadata by batching per-id `GET /me/messages/{id}`
 /// sub-requests through here (`client.rs::post_batch`,
 /// `account/get.rs`); without it the hydration pass 404'd at the
-/// catchall. Every sub-request runs under one write guard through the
-/// same message cores the direct routes use: GET hydration, PATCH,
-/// DELETE, POST `.../permanentDelete`, POST `.../move` and the
+/// catchall. Sub-requests run in input order through the same message
+/// cores the direct routes use, locking the fixture per item. These
+/// cover GET hydration, PATCH, DELETE, POST `.../permanentDelete`,
+/// POST `.../move` and the
 /// extended-property GET / DELETE. Unmodelled sub-requests get
 /// per-item errors (404 for an
 /// unknown path, 501 for an unmodelled method on a modelled message
@@ -2903,23 +2918,15 @@ async fn batch(State(state): State<AppState>, Json(body): Json<Value>) -> Respon
     let requests = body
         .get("requests")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    // One write guard for the whole batch: sub-requests are a mix of
-    // reads (hydration GETs) and writes (the client routes its message
-    // mutations through `$batch`), all processed synchronously against
-    // the same `&mut Fixture` - no await between them, so the guard is
-    // never held across a suspension point.
-    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+        .map_or(&[][..], Vec::as_slice);
     let responses: Vec<Value> = requests
         .iter()
-        .map(|r| batch_sub_response(&mut fix, r))
+        .map(|r| batch_sub_response(&state, r))
         .collect();
-    drop(fix);
     ok_json(json!({ "responses": responses }))
 }
 
-fn batch_sub_response(fix: &mut Fixture, req: &Value) -> Value {
+fn batch_sub_response(state: &AppState, req: &Value) -> Value {
     let id = req
         .get("id")
         .and_then(Value::as_str)
@@ -2932,7 +2939,7 @@ fn batch_sub_response(fix: &mut Fixture, req: &Value) -> Value {
         .to_ascii_uppercase();
     let url = req.get("url").and_then(Value::as_str).unwrap_or("");
     let (status, body) =
-        dispatch_batch_request(fix, &method, url, req.get("body"), req.get("headers"));
+        dispatch_batch_request(state, &method, url, req.get("body"), req.get("headers"));
     json!({
         "id": id,
         "status": status,
@@ -2963,7 +2970,7 @@ fn batch_sub_response(fix: &mut Fixture, req: &Value) -> Value {
 /// rules (`odata::OdataQuery::parse`), which differ - `+` means a
 /// space there and a literal `+` in a path segment does not.
 fn dispatch_batch_request(
-    fix: &mut Fixture,
+    state: &AppState,
     method: &str,
     url: &str,
     body: Option<&Value>,
@@ -2994,17 +3001,22 @@ fn dispatch_batch_request(
 
     // Resolve the account plus the `{id}` and any trailing path
     // segments (`move`, `singleValueExtendedProperties`, ...).
+    // Each branch drops its read guard before any Lua hook can run.
     let (account_id, message_id, rest): (String, &str, &[&str]) = match segs.as_slice() {
-        ["me", "messages", id, rest @ ..] => (fix.primary_account().id.clone(), *id, rest),
-        ["users", user, "messages", id, rest @ ..] => match super::graph_user(fix, user) {
-            Some(a) => (a.id.clone(), *id, rest),
-            None => {
-                return (
-                    404,
-                    batch_error("ResourceNotFound", &format!("user {user:?} not found")),
-                );
+        ["me", "messages", id, rest @ ..] => {
+            (state.fixture().primary_account().id.clone(), *id, rest)
+        }
+        ["users", user, "messages", id, rest @ ..] => {
+            match super::graph_user(&state.fixture(), user) {
+                Some(a) => (a.id.clone(), *id, rest),
+                None => {
+                    return (
+                        404,
+                        batch_error("ResourceNotFound", &format!("user {user:?} not found")),
+                    );
+                }
             }
-        },
+        }
         _ => return not_implemented(),
     };
     if message_id.is_empty() {
@@ -3038,7 +3050,8 @@ fn dispatch_batch_request(
             .and_then(|rest| rest.strip_prefix('/'))
             .filter(|p| !p.is_empty())
     {
-        let outcome = delete_extended_property_core(fix, &account_id, message_id, property_id);
+        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+        let outcome = delete_extended_property_core(&mut fix, &account_id, message_id, property_id);
         return batch_write_outcome(outcome, message_id, 204);
     }
 
@@ -3048,7 +3061,7 @@ fn dispatch_batch_request(
                 Ok(x) => x,
                 Err(e) => return (400, batch_error("BadRequest", &e)),
             };
-            match message_get_value(fix, &account_id, message_id, expand) {
+            match message_get_value(&state.fixture(), &account_id, message_id, expand) {
                 Some(v) => (200, v),
                 None => not_found(),
             }
@@ -3063,28 +3076,37 @@ fn dispatch_batch_request(
                 Ok(s) => s,
                 Err(e) => return (400, batch_error("BadRequest", &e)),
             };
-            match message_extended_properties_value(fix, &account_id, message_id, selection) {
+            match message_extended_properties_value(
+                &state.fixture(),
+                &account_id,
+                message_id,
+                selection,
+            ) {
                 Some(v) => (200, v),
                 None => not_found(),
             }
         }
-        ("PATCH", None) => {
-            let body = body.cloned().unwrap_or(Value::Null);
+        ("PATCH", None) => batch_message_write(state, "patch_message", message_id, || {
+            let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
             let outcome = patch_message_core(
-                fix,
+                &mut fix,
                 &account_id,
                 message_id,
-                &body,
+                body.unwrap_or(&Value::Null),
                 if_match.as_deref(),
                 false,
             );
             batch_write_outcome(outcome, message_id, 200)
-        }
+        }),
         ("DELETE", None) | ("POST", Some("permanentDelete")) => {
-            let outcome = delete_message_core(fix, &account_id, message_id, if_match.as_deref());
-            batch_write_outcome(outcome, message_id, 204)
+            batch_message_write(state, "delete_message", message_id, || {
+                let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+                let outcome =
+                    delete_message_core(&mut fix, &account_id, message_id, if_match.as_deref());
+                batch_write_outcome(outcome, message_id, 204)
+            })
         }
-        ("POST", Some("move")) => {
+        ("POST", Some("move")) => batch_message_write(state, "move_message", message_id, || {
             let dest = body
                 .and_then(|b| b.get("destinationId"))
                 .and_then(Value::as_str)
@@ -3098,10 +3120,11 @@ fn dispatch_batch_request(
                     ),
                 );
             };
+            let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
             let outcome =
-                move_message_core(fix, &account_id, message_id, dest, if_match.as_deref());
+                move_message_core(&mut fix, &account_id, message_id, dest, if_match.as_deref());
             batch_write_outcome(outcome, message_id, 201)
-        }
+        }),
         _ => (
             501,
             batch_error(
@@ -3110,10 +3133,6 @@ fn dispatch_batch_request(
             ),
         ),
     }
-}
-
-fn batch_error(code: &str, message: &str) -> Value {
-    json!({ "error": { "code": code, "message": message } })
 }
 
 /// Map a [`WriteOutcome`] into a `$batch` sub-response `(status, body)`

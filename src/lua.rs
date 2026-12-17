@@ -3251,9 +3251,8 @@ pub enum Override {
         reason: OverrideReason,
     },
     /// `{ action = "drop", record = <bool> }`: close the connection
-    /// without sending any reply. SMTP only (every SMTP hook honours
-    /// it); the HTTP and IMAP / JMAP dispatch sites treat it as no
-    /// override. `record` decides whether a submission whose payload
+    /// without sending any reply. Every SMTP hook honours it.
+    /// `record` decides whether a submission whose payload
     /// was already read counts as received, so it only has an effect
     /// at `DATA_END`; it defaults to `true`.
     Drop {
@@ -3426,8 +3425,8 @@ fn run_dispatch<F>(
 where
     F: FnOnce(&mut State) -> dellingr::Result<()>,
 {
-    // Building req and calling the hook can both fail. Keep those
-    // failures distinct from a successful call returning nil.
+    // Building req, calling the hook and decoding its return can fail.
+    // Keep failures distinct from a successful call returning nil.
     #[allow(clippy::cast_possible_wrap)]
     let stack_top = state.get_top() as isize;
     let called = (|| -> dellingr::Result<()> {
@@ -3443,16 +3442,16 @@ where
         // the 1 arg, then runs the call - so net effect is f(req).
         state.call_anchor(anchor, ArgCount::Fixed(1), RetCount::Fixed(1))
     })();
-    let out = called.map(|()| decode_override(state, protocol));
+    let out = called.and_then(|()| decode_override(state, protocol));
     // Unwind temporary values on every path and keep the original
     // error if stack restoration also fails.
     let restored = state.set_top(stack_top);
     out.and_then(|value| restored.map(|()| value))
 }
 
-fn decode_override(state: &mut State, protocol: &str) -> Override {
+fn decode_override(state: &mut State, protocol: &str) -> dellingr::Result<Override> {
     match state.typ(-1) {
-        LuaType::Nil => Override::None,
+        LuaType::Nil => Ok(Override::None),
         LuaType::Table => {
             // Capture the table's absolute index BEFORE the field
             // lookups push their keys onto the stack - using -1 here
@@ -3461,21 +3460,14 @@ fn decode_override(state: &mut State, protocol: &str) -> Override {
             // is safe.
             #[allow(clippy::cast_possible_wrap)]
             let table_idx = state.get_top() as isize;
-            match field_string(state, table_idx, "action").as_deref() {
+            match read_string_opt(state, table_idx, "action")?.as_deref() {
                 None => {}
-                Some("drop") => {
-                    return match read_bool_opt(state, table_idx, "record") {
-                        Ok(record) => Override::Drop {
-                            record: record.unwrap_or(true),
-                        },
-                        // A non-boolean `record` is a misshapen script:
-                        // fall back to the default response rather than
-                        // guess which outcome it meant.
-                        Err(_) => Override::None,
-                    };
+                Some("drop") if protocol == "smtp" => {
+                    let record = read_bool_opt(state, table_idx, "record")?.unwrap_or(true);
+                    return Ok(Override::Drop { record });
                 }
-                // An unknown action is not a status override either.
-                Some(_) => return Override::None,
+                Some("drop") => return fail(state, "callback action \"drop\" requires SMTP"),
+                Some(action) => return fail(state, format!("unknown callback action {action:?}")),
             }
             let status =
                 field_string(state, table_idx, "status").unwrap_or_else(|| "BAD".to_string());
@@ -3486,16 +3478,13 @@ fn decode_override(state: &mut State, protocol: &str) -> Override {
             } else {
                 OverrideReason::Omitted
             };
-            Override::Tagged {
+            Ok(Override::Tagged {
                 status,
                 message,
                 reason,
-            }
+            })
         }
-        // Anything else (number, string, bool, function) is treated
-        // as "weird, don't override." The script is misshapen but
-        // the test peer should not crash.
-        _ => Override::None,
+        _ => fail(state, "callback must return nil or an override table"),
     }
 }
 

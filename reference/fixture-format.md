@@ -1779,11 +1779,12 @@ expects.
 
 ## Lua callback execution failures
 
-When the dispatcher cannot build the request table or a registered
-callback raises an error, the listener refuses that operation before
-its default handler runs. Stderr records the protocol, command,
-`call_index` and Lua error. The client gets fixed diagnostic text in
-the listener's own error format:
+When the dispatcher cannot build the request table, a registered
+callback raises an error, or the dispatcher rejects its return value,
+the listener refuses that operation before its default handler runs.
+Stderr records the protocol, command, `call_index` and the diagnostic.
+The client gets fixed diagnostic text in the listener's own error
+format:
 
 - JMAP returns a method-level `serverFail`. Later method calls in the
   envelope still run.
@@ -1791,11 +1792,16 @@ the listener's own error format:
 - SMTP returns `454` for `AUTH` and `451` for other hooks.
 - Gmail and People return HTTP 500 `internalError`, Calendar returns
   HTTP 500 `backendError`, and Graph returns HTTP 500
-  `ErrorInternalServerError`.
+  `ErrorInternalServerError` for the request or batch item.
 
 The next dispatch still runs its callback, with the next `call_index`
-for that protocol and command. A successful callback returning `nil`
-passes through as usual.
+for that protocol and command. To run the default handler, return
+`nil` or omit the return value. Other returns must be tables.
+A table with an `action` must use the string `"drop"` on SMTP, with
+an optional boolean `record`. Other actions and record types on a
+drop are dispatch failures. A table without an action uses the tagged
+response rules, with the existing `BAD` and `scripted` defaults for
+missing or non-string `status` and `message`, respectively.
 
 ## Slow-paging recipe (Lua-only)
 
@@ -1850,8 +1856,8 @@ prefer `POST /test/latency` (per-protocol or `global` knob) over an
 ## Ambiguous SMTP submission (Lua-only)
 
 A callback can also return `{ action = "drop", record = <bool> }`:
-close the connection with no reply. SMTP honours it at every hook; the
-HTTP, IMAP and JMAP dispatch sites ignore it. The SMTP `DATA_END` hook
+close the connection with no reply. SMTP honours it at every hook.
+Other protocols refuse it as a dispatch failure. The SMTP `DATA_END` hook
 fires after the message payload is read and before the final reply, so
 a drop there leaves the client unsure whether the message was taken,
 and `record` decides whether it was (`true` by default; it lands in

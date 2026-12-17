@@ -183,14 +183,14 @@ fn dispatcher_decodes_drop_action() {
         r#"
         fixture({ name = "drop" })
         account({ id = "a", name = "a@b" })
-        on("test", "kept", function(req) return { action = "drop" } end)
-        on("test", "lost", function(req) return { action = "drop", record = false } end)
+        on("smtp", "kept", function(req) return { action = "drop" } end)
+        on("smtp", "lost", function(req) return { action = "drop", record = false } end)
         on("test", "typo", function(req) return { action = "dorp" } end)
         "#,
         "@drop",
     )
     .unwrap();
-    let decode = |cmd| dispatcher.dispatch("test", cmd, |_state| Ok(()));
+    let decode = |cmd| dispatcher.dispatch("smtp", cmd, |_state| Ok(()));
     assert!(matches!(
         decode("kept"),
         lua::Override::Drop { record: true }
@@ -199,7 +199,10 @@ fn dispatcher_decodes_drop_action() {
         decode("lost"),
         lua::Override::Drop { record: false }
     ));
-    assert!(matches!(decode("typo"), lua::Override::None));
+    assert!(matches!(
+        dispatcher.dispatch("test", "typo", |_state| Ok(())),
+        lua::Override::Failed
+    ));
 }
 
 #[test]

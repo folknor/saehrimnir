@@ -85,6 +85,14 @@ pub fn maybe_override(
     command: &str,
     build_req: impl FnOnce(&mut dellingr::State) -> dellingr::Result<()>,
 ) -> Option<Response> {
+    override_error(state, command, build_req).map(IntoResponse::into_response)
+}
+
+fn override_error(
+    state: &AppState,
+    command: &str,
+    build_req: impl FnOnce(&mut dellingr::State) -> dellingr::Result<()>,
+) -> Option<(StatusCode, Json<Value>)> {
     let d = state.shared.dispatcher.as_ref()?;
     match d.dispatch("graph", command, build_req) {
         crate::lua::Override::Tagged {
@@ -95,14 +103,16 @@ pub fn maybe_override(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            Some(error(code, &status, &message))
+            Some((code, Json(error_body(&status, &message))))
         }
-        crate::lua::Override::Failed => Some(error(
+        crate::lua::Override::Failed => Some((
             StatusCode::INTERNAL_SERVER_ERROR,
-            "ErrorInternalServerError",
-            crate::lua::DISPATCH_FAILURE_MESSAGE,
+            Json(error_body(
+                "ErrorInternalServerError",
+                crate::lua::DISPATCH_FAILURE_MESSAGE,
+            )),
         )),
-        // `drop` is SMTP-only.
+        // The dispatcher rejects `drop` outside SMTP.
         crate::lua::Override::None | crate::lua::Override::Drop { .. } => None,
     }
 }
@@ -163,13 +173,16 @@ fn deny(failure: BearerFailure) -> Response {
 /// differently from Google's `errors[0].reason` and each signature
 /// orders its params to match the wire field it populates.
 pub fn error(status: StatusCode, code: &str, message: &str) -> Response {
-    let body = json!({
+    (status, Json(error_body(code, message))).into_response()
+}
+
+fn error_body(code: &str, message: &str) -> Value {
+    json!({
         "error": {
             "code": code,
             "message": message,
         }
-    });
-    (status, Json(body)).into_response()
+    })
 }
 
 /// Catchall for any path we haven't implemented yet. Returns the
