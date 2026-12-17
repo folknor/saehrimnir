@@ -4,7 +4,9 @@
 //! here so `routes.rs` can stay just routing. The dispatcher returns
 //! `("error", {...})` for unknown or per-call failures, per RFC §3.5.2.
 
-use std::collections::HashMap;
+mod email_filter;
+
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -976,11 +978,8 @@ fn require_since_state(args: &Value) -> Result<&str, Value> {
 /// Default page size when the client omits `limit`.
 const QUERY_LIMIT_DEFAULT: u64 = 50;
 
-/// RFC 8621 §4.4. v0 supports `{"after": <unix_seconds>}` and
-/// `{"inMailbox": <id>}` filter conditions. `sort` honours the §4.4.2
-/// comparators the fixture carries (see [`parse_email_sort`]); without
-/// one the order is `receivedAt` descending with `id` lexicographic as
-/// tiebreaker so the wire output is byte-stable for a given fixture.
+/// RFC 8621 §4.4. Filter account-visible mail, sort it, optionally
+/// keep the first match per thread, and then take the requested page.
 // `expect()` calls inside this fn are bounds-checked one line above
 // each use - they cannot panic and aren't wire errors to surface.
 #[allow(clippy::unwrap_in_result)]
@@ -1001,7 +1000,16 @@ fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         }));
     }
 
-    let filter = parse_filter(args.get("filter"))?;
+    let filter = email_filter::Filter::parse(args.get("filter"))?;
+    let collapse_threads = match args.get("collapseThreads") {
+        None | Some(Value::Null) => false,
+        Some(value) => value.as_bool().ok_or_else(|| {
+            json!({
+                "type": "invalidArguments",
+                "description": "collapseThreads must be a boolean",
+            })
+        })?,
+    };
 
     let position = match args.get("position") {
         None | Some(Value::Null) => 0i64,
@@ -1097,6 +1105,11 @@ fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         matches.sort_by(|a, b| compare_emails(a, b, &sort, &thread_keywords, &sizes));
     }
 
+    if collapse_threads {
+        let mut threads = HashSet::new();
+        matches.retain(|email| threads.insert(email.thread_id.as_str()));
+    }
+
     // RFC 8620 section 5.5: when `anchor` is supplied it OVERRIDES
     // `position` - the window starts at the anchor's index in the current
     // result set plus `anchorOffset` (clamped at the list head for a
@@ -1113,7 +1126,7 @@ fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
             }));
         };
         let idx = i64::try_from(idx).expect("fixture email count fits in i64");
-        u64::try_from((idx + anchor_offset).max(0)).expect("clamped at zero")
+        u64::try_from(idx.saturating_add(anchor_offset).max(0)).expect("clamped at zero")
     } else {
         position
     };
@@ -1272,7 +1285,7 @@ impl ThreadKeywords {
         }
         for e in fixture.jmap_emails_for(account_id) {
             for k in &keywords {
-                let has = e.keywords.iter().any(|x| x == k);
+                let has = email_filter::has_keyword(e, k);
                 let slot = out
                     .map
                     .entry(((*k).to_string(), e.thread_id.clone()))
@@ -1359,7 +1372,7 @@ fn compare_emails(
             // `false` sorts before `true` ascending (RFC 8621 §4.4.2:
             // "Emails with the keyword ... sort after those without").
             EmailSortKey::HasKeyword(k) => {
-                let has = |e: &crate::fixture::Email| e.keywords.iter().any(|x| x == k);
+                let has = |e: &Email| email_filter::has_keyword(e, k);
                 has(a).cmp(&has(b))
             }
             EmailSortKey::AllInThreadHaveKeyword(k) => threads
@@ -1379,104 +1392,6 @@ fn compare_emails(
     // Deterministic final tiebreak (RFC 8620 §5.5 requires a stable
     // order across calls; ids are unique within an account).
     a.id.cmp(&b.id)
-}
-
-/// v0 filter shape. FilterCondition keys are AND-ed together;
-/// FilterOperator (explicit `operator` + `conditions` arrays) is
-/// rejected because ratatoskr never sends one during initial sync.
-#[derive(Default)]
-struct Filter {
-    after: Option<jiff::Timestamp>,
-    before: Option<jiff::Timestamp>,
-    in_mailbox: Option<String>,
-}
-
-impl Filter {
-    fn matches(&self, e: &crate::fixture::Email) -> bool {
-        let ts = e.received_at;
-        if let Some(a) = self.after
-            && ts < a
-        {
-            return false;
-        }
-        if let Some(b) = self.before
-            && ts >= b
-        {
-            return false;
-        }
-        if let Some(mb) = &self.in_mailbox
-            && !e.mailbox_ids.iter().any(|m| m == mb)
-        {
-            return false;
-        }
-        true
-    }
-}
-
-/// Accept either an integer (unix seconds, legacy) or a JMAP `UTCDate`
-/// string (e.g. `"2026-01-15T11:00:00Z"`). Per RFC 8621 §4.4.1
-/// `after`/`before` are `UTCDate`; ratatoskr's notes still describe an
-/// integer, so both shapes are accepted. The string form is held to
-/// RFC 8620 §1.4 exactly (`timeutil::parse_utc_date`: upper-case `Z`
-/// only, normalised fraction), since a real server refuses the rest
-/// and accepting it here would hide the client bug; the fraction is
-/// kept so the bound compares at the precision sent.
-fn parse_utc_date(field: &str, val: &Value) -> Result<jiff::Timestamp, Value> {
-    let bad = || {
-        json!({
-            "type": "invalidArguments",
-            "description": format!(
-                "filter.{field} must be an RFC 8620 UTCDate string or unix-seconds integer",
-            ),
-        })
-    };
-    if let Some(i) = val.as_i64() {
-        return jiff::Timestamp::from_second(i).map_err(|_| bad());
-    }
-    if let Some(s) = val.as_str() {
-        return crate::timeutil::parse_utc_date(s).map_err(|_| bad());
-    }
-    Err(bad())
-}
-
-fn parse_filter(raw: Option<&Value>) -> Result<Filter, Value> {
-    let mut f = Filter::default();
-    let Some(v) = raw else { return Ok(f) };
-    if v.is_null() {
-        return Ok(f);
-    }
-    let obj = v.as_object().ok_or_else(|| {
-        json!({
-            "type": "invalidArguments",
-            "description": "filter must be an object",
-        })
-    })?;
-    for (key, val) in obj {
-        match key.as_str() {
-            "after" => {
-                f.after = Some(parse_utc_date("after", val)?);
-            }
-            "before" => {
-                f.before = Some(parse_utc_date("before", val)?);
-            }
-            "inMailbox" => {
-                let s = val.as_str().ok_or_else(|| {
-                    json!({
-                        "type": "invalidArguments",
-                        "description": "filter.inMailbox must be a string",
-                    })
-                })?;
-                f.in_mailbox = Some(s.to_string());
-            }
-            other => {
-                return Err(json!({
-                    "type": "unsupportedFilter",
-                    "description": format!("v0 does not support filter.{other:?}"),
-                }));
-            }
-        }
-    }
-    Ok(f)
 }
 
 // ── Email/get ───────────────────────────────────────────────────────
@@ -5104,7 +5019,7 @@ mod tests {
         let f = fix_for_query();
         let err = email_query(
             &f,
-            &json!({"accountId": "acct", "filter": {"hasAttachment": true}}),
+            &json!({"accountId": "acct", "filter": {"attachmentName": "invoice"}}),
         )
         .unwrap_err();
         assert_eq!(err.get("type").unwrap(), "unsupportedFilter");

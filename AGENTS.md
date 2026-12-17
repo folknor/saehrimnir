@@ -1076,9 +1076,8 @@ unknown or immutable property, or carrying a wrongly-typed value, is
 consumer classifies both identically (request malformed), keeping the
 wire code as evidence.
 The methods the consumer can issue that stay `unknownMethod`
-(VacationResponse, Quota, SieveScript, search-filtered
-`Email/query`, ...) and which consumer flow reaches
-each are tabled in `reference/ratatoskr-jmap-surface.md`.
+(VacationResponse, Quota, SieveScript, ...) and which consumer flow
+reaches each are tabled in `reference/ratatoskr-jmap-surface.md`.
 
 JMAP identities: `Identity/get`, `Identity/changes` and `Identity/set`
 (update only) in `src/jmap_identity.rs`, projecting the fixture's

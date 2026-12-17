@@ -272,9 +272,8 @@ What the client sends (`crates/jmap/src/sync/`):
   non-zero and without trailing zeros - else `invalidArguments`; the
   fraction is compared at full precision. `after` is inclusive
   (`receivedAt >= after`); `before` is exclusive (`receivedAt < before`).
-  For thread-scoped lookups (used outside initial sync):
-  `{ "inThread": "<thread_id>" }`.
-  v0 needs `after`/`before` only; `inThread` can be a v1 concern.
+  `inMailbox` selects mail in the named mailbox. Search conditions and
+  operators are described below.
 - `sort` - the client's inventory walk and search both send
   `[{ "property": "receivedAt", "isAscending": false }]`. The mock
   honours the RFC 8621 §4.4.2 comparators its fixture data carries:
@@ -317,6 +316,47 @@ So the mock must:
 - Return a stable `queryState` while the fixture is unmutated.
 - Return an empty `ids` array once the anchor is the last match, so
   the loop exits.
+
+### Search-filtered `Email/query`
+
+Search operates on JMAP-visible emails in the requested account. The
+supported search conditions are `from`, `to`, `cc`, `bcc`, `subject`,
+`body`, `text`, `hasAttachment`, and `hasKeyword`, alongside the
+inventory conditions above. Recipient search sends an OR over `to`,
+`cc`, and `bcc`. An object's condition keys are ANDed. Operators may
+nest: `AND` requires every child to match, `OR` requires any child to
+match, and `NOT` requires that no child match. An empty condition object
+matches every email. Missing or null `filter` is unfiltered. Malformed
+objects and wrong value types return `invalidArguments`. Unimplemented
+condition keys return `unsupportedFilter`, including inside a branch
+that would be skipped during evaluation.
+
+Text conditions match a Unicode-lowercased literal substring within a
+single field, address, or body part. Address conditions search
+display names, mailbox addresses, and their combined `Name <address>`
+form. `text` searches those four address fields, the subject, and body
+text. Body search includes plain text and HTML converted to text, using
+decoded body parts for parsed messages. For opaque raw overrides, From
+and To follow `Email/get` and body search uses the raw body slice decoded
+as UTF-8 with replacement. Attachment filenames are outside full-text
+search. `hasAttachment` matches the Email property, and `hasKeyword`
+and the keyword sort comparators compare keyword names ASCII
+case-insensitively.
+
+Both search modes page by `position` and `limit`, request
+`calculateTotal: true`, and pin `queryState` across continuations. Thread
+search sets `collapseThreads: true`: after filtering and sorting, the
+first matching Email id represents each thread. The resulting list
+determines totals, positions and anchors. Anchoring on a collapsed-away
+id returns `anchorNotFound`. A missing or null `collapseThreads`
+defaults to false.
+
+The session advertises neither the Cyrus attachment-name capability
+nor the Stalwart sent-date capability. The client verifies attachment
+names through `Email/get` body structure and residual `Email/query`
+calls, and refuses bounded sent-date search on this session.
+`attachmentName`, `sentBefore`, `sentAfter`, and `inThread` return
+`unsupportedFilter` when sent directly.
 
 ## `Mailbox/query` shape
 
@@ -597,7 +637,6 @@ method never reaches the wire against this mock.
 | `Quota/get` | settings; gated on `urn:ietf:params:jmap:quota`, not advertised |
 | `SieveScript/query`, `/get`, `/set`, `/validate` | server-side filters |
 | `Thread/changes` | served, but no current sync path calls it |
-| `Email/query` with search filters (`text`, `from`, `to`, `subject`, `body`, `hasAttachment`, `hasKeyword`, `sentBefore/After`, FilterOperator) and `collapseThreads` | server search - the mock's `Email/query` answers `unsupportedFilter` |
 | `Email/copy`, `Email/parse`, `SearchSnippet/get`, `Blob/copy`, `Blob/get`, `Blob/lookup`, `Principal/getAvailability`, `CalendarEvent/parse`, `ContactCard/parse`, `Core/echo`, every `*/queryChanges` but Mailbox's and Email's, `AddressBook/set`, `Calendar/set`, `ShareNotification/*` | no sync path |
 
 The WebSocket upgrade sends `Sec-WebSocket-Protocol: jmap`

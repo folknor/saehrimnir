@@ -5326,6 +5326,139 @@ async fn contact_card_set_moves_via_address_book_member_paths() {
     );
 }
 
+const EMAIL_SEARCH_SCENARIO: &str = r#"
+fixture { name = "email-search" }
+account { id = "acct", name = "search@example.com", primary = true }
+account { id = "other", name = "other@example.com" }
+mailbox { id = "inbox", name = "Inbox", account_id = "acct" }
+mailbox { id = "other-inbox", name = "Inbox", account_id = "other" }
+email { id = "quiet", mailbox_ids = {"inbox"}, thread_id = "t1",
+  received_at = "2026-01-15T15:00:00Z", body_text = "Unrelated" }
+email { id = "cc", mailbox_ids = {"inbox"}, thread_id = "t1", cc = {"Case@example.com"},
+  from = {name = "Sender Name", email = "sender@example.com"}, subject = "Quarterly report",
+  keywords = {"$Flagged"}, has_attachment = true,
+  received_at = "2026-01-15T14:00:00Z", body_html = "<p class='secret'>Budget &amp; costs</p>" }
+email { id = "to", mailbox_ids = {"inbox"}, thread_id = "t1", to = {"Case@example.com"},
+  received_at = "2026-01-15T13:00:00Z", body_text = "Second match" }
+email { id = "bcc", mailbox_ids = {"inbox"}, thread_id = "t2", bcc = {"Case@example.com"},
+  received_at = "2026-01-15T12:00:00Z", body_text = "Third match" }
+email { id = "deleted", mailbox_ids = {"inbox"}, to = {"Case@example.com"}, keywords = {"$deleted"},
+  received_at = "2026-01-15T16:00:00Z", body_text = "Invisible" }
+email { id = "foreign", mailbox_ids = {"other-inbox"}, thread_id = "t1", to = {"Case@example.com"},
+  received_at = "2026-01-15T17:00:00Z", body_text = "Other account" }
+"#;
+
+#[tokio::test]
+async fn email_query_search_collapses_sorted_matches_before_paging() {
+    let app = router_with_lua_scenario(EMAIL_SEARCH_SCENARIO);
+    let mut args = json!({
+        "accountId": "acct", "collapseThreads": true, "calculateTotal": true,
+        "sort": [{"property": "receivedAt", "isAscending": false}],
+        "position": 0, "limit": 1,
+        "filter": {"operator": "AND", "conditions": [
+            {"inMailbox": "inbox", "after": "2026-01-15T12:00:00Z"},
+            {"operator": "OR", "conditions": [
+                {"to": "case@example.com"}, {"cc": "case@example.com"}, {"bcc": "case@example.com"}
+            ]}
+        ]}
+    });
+    let first = jmap_call_on(&app, "Email/query", args.clone(), "first").await;
+    let first = &first["methodResponses"][0][1];
+    assert_eq!(first["ids"], json!(["cc"]));
+    assert_eq!(first["total"], 2);
+    assert_eq!(first["position"], 0);
+
+    args["position"] = json!(1);
+    let second = jmap_call_on(&app, "Email/query", args.clone(), "second").await;
+    let second = &second["methodResponses"][0][1];
+    assert_eq!(second["ids"], json!(["bcc"]));
+    assert_eq!(second["total"], 2);
+    assert_eq!(second["position"], 1);
+    assert_eq!(second["queryState"], first["queryState"]);
+
+    args["anchor"] = json!("to");
+    let missing = jmap_call_on(&app, "Email/query", args.clone(), "anchor").await;
+    assert_eq!(missing["methodResponses"][0][1]["type"], "anchorNotFound");
+
+    args["anchor"] = Value::Null;
+    args["position"] = json!(0);
+    args["limit"] = json!(10);
+    args["collapseThreads"] = json!(false);
+    // Remove the mailbox predicate so visibility and account scoping
+    // are each exercised independently of the filter.
+    args["filter"] = args["filter"]["conditions"][1].clone();
+    let all = jmap_call_on(&app, "Email/query", args, "all").await;
+    let all = &all["methodResponses"][0][1];
+    assert_eq!(all["ids"], json!(["cc", "to", "bcc"]));
+    assert_eq!(all["total"], 3);
+}
+
+#[tokio::test]
+async fn email_query_search_matches_fields_and_validates_the_entire_tree() {
+    let app = router_with_lua_scenario(EMAIL_SEARCH_SCENARIO);
+    for (filter, ids) in [
+        (
+            json!({"from": "SENDER NAME <sender@example.com>", "subject": "QUARTERLY",
+                "body": "BUDGET & COSTS", "hasKeyword": "$flagged", "hasAttachment": true}),
+            json!(["cc"]),
+        ),
+        (
+            json!({"text": "case@example.com"}),
+            json!(["cc", "to", "bcc"]),
+        ),
+        (json!({"body": "secret"}), json!([])),
+        (
+            json!({"operator": "NOT", "conditions": [{"hasAttachment": true}, {"subject": "report"}]}),
+            json!(["quiet", "to", "bcc"]),
+        ),
+        (
+            json!({"operator": "NOT", "conditions": [{"body": "unrelated"}, {"hasAttachment": false}]}),
+            json!(["cc"]),
+        ),
+        (json!({"operator": "OR", "conditions": []}), json!([])),
+    ] {
+        let got = jmap_call_on(
+            &app,
+            "Email/query",
+            json!({"accountId": "acct", "filter": filter}),
+            "q",
+        )
+        .await;
+        assert_eq!(got["methodResponses"][0][1]["ids"], ids, "{got}");
+    }
+    for (filter, want) in [
+        (
+            json!({"operator": "OR", "conditions": [{}, {"hasAttachment": "true"}]}),
+            "invalidArguments",
+        ),
+        (
+            json!({"operator": "AND", "conditions": [], "subject": "report"}),
+            "invalidArguments",
+        ),
+        (
+            json!({"operator": "NOT", "conditions": [{"sentAfter": "2026-01-15T00:00:00Z"}]}),
+            "unsupportedFilter",
+        ),
+    ] {
+        let got = jmap_call_on(
+            &app,
+            "Email/query",
+            json!({"accountId": "acct", "filter": filter}),
+            "q",
+        )
+        .await;
+        assert_eq!(got["methodResponses"][0][1]["type"], want, "{got}");
+    }
+    let got = jmap_call_on(
+        &app,
+        "Email/query",
+        json!({"accountId": "acct", "collapseThreads": "true"}),
+        "q",
+    )
+    .await;
+    assert_eq!(got["methodResponses"][0][1]["type"], "invalidArguments");
+}
+
 // ── Email/query sort (RFC 8621 §4.4.2) ──────────────────────────────
 
 // `size` is the assembled message's octet count, so the bodies set it:
@@ -6690,6 +6823,45 @@ async fn jmap_raw_mime_has_matching_body_structure_values_and_blobs() {
             resp.into_body().collect().await.unwrap().to_bytes(),
             expected
         );
+    }
+}
+
+#[tokio::test]
+async fn email_query_search_reads_parsed_mime_and_opaque_body_slices() {
+    let fix = fixture::load(std::path::Path::new("fixtures/body-raw.toml")).unwrap();
+    let parsed = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
+    let opaque = router_with_lua_scenario(
+        r#"
+        fixture { name = "opaque-search" }
+        account { id = "account-1", name = "search@example.com" }
+        mailbox { id = "inbox", name = "Inbox" }
+        email { id = "opaque", mailbox_ids = {"inbox"}, received_at = "2026-01-15T12:00:00Z",
+          from = "author@example.com", body_text = "fixture fallback",
+          body_raw_bytes = "From: Wire Sender <wire@example.com>\r\n\r\nWire body" }
+    "#,
+    );
+    for (app, filter, ids) in [
+        (
+            &parsed,
+            json!({"from": "BAKER, BEA", "body": "HTML BODY"}),
+            json!(["raw-message"]),
+        ),
+        (&parsed, json!({"text": "file.bin"}), json!([])),
+        (
+            &opaque,
+            json!({"from": "wire sender", "body": "WIRE BODY"}),
+            json!(["opaque"]),
+        ),
+        (&opaque, json!({"body": "wire@example.com"}), json!([])),
+    ] {
+        let got = jmap_call_on(
+            app,
+            "Email/query",
+            json!({"accountId": "account-1", "filter": filter}),
+            "q",
+        )
+        .await;
+        assert_eq!(got["methodResponses"][0][1]["ids"], ids, "{got}");
     }
 }
 

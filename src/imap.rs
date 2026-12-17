@@ -5690,7 +5690,7 @@ fn imap_addr(a: &Address) -> String {
 /// Split a raw message at its blank line. Keep the last header's line
 /// ending in the header slice, and treat an unterminated block as
 /// headers only.
-fn split_raw(raw: &[u8]) -> (&[u8], &[u8]) {
+pub(crate) fn split_raw(raw: &[u8]) -> (&[u8], &[u8]) {
     // Recognize LF and CRLF, including an empty header block.
     let mut offset = 0;
     for line in raw.split_inclusive(|&b| b == b'\n') {
