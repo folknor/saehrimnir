@@ -1362,9 +1362,7 @@ fn history_label_entries(history: &Value, key: &str) -> Vec<(String, Vec<String>
         for entry in entries {
             let labels = entry["labelIds"]
                 .as_array()
-                .unwrap_or_else(|| {
-                    panic!("{key} entry has no labelIds array (required): {entry}")
-                })
+                .unwrap_or_else(|| panic!("{key} entry has no labelIds array (required): {entry}"))
                 .iter()
                 .map(|v| v.as_str().unwrap().to_string())
                 .collect();

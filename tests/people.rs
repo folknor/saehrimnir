@@ -774,11 +774,7 @@ async fn create_contact_stores_every_field_and_reads_back() {
     let id = created["resourceName"].as_str().unwrap().to_string();
     assert!(id.starts_with("people/mock-contact-"), "{id}");
 
-    let (status, v) = get(
-        &r,
-        &format!("/v1/{id}?personFields={CLIENT_PERSON_FIELDS}"),
-    )
-    .await;
+    let (status, v) = get(&r, &format!("/v1/{id}?personFields={CLIENT_PERSON_FIELDS}")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v, created);
     assert_eq!(v["names"][0]["givenName"], "Grace Brewster");

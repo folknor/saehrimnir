@@ -489,7 +489,12 @@ async fn get_folder_replica_list_resolves_to_a_content_mailbox() {
     );
 
     // Unknown folder degrades that message, not the batch.
-    let (status, out) = post(app, "/EWS/Exchange.asmx", &get_folder_with_replica_list_body("pf-bogus")).await;
+    let (status, out) = post(
+        app,
+        "/EWS/Exchange.asmx",
+        &get_folder_with_replica_list_body("pf-bogus"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert!(out.contains("ErrorFolderNotFound"), "{out}");
     assert!(!out.contains("<t:Folder>"), "{out}");
