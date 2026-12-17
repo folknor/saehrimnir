@@ -5987,6 +5987,7 @@ mod tests {
             extra_headers: Vec::new(),
             reaction_type: None,
             gmail_category: None,
+            graph_read_receipt_requested: false,
             graph_extended_properties: Vec::new(),
             reaction_count: None,
         };
@@ -7009,6 +7010,7 @@ mod tests {
             extra_headers: Vec::new(),
             reaction_type: None,
             gmail_category: None,
+            graph_read_receipt_requested: false,
             graph_extended_properties: Vec::new(),
             reaction_count: None,
         };

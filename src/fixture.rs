@@ -5742,6 +5742,8 @@ pub struct Email {
     /// a message others reacted to but the owner did not carries a
     /// count with no owner type. `None` omits the property.
     pub reaction_count: Option<i64>,
+    /// Graph message metadata. Does not affect the rendered MIME.
+    pub graph_read_receipt_requested: bool,
     /// Single-value extended properties supplied on Graph JSON draft create.
     pub(crate) graph_extended_properties: Vec<(String, String)>,
 }
@@ -5814,6 +5816,7 @@ impl Email {
             import_blob_id: None,
             extra_headers: Vec::new(),
             reaction_type: None,
+            graph_read_receipt_requested: false,
             graph_extended_properties: Vec::new(),
             reaction_count: None,
         }
@@ -6999,6 +7002,8 @@ pub(crate) struct RawEmail {
     #[serde(default)]
     pub(crate) keywords: Vec<String>,
     pub(crate) gmail_category: Option<String>,
+    #[serde(default)]
+    pub(crate) graph_read_receipt_requested: bool,
     #[serde(default)]
     pub(crate) size: Option<i64>,
     pub(crate) received_at: String,
@@ -9425,6 +9430,7 @@ pub(crate) fn normalize_email(
         import_blob_id: None,
         extra_headers: Vec::new(),
         reaction_type: em.reaction_type,
+        graph_read_receipt_requested: em.graph_read_receipt_requested,
         graph_extended_properties: Vec::new(),
         reaction_count: em.reaction_count,
     })

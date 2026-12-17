@@ -458,7 +458,8 @@ v0 serves:
   `Fixture::mutate`, recording an `email_updated` transition.
   `importance` is accepted but not durably stored (no fixture slot).
   Draft content PATCH accepts `subject`, `body`, `from`,
-  `toRecipients`, `ccRecipients`, `bccRecipients`, and `replyTo`.
+  `toRecipients`, `ccRecipients`, `bccRecipients`, `replyTo`, and
+  the boolean `isReadReceiptRequested`.
   An omitted field keeps its value. A null `from` clears the sender,
   and an empty recipient array clears that list. A body replaces the
   stored representations with its single `text` or `html` representation
@@ -467,7 +468,8 @@ v0 serves:
   any field. A sent message gets 400 `ErrorInvalidPropertyUpdateSentMessage`.
   A raw-MIME draft, a raw header shadowing the edit, malformed content,
   and an `attachments` PATCH get 400 `ErrorInvalidRequest`. A byte change
-  reissues the IMAP UID in every mailbox. The conversation stays fixed.
+  reissues the IMAP UID in every mailbox. A receipt-only PATCH leaves
+  the rendered bytes and IMAP UIDs unchanged. The conversation stays fixed.
 
   The reply-threading extended properties are written as described
   in "Reply threading" below. Reaction writes are ignored as described
@@ -497,7 +499,8 @@ v0 serves:
   STANDARD base64 of the RFC822 octets. The create handler branches on
   the content type. JSON accepts an object with optional `subject`,
   `body`, `from`, `toRecipients`, `ccRecipients`, `bccRecipients`,
-  `replyTo`, `singleValueExtendedProperties`, and `attachments`.
+  `replyTo`, `isReadReceiptRequested`, `singleValueExtendedProperties`,
+  and `attachments`.
   The content fields have the same value shapes as draft PATCH. The
   reply-threading properties set In-Reply-To / References as described
   in "Reply threading" below. An `attachments` array can be empty or
@@ -505,8 +508,8 @@ v0 serves:
   with `name`, `contentType`, standard-base64 `contentBytes`, optional
   `isInline` (default false), and optional bare `contentId`. The files
   are stored in the draft and remain on the Sent copy. Unsupported
-  fields (including `internetMessageHeaders`, `isReadReceiptRequested`,
-  and `importance`) and malformed fields or unsupported attachment
+  fields (including `internetMessageHeaders` and `importance`),
+  malformed fields, and unsupported attachment
   types return 400 before creating any draft. The text/plain path decodes
   the base64 and parses the MIME (subject / from / to / message-id /
   in-reply-to / references / body). Both paths join the reply's parent
@@ -778,7 +781,9 @@ immediate `@odata.deltaLink`.
 - `flag`: `{"flagStatus": "flagged"|"notFlagged"|"complete"}`.
 - `inferenceClassification`: `"focused"|"other"`. `"focused"` adds a
   FOCUSED label client-side.
-- `isReadReceiptRequested`: bool.
+- `isReadReceiptRequested`: stored boolean, default false. Structured
+  send can set it at draft creation, and the Sent copy retains it. It
+  is Graph metadata and does not synthesize a MIME header.
 - `internetMessageHeaders`: `[{"name": "...", "value": "..."}]`.
   Headers ratatoskr looks up case-insensitively (see `parse.rs`):
   `Message-ID`, `References`, `In-Reply-To`,

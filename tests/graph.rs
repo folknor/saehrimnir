@@ -361,7 +361,7 @@ async fn graph_json_draft_create_stores_file_attachments_and_refuses_unsupported
             "internetMessageHeaders",
             json!([{ "name": "X-Test", "value": "test" }]),
         ),
-        ("isReadReceiptRequested", json!(true)),
+        ("isReadReceiptRequested", json!("true")),
         ("importance", json!("high")),
         ("unmodelled", Value::Null),
         (
@@ -389,13 +389,17 @@ async fn graph_json_draft_create_stores_file_attachments_and_refuses_unsupported
         "/v1.0/me/messages",
         Some(json!({
             "subject": "With a file",
+            "isReadReceiptRequested": true,
             "attachments": [attachment],
         })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{draft}");
     assert_eq!(draft["hasAttachments"], true);
+    assert_eq!(draft["isReadReceiptRequested"], true);
     let id = draft["id"].as_str().unwrap();
+    let (_, stored) = get_json_with(app.clone(), &format!("/v1.0/me/messages/{id}")).await;
+    assert_eq!(stored["isReadReceiptRequested"], true);
 
     let (status, _) = send_json(&app, "POST", &format!("/v1.0/me/messages/{id}/send"), None).await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -406,6 +410,7 @@ async fn graph_json_draft_create_stores_file_attachments_and_refuses_unsupported
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(sent["parentFolderId"], "mbx-sent");
+    assert_eq!(sent["isReadReceiptRequested"], true);
     let part = &sent["attachments"][0];
     for field in [
         "name",
@@ -4910,6 +4915,34 @@ async fn graph_draft_content_patch_stores_or_refuses_atomically() {
             .unwrap()
     };
     let initial_uid = uid();
+    let (_, original) = get_json_with(app.clone(), path).await;
+    assert_eq!(original["isReadReceiptRequested"], false);
+    let original_bytes = message_bytes(&app, "draft-001").await;
+    let (status, _) = send_json(
+        &app,
+        "PATCH",
+        path,
+        Some(json!({ "isReadReceiptRequested": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, saved) = get_json_with(app.clone(), path).await;
+    assert_eq!(saved["isReadReceiptRequested"], true);
+    assert_eq!(message_bytes(&app, "draft-001").await, original_bytes);
+    assert_eq!(uid(), initial_uid);
+    let (status, _) = send_json(
+        &app,
+        "PATCH",
+        path,
+        Some(json!({ "isReadReceiptRequested": null, "subject": "Dropped" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, saved) = get_json_with(app.clone(), path).await;
+    assert_eq!(saved["isReadReceiptRequested"], true);
+    assert_eq!(saved["subject"], original["subject"]);
+    assert_eq!(uid(), initial_uid);
+
     let recipient = json!({ "emailAddress": { "address": "new@example.com", "name": "New" } });
     let edit = json!({
         "subject": "Edited subject",

@@ -2187,6 +2187,12 @@ fn apply_draft_content_patch(email: &mut Email, patch: &Value) -> Result<bool, x
         ));
     }
     let invalid = |field| xprops::Refusal::invalid(format!("invalid draft {field}"));
+    if let Some(value) = patch.get("isReadReceiptRequested") {
+        xprops::check_structured_draft(email, "isReadReceiptRequested")?;
+        email.graph_read_receipt_requested = value
+            .as_bool()
+            .ok_or_else(|| invalid("isReadReceiptRequested"))?;
+    }
     let mut edited = false;
     if let Some(subject) = patch.get("subject") {
         xprops::check_structured_draft(email, "subject")?;
@@ -2512,9 +2518,8 @@ async fn create_draft_impl(
             "draft body must be an object",
         );
     };
-    // Reject unmodelled fields before projecting the draft. In particular,
-    // the fixture has no Graph read-receipt bit or importance slot, and
-    // structured reply headers enter through extended properties.
+    // Reject unmodelled fields before projecting the draft. Structured
+    // reply headers enter through extended properties.
     for field in fields.keys() {
         if !matches!(
             field.as_str(),
@@ -2525,6 +2530,7 @@ async fn create_draft_impl(
                 | "ccRecipients"
                 | "bccRecipients"
                 | "replyTo"
+                | "isReadReceiptRequested"
                 | "attachments"
                 | SVEP
         ) {
@@ -2799,6 +2805,7 @@ fn create_draft_core(
         extra_headers: Vec::new(),
         reaction_type: None,
         gmail_category: None,
+        graph_read_receipt_requested: false,
         graph_extended_properties: properties,
         reaction_count: None,
     };
@@ -3276,7 +3283,10 @@ fn message_value(e: &Email, parent_folder_id: &str, expand: Expand, etag: &str) 
         "inferenceClassification".to_string(),
         Value::String("focused".into()),
     );
-    obj.insert("isReadReceiptRequested".to_string(), Value::Bool(false));
+    obj.insert(
+        "isReadReceiptRequested".to_string(),
+        Value::Bool(e.graph_read_receipt_requested),
+    );
     obj.insert(
         "internetMessageHeaders".to_string(),
         internet_message_headers(e),

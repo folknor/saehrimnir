@@ -2697,6 +2697,8 @@ fn read_raw_email_at(state: &mut State, t: isize) -> dellingr::Result<RawEmail> 
         mailbox_ids: read_string_array(state, t, "mailbox_ids")?,
         keywords: read_string_array_opt(state, t, "keywords")?,
         gmail_category: read_string_opt(state, t, "gmail_category")?,
+        graph_read_receipt_requested: read_bool_opt(state, t, "graph_read_receipt_requested")?
+            .unwrap_or_default(),
         size: read_int_opt(state, t, "size")?,
         received_at: read_string(state, t, "received_at")?,
         sent_at: read_string_opt(state, t, "sent_at")?,

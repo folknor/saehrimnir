@@ -109,6 +109,7 @@ keywords = ["$seen"]             # optional; "$seen", "$flagged", or user labels
                                  # "$deleted" is IMAP \Deleted, which hides
                                  # the message from JMAP entirely
 gmail_category = "CATEGORY_SOCIAL" # optional; Gmail-only system label
+graph_read_receipt_requested = true # optional Graph metadata, defaults to false
 received_at = "2026-01-15T10:00:00Z"
 sent_at = "2026-01-15T09:59:50Z" # optional; defaults to received_at
 from = "alice@example.com"       # or { name = "Alice", email = "alice@example.com" }
@@ -156,6 +157,10 @@ data_path = "blobs/report.pdf"  # required; resolved relative to the
                                 # served verbatim from each protocol's
                                 # download endpoint.
 ```
+
+Use `graph_read_receipt_requested` in TOML or a Lua email table to
+stage Graph's `isReadReceiptRequested` value on an existing message.
+The field leaves the rendered MIME bytes unchanged.
 
 `gmail_category` accepts one of `CATEGORY_PERSONAL`, `CATEGORY_SOCIAL`,
 `CATEGORY_PROMOTIONS`, `CATEGORY_UPDATES`, and `CATEGORY_FORUMS`. Use
