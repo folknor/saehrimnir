@@ -1854,11 +1854,12 @@ Per protocol:
 - Graph: `POST /v1.0/subscriptions` echoes a `?validationToken=` as
   text/plain (validation handshake) or stores the subscription
   (resource / changeType / clientState / notificationUrl / expiration)
-  in the hub; PATCH renews expiration, DELETE removes (204). On state
-  advance, each subscription bound to the account gets a change-
-  notification (`value[0]` with subscriptionId, changeType,
-  resource, resourceData, the stored clientState) POSTed to its
-  loopback notificationUrl. Subscriptions are process-volatile (cleared
+  in the hub; PATCH renews expiration, DELETE removes (204). An account
+  transition sends each matching subscription one notification with all
+  items matching its collection and change types in `value`, POSTed to
+  its loopback notificationUrl. Graph and EWS use the same committed
+  message memberships at both ends of the transition. Subscriptions
+  are process-volatile (cleared
   by `POST /test/fixture/reset`), not fixture-backed, so they record no
   change-log transition. Each subscription's `resource` classifies into
   a `PushNamespace`: `personal` (`me/...`), `shared` (`users/{id}/...`,

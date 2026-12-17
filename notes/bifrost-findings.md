@@ -23,60 +23,77 @@ can run side by side.
   `src/jmap_calendar/jscalendar.rs`, calendar query tests, fixture and
   JMAP references.
 
-### B-215 JMAP query support still differs from the standard beyond common field types
+### B-215 ContactCard/query cannot sort by created or updated
 
-- RFC 9610 section 3.3.2 requires `ContactCard/query` sort by `created`
-  and `updated`. The contact fixture has no timestamps. The mock
-  rejects both comparators as `unsupportedSort`.
-- `EmailSubmission/query` refuses anchors and reports an explicit sort
-  as `invalidArguments`. Shared query windows accept integers outside
-  RFC 8620's range and record queries refuse negative positions. Assess
-  the supported window semantics and the consumers before changing them.
+- RFC 9610 section 3.3.2 requires both date comparators. The shared
+  contact has no date-time slots, so the mock reports `unsupportedSort`.
+- Define optional authored and wire timestamps and a mutation policy
+  for writers that have no timestamp. A transition token supplies order
+  rather than an instant, and a stale date misrepresents a later edit.
 
-### B-216 JMAP master event writes lose alerts and additional locations
+### B-217 JMAP participants lose roles and organizer responses
 
-- Master create and update keep only the first location. Master writes
-  also ignore alerts, even though reads emit them. Occurrence writes
-  already validate the one-location limit and codec for alerts.
-- Apply the supported mapping to master events and reject inputs the
-  shared event model cannot hold.
+- The shared event roster stores addresses, an organizer and attendee
+  participation status. It has no optional, informational or chair role,
+  resource kind, organizer response or other scheduling metadata.
+- Design the common participant model across recurring overrides and
+  Graph, Google, CalDAV and JMAP writes. A CalDAV organizer need not have
+  an attendee row, while a JMAP organizer can also be a responding attendee.
 
-### B-217 JMAP participant projection loses role detail and rewrites keys
+### B-237 Graph folder delta drops a message moved out of the folder
 
-- Whole participant writes retain an organizer and attendee roster.
-  Other role kinds, organizer status and participant metadata are
-  projected to fixture defaults. The set result omits the canonical
-  participant map even when the supplied keys are re-derived.
-- Decide which JSCalendar participant fields the shared event model
-  can retain and when set results must echo the projected map.
+- A source-folder subscription now reports the departure, but the
+  tokened Graph delta uses an account-wide walk and live membership
+  filtering. The source misses its tombstone, and a destroyed
+  account-wide ID can be reported in an unrelated folder.
+- Use the committed GraphMessage memberships for the folder delta walk.
 
-### B-221 An empty email id cannot round-trip through Exchange id translation
+### B-238 Graph folder move does not validate the new parent
 
-- Authored email ids can still be empty. Graph projects the empty
-  email id as the item id and translates it to `ews.`, which the
-  Exchange decoder rejects. Decide what ids mail messages should
-  admit across transports and enforce it at the shared entry points.
-- Footprint: `src/fixture.rs`, `src/graph/exchange_ids.rs`,
-  Graph message and EWS mixed-move routes.
+- `move_folder_core` assigns any non-root destination verbatim. Missing,
+  foreign, or alias destinations can leave a dangling parent, and a
+  self or descendant destination can create a cycle.
+- Resolve and validate the parent in the scoped write before committing.
 
-### B-222 Graph message move can assign an unknown or foreign destination
+### B-239 Graph child folder creation can race with parent deletion
 
-- The shared Graph move core writes the supplied `destinationId`
-  directly into `mailbox_ids` and assigns a UID without resolving
-  the folder in the scoped account. The message can acquire a
-  membership in a nonexistent or foreign mailbox and the transition's
-  EWS move event can carry the corresponding invalid folder handle.
-- Footprint: `src/graph/mail.rs`, Graph move contract, EWS item events.
+- `create_folder_impl` releases the read guard after resolving the
+  parent, then takes the write guard to create the child. A concurrent
+  deletion can leave a child referring to a removed parent.
+- Resolve the parent in the same write scope that creates the child.
 
-### B-223 Graph subscription fan-out ignores the requested resource and change type
+### B-240 Explicit empty thread IDs are accepted
 
-- The hub uses account and namespace to select subscriptions, but
-  it does not filter by `changeType` or the subscribed message
-  collection. A contact-only transition sends a message-shaped
-  generic `updated` notification to a mail subscription. Decide
-  which subscription shapes the mock should model and where to
-  match them against committed changes.
-- Footprint: `src/push.rs`, `src/graph/settings.rs`, Graph subscription contract.
+- The fixture and raw delivery paths distinguish omission from an
+  explicit empty thread ID, preserving the latter. Gmail and JMAP
+  project that value as the thread identifier, which a Gmail item route
+  cannot address as a path segment.
+- Decide and enforce the shared thread-ID rule at both entry points.
+
+### B-241 CalendarEvent/set silently accepts unmodelled event properties
+
+- The create and patch handlers accept fields such as `freeBusyStatus`
+  and `privacy` without storing them. Bifrost emits `freeBusyStatus` on
+  normal writes, so a blanket refusal would break a current consumer path.
+- Define which values the shared model should retain and which writes
+  should fail. Cancelled status has its own shared model work.
+
+### B-242 Projected calendar alerts lose CalDAV-only alarm information
+
+- JMAP's read of an AUDIO alarm leaves out `action`, which a client
+  interprets as display. Replacing a projected alert also drops verbatim
+  VALARM fields such as DESCRIPTION and REPEAT, even on an unchanged echo.
+- Design which unrepresentable alarms to expose and how a JMAP write
+  preserves existing CalDAV data. Authored reminder triggers are copied
+  verbatim and can also project an invalid JSCalendar trigger.
+
+### B-243 EmailSubmission/query supports only part of the standard filter
+
+- Bifrost wraps the two conditions it uses in an AND. RFC 8621 also
+  permits multiple keys in one condition, an empty condition, and
+  identity, thread and send-time filters. RFC 8620 allows NOT.
+- Evaluate the conditions against the stored row and preserve validation
+  through compound filters.
 
 ## DAV follow-ups
 
@@ -92,47 +109,24 @@ can run side by side.
 - Footprint: CalDAV and JMAP calendar codecs and discovery, the
   shared event model, Graph and Google calendar projections and writes.
 
-### B-210 CalDAV scheduling outbox shadows an authored calendar
+### B-214 Offer RFC 5051 Unicode casemap for JMAP text sorts
 
-- A fixture calendar named `outbox` is accepted even with scheduling
-  enabled. The scheduling route wins for its collection URL, so an
-  advertised calendar cannot be opened there. Define how the reserved
-  routing name is validated or allocated.
-- Footprint: CalDAV path routing and fixture calendar validation.
+- CalDAV and CardDAV use the registered casemap. If JMAP exposes it,
+  add the registered key to the JMAP text comparator and advertise
+  the collation in the session capability.
+- Footprint: JMAP query comparators, session advertisement, API tests
+  and the JMAP surface contract.
 
-### B-211 DAV member PUT can create an empty id
+### B-245 CalDAV scheduling capability in the OPTIONS DAV header
 
-- A DAV resource whose path ends in just `.ics` or `.vcf` can turn into
-  an empty record id. The suffix keeps the DAV URL distinct, but other
-  projections use the entire id as a key or segment. Check the
-  invariant at load and on all writes that can supply a member id.
-- Footprint: CalDAV and CardDAV PUT, event and contact fixture validation.
-
-### B-212 CalDAV bootstrap falls back to primary under bearer auth
-
-- The CalDAV root and well-known discovery use only Basic credentials
-  to pick the current principal. A recognized bearer bound to a
-  secondary account passes the bearer middleware but discovers the
-  primary. Reconcile principal discovery with token account binding.
-- Footprint: CalDAV root discovery and its OAuth integration tests.
-
-### B-213 DAV href parsing accepts ambiguous inbound paths
-
-- The DAV multiget href helper strips any authority even though the
-  CalDAV contract describes same-origin absolute URLs. Path parsing
-  also consumes repeated trailing slashes, and malformed percent
-  escapes can alias a valid encoded segment. Define the accepted URL
-  forms and check path and authority handling at the relevant entries.
-- Footprint: both DAV path parsers, multiget hrefs and MOVE Destination.
-
-### B-214 DAV Unicode casemap uses lowercase in place of the registered algorithm
-
-- CalDAV and CardDAV text-match use Unicode lowercase comparison under
-  the name `i;unicode-casemap`. RFC 5051 uses titlecase and compatibility
-  decomposition. Composed and decomposed forms can compare differently
-  in the mock even where their registered collation keys agree.
-- Implement one registered Unicode casemap and reuse it in DAV. JMAP
-  can advertise it once the implementation is available.
+- RFC 6638 section 2 advertises `calendar-auto-schedule` on resources
+  with scheduling operations or properties. The mock exposes a subset
+  of scheduling through principal properties and the outbox POST.
+  Its OPTIONS DAV header only advertises `1, calendar-access`.
+  Decide what capability can be advertised for this subset and which
+  resources should carry it.
+- Footprint: CalDAV OPTIONS, scheduling discovery tests and the CalDAV
+  surface contract.
 
 ## Docs
 
