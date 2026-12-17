@@ -11,25 +11,6 @@ can run side by side.
 
 ## Mock divergences (code)
 
-### B-378 Graph refuses the reply and forward marker Bifrost writes
-
-- Bifrost's Graph `mark_replied` and `mark_forwarded` conveniences
-  route through `set_extended_property` and send `Integer 0x1081`
-  (PidTagLastVerbExecuted) with values `102` and `104` in message
-  PATCH sub-requests. The mock refuses this property with
-  `ErrorInvalidRequest`.
-- Verify the provider's marker write and read behavior and decide how
-  to cover it.
-
-### B-379 Graph draft recovery search can find a reaction that DELETE cannot clear
-
-- JSON draft create puts named reaction properties into its opaque
-  recovery pairs. The recovery `$filter` sees those pairs, while the
-  property collection and DELETE inspect the canonical reaction
-  fields. DELETE can return 404 and the recovery search still matches.
-- Decide whether draft create should refuse these ids or give them one
-  representation shared by search, property reads and clears.
-
 ### B-382 JMAP custom postal address kinds disappear on contact read
 
 - Bifrost writes a custom postal address kind as a true key in

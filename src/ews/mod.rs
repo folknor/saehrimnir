@@ -1806,6 +1806,7 @@ fn public_to_mailbox(
             gmail_category: None,
             graph_importance: Default::default(),
             graph_read_receipt_requested: false,
+            graph_last_verb_executed: None,
             graph_extended_properties: Vec::new(),
             graph_id: None,
             reaction_count: None,

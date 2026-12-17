@@ -572,7 +572,8 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   replaces nothing. The conversation stays fixed.
 
   The reply-threading extended properties are written as described
-  in "Reply threading" below. A direct PATCH of `SystemTime 0x3FEF`
+  in "Reply threading" below. Both PATCH routes store the
+  `Integer 0x1081` marker described in "Last verb executed". A direct PATCH of `SystemTime 0x3FEF`
   acknowledges the scheduled-send time in the request log. Other
   extended-property writes return 400 `ErrorInvalidRequest`, including
   reaction properties on either route and a deferred-send stamp in `$batch`.
@@ -618,7 +619,8 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   and `attachments`.
   The content fields have the same value shapes as draft PATCH. The
   reply-threading properties set In-Reply-To / References as described
-  in "Reply threading" below. An `attachments` array can be empty or
+  in "Reply threading" below. Reaction ids and `Integer 0x1081` in
+  JSON draft create return 400 `ErrorInvalidRequest`. An `attachments` array can be empty or
   contain `#microsoft.graph.fileAttachment` objects (in `@odata.type`)
   with `name`, `contentType`, standard-base64 `contentBytes`, optional
   `isInline` (default false), and optional bare `contentId`. The files
@@ -686,14 +688,12 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   (Graph refuses both pairs), an `$orderby` other than
   `receivedDateTime desc`, `contains()` on a sender or recipient (Graph
   refuses it), or any other property or lambda. For ambiguous-create
-  draft recovery, JSON draft create stores each string id and value
-  pair in `singleValueExtendedProperties` (the reply-threading pair is
-  not stored as a pair; it becomes the message's header field). The
-  filter
+  draft recovery, JSON draft create stores opaque string id and value
+  pairs from `singleValueExtendedProperties`. The filter
   `singleValueExtendedProperties/any(ep:ep/id eq '...' and ep/value eq '...')`
-  requires both exact comparisons to match the same pair; for
-  `String 0x1042` / `String 0x1039` the value compared is the
-  property's value as "Reply threading" reads it.
+  requires both exact comparisons to match the same opaque pair. For
+  modelled ids, it uses the shared property id parser and compares
+  the projected string value.
 - `POST /v1.0/$batch` - `{ requests: [{id, method, url, headers?, body?}] }` ->
   `{ responses: [{id, status, headers, body}] }`. Runs sub-requests in
   input order through the shared message cores. Each item takes its
@@ -942,8 +942,8 @@ immediate `@odata.deltaLink`.
 - `internetMessageId`: string.
 - `attachments`: array of attachment objects.
 - `singleValueExtendedProperties`: array of extended-property
-  objects. Carries Exchange reactions and the reply-threading
-  properties. See the sections below.
+  objects. Carries Exchange reactions, the reply-threading properties
+  and the last-verb marker. See the sections below.
 
 Mapping from saehrimnir's fixture:
 
@@ -977,7 +977,8 @@ Mapping from saehrimnir's fixture:
   entry), canonical even for a raw-bytes email, like the other
   convenience properties.
 - fixture `reaction_type`, `reaction_count`, and the `In-Reply-To` /
-  `References` fields of the assembled header block ->
+  `References` fields of the assembled header block, plus the stored
+  last-verb marker ->
   `singleValueExtendedProperties` entries (below).
 
 ## Message reactions (`singleValueExtendedProperties`)
@@ -1030,8 +1031,7 @@ Serving rules (both shapes):
   `singleValueExtendedProperties` expand with no `(...)` options, or a
   nested-collection read with no `$filter`, means "every extended
   property on the item" and yields every modelled property the item
-  carries (the two reactions and the two reply-threading properties
-  below).
+  carries, including reply threading and the last-verb marker.
 - A selected property whose fixture slot is unset is OMITTED, not
   emitted with an empty value. "Absent" and "present but empty" are
   different states to a consumer reconciling reaction rows: absent is
@@ -1043,7 +1043,7 @@ Serving rules (both shapes):
   projected message (an unexpanded read gets `[]`), so a consumer can
   read it unconditionally.
 - A property id matches by its parts: the type must be the property's
-  own (`Integer` for the count, `String` otherwise); the type, the
+  own (`Integer` for the count, `String` for the owner reaction). The type, the
   GUID, the `Name` keyword and the name compare case-insensitively and
   any run of whitespace separates them - deliberately more liberal
   than real Graph, which is case-sensitive on the name, so a consumer
@@ -1051,8 +1051,8 @@ Serving rules (both shapes):
 - The same projection backs the folder message list and
   `messages/delta`, so an initial-sync page carries reactions without
   a per-message follow-up.
-- A message with no reaction staged is a clean 200 with an empty
-  collection, NOT an error. The consumer's three-lane batch accounting
+- A reaction-only collection read for a message with no reaction
+  staged returns a clean 200 with an empty collection. The consumer's three-lane batch accounting
   treats a non-2xx item as `failed` and refuses to read it as a state,
   so degrading "no reaction" to an error strands the cached reaction
   instead of clearing it. A genuinely unknown message id is still a
@@ -1070,8 +1070,25 @@ filter, absent case) and
 Graph serves reaction property reads and DELETE clears. Direct and
 batched message PATCH return 400 `ErrorInvalidRequest` when the body
 names either reaction property and leave the entire update unapplied.
-A JSON draft create stores a reaction id it carries as a plain recovery
-pair.
+JSON draft create refuses both reaction ids with 400 `ErrorInvalidRequest`.
+Message-list property filters, expanded and nested reads, and property
+DELETE all use the canonical reaction slots.
+
+## Last verb executed (`Integer 0x1081`)
+
+Direct and batched message PATCH store one signed 32-bit
+`PidTagLastVerbExecuted` value per message. Bifrost sends `"102"` for
+reply and `"104"` for forward. The next write replaces the value. A
+duplicate marker id or an invalid integer string refuses the whole PATCH
+with 400 `ErrorInvalidRequest`. A non-string value fails the property-array
+validation with 400 `InvalidRequest`.
+
+The marker starts unset and updates Graph metadata in place. The
+extended-property projection returns it as a decimal string, the
+message-list property filter compares that string, and property DELETE
+clears it. Microsoft documents the property and verb values in
+[MS-OXOMSG § 2.2.1.14](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxomsg/87a8b6b8-59a4-4859-9dcd-8b0f36e3d729).
+Bifrost's marker-only Graph PATCH remains unverified against a live tenant.
 
 ## Reply threading (`String 0x1042` / `String 0x1039`)
 
@@ -1154,8 +1171,8 @@ Graph message id is a handle over replaceable content
   place, in one transition. "Changes content" is judged field by field
   on what JMAP and Gmail serve as fixed (`Email::same_content`: the
   header fields, the stored body strings, attachments, raw bytes), so
-  a flag, category, reaction or `isReadReceiptRequested` write, and a
-  replayed edit, replace nothing.
+  a flag, category, reaction, last-verb or `isReadReceiptRequested` write,
+  and a replayed edit, replace nothing.
 - Graph keeps the item id on every read and write (`id`,
   attachment `@odata.id`, `$filter=id eq`, the EWS handle
   `translateExchangeIds` returns), and its change feeds are keyed by it:

@@ -6291,7 +6291,9 @@ pub struct Email {
     /// Graph message metadata. Does not affect the rendered MIME.
     pub graph_read_receipt_requested: bool,
     pub graph_importance: GraphImportance,
-    /// Single-value extended properties supplied on Graph JSON draft create.
+    /// PidTagLastVerbExecuted, set or cleared through Graph message writes.
+    pub(crate) graph_last_verb_executed: Option<i32>,
+    /// Opaque recovery pairs supplied on Graph JSON draft create.
     pub(crate) graph_extended_properties: Vec<(String, String)>,
     /// The Graph item id this row answers to when it differs from `id`:
     /// set on the row a Graph content edit put in place of an earlier one
@@ -6463,6 +6465,7 @@ impl Email {
             reaction_type: None,
             graph_importance: Default::default(),
             graph_read_receipt_requested: false,
+            graph_last_verb_executed: None,
             graph_extended_properties: Vec::new(),
             graph_id: None,
             reaction_count: None,
@@ -10516,6 +10519,7 @@ pub(crate) fn normalize_email(
         reaction_type: em.reaction_type,
         graph_importance: Default::default(),
         graph_read_receipt_requested: em.graph_read_receipt_requested,
+        graph_last_verb_executed: None,
         graph_extended_properties: Vec::new(),
         graph_id: None,
         reaction_count: em.reaction_count,

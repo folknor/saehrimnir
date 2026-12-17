@@ -4949,6 +4949,140 @@ async fn graph_reaction_patch_refuses_the_whole_message_update() {
     );
 }
 
+const LAST_VERB_ID: &str = "Integer 0x1081";
+
+#[tokio::test]
+async fn graph_last_verb_is_one_property_across_direct_and_batch_patches() {
+    let app = reactions_router();
+    let batch_path = "/me/messages/email-001";
+    let path = format!("/v1.0{batch_path}");
+    let nested = format!("{path}/singleValueExtendedProperties");
+    let expanded = format!(
+        "{path}?$expand={}",
+        enc("singleValueExtendedProperties($filter=id eq 'Integer 0x1081')")
+    );
+    let (_, before) = get_json_with(app.clone(), &expanded).await;
+    let etag = before["@odata.etag"].as_str().unwrap();
+    assert!(svep(&before, LAST_VERB_ID).is_none());
+    let patch = |value| {
+        json!({
+            "singleValueExtendedProperties": [{"id": LAST_VERB_ID, "value": value}]
+        })
+    };
+
+    let (status, replied) = send_json_with_headers(
+        &app,
+        "PATCH",
+        &path,
+        Some(patch("102")),
+        &[("If-Match", etag)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replied}");
+    assert_ne!(replied["@odata.etag"], etag);
+    let (_, expanded_reply) = get_json_with(app.clone(), &expanded).await;
+    assert_eq!(svep(&expanded_reply, LAST_VERB_ID).unwrap()["value"], "102");
+
+    let (status, batch) = post_batch(
+        app.clone(),
+        &json!({"requests": [
+            {"id": "forward", "method": "PATCH", "url": batch_path,
+             "headers": {"If-Match": replied["@odata.etag"]}, "body": patch("104")},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(batch["responses"][0]["status"], 200, "{batch}");
+    let (status, props) = get_json_with(app.clone(), &nested).await;
+    assert_eq!(status, StatusCode::OK);
+    let verbs: Vec<_> = props["value"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["id"] == LAST_VERB_ID)
+        .collect();
+    assert_eq!(verbs, [&json!({"id": LAST_VERB_ID, "value": "104"})]);
+
+    let (_, forwarded) = get_json_with(app.clone(), &expanded).await;
+    for (pairs, code) in [
+        (
+            json!([{"id": LAST_VERB_ID, "value": "2147483648"}]),
+            "ErrorInvalidRequest",
+        ),
+        (
+            json!([{"id": LAST_VERB_ID, "value": 102}]),
+            "InvalidRequest",
+        ),
+        (
+            json!([{"id": LAST_VERB_ID, "value": "102"}, {"id": "integer 0X1081", "value": "103"}]),
+            "ErrorInvalidRequest",
+        ),
+    ] {
+        let (status, error) = send_json(
+            &app,
+            "PATCH",
+            &path,
+            Some(json!({
+                "isRead": false, "singleValueExtendedProperties": pairs,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"]["code"], code);
+    }
+    assert_eq!(
+        get_json_with(app.clone(), &expanded).await,
+        (StatusCode::OK, forwarded)
+    );
+
+    let clear = format!("{nested}/{}", enc(LAST_VERB_ID));
+    let (status, _) = send_json(&app, "DELETE", &clear, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, cleared) = get_json_with(app, &expanded).await;
+    assert!(svep(&cleared, LAST_VERB_ID).is_none());
+}
+
+#[tokio::test]
+async fn graph_reaction_search_reads_canonical_values_and_draft_create_refuses_them() {
+    let app = reactions_router();
+    let collection = "/v1.0/me/messages";
+    for (id, value) in [(OWNER_REACTION_TYPE_ID, "like"), (REACTIONS_COUNT_ID, "3")] {
+        let filter = enc(&format!(
+            "singleValueExtendedProperties/any(ep:ep/id eq '{id}' and ep/value eq '{value}')"
+        ));
+        let lookup = format!("{collection}?$filter={filter}");
+        let (status, found) = get_json_with(app.clone(), &lookup).await;
+        assert_eq!(status, StatusCode::OK);
+        let [message] = found["value"].as_array().unwrap().as_slice() else {
+            panic!("expected only the fixture reaction: {found}");
+        };
+        assert_eq!(message["id"], "email-001");
+
+        let (status, error) = send_json(
+            &app,
+            "POST",
+            collection,
+            Some(json!({
+                "subject": "refused reaction draft",
+                "singleValueExtendedProperties": [{"id": id, "value": value}],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"]["code"], "ErrorInvalidRequest");
+
+        let path = format!(
+            "{collection}/email-001/singleValueExtendedProperties/{}",
+            enc(id)
+        );
+        let (status, _) = send_json(&app, "DELETE", &path, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, found) = get_json_with(app.clone(), &lookup).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(found["value"], json!([]));
+    }
+}
+
 #[tokio::test]
 async fn graph_reactions_expand_serves_both_extended_properties() {
     let q = reactions_expand_query();

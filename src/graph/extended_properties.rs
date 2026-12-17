@@ -1,16 +1,16 @@
 //! The Graph `singleValueExtendedProperties` the mock models, and the
 //! one rule per property that every surface goes through: the `$expand`
-//! and nested-collection reads, the property `DELETE`, the threading
-//! writes on draft create and PATCH, and the `$filter` recovery search.
-//! See `reference/ratatoskr-graph-surface.md` ("Message reactions" and
-//! "Reply threading").
+//! and nested-collection reads, the property `DELETE`, the draft
+//! create and PATCH writes, and the message-list `$filter`.
+//! See `reference/ratatoskr-graph-surface.md`.
 //!
-//! Four properties are modelled, each a view of a fixture slot rather
-//! than a stored pair of its own:
+//! Each modelled property reads a fixture slot:
 //!
 //! - the two Exchange reaction properties, onto `Email::reaction_type` /
 //!   `Email::reaction_count` (read and clear; written only by fixtures
 //!   and the `email_reaction` change-script op);
+//! - `Integer 0x1081` (`PidTagLastVerbExecuted`), a signed 32-bit
+//!   message marker set by PATCH and cleared by DELETE;
 //! - `String 0x1042` (`PidTagInReplyToId`) and `String 0x1039`
 //!   (`PidTagInternetReferences`), the MAPI properties Exchange converts
 //!   to and from the `In-Reply-To` and `References` header fields
@@ -49,14 +49,16 @@ pub(super) enum Property {
     ReactionsCount,
     InReplyTo,
     References,
+    LastVerbExecuted,
 }
 
 /// Every modelled property, in the order a projection emits them.
-const ALL: [Property; 4] = [
+const ALL: [Property; 5] = [
     Property::OwnerReactionType,
     Property::ReactionsCount,
     Property::InReplyTo,
     Property::References,
+    Property::LastVerbExecuted,
 ];
 
 impl Property {
@@ -67,6 +69,7 @@ impl Property {
             Self::ReactionsCount => format!("Integer {REACTIONS_GUID} Name ReactionsCount"),
             Self::InReplyTo => "String 0x1042".to_string(),
             Self::References => "String 0x1039".to_string(),
+            Self::LastVerbExecuted => "Integer 0x1081".to_string(),
         }
     }
 
@@ -79,11 +82,12 @@ impl Property {
     pub(super) fn parse_id(id: &str) -> Option<Self> {
         let parts: Vec<&str> = id.split_whitespace().collect();
         match parts.as_slice() {
-            [kind, tag] if kind.eq_ignore_ascii_case("String") => {
+            [kind, tag] => {
                 let hex = tag.strip_prefix("0x").or_else(|| tag.strip_prefix("0X"))?;
                 match u32::from_str_radix(hex, 16).ok()? {
-                    0x1042 => Some(Self::InReplyTo),
-                    0x1039 => Some(Self::References),
+                    0x1042 if kind.eq_ignore_ascii_case("String") => Some(Self::InReplyTo),
+                    0x1039 if kind.eq_ignore_ascii_case("String") => Some(Self::References),
+                    0x1081 if kind.eq_ignore_ascii_case("Integer") => Some(Self::LastVerbExecuted),
                     _ => None,
                 }
             }
@@ -113,6 +117,7 @@ impl Property {
             Self::ReactionsCount => 2,
             Self::InReplyTo => 4,
             Self::References => 8,
+            Self::LastVerbExecuted => 16,
         }
     }
 
@@ -121,7 +126,7 @@ impl Property {
         match self {
             Self::InReplyTo => Some("In-Reply-To"),
             Self::References => Some("References"),
-            Self::OwnerReactionType | Self::ReactionsCount => None,
+            Self::OwnerReactionType | Self::ReactionsCount | Self::LastVerbExecuted => None,
         }
     }
 
@@ -152,6 +157,7 @@ impl Property {
         match self {
             Self::OwnerReactionType => e.reaction_type.clone(),
             Self::ReactionsCount => e.reaction_count.map(|c| c.to_string()),
+            Self::LastVerbExecuted => e.graph_last_verb_executed.map(|verb| verb.to_string()),
             Self::InReplyTo | Self::References => {
                 let name = self.header()?;
                 let block = crate::imap::assembled_rfc822_headers(e);
@@ -173,7 +179,7 @@ pub(super) struct Selection(u8);
 impl Selection {
     /// Every modelled property: a `singleValueExtendedProperties` read
     /// with no `$filter` asks for every extended property on the item.
-    pub(super) const ALL: Self = Self(0b1111);
+    pub(super) const ALL: Self = Self(0b1_1111);
 
     fn insert(&mut self, p: Property) {
         self.0 |= p.bit();
@@ -455,7 +461,7 @@ pub(super) fn check_clear(e: &Email, property: Property) -> Result<bool, Refusal
 }
 
 /// Clear a checked `property` on the email at `idx`, inside the caller's
-/// transition, recording the change in `diff`. A reaction slot is Graph
+/// transition, recording the change in `diff`. A reaction or last-verb slot is Graph
 /// metadata, an update in place. A threading field is part of the
 /// header block, so clearing it replaces the email under its Graph item
 /// ([`Fixture::replace_email_content`]): a new email id for JMAP and
@@ -467,6 +473,7 @@ pub(super) fn clear(fix: &mut Fixture, idx: usize, property: Property, diff: &mu
         Property::ReactionsCount => email.reaction_count = None,
         Property::InReplyTo => email.in_reply_to.clear(),
         Property::References => email.references.clear(),
+        Property::LastVerbExecuted => email.graph_last_verb_executed = None,
     }
     if property.is_threading() {
         fix.replace_email_content(idx, email, diff);
@@ -478,11 +485,10 @@ pub(super) fn clear(fix: &mut Fixture, idx: usize, property: Property, diff: &mu
 
 /// Whether `e` matches the recovery search's
 /// `singleValueExtendedProperties/any(ep:ep/id eq '<id>' and ep/value eq
-/// '<value>')`. A threading id compares against the property's value;
-/// any other id against the pairs a JSON draft create stored, exactly
-/// (the reaction ids included, which a create stores as plain pairs).
+/// '<value>')`. A modelled id compares against the property's
+/// value. Opaque recovery pairs compare by exact id and value.
 pub(super) fn search_matches(e: &Email, id: &str, value: &str) -> bool {
-    match Property::parse_id(id).filter(|p| p.is_threading()) {
+    match Property::parse_id(id) {
         Some(p) => p.value(e).as_deref() == Some(value),
         None => e
             .graph_extended_properties
@@ -506,6 +512,11 @@ mod tests {
             Some(Property::References)
         );
         assert_eq!(Property::parse_id("Integer 0x1042"), None);
+        assert_eq!(Property::parse_id("String 0x1081"), None);
+        assert_eq!(
+            Property::parse_id("integer  0X1081"),
+            Some(Property::LastVerbExecuted)
+        );
         assert_eq!(Property::parse_id("String 0x3FEF"), None);
         assert_eq!(
             Property::parse_id(

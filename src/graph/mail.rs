@@ -1904,9 +1904,8 @@ fn check_if_match(
 ///
 /// The reply-threading write plan validates and gates its properties
 /// against the stored message before anything applies. A direct PATCH
-/// can also acknowledge a deferred-send stamp. Every property left over
-/// from the plan is refused, including the two reaction properties
-/// exposed for reads and clears.
+/// can also acknowledge a deferred-send stamp. Both routes can store a
+/// last-verb marker. Other writes, including reactions, are refused.
 fn patch_message_core(
     fix: &mut Fixture,
     account_id: &str,
@@ -1928,7 +1927,21 @@ fn patch_message_core(
         Err(r) => return WriteOutcome::Refused(r),
     };
     let mut deferred_seen = false;
-    for (id, _) in &properties {
+    let mut last_verb = None;
+    for (id, value) in &properties {
+        if xprops::Property::parse_id(id) == Some(xprops::Property::LastVerbExecuted) {
+            let Ok(verb) = value.parse::<i32>() else {
+                return WriteOutcome::Refused(xprops::Refusal::invalid(format!(
+                    "{id} value must be a signed 32-bit integer"
+                )));
+            };
+            if last_verb.replace(verb).is_some() {
+                return WriteOutcome::Refused(xprops::Refusal::invalid(format!(
+                    "singleValueExtendedProperties names {id} more than once"
+                )));
+            }
+            continue;
+        }
         if allow_deferred_send && is_deferred_send_property(id) && !deferred_seen {
             deferred_seen = true;
             continue;
@@ -1942,6 +1955,9 @@ fn patch_message_core(
         return WriteOutcome::Refused(r);
     }
     let mut email = stored.clone();
+    if let Some(verb) = last_verb {
+        email.graph_last_verb_executed = Some(verb);
+    }
     if let Some(value) = body.get("importance") {
         let Some(importance) = value.as_str().and_then(GraphImportance::parse) else {
             return WriteOutcome::Refused(xprops::Refusal::invalid(
@@ -2048,7 +2064,7 @@ fn delete_extended_property_core(
         Err(r) => return WriteOutcome::Refused(r),
     }
     let _ = fix.mutate(|f| {
-        // A reaction clear touches only Graph metadata: the update
+        // A reaction or last-verb clear touches only Graph metadata: the update
         // marker makes the next delta cycle re-hydrate the message
         // (mirrors the `email_reaction` change-script op). A threading
         // clear changes the header block, so the email is replaced
@@ -2462,6 +2478,13 @@ fn parse_draft_body(headers: &HeaderMap, body: &[u8]) -> Result<DraftBody, xprop
         }
     }
     let (threading, properties) = body_extended_properties(&body).and_then(xprops::plan)?;
+    for (id, _) in &properties {
+        if xprops::Property::parse_id(id).is_some() {
+            return Err(xprops::Refusal::invalid(format!(
+                "singleValueExtendedProperties draft create does not support {id}"
+            )));
+        }
+    }
     let attachments = match body
         .as_object_mut()
         .and_then(|fields| fields.remove("attachments"))
@@ -2701,7 +2724,7 @@ fn send_core(fix: &mut Fixture, account_id: &str, message_id: &str) -> bool {
 /// a parent Graph id the consumer does not have - and lands in the
 /// canonical `in_reply_to` / `references`, so the draft's header block,
 /// and the Sent copy its send files, carry the fields (see
-/// `super::extended_properties`). Every other pair is kept verbatim in
+/// `super::extended_properties`). Unmodelled pairs are kept verbatim in
 /// `graph_extended_properties` for the recovery `$filter`.
 ///
 /// The reply headers and subject choose the conversation at create.
@@ -2747,6 +2770,7 @@ fn create_draft_core(
         gmail_category: None,
         graph_importance: Default::default(),
         graph_read_receipt_requested: false,
+        graph_last_verb_executed: None,
         graph_extended_properties: properties,
         graph_id: None,
         reaction_count: None,

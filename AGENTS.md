@@ -557,8 +557,9 @@ there.
   mock's EWS handle of a mailbox record, `ews.` + hex of the REST id,
   which `src/ews/` resolves in a mixed `MoveItem`),
   `extended_properties.rs` (the modelled `singleValueExtendedProperties`
-  - the two reaction properties and the reply-threading
-  `String 0x1042` / `String 0x1039` - with the one id parser, `$filter`
+  - the two reaction properties, reply-threading
+  `String 0x1042` / `String 0x1039` and the last-verb marker
+  `Integer 0x1081` - with the one id parser, `$filter`
   grammar, projection, write gate and clear every read, write, DELETE
   and the recovery search go through).
 - `src/delta_rounds.rs` - server-side sync state for Graph
@@ -1471,7 +1472,8 @@ the email - the per-id read the client hydrates through `$batch`; 404
 `ErrorItemNotFound` on unknown id - plus PATCH writeback mapping
 `isRead` <-> `$seen`, `flag.flagStatus` <-> `$flagged`, `categories`
 <-> user keywords through `Fixture::mutate` with an `email_updated`
-transition (including durable Graph importance), DELETE and POST
+transition (also used for Graph importance and the last-verb marker),
+DELETE and POST
 `.../permanentDelete` (both retire UID slots and record
 `email_destroyed`),
 and `POST /v1.0/me/messages/{id}/move` (re-parents to the body's
@@ -1619,9 +1621,9 @@ the `$expand` above (single-message GET, folder message list,
 which returns only `{ "@odata.context", "value": [...] }` and is THE
 shape the consumer's reaction refresh drives - one sub-request per
 message, chunked ~20 per `$batch`. Both the direct route and the
-`$batch` sub-request path serve it. A message with no reaction staged
-is a clean 200 with an empty collection, never an error: the
-consumer's batch accounting routes any non-2xx into a failed lane and
+`$batch` sub-request path serve it. A reaction-only collection read for
+a message with no reaction staged returns 200 with an empty collection.
+The consumer's batch accounting routes any non-2xx into a failed lane and
 refuses to read it as state, so an error there strands the cached
 reaction instead of clearing it. An unset slot omits the
 property entirely rather than emitting an empty value - "absent" is
@@ -1633,7 +1635,9 @@ so a sibling `attachments($select=a,b,c)` clause and the `or`-joined
 filter both survive. Mid-run mutation rides the `email_reaction`
 change-script op (set / partial-set / `clear = true`), which records
 an `email_updated` transition so the change surfaces in the next
-delta cycle. See `reference/ratatoskr-graph-surface.md`.
+delta cycle. Property search and DELETE use the same fixture slots.
+JSON draft create and message PATCH refuse reaction ids.
+See `reference/ratatoskr-graph-surface.md`.
 
 Groups: `/v1.0/groups` (list + single), `/v1.0/groups/{id}/members`
 projecting each member-account as a `#microsoft.graph.user` (id,
