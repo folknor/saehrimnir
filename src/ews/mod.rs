@@ -62,7 +62,7 @@ use axum::{
 };
 
 use crate::graph::exchange_ids;
-use crate::push::ews::{QueuedEvent, SubscriptionError};
+use crate::push::ews::{EventObject, FolderId, QueuedEvent, SubscriptionError};
 use crate::shared::SharedHandles;
 
 use self::public_read::{DENIED_CODE, DENIED_MESSAGE, ReadError};
@@ -1884,19 +1884,30 @@ fn subscribe(state: &AppState, headers: &HeaderMap, body: &str) -> Response {
         "SubscribeToAllFolders",
     )
     .is_some_and(|value| matches!(value.as_str(), "true" | "1"));
+    let root = FolderId::Root(account_id.clone());
+    let root_handle = root.handle();
     let mut folders = std::collections::HashSet::new();
     if let Some(block) = xml::blocks(request, "FolderIds").into_iter().next() {
         for id in xml::all_element_attr(block, "FolderId", "Id") {
-            let Some(id) = exchange_ids::decode(&xml::unescape(&id)).filter(|id| {
+            let id = xml::unescape(&id);
+            if id == root_handle {
+                folders.insert(root.clone());
+                continue;
+            }
+            let Some(id) = exchange_ids::decode(&id).filter(|id| {
                 fixture
                     .mailboxes_for(&account_id)
                     .any(|folder| folder.id == *id)
             }) else {
                 return error("ErrorFolderNotFound");
             };
-            folders.insert(id);
+            folders.insert(FolderId::Mailbox(id));
         }
         for name in xml::all_element_attr(block, "DistinguishedFolderId", "Id") {
+            if name == "msgfolderroot" {
+                folders.insert(root.clone());
+                continue;
+            }
             let role = match name.as_str() {
                 "sentitems" => Ok(Role::Sent),
                 "deleteditems" => Ok(Role::Trash),
@@ -1910,7 +1921,7 @@ fn subscribe(state: &AppState, headers: &HeaderMap, body: &str) -> Response {
             }) else {
                 return error("ErrorFolderNotFound");
             };
-            folders.insert(folder.id.clone());
+            folders.insert(FolderId::Mailbox(folder.id.clone()));
         }
     }
     if !all_folders && folders.is_empty() {
@@ -1988,19 +1999,22 @@ fn get_streaming_events(state: &AppState, headers: &HeaderMap, body: &str) -> Re
 }
 
 fn write_streaming_event(out: &mut String, event: &QueuedEvent) {
-    let tag = event.item.kind.element_name();
-    let item_id = exchange_ids::encode(&event.item.item_id);
-    let folder_id = exchange_ids::encode(&event.item.folder_id);
+    let tag = event.event.kind.element_name();
+    let (object_tag, old_object_tag, object_id) = match &event.event.object {
+        EventObject::Item(id) => ("ItemId", "OldItemId", exchange_ids::encode(id)),
+        EventObject::Folder(id) => ("FolderId", "OldFolderId", id.handle()),
+    };
+    let parent_id = event.event.parent.handle();
     let watermark = xml::escape(&event.watermark);
     let timestamp = event.timestamp;
     out.push_str(&format!(
         "<t:{tag}><t:Watermark>{watermark}</t:Watermark><t:TimeStamp>{timestamp}</t:TimeStamp>\
-<t:ItemId Id=\"{item_id}\"/><t:ParentFolderId Id=\"{folder_id}\"/>"
+<t:{object_tag} Id=\"{object_id}\"/><t:ParentFolderId Id=\"{parent_id}\"/>"
     ));
-    if let Some(old_folder_id) = &event.item.old_folder_id {
-        let old_folder_id = exchange_ids::encode(old_folder_id);
+    if let Some(old_parent) = &event.event.old_parent {
+        let old_parent = old_parent.handle();
         out.push_str(&format!(
-            "<t:OldItemId Id=\"{item_id}\"/><t:OldParentFolderId Id=\"{old_folder_id}\"/>"
+            "<t:{old_object_tag} Id=\"{object_id}\"/><t:OldParentFolderId Id=\"{old_parent}\"/>"
         ));
     }
     out.push_str(&format!("</t:{tag}>"));

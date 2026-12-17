@@ -46,7 +46,7 @@
 //! happens alongside the log write for a real client.
 
 pub(crate) mod ews;
-pub use ews::EwsItemEvent;
+pub use ews::EwsEvent;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -93,7 +93,7 @@ pub struct AccountPush {
     /// `resourceData`, when at least one message has a net change.
     pub resource_id: Option<String>,
     /// Folder-scoped EWS events captured at this step boundary.
-    pub ews_events: Vec<EwsItemEvent>,
+    pub ews_events: Vec<EwsEvent>,
 }
 
 /// Select the dominant net message change as seen by this account.

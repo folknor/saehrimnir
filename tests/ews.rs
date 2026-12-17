@@ -907,7 +907,7 @@ async fn streaming_subscription_delivers_events_on_state_advance() {
 }
 
 #[tokio::test]
-async fn streaming_move_carries_both_folders_and_ignores_mailbox_only_steps() {
+async fn streaming_item_move_carries_both_folders_and_ignores_unrelated_folder_changes() {
     use saehrimnir::fixture::{ChangeOp, ChangeStep};
     use saehrimnir::graph::exchange_ids;
 
@@ -970,6 +970,126 @@ async fn streaming_move_carries_both_folders_and_ignores_mailbox_only_steps() {
     assert_eq!(step().await.unwrap().status(), StatusCode::OK);
     let (_, out) = post(app, "/EWS/Exchange.asmx", &poll).await;
     assert!(out.contains("<m:Notifications></m:Notifications>"), "{out}");
+}
+
+fn stage_streaming_folder_steps(shared: &SharedHandles, id: &str) {
+    use saehrimnir::fixture::{ChangeOp, ChangeStep, Mailbox};
+
+    let patch = |patch| ChangeOp::MailboxUpdate {
+        id: id.into(),
+        patch,
+    };
+    shared.fixture.write().unwrap().change_script = [
+        ChangeOp::MailboxCreate(Box::new(Mailbox {
+            id: id.into(),
+            account_id: "account-primary".into(),
+            name: "Test folder".into(),
+            role: None,
+            parent_id: None,
+            sort_order: None,
+            is_subscribed: true,
+        })),
+        patch(serde_json::json!({"name": "Renamed"})),
+        patch(serde_json::json!({"name": "Renamed"})),
+        patch(serde_json::json!({"parentId": "inbox"})),
+        ChangeOp::MailboxDestroy { id: id.into() },
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, op)| ChangeStep {
+        id: i.to_string(),
+        ops: vec![op],
+    })
+    .collect();
+}
+
+#[tokio::test]
+async fn streaming_folder_events_name_the_object_and_its_parents() {
+    use saehrimnir::graph::exchange_ids;
+
+    let shared = handle_for("fixtures/ews-mixed-moves.toml");
+    let id = "msgfolderroot";
+    stage_streaming_folder_steps(&shared, id);
+    let admin = saehrimnir::routes::router(saehrimnir::routes::AppState::for_test(shared.clone()));
+    let app = ews::router(ews::AppState::for_test(shared));
+    let folder = exchange_ids::encode(id);
+    let inbox = exchange_ids::encode("inbox");
+    let subscribe = async |folders: &str| {
+        let body = streaming_subscribe(
+            folders,
+            &[
+                "CreatedEvent",
+                "ModifiedEvent",
+                "MovedEvent",
+                "DeletedEvent",
+            ],
+        );
+        let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &body).await;
+        subscription_id(&out).to_string()
+    };
+    let root_sub = subscribe("<t:DistinguishedFolderId Id=\"msgfolderroot\"/>").await;
+    let step = || {
+        admin.clone().oneshot(
+            Request::post("/test/fixture/step")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+    };
+    let poll = async |ids: &[&str]| {
+        post(app.clone(), "/EWS/Exchange.asmx", &streaming_poll(ids))
+            .await
+            .1
+    };
+    let assert_event = |out: &str, kind: &str, children: &str| {
+        assert_eq!(out.matches(&format!("<t:{kind}Event>")).count(), 1, "{out}");
+        assert!(
+            out.contains(&format!("{children}</t:{kind}Event>")),
+            "{out}"
+        );
+        assert!(!out.contains("<t:ItemId "), "{out}");
+    };
+
+    assert_eq!(step().await.unwrap().status(), StatusCode::OK);
+    let out = poll(&[&root_sub]).await;
+    let root = ews::xml::element_attr(&out, "ParentFolderId", "Id").unwrap();
+    assert_ne!(root, folder);
+    let root_fields = format!("<t:FolderId Id=\"{folder}\"/><t:ParentFolderId Id=\"{root}\"/>");
+    let inbox_fields = format!("<t:FolderId Id=\"{folder}\"/><t:ParentFolderId Id=\"{inbox}\"/>");
+    assert_event(&out, "Created", &root_fields);
+
+    // A reported root handle can be reused as an explicit subscription.
+    let opaque_root_sub = subscribe(&format!("<t:FolderId Id=\"{root}\"/>")).await;
+    let own_sub = subscribe(&format!("<t:FolderId Id=\"{folder}\"/>")).await;
+    let inbox_sub = subscribe("<t:DistinguishedFolderId Id=\"inbox\"/>").await;
+    for (kind, fields, expected) in [
+        (
+            "Modified",
+            root_fields,
+            vec![&root_sub, &opaque_root_sub, &own_sub],
+        ),
+        ("", String::new(), vec![]),
+        (
+            "Moved",
+            format!(
+                "{inbox_fields}<t:OldFolderId Id=\"{folder}\"/><t:OldParentFolderId Id=\"{root}\"/>"
+            ),
+            vec![&root_sub, &opaque_root_sub, &own_sub, &inbox_sub],
+        ),
+        ("Deleted", inbox_fields, vec![&own_sub, &inbox_sub]),
+    ] {
+        assert_eq!(step().await.unwrap().status(), StatusCode::OK);
+        let out = poll(&[&root_sub, &opaque_root_sub, &own_sub, &inbox_sub]).await;
+        let rows = ews::xml::blocks(&out, "Notification");
+        assert_eq!(rows.len(), expected.len(), "{out}");
+        for (row, subscription) in rows.into_iter().zip(expected) {
+            assert_eq!(
+                ews::xml::element_text(row, "SubscriptionId").as_deref(),
+                Some(subscription.as_str())
+            );
+            assert_event(row, kind, &fields);
+        }
+    }
 }
 
 // ── Bearer enforcement ──────────────────────────────────────────────

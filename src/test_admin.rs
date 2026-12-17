@@ -1081,8 +1081,12 @@ pub(crate) fn commit_step(
     }
 
     // Build the push snapshots while the fixture guard is held.
-    let mut ews_events =
-        crate::push::ews::item_events(saved_emails.as_deref().unwrap_or_default(), fix, &trans);
+    let mut ews_events = crate::push::ews::events(
+        saved_emails.as_deref().unwrap_or_default(),
+        saved_mailboxes.as_deref(),
+        fix,
+        &trans,
+    );
     let pushes: Vec<crate::push::AccountPush> = fix
         .accounts_touched(&diff_for_push)
         .into_iter()

@@ -482,9 +482,12 @@ fixture step trigger as the JMAP, Gmail and Graph push surfaces.
   event types and returns a minted `SubscriptionId`. Explicit folders use
   the handles returned by Graph `translateExchangeIds` or distinguished
   names backed by fixture mailbox roles (including `inbox`, `sentitems`,
-  `deleteditems`, and `junkemail`). Unknown, public and foreign folders
-  return `ErrorFolderNotFound`. `SubscribeToAllFolders="true"` covers the
-  account's mailbox folders.
+  `deleteditems`, and `junkemail`). The distinguished name `msgfolderroot`
+  selects the account's synthetic mailbox root. The root's event handle is
+  `ews.<lowercase hex of account id>.root` and is also accepted as an explicit
+  `FolderId` for that account. Graph translation covers fixture records.
+  Unknown, public and foreign folders return `ErrorFolderNotFound`.
+  `SubscribeToAllFolders="true"` covers the account's mailbox folders.
 - `GetStreamingEvents` validates every requested id before draining queues.
   Repeated ids count once at their first occurrence. A successful poll
   emits `ResponseCode`, `Notifications` (one `t:Notification` per subscription
@@ -512,9 +515,23 @@ the message carries the draft flag. A single-folder move within an account
 produces `MovedEvent` with both folder ids. A move and flag change in the
 same step produce one move event. Other membership changes produce creates
 and deletes per affected folder, and an item still in a folder produces a
-modify event when the step touches it. Delivery is limited to requested event
-types and folders, matching either folder on a move. A step with no
-mailbox item event adds nothing to the queue.
+modify event when the step touches it.
+
+Folder-object events compare the committed mailbox records before and after
+the step. Creation emits `CreatedEvent`, deletion emits `DeletedEvent` with
+the previous parent, and a changed parent emits `MovedEvent` with
+`FolderId`, `ParentFolderId`, `OldFolderId`, and `OldParentFolderId`.
+A move with a simultaneous rename emits one move event. Other changed
+mailbox properties emit `ModifiedEvent`. Top-level folders use the
+account's mailbox root as the parent. Unchanged mailbox records, including
+count-only changes and UID resets, produce no folder event. Folder events
+follow item events from the same step and share their watermark sequence.
+
+Delivery is limited to requested event types and folders. Explicit
+subscriptions match the immediate parent at either end of a move, and
+folder-object events also match a subscription to the changed folder itself.
+Each matching event is queued once per subscription. Folder subscriptions
+are nonrecursive.
 
 This is a one-shot poll-drain model. The client sees a complete SOAP body
 and polls again. The response uses the
