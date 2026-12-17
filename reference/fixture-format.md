@@ -455,6 +455,7 @@ id = "cal-work"
 name = "Work"
 color = "lightBlue"        # optional; passed through to Graph
 is_default = true          # optional; defaults to false
+                           # at most one marked default per account
 access_role = "writer"     # optional; the account's Google Calendar
                            # accessRole on this calendar: owner
                            # (default), writer, reader or
@@ -464,8 +465,7 @@ access_role = "writer"     # optional; the account's Google Calendar
                            # myRights), and every one refuses event
                            # writes on reader / freeBusyReader; only
                            # the owner may delete the calendar. Reads
-                           # are not gated. TOML only: the Lua loader
-                           # builds no calendars.
+                           # are not gated.
 time_zone = "Asia/Tokyo"   # optional IANA id (else a load error); UTC
                            # when unset. Served as gcal calendarList
                            # and JMAP Calendar `timeZone`; the zone
@@ -675,6 +675,11 @@ example covering every affordance above.
 Validation rules:
 
 - `calendar.id` is unique within the fixture.
+- Each account can have zero or one calendar with `is_default = true`.
+  Both TOML and Lua resolve an omitted calendar `account_id` to the
+  primary account before checking uniqueness. CalDAV creates unmarked
+  calendars, including when recreating a deleted default. Fixture
+  reset restores the authored defaults.
 - `event.id` is unique within the fixture.
 - `event.calendar_id` must reference a declared calendar.
 - `event.start` and `event.end` are RFC3339; sub-second precision is

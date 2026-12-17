@@ -4635,9 +4635,7 @@ pub struct Calendar {
     /// enum names `lightBlue` / `lightGreen` / etc.; we accept any
     /// string and pass it through.
     pub color: Option<String>,
-    /// At most one calendar per fixture may have
-    /// `is_default = true`; the loader rejects fixtures with
-    /// multiple defaults.
+    /// The loader allows at most one marked default per account.
     pub is_default: bool,
     /// Account this calendar belongs to. See `Mailbox::account_id`.
     pub account_id: String,
@@ -8330,7 +8328,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     let mut calendar_ids: HashMap<String, ()> = HashMap::new();
     let mut calendar_accounts: HashMap<String, String> = HashMap::new();
     let mut calendars = Vec::with_capacity(raw.calendars.len());
-    let mut default_seen: Option<String> = None;
+    let mut default_calendars_by_account = HashMap::new();
     for cal in raw.calendars {
         check_resource_id("calendar", &cal.id)?;
         if caldav.is_outbox(&cal.id) {
@@ -8342,16 +8340,15 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         if calendar_ids.insert(cal.id.clone(), ()).is_some() {
             return Err(format!("duplicate calendar id {:?}", cal.id));
         }
-        if cal.is_default {
-            if let Some(prev) = &default_seen {
-                return Err(format!(
-                    "fixture has two default calendars: {prev:?} and {:?} - is_default = true must be unique",
-                    cal.id
-                ));
-            }
-            default_seen = Some(cal.id.clone());
-        }
         let acct = resolve_account(cal.account_id.as_ref(), "calendar", &cal.id)?;
+        if cal.is_default
+            && let Some(prev) = default_calendars_by_account.insert(acct.clone(), cal.id.clone())
+        {
+            return Err(format!(
+                "account {acct:?} has two default calendars: {prev:?} and {:?}",
+                cal.id
+            ));
+        }
         calendar_accounts.insert(cal.id.clone(), acct.clone());
         let access_role = match cal.access_role.as_deref() {
             None => CalendarRole::Owner,
@@ -11446,6 +11443,37 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
         assert_eq!(fix.accounts.len(), 2);
         assert_eq!(fix.primary_account().id, "a1");
         assert!(!fix.accounts.iter().find(|a| a.id == "a2").unwrap().primary);
+    }
+
+    #[test]
+    fn calendar_defaults_use_resolved_account_ids() {
+        let fixture = r#"
+            name = "calendar-defaults"
+            [[account]]
+            id = "a1"
+            name = "one@example.com"
+            primary = true
+            [[account]]
+            id = "a2"
+            name = "two@example.com"
+            [[calendar]]
+            id = "cal-1"
+            name = "First"
+            is_default = true
+            [[calendar]]
+            id = "cal-2"
+            name = "Second"
+            is_default = true
+        "#;
+        let valid = parse(&format!("{fixture}\naccount_id = \"a2\"")).unwrap();
+        assert_eq!(valid.calendars[0].account_id, "a1");
+        assert_eq!(valid.calendars[1].account_id, "a2");
+
+        let error = parse(&format!("{fixture}\naccount_id = \"a1\"")).unwrap_err();
+        assert_eq!(
+            error,
+            "account \"a1\" has two default calendars: \"cal-1\" and \"cal-2\""
+        );
     }
 
     #[test]

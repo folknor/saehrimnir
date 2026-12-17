@@ -26,8 +26,11 @@ const FIXTURE: &str = "fixtures/gcal-roles.toml";
 
 /// Graph, JMAP and CalDAV routers over one fixture handle.
 fn routers() -> (axum::Router, axum::Router, axum::Router) {
-    let fix = fixture::load(Path::new(FIXTURE)).unwrap();
-    let handles = SharedHandles::for_test(fix);
+    calendar_routers(fixture::load(Path::new(FIXTURE)).unwrap())
+}
+
+fn calendar_routers(fixture: fixture::Fixture) -> (axum::Router, axum::Router, axum::Router) {
+    let handles = SharedHandles::for_test(fixture);
     (
         graph::router(graph::AppState {
             shared: handles.clone(),
@@ -98,6 +101,48 @@ async fn jmap(r: &axum::Router, call: Value) -> Value {
     )
     .await;
     v["methodResponses"][0][1].clone()
+}
+
+#[tokio::test]
+async fn calendar_defaults_scope_by_account_through_delete_recreate_and_reset() {
+    let fixture = saehrimnir::lua::load_source(
+        r#"
+        fixture({ name = "calendar-defaults" })
+        account({ id = "primary", name = "primary@example.test", primary = true })
+        account({ id = "secondary", name = "secondary@example.test" })
+        calendar({ id = "primary-default", name = "Primary", is_default = true })
+        calendar({ id = "secondary-first", name = "First", account_id = "secondary" })
+        calendar({ id = "secondary-default", name = "Secondary", account_id = "secondary", is_default = true })
+        "#,
+        "@calendar-defaults",
+    )
+    .unwrap();
+    let (graph, admin, caldav) = calendar_routers(fixture);
+    let primary = "/v1.0/me/calendars/default";
+    let secondary = "/v1.0/users/secondary/calendars/default";
+    let collection = "/calendars/secondary/secondary-default/";
+    let assert_alias = async |path: &str, id: &str, is_default: bool| {
+        let (status, body) = json_call(&graph, "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["id"], id);
+        assert_eq!(body["isDefaultCalendar"], is_default);
+    };
+
+    assert_alias(primary, "primary-default", true).await;
+    assert_alias(secondary, "secondary-default", true).await;
+
+    let (status, body) = send(&caldav, "DELETE", collection, &[], String::new()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_alias(secondary, "secondary-first", false).await;
+
+    let (status, body) = send(&caldav, "MKCALENDAR", collection, &[], String::new()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_alias(secondary, "secondary-first", false).await;
+    assert_alias(primary, "primary-default", true).await;
+
+    let (status, _) = json_call(&admin, "POST", "/test/fixture/reset", Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_alias(secondary, "secondary-default", true).await;
 }
 
 #[tokio::test]
