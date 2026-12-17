@@ -35,7 +35,7 @@ use crate::fixture::{
     MutationDiff, Role,
 };
 
-/// Default page size for messages, matching ratatoskr's BATCH_SIZE.
+/// Default page size for messages.
 const MESSAGES_DEFAULT_TOP: u32 = 50;
 const MESSAGES_MAX_TOP: u32 = 256;
 /// Default page size for folder enumeration.
@@ -108,8 +108,7 @@ pub fn router() -> Router<AppState> {
             "/v1.0/me/messages",
             get(list_messages_collection_me).post(create_draft_me),
         )
-        // JSON batching. The client hydrates message metadata by batching
-        // per-id GET /me/messages/{id} sub-requests through here.
+        // JSON batching includes per-id GET /me/messages/{id} reads.
         .route("/v1.0/$batch", post(batch))
         // /v1.0/users/{userId}/...
         .route(
@@ -282,10 +281,7 @@ async fn delete_message_extended_property_me(
     delete_message_extended_property_impl(&state, &account_id, &message_id, &property_id)
 }
 
-/// Routed twin of the `$batch` property-clear arm. The client only ever
-/// sends this batched, but every other message verb is served on both
-/// paths through one core, and a surface that exists on only one of
-/// them is the kind of asymmetry that hides a bug.
+/// Direct route for the same property clear supported inside `$batch`.
 fn delete_message_extended_property_impl(
     state: &AppState,
     account_id: &str,
@@ -1668,10 +1664,8 @@ fn folder_messages<'a>(
 }
 
 /// `GET /v1.0/me/messages/{id}` (and the `/users/{user}` twin).
-/// The client reads single messages here both directly and - via the
-/// `$batch` envelope - for metadata hydration of every id surfaced by
-/// `messages/delta`. Without it the bare `/me/messages/{id}` path
-/// fell to the catchall 404 and hydration could not complete.
+/// Direct and batched reads both return metadata for ids from
+/// `messages/delta`.
 async fn get_message_impl(
     state: AppState,
     account_id: &str,
@@ -1691,7 +1685,7 @@ async fn get_message_impl(
         Some(mut v) => {
             // Real Graph also returns the etag in an `ETag` HTTP header
             // on a single-resource GET; mirror it alongside the
-            // `@odata.etag` body field the client actually reads.
+            // `@odata.etag` in the JSON body.
             let etag = v
                 .get("@odata.etag")
                 .and_then(Value::as_str)
@@ -1722,9 +1716,7 @@ async fn get_message_impl(
 
 /// `GET /v1.0/me/messages/{id}/singleValueExtendedProperties` (and the
 /// `/users/{user}` twin) - the nested-collection form of the extended
-/// property read. The client drives this shape batched; the direct route
-/// exists so the surface is reachable unbatched too and the two share
-/// one projection.
+/// property read. Direct and batched requests share one projection.
 async fn get_message_extended_properties_impl(
     state: AppState,
     account_id: &str,
@@ -1777,10 +1769,8 @@ async fn get_message_value_impl(state: AppState, account_id: &str, message_id: &
         .into_response()
 }
 
-/// `PATCH /v1.0/me/messages/{id}` - the message-flag writeback
-/// the client's mutation pipeline drives (mark read, flag/star,
-/// categorize, set importance), both directly and as `$batch`
-/// sub-requests. Maps the Graph fields onto fixture keywords:
+/// `PATCH /v1.0/me/messages/{id}` accepts message metadata updates
+/// directly and inside `$batch`. Maps Graph fields onto fixture keywords:
 /// `isRead` <-> `$seen`, `flag.flagStatus: flagged` <-> `$flagged`,
 /// `categories[]` <-> the email's non-`$` (user) keywords.
 /// `importance` is stored as Graph metadata, independently of MIME.
@@ -1882,8 +1872,7 @@ enum WriteOutcome {
 }
 
 /// Read an `If-Match` value from a `$batch` sub-request's `headers`
-/// JSON object. The client serializes the key as `"If-Match"`; match it
-/// case-insensitively to be liberal in what we accept.
+/// JSON object, matching the key case-insensitively.
 fn if_match_json(headers: Option<&Value>) -> Option<String> {
     headers?
         .as_object()?
@@ -1912,11 +1901,10 @@ fn check_if_match(
     None
 }
 
-/// Apply a Graph message PATCH, honouring the optional `If-Match`
-/// precondition the client's flag mutations always supply.
+/// Apply a Graph message PATCH with an optional `If-Match` precondition.
 ///
 /// The reply-threading extended properties (`String 0x1042` /
-/// `String 0x1039`, written by the client's draft update) are validated and gated
+/// `String 0x1039`) are validated and gated
 /// against the stored message before anything applies, so a refused
 /// PATCH changes nothing; every other extended property in the body is
 /// ignored, as every other unmodelled PATCH field is.
@@ -1995,9 +1983,8 @@ fn patch_message_core(
     )))
 }
 
-/// Permanently delete a message, honouring the optional `If-Match`
-/// precondition (the client's delete sends one only when it has a
-/// cached etag). Shared by the permanentDelete action and DELETE.
+/// Permanently delete a message with an optional `If-Match`
+/// precondition. Shared by the permanentDelete action and DELETE.
 /// Retires the message's UID slots and records
 /// `email_destroyed`.
 fn delete_message_core(
@@ -2078,8 +2065,8 @@ fn delete_extended_property_core(
 }
 
 /// Move a message to `dest` (single-folder membership replace),
-/// honouring the optional `If-Match` precondition the client's move
-/// mutation always supplies. Returns the projected moved message.
+/// honoring the optional `If-Match` precondition. Returns the projected
+/// moved message.
 fn move_message_core(
     fix: &mut Fixture,
     account_id: &str,
@@ -2117,8 +2104,8 @@ fn move_message_core(
     )))
 }
 
-/// Apply the Graph message-PATCH fields the client sends to a fixture
-/// `Email`'s keyword set. See `patch_message_impl` for the mapping.
+/// Apply Graph message PATCH fields to the fixture email's keyword set.
+/// See `patch_message_impl` for the mapping.
 fn apply_graph_message_patch(email: &mut Email, body: &Value) {
     if let Some(read) = body.get("isRead").and_then(Value::as_bool) {
         set_keyword(&mut email.keywords, "$seen", read);
@@ -2893,11 +2880,8 @@ fn batch_message_write(
     apply()
 }
 
-/// `POST /v1.0/$batch` (Microsoft Graph JSON batching). The client
-/// hydrates message metadata by batching per-id `GET /me/messages/{id}`
-/// sub-requests through here (`client.rs::post_batch`,
-/// `account/get.rs`); without it the hydration pass 404'd at the
-/// catchall. Sub-requests run in input order through the same message
+/// `POST /v1.0/$batch` (Microsoft Graph JSON batching).
+/// Sub-requests run in input order through the same message
 /// cores the direct routes use, locking the fixture per item. These
 /// cover GET hydration, PATCH, DELETE, POST `.../permanentDelete`,
 /// POST `.../move` and the
@@ -3172,9 +3156,8 @@ fn email_etag(fixture: &Fixture, account_id: &str, graph_id: &str) -> String {
 }
 
 /// Project a message with its `@odata.etag` resolved from the fixture.
-/// The read paths the client hydrates etags from (single GET, list,
-/// `messages/delta`, and the `$batch` GET sub-requests) all route
-/// through here so the etag is consistent everywhere.
+/// Single GET, list, `messages/delta`, and `$batch` GET all use the same
+/// projection to keep the ETag consistent across read paths.
 fn message_value_for(
     fixture: &Fixture,
     e: &Email,
@@ -3186,8 +3169,7 @@ fn message_value_for(
     // The Graph item id, which a draft content edit keeps while the
     // email under it is replaced (see `Email::graph_id`).
     obj.insert("id".to_string(), Value::String(e.graph_id().to_string()));
-    // `@odata.etag` is the `If-Match` precondition value the client's
-    // Graph mutations require; see [`email_etag`].
+    // `@odata.etag` supplies the `If-Match` value for later mutations.
     obj.insert("@odata.etag".to_string(), Value::String(etag));
     obj.insert(
         "conversationId".to_string(),
@@ -3299,7 +3281,7 @@ fn body_value(body: &Body) -> Value {
 }
 
 /// The stored body for a Graph itemBody (`{ contentType, content }`):
-/// `html` (case-insensitive, what the client sends as `HTML`) stores the
+/// `html` (case-insensitive) stores the
 /// HTML representation, anything else the plain text. An absent body
 /// stores an empty plain text.
 fn graph_item_body(item: Option<&Value>) -> Body {
@@ -3393,7 +3375,7 @@ fn next_offset(offset: u32, top: u32, total: u64) -> Option<u32> {
 
 /// Which navigation properties an OData `$expand` clause asked for.
 ///
-/// The clause the client sends on initial / delta sync names two:
+/// An initial or delta sync expansion can name both supported properties:
 ///
 /// ```text
 /// $expand=attachments($select=id,name,contentType,size,isInline,contentId,contentBytes),

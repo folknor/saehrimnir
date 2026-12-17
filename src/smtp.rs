@@ -49,7 +49,7 @@ pub struct Submission {
     /// Same length as [`Self::recipients`] - index `i` of one matches
     /// index `i` of the other.
     pub rcpt_params: Vec<BTreeMap<String, String>>,
-    /// SASL mechanism the client authenticated with, if any.
+    /// SASL mechanism used by AUTH, if any.
     pub auth_mechanism: Option<String>,
     /// Account this submission belongs to. Stage 4 of the multi-
     /// account refactor wires AUTH-time account binding: PLAIN /

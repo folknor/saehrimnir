@@ -1,10 +1,6 @@
 //! Synthetic data pools for `bulk_emails` and friends.
 //!
-//! Distilled from `<ratatoskr>/crates/dev-seed/src/templates.rs` and
-//! pruned to the minimum that produces plausible-looking emails. The
-//! pools are smaller than dev-seed's because saehrimnir's purpose is
-//! "byte-stable scenario data," not "realistic-looking inbox for a
-//! demo." Extend when a fixture demands it.
+//! These pools supply names and message text for seeded scenario generation.
 
 use rand::RngExt;
 use rand::rngs::SmallRng;

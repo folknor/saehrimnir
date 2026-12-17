@@ -68,12 +68,8 @@ async fn get(r: &axum::Router, uri: &str) -> (StatusCode, Value) {
 async fn get_single_person_returns_projection_and_404s_unknown() {
     let r = router();
 
-    // A single-person read serves both a contact get AND the
-    // etag-prefetch before updateContact; without it both 404. The client
-    // addresses the contact by its full server id (`people/contact-001`,
-    // read back from the connections listing) URL-encoded into the path,
-    // so the `/` arrives as `%2F` and the handler must strip the
-    // `people/` prefix to reach the bare fixture id.
+    // GET accepts the full `people/{id}` resource name with its slash
+    // encoded as `%2F`. The fixture is keyed by the bare id.
     let (status, v) = get(
         &r,
         "/v1/people/people%2Fcontact-001?personFields=names,emailAddresses",
@@ -232,12 +228,8 @@ async fn other_contacts_unknown_sync_token_returns_410() {
 #[tokio::test]
 async fn connections_emits_metadata_deleted_tombstone_after_destroy() {
     // Regression: pre-fix, a known-but-stale syncToken returned a
-    // full live-contacts list with no tombstones, so a destroyed
-    // contact silently persisted in the client's local DB. Now
-    // the handler walks the change_log and emits
-    // `metadata.deleted: true` Persons for `contact_destroyed`
-    // ids; ratatoskr's PersonMetadata reader routes those to
-    // delete-the-row.
+    // The incremental list carries a Person tombstone with
+    // `metadata.deleted: true` for each destroyed contact.
     let (people_r, routes_r) = cross_protocol_routers("fixtures/graph-contacts-incremental.lua");
 
     // Bootstrap: token-less call returns the seed three contacts
@@ -339,8 +331,8 @@ async fn update_contact_records_transition_and_returns_person() {
     .await;
     let token = bootstrap["nextSyncToken"].as_str().unwrap().to_string();
 
-    // The client prefetches the person, then PATCHes it back carrying the
-    // CONTACT source etag as its precondition.
+    // Prefetch the Person and use its CONTACT source etag as a PATCH
+    // precondition.
     let (_, prefetch) = get(&r, "/v1/people/contact-001?personFields=metadata").await;
     let sources = prefetch["metadata"]["sources"].clone();
     assert_eq!(sources[0]["etag"], prefetch["etag"]);
@@ -622,7 +614,7 @@ async fn masks_are_required_validated_and_projected() {
     let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["etag", "phoneNumbers", "resourceName"]);
 
-    // The client's full mask is accepted everywhere it sends it.
+    // Exercise the full field mask on every supported route.
     let (status, v) = get(
         &r,
         &format!("/v1/people/me/connections?personFields={CLIENT_PERSON_FIELDS}&pageSize=1000"),
@@ -642,8 +634,8 @@ async fn masks_are_required_validated_and_projected() {
     assert_eq!(v["otherContacts"][0]["resourceName"], "otherContacts/oc1");
 }
 
-/// The full-page walk exactly as the client issues it: no `syncToken`, no
-/// `requestSyncToken`, its own mask and page size, then the returned
+/// Walk all pages without `syncToken` or `requestSyncToken`, keeping
+/// the same field mask and page size and passing the returned
 /// `pageToken`. Every contact arrives exactly once. A token the mock
 /// never issued is refused rather than restarting the walk.
 #[tokio::test]
@@ -957,8 +949,8 @@ async fn update_writes_only_selected_fields_behind_the_etag() {
         &format!("/v1/people/contact-001?personFields={CLIENT_PERSON_FIELDS}"),
     )
     .await;
-    // The client re-sends the whole fetched person; only `biographies`
-    // is selected, so the emptied phone list must NOT clear phones.
+    // PATCH selects only `biographies`, so the empty phone list leaves
+    // stored phones intact.
     let mut body = before.clone();
     body["biographies"] = serde_json::json!([{ "value": "first programmer" }]);
     body["phoneNumbers"] = serde_json::json!([]);
@@ -988,8 +980,7 @@ async fn update_writes_only_selected_fields_behind_the_etag() {
     assert_eq!(v["error"]["errors"][0]["reason"], "failedPrecondition");
     assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
 
-    // The client drops the top-level etag when it sends a source token, and
-    // the source token is what is compared even beside a fresh top-level.
+    // A source etag works alone and takes precedence over a top-level etag.
     let mut source_only = body.clone();
     source_only.as_object_mut().unwrap().remove("etag");
     let mut stale_source_fresh_top = body.clone();
@@ -1227,7 +1218,7 @@ async fn photo_upload_reads_back_moves_the_etag_and_deletes() {
     let keys: Vec<&String> = v["person"].as_object().unwrap().keys().collect();
     assert_eq!(keys, ["etag", "photos", "resourceName"]);
 
-    // Delete, as the client sends it (personFields in the query).
+    // Delete with personFields in the query.
     let (status, v) = request(
         &r,
         "DELETE",

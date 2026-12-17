@@ -386,7 +386,7 @@ async fn graph_webhook_delivers_to_loopback_endpoint() {
 
     // Stand up a one-shot loopback receiver and register it as the
     // subscription's notificationUrl, then assert the change-
-    // notification actually arrives over the wire with the clientState.
+    // notification carries the subscription's clientState.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let receiver = tokio::spawn(async move {

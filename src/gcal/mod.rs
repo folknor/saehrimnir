@@ -5,13 +5,10 @@
 //! Real Google Calendar lives at
 //! `https://www.googleapis.com/calendar/v3` - shares the
 //! `googleapis.com` host with several other Google services but is
-//! prefixed by `/calendar/v3`. We host it on a dedicated listener
-//! keyed off `--gcal-port` so ratatoskr's eventual
-//! `RATATOSKR_TEST_GCAL_ENDPOINT` override can point at exactly this
-//! socket.
+//! prefixed by `/calendar/v3`. Its dedicated listener is selected with
+//! `--gcal-port`.
 //!
-//! v0 surface scope (drives
-//! `<ratatoskr>/crates/calendar/src/google.rs`):
+//! v0 surface scope:
 //!
 //! - `GET /calendar/v3/users/me/calendarList`.
 //! - `GET /calendar/v3/calendars/{id}/events` (`syncToken` /
@@ -24,9 +21,7 @@
 //! Mutations land through `Fixture::mutate` and record the same
 //! `event_*` transitions Graph / CalDAV / JMAP write, so a Google
 //! Calendar create surfaces in a Graph `calendarView/delta` follow-
-//! up. Sync-token recovery: an unknown / evicted token returns 410
-//! Gone, mirroring the real Google Calendar contract that
-//! ratatoskr's recovery branch (`google.rs:175-186`) checks for.
+//! up. An unknown or evicted sync token returns HTTP 410 Gone.
 
 pub mod events;
 

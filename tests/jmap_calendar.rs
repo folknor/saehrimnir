@@ -1039,9 +1039,8 @@ async fn calendar_event_get_emits_jscalendar_shape() {
     assert_eq!(parts.len(), 3); // organizer + 2 attendees
 }
 
-/// The JMAP RSVP path-patch trap. An RSVP does NOT replace the
-/// whole `participants` object; the client sends a single path-keyed property
-/// `participants/{id}/participationStatus` inside `CalendarEvent/set`
+/// An RSVP can PATCH `participants/{id}/participationStatus` inside a
+/// `CalendarEvent/set`
 /// `update`. The mock's update handler used to match only a whole
 /// `participants` key and silently ignore unknown keys - returning
 /// `updated` success while recording nothing (a false success). This

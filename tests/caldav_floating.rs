@@ -721,8 +721,7 @@ async fn instance_time_edit_never_lands_on_another_slots_edit() {
 
 /// An exception whose floating start and Oslo end invert in a UTC
 /// collection reads as a point; committing the series (a title edit of
-/// another instance, which a mixed record requires) commits that point
-/// rather than refusing an inversion the client never wrote.
+/// another instance, which a mixed record requires) preserves that point.
 #[tokio::test]
 async fn committing_keeps_a_clamped_exception_readable() {
     let app = apps();

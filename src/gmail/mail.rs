@@ -1,9 +1,7 @@
 //! Gmail mail-sync endpoints.
 //!
-//! Implements the subset of `/gmail/v1/users/me/...` ratatoskr's
-//! Gmail mail-sync code path exercises. See
-//! `reference/ratatoskr-gmail-surface.md` for the wire-format citations
-//! against ratatoskr's `crates/gmail/` source.
+//! Implements mail sync under `/gmail/v1/users/me/...`. See
+//! `reference/ratatoskr-gmail-surface.md` for the wire contract.
 
 use axum::{
     Router,
@@ -199,8 +197,7 @@ async fn list_labels(State(state): State<AppState>, headers: HeaderMap) -> Respo
     }
 
     // User labels: one per wire id from the registry (roleless
-    // mailboxes, then durable keyword labels). A stored color is echoed
-    // so the client's label listing reads it back across a resync.
+    // mailboxes, then durable keyword labels). Echo the stored color.
     for l in fixture.gmail_user_labels(&account_id) {
         labels.push(user_label_value(&l, &fixture, &account_id));
     }
@@ -348,9 +345,8 @@ fn mailbox_label_error(reason: &str) -> Response {
 /// projection `list_labels` reads), so a follow-up `labels.list`
 /// reflects it. The minted id collides with no mailbox ever issued and
 /// no registered keyword label. An optional `color` is stored on the
-/// label's registry row, so it survives a resync - the client reads
-/// it back off `labels.list`. The client sends
-/// `{ name, labelListVisibility, messageListVisibility, color? }`.
+/// label registry row and returned by `labels.list`. The accepted body
+/// shape is `{ name, labelListVisibility, messageListVisibility, color? }`.
 async fn create_label(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1220,7 +1216,7 @@ async fn history(
         return r;
     }
     let q = parse_query(raw.as_deref());
-    // `startHistoryId` is the client's cursor. Absent (or 0) means
+    // `startHistoryId` is the history cursor. Absent (or 0) means
     // "from the seed", same as the load-time historyId of 1. A value
     // that is present but not a number is a malformed request, never
     // silently the seed (that would replay the whole log as if it were
@@ -1453,8 +1449,7 @@ pub(super) fn parse_thread_id(body: &Value) -> Result<Option<ThreadId>, &'static
 // it in the account's Sent-role mailbox (so `Fixture::gmail_label_ids`
 // surfaces the `SENT` label), and records an `email_created` transition
 // so a follow-up `history.list` (messagesAdded) and `messages` /
-// `threads` listing reflect it. Returns the projected message, of which
-// the client reads only `id`.
+// `threads` listing reflect it. Returns the projected message.
 async fn send_message(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1643,8 +1638,7 @@ fn thread_message_ids(fix: &Fixture, account_id: &str, thread_id: &str) -> Vec<S
 /// thread-level record would make the two indistinguishable in
 /// `history.list`.
 ///
-/// Returns the updated thread, which is what the client deserializes
-/// (`{ id, messages }`).
+/// Returns the updated thread (`{ id, messages }`).
 async fn modify_thread(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1700,9 +1694,7 @@ async fn modify_thread(
 }
 
 /// `DELETE /gmail/v1/users/me/threads/{id}`. Permanently destroys every
-/// message in the thread; 204 No Content. The client only calls this when
-/// the thread is already in TRASH -
-/// every other destroy is a move-to-trash through `modify`.
+/// message in the thread and returns 204 No Content.
 async fn delete_thread(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1796,7 +1788,7 @@ struct PlannedPatch {
 ///
 /// Validate the shared label operands, then resolve every target in the
 /// account before checking per-message placement. A missing batch member
-/// refuses the whole request with 404 so the client can retry smaller batches.
+/// refuses the whole request with 404.
 /// An invalid label or a fixture that cannot represent the patch is a 400.
 ///
 /// A message whose final sets equal its current ones is left out of the
@@ -2107,7 +2099,7 @@ enum ModifyOutcome {
 /// `IMPORTANT` is in the set too, although real Gmail treats it as a
 /// flag rather than a container: the mock models it as membership in a
 /// `role = "important"` mailbox, so adding it to a fixture without one
-/// would be a silent no-op behind a 2xx, and the client emits it directly.
+/// would silently accept a write without changing membership.
 /// `SENT` is not here because it is not writable at all (see
 /// [`writable_label`]).
 const REQUIRED_CONTAINERS: [&str; 4] = ["INBOX", "TRASH", "SPAM", "IMPORTANT"];

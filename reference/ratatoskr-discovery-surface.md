@@ -1,6 +1,6 @@
 # Account-discovery surface
 
-Ratatoskr (`crates/core/src/discovery/`) runs a multi-stage cascade
+Account discovery runs a multi-stage cascade
 when a user adds an account: hardcoded registry -> Mozilla autoconfig
 XML -> MX -> `.well-known/jmap` -> TCP port probe -> OIDC discovery ->
 WebFinger -> chained OIDC. Sæhrimnir's discovery routes give the

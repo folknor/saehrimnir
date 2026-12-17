@@ -698,9 +698,6 @@ fn mailbox_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
 /// kept, so both are always `cannotCalculateChanges` (RFC 8620 section
 /// 5.6), the answer that tells a client to re-run the query. Both
 /// `/query` responses advertise `canCalculateChanges: false` to match.
-/// The client never sends `Email/queryChanges` (its sync refuses a query
-/// scope before the wire); the RFC-shaped refusal beats `unknownMethod`,
-/// which the client reads as a capability change.
 fn query_changes(fixture: &Fixture, name: &str, args: &Value) -> Result<Value, Value> {
     require_account(fixture, args)?;
     let query = name.trim_end_matches("Changes");
@@ -1548,7 +1545,7 @@ fn body_parts_and_values(
             (fetch_text || fetch_html || fetch_all).then_some(Value::Object(values)),
         );
     }
-    // The client collects each list independently, so each lists only its own type.
+    // List each object type separately.
     let [(text_slot, text_type, text), (html_slot, html_type, html)] = jmap_body_slots(e);
     let mut body_values = Map::new();
     let mut list = |slot: &str, mime: &str, value: Option<&str>, fetch: bool| -> Value {
@@ -2047,8 +2044,8 @@ fn build_email_from_create(
     // The new email lives in the request's account; every mailbox it
     // names was checked to belong there by `create_mailbox_ids`.
     let account_id = scope.account_id.to_string();
-    // Project the structured compose properties the client's send path
-    // sets on the `Email/set` create (RFC 8621 section 4.6): subject, the
+    // Project the structured compose properties from the
+    // `Email/set` create (RFC 8621 section 4.6): subject, the
     // address lists, the threading ids, `sentAt`, `sender`, the body and
     // any `header:*` field. Every one reaches the assembled message, so
     // `Email/get`, IMAP `BODY[]`, the blob and Graph read back what was
@@ -2183,8 +2180,7 @@ fn with_reply_thread(fix: &Fixture, mut email: Email) -> Email {
 }
 
 /// The non-`header:*` properties an `Email/set` create accepts. The body
-/// properties are read by [`create_body`]: the client sends `bodyStructure`
-/// and `bodyValues` on every create.
+/// properties are read by [`create_body`].
 const EMAIL_CREATE_PROPERTIES: &[&str] = &[
     "mailboxIds",
     "keywords",
@@ -2655,8 +2651,8 @@ fn create_core(part: &Value) -> Result<[Option<CreateLeaf<'_>>; 2], Value> {
 /// The body of an `Email/set` create: the stored [`Body`] and the
 /// attachments.
 ///
-/// RFC 8621 section 4.6: the body comes either as `bodyStructure` (what
-/// the client's compose sends) or as the flat `textBody` / `htmlBody`
+/// RFC 8621 section 4.6: the body comes as `bodyStructure` or as the
+/// flat `textBody` / `htmlBody`
 /// / `attachments` lists, never both. Either way it must have a shape
 /// the stored `Body` serves back unchanged, so a create stores it whole
 /// or is refused - never flattened:
@@ -2914,8 +2910,7 @@ fn create_body(
         };
         let disposition = match leaf.disposition {
             Some(d) if d.eq_ignore_ascii_case("inline") => Disposition::Inline,
-            // A cid with no disposition is an inline part (the client sends
-            // CID-bearing parts without one).
+            // A CID with no disposition implies an inline part.
             None if leaf.cid.is_some() => Disposition::Inline,
             _ => Disposition::Attachment,
         };
@@ -3244,7 +3239,7 @@ fn email_import(
 /// Build a fixture `Email` from an `Email/import` entry: resolve the
 /// `blobId` to previously-uploaded bytes, parse them, and project the
 /// structured fields. The mailboxIds / keywords come from the import
-/// entry (Drafts + `$draft` in the client's flow).
+/// entry (Drafts + `$draft`).
 fn build_email_from_import(
     fix: &mut Fixture,
     scope: SetScope<'_>,
@@ -4725,7 +4720,7 @@ mod tests {
 
     #[test]
     fn email_query_anchor_walk_terminates() {
-        // The client's inventory walk: page 1 is position 0, every later page
+        // Start at position 0. Each later page
         // anchors on the previous page's last id with anchorOffset 1. The
         // walk ends on an empty ids array; a server that ignores the anchor
         // serves page one forever.

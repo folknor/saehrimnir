@@ -15,12 +15,10 @@ use crate::recurrence::parse_iso8601_duration;
 
 /// Project a fixture `Event` to a JSCalendar object.
 ///
-/// Field set covers what `crates/jmap/src/calendar_sync/payload.rs`
-/// in ratatoskr reads back: `id`, `uid`, `calendarIds`, `title`,
-/// `description`, `start`, `duration`, `showWithoutTime`, `timeZone`,
-/// `status`, `locations`, `participants`, `recurrenceRules`,
-/// `recurrenceOverrides`, `alerts`. `virtualLocations`
-/// is omitted; the client tolerates absence on every field.
+/// Projects `id`, `uid`, `calendarIds`, `title`, `description`, `start`,
+/// `duration`, `showWithoutTime`, `timeZone`, `status`, `locations`,
+/// `participants`, `recurrenceRules`, `recurrenceOverrides` and `alerts`.
+/// Omits `virtualLocations`.
 pub(super) fn serialize_event(e: &Event) -> Value {
     let mut out = Map::new();
     out.insert("@type".into(), Value::String("Event".into()));

@@ -1038,20 +1038,11 @@ fn parse_view_dt(s: &str) -> Option<jiff::Timestamp> {
 /// - `$skiptoken=r.{round}.{position}`: the next page of a frozen round,
 ///   at the page size fixed when the round was built.
 ///
-/// An unknown or evicted token is 410 `syncStateNotFound` (the client
-/// restarts the scope through inventory); a full re-walk answered in its
-/// place would leave ids the client holds and the server no longer
-/// serves without a tombstone. A round that can never fit the retention
-/// budget is 507. Occurrence rows only, never a series master, as on
-/// real Graph. Graph's own extra tombstones for activity outside the
-/// window and its replays of intermediate changes are not modelled: a
-/// round reports the net difference between two snapshots. That is the
-/// contract for checkpoint-based reconciliation, which is what the client
-/// does: a client that holds the previous round's window and applies the
-/// whole new round reaches the same final rows either way. What it does
-/// not exercise is the client's change STREAM (an extra tombstone or a
-/// remove / re-add pair is a client-visible event) nor a tombstone for an
-/// id the client holds from another source; deliberately not built.
+/// An unknown or evicted token returns 410 `syncStateNotFound`. A full
+/// re-walk would omit the tombstones needed to reconcile a cached window.
+/// A round that exceeds the retention budget returns 507. Each round
+/// reports the net difference between two snapshots of occurrence rows.
+/// Intermediate changes and activity outside the window produce no rows.
 async fn delta_events_impl(
     state: AppState,
     account_id: &str,
@@ -1276,7 +1267,7 @@ fn encode_segment(s: &str) -> String {
 }
 
 /// The page size a delta round is built with: `Prefer:
-/// odata.maxpagesize=N` (what the client sends), else `$top`, else the
+/// odata.maxpagesize=N`, else `$top`, else the
 /// default, clamped to the events maximum.
 fn delta_page_size(headers: &HeaderMap, raw: Option<&str>) -> usize {
     let prefer = headers
@@ -1298,9 +1289,8 @@ fn delta_page_size(headers: &HeaderMap, raw: Option<&str>) -> usize {
         .clamp(1, EVENTS_MAX_TOP) as usize
 }
 
-/// 507: a delta round that can never fit the server's retained sync
-/// state (Graph's storage-quota status, which the client does not read as
-/// an invalid cursor and so does not loop on).
+/// 507 `ErrorQuotaExceeded`: the delta round exceeds the sync-state
+/// retention budget.
 fn too_large() -> Response {
     error(
         StatusCode::INSUFFICIENT_STORAGE,
@@ -2718,10 +2708,8 @@ fn graph_response_status(status: ParticipationStatus) -> Value {
 /// id serve it: the occurrence materialized from the master (its
 /// override applied, [`Event::materialize`]) with the slot's instance id,
 /// `type: occurrence` (`exception` when edited), `seriesMasterId`,
-/// `originalStart` (the SLOT's start in UTC, which the client reads as the
-/// recurrence id and which a time move leaves alone) and no
-/// `recurrence`, which the client would otherwise attach to every
-/// occurrence and turn a time move into a series restart.
+/// and `originalStart` (the slot's start in UTC, unchanged by a time
+/// move). Occurrence rows omit `recurrence`.
 fn serialize_occurrence(fix: &Fixture, e: &Event, occ: &crate::recurrence::Occurrence) -> Value {
     // A floating series' occurrence is served as it reads in the calendar
     // zone; its id keeps the civil slot key.

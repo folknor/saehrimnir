@@ -748,7 +748,7 @@ fn folder_xml(
 /// mailbox. Each requested id gets its own response message; an unknown
 /// id degrades that one to `ErrorFolderNotFound`, not the batch. The
 /// distinguished `publicfoldersroot` is not a fixture folder and so
-/// reports not-found here (the client never asks for it).
+/// returns `ErrorFolderNotFound` here.
 fn get_folder(state: &AppState, body: &str) -> Response {
     let ids: Vec<String> = xml::all_element_attr(body, "FolderId", "Id")
         .iter()

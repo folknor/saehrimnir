@@ -416,12 +416,8 @@ async fn unknown_calendar_returns_404() {
 
 #[tokio::test]
 async fn list_events_emits_cancelled_tombstone_after_destroy() {
-    // Regression: pre-fix, a known-but-stale syncToken returned a
-    // full live-events list with no cancelled tombstones, so a
-    // deleted event silently persisted in the client's local DB.
-    // Now the handler walks the change_log (via
-    // `event_delta_since`, which is already calendar-filtered)
-    // and emits `{id, status: "cancelled"}` per RFC contract.
+    // A retained sync token returns a calendar-scoped delta with an
+    // `{id, status: "cancelled"}` tombstone for the destroyed event.
     let r = router();
 
     // Bootstrap → save token; fixture has ev-001 + ev-002 in

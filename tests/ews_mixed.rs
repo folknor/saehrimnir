@@ -404,7 +404,7 @@ async fn autodiscover_redirect_chain_reaches_settings() {
     assert_eq!(s, StatusCode::OK);
     assert!(out.contains("<Action>settings</Action>"), "{out}");
 
-    // A loop is staged as written; the client detects it.
+    // Serve the redirect loop as staged.
     let (_, out) = ad(
         "/autodiscover/autodiscover.svc",
         soap_ask("loop-a@example.com"),

@@ -174,8 +174,7 @@ async fn propfind_calendar_home_depth_1_lists_calendars() {
         "expected 2 calendar resourcetype emissions, got {occurrences}: {body}"
     );
 
-    // Privilege-set advertises read + write so ratatoskr's
-    // `can_edit.unwrap_or(true)` resolves to true.
+    // The privilege set advertises read and write.
     assert!(body.contains("<D:write/>"));
 
     // Apple calendar-color comes through for the calendars that
@@ -331,12 +330,10 @@ async fn report_calendar_multiget_returns_ical_for_each_href() {
     assert_eq!(etag_count, 2, "expected 2 etags, got {etag_count}");
     let calendar_data_count = response.matches("<C:calendar-data>").count();
     assert_eq!(calendar_data_count, 2);
-    // The bogus href gets a 404 entry so the client can prune.
+    // The missing href gets its own 404 entry.
     assert!(response.contains("ev-bogus.ics"));
     assert!(response.contains("HTTP/1.1 404 Not Found"));
-    // The iCalendar bodies survived XML escaping (BEGIN/END markers
-    // become &lt;-encoded inside calendar-data; ratatoskr's parser
-    // unescapes them on the way back out).
+    // The iCalendar bodies survive XML escaping inside calendar-data.
     assert!(response.contains("BEGIN:VEVENT"));
 }
 

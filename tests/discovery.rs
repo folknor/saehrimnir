@@ -108,9 +108,7 @@ async fn webfinger_raw_body_passes_through_verbatim() {
 
 #[tokio::test]
 async fn webfinger_emits_absolute_http_href_verbatim() {
-    // Negative-test contract: when the fixture stages an absolute
-    // `http://` href, the handler must NOT rewrite it - ratatoskr's
-    // scheme check needs to see the raw http:// in the response.
+    // An absolute fixture href keeps its original scheme.
     let v = get_json("/insecure-href.test/.well-known/webfinger?resource=acct:x").await;
     assert_eq!(v["links"][0]["href"], "http://insecure.example/issuer",);
 }
@@ -132,10 +130,7 @@ async fn oidc_discovery_serves_full_document() {
 
 #[tokio::test]
 async fn oidc_discovery_with_mismatched_issuer_still_serves() {
-    // The mock advertises whatever the fixture says, including a
-    // deliberately-wrong issuer. The client (ratatoskr) is the one
-    // that rejects the mismatch; sæhrimnir's job is to give the
-    // client the staged document.
+    // Advertise the exact fixture issuer, including a deliberate mismatch.
     let v = get_json("/wrong-issuer.test/.well-known/openid-configuration").await;
     assert_eq!(
         v["issuer"],

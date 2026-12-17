@@ -998,7 +998,7 @@ impl Conn {
         }
     }
 
-    /// Send a SASL continuation `prompt` and read the client's answer.
+    /// Send a SASL continuation `prompt` and read the response.
     /// `Ok(None)` means the exchange is over and nothing more may be
     /// written for this tag: the peer closed, or it cancelled with `*`
     /// (already answered `BAD` here, RFC 3501 6.2.2).
@@ -3762,7 +3762,7 @@ fn flags_fetch_line(seq: u32, uid: u32, modseq: u64, email: &Email, with_modseq:
 /// [`sync_view`] computes it under one guard.
 struct ViewSync {
     /// UIDs in the view that are no longer live, with their 1-based
-    /// position in the view (the sequence number the client holds).
+    /// position in the view (the IMAP sequence number).
     removed: Vec<(u32, u32)>,
     /// Live UIDs the view does not hold.
     arrivals: usize,
@@ -5252,17 +5252,15 @@ struct SelectArgs {
 /// The RFC 7162 QRESYNC select-parameter contents the mock acts on.
 #[derive(Debug)]
 struct QResync {
-    /// 1st element: the UIDVALIDITY the client's cache belongs to. When
-    /// it differs from the mailbox's current one, RFC 7162 3.2.5.1 says
-    /// the rest of the parameter is ignored (no VANISHED): the client's
-    /// UIDs name a previous incarnation.
+    /// 1st element: the cached UIDVALIDITY. If it differs from the current
+    /// UIDVALIDITY, ignore the rest of the parameter and omit VANISHED
+    /// (RFC 7162 section 3.2.5.1).
     uidvalidity: u32,
-    /// 2nd element: the last modseq the client's cache is synchronised
-    /// to. Every message above it is reported by an untagged FETCH.
+    /// 2nd element: the cached modseq. Report messages above it with
+    /// untagged FETCH replies.
     modseq: u64,
-    /// 3rd element (optional): the UID set the client still believes is
-    /// live. When present, `VANISHED (EARLIER)` is bounded to it; when
-    /// absent the mock reports every expunged slot.
+    /// 3rd element (optional): the known UID set. When present, restrict
+    /// `VANISHED (EARLIER)` to this set. Otherwise report every expunged slot.
     known_uids: Option<ResolvedUidSet>,
 }
 
@@ -5384,8 +5382,8 @@ fn parse_select_args(args: &str) -> Option<SelectArgs> {
 }
 
 /// UIDs expunged from `mailbox_id` (slots retired to `None` in the UID
-/// history), bounded to `known` when the client supplied a QRESYNC
-/// known-UID set. Ascending. Drives `VANISHED (EARLIER)`.
+/// history), in ascending order and restricted to `known` when supplied.
+/// Drives `VANISHED (EARLIER)`.
 fn expunged_uids(fixture: &Fixture, mailbox_id: &str, known: Option<&ResolvedUidSet>) -> Vec<u32> {
     fixture
         .uid_history(mailbox_id)
@@ -5529,10 +5527,8 @@ fn fetch_response_line(
             FetchAttr::ModSeq => {
                 // CONDSTORE per-message modseq: the change counter of
                 // this email's last create/update, plus one (see
-                // `Fixture::email_modseq`). Always >= 1 (the client rejects
-                // 0); a baseline message reports `MODSEQ (1)`, a mutated
-                // one reports its higher modseq so the client's CHANGEDSINCE
-                // cache advances.
+                // `Fixture::email_modseq`). A baseline message reports
+                // `MODSEQ (1)`. Updated messages report their higher modseq.
                 write!(out, "MODSEQ ({modseq})").expect("writing to Vec succeeds");
             }
             FetchAttr::BodyStructure => {
@@ -5613,7 +5609,7 @@ fn flags_for(email: &Email) -> String {
 // message-id)`. Address structures are `(name adl mailbox host)`;
 // we always emit NIL for the (source-route) adl field. Per RFC 3501,
 // when the message has no Sender / Reply-To the server defaults both
-// to the From value - the client relies on that to resolve a sender.
+// to the From value.
 // v0 fixtures are ASCII, so quoted strings (no RFC 2047 / literals)
 // suffice; we escape `"` and `\` for safety.
 

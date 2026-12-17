@@ -1,8 +1,8 @@
 //! JMAP `/changes` paging (RFC 8620 section 5.2 `maxChanges`).
 //!
 //! Every JMAP `/changes` method resolves through [`Fixture::jmap_changes`],
-//! which walks the requesting account's change log and, when the client
-//! caps the response with `maxChanges`, cuts the window at an intermediate
+//! which walks the requesting account's change log. A `maxChanges` cap
+//! can cut the window at an intermediate
 //! state: the end of one retained transition, whose `to_state` is a
 //! `sinceState` the next call resumes from.
 //!
@@ -229,7 +229,7 @@ fn delta_len(d: &DeltaSet) -> usize {
 
 impl Fixture {
     /// The JMAP `/changes` page for `kind` on `account_id` since `since`,
-    /// capped at `max_changes` when the client sent one. See the module
+    /// capped at `max_changes` when supplied. See the module
     /// docs for the cut rule.
     pub fn jmap_changes(
         &self,

@@ -207,7 +207,7 @@ enum ResourcePath {
         event_id: String,
     },
     /// Explicit scheduling outbox (`/calendars/{user}/outbox/`).
-    /// The client POSTs the iTIP REPLY here during an RSVP.
+    /// Accepts an iTIP REPLY via POST during an RSVP.
     ScheduleOutbox,
     Unknown,
 }
@@ -763,8 +763,7 @@ impl ReportProps {
 
 /// `calendar-multiget`: the root's `<D:href>` children name the
 /// resources wanted. One `<response>` per href, echoing the href as
-/// sent; an href naming no member of this calendar gets a status-only
-/// 404 so the client can prune its copy.
+/// sent. A missing member gets a status-only 404.
 fn report_multiget(
     fixture: &crate::fixture::Fixture,
     user: &str,

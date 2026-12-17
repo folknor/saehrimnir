@@ -1,12 +1,7 @@
 # Ratatoskr's Gmail REST API client surface
 
-What the v0 Gmail mock has to satisfy. Distilled from
-`<ratatoskr>/crates/gmail/` on 2026-05-06. Source-of-truth lives
-there; this file is a cheat sheet so we don't have to fan out every
-turn.
-
-Mail sync, plus Drive attachment hosting co-mounted on the same
-listener (see the Drive section).
+The Gmail REST wire contract for mail sync and Drive attachment hosting
+co-mounted on the same listener (see the Drive section).
 
 ## Connection / transport
 

@@ -3784,7 +3784,7 @@ impl Fixture {
 
     /// Walk `account_id`'s change log for the Gmail `history.list`
     /// projection: one [`GmailHistoryRecord`] per transition newer than
-    /// `start` (the client's `startHistoryId`, in the reported
+    /// `start` (the requested `startHistoryId`, in the reported
     /// `counter + 1` space). Returns [`GmailHistory::Unknown`] when
     /// the bounded ring evicted a Gmail-bearing transition newer than
     /// `start` (evicted mail-free transitions lose nothing and do not
@@ -4967,7 +4967,7 @@ pub struct Event {
     /// fixtures write a zoned event's times as the zone's wall clock;
     /// the loader converts them once (see
     /// [`authored_event_instant`]). Graph, Google and JMAP writes store
-    /// the zone the client named. `None` is a UTC event. Never `"UTC"`
+    /// the zone named in the write. `None` is a UTC event. Never `"UTC"`
     /// on a timed event (see [`crate::timeutil::stored_zone_name`]).
     ///
     /// On an ALL-DAY event, whose `start` / `end` are date labels at UTC
@@ -11774,8 +11774,7 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
         assert_eq!(d(&fix, &s0, "C"), DeltaSet::default());
     }
 
-    /// Created in A and moved away inside the window: the client never
-    /// had it in A, so created + tombstone cancel.
+    /// An id absent from A at both window boundaries yields no delta row.
     #[test]
     fn container_walk_cancels_a_create_that_moved_away() {
         let mut fix = parse(THREE_CALENDARS).unwrap();

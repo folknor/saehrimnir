@@ -483,9 +483,7 @@ async fn search_refuses_unmodelled_pieces_naming_them() {
 #[tokio::test]
 async fn list_threads_unparseable_q_returns_400_not_unfiltered_dump() {
     // Regression: the buggy code silently ignored unparseable `q=`
-    // and returned the full thread list. Now it errors out so
-    // ratatoskr notices a typo or operator drift instead of
-    // re-ingesting old threads.
+    // Reject unsupported search syntax with an error.
     let (status, v) = get_json("/gmail/v1/users/me/threads?q=is%3Aunread").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(v["error"]["errors"][0]["reason"], "invalidQuery");
@@ -1164,8 +1162,7 @@ fn label_by_name<'a>(list: &'a Value, name: &str) -> Option<&'a Value> {
         .find(|l| l["name"] == serde_json::json!(name))
 }
 
-/// Gmail label-CRUD round-trip mirroring ratatoskr's
-/// `gmail-container-crud` gate at the mock's own request layer: a user
+/// Gmail label CRUD over HTTP: a user
 /// label is created, renamed, recolored, and deleted, and every
 /// `labels.list` readback (the gate's `containers_list`) must reflect
 /// the mutation - including the recolor's `backgroundColor`, which the
@@ -1899,8 +1896,7 @@ async fn gmail_archive_without_an_archive_mailbox_is_refused_and_changes_nothing
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(v["error"]["errors"][0]["reason"], "invalidArgument");
-    // The message names the fixture-side fix rather than blaming the
-    // client, because the client did nothing wrong.
+    // The error names the fixture-side fix.
     let message = v["error"]["message"].as_str().unwrap();
     assert!(message.contains("archive"), "{message}");
 
@@ -1967,8 +1963,7 @@ async fn gmail_add_of_an_undeclared_system_container_is_refused() {
     );
 }
 
-/// A missing target aborts the label patch so the client can split its
-/// id list and retry the live subset.
+/// A missing target aborts the entire label patch.
 #[tokio::test]
 async fn gmail_batch_modify_missing_id_refuses_the_batch_until_split() {
     use serde_json::json;

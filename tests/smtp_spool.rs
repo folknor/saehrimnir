@@ -30,7 +30,7 @@ fn fixture() -> saehrimnir::shared::FixtureHandle {
     )
 }
 
-/// Drive one connection; returns what the client read.
+/// Drive one connection and return its replies.
 async fn run(log: &SubmissionLog, req: &RequestLog, lua: Option<&str>, script: &[u8]) -> String {
     let dispatcher = lua.map(|src| {
         Arc::new(
@@ -263,7 +263,7 @@ async fn a_spool_write_failure_is_reported_and_does_not_change_the_reply() {
 
 /// The reply waits for publication, deterministically: a FIFO sits at
 /// the JSON temp name, so the publish blocks until the test reads it.
-/// While it is blocked no `250` may reach the client; once drained, the
+/// While publication is blocked, withhold the `250`. Once drained, the
 /// reply arrives and the pair is complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_reply_waits_for_publication() {

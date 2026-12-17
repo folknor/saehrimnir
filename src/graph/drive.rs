@@ -1,8 +1,7 @@
 //! OneDrive attachment hosting.
 //!
-//! The client hosts an over-limit attachment in the signed-in user's
-//! OneDrive (`crates/graph/src/account/cloud.rs`, always through the
-//! primary `/me` client): `POST {prefix}/drive/root:/{path}:/createUploadSession`,
+//! Open an upload session with
+//! `POST {prefix}/drive/root:/{path}:/createUploadSession`, then send
 //! anonymous ranged `PUT`s to the returned `uploadUrl` (202 with
 //! `nextExpectedRanges` until the last chunk, then 200/201 with the
 //! driveItem), a best-effort anonymous `DELETE` of the session on
@@ -149,8 +148,7 @@ fn create_upload_session(
             "empty path segment",
         );
     }
-    // Only `rename` (what the client sends) is modelled; another behaviour
-    // would need a commit-time conflict answer the mock does not give.
+    // The mock models only `rename` conflict behavior.
     let behaviour = body
         .get("@microsoft.graph.conflictBehavior")
         .or_else(|| body.pointer("/item/@microsoft.graph.conflictBehavior"))

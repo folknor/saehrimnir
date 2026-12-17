@@ -901,7 +901,7 @@ async fn mailbox_get_returns_fixture_mailboxes_in_order() {
 
 #[tokio::test]
 async fn email_query_initial_sync_shape() {
-    // Mirrors ratatoskr's first page: filter `after`, calculateTotal.
+    // First page: filter by `after` and request `calculateTotal`.
     let v = jmap_call(
         "Email/query",
         json!({
@@ -1881,9 +1881,7 @@ async fn malformed_json_yields_400() {
 
 #[tokio::test]
 async fn full_initial_sync_dispatch_in_a_single_request() {
-    // Mirrors what ratatoskr's initial sync does in batched form: hits
-    // every load-bearing method in one envelope and verifies they all
-    // came back wired correctly.
+    // Exercise the initial sync methods in one request envelope.
     let req_body = json!({
         "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
         "methodCalls": [
@@ -3253,9 +3251,8 @@ async fn jmap_session_enforces_bearer_when_fixture_oauth_enforce_is_true() {
 /// End-to-end revoked-token-recovery walk against
 /// `fixtures/jmap-oauth.toml` (the named bearer-enforced variant of
 /// jmap-small). Proves that the fixture parses with `oauth.enforce
-/// = true` and that the full sync -> revoke -> 401 -> re-mint -> sync
-/// cycle works through the same JMAP endpoint a ratatoskr harness
-/// would drive.
+/// = true` and that sync -> revoke -> 401 -> re-mint -> sync works
+/// through the same JMAP endpoint.
 #[tokio::test]
 async fn jmap_oauth_fixture_drives_revoked_token_recovery_flow() {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-oauth.toml")).unwrap();
@@ -4298,15 +4295,13 @@ async fn multi_account_mailbox_changes_partition_by_account() {
 
 #[tokio::test]
 async fn multi_account_secondary_write_does_not_move_primary_state() {
-    // Faithful mirror of the ratatoskr `mutate_other_account`
-    // scenario, the regression reference/per-account-state.md targets:
+    // Exercise the isolation described in reference/per-account-state.md:
     //   1. Initial sync of primary -> persist primary's Email state
     //      token S_p (the value Email/get returns).
     //   2. Raw Email/set on the SECONDARY flips $seen. Its own
     //      newState must advance (oldState != newState) ...
     //   3. ... but primary's Email/changes(sinceState = S_p) must
-    //      report newState == S_p with empty arrays, so ratatoskr
-    //      issues zero Email/get. The pre-per-account-state mock
+    //      report newState == S_p with empty arrays. The old mock
     //      bumped one global counter on step 2 and reported
     //      primary's whole object set as `updated` in step 3.
     let app = multi_account_router();
@@ -4579,8 +4574,7 @@ async fn multi_account_oauth_userinfo_returns_primary_claims() {
     assert_eq!(v["email"], "primary@example.com");
 }
 
-/// JMAP container-CRUD round-trip mirroring ratatoskr's
-/// `jmap-container-crud` gate at the mock's own request layer: a
+/// JMAP container CRUD over HTTP: a
 /// fresh mailbox is created (no parent), `Mailbox/set` updates its
 /// `parentId` to point at a second created mailbox, and a follow-up
 /// `Mailbox/get` must reflect the reparent. Drives the move patch
@@ -4670,8 +4664,7 @@ async fn mailbox_set_create_move_round_trips_through_mailbox_get() {
             .is_none_or(serde_json::Map::is_empty)
     );
 
-    // The follow-up Mailbox/get must reflect the reparent - this is the
-    // exact readback ratatoskr's `containers_list` performs.
+    // The follow-up Mailbox/get must reflect the reparent.
     let v = jmap_call_on(
         &app,
         "Mailbox/get",
@@ -4696,9 +4689,7 @@ async fn mailbox_set_create_move_round_trips_through_mailbox_get() {
     // ids it reports, rather than re-running a full `Mailbox/get` inventory. A
     // parentId-only move is a property change, so it is an `updated` (not a
     // `created`/`destroyed`); if the mock failed to record the update in the
-    // per-account change log, the delta would come back empty and the new
-    // parent would never reach the client even though the server-side state is
-    // correct. Pin both halves of the contract here.
+    // per-account change log, the delta would omit the new parent.
     let v = jmap_call_on(
         &app,
         "Mailbox/changes",
@@ -4992,7 +4983,7 @@ fn ids_of(response: &Value) -> Vec<String> {
 /// `position: 0`, later pages `anchor` = previous last id with
 /// `anchorOffset: 1`, each page followed by a `Mailbox/get` of its ids,
 /// stopping on an empty ids page. Every continuation must exclude
-/// the previous anchor so the client can advance the walk.
+/// the previous anchor.
 #[tokio::test]
 async fn mailbox_query_serves_sorted_inventory_walk_across_pages() {
     let app = router_with_lua_scenario(MAILBOX_QUERY_SCENARIO);

@@ -1,17 +1,11 @@
 # Ratatoskr's Google Calendar client surface
 
-What the v0 mock has to satisfy. Distilled from
-`<ratatoskr>/crates/calendar/src/google.rs` on 2026-05-10.
+The Google Calendar v3 wire contract for the mock.
 
 ## Connection
 
-- Real Google Calendar host:
-  `https://www.googleapis.com/calendar/v3`. Shares
-  `googleapis.com` with several other Google services but the
-  `/calendar/v3` prefix is what differentiates the surface. We
-  host it on a dedicated listener (`--gcal-port`) so the
-  eventual `RATATOSKR_TEST_GCAL_ENDPOINT` override can point at
-  exactly this port.
+- Google Calendar lives at `https://www.googleapis.com/calendar/v3`.
+  The mock serves the API on the dedicated `--gcal-port` listener.
 - Bearer auth via the same Google OAuth token Gmail uses.
 
 ## Endpoints invoked
@@ -22,7 +16,7 @@ In order:
    each entry's `id`, `summary`, `backgroundColor`, `primary`,
    `accessRole` (one of `"owner"`, `"writer"`, `"reader"`,
    `"freeBusyReader"`; only owner / writer permit mutation).
-   Source: `google.rs`. Mock: each entry also carries `timeZone`, the
+   Each entry also carries `timeZone`, the
    fixture `[[calendar]] time_zone` (`UTC` when unset): the zone whose
    midnights place an all-day date on this listener's range reads, as
    Google reads all-day dates in the calendar's zone.
@@ -45,10 +39,8 @@ In order:
      timeMin` is 400. `singleEvents=true` expands recurring events
      (see "Recurrence instances" below). An all-day date overlaps the
      window as the calendar zone's midnight-to-midnight (see item 1).
-   Sync-token recovery: `google.rs` matches on `"410"`
-   or `"sync token"` (case-insensitive) substrings, returns an
-   empty result + `new_sync_token: None` so the caller drops
-   the saved token and re-bootstraps.
+   An unknown or evicted sync token returns HTTP 410 with reason
+   `fullSyncRequired`.
 
 3. `POST /calendar/v3/calendars/{id}/events` - create. Echoes
    the created event in the 200 response. `start` / `end`
@@ -158,10 +150,8 @@ non-empty.
 On read the RRULE `UNTIL` is lowered to the start's kind (a stored
 DATE bound beside a timed start becomes the last second of that local
 day in UTC). Inclusions then exclusions follow the rule, served
-parameter-less - a bare `YYYYMMDD` for an all-day series, else UTC -
-because the client reads recurrence lines by the literal `EXDATE:` /
-`RDATE:` prefix and drops a parameterised line, and it writes the same
-parameter-less form. CalDAV serves the RFC forms instead.
+without parameters. Use a bare `YYYYMMDD` for an all-day series and UTC
+for a timed series. CalDAV serves the RFC forms.
 `singleEvents=true` lists RDATE instances under ordinary instance ids
 (`{id}_{YYYYMMDDTHHMMSSZ}`), which GET, PATCH and DELETE address as
 any other instance.
@@ -194,7 +184,7 @@ the operation runs. See [Lua callback execution failures](fixture-format.md#lua-
 
 ## Event JSON shape
 
-Per `google.rs` (`GoogleCalendarEvent` deserialiser):
+The event projection uses this shape:
 
 ```
 {
@@ -217,24 +207,17 @@ Per `google.rs` (`GoogleCalendarEvent` deserialiser):
 }
 ```
 
-ratatoskr's projection drops a lot of these (recurrence is
-flattened to the first `RRULE:` line; transparency maps to a
-busy/free string). The mock omits anything ratatoskr doesn't
-read.
 
 ## Sync-token contract
 
 - Token unknown (evicted from the change log - the seed too, once
   anything has been evicted) and not the current `state` →
   HTTP 410 with `error.errors[0].reason = "fullSyncRequired"`.
-  ratatoskr's recovery branch matches on the substring
-  `"sync token"` (case-insensitive) and the `"410"` substring.
 - Token equals current `state` → empty `items[]`, same token
   echoed as `nextSyncToken`.
 - No token → event list, paged via `nextPageToken`. The terminating
   page carries `nextSyncToken` for an unexpanded list without `q`.
-  Mid-pages never emit `nextSyncToken` (ratatoskr would persist it
-  before reading the next page).
+  Mid-pages carry only `nextPageToken`.
 
 ## Event search
 
@@ -271,8 +254,7 @@ fields are echoed. The move check treats a URI-only organizer as
 foreign to the account.
 
 Event deletes surface as `{ "id": "...", "status": "cancelled" }`
-in the events list. ratatoskr's `google.rs` branch routes
-`status == "cancelled"` to `deleted_remote_ids`. A `syncToken`
+in the events list. A `syncToken`
 list walks the calendar's change-log presence (the same ledger
 Graph / CalDAV / JMAP writes feed): an event that left the calendar
 since the token - deleted, or moved to another calendar - comes back

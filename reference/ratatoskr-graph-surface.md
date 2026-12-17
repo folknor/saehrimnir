@@ -497,8 +497,7 @@ Per `types.rs`, `parse.rs`, and `folder_mapper.rs`:
 }
 ```
 
-Well-known aliases (case-insensitive) and how they map to ratatoskr's
-internal label IDs (`crates/db/src/db/folder_roles.rs`):
+Well-known aliases (case-insensitive) and their corresponding labels:
 
 | alias          | label   |
 |----------------|---------|

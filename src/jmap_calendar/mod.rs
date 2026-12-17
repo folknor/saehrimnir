@@ -934,8 +934,7 @@ fn apply_event_patch(
     // projected, `recurrence::floating::uniform`) first commits it as it
     // reads in its calendar's zone (`recurrence::floating`): the occurrence
     // codecs read an override start in the event's zone, and a
-    // `timeZone: null` write is read as UTC (the client's JMAP writer never
-    // sends a floating time; it anchors one to UTC itself), so an echo of
+    // `timeZone: null` write is read as UTC, so an echo of
     // a served `timeZone: null` with a new start lands on UTC. A
     // metadata-only patch, or one that only excludes or retitles
     // occurrences, keeps a uniformly floating event floating.
@@ -989,7 +988,7 @@ fn apply_event_patch(
     // The duration as the event read before the patch.
     let prior_duration = jscalendar::format_jscalendar_times(event).1;
     // The series frame before the patch, and each exclusion's local key
-    // in it (what `recurrenceOverrides` showed the client).
+    // as projected in `recurrenceOverrides`.
     let prior_zone = event.time_zone.clone();
     let prior_all_day = event.is_all_day;
     // Every retained per-slot state by the local key it was served under:

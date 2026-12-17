@@ -3,10 +3,7 @@
 //! axum router serving `/v1/people/me/connections` and
 //! `/v1/otherContacts` over plain HTTP. Real Google People API
 //! lives on a separate host (`https://people.googleapis.com/v1`)
-//! from Gmail, so this is a sibling listener, not a path-prefix
-//! mount on the Gmail one - keeps the protocol separation clean
-//! and lets ratatoskr's eventual `RATATOSKR_TEST_PEOPLE_ENDPOINT`
-//! override point at exactly this listener.
+//! from Gmail, so the mock serves it on a sibling listener.
 //!
 //! Surface scope:
 //!

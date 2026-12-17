@@ -480,8 +480,7 @@ async fn fixture_step_malformed_body_returns_400() {
 /// End-to-end IMAP observation: the same fixture handle that the
 /// step handler mutates is what `imap::serve_connection` reads
 /// from. After step "new", an IMAP `STATUS Inbox` should report 3
-/// messages where the baseline had 2. This is the load-bearing
-/// "ratatoskr's IMAP client sees the change" assertion.
+/// messages where the baseline had 2.
 #[tokio::test]
 async fn fixture_step_mutation_is_visible_through_imap_status() {
     let (app, handle) = router();
@@ -994,12 +993,7 @@ async fn graph_get_json(app: &axum::Router, uri: &str) -> Value {
 
 #[tokio::test]
 async fn fixture_step_request_log_records_step_endpoint_separately() {
-    // The /test/fixture/step route is admin / control-plane and
-    // should NOT pollute the cross-protocol request log (which
-    // ratatoskr tests use to assert "follow-up sync used the
-    // delta path"). Verify by hitting step and then confirming the
-    // request log still only has the JMAP method calls a real
-    // sync would have made.
+    // Record the step control call separately from protocol traffic.
     let (app, _handle) = router();
 
     // Initial sync via JMAP.

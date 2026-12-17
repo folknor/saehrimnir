@@ -259,11 +259,9 @@ struct GetParams {
     person_fields: Option<String>,
 }
 
-/// `GET /v1/people/{resourceName}` - a single Person. The client reads
-/// it for a contact get AND for the etag
-/// prefetch before `updateContact`. `personFields` is required. The
-/// `{id}:verb` custom-verb forms keep their PATCH / DELETE handlers,
-/// so a `spec` carrying a `:` is not a plain GET.
+/// `GET /v1/people/{resourceName}` returns one Person and requires
+/// `personFields`. The `{id}:verb` forms retain their PATCH and DELETE
+/// handlers.
 async fn get_person(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -312,9 +310,8 @@ async fn get_person(
     }
 }
 
-/// `GET /v1/otherContacts/{id}` - one auto-collected contact, the read
-/// the client issues for an `otherContacts/*` card id. Same
-/// required `personFields` as a personal-contact get.
+/// `GET /v1/otherContacts/{id}` returns one auto-collected contact.
+/// It requires `personFields`, as on a personal-contact GET.
 async fn get_other_contact(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -622,9 +619,8 @@ struct DirectoryParams {
 /// `GET /v1/people:listDirectoryPeople` - organization directory (GAL)
 /// enumeration (the empty-query directory path). An account
 /// `Fixture::directory_permitted` refuses answers 403
-/// (`PermissionDenied`), which the client propagates as a terminal
-/// authorization refusal. A permitted account returns its directory
-/// people (possibly none), `pageSize` / `pageToken` paged.
+/// (`PermissionDenied`). A permitted account returns the directory
+/// people (possibly none), paged by `pageSize` and `pageToken`.
 async fn list_directory_people(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1381,10 +1377,8 @@ async fn create_contact(
     let Some(obj) = parsed.as_object() else {
         return invalid_argument("body must be a Person object");
     };
-    // Every body key is a writable field (decoded below) or an
-    // output-only Person field; anything else - a typo such as
-    // `emailAdresses` included - is refused rather than minting a
-    // contact without the data the client meant to send.
+    // Accept writable and output-only Person fields. Refuse unknown keys
+    // such as `emailAdresses` before creating a partial contact.
     let mut fields = BTreeSet::new();
     for (key, value) in obj {
         if UPDATABLE_FIELDS.contains(&key.as_str()) {

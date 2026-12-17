@@ -250,9 +250,8 @@ async fn graph_send_records_the_draft_drop_in_its_transition() {
 
 #[tokio::test]
 async fn graph_raw_mime_draft_create_then_send() {
-    // The raw-message send (the raw-MIME import path
-    // ratatoskr's MDN read-receipt dispatch uses) POSTs the base64 of the
-    // RFC822 octets to `/me/messages` with `Content-Type: text/plain`,
+    // Raw MIME import POSTs the base64-encoded RFC 822 octets to
+    // `/me/messages` with `Content-Type: text/plain`,
     // creating a draft it then sends. The mock must accept that body
     // shape (the `Json` extractor rejected it) and project the parsed
     // MIME into the draft, addressed per the MIME `To:`.
@@ -309,8 +308,7 @@ async fn graph_raw_mime_draft_create_then_send() {
 
     // Send it (an empty body is POSTed to `.../send`). jmap-small has
     // no Sent-role mailbox, so the send acknowledges 202 without a Sent
-    // transition; the ratatoskr-side MDN gate exercises the Sent filing
-    // against a fixture that declares one.
+    // transition.
     let (status, _) = send_json(&app, "POST", &format!("/v1.0/me/messages/{id}/send"), None).await;
     assert_eq!(status, StatusCode::ACCEPTED);
 }
@@ -1005,7 +1003,7 @@ async fn graph_batch_hydrates_messages() {
 
 #[tokio::test]
 async fn graph_batch_routes_writes() {
-    // Bifrost batches flag updates and the permanentDelete action.
+    // Batch flag updates and the permanentDelete action.
     let app = router();
     let body = json!({
         "requests": [
@@ -3022,8 +3020,7 @@ async fn graph_contacts_in_folder_emit_full_projection() {
     let ids: Vec<&str> = contacts.iter().map(|c| c["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["contact-001", "contact-002", "contact-003"]);
 
-    // Wire shape: id, parentFolderId, displayName, emailAddresses
-    // (the array ratatoskr's GraphContact deserialises).
+    // Wire shape: id, parentFolderId, displayName, emailAddresses.
     let alice = &contacts[0];
     assert_eq!(alice["parentFolderId"], "cf-default");
     assert_eq!(alice["displayName"], "Alice Anderson");
@@ -3035,8 +3032,7 @@ async fn graph_contacts_in_folder_emit_full_projection() {
     assert_eq!(emails[1]["address"], "alice.anderson@example.org");
     assert!(emails[1].get("name").is_none());
 
-    // Empty-emails contact still serialises a (empty) emailAddresses
-    // array; ratatoskr's extract_emails will skip it cleanly.
+    // A contact without email addresses still has an empty array.
     let charlie = &contacts[2];
     assert!(charlie["emailAddresses"].as_array().unwrap().is_empty());
     assert!(charlie.get("displayName").is_none());
@@ -3592,10 +3588,7 @@ async fn graph_event_get_emits_weekly_recurrence_structured() {
     let rec = &v["recurrence"];
     assert_eq!(rec["pattern"]["type"], "weekly");
     assert_eq!(rec["pattern"]["interval"], 1);
-    // RFC 5545 BYDAY=MO,WE,FR translates to Graph daysOfWeek in the
-    // same order. ratatoskr's parse path doesn't care about order
-    // (it normalises into a set), but stable order keeps snapshots
-    // byte-deterministic.
+    // Preserve BYDAY order in Graph daysOfWeek for stable snapshots.
     assert_eq!(
         rec["pattern"]["daysOfWeek"],
         json!(["monday", "wednesday", "friday"])
@@ -4389,8 +4382,7 @@ async fn graph_patch_recurrence_clears_with_null() {
     );
 }
 
-/// Graph container-CRUD round-trip mirroring ratatoskr's
-/// `graph-container-crud` gate at the mock's own request layer: a parent
+/// Graph container CRUD over HTTP: a parent
 /// and a child folder are created top-level, the child is MOVED under
 /// the parent, and the reparent must surface in a follow-up read. The
 /// gate enumerates folders the way a Graph

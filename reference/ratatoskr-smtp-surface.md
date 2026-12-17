@@ -1,13 +1,6 @@
 # Ratatoskr's SMTP client surface
 
-What the v0 SMTP mock has to satisfy. Distilled from
-`<ratatoskr>/crates/smtp/` on 2026-05-06. Source-of-truth lives there;
-this file is a cheat sheet so we don't have to fan out every turn.
-
-Ratatoskr's SMTP client is thin - it delegates to `lettre`'s
-`AsyncSmtpTransport` for the wire protocol and only owns the
-configuration plumbing and the From/To/Cc/Bcc extraction from the
-outbound message. That makes the surface small.
+The SMTP wire contract for the mock.
 
 ## Connection lifecycle
 

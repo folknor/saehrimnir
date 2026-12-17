@@ -1,8 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
-//! End-to-end IMAP test driving `serve_connection` over a duplex
-//! stream. Mirrors the full initial-sync transcript ratatoskr would
-//! issue against the canonical fixture.
+//! End-to-end IMAP initial sync over a duplex stream against the
+//! canonical fixture.
 
 use std::sync::Arc;
 
@@ -559,7 +558,7 @@ async fn imap_small_fixture_projects_seen_and_flagged() {
 /// Each IMAP command appends a `(protocol="imap", command, detail)`
 /// entry to the shared request log. Verifies UID FETCH lands as
 /// `"UID FETCH"` rather than the raw `"UID"` verb so test assertions
-/// can target the sub-command ratatoskr actually issued.
+/// can target the issued sub-command.
 #[tokio::test]
 async fn imap_dispatch_records_request_log_entries() {
     use saehrimnir::request_log::RequestLog;
@@ -911,8 +910,8 @@ async fn body_raw_bytes_emits_verbatim_through_imap_fetch() {
 /// must never refer to a different message. Pre-fix the wire
 /// derived UIDs from filter-then-enumerate over the live email
 /// list, so deleting UID 1 silently shifted UID 2 down to UID 1 -
-/// any client cache pointing at UID 1 would now see a different
-/// message without the client knowing the identity changed.
+/// cached UID 1 would now identify a different message under the same
+/// UIDVALIDITY.
 #[tokio::test]
 async fn uid_expunge_does_not_reuse_uid_after_delete() {
     let script = b"\
@@ -1129,7 +1128,7 @@ async fn qresync_select_emits_vanished_for_expunged_uid() {
 }
 
 /// RFC 7162 3.2.5.1: a QRESYNC SELECT reports every message whose modseq
-/// is above the client's with `FETCH (UID FLAGS MODSEQ)` after any
+/// exceeds the supplied modseq with `FETCH (UID FLAGS MODSEQ)` after any
 /// VANISHED (EARLIER), bounded to the known-UID set when one is given,
 /// and nothing for a UIDVALIDITY that is not the mailbox's. The second
 /// SELECT on the connection implicitly closes the first, announced with
@@ -1503,8 +1502,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// IMAP container-CRUD round-trip mirroring ratatoskr's
-/// `imap-container-crud` gate at the mock's own request layer: a single
+/// IMAP container CRUD over a single
 /// connection drives CREATE -> LIST -> RENAME -> LIST -> DELETE -> LIST,
 /// and each `LIST` block must reflect the preceding mutation, since the
 /// gate's `containers_list` is exactly a follow-up mailbox `LIST`.
@@ -1711,9 +1709,7 @@ async fn login_with_ordinary_password_succeeds() {
 
 /// A LOGIN presenting the reserved rejection sentinel password fails
 /// with a tagged `NO [AUTHENTICATIONFAILED]`, and the connection stays
-/// unauthenticated (a following SELECT is refused). This is the trigger
-/// a ratatoskr harness script drives to prove a bad-password account
-/// verify surfaces an AccountError.
+/// unauthenticated (a following SELECT is refused).
 #[tokio::test]
 async fn login_with_reject_sentinel_fails() {
     let script = b"\
@@ -1737,8 +1733,7 @@ async fn login_with_reject_sentinel_fails() {
 }
 
 /// The same reserved sentinel, presented over `AUTHENTICATE PLAIN`
-/// (`base64(\0user\0pass)`), also fails - so the trigger works whether
-/// ratatoskr's account verify uses LOGIN or SASL PLAIN.
+/// (`base64(\0user\0pass)`), also fails.
 #[tokio::test]
 async fn authenticate_plain_with_reject_sentinel_fails() {
     let payload = "\0alice\0saehrimnir-reject-auth";
@@ -2160,9 +2155,7 @@ async fn select_and_fetch_shared_folder_reads_owner_messages() {
         "shared inbox should show bob's one message: {out}"
     );
     // Bob's grant to alice is `lr` - no write-shaped right - so the
-    // SELECT opens READ-ONLY even though the command was SELECT. That
-    // is the client's first signal that the folder is read-only,
-    // before it ever issues MYRIGHTS.
+    // SELECT opens this folder READ-ONLY and reports it in the tagged reply.
     assert!(
         out.contains("a2 OK [READ-ONLY] SELECT completed\r\n"),
         "select shared: {out}"

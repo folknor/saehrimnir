@@ -1,8 +1,7 @@
 //! Google Calendar v3 calendar list + events handlers.
 //!
-//! Projection follows
-//! `<ratatoskr>/crates/calendar/src/google.rs`'s deserialiser
-//! shape (camelCase `dateTime` / `timeZone`, etc.). Mutations
+//! Event projections use camelCase fields such as `dateTime` and
+//! `timeZone`. Mutations
 //! (POST / PATCH / DELETE / `move`) write through `Fixture::mutate` and
 //! record `event_*` transitions parallel to Graph / CalDAV /
 //! JMAP, so a Google Calendar create surfaces in a Graph
@@ -14,10 +13,7 @@
 //!   `nextSyncToken`; mid-pages emit `nextPageToken` only.
 //! - Token equals current `state`: empty `items[]`, same token
 //!   echoed as `nextSyncToken`.
-//! - Token unknown / evicted: HTTP 410 (`reason:
-//!   "fullSyncRequired"`). ratatoskr's `google_calendar_sync_
-//!   events_impl` matches on `"410"` or `"sync token"` to fall
-//!   back to a full re-sync.
+//! - Token unknown / evicted: HTTP 410 with reason `fullSyncRequired`.
 
 use axum::{
     Router,
@@ -155,8 +151,8 @@ fn require_writable(fix: &Fixture, account_id: &str, calendar: &str) -> Result<(
 
 /// The event's strong ETag (quoted): the DAV record validator
 /// (`Fixture::dav_record_tag`), which moves on every transition touching
-/// the event through any protocol and never returns to an old value. It
-/// is what the client hands back as `If-Match` on PATCH and DELETE.
+/// the event through any protocol and never returns to an old value.
+/// PATCH and DELETE accept it in `If-Match`.
 fn event_etag(fix: &Fixture, e: &Event) -> String {
     format!(
         "\"{}\"",
@@ -260,17 +256,12 @@ async fn list_events(
     //   `event_delta_since` (already parent-filtered for this
     //   calendar), emit live events for created/updated and
     //   `{id, status: "cancelled"}` tombstones for destroyed.
-    //   ratatoskr's `:189-200` cancelled-routing branch reads
-    //   these to drop deleted events from local DB.
     // - unknown / evicted token: HTTP 410 with reason
-    //   `fullSyncRequired`. ratatoskr's recovery path matches on
-    //   `"410"` or `"sync token"` substrings to drop the saved
-    //   token and retry without it.
+    //   `fullSyncRequired`.
     // An incremental sync of EXPANDED instances is not modelled: the
     // change log records masters, and a master-only delta would hand out
     // ids a client holding instance ids cannot reconcile after a rule
-    // edit. The client never sends a syncToken here, so the combination is
-    // refused rather than answered with masters.
+    // edit. Refuse that combination.
     let single_events = params.single_events == Some(true);
     if params.q.is_some() && params.sync_token.is_some() {
         return error(
@@ -324,16 +315,13 @@ async fn list_events(
         }));
     }
 
-    // Non-delta windowed pull (the client's range read): no
-    // syncToken, `timeMin` / `timeMax` bound the window (Google: an
-    // event's END is after `timeMin` and its start before `timeMax`; an
+    // Windowed pull: an event's end must be after `timeMin` and its start
+    // before `timeMax`. An
     // absent bound is open) and `orderBy=startTime` requests
     // start-ordered results. With `singleEvents=true` each recurring
     // series is replaced by its instances (`expanded_rows`); otherwise a
     // master is listed when one of its live occurrences overlaps. A
-    // supplied bound that is not RFC 3339 with an offset is a 400, as
-    // Google answers - reading it as open would widen the result and
-    // hide the client's bad timestamp.
+    // supplied bound that is not RFC 3339 with an offset is a 400.
     let mut bounds = [None, None];
     for (slot, (name, raw)) in bounds
         .iter_mut()
@@ -471,11 +459,8 @@ async fn list_events(
     ok_json(Value::Object(body))
 }
 
-/// Google Calendar tombstone shape: a calendar#event with
-/// `status: "cancelled"` and only the id present. Per
-/// `<ratatoskr>/crates/calendar/src/google.rs:189-200`, the
-/// cancelled-status branch routes the id to deleted_remote_ids
-/// and drops the row.
+/// Google Calendar tombstone: a calendar#event with an id and
+/// `status: "cancelled"`.
 fn cancelled_tombstone(id: &str) -> Value {
     json!({
         "kind": "calendar#event",
@@ -628,19 +613,10 @@ fn serialize_event(fix: &Fixture, e: &Event) -> Value {
             obj.insert("attendees".into(), Value::Array(attendees));
         }
     }
-    // Google Calendar v3 emits a `recurrence` array carrying the
-    // full iCal RRULE / EXDATE / RDATE lines verbatim (per
-    // developers.google.com/calendar/api/v3/reference/events). v0
-    // emits RRULE first, then one EXDATE per excluded date so the
-    // wire ordering is stable for byte-deterministic snapshots. The
-    // RRULE UNTIL is lowered to the kind of the event's start
-    // (`recurrence::lower_rrule`). Google echoes recurrence lines as the
-    // client wrote them, and the client writes (and reads back, by literal
-    // `EXDATE:` / `RDATE:` prefix) parameter-less values, so exclusions
-    // and inclusions are served in that form: a bare date for an all-day
-    // series, else UTC, which is exact for a zoned series too. The
-    // parameterised forms are accepted on write. Order: RRULE, RDATE,
-    // EXDATE, as the client writes them.
+    // Serve recurrence lines in stable order: RRULE, RDATE, EXDATE.
+    // Lower RRULE UNTIL to the kind of the event's start. Emit
+    // parameterless dates for all-day events and UTC values for timed
+    // events. Writes also accept parameterised forms.
     if e.recurs() || !e.recurrence_exdates.is_empty() {
         let zone = e.zone();
         let mut rec: Vec<Value> = Vec::new();
@@ -697,12 +673,8 @@ fn serialize_times(e: &Event, start: jiff::Timestamp, end: jiff::Timestamp) -> (
 }
 
 /// Parse a Google Calendar range bound (`timeMin` / `timeMax`) as a
-/// strict RFC 3339 instant; Google requires the offset here, and
-/// the client always sends one (`Z` or `+HH:MM`). `None` - which the
-/// caller turns into a 400 - for an offsetless value or any shape
-/// outside strict RFC 3339. Google documents that milliseconds on these
-/// bounds are ignored, so the fraction is dropped here (unlike the
-/// other client bounds, which keep theirs).
+/// strict RFC 3339 instant with an offset. An invalid bound produces a
+/// 400. Google ignores milliseconds on range bounds, so drop the fraction.
 fn parse_range_bound(s: &str) -> Option<jiff::Timestamp> {
     let ts = crate::timeutil::parse_wire_instant(s).ok()?;
     jiff::Timestamp::from_second(ts.as_second()).ok()
@@ -747,8 +719,7 @@ const MAX_INSTANCES_PER_SERIES: usize = 1000;
 
 /// The `singleEvents=true` rows of the recurring event `e`: one instance
 /// per live occurrence overlapping the window, plus a cancelled stub per
-/// excluded one when `show_deleted` (the deletion notice the client reads
-/// off `originalStartTime`).
+/// excluded one when `show_deleted`, with its slot in `originalStartTime`.
 fn expanded_rows<'a>(
     fix: &Fixture,
     e: &'a Event,
@@ -1062,9 +1033,8 @@ fn patch_instance(
 
 // ── single-event get ────────────────────────────────────────────────
 
-/// `GET /calendar/v3/calendars/{calendar}/events/{event}` - the
-/// per-event read the client issues. 404 (`notFound`) when
-/// the event is absent from the calendar.
+/// `GET /calendar/v3/calendars/{calendar}/events/{event}` returns 404
+/// (`notFound`) when the event is absent from the calendar.
 async fn get_event(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1322,10 +1292,8 @@ struct MoveParams {
     destination: Option<String>,
 }
 
-/// `POST /calendar/v3/calendars/{calendar}/events/{event}/move?destination=X`,
-/// Google `events.move`, which the client issues when an update names a
-/// different calendar, then PATCHes the event at the destination under
-/// the SAME event id. Returns the moved event.
+/// `POST /calendar/v3/calendars/{calendar}/events/{event}/move?destination=X`
+/// returns the moved event with the same id.
 ///
 /// The id is kept (it is unique within the account, the fixture's event
 /// key). A cross-calendar move is one `event_updated` transition: the
@@ -1555,9 +1523,9 @@ fn build_event_from_create(
 /// start takes a DATE `UNTIL`, a timed one a UTC `UNTIL`). EXDATE lines
 /// are read with their parameters, `TZID` and `VALUE=DATE` included
 /// (`recurrence::parse_exdate`); RDATE lines the same way, a bare timed
-/// value read as UTC digits like a bare EXDATE (the client writes and reads
-/// both by literal prefix). A malformed RRULE, EXDATE or RDATE refuses
-/// the write, as do an RDATE `VALUE=PERIOD`, an EXDATE with no RRULE or
+/// value read as UTC digits like a bare EXDATE. A malformed RRULE, EXDATE
+/// or RDATE refuses the write, as do an RDATE `VALUE=PERIOD`, an EXDATE
+/// with no RRULE or
 /// RDATE to exclude from, and an entry that is not exactly one
 /// well-formed content line.
 fn parse_gcal_recurrence(v: &Value, all_day: bool) -> Result<GcalRecurrence, String> {
@@ -1892,9 +1860,7 @@ fn parse_address(v: &Value) -> Option<CalendarAddress> {
 
 /// Parse a Google Calendar attendee: the `{email, displayName}`
 /// address plus `responseStatus` (`needsAction` / `accepted` /
-/// `declined` / `tentative`). This is the slot the client's RSVP round
-/// trip mutates: it GETs the event, flips the self attendee's
-/// `responseStatus`, and PATCHes the whole `attendees[]` back.
+/// `declined` / `tentative`).
 fn parse_attendee(v: &Value) -> Option<EventParticipant> {
     let address = parse_address(v)?;
     let status = v

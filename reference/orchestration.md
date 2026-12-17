@@ -33,8 +33,7 @@ app --test-harness SCRIPT
   Escalate to SIGKILL if the mock outlives the harness shutdown budget
 ```
 
-The endpoint names and URL formats are defined in ratatoskr's
-`crates/app/src/harness/mock.rs`. The harness resolves the named
+The harness resolves the named
 fixture under the configured directory. Use its `.toml` or `.lua`
 extension when both files share a stem.
 

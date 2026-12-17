@@ -172,8 +172,7 @@ fn hex(b: u8) -> Option<u8> {
     }
 }
 
-/// Encode a numeric offset as a `$skiptoken` value. The format is
-/// server-defined; clients treat tokens as opaque (`sync/folders.rs:200`).
+/// Encode a numeric offset as an opaque `$skiptoken` value.
 pub fn encode_skiptoken(offset: u32) -> String {
     format!("s.{offset}")
 }
