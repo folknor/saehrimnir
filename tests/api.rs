@@ -1303,7 +1303,14 @@ async fn session_advertises_contacts_when_fixture_has_address_books() {
     let acct_caps = v["accounts"]["account-1"]["accountCapabilities"]
         .as_object()
         .unwrap();
-    assert!(acct_caps.contains_key("urn:ietf:params:jmap:contacts"));
+    assert_eq!(
+        acct_caps["urn:ietf:params:jmap:contacts"],
+        json!({"maxAddressBooksPerCard": 1, "mayCreateAddressBook": false}),
+    );
+    assert_eq!(
+        caps["urn:ietf:params:jmap:core"]["collationAlgorithms"],
+        json!(["i;ascii-casemap", "i;octet"]),
+    );
     assert_eq!(
         v["primaryAccounts"]["urn:ietf:params:jmap:contacts"],
         "account-1"
@@ -1323,11 +1330,85 @@ async fn address_book_get_projects_contact_folders() {
     assert_eq!(default["isDefault"], true);
     // myRights gates write capability for an address book.
     assert_eq!(default["myRights"]["mayWrite"], true);
-    assert_eq!(default["myRights"]["mayDelete"], true);
+    assert_eq!(default["myRights"]["mayDelete"], false);
+    assert_eq!(default["myRights"]["mayShare"], false);
+    assert_eq!(default.get("shareWith"), Some(&Value::Null));
 
     let vendors = list.iter().find(|b| b["id"] == "cf-vendors").unwrap();
     assert_eq!(vendors["name"], "Vendors");
     assert_eq!(vendors["isDefault"], false);
+}
+
+#[tokio::test]
+async fn contact_card_set_refuses_false_in_whole_address_book_map() {
+    let membership = json!({"cf-default": true, "cf-vendors": false});
+    let response = contacts_jmap_call(
+        "ContactCard/set",
+        json!({
+            "accountId": "account-1",
+            "create": {"new": {"addressBookIds": membership}},
+            "update": {"contact-001": {"addressBookIds": membership}},
+        }),
+        "s",
+    )
+    .await;
+    let result = &response["methodResponses"][0][1];
+    for error in [
+        &result["notCreated"]["new"],
+        &result["notUpdated"]["contact-001"],
+    ] {
+        assert_eq!(error["type"], "invalidProperties", "{result}");
+        assert_eq!(error["properties"], json!(["addressBookIds"]));
+    }
+}
+
+#[tokio::test]
+async fn jmap_queries_validate_common_arguments() {
+    for method in ["Email/query", "Mailbox/query", "ContactCard/query"] {
+        for (field, value) in [
+            ("calculateTotal", json!("true")),
+            ("calculateTotal", Value::Null),
+            ("position", Value::Null),
+            ("anchorOffset", Value::Null),
+            ("sort", json!("name")),
+            ("sort", json!([{"property": "name", "isAscending": null}])),
+            (
+                "sort",
+                json!([{"property": "name", "isAscending": "false"}]),
+            ),
+            ("sort", json!([{"property": "name", "collation": false}])),
+        ] {
+            let mut args = json!({"accountId": "account-1"});
+            args[field] = value;
+            let response = if method == "ContactCard/query" {
+                contacts_jmap_call(method, args, "q").await
+            } else {
+                jmap_call(method, args, "q").await
+            };
+            assert_eq!(
+                response["methodResponses"][0][1]["type"], "invalidArguments",
+                "{method} {field}: {response}"
+            );
+        }
+    }
+
+    for (sort, expected) in [
+        (json!([{"property": "created"}]), "unsupportedSort"),
+        (json!([]), "ContactCard/query"),
+        (Value::Null, "ContactCard/query"),
+    ] {
+        let response = contacts_jmap_call(
+            "ContactCard/query",
+            json!({"accountId": "account-1", "sort": sort}),
+            "q",
+        )
+        .await;
+        let result = &response["methodResponses"][0];
+        assert_eq!(
+            result[1]["type"].as_str().or_else(|| result[0].as_str()),
+            Some(expected)
+        );
+    }
 }
 
 #[tokio::test]
@@ -5619,6 +5700,10 @@ async fn email_query_honours_sort_comparators_with_id_tiebreak() {
             json!(["e-c", "e-d", "e-a", "e-b"]),
         ),
         (
+            Some(json!([{ "property": "receivedAt", "collation": "unimplemented" }])),
+            json!(["e-c", "e-d", "e-a", "e-b"]),
+        ),
+        (
             Some(json!([{ "property": "sentAt", "isAscending": true }])),
             json!(["e-d", "e-b", "e-a", "e-c"]),
         ),
@@ -5680,6 +5765,7 @@ async fn email_query_rejects_unsupported_sort() {
     for sort in [
         json!([{ "property": "preview" }]),
         json!([{ "property": "subject", "collation": "i;basic" }]),
+        json!([{ "property": "subject", "collation": "i;unicode-casemap" }]),
     ] {
         let v = jmap_call_on(
             &app,

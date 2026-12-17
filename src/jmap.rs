@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::fixture::{Address, Attachment, Body, Disposition, Email, Fixture, Mailbox};
-use crate::jmap_query::{QueryKind, QueryWindow};
+use crate::jmap_query::{Collation, Comparator, QueryKind, QueryWindow, unsupported_sort};
 use crate::jmap_scope::{CreatedIds, SetScope};
 use crate::shared::FixtureHandle;
 
@@ -609,40 +609,25 @@ fn parse_mailbox_filter(v: &Value) -> Result<MailboxFilter, Value> {
 #[derive(Clone, Copy)]
 enum MailboxSortKey {
     SortOrder,
-    Name,
+    Name(Collation),
     ParentId,
 }
 
 fn parse_mailbox_sort(raw: Option<&Value>) -> Result<Vec<(MailboxSortKey, bool)>, Value> {
-    let Some(v) = raw else { return Ok(Vec::new()) };
-    if v.is_null() {
-        return Ok(Vec::new());
-    }
-    let arr = v.as_array().ok_or_else(
-        || json!({"type": "invalidArguments", "description": "sort must be an array"}),
-    )?;
-    arr.iter()
+    Comparator::parse_sort(raw)?
+        .into_iter()
         .map(|c| {
-            let property = c.get("property").and_then(Value::as_str).ok_or_else(|| {
-                json!({"type": "invalidArguments", "description": "comparator requires a property"})
-            })?;
-            let key = match property {
+            let key = match c.property {
                 "sortOrder" => MailboxSortKey::SortOrder,
-                "name" => MailboxSortKey::Name,
+                "name" => MailboxSortKey::Name(c.text_collation()?),
                 "parentId" => MailboxSortKey::ParentId,
                 other => {
-                    return Err(json!({
-                        "type": "unsupportedSort",
-                        "description": format!("Mailbox/query cannot sort by {other:?}"),
-                    }));
+                    return Err(unsupported_sort(&format!(
+                        "Mailbox/query cannot sort by {other:?}"
+                    )));
                 }
             };
-            // RFC 8620 §5.5: isAscending defaults to true.
-            let ascending = c
-                .get("isAscending")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            Ok((key, ascending))
+            Ok((key, c.ascending))
         })
         .collect()
 }
@@ -655,13 +640,10 @@ fn compare_mailboxes(
     for (key, ascending) in sort {
         let ord = match key {
             MailboxSortKey::SortOrder => a.sort_order.unwrap_or(0).cmp(&b.sort_order.unwrap_or(0)),
-            // Case-folded first (the default i;unicode-casemap shape),
-            // raw bytes second so two case-variants still order stably.
-            MailboxSortKey::Name => a
-                .name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
+            MailboxSortKey::Name(Collation::UnicodeLowercase) => Collation::UnicodeLowercase
+                .compare(&a.name, &b.name)
                 .then_with(|| a.name.cmp(&b.name)),
+            MailboxSortKey::Name(collation) => collation.compare(&a.name, &b.name),
             MailboxSortKey::ParentId => a.parent_id.cmp(&b.parent_id),
         };
         let ord = if *ascending { ord } else { ord.reverse() };
@@ -701,7 +683,7 @@ fn mailbox_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let filter_as_tree = optional_bool(args, "filterAsTree")?;
 
     let window = QueryWindow::parse(args, QueryKind::Mailbox)?;
-    let calculate_total = optional_bool(args, "calculateTotal")?;
+    let calculate_total = window.calculate_total;
 
     let mut all: Vec<&Mailbox> = fixture.mailboxes_for(account_id).collect();
     all.sort_by(|a, b| compare_mailboxes(a, b, &sort));
@@ -975,10 +957,7 @@ fn email_query(stalwart: bool, fixture: &Fixture, args: &Value) -> Result<Value,
     };
 
     let window = QueryWindow::parse(args, QueryKind::Records)?;
-    let calculate_total = args
-        .get("calculateTotal")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let calculate_total = window.calculate_total;
 
     let sort = parse_email_sort(args.get("sort"))?;
 
@@ -1001,7 +980,8 @@ fn email_query(stalwart: bool, fixture: &Fixture, args: &Value) -> Result<Value,
         let thread_keywords = ThreadKeywords::build(fixture, account_id, &sort);
         // `size` is derived by assembling the message, so assemble each
         // match once rather than twice per comparison.
-        let sizes: HashMap<&str, i64> = if sort.iter().any(|c| c.key == EmailSortKey::Size) {
+        let sizes: HashMap<&str, i64> = if sort.iter().any(|c| matches!(c.key, EmailSortKey::Size))
+        {
             matches
                 .iter()
                 .map(|e| (e.id.as_str(), message_size(e)))
@@ -1043,32 +1023,22 @@ fn email_query(stalwart: bool, fixture: &Fixture, args: &Value) -> Result<Value,
 }
 
 /// One RFC 8621 §4.4.2 Email/query sort property.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 enum EmailSortKey {
     ReceivedAt,
     SentAt,
     Size,
-    From,
-    To,
-    Subject,
+    From(Collation),
+    To(Collation),
+    Subject(Collation),
     HasKeyword(String),
     AllInThreadHaveKeyword(String),
     SomeInThreadHaveKeyword(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Collation {
-    /// `i;unicode-casemap` (the RFC 8620 §5.5 default) and
-    /// `i;ascii-casemap`: compared case-folded.
-    CaseFold,
-    /// `i;octet`: raw code-point order.
-    Octet,
-}
-
 struct EmailComparator {
     key: EmailSortKey,
     ascending: bool,
-    collation: Collation,
 }
 
 /// RFC 8620 §5.5 Comparator list, restricted to the RFC 8621 §4.4.2
@@ -1076,20 +1046,13 @@ struct EmailComparator {
 /// collation is `unsupportedSort`; a structurally wrong comparator is
 /// `invalidArguments`.
 fn parse_email_sort(raw: Option<&Value>) -> Result<Vec<EmailComparator>, Value> {
-    let Some(v) = raw else { return Ok(Vec::new()) };
-    if v.is_null() {
-        return Ok(Vec::new());
-    }
-    let arr = v.as_array().ok_or_else(
-        || json!({"type": "invalidArguments", "description": "sort must be an array"}),
-    )?;
-    arr.iter()
+    Comparator::parse_sort(raw)?
+        .into_iter()
         .map(|c| {
-            let property = c.get("property").and_then(Value::as_str).ok_or_else(|| {
-                json!({"type": "invalidArguments", "description": "comparator requires a property"})
-            })?;
+            let property = c.property;
             let keyword = || {
-                c.get("keyword")
+                c.fields
+                    .get("keyword")
                     .and_then(Value::as_str)
                     .map(str::to_string)
                     .ok_or_else(|| {
@@ -1103,40 +1066,21 @@ fn parse_email_sort(raw: Option<&Value>) -> Result<Vec<EmailComparator>, Value> 
                 "receivedAt" => EmailSortKey::ReceivedAt,
                 "sentAt" => EmailSortKey::SentAt,
                 "size" => EmailSortKey::Size,
-                "from" => EmailSortKey::From,
-                "to" => EmailSortKey::To,
-                "subject" => EmailSortKey::Subject,
+                "from" => EmailSortKey::From(c.text_collation()?),
+                "to" => EmailSortKey::To(c.text_collation()?),
+                "subject" => EmailSortKey::Subject(c.text_collation()?),
                 "hasKeyword" => EmailSortKey::HasKeyword(keyword()?),
                 "allInThreadHaveKeyword" => EmailSortKey::AllInThreadHaveKeyword(keyword()?),
                 "someInThreadHaveKeyword" => EmailSortKey::SomeInThreadHaveKeyword(keyword()?),
                 other => {
-                    return Err(json!({
-                        "type": "unsupportedSort",
-                        "description": format!("Email/query cannot sort by {other:?}"),
-                    }));
-                }
-            };
-            // RFC 8620 §5.5: isAscending defaults to true.
-            let ascending = match c.get("isAscending") {
-                None | Some(Value::Null) => true,
-                Some(b) => b.as_bool().ok_or_else(|| {
-                    json!({"type": "invalidArguments", "description": "isAscending must be a boolean"})
-                })?,
-            };
-            let collation = match c.get("collation").and_then(Value::as_str) {
-                None | Some("i;unicode-casemap" | "i;ascii-casemap") => Collation::CaseFold,
-                Some("i;octet") => Collation::Octet,
-                Some(other) => {
-                    return Err(json!({
-                        "type": "unsupportedSort",
-                        "description": format!("unsupported collation {other:?}"),
-                    }));
+                    return Err(unsupported_sort(&format!(
+                        "Email/query cannot sort by {other:?}"
+                    )));
                 }
             };
             Ok(EmailComparator {
                 key,
-                ascending,
-                collation,
+                ascending: c.ascending,
             })
         })
         .collect()
@@ -1218,13 +1162,6 @@ fn base_subject(subject: &str) -> String {
     s
 }
 
-pub(crate) fn collate(a: &str, b: &str, collation: Collation) -> std::cmp::Ordering {
-    match collation {
-        Collation::CaseFold => a.to_lowercase().cmp(&b.to_lowercase()),
-        Collation::Octet => a.cmp(b),
-    }
-}
-
 fn compare_emails(
     a: &crate::fixture::Email,
     b: &crate::fixture::Email,
@@ -1237,20 +1174,17 @@ fn compare_emails(
             EmailSortKey::ReceivedAt => a.received_at.cmp(&b.received_at),
             EmailSortKey::SentAt => a.sent_at.cmp(&b.sent_at),
             EmailSortKey::Size => sizes.get(a.id.as_str()).cmp(&sizes.get(b.id.as_str())),
-            EmailSortKey::From => collate(
+            EmailSortKey::From(collation) => collation.compare(
                 first_address_key(a.from.first()),
                 first_address_key(b.from.first()),
-                c.collation,
             ),
-            EmailSortKey::To => collate(
+            EmailSortKey::To(collation) => collation.compare(
                 first_address_key(a.to.first()),
                 first_address_key(b.to.first()),
-                c.collation,
             ),
-            EmailSortKey::Subject => collate(
+            EmailSortKey::Subject(collation) => collation.compare(
                 &base_subject(a.subject.as_deref().unwrap_or("")),
                 &base_subject(b.subject.as_deref().unwrap_or("")),
-                c.collation,
             ),
             // `false` sorts before `true` ascending (RFC 8621 §4.4.2:
             // "Emails with the keyword ... sort after those without").

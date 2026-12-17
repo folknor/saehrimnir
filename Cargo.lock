@@ -1115,6 +1115,7 @@ dependencies = [
  "jiff",
  "libc",
  "mail-parser",
+ "percent-encoding",
  "quick-xml",
  "rand 0.10.5",
  "rcgen",

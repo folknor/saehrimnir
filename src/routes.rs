@@ -314,7 +314,7 @@ fn session_document(
         if has_contacts {
             caps.insert(
                 "urn:ietf:params:jmap:contacts".to_string(),
-                json!({ "mayCreateAddressBook": true }),
+                crate::jmap_contacts::account_capabilities(),
             );
         }
         // RFC 9670 account-level owner capability. This is what routes
@@ -416,7 +416,7 @@ fn session_document(
             "maxCallsInRequest": jmap_limits::MAX_CALLS_IN_REQUEST,
             "maxObjectsInGet": jmap_limits::MAX_OBJECTS_IN_GET,
             "maxObjectsInSet": jmap_limits::MAX_OBJECTS_IN_SET,
-            "collationAlgorithms": [],
+            "collationAlgorithms": crate::jmap_query::NAMED_COLLATIONS.map(|(name, _)| name),
         }),
     );
     top_caps.insert("urn:ietf:params:jmap:mail".to_string(), json!({}));

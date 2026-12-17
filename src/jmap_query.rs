@@ -1,11 +1,104 @@
-//! Resolve query windows once the matching ids are in wire order.
+//! Shared JMAP query arguments, comparator syntax and result windowing.
 
-use std::ops::Range;
+use std::{cmp::Ordering, ops::Range};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const QUERY_LIMIT_CAP: u64 = 256;
 const QUERY_LIMIT_DEFAULT: u64 = 50;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Collation {
+    UnicodeLowercase,
+    AsciiCasemap,
+    Octet,
+}
+
+pub(crate) const NAMED_COLLATIONS: [(&str, Collation); 2] = [
+    ("i;ascii-casemap", Collation::AsciiCasemap),
+    ("i;octet", Collation::Octet),
+];
+
+impl Collation {
+    pub(crate) fn compare(self, a: &str, b: &str) -> Ordering {
+        match self {
+            Self::UnicodeLowercase => a.to_lowercase().cmp(&b.to_lowercase()),
+            Self::AsciiCasemap => a
+                .bytes()
+                .map(|byte| byte.to_ascii_uppercase())
+                .cmp(b.bytes().map(|byte| byte.to_ascii_uppercase())),
+            Self::Octet => a.cmp(b),
+        }
+    }
+}
+
+pub(crate) struct Comparator<'a> {
+    pub property: &'a str,
+    pub ascending: bool,
+    pub fields: &'a Map<String, Value>,
+    collation: Option<&'a str>,
+}
+
+impl<'a> Comparator<'a> {
+    pub(crate) fn parse_sort(sort: Option<&'a Value>) -> Result<Vec<Self>, Value> {
+        match sort {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(list)) => list.iter().map(Self::parse).collect(),
+            Some(_) => Err(invalid("sort must be an array or null")),
+        }
+    }
+
+    fn parse(value: &'a Value) -> Result<Self, Value> {
+        let fields = value
+            .as_object()
+            .ok_or_else(|| invalid("comparator must be an object"))?;
+        let property = fields
+            .get("property")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("comparator requires a string property"))?;
+        let ascending = boolean(fields.get("isAscending"), "isAscending", true)?;
+        let collation = fields
+            .get("collation")
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| invalid("collation must be a string"))
+            })
+            .transpose()?;
+        Ok(Self {
+            property,
+            ascending,
+            fields,
+            collation,
+        })
+    }
+
+    /// RFC 8620 section 5.5 ignores collation on keys whose type is not String.
+    /// Only a comparator that compares text resolves a named algorithm.
+    pub(crate) fn text_collation(&self) -> Result<Collation, Value> {
+        let Some(name) = self.collation else {
+            return Ok(Collation::UnicodeLowercase);
+        };
+        NAMED_COLLATIONS
+            .into_iter()
+            .find_map(|(supported, collation)| {
+                supported.eq_ignore_ascii_case(name).then_some(collation)
+            })
+            .ok_or_else(|| unsupported_sort(&format!("unsupported collation {name:?}")))
+    }
+}
+
+pub(crate) fn unsupported_sort(description: &str) -> Value {
+    json!({"type": "unsupportedSort", "description": description})
+}
+
+fn boolean(value: Option<&Value>, field: &str, default: bool) -> Result<bool, Value> {
+    value.map_or(Ok(default), |value| {
+        value
+            .as_bool()
+            .ok_or_else(|| invalid(&format!("{field} must be a boolean")))
+    })
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QueryKind {
@@ -16,6 +109,7 @@ pub(crate) enum QueryKind {
 
 pub(crate) struct QueryWindow<'a> {
     kind: QueryKind,
+    pub calculate_total: bool,
     position: i64,
     limit: Option<u64>,
     anchor: Option<&'a str>,
@@ -32,7 +126,7 @@ impl<'a> QueryWindow<'a> {
     pub(crate) fn parse(args: &'a Value, kind: QueryKind) -> Result<Self, Value> {
         let value = |field| args.get(field).filter(|value| !value.is_null());
         let integer = |field| {
-            value(field)
+            args.get(field)
                 .map(|value| {
                     value
                         .as_i64()
@@ -63,6 +157,7 @@ impl<'a> QueryWindow<'a> {
         let anchor_offset = integer("anchorOffset")?;
         Ok(Self {
             kind,
+            calculate_total: boolean(args.get("calculateTotal"), "calculateTotal", false)?,
             position,
             limit,
             anchor,
@@ -122,4 +217,17 @@ impl<'a> QueryWindow<'a> {
 
 fn invalid(description: &str) -> Value {
     json!({"type": "invalidArguments", "description": description})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Collation;
+
+    #[test]
+    fn ascii_casemap_uppercases_only_ascii_before_ordering() {
+        let ascii = Collation::AsciiCasemap;
+        assert!(ascii.compare("a", "_").is_lt());
+        assert!(ascii.compare("A", "a").is_eq());
+        assert!(ascii.compare("\u{c9}", "\u{e9}").is_lt());
+    }
 }

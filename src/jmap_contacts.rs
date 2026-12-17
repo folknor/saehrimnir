@@ -33,8 +33,15 @@ use crate::fixture::{
     ContactPhoto, Fixture, MutationDiff, carry_hidden,
 };
 use crate::jmap::{invalid_property, parse_patch, set_error};
-use crate::jmap_query::{QueryKind, QueryWindow};
-use crate::jmap_scope::{CreatedIds, SetScope};
+use crate::jmap_query::{Comparator, QueryKind, QueryWindow, unsupported_sort};
+use crate::jmap_scope::{CreatedIds, SINGLE_MEMBERSHIP_LIMIT, SetScope};
+
+pub(crate) fn account_capabilities() -> Value {
+    json!({
+        "maxAddressBooksPerCard": SINGLE_MEMBERSHIP_LIMIT,
+        "mayCreateAddressBook": false,
+    })
+}
 
 /// RFC 9610 §1.4 (a JMAP `/get`). Projects each fixture
 /// `ContactFolder` to an AddressBook. The client reads `id`, `name`,
@@ -83,11 +90,16 @@ fn serialize_address_book(f: &ContactFolder) -> Value {
     obj.insert("sortOrder".into(), Value::Number(0.into()));
     obj.insert("isDefault".into(), Value::Bool(f.is_default));
     obj.insert("isSubscribed".into(), Value::Bool(true));
-    let mut rights = Map::new();
-    for k in ["mayRead", "mayWrite", "mayShare", "mayDelete"] {
-        rights.insert(k.into(), Value::Bool(true));
-    }
-    obj.insert("myRights".into(), Value::Object(rights));
+    obj.insert("shareWith".into(), Value::Null);
+    obj.insert(
+        "myRights".into(),
+        json!({
+            "mayRead": true,
+            "mayWrite": true,
+            "mayShare": false,
+            "mayDelete": false,
+        }),
+    );
     Value::Object(obj)
 }
 
@@ -354,10 +366,14 @@ pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Valu
     let filter = parse_filter(args.get("filter"))?;
 
     let window = QueryWindow::parse(args, QueryKind::Records)?;
-    let calculate_total = args
-        .get("calculateTotal")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let calculate_total = window.calculate_total;
+    // The contact fixture has neither created/updated timestamps nor the
+    // structured name parts defined by RFC 9610 section 3.3.2.
+    if !Comparator::parse_sort(args.get("sort"))?.is_empty() {
+        return Err(unsupported_sort(
+            "ContactCard/query does not implement sort comparators",
+        ));
+    }
 
     let mut matches: Vec<&Contact> = fixture
         .contacts_for(account_id)

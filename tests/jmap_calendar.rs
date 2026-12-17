@@ -150,6 +150,10 @@ async fn calendar_event_query_uid_sort_uses_collation_and_stable_ties() {
             json!(["A", "a"]),
         ),
         (
+            json!({"property": "uid", "isAscending": false, "collation": "i;ascii-casemap"}),
+            json!(["A", "a"]),
+        ),
+        (
             json!({"property": "uid", "isAscending": false, "collation": "i;octet"}),
             json!(["a", "A"]),
         ),
@@ -201,6 +205,109 @@ async fn calendar_event_query_rejects_malformed_arguments_and_unsupported_sort()
         assert_eq!(resp[0], "error", "{argument}: {resp}");
         assert_eq!(resp[1]["type"], error, "{argument}: {resp}");
     }
+}
+
+#[tokio::test]
+async fn calendar_event_set_refuses_malformed_whole_maps_atomically() {
+    let r = router();
+    let before = jmap_call(
+        &r,
+        "CalendarEvent/get",
+        json!({"accountId": "account-1", "ids": ["ev-001"]}),
+    )
+    .await;
+    for (property, value) in [
+        ("calendarIds", json!({"cal-work": true, "cal-home": false})),
+        ("participants", json!(0)),
+        (
+            "participants",
+            json!({"valid": {"email": "good@example.test"}, "bad": false}),
+        ),
+        ("participants", json!({"bad": {}})),
+        (
+            "participants",
+            json!({"bad": {"calendarAddress": "mailto:a%XZ@example.test"}}),
+        ),
+        (
+            "participants",
+            json!({"bad": {"email": "a@example.test", "roles": {"owner": false}}}),
+        ),
+        (
+            "participants",
+            json!({"bad": {"email": "a@example.test", "participationStatus": "tentativelyAccepted"}}),
+        ),
+        (
+            "participants",
+            json!({
+                "one": {"email": "a@example.test", "roles": {"owner": true}},
+                "two": {"email": "b@example.test", "roles": {"owner": true}}
+            }),
+        ),
+    ] {
+        let mut create = json!({"calendarIds": {"cal-work": true}, "start": "2026-01-15T09:00:00"});
+        create[property] = value.clone();
+        let result = jmap_call(
+            &r,
+            "CalendarEvent/set",
+            json!({
+                "accountId": "account-1",
+                "create": {"bad": create},
+                "update": {"ev-001": {"title": "must not land", (property): value}}
+            }),
+        )
+        .await;
+        for error in [
+            &result[1]["notCreated"]["bad"],
+            &result[1]["notUpdated"]["ev-001"],
+        ] {
+            assert_eq!(error["type"], "invalidProperties", "{result}");
+            assert_eq!(error["properties"], json!([property]));
+        }
+    }
+    let after = jmap_call(
+        &r,
+        "CalendarEvent/get",
+        json!({"accountId": "account-1", "ids": ["ev-001"]}),
+    )
+    .await;
+    assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn calendar_participant_mailto_round_trips_one_mailbox() {
+    let address = "o'jos\u{e9}%tag@example.test";
+    let mut fixture = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+    fixture.accounts[0].name = address.into();
+    let r = routes::router(routes::AppState::for_test(SharedHandles::for_test(fixture)));
+    let uri = "mailto:o'jos%C3%A9%25tag@example.test";
+    let result = jmap_call(&r, "CalendarEvent/set", json!({
+        "accountId": "account-1",
+        "update": {"ev-001": {"participants": {
+            "p1": {"calendarAddress": uri, "email": "other@example.test", "roles": {"owner": true}}
+        }}}
+    })).await;
+    assert!(result[1]["notUpdated"].is_null(), "{result}");
+
+    let result = jmap_call(
+        &r,
+        "CalendarEvent/get",
+        json!({"accountId": "account-1", "ids": ["ev-001"]}),
+    )
+    .await;
+    let participants = result[1]["list"][0]["participants"].as_object().unwrap();
+    let participant = participants.values().next().unwrap();
+    assert_eq!(participants.len(), 1);
+    assert_eq!(participant["calendarAddress"], uri);
+    assert_eq!(participant["sendTo"]["imip"], uri);
+    assert_eq!(participant["email"], address);
+    assert_eq!(result[1]["list"][0]["isOrigin"], true);
+    let identity = jmap_call(
+        &r,
+        "ParticipantIdentity/get",
+        json!({"accountId": "account-1"}),
+    )
+    .await;
+    assert_eq!(identity[1]["list"][0]["calendarAddress"], uri);
 }
 
 #[tokio::test]

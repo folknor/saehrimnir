@@ -31,8 +31,8 @@ use serde_json::{Map, Value, json};
 use std::cmp::Ordering;
 
 use crate::fixture::{Calendar, Event, Fixture, MutationDiff};
-use crate::jmap::{Collation, collate, invalid_property, set_error, set_error_with_properties};
-use crate::jmap_query::{QueryKind, QueryWindow};
+use crate::jmap::{invalid_property, set_error, set_error_with_properties};
+use crate::jmap_query::{Collation, Comparator, QueryKind, QueryWindow, unsupported_sort};
 use crate::jmap_scope::{CreatedIds, SetScope};
 use jscalendar::{
     Nominal, apply_participant_path_patch, parse_jscalendar_recurrence_rules,
@@ -168,10 +168,9 @@ fn serialize_event_for(fixture: &Fixture, e: &Event) -> Value {
     };
     let mut v = serialize_event(e);
     let own = fixture.account(&e.account_id).map(|a| a.name.as_str());
-    let origin = e
-        .organizer
-        .as_ref()
-        .is_none_or(|o| own.is_some_and(|me| o.email.eq_ignore_ascii_case(me)));
+    let origin = e.organizer.as_ref().is_none_or(|o| {
+        own.is_some_and(|me| jscalendar::participant_email(&o.email).eq_ignore_ascii_case(me))
+    });
     if let Value::Object(m) = &mut v {
         m.insert("isOrigin".into(), Value::Bool(origin));
     }
@@ -197,7 +196,7 @@ pub(crate) fn participant_identity_get(fixture: &Fixture, args: &Value) -> Resul
     let identity = json!({
         "id": id,
         "name": account.name,
-        "calendarAddress": format!("mailto:{}", account.name),
+        "calendarAddress": jscalendar::mailto_address(&account.name),
         "isDefault": true,
     });
     let (list, not_found) = match args.get("ids") {
@@ -302,11 +301,7 @@ pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Va
     let filter = crate::jmap_filter::Filter::parse(args.get("filter"), EventCondition::parse)?;
 
     let window = QueryWindow::parse(args, QueryKind::Records)?;
-    let calculate_total = match args.get("calculateTotal") {
-        None => false,
-        Some(Value::Bool(value)) => *value,
-        Some(_) => return Err(invalid_args("calculateTotal must be a boolean")),
-    };
+    let calculate_total = window.calculate_total;
     let sort = parse_event_sort(args.get("sort"))?;
 
     let mut matches: Vec<&Event> = fixture
@@ -318,7 +313,7 @@ pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Va
             .map(|(key, ascending)| {
                 let order = match key {
                     EventSort::Start => a.start.cmp(&b.start),
-                    EventSort::Uid(collation) => collate(&a.id, &b.id, *collation),
+                    EventSort::Uid(collation) => collation.compare(&a.id, &b.id),
                     // The mock only serves stored series and singles.
                     // None of them carries a recurrenceId.
                     EventSort::RecurrenceId => Ordering::Equal,
@@ -358,49 +353,26 @@ enum EventSort {
 }
 
 fn parse_event_sort(value: Option<&Value>) -> Result<Vec<(EventSort, bool)>, Value> {
-    let comparators = match value {
-        None | Some(Value::Null) => return Ok(vec![(EventSort::Start, true)]),
-        Some(Value::Array(list)) if list.is_empty() => return Ok(vec![(EventSort::Start, true)]),
-        Some(Value::Array(list)) => list,
-        Some(_) => return Err(invalid_args("sort must be an array or null")),
-    };
+    let comparators = Comparator::parse_sort(value)?;
+    if comparators.is_empty() {
+        return Ok(vec![(EventSort::Start, true)]);
+    }
     comparators
-        .iter()
-        .map(|comparator| {
-            let property = comparator
-                .get("property")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid_args("comparator requires a string property"))?;
-            let ascending = match comparator.get("isAscending") {
-                None => true,
-                Some(Value::Bool(value)) => *value,
-                Some(_) => return Err(invalid_args("isAscending must be a boolean")),
-            };
-            let collation = match comparator.get("collation") {
-                None => Collation::CaseFold,
-                Some(Value::String(name)) if name == "i;octet" => Collation::Octet,
-                Some(Value::String(name)) => {
-                    return Err(unsupported_sort(&format!("unsupported collation {name:?}")));
-                }
-                Some(_) => return Err(invalid_args("collation must be a string")),
-            };
-            let key = match property {
+        .into_iter()
+        .map(|c| {
+            let key = match c.property {
                 "start" => EventSort::Start,
-                "uid" => EventSort::Uid(collation),
+                "uid" => EventSort::Uid(c.text_collation()?),
                 "recurrenceId" => EventSort::RecurrenceId,
-                _ => {
+                other => {
                     return Err(unsupported_sort(&format!(
-                        "CalendarEvent/query cannot sort by {property:?}"
+                        "CalendarEvent/query cannot sort by {other:?}"
                     )));
                 }
             };
-            Ok((key, ascending))
+            Ok((key, c.ascending))
         })
         .collect()
-}
-
-fn unsupported_sort(description: &str) -> Value {
-    json!({"type": "unsupportedSort", "description": description})
 }
 
 /// Each condition applies to the series id returned by the query.
@@ -700,7 +672,8 @@ fn build_event_from_create(
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let (organizer, attendees) = parse_participants(obj.get("participants"));
+    let (organizer, attendees) = parse_participants(obj.get("participants"))
+        .map_err(|message| invalid_property("participants", &message))?;
 
     let account_id = scope.account_id.to_string();
     let recurrence_rule = match obj.get("recurrenceRules") {
@@ -869,7 +842,8 @@ fn apply_event_patch(
                     .map(str::to_string);
             }
             "participants" => {
-                let (org, atts) = parse_participants(Some(v));
+                let (org, atts) = parse_participants(Some(v))
+                    .map_err(|message| invalid_property("participants", &message))?;
                 event.organizer = org;
                 event.attendees = atts;
             }

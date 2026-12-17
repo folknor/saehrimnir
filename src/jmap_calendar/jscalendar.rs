@@ -563,18 +563,13 @@ fn parse_occurrence_patch(
                     });
                 }
                 "participants" => {
-                    if !value.is_null() && !value.is_object() {
-                        return Err(bad("participants must be an object or null"));
-                    }
-                    let (organizer, attendees) = parse_participants(Some(value));
+                    let (organizer, attendees) =
+                        parse_participants(Some(value)).map_err(|message| bad(&message))?;
                     if organizer
                         .as_ref()
                         .is_some_and(|org| Some(org) != event.organizer.as_ref())
-                        || value.as_object().is_some_and(|m| {
-                            m.len() != attendees.len() + usize::from(organizer.is_some())
-                        })
                     {
-                        return Err(bad("invalid participants or changed organizer"));
+                        return Err(bad("cannot change the organizer of an occurrence"));
                     }
                     edit.attendees = Some(attendees);
                 }
@@ -902,19 +897,17 @@ pub(super) fn serialize_participant(
     if let Some(n) = &addr.name {
         p.insert("name".into(), Value::String(n.clone()));
     }
-    p.insert("email".into(), Value::String(addr.email.clone()));
+    let uri = format!("mailto:{}", addr.email);
+    p.insert(
+        "email".into(),
+        Value::String(participant_email(&addr.email).into_owned()),
+    );
     // RFC 8984 `sendTo`, and the JMAP Calendars draft's
     // `calendarAddress` (the URI the client's RSVP matches the account's
     // scheduling identities against; without it no participant is ever
     // recognised as the account's own).
-    p.insert(
-        "sendTo".into(),
-        json!({"imip": format!("mailto:{}", addr.email)}),
-    );
-    p.insert(
-        "calendarAddress".into(),
-        Value::String(format!("mailto:{}", addr.email)),
-    );
+    p.insert("sendTo".into(), json!({"imip": uri}));
+    p.insert("calendarAddress".into(), Value::String(uri));
     let mut roles = Map::new();
     if is_owner {
         roles.insert("owner".into(), Value::Bool(true));
@@ -930,56 +923,166 @@ pub(super) fn serialize_participant(
     Value::Object(p)
 }
 
-pub(super) fn parse_participants(v: Option<&Value>) -> (Option<Address>, Vec<EventAttendee>) {
-    let Some(obj) = v.and_then(Value::as_object) else {
-        return (None, vec![]);
+// RFC 6068 single-mailbox spelling. Keep the same literal characters
+// as the client so its URI comparison can match the served address.
+const MAILTO_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'!')
+    .remove(b'$')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')')
+    .remove(b'*')
+    .remove(b'+')
+    .remove(b':')
+    .remove(b'@');
+
+pub(super) fn mailto_address(email: &str) -> String {
+    format!(
+        "mailto:{}",
+        percent_encoding::utf8_percent_encode(email, MAILTO_ENCODE)
+    )
+}
+
+fn mailto_email(uri: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let (scheme, mailbox) = uri.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("mailto") {
+        return None;
+    }
+    decode_mailto_target(mailbox)
+}
+
+pub(super) fn participant_email(stored: &str) -> std::borrow::Cow<'_, str> {
+    decode_mailto_target(stored).unwrap_or_else(|| stored.into())
+}
+
+fn decode_mailto_target(mailbox: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if mailbox.contains(['?', '#', ','])
+        || mailbox.split('%').skip(1).any(|tail| {
+            !tail
+                .as_bytes()
+                .get(..2)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+        })
+    {
+        return None;
+    }
+    let email = percent_encoding::percent_decode_str(mailbox)
+        .decode_utf8()
+        .ok()?;
+    crate::addr_spec::AddrSpec::parse(&email)?;
+    Some(email)
+}
+
+fn participant_mailbox(participant: &Map<String, Value>) -> Result<String, &'static str> {
+    let uri = match participant.get("calendarAddress") {
+        Some(value) => Some(value),
+        None => match participant.get("sendTo") {
+            None => None,
+            Some(value) => value
+                .as_object()
+                .ok_or("sendTo must be an object")?
+                .get("imip"),
+        },
     };
-    let mut organizer: Option<Address> = None;
-    let mut attendees: Vec<EventAttendee> = Vec::new();
-    for (_id, p) in obj {
-        let Some(p_obj) = p.as_object() else { continue };
-        let email = p_obj
-            .get("calendarAddress")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                p_obj
-                    .get("sendTo")
-                    .and_then(|s| s.as_object())
-                    .and_then(|s| s.get("imip"))
-                    .and_then(Value::as_str)
-            })
-            .map(|e| e.strip_prefix("mailto:").unwrap_or(e).to_string())
-            .or_else(|| {
-                p_obj
-                    .get("email")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
-        let Some(email) = email else { continue };
-        let name = p_obj
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let is_owner = p_obj
-            .get("roles")
-            .and_then(Value::as_object)
-            .is_some_and(|r| r.contains_key("owner"));
-        let addr = Address { email, name };
-        if is_owner && organizer.is_none() {
-            organizer = Some(addr);
-        } else {
-            let status = p_obj
-                .get("participationStatus")
+    let email = match uri {
+        Some(value) => {
+            let address = value
+                .as_str()
+                .ok_or("the scheduling address must be a string")?;
+            mailto_email(address)
+                .ok_or("the scheduling address must be a single-mailbox mailto URI")?
+        }
+        None => {
+            let email = participant
+                .get("email")
                 .and_then(Value::as_str)
-                .and_then(ParticipationStatus::parse)
+                .ok_or("missing a mailbox address")?;
+            crate::addr_spec::AddrSpec::parse(email).ok_or("invalid email address")?;
+            email.into()
+        }
+    };
+    // CalDAV currently stores the mailto target spelling in the same
+    // shared field. Decode to validate the mailbox, then store its URI
+    // spelling so both protocols continue to agree on the representation.
+    Ok(percent_encoding::utf8_percent_encode(&email, MAILTO_ENCODE).to_string())
+}
+
+fn jscalendar_status(value: &Value) -> Option<ParticipationStatus> {
+    match value.as_str()? {
+        "needs-action" => Some(ParticipationStatus::NeedsAction),
+        "accepted" => Some(ParticipationStatus::Accepted),
+        "declined" => Some(ParticipationStatus::Declined),
+        "tentative" => Some(ParticipationStatus::Tentative),
+        _ => None,
+    }
+}
+
+pub(super) fn parse_participants(
+    v: Option<&Value>,
+) -> Result<(Option<Address>, Vec<EventAttendee>), String> {
+    let Some(v) = v.filter(|value| !value.is_null()) else {
+        return Ok((None, Vec::new()));
+    };
+    let obj = v
+        .as_object()
+        .ok_or("participants must be an object or null")?;
+    let mut organizer = None;
+    let mut attendees = Vec::new();
+    for (id, p) in obj {
+        let bad = |reason: &str| format!("participants/{id}: {reason}");
+        let participant = p.as_object().ok_or_else(|| bad("expected an object"))?;
+        let email = participant_mailbox(participant).map_err(bad)?;
+        let name = participant
+            .get("name")
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| bad("name must be a string"))
+            })
+            .transpose()?;
+        let roles = participant
+            .get("roles")
+            .map(|value| {
+                value
+                    .as_object()
+                    .filter(|roles| {
+                        !roles.is_empty() && roles.values().all(|role| role == &Value::Bool(true))
+                    })
+                    .ok_or_else(|| bad("roles must be a nonempty object with true values"))
+            })
+            .transpose()?;
+        let is_owner = roles.is_some_and(|roles| roles.contains_key("owner"));
+        let address = Address { email, name };
+        let status = participant.get("participationStatus");
+        if is_owner {
+            if organizer.is_some() {
+                return Err(bad("the mock supports one organizer"));
+            }
+            // The fixture has no organizer status slot. The client may
+            // carry over an attendee's status when forming the owner.
+            if status.is_some_and(|value| {
+                jscalendar_status(value).is_none() && value.as_str() != Some("delegated")
+            }) {
+                return Err(bad("invalid organizer participationStatus"));
+            }
+            organizer = Some(address);
+        } else {
+            let status = status
+                .map(|value| {
+                    jscalendar_status(value)
+                        .ok_or_else(|| bad("unsupported attendee participationStatus"))
+                })
+                .transpose()?
                 .unwrap_or_default();
-            attendees.push(EventAttendee {
-                address: addr,
-                status,
-            });
+            attendees.push(EventAttendee { address, status });
         }
     }
-    (organizer, attendees)
+    Ok((organizer, attendees))
 }
 
 /// Apply a JMAP path-based participant patch of the exact shape
@@ -1003,7 +1106,7 @@ pub(super) fn apply_participant_path_patch(
     if field != "participationStatus" {
         return refuse("only participants/{id}/participationStatus is writable by path");
     }
-    let Some(status) = value.as_str().and_then(ParticipationStatus::parse) else {
+    let Some(status) = jscalendar_status(value) else {
         return refuse("participationStatus must be a JSCalendar participation status");
     };
     let ids = attendee_ids(&event.attendees);

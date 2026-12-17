@@ -19,7 +19,7 @@ const MAX_PARTICIPANTS: usize = 256;
 pub(crate) fn account_capabilities() -> Value {
     json!({
         // Event stores one calendar_id, enforced by SetScope on writes.
-        "maxCalendarsPerEvent": 1,
+        "maxCalendarsPerEvent": crate::jmap_scope::SINGLE_MEMBERSHIP_LIMIT,
         "minDateTime": MIN_DATE.to_string(),
         "maxDateTime": MAX_DATE.to_string(),
         "maxExpandedQueryDuration": "PT0S",

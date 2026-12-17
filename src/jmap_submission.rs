@@ -210,8 +210,6 @@ pub(crate) fn email_submission_query(fix: &Fixture, args: &Value) -> Result<Valu
         .map_err(|_| json!({ "type": "unsupportedFilter" }))?;
     let window =
         crate::jmap_query::QueryWindow::parse(args, crate::jmap_query::QueryKind::Submission)?;
-    let calculate_total: Option<bool> = serde_json::from_value(args["calculateTotal"].clone())
-        .map_err(|_| json!({ "type": "invalidArguments", "description": "calculateTotal must be a boolean" }))?;
     let matches: Vec<_> = fix
         .account_logs
         .submissions
@@ -230,7 +228,7 @@ pub(crate) fn email_submission_query(fix: &Fixture, args: &Value) -> Result<Valu
         "ids": ids,
         "position": page.position,
     });
-    if calculate_total == Some(true) {
+    if window.calculate_total {
         result["total"] = json!(total);
     }
     Ok(result)

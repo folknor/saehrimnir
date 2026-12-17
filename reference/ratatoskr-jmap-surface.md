@@ -278,11 +278,10 @@ What ratatoskr sends:
   not), `hasKeyword`, `allInThreadHaveKeyword`,
   `someInThreadHaveKeyword` (all three require `keyword`; the thread
   forms look at every email of the thread in the account, not just the
-  filtered set). `isAscending` defaults to `true`; `collation` accepts
-  `i;unicode-casemap` (default) and `i;ascii-casemap` (case-folded) and
-  `i;octet`. `id` ascending is always the final tiebreak. Any other
-  property or collation is `unsupportedSort`; a missing `keyword` or a
-  non-boolean `isAscending` is `invalidArguments`. **With no `sort`
+  filtered set). The common comparator rules below apply to
+  `from`, `to`, and `subject` as the text keys. `id` ascending is
+  always the final tiebreak. A missing keyword for a keyword
+  comparator returns `invalidArguments`. **With no `sort`
   the order is `receivedAt` descending, `id` lexicographic tiebreak**,
   the same order the client's explicit comparator yields.
 - `position` - `0` on the FIRST page only. Later pages omit it in
@@ -292,6 +291,24 @@ What ratatoskr sends:
   section 5.5: the window starts at the anchor's index in the current
   result set plus the offset; anchor overrides position).
 - `limit` - the account's `maxObjectsInGet`, floor 1.
+
+The [common query rules in RFC 8620 section 5.5](https://www.rfc-editor.org/rfc/rfc8620.html#section-5.5)
+apply across the mock's query methods. `calculateTotal` defaults to
+false and requires a Boolean when sent. `position` and `anchorOffset`
+default to zero and require integers when sent. `anchor` and `limit`
+accept null as omission, subject to the method's paging support.
+
+Email, mailbox, contact and calendar queries accept a comparator array
+or null for `sort`. A comparator requires a string `property`.
+`isAscending` defaults to true and requires a Boolean when sent.
+`collation` requires a string when sent. Malformed fields return
+`invalidArguments`. Unsupported sort properties or text collations
+return `unsupportedSort`. The session advertises `i;ascii-casemap`
+(ASCII letters mapped to uppercase before byte comparison) and
+`i;octet` (byte comparison). Omitting a text collation selects the
+mock's Unicode lowercase ordering. A collation name affects only
+`String` keys. Dates, times, numbers, booleans and opaque ids keep
+their type-specific order.
 
 What the client reads off the response:
 
@@ -377,10 +394,9 @@ What the mock serves (RFC 8621 section 2.3 over RFC 8620 section 5.5):
   `FilterOperator` `AND` / `OR` / `NOT` nest arbitrarily. Any other key
   -> `unsupportedFilter`.
 - Comparators `sortOrder` (absent sortOrder sorts as 0, matching what
-  `Mailbox/get` emits), `name` (case-folded, then raw), `parentId`;
-  `isAscending` defaults to true; `id` is the final tiebreak so the
-  order is total and deterministic. Any other property ->
-  `unsupportedSort`.
+  `Mailbox/get` emits), `name` (uses the common text collations, with
+  a raw-byte tiebreak for the default), and `parentId` (opaque id).
+  The final tiebreak is `id`.
 - `sortAsTree` (depth-first, parent before children, siblings in
   comparator order; a mailbox whose parent is outside the account is a
   root) and `filterAsTree` (a mailbox is dropped when any ancestor
@@ -1087,13 +1103,13 @@ RFC 8620 §5.3 scopes every id in a `/set` call to the request's
 - for an email patch the check runs on the folded result, so removing
   a membership (`mailboxIds/<id>: null`) never needs `<id>` to exist;
 - an event and a card live in exactly one container in the fixture, so
-  a whole `calendarIds` / `addressBookIds` map must name exactly one
-  (every `true` key counts; a second one is refused, not dropped). On
-  update the member-path form (`calendarIds/<old>: null` +
-  `calendarIds/<new>: true`, the shape a move sends, and the same for
-  `addressBookIds`) is folded over the current container by one shared
-  rule (`SetScope::fold_single_membership`); a patch that ends in zero
-  or two containers is `invalidProperties` and moves nothing. Known
+  a whole `calendarIds` or `addressBookIds` map must have exactly one
+  key with value `true`. A member-path update is applied to the current
+  set. A move sends `calendarIds/<old>: null` and
+  `calendarIds/<new>: true`, or the corresponding `addressBookIds`
+  paths. These two properties also accept `false` as a compatibility
+  spelling for removal by path. A patch must leave exactly one
+  container or it returns `invalidProperties`. Known
   gap: a moved event or card is reported only as `updated`, so the
   per-container Graph deltas (`calendarView/delta`,
   `contactFolders/{id}/contacts/delta`) of the container it LEFT do not
@@ -1249,12 +1265,15 @@ Where it sits in the client flow:
   advertises `urn:ietf:params:jmap:contacts` in both
   `accounts[].accountCapabilities` and `primaryAccounts`. The mock
   advertises it whenever the fixture carries any
-  `[[contact_folder]]` (gated like `:calendars`).
+  `[[contact_folder]]` (gated like `:calendars`). An account that
+  advertises contacts exposes `maxAddressBooksPerCard: 1` and
+  `mayCreateAddressBook: false`.
 
 What the client reads off an AddressBook:
 `id`, `name` (defaults to "Address Book"), `isDefault`, and
-`myRights` (`mayWrite` / `mayDelete` gate create/update/delete). The
-mock emits all `myRights` true.
+`myRights`. The consumer gates card writes and deletes on
+`mayWrite`. The projection grants `mayRead` and `mayWrite`, reports
+`mayShare` and `mayDelete` as false, and serves `shareWith: null`.
 
 What the client reads off a card:
 
@@ -1278,7 +1297,7 @@ What the mock serves:
 
 - `AddressBook/get` - one AddressBook per fixture `ContactFolder`
   (`id`, `name`, `isDefault`, `sortOrder: 0`, `isSubscribed: true`,
-  `myRights` all-true). `ids = null` lists; an id array partitions.
+  `myRights` as above). `ids = null` lists; an id array partitions.
 - `ContactCard/get` - a Card per fixture `Contact` with `@type`
   `"Card"`, `version` `"1.0"`, `id` + `uid` (both the contact id),
   `addressBookIds: { <folder_id>: true }`, `kind: "individual"`, and
@@ -1339,8 +1358,9 @@ nothing carries to it.
   `inAddressBook` (folder membership) and `text` (case-insensitive
   substring over display name + email address) filters, plus
   `position`, `limit`, `calculateTotal`, and anchor continuation. Ids
-  sort ascending. An anchor is resolved against the filtered result set;
-  an absent anchor returns `anchorNotFound`.
+  sort ascending. A well-formed nonempty `sort` list returns
+  `unsupportedSort`. An anchor is resolved against the filtered result
+  set. An anchor missing from that set returns `anchorNotFound`.
 - `ContactCard/changes` - the account-wide walk
   (`contact_delta_since_any`; JMAP has no per-address-book filter on
   `/changes`). A card moved between address books is one update here,
@@ -1362,9 +1382,7 @@ nothing carries to it.
 
 All reads scope by `accountId`. Still out of scope
 (`unknownMethod`): `AddressBook/set`, `AddressBook/changes`,
-`ContactCard/copy`, `ContactCard/queryChanges`, and the
-`ContactCard/query` sort comparators (the mock ignores `sort` and
-always orders by id).
+`ContactCard/copy` and `ContactCard/queryChanges`.
 
 ## Constants worth knowing
 
@@ -1503,8 +1521,12 @@ objects. The wire shape needs:
   "calendarAddress": "mailto:<addr>", "name", "roles":
   {"owner"|"attendee": true}}}`). `calendarAddress` is the JMAP
   Calendars draft's scheduling URI and the field the client's RSVP
-  matches the account's identities against; on write it is read
-  first, then `sendTo.imip`, then `email`. The organizer's id is
+  matches the account's identities against. On write, the decoder
+  uses `calendarAddress`, then `sendTo.imip`, then `email`. The URI
+  forms take one mailbox in a `mailto:` URI without headers. The
+  decoder percent-decodes to validate the mailbox and stores its
+  URI spelling for compatibility with CalDAV. The JMAP `email`
+  projection uses the decoded mailbox. The organizer's id is
   `org`; an attendee's is derived from its scheduling address (`att-`
   + the address with unreserved `%XX` escapes decoded and the domain
   lower-cased, each non-alphanumeric byte escaped `_XX`; an address
@@ -1540,7 +1562,7 @@ objects. The wire shape needs:
   empty `sort` defaults to ascending `start`. Sort by the stored start
   of the series or single event, using instants for zoned events and
   UTC readings of all-day and floating labels. `uid` is the event id,
-  compared in lowercase by default and bytewise with `i;octet`.
+  compared using the common text collation rules.
   Every stored event ties on `recurrenceId`. When all comparators tie,
   the smaller id sorts first. A malformed comparator returns
   `invalidArguments` and an unsupported property or collation returns
@@ -1628,6 +1650,15 @@ objects. The wire shape needs:
   `invalidProperties` when it would store nothing: an id naming no
   attendee, `org` (no organizer status slot), an address shared by
   several rows, another sub-property, or an unknown status.
+- Whole `participants` writes accept null or an object of participant
+  objects. Each requires a mailbox address in a supported field.
+  Malformed entries and maps with more than one owner return
+  `invalidProperties`. Role-set values must be true. Non-owner roles
+  project as attendees. Attendee status defaults to `needs-action`
+  and can also be `accepted`, `declined`, or `tentative`, both for
+  whole maps and for status paths. The organizer projects as
+  `accepted`. Occurrence overrides apply the same whole-map decoder
+  and require any organizer they name to match the series organizer.
 - `recurrenceRules` `until` - the stored RRULE keeps the kind it was
   written in: a timed series' `until` as the local reading it is
   (read in whatever zone the event has, so a zone-only patch carries

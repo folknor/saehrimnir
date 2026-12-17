@@ -24,6 +24,9 @@ use serde_json::Value;
 use crate::fixture::Fixture;
 use crate::jmap::{PatchEntry, invalid_patch, invalid_property};
 
+/// Both event and card records store a single owning container.
+pub(crate) const SINGLE_MEMBERSHIP_LIMIT: usize = 1;
+
 /// The request-wide creation-id map (RFC 8620 §3.3): creation id (without
 /// the `#`) to the server id the create minted. A reused creation id maps
 /// to the most recent SUCCESSFUL create, so a failed create leaves any
@@ -133,38 +136,27 @@ impl<'a> SetScope<'a> {
         Ok(id)
     }
 
-    /// The one member of a whole `Id[Boolean]` container map
-    /// (`calendarIds`, `addressBookIds`) for a record kind the fixture
-    /// places in exactly one container. Every `true` key counts - a
-    /// second one is refused, never silently dropped behind the first -
-    /// and a value that is not a boolean is malformed. Returns the RAW
-    /// key; resolve it with [`Self::calendar`] / [`Self::address_book`].
+    /// The one member of a whole `Id[Boolean]` set for records with a
+    /// single container. Every value in a whole set must be true.
+    /// Returns the raw key for the caller to resolve within the account.
     pub fn single_member(map: Option<&Value>, prop: &str) -> Result<String, Value> {
         let map = map
             .and_then(Value::as_object)
             .ok_or_else(|| invalid_property(prop, &format!("{prop} must be an object")))?;
-        let mut members = Vec::new();
-        for (key, value) in map {
-            match value.as_bool() {
-                Some(true) => members.push(key.clone()),
-                Some(false) => {}
-                None => {
-                    return Err(invalid_property(
-                        prop,
-                        &format!("{prop}/{key} must be true or false"),
-                    ));
-                }
-            }
-        }
-        match <[String; 1]>::try_from(members) {
-            Ok([only]) => Ok(only),
-            Err(members) => Err(invalid_property(
+        let (key, value) = map
+            .iter()
+            .next()
+            .filter(|_| map.len() == SINGLE_MEMBERSHIP_LIMIT)
+            .ok_or_else(|| {
+                invalid_property(prop, &format!("{prop} must name exactly one container"))
+            })?;
+        if value != &Value::Bool(true) {
+            return Err(invalid_property(
                 prop,
-                &format!(
-                    "{prop} must name exactly one container (the mock models one), got {members:?}"
-                ),
-            )),
+                &format!("{prop}/{key} must be true"),
+            ));
         }
+        Ok(key.clone())
     }
 
     /// Fold an update patch's container-membership entries (`prop` is
@@ -224,7 +216,7 @@ impl<'a> SetScope<'a> {
         if !touched {
             return Ok(None);
         }
-        match <[String; 1]>::try_from(members) {
+        match <[String; SINGLE_MEMBERSHIP_LIMIT]>::try_from(members) {
             Ok([only]) => Ok(Some(only)),
             Err(members) => Err(invalid_property(
                 prop,
