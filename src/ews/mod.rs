@@ -48,6 +48,8 @@
 //! events carry Watermark + TimeStamp only (no fabricated ItemId or
 //! ParentFolderId) - enough to prove the push fired.
 
+mod item_read;
+mod public_mail;
 mod public_pim;
 pub mod xml;
 
@@ -840,70 +842,33 @@ fn effective_rights_xml(r: &crate::fixture::EffectiveRights) -> String {
     )
 }
 
-/// `FindItem` in a public folder. Honours `BaseShape` (`IdOnly` emits
-/// just the `ItemId`; anything else emits the default projection:
-/// Subject, DateTimeReceived, From).
+/// Resolve the public folder once before choosing its FindItem projection.
 fn find_item(state: &AppState, body: &str) -> Response {
-    let id_only = xml::element_text(body, "BaseShape").as_deref() == Some("IdOnly");
-    let fixture = state.fixture();
-
-    let Some(folder_id) = xml::element_attr(body, "FolderId", "Id").map(|id| xml::unescape(&id))
-    else {
-        return response_message_error(
-            "FindItem",
-            "ErrorInvalidRequest",
-            "FindItem requires a ParentFolderIds/FolderId",
-        );
+    let invalid = |why: &str| response_message_error("FindItem", "ErrorInvalidRequest", why);
+    let op = match item_read::operation(body, "FindItem") {
+        Ok(op) => op,
+        Err(why) => return invalid(&why),
     };
-    let Some(folder) = fixture.public_folder(&folder_id) else {
+    let folder_id = match item_read::parent_folder_id(&op) {
+        Ok(id) => id,
+        Err(why) => return invalid(&why),
+    };
+    let fixture = state.fixture();
+    let Some(folder) = fixture.public_folder(folder_id) else {
         return response_message_error("FindItem", "ErrorFolderNotFound", "no such public folder");
     };
     let class = &folder.folder_class;
     let typed_folder = crate::fixture::public_pim::is_folder_class(class, "IPF.Appointment")
         || crate::fixture::public_pim::is_folder_class(class, "IPF.Contact");
-    if xml::has_element(body, "CalendarView")
-        || (typed_folder && fixture.public_items_in(&folder_id).next().is_none())
+    if op
+        .children_named(item_read::MESSAGES, "CalendarView")
+        .next()
+        .is_some()
+        || (typed_folder && fixture.public_items_in(folder_id).next().is_none())
     {
-        return public_pim::find(folder, body);
+        return public_pim::find(folder, &op);
     }
-
-    let (class, element) = item_class_for(&folder.folder_class);
-    let mut rows = String::new();
-    let mut count = 0usize;
-    for it in fixture.public_items_in(&folder_id) {
-        count += 1;
-        let ck = item_change_key(it);
-        if id_only {
-            rows.push_str(&format!(
-                "<t:{element}><t:ItemId Id=\"{}\" ChangeKey=\"{ck}\"/></t:{element}>",
-                xml::escape(&it.id)
-            ));
-        } else {
-            let (categories, flag, is_read) = item_state_xml(it, element);
-            rows.push_str(&format!(
-                "<t:{element}><t:ItemId Id=\"{}\" ChangeKey=\"{ck}\"/>\
-<t:ItemClass>{}</t:ItemClass>\
-<t:Subject>{}</t:Subject>\
-<t:DateTimeReceived>{}</t:DateTimeReceived>{categories}{flag}\
-<t:From><t:Mailbox><t:EmailAddress>{}</t:EmailAddress></t:Mailbox></t:From>\
-{is_read}</t:{element}>",
-                xml::escape(&it.id),
-                xml::escape(&class),
-                xml::escape(&it.subject),
-                it.received_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                xml::escape(&it.from.email),
-            ));
-        }
-    }
-    let inner = format!(
-        "<m:FindItemResponse><m:ResponseMessages>\
-<m:FindItemResponseMessage ResponseClass=\"Success\">\
-<m:ResponseCode>NoError</m:ResponseCode>\
-<m:RootFolder TotalItemsInView=\"{count}\" IncludesLastItemInRange=\"true\">\
-<t:Items>{rows}</t:Items></m:RootFolder>\
-</m:FindItemResponseMessage></m:ResponseMessages></m:FindItemResponse>",
-    );
-    soap(&inner)
+    public_mail::find(&fixture, folder, &op).unwrap_or_else(|why| invalid(&why))
 }
 
 /// The `t:ItemClass` and wire element for an item in a folder of the given
@@ -1045,7 +1010,7 @@ fn get_item(state: &AppState, body: &str) -> Response {
                 let (categories, flag, is_read) = item_state_xml(it, element);
                 // Child order follows the EWS ItemType then MessageType
                 // sequence: ... Subject, Body, Attachments,
-                // DateTimeReceived, Categories, HasAttachments, Flag,
+                // DateTimeReceived, Categories, DateTimeCreated, HasAttachments, Flag,
                 // then ToRecipients, From, IsRead.
                 messages.push_str(&format!(
                     "<m:GetItemResponseMessage ResponseClass=\"Success\">\
@@ -1055,7 +1020,7 @@ fn get_item(state: &AppState, body: &str) -> Response {
 <t:ItemClass>{}</t:ItemClass>\
 <t:Subject>{}</t:Subject>\
 {body}{attachments}\
-<t:DateTimeReceived>{}</t:DateTimeReceived>{categories}\
+{received}{categories}{created}\
 <t:HasAttachments>{has_attachments}</t:HasAttachments>{flag}\
 <t:ToRecipients>{recipients}</t:ToRecipients>\
 <t:From><t:Mailbox><t:EmailAddress>{}</t:EmailAddress></t:Mailbox></t:From>\
@@ -1064,8 +1029,9 @@ fn get_item(state: &AppState, body: &str) -> Response {
                     xml::escape(&it.folder_id),
                     xml::escape(&class),
                     xml::escape(&it.subject),
-                    it.received_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
                     xml::escape(&it.from.email),
+                    received = public_mail::timestamp_xml("DateTimeReceived", it.received_at),
+                    created = public_mail::timestamp_xml("DateTimeCreated", it.created_at),
                     ck = item_change_key(it),
                     pck = folder_ref_change_key(&fixture, &it.folder_id),
                     body = body_xml(it),
@@ -1733,7 +1699,9 @@ fn mailbox_to_public(
         body_text: email.body.plain().to_string(),
         body_html: email.body.html.clone(),
         attachments,
-        received_at: email.received_at,
+        received_at: Some(email.received_at),
+        created_at: None,
+        article_number: None,
         is_read: email.keywords.iter().any(|k| k == "$seen"),
         flagged: email.keywords.iter().any(|k| k == "$flagged"),
         categories: email
@@ -1819,6 +1787,9 @@ fn public_to_mailbox(
     {
         return error("ErrorInvalidOperation", &conflict);
     }
+    let Some(timestamp) = item.received_at.or(item.created_at) else {
+        return error("ErrorInvalidOperation", "public item has no mail timestamp");
+    };
     let new_id = fix.mint_email_id();
     let mut email = match &item.message {
         Some(carried) => (**carried).clone(),
@@ -1828,8 +1799,8 @@ fn public_to_mailbox(
             thread_id: String::new(),
             mailbox_ids: Vec::new(),
             keywords: Vec::new(),
-            received_at: item.received_at,
-            sent_at: item.received_at,
+            received_at: timestamp,
+            sent_at: timestamp,
             from: Some(item.from.clone())
                 .filter(|a| !a.email.is_empty())
                 .into_iter()

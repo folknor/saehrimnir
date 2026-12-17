@@ -1657,3 +1657,162 @@ async fn public_item_search_filters_before_paging_and_projects_contact_fields() 
         "{rows}"
     );
 }
+
+#[tokio::test]
+async fn public_mail_find_item_walks_timestamp_and_article_windows() {
+    let app = ews::router(ews::AppState::for_test(handle_for(
+        "fixtures/ews-public-walk.toml",
+    )));
+    let received = r#"<t:FieldURI FieldURI="item:DateTimeReceived"/>"#;
+    let created = r#"<t:FieldURI FieldURI="item:DateTimeCreated"/>"#;
+    let article = r#"<t:ExtendedFieldURI PropertyTag="0x0e23" PropertyType="Integer"/>"#;
+    let exists = |uri: &str| format!("<t:Exists>{uri}</t:Exists>");
+    let at_least = |uri: &str, value: &str| {
+        format!(
+            r#"<t:IsGreaterThanOrEqualTo>{uri}<t:FieldURIOrConstant><t:Constant Value="{value}"/></t:FieldURIOrConstant></t:IsGreaterThanOrEqualTo>"#
+        )
+    };
+    let find = |offset, cap, restriction: &str, sort: &str| {
+        format!(
+            r#"<m:FindItem Traversal="Shallow"><m:ItemShape><t:BaseShape>Default</t:BaseShape>
+<t:AdditionalProperties>{received}{created}{article}<t:FieldURI FieldURI="item:Preview"/>
+<t:ExtendedFieldURI PropertyTag="0x1035" PropertyType="String"/></t:AdditionalProperties></m:ItemShape>
+<m:IndexedPageItemView MaxEntriesReturned="{cap}" Offset="{offset}" BasePoint="Beginning"/>
+<m:Restriction>{restriction}</m:Restriction>
+<m:SortOrder><t:FieldOrder Order="Ascending">{sort}</t:FieldOrder></m:SortOrder>
+<m:ParentFolderIds><t:FolderId Id="poll"/></m:ParentFolderIds></m:FindItem>"#
+        )
+    };
+    let ids = |out: &str| {
+        change_keys(out)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+    };
+
+    let received_since = format!(
+        "<t:And>{}{}</t:And>",
+        exists(received),
+        at_least(received, "2026-03-01T11:00:01.5+01:00")
+    );
+    let first = ews(&app, &find(0, 2, &received_since, received)).await;
+    assert_eq!(ids(&first), ["ten", "unnumbered"], "{first}");
+    assert!(
+        first.contains(
+            r#"TotalItemsInView="3" IncludesLastItemInRange="false" IndexedPagingOffset="2""#
+        ),
+        "{first}"
+    );
+    let last = ews(&app, &find(2, 2, &received_since, received)).await;
+    assert_eq!(ids(&last), ["edge"], "{last}");
+    assert!(
+        last.contains(r#"TotalItemsInView="3" IncludesLastItemInRange="true""#),
+        "{last}"
+    );
+    assert!(!last.contains("IndexedPagingOffset"), "{last}");
+    let beyond = ews(&app, &find(5, 2, &received_since, received)).await;
+    assert!(ids(&beyond).is_empty(), "{beyond}");
+    assert!(
+        beyond.contains(r#"TotalItemsInView="3" IncludesLastItemInRange="true""#),
+        "{beyond}"
+    );
+
+    let created_since = format!(
+        "<t:And><t:Not>{}</t:Not>{}{}</t:And>",
+        exists(received),
+        exists(created),
+        at_least(created, "2026-03-01T10:00:02Z")
+    );
+    let creation_page = ews(&app, &find(0, 1, &created_since, created)).await;
+    assert_eq!(ids(&creation_page), ["created"], "{creation_page}");
+    let hydrated = ews(&app, &get_item_body("created")).await;
+    for out in [&creation_page, &hydrated] {
+        assert!(
+            out.contains("<t:DateTimeCreated>2026-03-01T10:00:02Z</t:DateTimeCreated>"),
+            "{out}"
+        );
+        assert!(!out.contains("<t:DateTimeReceived>"), "{out}");
+    }
+
+    let window = format!(
+        "{}{}<t:Not>{}</t:Not>",
+        exists(received),
+        at_least(received, "2026-03-01T10:00:01Z"),
+        at_least(received, "2026-03-01T10:00:03Z")
+    );
+    let numbered = format!("<t:And>{window}{}</t:And>", exists(article));
+    let numbered_first = ews(&app, &find(0, 1, &numbered, article)).await;
+    assert_eq!(ids(&numbered_first), ["two"], "{numbered_first}");
+    assert!(numbered_first.contains(r#"<t:ExtendedProperty><t:ExtendedFieldURI PropertyTag="0x0E23" PropertyType="Integer"/><t:Value>2</t:Value></t:ExtendedProperty>"#),
+        "{numbered_first}");
+    assert!(
+        numbered_first.contains(
+            r#"TotalItemsInView="2" IncludesLastItemInRange="false" IndexedPagingOffset="1""#
+        ),
+        "{numbered_first}"
+    );
+    let after = format!(
+        "<t:And>{window}{}{}</t:And>",
+        exists(article),
+        at_least(article, "10")
+    );
+    let numbered_last = ews(&app, &find(0, 1, &after, article)).await;
+    assert_eq!(ids(&numbered_last), ["ten"], "{numbered_last}");
+    assert!(
+        numbered_last.contains(r#"TotalItemsInView="1" IncludesLastItemInRange="true""#),
+        "{numbered_last}"
+    );
+    let unnumbered = format!("<t:And>{window}<t:Not>{}</t:Not></t:And>", exists(article));
+    let unnumbered_page = ews(&app, &find(0, 1, &unnumbered, received)).await;
+    assert_eq!(ids(&unnumbered_page), ["unnumbered"], "{unnumbered_page}");
+    assert!(
+        !unnumbered_page.contains("ExtendedProperty"),
+        "{unnumbered_page}"
+    );
+
+    // A missing value compares false, so negating the upper bound without
+    // an Exists guard keeps the creation-only item and sorts it last.
+    let before = format!(
+        "<t:Not>{}</t:Not>",
+        at_least(received, "2026-03-01T10:00:03Z")
+    );
+    let before_page = ews(&app, &find(0, 5, &before, received)).await;
+    assert_eq!(
+        ids(&before_page),
+        ["two", "ten", "unnumbered", "created"],
+        "{before_page}"
+    );
+
+    let id_only = find(0, 1, &created_since, created).replace("Default", "IdOnly");
+    let selected = ews(&app, &id_only).await;
+    assert_eq!(ids(&selected), ["created"], "{selected}");
+    assert!(selected.contains("<t:DateTimeCreated>"), "{selected}");
+    assert!(selected.contains("<t:Value>20</t:Value>"), "{selected}");
+    assert!(!selected.contains("<t:Subject>"), "{selected}");
+
+    for request in [
+        find(0, 0, &received_since, received),
+        find(0, 1, "<t:And/>", received),
+        find(0, 1, &at_least(received, "2026-03-01T10:00:02"), received),
+        find(0, 1, &received_since, created).replace("Ascending", "Descending"),
+    ] {
+        assert_eq!(
+            code(&ews(&app, &request).await),
+            "ErrorInvalidRequest",
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn public_mail_walk_builders_match_toml() {
+    let load = |path| {
+        let mut fixture = saehrimnir::fixture::load(std::path::Path::new(path)).unwrap();
+        fixture.identity = saehrimnir::fixture::FixtureIdentity::default();
+        fixture
+    };
+    assert_eq!(
+        load("fixtures/ews-public-walk.toml"),
+        load("fixtures/ews-public-walk.lua")
+    );
+}

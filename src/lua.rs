@@ -630,7 +630,7 @@ fn builder_autodiscover_redirect(state: &mut State) -> dellingr::Result<u8> {
 }
 
 /// `public_item { id, folder_id, subject, from, to?, body_text?,
-/// body_html?, attachments?, received_at, is_read?, flagged?,
+/// body_html?, attachments?, received_at?, created_at?, article_number?, is_read?, flagged?,
 /// categories? }`. The Lua mirror of TOML `[[public_item]]`; `from` /
 /// `to` take the same bare-string or `{name, address}` shapes as
 /// `email`, `attachments` the same entries.
@@ -648,7 +648,9 @@ fn builder_public_item(state: &mut State) -> dellingr::Result<u8> {
         body_text: read_string_opt(state, 1, "body_text")?.unwrap_or_default(),
         body_html: read_string_opt(state, 1, "body_html")?,
         attachments: read_attachment_array_opt(state, 1, "attachments")?,
-        received_at: read_string(state, 1, "received_at")?,
+        received_at: read_string_opt(state, 1, "received_at")?,
+        created_at: read_string_opt(state, 1, "created_at")?,
+        article_number: read_int_opt(state, 1, "article_number")?,
         is_read: read_bool_opt(state, 1, "is_read")?.unwrap_or(false),
         flagged: read_bool_opt(state, 1, "flagged")?.unwrap_or(false),
         categories: read_string_array_opt(state, 1, "categories")?,

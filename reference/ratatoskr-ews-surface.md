@@ -160,11 +160,13 @@ so an authored id holding `&` resolves when a client escapes it.
   NUL-terminated ASCII `{GUID}` of the public-folder mailbox - see the
   Autodiscover section for how a client resolves it. An unknown id
   degrades that one message to `ErrorFolderNotFound`.
-- `FindItem` - items in the `ParentFolderIds/FolderId`. `BaseShape`
-  `IdOnly` emits just the `ItemId`; anything else emits ItemClass,
-  Subject, DateTimeReceived, Categories (omitted when empty), Flag,
-  From, and IsRead (message elements only). Unknown folder ->
-  `ErrorFolderNotFound`.
+- `FindItem` lists items in the single `ParentFolderIds/FolderId`.
+  On the mail path, `IdOnly` emits `ItemId` and any requested fields
+  from the supported projection. The default projection also includes
+  ItemClass, Subject, DateTimeReceived when present, Categories when
+  nonempty, Flag, From, and IsRead (message elements only).
+  DateTimeCreated is included when present and requested, or with
+  `AllProperties`. An unknown folder returns `ErrorFolderNotFound`.
 - Item class: a `[[public_item]]` has no class of its own and inherits
   its folder's - `IPF.<X>` becomes `IPM.<X>`, anything else `IPM.Note`.
   The wire element follows it: `t:CalendarItem` for `IPM.Appointment*`,
@@ -179,9 +181,10 @@ so an authored id holding `&` resolves when a client escapes it.
   item element carries, in the `ItemType` / `MessageType` schema order,
   ItemId, ParentFolderId, ItemClass, Subject, `Body`, `Attachments`
   (metadata only, omitted when there are none), DateTimeReceived,
-  Categories (omitted when empty), `HasAttachments`, Flag
+  Categories (omitted when empty), DateTimeCreated, `HasAttachments`, Flag
   (`FlagStatus` `Flagged` / `NotFlagged`), ToRecipients, From, and
-  IsRead (message elements only). The shape ignores `BaseShape`: an
+  IsRead (message elements only). Omitted fixture timestamps are
+  absent from the response. The shape ignores `BaseShape`: an
   `IdOnly` plus `item:Categories` observation (the client's category
   read-before-write) gets the full item, which the client tolerates. The body
   is `BodyType="HTML"` when the fixture item stages `body_html`, else
@@ -193,6 +196,31 @@ so an authored id holding `&` resolves when a client escapes it.
   context, so the loader enforces org-wide uniqueness of public
   attachment blob ids. An unknown id degrades that one message to
   `ErrorInvalidAttachmentId`.
+
+### Public mail polling
+
+Mail `FindItem` evaluates a `Restriction` over `item:DateTimeReceived`,
+`item:DateTimeCreated`, and the integer extended property `0x0E23`.
+The supported expressions are nonempty `And`, unary `Not`, `Exists`,
+and `IsGreaterThanOrEqualTo` against a constant. Timestamp bounds are
+compared as instants. A missing field fails `Exists` and compares
+false. The client uses existence guards to split received mail from
+items walked by creation time and to split a dense half-open time
+window into numbered and unnumbered items.
+
+One ascending `SortOrder` key may name any of the same three fields.
+Missing keys sort last. Equal keys and requests without a sort keep
+fixture order. `IndexedPageItemView` accepts `BasePoint="Beginning"`,
+an offset, and a positive `MaxEntriesReturned`. Filtering and sorting
+precede slicing. `TotalItemsInView` counts all matching rows, and
+`IndexedPagingOffset` is the next offset on a non-final page.
+Malformed or unsupported restrictions and sort keys return
+`ErrorInvalidRequest`, as do invalid indexed page parameters.
+
+When `AdditionalProperties` requests `0x0E23` with
+`PropertyType="Integer"`, numbered rows carry it as a direct
+`ExtendedProperty` of the item. Only staged article numbers are
+emitted. Unsupported additional properties are ignored.
 
 ### Public calendar and contact reads
 
@@ -471,9 +499,6 @@ surface.
 - `CreateItem`, `CreateFolder` and the other folder writes, and
   `SyncFolderHierarchy` / `SyncFolderItems`: the client issues none of
   them (public folders are walked with FindFolder / FindItem).
-- Mail `FindItem` still enumerates the folder in fixture order. The
-  client's mail-specific comparison, sort and paging controls are outside
-  the mock's mail read surface.
 - Pull / push subscriptions (only streaming is modelled; the client
   subscribes with `StreamingSubscriptionRequest`).
 - A held-open long-poll `GetStreamingEvents` (see above).

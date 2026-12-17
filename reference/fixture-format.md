@@ -1079,6 +1079,8 @@ to = ["team@example.com"]       # optional
 body_text = "Notes from the weekly sync."   # optional
 body_html = "<p>Notes.</p>"     # optional; wins over body_text on GetItem
 received_at = "2026-02-01T09:00:00Z"
+# created_at = "2026-02-01T08:55:00Z" # optional, independent of received_at
+# article_number = 24                    # optional EWS integer property 0x0E23
 is_read = false                 # optional; EWS IsRead, default false
 flagged = false                 # optional; EWS Flag, default false
 categories = ["Blue"]           # optional; EWS Categories, default empty
@@ -1108,7 +1110,12 @@ Validation:
   declared public folder, and a folder cannot parent itself.
 - `public_folder.folder_class`, when given, must be non-empty.
 - `public_item.folder_id` must reference a declared public folder.
-- `public_item.received_at` is RFC 3339.
+- Provide `public_item.received_at`, `public_item.created_at`, or both,
+  using [fixture timestamp syntax](#timestamps). An omitted timestamp
+  stays absent. Use only `created_at` for an item the EWS mail walker
+  finds in its unreceived segment.
+- `public_item.article_number` is an optional signed 32-bit integer.
+  Omitting it stages an unnumbered item. Explicit duplicates are allowed.
 - Public attachment `blob_id`s are unique across the *whole* public
   tree, not just within their item: EWS `GetAttachment` resolves an
   attachment by id alone, with no item context.
@@ -1117,7 +1124,8 @@ Validation:
 Lua authoring: `public_folder({ id, display_name, parent_id?,
 folder_class?, effective_rights? = { ... } })` and `public_item({ id,
 folder_id, subject, from, to?, body_text?, body_html?, attachments?,
-received_at, is_read?, flagged?, categories? })`, the same fields with
+received_at?, created_at?, article_number?, is_read?, flagged?,
+categories? })`, the same fields with
 the `email` builder's address and attachment shapes; both feed the
 same validation. `fixtures/ews-public-writes.toml` and its `.lua` twin
 are asserted to load identically.
@@ -1129,7 +1137,11 @@ mint moved ids at runtime, with `effective_rights` enforced, and
 form but the reserved `ews.` prefix, including the `pubitem-N` shape
 moves mint; allocation skips every id already present. A `MoveItem`
 between a public folder and a mailbox converts a message between the
-two stores at runtime. See `reference/ratatoskr-ews-surface.md`.
+two stores at runtime. Public-to-public moves carry the staged times
+and article number. Moving a creation-only item into a mailbox uses its
+creation time for the mailbox timestamps. A move from a mailbox into
+a public folder supplies its mailbox receipt time, with creation time
+and article number absent. See `reference/ratatoskr-ews-surface.md`.
 
 ### Autodiscover redirects (optional)
 

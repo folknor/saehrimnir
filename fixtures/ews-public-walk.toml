@@ -1,0 +1,51 @@
+name = "ews-public-walk"
+
+[[account]]
+id = "a"
+name = "user@example.com"
+is_personal = true
+primary = true
+
+[[public_folder]]
+id = "poll"
+display_name = "Polled mail"
+
+[[public_item]]
+id = "ten"
+folder_id = "poll"
+subject = "Number ten"
+from = "author@example.com"
+received_at = "2026-03-01T10:00:02Z"
+created_at = "2026-03-01T10:00:01Z"
+article_number = 10
+
+[[public_item]]
+id = "created"
+folder_id = "poll"
+subject = "Creation time only"
+from = "author@example.com"
+created_at = "2026-03-01T10:00:02Z"
+article_number = 20
+
+[[public_item]]
+id = "unnumbered"
+folder_id = "poll"
+subject = "Unnumbered"
+from = "author@example.com"
+received_at = "2026-03-01T10:00:02Z"
+
+[[public_item]]
+id = "two"
+folder_id = "poll"
+subject = "Number two"
+from = "author@example.com"
+received_at = "2026-03-01T10:00:01Z"
+article_number = 2
+
+[[public_item]]
+id = "edge"
+folder_id = "poll"
+subject = "Upper boundary"
+from = "author@example.com"
+received_at = "2026-03-01T10:00:03Z"
+article_number = 1

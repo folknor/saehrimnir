@@ -5724,7 +5724,7 @@ pub struct PublicFolder {
 
 /// One item (message) inside a [`PublicFolder`]. A deliberately small
 /// projection of the message shape EWS `FindItem` / `GetItem` need:
-/// subject, sender, recipients, body, attachments, received time, and
+/// subject, sender, recipients, body, attachments, polling metadata, and
 /// the three fields the EWS write surface edits (read state, flag,
 /// categories). Its EWS `ChangeKey` is derived from `id` + `revision`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5743,7 +5743,11 @@ pub struct PublicItem {
     /// Attachments on the item. Metadata rides the `GetItem`
     /// projection; the bytes come back from `GetAttachment`.
     pub attachments: Vec<Attachment>,
-    pub received_at: Timestamp,
+    /// The loader requires a received time or a created time.
+    pub received_at: Option<Timestamp>,
+    pub created_at: Option<Timestamp>,
+    /// Authored EWS PR_INTERNET_ARTICLE_NUMBER (0x0E23).
+    pub article_number: Option<i32>,
     /// EWS `IsRead`. One bit shared by every caller: real Exchange can
     /// keep per-user read state on a public folder, which the mock does
     /// not model.
@@ -6839,7 +6843,9 @@ pub(crate) struct RawPublicItem {
     pub(crate) body_html: Option<String>,
     #[serde(default, rename = "attachment")]
     pub(crate) attachments: Vec<RawAttachment>,
-    pub(crate) received_at: String,
+    pub(crate) received_at: Option<String>,
+    pub(crate) created_at: Option<String>,
+    pub(crate) article_number: Option<i64>,
     #[serde(default)]
     pub(crate) is_read: bool,
     #[serde(default)]
@@ -8131,8 +8137,30 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
                 it.id, it.folder_id
             ));
         }
-        let received_at = parse_ts(&it.received_at)
-            .map_err(|e| format!("public_item {:?} received_at: {e}", it.id))?;
+        let date = |name, value: Option<&str>| {
+            value
+                .map(parse_ts)
+                .transpose()
+                .map_err(|e| format!("public_item {:?} {name}: {e}", it.id))
+        };
+        let received_at = date("received_at", it.received_at.as_deref())?;
+        let created_at = date("created_at", it.created_at.as_deref())?;
+        if received_at.is_none() && created_at.is_none() {
+            return Err(format!(
+                "public_item {:?}: requires received_at or created_at",
+                it.id
+            ));
+        }
+        let article_number = it
+            .article_number
+            .map(i32::try_from)
+            .transpose()
+            .map_err(|_| {
+                format!(
+                    "public_item {:?}: article_number is outside the signed 32-bit range",
+                    it.id
+                )
+            })?;
         let attachments = normalize_attachments(
             it.attachments,
             fixture_dir,
@@ -8164,6 +8192,8 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
             body_html: it.body_html,
             attachments,
             received_at,
+            created_at,
+            article_number,
             is_read: it.is_read,
             flagged: it.flagged,
             categories: it.categories,

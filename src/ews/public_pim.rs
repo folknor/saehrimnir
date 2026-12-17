@@ -1,11 +1,11 @@
 //! Exchange public calendar and contact read shapes.
 
-use std::{collections::BTreeSet, fmt::Write};
+use std::fmt::Write;
 
 use axum::response::Response;
 use jiff::Timestamp;
 
-use crate::caldav::xml::{Element, parse_tree};
+use crate::caldav::xml::Element;
 use crate::fixture::{
     Fixture, PublicFolder,
     public_pim::{
@@ -13,67 +13,8 @@ use crate::fixture::{
     },
 };
 
-use super::{response_message_error, soap, xml};
-
-const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
-const MESSAGES: &str = "http://schemas.microsoft.com/exchange/services/2006/messages";
-const TYPES: &str = "http://schemas.microsoft.com/exchange/services/2006/types";
-
-fn operation(body: &str, name: &str) -> Result<Element, String> {
-    let root = parse_tree(body)?;
-    if !root.is(SOAP, "Envelope") {
-        return Err("expected a SOAP envelope".into());
-    }
-    root.sole_child(SOAP, "Body")?.ok_or("missing SOAP Body")?;
-    let body = root
-        .children
-        .into_iter()
-        .find(|node| node.is(SOAP, "Body"))
-        .ok_or("missing SOAP Body")?;
-    if matches!(body.children.as_slice(), [op] if op.is(MESSAGES, name)) {
-        return body
-            .children
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("missing {name}"));
-    }
-    Err(format!("expected {name} in SOAP Body"))
-}
-
-struct Shape {
-    all: bool,
-    fields: BTreeSet<String>,
-}
-
-impl Shape {
-    fn read(op: &Element) -> Result<Self, String> {
-        let shape = op.sole_child(MESSAGES, "ItemShape")?;
-        let Some(shape) = shape else {
-            return Ok(Self {
-                all: true,
-                fields: BTreeSet::new(),
-            });
-        };
-        let base = shape
-            .sole_child(TYPES, "BaseShape")?
-            .map(Element::pcdata)
-            .transpose()?;
-        let fields = shape
-            .sole_child(TYPES, "AdditionalProperties")?
-            .into_iter()
-            .flat_map(|p| p.children_named(TYPES, "FieldURI"))
-            .filter_map(|field| field.attr("FieldURI").map(str::to_string))
-            .collect();
-        Ok(Self {
-            all: base.map(str::trim) != Some("IdOnly"),
-            fields,
-        })
-    }
-
-    fn wants(&self, name: &str) -> bool {
-        self.all || self.fields.contains(name)
-    }
-}
+use super::item_read::{IndexedPage, MESSAGES, Page, Shape, TYPES, operation, page_capacity};
+use super::{response_message_error, xml};
 
 pub(super) enum ItemSelector {
     Item(String),
@@ -147,10 +88,7 @@ pub(super) fn get_error(code: &str, why: &str) -> String {
 
 enum View {
     Stored,
-    Indexed {
-        offset: usize,
-        cap: usize,
-    },
+    Indexed(IndexedPage),
     Range {
         start: Timestamp,
         end: Timestamp,
@@ -162,30 +100,8 @@ impl View {
     fn read(op: &Element) -> Result<Self, String> {
         let indexed = op.sole_child(MESSAGES, "IndexedPageItemView")?;
         let range = op.sole_child(MESSAGES, "CalendarView")?;
-        let number = |view: &Element, name: &str| {
-            view.attr(name)
-                .and_then(|n| n.parse::<u32>().ok())
-                .map(|n| n as usize)
-                .ok_or_else(|| format!("invalid or missing {name}"))
-        };
-        let capacity = |view: &Element| {
-            let cap = number(view, "MaxEntriesReturned")?;
-            if cap == 0 {
-                Err("MaxEntriesReturned must be positive".to_string())
-            } else {
-                Ok(cap)
-            }
-        };
         match (indexed, range) {
-            (Some(view), None) => {
-                if view.attr("BasePoint") != Some("Beginning") {
-                    return Err("IndexedPageItemView needs BasePoint=Beginning".into());
-                }
-                Ok(Self::Indexed {
-                    offset: number(view, "Offset")?,
-                    cap: capacity(view)?,
-                })
-            }
+            (Some(view), None) => Ok(Self::Indexed(IndexedPage::read(view)?)),
             (None, Some(view)) => {
                 let bound = |attr: &str| {
                     view.attr(attr)
@@ -200,7 +116,7 @@ impl View {
                 Ok(Self::Range {
                     start,
                     end,
-                    cap: capacity(view)?,
+                    cap: page_capacity(view)?,
                 })
             }
             (None, None) => Ok(Self::Stored),
@@ -306,16 +222,8 @@ struct FindRequest {
 }
 
 impl FindRequest {
-    fn read(body: &str, folder: &PublicFolder) -> Result<Self, String> {
-        let op = operation(body, "FindItem")?;
-        let parent = op
-            .sole_child(MESSAGES, "ParentFolderIds")?
-            .ok_or("missing ParentFolderIds")?;
-        if !matches!(parent.children.as_slice(), [node] if node.is(TYPES, "FolderId") && node.attr("Id") == Some(folder.id.as_str()))
-        {
-            return Err("FindItem requires exactly one ParentFolderIds/FolderId".into());
-        }
-        let view = View::read(&op)?;
+    fn read(op: &Element, folder: &PublicFolder) -> Result<Self, String> {
+        let view = View::read(op)?;
         if matches!(view, View::Range { .. })
             && !crate::fixture::public_pim::is_folder_class(&folder.folder_class, "IPF.Appointment")
         {
@@ -339,18 +247,18 @@ impl FindRequest {
             None
         };
         Ok(Self {
-            shape: Shape::read(&op)?,
+            shape: Shape::read(op)?,
             view,
             search,
         })
     }
 }
 
-pub(super) fn find(folder: &PublicFolder, body: &str) -> Response {
+pub(super) fn find(folder: &PublicFolder, op: &Element) -> Response {
     if !folder.effective_rights.read {
         return response_message_error("FindItem", "ErrorAccessDenied", "Read right not held");
     }
-    let request = match FindRequest::read(body, folder) {
+    let request = match FindRequest::read(op, folder) {
         Ok(request) => request,
         Err(why) => return response_message_error("FindItem", "ErrorInvalidRequest", &why),
     };
@@ -370,9 +278,9 @@ pub(super) fn find(folder: &PublicFolder, body: &str) -> Response {
         })
         .collect();
     let count = items.len();
-    let (offset, cap, indexed) = match request.view {
-        View::Stored => (0, count, false),
-        View::Indexed { offset, cap } => (offset, cap, true),
+    let page = match request.view {
+        View::Stored => Page::unindexed(count, count),
+        View::Indexed(view) => view.select(count),
         View::Range { cap, .. } => {
             items.sort_by_key(|item| {
                 let start = match &item.data {
@@ -381,25 +289,14 @@ pub(super) fn find(folder: &PublicFolder, body: &str) -> Response {
                 };
                 (start, item.id.as_str())
             });
-            (0, cap, false)
+            Page::unindexed(count, cap)
         }
     };
-    let next = offset.saturating_add(cap);
-    let last = next >= count;
-    let paging = if indexed && !last {
-        format!(" IndexedPagingOffset=\"{next}\"")
-    } else {
-        String::new()
-    };
-    let rows: String = items
-        .into_iter()
-        .skip(offset)
-        .take(cap)
+    let rows: String = items[page.rows.clone()]
+        .iter()
         .map(|item| project(item, &request.shape, false))
         .collect();
-    soap(&format!(
-        "<m:FindItemResponse><m:ResponseMessages><m:FindItemResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><m:RootFolder TotalItemsInView=\"{count}\" IncludesLastItemInRange=\"{last}\"{paging}><t:Items>{rows}</t:Items></m:RootFolder></m:FindItemResponseMessage></m:ResponseMessages></m:FindItemResponse>"
-    ))
+    page.respond(&rows)
 }
 
 fn text(out: &mut String, name: &str, value: Option<&str>) {
