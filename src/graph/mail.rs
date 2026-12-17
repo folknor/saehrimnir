@@ -2413,25 +2413,22 @@ async fn create_draft_impl(
     if let Some(o) = super::maybe_override(&state, "create_draft", |_| Ok(())) {
         return o;
     }
-    // The Drafts-role mailbox, else the first mailbox of the account.
-    let folder_id = {
-        let fixture = state.fixture();
-        let folder = fixture
-            .mailboxes_for(account_id)
-            .find(|m| m.role == Some(Role::Drafts))
-            .or_else(|| fixture.mailboxes_for(account_id).next());
-        match folder {
-            Some(m) => m.id.clone(),
-            None => {
-                return error(
-                    StatusCode::NOT_FOUND,
-                    "ErrorItemNotFound",
-                    "account has no mailbox to hold the draft",
-                );
-            }
-        }
-    };
+    let parsed = parse_draft_body(headers, body);
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    create_draft_in(&mut fix, account_id, parsed)
+}
 
+enum DraftBody {
+    Mime(Vec<u8>),
+    Structured {
+        body: Value,
+        threading: xprops::ThreadingWrites,
+        properties: Vec<(String, String)>,
+        attachments: Vec<Attachment>,
+    },
+}
+
+fn parse_draft_body(headers: &HeaderMap, body: &[u8]) -> Result<DraftBody, xprops::Refusal> {
     // There are two POST /messages bodies. The structured-compose path
     // (`Content-Type: application/json`) carries a JSON Message. The
     // raw-MIME import path (the raw-message send, the channel ratatoskr's
@@ -2443,45 +2440,23 @@ async fn create_draft_impl(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("text/plain"));
 
+    let invalid_request = |message: &str| xprops::Refusal {
+        code: "InvalidRequest",
+        message: message.to_string(),
+    };
     if is_raw_mime {
-        let Ok(b64) = std::str::from_utf8(body) else {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "InvalidRequest",
-                "raw MIME draft body is not UTF-8",
-            );
-        };
-        let Some(raw) = crate::b64::decode_raw_mail(b64) else {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "InvalidRequest",
-                "raw MIME draft body is not valid base64",
-            );
-        };
-        let projected = {
-            let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-            create_draft_mime_core(&mut fix, account_id, &folder_id, &raw)
-        };
-        return (StatusCode::CREATED, axum::Json(projected)).into_response();
+        let b64 = std::str::from_utf8(body)
+            .map_err(|_| invalid_request("raw MIME draft body is not UTF-8"))?;
+        return crate::b64::decode_raw_mail(b64)
+            .map(DraftBody::Mime)
+            .ok_or_else(|| invalid_request("raw MIME draft body is not valid base64"));
     }
 
-    let body: Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(_) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "InvalidRequest",
-                "draft body is not valid JSON",
-            );
-        }
-    };
-    let Some(fields) = body.as_object() else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "ErrorInvalidRequest",
-            "draft body must be an object",
-        );
-    };
+    let mut body: Value = serde_json::from_slice(body)
+        .map_err(|_| invalid_request("draft body is not valid JSON"))?;
+    let fields = body
+        .as_object()
+        .ok_or_else(|| xprops::Refusal::invalid("draft body must be an object".to_string()))?;
     // Reject unmodelled fields before projecting the draft. Structured
     // reply headers enter through extended properties.
     for field in fields.keys() {
@@ -2498,39 +2473,62 @@ async fn create_draft_impl(
                 | "attachments"
                 | SVEP
         ) {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "ErrorInvalidRequest",
-                &format!("unsupported draft field {field}"),
-            );
+            return Err(xprops::Refusal::invalid(format!(
+                "unsupported draft field {field}"
+            )));
         }
     }
-    let (threading, properties) = match body_extended_properties(&body).and_then(xprops::plan) {
-        Ok(planned) => planned,
-        Err(r) => return error(StatusCode::BAD_REQUEST, r.code, &r.message),
-    };
-    let mut body = body;
+    let (threading, properties) = body_extended_properties(&body).and_then(xprops::plan)?;
     let attachments = match body
         .as_object_mut()
         .and_then(|fields| fields.remove("attachments"))
     {
-        Some(value) => match draft_attachments(value) {
-            Ok(attachments) => attachments,
-            Err(r) => return error(StatusCode::BAD_REQUEST, r.code, &r.message),
-        },
+        Some(value) => draft_attachments(value)?,
         None => Vec::new(),
     };
-    let projected = {
-        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        create_draft_core(
-            &mut fix,
+    Ok(DraftBody::Structured {
+        body,
+        threading,
+        properties,
+        attachments,
+    })
+}
+
+fn create_draft_in(
+    fix: &mut Fixture,
+    account_id: &str,
+    parsed: Result<DraftBody, xprops::Refusal>,
+) -> Response {
+    // Select the mailbox under the same write guard that files the draft.
+    // A missing mailbox takes precedence over a malformed request body.
+    let folder = fix
+        .mailboxes_for(account_id)
+        .find(|m| m.role == Some(Role::Drafts))
+        .or_else(|| fix.mailboxes_for(account_id).next());
+    let Some(folder_id) = folder.map(|m| m.id.clone()) else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "ErrorItemNotFound",
+            "account has no mailbox to hold the draft",
+        );
+    };
+    let projected = match parsed {
+        Ok(DraftBody::Mime(raw)) => Ok(create_draft_mime_core(fix, account_id, &folder_id, &raw)),
+        Ok(DraftBody::Structured {
+            body,
+            threading,
+            properties,
+            attachments,
+        }) => create_draft_core(
+            fix,
             account_id,
             &folder_id,
             &body,
             threading,
             properties,
             attachments,
-        )
+        ),
+        Err(r) => Err(r),
     };
     match projected {
         Ok(value) => (StatusCode::CREATED, axum::Json(value)).into_response(),
@@ -2615,7 +2613,8 @@ fn body_extended_properties(body: &Value) -> Result<Vec<(String, String)>, xprop
 }
 
 /// Build a `$draft`-keyworded `Email` from raw RFC822 octets and file it
-/// in `folder_id` (Drafts), projecting the Graph message shape. This is
+/// in the mailbox selected by `create_draft_in`, projecting the Graph
+/// message shape. This is
 /// the raw-MIME import half of the raw-message send: it
 /// creates the draft; a follow-up `POST /messages/{id}/send`
 /// (`send_message_impl`) moves it into the Sent-role mailbox and drops

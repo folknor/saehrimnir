@@ -607,8 +607,11 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   conversation at create when the headers and subject match, as
   described in `reference/fixture-format.md` ("Threading"), and file
   the result as a `$draft`-keyworded Email in the Drafts-role mailbox
-  (or the first mailbox if none), recording `email_created`;
-  returns 201 with a real id (GET/PATCH find it). Send returns 202 and
+  (or the first mailbox if none). Mailbox selection, UID allocation,
+  and the `email_created` transition run under one fixture write
+  guard. An account with no mailbox returns 404 `ErrorItemNotFound`
+  before reporting any body error. A successful create returns 201
+  with a real id (GET/PATCH find it). Send returns 202 and
   moves the draft into the Sent-role mailbox (dropping `$draft`) when
   one exists, so a follow-up `messages/delta` returns the sent copy
   addressed per the MIME `To:`; with no Sent-role mailbox the draft

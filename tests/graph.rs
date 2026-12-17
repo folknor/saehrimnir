@@ -316,6 +316,84 @@ async fn graph_raw_mime_draft_create_then_send() {
 }
 
 #[tokio::test]
+async fn graph_draft_create_uses_the_named_accounts_live_mailboxes() {
+    let fix = lua::load_source(
+        r#"
+        fixture({ name = "graph-draft-mailboxes" })
+        account({ id = "primary", name = "primary@example.test", primary = true })
+        account({ id = "secondary", name = "secondary@example.test" })
+        mailbox({ id = "primary-drafts", name = "Drafts", role = "drafts", account_id = "primary" })
+        mailbox({ id = "secondary-first", name = "First", account_id = "secondary" })
+        mailbox({ id = "secondary-drafts", name = "Drafts", role = "drafts", account_id = "secondary" })
+        "#,
+        "graph-draft-mailboxes",
+    )
+    .unwrap();
+    let handles = SharedHandles::for_test(fix);
+    let fixture = Arc::clone(&handles.fixture);
+    let app = graph::router(graph::AppState::for_test(handles));
+    let remove_mailbox = |id: &str| {
+        fixture.write().unwrap().mutate(|fix| {
+            let mut diff = fixture::MutationDiff::default();
+            fix.destroy_mailbox_cascade(id, fixture::MemberPolicy::UnlinkDestroyOrphans, &mut diff);
+            diff
+        });
+    };
+    let post = async |content_type: &str, body: &str| {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1.0/users/secondary/messages")
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+    let mime = saehrimnir::b64::encode(b"Subject: A raw draft\r\n\r\nBody\r\n");
+    let valid = [
+        ("application/json", r#"{"subject":"A JSON draft"}"#),
+        ("text/plain", mime.as_str()),
+    ];
+
+    remove_mailbox("secondary-drafts");
+    for (content_type, body) in valid {
+        let (status, draft) = post(content_type, body).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(draft["parentFolderId"], "secondary-first");
+        let fix = fixture.read().unwrap();
+        let email = fix
+            .graph_email("secondary", draft["id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(email.mailbox_ids, ["secondary-first"]);
+        assert!(fix.live_uid("secondary-first", &email.id).is_some());
+        assert!(fix.uid_history("secondary-drafts").is_empty());
+    }
+
+    remove_mailbox("secondary-first");
+    let state = fixture.read().unwrap().state_for("secondary").to_owned();
+    for (content_type, body) in valid
+        .into_iter()
+        .chain([("application/json", "{"), ("text/plain", "!")])
+    {
+        let (status, error) = post(content_type, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error["error"]["code"], "ErrorItemNotFound");
+    }
+    let fix = fixture.read().unwrap();
+    assert_eq!(fix.state_for("secondary"), state);
+    assert_eq!(fix.emails_for("secondary").count(), 0);
+    assert!(fix.uid_history("primary-drafts").is_empty());
+    assert!(fix.uid_history("secondary-first").is_empty());
+}
+
+#[tokio::test]
 async fn graph_raw_mime_reply_stays_in_parent_conversation_after_send() {
     let (app, _) = send_router();
     let (status, parent) = get_json_with(app.clone(), "/v1.0/me/messages/email-001").await;
