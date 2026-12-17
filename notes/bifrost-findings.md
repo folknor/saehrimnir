@@ -11,87 +11,47 @@ can run side by side.
 
 ## Mock divergences (code)
 
-### B-311 Graph draft creation resolves its mailbox before locking
+### B-347 Graph contact delta loses tombstones when the default folder changes
 
-- `create_draft_impl` in `src/graph/mail.rs` resolves the Drafts-role
-  mailbox or the first account mailbox under a read guard. JSON and raw
-  MIME creation each take a later write guard and use the old id. A
-  mailbox deletion or fixture reset between the guards can leave the
-  draft and its UID assigned to a mailbox absent from the live fixture.
-- Keep mailbox resolution inside the draft creation write guard for
-  both body types.
+- A bare or default-alias contact delta continuation carries an account
+  state but resolves its folder against the live fixture. If a script
+  deletes the old default's contacts and replaces the folder, the next
+  delta walks the new folder and misses the old contacts' tombstones.
+- Define how continuations bind the default folder across changes to
+  its identity, and cover the handoff from a previously synced default.
 
-### B-312 ContactCard/query rejects the AND filter sent by scoped contact search
+### B-348 Change scripts cannot clear a contact-folder parent
 
-- The JMAP contact search builds an AND FilterOperator over `text` and
-  `inAddressBook` when given an address book. `src/jmap_contacts.rs`
-  treats the operator's keys as unsupported filter conditions, so
-  the scoped search fails with `unsupportedFilter`.
-- Handle the operator shape and compose it with the supported
-  conditions. Cover the address-book-scoped search request.
+- The patch applier accepts a null `parent_folder_id`, but both Lua and
+  TOML authoring collapse an omitted parent to "leave unchanged" and have
+  no way to emit null. An existing child cannot be moved to the root.
+- Give change scripts an explicit way to clear the parent and retain
+  the omission semantics.
 
-### B-313 People contact writes lose given and family name boundaries
+### B-349 People writes accept a display name they silently replace
 
-- `src/people/contacts.rs` joins given and family names into
-  `display_name` on write and splits on the last word on read. Given
-  `Mary Ann` and family `van der Berg` return as given `Mary Ann van der`
-  and family `Berg`. A family-only `Smith` returns as a given name.
-- Preserve the supplied name parts through a People write and read.
+- When given or family name is supplied, `WrittenName::parse` composes
+  the display name from those fields. The writer also accepts an
+  independently supplied `displayName`, so a conflicting display name
+  is discarded even though the write succeeds.
+- Decide how to handle conflicting display-name input while preserving
+  writes that echo a fetched name.
 
-### B-314 Default contact folder rules disagree across account and mutation paths
+### B-350 Graph's default contact-folder alias shadows a literal id
 
-- Fixture normalization allows one default across the entire fixture,
-  so two accounts cannot each declare one. Scripted contact-folder
-  creation accepts another default without the load-time check.
-- Bare Graph creation falls back to the first folder when there is no
-  default, while the explicit `default` alias returns 404 and bare
-  `contacts/delta` returns an empty page. The contact can be created
-  successfully without appearing in that delta feed.
-- Decide the per-account resolution rule and apply it consistently to
-  loading, scripted mutations and the relevant Graph routes.
+- The fixture accepts a folder whose id is `default`. Graph advertises
+  that literal id in folder discovery when the folder is unmarked,
+  then interprets it exclusively as the default alias on child and
+  contact routes. Such a folder cannot be addressed through its listed id.
+- Resolve the conflict between legal fixture ids and reserved aliases.
 
-### B-307 Explicit zero disables the opt-in IMAP UIDVALIDITY rewind epoch
-
-- The CLI accepts `--uidvalidity-epoch 0` and promises reset will advance
-  UIDVALIDITY. `Fixture::rewound` treats zero as the disabled sentinel,
-  so a reconnecting client can see the same validity with different UIDs.
-- Distinguish absence from an explicit zero and pin the resulting reset
-  behavior on the wire.
-
-### B-308 IMAP LIST ignores the hierarchy reference and percent wildcard
-
-- `cmd_list` discards the reference operand. `pattern_matches` supports
-  exact and leading or trailing star matching, with no percent wildcard.
-- Implement the RFC 3501 LIST reference and pattern semantics on decoded
-  paths, preserving personal and other-users namespace boundaries.
-
-## DAV follow-ups
-
-### B-303 Mock outbox cannot stage a per-recipient scheduling response
-
-- The explicit CalDAV RSVP outbox always returns an empty HTTP 200.
-  The client also reads per-recipient `schedule-response` XML and
-  can stop before persisting PARTSTAT when the organizer's delivery
-  fails. The mock can currently exercise only the empty-success path.
-- Stage per-recipient response bodies for explicit outbox tests.
 
 ## Docs
 
-### B-291 Source comments cite client crate paths that do not resolve
+### B-17 Remaining client rationale to verify
 
-- `src/jmap_calendar/jscalendar.rs` names
-  `crates/jmap/src/calendar_sync/payload.rs`, which neither the bifrost
-  checkout nor the sibling ratatoskr tree has. `src/gcal/events.rs`
-  (twice), `src/gcal/mod.rs` and `src/templates.rs` cite
-  `<ratatoskr>/crates/...` files the same way. `src/graph/drive.rs`
-  cites a path that exists today.
-- Reword each to name the client behaviour directly, per the B-16
-  ruling, and check the surviving citations before keeping any.
-- Footprint: those four source files.
-
-### B-17 Remaining "the client" density
-
-- Several dozen "the client" mentions remain across `src/` and `tests/`,
-  judged explanatory by the agents but not each re-verified. Sweep once
-  the per-protocol items above have landed.
-- Footprint: all of `src/` and `tests/` (run last, alone).
+- The wording pass removed redundant client attributions and stale crate
+  citations. Review the remaining product-specific compatibility explanations
+  in source and surface docs against research/bifrost, especially the JMAP
+  principal and scheduled-send paths, Graph batched writes, and IMAP reopen
+  and QRESYNC. Retain only verified behavior that explains a mock choice.
