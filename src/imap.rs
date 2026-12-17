@@ -52,11 +52,8 @@ pub use crate::mailbox_tree::SHARED_NAMESPACE_PREFIX;
 /// a harness script cannot otherwise provoke an authentication
 /// failure. When a `LOGIN` (or `AUTHENTICATE PLAIN`) presents THIS
 /// exact password, the server replies with a tagged `NO
-/// [AUTHENTICATIONFAILED]` completion instead of binding the account,
-/// letting a ratatoskr harness script prove a bad-password account
-/// verify surfaces an `AccountError`. Case-sensitive exact match, so
-/// the many existing sync-harness scripts that log in with arbitrary
-/// passwords keep succeeding - only this reserved literal is rejected.
+/// [AUTHENTICATIONFAILED]` completion before binding the account.
+/// The reserved password is matched exactly and case-sensitively.
 pub const REJECT_AUTH_PASSWORD: &str = "saehrimnir-reject-auth";
 
 /// True when a presented basic-auth password is the reserved
@@ -404,8 +401,7 @@ struct Conn {
     /// Section 3.1). Gates the expunge-report shape on `UID MOVE` /
     /// `UID EXPUNGE`: a QRESYNC-enabled connection gets `* VANISHED`,
     /// otherwise `* N EXPUNGE` (RFC 6851 Section 3 / RFC 7162 Section
-    /// 3.2.10). The client's move code reads the same enabled state to
-    /// pick which, so the two must agree.
+    /// 3.2.10).
     qresync_enabled: bool,
     /// Whether a CONDSTORE-enabling command (RFC 7162 Section 3.1) has
     /// run on this connection: `ENABLE CONDSTORE` / `ENABLE QRESYNC`,
@@ -666,12 +662,9 @@ impl Conn {
 
         let cmd_upper = parsed.command.to_ascii_uppercase();
         // For UID FETCH / UID SEARCH / etc. we record the
-        // sub-command so test assertions can target the verb
-        // ratatoskr actually issued, not just "UID". Per-command
-        // record fires *once* per dispatched line, never per
-        // matched message - so a `UID FETCH 1:*` against a 1M-row
-        // fixture records a single entry, not a million. See the
-        // FETCH handler for the per-message work.
+        // sub-command so request-log assertions can match the full
+        // verb. Each dispatched line produces one row even when
+        // `UID FETCH 1:*` matches many messages.
         //
         // The bare-`UID` branch (no sub-command) records as
         // `"UID"`, which conflates a malformed line with a
@@ -1077,9 +1070,7 @@ impl Conn {
                 .write_line(&format!("{tag} BAD ENABLE requires authentication"))
                 .await;
         }
-        // Echo back any extension we recognise. Ratatoskr only sends
-        // QRESYNC; anything else we silently drop from the response so
-        // the client can detect non-support.
+        // ENABLED lists the extensions enabled by this command (RFC 5161).
         let mut enabled = Vec::new();
         for ext in args.split_whitespace() {
             if ext.eq_ignore_ascii_case("QRESYNC") {
@@ -1205,8 +1196,8 @@ impl Conn {
     /// `NAMESPACE` (RFC 2342). Advertises the personal namespace
     /// (empty prefix, `/` delimiter), the other-users namespace
     /// (`#user/` prefix) that surfaces shared folders, and a NIL
-    /// shared namespace. A client walks the raw response line to learn
-    /// the other-users prefix before `LIST`ing shared folders.
+    /// shared namespace. Bifrost uses the returned other-users prefix
+    /// to list shared folders.
     ///
     /// The other-users namespace is advertised only when the fixture
     /// can ever share a mailbox (`imap_advertises_other_namespace`:
@@ -1543,9 +1534,8 @@ impl Conn {
     }
 
     /// End a session whose selection went stale (see
-    /// [`Self::selection_is_stale`]). The client reconnects and
-    /// re-SELECTs; after a UID-space reset it sees the new UIDVALIDITY,
-    /// which is the signal it acts on.
+    /// [`Self::selection_is_stale`]). A later selection after a UID-space
+    /// reset reports the new UIDVALIDITY.
     async fn bye_stale_selection(&mut self) -> std::io::Result<()> {
         self.state = State::Logout;
         self.write_line("* BYE selected mailbox changed incarnation")
@@ -1589,8 +1579,7 @@ impl Conn {
         };
         // RFC 7162 3.2.3: the QRESYNC select-parameter is a protocol
         // error unless this connection ENABLEd QRESYNC, and it does not
-        // enable it implicitly. A correct client ENABLEs first; one that
-        // does not is a client bug this peer must surface.
+        // enable it implicitly.
         if select.qresync.is_some() && !self.qresync_enabled {
             return self
                 .write_line(&format!(
@@ -1647,8 +1636,8 @@ impl Conn {
                     // `FETCH (UID FLAGS MODSEQ)` per message whose modseq
                     // is above the client's, numbered in the mailbox as it
                     // is now, bounded to the known-UID set when the client
-                    // sent one (a SHOULD; the client always sends it). The
-                    // filter is the one `UID FETCH (CHANGEDSINCE)` applies.
+                    // sent one (a SHOULD). The MODSEQ filter is the one
+                    // `UID FETCH (CHANGEDSINCE)` applies.
                     let changed: Vec<String> = qresync
                         .map(|qr| {
                             mailbox_messages(&fix, &owner, &entry_id)
@@ -2403,10 +2392,7 @@ impl Conn {
             }
         };
         // RFC 7162 3.1.3: an optional `(UNCHANGEDSINCE <modseq>)` store
-        // modifier sits between the set and the flag operation. The client
-        // sends it on every STORE whose target it holds a cached MODSEQ
-        // for (`UID STORE 2 (UNCHANGEDSINCE 100) +FLAGS.SILENT (\Deleted)`),
-        // which is every message its CONDSTORE inventory fetched.
+        // modifier sits between the set and the flag operation.
         let (unchanged_since, after) = match parse_store_modifiers(after) {
             Ok(p) => p,
             Err(()) => {
@@ -3499,8 +3485,7 @@ fn resolve_mailbox_in(fix: &Fixture, viewer: &str, name: &str) -> Option<Resolve
 ///   (typically one whose grant was revoked after discovery) is
 ///   `NO [NOPERM] <verb> access revoked`, never an unqualified NO:
 ///   the client maps NOPERM on a previously shared scope to ScopeRevoked,
-///   which disables only that scope, while a bare NO loses the
-///   permission class and turns the account terminal;
+///   which disables only that scope. A bare NO has no permission code;
 /// - a grant without `r` is `NO [NOPERM]` naming the missing right;
 /// - anything else unresolvable is `NO <verb> unknown mailbox`.
 fn open_for_read(
@@ -5236,9 +5221,8 @@ fn parse_changedsince(modifiers: &str) -> Result<(Option<u64>, bool), ()> {
 }
 
 /// Parsed `SELECT`/`EXAMINE` arguments: the mailbox name plus the
-/// optional RFC 7162 select-parameter list. The client sends
-/// `SELECT INBOX (CONDSTORE)`; a QRESYNC-capable client may send
-/// `SELECT INBOX (QRESYNC (<uidvalidity> <modseq> [<known-uids>]))`.
+/// optional RFC 7162 select-parameter list. Both commands accept
+/// `(CONDSTORE)` or `(QRESYNC (<uidvalidity> <modseq> [<known-uids>]))`.
 #[derive(Debug)]
 struct SelectArgs {
     name: String,

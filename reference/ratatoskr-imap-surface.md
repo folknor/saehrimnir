@@ -151,9 +151,9 @@ NOT advertised in v0:
 
 ## Folder listing
 
-- Command: `LIST "" "*"` (list all). `client/mod.rs`.
-- Shared folders use `LIST "" "{prefix}*"` per namespace
-  (`client/mod.rs`). We advertise NAMESPACE and serve the
+- Bifrost lists personal folders with `LIST "" "*"`.
+- Bifrost lists other-user and shared namespaces with
+  `LIST "" "{prefix}*"` for each prefix from NAMESPACE. The mock serves the
   other-users prefix `#user/`: a `LIST "" "#user/*"` enumerates
   mailboxes other accounts have shared with the authenticated one
   (fixture `[[acl]]` grants), projected as `#user/<owner>/<path>`. A
@@ -188,24 +188,19 @@ NOT advertised in v0:
     UTF-8 (`client/mod.rs`). A literal ampersand is spelled `&-`.
   - Casing: case-insensitive flag matching via `eq_ignore_ascii_case`
     in `client/mod.rs` and `parse.rs`.
-- After LIST, client sends `STATUS "folder" (MESSAGES UNSEEN)` per
-  folder. `client/mod.rs`.
 
 ## SELECT / EXAMINE / folder state
 
-- Command: `SELECT folder` (read-write) before any UID FETCH or UID
-  SEARCH. `client/sync.rs`. The current client opens with the RFC 7162
-  CONDSTORE select-parameter: `SELECT INBOX (CONDSTORE)`. The mock
-  parses the `(...)` select-parameter group (`parse_select_args`):
-  `CONDSTORE` is accepted (and latches the connection's
-  CONDSTORE-enabled state, see "CONDSTORE enablement" below), and
-  `QRESYNC (<uidvalidity> <modseq> [<known-uids> [<seq-match-data>]])`
-  is accepted too, but only on a connection that has issued
-  `ENABLE QRESYNC`: before that it is `BAD` (RFC 7162 3.2.3), and the
-  refused parameter does not enable QRESYNC. The client ENABLEs before
-  any QRESYNC SELECT. The seq-match element is validated but not acted
-  on (VANISHED is resolved from UID history); `modseq` selects the
-  changed messages the SELECT reports (below).
+- The mock accepts `SELECT` (read-write) and `EXAMINE` (read-only).
+  Both accept `(CONDSTORE)`, which enables CONDSTORE for the connection,
+  and `(QRESYNC (<uidvalidity> <modseq> [<known-uids> [<seq-match-data>]]))`.
+  A QRESYNC parameter before `ENABLE QRESYNC` returns `BAD` (RFC 7162
+  3.2.3). The mock validates seq-match-data and computes VANISHED from
+  UID history.
+  Bifrost uses read-only selection for sync and asks for QRESYNC
+  when enabled and its cursor has a complete UID baseline. It supplies
+  known UIDs when that baseline is nonempty. It uses read-write
+  selection for mutations.
   `uidvalidity` and `modseq` must be non-zero and `modseq` at most
   2^63-1 (RFC 7162 section 7), and seq-match-data must be a
   `(<known-seqs> <known-uids>)` pair with no `*`, each set written as
@@ -221,18 +216,17 @@ NOT advertised in v0:
 - A SELECT / EXAMINE issued while a mailbox is selected closes it
   first and says so with `* OK [CLOSED] previous mailbox closed`
   before anything else it sends, even when the new mailbox then fails
-  to open (RFC 7162 3.2.11), so the client does not read what follows
-  as the old mailbox's.
+  to open (RFC 7162 3.2.11). Bifrost uses the delimiter to attribute
+  subsequent rows to the new selection. A QRESYNC walk falls back to
+  CONDSTORE when a missing delimiter leaves the replay ambiguous.
 - Untagged responses parsed, in any order, until the tagged OK:
   - `* <n> EXISTS` - total messages.
   - `* OK [UIDVALIDITY <u32>]` - folder identity. Cached per-folder;
-    mismatch on resync triggers full refetch (`sync_pipeline.rs`).
-    The client treats a changed UIDVALIDITY at the same
-    name as a recreate and drops the old incarnation's cursor and
-    MODSEQ cache. Value: `Fixture::imap_uidvalidity`, see "Mailbox
+    Bifrost treats a mismatch on resync as a new incarnation and
+    invalidates the old cursor. Value: `Fixture::imap_uidvalidity`, see "Mailbox
     incarnations" below.
   - `* OK [UIDNEXT <u32>]` - predicted next UID.
-  - `* <n> RECENT` - parsed by async_imap, not actively used.
+  - `* <n> RECENT` - recent messages.
   - `* OK [HIGHESTMODSEQ <u64>]` - required for CONDSTORE/QRESYNC
     paths. Cached per-folder. Real value: `Fixture::imap_highestmodseq`
     = the per-account change counter plus one, so it is `1` on a
@@ -247,9 +241,7 @@ NOT advertised in v0:
     opened with a `(QRESYNC (...))` parameter. Lists UIDs whose
     history slot has retired to `None` (expunged / moved out /
     destroyed), bounded to the client's known-UID set when supplied.
-    Lets a QRESYNC client prune expunged messages without the
-    `UID SEARCH ALL` diff. The client's QRESYNC walk reads it (it
-    downgrades to CONDSTORE when QRESYNC cannot be negotiated).
+    Bifrost removes these UIDs from its baseline during a QRESYNC walk.
   - `* <seq> FETCH (UID <u> FLAGS (...) MODSEQ (<m>))` - after the
     VANISHED, one per live message whose `MODSEQ` is above the
     parameter's `modseq` (the filter `UID FETCH (CHANGEDSINCE)`
@@ -387,8 +379,9 @@ respectively. A FETCH can request both names for a section.
 - A QRESYNC delta reads changed FETCH rows and earlier removals from
   `SELECT (QRESYNC (...))`. The account-level delta does not issue a
   second FETCH with `VANISHED`.
-- Membership reconciliation uses `UID SEARCH ALL` to enumerate live
-  UIDs and diff them against the client's cache.
+- A QRESYNC walk uses `UID SEARCH ALL` when the updated baseline count
+  differs from `EXISTS`. The search enumerates the live UIDs for the
+  membership diff.
 
 See `account/poll.rs` and `account/changes.rs` in Bifrost's IMAP crate.
 
@@ -450,20 +443,12 @@ empty). The mock emits them in ascending UID order.
 
 ## State persistence
 
-Per-folder fields ratatoskr stores in its DB and compares on every
-sync run:
+Bifrost's folder cursors carry UIDVALIDITY for incarnation checks.
+CONDSTORE and QRESYNC cursors also carry a MODSEQ and UID membership
+information. The basic cursor carries a UID baseline and can carry
+UIDNEXT.
 
-- `uidvalidity: u32` - compared on every SELECT. Mismatch triggers
-  full refetch. `imap_delta.rs`, `sync_pipeline.rs`.
-- `last_uid: u32` - highest UID seen previously. Drives the
-  `UID <last_uid+1>:<hi>` search.
-- `modseq: u64` (optional) - cached HIGHESTMODSEQ. Used for
-  CHANGEDSINCE.
-- `last_sync_at` - timestamp; throttles deletion checks and
-  non-CONDSTORE flag syncs (10-5 min intervals).
-  `imap_delta_janitor.rs`.
-
-These must remain stable across runs. Every mailbox reports
+Every mailbox reports
 UIDVALIDITY 1 unless it is a recreated incarnation or had its UID
 space reset by the change script (both below), and the
 mock derives HIGHESTMODSEQ from the per-account change counter
@@ -617,8 +602,7 @@ carrying `CHANGEDSINCE`, a `UID STORE` carrying `UNCHANGEDSINCE`, or a
 FETCH a `UID STORE` causes carries `MODSEQ (<n>)` after `FLAGS`, and a
 `.SILENT` store still emits `* <seq> FETCH (UID <uid> MODSEQ (<n>))`.
 A connection that never enables CONDSTORE gets no per-message MODSEQ
-it did not ask for, so its transcripts are unchanged. (The client always
-selects with `(CONDSTORE)`, so its STORE responses carry MODSEQ.)
+it did not ask for.
 Solicited `UID FETCH` responses are unaffected: they carry MODSEQ when
 it is requested or `CHANGEDSINCE` is present, as before. `UID SEARCH`
 has no `MODSEQ` criterion in the mock, so it is not an enabler here.
@@ -655,9 +639,8 @@ has no `MODSEQ` criterion in the mock, so it is not an enabler here.
   or literal that is not is a tagged `BAD` after the command is framed,
   so the next command is read in step.
 - All lines end `\r\n`.
-- NAMESPACE is not parsed by imap_proto; the client extracts the raw
-  line and walks it manually (`connection.rs`). The mock advertises
-  NAMESPACE (see "Shared folders").
+- Bifrost decodes the structured NAMESPACE response before listing
+  foreign namespace prefixes. See "Shared folders".
 
 ## Mutation surface (v0)
 
@@ -676,9 +659,9 @@ delta on the same fixture.
   UID history (like `UID FETCH`), and each untagged response is
   `* <seq> FETCH (UID <uid> ...)` with the real sequence number.
 - `UID STORE <set> (UNCHANGEDSINCE <modseq>) <flag-op> <flags>`
-  (RFC 7162 3.1.3) is the form the client sends for every target it
-  holds a cached MODSEQ for - in practice every message its CONDSTORE
-  inventory fetched, including the `\Deleted` leg of a draft discard.
+  (RFC 7162 3.1.3) sets a guard for the command. Bifrost uses a caller
+  version or an available cached MODSEQ for flag updates, and an
+  available cached MODSEQ for a destroy's `\Deleted` STORE.
   A message whose `email_modseq` exceeds the value is left untouched
   and named in a tagged `OK [MODIFIED <uids>]`. The modifier enables
   CONDSTORE, and with CONDSTORE enabled (see "CONDSTORE enablement")
@@ -849,10 +832,9 @@ rights = "lr"                  # RFC 4314 rights; default "lr"
   authenticated as the borrowing account (per-selection account
   override). A `#user/` path naming a real mailbox the account holds
   no grant on (typically one whose grant was revoked after discovery)
-  returns `NO [NOPERM] SELECT access revoked`, not an unqualified NO:
-  the client maps NOPERM on a previously shared scope to a revoked
-  scope and disables only that scope, where a bare NO turns the account
-  terminal. A path naming no mailbox at all is `NO SELECT unknown
+  returns `NO [NOPERM] SELECT access revoked`. Bifrost maps the
+  permission denial on a previously shared folder to a scoped revocation.
+  A path naming no mailbox at all is `NO SELECT unknown
   mailbox`. `STATUS` and `EXAMINE` answer the same way.
 - Writes are gated on the granted rights, not blanket-refused, by one
   gate every selection write goes through (personal selections hold
@@ -960,10 +942,8 @@ drives it.
 - `CHANGEDSINCE` accepted when CONDSTORE was not advertised - the
   server error short-circuits the sync.
 - `ENABLE QRESYNC` advertised but never echoed back as
-  `* ENABLED QRESYNC` - client falls back, not fatal but slower and
-  noisy in logs.
-- A FETCH batch returning no messages when `EXISTS > 0` - client
-  falls back to raw TCP recovery.
+  `* ENABLED QRESYNC` - Bifrost requires confirmation to use QRESYNC
+  and can fall back to CONDSTORE.
 
 ## Constants worth knowing
 

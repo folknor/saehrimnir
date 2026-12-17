@@ -1160,9 +1160,8 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         .get("fetchTextBodyValues")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // RFC 8621 section 4.2 spells it `fetchHTMLBodyValues` (what
-    // the client sends); the mock long read `fetchHtmlBodyValues` only, so
-    // both are honoured.
+    // RFC 8621 section 4.2 and Bifrost use `fetchHTMLBodyValues`.
+    // Keep accepting the earlier fixture spelling `fetchHtmlBodyValues`.
     let fetch_html = ["fetchHTMLBodyValues", "fetchHtmlBodyValues"]
         .iter()
         .any(|k| args.get(*k).and_then(Value::as_bool).unwrap_or(false));
@@ -1196,9 +1195,7 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     };
 
     let (list, not_found) = match args.get("ids") {
-        // Empty `ids` is the canonical shape ratatoskr's get_email_state
-        // call uses purely to read a state token. Return an empty list,
-        // not all emails.
+        // Empty `ids` returns an empty list and the account state.
         Some(Value::Array(requested)) => {
             let mut list = Vec::with_capacity(requested.len());
             let mut not_found = Vec::new();

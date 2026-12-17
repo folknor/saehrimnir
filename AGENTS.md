@@ -207,14 +207,10 @@ there.
 - The session advertises `urn:ietf:params:jmap:principals` (RFC 9670)
   unconditionally, and every account advertises
   `urn:ietf:params:jmap:principals:owner` with a `principalId`. That
-  pair is the two-level gate a client checks before resolving a
-  shared / foreign mailbox's OWNER EMAIL; without the session
-  capability no owner-email plan is made at all and the address comes
-  back as nothing. Backed by `Principal/get` only
-  (`src/jmap_principals.rs`) - `Principal/set` / `/changes` /
-  `/query` and the `ShareNotification` family stay `unknownMethod`.
-  See `reference/ratatoskr-jmap-surface.md` for the shapes and the two
-  silent-failure traps.
+  pair supports shared owner-email resolution. The session capability
+  enables Bifrost's owner-email planning and the account capability's
+  id selects the `Principal/get` path. See
+  `reference/ratatoskr-jmap-surface.md` for account routing and fallback.
 - A fixture can set `[jmap] stalwart_jmap = true` to advertise
   `urn:stalwart:jmap`. `Email/query` accepts `sentAfter` and `sentBefore`
   when the request names that capability in `using`.
@@ -505,9 +501,8 @@ there.
   `Principal/get` only. Projects each fixture `Account` as its own
   owner principal (`principal-<account_id>`, `email` = the account
   `name`), which is what lets a client resolve a shared / foreign
-  mailbox's owner address. Lookup is account-UNSCOPED by design: the
-  request is issued against the CALLER's account and asks for a
-  FOREIGN account's principal, so scoping would 404 every share.
+  mailbox's owner address. The request is issued against the caller's
+  account and can ask for a foreign account's principal.
 - `src/imap.rs` - IMAP listener, connection state machine, command
   dispatcher, RFC 822 emit.
 - `src/smtp.rs` - SMTP submission listener + in-memory submission
@@ -1177,17 +1172,14 @@ owner email of a foreign / shared account. The session advertises
 (`currentUserPrincipalId` + `accountIdForPrincipal`) and every
 account advertises `urn:ietf:params:jmap:principals:owner`
 (`accountIdForPrincipal` = the caller's account, `principalId` =
-`principal-<that account's id>`); the client checks both levels before
-it will resolve an owner email at all. `Principal/get` returns the
-standard get envelope (`accountId` / `state` / `list` / `notFound`,
-all four required) with each principal as
-`{ id, type: "individual", name, email }`, `name` and `email` both
-the fixture `[[account]] name`. Lookup is deliberately NOT scoped by
-the request's `accountId`. The consumer fails soft on every error
-path, so a partial or misshapen response yields no owner email rather
-than an error - which is why the shape is pinned by tests rather than
-left to serialize incidentally. `Principal/set` / `/changes` /
-`/query` and `ShareNotification/*` stay `unknownMethod`.
+`principal-<that account's id>`). `Principal/get` returns the
+standard Get envelope (`accountId` / `state` / `list` / `notFound`)
+with each principal as `{ id, type: "individual", name, email }`.
+The request account supplies the response state and the ids can
+name any fixture account. A completed lookup without an email can
+use the account-name fallback. An unavailable lookup leaves the
+owner email unset. `Principal/set` / `/changes` / `/query` and
+`ShareNotification/*` stay `unknownMethod`.
 
 JMAP contacts: complete for v0 (RFC 9610 over RFC 9553 JSContact),
 in `src/jmap_contacts.rs`. Session advertises

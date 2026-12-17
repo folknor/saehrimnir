@@ -9,14 +9,14 @@
 //! replay a submission: `emailId`, `threadId`, `identityId`, the envelope
 //! with its SMTP parameters, `sendAt` and `undoStatus`.
 //!
-//! The consumer flow this exists for is the client's scheduled-send
-//! reschedule (`reschedule_send`): read the row with `EmailSubmission/get`,
-//! require it `pending` with an `identityId`, an envelope and recipients,
-//! cancel it with an `update` guarded by `ifInState` (the read's state),
-//! then create a replacement with the same identity and envelope and the
-//! new `holduntil`. Two concurrent reschedulers race on that guard, so the
-//! EmailSubmission state is its own per-account revision, moved only when
-//! the ledger changes.
+//! Bifrost reschedules a pending submission by reading its row, canceling
+//! it under the returned EmailSubmission state, and creating a replacement
+//! for the same email and identity. It replaces the MAIL FROM hold
+//! parameters with a new `holduntil` and preserves the recipients. Before
+//! replacement it queries for a rival pending or final submission, then
+//! guards the create with the cancel's `newState` or a freshly read state.
+//! The mock advances the per-account submission revision when its ledger
+//! changes, so stale guards fail even when the Email state is unchanged.
 //!
 //! There is no delivery and no clock. A submission whose envelope MAIL FROM
 //! carries a FUTURERELEASE hold (`holduntil` / a non-zero `holdfor`,
@@ -24,15 +24,12 @@
 //! even after its release time; every other submission is `final` at
 //! creation. The `onSuccessUpdateEmail` / `onSuccessDestroyEmail` implicit
 //! `Email/set` fires when the submission operation succeeds (RFC 8621
-//! section 7.5), so a held send is filed in Sent at create time, and a
-//! cancel does not undo that unless the cancel itself asks for an
-//! `onSuccess*` action.
+//! section 7.5). A create can file a held email in Sent if it requests
+//! that action. Canceling a submission changes its row, and any email
+//! update on cancel requires its own `onSuccess*` action.
 //!
-//! Every create must name an `identityId` of the request's account (RFC
-//! 8621 section 7 makes it required; Stalwart refuses an omitted one the
-//! same way), so every row has one and the From check runs on every
-//! submission. The client names one on every send, its raw-MIME lane
-//! included.
+//! Every create must name an `identityId` of the request's account
+//! (RFC 8621 section 7). The From check uses that identity.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -779,8 +776,8 @@ fn hold(mail_from: &EnvelopeAddress, email: &Email) -> Result<(UndoStatus, Times
 /// the first spelling. `Sales@x` and `sales@x` may be two mailboxes and
 /// both stay. A derived recipient must pass the same address rule an
 /// explicit one does ([`is_envelope_email`]), so the stored envelope is
-/// one a client can replay as an explicit envelope (the client's reschedule
-/// does): a recipient that fails it refuses the create with RFC 8621
+/// replayable as an explicit envelope. A recipient that fails it refuses
+/// the create with RFC 8621
 /// section 7.5 `invalidRecipients`, listing every failing address.
 fn derive_envelope(email: &Email, identity: &str, from: &[String]) -> Result<Envelope, Value> {
     use crate::jmap_headers::{field_addresses, last_field_first_address};

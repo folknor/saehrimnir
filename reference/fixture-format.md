@@ -1361,12 +1361,10 @@ scheduling = true   # default
 caldav({ scheduling = false })
 ```
 
-Whether the CalDAV surface exposes explicit RSVP discovery and reply capture. It exists
-because a client can DERIVE a capability from discovery rather than
-hardcoding it: ratatoskr's client reports whether event RSVP is supported from whether
-the principal PROPFIND returns BOTH a `CALDAV:schedule-outbox-URL`
-and a `CALDAV:calendar-user-address-set`. A mock that always
-advertises them can only prove the TRUE branch of that derivation.
+Whether the CalDAV surface exposes explicit RSVP discovery and reply
+capture. Bifrost enables RSVP when discovery supplies both a usable
+scheduling email address from `CALDAV:calendar-user-address-set` and
+a `CALDAV:schedule-outbox-URL`.
 
 `scheduling = false` stages the FALSE branch - a plain RFC 4791 store
 that can hold events but cannot transmit a reply to an organizer:

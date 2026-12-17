@@ -20,9 +20,8 @@ What ratatoskr reads off the session object:
 - `session.accounts()` - iterated; one account is enough.
 - `account.is_personal()` - must be `true` for the only account, or
   the shared-account branches fire.
-- `account.name()` - used as a fallback owner email when the account
-  advertises no owner principal. Should be the account's email address
-  (every mock surface follows that convention).
+- `account.name()` - supplies the owner-email fallback described under
+  "Principals". Fixture account names are email addresses.
 - `session.has_capability("urn:ietf:params:jmap:principals")` - level
   ONE of the shared-mailbox owner-email gate. The client makes NO
   owner-email plan at all without it, not even the name fallback, so a
@@ -86,9 +85,9 @@ right):
 
 6. `discover_shared_accounts` - iterates `session.accounts()`, skips
    `is_personal=true`. With one personal account, nothing happens.
-7. Shared-account owner-email resolution - gated on the principals
-   capability, then on each account's `principals:owner`. Fires once
-   per foreign account; see "Principals" below.
+7. Shared-account owner-email resolution uses the session principals
+   capability to plan a lookup or name fallback per foreign account.
+   See "Principals" below.
 8. `jmap_contacts_initial_sync` - fails soft, just logs a warning.
    Plan 2 can ignore.
 9. Calendar sync flows through a separate `CalendarRuntime` (the
@@ -510,9 +509,7 @@ Mock contract:
   per-item `invalidProperties` naming `identityId`, refused before any
   `onSuccess*` action can file or destroy the email. A `#creationId`
   value resolves through the request's creation ids first (RFC 8620
-  §5.3), and the row stores the resolved id. The mock catches a client
-  regressing to an omitted `identityId`; Stalwart refuses one the same
-  way.
+  §5.3), and the row stores the resolved id.
 - The submission is also checked against that identity's address
   (RFC 8621 §7.5 / §9.6), after `identityId` and before any
   `onSuccess*` action:
@@ -563,14 +560,18 @@ Mock contract:
 ## Submissions
 
 `EmailSubmission/get` and `EmailSubmission/set` (RFC 8621 §7), served
-by `src/jmap_submission.rs`. The consumer flow that needs records is
-the client's scheduled-send reschedule: `EmailSubmission/get` by id, require the row
-`pending` with a non-empty `identityId`, an `emailId`, an envelope and
-recipients, then cancel it with an `update` of `undoStatus: canceled`
-guarded by `ifInState` (the read's `state`), then create a replacement
-with the same identity and envelope and a new `holduntil`. Two
-reschedulers race on that guard; the loser gets `stateMismatch`,
-re-reads, sees `canceled` and stops.
+by `src/jmap_submission.rs`. To reschedule, Bifrost reads the submission
+by id and requires a pending row with an `emailId`, a non-empty
+`identityId`, and an envelope with recipients. It cancels with
+`undoStatus: canceled` guarded by the read's `state`. A `stateMismatch` can trigger a fresh preflight.
+A preflight that sees a canceled submission stops.
+
+After cancellation, Bifrost queries for another pending or final
+submission of the email. It guards the replacement create with the
+cancel's `newState` or a freshly read submission state. The replacement
+uses the same email, identity and recipients. Its MAIL FROM parameters
+retain the other delivery options and replace the old hold with the
+new `holduntil`.
 
 Before replacing a draft, the client also calls `EmailSubmission/query`
 with `limit: 1` and a filter matching the draft's `emailIds` and either
@@ -1459,11 +1460,9 @@ All reads scope by `accountId`. Still out of scope
   into shared-account sync (which is the point of
   `is_personal = false`, but a single-account fixture must not stage
   one by accident).
-- A `principals:owner` capability naming a `principalId` that
-  `Principal/get` cannot resolve. The owner-email path deliberately
-  does NOT fall back to the account name once a principal id is
-  present, so an unresolvable id is worse than no id at all: it
-  silently yields no owner email.
+- An owner-principal lookup that fails before returning a usable Get
+  response leaves the owner email unset. A completed lookup with no
+  email can use the account-name fallback.
 - An `Email/query` server that ignores `anchor`/`anchorOffset`. The
   inventory walk anchors every page after the first on the previous
   page's last id. An empty page completes the walk, and a page that
@@ -1475,17 +1474,17 @@ All reads scope by `accountId`. Still out of scope
 Scope: resolving the OWNER EMAIL of a foreign / shared account, and
 nothing else. `src/jmap_principals.rs`.
 
-The consumer's gate is two levels deep and both must pass:
+Bifrost plans owner-email resolution only when the session advertises
+`urn:ietf:params:jmap:principals`. A foreign account with a `principalId`
+in `urn:ietf:params:jmap:principals:owner` takes the `Principal/get`
+path. With no id, Bifrost uses the account name when it accepts it
+as a bare address with a dotted domain.
 
-1. the SESSION advertises `urn:ietf:params:jmap:principals`. Without
-   it no owner-email plan is made for any account - not even the
-   account-name fallback - and every shared mailbox's owner resolves
-   to nothing.
-2. the individual ACCOUNT advertises
-   `urn:ietf:params:jmap:principals:owner` carrying a `principalId`.
-   That is what routes the account through `Principal/get`; an account
-   with the capability but no `principalId` falls back to its session
-   `name` when the name looks like an address.
+The request targets the session principals capability's
+`accountIdForPrincipal` when supplied and otherwise uses the mail
+account's principals view. The mock advertises principals in that
+target account's `accountCapabilities` too. That satisfies Bifrost's
+request capability check without a principals entry in `primaryAccounts`.
 
 Shapes served:
 
@@ -1512,17 +1511,16 @@ email address by mock-wide convention.
 Principal ids derive from account ids (`principal-<account_id>`), so
 the mapping is total and reversible with no fixture authoring.
 
-Two traps, both of which make the read silently return nothing rather
-than fail:
+The request account hosts the principal data. Lookup across the
+fixture's account principals allows that account to return the owner
+of a foreign mailbox.
 
-- The lookup must NOT be scoped by the request's `accountId`. The
-  consumer asks its OWN account (`accountIdForPrincipal`) for the
-  principal of a DIFFERENT, foreign account; scoping would put every
-  shared owner in `notFound`.
-- The whole path fails soft on the consumer side. A missing `state`, a
-  missing `notFound`, or an `email` under a different key does not
-  error - it yields no owner email at all, which reads exactly like
-  "this share has no owner".
+Bifrost uses the email from the first returned principal. A completed
+lookup with an empty list or a missing email uses the parsed account
+name if available. An unavailable lookup, including a response that
+fails to decode, leaves the owner email unset. The mock emits
+`notFound` on every response. Bifrost accepts an omitted `notFound`
+as an empty list.
 
 Out of scope, and honestly `unknownMethod`: `Principal/set`,
 `Principal/changes`, `Principal/query`, and the `ShareNotification`

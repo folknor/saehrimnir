@@ -452,11 +452,8 @@ mail (`mailFolders`, `messages`, `messages/delta`,
   Refresh-token cycle is invisible to us. The mock accepts any token
   unless the fixture sets `[oauth] enforce = true`, which refuses an
   inactive one (see `reference/ratatoskr-oauth-surface.md`).
-- Concurrency: ratatoskr caps itself at 3 concurrent in-flight
-  requests per mailbox (`CONCURRENCY_LIMIT` in `client.rs`). Graph
-  itself enforces 4. v0 mock has no concurrency cap.
-- Retry: `client.rs` retries 429s up to 3 times with 1s
-  initial backoff. v0 mock never emits 429.
+- The mock applies no per-mailbox concurrency cap. Bifrost's
+  Graph client uses a shared limit of four per mailbox.
 
 ## OData envelope
 
@@ -678,7 +675,8 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   own fixture guard, so other requests can run between items. The
   client batches GET hydration, PATCH, POST
   `.../move`, POST `.../permanentDelete`, and extended-property
-  collection GET and property DELETE. The mock also accepts a
+  collection GET and property DELETE. Bifrost's observed item ETags
+  can travel in each write's `If-Match` header. The mock also accepts a
   batched message DELETE. URLs are relative (`/me/...` or
   `/users/{u}/...`, with or without the `/v1.0` prefix). Each
   sub-request has its own status, including 404 for an unknown
@@ -720,9 +718,8 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   ids; every other fixture uses hyphenated ASCII that survives a
   missing decode unchanged.
 
-  `DELETE .../messages/{id}/singleValueExtendedProperties/{propId}` -
-  the sub-request the client's reaction CLEAR sends
-  (batched with an already-clear absence policy).
+  `DELETE .../messages/{id}/singleValueExtendedProperties/{propId}` is
+  Bifrost's batched extended-property clear, including reaction removal.
   Served on both the `$batch` arm and the routed twin. The client
   treats a 404 eligible for absence inference as an already-cleared
   property and treats a 501 as a failure. The mock answers 404 for an

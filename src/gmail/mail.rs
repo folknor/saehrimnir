@@ -2541,8 +2541,6 @@ fn serialize_send_as(sa: &crate::fixture::SendAs) -> Value {
     out.insert("isPrimary".to_string(), Value::Bool(sa.is_primary));
     out.insert("isDefault".to_string(), Value::Bool(sa.is_default));
     out.insert("treatAsAlias".to_string(), Value::Bool(sa.treat_as_alias));
-    // Real Gmail emits `verificationStatus` and `smtpMsa`; v0 omits
-    // both since ratatoskr's sync code doesn't read them.
     Value::Object(out)
 }
 

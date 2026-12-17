@@ -317,14 +317,8 @@ fn session_document(
                 crate::jmap_contacts::account_capabilities(),
             );
         }
-        // RFC 9670 account-level owner capability. This is what routes
-        // a foreign / shared account's owner-email resolution through
-        // `Principal/get` rather than a name heuristic: the client reads
-        // `principalId` here and `Principal/get`s it against
-        // `accountIdForPrincipal`. Advertised on every account (each
-        // account has exactly one owner - itself), not just the
-        // non-personal ones, because the capability describes the
-        // account's owner and is true for the personal account too.
+        // The owner block names this account's principal. Bifrost
+        // reads the request account from the session principals block.
         caps.insert(
             "urn:ietf:params:jmap:principals:owner".to_string(),
             json!({
@@ -332,13 +326,9 @@ fn session_document(
                 "principalId": crate::jmap_principals::principal_id_for(&acct.id),
             }),
         );
-        // RFC 9670 account-level principals capability, on the account
-        // that holds the principal data - the one every owner block names
-        // as `accountIdForPrincipal`. A client gates `Principal/get` on
-        // the TARGET account advertising this (the client's
-        // `require_capability`), so without it the owner-email lookup is
-        // refused locally and fails soft to no owner at all; the
-        // session-level block alone is not enough.
+        // The account named by the session's accountIdForPrincipal
+        // also advertises principals at account level. This satisfies
+        // Bifrost's capability check for Principal/get.
         if acct.id == primary_id {
             caps.insert(
                 "urn:ietf:params:jmap:principals".to_string(),
@@ -383,8 +373,7 @@ fn session_document(
         "urn:ietf:params:jmap:mail".to_string(),
         Value::String(primary_id.clone()),
     );
-    // The submission account the client resolves
-    // (`client.primary_account::<Submission>()`) for every send path.
+    // Default submission account for the bearer-resolved caller.
     primary.insert(
         "urn:ietf:params:jmap:submission".to_string(),
         Value::String(primary_id.clone()),
@@ -453,15 +442,9 @@ fn session_document(
             "supportsPush": true,
         }),
     );
-    // RFC 9670 principals. Level ONE of the client's owner-email gate: a
-    // session without this key makes no owner-email plan at all, so a
-    // shared mailbox's owner address resolves to nothing no matter what
-    // the per-account capability says. `accountIdForPrincipal` names
-    // the account `Principal/*` methods are issued against (the
-    // caller's own), and `currentUserPrincipalId` the caller's own
-    // principal. Unconditional: principals are a property of the
-    // server, not of what the fixture happens to declare, and every
-    // fixture has at least one account with an owner.
+    // Bifrost checks the session principals capability before planning
+    // any shared owner-email resolution. accountIdForPrincipal names
+    // the caller's account, which hosts the mock's principal records.
     top_caps.insert(
         "urn:ietf:params:jmap:principals".to_string(),
         json!({
@@ -623,10 +606,8 @@ async fn api(
 }
 
 /// Translate a `BearerDecision::Deny` into a JMAP-shaped 401 with a
-/// `urn:ietf:params:jmap:error:forbidden`-shaped body. Real JMAP
-/// servers tend to reply with bare HTTP 401; ratatoskr is fine with
-/// either, and a JSON body keeps the test surface uniform across
-/// the three HTTP-based protocols.
+/// `urn:ietf:params:jmap:error:forbidden` JSON body. This keeps the
+/// JMAP refusal in the same format as other JMAP request errors.
 ///
 /// Why this is a per-handler helper rather than a tower middleware
 /// (see `listener::with_bearer`): the OAuth sub-

@@ -1861,8 +1861,7 @@ enum WriteOutcome {
     /// No message with that id in the account (404 `ErrorItemNotFound`).
     NotFound,
     /// `If-Match` was present and did not match the message's current
-    /// etag (Graph 412 `ErrorPreconditionFailed`). The client maps a 412
-    /// to a concurrency conflict (never a silent skip).
+    /// etag (Graph 412 `ErrorPreconditionFailed`).
     PreconditionFailed,
     /// The request names a write the mock refuses rather than store
     /// inexactly (a reply-threading value or target it cannot hold; see
@@ -1906,8 +1905,9 @@ fn check_if_match(
 /// The reply-threading extended properties (`String 0x1042` /
 /// `String 0x1039`) are validated and gated
 /// against the stored message before anything applies, so a refused
-/// PATCH changes nothing; every other extended property in the body is
-/// ignored, as every other unmodelled PATCH field is.
+/// PATCH changes nothing. Reaction property PATCHes are accepted
+/// without storage. A direct PATCH can acknowledge a deferred-send
+/// stamp. Other extended property ids are refused.
 fn patch_message_core(
     fix: &mut Fixture,
     account_id: &str,
@@ -3014,11 +3014,9 @@ fn dispatch_batch_request(
         )
     };
 
-    // `singleValueExtendedProperties/{propertyId}` - the property-scoped
-    // clear (the client's reaction remove). Pulled out of the match below
-    // because the property id is a trailing path segment, not a fixed
-    // suffix, and because the client tolerates a 404 here but NOT the 501
-    // the default arm would otherwise return.
+    // Reaction removal sends a property-scoped DELETE whose trailing
+    // segment is the property id. Bifrost's already-clear policy can
+    // accept an eligible item-level 404.
     if method == "DELETE"
         && let Some(property_id) = suffix
             .and_then(|s| s.strip_prefix(SVEP))
@@ -3044,10 +3042,8 @@ fn dispatch_batch_request(
                 None => not_found(),
             }
         }
-        // The reaction refresh's per-message read. The client sends it as
-        // a nested-collection GET (not an `$expand` on the message), so
-        // without this arm every item fell through to the 501 default
-        // and the whole read landed in the consumer's failed lane.
+        // Bifrost refreshes reactions with a collection GET and an id
+        // filter for the owner-reaction and reaction-count properties.
         ("GET", Some(SVEP)) => {
             let filter = odata::OdataQuery::parse(query).filter;
             let selection = match collection_selection(filter.as_deref()) {

@@ -381,13 +381,10 @@ pub async fn token_endpoint(
     // the account from the *presented refresh token*: at mint time the
     // refresh token was bound to its account, and real Google likewise
     // derives the account from the refresh token, not a side channel.
-    // ratatoskr's refresh request carries only refresh_token +
-    // client_id + grant_type, so this lookup is the only way a
-    // secondary account's refresh mints a secondary-bound access token
-    // rather than falling back to primary (which would let the
-    // secondary read the primary's mailbox). Missing / unknown refresh
-    // tokens fall back to primary, matching the no-auth baseline. Only
-    // the refresh grant consults the field at all.
+    // Looking up the refresh token preserves secondary-account scope
+    // when the request omits account_id. Missing or unknown refresh
+    // tokens fall back to primary. Only the refresh grant consults the
+    // refresh token for account selection.
     //
     // The fixture guard is taken before the store lock inside `issue`
     // (the one lock order) and held across it.

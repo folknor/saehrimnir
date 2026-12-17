@@ -4624,9 +4624,8 @@ pub struct OidcDoc {
 pub struct AutoconfigDoc {
     /// Raw XML body. Substring `${BASE}` is replaced with the
     /// live listener base URL at emit time; other tokens are
-    /// passed through verbatim. v0 leaves IMAP / SMTP port
-    /// plumbing to the test author since ratatoskr's stage 2
-    /// is not yet exercised against sæhrimnir.
+    /// passed through verbatim. Authors supply IMAP and SMTP ports
+    /// directly in the XML.
     pub raw_body: String,
     /// Defaults to `application/xml` when None.
     pub raw_content_type: Option<String>,

@@ -1,31 +1,23 @@
 //! JMAP principals surface (RFC 9670).
 //!
-//! Exists for exactly one consumer flow: resolving the OWNER EMAIL of a
-//! foreign / shared account. The client's container listing gates that
-//! resolution on two levels of capability advertisement and then reads
-//! the answer out of `Principal/get`:
+//! Bifrost's shared-mailbox listing uses the session principals capability
+//! to enable owner-email resolution. An account's owner `principalId`
+//! selects `Principal/get`, addressed to the session's
+//! `accountIdForPrincipal`. A completed lookup without an email can fall
+//! back to a mailbox address parsed from the account name. A failed lookup
+//! leaves the owner email unset.
 //!
-//! 1. the SESSION must advertise `urn:ietf:params:jmap:principals`, or
-//!    no owner-email plan is made at all (not even the name fallback);
-//! 2. the individual ACCOUNT must advertise
-//!    `urn:ietf:params:jmap:principals:owner` carrying a `principalId`,
-//!    which is what routes the account through `Principal/get`.
+//! The mock emits the complete Get response: `accountId`, `state`,
+//! `list`, and `notFound`. Each principal has `id`, `type`, `name`,
+//! and `email`.
 //!
-//! The whole path fails soft on the consumer side - a wrong-shaped or
-//! partial response silently yields `None` rather than an error - so
-//! the shape here is deliberately exact: `accountId`, `state`, `list`,
-//! `notFound` on the response, and `id` / `type` / `name` / `email` on
-//! each principal.
 //!
 //! Principal ids are derived from the account id
 //! ([`principal_id_for`]), so the mapping is total, deterministic, and
 //! reversible without any fixture-side authoring.
 //!
-//! Deliberately NOT implemented: `Principal/set`, `/changes`, `/query`,
-//! and the `ShareNotification` family. They fall through to the
-//! dispatcher's `unknownMethod`, which is honest about the surface's
-//! bounds - the owner-email read is the only principals flow a consumer
-//! drives today.
+//! `Principal/set`, `/changes`, `/query`, and the `ShareNotification`
+//! family return `unknownMethod`.
 
 use serde_json::{Map, Value, json};
 
@@ -47,13 +39,9 @@ fn account_id_for_principal(principal_id: &str) -> Option<&str> {
 
 /// `Principal/get` (RFC 9670 §2.1).
 ///
-/// Principal lookup is deliberately NOT scoped to the requesting
-/// `accountId`. The consumer asks the session's principals account
-/// (`accountIdForPrincipal`, which is the caller's own account) for the
-/// principal of a DIFFERENT, foreign account - scoping the lookup would
-/// put every shared owner in `notFound` and silently resolve the owner
-/// email to nothing. The `accountId` is still validated so a bogus
-/// account is an error rather than a lie.
+/// The request account supplies the Get state. The principal ids can
+/// name any fixture account so a caller can read a foreign mailbox's
+/// owner principal. An unknown request account is `accountNotFound`.
 pub fn principal_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = args
         .get("accountId")

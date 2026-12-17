@@ -50,8 +50,20 @@ can run side by side.
 
 ### B-17 Remaining client rationale to verify
 
-- The wording pass removed redundant client attributions and stale crate
-  citations. Review the remaining product-specific compatibility explanations
-  in source and surface docs against research/bifrost, especially the JMAP
-  principal and scheduled-send paths, Graph batched writes, and IMAP reopen
-  and QRESYNC. Retain only verified behavior that explains a mock choice.
+- Review the remaining contact compatibility rationale in the Graph,
+  Google People, JMAP contacts and CardDAV source, tests and surface
+  docs against `research/bifrost`. The reserved integration files,
+  including `tests/graph.rs`, also retain client-use comments for their
+  owners to verify.
+
+### B-355 Graph reaction property PATCH acknowledges a write it drops
+
+- Bifrost's `set_extended_property` builds a batched message PATCH for a
+  supplied property value. The mock's `patch_message_core` recognizes
+  `OwnerReactionType` and `ReactionsCount` and accepts them, but its
+  extended-property write plan stores only reply-threading properties.
+  A successful reaction PATCH therefore leaves the projected value unchanged.
+- Decide whether to store or explicitly refuse these writes, and cover
+  the chosen result through the batch route. Exchange behavior for
+  direct writes of these two properties is unverified. Other unmodelled
+  extended-property ids are already refused by the mock.

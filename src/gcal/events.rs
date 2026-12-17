@@ -1703,13 +1703,8 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
             |new, old| new.as_google() == old.as_google(),
         );
     }
-    // Real Google Calendar clients can repoint `organizer` on a
-    // PATCH (with appropriate ACLs); ratatoskr does not currently
-    // exercise this, but parsing it through keeps the gcal patch
-    // surface symmetric with create. Graph deliberately ignores
-    // `organizer` on patch (Microsoft Graph clients can't
-    // repoint), so the divergence between the two surfaces is
-    // intentional.
+    // The calendar PATCH accepts an organizer in the same address
+    // shape as event creation.
     if let Some(value) = obj.get("organizer") {
         if let Some(mut organizer) = parse_address(value) {
             if let Some(prior) = event.organizer() {
