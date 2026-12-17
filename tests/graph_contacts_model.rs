@@ -484,6 +484,30 @@ async fn put_photo(
     (status, v)
 }
 
+#[tokio::test]
+async fn contact_photo_read_reports_uri_only_photo_as_missing() {
+    let (app, handle) = app();
+    let photo = fixture::ContactPhoto::Uri("https://example.test/contact.jpg".into());
+    handle
+        .write()
+        .unwrap()
+        .contacts
+        .iter_mut()
+        .find(|contact| contact.id == "contact-bare")
+        .unwrap()
+        .photo = Some(photo.clone());
+
+    for uri in [
+        "/v1.0/me/contacts/contact-bare/photo/$value",
+        "/v1.0/users/account-1/contacts/contact-bare/photo/$value",
+    ] {
+        let (status, body) = send(&app, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        assert_eq!(body["error"]["code"], "ImageNotFound", "{uri}");
+    }
+    assert_eq!(stored(&handle, "contact-bare").photo, Some(photo));
+}
+
 /// A contact photo upload: `PUT .../contacts/{id}/photo/$value`
 /// with JPEG bytes stores the photo every other protocol reads; a repeat
 /// of the same bytes is a no-op; what Graph would reject is refused with
