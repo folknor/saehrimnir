@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{AppState, error, mail, maybe_override, ok_json};
-use crate::fixture::{Email, Fixture, MutationDiff, Role};
+use crate::fixture::{Email, Fixture, MutationDiff, Role, ThreadId};
 
 #[derive(Deserialize)]
 pub(super) struct DraftQuery {
@@ -159,17 +159,23 @@ fn write(
         };
         return error(StatusCode::NOT_FOUND, message, "notFound");
     };
-    let (raw, thread_id) = match (replacement, old.as_ref()) {
-        (Some((raw, thread)), old) => (raw, thread.or_else(|| old.map(|e| e.thread_id.clone()))),
-        (None, Some(email)) => (
-            crate::imap::assembled_rfc822(email),
-            Some(email.thread_id.clone()),
-        ),
+    let (raw, explicit_thread) = match (replacement, old.as_ref()) {
+        (Some(parts), _) => parts,
+        (None, Some(email)) => (crate::imap::assembled_rfc822(email), None),
         (None, None) => return bad_request("draft send requires an existing draft"),
+    };
+    let thread_id = match (explicit_thread, old.as_ref()) {
+        (None, Some(email)) => match ThreadId::new(email.thread_id.clone()) {
+            Ok(thread) => Some(thread),
+            Err(message) => {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, message, "internalError");
+            }
+        },
+        (thread, _) => thread,
     };
     if let (false, Some(id), Some(old)) = (sending, id, &old)
         && old.raw_bytes.as_deref() == Some(raw.as_slice())
-        && thread_id.as_deref() == Some(old.thread_id.as_str())
+        && thread_id.as_ref().map(ThreadId::as_str) == Some(old.thread_id.as_str())
         && old.mailbox_ids.as_slice() == [mailbox.as_str()]
     {
         return reply(&fix, id, old, None);
@@ -214,14 +220,14 @@ fn write(
     }
 }
 
-fn parse_message(message: &Value) -> Option<(Vec<u8>, Option<String>)> {
+fn parse_message(message: &Value) -> Option<(Vec<u8>, Option<ThreadId>)> {
     use base64::{
         Engine,
         engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
     };
 
-    let message = message.as_object()?;
     if !message
+        .as_object()?
         .keys()
         .all(|key| matches!(key.as_str(), "raw" | "threadId"))
     {
@@ -235,11 +241,7 @@ fn parse_message(message: &Value) -> Option<(Vec<u8>, Option<String>)> {
     if raw.is_empty() || mail_parser::MessageParser::default().parse(&raw).is_none() {
         return None;
     }
-    let thread = match message.get("threadId") {
-        Some(value) => Some(value.as_str().filter(|id| !id.is_empty())?.to_string()),
-        None => None,
-    };
-    Some((raw, thread))
+    Some((raw, mail::parse_thread_id(message).ok()?))
 }
 
 fn retire(f: &mut Fixture, email: &Email, diff: &mut MutationDiff) {

@@ -448,11 +448,11 @@ feature gate guards these. All routes are scoped under `/test/`.
     "raw": "<RFC 822 text>",        required
     "keywords": ["$seen", ...],     optional
     "received_at": "<RFC 3339>",    optional, strict
-    "thread_id": "<id>" }           optional; when absent the message
-                                    joins the thread its In-Reply-To /
-                                    References name (subject must match),
-                                    else its own id
+    "thread_id": "<id>" }           optional non-empty string
   ```
+  An explicit empty `thread_id` returns 400. When the field is absent,
+  the message joins the thread its In-Reply-To or References names
+  if the subject matches. Otherwise it starts its own thread.
   `raw` is a JSON string, so it carries text: binary parts must be
   MIME-encoded (base64 / quoted-printable), as they are on the wire
   anyway. The bytes are stored verbatim in the email's raw-bytes slot.

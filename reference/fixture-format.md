@@ -380,7 +380,8 @@ change-script op; see the change-script section below.
 ### Threading
 
 `thread_id` defaults to the email's own `id`, giving each message a
-singleton thread. Multi-message threads share a `thread_id`. Authored
+singleton thread. Multi-message threads share a `thread_id`. An
+explicit id must be non-empty and keeps its authored spelling. Authored
 mail (fixture tables, Lua builders, change-script `email_create`) is
 never threaded from `in_reply_to`; explicit `thread_id` keeps fixtures
 debuggable. Only a message the server creates at run time with no

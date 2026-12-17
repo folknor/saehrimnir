@@ -1127,7 +1127,10 @@ async fn inject_email(State(state): State<AppState>, body: Option<Json<Value>>) 
     };
     let thread_id = match body.get("thread_id") {
         None => None,
-        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::String(s)) => match crate::fixture::ThreadId::new(s.clone()) {
+            Ok(thread_id) => Some(thread_id),
+            Err(message) => return bad(message),
+        },
         Some(_) => return bad("`thread_id` must be a string"),
     };
 
@@ -1352,6 +1355,8 @@ fn apply_change_step(
             ChangeOp::EmailCreate(email) => {
                 let mut email = (**email).clone();
                 crate::fixture::check_email_id(&email.id)
+                    .map_err(|why| step_apply_error(&step.id, i, "invalidId", why))?;
+                crate::fixture::check_thread_id(&email.thread_id)
                     .map_err(|why| step_apply_error(&step.id, i, "invalidId", why))?;
                 // Cross-ref guard: every mailbox the email points at
                 // must exist in the *current* fixture. Earlier ops in

@@ -192,6 +192,10 @@ async fn refused_requests_change_nothing() {
             StatusCode::BAD_REQUEST,
         ),
         (
+            json!({ "mailbox_ids": ["mb-inbox"], "raw": RAW, "thread_id": "" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
             json!({ "mailbox_ids": ["mb-nope"], "raw": RAW }),
             StatusCode::NOT_FOUND,
         ),
@@ -204,15 +208,19 @@ async fn refused_requests_change_nothing() {
     let (_, v) = post(
         &app,
         "/test/email",
-        &json!({ "mailbox_ids": ["mb-inbox"], "raw": RAW, "received_at": "2030-05-01T12:00:00Z" }),
+        &json!({
+            "mailbox_ids": ["mb-inbox"], "raw": RAW,
+            "received_at": "2030-05-01T12:00:00Z", "thread_id": "pinned-thread"
+        }),
     )
     .await;
     assert_eq!(v["email_id"], "mock-email-3");
     let got = jmap(
         &app,
         "Email/get",
-        json!({ "accountId": "account-1", "ids": ["mock-email-3"], "properties": ["receivedAt"] }),
+        json!({ "accountId": "account-1", "ids": ["mock-email-3"], "properties": ["receivedAt", "threadId"] }),
     )
     .await;
     assert_eq!(got["list"][0]["receivedAt"], "2030-05-01T12:00:00Z");
+    assert_eq!(got["list"][0]["threadId"], "pinned-thread");
 }

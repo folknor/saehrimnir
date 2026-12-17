@@ -588,6 +588,98 @@ async fn graph_mailfolder_crud_round_trip() {
 }
 
 #[tokio::test]
+async fn folder_move_resolves_scoped_aliases_and_refuses_invalid_ancestry() {
+    let fix = fixture::load(std::path::Path::new("fixtures/mailbox-delete.toml")).unwrap();
+    let shared = SharedHandles::for_test(fix);
+    let app = graph::router(graph::AppState::for_test(shared.clone()));
+    let work = "/v1.0/users/account-1/mailFolders/mbx-work/move";
+    for (route, destination) in [
+        (work, "missing"),
+        (work, "mbx-other-inbox"),
+        (work, "mbx-work"),
+        (work, "mbx-work-sub"),
+        ("/v1.0/me/mailFolders/mbx-inbox/move", "INBOX"),
+    ] {
+        let (status, body) = send_json(
+            &app,
+            "POST",
+            route,
+            Some(json!({"destinationId": destination})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{destination}: {body}");
+        assert_eq!(body["error"]["code"], "ErrorInvalidRequest");
+    }
+    assert_eq!(
+        shared.fixture.read().unwrap().primary_state(),
+        shared.baseline.primary_state()
+    );
+
+    for (destination, parent) in [
+        ("ARCHIVE", json!("mbx-archive")),
+        ("MSGFOLDERROOT", Value::Null),
+    ] {
+        let (status, body) = send_json(
+            &app,
+            "POST",
+            work,
+            Some(json!({"destinationId": destination})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["parentFolderId"], parent);
+    }
+}
+
+#[tokio::test]
+async fn child_folder_create_resolves_only_live_parents_in_the_account() {
+    let fix = fixture::load(std::path::Path::new("fixtures/mailbox-delete.toml")).unwrap();
+    let shared = SharedHandles::for_test(fix);
+    let app = graph::router(graph::AppState::for_test(shared.clone()));
+    let work = "/v1.0/me/mailFolders/mbx-work";
+    let (status, _) = send_json(&app, "DELETE", work, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, child) = send_json(
+        &app,
+        "POST",
+        &format!("{work}/childFolders"),
+        Some(json!({"displayName": "Child of recoverable folder"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(child["parentFolderId"], "mbx-work");
+
+    let (status, _) = send_json(&app, "DELETE", work, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let before = shared.fixture.read().unwrap().primary_state().to_owned();
+    for parent in ["mbx-work", "mbx-other-inbox"] {
+        let (status, body) = send_json(
+            &app,
+            "POST",
+            &format!("/v1.0/me/mailFolders/{parent}/childFolders"),
+            Some(json!({"displayName": "Refused child"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"]["code"], "ErrorItemNotFound");
+    }
+    assert_eq!(shared.fixture.read().unwrap().primary_state(), before);
+    let (status, child) = send_json(
+        &app,
+        "POST",
+        "/v1.0/me/mailFolders/INBOX/childFolders",
+        Some(json!({"displayName": "Child of inbox"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(child["parentFolderId"], "mbx-inbox");
+    assert_eq!(
+        child["id"],
+        format!("mock-mailbox-{}", shared.baseline.synthetic_mailbox_seq + 2)
+    );
+}
+
+#[tokio::test]
 async fn graph_get_single_message_projects_email() {
     // Message metadata is hydrated via $batch of GET
     // /me/messages/{id}; before this route existed it 404'd.
@@ -1312,6 +1404,70 @@ async fn delta_initial_emits_messages_then_delta_link() {
             .unwrap()
             .contains("$deltatoken=")
     );
+}
+
+#[tokio::test]
+async fn folder_delta_reports_move_and_delete_at_the_membership_boundaries() {
+    let app = router_with_deleted_items();
+    let mut links = Vec::new();
+    for folder in ["mbx-work", "inbox", "archive", "mbx-tag"] {
+        let (status, page) = get_json_with(
+            app.clone(),
+            &format!("/v1.0/me/mailFolders/{folder}/messages/delta?$deltatoken=latest"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        links.push(page["@odata.deltaLink"].as_str().unwrap().to_string());
+    }
+
+    let message = "/v1.0/me/messages/email-shared";
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        &format!("{message}/move"),
+        Some(json!({"destinationId": "archive"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    for (idx, link) in links.iter_mut().enumerate() {
+        let (status, page) = get_json_with(
+            app.clone(),
+            link.trim_start_matches("http://127.0.0.1:9999"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        match idx {
+            0 | 1 => assert_eq!(
+                page["value"],
+                json!([{"id": "email-shared", "@removed": {"reason": "deleted"}}])
+            ),
+            2 => {
+                assert_eq!(page["value"].as_array().unwrap().len(), 1);
+                assert_eq!(page["value"][0]["id"], "email-shared");
+                assert_eq!(page["value"][0]["parentFolderId"], "mbx-archive");
+                assert!(page["value"][0].get("@removed").is_none());
+            }
+            _ => assert_eq!(page["value"], json!([])),
+        }
+        *link = page["@odata.deltaLink"].as_str().unwrap().to_string();
+    }
+
+    let (status, _) = send_json(&app, "DELETE", message, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    for (idx, link) in links.iter().enumerate() {
+        let (status, page) = get_json_with(
+            app.clone(),
+            link.trim_start_matches("http://127.0.0.1:9999"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let expected = if idx == 2 {
+            json!([{"id": "email-shared", "@removed": {"reason": "deleted"}}])
+        } else {
+            json!([])
+        };
+        assert_eq!(page["value"], expected);
+    }
 }
 
 #[tokio::test]

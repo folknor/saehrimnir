@@ -735,6 +735,18 @@ through `Fixture::mutate` (`mailbox_*` transitions, observed by JMAP
 `Mailbox/changes`). New folder ids are `mock-mailbox-N`, never reissued
 after a delete.
 
+Child creation resolves the parent and creates the child under one
+fixture write guard. The parent may be a folder id or a well-known
+alias in the request account. An absent or foreign parent returns
+404 `ErrorItemNotFound` before a folder id is allocated.
+
+Folder moves resolve both the source and destination under the write
+guard. A destination alias resolves to the account's canonical folder
+id. A missing source returns 404 `ErrorItemNotFound`. Missing, empty,
+unknown, or foreign destinations and destinations that would make a
+folder its own ancestor return 400 `ErrorInvalidRequest`. A refused
+move leaves the tree and account state unchanged.
+
 `DELETE` follows Exchange's folder lifecycle (the client sends a plain
 `DELETE`, never `permanentDelete`):
 
@@ -844,9 +856,15 @@ and the ordinary change log. See
 GET <deltaLink-from-previous-cycle>
 ```
 
-Same response shape. Deleted messages appear as
-`{"@removed": ..., "id": "<opaque>"}` items in `value[]`. The
-`@removed` field's content is ignored (`sync/mod.rs`).
+The change log compares the message's membership in this folder at the
+token and at the current state. A message that began in the folder and
+has since moved out or been deleted appears as an
+`{"@removed": ..., "id": "<opaque>"}` item in `value[]`. A message that
+moved in appears as a full message. An item touched during the window
+and present at both ends appears once as an updated item, including a
+draft content edit that preserves the Graph id. Items absent from the
+folder at both ends are omitted. The client ignores the content of
+`@removed` (`sync/mod.rs`).
 
 A "no changes since last cycle" response is empty `value[]` with an
 immediate `@odata.deltaLink`.

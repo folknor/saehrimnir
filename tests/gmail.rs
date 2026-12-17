@@ -91,6 +91,41 @@ fn b64url(input: &[u8]) -> String {
 }
 
 #[tokio::test]
+async fn gmail_send_and_drafts_refuse_explicit_empty_thread_ids() {
+    use serde_json::json;
+
+    let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
+    let shared = SharedHandles::for_test(fix);
+    let app = gmail::router(gmail::AppState::for_test(shared.clone()));
+    let raw = b64url(b"From: test@example.com\r\nSubject: Thread test\r\n\r\nBody");
+    let send = "/gmail/v1/users/me/messages/send";
+    for invalid_id in [json!(""), Value::Null, json!(42)] {
+        let message = json!({"raw": raw, "threadId": invalid_id});
+        for (path, body) in [
+            (send, message.clone()),
+            ("/gmail/v1/users/me/drafts", json!({"message": message})),
+        ] {
+            let (status, body) = post_json(app.clone(), path, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"]["errors"][0]["reason"], "invalidArgument");
+        }
+    }
+    assert_eq!(
+        shared.fixture.read().unwrap().primary_state(),
+        shared.baseline.primary_state()
+    );
+
+    let (status, message) = post_json(
+        app,
+        send,
+        json!({"raw": raw, "threadId": "explicit-thread"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{message}");
+    assert_eq!(message["threadId"], "explicit-thread");
+}
+
+#[tokio::test]
 async fn gmail_messages_send_delivers_to_sent_and_history_reflects_it() {
     let app = send_router();
 
@@ -105,6 +140,7 @@ async fn gmail_messages_send_delivers_to_sent_and_history_reflects_it() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let sent_id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(v["threadId"], sent_id);
     // The delivered copy carries the SENT label and the parsed subject.
     let labels: Vec<&str> = v["labelIds"]
         .as_array()

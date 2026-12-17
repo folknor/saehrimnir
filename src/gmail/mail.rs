@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use super::{AppState, error, ok_json};
 use crate::fixture::{
     Address, Attachment, Email, Fixture, GmailCategory, GmailLabelColor, GmailUserLabel, Mailbox,
-    MutationDiff, Role,
+    MutationDiff, Role, ThreadId,
 };
 
 /// Resolve the request's bearer to the account it authorizes.
@@ -1350,6 +1350,17 @@ fn label_wrappers(
 // map Gmail ids back to fixture keywords and mailbox memberships,
 // reversing the `Fixture::gmail_label_ids` read projection.
 
+pub(super) fn parse_thread_id(body: &Value) -> Result<Option<ThreadId>, &'static str> {
+    body.get("threadId")
+        .map(|value| {
+            let id = value
+                .as_str()
+                .ok_or("threadId must be a non-empty string")?;
+            ThreadId::new(id.to_string())
+        })
+        .transpose()
+}
+
 // ── messages.send ───────────────────────────────────────────────────
 //
 // The Google client's send POSTs
@@ -1395,10 +1406,10 @@ async fn send_message(
             "invalidArgument",
         );
     };
-    let thread_id = body
-        .get("threadId")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let thread_id = match parse_thread_id(&body) {
+        Ok(thread_id) => thread_id,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalidArgument"),
+    };
 
     // The Sent-role mailbox files the sent copy (and yields the SENT
     // label). Without one the account has no Sent surface, which is a
@@ -1442,7 +1453,7 @@ fn deliver_sent_message(
     account_id: &str,
     sent_mailbox: &str,
     raw: &[u8],
-    thread_id: Option<String>,
+    thread_id: Option<ThreadId>,
 ) -> String {
     let received_at = fix.delivery_anchor();
     let server_id = fix.mint_email_id();

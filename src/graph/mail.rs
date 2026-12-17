@@ -941,26 +941,11 @@ async fn delta_messages_impl(
         ));
     }
 
-    // Follow-up delta: walk the account's change log between the
-    // client-supplied `$deltatoken` and the current state (the same
-    // walk `calendarView/delta` does). Created / updated ids whose live
-    // email currently lives in this folder project as full message
-    // bodies; destroyed ids become Graph `@removed` tombstones. An
-    // unknown / evicted token (`graph_message_delta_since_account` ->
-    // `None`) falls through to a full bootstrap dump below. Ids are
-    // Graph item ids (`Email::graph_id`), so a draft content edit, which
-    // replaces the email under the item, is one updated row.
-    //
-    // Note: an email update that *moved* the message out of this folder
-    // is not surfaced as an `@removed` here - the change log records no
-    // per-mailbox parent for email updates (only for destroys), so the
-    // walker can only filter created / updated against the live folder
-    // membership. A move shows up as the message appearing in the
-    // destination folder's delta; the source folder's delta drops it
-    // silently. JMAP `Email/changes` has the same coarseness.
+    // Follow-up delta uses committed memberships at both ends of the
+    // window. The live rows hydrate the Graph item ids still in this folder.
     if let Some(token) = q.deltatoken.as_deref() {
         let since = odata::decode_deltatoken(token).unwrap_or("");
-        if let Some(delta) = fixture.graph_message_delta_since_account(since, account_id) {
+        if let Some(delta) = fixture.graph_message_delta_since(since, account_id, &m.id) {
             let by_id: std::collections::HashMap<&str, &Email> = fixture
                 .emails_for(account_id)
                 .filter(|e| e.mailbox_ids.iter().any(|id| id == &m.id))
@@ -968,9 +953,14 @@ async fn delta_messages_impl(
                 .collect();
             let mut value: Vec<Value> = Vec::new();
             for id in delta.created.iter().chain(delta.updated.iter()) {
-                if let Some(e) = by_id.get(id.as_str()) {
-                    value.push(message_value_for(&fixture, e, &m.id, expand));
-                }
+                let Some(e) = by_id.get(id.as_str()) else {
+                    return error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "ErrorInternalServerError",
+                        &format!("delta item {id:?} is missing from mailFolder {:?}", m.id),
+                    );
+                };
+                value.push(message_value_for(&fixture, e, &m.id, expand));
             }
             for id in &delta.destroyed {
                 value.push(graph_message_tombstone(id));
@@ -1179,9 +1169,7 @@ fn well_known_name_for(role: Option<Role>) -> Option<&'static str> {
 // move {destinationId} (the literal `msgfolderroot` means top level);
 // delete DELETE .../mailFolders/{id}. Mutations land on the shared
 // `Mailbox` set through `Fixture::mutate`, recording `mailbox_*`
-// transitions so JMAP `Mailbox/changes` observes them. v0 folder
-// delete removes the folder only - it does not cascade to the
-// messages that referenced it.
+// transitions so JMAP `Mailbox/changes` observes them.
 
 async fn create_folder_me(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
@@ -1299,29 +1287,14 @@ async fn create_folder_impl(
             "mailFolder create requires a non-empty displayName",
         );
     };
-    let name = name.to_string();
-    // Resolve the parent (childFolders) to its real id, or 404.
-    let parent_id = match &parent {
-        Some(p) => {
-            let fixture = state.fixture();
-            match resolve_folder(&fixture, p, account_id) {
-                Some(m) => Some(m.id.clone()),
-                None => {
-                    return error(
-                        StatusCode::NOT_FOUND,
-                        "ErrorItemNotFound",
-                        &format!("parent mailFolder {p:?} not found"),
-                    );
-                }
-            }
-        }
-        None => None,
-    };
-    let folder = {
+    let result = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        create_folder_core(&mut fix, account_id, parent_id, name)
+        create_folder_core(&mut fix, account_id, parent.as_deref(), name)
     };
-    (StatusCode::CREATED, axum::Json(folder)).into_response()
+    match result {
+        Ok(folder) => (StatusCode::CREATED, axum::Json(folder)).into_response(),
+        Err((status, code, message)) => error(status, code, &message),
+    }
 }
 
 async fn rename_folder_impl(
@@ -1381,30 +1354,13 @@ async fn move_folder_impl(
             "move requires a non-empty destinationId",
         );
     };
-    // The well-known root sentinel re-parents to top level.
-    let new_parent = if dest.eq_ignore_ascii_case("msgfolderroot") {
-        None
-    } else {
-        Some(dest.to_string())
-    };
-    let Some(folder_id) = resolve_folder_id(&state, folder, account_id) else {
-        return error(
-            StatusCode::NOT_FOUND,
-            "ErrorItemNotFound",
-            &format!("mailFolder {folder:?} not found"),
-        );
-    };
-    let projected = {
+    let result = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        move_folder_core(&mut fix, account_id, &folder_id, new_parent.as_deref())
+        move_folder_core(&mut fix, account_id, folder, dest)
     };
-    match projected {
-        Some(v) => ok_json(v),
-        None => error(
-            StatusCode::NOT_FOUND,
-            "ErrorItemNotFound",
-            "mailFolder vanished",
-        ),
+    match result {
+        Ok(folder) => ok_json(folder),
+        Err((status, code, message)) => error(status, code, &message),
     }
 }
 
@@ -1436,32 +1392,45 @@ fn resolve_folder_id(state: &AppState, folder: &str, account_id: &str) -> Option
     resolve_folder(&fixture, folder, account_id).map(|m| m.id.clone())
 }
 
+type FolderWriteError = (StatusCode, &'static str, String);
+
 fn create_folder_core(
     fix: &mut Fixture,
     account_id: &str,
-    parent_id: Option<String>,
-    name: String,
-) -> Value {
+    parent: Option<&str>,
+    name: &str,
+) -> Result<Value, FolderWriteError> {
+    let parent_id = parent
+        .map(|parent| {
+            resolve_folder(fix, parent, account_id)
+                .map(|mailbox| mailbox.id.clone())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        "ErrorItemNotFound",
+                        format!("parent mailFolder {parent:?} not found"),
+                    )
+                })
+        })
+        .transpose()?;
     let new_id = fix.mint_mailbox_id();
     let mailbox = Mailbox {
         id: new_id.clone(),
         account_id: account_id.to_string(),
-        name,
+        name: name.to_string(),
         role: None,
         parent_id,
         sort_order: None,
         is_subscribed: true,
     };
-    let mut projected = Value::Null;
-    let _ = fix.mutate(|f| {
+    fix.mutate(|f| {
         f.mailboxes.push(mailbox.clone());
-        projected = folder_value(f, &mailbox);
         MutationDiff {
-            mailbox_created: vec![new_id.clone()],
+            mailbox_created: vec![new_id],
             ..Default::default()
         }
     });
-    projected
+    Ok(folder_value(fix, &mailbox))
 }
 
 fn rename_folder_core(
@@ -1495,29 +1464,64 @@ fn rename_folder_core(
 fn move_folder_core(
     fix: &mut Fixture,
     account_id: &str,
-    folder_id: &str,
-    new_parent: Option<&str>,
-) -> Option<Value> {
-    let acct = account_id.to_string();
-    let fid = folder_id.to_string();
-    let mut projected = None;
-    let _ = fix.mutate(|f| {
-        let Some(idx) = f
-            .mailboxes
-            .iter()
-            .position(|m| m.account_id == acct && m.id == fid)
-        else {
-            return MutationDiff::default();
-        };
-        f.mailboxes[idx].parent_id = new_parent.map(str::to_string);
-        let m = f.mailboxes[idx].clone();
-        projected = Some(folder_value(f, &m));
+    folder: &str,
+    dest: &str,
+) -> Result<Value, FolderWriteError> {
+    let source = resolve_folder(fix, folder, account_id).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "ErrorItemNotFound",
+            format!("mailFolder {folder:?} not found"),
+        )
+    })?;
+    let parent_id = if dest.eq_ignore_ascii_case("msgfolderroot") {
+        None
+    } else {
+        let invalid = |message| (StatusCode::BAD_REQUEST, "ErrorInvalidRequest", message);
+        let parent = resolve_folder(fix, dest, account_id).ok_or_else(|| {
+            invalid(format!(
+                "destination mailFolder {dest:?} not found in this account"
+            ))
+        })?;
+        // The move changes one edge. Only the prospective parent's
+        // ancestry can introduce a cycle through the source.
+        let mut visited = std::collections::HashSet::new();
+        let mut ancestor = parent;
+        loop {
+            if ancestor.id == source.id || !visited.insert(ancestor.id.as_str()) {
+                return Err(invalid(format!(
+                    "destination mailFolder {dest:?} would leave a parent cycle"
+                )));
+            }
+            let Some(next) = ancestor.parent_id.as_deref() else {
+                break;
+            };
+            ancestor = fix
+                .mailbox_by_id(next)
+                .filter(|mailbox| mailbox.account_id == account_id)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "destination mailFolder {dest:?} has an invalid parent chain"
+                    ))
+                })?;
+        }
+        Some(parent.id.clone())
+    };
+
+    let folder_id = source.id.clone();
+    let idx = fix
+        .mailboxes
+        .iter()
+        .position(|mailbox| mailbox.id == folder_id)
+        .expect("source mailFolder resolved under the write guard");
+    fix.mutate(|f| {
+        f.mailboxes[idx].parent_id = parent_id;
         MutationDiff {
-            mailbox_updated: vec![fid.clone()],
+            mailbox_updated: vec![folder_id],
             ..Default::default()
         }
     });
-    projected
+    Ok(folder_value(fix, &fix.mailboxes[idx]))
 }
 
 /// `DELETE mailFolders/{id}` with Exchange's folder lifecycle:
@@ -1539,7 +1543,7 @@ fn delete_folder_core(
     fix: &mut Fixture,
     account_id: &str,
     folder_id: &str,
-) -> Result<(), (StatusCode, &'static str, String)> {
+) -> Result<(), FolderWriteError> {
     if !fix
         .mailboxes
         .iter()

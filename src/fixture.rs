@@ -1170,7 +1170,7 @@ impl ChangeLog {
         Some(skip)
     }
 
-    /// Delta of ONE container (a calendar or a contact folder): the
+    /// Delta of one container (a mailbox, calendar or contact folder): the
     /// changes a client holding the container's contents at `since`
     /// needs to reach its contents now. The [`Presence`] rule of
     /// [`Self::delta_since`] with "present" meaning "in `container`": a
@@ -3528,26 +3528,18 @@ impl Fixture {
         }
     }
 
-    /// Per-account Graph message delta, keyed by Graph item id
+    /// Walk the resolved folder's committed Graph message memberships in
+    /// its owning account's log. The walk is keyed by Graph item id
     /// ([`RecordKind::GraphMessage`], [`Email::graph_id`]), so a draft
-    /// content edit (one email retired, another created under the same
-    /// item) is one update and a later delete of the replacement a
-    /// tombstone for the item. Walks the requesting account's own log
-    /// (created during its first mutation), so created / updated /
-    /// destroyed ids already belong to that account - no live-account
-    /// retain pass is needed. Drives Graph `messages/delta` (JMAP
-    /// `Email/changes` walks JMAP visibility instead; see
-    /// [`Self::jmap_changes`]). A mutation on a multi-account fixture's
-    /// secondary never touches the primary's log, so the primary's walk
-    /// returns the empty delta and its state token does not move (RFC
-    /// 8620 §1.5.2). `since` older than the seed (or evicted from the
-    /// account's bounded ring) returns `None` -> a full bootstrap.
-    pub fn graph_message_delta_since_account(
+    /// content edit is one update. An evicted or unknown token returns
+    /// `None` for the caller's bootstrap fallback.
+    pub fn graph_message_delta_since(
         &self,
         since: &str,
         account_id: &str,
+        folder_id: &str,
     ) -> Option<DeltaSet> {
-        self.walk_account(since, account_id, RecordKind::GraphMessage)
+        self.walk_container(since, Some(account_id), RecordKind::GraphMessage, folder_id)
     }
 
     /// The live email Graph item `graph_id` names in `account_id`.
@@ -6038,6 +6030,25 @@ impl GraphImportance {
     }
 }
 
+/// An explicit thread hint must name a non-empty id.
+#[derive(Debug)]
+pub struct ThreadId(String);
+
+impl ThreadId {
+    pub fn new(id: String) -> Result<Self, &'static str> {
+        check_thread_id(&id)?;
+        Ok(Self(id))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn or_email_id(thread: Option<Self>, email_id: &str) -> String {
+        thread.map_or_else(|| email_id.to_owned(), |Self(id)| id)
+    }
+}
+
 impl Email {
     /// The id Microsoft Graph (and the EWS mailbox handle derived from
     /// it) addresses this message by. Exchange edits a draft in place
@@ -6107,7 +6118,7 @@ impl Email {
     pub fn from_raw_rfc822(
         id: String,
         account_id: String,
-        thread_id: Option<String>,
+        thread_id: Option<ThreadId>,
         mailbox_ids: Vec<String>,
         keywords: Vec<String>,
         received_at: Timestamp,
@@ -6126,7 +6137,7 @@ impl Email {
             },
         );
         Self {
-            thread_id: thread_id.unwrap_or_else(|| id.clone()),
+            thread_id: ThreadId::or_email_id(thread_id, &id),
             id,
             account_id,
             mailbox_ids,
@@ -9620,6 +9631,13 @@ pub(crate) fn check_email_id(id: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+pub(crate) fn check_thread_id(id: &str) -> Result<(), &'static str> {
+    if id.is_empty() {
+        return Err("thread id must be non-empty");
+    }
+    Ok(())
+}
+
 /// Normalise one [`RawEmail`] into a typed [`Email`]: timestamp parsing,
 /// body extraction, attachment loading, and cross-reference checks
 /// against `mb_ids` (the set of mailbox ids known to the surrounding
@@ -9642,6 +9660,11 @@ pub(crate) fn normalize_email(
     fixture_dir: &Path,
 ) -> Result<Email, String> {
     check_email_id(&em.id)?;
+    let thread_id = em
+        .thread_id
+        .map(ThreadId::new)
+        .transpose()
+        .map_err(|why| format!("email {:?}: {why}", em.id))?;
     if em.mailbox_ids.is_empty() {
         return Err(format!("email {:?}: mailbox_ids must not be empty", em.id));
     }
@@ -9767,7 +9790,7 @@ pub(crate) fn normalize_email(
         let mut email = Email::from_raw_rfc822(
             em.id,
             derived_account,
-            em.thread_id,
+            thread_id,
             em.mailbox_ids,
             em.keywords,
             received_at,
@@ -9817,7 +9840,7 @@ pub(crate) fn normalize_email(
     }
 
     Ok(Email {
-        thread_id: em.thread_id.unwrap_or_else(|| em.id.clone()),
+        thread_id: ThreadId::or_email_id(thread_id, &em.id),
         id: em.id,
         account_id: derived_account,
         mailbox_ids: em.mailbox_ids,
@@ -10683,6 +10706,32 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
         "#;
         let error = crate::lua::load_source(lua, "empty-email").unwrap_err();
         assert!(error.contains("email id must be non-empty"), "{error}");
+    }
+
+    #[test]
+    fn rejects_empty_authored_thread_ids() {
+        let initial = MINIMAL.replace(r#"id = "e1""#, "id = \"e1\"\nthread_id = \"\"");
+        let scripted = format!(
+            r#"{MINIMAL}
+            [[change]]
+            id = "create"
+            email_create = [{{ id = "e2", thread_id = "", mailbox_ids = ["mb-inbox"], received_at = "2026-01-15T10:00:00Z", body_text = "text" }}]
+            "#
+        );
+        for source in [initial, scripted] {
+            let error = parse(&source).unwrap_err();
+            assert!(error.contains("thread id must be non-empty"), "{error}");
+        }
+        let lua = r#"
+            fixture({ name = "empty-thread" })
+            account({ id = "a", name = "a@example.com" })
+            mailbox({ id = "inbox", name = "Inbox" })
+            email({ id = "e1", thread_id = "", mailbox_ids = { "inbox" },
+                    received_at = "2026-01-15T10:00:00Z", from = "a@example.com",
+                    body_text = "text" })
+        "#;
+        let error = crate::lua::load_source(lua, "empty-thread").unwrap_err();
+        assert!(error.contains("thread id must be non-empty"), "{error}");
     }
 
     #[test]

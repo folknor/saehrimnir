@@ -608,6 +608,14 @@ the account state (it is also a JMAP Identity change), which moves
 `history.list` record; `isDefault` / `treatAsAlias` alone record
 nothing.
 
+### Sending and thread IDs
+
+`POST /messages/send` accepts base64url RFC 822 `raw` and an optional
+`threadId`. With no `threadId`, the sent message starts its own thread.
+An explicit thread id is an opaque non-empty string. Both message send
+and draft writes reject an empty or non-string `threadId` with
+400 `invalidArgument`.
+
 ### Drafts
 
 The client creates drafts with `POST /drafts` and a `message` containing
