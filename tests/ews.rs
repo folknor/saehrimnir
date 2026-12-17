@@ -650,7 +650,13 @@ async fn find_item_lists_folder_items() {
 </m:ItemShape><m:ParentFolderIds><t:FolderId Id=\"pf-bogus\"/></m:ParentFolderIds></m:FindItem>",
     );
     let (_, out) = post(app, "/EWS/Exchange.asmx", &body).await;
-    assert!(out.contains("ErrorFolderNotFound"), "{out}");
+    assert!(
+        out.contains(
+            "<m:MessageText>no such public folder</m:MessageText>\
+<m:ResponseCode>ErrorFolderNotFound</m:ResponseCode></m:FindItemResponseMessage>"
+        ),
+        "{out}"
+    );
 }
 
 #[tokio::test]
@@ -673,7 +679,13 @@ async fn get_item_returns_body_and_per_item_error() {
     // Hydration re-checks the class, so GetItem carries it too.
     assert!(out.contains("<t:ItemClass>IPM.Note</t:ItemClass>"), "{out}");
     // The unknown id degrades to a per-item error, not a batch failure.
-    assert!(out.contains("ErrorItemNotFound"), "{out}");
+    assert!(
+        out.contains(
+            "<m:MessageText>item not found</m:MessageText>\
+<m:ResponseCode>ErrorItemNotFound</m:ResponseCode><m:Items/></m:GetItemResponseMessage>"
+        ),
+        "{out}"
+    );
     assert!(out.contains("ResponseClass=\"Success\""), "{out}");
 }
 
@@ -773,7 +785,8 @@ async fn get_attachment_returns_the_bytes_and_a_per_item_error() {
         out.contains("<t:Name>sync-notes.txt</t:Name>"),
         "attachment name: {out}"
     );
-    assert!(out.contains("ErrorInvalidAttachmentId"), "{out}");
+    assert!(out.contains("<m:MessageText>attachment not found</m:MessageText>\
+<m:ResponseCode>ErrorInvalidAttachmentId</m:ResponseCode><m:Attachments/></m:GetAttachmentResponseMessage>"), "{out}");
     assert!(out.contains("ResponseClass=\"Success\""), "{out}");
 }
 
@@ -1159,6 +1172,10 @@ async fn public_read_right_follows_moved_mail_and_its_attachment() {
             "ErrorItemNotFound",
             "ErrorAccessDenied"
         ],
+        "{items}"
+    );
+    assert!(
+        items.contains("<m:ResponseCode>ErrorAccessDenied</m:ResponseCode><m:Items/></m:GetItemResponseMessage>"),
         "{items}"
     );
     assert!(!items.contains("Quarterly numbers"), "{items}");

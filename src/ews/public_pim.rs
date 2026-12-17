@@ -14,7 +14,7 @@ use crate::fixture::{
 };
 
 use super::item_read::{IndexedPage, MESSAGES, Page, Shape, TYPES, page_capacity};
-use super::{response_message_error, xml};
+use super::{find_item_error, xml};
 
 pub(super) fn get(item: &PublicPim, shape: &Shape) -> String {
     let row = project(item, shape, true);
@@ -194,7 +194,7 @@ impl FindRequest {
 pub(super) fn find(folder: &PublicFolder, op: &Element) -> Response {
     let request = match FindRequest::read(op, folder) {
         Ok(request) => request,
-        Err(why) => return response_message_error("FindItem", "ErrorInvalidRequest", &why),
+        Err(why) => return find_item_error("ErrorInvalidRequest", &why),
     };
     let mut items: Vec<_> = folder
         .pim_items

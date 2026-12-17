@@ -132,6 +132,17 @@ A body that is not an Autodiscover request gets the POX in-band error
 document (HTTP 400, `<ErrorCode>600</ErrorCode>`), not a SOAP fault -
 POX is not SOAP and is not envelope-wrapped.
 
+## EWS response errors
+
+The base `ResponseMessageType` sequence puts `MessageText`, when
+present, before `ResponseCode`. `DescriptiveLinkKey`, when present,
+follows the code. Operation-specific elements follow the base
+sequence. `GetItem` errors carry an empty `Items` container and
+`GetAttachment` errors carry an empty `Attachments` container.
+Bifrost can stop scanning at the response code, so text before the
+code is available for support diagnostics.
+[MS-OXWSCDATA messages schema](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxwscdata/8ce741e4-209d-4719-a56a-4852840b43db)
+
 ## Public folders
 
 Backed by the fixture `[[public_folder]]`, `[[public_item]]`,
@@ -317,38 +328,40 @@ public item on any unrelated primary mutation. The synthetic
 
 The write set the client's public-folder mutations issue. Each requested item gets
 its own response message in request order; one refused item never
-fails its siblings. Error messages carry `MessageText` before
-`ResponseCode` (schema order) and no item identity.
+fails its siblings. Error messages carry no item identity.
 
-- Scope is public MAIL: an item whose folder projects to anything but
-  an `IPM.Note` class gets `ErrorInvalidOperation`. The client admits only
-  mail items to these writes and its reply parser rejects a calendar or
-  contact element inside `Items`.
-- `UpdateItem` accepts exactly the forms the client sends: `SetItemField`
-  on `message:IsRead` (a `t:Message` carrying `IsRead`), `item:Flag` (a
+- The mock's public write scope is mail projected as an `IPM.Note`
+  class. Writes against public calendar and contact items return
+  `ErrorInvalidOperation`. The client's mail write parser rejects
+  calendar and contact elements inside `Items`.
+- The client sends `UpdateItem` with `MessageDisposition="SaveOnly"`
+  and `SuppressReadReceipts="true"`. Supported field edits are
+  `SetItemField` on `message:IsRead` (a `t:Message` carrying `IsRead`), `item:Flag` (a
   `t:Item` carrying one `Flag/FlagStatus` of `Flagged` /
   `NotFlagged`), `item:Categories` (a `t:Item` carrying
   `Categories/String`s, text kept untrimmed), and `DeleteItemField` on
   `item:Categories`. Any other field or action, or a malformed value,
   refuses that whole `ItemChange` with `ErrorInvalidPropertySet` before
   any field applies. `ConflictResolution="NeverOverwrite"` (the client's
-  category path) is guarded: no or blank `ChangeKey` ->
+  single-category edit path) is guarded: no or blank `ChangeKey` ->
   `ErrorChangeKeyRequiredForWriteOperations`, a key that is not the
   current one -> `ErrorIrresolvableConflict` (the client reads it as a
   concurrency conflict); the check and the apply share one write
-  guard. `AlwaysOverwrite` (the client's flag path) applies keyless.
+  guard. The client's flag updates use keyless `AlwaysOverwrite` and
+  can replace or clear categories along with read and flag state.
   Success echoes `Items` with the item element and the same id plus
   its current key; a write that changes nothing keeps the key.
-- `DeleteItem` retires the item (every `DeleteType` alike; there is no
-  recoverable-items store). Success and error alike carry no `Items`:
-  the client rejects any item inside a delete reply. Deleting an absent
-  id is `ErrorItemNotFound`, a chosen mock behavior (Exchange can
-  report success for an already-absent id).
+- The client sends `DeleteItem` with `DeleteType="HardDelete"` and
+  `SuppressReadReceipts="true"`. The mock retires the item for every
+  `DeleteType` because it has no recoverable-items store. Delete
+  replies omit `Items`. The client rejects any item inside a delete
+  reply. The mock returns `ErrorItemNotFound` for an absent id.
+  Exchange can report success for an already-absent id.
 - `MoveItem` mints the moved item a new id, as Exchange does: a
   `pubitem-N` no item has held this run (authored ids included), with
-  the source entry retired. With `ReturnNewItemIds` true the new id
-  comes back in `Items` (the client records it as the replacement);
-  without it `Items` is empty. A move into the item's own folder is a
+  the source entry retired. The client sends `ReturnNewItemIds=true`
+  and records the new id from `Items` as the replacement. The mock
+  sends an empty `Items` when `ReturnNewItemIds` is omitted or false. A move into the item's own folder is a
   no-op success that keeps the id. A public destination's projected
   item class must equal the source's (`ErrorMoveCopyFailed` otherwise -
   the mock derives class from the folder, so anything else would
@@ -356,9 +369,9 @@ fails its siblings. Error messages carry `MessageText` before
   a mailbox handle is `ErrorFolderNotFound`. Every check finishes before
   anything changes. A move may cross into or out of a mailbox: see
   "MoveItem across a mailbox" below.
-- Rights denials are `ErrorAccessDenied`, deliberately distinct from
-  `ErrorItemNotFound`: the client reads the latter on a write as "missing
-  OR denied", which would hide a rights test behind an ambiguous code.
+- Rights denials return `ErrorAccessDenied`. The client treats
+  `ErrorItemNotFound` on `UpdateItem` and `DeleteItem` as ambiguous
+  between missing items and access denials.
 
 A retired item (deleted, or a move's source) stays in
 `Fixture::public_items` with its payload dropped, so its id stays
@@ -370,10 +383,11 @@ per-user read state on a public folder, which the mock does not model.
 
 Writes land under the fixture write guard with no change-log
 transition: public items belong to no account, so no account state
-token, delta walk or push channel covers them. The client does not need
-one: it treats a public folder as a poll candidate, never a push
-collection, and re-reads it with `FindItem` / `GetItem`. `POST /test/fixture/reset`
-rewinds writes, retirements and minted ids with the rest of the image.
+token, delta walk or push channel covers them. The client polls
+public-folder changes with `FindItem` walks and targeted `GetItem`
+reads. Push scope admission excludes public folders in both Graph
+webhook and EWS streaming modes. `POST /test/fixture/reset` rewinds
+writes, retirements and minted ids with the rest of the image.
 
 ### MoveItem across a mailbox
 

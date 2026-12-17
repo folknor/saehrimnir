@@ -6,7 +6,7 @@ use axum::response::Response;
 
 use crate::caldav::xml::{Element, parse_tree};
 
-use super::soap;
+use super::operation_response;
 
 const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 pub(super) const MESSAGES: &str = "http://schemas.microsoft.com/exchange/services/2006/messages";
@@ -201,8 +201,11 @@ impl Page {
             format!(" IndexedPagingOffset=\"{next}\"")
         });
         let total = self.total;
-        soap(&format!(
-            "<m:FindItemResponse><m:ResponseMessages><m:FindItemResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><m:RootFolder TotalItemsInView=\"{total}\" IncludesLastItemInRange=\"{last}\"{paging}><t:Items>{rows}</t:Items></m:RootFolder></m:FindItemResponseMessage></m:ResponseMessages></m:FindItemResponse>"
-        ))
+        operation_response(
+            "FindItem",
+            &format!(
+                "<m:FindItemResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><m:RootFolder TotalItemsInView=\"{total}\" IncludesLastItemInRange=\"{last}\"{paging}><t:Items>{rows}</t:Items></m:RootFolder></m:FindItemResponseMessage>"
+            ),
+        )
     }
 }

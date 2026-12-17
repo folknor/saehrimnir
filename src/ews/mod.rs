@@ -162,12 +162,10 @@ fn subscription_access_denied(
 /// The per-operation `ErrorSubscriptionAccessDenied` response for
 /// `op` (`GetStreamingEvents` / `Unsubscribe`).
 fn subscription_access_denied_response(op: &str) -> Response {
-    soap(&format!(
-        "<m:{op}Response><m:ResponseMessages>\
-<m:{op}ResponseMessage ResponseClass=\"Error\">\
-<m:ResponseCode>ErrorSubscriptionAccessDenied</m:ResponseCode>\
-</m:{op}ResponseMessage></m:ResponseMessages></m:{op}Response>"
-    ))
+    operation_response(
+        op,
+        &error_message(op, "ErrorSubscriptionAccessDenied", None, false, ""),
+    )
 }
 
 /// Wrap an operation-response fragment in the SOAP envelope + emit as
@@ -714,16 +712,15 @@ fn find_folder(state: &AppState, body: &str) -> Response {
     for f in &folders {
         items.push_str(&folder_xml(&fixture, f, ""));
     }
-    let inner = format!(
-        "<m:FindFolderResponse><m:ResponseMessages>\
-<m:FindFolderResponseMessage ResponseClass=\"Success\">\
+    let message = format!(
+        "<m:FindFolderResponseMessage ResponseClass=\"Success\">\
 <m:ResponseCode>NoError</m:ResponseCode>\
 <m:RootFolder TotalItemsInView=\"{}\" IncludesLastItemInRange=\"true\">\
 <t:Folders>{items}</t:Folders></m:RootFolder>\
-</m:FindFolderResponseMessage></m:ResponseMessages></m:FindFolderResponse>",
+</m:FindFolderResponseMessage>",
         folders.len(),
     );
-    soap(&inner)
+    operation_response("FindFolder", &message)
 }
 
 /// One `<t:Folder>` element, shared by `FindFolder` and `GetFolder`.
@@ -803,20 +800,16 @@ fn get_folder(state: &AppState, body: &str) -> Response {
 </m:GetFolderResponseMessage>",
                 folder_xml(&fixture, f, &extended)
             )),
-            None => messages.push_str(
-                "<m:GetFolderResponseMessage ResponseClass=\"Error\">\
-<m:MessageText>The specified folder could not be found in the store.</m:MessageText>\
-<m:ResponseCode>ErrorFolderNotFound</m:ResponseCode>\
-<m:DescriptiveLinkKey>0</m:DescriptiveLinkKey>\
-<m:Folders/></m:GetFolderResponseMessage>",
-            ),
+            None => messages.push_str(&error_message(
+                "GetFolder",
+                "ErrorFolderNotFound",
+                Some("The specified folder could not be found in the store."),
+                true,
+                "<m:Folders/>",
+            )),
         }
     }
-    let inner = format!(
-        "<m:GetFolderResponse><m:ResponseMessages>{messages}</m:ResponseMessages>\
-</m:GetFolderResponse>",
-    );
-    soap(&inner)
+    operation_response("GetFolder", &messages)
 }
 
 /// The `t:EffectiveRights` block for a public folder - the rights the
@@ -847,7 +840,7 @@ fn effective_rights_xml(r: &crate::fixture::EffectiveRights) -> String {
 
 /// Resolve the public folder once before choosing its FindItem projection.
 fn find_item(state: &AppState, body: &str) -> Response {
-    let invalid = |why: &str| response_message_error("FindItem", "ErrorInvalidRequest", why);
+    let invalid = |why: &str| find_item_error("ErrorInvalidRequest", why);
     let op = match item_read::operation(body, "FindItem") {
         Ok(op) => op,
         Err(why) => return invalid(&why),
@@ -860,14 +853,10 @@ fn find_item(state: &AppState, body: &str) -> Response {
     let folder = match public_read::folder(&fixture, folder_id) {
         Ok(folder) => folder,
         Err(ReadError::Missing) => {
-            return response_message_error(
-                "FindItem",
-                "ErrorFolderNotFound",
-                "no such public folder",
-            );
+            return find_item_error("ErrorFolderNotFound", "no such public folder");
         }
         Err(ReadError::Denied) => {
-            return response_message_error("FindItem", DENIED_CODE, DENIED_MESSAGE);
+            return find_item_error(DENIED_CODE, DENIED_MESSAGE);
         }
     };
     let class = &folder.folder_class;
@@ -978,7 +967,7 @@ fn get_item(state: &AppState, body: &str) -> Response {
             if xml::has_element(body, "RecurringMasterItemId")
                 || ids.iter().any(|id| fixture.public_pim_item(id).is_some())
             {
-                return response_message_error("GetItem", "ErrorInvalidRequest", &why);
+                return operation_response("GetItem", &get_item_error("ErrorInvalidRequest", &why));
             }
             // Keep the tolerant legacy mail-item grammar for older harness bodies.
             (
@@ -1046,26 +1035,16 @@ fn get_item(state: &AppState, body: &str) -> Response {
                 ItemSelector::Invalid => {
                     get_item_error("ErrorInvalidIdMalformed", "invalid item selector")
                 }
-                ItemSelector::Item(_) => "<m:GetItemResponseMessage ResponseClass=\"Error\">\
-<m:ResponseCode>ErrorItemNotFound</m:ResponseCode>\
-<m:MessageText>item not found</m:MessageText>\
-<m:Items/></m:GetItemResponseMessage>"
-                    .to_string(),
+                ItemSelector::Item(_) => get_item_error("ErrorItemNotFound", "item not found"),
             }),
         }
     }
-    let inner = format!(
-        "<m:GetItemResponse><m:ResponseMessages>{messages}</m:ResponseMessages>\
-</m:GetItemResponse>",
-    );
-    soap(&inner)
+    operation_response("GetItem", &messages)
 }
 
 fn get_item_error(code: &str, why: &str) -> String {
-    format!(
-        "<m:GetItemResponseMessage ResponseClass=\"Error\"><m:MessageText>{}</m:MessageText><m:ResponseCode>{code}</m:ResponseCode></m:GetItemResponseMessage>",
-        xml::escape(why)
-    )
+    // ItemInfoResponseMessageType requires the container even on refusal.
+    error_message("GetItem", code, Some(why), false, "<m:Items/>")
 }
 
 /// `GetAttachment` - serve attachment bytes by `AttachmentId`. This is
@@ -1116,29 +1095,25 @@ fn get_attachment(state: &AppState, body: &str) -> Response {
                     ReadError::Missing => ("ErrorInvalidAttachmentId", "attachment not found"),
                     ReadError::Denied => (DENIED_CODE, DENIED_MESSAGE),
                 };
-                messages.push_str(&format!(
-                    "<m:GetAttachmentResponseMessage ResponseClass=\"Error\">\
-<m:ResponseCode>{code}</m:ResponseCode>\
-<m:MessageText>{why}</m:MessageText>\
-<m:Attachments/></m:GetAttachmentResponseMessage>"
+                messages.push_str(&error_message(
+                    "GetAttachment",
+                    code,
+                    Some(why),
+                    false,
+                    "<m:Attachments/>",
                 ));
             }
         }
     }
-    let inner = format!(
-        "<m:GetAttachmentResponse><m:ResponseMessages>{messages}</m:ResponseMessages>\
-</m:GetAttachmentResponse>",
-    );
-    soap(&inner)
+    operation_response("GetAttachment", &messages)
 }
 
 // ── Public-item writes ──────────────────────────────────────────────
 //
 // `UpdateItem` / `DeleteItem` / `MoveItem` over public items: the write
-// set the client's public-folder mutation path issues (read state, flag and
-// categories; hard delete; move with `ReturnNewItemIds`). Each requested
-// item gets its own response message, in request order, so one refused
-// item never fails its siblings.
+// set Bifrost's Graph account client sends: read state, flag and categories,
+// hard delete, and move with ReturnNewItemIds. Each requested item gets its
+// own response message in request order.
 //
 // Scope is public MAIL: an item whose folder projects to anything but
 // an `IPM.Note` class is refused `ErrorInvalidOperation`, because the client
@@ -1152,30 +1127,24 @@ fn get_attachment(state: &AppState, body: &str) -> Response {
 // `Modify` for an update, `Delete` for a delete, `Delete` on the source
 // plus `CreateContents` on the destination for a move. A denial is
 // `ErrorAccessDenied`, kept distinct from `ErrorItemNotFound` (the client
-// reads the latter as "missing OR denied", so conflating them would hide
-// a rights test behind an ambiguous code). Deleting an absent id is
-// `ErrorItemNotFound`, a chosen mock behavior.
+// treats the latter as ambiguous for UpdateItem and DeleteItem). Deleting
+// an absent id returns `ErrorItemNotFound` in the mock.
 //
 // Writes land on the fixture under the write guard with no change-log
 // transition: public items belong to no account, so no account state
-// token, delta walk or push channel covers them (the client does not
-// subscribe public folders to streaming). `POST /test/fixture/reset`
-// rewinds them with the rest of the image.
+// token, delta walk or push channel covers them. The client polls with
+// FindItem and GetItem and excludes public folders in push dispatch.
+// POST /test/fixture/reset rewinds writes with the rest of the image.
 
 /// An EWS write's per-item error response message. `items` adds the
 /// empty `m:Items` UpdateItem / MoveItem carry on error; DeleteItem has
-/// none. `MessageText` precedes `ResponseCode`, the schema order.
+/// none.
 fn write_error(op: &str, code: &str, text: &str, items: bool) -> String {
-    format!(
-        "<m:{op}ResponseMessage ResponseClass=\"Error\">\
-<m:MessageText>{}</m:MessageText><m:ResponseCode>{code}</m:ResponseCode>\
-<m:DescriptiveLinkKey>0</m:DescriptiveLinkKey>{}</m:{op}ResponseMessage>",
-        xml::escape(text),
-        if items { "<m:Items/>" } else { "" }
-    )
+    let children = if items { "<m:Items/>" } else { "" };
+    error_message(op, code, Some(text), true, children)
 }
 
-fn write_response(op: &str, messages: &str) -> Response {
+fn operation_response(op: &str, messages: &str) -> Response {
     soap(&format!(
         "<m:{op}Response><m:ResponseMessages>{messages}</m:ResponseMessages></m:{op}Response>"
     ))
@@ -1270,8 +1239,9 @@ fn parse_item_change(change: &str) -> Result<Vec<FieldEdit>, &'static str> {
 /// `ConflictResolution="NeverOverwrite"` is a guarded write: a missing or
 /// blank `ChangeKey` is `ErrorChangeKeyRequiredForWriteOperations`, a key
 /// other than the item's current one is `ErrorIrresolvableConflict`
-/// (the client maps that to a concurrency conflict). `AlwaysOverwrite` and
-/// `AutoResolve` apply without a key, the flag path the client drives. The
+/// (the client maps that to a concurrency conflict). The client uses this
+/// guard for single-category edits and sends keyless AlwaysOverwrite
+/// for flag updates, which can also replace the category set. The
 /// key check and the apply share one write guard. The revision (and so
 /// the `ChangeKey`) advances only when the item actually changed; a
 /// no-op write answers the same key. The success message echoes the item
@@ -1380,7 +1350,7 @@ fn update_item(state: &AppState, body: &str) -> Response {
             xml::escape(&out_id)
         ));
     }
-    write_response("UpdateItem", &messages)
+    operation_response("UpdateItem", &messages)
 }
 
 /// The `ItemId` ids inside the request's `ItemIds` block, decoded.
@@ -1448,7 +1418,7 @@ fn delete_item(state: &AppState, body: &str) -> Response {
 <m:ResponseCode>NoError</m:ResponseCode></m:DeleteItemResponseMessage>",
         );
     }
-    write_response("DeleteItem", &messages)
+    operation_response("DeleteItem", &messages)
 }
 
 /// Retire a public item: hide it from every read path and drop its
@@ -1619,7 +1589,7 @@ fn move_item(state: &AppState, body: &str) -> Response {
 <m:ResponseCode>NoError</m:ResponseCode>{items}</m:MoveItemResponseMessage>"
         ));
     }
-    write_response("MoveItem", &messages)
+    operation_response("MoveItem", &messages)
 }
 
 /// A successful `MoveItemResponseMessage` naming the moved item's new id
@@ -1911,15 +1881,13 @@ fn subscribe(state: &AppState, headers: &HeaderMap, _body: &str) -> Response {
         id: id.clone(),
         account_id,
     });
-    let inner = format!(
-        "<m:SubscribeResponse><m:ResponseMessages>\
-<m:SubscribeResponseMessage ResponseClass=\"Success\">\
+    let message = format!(
+        "<m:SubscribeResponseMessage ResponseClass=\"Success\">\
 <m:ResponseCode>NoError</m:ResponseCode>\
-<m:SubscriptionId>{}</m:SubscriptionId></m:SubscribeResponseMessage>\
-</m:ResponseMessages></m:SubscribeResponse>",
+<m:SubscriptionId>{}</m:SubscriptionId></m:SubscribeResponseMessage>",
         xml::escape(&id)
     );
-    soap(&inner)
+    operation_response("Subscribe", &message)
 }
 
 /// `GetStreamingEvents` - drain and return the notifications queued for
@@ -1929,14 +1897,16 @@ fn subscribe(state: &AppState, headers: &HeaderMap, _body: &str) -> Response {
 fn get_streaming_events(state: &AppState, headers: &HeaderMap, body: &str) -> Response {
     let sub_id = xml::element_text(body, "SubscriptionId").unwrap_or_default();
     let Some(sub) = state.shared.push.ews_get_subscription(&sub_id) else {
-        let inner = "<m:GetStreamingEventsResponse><m:ResponseMessages>\
-<m:GetStreamingEventsResponseMessage ResponseClass=\"Error\">\
-<m:ResponseCode>ErrorInvalidSubscription</m:ResponseCode>\
-<m:ConnectionStatus>Closed</m:ConnectionStatus>\
-</m:GetStreamingEventsResponseMessage></m:ResponseMessages>\
-</m:GetStreamingEventsResponse>"
-            .to_string();
-        return soap(&inner);
+        return operation_response(
+            "GetStreamingEvents",
+            &error_message(
+                "GetStreamingEvents",
+                "ErrorInvalidSubscription",
+                None,
+                false,
+                "<m:ConnectionStatus>Closed</m:ConnectionStatus>",
+            ),
+        );
     };
     if subscription_access_denied(state, headers, &sub) {
         return subscription_access_denied_response("GetStreamingEvents");
@@ -1965,16 +1935,14 @@ fn get_streaming_events(state: &AppState, headers: &HeaderMap, body: &str) -> Re
             xml::escape(&sub_id)
         )
     };
-    let inner = format!(
-        "<m:GetStreamingEventsResponse><m:ResponseMessages>\
-<m:GetStreamingEventsResponseMessage ResponseClass=\"Success\">\
+    let message = format!(
+        "<m:GetStreamingEventsResponseMessage ResponseClass=\"Success\">\
 <m:ResponseCode>NoError</m:ResponseCode>\
 <m:ConnectionStatus>OK</m:ConnectionStatus>\
 <m:Notifications>{notifications}</m:Notifications>\
-</m:GetStreamingEventsResponseMessage></m:ResponseMessages>\
-</m:GetStreamingEventsResponse>",
+</m:GetStreamingEventsResponseMessage>",
     );
-    soap(&inner)
+    operation_response("GetStreamingEvents", &message)
 }
 
 /// `Unsubscribe` - drop the streaming subscription.
@@ -1985,32 +1953,42 @@ fn unsubscribe(state: &AppState, headers: &HeaderMap, body: &str) -> Response {
     {
         return subscription_access_denied_response("Unsubscribe");
     }
-    let removed = state.shared.push.ews_delete_subscription(&sub_id);
-    let (class, code) = if removed {
-        ("Success", "NoError")
+    let message = if state.shared.push.ews_delete_subscription(&sub_id) {
+        "<m:UnsubscribeResponseMessage ResponseClass=\"Success\">\
+<m:ResponseCode>NoError</m:ResponseCode></m:UnsubscribeResponseMessage>"
+            .to_string()
     } else {
-        ("Error", "ErrorInvalidSubscription")
+        error_message("Unsubscribe", "ErrorInvalidSubscription", None, false, "")
     };
-    let inner = format!(
-        "<m:UnsubscribeResponse><m:ResponseMessages>\
-<m:UnsubscribeResponseMessage ResponseClass=\"{class}\">\
-<m:ResponseCode>{code}</m:ResponseCode></m:UnsubscribeResponseMessage>\
-</m:ResponseMessages></m:UnsubscribeResponse>",
-    );
-    soap(&inner)
+    operation_response("Unsubscribe", &message)
 }
 
-/// A single-message operation-level error response (e.g. FindItem with
-/// a bad folder). `op` is the operation name (`FindItem`), used to name
-/// the response-message + wrapper elements.
-fn response_message_error(op: &str, code: &str, text: &str) -> Response {
-    let inner = format!(
-        "<m:{op}Response><m:ResponseMessages>\
-<m:{op}ResponseMessage ResponseClass=\"Error\">\
-<m:ResponseCode>{code}</m:ResponseCode>\
-<m:MessageText>{}</m:MessageText></m:{op}ResponseMessage>\
-</m:ResponseMessages></m:{op}Response>",
-        xml::escape(text)
-    );
-    soap(&inner)
+fn find_item_error(code: &str, text: &str) -> Response {
+    operation_response(
+        "FindItem",
+        &error_message("FindItem", code, Some(text), false, ""),
+    )
+}
+
+/// Serialize the base EWS ResponseMessageType sequence (MS-OXWSCDATA).
+/// Derived response types append their operation-specific XML after it.
+fn error_message(
+    op: &str,
+    code: &str,
+    text: Option<&str>,
+    descriptive_link: bool,
+    children: &'static str,
+) -> String {
+    let message_text = text.map_or_else(String::new, |text| {
+        format!("<m:MessageText>{}</m:MessageText>", xml::escape(text))
+    });
+    let link = if descriptive_link {
+        "<m:DescriptiveLinkKey>0</m:DescriptiveLinkKey>"
+    } else {
+        ""
+    };
+    format!(
+        "<m:{op}ResponseMessage ResponseClass=\"Error\">\
+{message_text}<m:ResponseCode>{code}</m:ResponseCode>{link}{children}</m:{op}ResponseMessage>"
+    )
 }
