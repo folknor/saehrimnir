@@ -2254,9 +2254,7 @@ async fn scheduling_defaults_on_for_fixtures_that_declare_no_caldav_block() {
     assert!(fix.caldav.scheduling);
 }
 
-/// A POST of an iTIP REPLY to the schedule outbox is accepted (bare
-/// 2xx) and recorded in the request log with the Originator / Recipient
-/// headers - only the HTTP status matters to a client.
+/// The default outbox replies with an empty 200 and logs the iTIP reply.
 #[tokio::test]
 async fn schedule_outbox_post_accepts_itip_reply_and_logs_it() {
     let log = saehrimnir::request_log::RequestLog::default();
@@ -2275,7 +2273,15 @@ async fn schedule_outbox_post_accepts_itip_reply_and_logs_it() {
         )
         .await
         .unwrap();
-    assert!(resp.status().is_success(), "status: {}", resp.status());
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
 
     let snap = log.snapshot();
     let reply = snap
@@ -2290,6 +2296,53 @@ async fn schedule_outbox_post_accepts_itip_reply_and_logs_it() {
             .unwrap()
             .contains("METHOD:REPLY")
     );
+}
+
+#[tokio::test]
+async fn schedule_outbox_serves_authored_recipient_results_verbatim() {
+    let response = r#"<C:schedule-response xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">
+  <C:response>
+    <C:recipient><D:href>mailto:other@example.test</D:href></C:recipient>
+    <C:request-status>2.0;Success</C:request-status>
+  </C:response>
+  <C:response>
+    <C:recipient><D:href>mailto:organizer@example.test</D:href></C:recipient>
+    <C:request-status>5.1;Service unavailable</C:request-status>
+  </C:response>
+</C:schedule-response>"#;
+    let source = format!(
+        r#"fixture({{ name = "staged-outbox" }})
+        account({{ id = "self", name = "self@example.test", is_personal = true }})
+        caldav({{ schedule_response_xml = {response:?} }})"#
+    );
+    let fix = saehrimnir::lua::load_source(&source, "staged-outbox").unwrap();
+    let log = saehrimnir::request_log::RequestLog::default();
+    let shared = SharedHandles::for_test(fix).with_request_log(log.clone());
+    let app = caldav::router(caldav::AppState { shared });
+    let resp = app
+        .oneshot(
+            Request::post("/calendars/self/outbox/")
+                .header("Recipient", "MAILTO:organizer@example.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()[header::CONTENT_TYPE],
+        "application/xml; charset=utf-8"
+    );
+    assert_eq!(
+        resp.into_body().collect().await.unwrap().to_bytes(),
+        response
+    );
+    let requests = log.snapshot();
+    let reply = requests
+        .iter()
+        .find(|e| e.detail["schedule_reply"] == true)
+        .unwrap();
+    assert_eq!(reply.detail["recipient"], "MAILTO:organizer@example.test");
 }
 
 /// CalDAV RSVP round trip: the ATTENDEE line carries PARTSTAT on read,

@@ -1181,9 +1181,7 @@ fn delete_calendar(
         .expect("static calendar DELETE response builds")
 }
 
-/// Capture the client's explicit iTIP REPLY with its Originator and
-/// Recipient headers and return a bare 200. The client accepts the empty
-/// body as success. Its follow-up PUT persists the participation status.
+/// Capture the explicit iTIP REPLY and serve the fixture's response body.
 fn handle_schedule_outbox(
     state: &AppState,
     path: &str,
@@ -1209,14 +1207,15 @@ fn handle_schedule_outbox(
         }),
         connection_id,
     );
+    let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
     Response::builder()
         .status(StatusCode::OK)
         .header(
             axum::http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/xml; charset=utf-8"),
         )
-        .body(Body::empty())
-        .expect("static schedule-outbox response builds")
+        .body(Body::from(fixture.caldav.schedule_response_xml.clone()))
+        .expect("schedule-outbox response builds")
 }
 
 fn precondition_failed(msg: &str) -> Response {

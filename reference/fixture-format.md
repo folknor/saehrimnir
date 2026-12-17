@@ -1383,6 +1383,24 @@ Defaults to `true`, so a fixture without the block behaves exactly as
 it did before the block existed. Canonical fixture:
 `fixtures/calendar-no-scheduling.toml`.
 
+`schedule_response_xml` is an optional UTF-8 string in `[caldav]` or
+`caldav({ ... })`. The outbox serves the string verbatim as its HTTP 200
+body on every POST, across all accounts in the fixture. The body defaults
+to empty. A nonempty body requires scheduling to be enabled. The loader
+leaves the XML as authored, so tests can stage malformed or ambiguous
+responses as well as individual recipient results.
+
+```toml
+[caldav]
+schedule_response_xml = '''
+<C:schedule-response xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">
+  <C:response>
+    <C:recipient><D:href>mailto:organizer@example.test</D:href></C:recipient>
+    <C:request-status>5.1;Service unavailable</C:request-status>
+  </C:response>
+</C:schedule-response>'''
+```
+
 ## SMTP provider behaviour (optional)
 
 ```toml

@@ -455,20 +455,29 @@ fn builder_jmap(state: &mut State) -> dellingr::Result<u8> {
     Ok(0)
 }
 
-/// `caldav({ scheduling = true|false })`. Optional; omitting it (or
-/// omitting the key) leaves the CalDAV surface advertising RFC 6638
-/// scheduling, which is what every fixture did before the block
-/// existed. Set `scheduling = false` to stage a plain RFC 4791 store,
-/// the server shape a client's derived `event_rsvp = false` describes.
-/// Rejected on a second call so a scenario cannot shadow itself.
+/// Lua twin of the TOML [caldav] block.
 fn builder_caldav(state: &mut State) -> dellingr::Result<u8> {
     require_one_table_arg(state, "caldav")?;
     let scheduling = read_bool_opt(state, 1, "scheduling")?;
+    let schedule_response_xml = match lookup(state, 1, "schedule_response_xml")? {
+        LuaType::Nil => String::new(),
+        LuaType::String => {
+            let Ok(xml) = std::str::from_utf8(state.to_bytes(-1)?) else {
+                return fail(state, "field \"schedule_response_xml\" must be UTF-8");
+            };
+            xml.to_owned()
+        }
+        _ => return fail(state, "field \"schedule_response_xml\" must be a string"),
+    };
+    state.pop(1)?;
     let builder = builder_mut(state)?;
     if builder.caldav.is_some() {
         return fail(state, "caldav { ... } may only be called once");
     }
-    builder.caldav = Some(crate::fixture::RawCalDav { scheduling });
+    builder.caldav = Some(crate::fixture::RawCalDav {
+        scheduling,
+        schedule_response_xml,
+    });
     Ok(0)
 }
 

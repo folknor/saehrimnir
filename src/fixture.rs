@@ -4334,7 +4334,7 @@ pub struct AnnounceTrigger {
 
 /// Fixture-side CalDAV server capabilities.
 ///
-/// One knob today: whether the mock exposes explicit RSVP discovery and the outbox.
+/// Controls explicit RSVP discovery, outbox access and the outbox response.
 /// It exists because a client can DERIVE a capability from discovery
 /// rather than hardcoding it - the CalDAV client computes
 /// whether it supports event RSVP from whether the principal PROPFIND
@@ -4360,6 +4360,8 @@ pub struct CalDavConfig {
     /// less honest scenario - a half-scheduling server - so the knob
     /// is deliberately all-or-nothing.
     pub scheduling: bool,
+    /// Fixture-authored UTF-8 body served verbatim by an enabled outbox.
+    pub schedule_response_xml: String,
 }
 
 impl CalDavConfig {
@@ -4373,7 +4375,10 @@ impl CalDavConfig {
 
 impl Default for CalDavConfig {
     fn default() -> Self {
-        Self { scheduling: true }
+        Self {
+            scheduling: true,
+            schedule_response_xml: String::new(),
+        }
     }
 }
 
@@ -7614,6 +7619,8 @@ pub(crate) struct RawAnnounce {
 pub(crate) struct RawCalDav {
     #[serde(default)]
     pub(crate) scheduling: Option<bool>,
+    #[serde(default)]
+    pub(crate) schedule_response_xml: String,
 }
 
 /// TOML form: `[smtp] file_sent = true`. See [`SmtpConfig`].
@@ -8217,9 +8224,13 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
             scheduling: raw_caldav
                 .scheduling
                 .unwrap_or(CalDavConfig::default().scheduling),
+            schedule_response_xml: raw_caldav.schedule_response_xml,
         },
         None => CalDavConfig::default(),
     };
+    if !caldav.scheduling && !caldav.schedule_response_xml.is_empty() {
+        return Err("caldav.schedule_response_xml requires scheduling to be enabled".into());
+    }
     let smtp = SmtpConfig {
         file_sent: raw.smtp.and_then(|s| s.file_sent).unwrap_or(false),
     };
@@ -11481,6 +11492,24 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
         );
         let fixture = parse(&format!("{source}\n[caldav]\nscheduling = false\n")).unwrap();
         assert_eq!(fixture.calendars[0].id, "outbox");
+    }
+
+    #[test]
+    fn caldav_schedule_response_loads_from_toml_and_lua() {
+        let xml = "<schedule-response/>";
+        let toml = format!("{MINIMAL}\n[caldav]\nschedule_response_xml = '{xml}'\n");
+        let fixture = parse(&toml).unwrap();
+        assert!(fixture.caldav.scheduling);
+        assert_eq!(fixture.caldav.schedule_response_xml, xml);
+        let lua = format!(
+            r#"fixture({{ name = "schedule-response" }})
+            account({{ id = "acct-1", name = "user@example.test", is_personal = true }})
+            caldav({{ schedule_response_xml = {xml:?} }})"#
+        );
+        let lua = crate::lua::load_source(&lua, "schedule-response").unwrap();
+        assert_eq!(lua.caldav, fixture.caldav);
+        let disabled = parse(&format!("{toml}\nscheduling = false\n")).unwrap_err();
+        assert!(disabled.contains("caldav.schedule_response_xml requires scheduling"));
     }
 
     #[test]

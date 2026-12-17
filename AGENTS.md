@@ -2056,10 +2056,11 @@ to enabled.
 `fixtures/calendar-no-scheduling.toml` mirrors
 `calendar-rsvp-small.toml` field for field so the advertised
 scheduling is the only difference between them.
-`POST` on the outbox accepts the iTIP
-REPLY with a bare 2xx and records `schedule_reply` /
-`originator` / `recipient` / `itip` in the request log; there is no
-schedule-response XML, no inbox, and no delivery to the organizer.
+`POST` on the outbox captures the iTIP REPLY and records
+`schedule_reply` / `originator` / `recipient` / `itip` in the request
+log. Its HTTP 200 body defaults to empty. A fixture can set
+`[caldav] schedule_response_xml` to stage recipient results. The inbox
+and delivery to the organizer are outside the modeled surface.
 `tests/caldav.rs` covers the combined discovery request with scheduling
 enabled and disabled, and separate requests for individual properties.
 

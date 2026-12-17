@@ -496,7 +496,8 @@ principals and the scheduling outbox. The RSVP flow uses explicit
 iTIP REPLY POSTs as in draft-desruisseaux-caldav-sched-04. The draft's
 `calendar-schedule` token requires a scheduling inbox and per-recipient
 responses. RFC 6638's `calendar-auto-schedule` token covers automatic
-scheduling on calendar writes. The mock models reply capture only.
+scheduling on calendar writes. The mock captures replies and can stage
+scheduling responses.
 
 With `[caldav] scheduling = true` (the default), principal PROPFIND
 returns the requested `calendar-user-address-set` (the account's
@@ -512,9 +513,15 @@ While scheduling is enabled, the fixture reserves the calendar id
 `outbox` for the scheduling endpoint. With scheduling disabled, that
 id is available for ordinary calendars.
 
-The outbox accepts the client's iTIP REPLY and returns an empty
-HTTP 200. The request log captures the Originator and Recipient
-headers and the iTIP body. The subsequent event PUT persists the
+The outbox captures the iTIP REPLY and returns HTTP 200 with
+`Content-Type: application/xml; charset=utf-8`. The body is empty by
+default. Set `[caldav] schedule_response_xml` to serve a fixture-authored
+body verbatim on every outbox POST. A CalDAV `schedule-response` can
+report separate results using a `response` per recipient, each with a
+`recipient` containing a DAV `href` and a CalDAV `request-status`.
+Use the event organizer's address to stage the result the RSVP client
+checks before its event PUT. The request log captures the Originator
+and Recipient headers and the iTIP body. The event PUT persists the
 attendee's PARTSTAT.
 
 ## Mutations
@@ -662,8 +669,6 @@ Bearer header, 401 `invalid_token` for a rejected token); see
 - Structured VEVENT attachments. A body's VTIMEZONE is accepted but
   never evaluated: its TZID is resolved from the bundled tzdb, and none
   is emitted.
-- The schedule-response XML. The client accepts an empty successful
-  response and reads per-recipient status when an XML body is present.
 
 The client sends no PROPPATCH, ACL,
 free-busy, schedule-inbox or `param-filter` request, and writes RDATE

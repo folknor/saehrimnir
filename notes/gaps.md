@@ -17,7 +17,7 @@ unsolicited FETCH responses (bifrost#9).
 
 ## CalDAV: scheduling delivery (deliberate slice)
 
-The mock serves explicit RSVP discovery and logs outbox replies. The
-client accepts its empty success response and also supports
-per-recipient statuses in scheduling response XML. See
+The mock serves explicit RSVP discovery, logs outbox replies and can
+serve fixture-authored scheduling responses. Scheduling delivery and
+the inbox are outside the modeled surface. See
 `reference/ratatoskr-caldav-surface.md` for the modeled surface.
