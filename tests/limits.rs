@@ -242,6 +242,59 @@ async fn get_all_over_the_limit_is_request_too_large_never_truncated() {
     assert_eq!(name, "Mailbox/get", "{v}");
 }
 
+/// An account holding more identities than `maxObjectsInGet` cannot be
+/// listed: `Identity/get` without `ids` (bifrost's listing) is
+/// `requestTooLarge`, never a truncated list, and JMAP offers no
+/// `Identity/query` to page it. A by-id read and a submission naming an
+/// identity still work, so the account stays send-capable.
+#[tokio::test]
+async fn identity_listing_over_the_limit_is_request_too_large() {
+    let path = "fixtures/jmap-many-identities.lua";
+    let fix = saehrimnir::fixture::load(std::path::Path::new(path)).unwrap();
+    assert!(
+        fix.send_as_for("account-1").count() > saehrimnir::jmap_limits::MAX_OBJECTS_IN_GET,
+        "the fixture must hold more identities than the advertised limit"
+    );
+    let app = router(path);
+    for args in [
+        json!({"accountId": "account-1"}),
+        json!({"accountId": "account-1", "ids": null, "properties": ["id", "email"]}),
+    ] {
+        let (name, v) = call(&app, "Identity/get", args.clone()).await;
+        assert_eq!(name, "error", "{args}: {v}");
+        assert_eq!(v["type"], "requestTooLarge", "{args}");
+    }
+    let (name, v) = call(
+        &app,
+        "Identity/get",
+        json!({"accountId": "account-1", "ids": ["identity-alias-500", "identity-account-1-test_example_com"]}),
+    )
+    .await;
+    assert_eq!(name, "Identity/get", "{v}");
+    assert_eq!(v["list"][0]["email"], "alias-500@example.com");
+    assert_eq!(v["list"][1]["email"], "test@example.com");
+
+    let body = json!({
+        "using": [
+            "urn:ietf:params:jmap:core",
+            "urn:ietf:params:jmap:mail",
+            "urn:ietf:params:jmap:submission"
+        ],
+        "methodCalls": [["EmailSubmission/set", {
+            "accountId": "account-1",
+            "create": { "s": {
+                "identityId": "identity-account-1-test_example_com",
+                "emailId": "draft-001",
+            } },
+            "onSuccessUpdateEmail": { "#s": { "mailboxIds": { "mbx-sent": true } } },
+        }, "c"]],
+    });
+    let (status, v) = post(&app, "/jmap/api", &body).await;
+    assert_eq!(status, StatusCode::OK);
+    let set = &v["methodResponses"][0][1];
+    assert_eq!(set["created"]["s"]["id"], "submission-1", "{v}");
+}
+
 #[tokio::test]
 async fn set_over_the_limit_is_request_too_large_and_changes_nothing() {
     let app = router("fixtures/jmap-incremental.lua");

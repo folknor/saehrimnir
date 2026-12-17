@@ -478,16 +478,46 @@ pub(crate) fn field_mailboxes(block: &str, name: &str) -> Value {
 }
 
 /// Every mailbox address of every `name` field in the block, in order.
+/// A member the parser found no address in (a bare display name, an
+/// empty field) is skipped, never returned as `""`.
+///
+/// Addresses come from `mail-parser`, which keeps a quoted local part
+/// spelled as written (`"a b"@x`). Known limit of mail-parser 1.0.6: in
+/// the angle-addr form (`Name <"a>b"@x>`) it closes the address at the
+/// first `>` even inside the quoted local part, so that address comes
+/// back broken; the bare addr-spec form (`"a>b"@x`) is read whole. Every
+/// path that parses a raw header through this module shares the limit.
 pub(crate) fn field_addresses(block: &str, name: &str) -> Vec<String> {
     split_fields(block)
         .iter()
         .filter(|(n, _)| n.eq_ignore_ascii_case(name))
-        .flat_map(|(_, raw)| match addresses(raw) {
-            Value::Array(list) => list,
-            _ => vec![],
-        })
-        .filter_map(|m| m["email"].as_str().map(str::to_string))
+        .flat_map(|(_, raw)| mailbox_addresses(raw))
         .collect()
+}
+
+/// The first mailbox address of the LAST `name` field in the block, the
+/// address RFC 8621 section 7 derives an envelope MAIL FROM from: `None`
+/// when the block has no such field, `Some(None)` when the last one is
+/// present but yields no address.
+pub(crate) fn last_field_first_address(block: &str, name: &str) -> Option<Option<String>> {
+    let (_, raw) = split_fields(block)
+        .into_iter()
+        .rev()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))?;
+    Some(mailbox_addresses(raw).into_iter().next())
+}
+
+/// The non-empty mailbox addresses of one address field value.
+fn mailbox_addresses(raw: &str) -> Vec<String> {
+    match addresses(raw) {
+        Value::Array(list) => list
+            .iter()
+            .filter_map(|m| m["email"].as_str())
+            .filter(|e| !e.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => vec![],
+    }
 }
 
 /// Every field of a header block, in order, as `(name, value)` with the

@@ -532,7 +532,12 @@ there.
   anonymous ranged-PUT session routes merged outside the bearer layer,
   `createLink`), `exchange_ids.rs` (`translateExchangeIds` and the
   mock's EWS handle of a mailbox record, `ews.` + hex of the REST id,
-  which `src/ews/` resolves in a mixed `MoveItem`).
+  which `src/ews/` resolves in a mixed `MoveItem`),
+  `extended_properties.rs` (the modelled `singleValueExtendedProperties`
+  - the two reaction properties and the reply-threading
+  `String 0x1042` / `String 0x1039` - with the one id parser, `$filter`
+  grammar, projection, write gate and clear every read, write, DELETE
+  and the recovery search go through).
 - `src/delta_rounds.rs` - server-side sync state for Graph
   `calendarView/delta`: content-addressed snapshots (window plus each
   row's digest) and frozen rounds, in a bounded per-server
@@ -658,14 +663,18 @@ there.
   without changing the reply; the startup claim by name grammar.
 - `tests/limits.rs` - the advertised JMAP limits: advertised equals
   enforced, `maxCallsInRequest`, `requestTooLarge` on `/get` (explicit
-  and `ids: null`) and `/set`, `maxChanges` validation and paging
-  through intermediate states.
+  and `ids: null`, an over-limit identity listing included) and `/set`,
+  `maxChanges` validation and paging through intermediate states.
 - `tests/submission.rs` - JMAP submissions and the `Email/set` create
   body: the scheduled-send lifecycle (pending, `EmailSubmission/get`,
   `ifInState`-guarded cancel, `cannotUnsend`, destroy), FUTURERELEASE
   and envelope validation, two-phase `onSuccess*`, uploaded attachments
   and the generated Message-ID on create, `blobNotFound`, and
-  `Email/queryChanges`.
+  `Email/queryChanges`. Against `fixtures/submission-identities.toml`:
+  the derived MAIL FROM (Sender, last fields, the identity and wildcard
+  fallbacks), recipient dedupe by mailbox, quoted local parts as the
+  mailbox they spell, the mail-parser angle-addr limit, and
+  `#creationId` identity ids.
 - `tests/change_attachments.rs` - a change-script `email_create` with
   an attachment (`fixtures/change-attachment.toml`).
 - `tests/identity.rs` - JMAP Identity tests: implicit primary,
@@ -886,6 +895,15 @@ there.
   and chained References headers.
 - `fixtures/jmap-many-folders.lua` - 1,000 generated folders in a
   four-way tree, plus Inbox.
+- `fixtures/jmap-many-identities.lua` - one send-capable account with
+  more sending identities than `maxObjectsInGet` (500 looped aliases
+  plus the primary): its `Identity/get` listing is `requestTooLarge`,
+  by-id reads and submissions still work.
+- `fixtures/submission-identities.toml` - the identity shapes a
+  submission is judged against (a concrete alias, a quoted local part
+  holding `>`, a `*@domain` wildcard) plus a second account whose
+  identity must not be borrowable; the tests import the raw messages
+  they submit.
 - `fixtures/jmap-oauth.toml` - bearer-enforced
   (`[oauth] enforce = true`) variant of jmap-small. Drives the
   revoked-token-recovery flow asserted in `tests/api.rs`.
@@ -1048,22 +1066,30 @@ JMAP identities: `Identity/get`, `Identity/changes` and `Identity/set`
 (update only) in `src/jmap_identity.rs`, projecting the fixture's
 sending identities (`[[send_as]]` rows, shared with Gmail `sendAs`).
 They ride the `urn:ietf:params:jmap:submission` capability every
-account advertises, and bifrost reads them for settings, for a send
-through a shared / delegate account (against the FOREIGN account's
-id) and for a scheduled send naming an identity but no From. Every
-account has at least its own-address primary row, so that send always
-finds a concrete identity. Lookups and updates are scoped to the
-request's `accountId`. Create, and destroy of an existing identity,
-are per-item `forbidden` (`mayDelete: false`); a real update advances the account state via
-`identity_updated`, which `Identity/changes` walks. `EmailSubmission/set`
-refuses a present `identityId` the account does not hold
-(`invalidProperties`, before any onSuccess action) and accepts an
-omitted one, which bifrost's raw-MIME send sends. With one present,
-the message From (read from the assembled header block) must be an
-address the identity covers (`forbiddenFrom`) and so must an explicit
-envelope MAIL FROM (`forbiddenMailFrom`); a wildcard `*@domain`
-identity covers its whole domain. See `reference/ratatoskr-jmap-surface.md`
-§ "Identities".
+account advertises, and bifrost reads them for settings, before every
+send (by id, or the full listing it selects an identity from; a send
+through a shared / delegate account reads the FOREIGN account's) and
+for a scheduled send naming an identity but no From. Every account has
+at least its own-address primary row, so a send always finds a
+concrete identity. Lookups and updates are scoped to the request's
+`accountId`. A listing over `maxObjectsInGet` is `requestTooLarge`
+(the dispatcher's check, as on every `/get`);
+`fixtures/jmap-many-identities.lua` stages one. Create, and destroy of
+an existing identity, are per-item `forbidden` (`mayDelete: false`); a
+real update advances the account state via `identity_updated`, which
+`Identity/changes` walks. `EmailSubmission/set` requires an
+`identityId` of the account (RFC 8621 section 7; omitted, unknown or
+foreign is `invalidProperties` before any onSuccess action, a
+`#creationId` resolving first), and the message From (read from the
+assembled header block) must be an address the identity covers
+(`forbiddenFrom`), and so must an explicit envelope MAIL FROM
+(`forbiddenMailFrom`). Addresses compare as addr-specs
+(`jmap_identity::identity_permits`): domain case-insensitively, local
+part exactly once unquoted, a bare `*@domain` identity covering its
+whole domain. An omitted envelope derives MAIL FROM from Sender else
+From, falling back to the identity (RFC 8621 section 7). See
+`reference/ratatoskr-jmap-surface.md` § "Identities" and
+"Submissions".
 Any `Email/set` create or update whose result would be an EMPTY
 `mailboxIds` is refused with a per-item `invalidProperties` `SetError`
 (RFC 8621 §4.1.1: an Email always belongs to at least one Mailbox, and
@@ -1438,7 +1464,9 @@ bifrost's message-search `$filter` and KQL `$search` through
 than the full list; plus POST = draft create -
 the handler branches on `Content-Type`: `application/json` stores a
 `$draft` Email from the structured Message [Drafts-role mailbox, or
-the first mailbox], while `text/plain` is bifrost's raw-MIME import
+the first mailbox; its reply-threading extended properties become the
+draft's In-Reply-To / References, see "Reply threading" below], while
+`text/plain` is bifrost's raw-MIME import
 (`send_raw_message` - the channel ratatoskr's MDN read-receipt
 dispatch uses) carrying STANDARD base64 of the RFC822 octets, parsed
 into the `$draft` via `create_draft_mime_core` and addressed per the
@@ -1513,6 +1541,28 @@ with the cached reaction stranded. All three not-applicable cases
 therefore answer 404 - unknown message, an unmodelled property id,
 and an already-empty slot (real Graph has no navigation entry to
 delete either).
+
+Reply threading: bifrost's Graph draft create, draft update and send
+carry In-Reply-To as `String 0x1042` (PidTagInReplyToId) and
+References as `String 0x1039` (PidTagInternetReferences), since Graph
+refuses the standard headers in `internetMessageHeaders`. The property
+IS the header field (`src/graph/extended_properties.rs`): a read
+returns the field from the assembled header block, so every message,
+received and raw-bytes ones included, exposes its own; a JSON draft
+create or a PATCH (routed or `$batch`) writes the value byte for byte
+into `Email::in_reply_to` / `references`, so the draft and the Sent
+copy its send files carry it on every surface; `DELETE
+.../singleValueExtendedProperties/String%200x1042` clears it (404 when
+absent). A value the renderer cannot reproduce exactly (control
+character, blank, leading / trailing / repeated space, over one header
+line) is refused 400, and a write or clear needs a structured draft
+judged on the stored message (no `$draft`: 400
+`ErrorInvalidPropertyUpdateSentMessage`; raw-MIME draft or raw JMAP
+`header:` field: 400), never a 404 for a present property. A write
+that changes the bytes gives the message a fresh IMAP UID in each of
+its mailboxes. The JSON draft does not join its parent's
+conversation, and JMAP / Gmail see the edited bytes under the same id;
+see `reference/ratatoskr-graph-surface.md` § "Reply threading".
 
 Message reactions: per-email `reaction_type` / `reaction_count`
 fixture slots project onto the `singleValueExtendedProperties`

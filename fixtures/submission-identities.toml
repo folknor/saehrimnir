@@ -1,0 +1,54 @@
+name = "submission-identities"
+
+# The identity shapes an EmailSubmission is judged against: a concrete
+# alias, an alias whose quoted local part holds a `>`, and a wildcard
+# domain identity, plus a second account whose identity a request must
+# not be able to borrow. No mail: the tests upload and import the raw
+# messages they submit, so each header shape is spelled where it is
+# asserted. Drives the identity and envelope-derivation tests in
+# tests/submission.rs.
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+primary = true
+
+[[account]]
+id = "account-2"
+name = "other@example.org"
+
+[[mailbox]]
+id = "mbx-drafts"
+account_id = "account-1"
+name = "Drafts"
+role = "drafts"
+sort_order = 0
+
+[[mailbox]]
+id = "mbx-sent"
+account_id = "account-1"
+name = "Sent"
+role = "sent"
+sort_order = 1
+
+[[mailbox]]
+id = "mbx-other-inbox"
+account_id = "account-2"
+name = "Inbox"
+role = "inbox"
+sort_order = 0
+
+[[send_as]]
+account_id = "account-1"
+id = "identity-alias"
+send_as_email = "alias@example.com"
+
+[[send_as]]
+account_id = "account-1"
+id = "identity-quoted"
+send_as_email = '"a>b"@example.com'
+
+[[send_as]]
+account_id = "account-1"
+id = "identity-wild"
+send_as_email = "*@wild.example"

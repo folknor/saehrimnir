@@ -28,10 +28,11 @@
 //! cancel does not undo that unless the cancel itself asks for an
 //! `onSuccess*` action.
 //!
-//! An omitted `identityId` is accepted (bifrost's raw-MIME send creates
-//! its submission without one) and stored as `null`. Such a row can be
-//! canceled; bifrost's reschedule refuses it before writing, which is the
-//! client's rule, not this server's.
+//! Every create must name an `identityId` of the request's account (RFC
+//! 8621 section 7 makes it required; Stalwart refuses an omitted one the
+//! same way), so every row has one and the From check runs on every
+//! submission. bifrost names one on every send, its raw-MIME lane
+//! included.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,9 +42,10 @@ use serde_json::{Map, Value, json};
 
 use crate::fixture::{Email, Fixture, MutationDiff};
 use crate::jmap::{
-    apply_email_patch, deleted_keyword_refusal, identity_permits, invalid_property,
-    parse_destroy_ids, patch_sets_deleted_keyword, require_account, set_error, set_response,
+    apply_email_patch, deleted_keyword_refusal, invalid_property, parse_destroy_ids,
+    patch_sets_deleted_keyword, require_account, set_error, set_response,
 };
+use crate::jmap_identity::{AddrSpec, identity_permits, same_mailbox};
 use crate::jmap_scope::{CreatedIds, SetScope};
 
 /// One account's submissions plus the counters behind their ids and the
@@ -64,7 +66,7 @@ pub struct Submission {
     pub id: String,
     pub email_id: String,
     pub thread_id: String,
-    pub identity_id: Option<String>,
+    pub identity_id: String,
     pub envelope: Envelope,
     pub send_at: Timestamp,
     pub undo_status: UndoStatus,
@@ -330,7 +332,7 @@ fn serialize(s: &Submission, properties: &[&str]) -> Value {
     for p in properties {
         let v = match *p {
             "id" => Value::String(s.id.clone()),
-            "identityId" => s.identity_id.clone().map_or(Value::Null, Value::String),
+            "identityId" => Value::String(s.identity_id.clone()),
             "emailId" => Value::String(s.email_id.clone()),
             "threadId" => Value::String(s.thread_id.clone()),
             "envelope" => s.envelope.to_json(),
@@ -354,7 +356,7 @@ struct PlannedCreate {
     create_id: String,
     email_id: String,
     thread_id: String,
-    identity_id: Option<String>,
+    identity_id: String,
     envelope: Envelope,
     send_at: Timestamp,
     undo_status: UndoStatus,
@@ -618,34 +620,39 @@ fn plan_create(
         .iter()
         .find(|e| e.id == email_id && e.account_id == account_id && e.jmap_visible())
         .ok_or_else(|| invalid_property("emailId", &format!("emailId {email_id:?} not found")))?;
-    // RFC 8621 section 7.5: an `identityId` the account does not hold is
-    // `invalidProperties`, refused before any onSuccess action can file
-    // or destroy the email. Identities are the account's `[[send_as]]`
-    // rows, the set `Identity/get` returns. An OMITTED `identityId` is
-    // accepted although section 7 requires it: bifrost's raw-MIME send
-    // (the read-receipt path) creates its submission without one, and
-    // refusing it would fail that consumer flow on a client gap this mock
-    // cannot fix. A present-but-null or non-string value is refused.
     let explicit = parse_envelope(sub)?;
-    let identity = match sub.get("identityId") {
-        None => None,
-        Some(identity) => {
-            let Some(row) = identity
-                .as_str()
-                .and_then(|id| fix.send_as_for(account_id).find(|s| s.id == id))
-            else {
-                return Err(invalid_property(
-                    "identityId",
-                    &format!("identityId {identity} is not an identity of this account"),
-                ));
-            };
-            submission_sender_refusal(email, explicit.as_ref(), &row.send_as_email)?;
-            Some((row.id.clone(), row.send_as_email.clone()))
-        }
+    // RFC 8621 section 7: `identityId` is required. One that is omitted,
+    // not a string, or not an identity of the request's account is
+    // `invalidProperties`, refused before any onSuccess action can file
+    // or destroy the email. A `#creationId` resolves through the
+    // request's creation ids (RFC 8620 section 5.3) before the account
+    // lookup, and the resolved id is what the row stores. Identities are
+    // the account's `[[send_as]]` rows, the set `Identity/get` returns.
+    let not_an_identity = |what: &str| {
+        invalid_property(
+            "identityId",
+            &format!("identityId {what} is not an identity of this account"),
+        )
     };
+    let raw_identity = match sub.get("identityId") {
+        None => {
+            return Err(invalid_property(
+                "identityId",
+                "identityId is required (RFC 8621 section 7)",
+            ));
+        }
+        Some(Value::String(id)) => id,
+        Some(other) => return Err(not_an_identity(&other.to_string())),
+    };
+    let identity_id = SetScope::new(account_id, created).resolve(raw_identity, "identityId")?;
+    let identity = fix
+        .send_as_for(account_id)
+        .find(|s| s.id == identity_id)
+        .ok_or_else(|| not_an_identity(&format!("{identity_id:?}")))?;
+    let from = submission_sender_refusal(email, explicit.as_ref(), &identity.send_as_email)?;
     let envelope = match explicit {
         Some(envelope) => envelope,
-        None => derive_envelope(email, identity.as_ref().map(|(_, a)| a.as_str())),
+        None => derive_envelope(email, &identity.send_as_email, &from),
     };
     if envelope.rcpt_to.is_empty() {
         return Err(set_error(
@@ -658,7 +665,7 @@ fn plan_create(
         create_id: String::new(),
         email_id,
         thread_id: email.thread_id.clone(),
-        identity_id: identity.map(|(id, _)| id),
+        identity_id,
         envelope,
         send_at,
         undo_status,
@@ -719,30 +726,48 @@ fn hold(mail_from: &EnvelopeAddress, email: &Email) -> Result<(UndoStatus, Times
 }
 
 /// The envelope the server derives when the create gives none (RFC 8621
-/// section 7.5), read from the assembled header block - the bytes the
-/// message would be sent as. MAIL FROM is the identity's address when
-/// the create names one, else the Sender, else the first From mailbox.
-/// RCPT TO is every To, Cc and Bcc mailbox, deduplicated
-/// case-insensitively in header order.
-fn derive_envelope(email: &Email, identity: Option<&str>) -> Envelope {
+/// section 7), read from the assembled header block - the bytes the
+/// message would be sent as. Runs after [`submission_sender_refusal`]
+/// passed, which hands over the message's From mailboxes (non-empty, every
+/// one covered by the identity).
+///
+/// MAIL FROM: the first address of the LAST Sender field when the
+/// message has one, else of the last From field (more than one such
+/// field or address is accepted, not refused: the RFC's SHOULD-reject is
+/// a judgement on client bytes this mock has no reason to make, and
+/// Stalwart does not make it either). That address is used as spelled
+/// when the identity permits it; otherwise the RFC says the identity's
+/// email MUST be used. A wildcard identity's email is a pattern, not a
+/// mailbox, so it falls back instead to the first address of the last
+/// From field, else the first From mailbox - addresses the identity was
+/// just shown to cover. A derived envelope is never refused.
+///
+/// RCPT TO is every To, Cc and Bcc mailbox in header order, deduplicated
+/// by mailbox (domain ASCII case-insensitively, local part exactly once
+/// unquoted; strings that are not addr-specs by exact spelling), keeping
+/// the first spelling. `Sales@x` and `sales@x` may be two mailboxes and
+/// both stay.
+fn derive_envelope(email: &Email, identity: &str, from: &[String]) -> Envelope {
+    use crate::jmap_headers::{field_addresses, last_field_first_address};
     let block = crate::imap::assembled_rfc822_headers(email);
-    let first = |name: &str| {
-        crate::jmap_headers::field_addresses(&block, name)
-            .into_iter()
-            .next()
+    let last_from = || last_field_first_address(&block, "From").flatten();
+    let candidate = last_field_first_address(&block, "Sender").unwrap_or_else(last_from);
+    let mail_from = match candidate {
+        Some(address) if identity_permits(identity, &address) => address,
+        _ if !AddrSpec::parse(identity).is_some_and(|a| a.is_wildcard()) => identity.to_string(),
+        _ => last_from()
+            .or_else(|| from.first().cloned())
+            .unwrap_or_default(),
     };
-    let mail_from = identity
-        .map(str::to_string)
-        .or_else(|| first("Sender"))
-        .or_else(|| first("From"))
-        .unwrap_or_default();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let rcpt_to = ["To", "Cc", "Bcc"]
+    let mut rcpt_to: Vec<EnvelopeAddress> = Vec::new();
+    for address in ["To", "Cc", "Bcc"]
         .iter()
-        .flat_map(|name| crate::jmap_headers::field_addresses(&block, name))
-        .filter(|a| seen.insert(a.to_ascii_lowercase()))
-        .map(EnvelopeAddress::bare)
-        .collect();
+        .flat_map(|name| field_addresses(&block, name))
+    {
+        if !rcpt_to.iter().any(|r| same_mailbox(&r.email, &address)) {
+            rcpt_to.push(EnvelopeAddress::bare(address));
+        }
+    }
     Envelope {
         mail_from: EnvelopeAddress::bare(mail_from),
         rcpt_to,
@@ -753,6 +778,13 @@ fn derive_envelope(email: &Email, identity: Option<&str>) -> Envelope {
 /// Each Address is `{ email, parameters }` with `parameters` an object of
 /// string-or-null values, or null. A malformed envelope is
 /// `invalidProperties` naming `envelope`.
+///
+/// An Address `email` is a single-line string. It may not carry `<` or
+/// `>` unless the whole string is an addr-spec: that catches a client
+/// sending a bracketed SMTP path (`<a@x>`) while still admitting a
+/// quoted local part that contains one (`"a>b"@x`). No other address
+/// syntax is enforced here; the sender checks judge MAIL FROM against
+/// the identity, and a string that is not an addr-spec permits nothing.
 fn parse_envelope(sub: &Value) -> Result<Option<Envelope>, Value> {
     let envelope = match sub.get("envelope") {
         None | Some(Value::Null) => return Ok(None),
@@ -772,7 +804,10 @@ fn parse_envelope(sub: &Value) -> Result<Option<Envelope>, Value> {
         let email = obj
             .get("email")
             .and_then(Value::as_str)
-            .filter(|e| !e.contains(['\r', '\n', '\0', '<', '>']))
+            .filter(|e| {
+                !e.contains(['\r', '\n', '\0'])
+                    && (!e.contains(['<', '>']) || AddrSpec::parse(e).is_some())
+            })
             .ok_or_else(|| bad(&format!("{what}.email must be a string")))?;
         let parameters = match obj.get("parameters") {
             None | Some(Value::Null) => None,
@@ -809,22 +844,24 @@ fn parse_envelope(sub: &Value) -> Result<Option<Envelope>, Value> {
     Ok(Some(Envelope { mail_from, rcpt_to }))
 }
 
-/// RFC 8621 section 7.5 / 9.6 sender checks for a submission naming an
-/// identity whose address is `identity`: every From mailbox of the
-/// message must be one the identity may send as (`forbiddenFrom`; a
-/// message with no From has nothing it may send as), and an explicit
-/// envelope MAIL FROM must be too (`forbiddenMailFrom`; the empty
-/// reverse-path is allowed). The From is read from the ASSEMBLED header
-/// block, every instance and every mailbox, so a raw message is judged
-/// by the bytes it will actually send. An omitted envelope is never an
-/// error: the server derives MAIL FROM from the identity's own address.
-/// The Sender field is not consulted - From names the author, which is
-/// what the identity has to cover.
+/// RFC 8621 section 7.5 / 9.6 sender checks for a submission whose
+/// identity's address is `identity`: every From mailbox of the message
+/// must be one the identity may send as (`forbiddenFrom`; a message with
+/// no From mailbox has nothing it may send as), and an explicit envelope
+/// MAIL FROM must be too (`forbiddenMailFrom`; the empty reverse-path is
+/// allowed). The From is read from the ASSEMBLED header block, every
+/// instance and every mailbox, so a raw message is judged by the bytes
+/// it will actually send. Coverage is [`identity_permits`]: addr-specs
+/// compared as mailboxes, so `"alias"@x` is the mailbox `alias@x`. An
+/// omitted envelope is never an error: [`derive_envelope`] falls back to
+/// an address the identity permits. The Sender field is not consulted -
+/// From names the author, which is what the identity has to cover.
+/// Returns the From mailboxes it judged.
 fn submission_sender_refusal(
     email: &Email,
     envelope: Option<&Envelope>,
     identity: &str,
-) -> Result<(), Value> {
+) -> Result<Vec<String>, Value> {
     let block = crate::imap::assembled_rfc822_headers(email);
     let from = crate::jmap_headers::field_addresses(&block, "From");
     if from.is_empty() || !from.iter().all(|a| identity_permits(identity, a)) {
@@ -846,7 +883,7 @@ fn submission_sender_refusal(
             ));
         }
     }
-    Ok(())
+    Ok(from)
 }
 
 /// Resolve an `EmailSubmission` create's target email id: an explicit

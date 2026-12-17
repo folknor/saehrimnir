@@ -3637,20 +3637,6 @@ fn build_email_from_import(
     Ok((server_id, with_reply_thread(fix, email)))
 }
 
-/// Whether `address` may be sent from by an identity whose address is
-/// `identity`. RFC 8621 section 6: an identity address may be a
-/// wildcard `*@domain`, matching any local part at that domain. Domains
-/// compare case-insensitively, local parts exactly (RFC 5321 section
-/// 2.4).
-pub(crate) fn identity_permits(identity: &str, address: &str) -> bool {
-    let (Some((id_local, id_domain)), Some((local, domain))) =
-        (identity.rsplit_once('@'), address.rsplit_once('@'))
-    else {
-        return false;
-    };
-    id_domain.eq_ignore_ascii_case(domain) && (id_local == "*" || id_local == local)
-}
-
 // ── Mailbox/set ─────────────────────────────────────────────────────
 //
 // RFC 8621 §2.5. v0 supports the `name`, `parentId`, `sortOrder`,
@@ -4596,15 +4582,6 @@ mod tests {
         let (name, body) = dispatch(&f, None, "Email/copy", &json!({}), &[]);
         assert_eq!(name, "error");
         assert_eq!(body.get("type").unwrap(), "unknownMethod");
-    }
-
-    #[test]
-    fn identity_wildcards_match_any_local_part_at_their_domain() {
-        assert!(identity_permits("*@Example.com", "anyone@example.COM"));
-        assert!(identity_permits("me@example.com", "me@EXAMPLE.com"));
-        assert!(!identity_permits("me@example.com", "Me@example.com"));
-        assert!(!identity_permits("*@example.com", "me@sub.example.com"));
-        assert!(!identity_permits("me@example.com", "not-an-address"));
     }
 
     #[test]

@@ -369,16 +369,40 @@ bifrost does issue them against the mock. Reached by (bifrost
 `sync/pim/settings.rs`, `pim/submission.rs`):
 
 - `identities_list` (settings): `Identity/get` with `properties`
-  `id, name, email, replyTo, textSignature, htmlSignature`.
-- `foreign_sending_identity`: a send through a shared / delegate
-  account issues `Identity/get` with the FOREIGN account's
-  `accountId` and takes the first row whose `email` is non-empty and
-  has no `*`; none is `Unsupported(IdentitySelection)`.
+  `id, name, email, replyTo, textSignature, htmlSignature`, no `ids`.
+- `sending_identities`: every send reads the submission account's
+  identities once, before any write - by id when the caller named an
+  identity, else the full listing (`properties` `id, name, email`, no
+  `ids`). A send through a shared / delegate account reads the FOREIGN
+  account's identities against that account's id.
 - `primary_sending_identity`: a scheduled send that names an identity
   id but no From issues a by-id `Identity/get`.
 - `identity_update`: `Identity/set` `update` of `name`,
   `textSignature`, `htmlSignature`, `replyTo`; it requires the id in
   `updated` (silence is an unanswered write).
+
+Every `EmailSubmission/set` create bifrost sends carries an
+`identityId`, chosen on the CLIENT side and never by row order: an
+explicitly selected identity wins; else a structured send takes the
+identity covering its From (exact before wildcard, then by id), and a
+raw-MIME send the one covering every From author, else its single
+Sender; else the account's default - the identity whose address is one
+of the user's own discovered addresses, else the account's only
+concrete identity. Anything else is ambiguous and refused before any
+write (`Unsupported(IdentitySelection)`). A full listing the server
+refuses as `requestTooLarge` cannot be paged (JMAP has no
+`Identity/query`) and refuses `Unsupported(IdentityListingTooLarge)`;
+`fixtures/jmap-many-identities.lua` stages such an account. bifrost
+compares addresses as addr-specs the way the mock does (below). A From
+no identity covers still goes out under the default identity, and the
+server's `forbiddenFrom` is the expected answer. On `OnBehalfOf` the
+From stays the caller's author and Sender names the user's own
+address. Structured sends normally carry an explicit envelope
+following From (one with no recipients leaves it to the server); a raw
+read receipt (top-level `multipart/report` with report-type
+`disposition-notification`) carries one with an EMPTY `mailFrom.email`
+and RCPT TO from its own To, Cc and Bcc; other raw sends leave the
+envelope to the server.
 
 Mock contract:
 
@@ -407,21 +431,25 @@ Mock contract:
   `oldState == newState`. An empty string and an absent value are one
   state.
 - The session limits and `maxChanges` apply here as on every other
-  method (see "Advertised limits").
+  method (see "Advertised limits"): an account with more identities
+  than `maxObjectsInGet` answers a listing without `ids` with
+  `requestTooLarge`, never a truncated list, while a by-id read still
+  works.
 - `Identity/changes` reports only `updated` (rows are never created or
   destroyed at runtime); unknown / evicted `sinceState` is
   `cannotCalculateChanges`.
-- `EmailSubmission/set` resolves a present `identityId` against these
-  rows for the request's account: an unknown, cross-account, `null` or
-  non-string value is a per-item `invalidProperties` naming
-  `identityId`, refused before any `onSuccess*` action can file or
-  destroy the email. An OMITTED `identityId` is accepted, although
-  RFC 8621 §7 makes the property required: bifrost's raw-MIME send
-  (the read-receipt path) creates its submission without one, and
-  refusing it would fail that consumer flow.
-- With an `identityId` present, the submission is also checked against
-  that identity's address (RFC 8621 §7.5 / §9.6), after `identityId`
-  and before any `onSuccess*` action:
+- `EmailSubmission/set` requires an `identityId` (RFC 8621 §7) and
+  resolves it against these rows for the request's account: an
+  omitted, unknown, cross-account, `null` or non-string value is a
+  per-item `invalidProperties` naming `identityId`, refused before any
+  `onSuccess*` action can file or destroy the email. A `#creationId`
+  value resolves through the request's creation ids first (RFC 8620
+  §5.3), and the row stores the resolved id. The mock catches a client
+  regressing to an omitted `identityId`; Stalwart refuses one the same
+  way.
+- The submission is also checked against that identity's address
+  (RFC 8621 §7.5 / §9.6), after `identityId` and before any
+  `onSuccess*` action:
   - every From mailbox of the message - every From field and every
     mailbox in it, read from the ASSEMBLED header block, so a raw
     message is judged by the bytes it sends - must be one the identity
@@ -435,15 +463,26 @@ Mock contract:
     send as, else `forbiddenMailFrom`; the empty reverse-path is
     allowed. An omitted or `null` envelope is never an error (the
     server derives it, see "Submissions"). A malformed envelope - not
-    an object, an Address without a single-line string `email`,
-    `parameters` not an object of string-or-null values, `rcptTo` not
-    an array - is `invalidProperties` naming `envelope`, with or
-    without an `identityId`.
-  - An identity address may be a wildcard `*@domain` (RFC 8621 §6): it
-    permits any local part at that domain. Domains compare
-    case-insensitively, local parts exactly.
-  With no `identityId` neither check runs (see the omitted-identity
-  rule above).
+    an object, an Address without a single-line string `email`, an
+    `email` holding `<` or `>` that is not an addr-spec (a bracketed
+    SMTP path; `"a>b"@x` is fine), `parameters` not an object of
+    string-or-null values, `rcptTo` not an array - is
+    `invalidProperties` naming `envelope`. No other envelope address
+    syntax is enforced.
+  - Addresses compare as addr-specs (`identity_permits` in
+    `src/jmap_identity.rs`): the domain ASCII case-insensitively, the
+    local part exactly once a quoted-string is unquoted, so an identity
+    `alias@x` covers a From `"alias"@x` (RFC 5322 §3.4.1). A string
+    that is not an addr-spec covers and is covered by nothing. An
+    identity address with the BARE local part `*` is a wildcard
+    `*@domain` (RFC 8621 §6) permitting any address at that domain; a
+    quoted `"*"@domain` is the literal mailbox named `*`.
+  - The From is read from the raw header with `mail-parser`, which
+    keeps a quoted local part as written. Known limit of mail-parser
+    1.0.6: in the angle-addr form `Name <"a>b"@x>` it ends the address
+    at the first `>` inside the quotes, so such a From comes back broken
+    and is refused `forbiddenFrom`; the bare `"a>b"@x` form is read
+    whole. `tests/submission.rs` pins both so a fixed parser shows up.
 
 ## Submissions
 
@@ -476,15 +515,25 @@ Mock contract:
   It is the `state` of `/get` and the `oldState` / `newState` of `/set`;
   a stale `ifInState` is a method-level `stateMismatch` that changes
   nothing. The implicit `Email/set` carries the Email state pair.
-- A row holds `id`, `identityId` (`null` when the create omitted it -
-  such a row can be canceled, but bifrost's reschedule refuses it before
-  writing), `emailId`, `threadId`, `envelope` (with every parameter as
+- A row holds `id`, `identityId` (always present: the create requires
+  it), `emailId`, `threadId`, `envelope` (with every parameter as
   given), `sendAt` and `undoStatus`. `deliveryStatus` is `null` and
   `dsnBlobIds` / `mdnBlobIds` are empty: no delivery is simulated.
-- An omitted envelope is derived from the assembled header block: MAIL
-  FROM is the identity's address, else the Sender, else the first From
-  mailbox; RCPT TO is every To, Cc and Bcc mailbox, deduplicated
-  case-insensitively. An envelope with no recipients is `noRecipients`.
+- An omitted or `null` envelope is derived from the assembled header
+  block (RFC 8621 §7). MAIL FROM: the first address of the LAST Sender
+  field when there is one, else of the last From field, kept as spelled
+  when the identity permits it, else the identity's email. A wildcard
+  identity's email is a pattern, not a mailbox, so there the fallback is
+  the first address of the last From field, else the first From mailbox
+  (all covered, the From check having passed). More than one such field
+  or address is accepted, not refused (the RFC's SHOULD; Stalwart does
+  not refuse either). A present field with no address gives no
+  candidate. A derived envelope is never refused. RCPT TO is every To,
+  Cc and Bcc mailbox in header order, deduplicated by mailbox (domain
+  case-insensitively, unquoted local part exactly, so `Sales@x` and
+  `sales@x` both stay), first spelling kept. An envelope with no
+  recipients is `noRecipients`. Stalwart derives MAIL FROM from the
+  identity alone; the mock follows the RFC.
 - FUTURERELEASE (RFC 4865) on MAIL FROM, keyword case-insensitive:
   `holduntil` must be an RFC 3339 instant, `holdfor` whole seconds no
   larger than the advertised `maxDelayedSend`, never both, and neither
@@ -999,7 +1048,7 @@ RFC 8620 §5.3 scopes every id in a `/set` call to the request's
 
 `EmailSubmission/set` scopes only what it models: the `emailId` it
 submits must be a JMAP-visible email of the request's account
-(`notCreated` otherwise), a present `identityId` must be one of that
+(`notCreated` otherwise), the required `identityId` must be one of that
 account's identities whose address covers the message From and any
 explicit envelope MAIL FROM (see "Identities"), and the implicit
 `Email/set` acts on that email. Its `update` and `destroy` maps resolve

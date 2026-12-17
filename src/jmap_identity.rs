@@ -8,14 +8,32 @@
 //! The loader guarantees every account at least its own-address primary
 //! row, so an account always has one concrete identity.
 //!
-//! bifrost reaches `Identity/get` from settings (`identities_list`), from
-//! a send through a shared / delegate account (it reads the FOREIGN
-//! account's identities and takes the first concrete one), and from a
-//! scheduled send that names an identity but no From (a by-id get). All
-//! three ride the `urn:ietf:params:jmap:submission` capability the
-//! session advertises for every account. Every lookup is therefore
-//! scoped to the request's `accountId`: an identity id from another
-//! account is `notFound`, never served or mutated.
+//! bifrost reaches `Identity/get` from settings (`identities_list`, the
+//! full listing), before every send (one read of the submission
+//! account's identities that precedes any write: by id when the caller
+//! named an identity, else the full listing it selects from), and from a
+//! scheduled send that names an identity but no From (a by-id get). Every
+//! submission it creates names an `identityId`, which
+//! `EmailSubmission/set` requires. All of these ride the
+//! `urn:ietf:params:jmap:submission` capability the session advertises
+//! for every account, and every lookup is scoped to the request's
+//! `accountId`: an identity id from another account is `notFound`, never
+//! served or mutated.
+//!
+//! A full listing (`ids` null or absent) over the advertised
+//! `maxObjectsInGet` is `requestTooLarge`, never truncated. That check is
+//! the dispatcher's (`jmap_limits::check_get_all`, applied after every
+//! `/get` handler), not this handler's, so [`identity_get`] itself has
+//! none. JMAP has no `Identity/query` to page with, so bifrost reports
+//! such an account as unlistable; `fixtures/jmap-many-identities.lua`
+//! stages one.
+//!
+//! What an identity address covers is [`identity_permits`]: addresses
+//! are parsed as addr-specs and compared as mailboxes, the domain ASCII
+//! case-insensitively and the local part exactly once a quoted-string is
+//! unquoted, so an identity `alias@x` covers `"alias"@x`. A BARE `*`
+//! local part is a wildcard (RFC 8621 section 6); a quoted `"*"` is the
+//! literal mailbox of that name.
 //!
 //! `Identity/set` updates `name`, `textSignature`, `htmlSignature` and
 //! `replyTo`. Rows are fixed at load, so create and destroy are refused
@@ -394,5 +412,199 @@ fn parse_addresses(prop: &str, v: &Value) -> Result<Vec<Address>, Value> {
             })
             .collect(),
         _ => Err(bad()),
+    }
+}
+
+/// One mailbox address as an addr-spec (RFC 5321 section 4.1.2
+/// `Mailbox`): a Dot-string or Quoted-string local part, `@`, and a
+/// domain of LDH labels or an address literal. Non-ASCII counts as a
+/// letter everywhere (RFC 6531 allows UTF-8 there; U-label validity is
+/// not checked), and an address literal is only checked to be bracketed
+/// `dcontent`, not to be a valid IP address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AddrSpec<'a> {
+    /// The local part as a value: a quoted-string's DQUOTEs and
+    /// quoted-pair backslashes removed, so `"alias"` and `alias` are one
+    /// local part (RFC 5322 section 3.4.1).
+    local: String,
+    /// Whether the local part was written as a quoted-string.
+    quoted: bool,
+    domain: &'a str,
+}
+
+impl<'a> AddrSpec<'a> {
+    /// Parse a whole string as one addr-spec; `None` when it is not one.
+    pub(crate) fn parse(s: &'a str) -> Option<Self> {
+        let (local, quoted, rest) = if let Some(body) = s.strip_prefix('"') {
+            let mut local = String::new();
+            let mut chars = body.char_indices();
+            let close = loop {
+                match chars.next()? {
+                    (i, '"') => break i,
+                    (_, '\\') => match chars.next()? {
+                        (_, c) if (' '..='~').contains(&c) => local.push(c),
+                        _ => return None,
+                    },
+                    (_, c) if is_qtext(c) => local.push(c),
+                    _ => return None,
+                }
+            };
+            (local, true, &body[close + 1..])
+        } else {
+            // `@` is not atext, so the first one ends a Dot-string.
+            let at = s.find('@')?;
+            let local = &s[..at];
+            if !local
+                .split('.')
+                .all(|atom| !atom.is_empty() && atom.chars().all(is_atext))
+            {
+                return None;
+            }
+            (local.to_string(), false, &s[at..])
+        };
+        let domain = rest.strip_prefix('@')?;
+        (is_ldh_domain(domain) || is_address_literal(domain)).then_some(Self {
+            local,
+            quoted,
+            domain,
+        })
+    }
+
+    /// Whether two addr-specs name one mailbox: the domain compared
+    /// ASCII case-insensitively, the unquoted local part exactly (RFC 5321
+    /// section 2.4 leaves local-part case to the receiving host, so a
+    /// mock cannot fold it).
+    pub(crate) fn same_mailbox(&self, other: &AddrSpec<'_>) -> bool {
+        self.local == other.local && self.domain.eq_ignore_ascii_case(other.domain)
+    }
+
+    /// A wildcard identity address (RFC 8621 section 6): the BARE local
+    /// part `*`. A quoted `"*"` is an ordinary mailbox.
+    pub(crate) fn is_wildcard(&self) -> bool {
+        !self.quoted && self.local == "*"
+    }
+}
+
+/// Whether `address` may be sent from by an identity whose address is
+/// `identity`: both must be addr-specs at the same domain, and the
+/// identity either a wildcard or the same mailbox. A string that is not
+/// an addr-spec permits and is permitted nothing.
+pub(crate) fn identity_permits(identity: &str, address: &str) -> bool {
+    let (Some(identity), Some(address)) = (AddrSpec::parse(identity), AddrSpec::parse(address))
+    else {
+        return false;
+    };
+    if identity.is_wildcard() {
+        identity.domain.eq_ignore_ascii_case(address.domain)
+    } else {
+        identity.same_mailbox(&address)
+    }
+}
+
+/// Whether two address strings name one mailbox: as addr-specs when
+/// both parse, else as identical strings.
+pub(crate) fn same_mailbox(a: &str, b: &str) -> bool {
+    match (AddrSpec::parse(a), AddrSpec::parse(b)) {
+        (Some(a), Some(b)) => a.same_mailbox(&b),
+        _ => a == b,
+    }
+}
+
+/// RFC 5322 `atext`, widened to non-ASCII by RFC 6531.
+fn is_atext(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "!#$%&'*+-/=?^_`{|}~".contains(c) || !c.is_ascii()
+}
+
+/// RFC 5321 `qtextSMTP` (printable ASCII but `"` and `\`, plus space),
+/// widened to non-ASCII by RFC 6531.
+fn is_qtext(c: char) -> bool {
+    matches!(c, ' '..='!' | '#'..='[' | ']'..='~') || !c.is_ascii()
+}
+
+/// `sub-domain *("." sub-domain)`, each a run of letters, digits and
+/// hyphens neither starting nor ending with a hyphen.
+fn is_ldh_domain(domain: &str) -> bool {
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || !c.is_ascii())
+    })
+}
+
+/// `"[" 1*dcontent "]"`, `dcontent` being printable ASCII but `[`, `\`
+/// and `]`.
+fn is_address_literal(domain: &str) -> bool {
+    domain
+        .strip_prefix('[')
+        .and_then(|d| d.strip_suffix(']'))
+        .is_some_and(|d| !d.is_empty() && d.chars().all(|c| matches!(c, '!'..='Z' | '^'..='~')))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_wildcards_match_any_local_part_at_their_domain() {
+        assert!(identity_permits("*@Example.com", "anyone@example.COM"));
+        assert!(identity_permits("me@example.com", "me@EXAMPLE.com"));
+        assert!(!identity_permits("me@example.com", "Me@example.com"));
+        assert!(!identity_permits("*@example.com", "me@sub.example.com"));
+        assert!(!identity_permits("me@example.com", "not-an-address"));
+        // A wildcard covers only addresses, not any string at its domain.
+        assert!(!identity_permits("*@example.com", "@example.com"));
+        assert!(!identity_permits("*@example.com", "a..b@example.com"));
+    }
+
+    #[test]
+    fn quoted_local_parts_compare_unquoted() {
+        assert!(identity_permits("alias@x.example", "\"alias\"@x.example"));
+        assert!(identity_permits("\"alias\"@x.example", "alias@X.example"));
+        assert!(identity_permits("\"a b\"@x.example", "\"a\\ b\"@x.example"));
+        assert!(identity_permits(
+            "\"a\\\"b\"@x.example",
+            "\"a\\\"b\"@x.example"
+        ));
+        assert!(!identity_permits("alias@x.example", "\"Alias\"@x.example"));
+        // An `@` inside a quoted local part is not the domain separator.
+        assert!(identity_permits("\"a@b\"@x.example", "\"a@b\"@x.example"));
+        assert!(!identity_permits("b@x.example", "\"a@b\"@x.example"));
+        // A quoted star is a literal mailbox, not a wildcard.
+        assert!(identity_permits("\"*\"@x.example", "*@x.example"));
+        assert!(!identity_permits("\"*\"@x.example", "other@x.example"));
+        assert!(identity_permits("*@x.example", "\"*\"@x.example"));
+    }
+
+    #[test]
+    fn malformed_addresses_are_not_addr_specs() {
+        for bad in [
+            "", "a", "a@", "@b", "a b@c", ".a@c", "a.@c", "a@b..c", "a@-b", "a@b-", "a@b@c",
+            "\"open@c", "\"a\"b@c", "\"a\\", "<a@b>", "a@[]", "a@[x]y",
+        ] {
+            assert!(AddrSpec::parse(bad).is_none(), "{bad:?}");
+        }
+        for good in [
+            "a@b",
+            "first.last@example.com",
+            "\"\"@example.com",
+            "\"a>b\"@example.com",
+            "a@[192.0.2.1]",
+            "a@[IPv6:2001:db8::1]",
+            "s\u{e9}nder@b\u{fc}cher.example",
+        ] {
+            assert!(AddrSpec::parse(good).is_some(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn same_mailbox_falls_back_to_exact_strings() {
+        assert!(same_mailbox("Sales@example.com", "Sales@EXAMPLE.com"));
+        assert!(!same_mailbox("Sales@example.com", "sales@example.com"));
+        assert!(same_mailbox("\"bob\"@x.example", "bob@x.example"));
+        assert!(same_mailbox("not an address", "not an address"));
+        assert!(!same_mailbox("not an address", "Not an address"));
     }
 }

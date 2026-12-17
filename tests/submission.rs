@@ -214,13 +214,13 @@ async fn final_submissions_refuse_cancel_and_destroy_drops_the_row() {
     let created = call(
         &app,
         "EmailSubmission/set",
-        json!({ "accountId": "account-1", "create": { "s": { "emailId": "draft-001" } } }),
+        json!({ "accountId": "account-1", "create": { "s": { "emailId": "draft-001", "identityId": IDENTITY } } }),
     )
     .await;
     assert_eq!(created[0][1]["created"]["s"]["undoStatus"], "final");
     let row = &submission_get(&app, Value::Null).await["list"][0];
-    // No identity named: stored null, envelope derived from the headers.
-    assert!(row["identityId"].is_null());
+    // No envelope given: derived from the headers.
+    assert_eq!(row["identityId"], IDENTITY);
     assert_eq!(row["envelope"]["mailFrom"]["email"], "test@example.com");
     assert_eq!(
         row["envelope"]["rcptTo"],
@@ -272,7 +272,7 @@ async fn final_submissions_refuse_cancel_and_destroy_drops_the_row() {
     let next = call(
         &app,
         "EmailSubmission/set",
-        json!({ "accountId": "account-1", "create": { "t": { "emailId": "draft-001" } } }),
+        json!({ "accountId": "account-1", "create": { "t": { "emailId": "draft-001", "identityId": IDENTITY } } }),
     )
     .await;
     assert_eq!(next[0][1]["created"]["t"]["id"], "submission-2");
@@ -493,8 +493,8 @@ async fn on_success_actions_run_after_every_submission_is_judged() {
         json!({
             "accountId": "account-1",
             "create": {
-                "a": { "emailId": "draft-001" },
-                "b": { "emailId": "draft-001" },
+                "a": { "emailId": "draft-001", "identityId": IDENTITY },
+                "b": { "emailId": "draft-001", "identityId": IDENTITY },
             },
             "onSuccessDestroyEmail": ["#a"],
         }),
@@ -751,8 +751,8 @@ async fn implicit_email_set_reports_one_outcome_per_email() {
         json!({
             "accountId": "account-1",
             "create": {
-                "a": { "emailId": "draft-001" },
-                "b": { "emailId": "draft-001" },
+                "a": { "emailId": "draft-001", "identityId": IDENTITY },
+                "b": { "emailId": "draft-001", "identityId": IDENTITY },
             },
             "onSuccessUpdateEmail": {
                 "#a": { "keywords/$seen": true },
@@ -808,6 +808,7 @@ async fn duplicate_hold_parameters_are_refused() {
             "accountId": "account-1",
             "create": { "s": {
                 "emailId": "draft-001",
+                "identityId": IDENTITY,
                 "envelope": {
                     "mailFrom": {
                         "email": "test@example.com",
@@ -838,4 +839,288 @@ async fn email_query_changes_cannot_calculate() {
     .await;
     assert_eq!(res[0][0], "error");
     assert_eq!(res[0][1]["type"], "cannotCalculateChanges");
+}
+
+fn identities_app() -> axum::Router {
+    let fix = fixture::load(std::path::Path::new("fixtures/submission-identities.toml")).unwrap();
+    routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
+}
+
+/// One request of `calls`, with `createdIds` when given; returns its
+/// `methodResponses`.
+async fn request(app: &axum::Router, calls: Value, created_ids: Option<Value>) -> Value {
+    let mut envelope = json!({
+        "using": [
+            "urn:ietf:params:jmap:core",
+            "urn:ietf:params:jmap:mail",
+            "urn:ietf:params:jmap:submission"
+        ],
+        "methodCalls": calls,
+    });
+    if let Some(ids) = created_ids {
+        envelope["createdIds"] = ids;
+    }
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/jmap/api")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&envelope).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    body_json(resp).await["methodResponses"].clone()
+}
+
+/// Upload `headers` plus a body as a raw message, import it into Drafts
+/// and submit it under `identity` (with `envelope` when given), all in
+/// one request. Returns the `EmailSubmission/set` response.
+async fn submit_raw(
+    app: &axum::Router,
+    headers: &str,
+    identity: &str,
+    envelope: Option<Value>,
+) -> Value {
+    let raw = format!("{headers}Subject: Raw\r\n\r\nBody.\r\n");
+    let blob = upload(app, "account-1", "message/rfc822", raw.as_bytes()).await;
+    let mut sub = json!({
+        "identityId": identity,
+        "#emailId": { "resultOf": "i", "name": "Email/import", "path": "/created/m/id" },
+    });
+    if let Some(envelope) = envelope {
+        sub["envelope"] = envelope;
+    }
+    let res = request(
+        app,
+        json!([
+            ["Email/import", {
+                "accountId": "account-1",
+                "emails": { "m": {
+                    "blobId": blob,
+                    "mailboxIds": { "mbx-drafts": true },
+                    "keywords": { "$draft": true },
+                } },
+            }, "i"],
+            ["EmailSubmission/set", { "accountId": "account-1", "create": { "s": sub } }, "s"],
+        ]),
+        None,
+    )
+    .await;
+    assert!(res[0][1]["created"]["m"]["id"].is_string(), "{res}");
+    res[1][1].clone()
+}
+
+/// The stored envelope of the submission a `submit_raw` response created.
+async fn stored_envelope(app: &axum::Router, set: &Value) -> Value {
+    let id = set["created"]["s"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{set}"));
+    submission_get(app, json!([id])).await["list"][0]["envelope"].clone()
+}
+
+/// RFC 8621 section 7 envelope derivation: MAIL FROM is the first
+/// address of the last Sender field, else of the last From field, used as
+/// spelled when the identity permits it and replaced by the identity's
+/// email when it does not. A wildcard identity's email is a pattern, not
+/// a mailbox, so it falls back to the From the identity was just shown to
+/// cover.
+#[tokio::test]
+async fn derived_mail_from_follows_sender_then_from_with_the_identity_fallback() {
+    let app = identities_app();
+    for (identity, headers, mail_from) in [
+        (
+            "identity-alias",
+            "From: alias@example.com\r\nSender: \"alias\"@example.com\r\n",
+            "\"alias\"@example.com",
+        ),
+        (
+            "identity-alias",
+            "From: alias@example.com\r\nSender: delegate@other.example\r\n",
+            "alias@example.com",
+        ),
+        (
+            "identity-alias",
+            "From: alias@EXAMPLE.com\r\n",
+            "alias@EXAMPLE.com",
+        ),
+        // A present but empty last Sender field yields no candidate.
+        (
+            "identity-alias",
+            "From: alias@EXAMPLE.com\r\nSender: alias@EXAMPLE.com\r\nSender:\r\n",
+            "alias@example.com",
+        ),
+        (
+            "identity-wild",
+            "From: a@wild.example\r\nFrom: b@wild.example, c@wild.example\r\n",
+            "b@wild.example",
+        ),
+        (
+            "identity-wild",
+            "From: author@wild.example\r\nSender: delegate@other.example\r\n",
+            "author@wild.example",
+        ),
+        (
+            "identity-wild",
+            "From: author@wild.example\r\nFrom:\r\nSender: delegate@other.example\r\n",
+            "author@wild.example",
+        ),
+    ] {
+        let headers = format!("{headers}To: bob@example.com\r\n");
+        let set = submit_raw(&app, &headers, identity, None).await;
+        let envelope = stored_envelope(&app, &set).await;
+        assert_eq!(
+            envelope["mailFrom"],
+            json!({ "email": mail_from, "parameters": null }),
+            "{identity} {headers:?}"
+        );
+    }
+}
+
+/// Derived RCPT TO deduplicates by mailbox: the domain folds, the local
+/// part does not, and a quoted spelling is the mailbox it spells. A
+/// group with no members contributes nothing.
+#[tokio::test]
+async fn derived_recipients_deduplicate_by_mailbox() {
+    let app = identities_app();
+    let set = submit_raw(
+        &app,
+        "From: alias@example.com\r\nTo: Sales@x.example, sales@x.example\r\nCc: \"Sales\"@X.example, Nobody:;\r\n",
+        "identity-alias",
+        None,
+    )
+    .await;
+    assert_eq!(
+        stored_envelope(&app, &set).await["rcptTo"],
+        json!([
+            { "email": "Sales@x.example", "parameters": null },
+            { "email": "sales@x.example", "parameters": null },
+        ])
+    );
+}
+
+/// An identity covers the mailbox an address spells, so a quoted local
+/// part is its unquoted value, in the raw From and in an explicit MAIL
+/// FROM alike. An envelope address may hold `<` or `>` only inside a
+/// quoted local part; a bracketed SMTP path is malformed.
+#[tokio::test]
+async fn quoted_local_parts_are_the_mailbox_they_spell() {
+    let app = identities_app();
+    let envelope = |mail_from: &str| {
+        Some(json!({
+            "mailFrom": { "email": mail_from },
+            "rcptTo": [{ "email": "bob@example.com" }],
+        }))
+    };
+    for (identity, from, mail_from) in [
+        (
+            "identity-alias",
+            "\"alias\"@example.com",
+            "alias@example.com",
+        ),
+        (
+            "identity-alias",
+            "alias@example.com",
+            "\"alias\"@example.com",
+        ),
+        (
+            "identity-quoted",
+            "\"a>b\"@example.com",
+            "\"a>b\"@example.com",
+        ),
+    ] {
+        let headers = format!("From: {from}\r\nTo: bob@example.com\r\n");
+        let set = submit_raw(&app, &headers, identity, envelope(mail_from)).await;
+        assert!(
+            set["created"]["s"]["id"].is_string(),
+            "{from} / {mail_from}: {set}"
+        );
+    }
+    let headers = "From: alias@example.com\r\nTo: bob@example.com\r\n";
+    let set = submit_raw(
+        &app,
+        headers,
+        "identity-alias",
+        envelope("\"Alias\"@example.com"),
+    )
+    .await;
+    assert_eq!(set["notCreated"]["s"]["type"], "forbiddenMailFrom", "{set}");
+    let set = submit_raw(
+        &app,
+        headers,
+        "identity-alias",
+        envelope("<alias@example.com>"),
+    )
+    .await;
+    assert_eq!(
+        set["notCreated"]["s"]["properties"],
+        json!(["envelope"]),
+        "{set}"
+    );
+}
+
+/// A KNOWN LIMIT of the header parser, not a contract: mail-parser 1.0.6
+/// closes an angle-addr at the first `>` even inside its quoted local
+/// part, so the From below reads as a broken address and the submission
+/// is refused although the identity covers it. The bare form passes
+/// (`quoted_local_parts_are_the_mailbox_they_spell`).
+#[tokio::test]
+async fn mail_parser_1_0_6_breaks_a_quoted_angle_bracket_inside_an_angle_addr() {
+    let app = identities_app();
+    let set = submit_raw(
+        &app,
+        "From: Example <\"a>b\"@example.com>\r\nTo: bob@example.com\r\n",
+        "identity-quoted",
+        None,
+    )
+    .await;
+    assert_eq!(
+        set["notCreated"]["s"]["type"], "forbiddenFrom",
+        "mail-parser now reads this From whole: turn this test into a success case \
+         and drop the limit note in src/jmap_headers.rs and the JMAP reference: {set}"
+    );
+}
+
+/// `identityId` is an Id property, so a `#creationId` resolves through
+/// the request's creation ids (RFC 8620 section 5.3) and the resolved id
+/// is what the row stores; it must then still be an identity of the
+/// request's account.
+#[tokio::test]
+async fn identity_id_resolves_creation_ids_then_the_account() {
+    let app = identities_app();
+    let raw = "From: alias@example.com\r\nTo: bob@example.com\r\nSubject: Raw\r\n\r\nBody.\r\n";
+    let blob = upload(&app, "account-1", "message/rfc822", raw.as_bytes()).await;
+    let res = request(
+        &app,
+        json!([
+            ["Email/import", {
+                "accountId": "account-1",
+                "emails": { "m": { "blobId": blob, "mailboxIds": { "mbx-drafts": true } } },
+            }, "i"],
+            ["EmailSubmission/set", {
+                "accountId": "account-1",
+                "create": {
+                    "mine": { "identityId": "#chosen", "emailId": "#m" },
+                    "foreign": { "identityId": "#borrowed", "emailId": "#m" },
+                },
+            }, "s"],
+        ]),
+        Some(json!({
+            "chosen": "identity-alias",
+            "borrowed": "identity-account-2-other_example_org",
+        })),
+    )
+    .await;
+    let set = &res[1][1];
+    let err = &set["notCreated"]["foreign"];
+    assert_eq!(err["type"], "invalidProperties", "{res}");
+    assert_eq!(err["properties"], json!(["identityId"]));
+    let id = set["created"]["mine"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{res}"));
+    let row = &submission_get(&app, json!([id])).await["list"][0];
+    assert_eq!(row["identityId"], "identity-alias");
 }

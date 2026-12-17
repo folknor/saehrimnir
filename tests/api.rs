@@ -206,6 +206,7 @@ async fn jmap_raw_send_uploads_imports_and_submits_into_sent() {
                 "accountId": "account-1",
                 "create": {
                     "submit0": {
+                        "identityId": "identity-account-1-test_example_com",
                         "#emailId": { "resultOf": "c0", "name": "Email/import", "path": "/created/i0/id" },
                         "undoStatus": "final"
                     }
@@ -271,16 +272,18 @@ async fn jmap_raw_send_uploads_imports_and_submits_into_sent() {
     );
 }
 
-/// RFC 8621 §7.5: an `identityId` the account does not hold is
-/// `invalidProperties`, refused before any onSuccess action runs; the
-/// account's own identity is accepted, and an omitted one still is
-/// (bifrost's raw-MIME send names none).
+/// RFC 8621 §7: `identityId` is required. An omitted one, and one the
+/// account does not hold, is `invalidProperties` naming it, refused
+/// before any onSuccess action runs and minting nothing; the account's
+/// own identity is accepted.
 #[tokio::test]
 async fn email_submission_resolves_identity_id_against_the_account() {
     let app = send_router();
-    let submit = |identity: Value| {
+    let submit = |identity: Option<Value>| {
         let mut sub = json!({ "emailId": "draft-001" });
-        sub["identityId"] = identity;
+        if let Some(identity) = identity {
+            sub["identityId"] = identity;
+        }
         json!({
             "using": [
                 "urn:ietf:params:jmap:core",
@@ -296,20 +299,26 @@ async fn email_submission_resolves_identity_id_against_the_account() {
             ]
         })
     };
-    for bad in [json!("identity-nobody"), json!(7), Value::Null] {
+    for bad in [
+        None,
+        Some(json!("identity-nobody")),
+        Some(json!(7)),
+        Some(Value::Null),
+        Some(json!("#never-created")),
+    ] {
         let v = post_jmap(app.clone(), submit(bad.clone())).await;
         let mr = v["methodResponses"].as_array().unwrap();
         let err = &mr[0][1]["notCreated"]["submit0"];
-        assert_eq!(err["type"], "invalidProperties", "{bad}: {mr:?}");
+        assert_eq!(err["type"], "invalidProperties", "{bad:?}: {mr:?}");
         assert_eq!(err["properties"], json!(["identityId"]));
         assert!(
             mr[1][1]["destroyed"].is_null(),
-            "{bad}: a refused submission must not run its onSuccess action: {mr:?}"
+            "{bad:?}: a refused submission must not run its onSuccess action: {mr:?}"
         );
     }
     let v = post_jmap(
         app.clone(),
-        submit(json!("identity-account-1-test_example_com")),
+        submit(Some(json!("identity-account-1-test_example_com"))),
     )
     .await;
     let mr = v["methodResponses"].as_array().unwrap();
@@ -340,7 +349,10 @@ async fn email_submission_rejected_on_success_update_surfaces_in_implicit_email_
             "methodCalls": [
                 ["EmailSubmission/set", {
                     "accountId": "account-1",
-                    "create": { "submit0": { "emailId": "draft-001" } },
+                    "create": { "submit0": {
+                        "emailId": "draft-001",
+                        "identityId": "identity-account-1-test_example_com"
+                    } },
                     // Drops the only membership and adds none: an email
                     // in no mailbox, which RFC 8621 §4.1.1 forbids.
                     "onSuccessUpdateEmail": {
@@ -349,7 +361,10 @@ async fn email_submission_rejected_on_success_update_surfaces_in_implicit_email_
                 }, "c0"],
                 ["EmailSubmission/set", {
                     "accountId": "account-1",
-                    "create": { "submit1": { "emailId": "draft-001" } },
+                    "create": { "submit1": {
+                        "emailId": "draft-001",
+                        "identityId": "identity-account-1-test_example_com"
+                    } },
                     "onSuccessUpdateEmail": { "#submit1": 7 },
                     "onSuccessDestroyEmail": null
                 }, "c1"]
@@ -420,7 +435,10 @@ async fn email_submission_rejects_malformed_on_success_arguments_before_writes()
                 "methodCalls": [
                     ["EmailSubmission/set", {
                         "accountId": "account-1",
-                        "create": { "submit0": { "emailId": "draft-001" } },
+                        "create": { "submit0": {
+                            "emailId": "draft-001",
+                            "identityId": "identity-account-1-test_example_com"
+                        } },
                         "onSuccessUpdateEmail": update,
                         "onSuccessDestroyEmail": destroy
                     }, "submit"]
@@ -457,7 +475,10 @@ async fn email_submission_without_on_success_emits_no_implicit_email_set() {
             "methodCalls": [
                 ["EmailSubmission/set", {
                     "accountId": "account-1",
-                    "create": { "submit0": { "emailId": "draft-001" } }
+                    "create": { "submit0": {
+                        "emailId": "draft-001",
+                        "identityId": "identity-account-1-test_example_com"
+                    } }
                 }, "c0"]
             ]
         }),
@@ -466,6 +487,10 @@ async fn email_submission_without_on_success_emits_no_implicit_email_set() {
     let mr = v["methodResponses"].as_array().unwrap();
     assert_eq!(mr.len(), 1, "{mr:?}");
     assert_eq!(mr[0][0], "EmailSubmission/set");
+    assert_eq!(
+        mr[0][1]["created"]["submit0"]["id"], "submission-1",
+        "{mr:?}"
+    );
 }
 
 /// `onSuccessDestroyEmail` reports through the implicit `Email/set`'s
@@ -483,7 +508,10 @@ async fn email_submission_on_success_destroy_reports_in_implicit_email_set() {
             "methodCalls": [
                 ["EmailSubmission/set", {
                     "accountId": "account-1",
-                    "create": { "submit0": { "emailId": "draft-001" } },
+                    "create": { "submit0": {
+                        "emailId": "draft-001",
+                        "identityId": "identity-account-1-test_example_com"
+                    } },
                     "onSuccessDestroyEmail": ["#submit0"]
                 }, "c0"]
             ]
