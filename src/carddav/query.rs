@@ -1,6 +1,8 @@
 //! CardDAV addressbook-query, including the filter and limit used by
 //! directory lookup. The same report operates on ordinary address books.
 
+use crate::dav::Collation;
+
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -67,22 +69,6 @@ impl Test {
     }
 }
 
-enum Collation {
-    Octet,
-    Ascii,
-    Unicode,
-}
-
-impl Collation {
-    fn fold(&self, value: &str) -> String {
-        match self {
-            Self::Octet => value.into(),
-            Self::Ascii => value.to_ascii_lowercase(),
-            Self::Unicode => value.to_lowercase(),
-        }
-    }
-}
-
 enum MatchType {
     Contains,
     Equals,
@@ -112,13 +98,9 @@ impl TextMatch {
             "yes" => true,
             _ => return Err(malformed("negate-condition must be yes or no")),
         };
-        let collation = match el.attr("collation").unwrap_or("i;unicode-casemap") {
-            "i;octet" => Collation::Octet,
-            "i;ascii-casemap" => Collation::Ascii,
-            "i;unicode-casemap" => Collation::Unicode,
-            _ => return Err(QueryError::Unsupported("supported-collation")),
-        };
-        let needle = collation.fold(text);
+        let collation = Collation::parse(el.attr("collation").unwrap_or("i;unicode-casemap"))
+            .ok_or(QueryError::Unsupported("supported-collation"))?;
+        let needle = collation.key(text);
         Ok(Self {
             collation,
             kind,
@@ -129,7 +111,7 @@ impl TextMatch {
 
     fn holds(&self, values: &[String]) -> bool {
         values.iter().any(|value| {
-            let value = self.collation.fold(value);
+            let value = self.collation.key(value);
             match self.kind {
                 MatchType::Contains => value.contains(&self.needle),
                 MatchType::Equals => value == self.needle,

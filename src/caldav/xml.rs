@@ -99,26 +99,6 @@ fn lenient_reader(body: &str) -> Reader<&[u8]> {
     reader
 }
 
-/// Reduce a DAV `<href>` value to its absolute path.
-///
-/// RFC 4918 allows an href to be either a path or a full absolute URI,
-/// and the CardDAV client's multiget sends the RESOLVED form
-/// (`http://host:port/addressbooks/...`) because its listing resolves
-/// every href against the response URL. A path-only `parse_path` maps
-/// every such href to Unknown, which serves a 404 propstat per resource
-/// and reads as "all contacts failed" with no error anywhere - the
-/// silent wrong-shape failure mode this repo's lessons warn about.
-pub(crate) fn href_path(href: &str) -> &str {
-    let Some(scheme_end) = href.find("://") else {
-        return href;
-    };
-    let after_authority = &href[scheme_end + 3..];
-    match after_authority.find('/') {
-        Some(slash) => &after_authority[slash..],
-        None => "/",
-    }
-}
-
 /// The decoded, trimmed text of every element with `local_name`, in
 /// document order. Empty values are skipped.
 fn element_text(body: &str, local_name: &str) -> Option<String> {
@@ -576,23 +556,6 @@ pub(crate) fn multistatus(body: String) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn href_path_strips_scheme_and_authority() {
-        assert_eq!(
-            href_path("http://127.0.0.1:12345/addressbooks/u/book/c.vcf"),
-            "/addressbooks/u/book/c.vcf"
-        );
-        assert_eq!(
-            href_path("https://dav.example.test/calendars/u/cal/"),
-            "/calendars/u/cal/"
-        );
-        assert_eq!(
-            href_path("/addressbooks/u/book/c.vcf"),
-            "/addressbooks/u/book/c.vcf"
-        );
-        assert_eq!(href_path("https://dav.example.test"), "/");
-    }
 
     #[test]
     fn text_value_decodes_entities_and_skips_self_closing() {

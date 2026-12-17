@@ -700,13 +700,19 @@ pub enum RecordKind {
     GraphMessage,
 }
 
-/// Where a record sat at one end of a transition: its owning account and,
-/// for an event / contact, its calendar / contact folder (empty for every
-/// other kind).
+/// Where a record sat at one end of a transition: its owning account and
+/// its containers (one for an event or contact, every membership for a
+/// Graph message).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
     pub account_id: String,
-    pub container: String,
+    pub containers: Vec<String>,
+}
+
+impl Placement {
+    pub(crate) fn in_container(&self, container: &str) -> bool {
+        self.containers.iter().any(|id| id == container)
+    }
 }
 
 /// One touched record across one transition: where it was before (`None`
@@ -758,7 +764,7 @@ impl Presence {
             && [&self.before, &self.after]
                 .into_iter()
                 .flatten()
-                .any(|p| p.container == container)
+                .any(|p| p.in_container(container))
     }
 }
 
@@ -1098,10 +1104,12 @@ impl ChangeLog {
             } else {
                 self.record_touches.remove(&key);
             }
-            for end in [&p.before, &p.after].into_iter().flatten() {
-                if !end.container.is_empty() {
-                    self.container_touches
-                        .insert((p.kind, end.container.clone()), counter);
+            if matches!(p.kind, RecordKind::Event | RecordKind::Contact) {
+                for end in [&p.before, &p.after].into_iter().flatten() {
+                    for container in &end.containers {
+                        self.container_touches
+                            .insert((p.kind, container.clone()), counter);
+                    }
                 }
             }
         }
@@ -1179,7 +1187,7 @@ impl ChangeLog {
     ) -> Option<DeltaSet> {
         let ends = presence_ends(self.window(since)?, kind);
         Some(classify(ends, |p| {
-            p.is_some_and(|p| p.container == container)
+            p.is_some_and(|p| p.in_container(container))
         }))
     }
 }
@@ -2359,7 +2367,7 @@ impl Fixture {
                     }
                     let place = Some(Placement {
                         account_id: account_id.clone(),
-                        container: String::new(),
+                        containers: Vec::new(),
                     });
                     let p = Presence {
                         kind: RecordKind::Mailbox,
@@ -2393,11 +2401,21 @@ impl Fixture {
             let notification = capture_push.then(|| {
                 (
                     trans.carries_gmail_history(),
-                    crate::push::graph_message_change(&trans, &account_id),
+                    trans
+                        .presence
+                        .iter()
+                        .filter(|p| {
+                            matches!(
+                                p.kind,
+                                RecordKind::GraphMessage | RecordKind::Event | RecordKind::Contact
+                            )
+                        })
+                        .cloned()
+                        .collect(),
                 )
             });
             log.push(trans);
-            if let Some((gmail_history, (change_type, resource_id))) = notification {
+            if let Some((gmail_history, graph_changes)) = notification {
                 let has_calendars = self.calendars_for(&account_id).next().is_some();
                 let has_contacts = self.contact_folders_for(&account_id).next().is_some();
                 let push = crate::push::AccountPush {
@@ -2410,8 +2428,7 @@ impl Fixture {
                     gmail_history,
                     has_calendars,
                     has_contacts,
-                    change_type,
-                    resource_id,
+                    graph_changes,
                     ews_events: ews_events
                         .as_mut()
                         .and_then(|events| events.remove(&account_id))
@@ -2710,88 +2727,103 @@ impl Fixture {
     /// Where the live record `(kind, id)` sits, or `None` when there is
     /// none.
     fn placement_of(&self, kind: RecordKind, id: &str) -> Option<Placement> {
-        let at = |account_id: &str, container: &str| Placement {
+        let at = |account_id: &str, container: Option<&str>| Placement {
             account_id: account_id.to_string(),
-            container: container.to_string(),
+            containers: container.into_iter().map(str::to_string).collect(),
         };
         match kind {
             RecordKind::Email => self
                 .emails
                 .iter()
                 .find(|e| e.id == id)
-                .map(|e| at(&e.account_id, "")),
+                .map(|e| at(&e.account_id, None)),
             RecordKind::Mailbox => self
                 .mailboxes
                 .iter()
                 .find(|m| m.id == id)
-                .map(|m| at(&m.account_id, "")),
+                .map(|m| at(&m.account_id, None)),
             RecordKind::Calendar => self
                 .calendars
                 .iter()
                 .find(|c| c.id == id)
-                .map(|c| at(&c.account_id, "")),
+                .map(|c| at(&c.account_id, None)),
             RecordKind::Event => self
                 .events
                 .iter()
                 .find(|e| e.id == id)
-                .map(|e| at(&e.account_id, &e.calendar_id)),
+                .map(|e| at(&e.account_id, Some(&e.calendar_id))),
             RecordKind::Contact => self
                 .contacts
                 .iter()
                 .find(|c| c.id == id)
-                .map(|c| at(&c.account_id, &c.folder_id)),
+                .map(|c| at(&c.account_id, Some(&c.folder_id))),
             RecordKind::ContactFolder => self
                 .contact_folders
                 .iter()
                 .find(|f| f.id == id)
-                .map(|f| at(&f.account_id, "")),
+                .map(|f| at(&f.account_id, None)),
             RecordKind::Category => self
                 .categories
                 .iter()
                 .find(|c| c.id == id)
-                .map(|c| at(&c.account_id, "")),
+                .map(|c| at(&c.account_id, None)),
             RecordKind::GraphMessage => self
                 .emails
                 .iter()
                 .find(|e| e.graph_id() == id)
-                .map(|e| at(&e.account_id, "")),
+                .map(Email::graph_placement),
         }
     }
 
     /// Every live record of every kind, for seeding [`Observed::records`].
     fn all_placements(&self) -> BTreeMap<(RecordKind, String), Placement> {
         let mut out = BTreeMap::new();
-        let mut put = |kind, id: &str, account_id: &str, container: &str| {
+        let mut put = |kind, id: &str, account_id: &str, container: Option<&str>| {
             out.insert(
                 (kind, id.to_string()),
                 Placement {
                     account_id: account_id.to_string(),
-                    container: container.to_string(),
+                    containers: container.into_iter().map(str::to_string).collect(),
                 },
             );
         };
         for e in &self.emails {
-            put(RecordKind::Email, &e.id, &e.account_id, "");
-            put(RecordKind::GraphMessage, e.graph_id(), &e.account_id, "");
+            put(RecordKind::Email, &e.id, &e.account_id, None);
         }
         for m in &self.mailboxes {
-            put(RecordKind::Mailbox, &m.id, &m.account_id, "");
+            put(RecordKind::Mailbox, &m.id, &m.account_id, None);
         }
         for c in &self.calendars {
-            put(RecordKind::Calendar, &c.id, &c.account_id, "");
+            put(RecordKind::Calendar, &c.id, &c.account_id, None);
         }
         for e in &self.events {
-            put(RecordKind::Event, &e.id, &e.account_id, &e.calendar_id);
+            put(
+                RecordKind::Event,
+                &e.id,
+                &e.account_id,
+                Some(&e.calendar_id),
+            );
         }
         for c in &self.contacts {
-            put(RecordKind::Contact, &c.id, &c.account_id, &c.folder_id);
+            put(
+                RecordKind::Contact,
+                &c.id,
+                &c.account_id,
+                Some(&c.folder_id),
+            );
         }
         for f in &self.contact_folders {
-            put(RecordKind::ContactFolder, &f.id, &f.account_id, "");
+            put(RecordKind::ContactFolder, &f.id, &f.account_id, None);
         }
         for c in &self.categories {
-            put(RecordKind::Category, &c.id, &c.account_id, "");
+            put(RecordKind::Category, &c.id, &c.account_id, None);
         }
+        out.extend(self.emails.iter().map(|e| {
+            (
+                (RecordKind::GraphMessage, e.graph_id().to_string()),
+                e.graph_placement(),
+            )
+        }));
         out
     }
 
@@ -4326,12 +4358,21 @@ pub struct AnnounceTrigger {
 pub struct CalDavConfig {
     /// When false, `propfind_principal` omits BOTH scheduling props
     /// even if the client asks for them, and the schedule outbox
-    /// stops being a routable resource (a POST there is a 404, the
-    /// same as any other undeclared collection). Omitting only one of
+    /// stops handling scheduling (a POST there is a 404). The id
+    /// becomes available to ordinary calendars. Omitting only one of
     /// the two, or serving an empty element, would be a different and
     /// less honest scenario - a half-scheduling server - so the knob
     /// is deliberately all-or-nothing.
     pub scheduling: bool,
+}
+
+impl CalDavConfig {
+    pub(crate) const OUTBOX: &str = "outbox";
+
+    /// The scheduling endpoint shares the calendar-home namespace.
+    pub(crate) fn is_outbox(&self, id: &str) -> bool {
+        self.scheduling && id == Self::OUTBOX
+    }
 }
 
 impl Default for CalDavConfig {
@@ -4420,13 +4461,14 @@ pub enum AutodiscoverTarget {
     Url(String),
 }
 
-/// A collection id occupies a complete URI path segment. Clients
-/// normalize dot segments even when escaped.
+/// Resource ids used as complete URI path segments must survive URL
+/// normalization. DAV member IDs also occupy a bare segment in other
+/// protocol projections, even when DAV appends a file suffix.
 pub(crate) fn valid_collection_segment(id: &str) -> bool {
     !matches!(id, "" | "." | "..")
 }
 
-fn check_collection_id(kind: &str, id: &str) -> Result<(), String> {
+fn check_resource_id(kind: &str, id: &str) -> Result<(), String> {
     if valid_collection_segment(id) {
         Ok(())
     } else {
@@ -4705,7 +4747,7 @@ impl Fixture {
 /// iCalendar `VALARM` on CalDAV and a JSCalendar `Alert` on JMAP;
 /// Graph and Google do not carry reminders on the shared read
 /// surface, so those projections omit it. Written by CalDAV PUT and
-/// JMAP occurrence alerts.
+/// by JMAP master and occurrence alert writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reminder {
     /// The trigger value. For a relative reminder this is an RFC 5545
@@ -6006,6 +6048,13 @@ impl Email {
     /// `id` and keeps the Graph handle here.
     pub fn graph_id(&self) -> &str {
         self.graph_id.as_deref().unwrap_or(&self.id)
+    }
+
+    fn graph_placement(&self) -> Placement {
+        Placement {
+            account_id: self.account_id.clone(),
+            containers: self.mailbox_ids.clone(),
+        }
     }
 
     /// Whether `other` carries the same message content: every field
@@ -7596,7 +7645,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     // the `[[directory_person]]` rows below.
     let mut directory_access: Vec<DirectoryEntry> = Vec::new();
     for raw_acct in accounts_raw {
-        check_collection_id("account", &raw_acct.id)?;
+        check_resource_id("account", &raw_acct.id)?;
         if !is_email_shaped(&raw_acct.name) {
             return Err(format!(
                 "account {:?}: name must be email-shaped (got {:?}); the OAuth userinfo endpoint exposes it as the `email` claim",
@@ -7789,7 +7838,13 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     let mut calendars = Vec::with_capacity(raw.calendars.len());
     let mut default_seen: Option<String> = None;
     for cal in raw.calendars {
-        check_collection_id("calendar", &cal.id)?;
+        check_resource_id("calendar", &cal.id)?;
+        if caldav.is_outbox(&cal.id) {
+            return Err(format!(
+                "calendar id {:?} is reserved while CalDAV scheduling is enabled",
+                cal.id
+            ));
+        }
         if calendar_ids.insert(cal.id.clone(), ()).is_some() {
             return Err(format!("duplicate calendar id {:?}", cal.id));
         }
@@ -7875,7 +7930,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     let mut contact_folders = Vec::with_capacity(raw.contact_folders.len());
     let mut default_contact_folder_seen: Option<String> = None;
     for cf in raw.contact_folders {
-        check_collection_id("contact_folder", &cf.id)?;
+        check_resource_id("contact_folder", &cf.id)?;
         if contact_folder_ids.insert(cf.id.clone(), ()).is_some() {
             return Err(format!("duplicate contact_folder id {:?}", cf.id));
         }
@@ -8637,6 +8692,7 @@ fn authored_fraction(s: &str) -> bool {
 /// silently exclude a real whole-second occurrence); then
 /// [`Event::check_stored`].
 fn authored_event(raw: RawEvent, account_id: String) -> Result<Event, String> {
+    check_resource_id("event", &raw.id)?;
     let time_zone = if raw.is_all_day {
         // An all-day event's zone frames its dates for Graph
         // (`Event::time_zone`); an explicit UTC is kept as written.
@@ -8932,6 +8988,7 @@ pub(crate) fn contact_folder_update_op(
 /// invariant checked. Shared by the fixture loader and the change-script
 /// `contact_create` op, so both accept and refuse the same contacts.
 pub(crate) fn build_contact(raw: RawContact, account_id: String) -> Result<Contact, String> {
+    check_resource_id("contact", &raw.id)?;
     let organizations = resolve_organizations(
         raw.organizations,
         raw.company,
@@ -9554,6 +9611,15 @@ fn normalize_attachments(
     Ok(attachments)
 }
 
+/// A shared email id must address a non-empty path segment and round-trip
+/// through the Exchange handle codec. Other bytes keep their authored spelling.
+pub(crate) fn check_email_id(id: &str) -> Result<(), &'static str> {
+    if id.is_empty() {
+        return Err("email id must be non-empty");
+    }
+    Ok(())
+}
+
 /// Normalise one [`RawEmail`] into a typed [`Email`]: timestamp parsing,
 /// body extraction, attachment loading, and cross-reference checks
 /// against `mb_ids` (the set of mailbox ids known to the surrounding
@@ -9575,6 +9641,7 @@ pub(crate) fn normalize_email(
     account_ids: Option<&HashMap<String, ()>>,
     fixture_dir: &Path,
 ) -> Result<Email, String> {
+    check_email_id(&em.id)?;
     if em.mailbox_ids.is_empty() {
         return Err(format!("email {:?}: mailbox_ids must not be empty", em.id));
     }
@@ -10076,7 +10143,7 @@ mod tests {
         let place = || {
             Some(Placement {
                 account_id: "a".into(),
-                container: String::new(),
+                containers: Vec::new(),
             })
         };
         let presence = |id: &str, before, after| Presence {
@@ -10594,6 +10661,31 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
     }
 
     #[test]
+    fn rejects_empty_authored_email_ids() {
+        let initial = MINIMAL.replace(r#"id = "e1""#, r#"id = """#);
+        let scripted = format!(
+            r#"{MINIMAL}
+            [[change]]
+            id = "create"
+            email_create = [{{ id = "", mailbox_ids = ["mb-inbox"], received_at = "2026-01-15T10:00:00Z", body_text = "text" }}]
+            "#
+        );
+        for source in [initial, scripted] {
+            let error = parse(&source).unwrap_err();
+            assert!(error.contains("email id must be non-empty"), "{error}");
+        }
+        let lua = r#"
+            account({ id = "a", name = "a@example.com" })
+            mailbox({ id = "inbox", name = "Inbox" })
+            change({ id = "create", email_create = {
+                { id = "", mailbox_ids = { "inbox" }, received_at = "2026-01-15T10:00:00Z", from = "a@example.com", body_text = "text" }
+            } })
+        "#;
+        let error = crate::lua::load_source(lua, "empty-email").unwrap_err();
+        assert!(error.contains("email id must be non-empty"), "{error}");
+    }
+
+    #[test]
     fn rejects_empty_authored_mailbox_ids() {
         let initial = MINIMAL.replace(r#"id = "mb-inbox""#, r#"id = """#);
         let scripted = format!(
@@ -10751,6 +10843,54 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
                         && error.contains("DAV path segment"),
                     "{error}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn scheduling_reserves_the_outbox_calendar_id() {
+        let source = format!("{MINIMAL}\n[[calendar]]\nid = \"outbox\"\nname = \"Outbox\"\n");
+        let error = parse(&source).unwrap_err();
+        assert!(
+            error.contains("reserved while CalDAV scheduling is enabled"),
+            "{error}"
+        );
+        let fixture = parse(&format!("{source}\n[caldav]\nscheduling = false\n")).unwrap();
+        assert_eq!(fixture.calendars[0].id, "outbox");
+    }
+
+    #[test]
+    fn dav_member_ids_exclude_empty_and_dot_segments_at_load_and_change_authoring() {
+        let parents = r#"
+            [[calendar]]
+            id = "cal"
+            name = "Calendar"
+            [[contact_folder]]
+            id = "book"
+            display_name = "Book"
+        "#;
+        for id in ["", ".", ".."] {
+            let event = format!(
+                r#"id = {id:?}, calendar_id = "cal", subject = "Event", start = "2026-03-21T12:00:00Z", duration = "PT15M""#
+            );
+            let contact = format!("id = {id:?}, folder_id = \"book\"");
+            for (kind, fields) in [("event", event), ("contact", contact)] {
+                let authored = format!(
+                    "{MINIMAL}\n{parents}\n[[{kind}]]\n{}",
+                    fields.replace(", ", "\n")
+                );
+                let script = format!(
+                    "{MINIMAL}\n{parents}\n[[change]]\nid = \"create\"\n{kind}_create = [{{ {fields} }}]"
+                );
+                for source in [authored, script] {
+                    let error = parse(&source).unwrap_err();
+                    assert!(
+                        error.contains(&format!(
+                            "{kind} id {id:?} must be a non-empty DAV path segment"
+                        )),
+                        "{error}"
+                    );
+                }
             }
         }
     }

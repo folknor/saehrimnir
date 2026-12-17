@@ -334,24 +334,38 @@ async fn report_calendar_multiget_returns_ical_for_each_href() {
 }
 
 #[tokio::test]
-async fn report_calendar_multiget_accepts_absolute_uri_hrefs() {
-    // RFC 4918 allows an href to be a full absolute URI, and DAV
-    // clients send the RESOLVED form. The mock must match on the path, not
-    // 404 the whole batch.
-    let body = r#"<?xml version="1.0" encoding="utf-8"?>
-<C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
-  <D:prop>
-    <D:getetag/>
-    <C:calendar-data/>
-  </D:prop>
-  <D:href>http://127.0.0.1:12345/calendars/account-1/cal-work/ev-001.ics</D:href>
-</C:calendar-multiget>"#;
+async fn report_calendar_multiget_accepts_only_local_member_hrefs() {
+    const EVENT: &str = "/calendars/account-1/cal-work/ev-001.ics";
+    let absolute = format!("HTTP://127.0.0.1:0{EVENT}");
+    let unusable = [
+        format!("http://elsewhere:0{EVENT}"),
+        format!("https://127.0.0.1:0{EVENT}"),
+        format!("{EVENT}?q=1"),
+        format!("{EVENT}/"),
+        "/calendars/account-1/cal-work//ev-001.ics".to_string(),
+        "ev-001.ics".to_string(),
+    ];
+    let rows: String = [absolute.as_str(), EVENT]
+        .into_iter()
+        .chain(unusable.iter().map(String::as_str))
+        .map(|href| format!("<D:href>{href}</D:href>"))
+        .collect();
+    let body = format!(
+        r#"<C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+        <D:prop><D:getetag/><C:calendar-data/></D:prop>{rows}</C:calendar-multiget>"#
+    );
     let (status, response) =
-        send("REPORT", "/calendars/account-1/cal-work/", Some("1"), body).await;
+        send("REPORT", "/calendars/account-1/cal-work/", Some("1"), &body).await;
     assert_eq!(status, StatusCode::MULTI_STATUS);
-    assert!(response.contains("<C:calendar-data>"));
-    assert!(response.contains("BEGIN:VEVENT"));
-    assert!(!response.contains("HTTP/1.1 404 Not Found"));
+    assert_eq!(response.matches("BEGIN:VEVENT").count(), 2, "{response}");
+    for href in unusable {
+        assert!(
+            response.contains(&format!(
+                "<D:href>{href}</D:href><D:status>HTTP/1.1 404 Not Found"
+            )),
+            "{response}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1186,19 +1200,13 @@ async fn caldav_put_visible_through_graph_calendar_view_delta() {
 
 #[tokio::test]
 async fn propfind_path_with_duplicate_slashes_returns_404() {
-    // `/calendars//account-1/cal-work/` previously collapsed to
-    // `/calendars/account-1/cal-work/` because the segment filter
-    // dropped empty segments. That left request_log entries
-    // unable to distinguish the two paths and was a defence-in-
-    // depth concern. Reject upfront.
-    let (status, _) = send(
-        "PROPFIND",
+    for path in [
         "/calendars//account-1/cal-work/",
-        Some("0"),
-        PROPFIND_CALENDARS,
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+        "/calendars/account-1/cal-work//",
+    ] {
+        let (status, _) = send("PROPFIND", path, Some("0"), PROPFIND_CALENDARS).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -3267,4 +3275,100 @@ async fn multiget_handles_dav_selectors_and_refuses_calendar_data_expansion() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn bearer_bootstrap_discovers_the_secondary_account() {
+    let mut fixture =
+        fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
+    fixture.oauth.enforce = true;
+    let shared = SharedHandles::for_test(fixture);
+    let token = shared
+        .token_store
+        .mint("authorization_code", "account-secondary");
+    let app = caldav::router(caldav::AppState { shared });
+    for path in ["/", "/.well-known/caldav", "/%2Ewell-known/caldav/"] {
+        let request = Request::builder()
+            .method("PROPFIND")
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(PROPFIND_PRINCIPAL))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::MULTI_STATUS);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        assert!(
+            body.contains("<D:href>/principals/account-secondary/</D:href>"),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scheduling_outbox_reserves_the_calendar_name_only_when_enabled() {
+    let (app, handle) = shared_router();
+    let path = "/calendars/account-1/%6Futbox/";
+    for (method, status) in [
+        ("OPTIONS", StatusCode::OK),
+        ("PROPFIND", StatusCode::METHOD_NOT_ALLOWED),
+        ("MKCALENDAR", StatusCode::METHOD_NOT_ALLOWED),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()[header::ALLOW], "POST, OPTIONS");
+    }
+    handle.write().unwrap().caldav.scheduling = false;
+    assert_eq!(
+        call_with(&app, "MKCALENDAR", path, &[], "").await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call_with(&app, "PROPFIND", path, &[], "").await,
+        StatusCode::MULTI_STATUS
+    );
+    assert_eq!(
+        call_with(&app, "POST", path, &[], "").await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn put_refuses_empty_and_dot_event_ids() {
+    let (app, _) = shared_router();
+    let body = EV_001_ICAL.replace("UID:ev-001\r\n", "");
+    for name in [".ics", "%2Eics", "..ics", "...ics"] {
+        let path = format!("/calendars/account-1/cal-work/{name}");
+        assert_eq!(
+            call_with(&app, "PUT", &path, &[], &body).await,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn calendar_query_uses_the_registered_unicode_casemap() {
+    let (app, _) = shared_router();
+    let body = EV_001_ICAL.replace("Again", "\u{01C4} CAF\u{00C9}");
+    assert_eq!(
+        call_with(
+            &app,
+            "PUT",
+            "/calendars/account-1/cal-work/ev-001.ics",
+            &[],
+            &body
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let query = text_query("SUMMARY", "\u{01C5} cafe\u{0301}", "");
+    let (status, hits) = query_hits(app, &query).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert_eq!(hits, ["ev-001"]);
 }

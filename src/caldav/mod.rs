@@ -35,13 +35,13 @@ use axum::{
     Router,
     body::{Body, Bytes},
     extract::State,
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, uri::Authority},
     response::{IntoResponse, Response},
     routing::any,
 };
 use serde_json::json;
 
-use crate::shared::SharedHandles;
+use crate::{dav, fixture::CalDavConfig, shared::SharedHandles};
 use etag::{IfMatchOutcome, if_match as if_match_matches};
 
 #[derive(Clone)]
@@ -90,26 +90,7 @@ const MOVE: &str = "MOVE";
 /// Every verb the listener models: the `OPTIONS` `Allow` value and the
 /// `Allow` on a 405 for any other verb.
 const ALLOW: &str = "OPTIONS, PROPFIND, REPORT, GET, PUT, POST, DELETE, MKCALENDAR, MOVE";
-
-/// Resolve the requesting principal from an `Authorization: Basic`
-/// header. Returns `Some(account_id)` when the decoded username matches
-/// a declared fixture account by id, else `None`. Multi-account CalDAV
-/// fixtures rely on this to route the bootstrap PROPFIND on `/` to the
-/// authenticating principal rather than always to the fixture's
-/// primary - real CalDAV servers identify the user from the credential.
-fn account_from_basic_auth(
-    fixture: &crate::fixture::Fixture,
-    headers: &HeaderMap,
-) -> Option<String> {
-    let value = headers.get("authorization")?.to_str().ok()?;
-    let b64 = value
-        .strip_prefix("Basic ")
-        .or_else(|| value.strip_prefix("basic "))?;
-    let decoded = crate::imap::sasl_decode_b64(b64.trim())?;
-    let creds = std::str::from_utf8(&decoded).ok()?;
-    let (user, _pass) = creds.split_once(':')?;
-    fixture.account(user).map(|a| a.id.clone())
-}
+const OUTBOX_ALLOW: &str = "POST, OPTIONS";
 
 async fn dispatch(
     State(state): State<AppState>,
@@ -133,12 +114,25 @@ async fn dispatch(
     );
     state.shared.latency.sleep_for("caldav").await;
 
+    let is_outbox = {
+        let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
+        fixture.caldav.scheduling
+            && matches!(parse_path(&fixture, path), ResourcePath::ScheduleOutbox)
+    };
+    if is_outbox {
+        return match method {
+            Method::POST => handle_schedule_outbox(&state, path, &headers, &body, connection_id),
+            Method::OPTIONS => handle_options(OUTBOX_ALLOW),
+            _ => method_not_allowed(OUTBOX_ALLOW),
+        };
+    }
+
     let m = method.as_str();
     if m == PROPFIND {
         return handle_propfind(&state, path, &headers, &body);
     }
     if m == REPORT {
-        return handle_report(&state, path, &headers, &body);
+        return handle_report(&state, &uri, &headers, &body);
     }
     if m == MKCALENDAR {
         return handle_mkcalendar(&state, path, &body);
@@ -147,9 +141,9 @@ async fn dispatch(
         Method::GET => handle_get(&state, path),
         Method::PUT => handle_put(&state, path, &headers, &body),
         Method::DELETE => handle_delete(&state, path, &headers),
-        Method::POST => handle_post(&state, path, &headers, &body, connection_id),
-        Method::OPTIONS => handle_options(),
-        _ if m == MOVE => handle_move(&state, path, &headers),
+        Method::POST => not_found(path),
+        Method::OPTIONS => handle_options(ALLOW),
+        _ if m == MOVE => handle_move(&state, &uri, &headers),
         _ => method_not_allowed(ALLOW),
     }
 }
@@ -168,10 +162,11 @@ fn handle_propfind(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8
     let depth = depth_header(headers);
     let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
 
-    let auth_user = account_from_basic_auth(&fixture, headers);
     match parse_path(&fixture, path) {
-        ResourcePath::Root => propfind_root(&fixture, auth_user.as_deref(), &requested),
-        ResourcePath::WellKnown => propfind_root(&fixture, auth_user.as_deref(), &requested),
+        ResourcePath::Root | ResourcePath::WellKnown => {
+            let user = dav::requesting_account(&fixture, &state.shared.token_store, headers);
+            propfind_root(&user, &requested)
+        }
         ResourcePath::Principal { user } => propfind_principal(&fixture, &user, &requested),
         ResourcePath::CalendarHome { user } => {
             propfind_calendar_home(&fixture, &user, &requested, depth)
@@ -184,9 +179,7 @@ fn handle_propfind(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8
             calendar_id,
             event_id,
         } => propfind_event(&fixture, &user, &calendar_id, &event_id, &requested),
-        // A PROPFIND on the outbox collection itself is not part of the
-        // RSVP flow (the client only POSTs there); v0 treats it as absent.
-        ResourcePath::ScheduleOutbox => not_found(path),
+        ResourcePath::ScheduleOutbox => method_not_allowed(OUTBOX_ALLOW),
         ResourcePath::Unknown => not_found(path),
     }
 }
@@ -223,53 +216,24 @@ fn parse_path(fixture: &crate::fixture::Fixture, path: &str) -> ResourcePath {
     if path == "/" {
         return ResourcePath::Root;
     }
-    if path == "/.well-known/caldav" || path == "/.well-known/caldav/" {
-        return ResourcePath::WellKnown;
-    }
-    // Reject paths with empty segments (`//`, `/calendars//cal/`).
-    // Pre-fix the segment-filter swallowed them, so the request log
-    // and per-resource caches couldn't tell `/calendars/u/cal/`
-    // apart from `/calendars//u///cal//`. This is also defence-in-
-    // depth against any future filesystem-touching code path.
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.split('/').skip(1).any(str::is_empty) {
+    let Some(segments) = dav::path_segments(path) else {
         return ResourcePath::Unknown;
-    }
-    // Percent-decode each segment so calendar / event ids that
-    // round-trip through real clients carrying `%`-encoded
-    // characters (Apple Calendar happily emits them) match the
-    // fixture-declared id. Decode failures fall back to the raw
-    // bytes so a deliberately-malformed segment still routes to
-    // Unknown without panicking.
-    let segments: Vec<String> = trimmed
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(percent_decode)
-        .collect();
-    let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    };
+    let segs: Vec<&str> = segments.iter().map(AsRef::as_ref).collect();
     // The `{user}` segment in `/principals/{user}/` and
     // `/calendars/{user}/...` names a declared account by id. Multi-
     // account fixtures hand each principal its own URL space; pre-fix
     // we only accepted the primary id, which left secondary
     // principals 404 even when the fixture declared them.
     match segs.as_slice() {
+        [".well-known", "caldav"] => ResourcePath::WellKnown,
         ["principals", u] if fixture.account(u).is_some() => ResourcePath::Principal {
             user: (*u).to_string(),
         },
         ["calendars", u] if fixture.account(u).is_some() => ResourcePath::CalendarHome {
             user: (*u).to_string(),
         },
-        // The scheduling outbox lives at `/calendars/{user}/outbox/`.
-        // Match it before the generic calendar arm so a POST there
-        // routes to the schedule-reply handler rather than being read
-        // as a calendar named "outbox" (no fixture declares one).
-        // Gated on the same fixture switch that advertises it. A
-        // scheduling-less server must not merely stop ADVERTISING the
-        // outbox while still honouring a POST to it - a consumer that
-        // guessed the conventional URL would then succeed against a
-        // server that reported no scheduling, and the fixture would be
-        // staging a shape no real server has.
-        ["calendars", u, "outbox"] if fixture.caldav.scheduling && fixture.account(u).is_some() => {
+        ["calendars", u, id] if fixture.caldav.is_outbox(id) && fixture.account(u).is_some() => {
             ResourcePath::ScheduleOutbox
         }
         ["calendars", u, cal] if fixture.account(u).is_some() => ResourcePath::Calendar {
@@ -277,58 +241,21 @@ fn parse_path(fixture: &crate::fixture::Fixture, path: &str) -> ResourcePath {
             calendar_id: (*cal).to_string(),
         },
         ["calendars", u, cal, event] if fixture.account(u).is_some() => {
-            let event_id = event.strip_suffix(".ics").unwrap_or(event).to_string();
+            let Some(event_id) = dav::member_id(path, event, ".ics") else {
+                return ResourcePath::Unknown;
+            };
             ResourcePath::Event {
                 user: (*u).to_string(),
                 calendar_id: (*cal).to_string(),
-                event_id,
+                event_id: event_id.to_owned(),
             }
         }
         _ => ResourcePath::Unknown,
     }
 }
 
-/// Decode percent-escapes (`%XX`) in a single URL path segment.
-/// Slashes inside encoded form (`%2F`) decode to literal `/`,
-/// which is the right answer for a single segment - the slash
-/// split that produced this segment already happened. Malformed
-/// escapes (`%X`, `%`, non-hex) pass through verbatim so a
-/// deliberately-broken path still routes deterministically.
-pub(crate) fn percent_decode(segment: &str) -> String {
-    let bytes = segment.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            )
-        {
-            // hi/lo are <= 0xF; the OR fits in u8.
-            out.push(u8::try_from((hi << 4) | lo).expect("hex pair fits in u8"));
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|e| {
-        // Non-UTF-8 percent-decoded bytes: fall back to the raw
-        // input. A real client wouldn't send these for an
-        // ASCII-id fixture; defensive only.
-        String::from_utf8_lossy(e.as_bytes()).into_owned()
-    })
-}
-
 /// PROPFIND on the service root resolves the authenticating principal.
-fn propfind_root(
-    fixture: &crate::fixture::Fixture,
-    auth_user: Option<&str>,
-    requested: &PropertySelection,
-) -> Response {
-    let user = auth_user.unwrap_or(&fixture.primary_account().id);
+fn propfind_root(user: &str, requested: &PropertySelection) -> Response {
     let mut props = Properties::new(requested);
     props.add(xml::DAV, "current-user-principal", || {
         href_property("D:current-user-principal", &principal_href(user))
@@ -375,7 +302,10 @@ fn propfind_principal(
             )
         });
         props.add(xml::CALDAV, "schedule-outbox-URL", || {
-            href_property("C:schedule-outbox-URL", &calendar_href(user, "outbox"))
+            href_property(
+                "C:schedule-outbox-URL",
+                &calendar_href(user, CalDavConfig::OUTBOX),
+            )
         });
     }
     let mut ms = Multistatus::new(xml::CALDAV);
@@ -741,7 +671,8 @@ fn event_etag(fixture: &crate::fixture::Fixture, event_id: &str) -> String {
     format!("\"{tag}\"")
 }
 
-fn handle_report(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) -> Response {
+fn handle_report(state: &AppState, uri: &Uri, headers: &HeaderMap, body: &[u8]) -> Response {
+    let path = uri.path();
     let body_str = match body_to_str(body) {
         Ok(s) => s,
         Err(r) => return r,
@@ -766,7 +697,8 @@ fn handle_report(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8])
         return not_found(path);
     };
     if root.is(xml::CALDAV, "calendar-multiget") {
-        return report_multiget(&fixture, &user, &calendar_id, &root);
+        let origin = dav::request_authority(uri, headers);
+        return report_multiget(&fixture, &user, &calendar_id, origin.as_ref(), &root);
     }
     if root.is(xml::CALDAV, "calendar-query") {
         return query::report(&fixture, &user, cal, &root);
@@ -835,6 +767,7 @@ fn report_multiget(
     fixture: &crate::fixture::Fixture,
     user: &str,
     calendar_id: &str,
+    origin: Option<&Authority>,
     root: &xml::Element,
 ) -> Response {
     let props = match ReportProps::parse(root, false) {
@@ -847,13 +780,15 @@ fn report_multiget(
             Ok(text) => text.trim(),
             Err(msg) => return bad_request(&format!("calendar-multiget: {msg}")),
         };
-        // A client may send resolved absolute-URI hrefs; match on the path.
-        let event = match parse_path(fixture, xml::href_path(href)) {
-            ResourcePath::Event {
+        let target = dav::local_href(href, origin)
+            .ok()
+            .map(|uri| parse_path(fixture, uri.path()));
+        let event = match target {
+            Some(ResourcePath::Event {
                 user: u,
                 calendar_id: c,
                 event_id,
-            } if u == user && c == calendar_id => {
+            }) if u == user && c == calendar_id => {
                 calendar_events(fixture, user, calendar_id).find(|e| e.id == event_id)
             }
             _ => None,
@@ -1215,26 +1150,6 @@ fn delete_calendar(
         .expect("static calendar DELETE response builds")
 }
 
-/// POST dispatch. The only POST target v0 models is the RFC 6638
-/// scheduling outbox (`/calendars/{user}/outbox/`), where the client
-/// submits an iTIP REPLY during an RSVP.
-fn handle_post(
-    state: &AppState,
-    path: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-    connection_id: Option<u64>,
-) -> Response {
-    let is_outbox = {
-        let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
-        matches!(parse_path(&fixture, path), ResourcePath::ScheduleOutbox)
-    };
-    if is_outbox {
-        return handle_schedule_outbox(state, path, headers, body, connection_id);
-    }
-    not_found(path)
-}
-
 /// Accept an iTIP REPLY POSTed to the scheduling outbox. The client's
 /// CalDAV RSVP posts a `text/calendar` REPLY here carrying `Originator`
 /// (the replying user) and `Recipient` (the organizer) headers, and
@@ -1286,11 +1201,11 @@ fn precondition_failed(msg: &str) -> Response {
 /// discovery. v0 advertises class 1 (WebDAV) plus
 /// `calendar-access` (RFC 4791); ACLs and free-busy are out of
 /// scope.
-fn handle_options() -> Response {
+fn handle_options(allow: &str) -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header("DAV", "1, calendar-access")
-        .header("Allow", ALLOW)
+        .header("Allow", allow)
         .body(Body::empty())
         .expect("static OPTIONS response builds")
 }
@@ -1451,8 +1366,9 @@ fn mkcalendar_timezone(body: &str) -> Result<Option<String>, Response> {
 /// name IS the record id here, so a rename would change identity), the
 /// source calendar as destination (403, RFC 4918 9.9.4), and a missing
 /// destination calendar (409, the RFC's missing-intermediate status).
-fn handle_move(state: &AppState, path: &str, headers: &HeaderMap) -> Response {
-    let dest = match destination_path(headers) {
+fn handle_move(state: &AppState, uri: &Uri, headers: &HeaderMap) -> Response {
+    let path = uri.path();
+    let dest = match destination_path(uri, headers) {
         Ok(d) => d,
         Err(r) => return r,
     };
@@ -1547,60 +1463,28 @@ fn handle_move(state: &AppState, path: &str, headers: &HeaderMap) -> Response {
         .expect("static MOVE response builds")
 }
 
-/// Resolve a WebDAV `Destination` header (RFC 4918 section 10.3) to the
-/// local path it names, shared by the CalDAV and CardDAV `MOVE`. A
-/// path-absolute value is taken as is; an absolute URI must be `http`
-/// on this request's own `Host`, since the listeners serve plain HTTP
-/// and a destination on another origin is another server (502, RFC 4918
-/// 9.9.4). Matching the origin matters: stripping it unchecked would
-/// let a foreign destination with a matching path move a local record.
+/// Resolve a WebDAV Destination (RFC 4918 section 10.3). A foreign
+/// destination is on another server (502, RFC 4918 section 9.9.4).
 #[allow(clippy::result_large_err)]
-pub(crate) fn destination_path(headers: &HeaderMap) -> Result<String, Response> {
-    let Some(raw) = headers.get("destination").and_then(|v| v.to_str().ok()) else {
+pub(crate) fn destination_path(uri: &Uri, headers: &HeaderMap) -> Result<String, Response> {
+    let Some(raw) = headers
+        .get("destination")
+        .and_then(|value| value.to_str().ok())
+    else {
         return Err(bad_request("MOVE needs a Destination header"));
     };
-    let raw = raw.trim();
-    let other_server = || {
-        (
+    let origin = dav::request_authority(uri, headers);
+    match dav::local_href(raw.trim(), origin.as_ref()) {
+        Ok(dest) => Ok(dest.path().to_owned()),
+        Err(dav::HrefError::Malformed) => {
+            Err(bad_request("MOVE Destination is not a valid resource URI"))
+        }
+        Err(dav::HrefError::OtherOrigin) => Err((
             StatusCode::BAD_GATEWAY,
             "MOVE Destination names another server",
         )
-            .into_response()
-    };
-    let path = if raw.starts_with('/') {
-        raw
-    } else {
-        // Scheme and host compare case-insensitively (RFC 9110 4.3.1);
-        // an omitted port is http's 80.
-        let Some((scheme, rest)) = raw.split_once("://") else {
-            return Err(bad_request("MOVE Destination is not a URI"));
-        };
-        if !scheme.eq_ignore_ascii_case("http") {
-            return Err(other_server());
-        }
-        let authority_end = rest.find('/').unwrap_or(rest.len());
-        let with_port = |a: &str| {
-            let a = a.to_ascii_lowercase();
-            if a.rsplit_once(':')
-                .is_some_and(|(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
-            {
-                a
-            } else {
-                format!("{a}:80")
-            }
-        };
-        let host = headers.get("host").and_then(|v| v.to_str().ok());
-        if host.map(with_port) != Some(with_port(&rest[..authority_end])) {
-            return Err(other_server());
-        }
-        xml::href_path(raw)
-    };
-    // The listeners address resources by path alone; a query or
-    // fragment would be dropped silently, so it is refused instead.
-    if path.contains(['?', '#']) {
-        return Err(bad_request("MOVE Destination must not carry a query"));
+            .into_response()),
     }
-    Ok(path.to_string())
 }
 
 /// 405 for a verb the listener does not model, naming the ones it does

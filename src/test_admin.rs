@@ -1351,6 +1351,8 @@ fn apply_change_step(
         match op {
             ChangeOp::EmailCreate(email) => {
                 let mut email = (**email).clone();
+                crate::fixture::check_email_id(&email.id)
+                    .map_err(|why| step_apply_error(&step.id, i, "invalidId", why))?;
                 // Cross-ref guard: every mailbox the email points at
                 // must exist in the *current* fixture. Earlier ops in
                 // this step might have created the mailboxes, so we

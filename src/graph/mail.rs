@@ -1133,7 +1133,7 @@ async fn get_message_attachment_value_impl(
 /// (`inbox`, `drafts`, ...). Scoped to one account so that a
 /// shared-mailbox request that names "inbox" doesn't accidentally
 /// resolve to the primary account's inbox.
-fn resolve_folder<'a>(
+pub(super) fn resolve_folder<'a>(
     fixture: &'a Fixture,
     folder: &str,
     account_id: &'a str,
@@ -2104,9 +2104,15 @@ fn move_message_core(
     let Some(idx) = fix.graph_email_index(account_id, message_id) else {
         return WriteOutcome::NotFound;
     };
+    let Some(folder) = resolve_folder(fix, dest, account_id) else {
+        return WriteOutcome::Refused(xprops::Refusal::invalid(format!(
+            "destination mailFolder {dest:?} not found in this account"
+        )));
+    };
+    let dest = folder.id.clone();
     fix.mutate(|f| {
         let mid = f.emails[idx].id.clone();
-        let new = vec![dest.to_owned()];
+        let new = vec![dest.clone()];
         let old = std::mem::replace(&mut f.emails[idx].mailbox_ids, new.clone());
         f.sync_mailbox_uids(&mid, &old, &new);
         MutationDiff {
@@ -2117,7 +2123,7 @@ fn move_message_core(
     WriteOutcome::Applied(Some(message_value_for(
         fix,
         &fix.emails[idx],
-        dest,
+        &dest,
         Expand::default(),
     )))
 }
@@ -2327,7 +2333,7 @@ async fn delete_message_impl(
 /// Records an `email_updated` transition. Returns 201 with the moved
 /// message (Graph mints a new id on move; v0 keeps the id stable,
 /// which the fixture's deterministic-id contract relies on). 404 on
-/// unknown message, 400 on a missing/blank `destinationId`.
+/// unknown message, 400 on a missing, blank or unresolved `destinationId`.
 async fn move_message_impl(
     state: AppState,
     account_id: &str,

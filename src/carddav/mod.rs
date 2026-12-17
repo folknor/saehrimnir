@@ -35,7 +35,7 @@ use axum::{
     Router,
     body::{Body, Bytes},
     extract::State,
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, uri::Authority},
     response::{IntoResponse, Response},
     routing::any,
 };
@@ -46,7 +46,7 @@ use crate::caldav::xml::{self, Multistatus, Properties, PropertySelection};
 use crate::caldav::{
     bad_request, body_to_str, depth_header, href_property, principal_href, segment,
 };
-use crate::shared::SharedHandles;
+use crate::{dav, shared::SharedHandles};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -76,34 +76,6 @@ pub fn router(state: AppState) -> Router {
 const PROPFIND: &str = "PROPFIND";
 const REPORT: &str = "REPORT";
 
-/// Resolve the requesting principal from an `Authorization: Basic`
-/// header, else `None`. Mirrors CalDAV's principal resolution so a
-/// multi-account fixture routes the bootstrap PROPFIND on `/` to the
-/// authenticating principal.
-fn account_from_basic_auth(
-    fixture: &crate::fixture::Fixture,
-    headers: &HeaderMap,
-) -> Option<String> {
-    let value = headers.get("authorization")?.to_str().ok()?;
-    let b64 = value
-        .strip_prefix("Basic ")
-        .or_else(|| value.strip_prefix("basic "))?;
-    let decoded = crate::imap::sasl_decode_b64(b64.trim())?;
-    let creds = std::str::from_utf8(&decoded).ok()?;
-    let (user, _pass) = creds.split_once(':')?;
-    fixture.account(user).map(|a| a.id.clone())
-}
-
-fn requesting_account(
-    fixture: &crate::fixture::Fixture,
-    state: &AppState,
-    headers: &HeaderMap,
-) -> String {
-    account_from_basic_auth(fixture, headers).unwrap_or_else(|| {
-        crate::oauth::account_from_bearer(fixture, &state.shared.token_store, headers)
-    })
-}
-
 async fn dispatch(
     State(state): State<AppState>,
     method: Method,
@@ -125,7 +97,8 @@ async fn dispatch(
     if path
         .split('/')
         .nth(1)
-        .is_some_and(|first| crate::caldav::percent_decode(first) == "directory")
+        .and_then(dav::decode_segment)
+        .is_some_and(|first| first == "directory")
     {
         return handle_directory(&state, m, &path, &headers, &body);
     }
@@ -133,14 +106,14 @@ async fn dispatch(
         return handle_propfind(&state, &path, &headers, &body).await;
     }
     if m == REPORT {
-        return handle_report(&state, &path, &body).await;
+        return handle_report(&state, &uri, &headers, &body).await;
     }
     match method {
         Method::GET => handle_get(&state, &path).await,
         Method::PUT => handle_put(&state, &path, &headers, &body).await,
         Method::DELETE => handle_delete(&state, &path, &headers).await,
         Method::OPTIONS => handle_options(),
-        _ if m == MOVE => handle_move(&state, &path, &headers).await,
+        _ if m == MOVE => handle_move(&state, &uri, &headers).await,
         _ => crate::caldav::method_not_allowed(ALLOW),
     }
 }
@@ -182,23 +155,12 @@ fn parse_path(fixture: &crate::fixture::Fixture, path: &str) -> ResourcePath {
     if path == "/" {
         return ResourcePath::Root;
     }
-    if path == "/.well-known/carddav" || path == "/.well-known/carddav/" {
-        return ResourcePath::WellKnown;
-    }
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.split('/').skip(1).any(str::is_empty) {
+    let Some(decoded) = dav::path_segments(path) else {
         return ResourcePath::Unknown;
-    }
-    // Percent-decode each segment, as the CalDAV parser does, so a
-    // request path and a `MOVE` `Destination` carrying the same id
-    // encoded differently resolve to the same record.
-    let decoded: Vec<String> = trimmed
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(crate::caldav::percent_decode)
-        .collect();
-    let segments: Vec<&str> = decoded.iter().map(String::as_str).collect();
+    };
+    let segments: Vec<&str> = decoded.iter().map(AsRef::as_ref).collect();
     match segments.as_slice() {
+        [".well-known", "carddav"] => ResourcePath::WellKnown,
         ["principals", u] if fixture.account(u).is_some() => ResourcePath::Principal {
             user: (*u).to_string(),
         },
@@ -213,14 +175,13 @@ fn parse_path(fixture: &crate::fixture::Fixture, path: &str) -> ResourcePath {
             book: (*book).to_string(),
         },
         ["addressbooks", u, book, resource] if fixture.account(u).is_some() => {
-            let contact_id = resource
-                .strip_suffix(".vcf")
-                .unwrap_or(resource)
-                .to_string();
+            let Some(contact_id) = dav::member_id(path, resource, ".vcf") else {
+                return ResourcePath::Unknown;
+            };
             ResourcePath::Contact {
                 user: (*u).to_string(),
                 book: (*book).to_string(),
-                contact_id,
+                contact_id: contact_id.to_owned(),
             }
         }
         _ => ResourcePath::Unknown,
@@ -245,7 +206,7 @@ async fn handle_propfind(
     };
     let depth = depth_header(headers);
     let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
-    let auth_user = requesting_account(&fixture, state, headers);
+    let auth_user = dav::requesting_account(&fixture, &state.shared.token_store, headers);
     match parse_path(&fixture, path) {
         ResourcePath::Root | ResourcePath::WellKnown => propfind_root(&auth_user, &requested),
         ResourcePath::Principal { user } => {
@@ -326,7 +287,9 @@ fn handle_directory(
     let ResourcePath::Directory { user } = parse_path(&fixture, path) else {
         return not_found(path);
     };
-    if user != requesting_account(&fixture, state, headers) || !fixture.directory_permitted(&user) {
+    if user != dav::requesting_account(&fixture, &state.shared.token_store, headers)
+        || !fixture.directory_permitted(&user)
+    {
         return not_found(path);
     }
     match method {
@@ -538,7 +501,8 @@ fn contact_etag(fixture: &crate::fixture::Fixture, contact_id: &str) -> String {
 
 // ── REPORT ──────────────────────────────────────────────────────────
 
-async fn handle_report(state: &AppState, path: &str, body: &[u8]) -> Response {
+async fn handle_report(state: &AppState, uri: &Uri, headers: &HeaderMap, body: &[u8]) -> Response {
+    let path = uri.path();
     let body_str = match body_to_str(body) {
         Ok(s) => s,
         Err(r) => return r,
@@ -556,7 +520,8 @@ async fn handle_report(state: &AppState, path: &str, body: &[u8]) -> Response {
         Err(message) => return bad_request(&message),
     };
     if root.is(xml::CARDDAV, "addressbook-multiget") {
-        return report_multiget(&fixture, &user, &book, &root);
+        let origin = dav::request_authority(uri, headers);
+        return report_multiget(&fixture, &user, &book, origin.as_ref(), &root);
     }
     if root.is(xml::CARDDAV, "addressbook-query") {
         let cards = fixture
@@ -573,6 +538,7 @@ fn report_multiget(
     fixture: &crate::fixture::Fixture,
     user: &str,
     book: &str,
+    origin: Option<&Authority>,
     root: &xml::Element,
 ) -> Response {
     let mut ms = Multistatus::new(xml::CARDDAV);
@@ -585,12 +551,15 @@ fn report_multiget(
             Ok(href) if !href.trim().is_empty() => href.trim(),
             _ => return bad_request("multiget href must contain a URI"),
         };
-        let contact = match parse_path(fixture, xml::href_path(href)) {
-            ResourcePath::Contact {
+        let target = dav::local_href(href, origin)
+            .ok()
+            .map(|uri| parse_path(fixture, uri.path()));
+        let contact = match target {
+            Some(ResourcePath::Contact {
                 user: u,
                 book: b,
                 contact_id,
-            } if u == user && b == book => fixture
+            }) if u == user && b == book => fixture
                 .contacts_for(user)
                 .find(|c| c.id == contact_id && c.folder_id == book),
             _ => None,
@@ -916,9 +885,10 @@ fn handle_options() -> Response {
 /// the model holds one live record per id). One in-place `folder_id`
 /// change recording `contact_updated`; the change log derives the
 /// tombstone in the book it left and the create in the one it joined.
-async fn handle_move(state: &AppState, path: &str, headers: &HeaderMap) -> Response {
+async fn handle_move(state: &AppState, uri: &Uri, headers: &HeaderMap) -> Response {
+    let path = uri.path();
     use crate::caldav::forbidden;
-    let dest = match crate::caldav::destination_path(headers) {
+    let dest = match crate::caldav::destination_path(uri, headers) {
         Ok(d) => d,
         Err(r) => return r,
     };

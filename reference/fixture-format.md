@@ -100,6 +100,10 @@ paths, add a `[mailbox.rights]` sub-table; not needed for v0.
 
 ## Emails
 
+An authored email ID must be non-empty in both initial fixtures and
+scripted creates. Graph's Exchange translation encodes the ID as a
+non-empty hex payload, and the HTTP item routes use it as a path segment.
+
 ```toml
 [[email]]
 id = "email-001"
@@ -1332,11 +1336,9 @@ that can hold events but cannot transmit a reply to an organizer:
   (omitted, not emitted empty - an element with no href is a
   half-answer real servers do not give, and would conflate "no
   scheduling" with "scheduling, address unknown"),
-- `/calendars/{user}/outbox/` stops being a routable resource, so a
-  POST there is a plain 404. Advertising nothing while still honouring
-  the POST would stage a server shape that does not exist, and a
-  consumer that guessed the conventional URL would succeed against a
-  server that reported no scheduling.
+- `POST /calendars/{user}/outbox/` returns 404. The calendar id
+  `outbox` is reserved for that scheduling endpoint when scheduling is
+  enabled and available to ordinary calendars when scheduling is disabled.
 
 Everything else about the CalDAV surface is unaffected: discovery,
 calendar-home-set, listings, event GET/PUT/DELETE. Only `event_rsvp`
@@ -1464,6 +1466,10 @@ The mock refuses to start (non-zero exit, stderr message) if:
   These ids occupy complete DAV URL path segments. The same rule
   applies to MKCALENDAR's decoded id and to `contact_folder_create`
   when its change step runs.
+- An event or contact id is empty, `.` or `..`. These ids also appear
+  as bare URL segments in other protocols. The same rule applies to
+  `event_create` and `contact_create` in a change script.
+- A calendar has id `outbox` while CalDAV scheduling is enabled.
 - More than one account is declared and either none or more than
   one is flagged `primary = true`.
 - An email has neither `body_text` nor `body_html`.

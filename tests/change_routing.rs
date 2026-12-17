@@ -11,9 +11,7 @@ use http_body_util::BodyExt;
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{
     fixture::{self, Body as EmailBody, ChangeOp, ChangeStep, Email},
-    gmail,
-    push::GraphSubscription,
-    routes,
+    gmail, graph, routes,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -63,6 +61,8 @@ async fn graph_push_classifies_message_presence_per_account() {
     let alice = fixture.emails_for("account-alice").next().unwrap().clone();
     let mut bob = fixture.emails_for("account-bob").next().unwrap().clone();
     bob.id = "bob-arrival".into();
+    let mut second = bob.clone();
+    second.id = "bob-second".into();
     fixture.change_script = vec![ChangeStep {
         id: "reissue".into(),
         ops: vec![
@@ -71,34 +71,44 @@ async fn graph_push_classifies_message_presence_per_account() {
             },
             ChangeOp::EmailCreate(Box::new(alice)),
             ChangeOp::EmailCreate(Box::new(bob)),
+            ChangeOp::EmailCreate(Box::new(second)),
         ],
     }];
     let state = routes::AppState::for_test(SharedHandles::for_test(fixture));
     let push = state.shared.push.clone();
+    let graph = graph::router(graph::AppState::for_test(state.shared.clone()));
+    let mut subscriptions = Vec::new();
     for account in ["account-alice", "account-bob"] {
-        push.graph_create_subscription(GraphSubscription {
-            id: account.into(),
-            account_id: account.into(),
-            resource: format!("users/{account}/messages"),
-            change_type: "created,updated,deleted".into(),
-            client_state: None,
-            notification_url: "http://127.0.0.1:9/notify".into(),
-            expiration: "2026-12-31T00:00:00Z".into(),
-        });
+        let sub = post(
+            &graph,
+            "/v1.0/subscriptions",
+            "application/json",
+            json!({
+                "resource": format!("users/{account}/messages"),
+                "notificationUrl": "http://127.0.0.1:9/notify",
+            })
+            .to_string(),
+            StatusCode::CREATED,
+        )
+        .await;
+        subscriptions.push(sub["id"].clone());
     }
     step(&routes::router(state)).await;
 
     let log = push.graph_log();
     assert_eq!(log.len(), 2);
-    for (index, account, kind, id) in [
-        (0, "account-alice", "updated", "email-alice-001"),
-        (1, "account-bob", "created", "bob-arrival"),
+    for (index, kind, id) in [
+        (0, "updated", "email-alice-001"),
+        (1, "created", "bob-arrival"),
     ] {
         let note = &log[index]["body"]["value"][0];
-        assert_eq!(note["subscriptionId"], account);
+        assert_eq!(note["subscriptionId"], subscriptions[index]);
         assert_eq!(note["changeType"], kind);
         assert_eq!(note["resourceData"]["id"], id);
     }
+    let bob_changes = log[1]["body"]["value"].as_array().unwrap();
+    assert_eq!(bob_changes.len(), 2);
+    assert_eq!(bob_changes[1]["resourceData"]["id"], "bob-second");
 }
 
 async fn gmail_history(router: &Router, token: &str) -> Value {

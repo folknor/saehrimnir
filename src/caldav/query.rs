@@ -22,15 +22,14 @@
 //! RFC 4791 9.7 grammar (a duplicated `time-range`, `is-not-defined`
 //! beside other tests, an element child in `text-match`) is 400.
 //!
-//! Collations: `i;octet` is exact, `i;ascii-casemap` folds ASCII, and
-//! `i;unicode-casemap` lower-cases both sides with Rust's full Unicode
-//! mapping. The CalDAV client uses the same fold when it filters hydrated
-//! events. It can search a different spelling, such as a percent-decoded
-//! attendee mailbox, while this report searches the served URI.
-//! An unknown collation is 403
-//! `CALDAV:supported-collation`.
+//! Collations use shared DAV keys, with ASCII casemap as the default.
+//! ATTENDEE matching uses the served URI. The client may search a
+//! different spelling or use a different Unicode mapping locally.
+//! An unknown collation is 403 CALDAV:supported-collation.
 
 use axum::http::StatusCode;
+
+use crate::dav::Collation;
 use axum::response::Response;
 
 use super::{
@@ -40,22 +39,6 @@ use super::{
 /// A parsed `<C:time-range>`: either side may be absent (open), per
 /// RFC 4791 9.9.
 type TimeRange = (Option<jiff::Timestamp>, Option<jiff::Timestamp>);
-
-enum Collation {
-    Octet,
-    AsciiCasemap,
-    UnicodeCasemap,
-}
-
-impl Collation {
-    fn fold(&self, s: &str) -> String {
-        match self {
-            Self::Octet => s.to_string(),
-            Self::AsciiCasemap => s.to_ascii_lowercase(),
-            Self::UnicodeCasemap => s.to_lowercase(),
-        }
-    }
-}
 
 enum PropTest {
     Defined,
@@ -91,10 +74,7 @@ impl PropFilter {
                 needle,
                 collation,
                 negate,
-            } => {
-                let needle = collation.fold(needle);
-                values.any(|v| collation.fold(v).contains(&needle) != *negate)
-            }
+            } => values.any(|v| collation.key(v).contains(needle) != *negate),
         }
     }
 }
@@ -195,13 +175,10 @@ fn parse_prop_filter(el: &xml::Element) -> Result<PropFilter, Response> {
         [] => PropTest::Defined,
         [only] if only.is(xml::CALDAV, "is-not-defined") => PropTest::NotDefined,
         [only] if only.is(xml::CALDAV, "text-match") => {
-            let collation = match only.attr("collation").unwrap_or("i;ascii-casemap") {
-                "i;octet" => Collation::Octet,
-                "i;ascii-casemap" => Collation::AsciiCasemap,
-                "i;unicode-casemap" => Collation::UnicodeCasemap,
-                _ => {
-                    return Err(dav_error(StatusCode::FORBIDDEN, "<C:supported-collation/>"));
-                }
+            let Some(collation) =
+                Collation::parse(only.attr("collation").unwrap_or("i;ascii-casemap"))
+            else {
+                return Err(dav_error(StatusCode::FORBIDDEN, "<C:supported-collation/>"));
             };
             let negate = match only.attr("negate-condition").unwrap_or("no") {
                 "yes" => true,
@@ -209,7 +186,7 @@ fn parse_prop_filter(el: &xml::Element) -> Result<PropFilter, Response> {
                 _ => return Err(malformed("negate-condition must be yes or no")),
             };
             PropTest::Text {
-                needle: only.pcdata().map_err(|m| malformed(&m))?.to_string(),
+                needle: collation.key(only.pcdata().map_err(|m| malformed(&m))?),
                 collation,
                 negate,
             }

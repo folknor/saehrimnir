@@ -30,8 +30,8 @@
 //! - **Graph** (change notifications): a `{ "value": [ { subscriptionId,
 //!   changeType, resource, resourceData, clientState, ... } ] }` body
 //!   POSTed to the subscription's stored loopback `notificationUrl`,
-//!   carrying the stored `clientState`. Fires for every subscription
-//!   bound to that account.
+//!   carrying the stored `clientState`. Fires when a committed change
+//!   matches the subscription's account, collection and change type.
 //!
 //! ## Observability
 //!
@@ -49,6 +49,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::fixture::{Presence, RecordKind};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -83,44 +84,10 @@ pub struct AccountPush {
     pub has_calendars: bool,
     /// Whether the account owns contact folders (gates `ContactCard`).
     pub has_contacts: bool,
-    /// Dominant net message change for the Graph notification, or
-    /// `updated` for an account wake without a net message change.
-    pub change_type: String,
-    /// A representative changed message id for the Graph notification's
-    /// `resourceData`, when at least one message has a net change.
-    pub resource_id: Option<String>,
+    /// Committed changes visible to Graph subscriptions for this account.
+    pub(crate) graph_changes: Vec<Presence>,
     /// Folder-scoped EWS events captured at this transition boundary.
     pub ews_events: Vec<EwsEvent>,
-}
-
-/// Select the dominant net message change as seen by this account.
-pub(crate) fn graph_message_change(
-    transition: &crate::fixture::Transition,
-    account_id: &str,
-) -> (String, Option<String>) {
-    let present = |placement: &crate::fixture::Placement| placement.account_id == account_id;
-    transition
-        .presence
-        .iter()
-        // Keyed by Graph item id, so a draft content edit (one email
-        // replaced by another under the same item) notifies `updated`.
-        .filter(|p| p.kind == crate::fixture::RecordKind::GraphMessage)
-        .filter_map(|p| {
-            let before = p.before.as_ref().is_some_and(present);
-            let after = p.after.as_ref().is_some_and(present);
-            let (priority, kind) = match (before, after) {
-                (false, true) => (0, "created"),
-                (true, false) => (1, "deleted"),
-                (true, true) => (2, "updated"),
-                (false, false) => return None,
-            };
-            Some((priority, kind, &p.id))
-        })
-        .min_by_key(|(priority, _, _)| *priority)
-        .map_or_else(
-            || ("updated".to_string(), None),
-            |(_, kind, id)| (kind.to_string(), Some(id.clone())),
-        )
 }
 
 /// A live JMAP WebSocket push registration.
@@ -190,35 +157,65 @@ impl PushNamespace {
     }
 }
 
-/// Classify a Graph subscription `resource` string into a namespace.
-/// Matches the resource shapes ratatoskr's Graph sync actually
-/// subscribes to:
-///
-/// - `me/messages`, `me/mailFolders('inbox')/messages` -> personal
-/// - `users/{id}/messages`, `users/{id}/mailFolders(...)` -> shared
-/// - anything naming the public-folder tree -> public
-///
-/// An unrecognised / empty resource classifies as personal, which
-/// keeps the pre-existing single-account fixtures behaving exactly as
-/// they did (`""` resources still emit).
-pub fn namespace_for_resource(resource: &str) -> PushNamespace {
+/// Public resource spellings accepted by the exclusion diagnostic.
+pub(crate) fn is_public_resource(resource: &str) -> bool {
     let lower = resource.trim_start_matches('/').to_ascii_lowercase();
-    if lower.starts_with("publicfolders")
+    lower.starts_with("publicfolders")
         || lower.starts_with("publicfolderroot")
-        || lower.starts_with("publicfoldersroot")
         || lower.contains("/publicfolders")
-    {
-        return PushNamespace::Public;
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum GraphCollection {
+    Messages,
+    FolderMessages(String),
+    Events,
+    Contacts,
+    Public,
+}
+
+impl GraphCollection {
+    fn wire_kind(&self) -> Option<(RecordKind, &'static str)> {
+        match self {
+            Self::Messages | Self::FolderMessages(_) => Some((RecordKind::GraphMessage, "Message")),
+            Self::Events => Some((RecordKind::Event, "Event")),
+            Self::Contacts => Some((RecordKind::Contact, "Contact")),
+            Self::Public => None,
+        }
     }
-    if lower.starts_with("users/") {
-        return PushNamespace::Shared;
+
+    fn path(&self) -> &'static str {
+        match self {
+            Self::Messages | Self::FolderMessages(_) => "messages",
+            Self::Events => "events",
+            Self::Contacts => "contacts",
+            Self::Public => "publicFolders",
+        }
     }
-    PushNamespace::Personal
+
+    fn change_type(&self, change: &Presence) -> Option<&'static str> {
+        let (kind, _) = self.wire_kind()?;
+        if kind != change.kind {
+            return None;
+        }
+        let present = |end: &Option<crate::fixture::Placement>| {
+            end.as_ref().is_some_and(|place| match self {
+                Self::FolderMessages(folder) => place.in_container(folder),
+                _ => true,
+            })
+        };
+        match (present(&change.before), present(&change.after)) {
+            (false, true) => Some("created"),
+            (true, false) => Some("deleted"),
+            (true, true) => Some("updated"),
+            (false, false) => None,
+        }
+    }
 }
 
 /// A Graph `POST /subscriptions` registration.
 #[derive(Debug, Clone)]
-pub struct GraphSubscription {
+pub(crate) struct GraphSubscription {
     pub id: String,
     pub account_id: String,
     pub resource: String,
@@ -226,15 +223,8 @@ pub struct GraphSubscription {
     pub client_state: Option<String>,
     pub notification_url: String,
     pub expiration: String,
-}
-
-impl GraphSubscription {
-    /// The namespace this subscription's resource lives in. Derived
-    /// (not stored) so a resource string is classified by exactly one
-    /// rule, in one place.
-    pub fn namespace(&self) -> PushNamespace {
-        namespace_for_resource(&self.resource)
-    }
+    pub collection: GraphCollection,
+    pub namespace: PushNamespace,
 }
 
 struct Inner {
@@ -408,7 +398,7 @@ impl PushHub {
 
     // ── Graph subscription registry ─────────────────────────────────
 
-    pub fn graph_create_subscription(&self, sub: GraphSubscription) {
+    pub(crate) fn graph_create_subscription(&self, sub: GraphSubscription) {
         self.inner
             .graph_subs
             .lock()
@@ -416,30 +406,16 @@ impl PushHub {
             .insert(sub.id.clone(), sub);
     }
 
-    pub fn graph_get_subscription(&self, id: &str) -> Option<GraphSubscription> {
-        self.inner
-            .graph_subs
-            .lock()
-            .expect("graph_subs lock poisoned")
-            .get(id)
-            .cloned()
-    }
-
-    /// Renew a subscription's expiration. Returns the updated record, or
-    /// `None` if no such subscription is registered.
-    pub fn graph_renew_subscription(
-        &self,
-        id: &str,
-        expiration: String,
-    ) -> Option<GraphSubscription> {
+    /// Update the expiration of a registered subscription.
+    pub(crate) fn graph_renew_subscription(&self, id: &str, expiration: String) {
         let mut subs = self
             .inner
             .graph_subs
             .lock()
             .expect("graph_subs lock poisoned");
-        let sub = subs.get_mut(id)?;
-        sub.expiration = expiration;
-        Some(sub.clone())
+        if let Some(sub) = subs.get_mut(id) {
+            sub.expiration = expiration;
+        }
     }
 
     /// Delete a subscription. Returns whether one was present.
@@ -495,8 +471,8 @@ impl PushHub {
                     "resource": s.resource,
                     "change_type": s.change_type,
                     "notification_url": s.notification_url,
-                    "namespace": s.namespace().as_str(),
-                    "emits": s.namespace().emits(),
+                    "namespace": s.namespace.as_str(),
+                    "emits": s.namespace.emits(),
                 })
             })
             .collect()
@@ -652,7 +628,7 @@ impl PushHub {
             .map(|s| (s.id.clone(), s.clone()))
             .collect();
         for sub in subs.into_values() {
-            let ns = sub.namespace();
+            let ns = sub.namespace;
             if !ns.emits() {
                 // Public-folder resources are org-wide: no owning
                 // account, no per-account state token, nothing to
@@ -673,7 +649,9 @@ impl PushHub {
                     }));
                 continue;
             }
-            let note = graph_notification(&sub, p);
+            let Some(note) = graph_notification(&sub, p) else {
+                continue;
+            };
             self.inner
                 .graph_log
                 .lock()
@@ -768,30 +746,49 @@ fn jmap_state_change(p: &AccountPush) -> Value {
 }
 
 /// Build a Graph change-notification body for one subscription.
-fn graph_notification(sub: &GraphSubscription, p: &AccountPush) -> Value {
-    let mut resource_data = serde_json::Map::new();
-    resource_data.insert("@odata.type".to_string(), json!("#Microsoft.Graph.Message"));
-    if let Some(id) = &p.resource_id {
-        resource_data.insert("id".to_string(), json!(id));
-        resource_data.insert(
-            "@odata.id".to_string(),
-            json!(format!("{}/{}", sub.resource, id)),
-        );
-    }
-    let mut note = serde_json::Map::new();
-    note.insert("subscriptionId".to_string(), json!(sub.id));
-    note.insert(
-        "subscriptionExpirationDateTime".to_string(),
-        json!(sub.expiration),
-    );
-    note.insert("changeType".to_string(), json!(p.change_type));
-    note.insert("resource".to_string(), json!(sub.resource));
-    note.insert("resourceData".to_string(), Value::Object(resource_data));
-    if let Some(cs) = &sub.client_state {
-        note.insert("clientState".to_string(), json!(cs));
-    }
-    note.insert("tenantId".to_string(), json!("mock-tenant"));
-    json!({ "value": [Value::Object(note)] })
+fn graph_notification(sub: &GraphSubscription, p: &AccountPush) -> Option<Value> {
+    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+    const PATH_COMPONENT: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+
+    let (_, odata_type) = sub.collection.wire_kind()?;
+    let account = utf8_percent_encode(&sub.account_id, PATH_COMPONENT);
+    let path = sub.collection.path();
+    let notes: Vec<_> = p
+        .graph_changes
+        .iter()
+        .filter_map(|change| {
+            let kind = sub.collection.change_type(change)?;
+            if !sub
+                .change_type
+                .split(',')
+                .any(|allowed| allowed.trim() == kind)
+            {
+                return None;
+            }
+            let id = utf8_percent_encode(&change.id, PATH_COMPONENT);
+            let mut note = json!({
+                "subscriptionId": sub.id,
+                "subscriptionExpirationDateTime": sub.expiration,
+                "changeType": kind,
+                "resource": sub.resource,
+                "resourceData": {
+                    "@odata.type": format!("#Microsoft.Graph.{odata_type}"),
+                    "@odata.id": format!("users/{account}/{path}/{id}"),
+                    "id": change.id,
+                },
+                "tenantId": "mock-tenant",
+            });
+            if let Some(cs) = &sub.client_state {
+                note["clientState"] = json!(cs);
+            }
+            Some(note)
+        })
+        .collect();
+    (!notes.is_empty()).then(|| json!({ "value": notes }))
 }
 
 /// Minimal fire-and-read loopback HTTP/1.1 POST. Targets only plain
@@ -839,35 +836,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resource_namespaces_classify_the_three_shapes() {
-        use PushNamespace::{Personal, Public, Shared};
-        // Personal, including the shapes ratatoskr's Graph sync uses
-        // and the empty resource older fixtures leave unset.
-        for r in ["me/messages", "me/mailFolders('inbox')/messages", ""] {
-            assert_eq!(namespace_for_resource(r), Personal, "{r}");
-        }
-        // Shared: another principal's mailbox.
-        for r in [
-            "users/account-shared/messages",
-            "/users/shared@example.com/mailFolders('inbox')/messages",
-            "Users/account-shared/messages",
-        ] {
-            assert_eq!(namespace_for_resource(r), Shared, "{r}");
-        }
-        // Public: the org-wide tree, which never emits.
-        for r in [
-            "publicfolders/pf-root/messages",
-            "publicFolders/pf-root",
-            "/publicfoldersroot/pf-root",
-        ] {
-            assert_eq!(namespace_for_resource(r), Public, "{r}");
-            assert!(!namespace_for_resource(r).emits(), "{r}");
-        }
-        assert!(Personal.emits());
-        assert!(Shared.emits());
-    }
-
-    #[test]
     fn jmap_frame_gates_calendar_and_contacts() {
         let base = AccountPush {
             account_id: "account-1".to_string(),
@@ -877,8 +845,7 @@ mod tests {
             gmail_history: false,
             has_calendars: false,
             has_contacts: false,
-            change_type: "updated".to_string(),
-            resource_id: None,
+            graph_changes: Vec::new(),
             ews_events: Vec::new(),
         };
         let frame = jmap_state_change(&base);

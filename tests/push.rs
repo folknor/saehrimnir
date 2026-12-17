@@ -639,6 +639,87 @@ async fn personal_shared_and_public_push_per_account() {
     assert_eq!(excluded.as_array().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn graph_webhooks_filter_by_folder_and_kind_before_building_the_batch() {
+    let (jmap, _, app, shared) = routers();
+    create_subscription(&app, "me/mailFolders('inbox')/messages", "source").await;
+    for (resource, kind, client) in [
+        (
+            "/me/mailFolders/arch%69ve/messages",
+            "created",
+            "destination",
+        ),
+        ("me/mailFolders/archive/messages", "updated", "wrong-kind"),
+        ("me/messages", "deleted", "wrong-account-wide-kind"),
+        (
+            "users/test%40example.com/messages",
+            "updated",
+            "account-wide",
+        ),
+    ] {
+        let response = post(
+            &app,
+            "/v1.0/subscriptions",
+            json!({
+                "resource": resource, "changeType": kind, "clientState": client,
+                "notificationUrl": "http://127.0.0.1:9/none",
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED, "{client}");
+    }
+    let response = post(&app, "/v1.0/$batch", json!({"requests": [
+        {"id": "1", "method": "POST", "url": "/me/messages/email-001/move", "body": {"destinationId": "archive"}},
+    ]})).await;
+    assert_eq!(body_json(response).await["responses"][0]["status"], 201);
+    let notes = get(&jmap, "/test/push/graph").await;
+    let notes = notes.as_array().unwrap();
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    for (note, client, kind) in [
+        (&notes[0], "source", "deleted"),
+        (&notes[1], "destination", "created"),
+        (&notes[2], "account-wide", "updated"),
+    ] {
+        let entry = &note["body"]["value"][0];
+        assert_eq!(entry["clientState"], client);
+        assert_eq!(entry["changeType"], kind);
+        assert_eq!(entry["resourceData"]["id"], "email-001");
+    }
+    assert_eq!(shared.push.graph_log().len(), 3);
+}
+
+#[tokio::test]
+async fn graph_contact_transition_only_notifies_contact_subscriptions() {
+    let (_, _, app, _) = routers_toml("fixtures/jmap-small.toml");
+    for (resource, expected) in [
+        ("", StatusCode::BAD_REQUEST),
+        ("me/tasks", StatusCode::BAD_REQUEST),
+        ("me/mailFolders/missing/messages", StatusCode::NOT_FOUND),
+    ] {
+        let result = post(&app, "/v1.0/subscriptions", json!({"resource": resource})).await;
+        assert_eq!(result.status(), expected, "{resource}");
+    }
+    let fix = saehrimnir::fixture::load(std::path::Path::new(
+        "fixtures/graph-contacts-incremental.lua",
+    ))
+    .unwrap();
+    let (jmap, _, app, shared) = routers_for(fix);
+    create_subscription(&app, "me/messages", "mail").await;
+    create_subscription(&app, "me/events", "events").await;
+    create_subscription(&app, "me/contacts", "contacts").await;
+    step(&jmap, "new").await;
+    let notes = shared.push.graph_log();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let entry = &notes[0]["body"]["value"][0];
+    assert_eq!(entry["clientState"], "contacts");
+    assert_eq!(entry["changeType"], "created");
+    assert_eq!(entry["resourceData"]["id"], "contact-003");
+    assert_eq!(
+        entry["resourceData"]["@odata.type"],
+        "#Microsoft.Graph.Contact"
+    );
+}
+
 /// A public-folder subscription registered *first* still doesn't
 /// poison the personal one that follows it: the personal notification
 /// fires with its own clientState, and no notification ever carries the

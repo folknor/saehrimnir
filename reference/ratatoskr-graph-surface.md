@@ -564,10 +564,13 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   `If-Match`. Direct and batched requests share the `delete_message`
   Lua hook.
 - `POST /v1.0/me/messages/{id}/move` (+ `/users/{u}` twin) - body
-  `{ destinationId }`. Single-folder model: replaces `mailbox_ids`
-  with `[destinationId]`, syncs UIDs, records `email_updated`.
-  Returns 201 with the moved message; 400 on missing `destinationId`,
-  404 on unknown message.
+  `{ destinationId }`. Resolves a folder ID or well-known alias in the
+  message's account, replaces `mailbox_ids` with the resolved ID, syncs
+  UIDs, and records `email_updated`. Direct and batch requests return
+  201 with the moved message, 404 for an unknown message, 412 for an
+  `If-Match` mismatch, and 400 `ErrorInvalidRequest` for a missing,
+  empty, unknown, or foreign destination. A refused move leaves state
+  and memberships unchanged.
 - `POST /v1.0/me/messages` (draft create) + `POST
   /v1.0/me/messages/{id}/send` (+ `/users/{u}` twins) - the client has
   TWO send paths, both create-draft-then-send, not
@@ -1174,13 +1177,25 @@ and message rules return shaped responses without storing writes.
 - `POST /v1.0/subscriptions` -> 201 with a minted id + echoed
   `expirationDateTime` / `resource`; PATCH renew echoes the new
   expiration; DELETE 204. Only driven in
-  `PushMode::GraphSubscriptions`. A direct or scripted account transition
-  fans out notifications to the touched accounts. Each account's `changeType`
-  and representative `resourceData.id` use net message presence at the
-  two ends of the transition. Precedence is `created`, `deleted`, then
-  `updated`. A message reissued in the same account is an update. An
-  account advance with no net message change emits a generic `updated`
-  notification without a message id.
+  `PushMode::GraphSubscriptions`. Supported collections are `messages`,
+  `events`, `contacts`, and `mailFolders/{folder}/messages` under `me`
+  or `users/{user}`. The folder also accepts the
+  `mailFolders('inbox')/messages` spelling. User and folder path
+  segments accept percent encoding. A folder alias binds to the
+  resolved mailbox at registration. Unknown users or folders return
+  404 and unsupported resources return 400. Public-folder
+  registrations are retained for the exclusion log.
+- `changeType` accepts a comma-separated list of `created`, `updated`
+  and `deleted` (all three when omitted). Each committed account
+  transition sends one POST per matching subscription with every
+  matching item in transition order. Presence at both ends of the
+  subscribed collection is `updated`; presence only after is
+  `created`, and presence only before is `deleted`. A move can
+  therefore be an update account-wide, a deletion in its source
+  folder and a creation in its destination folder. Draft replacement
+  retains its Graph item ID. Event and contact notifications use
+  their respective `resourceData.@odata.type`. Calendar unlisting
+  leaves the stored events present and produces no event notification.
 
 ## Constants worth knowing
 
@@ -1249,7 +1264,7 @@ mailbox folders (`account/push/ews.rs`).
   its REST id: a pure function, always free of whitespace and control
   characters (the client refuses a translated id holding either). It is
   untyped - EWS types a handle by position, so a message and a mailbox
-  may share a REST id. Authored mailbox ids are non-empty. A
+  may share a REST id. Authored message and mailbox ids are non-empty. A
   public-folder id may never start `ews.`.
 - One answer per input, in input order: `{ sourceId, targetId }` when
   the id names a message or mailbox of the prefix's account, else

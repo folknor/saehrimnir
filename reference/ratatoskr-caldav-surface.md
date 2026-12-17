@@ -28,19 +28,19 @@ backends.
 | `MOVE`     | `/calendars/{user}/{cal}/{event}.ics`           | Relocate the event to another calendar of the same principal (see "Mutations"). |
 | `MKCALENDAR` | `/calendars/{user}/{cal}/`                    | Create a calendar collection; 405 when it exists. |
 | `POST`     | `/calendars/{user}/outbox/`                     | RFC 6638 iTIP REPLY (only while `[caldav] scheduling` is on). |
+| OPTIONS    | `/calendars/{user}/outbox/`                     | When scheduling is on, advertises `Allow: POST, OPTIONS`; other verbs there receive 405. |
 | other      | any                                             | `405 Method Not Allowed` with `Allow`. |
 
 `{user}` is the fixture's `account.id`. `{cal}` is the
 `Calendar::id` from `[[calendar]]`. `{event}` is the `Event::id`;
-the event resource always serves at `<id>.ics` regardless of
-whether the fixture's id includes a UUID. (Real servers usually
-use UUID-shaped names; v0 is happy with whatever the fixture
-declared.) Generated resource hrefs percent-encode each segment
-outside RFC 3986 `unreserved` before XML escaping. Request paths are
-decoded per segment, so an id holding `/`, `%`, `?` or `#` still
-names one resource. Multiget responses echo the request hrefs.
-Account and calendar ids must be non-empty and cannot be `.` or `..`.
-MKCALENDAR also rejects decoded dot segments.
+the generated event URL ends in `<id>.ics`, and incoming paths also
+accept the bare id. Generated hrefs percent-encode each segment outside
+RFC 3986 unreserved before XML escaping. Incoming paths are decoded per
+segment as UTF-8, so an id holding a slash, percent sign, question mark
+or hash still names one resource. Malformed escapes, invalid UTF-8 and
+empty segments are refused. A collection path may end in one slash.
+Account, calendar and event ids must be non-empty and cannot be `.` or
+`..`. MKCALENDAR also rejects decoded dot segments.
 
 A calendar's members are the events whose calendar id AND owning
 account match the URL. `DELETE` on a calendar keeps its events, so
@@ -69,7 +69,10 @@ Depth defaults to 0, and the mock lists at most one level of members.
    v0 returns `207 Multi-Status` with `current-user-principal`
    resolving to `/principals/{user}/`. The fallback path
    responds identically; ratatoskr doesn't redirect so we don't
-   either.
+   either. A recognized bearer token or a Basic username matching an
+   account id selects the discovered principal. Otherwise discovery uses
+   the primary account. An explicit principal URL resolves the account
+   named in its path.
 
 2. Depth 0 PROPFIND on `/principals/{user}/`. The client requests the
    calendar home and the scheduling properties together.
@@ -166,9 +169,12 @@ expansion return 400. Unsupported calendar data formats return 403
 with `C:supported-calendar-data`.
 
 `REPORT calendar-multiget` reads the root's `<D:href>` children and
-returns one row per href, echoing the href as sent. Hrefs may be
-relative or absolute on the same origin - v0 normalises both. An
-href naming no member of the calendar is a status-only 404 row.
+returns one row per href, echoing the href as sent. Each href must be
+a path-absolute reference or a same-origin absolute HTTP URI. Absolute
+URIs are compared against the request authority, with port 80 as the
+default. A foreign or malformed href, a URI with a query or fragment,
+or any other href that fails to name a calendar member receives a
+status-only 404 row.
 
 `REPORT calendar-query` evaluates the filter under
 `VCALENDAR` > `VEVENT`:
@@ -230,11 +236,12 @@ href naming no member of the calendar is a status-only 404 row.
   keeps its backslash). A text-match fails on an absent property
   under either polarity; `negate-condition` applies to each
   occurrence. Collations: `i;octet` exact, `i;ascii-casemap` (the
-  default) ASCII fold, `i;unicode-casemap` lower-casing both sides
-  with full Unicode case mapping, as in the client's local search.
-  The values can differ between the two stages. For example, the report
-  matches a served ATTENDEE URI and the hydrated client matches the
-  percent-decoded mailbox of a `mailto:` attendee. For example, a
+  default) ASCII fold, and `i;unicode-casemap` uses RFC 5051 simple
+  titlecase followed by compatibility decomposition (NFKD). Matching
+  compares the resulting keys. The client's local Unicode lowercase
+  search can produce different matches.
+  The report matches a served ATTENDEE URI and the hydrated client
+  matches the percent-decoded mailbox of a `mailto:` attendee. A
   served `mailto:ops%2Bday@example.test` matches `ops%2Bday` and
   misses `ops+day`. An unknown collation returns 403
   `<C:supported-collation/>`.
@@ -477,6 +484,10 @@ returns none. With scheduling disabled, an explicit request for either
 scheduling property receives a 404 propstat for that property, and the
 outbox POST returns 404.
 
+While scheduling is enabled, the fixture reserves the calendar id
+`outbox` for the scheduling endpoint. With scheduling disabled, that
+id is available for ordinary calendars.
+
 The outbox accepts the client's iTIP REPLY and returns an empty
 HTTP 200. The request log captures the Originator and Recipient
 headers and the iTIP body. The subsequent event PUT persists the
@@ -526,8 +537,8 @@ The move is one in-place calendar change recording
 tombstone in the calendar it left and a create in the one it joined.
 `Destination` may be path-absolute or an absolute `http` URI on the
 request's own origin (scheme and host compared case-insensitively,
-port defaulting to 80); another origin is 502, a query or fragment
-400, a missing header 400. Refusals: a destination that is not an
+port defaulting to 80). A malformed or missing Destination is 400.
+Queries and fragments are refused. Another origin is 502. Refusals: a destination that is not an
 event resource, under another principal, under a different resource
 name than the source id (the name IS the id), or equal to the source,
 403; a destination calendar that does not exist, 409; then a source

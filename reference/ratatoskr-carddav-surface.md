@@ -27,9 +27,10 @@ line.
 `{user}` is a fixture account id, `{book}` a contact folder id, and
 `{contact}` a contact id. Generated resource hrefs percent-encode each
 path segment before XML escaping. Incoming paths are decoded per
-segment. The listener emits card hrefs with the `.vcf` suffix and accepts
+segment as UTF-8. Malformed escapes, invalid UTF-8 and empty segments
+are refused. A collection path may end in one slash. The listener emits card hrefs with the `.vcf` suffix and accepts
 paths with or without it. Books and cards resolve within the named account.
-Account and address book ids must be non-empty and cannot be `.` or `..`.
+Account, address book and card ids must be non-empty and cannot be `.` or `..`.
 
 ## Discovery flow
 
@@ -62,9 +63,11 @@ cards. Cards expose `getetag` and `getcontenttype` when requested.
 A Depth 0 PROPFIND on the book can check its CTag before listing.
 
 `REPORT addressbook-multiget` takes one or more direct `DAV:href` children.
-The listener resolves each path within the requested book and returns a
-207 with one response per href, echoing the request href including an
-absolute URI. Missing or out-of-book hrefs receive a per-resource 404.
+The listener accepts path-absolute references and same-origin absolute
+HTTP URIs within the requested book. It returns a 207 with one response
+per href, echoing the request href. Foreign, malformed, missing and
+out-of-book resources receive a per-resource 404. Hrefs carrying a query
+or fragment also receive a per-resource 404.
 
 `REPORT addressbook-query` requires a CardDAV filter. An empty filter
 matches the whole book. A nonempty filter combines its `prop-filter`
@@ -76,7 +79,8 @@ property. Text matching decodes XML entities and vCard text escapes,
 and searches individual structured components or list entries where
 applicable. It supports `contains`, `equals`, `starts-with` and
 `ends-with`, with optional negation. The default `i;unicode-casemap`
-uses Rust's Unicode lowercase mapping. `i;ascii-casemap` and
+uses RFC 5051 simple titlecase followed by compatibility decomposition
+(NFKD). Text operations compare the resulting keys. `i;ascii-casemap` and
 `i;octet` are also supported.
 
 Query and multiget results use the same DAV property selection. The text

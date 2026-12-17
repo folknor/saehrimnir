@@ -1190,21 +1190,29 @@ async fn multiget_projects_selected_properties_and_preserves_each_href() {
     let (app, _) = shared_router();
     let absolute = format!("http://localhost{BOOK}contact-001.vcf");
     let outside = "/addressbooks/account-1/cf-vendors/contact-100.vcf";
+    let foreign = format!("http://elsewhere{BOOK}contact-001.vcf");
     let body = format!(
         r#"<C:addressbook-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
           <D:prop><D:getcontenttype/><C:unavailable/></D:prop>
-          <D:href>{absolute}</D:href><D:href>{outside}</D:href>
+          <D:href>{absolute}</D:href><D:href>{outside}</D:href><D:href>{foreign}</D:href>
         </C:addressbook-multiget>"#
     );
-    let (status, xml) = dav_xml(&app, "REPORT", BOOK, &body).await;
+    let (status, xml) =
+        dav_xml_with_headers(&app, "REPORT", BOOK, &[("Host", "Localhost:80")], &body).await;
     assert_eq!(status, StatusCode::MULTI_STATUS);
     assert!(
-        xml.contains(&format!("<D:href>{absolute}</D:href>")),
+        xml.contains(&format!("<D:href>{absolute}</D:href><D:propstat>")),
         "{xml}"
     );
     assert!(
         xml.contains(&format!(
             "<D:href>{outside}</D:href><D:status>HTTP/1.1 404 Not Found"
+        )),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(&format!(
+            "<D:href>{foreign}</D:href><D:status>HTTP/1.1 404 Not Found"
         )),
         "{xml}"
     );
@@ -1287,4 +1295,34 @@ async fn directory_is_discovered_and_queried_under_the_requesting_account() {
     assert!(!xml.contains("<D:response"), "{xml}");
     let (_, xml) = dav_xml(&app, "PROPFIND", "/principals/refused/", discovery).await;
     assert!(!xml.contains("<C:directory-gateway>"), "{xml}");
+}
+
+#[tokio::test]
+async fn put_refuses_empty_and_dot_contact_ids() {
+    let (app, _) = shared_router();
+    for name in [".vcf", "%2Evcf", "..vcf", "...vcf"] {
+        let path = format!("{BOOK}{name}");
+        assert_eq!(
+            call(&app, "PUT", &path, &[], &vcard("")).await,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn addressbook_query_uses_the_registered_unicode_casemap() {
+    let (app, _) = shared_router();
+    let body = vcard("unicode").replace("Someone", "Caf\u{00E9}");
+    let href = format!("{BOOK}unicode.vcf");
+    assert_eq!(put(&app, &href, &body).await.0, StatusCode::CREATED);
+    let query = query_body(
+        "<D:getetag/>",
+        "anyof",
+        "<C:prop-filter name='FN'><C:text-match match-type='equals'>CAFE\u{0301}</C:text-match></C:prop-filter>",
+        "",
+    );
+    let (status, response) = dav_xml(&app, "REPORT", BOOK, &query).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(response.contains(&href), "{response}");
 }

@@ -32,8 +32,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 
 use super::{
-    Multistatus, ReportProps, bad_request, calendar_events, dav_error, event_href, percent_decode,
-    segment, xml,
+    Multistatus, ReportProps, bad_request, calendar_events, dav_error, event_href, segment, xml,
 };
 
 const PREFIX: &str = "urn:saehrimnir:caldav-sync:";
@@ -72,10 +71,15 @@ fn token_state(
     let [tok_owner, tok_cal, epoch, state] = fields.as_slice() else {
         return None;
     };
-    (percent_decode(tok_owner) == owner
-        && percent_decode(tok_cal) == calendar_id
-        && epoch.parse::<u64>().ok()? == fixture.reset_epoch)
-        .then(|| percent_decode(state))
+    use crate::dav::decode_segment;
+
+    if decode_segment(tok_owner)? != owner
+        || decode_segment(tok_cal)? != calendar_id
+        || epoch.parse::<u64>().ok()? != fixture.reset_epoch
+    {
+        return None;
+    }
+    Some(decode_segment(state)?.into_owned())
 }
 
 /// A validated `sync-collection` body (RFC 6578 6.1): exactly one

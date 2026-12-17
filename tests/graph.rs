@@ -706,7 +706,7 @@ async fn graph_delete_message_removes_it() {
 #[tokio::test]
 async fn graph_move_message_changes_parent_folder() {
     let app = router();
-    let body = json!({ "destinationId": "mbx-archive" });
+    let body = json!({ "destinationId": "archive" });
     let resp = app
         .clone()
         .oneshot(
@@ -730,6 +730,51 @@ async fn graph_move_message_changes_parent_folder() {
     let (status, v) = get_json_with(app, "/v1.0/me/messages/email-001").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["parentFolderId"], "mbx-archive");
+}
+
+#[tokio::test]
+async fn graph_move_refuses_missing_and_foreign_folders_without_a_transition() {
+    let fixture = fixture::load(std::path::Path::new("fixtures/shared-rights.toml")).unwrap();
+    let shared = SharedHandles::for_test(fixture);
+    let app = graph::router(graph::AppState::for_test(shared.clone()));
+    for destination in ["missing", "mbx-bob-inbox"] {
+        let (status, response) = send_json(
+            &app,
+            "POST",
+            "/v1.0/users/account-alice/messages/email-alice-001/move",
+            Some(json!({"destinationId": destination})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(response["error"]["code"], "ErrorInvalidRequest");
+        let (status, response) = send_json(
+            &app,
+            "POST",
+            "/v1.0/$batch",
+            Some(json!({
+                "requests": [{
+                    "id": "move", "method": "POST",
+                    "url": "/users/account-alice/messages/email-alice-001/move",
+                    "body": {"destinationId": destination}
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["responses"][0]["status"], 400, "{response}");
+        assert_eq!(
+            response["responses"][0]["body"]["error"]["code"],
+            "ErrorInvalidRequest"
+        );
+    }
+    let live = shared.fixture.read().unwrap();
+    assert_eq!(live.primary_state(), shared.baseline.primary_state());
+    assert_eq!(
+        live.graph_email("account-alice", "email-alice-001")
+            .unwrap()
+            .mailbox_ids,
+        ["mbx-alice-inbox"]
+    );
 }
 
 #[tokio::test]

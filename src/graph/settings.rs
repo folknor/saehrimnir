@@ -17,9 +17,8 @@
 //! clientState, notificationUrl, expiration) in the shared
 //! `crate::push::PushHub` and echoes Graph's `validationToken` for the
 //! subscription-validation handshake; renew updates the stored
-//! expiration; delete removes it. The stored `clientState` /
-//! `notificationUrl` drive the change-notification the test-admin
-//! state-mutation trigger POSTs to the registered loopback endpoint.
+//! expiration; delete removes it. Committed changes that match the stored collection and change types
+//! are POSTed to the registered loopback endpoint with its `clientState`.
 //! Subscriptions live in the push hub (process-volatile, cleared by
 //! `POST /test/fixture/reset`), not the fixture, so they record no
 //! change-log transition.
@@ -36,7 +35,9 @@ use axum::{
 use serde_json::{Value, json};
 
 use super::{AppState, ok_json};
-use crate::push::GraphSubscription;
+use crate::push::{GraphCollection, GraphSubscription, PushNamespace, is_public_resource};
+
+use super::odata::decode_path_segment;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -174,35 +175,51 @@ async fn create_subscription(
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    // A `users/{id}/...` resource subscribes to *another* principal's
-    // mailbox (the shared-mailbox shape), so the subscription belongs
-    // to that account, not the bearer's - otherwise a mutation in the
-    // shared mailbox would never reach it and a mutation in the
-    // bearer's own mailbox would spuriously fire it. Everything else
-    // (personal `me/...`, the public-folder tree) stays on the bearer's
-    // account; the public-folder case is then dropped at fan-out time
-    // by its namespace, not by its account.
+    let Some((user, mut collection, namespace)) = subscription_resource(&resource) else {
+        return super::error(
+            StatusCode::BAD_REQUEST,
+            "ErrorInvalidRequest",
+            "unsupported subscription resource",
+        );
+    };
     let account_id = {
         let fix = state.fixture();
-        match account_for_subscription_resource(&fix, &resource) {
-            Ok(Some(id)) => id,
-            Ok(None) => {
-                crate::oauth::account_from_bearer(&fix, &state.shared.token_store, &headers)
-            }
-            Err(user) => {
+        let account_id = match user {
+            Some(user) => match super::resolve_user_account(&fix, &user) {
+                Ok(id) => id,
+                Err(response) => return response,
+            },
+            None => crate::oauth::account_from_bearer(&fix, &state.shared.token_store, &headers),
+        };
+        if let GraphCollection::FolderMessages(folder) = &mut collection {
+            let Some(mailbox) = super::mail::resolve_folder(&fix, folder, &account_id) else {
                 return super::error(
                     StatusCode::NOT_FOUND,
-                    "ResourceNotFound",
-                    &format!("user {user:?} not found"),
+                    "ErrorItemNotFound",
+                    &format!("subscription mailFolder {folder:?} not found"),
                 );
-            }
+            };
+            folder.clone_from(&mailbox.id);
+        }
+        account_id
+    };
+    let change_type = match body.get("changeType") {
+        None => "created,updated,deleted",
+        Some(Value::String(types))
+            if types
+                .split(',')
+                .all(|kind| matches!(kind.trim(), "created" | "updated" | "deleted")) =>
+        {
+            types
+        }
+        Some(_) => {
+            return super::error(
+                StatusCode::BAD_REQUEST,
+                "ErrorInvalidRequest",
+                "changeType must list created, updated, or deleted",
+            );
         }
     };
-    let change_type = body
-        .get("changeType")
-        .and_then(|v| v.as_str())
-        .unwrap_or("created,updated,deleted")
-        .to_string();
     let notification_url = body
         .get("notificationUrl")
         .and_then(|v| v.as_str())
@@ -225,10 +242,12 @@ async fn create_subscription(
             id: id.clone(),
             account_id,
             resource: resource.clone(),
-            change_type: change_type.clone(),
+            change_type: change_type.to_string(),
             client_state: client_state.clone(),
             notification_url: notification_url.clone(),
             expiration: expiration.clone(),
+            collection,
+            namespace,
         });
     (
         StatusCode::CREATED,
@@ -245,30 +264,60 @@ async fn create_subscription(
         .into_response()
 }
 
-/// Resolve the account a `users/{user}/...` subscription resource
-/// names, through the same [`super::graph_user`] every other Graph
-/// `users/{user}` shape uses (account id or address). A resource that
-/// isn't in the `users/` shape yields `Ok(None)` and the caller falls
-/// back to the bearer's account. A `users/` segment naming no declared
-/// account is `Err(segment)`, a 404 like any other unknown Graph user:
-/// binding it to the bearer instead would silently subscribe the caller
-/// to its OWN mailbox under a resource that names someone else's.
-fn account_for_subscription_resource(
-    fixture: &crate::fixture::Fixture,
+/// Try the supported collection grammar before the public-folder fallback:
+/// a mailbox id can itself begin with "publicfolders".
+fn subscription_resource(
     resource: &str,
-) -> Result<Option<String>, String> {
-    if crate::push::namespace_for_resource(resource) != crate::push::PushNamespace::Shared {
-        return Ok(None);
-    }
-    // The namespace check above already established the (case-
-    // insensitive) `users/` prefix, so slicing past it is safe.
-    let Some(rest) = resource.trim_start_matches('/').get("users/".len()..) else {
-        return Ok(None);
+) -> Option<(Option<String>, GraphCollection, PushNamespace)> {
+    let mut segments = resource.trim_start_matches('/').split('/');
+    let owner = segments.next()?;
+    let scope = if owner.eq_ignore_ascii_case("me") {
+        Some((None, PushNamespace::Personal))
+    } else if owner.eq_ignore_ascii_case("users") {
+        segments.next().map(|user| {
+            (
+                Some(decode_path_segment(user.trim_matches('\''))),
+                PushNamespace::Shared,
+            )
+        })
+    } else {
+        None
     };
-    let segment = rest.split('/').next().unwrap_or("").trim_matches('\'');
-    super::graph_user(fixture, segment)
-        .map(|a| Some(a.id.clone()))
-        .ok_or_else(|| segment.to_string())
+    if let Some((user, namespace)) = scope
+        && let Some(collection) = subscription_collection(segments)
+    {
+        return Some((user, collection, namespace));
+    }
+    is_public_resource(resource).then_some((None, GraphCollection::Public, PushNamespace::Public))
+}
+
+fn subscription_collection(mut segments: std::str::Split<'_, char>) -> Option<GraphCollection> {
+    let first = segments.next()?;
+    let name = first.to_ascii_lowercase();
+    match (
+        name.as_str(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) {
+        ("messages", None, None, None) => Some(GraphCollection::Messages),
+        ("events", None, None, None) => Some(GraphCollection::Events),
+        ("contacts", None, None, None) => Some(GraphCollection::Contacts),
+        ("mailfolders", Some(id), Some(messages), None)
+            if messages.eq_ignore_ascii_case("messages") && !id.is_empty() =>
+        {
+            Some(GraphCollection::FolderMessages(decode_path_segment(id)))
+        }
+        (name, Some(messages), None, None)
+            if name.starts_with("mailfolders('") && messages.eq_ignore_ascii_case("messages") =>
+        {
+            let id = first["mailfolders('".len()..].strip_suffix("')")?;
+            (!id.is_empty()).then(|| {
+                GraphCollection::FolderMessages(decode_path_segment(&id.replace("''", "'")))
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Renew (PATCH): update the stored expiration and echo it back. An
