@@ -807,7 +807,9 @@ fn merge_put(
     {
         residue.name = None;
     }
-    let contact = crate::fixture::Contact {
+    let mut contact = crate::fixture::Contact {
+        created_at: existing.and_then(|c| c.created_at),
+        updated_at: parsed.updated_at,
         id: contact_id.to_string(),
         account_id: account_id.to_string(),
         folder_id: book.to_string(),
@@ -822,6 +824,9 @@ fn merge_put(
         malformed_vcard: false,
         vcard: residue,
     };
+    if let Some(previous) = existing {
+        contact.settle_revision(previous, parsed.updated_at.map(Some));
+    }
     contact.check_preferences()?;
     Ok(contact)
 }

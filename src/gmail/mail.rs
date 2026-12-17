@@ -306,6 +306,43 @@ fn parse_label_color(body: &Value) -> Option<GmailLabelColor> {
     })
 }
 
+fn mailbox_label_location(
+    fixture: &Fixture,
+    account_id: &str,
+    moving_id: Option<&str>,
+    name: &str,
+) -> (Option<String>, String) {
+    let paths = crate::mailbox_tree::gmail_paths(fixture.mailboxes_for(account_id))
+        .expect("live mailbox tree is valid");
+    // Match the exact parent spelling so the submitted name round-trips.
+    // A prefix without a backing label belongs to the new leaf itself.
+    fixture
+        .mailboxes_for(account_id)
+        .filter(|m| m.role.is_none())
+        .filter_map(|m| {
+            let path = &paths[m.id.as_str()];
+            let leaf = name.strip_prefix(path)?.strip_prefix('/')?;
+            if leaf.is_empty()
+                || moving_id.is_some_and(|id| {
+                    crate::mailbox_tree::check_reparent(fixture, account_id, id, Some(&m.id))
+                        .is_err()
+                })
+            {
+                return None;
+            }
+            Some((path.len(), Some(m.id.clone()), leaf.to_string()))
+        })
+        .max_by_key(|(len, _, _)| *len)
+        .map_or_else(
+            || (None, name.to_string()),
+            |(_, parent, leaf)| (parent, leaf),
+        )
+}
+
+fn mailbox_label_error(reason: &str) -> Response {
+    error(StatusCode::BAD_REQUEST, reason, "invalidArgument")
+}
+
 /// `POST /gmail/v1/users/me/labels` (`labels.create`). Creates a Gmail
 /// user label, modelled as a roleless fixture `Mailbox` (the same
 /// projection `list_labels` reads), so a follow-up `labels.list`
@@ -334,47 +371,50 @@ async fn create_label(
         }
     };
     let color = parse_label_color(&body);
-    let new_id = {
-        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        let mut new_id = fix.mint_mailbox_id();
-        while fix
-            .gmail_labels
-            .contains_key(&(account_id.clone(), new_id.clone()))
-        {
-            new_id = fix.mint_mailbox_id();
-        }
-        if let Some(c) = color.clone() {
-            fix.gmail_labels
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    let (parent_id, leaf) = mailbox_label_location(&fix, &account_id, None, &name);
+    let saved_seq = fix.synthetic_mailbox_seq;
+    let mut new_id = fix.mint_mailbox_id();
+    while fix
+        .gmail_labels
+        .contains_key(&(account_id.clone(), new_id.clone()))
+    {
+        new_id = fix.mint_mailbox_id();
+    }
+    let mut mailboxes = fix.mailboxes.clone();
+    mailboxes.push(Mailbox {
+        id: new_id.clone(),
+        account_id: account_id.clone(),
+        name: leaf,
+        role: None,
+        parent_id,
+        sort_order: None,
+        is_subscribed: true,
+    });
+    let diff = MutationDiff {
+        mailbox_created: vec![new_id.clone()],
+        ..Default::default()
+    };
+    if let Err(reason) = fix.check_mailbox_edit(&mailboxes, &diff) {
+        fix.synthetic_mailbox_seq = saved_seq;
+        return mailbox_label_error(&reason);
+    }
+    fix.mutate(|f| {
+        f.mailboxes = mailboxes;
+        if let Some(c) = &color {
+            f.gmail_labels
                 .entry((account_id.clone(), new_id.clone()))
                 .or_default()
-                .color = Some(c);
+                .color = Some(c.clone());
         }
-        let mailbox = Mailbox {
-            id: new_id.clone(),
-            account_id: account_id.clone(),
-            name: name.clone(),
-            role: None,
-            parent_id: None,
-            sort_order: None,
-            is_subscribed: true,
-        };
-        let created_id = new_id.clone();
-        let _ = fix.mutate(move |f| {
-            f.mailboxes.push(mailbox);
-            MutationDiff {
-                mailbox_created: vec![created_id],
-                ..Default::default()
-            }
-        });
-        new_id
-    };
-    let fixture = state.fixture();
+        diff
+    });
     let id = format!("Label_{new_id}");
     ok_json(label_value(
         &id,
         &name,
         "user",
-        &fixture,
+        &fix,
         &account_id,
         color.as_ref(),
     ))
@@ -429,27 +469,38 @@ async fn patch_label(
         return not_found();
     };
     let key = (account_id.clone(), suffix.clone());
-    if let Some(c) = color_update {
-        fix.gmail_labels.entry(key.clone()).or_default().color = c;
-    }
-    if let Some(n) = new_name {
+    if let Some(name) = new_name {
+        if label.mailbox && name != label.name {
+            let (parent, leaf) = mailbox_label_location(&fix, &account_id, Some(&suffix), &name);
+            let mut mailboxes = fix.mailboxes.clone();
+            let mailbox = mailboxes
+                .iter_mut()
+                .find(|m| m.id == suffix)
+                .expect("mailbox backing resolved under the write guard");
+            mailbox.name = leaf;
+            mailbox.parent_id = parent;
+            let diff = MutationDiff {
+                mailbox_updated: vec![suffix.clone()],
+                ..Default::default()
+            };
+            if let Err(reason) = fix.check_mailbox_edit(&mailboxes, &diff) {
+                return mailbox_label_error(&reason);
+            }
+            fix.mutate(|f| {
+                f.mailboxes = mailboxes;
+                diff
+            });
+        }
         if label.mailbox {
             if let Some(row) = fix.gmail_labels.get_mut(&key) {
                 row.name = None;
             }
-            let mid = suffix.clone();
-            let _ = fix.mutate(move |f| {
-                if let Some(m) = f.mailboxes.iter_mut().find(|m| m.id == mid) {
-                    m.name = n;
-                }
-                MutationDiff {
-                    mailbox_updated: vec![mid.clone()],
-                    ..Default::default()
-                }
-            });
         } else {
-            fix.gmail_labels.entry(key).or_default().name = Some(n);
+            fix.gmail_labels.entry(key.clone()).or_default().name = Some(name);
         }
+    }
+    if let Some(c) = color_update {
+        fix.gmail_labels.entry(key).or_default().color = c;
     }
     match fix.gmail_user_label(&account_id, &suffix) {
         Some(l) => ok_json(user_label_value(&l, &fix, &account_id)),
@@ -477,7 +528,7 @@ async fn patch_label(
 ///    reactivates them (the id is a function of the suffix).
 /// 3. When a roleless mailbox backs the label, its child labels (nested
 ///    by `parent_id`) survive, re-parented to the deleted label's
-///    parent, as Gmail's name-based nesting does, and the mailbox goes
+///    parent, and the mailbox goes
 ///    through `Fixture::destroy_mailbox_cascade` (now memberless), which
 ///    also revokes its ACL grants. A role-bearing mailbox is never a
 ///    label backing, so it is never touched.
@@ -513,6 +564,27 @@ async fn delete_label(
         drop(fix);
         return not_found();
     };
+    let promotion = if label.mailbox {
+        let parent = fix
+            .mailbox_by_id(&suffix)
+            .expect("mailbox backing resolved under the write guard")
+            .parent_id
+            .clone();
+        let mut mailboxes = fix.mailboxes.clone();
+        mailboxes.retain(|m| m.id != suffix);
+        let children = promote_label_children(&mut mailboxes, &suffix, parent.as_deref());
+        let diff = MutationDiff {
+            mailbox_updated: children,
+            mailbox_destroyed: vec![suffix.clone()],
+            ..Default::default()
+        };
+        if let Err(reason) = fix.check_mailbox_edit(&mailboxes, &diff) {
+            return mailbox_label_error(&reason);
+        }
+        Some(parent)
+    } else {
+        None
+    };
     let carriers: Vec<String> = fix
         .emails_for(&account_id)
         .filter(|e| fix.gmail_label_ids(e).contains(&label_id))
@@ -534,20 +606,16 @@ async fn delete_label(
     commit_plans(&mut fix, plans);
     fix.gmail_labels
         .remove(&(account_id.clone(), suffix.clone()));
-    if label.mailbox {
-        let parent = fix
-            .mailboxes
-            .iter()
-            .find(|m| m.id == suffix)
-            .and_then(|m| m.parent_id.clone());
-        let _ = fix.mutate(move |f| {
-            let mut diff = MutationDiff::default();
-            for m in &mut f.mailboxes {
-                if m.parent_id.as_deref() == Some(suffix.as_str()) {
-                    m.parent_id = parent.clone();
-                    diff.mailbox_updated.push(m.id.clone());
-                }
-            }
+    if let Some(parent) = promotion {
+        fix.mutate(|f| {
+            let mut diff = MutationDiff {
+                mailbox_updated: promote_label_children(
+                    &mut f.mailboxes,
+                    &suffix,
+                    parent.as_deref(),
+                ),
+                ..Default::default()
+            };
             f.destroy_mailbox_cascade(
                 &suffix,
                 crate::fixture::MemberPolicy::UnlinkDestroyOrphans,
@@ -558,6 +626,21 @@ async fn delete_label(
     }
     drop(fix);
     StatusCode::NO_CONTENT.into_response()
+}
+
+fn promote_label_children(
+    mailboxes: &mut [Mailbox],
+    removed: &str,
+    parent: Option<&str>,
+) -> Vec<String> {
+    mailboxes
+        .iter_mut()
+        .filter(|m| m.parent_id.as_deref() == Some(removed))
+        .map(|m| {
+            m.parent_id = parent.map(str::to_string);
+            m.id.clone()
+        })
+        .collect()
 }
 
 fn label_counts(fixture: &Fixture, label_id: &str, account_id: &str) -> (u64, u64, u64, u64) {

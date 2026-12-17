@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::fixture::{Event, Fixture, Reminder};
 use crate::jmap::invalid_property;
 use crate::recurrence::{ParsedRule, Series, Stamp, Until, floating};
-use crate::timeutil::{civil_utc, local_to_instant, parse_utc_date};
+use crate::timeutil::{civil_utc, local_to_instant};
 
 const MIN_DATE: Timestamp = Timestamp::constant(0, 0); // 1970-01-01T00:00:00Z
 const MAX_DATE: Timestamp = Timestamp::constant(4_102_444_799, 0); // 2099-12-31T23:59:59Z
@@ -62,7 +62,7 @@ pub(super) fn validate_write(
     }
     for (stamp, edit) in &event.overrides {
         let prior_count = previous.map_or(0, |old| participant_count(old, Some(stamp)));
-        if edit.attendees.is_some()
+        if edit.participants.is_some()
             && participant_count(event, Some(stamp)) > MAX_PARTICIPANTS.max(prior_count)
         {
             return Err(too_many_participants("recurrenceOverrides"));
@@ -75,11 +75,11 @@ pub(super) fn validate_write(
     {
         let series = Series::of(event);
         for (stamp, edit) in &old.overrides {
-            if edit.attendees.is_some()
+            if edit.participants.is_some()
                 && !event
                     .overrides
                     .get(stamp)
-                    .is_some_and(|edit| edit.attendees.is_some())
+                    .is_some_and(|edit| edit.participants.is_some())
                 && participant_count(event, None) > participant_count(old, Some(stamp))
                 && series
                     .occurrence_at(stamp)
@@ -95,9 +95,9 @@ pub(super) fn validate_write(
 fn participant_count(event: &Event, slot: Option<&Stamp>) -> usize {
     let attendees = slot
         .and_then(|stamp| event.overrides.get(stamp))
-        .and_then(|edit| edit.attendees.as_ref())
-        .unwrap_or(&event.attendees);
-    usize::from(event.organizer.is_some()) + attendees.len()
+        .and_then(|edit| edit.participants.as_ref())
+        .unwrap_or(&event.participants);
+    attendees.len()
 }
 
 fn too_many_participants(property: &str) -> Value {
@@ -188,13 +188,5 @@ fn out_of_range_dates(event: &Event) -> BTreeSet<(DateField, DateTime)> {
 }
 
 fn absolute_alert_times(reminders: &[Reminder]) -> impl Iterator<Item = Timestamp> {
-    reminders.iter().filter_map(|reminder| {
-        if reminder.absolute {
-            // The JMAP alert writer validates this grammar. A staged
-            // trigger outside it has no comparable JSCalendar instant.
-            parse_utc_date(&super::jscalendar::ical_utc_to_rfc3339(&reminder.trigger)).ok()
-        } else {
-            None
-        }
-    })
+    reminders.iter().filter_map(Reminder::absolute_time)
 }

@@ -44,7 +44,7 @@ pub const CAPABILITIES: &str = "IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUT
 /// grant) surface under `#user/<owner>/<path>`. Advertised by
 /// `NAMESPACE`; recognised on `LIST` / `SELECT` / `MYRIGHTS` /
 /// `GETACL`.
-pub const SHARED_NAMESPACE_PREFIX: &str = "#user/";
+pub use crate::mailbox_tree::SHARED_NAMESPACE_PREFIX;
 
 /// Reserved sentinel password. v0 auth is opt-in accept-everything, so
 /// a harness script cannot otherwise provoke an authentication
@@ -1133,7 +1133,10 @@ impl Conn {
         // references the prefix. Listing needs the lookup right `l`
         // (RFC 4314 section 4); a grant without it is omitted, not an
         // error, and still resolves for SELECT / STATUS (which need `r`).
-        if pattern.contains(SHARED_NAMESPACE_PREFIX) {
+        if pattern
+            .to_ascii_lowercase()
+            .contains(SHARED_NAMESPACE_PREFIX)
+        {
             entries.extend(
                 list_shared_mailboxes(&self.fix_read(), &self.account_id)
                     .into_iter()
@@ -1154,7 +1157,7 @@ impl Conn {
             } else {
                 e.attributes.join(" ")
             };
-            self.write_line(&format!("* LIST ({attrs}) \"/\" \"{}\"", e.path))
+            self.write_line(&format!("* LIST ({attrs}) \"/\" {}", imap_astring(&e.path)))
                 .await?;
         }
         self.write_line(&format!("{tag} OK LIST completed")).await
@@ -1217,8 +1220,9 @@ impl Conn {
                 .await;
         };
         self.write_line(&format!(
-            "* MYRIGHTS \"{}\" {}",
-            resolved.path, resolved.rights
+            "* MYRIGHTS {} {}",
+            imap_astring(&resolved.path),
+            resolved.rights
         ))
         .await?;
         self.write_line(&format!("{tag} OK MYRIGHTS completed"))
@@ -1471,8 +1475,8 @@ impl Conn {
             items.push(pair);
         }
         self.write_line(&format!(
-            "* STATUS \"{}\" ({})",
-            entry.path,
+            "* STATUS {} ({})",
+            imap_astring(&entry.path),
             items.join(" ")
         ))
         .await?;
@@ -1772,43 +1776,32 @@ impl Conn {
         let outcome: Result<(), String> = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
             let entries = list_mailboxes(&fix, &self.account_id);
-            if entries.iter().any(|e| e.path.eq_ignore_ascii_case(&name)) {
-                Err(format!("CREATE mailbox {name:?} already exists"))
-            } else {
-                let (parent_path, leaf) = split_parent_leaf(&name);
-                let parent_resolved = match parent_path {
-                    None => Ok(None),
-                    Some(pp) => entries
-                        .iter()
-                        .find(|e| e.path.eq_ignore_ascii_case(pp))
-                        .map(|e| Some(e.fixture_id.clone()))
-                        .ok_or_else(|| format!("CREATE unknown parent for {name:?}")),
-                };
-                match parent_resolved {
-                    Err(e) => Err(e),
-                    Ok(parent_id) => {
-                        let new_id = fix.mint_mailbox_id();
-                        let account_id = self.account_id.clone();
-                        let leaf = leaf.to_string();
-                        let created_id = new_id.clone();
-                        let _ = fix.mutate(move |f| {
-                            let mut diff = crate::fixture::MutationDiff::default();
-                            f.mailboxes.push(Mailbox {
-                                id: new_id,
-                                account_id,
-                                name: leaf,
-                                role: None,
-                                parent_id,
-                                sort_order: None,
-                                is_subscribed: true,
-                            });
-                            diff.mailbox_created.push(created_id);
-                            diff
-                        });
-                        Ok(())
+            mailbox_destination(&entries, &name)
+                .and_then(|(parent_id, leaf)| {
+                    let saved_seq = fix.synthetic_mailbox_seq;
+                    let id = fix.mint_mailbox_id();
+                    let mut mailboxes = fix.mailboxes.clone();
+                    mailboxes.push(new_imap_mailbox(
+                        id.clone(),
+                        &self.account_id,
+                        leaf,
+                        parent_id,
+                    ));
+                    let diff = crate::fixture::MutationDiff {
+                        mailbox_created: vec![id],
+                        ..Default::default()
+                    };
+                    if let Err(reason) = fix.check_mailbox_edit(&mailboxes, &diff) {
+                        fix.synthetic_mailbox_seq = saved_seq;
+                        return Err(reason);
                     }
-                }
-            }
+                    fix.mutate(|f| {
+                        f.mailboxes = mailboxes;
+                        diff
+                    });
+                    Ok(())
+                })
+                .map_err(|reason| format!("CREATE {reason}"))
         };
         match outcome {
             Ok(()) => self.write_line(&format!("{tag} OK CREATE completed")).await,
@@ -1838,69 +1831,39 @@ impl Conn {
                 .await;
         };
         let new_name = new_name.trim_end_matches('/').to_string();
-        let outcome: Result<(), String> = {
+        let outcome: Result<(), String> = (|| {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
             let entries = list_mailboxes(&fix, &self.account_id);
-            let target = entries
+            let id = &entries
                 .iter()
                 .find(|e| e.path.eq_ignore_ascii_case(&old_name))
-                .map(|e| e.fixture_id.clone());
-            match target {
-                None => Err(format!("RENAME unknown mailbox {old_name:?}")),
-                Some(id) => {
-                    if new_name.is_empty() {
-                        Err("RENAME empty mailbox name".to_string())
-                    } else if entries
-                        .iter()
-                        .any(|e| e.path.eq_ignore_ascii_case(&new_name))
-                    {
-                        Err(format!("RENAME target {new_name:?} already exists"))
-                    } else {
-                        let (parent_path, leaf) = split_parent_leaf(&new_name);
-                        let parent_resolved = match parent_path {
-                            None => Ok(None),
-                            Some(pp) => entries
-                                .iter()
-                                .find(|e| e.path.eq_ignore_ascii_case(pp))
-                                .map(|e| Some(e.fixture_id.clone()))
-                                .ok_or_else(|| format!("RENAME unknown parent for {new_name:?}")),
-                        };
-                        match parent_resolved {
-                            Err(e) => Err(e),
-                            Ok(parent_id) if old_name.eq_ignore_ascii_case("INBOX") => {
-                                rename_inbox(
-                                    &mut fix,
-                                    &self.account_id,
-                                    &id,
-                                    leaf.to_string(),
-                                    parent_id,
-                                );
-                                Ok(())
-                            }
-                            Ok(parent_id) => crate::mailbox_tree::check_reparent(
-                                &fix,
-                                &self.account_id,
-                                &id,
-                                parent_id.as_deref(),
-                            )
-                            .map_err(|reason| format!("RENAME target {new_name:?} {reason}"))
-                            .map(|()| {
-                                let leaf = leaf.to_string();
-                                let _ = fix.mutate(move |f| {
-                                    let mut diff = crate::fixture::MutationDiff::default();
-                                    if let Some(m) = f.mailboxes.iter_mut().find(|m| m.id == id) {
-                                        m.name = leaf;
-                                        m.parent_id = parent_id;
-                                        diff.mailbox_updated.push(id);
-                                    }
-                                    diff
-                                });
-                            }),
-                        }
-                    }
-                }
+                .ok_or_else(|| format!("unknown mailbox {old_name:?}"))?
+                .fixture_id;
+            let (parent_id, leaf) = mailbox_destination(&entries, &new_name)?;
+            if old_name.eq_ignore_ascii_case("INBOX") {
+                return rename_inbox(&mut fix, &self.account_id, id, leaf, parent_id);
             }
-        };
+            crate::mailbox_tree::check_reparent(&fix, &self.account_id, id, parent_id.as_deref())
+                .map_err(|reason| format!("target {new_name:?} {reason}"))?;
+            let mut mailboxes = fix.mailboxes.clone();
+            let mailbox = mailboxes
+                .iter_mut()
+                .find(|m| &m.id == id)
+                .expect("source mailbox resolved under the write guard");
+            mailbox.name = leaf;
+            mailbox.parent_id = parent_id;
+            let diff = crate::fixture::MutationDiff {
+                mailbox_updated: vec![id.clone()],
+                ..Default::default()
+            };
+            fix.check_mailbox_edit(&mailboxes, &diff)?;
+            fix.mutate(|f| {
+                f.mailboxes = mailboxes;
+                diff
+            });
+            Ok(())
+        })()
+        .map_err(|reason| format!("RENAME {reason}"));
         match outcome {
             Ok(()) => self.write_line(&format!("{tag} OK RENAME completed")).await,
             Err(reason) => self.write_line(&format!("{tag} NO {reason}")).await,
@@ -3216,7 +3179,11 @@ fn list_shared_mailboxes(fixture: &Fixture, viewer: &str) -> Vec<SharedListEntry
         out.push(SharedListEntry {
             fixture_id: grant.mailbox_id.clone(),
             owner_account_id,
-            path: format!("{SHARED_NAMESPACE_PREFIX}{owner_name}/{}", owner_entry.path),
+            path: format!(
+                "{SHARED_NAMESPACE_PREFIX}{}/{}",
+                crate::mailbox_tree::encode_component(&owner_name),
+                owner_entry.path
+            ),
             attributes: owner_entry.attributes,
             rights: grant.rights.clone(),
         });
@@ -3229,7 +3196,7 @@ fn list_shared_mailboxes(fixture: &Fixture, viewer: &str) -> Vec<SharedListEntry
 /// failed so a revoked grant returns the permission-shaped NOPERM response
 /// instead of pretending the known mailbox never existed.
 fn shared_mailbox_path_exists(fixture: &Fixture, viewer: &str, path: &str) -> bool {
-    let Some(rest) = path.strip_prefix(SHARED_NAMESPACE_PREFIX) else {
+    let Some(rest) = shared_namespace_path(path) else {
         return false;
     };
     fixture.accounts.iter().any(|account| {
@@ -3240,7 +3207,7 @@ fn shared_mailbox_path_exists(fixture: &Fixture, viewer: &str, path: &str) -> bo
         // accessible-path lookup in `resolve_mailbox_in` matches the
         // whole path: a case variant that resolved before a revoke must
         // still read as a known mailbox after it.
-        let owner = format!("{}/", account.name);
+        let owner = format!("{}/", crate::mailbox_tree::encode_component(&account.name));
         let Some(owner_path) = rest
             .get(..owner.len())
             .filter(|head| head.eq_ignore_ascii_case(&owner))
@@ -3254,28 +3221,43 @@ fn shared_mailbox_path_exists(fixture: &Fixture, viewer: &str, path: &str) -> bo
     })
 }
 
+fn shared_namespace_path(path: &str) -> Option<&str> {
+    let (prefix, rest) = path.split_at_checked(SHARED_NAMESPACE_PREFIX.len())?;
+    prefix
+        .eq_ignore_ascii_case(SHARED_NAMESPACE_PREFIX)
+        .then_some(rest)
+}
+
 fn list_mailboxes(fixture: &Fixture, account_id: &str) -> Vec<ListEntry> {
-    // The path-building walk needs to follow `parent_id` chains, but
-    // parents must live in the same account (loader-enforced), so
-    // scoping the id->Mailbox map by account is correct and avoids
-    // a cross-account leak should a future loader relax cross-
-    // account parents.
-    let by_id: HashMap<&str, &Mailbox> = fixture
-        .mailboxes_for(account_id)
-        .map(|m| (m.id.as_str(), m))
-        .collect();
+    let mut paths = crate::mailbox_tree::imap_paths(fixture.mailboxes_for(account_id))
+        .expect("live mailbox tree is valid");
     fixture
         .mailboxes_for(account_id)
-        .map(|m| {
-            let path = mailbox_path(m, &by_id);
-            let attributes = role_attributes(m.role);
-            ListEntry {
-                fixture_id: m.id.clone(),
-                path,
-                attributes,
-            }
+        .map(|m| ListEntry {
+            fixture_id: m.id.clone(),
+            path: paths
+                .remove(m.id.as_str())
+                .expect("every mailbox has a path"),
+            attributes: role_attributes(m.role),
         })
         .collect()
+}
+
+fn new_imap_mailbox(
+    id: String,
+    account_id: &str,
+    name: String,
+    parent_id: Option<String>,
+) -> Mailbox {
+    Mailbox {
+        id,
+        account_id: account_id.to_string(),
+        name,
+        role: None,
+        parent_id,
+        sort_order: None,
+        is_subscribed: true,
+    }
 }
 
 /// Move INBOX memberships in source UID order so the new mailbox
@@ -3286,22 +3268,31 @@ fn rename_inbox(
     inbox_id: &str,
     name: String,
     parent_id: Option<String>,
-) {
+) -> Result<(), String> {
     let moved_ids: Vec<String> = mailbox_messages(fixture, account_id, inbox_id)
         .into_iter()
         .map(|(_, email)| email.id.clone())
         .collect();
+    let saved_seq = fixture.synthetic_mailbox_seq;
     let new_id = fixture.mint_mailbox_id();
-    let _ = fixture.mutate(|f| {
-        f.mailboxes.push(Mailbox {
-            id: new_id.clone(),
-            account_id: account_id.to_string(),
-            name,
-            role: None,
-            parent_id,
-            sort_order: None,
-            is_subscribed: true,
-        });
+    let mut mailboxes = fixture.mailboxes.clone();
+    mailboxes.push(new_imap_mailbox(
+        new_id.clone(),
+        account_id,
+        name,
+        parent_id,
+    ));
+    let diff = crate::fixture::MutationDiff {
+        mailbox_created: vec![new_id.clone()],
+        email_updated: moved_ids.clone(),
+        ..Default::default()
+    };
+    if let Err(reason) = fixture.check_mailbox_edit(&mailboxes, &diff) {
+        fixture.synthetic_mailbox_seq = saved_seq;
+        return Err(reason);
+    }
+    fixture.mutate(|f| {
+        f.mailboxes = mailboxes;
         for email in f.emails.iter_mut().filter(|e| e.account_id == account_id) {
             if let Some(membership) = email
                 .mailbox_ids
@@ -3315,39 +3306,33 @@ fn rename_inbox(
             f.assign_uid(&new_id, id.clone());
             f.retire_uid(inbox_id, id);
         }
-        crate::fixture::MutationDiff {
-            mailbox_created: vec![new_id],
-            email_updated: moved_ids,
-            ..Default::default()
-        }
+        diff
     });
+    Ok(())
 }
 
-/// Split a `/`-delimited mailbox path into `(parent_path, leaf)`. A
-/// single-segment path has no parent (`None`). Used by CREATE / RENAME
-/// to resolve the parent mailbox and the new leaf name.
-fn split_parent_leaf(path: &str) -> (Option<&str>, &str) {
-    match path.rsplit_once('/') {
-        Some((parent, leaf)) => (Some(parent), leaf),
-        None => (None, path),
+fn mailbox_destination(
+    entries: &[ListEntry],
+    path: &str,
+) -> Result<(Option<String>, String), String> {
+    if entries.iter().any(|e| e.path.eq_ignore_ascii_case(path)) {
+        return Err(format!("target {path:?} already exists"));
     }
-}
-
-fn mailbox_path(m: &Mailbox, by_id: &HashMap<&str, &Mailbox>) -> String {
-    if m.role == Some(Role::Inbox) {
-        return "INBOX".to_string();
-    }
-    let mut chain: Vec<&str> = vec![m.name.as_str()];
-    let mut cur = m;
-    while let Some(parent_id) = cur.parent_id.as_deref() {
-        let Some(parent) = by_id.get(parent_id) else {
-            break;
-        };
-        chain.push(parent.name.as_str());
-        cur = parent;
-    }
-    chain.reverse();
-    chain.join("/")
+    let (parent, wire_leaf) = path
+        .rsplit_once('/')
+        .map_or((None, path), |(parent, leaf)| (Some(parent), leaf));
+    let leaf = crate::mailbox_tree::decode_imap_leaf(wire_leaf, parent.is_none())
+        .ok_or_else(|| format!("invalid mailbox name {path:?}"))?;
+    let parent = parent
+        .map(|parent| {
+            entries
+                .iter()
+                .find(|e| e.path.eq_ignore_ascii_case(parent))
+                .map(|entry| entry.fixture_id.clone())
+                .ok_or_else(|| format!("unknown parent for {path:?}"))
+        })
+        .transpose()?;
+    Ok((parent, leaf))
 }
 
 fn role_attributes(role: Option<Role>) -> Vec<String> {
@@ -3427,7 +3412,7 @@ fn holds(held: &str, needed: &str) -> bool {
 /// A free function over `&Fixture` so COPY / MOVE can resolve inside
 /// the write guard their mutation runs under.
 fn resolve_mailbox_in(fix: &Fixture, viewer: &str, name: &str) -> Option<ResolvedMailbox> {
-    if name.starts_with(SHARED_NAMESPACE_PREFIX) {
+    if shared_namespace_path(name).is_some() {
         let entry = list_shared_mailboxes(fix, viewer)
             .into_iter()
             .find(|s| s.path.eq_ignore_ascii_case(name))?;
@@ -5921,18 +5906,22 @@ fn pattern_matches(pattern: &str, candidate: &str) -> bool {
     if pattern == "*" {
         return true;
     }
-    if pattern == candidate {
+    if pattern.eq_ignore_ascii_case(candidate) {
         return true;
     }
     // Allow trailing `*` and leading `*` so things like `Inbox*`
     // continue to work on whatever the client decides to throw.
     if let Some(prefix) = pattern.strip_suffix('*')
-        && candidate.starts_with(prefix)
+        && candidate
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
     {
         return true;
     }
     if let Some(suffix) = pattern.strip_prefix('*')
-        && candidate.ends_with(suffix)
+        && candidate
+            .get(candidate.len().saturating_sub(suffix.len())..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
     {
         return true;
     }
@@ -6475,7 +6464,7 @@ mod tests {
         assert!(pattern_matches("INBOX", "INBOX"));
         assert!(pattern_matches("Inbox*", "Inbox/Sub"));
         assert!(pattern_matches("*Sub", "Inbox/Sub"));
-        assert!(!pattern_matches("INBOX", "Inbox"));
+        assert!(pattern_matches("INBOX", "Inbox"));
     }
 
     // ── SELECT / UID SEARCH tests ──────────────────────────────────

@@ -1084,8 +1084,16 @@ CYCLE is judged on the forest the whole call leaves behind, not record
 by record: RFC 8620 §5.3 allows a transiently invalid intermediate
 state, so a swap (A leaves B while B moves under A) applies, while the
 parent changes that would really sit on a cycle are refused
-(`invalidProperties`, `parentId`) and nothing else in the call is
-affected.
+(`invalidProperties`, `parentId`).
+
+The remaining creates, updates and destroys also have to leave a
+valid shared mailbox tree, including unique sibling names, roles
+and protocol paths. A valid final tree can reuse a name freed by
+another operation in the same call. If the proposed final tree
+conflicts, the server restores the pre-call mailbox image and
+creation-id map, then applies operations in order with per-object
+`invalidProperties` refusals. Each operation in this replay has
+to be valid against the tree reached so far. See RFC 8620 section 5.3.
 
 Server-assigned ids are deterministic for byte-stable transcripts:
 created emails come back as `mock-email-<n>`, mailboxes as
@@ -1374,14 +1382,24 @@ Hidden parts JMAP cannot see are carried from the stored contact with
 by address, an organization's department by organization name. A
 changed address or organization name is a removal plus an addition, so
 nothing carries to it.
+`ContactCard/get` emits known `created` and `updated` instants as
+UTCDateTime strings. Create and update accept either date as a
+UTCDateTime string or null. Dates are independent. A missing creation
+date on update preserves the stored value. A content edit with an
+omitted or echoed `updated` clears the revision and reports
+`{"updated": null}` for that card in the SetResponse. An address-book
+move alone preserves the revision.
+
 - `ContactCard/query` - `Email/query`-shaped envelope. Supports
   `inAddressBook` (folder membership) and `text` (case-insensitive
   substring over display name + email address) filters, plus
-  `position`, `limit`, `calculateTotal`, and anchor continuation. Ids
-  sort ascending. A well-formed nonempty `sort` list returns
-  `unsupportedSort`, including `created` and `updated` (the fixture has
-  no contact date-time fields). An anchor is resolved against the filtered result
-  set. An anchor missing from that set returns `anchorNotFound`.
+  `position`, `limit`, `calculateTotal`, and anchor continuation.
+  Sort keys `created` and `updated` compare instants in the requested
+  direction. Missing dates sort last in either direction. Ties fall
+  through to the next key, then to ascending id, the default order.
+  Collation is ignored for dates. Other sort properties return
+  `unsupportedSort`. The anchor resolves against the filtered and
+  sorted result set. A missing anchor returns `anchorNotFound`.
 - `ContactCard/changes` - the account-wide walk
   (`contact_delta_since_any`; JMAP has no per-address-book filter on
   `/changes`). A card moved between address books is one update here,
@@ -1534,37 +1552,27 @@ objects. The wire shape needs:
   nominal, added to the local start in the event's zone, then exact
   time; see "Durations" below), `timeZone` (the zone the
   event was written in, "UTC" for none and for every all-day event),
-  `showWithoutTime` for
-  all-day, `status` ("confirmed"), `locations` (`{"loc1": {"@type":
-  "Location", "name": ...}}` - one location slot exists, so one
-  fixed id), `participants` (`{"<id>": {"@type":
-  "Participant", "email", "sendTo": {"imip": "mailto:<addr>"},
-  "calendarAddress": "mailto:<addr>", "name", "roles":
-  {"owner"|"attendee": true}}}`). `calendarAddress` is the JMAP
-  Calendars draft's scheduling URI and the field the client's RSVP
-  matches the account's identities against. On write, the decoder
-  uses `calendarAddress`, then `sendTo.imip`, then `email`. The URI
-  forms take one mailbox in a `mailto:` URI without headers. The
-  decoder percent-decodes to validate the mailbox and stores its
-  URI spelling for compatibility with CalDAV. The JMAP `email`
-  projection uses the decoded mailbox. The organizer's id is
-  `org`; an attendee's is derived from its scheduling address (`att-`
-  + the address with unreserved `%XX` escapes decoded and the domain
-  lower-cased, each non-alphanumeric byte escaped `_XX`; an address
-  too long for the 255-octet `Id` is `atx-` + a 64-bit hash; rows
-  sharing a base id get `-1`, `-2`, ... in list order), so an id
-  keeps naming the same person when the list is reordered or another
-  attendee removed. A client reads ids back from `/get`. `isOrigin`
-  (server-set; a write naming it is ignored) is true when the event
-  has no organizer or the organizer's address is the account's own
-  (its `ParticipantIdentity` address, compared case-insensitively),
-  false for an invitation from anyone else. The client's RSVP sends
-  `sendSchedulingMessages` only when it reads false, so the organizer's
-  own copy must say true.
-  Ratatoskr reads these fields back through
-  `extract_location`, `resolve_calendar_id`,
-  `extract_organizer_email`, `extract_attendees_json`,
-  `parse_jscalendar_times`.
+  `showWithoutTime` for all-day, `status` (confirmed, tentative
+  or cancelled), optional `freeBusyStatus` (free or busy) and
+  `privacy` (public, private or secret), and a single named location
+  keyed by `loc1`. Cancelled events remain queryable and hydratable.
+- `participants` contains address-derived keys and the stored roles,
+  kind, response and `expectReply` where present. A participant can
+  be the owner, an attendee, or both. The owner has key `org` and
+  also supplies `organizerCalendarAddress`. The mock synthesizes an accepted
+  response for an organizer with no authored or written response. Mailbox participants serve the
+  decoded `email`, canonical `calendarAddress` and `sendTo.imip`.
+  URI-only participants serve `calendarAddress` without a mailbox.
+  Writes resolve `calendarAddress`, then `sendTo.imip`, then
+  `email`. The iMIP form requires a single mailbox and no headers.
+  Mailbox identity compares the unquoted local part exactly and the
+  domain case-insensitively. The non-owner key derives from that
+  identity with byte escaping, or a hash when it would exceed the
+  JMAP Id limit. Duplicate identities get distinct suffixes in
+  roster order and are ineligible for an ambiguous RSVP.
+  The server-set `isOrigin` is true with no organizer or when the
+  organizer's mailbox matches the account's own scheduling address
+  under the mock's case-insensitive account lookup convention.
 - `CalendarEvent/query` serves an `Email/query`-shaped envelope.
   Range reads send the viewer's `timeZone` and an AND filter of
   `inCalendar`, `after`, and `before`. The client widens the wall-clock
@@ -1669,8 +1677,8 @@ objects. The wire shape needs:
   `participants/{id}/participationStatus` resolves `{id}` through
   the same address-derived scheme `/get` emits, and is
   `invalidProperties` when it would store nothing: an id naming no
-  attendee, `org` (no organizer status slot), an address shared by
-  several rows, another sub-property, or an unknown status.
+  participant, an address shared by several rows, another sub-property,
+  or an unknown status. The owner can be addressed through `org`.
 - Master and occurrence `locations` writes accept one named location.
   The projected key is `loc1`. Other location fields and additional
   locations are refused. `alerts` writes accept whole-second absolute
@@ -1679,7 +1687,15 @@ objects. The wire shape needs:
   `alert1`, `alert2`, and so on, reading existing `alertN` keys in numeric
   order before other keys in byte order. Relative offsets
   with weeks mixed with other units become nominal days plus exact time
-  in iCalendar syntax. `null` or an empty map clears either property.
+  in iCalendar syntax. `null` or an empty map clears locations or
+  the JMAP-visible alerts. Unrepresentable CalDAV alarms, including
+  AUDIO, are omitted on reads and survive an alerts-map write. An
+  unchanged visible alarm with the same projected key preserves
+  its original VALARM lines, even when the duration spelling
+  differs. Replacing or deleting a visible alarm removes its old
+  VALARM data. Occurrence alert echoes match the pre-write occurrence
+  at its served slot. Removing the whole slot edit removes its
+  alarm override.
   An omitted nested `@type` implies Location or Alert respectively.
   Alert metadata, enabled default alerts and paths below either map
   are refused.
@@ -1689,15 +1705,21 @@ objects. The wire shape needs:
   correction returns the enclosing `recurrenceOverrides` property
   when the stored slots have distinct projected keys. A cleared map
   reads as absent and is echoed as null when it needs a correction.
-- Whole `participants` writes accept null or an object of participant
-  objects. Each requires a mailbox address in a supported field.
-  Malformed entries and maps with more than one owner return
-  `invalidProperties`. Role-set values must be true. Non-owner roles
-  project as attendees. Attendee status defaults to `needs-action`
-  and can also be `accepted`, `declined`, or `tentative`, both for
-  whole maps and for status paths. The organizer projects as
-  `accepted`. Occurrence overrides apply the same whole-map decoder
-  and require any organizer they name to match the series organizer.
+- Whole participant maps accept one owner and validate participant
+  fields, role sets, kinds and responses. Occurrence writes must keep
+  the series owner address. They can change its response. A
+  `participationStatus` can be needs-action, accepted, declined,
+  tentative or delegated.
+- Create and update validate status, availability, privacy and known
+  property shapes. An unsupported property is `invalidProperties`.
+  An `excludedDates: null` compatibility clear is accepted, and
+  unsupported exclusion rules fail the write. `uid` is assigned by
+  the server and an update may echo it. `organizerCalendarAddress`
+  must match the owner participant if supplied. A draft
+  `recurrenceRule` object or a legacy `recurrenceRules` array is
+  accepted, with reads using the legacy array. Supplying both fails.
+  Occurrence overrides can assign status and availability. Privacy
+  belongs to the whole series.
 - `recurrenceRules` `until` - the stored RRULE keeps the kind it was
   written in: a timed series' `until` as the local reading it is
   (read in whatever zone the event has, so a zone-only patch carries

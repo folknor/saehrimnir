@@ -240,6 +240,15 @@ fn resolve_labels(n: &mut Node, labels: &[(String, String)]) {
                 let ids: BTreeSet<String> = if labels.iter().any(|(id, _)| id == value) {
                     BTreeSet::from([value.clone()])
                 } else {
+                    let exact: BTreeSet<_> = labels
+                        .iter()
+                        .filter(|(_, name)| name.eq_ignore_ascii_case(value))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    if !exact.is_empty() {
+                        *leaf = Leaf::LabelIds(exact);
+                        return;
+                    }
                     let want = normalize_label(value);
                     labels
                         .iter()

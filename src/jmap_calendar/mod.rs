@@ -169,9 +169,9 @@ fn serialize_event_for(fixture: &Fixture, e: &Event) -> Value {
     };
     let mut v = serialize_event(e);
     let own = fixture.account(&e.account_id).map(|a| a.name.as_str());
-    let origin = e.organizer.as_ref().is_none_or(|o| {
-        own.is_some_and(|me| jscalendar::participant_email(&o.email).eq_ignore_ascii_case(me))
-    });
+    let origin = e
+        .organizer()
+        .is_none_or(|o| own.is_some_and(|me| o.address.matches_account(me)));
     if let Value::Object(m) = &mut v {
         m.insert("isOrigin".into(), Value::Bool(origin));
     }
@@ -197,7 +197,7 @@ pub(crate) fn participant_identity_get(fixture: &Fixture, args: &Value) -> Resul
     let identity = json!({
         "id": id,
         "name": account.name,
-        "calendarAddress": jscalendar::mailto_address(&account.name),
+        "calendarAddress": crate::fixture::mailto_address(&account.name),
         "isDefault": true,
     });
     let (list, not_found) = match args.get("ids") {
@@ -675,6 +675,151 @@ fn check_default_alerts(value: &Value) -> Result<(), Value> {
     ))
 }
 
+fn parse_status(value: &Value) -> Result<Option<crate::fixture::EventStatus>, Value> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_str()
+        .and_then(crate::fixture::EventStatus::parse)
+        .map(Some)
+        .ok_or_else(|| invalid_property("status", "expected confirmed, tentative or cancelled"))
+}
+
+fn parse_availability(
+    value: &Value,
+    prior: Option<crate::fixture::EventAvailability>,
+) -> Result<Option<crate::fixture::EventAvailability>, Value> {
+    use crate::fixture::EventAvailability;
+    match value.as_str() {
+        Some("free") => Ok(Some(EventAvailability::Free)),
+        Some("busy") => Ok(Some(EventAvailability::from_free(false, prior))),
+        _ if value.is_null() => Ok(None),
+        _ => Err(invalid_property("freeBusyStatus", "expected free or busy")),
+    }
+}
+
+fn parse_privacy(
+    value: &Value,
+    prior: Option<crate::fixture::EventPrivacy>,
+) -> Result<Option<crate::fixture::EventPrivacy>, Value> {
+    use crate::fixture::EventPrivacy;
+    match value.as_str() {
+        Some("public") => Ok(Some(EventPrivacy::Public)),
+        Some("private") if prior == Some(EventPrivacy::Personal) => Ok(prior),
+        Some("private") => Ok(Some(EventPrivacy::Private)),
+        Some("secret") => Ok(Some(EventPrivacy::Secret)),
+        _ if value.is_null() => Ok(None),
+        _ => Err(invalid_property(
+            "privacy",
+            "expected public, private or secret",
+        )),
+    }
+}
+
+fn event_text<'a>(key: &str, value: &'a Value) -> Result<Option<&'a str>, Value> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_str()
+        .map(Some)
+        .ok_or_else(|| invalid_property(key, "expected a string"))
+}
+
+fn event_flag(key: &str, value: &Value) -> Result<bool, Value> {
+    if value.is_null() {
+        return Ok(false);
+    }
+    value
+        .as_bool()
+        .ok_or_else(|| invalid_property(key, "expected a boolean"))
+}
+
+fn validate_properties(obj: &Map<String, Value>, existing: Option<&str>) -> Result<(), Value> {
+    for (key, value) in obj {
+        match key.as_str() {
+            "@type" if value == "Event" => {}
+            "id" | "isOrigin" => {}
+            "uid" if existing.is_some() && value.as_str() == existing => {}
+            "calendarIds"
+            | "title"
+            | "description"
+            | "start"
+            | "duration"
+            | "timeZone"
+            | "showWithoutTime"
+            | "status"
+            | "freeBusyStatus"
+            | "privacy"
+            | "alerts"
+            | "useDefaultAlerts"
+            | "locations"
+            | "participants"
+            | "organizerCalendarAddress"
+            | "recurrenceRule"
+            | "recurrenceRules"
+            | "recurrenceOverrides" => {}
+            "excludedDates" if value.is_null() => {}
+            path if existing.is_some()
+                && ["calendarIds/", "participants/", "recurrenceOverrides/"]
+                    .iter()
+                    .any(|prefix| path.starts_with(prefix)) => {}
+            _ => return Err(invalid_property(key, "unsupported event property or value")),
+        }
+    }
+    if obj.contains_key("recurrenceRule") && obj.contains_key("recurrenceRules") {
+        return Err(invalid_property(
+            "recurrenceRule",
+            "write only one recurrence rule property",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_written_rule(obj: &Map<String, Value>, all_day: bool) -> Result<Option<String>, Value> {
+    if let Some(singular) = obj.get("recurrenceRule") {
+        return parse_jscalendar_recurrence_rules(
+            &if singular.is_null() {
+                Value::Null
+            } else {
+                json!([singular])
+            },
+            all_day,
+        )
+        .map_err(|err| {
+            invalid_property(
+                "recurrenceRule",
+                err["description"]
+                    .as_str()
+                    .unwrap_or("invalid recurrence rule"),
+            )
+        });
+    }
+    parse_jscalendar_recurrence_rules(obj.get("recurrenceRules").unwrap_or(&Value::Null), all_day)
+}
+
+fn check_organizer_address(event: &Event, value: Option<&Value>) -> Result<(), Value> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let valid = match event.organizer() {
+        Some(org) => value.as_str().is_some_and(|address| {
+            crate::fixture::CalendarAddress::from_uri(address, None)
+                .is_some_and(|address| org.address.key() == address.key())
+        }),
+        None => value.is_null(),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid_property(
+            "organizerCalendarAddress",
+            "must match the owner participant",
+        ))
+    }
+}
+
 fn build_event_from_create(
     fix: &mut Fixture,
     scope: SetScope<'_>,
@@ -693,28 +838,21 @@ fn build_event_from_create(
     let calendar_id = scope.calendar(fix, &raw_calendar, "calendarIds")?;
     require_event_write(fix, scope.account_id, &calendar_id)?;
 
-    let title = obj
-        .get("title")
-        .and_then(Value::as_str)
+    validate_properties(obj, None)?;
+    let title = event_text("title", &body["title"])?
         .unwrap_or("")
-        .to_string();
-    let description = obj
-        .get("description")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
-    let is_all_day = obj
-        .get("showWithoutTime")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .to_owned();
+    let description = event_text("description", &body["description"])?.map(str::to_owned);
+    let is_all_day = event_flag("showWithoutTime", &body["showWithoutTime"])?;
     let start_str = obj
         .get("start")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid_property("start", "missing start"))?;
-    let duration_str = obj
-        .get("duration")
-        .and_then(Value::as_str)
-        .unwrap_or(if is_all_day { "P1D" } else { "PT1H" });
+    let duration_str = event_text("duration", &body["duration"])?.unwrap_or(if is_all_day {
+        "P1D"
+    } else {
+        "PT1H"
+    });
     let (time_zone, tz) = match obj.get("timeZone") {
         Some(v) => parse_written_zone(v)?,
         None => (None, None),
@@ -730,29 +868,28 @@ fn build_event_from_create(
 
     let location = parse_location(&body["locations"])
         .map_err(|message| invalid_property("locations", message))?;
-    let reminders = parse_alerts(&body["alerts"], "alerts")?;
+    let reminders = parse_alerts(&body["alerts"], "alerts", &[])?;
     check_default_alerts(&body["useDefaultAlerts"])?;
 
-    let (organizer, attendees) = parse_participants(obj.get("participants"))
+    let participants = parse_participants(obj.get("participants"))
         .map_err(|message| invalid_property("participants", &message))?;
 
     let account_id = scope.account_id.to_string();
-    let recurrence_rule = match obj.get("recurrenceRules") {
-        Some(v) => parse_jscalendar_recurrence_rules(v, is_all_day)?,
-        None => None,
-    };
+    let recurrence_rule = parse_written_rule(obj, is_all_day)?;
     let mut event = Event {
         id: String::new(),
         account_id,
         calendar_id,
+        status: obj.get("status").map(parse_status).transpose()?.flatten(),
+        availability: parse_availability(&body["freeBusyStatus"], None)?,
+        privacy: parse_privacy(&body["privacy"], None)?,
         subject: title,
         body_preview: None,
         body_text: description,
         start: times.start,
         end: times.end,
         location,
-        organizer,
-        attendees,
+        participants,
         is_all_day,
         recurrence_rule,
         recurrence_exdates: Vec::new(),
@@ -768,8 +905,9 @@ fn build_event_from_create(
         raw_ical: None,
         overrides: Default::default(),
     };
+    check_organizer_address(&event, obj.get("organizerCalendarAddress"))?;
     if let Some(value) = obj.get("recurrenceOverrides") {
-        jscalendar::replace_overrides(&mut event, value, &Default::default())?;
+        jscalendar::replace_overrides(&mut event, value, &Default::default(), None)?;
     }
     let before = event.clone();
     settle_overrides(&mut event, &before)?;
@@ -809,7 +947,8 @@ fn apply_event_patch(
         })
     };
     let timing = obj.iter().any(|(k, v)| match k.as_str() {
-        "start" | "duration" | "timeZone" | "showWithoutTime" | "recurrenceRules" => true,
+        "start" | "duration" | "timeZone" | "showWithoutTime" | "recurrenceRule"
+        | "recurrenceRules" => true,
         "recurrenceOverrides" => v.as_object().is_some_and(|m| m.values().any(moves_time)),
         key if key.starts_with("recurrenceOverrides/") => {
             key.matches('/').count() > 1 || moves_time(v)
@@ -820,6 +959,7 @@ fn apply_event_patch(
     // exclusion and edit: the keys its excluded entries may carry an
     // inclusion from are read off the record as served, and the replaced
     // state goes before any conversion so it blocks nothing.
+    let original = event.clone();
     let whole_map = obj.contains_key("recurrenceOverrides");
     let prior_included = jscalendar::included_keys(event);
     if whole_map {
@@ -840,6 +980,7 @@ fn apply_event_patch(
     if let Some(only) = scope.fold_single_membership(&event.calendar_id, &entries, "calendarIds")? {
         event.calendar_id = scope.calendar(fix, &only, "calendarIds")?;
     }
+    validate_properties(obj, Some(&event.id))?;
     // The start as it reads BEFORE the patch, in the event's own terms:
     // the local wall clock in its zone for a timed event (a flip to
     // all-day takes the date from there, not from the UTC instant), the
@@ -849,7 +990,6 @@ fn apply_event_patch(
     let prior_duration = jscalendar::format_jscalendar_times(event).1;
     // The series frame before the patch, and each exclusion's local key
     // in it (what `recurrenceOverrides` showed the client).
-    let before = event.clone();
     let prior_zone = event.time_zone.clone();
     let prior_all_day = event.is_all_day;
     // Every retained per-slot state by the local key it was served under:
@@ -881,12 +1021,17 @@ fn apply_event_patch(
     let flip_labels = (!event.is_all_day).then(|| event.all_day_labels());
     for (k, v) in obj {
         match k.as_str() {
-            "title" => event.subject = v.as_str().unwrap_or("").to_string(),
+            "status" => {
+                crate::fixture::EventStatus::apply_json(&mut event.status, parse_status(v)?);
+            }
+            "freeBusyStatus" => event.availability = parse_availability(v, event.availability)?,
+            "privacy" => event.privacy = parse_privacy(v, event.privacy)?,
+            "title" => event.subject = event_text(k, v)?.unwrap_or("").to_string(),
             "description" => {
-                event.body_text = v.as_str().map(str::to_string);
+                event.body_text = event_text(k, v)?.map(str::to_string);
             }
             "showWithoutTime" => {
-                event.is_all_day = v.as_bool().unwrap_or(false);
+                event.is_all_day = event_flag(k, v)?;
             }
             "start" | "duration" | "timeZone" => {
                 // Defer; handled below after the loop so we don't
@@ -896,13 +1041,13 @@ fn apply_event_patch(
                 event.location =
                     parse_location(v).map_err(|message| invalid_property("locations", message))?;
             }
-            "alerts" => event.reminders = parse_alerts(v, "alerts")?,
+            "alerts" => event.reminders = parse_alerts(v, "alerts", &event.reminders)?,
             "useDefaultAlerts" => check_default_alerts(v)?,
             "participants" => {
-                let (org, atts) = parse_participants(Some(v))
+                let mut participants = parse_participants(Some(v))
                     .map_err(|message| invalid_property("participants", &message))?;
-                event.organizer = org;
-                event.attendees = atts;
+                crate::fixture::carry_dav_spelling(&mut participants, &event.participants);
+                event.participants = participants;
             }
             key if key.starts_with("participants/") => {
                 // Applied below from the decoded path.
@@ -910,17 +1055,14 @@ fn apply_event_patch(
             key if key == "calendarIds" || key.starts_with("calendarIds/") => {
                 // Folded above.
             }
-            "recurrenceRules" | "recurrenceOverrides" => {
+            "recurrenceRule" | "recurrenceRules" | "recurrenceOverrides" => {
                 // Applied after the times below: an `until` and an
                 // override key are local date-times read against the
                 // series as the patch leaves it.
             }
             key if key.starts_with("recurrenceOverrides/") => {}
-            _ => {
-                // Quietly ignore properties v0 doesn't model. Real
-                // JMAP servers tolerate extension keys; rejecting
-                // unknown ones would break harmless pass-throughs.
-            }
+            // Already validated, including compatibility echoes.
+            _ => {}
         }
     }
     // Path-based participant patch. The client's JMAP RSVP does NOT replace
@@ -984,12 +1126,9 @@ fn apply_event_patch(
     // or two inclusions or edits landing on one slot, or an edit landing
     // on an exclusion, refuse the whole write; the client sends the whole
     // map to drop such entries in the same request.
-    if let Some(v) = obj.get("recurrenceRules") {
-        event.recurrence_rule = if v.is_null() {
-            None
-        } else {
-            parse_jscalendar_recurrence_rules(v, event.is_all_day)?
-        };
+    check_organizer_address(event, obj.get("organizerCalendarAddress"))?;
+    if obj.contains_key("recurrenceRule") || obj.contains_key("recurrenceRules") {
+        event.recurrence_rule = parse_written_rule(obj, event.is_all_day)?;
     }
     if event.recurs() && event.start.subsec_nanosecond() != 0 {
         return Err(invalid_property(
@@ -998,7 +1137,7 @@ fn apply_event_patch(
         ));
     }
     if let Some(value) = obj.get("recurrenceOverrides") {
-        jscalendar::replace_overrides(event, value, &prior_included)?;
+        jscalendar::replace_overrides(event, value, &prior_included, Some(&original))?;
     } else {
         if prior_zone != event.time_zone || prior_all_day != event.is_all_day {
             let clock = event.anchor_civil().time();
@@ -1078,10 +1217,10 @@ fn apply_event_patch(
                 edits.push((key, (!entry.value.is_null()).then_some(entry.value)));
             }
         }
-        jscalendar::write_overrides(event, edits, &Default::default())?;
+        jscalendar::write_overrides(event, edits, &Default::default(), Some(&original))?;
     }
     check_series(event)?;
-    settle_overrides(event, &before)
+    settle_overrides(event, &original)
 }
 
 fn settle_overrides(event: &mut Event, before: &Event) -> Result<(), Value> {

@@ -20,8 +20,8 @@
 //!   instant or a nominal duration. With `start` set and no `end`, the
 //!   occurrence ends by the master's end rule counted from the moved
 //!   start, so a later master duration change reaches it.
-//! - Participants: `attendees` replaces the whole list; `statuses` sets
-//!   one participant's answer (keyed by lowercase address) over whatever
+//! - Participants: `participants` replaces the whole roster; `statuses` sets
+//!   one participant's answer (keyed by calendar address identity) over whatever
 //!   list is effective. A status whose address is not on the effective
 //!   list is pruned, so re-adding the address never revives an old
 //!   answer.
@@ -30,7 +30,9 @@ use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 
-use crate::fixture::{EventAttendee, ParticipationStatus, Reminder};
+use crate::fixture::{
+    EventAvailability, EventParticipant, EventStatus, ParticipationStatus, Reminder,
+};
 
 /// How CalDAV spells a timed endpoint. Inherited endpoints use the
 /// event's zone (an inherited end of a floating start is floating). A
@@ -62,10 +64,12 @@ pub struct EventOverride {
     /// (as [`crate::fixture::Event::written_start`]); only with `start`.
     pub written_start: Option<jiff::civil::DateTime>,
     pub end: Option<OverrideEnd>,
+    pub status: Option<EventStatus>,
+    pub availability: Option<EventAvailability>,
     pub subject: Option<String>,
     pub body_text: Option<Option<String>>,
     pub location: Option<Option<String>>,
-    pub attendees: Option<Vec<EventAttendee>>,
+    pub participants: Option<Vec<EventParticipant>>,
     pub statuses: BTreeMap<String, ParticipationStatus>,
     pub reminders: Option<Vec<Reminder>>,
 }

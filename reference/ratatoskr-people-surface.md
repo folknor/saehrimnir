@@ -46,6 +46,10 @@ fixture id.
 | `DELETE /v1/people/{id}:deleteContact` | `contact_delete` | Removes the contact, records `contact_destroyed`, returns `{}`; the next delta carries a tombstone. |
 | `PATCH /v1/people/{id}:updateContactPhoto`, `DELETE /v1/people/{id}:deleteContactPhoto` | a patch carrying a photo | Store / clear the photo, see "Photos". |
 
+A People content or photo edit clears the shared contact's modification
+date. The Person projection and its ETag are based on People-visible
+fields.
+
 ## Field masks
 
 Every Person-emitting route enforces its mask. The response keeps

@@ -8,7 +8,10 @@
 
 use jiff::Timestamp;
 
-use crate::fixture::{Address, Event, EventAttendee, ParticipationStatus};
+use crate::fixture::{
+    CalendarAddress, Event, EventAvailability, EventParticipant, EventPrivacy, EventStatus,
+    ParticipationStatus,
+};
 use crate::recurrence::EndpointSpelling::{self, Floating, Inherited, Named, Utc};
 
 /// Format `dt` as an RFC 5545 UTC date-time:
@@ -108,11 +111,38 @@ fn write_vevent(
         write_recurrence_id(out, master, occ);
     }
     write_line(out, "SUMMARY", &event.subject);
+    if let Some(status) = event.status {
+        write_line(out, "STATUS", &status.as_str().to_ascii_uppercase());
+    }
     if let Some(desc) = &event.body_text {
         write_line(out, "DESCRIPTION", desc);
     }
     if let Some(loc) = &event.location {
         write_line(out, "LOCATION", loc);
+    }
+    if let Some(availability) = event.availability {
+        write_line(
+            out,
+            "TRANSP",
+            if availability.is_free() {
+                "TRANSPARENT"
+            } else {
+                "OPAQUE"
+            },
+        );
+    }
+    if detached.is_none()
+        && let Some(privacy) = event.privacy
+    {
+        write_line(
+            out,
+            "CLASS",
+            match privacy {
+                EventPrivacy::Public => "PUBLIC",
+                EventPrivacy::Private | EventPrivacy::Personal => "PRIVATE",
+                EventPrivacy::Secret => "CONFIDENTIAL",
+            },
+        );
     }
     let zone = event.zone();
     write_datetime(out, "DTSTART", event, event.start);
@@ -168,10 +198,14 @@ fn write_vevent(
             }
         }
     }
-    if let Some(org) = &event.organizer {
-        write_address_line(out, "ORGANIZER", org);
+    if let Some(org) = event.organizer() {
+        write_address_line(
+            out,
+            "ORGANIZER",
+            org.dav_organizer.as_ref().unwrap_or(&org.address),
+        );
     }
-    for attendee in &event.attendees {
+    for attendee in event.participants.iter().filter(|row| row.attends()) {
         write_attendee_line(out, attendee);
     }
     for reminder in &event.reminders {
@@ -311,6 +345,25 @@ fn write_valarm(out: &mut String, reminder: &crate::fixture::Reminder) {
     out.push_str("END:VALARM\r\n");
 }
 
+/// A PUT echo of a synthesized alarm has raw lines only on the incoming side.
+/// The served bytes are the same and the slot should keep inheriting.
+fn same_served_alarms(
+    left: &[crate::fixture::Reminder],
+    right: &[crate::fixture::Reminder],
+) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            if left == right {
+                return true;
+            }
+            let mut left_wire = String::new();
+            let mut right_wire = String::new();
+            write_valarm(&mut left_wire, left);
+            write_valarm(&mut right_wire, right);
+            left_wire == right_wire
+        })
+}
+
 /// Strip CR/LF from a structured (non-TEXT) property value so an
 /// authored value cannot inject a second property line. Used for
 /// TRIGGER durations / date-times, which are not TEXT-escaped.
@@ -378,14 +431,14 @@ fn unescape_param(s: &str) -> String {
     out
 }
 
-fn write_address_line(out: &mut String, name: &str, addr: &Address) {
+fn write_address_line(out: &mut String, name: &str, addr: &CalendarAddress) {
     out.push_str(name);
     if let Some(n) = &addr.name {
         out.push_str(";CN=");
         out.push_str(&param_value(n));
     }
-    out.push_str(":mailto:");
-    out.push_str(&sanitize_address(&addr.email));
+    out.push(':');
+    out.push_str(&addr.dav_uri());
     out.push_str("\r\n");
 }
 
@@ -395,30 +448,32 @@ fn write_address_line(out: &mut String, name: &str, addr: &Address) {
 /// CalDAV RSVP round-trip reads (it GETs the event, patches the self
 /// attendee's PARTSTAT, and PUTs it back). Shape:
 /// `ATTENDEE;CN=<name>;PARTSTAT=<status>:mailto:<email>`.
-fn write_attendee_line(out: &mut String, attendee: &EventAttendee) {
+fn write_attendee_line(out: &mut String, attendee: &EventParticipant) {
     out.push_str("ATTENDEE");
     if let Some(n) = &attendee.address.name {
         out.push_str(";CN=");
         out.push_str(&param_value(n));
     }
+    if attendee.dav_role() != "REQ-PARTICIPANT" {
+        out.push_str(";ROLE=");
+        out.push_str(attendee.dav_role());
+    }
+    if let Some(kind) = attendee.dav_kind() {
+        out.push_str(";CUTYPE=");
+        out.push_str(kind);
+    }
+    if let Some(expect_reply) = attendee.expect_reply {
+        out.push_str(if expect_reply {
+            ";RSVP=TRUE"
+        } else {
+            ";RSVP=FALSE"
+        });
+    }
     out.push_str(";PARTSTAT=");
     out.push_str(attendee.status.as_partstat());
-    out.push_str(":mailto:");
-    out.push_str(&sanitize_address(&attendee.address.email));
+    out.push(':');
+    out.push_str(&attendee.address.dav_uri());
     out.push_str("\r\n");
-}
-
-/// Strip CR/LF/control bytes from an address before it lands in an
-/// iCal property line. Real email addresses (per RFC 5321) cannot
-/// contain those characters, but a hostile fixture could embed
-/// `\r\nDESCRIPTION:injected` and inject a new property line into
-/// every CalDAV GET / REPORT. Defensive sanitisation here keeps the
-/// emit path infallible without forcing every caller to validate.
-fn sanitize_address(email: &str) -> String {
-    email
-        .chars()
-        .filter(|c| !c.is_control() && *c != '\r' && *c != '\n')
-        .collect()
 }
 
 /// Escape RFC 5545 TEXT values: backslash, semicolon, comma, and line
@@ -613,7 +668,9 @@ pub(crate) fn vevent_properties(body: &str) -> Vec<Vec<(String, String)>> {
 pub(crate) struct ParsedEvent {
     pub uid: Option<String>,
     pub recurrence_id: Option<RecurrenceId>,
-    cancelled: bool,
+    pub status: Option<EventStatus>,
+    pub availability: Option<EventAvailability>,
+    pub privacy: Option<EventPrivacy>,
     pub summary: Option<String>,
     pub description: Option<String>,
     pub location: Option<String>,
@@ -629,8 +686,8 @@ pub(crate) struct ParsedEvent {
     pub written_start: Option<jiff::civil::DateTime>,
     pub start_spelling: EndpointSpelling,
     pub end_spelling: EndpointSpelling,
-    pub organizer: Option<Address>,
-    pub attendees: Vec<EventAttendee>,
+    pub organizer: Option<CalendarAddress>,
+    pub attendees: Vec<EventParticipant>,
     pub recurrence_rule: Option<String>,
     pub recurrence_exdates: Vec<Timestamp>,
     pub recurrence_rdates: Vec<Timestamp>,
@@ -1042,7 +1099,9 @@ fn parse_component(
     reminders: Vec<crate::fixture::Reminder>,
 ) -> Result<ParsedEvent, String> {
     let mut recurrence_id = None;
-    let mut cancelled = false;
+    let mut status = None;
+    let mut availability = None;
+    let mut privacy = None;
     let mut uid = None;
     let mut summary = None;
     let mut description = None;
@@ -1066,7 +1125,27 @@ fn parse_component(
         };
         match name.as_str() {
             "UID" => uid = Some(unescape_text(&value)),
-            "STATUS" => cancelled = value.eq_ignore_ascii_case("CANCELLED"),
+            "TRANSP" => {
+                availability = Some(match value.to_ascii_uppercase().as_str() {
+                    "TRANSPARENT" => EventAvailability::Free,
+                    "OPAQUE" => EventAvailability::Busy,
+                    _ => return Err("invalid VEVENT TRANSP".into()),
+                });
+            }
+            "CLASS" => {
+                privacy = Some(match value.to_ascii_uppercase().as_str() {
+                    "PUBLIC" => EventPrivacy::Public,
+                    "PRIVATE" => EventPrivacy::Private,
+                    "CONFIDENTIAL" => EventPrivacy::Secret,
+                    _ => return Err("invalid VEVENT CLASS".into()),
+                });
+            }
+            "STATUS" => {
+                status = Some(
+                    EventStatus::parse(&value.to_ascii_lowercase())
+                        .ok_or("invalid VEVENT STATUS")?,
+                );
+            }
             "SUMMARY" => summary = Some(unescape_text(&value)),
             "DESCRIPTION" => description = Some(unescape_text(&value)),
             "LOCATION" => location = Some(unescape_text(&value)),
@@ -1199,7 +1278,9 @@ fn parse_component(
     Ok(ParsedEvent {
         uid,
         recurrence_id,
-        cancelled,
+        status,
+        availability,
+        privacy,
         summary,
         description,
         location,
@@ -1284,10 +1365,11 @@ pub(crate) fn apply_detached(
             || edit.recurrence_rule.is_some()
             || !edit.recurrence_exdates.is_empty()
             || !edit.recurrence_rdates.is_empty()
-            || edit
-                .organizer
-                .as_ref()
-                .is_some_and(|organizer| Some(organizer) != master.organizer.as_ref())
+            || edit.organizer.as_ref().is_some_and(|organizer| {
+                master
+                    .organizer()
+                    .is_none_or(|owner| owner.address.key() != organizer.key())
+            })
         {
             return Err("detached VEVENT must share the master's UID, time kind and organizer and carry no recurrence rule or exclusions".into());
         }
@@ -1297,9 +1379,6 @@ pub(crate) fn apply_detached(
                 .any(|at| at.subsec_nanosecond() != 0 || at.as_second().rem_euclid(86_400) != 0)
         {
             return Err("all-day detached VEVENT times must be midnight labels".into());
-        }
-        if edit.cancelled {
-            return Err("use an EXDATE to exclude an occurrence".into());
         }
         if !series.recurs() {
             return Err("detached VEVENT requires a recurring master".into());
@@ -1343,41 +1422,91 @@ pub(crate) fn apply_detached(
         }
         let subject = edit.summary.unwrap_or_default();
         diff!(subject, subject);
-        diff!(body_text, edit.description);
-        diff!(location, edit.location);
-        diff!(reminders, edit.reminders);
+        let status = edit.status.or(master.status);
         if !previous
             .as_ref()
-            .is_some_and(|event| event.attendees == edit.attendees)
+            .is_some_and(|event| event.status == status)
+        {
+            result.status = (stored.status.is_some() || status != base.status)
+                .then_some(status)
+                .flatten();
+        }
+        let availability = edit
+            .availability
+            .map(|incoming| {
+                EventAvailability::from_free(
+                    incoming.is_free(),
+                    previous
+                        .as_ref()
+                        .and_then(|event| event.availability)
+                        .or(master.availability),
+                )
+            })
+            .or(master.availability);
+        if !previous
+            .as_ref()
+            .is_some_and(|event| event.availability == availability)
+        {
+            result.availability = (stored.availability.is_some()
+                || availability != base.availability)
+                .then_some(availability)
+                .flatten();
+        }
+        if edit.privacy.is_some() && edit.privacy != master.privacy {
+            return Err("a detached VEVENT cannot change its series' CLASS".into());
+        }
+        diff!(body_text, edit.description);
+        diff!(location, edit.location);
+        let prior_reminders = previous.as_ref().map(|event| event.reminders.as_slice());
+        if !prior_reminders.is_some_and(|prior| same_served_alarms(prior, &edit.reminders)) {
+            result.reminders = (stored.reminders.is_some()
+                || !same_served_alarms(&base.reminders, &edit.reminders))
+            .then_some(edit.reminders);
+        }
+        let mut participants = crate::fixture::join_organizer(
+            edit.attendees,
+            edit.organizer
+                .map(EventParticipant::organizer)
+                .or_else(|| master.organizer().cloned()),
+        );
+        carry_participants(
+            &mut participants,
+            &previous.as_ref().unwrap_or(&base).participants,
+        );
+        if !previous
+            .as_ref()
+            .is_some_and(|event| same_dav_roster(&event.participants, &participants))
         {
             result.statuses.clear();
-            if stored.attendees.is_none()
-                && edit
-                    .attendees
-                    .iter()
-                    .map(|a| &a.address)
-                    .eq(base.attendees.iter().map(|a| &a.address))
+            let mut layout = participants.clone();
+            for (row, old) in layout.iter_mut().zip(&base.participants) {
+                row.status = old.status;
+            }
+            let mut identities = std::collections::BTreeSet::new();
+            let unique = participants
+                .iter()
+                .all(|row| identities.insert(row.address.key()));
+            if unique
+                && stored.participants.is_none()
+                && same_dav_roster(&layout, &base.participants)
             {
-                result.attendees = None;
-                for (incoming, base) in edit.attendees.iter().zip(&base.attendees) {
-                    let key = incoming.email().to_ascii_lowercase();
-                    let carried = previous
-                        .as_ref()
-                        .and_then(|event| {
-                            event
-                                .attendees
-                                .iter()
-                                .find(|attendee| attendee.address == incoming.address)
-                        })
-                        .is_some_and(|attendee| attendee.status == incoming.status);
+                result.participants = None;
+                for (incoming, inherited) in participants.iter().zip(&base.participants) {
+                    let key = incoming.address.key();
+                    let carried = previous.as_ref().is_some_and(|event| {
+                        event
+                            .participants
+                            .iter()
+                            .any(|row| row.address.key() == key && row.status == incoming.status)
+                    });
                     if stored.statuses.contains_key(&key)
-                        || (!carried && incoming.status != base.status)
+                        || (!carried && incoming.status != inherited.status)
                     {
                         result.statuses.insert(key, incoming.status);
                     }
                 }
             } else {
-                result.attendees = Some(edit.attendees);
+                result.participants = Some(participants);
             }
         }
         let edit_start_floating = edit.start_spelling == Floating;
@@ -2023,47 +2152,23 @@ fn unfold_lines(body: &str) -> Vec<String> {
     out
 }
 
-/// The shared event model exposes mailbox addresses to every protocol.
-fn parse_address_cl(cl: &ContentLine<'_>) -> Result<Address, String> {
-    let value = cl.value;
-    let email = match value.split_once(':') {
-        Some((scheme, mailbox)) if scheme.eq_ignore_ascii_case("mailto") => mailbox,
-        Some((scheme, _))
-            if scheme
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphabetic)
-                && scheme
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)) =>
-        {
-            return Err(format!(
-                "{} uses an unsupported calendar address scheme",
-                cl.name
-            ));
-        }
-        _ => value,
-    };
-    // JMAP and CalDAV currently carry mailto escape spelling through the
-    // shared field. Changing it to a decoded mailbox takes both codecs.
+fn parse_address_cl(cl: &ContentLine<'_>) -> Result<CalendarAddress, String> {
     let name = cl
         .params
         .iter()
         .find(|(p, v)| p == "CN" && !v.is_empty())
         .map(|(_, v)| unescape_param(v));
-    Ok(Address {
-        email: email.to_string(),
-        name,
-    })
+    CalendarAddress::from_dav(cl.value, name)
+        .ok_or_else(|| format!("{} has an invalid calendar address", cl.name))
 }
 
-/// Parse an `ATTENDEE` line into an [`EventAttendee`]: the address
+/// Parse an `ATTENDEE` line into an [`EventParticipant`]: the address
 /// (via [`parse_address_cl`]) plus the `PARTSTAT` parameter carrying the
 /// RSVP status (`NEEDS-ACTION` / `ACCEPTED` / `DECLINED` /
 /// `TENTATIVE`). An absent / unrecognised PARTSTAT defaults to
 /// needs-action. This is the read half of the CalDAV RSVP round trip;
 /// a PUT with the self attendee's PARTSTAT patched lands here.
-fn parse_attendee_cl(cl: &ContentLine<'_>) -> Result<EventAttendee, String> {
+fn parse_attendee_cl(cl: &ContentLine<'_>) -> Result<EventParticipant, String> {
     let address = parse_address_cl(cl)?;
     let status = cl
         .params
@@ -2071,7 +2176,84 @@ fn parse_attendee_cl(cl: &ContentLine<'_>) -> Result<EventAttendee, String> {
         .filter(|(p, _)| p == "PARTSTAT")
         .find_map(|(_, v)| ParticipationStatus::parse(v))
         .unwrap_or_default();
-    Ok(EventAttendee { address, status })
+    let mut row = EventParticipant {
+        status,
+        ..EventParticipant::new(address)
+    };
+    for (param, value) in &cl.params {
+        let value = value.to_ascii_uppercase();
+        match param.as_str() {
+            "ROLE" => {
+                let role = match value.as_str() {
+                    "CHAIR" => "chair",
+                    "OPT-PARTICIPANT" => "optional",
+                    "NON-PARTICIPANT" => "informational",
+                    _ => "attendee",
+                };
+                row.roles = std::collections::BTreeSet::from([role.to_owned()]);
+            }
+            "CUTYPE" => {
+                row.kind = match value.as_str() {
+                    "INDIVIDUAL" => Some("individual"),
+                    "GROUP" => Some("group"),
+                    "RESOURCE" => Some("resource"),
+                    "ROOM" => Some("location"),
+                    _ => None,
+                }
+                .map(str::to_owned);
+            }
+            "RSVP" if value == "TRUE" || value == "FALSE" => {
+                row.expect_reply = Some(value == "TRUE");
+            }
+            _ => {}
+        }
+    }
+    Ok(row)
+}
+
+/// Treat a canonical address read back through CalDAV as the same row,
+/// including when the organizer and attendee had separate wire spellings.
+fn same_dav_roster(left: &[EventParticipant], right: &[EventParticipant]) -> bool {
+    let same_address = |left: &CalendarAddress, right: &CalendarAddress| {
+        left.name == right.name && left.dav_uri() == right.dav_uri()
+    };
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            left.owner == right.owner
+                && left.roles == right.roles
+                && left.kind == right.kind
+                && left.expect_reply == right.expect_reply
+                && left.status == right.status
+                && same_address(&left.address, &right.address)
+                && (!left.owner
+                    || same_address(
+                        left.dav_organizer.as_ref().unwrap_or(&left.address),
+                        right.dav_organizer.as_ref().unwrap_or(&right.address),
+                    ))
+        })
+}
+
+pub(super) fn carry_participants(incoming: &mut [EventParticipant], prior: &[EventParticipant]) {
+    let keys: Vec<_> = incoming.iter().map(|row| row.address.key()).collect();
+    for (row, key) in incoming.iter_mut().zip(&keys) {
+        let mut matches = prior.iter().filter(|old| old.address.key() == *key);
+        let Some(old) = matches.next().filter(|_| matches.next().is_none()) else {
+            continue;
+        };
+        if keys.iter().filter(|other| *other == key).count() != 1 {
+            continue;
+        }
+        if row.attends() == old.attends() && row.dav_role() == old.dav_role() {
+            row.roles.clone_from(&old.roles);
+        }
+        if row.dav_kind() == old.dav_kind() {
+            row.kind.clone_from(&old.kind);
+        }
+        if row.owner && !row.attends() && old.owner {
+            row.status = old.status;
+            row.expect_reply = old.expect_reply;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2086,14 +2268,16 @@ mod tests {
             id: "ev".into(),
             account_id: "acct".into(),
             calendar_id: "cal".into(),
+            status: None,
+            availability: None,
+            privacy: None,
             subject: "Sync".into(),
             body_preview: None,
             body_text: None,
             start: dt(2026, 6, 2, 12, 0, 0),
             end: dt(2026, 6, 2, 13, 0, 0),
             location: None,
-            organizer: None,
-            attendees: vec![],
+            participants: vec![],
             is_all_day: false,
             recurrence_rule: None,
             recurrence_exdates: vec![],
@@ -2353,20 +2537,24 @@ mod tests {
             id: "ev-1".into(),
             account_id: "acct".into(),
             calendar_id: "cal".into(),
+            status: None,
+            availability: None,
+            privacy: None,
             subject: "Standup".into(),
             body_preview: None,
             body_text: Some("Daily; 15 minutes".into()),
             start: dt(2026, 1, 15, 9, 0, 0),
             end: dt(2026, 1, 15, 9, 15, 0),
             location: Some("Room A".into()),
-            organizer: Some(Address {
-                email: "alice@example.com".into(),
-                name: Some("Alice".into()),
-            }),
-            attendees: vec![EventAttendee::new(Address {
-                email: "bob@example.com".into(),
-                name: None,
-            })],
+            participants: vec![
+                EventParticipant::organizer(
+                    CalendarAddress::from_mailbox("alice@example.com".into(), Some("Alice".into()))
+                        .unwrap(),
+                ),
+                EventParticipant::new(
+                    CalendarAddress::from_mailbox("bob@example.com".into(), None).unwrap(),
+                ),
+            ],
             is_all_day: false,
             recurrence_rule: None,
             recurrence_exdates: vec![],
@@ -2389,10 +2577,13 @@ mod tests {
         assert_eq!(parsed.start, dt(2026, 1, 15, 9, 0, 0));
         assert_eq!(parsed.end, dt(2026, 1, 15, 9, 15, 0));
         let org = parsed.organizer.as_ref().expect("organizer");
-        assert_eq!(org.email, "alice@example.com");
+        assert_eq!(org.mailbox(), Some("alice@example.com"));
         assert_eq!(org.name.as_deref(), Some("Alice"));
         assert_eq!(parsed.attendees.len(), 1);
-        assert_eq!(parsed.attendees[0].email(), "bob@example.com");
+        assert_eq!(
+            parsed.attendees[0].address.mailbox(),
+            Some("bob@example.com")
+        );
     }
 
     #[test]
@@ -2433,14 +2624,16 @@ mod tests {
             id: "ev".into(),
             account_id: "acct".into(),
             calendar_id: "cal".into(),
+            status: None,
+            availability: None,
+            privacy: None,
             subject: "Q1; budget review".into(),
             body_preview: None,
             body_text: None,
             start: dt(2026, 2, 1, 14, 0, 0),
             end: dt(2026, 2, 1, 15, 0, 0),
             location: None,
-            organizer: None,
-            attendees: vec![],
+            participants: vec![],
             is_all_day: false,
             recurrence_rule: None,
             recurrence_exdates: vec![],
@@ -2473,27 +2666,34 @@ mod tests {
             let parsed = parse_vevent(&body).expect("parse");
             let org = parsed.organizer.expect("organizer");
             assert_eq!(
-                org.email, "alice@example.com",
+                org.mailbox(),
+                Some("alice@example.com"),
                 "{mailto} prefix not stripped"
             );
         }
     }
 
     #[test]
-    fn calendar_address_put_refuses_uri_schemes_other_than_mailto() {
+    fn calendar_address_put_accepts_absolute_uris_and_legacy_mailboxes() {
         for property in ["ORGANIZER", "ATTENDEE"] {
             let body = vevent(&format!(
                 "DTSTART:20260101T090000Z\r\n{property}:urn:uuid:example\r\n"
             ));
-            assert!(
-                parse_vevent(&body)
-                    .unwrap_err()
-                    .contains("unsupported calendar address scheme")
-            );
+            let parsed = parse_vevent(&body).unwrap();
+            let address = if property == "ORGANIZER" {
+                parsed.organizer.unwrap()
+            } else {
+                parsed.attendees[0].address.clone()
+            };
+            assert_eq!(address.uri(), "urn:uuid:example");
+            assert_eq!(address.mailbox(), None);
         }
         let body = vevent("DTSTART:20260101T090000Z\r\nATTENDEE:abcdefé@example.test\r\n");
         let parsed = parse_vevent(&body).unwrap();
-        assert_eq!(parsed.attendees[0].address.email, "abcdefé@example.test");
+        assert_eq!(
+            parsed.attendees[0].address.mailbox(),
+            Some("abcdefé@example.test")
+        );
     }
 
     #[test]
@@ -2519,64 +2719,10 @@ mod tests {
     }
 
     #[test]
-    fn address_email_with_crlf_is_sanitised_no_property_injection() {
-        // A hostile email value containing \r\n followed by a fake
-        // iCal property would, without sanitisation, inject a new
-        // line into every CalDAV GET. Sanitisation strips CR/LF/
-        // control bytes; the result is the original email with the
-        // dangerous bytes removed (no escaping, since email
-        // addresses per RFC 5321 cannot contain those characters
-        // legitimately).
-        let event = Event {
-            id: "ev".into(),
-            account_id: "acct".into(),
-            calendar_id: "cal".into(),
-            subject: "x".into(),
-            body_preview: None,
-            body_text: None,
-            start: dt(2026, 2, 1, 14, 0, 0),
-            end: dt(2026, 2, 1, 15, 0, 0),
-            location: None,
-            organizer: Some(Address {
-                email: "evil@x\r\nDESCRIPTION:injected".into(),
-                name: None,
-            }),
-            attendees: vec![],
-            is_all_day: false,
-            recurrence_rule: None,
-            recurrence_exdates: vec![],
-            recurrence_rdates: vec![],
-            time_zone: None,
-            reminders: vec![],
-            raw_ical: None,
-            overrides: Default::default(),
-            duration: None,
-            start_spelling: Default::default(),
-            end_spelling: Default::default(),
-            written_start: None,
-        };
-        let ical = event_to_ical(&event);
-        // The injected payload is concatenated into the ORGANIZER
-        // line as a single contiguous value (which a parser will
-        // reject as a malformed address) rather than appearing on
-        // its own line. The defence is "no new line emitted", not
-        // "the malformed address is hidden".
-        let line_starts_with_description = ical
-            .split("\r\n")
-            .any(|l| l.starts_with("DESCRIPTION:injected"));
+    fn calendar_addresses_cannot_inject_content_lines() {
         assert!(
-            !line_starts_with_description,
-            "DESCRIPTION:injected appeared as its own property line: {ical}"
+            CalendarAddress::from_mailbox("evil@x\r\nDESCRIPTION:injected".into(), None).is_none()
         );
-        let organizer_line = ical
-            .split("\r\n")
-            .find(|l| l.starts_with("ORGANIZER"))
-            .expect("ORGANIZER line");
-        assert!(!organizer_line.contains('\r'));
-        assert!(!organizer_line.contains('\n'));
-        assert_eq!(
-            organizer_line,
-            "ORGANIZER:mailto:evil@xDESCRIPTION:injected"
-        );
+        assert!(CalendarAddress::from_uri("urn:x\r\nDESCRIPTION:injected", None).is_none());
     }
 }

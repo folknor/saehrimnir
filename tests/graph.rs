@@ -551,16 +551,27 @@ async fn graph_mailfolder_crud_round_trip() {
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(v["parentFolderId"], "mbx-inbox");
 
-    // Rename, then move under the inbox.
+    // Work is already a root folder, so the first rename is refused.
     let (status, v) = send_json(
         &app,
         "PATCH",
         &format!("/v1.0/me/mailFolders/{id}"),
-        Some(json!({ "displayName": "Work" })),
+        Some(json!({ "displayName": "work" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["code"], "ErrorInvalidRequest");
+
+    // Renaming to an available path succeeds before the move.
+    let (status, v) = send_json(
+        &app,
+        "PATCH",
+        &format!("/v1.0/me/mailFolders/{id}"),
+        Some(json!({ "displayName": "Renamed Projects" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["displayName"], "Work");
+    assert_eq!(v["displayName"], "Renamed Projects");
 
     let (status, v) = send_json(
         &app,

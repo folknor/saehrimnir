@@ -1003,7 +1003,24 @@ pub(crate) fn commit_step(
     let mut diff = crate::fixture::MutationDiff::default();
     let mut moved: Vec<String> = Vec::new();
     let apply_result: Result<(), (StatusCode, Value)> =
-        apply_change_step(fix, step, &mut diff, &mut moved);
+        apply_change_step(fix, step, &mut diff, &mut moved).and_then(|()| {
+            use crate::fixture::ChangeOp;
+            if let Some(index) = step.ops.iter().rposition(|op| {
+                matches!(
+                    op,
+                    ChangeOp::MailboxCreate(_)
+                        | ChangeOp::MailboxUpdate { .. }
+                        | ChangeOp::MailboxDestroy { .. }
+                        | ChangeOp::MailboxResetUids { .. }
+                )
+            }) {
+                fix.check_mailbox_edit(&fix.mailboxes, &diff)
+                    .map_err(|reason| {
+                        step_apply_error(&step.id, index, "invalidMailboxTree", &reason)
+                    })?;
+            }
+            Ok(())
+        });
 
     if let Err((code, payload)) = apply_result {
         // Rewind. The mutation never happened; the cursor stays put.
@@ -1692,16 +1709,6 @@ fn apply_change_step(
                         &format!("mailbox_update {id:?}: {err}"),
                     ));
                 }
-                let mut overlay = fix.mailboxes.clone();
-                overlay[idx] = clone.clone();
-                if !crate::jmap_scope::mailbox_parent_cycles(&overlay).is_empty() {
-                    return Err(step_apply_error(
-                        &step.id,
-                        i,
-                        "invalidPatch",
-                        &format!("mailbox_update {id:?}: parentId would make it its own ancestor"),
-                    ));
-                }
                 fix.mailboxes[idx] = clone;
                 diff.raw_accounts.insert(
                     (
@@ -1728,14 +1735,6 @@ fn apply_change_step(
                         i,
                         "invalidArguments",
                         &format!("mailbox_reset_uids {id:?}: reset twice in one step"),
-                    ));
-                }
-                if !fix.uidvalidity_has_headroom() {
-                    return Err(step_apply_error(
-                        &step.id,
-                        i,
-                        "invalidArguments",
-                        &format!("mailbox_reset_uids {id:?}: UIDVALIDITY is exhausted"),
                     ));
                 }
                 diff.raw_accounts.insert(
@@ -2107,18 +2106,19 @@ fn apply_change_step(
                         ));
                     }
                 };
-                let mut clone = fix.contacts[idx].clone();
-                if let Err(err) =
-                    crate::fixture::apply_contact_patch(&mut clone, patch, &fix.contact_folders)
-                {
-                    return Err(step_apply_error(
+                fix.contacts[idx] = crate::fixture::apply_contact_patch(
+                    &fix.contacts[idx],
+                    patch,
+                    &fix.contact_folders,
+                )
+                .map_err(|err| {
+                    step_apply_error(
                         &step.id,
                         i,
                         "invalidPatch",
                         &format!("contact_update {id:?}: {err}"),
-                    ));
-                }
-                fix.contacts[idx] = clone;
+                    )
+                })?;
                 diff.raw_accounts.insert(
                     (
                         RecordKind::Contact,

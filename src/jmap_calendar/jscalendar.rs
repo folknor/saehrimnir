@@ -7,7 +7,7 @@ use jiff::Timestamp;
 use jiff::civil;
 use serde_json::{Map, Value, json};
 
-use crate::fixture::{Address, Event, EventAttendee, ParticipationStatus};
+use crate::fixture::{CalendarAddress, Event, EventParticipant, ParticipationStatus};
 use crate::jmap::{invalid_property, set_error_with_properties};
 pub(super) use crate::recurrence::Nominal;
 #[cfg(test)]
@@ -64,26 +64,46 @@ pub(super) fn serialize_event(e: &Event) -> Value {
     if e.is_all_day {
         out.insert("showWithoutTime".into(), Value::Bool(true));
     }
-    out.insert("status".into(), Value::String("confirmed".into()));
+    out.insert(
+        "status".into(),
+        json!(e.status.unwrap_or_default().as_str()),
+    );
 
+    if let Some(availability) = e.availability {
+        out.insert(
+            "freeBusyStatus".into(),
+            json!(if availability.is_free() {
+                "free"
+            } else {
+                "busy"
+            }),
+        );
+    }
+    if let Some(privacy) = e.privacy {
+        use crate::fixture::EventPrivacy;
+        out.insert(
+            "privacy".into(),
+            json!(match privacy {
+                EventPrivacy::Public => "public",
+                EventPrivacy::Private | EventPrivacy::Personal => "private",
+                EventPrivacy::Secret => "secret",
+            }),
+        );
+    }
+    if let Some(org) = e.organizer() {
+        out.insert("organizerCalendarAddress".into(), json!(org.address.uri()));
+    }
     if let Some(loc) = &e.location {
         let mut locs = Map::new();
         locs.insert("loc1".into(), json!({"@type": "Location", "name": loc}));
         out.insert("locations".into(), Value::Object(locs));
     }
 
-    let mut participants = Map::new();
-    if let Some(org) = &e.organizer {
-        // The organizer is implicitly accepted; JSCalendar carries no
-        // separate organizer-status slot on the fixture side.
-        participants.insert(
-            "org".into(),
-            serialize_participant(org, true, ParticipationStatus::Accepted),
-        );
-    }
-    for (id, att) in attendee_ids(&e.attendees).into_iter().zip(&e.attendees) {
-        participants.insert(id, serialize_participant(&att.address, false, att.status));
-    }
+    let participants: Map<String, Value> = participant_ids(&e.participants)
+        .into_iter()
+        .zip(&e.participants)
+        .map(|(id, row)| (id, serialize_participant(row)))
+        .collect();
     if !participants.is_empty() {
         out.insert("participants".into(), Value::Object(participants));
     }
@@ -98,68 +118,44 @@ pub(super) fn serialize_event(e: &Event) -> Value {
         out.insert("recurrenceOverrides".into(), overrides);
     }
 
-    if !e.reminders.is_empty() {
-        let mut alerts = Map::new();
-        for (idx, r) in e.reminders.iter().enumerate() {
-            alerts.insert(format!("alert{}", idx + 1), serialize_alert(r));
-        }
+    let alerts: Map<String, Value> = e
+        .reminders
+        .iter()
+        .filter_map(serialize_alert)
+        .enumerate()
+        .map(|(idx, alert)| (format!("alert{}", idx + 1), alert))
+        .collect();
+    if !alerts.is_empty() {
         out.insert("alerts".into(), Value::Object(alerts));
     }
 
     Value::Object(out)
 }
 
-/// Project a fixture [`crate::fixture::Reminder`] into a JSCalendar
-/// `Alert` (RFC 8984 sec 4.5.2): an `OffsetTrigger` (relative
-/// duration plus `relativeTo` start/end) or an `AbsoluteTrigger`
-/// (`when` UTCDate). `action` is emitted only when it maps to the
-/// JSCalendar-modelled set (`display` / `email`); an unmodelled
-/// action (e.g. `AUDIO`) is omitted rather than emitted, since a
-/// JSCalendar reader that only knows `display` / `email` would
-/// reject an unknown action value.
-pub(super) fn serialize_alert(r: &crate::fixture::Reminder) -> Value {
+/// Project only alarms with a supported action and a valid trigger.
+fn serialize_alert(r: &crate::fixture::Reminder) -> Option<Value> {
+    let action = jscalendar_alert_action(r.action.as_deref())?;
     let trigger = if r.absolute {
         json!({
             "@type": "AbsoluteTrigger",
-            "when": ical_utc_to_rfc3339(&r.trigger),
+            "when": r.absolute_time()?.to_string(),
         })
     } else {
         json!({
             "@type": "OffsetTrigger",
-            "offset": r.trigger,
+            "offset": crate::fixture::Reminder::normalize_offset(&r.trigger)?,
             "relativeTo": if r.related_end { "end" } else { "start" },
         })
     };
-    let mut alert = Map::new();
-    alert.insert("@type".into(), Value::String("Alert".into()));
-    alert.insert("trigger".into(), trigger);
-    if let Some(action) = jscalendar_alert_action(r.action.as_deref()) {
-        alert.insert("action".into(), Value::String(action.into()));
-    }
-    Value::Object(alert)
+    Some(json!({"@type": "Alert", "trigger": trigger, "action": action}))
 }
 
-/// Map an iCalendar-style action to the JSCalendar `Alert.action`
-/// enum. Absent defaults to `display`; anything outside
-/// `display` / `email` returns None (omit the field).
-pub(super) fn jscalendar_alert_action(action: Option<&str>) -> Option<&'static str> {
+fn jscalendar_alert_action(action: Option<&str>) -> Option<&'static str> {
     match action {
         None => Some("display"),
         Some(a) if a.eq_ignore_ascii_case("display") => Some("display"),
         Some(a) if a.eq_ignore_ascii_case("email") => Some("email"),
         Some(_) => None,
-    }
-}
-
-/// Reformat an iCalendar UTC date-time (`YYYYMMDDTHHMMSSZ`) as an RFC
-/// 3339 UTCDate (`YYYY-MM-DDTHH:MM:SSZ`) for a JSCalendar
-/// `AbsoluteTrigger.when`. Passes an unrecognised value through
-/// verbatim.
-pub(super) fn ical_utc_to_rfc3339(value: &str) -> String {
-    let trimmed = value.trim_end_matches('Z');
-    match civil::DateTime::strptime("%Y%m%dT%H%M%S", trimmed) {
-        Ok(dt) => dt.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        Err(_) => value.to_string(),
     }
 }
 
@@ -291,6 +287,9 @@ pub(super) fn parse_jscalendar_recurrence_rules(
     all_day: bool,
 ) -> Result<Option<String>, Value> {
     use crate::recurrence::Until;
+    if v.is_null() {
+        return Ok(None);
+    }
     let refuse = |m: &str| set_error_with_properties("invalidProperties", m, &["recurrenceRules"]);
     let first = v.as_array().and_then(|a| a.first());
     let until = match first.and_then(|f| f.get("until")) {
@@ -393,6 +392,7 @@ pub(super) fn write_overrides<'a>(
     event: &mut Event,
     edits: impl IntoIterator<Item = (impl AsRef<str>, Option<&'a Value>)>,
     carried: &std::collections::BTreeSet<civil::DateTime>,
+    prior: Option<&Event>,
 ) -> Result<(), Value> {
     let bad = |message: &str| invalid_property("recurrenceOverrides", message);
     let mut seen = std::collections::BTreeSet::new();
@@ -462,7 +462,12 @@ pub(super) fn write_overrides<'a>(
             .slot_at(&stamp)
             .filter(|_| event.recurs())
             .ok_or_else(|| bad("an occurrence edit needs a recurring series"))?;
-        let edit = parse_occurrence_patch(event, &slot, &Value::Object(patch))?;
+        let prior_instance = prior.and_then(|event| {
+            let slot = override_slot(event, local).filter(|slot| !slot.excluded)?;
+            Some(event.materialize(&slot))
+        });
+        let edit =
+            parse_occurrence_patch(event, &slot, &Value::Object(patch), prior_instance.as_ref())?;
         if edit.is_empty() {
             return Err(bad("an occurrence patch must assign a field"));
         }
@@ -483,7 +488,8 @@ pub(super) fn write_overrides<'a>(
 pub(super) fn replace_overrides(
     event: &mut Event,
     value: &Value,
-    prior: &std::collections::BTreeSet<civil::DateTime>,
+    carried: &std::collections::BTreeSet<civil::DateTime>,
+    prior: Option<&Event>,
 ) -> Result<(), Value> {
     event.recurrence_exdates.clear();
     event.recurrence_rdates.clear();
@@ -493,6 +499,7 @@ pub(super) fn replace_overrides(
         Value::Object(map) => write_overrides(
             event,
             map.iter().map(|(key, value)| (key, Some(value))),
+            carried,
             prior,
         ),
         _ => Err(invalid_property(
@@ -506,6 +513,7 @@ fn parse_occurrence_patch(
     event: &Event,
     slot: &crate::recurrence::Occurrence,
     patch: &Value,
+    prior: Option<&Event>,
 ) -> Result<crate::recurrence::EventOverride, Value> {
     use crate::recurrence::{EventOverride, OverrideEnd};
     let bad = |message: &str| invalid_property("recurrenceOverrides", message);
@@ -542,23 +550,50 @@ fn parse_occurrence_patch(
                         .ok_or_else(|| bad("invalid occurrence duration"))?;
                     edit.end = Some(OverrideEnd::Duration(duration));
                 }
+                "status" => {
+                    let status = super::parse_status(value)
+                        .map_err(|_| bad("status must be confirmed, tentative or cancelled"))?;
+                    edit.status = Some(status.unwrap_or_default());
+                }
+                "freeBusyStatus" => {
+                    let available =
+                        super::parse_availability(value, prior.unwrap_or(event).availability)
+                            .map_err(|_| bad("freeBusyStatus must be free or busy"))?;
+                    edit.availability = Some(available.unwrap_or_default());
+                }
                 "title" => edit.subject = Some(text()?.to_owned()),
                 "description" => edit.body_text = Some(optional_text()?),
                 "locations" => {
                     edit.location = Some(parse_location(value).map_err(bad)?);
                 }
                 "participants" => {
-                    let (organizer, attendees) =
+                    let mut participants =
                         parse_participants(Some(value)).map_err(|message| bad(&message))?;
-                    if organizer
-                        .as_ref()
-                        .is_some_and(|org| Some(org) != event.organizer.as_ref())
-                    {
+                    let owner = participants.iter().find(|row| row.owner);
+                    let master_owner = event.organizer();
+                    if owner.is_some_and(|owner| {
+                        master_owner
+                            .is_none_or(|master| master.address.key() != owner.address.key())
+                    }) {
                         return Err(bad("cannot change the organizer of an occurrence"));
                     }
-                    edit.attendees = Some(attendees);
+                    if owner.is_none() {
+                        participants =
+                            crate::fixture::join_organizer(participants, master_owner.cloned());
+                    }
+                    crate::fixture::carry_dav_spelling(
+                        &mut participants,
+                        &prior.unwrap_or(event).participants,
+                    );
+                    edit.participants = Some(participants);
                 }
-                "alerts" => edit.reminders = Some(parse_alerts(value, "recurrenceOverrides")?),
+                "alerts" => {
+                    edit.reminders = Some(parse_alerts(
+                        value,
+                        "recurrenceOverrides",
+                        &prior.unwrap_or(event).reminders,
+                    )?);
+                }
                 "useDefaultAlerts" if value.is_null() || value == &Value::Bool(false) => {}
                 _ => return Err(bad("unsupported occurrence patch property")),
             },
@@ -567,15 +602,15 @@ fn parse_occurrence_patch(
         }
     }
     let mut instance = event.materialize(slot);
-    instance.attendees.clone_from(&event.attendees);
+    instance.participants.clone_from(&event.participants);
     for entry in participant_paths {
         apply_participant_path_patch(&mut instance, &entry.path[1..], entry.value)?;
         let id = &entry.path[1];
-        let ids = attendee_ids(&instance.attendees);
+        let ids = participant_ids(&instance.participants);
         if let Some(index) = ids.iter().position(|candidate| candidate == id) {
-            let attendee = &instance.attendees[index];
+            let attendee = &instance.participants[index];
             edit.statuses
-                .insert(attendee.email().to_ascii_lowercase(), attendee.status);
+                .insert(attendee.address.key(), attendee.status);
         }
     }
     Ok(edit)
@@ -614,6 +649,7 @@ pub(super) fn parse_location(value: &Value) -> Result<Option<String>, &'static s
 pub(super) fn parse_alerts(
     value: &Value,
     property: &str,
+    prior: &[crate::fixture::Reminder],
 ) -> Result<Vec<crate::fixture::Reminder>, Value> {
     let bad = || {
         invalid_property(
@@ -621,10 +657,12 @@ pub(super) fn parse_alerts(
             "expected a supported whole-second JSCalendar alert",
         )
     };
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
-    let map = value.as_object().ok_or_else(bad)?;
+    let empty = Map::new();
+    let map = if value.is_null() {
+        &empty
+    } else {
+        value.as_object().ok_or_else(bad)?
+    };
     let mut alerts: Vec<_> = map.iter().collect();
     // Keep the relative order of read-back keys even when a client
     // removes a reminder from the middle of the map.
@@ -635,9 +673,13 @@ pub(super) fn parse_alerts(
             .and_then(|suffix| suffix.parse::<usize>().ok());
         (index.is_none(), index, key)
     });
-    alerts
+    let prior_visible: Vec<_> = prior
+        .iter()
+        .filter(|alarm| serialize_alert(alarm).is_some())
+        .collect();
+    let mut visible = alerts
         .into_iter()
-        .map(|(_, alert)| {
+        .map(|(key, alert)| {
             let alert = alert.as_object().ok_or_else(bad)?;
             if !alert
                 .keys()
@@ -659,7 +701,8 @@ pub(super) fn parse_alerts(
                         .keys()
                         .all(|key| matches!(key.as_str(), "@type" | "offset" | "relativeTo")) =>
                 {
-                    let offset = alert_offset(string("offset")?).ok_or_else(bad)?;
+                    let offset = crate::fixture::Reminder::normalize_offset(string("offset")?)
+                        .ok_or_else(bad)?;
                     let related_end = match trigger.get("relativeTo") {
                         None => false,
                         Some(value) if value.as_str() == Some("start") => false,
@@ -689,36 +732,58 @@ pub(super) fn parse_alerts(
                     _ => return Err(bad()),
                 },
             };
-            Ok(crate::fixture::Reminder {
+            let alarm = crate::fixture::Reminder {
                 trigger,
                 absolute,
                 related_end,
                 action,
                 ical: None,
-            })
+            };
+            let existing = key
+                .strip_prefix("alert")
+                .filter(|n| !n.starts_with(['0', '+']))
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|n| prior_visible.get(n).copied());
+            Ok((
+                key.as_str(),
+                existing
+                    .filter(|old| {
+                        old.related_end == alarm.related_end
+                            && jscalendar_alert_action(old.action.as_deref())
+                                == jscalendar_alert_action(alarm.action.as_deref())
+                            && if absolute {
+                                old.absolute_time() == alarm.absolute_time()
+                            } else {
+                                old.relative_time() == alarm.relative_time()
+                            }
+                    })
+                    .cloned()
+                    .unwrap_or(alarm),
+            ))
         })
-        .collect()
-}
-
-fn alert_offset(offset: &str) -> Option<String> {
-    let unsigned = offset.strip_prefix(['-', '+']).unwrap_or(offset);
-    if !unsigned.starts_with('P') || unsigned.trim() != unsigned {
-        return None;
+        .collect::<Result<Vec<_>, Value>>()?
+        .into_iter()
+        .peekable();
+    // Unprojectable alarms keep their position amongst the visible alarms.
+    let mut merged = Vec::new();
+    let mut index = 0;
+    for alarm in prior {
+        if serialize_alert(alarm).is_none() {
+            merged.push(alarm.clone());
+        } else {
+            index += 1;
+            if visible
+                .peek()
+                .is_some_and(|(key, _)| *key == format!("alert{index}"))
+                && let Some((_, alarm)) = visible.next()
+            {
+                merged.push(alarm);
+            }
+        }
     }
-    let nominal = Nominal::parse(unsigned)?;
-    if nominal.exact.subsec_nanos() != 0 {
-        return None;
-    }
-    // RFC 5545 keeps weeks alone and requires a minute component
-    // between hours and seconds. Keep the nominal days and exact time.
-    let mixed_week = unsigned.contains('W') && !unsigned.ends_with('W');
-    let skipped_minutes =
-        unsigned.contains('H') && unsigned.ends_with('S') && !unsigned.contains('M');
-    if mixed_week || skipped_minutes {
-        let sign = &offset[..offset.len() - unsigned.len()];
-        return Some(format!("{sign}{nominal}"));
-    }
-    Some(offset.to_owned())
+    merged.extend(visible.map(|(_, alarm)| alarm));
+    Ok(merged)
 }
 
 /// The `recurrenceOverrides` projection of an event's exclusions and
@@ -765,6 +830,12 @@ pub(super) fn serialize_recurrence_overrides(e: &Event) -> Option<Value> {
         if ov.end.is_some() {
             take("duration");
         }
+        if ov.availability.is_some() {
+            take("freeBusyStatus");
+        }
+        if ov.status.is_some() {
+            take("status");
+        }
         if ov.subject.is_some() {
             take("title");
         }
@@ -777,12 +848,15 @@ pub(super) fn serialize_recurrence_overrides(e: &Event) -> Option<Value> {
         if ov.reminders.is_some() {
             take("alerts");
         }
-        if ov.attendees.is_some() {
+        if ov.participants.is_some() {
             take("participants");
         } else {
-            for (id, att) in attendee_ids(&eff.attendees).into_iter().zip(&eff.attendees) {
-                if ov.statuses.contains_key(&att.email().to_ascii_lowercase()) {
-                    let status = serialize_participant(&att.address, false, att.status);
+            for (id, att) in participant_ids(&eff.participants)
+                .into_iter()
+                .zip(&eff.participants)
+            {
+                if ov.statuses.contains_key(&att.address.key()) {
+                    let status = serialize_participant(att);
                     patch.insert(
                         format!("participants/{id}/participationStatus"),
                         status
@@ -992,128 +1066,68 @@ pub(super) fn rrule_from_jscalendar(
     Ok(Some(raw))
 }
 
-pub(super) fn serialize_participant(
-    addr: &Address,
-    is_owner: bool,
-    status: ParticipationStatus,
-) -> Value {
+fn serialize_participant(row: &EventParticipant) -> Value {
+    let addr = &row.address;
     let mut p = Map::new();
-    p.insert("@type".into(), Value::String("Participant".into()));
-    if let Some(n) = &addr.name {
-        p.insert("name".into(), Value::String(n.clone()));
+    p.insert("@type".into(), json!("Participant"));
+    if let Some(name) = &addr.name {
+        p.insert("name".into(), json!(name));
     }
-    let uri = format!("mailto:{}", addr.email);
-    p.insert(
-        "email".into(),
-        Value::String(participant_email(&addr.email).into_owned()),
-    );
-    // RFC 8984 `sendTo`, and the JMAP Calendars draft's
-    // `calendarAddress` (the URI the client's RSVP matches the account's
-    // scheduling identities against; without it no participant is ever
-    // recognised as the account's own).
-    p.insert("sendTo".into(), json!({"imip": uri}));
-    p.insert("calendarAddress".into(), Value::String(uri));
-    let mut roles = Map::new();
-    if is_owner {
+    let uri = addr.uri();
+    if let Some(mailbox) = addr.mailbox() {
+        p.insert("email".into(), json!(mailbox));
+        p.insert("sendTo".into(), json!({"imip": uri}));
+    }
+    p.insert("calendarAddress".into(), json!(uri));
+    let mut roles: Map<String, Value> = row
+        .roles
+        .iter()
+        .map(|role| (role.clone(), Value::Bool(true)))
+        .collect();
+    if row.owner {
         roles.insert("owner".into(), Value::Bool(true));
-        roles.insert("attendee".into(), Value::Bool(true));
-    } else {
-        roles.insert("attendee".into(), Value::Bool(true));
     }
     p.insert("roles".into(), Value::Object(roles));
     p.insert(
         "participationStatus".into(),
-        Value::String(status.as_jscalendar().into()),
+        json!(row.status.as_jscalendar()),
     );
+    if let Some(kind) = &row.kind {
+        p.insert("kind".into(), json!(kind));
+    }
+    if let Some(expect_reply) = row.expect_reply {
+        p.insert("expectReply".into(), json!(expect_reply));
+    }
     Value::Object(p)
 }
 
-// RFC 6068 single-mailbox spelling. Keep the same literal characters
-// as the client so its URI comparison can match the served address.
-const MAILTO_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~')
-    .remove(b'!')
-    .remove(b'$')
-    .remove(b'\'')
-    .remove(b'(')
-    .remove(b')')
-    .remove(b'*')
-    .remove(b'+')
-    .remove(b':')
-    .remove(b'@');
-
-pub(super) fn mailto_address(email: &str) -> String {
-    format!(
-        "mailto:{}",
-        percent_encoding::utf8_percent_encode(email, MAILTO_ENCODE)
-    )
-}
-
-fn mailto_email(uri: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let (scheme, mailbox) = uri.split_once(':')?;
-    if !scheme.eq_ignore_ascii_case("mailto") {
-        return None;
+fn participant_address(
+    participant: &Map<String, Value>,
+    name: Option<String>,
+) -> Result<CalendarAddress, &'static str> {
+    if let Some(value) = participant.get("calendarAddress") {
+        return value
+            .as_str()
+            .and_then(|uri| CalendarAddress::from_uri(uri, name))
+            .ok_or("calendarAddress must be an absolute calendar URI");
     }
-    decode_mailto_target(mailbox)
-}
-
-pub(super) fn participant_email(stored: &str) -> std::borrow::Cow<'_, str> {
-    decode_mailto_target(stored).unwrap_or_else(|| stored.into())
-}
-
-fn decode_mailto_target(mailbox: &str) -> Option<std::borrow::Cow<'_, str>> {
-    if mailbox.contains(['?', '#', ','])
-        || mailbox.split('%').skip(1).any(|tail| {
-            !tail
-                .as_bytes()
-                .get(..2)
-                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-        })
+    if let Some(imip) = participant
+        .get("sendTo")
+        .map(|value| value.as_object().ok_or("sendTo must be an object"))
+        .transpose()?
+        .and_then(|methods| methods.get("imip"))
     {
-        return None;
+        return imip
+            .as_str()
+            .and_then(|uri| CalendarAddress::from_uri(uri, name))
+            .filter(|address| address.mailbox().is_some())
+            .ok_or("sendTo.imip must be a single-mailbox mailto URI");
     }
-    let email = percent_encoding::percent_decode_str(mailbox)
-        .decode_utf8()
-        .ok()?;
-    crate::addr_spec::AddrSpec::parse(&email)?;
-    Some(email)
-}
-
-fn participant_mailbox(participant: &Map<String, Value>) -> Result<String, &'static str> {
-    let uri = match participant.get("calendarAddress") {
-        Some(value) => Some(value),
-        None => match participant.get("sendTo") {
-            None => None,
-            Some(value) => value
-                .as_object()
-                .ok_or("sendTo must be an object")?
-                .get("imip"),
-        },
-    };
-    let email = match uri {
-        Some(value) => {
-            let address = value
-                .as_str()
-                .ok_or("the scheduling address must be a string")?;
-            mailto_email(address)
-                .ok_or("the scheduling address must be a single-mailbox mailto URI")?
-        }
-        None => {
-            let email = participant
-                .get("email")
-                .and_then(Value::as_str)
-                .ok_or("missing a mailbox address")?;
-            crate::addr_spec::AddrSpec::parse(email).ok_or("invalid email address")?;
-            email.into()
-        }
-    };
-    // CalDAV currently stores the mailto target spelling in the same
-    // shared field. Decode to validate the mailbox, then store its URI
-    // spelling so both protocols continue to agree on the representation.
-    Ok(percent_encoding::utf8_percent_encode(&email, MAILTO_ENCODE).to_string())
+    participant
+        .get("email")
+        .and_then(Value::as_str)
+        .and_then(|email| CalendarAddress::from_mailbox(email.to_owned(), name))
+        .ok_or("expected a participant mailbox")
 }
 
 fn jscalendar_status(value: &Value) -> Option<ParticipationStatus> {
@@ -1122,29 +1136,37 @@ fn jscalendar_status(value: &Value) -> Option<ParticipationStatus> {
         "accepted" => Some(ParticipationStatus::Accepted),
         "declined" => Some(ParticipationStatus::Declined),
         "tentative" => Some(ParticipationStatus::Tentative),
+        "delegated" => Some(ParticipationStatus::Delegated),
         _ => None,
     }
 }
 
-pub(super) fn parse_participants(
-    v: Option<&Value>,
-) -> Result<(Option<Address>, Vec<EventAttendee>), String> {
+pub(super) fn parse_participants(v: Option<&Value>) -> Result<Vec<EventParticipant>, String> {
     let Some(v) = v.filter(|value| !value.is_null()) else {
-        return Ok((None, Vec::new()));
+        return Ok(Vec::new());
     };
     let obj = v
         .as_object()
         .ok_or("participants must be an object or null")?;
-    // The shared roster stores addresses, one organizer and attendee
-    // responses. JMAP-specific roles and metadata would become stale
-    // when another protocol replaces that roster, so the set response
-    // returns the canonical projection after a whole-map write.
     let mut organizer = None;
     let mut attendees = Vec::new();
-    for (id, p) in obj {
+    for (id, value) in obj {
         let bad = |reason: &str| format!("participants/{id}: {reason}");
-        let participant = p.as_object().ok_or_else(|| bad("expected an object"))?;
-        let email = participant_mailbox(participant).map_err(bad)?;
+        let participant = value.as_object().ok_or_else(|| bad("expected an object"))?;
+        for (key, value) in participant {
+            match key.as_str() {
+                "@type" if value == "Participant" => {}
+                "calendarAddress"
+                | "sendTo"
+                | "email"
+                | "name"
+                | "roles"
+                | "kind"
+                | "expectReply"
+                | "participationStatus" => {}
+                _ => return Err(bad("unsupported participant property or value")),
+            }
+        }
         let name = participant
             .get("name")
             .map(|value| {
@@ -1154,44 +1176,66 @@ pub(super) fn parse_participants(
                     .ok_or_else(|| bad("name must be a string"))
             })
             .transpose()?;
-        let roles = participant
-            .get("roles")
+        let address = participant_address(participant, name).map_err(bad)?;
+        let mut row = EventParticipant::new(address);
+        if let Some(value) = participant.get("roles") {
+            let roles = value
+                .as_object()
+                .filter(|roles| !roles.is_empty())
+                .ok_or_else(|| bad("roles must be a nonempty object"))?;
+            row.roles.clear();
+            for (role, enabled) in roles {
+                if enabled != &Value::Bool(true) {
+                    return Err(bad("role-set values must be true"));
+                }
+                match role.as_str() {
+                    "owner" => row.owner = true,
+                    "attendee" | "optional" | "informational" | "chair" | "contact"
+                    | "resource" => {
+                        row.roles.insert(role.clone());
+                    }
+                    _ => return Err(bad("unsupported participant role")),
+                }
+            }
+        }
+        row.status = participant
+            .get("participationStatus")
+            .map(|value| {
+                jscalendar_status(value).ok_or_else(|| bad("unsupported participationStatus"))
+            })
+            .transpose()?
+            .unwrap_or(if row.owner {
+                ParticipationStatus::Accepted
+            } else {
+                ParticipationStatus::NeedsAction
+            });
+        row.kind = participant
+            .get("kind")
             .map(|value| {
                 value
-                    .as_object()
-                    .filter(|roles| {
-                        !roles.is_empty() && roles.values().all(|role| role == &Value::Bool(true))
-                    })
-                    .ok_or_else(|| bad("roles must be a nonempty object with true values"))
+                    .as_str()
+                    .filter(|kind| EventParticipant::is_kind(kind))
+                    .map(str::to_owned)
+                    .ok_or_else(|| bad("unsupported participant kind"))
             })
             .transpose()?;
-        let is_owner = roles.is_some_and(|roles| roles.contains_key("owner"));
-        let address = Address { email, name };
-        let status = participant.get("participationStatus");
-        if is_owner {
-            if organizer.is_some() {
+        row.expect_reply = participant
+            .get("expectReply")
+            .map(|value| {
+                value
+                    .as_bool()
+                    .ok_or_else(|| bad("expectReply must be a boolean"))
+            })
+            .transpose()?;
+        if row.owner {
+            if organizer.replace(row).is_some() {
                 return Err(bad("the mock supports one organizer"));
             }
-            // The fixture has no organizer status slot. The client may
-            // carry over an attendee's status when forming the owner.
-            if status.is_some_and(|value| {
-                jscalendar_status(value).is_none() && value.as_str() != Some("delegated")
-            }) {
-                return Err(bad("invalid organizer participationStatus"));
-            }
-            organizer = Some(address);
         } else {
-            let status = status
-                .map(|value| {
-                    jscalendar_status(value)
-                        .ok_or_else(|| bad("unsupported attendee participationStatus"))
-                })
-                .transpose()?
-                .unwrap_or_default();
-            attendees.push(EventAttendee { address, status });
+            attendees.push(row);
         }
     }
-    Ok((organizer, attendees))
+    Ok(crate::fixture::join_organizer(attendees, organizer))
 }
 
 /// Apply a JMAP path-based participant patch of the exact shape
@@ -1199,8 +1243,7 @@ pub(super) fn parse_participants(
 /// value a JSCalendar status string. `{id}` is resolved through the same
 /// [`attendee_ids`] the read projection keys participants by. Refused
 /// (`invalidProperties`) when it would store nothing: an id naming no
-/// attendee, the organizer (`org`, which has no fixture-side status
-/// slot), an id shared by several rows of one address (ambiguous, as
+/// participant, or an id shared by several rows of one address (ambiguous, as
 /// the client's own match treats it), any other sub-property, or a status
 /// value JSCalendar does not define.
 pub(super) fn apply_participant_path_patch(
@@ -1218,61 +1261,23 @@ pub(super) fn apply_participant_path_patch(
     let Some(status) = jscalendar_status(value) else {
         return refuse("participationStatus must be a JSCalendar participation status");
     };
-    let ids = attendee_ids(&event.attendees);
+    let ids = participant_ids(&event.participants);
     // Ids are unique per event (`attendee_ids` suffixes repeats).
     let Some(idx) = ids.iter().position(|id| id == pid) else {
         return refuse("participant id names no attendee whose status can be written");
     };
-    let key = scheduling_key(&event.attendees[idx].address.email);
+    let key = event.participants[idx].address.key();
     if event
-        .attendees
+        .participants
         .iter()
-        .filter(|a| scheduling_key(&a.address.email) == key)
+        .filter(|a| a.address.key() == key)
         .count()
         > 1
     {
         return refuse("participant address appears on several attendees");
     }
-    event.attendees[idx].status = status;
+    event.participants[idx].status = status;
     Ok(())
-}
-
-/// The scheduling-address identity of an attendee, the URI equality
-/// the client matches participants by (RFC 3986 6.2.2 over the `mailto:`
-/// form): a `%XX` escape of an unreserved character decoded, every
-/// other escape's hex upper-cased, the domain compared
-/// case-insensitively, the local part as written (RFC 5321 leaves its
-/// case to the receiving host).
-pub(super) fn scheduling_key(email: &str) -> String {
-    let bytes = email.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let escape = (bytes[i] == b'%')
-            .then(|| bytes.get(i + 1..i + 3))
-            .flatten()
-            .and_then(|hex| std::str::from_utf8(hex).ok())
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match escape {
-            Some(b) if b.is_ascii_alphanumeric() || b"-._~".contains(&b) => {
-                out.push(char::from(b));
-                i += 3;
-            }
-            Some(b) => {
-                out.push_str(&format!("%{b:02X}"));
-                i += 3;
-            }
-            None => {
-                let ch = email[i..].chars().next().unwrap_or('%');
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    match out.rsplit_once('@') {
-        Some((local, domain)) => format!("{local}@{}", domain.to_ascii_lowercase()),
-        None => out,
-    }
 }
 
 /// The JSCalendar participant id of each attendee, in list order.
@@ -1282,7 +1287,7 @@ pub(super) fn scheduling_key(email: &str) -> String {
 /// added or removed (a positional `att{N}` re-pointed every id after the
 /// change, so an RSVP read before it patched someone else). The
 /// encoding is injective into the RFC 8984 `Id` alphabet (ALPHA, DIGIT,
-/// `-`, `_`): `att-`, then each byte of [`scheduling_key`] kept when
+/// `-`, `_`): `att-`, then each byte of the calendar address key kept when
 /// alphanumeric and otherwise written `_XX` (upper hex). `-` is always
 /// escaped, so the only bare `-` after the prefix is a duplicate suffix:
 /// every row whose base id appears more than once gets `-1`, `-2`, ...
@@ -1292,12 +1297,18 @@ pub(super) fn scheduling_key(email: &str) -> String {
 /// in hex instead (a prefix the escaped form never produces; stable, but
 /// no longer injective, so two such addresses that collide share a base
 /// and take suffixes).
-pub(super) fn attendee_ids(attendees: &[EventAttendee]) -> Vec<String> {
+pub(super) fn participant_ids(attendees: &[EventParticipant]) -> Vec<String> {
     let bases: Vec<String> = attendees
         .iter()
         .map(|a| {
-            let key = scheduling_key(&a.address.email);
-            let mut id = String::from("att-");
+            if a.owner {
+                return "org".into();
+            }
+            let key = a.address.key();
+            let (prefix, key) = key
+                .strip_prefix("mailto:")
+                .map_or(("atu-", key.as_str()), |mailbox| ("att-", mailbox));
+            let mut id = String::from(prefix);
             for b in key.bytes() {
                 if b.is_ascii_alphanumeric() {
                     id.push(char::from(b));
@@ -1310,7 +1321,8 @@ pub(super) fn attendee_ids(attendees: &[EventAttendee]) -> Vec<String> {
                 let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
                     (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
                 });
-                id = format!("atx-{hash:016x}");
+                let hash_prefix = if prefix == "att-" { "atx-" } else { "aux-" };
+                id = format!("{hash_prefix}{hash:016x}");
             }
             id
         })
@@ -1470,14 +1482,16 @@ mod tests {
             id: "e".into(),
             account_id: "a".into(),
             calendar_id: "c".into(),
+            status: None,
+            availability: None,
+            privacy: None,
             subject: String::new(),
             body_preview: None,
             body_text: None,
             start,
             end,
             location: None,
-            organizer: None,
-            attendees: vec![],
+            participants: vec![],
             is_all_day,
             recurrence_rule: None,
             recurrence_exdates: vec![],
@@ -1709,6 +1723,9 @@ mod tests {
             id: "ev1".into(),
             account_id: "acct".into(),
             calendar_id: "cal".into(),
+            status: None,
+            availability: None,
+            privacy: None,
             subject: "Sync".into(),
             body_preview: None,
             body_text: None,
@@ -1716,8 +1733,7 @@ mod tests {
             start: utc_ymd_hms(2026, 6, 2, 7, 0, 0).unwrap(),
             end: utc_ymd_hms(2026, 6, 2, 7, 30, 0).unwrap(),
             location: None,
-            organizer: None,
-            attendees: vec![],
+            participants: vec![],
             is_all_day: false,
             recurrence_rule: None,
             recurrence_exdates: vec![],

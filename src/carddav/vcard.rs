@@ -61,6 +61,9 @@ pub(crate) fn contact_to_vcard(contact: &Contact) -> String {
     if let Some(photo) = &contact.photo {
         push_line(&mut out, &photo_line(photo));
     }
+    if let Some(updated) = contact.updated_at {
+        push_line(&mut out, &format!("REV:{updated}"));
+    }
     push_residue(&mut out, contact);
     push_line(&mut out, "END:VCARD");
     out
@@ -120,21 +123,10 @@ fn push_residue(out: &mut String, contact: &Contact) {
     } else {
         0
     };
-    let mut seen: Vec<String> = Vec::new();
     for line in &contact.vcard.lines {
-        match &line.group {
+        match line.group {
             None => push_line(out, &line.text),
-            Some(g) => {
-                let key = g.to_ascii_lowercase();
-                let n = match seen.iter().position(|s| *s == key) {
-                    Some(p) => p,
-                    None => {
-                        seen.push(key);
-                        seen.len() - 1
-                    }
-                };
-                push_line(out, &format!("item{}.{}", taken + n + 1, line.text));
-            }
+            Some(group) => push_line(out, &format!("item{}.{}", taken + group + 1, line.text)),
         }
     }
 }
@@ -288,6 +280,7 @@ fn escape_param(value: &str) -> String {
 /// body order.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ParsedVCard {
+    pub(crate) updated_at: Option<jiff::Timestamp>,
     pub(crate) uid: Option<String>,
     pub(crate) display_name: Option<String>,
     pub(crate) emails: Vec<ContactEmail>,
@@ -335,6 +328,11 @@ pub(crate) fn parse_vcard(body: &str) -> Result<ParsedVCard, String> {
     let (lines, v4) = frame(body)?;
     let (label_for, consumed) = classify_groups(&lines)?;
     for (i, line) in lines.iter().enumerate() {
+        if line.name == "CREATED" {
+            return Err(
+                "CREATED: the mock serves vCard 3.0 and cannot round-trip this property".into(),
+            );
+        }
         if MODELLED.contains(&line.name.as_str()) {
             check_params(line)?;
         } else if v4 && !consumed.contains(&i) {
@@ -348,6 +346,7 @@ pub(crate) fn parse_vcard(body: &str) -> Result<ParsedVCard, String> {
     check_singletons(&lines)?;
 
     let mut parsed = ParsedVCard::default();
+    let mut residue_groups = BTreeMap::new();
     let mut structured_name: Option<String> = None;
     let mut fn_seen = false;
     let mut n_value: Option<String> = None;
@@ -367,6 +366,19 @@ pub(crate) fn parse_vcard(body: &str) -> Result<ParsedVCard, String> {
         let produced_before = parsed.emails.len() + parsed.phones.len() + parsed.addresses.len();
         match content.name.as_str() {
             "UID" if !text.is_empty() => parsed.uid = Some(text),
+            "REV" => {
+                if parsed.updated_at.is_some() || content.group.is_some() {
+                    return Err("REV: expected a single ungrouped revision".into());
+                }
+                let expected = if v4 { "timestamp" } else { "date-time" };
+                let values: Vec<_> = content.param_values("VALUE").collect();
+                if !values.is_empty()
+                    && !matches!(values.as_slice(), [v] if v.eq_ignore_ascii_case(expected))
+                {
+                    return Err(format!("REV: VALUE must be {expected}"));
+                }
+                parsed.updated_at = Some(parse_revision(&content.value)?);
+            }
             "FN" => {
                 fn_seen = true;
                 if !text.is_empty() {
@@ -482,14 +494,17 @@ pub(crate) fn parse_vcard(body: &str) -> Result<ParsedVCard, String> {
                 parsed.photo = Some(parse_photo(content)?);
             }
             name if !MODELLED.contains(&name) && !consumed.contains(&i) => {
-                let text = match &content.group {
-                    Some(g) => content.raw[g.len() + 1..].to_string(),
-                    None => content.raw.clone(),
+                let (group, text) = match &content.group {
+                    Some(name) => {
+                        let next = residue_groups.len();
+                        let group = *residue_groups
+                            .entry(name.to_ascii_lowercase())
+                            .or_insert(next);
+                        (Some(group), content.raw[name.len() + 1..].to_string())
+                    }
+                    None => (None, content.raw.clone()),
                 };
-                parsed.residue.lines.push(VCardLine {
-                    group: content.group.clone(),
-                    text,
-                });
+                parsed.residue.lines.push(VCardLine { group, text });
             }
             _ => {}
         }
@@ -526,8 +541,50 @@ pub(crate) fn parse_vcard(body: &str) -> Result<ParsedVCard, String> {
 /// The properties the model stores. Everything else (bar the framing
 /// lines) is residue.
 const MODELLED: &[&str] = &[
-    "UID", "FN", "N", "EMAIL", "TEL", "ORG", "TITLE", "ADR", "NOTE", "PHOTO",
+    "UID", "FN", "N", "EMAIL", "TEL", "ORG", "TITLE", "ADR", "NOTE", "PHOTO", "REV",
 ];
+
+/// Normalize vCard date-time spellings before validating the shared instant.
+fn parse_revision(value: &str) -> Result<jiff::Timestamp, String> {
+    let invalid = || "REV: expected a complete date-time with an explicit offset".to_string();
+    let (date, time) = value.split_once('T').ok_or_else(invalid)?;
+    let zone_start = time.find(['Z', '+', '-']).ok_or_else(invalid)?;
+    let (time, zone) = time.split_at(zone_start);
+    let (clock, fraction) = time
+        .split_once(['.', ','])
+        .map_or((time, String::new()), |(clock, digits)| {
+            (clock, format!(".{digits}"))
+        });
+    let date_time = match (date.len(), clock.len()) {
+        (8, 6)
+            if date
+                .bytes()
+                .chain(clock.bytes())
+                .all(|byte| byte.is_ascii_digit()) =>
+        {
+            format!(
+                "{}-{}-{}T{}:{}:{}",
+                &date[..4],
+                &date[4..6],
+                &date[6..],
+                &clock[..2],
+                &clock[2..4],
+                &clock[4..],
+            )
+        }
+        (10, 8) => format!("{date}T{clock}"),
+        _ => return Err(invalid()),
+    };
+    let zone = match zone.as_bytes() {
+        [b'+' | b'-', _, _] if zone.is_ascii() => format!("{zone}:00"),
+        [b'+' | b'-', _, _, _, _] if zone.is_ascii() => {
+            format!("{}:{}", &zone[..3], &zone[3..])
+        }
+        _ => zone.to_string(),
+    };
+    crate::timeutil::parse_wire_instant(&format!("{date_time}{fraction}{zone}"))
+        .map_err(|err| format!("REV: {err}"))
+}
 
 /// Validate the framing and split the content lines. A resource holds
 /// exactly one card: `BEGIN:VCARD` first, `END:VCARD` last, nothing
@@ -675,6 +732,7 @@ fn check_params(line: &ContentLine) -> Result<(), String> {
     let allowed: &[&str] = match line.name.as_str() {
         "EMAIL" | "TEL" | "ADR" => &["TYPE", "PREF"],
         "PHOTO" => &["ENCODING", "TYPE", "VALUE", "MEDIATYPE"],
+        "REV" => &["VALUE"],
         _ => &[],
     };
     match line
@@ -1070,6 +1128,8 @@ mod tests {
 
     fn contact(id: &str) -> Contact {
         Contact {
+            created_at: None,
+            updated_at: None,
             id: id.to_string(),
             account_id: "acct".to_string(),
             folder_id: "book".to_string(),

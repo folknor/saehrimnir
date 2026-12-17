@@ -209,7 +209,7 @@ Per `google.rs` (`GoogleCalendarEvent` deserialiser):
         | { "date": "<yyyy-mm-dd>" },
   "end":   <same shape>,
   "organizer": { "email": "...", "displayName": "..." },
-  "attendees": [<opaque values; pass-through>],
+  "attendees": [<mailbox participants with displayName, responseStatus and optional role flags>],
   "htmlLink": "<url?>",
   "recurrence": ["RRULE:..."],
   "visibility": "default" | "public" | "private" | "confidential",
@@ -245,8 +245,9 @@ within one field: `summary`, `description`, `location`, or an
 organizer or attendee email address or display name.
 
 An expanded search matches each instance's effective fields, including
-edits. With `showDeleted=true`, a cancelled instance matches its
-master's text and is served as a stub. Without expansion, the
+edits. With `showDeleted=true`, an excluded instance matches its
+master's text and is served as a stub. A retained cancelled instance
+matches its own effective text and is served whole. Without expansion, the
 search matches the master text. The range bounds still apply and
 pagination walks the sorted set of matches.
 
@@ -254,6 +255,20 @@ Combining `q` with `syncToken` is 400 `badRequest`, even for
 `q=`. A search page carries no `nextSyncToken`.
 
 ## Tombstones
+
+A live event can carry `confirmed`, `tentative` or `cancelled`.
+Create and PATCH accept these status values. Ordinary lists hide
+live cancelled rows unless `showDeleted=true`; instance expansion
+checks the effective occurrence status. GET and incremental sync
+serve the full cancelled row. `transparency` and `visibility` project
+the shared availability and privacy. A PATCH of an occurrence can
+assign its status and transparency. Visibility is series-wide.
+
+Google's roster contains only mailbox addresses. Reads omit URI-only
+organizers and attendees. A mailbox roster PATCH carries URI-only
+participants and retains richer same-row metadata when the visible
+fields are echoed. The move check treats a URI-only organizer as
+foreign to the account.
 
 Event deletes surface as `{ "id": "...", "status": "cancelled" }`
 in the events list. ratatoskr's `google.rs` branch routes
@@ -313,7 +328,7 @@ fixture event holding one is refused at load and by the change script
 - `PATCH .../events/{instanceId}` edits that instance alone (an
   exception), after the role and the master's `If-Match`: the
   properties the body names (`summary`, `description`, `location`,
-  `attendees`, `start`, `end`) are recorded on the instance's slot and
+  `attendees`, `start`, `end`, `status`, `transparency`) are recorded on the instance's slot and
   every other one keeps following the series, including later series
   edits. A `start` without an `end` keeps the instance's end. A
   non-null `recurrence`, an `organizer`, or times of the other kind

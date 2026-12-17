@@ -92,7 +92,14 @@ Validation at load time:
   Returning an unknown role is fine (client maps to "other") but
   rejecting at load time keeps fixtures honest.
 - `parent_id`, if present, references an existing mailbox.
-- No cycles in `parent_id`.
+- Parents stay in the child's account and form an acyclic tree.
+- Names are non-empty and contain no NUL. Siblings have unique names
+  under the ASCII casemap. Each role has at most one mailbox per account.
+- Projected IMAP paths and mailbox-backed Gmail label names are also
+  unique per account under the ASCII casemap. For example a mailbox
+  literally named `A/X` and a child `X` under `A` would both be named
+  `A/X` in Gmail. A standalone slash name is valid and is escaped in
+  IMAP. The same validation applies to the final tree after writes.
 
 `my_rights` defaults to all-true on serialization (the mock has no
 notion of permissions). If a fixture wants to test rights-aware code
@@ -489,24 +496,16 @@ end   = "2026-01-15T09:15:00Z"   # RFC3339; exactly one of `end` and
                                  # `end`, every occurrence lasts the
                                  # exact first span.
 location = "Conf Room A"   # optional
-organizer = { name = "Alice", email = "alice@example.com" }   # optional, address-shaped
+status = "confirmed"       # optional; confirmed, tentative or cancelled
+availability = "busy"      # optional; free, tentative, busy, out_of_office,
+                           # working_elsewhere or unknown
+privacy = "public"         # optional; public, private, secret or personal
+organizer = { name = "Alice", email = "alice@example.com" }
 attendees = [
     { name = "Bob", email = "bob@example.com", status = "accepted" },
+    { uri = "urn:uuid:room", kind = "location", roles = ["optional"] },
     "carol@example.com",
-]                          # optional; each attendee is a bare email string
-                           # or a { name?, email, status? } table. `status`
-                           # is the RSVP participation status - one of
-                           # `needs-action` (default) / `accepted` /
-                           # `declined` / `tentative` (case-insensitive;
-                           # the provider spellings `needsAction`,
-                           # `notResponded`, `tentativelyAccepted` are also
-                           # accepted). This single slot is what every
-                           # provider's RSVP write mutates and reads back:
-                           # Graph `attendees[].status.response`, Google
-                           # `attendees[].responseStatus`, JMAP
-                           # `participants[].participationStatus`, CalDAV
-                           # `ATTENDEE;PARTSTAT=`. The organizer carries no
-                           # status slot (implicitly accepted).
+]
 is_all_day = false         # optional
 recurrence_rule = "FREQ=WEEKLY;BYDAY=MO,WE,FR;COUNT=10"   # optional;
                                                           # raw RFC 5545
@@ -685,6 +684,26 @@ included) and passes the same checks; an `event_update` is judged on
 the record it leaves behind, a `start` there moving the end along with
 a written duration and an `end` replacing it.
 
+An event's organizer and attendees use the same participant format.
+Use a bare mailbox or a table with exactly one of `email` (decoded
+mailbox) and `uri` (absolute calendar URI). Optional fields are
+`name`, `status`, `roles`, `kind` and `expect_reply`. Status defaults
+to `accepted` for an organizer and `needs-action` for an attendee.
+The other responses are `declined`, `tentative` and `delegated`.
+Kind is one of `individual`, `group`, `resource` or `location`.
+Roles can include `attendee`, `optional`, `informational`, `chair`,
+`contact` or `resource`. The organizer declaration confers the owner
+role independently of attendance. CalDAV and JMAP serve URI-only
+participants. Graph and Google omit them from the wire projection.
+
+An omitted event status stays absent on CalDAV and reads as confirmed
+on JMAP and Google. A cancelled event remains in the fixture and
+keeps its identity. A change-script `event_update` can change `status`.
+Availability and privacy stage protocol metadata without changing
+calendar access control. Alert triggers must be whole-second durations
+or absolute basic UTC date-times, with signed offsets accepted.
+JMAP projects only display and email alarms with valid triggers.
+
 Use `occurrence_edits` to author a list of edits on a recurring event.
 Each `slot` is an RFC 3339 timestamp naming the generated start instant
 (or UTC midnight of the original date for an all-day slot). Duplicate,
@@ -698,7 +717,7 @@ clear_location = true
 ```
 
 An edit can assign `start`, `end` or `duration` for the end, `subject`,
-`body_text`, `location`, `attendees` and `reminders`. Written times use
+`body_text`, `location`, `status`, `attendees` and `reminders`. Written times use
 the event's authored time convention. Unassigned fields inherit from
 the series, including the end rule for a moved start. Use
 `clear_body_text = true` or `clear_location = true` to keep a field
@@ -735,6 +754,8 @@ parent_folder_id = "cf-root"  # optional; must reference a declared folder
 
 [[contact]]
 id = "contact-001"
+created_at = "2025-12-01T10:00:00Z" # optional authored timestamp
+updated_at = "2025-12-02T10:00:00Z" # optional authored timestamp
 folder_id = "cf-default"      # required; must reference a declared folder
 display_name = "Alice Anderson"  # optional
 emails = [
@@ -809,7 +830,12 @@ The change-script `contact_create` takes the same keys, and
 `contact_update` takes each as a full replacement (`emails`, `phones`,
 `organizations`, `addresses`, `photo`, plus `clear_photo = true`); its
 `company` / `job_title` / `department` set the first organization's
-fields, creating it when the contact has none.
+fields, creating it when the contact has none. The date keys use the
+same authored timestamp syntax as email and event dates. A
+`contact_update` can set `updated_at` or clear it with
+`clear_updated_at = true`. When it omits the date or repeats the previous
+instant, a content edit clears the date. Creation dates are preserved
+by `contact_update`. These rules also apply to Lua.
 
 Contacts and folders project over the Graph
 `/v1.0/me/contactFolders/...` + `/v1.0/me/contacts/...`, the JMAP
@@ -1664,15 +1690,15 @@ Op contracts:
   first).
 - **`contact_create`**: array of `{ id, folder_id, display_name?,
   emails, phones?, organizations? or company? / job_title? /
-  department?, addresses?, notes?, photo?, groups?, malformed_vcard?
-  }`. Same field shapes and validation as the static
+  department?, addresses?, notes?, photo?, groups?, malformed_vcard?,
+  created_at?, updated_at? }`. Same field shapes and validation as the static
   `contact` builder. Folder reference is validated at apply time so
   a step can create the folder earlier in its op list and a contact
   later.
 - **`contact_update`**: array of `{ id, display_name?,
   folder_id?, emails?, phones?, organizations?, company?,
-  job_title?, department?, addresses?, notes?, photo?, clear_photo?
-  }`. `emails` / `phones` / `organizations` / `addresses`, when
+  job_title?, department?, addresses?, notes?, photo?, clear_photo?,
+  updated_at?, clear_updated_at? }`. `emails` / `phones` / `organizations` / `addresses`, when
   present, are full-replaces; `company` / `job_title` /
   `department` set the first organization's fields (not together
   with `organizations`); `photo` replaces and `clear_photo = true`

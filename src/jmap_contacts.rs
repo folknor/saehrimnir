@@ -214,6 +214,11 @@ fn card_map(c: &Contact) -> Map<String, Value> {
     obj.insert("addressBookIds".into(), Value::Object(books));
 
     obj.insert("kind".into(), Value::String("individual".into()));
+    for (key, date) in [("created", c.created_at), ("updated", c.updated_at)] {
+        if let Some(date) = date {
+            obj.insert(key.into(), Value::String(date.to_string()));
+        }
+    }
 
     if let Some(name) = &c.display_name {
         obj.insert("name".into(), json!({ "@type": "Name", "full": name }));
@@ -353,31 +358,48 @@ fn card_map(c: &Contact) -> Map<String, Value> {
 
 // ── ContactCard/query ───────────────────────────────────────────────
 
-/// RFC 9610 §2.4 (a JMAP `/query`). Same envelope as `Email/query`.
+/// RFC 9610 §3.3 (a JMAP `/query`). Same envelope as `Email/query`.
 /// v0 supports the two filter conditions the client sends:
 /// `inAddressBook` (folder membership) and `text` (case-insensitive
-/// substring across display name + email addresses). Results sort by
-/// contact id ascending for byte-stable paging.
+/// substring across display name + email addresses). Date comparators
+/// fall back to contact id ascending for byte-stable paging.
 pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
     let filter = parse_filter(args.get("filter"))?;
 
     let window = QueryWindow::parse(args, QueryKind::Records)?;
     let calculate_total = window.calculate_total;
-    // The contact fixture has neither created/updated timestamps nor the
-    // structured name parts defined by RFC 9610 section 3.3.2. State
-    // revisions give mutation order, not timestamps a client can read.
-    if !Comparator::parse_sort(args.get("sort"))?.is_empty() {
-        return Err(unsupported_sort(
-            "ContactCard/query does not implement sort comparators",
-        ));
-    }
+    let sort = Comparator::parse_sort(args.get("sort"))?
+        .into_iter()
+        .map(|key| {
+            let date: fn(&Contact) -> Option<jiff::Timestamp> = match key.property {
+                "created" => |c| c.created_at,
+                "updated" => |c| c.updated_at,
+                property => {
+                    return Err(unsupported_sort(&format!(
+                        "unsupported contact sort {property:?}"
+                    )));
+                }
+            };
+            Ok((date, key.ascending))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut matches: Vec<&Contact> = fixture
         .contacts_for(account_id)
         .filter(|c| filter.matches(c))
         .collect();
-    matches.sort_by(|a, b| a.id.cmp(&b.id));
+    matches.sort_by(|a, b| {
+        sort.iter()
+            .map(|(date, ascending)| {
+                let (a, b) = (date(a), date(b));
+                a.is_none()
+                    .cmp(&b.is_none())
+                    .then_with(|| if *ascending { a.cmp(&b) } else { b.cmp(&a) })
+            })
+            .find(|order| !order.is_eq())
+            .unwrap_or_else(|| a.id.cmp(&b.id))
+    });
 
     let total = matches.len();
     let page = window.resolve(&matches, |c| c.id.as_str())?;
@@ -563,9 +585,19 @@ pub(crate) fn contact_card_set(
                 Ok(()) => {
                     // A folder move needs nothing extra: the change log
                     // derives where the contact sat at both ends.
+                    let server_cleared_revision = fix.contacts[idx].updated_at.is_some()
+                        && clone.updated_at.is_none()
+                        && !patch.get("updated").is_some_and(Value::is_null);
                     fix.contacts[idx] = clone;
                     diff.contact_updated.push(id.clone());
-                    updated_out.insert(id, Value::Null);
+                    updated_out.insert(
+                        id,
+                        if server_cleared_revision {
+                            json!({"updated": null})
+                        } else {
+                            Value::Null
+                        },
+                    );
                 }
                 Err(err) => {
                     not_updated.insert(id, err);
@@ -623,6 +655,8 @@ fn build_contact_from_create(
         id: String::new(),
         account_id: scope.account_id.to_string(),
         folder_id,
+        created_at: parse_card_date(obj.get("created"), "created")?,
+        updated_at: parse_card_date(obj.get("updated"), "updated")?,
         display_name: None,
         emails: Vec::new(),
         phones: Vec::new(),
@@ -660,11 +694,10 @@ fn apply_contact_patch(
     // `addressBookIds/<new>: true`. RFC 9610 §2 also requires at least
     // one address book, and the fixture `Contact` holds exactly one, so
     // the shared fold refuses any other outcome.
-    if let Some(only) =
-        scope.fold_single_membership(&contact.folder_id, &entries, "addressBookIds")?
-    {
-        contact.folder_id = scope.address_book(fix, &only, "addressBookIds")?;
-    }
+    let folder = scope
+        .fold_single_membership(&contact.folder_id, &entries, "addressBookIds")?
+        .map(|id| scope.address_book(fix, &id, "addressBookIds"))
+        .transpose()?;
     let mut card = card_map(contact);
     for e in &entries {
         let head = e.path[0].as_str();
@@ -692,9 +725,28 @@ fn apply_contact_patch(
     let fields = parse_card(&card, Some(contact), Some(&contact.id))?;
     let mut next = contact.clone();
     fields.apply(&mut next);
+    if let Some(folder) = folder {
+        next.folder_id = folder;
+    }
+    next.created_at = parse_card_date(card.get("created"), "created")?;
+    let revised = patch
+        .get("updated")
+        .map(|v| parse_card_date(Some(v), "updated"))
+        .transpose()?;
+    next.settle_revision(contact, revised);
     check_preferences(&next)?;
     *contact = next;
     Ok(())
+}
+
+fn parse_card_date(value: Option<&Value>, key: &str) -> Result<Option<jiff::Timestamp>, Value> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(date)) => crate::timeutil::parse_utc_date(date)
+            .map(Some)
+            .map_err(|err| invalid_property(key, &err)),
+        Some(_) => Err(invalid_property(key, "expected a UTCDateTime or null")),
+    }
 }
 
 /// The final contact must hold at most one primary per list.
@@ -738,6 +790,8 @@ const CARD_PROPS: &[&str] = &[
     "uid",
     "kind",
     "addressBookIds",
+    "created",
+    "updated",
     "name",
     "emails",
     "phones",

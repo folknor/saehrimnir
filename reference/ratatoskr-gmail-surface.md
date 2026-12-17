@@ -843,15 +843,24 @@ backs it:
   does. Only `labels.delete` clears it. Retired and stale-inventory
   messages never register one.
 - `labels.list` lists each once: roleless mailboxes in fixture order,
-  then keyword-only labels by suffix. The name is the mailbox name when
-  a mailbox backs the label, else a name `labels.patch` set, else the
-  suffix; `label:` search binds the same names. Color is per label.
+  then keyword-only labels by suffix. A mailbox-backed label's name
+  joins its ancestor and leaf names with `/`, so two branches can
+  list distinct labels such as `A/X` and `B/X`. Keyword-only names
+  come from `labels.patch` or the suffix. Label search accepts ids,
+  then matches the effective names before falling back to the Gmail
+  search spelling with hyphens. Color is per label.
 - `labels.create` makes a roleless mailbox whose minted id
   (`Label_mock-mailbox-<n>`) collides with no mailbox ever issued and no
   registered keyword; ids are never reissued after a delete.
-- `labels.patch` of a mailbox-backed label renames the mailbox (a
-  mailbox change other protocols see); of a keyword-only label it sets
-  the label's own name. A label-set name is dormant while a mailbox
+  For a slash-qualified name, the deepest existing roleless mailbox
+  with an exact matching prefix becomes the parent. Any remaining
+  segments form the leaf name, so a name can also stand alone.
+- `labels.patch` uses the same qualified names to rename or move a
+  mailbox-backed label. Its children follow it and keep their label
+  ids. The label's own subtree is excluded from parent lookup.
+  A keyword-only label stores its own name.
+  A write that conflicts with the shared mailbox tree returns
+  `400 invalidArgument` before storing names or colors. A label-set name is dormant while a mailbox
   backs the label and shows again if that backing leaves. Color and a
   keyword label's name are label metadata, recorded in no history.
 - A row whose label has neither backing left is dropped at the next
@@ -878,8 +887,10 @@ what real Gmail does: the label goes and every message keeps existing.
   writing the keyword IS applying that label.
 - When a roleless mailbox backs the label, child labels (nested by
   `parent_id`) survive, re-parented to the deleted label's parent, and
-  the mailbox goes with its ACL grants. A role-bearing mailbox is never
-  a label backing and is never touched.
+  the mailbox goes with its ACL grants. A role-bearing mailbox never
+  backs a user label. If promoting the children would conflict with
+  the shared mailbox tree, deletion returns `400 invalidArgument`
+  before removing memberships or metadata.
 
 ## Pagination
 

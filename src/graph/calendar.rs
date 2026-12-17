@@ -38,7 +38,7 @@ use serde_json::{Map, Value, json};
 
 use super::{AppState, error, odata, ok_json};
 use crate::fixture::{
-    Address, Calendar, Event, EventAttendee, Fixture, MutationDiff, ParticipationStatus,
+    Calendar, CalendarAddress, Event, EventParticipant, Fixture, MutationDiff, ParticipationStatus,
 };
 
 const EVENTS_DEFAULT_TOP: u32 = 50;
@@ -330,20 +330,17 @@ async fn rsvp_impl(
                 return event_not_found(event);
             };
             let e = &base;
-            let me = self_email.to_ascii_lowercase();
-            let listed = e
-                .materialize(&occ)
-                .attendees
-                .iter()
-                .any(|a| a.email().eq_ignore_ascii_case(&me));
-            // The answer is recorded on the slot even when it equals the
-            // inherited one, so a later master answer cannot override it.
-            let assigned = e
-                .overrides
-                .get(&stamp)
-                .and_then(|ov| ov.statuses.get(&me))
-                .copied();
-            if listed && assigned != Some(target) {
+            let materialized = e.materialize(&occ);
+            let me = match account_attendee(&materialized, &self_email) {
+                Ok(index) => index.map(|index| materialized.participants[index].address.key()),
+                Err(response) => return *response,
+            };
+            if let Some(me) = me
+                && e.overrides
+                    .get(&stamp)
+                    .and_then(|edit| edit.statuses.get(&me))
+                    != Some(&target)
+            {
                 let mut next = e.clone();
                 next.overrides
                     .entry(stamp)
@@ -367,17 +364,14 @@ async fn rsvp_impl(
     // applies the action to the caller's attendee record; the mock
     // matches the attendee by the account's own address.
     let mut clone = fix.events[idx].clone();
-    let mut changed = false;
-    for att in &mut clone.attendees {
-        if att.email().eq_ignore_ascii_case(&self_email) {
-            if att.status != target {
-                att.status = target;
-                changed = true;
-            }
-            break;
-        }
-    }
-    if changed {
+    let index = match account_attendee(&clone, &self_email) {
+        Ok(index) => index,
+        Err(response) => return *response,
+    };
+    if let Some(index) = index
+        && clone.participants[index].status != target
+    {
+        clone.participants[index].status = target;
         let id = clone.id.clone();
         let _ = fix.mutate(|f| {
             f.events[idx] = clone;
@@ -388,6 +382,23 @@ async fn rsvp_impl(
         });
     }
     StatusCode::ACCEPTED.into_response()
+}
+
+fn account_attendee(event: &Event, account: &str) -> Result<Option<usize>, Box<Response>> {
+    let mut matches = event
+        .participants
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.attends() && row.address.matches_account(account));
+    let index = matches.next().map(|(index, _)| index);
+    if matches.next().is_some() {
+        return Err(Box::new(error(
+            StatusCode::BAD_REQUEST,
+            "ErrorInvalidRequest",
+            "more than one attendee matches the account's scheduling address",
+        )));
+    }
+    Ok(index)
 }
 
 async fn get_event_me(
@@ -1509,6 +1520,15 @@ fn patch_occurrence(
     if start_given || end_given {
         ov.end = Some(OverrideEnd::Instant(eff.end, eff.end_spelling));
     }
+    if obj.contains_key("sensitivity") {
+        return Err(bad(
+            "sensitivity",
+            "an instance cannot change its series' sensitivity",
+        ));
+    }
+    if obj.contains_key("showAs") {
+        ov.availability = Some(eff.availability.unwrap_or_default());
+    }
     if obj.contains_key("subject") {
         ov.subject = Some(eff.subject.clone());
     }
@@ -1520,7 +1540,7 @@ fn patch_occurrence(
     }
     if obj.contains_key("attendees") {
         // The replacement list carries each attendee's own status.
-        ov.attendees = Some(eff.attendees.clone());
+        ov.participants = Some(eff.participants.clone());
         ov.statuses.clear();
     }
     // Judged only when the start actually moves (the rule reads start
@@ -1887,6 +1907,32 @@ async fn delete_event_impl(
 
 // ── Mutation helpers ────────────────────────────────────────────────
 
+fn graph_availability(value: &Value) -> Result<Option<crate::fixture::EventAvailability>, String> {
+    use crate::fixture::EventAvailability::*;
+    Ok(Some(match value.as_str() {
+        Some("free") => Free,
+        Some("tentative") => Tentative,
+        Some("busy") => Busy,
+        Some("oof") => OutOfOffice,
+        Some("workingElsewhere") => WorkingElsewhere,
+        Some("unknown") => Unknown,
+        _ if value.is_null() => return Ok(None),
+        _ => return Err("invalid showAs".into()),
+    }))
+}
+
+fn graph_privacy(value: &Value) -> Result<Option<crate::fixture::EventPrivacy>, String> {
+    use crate::fixture::EventPrivacy::*;
+    Ok(Some(match value.as_str() {
+        Some("normal") => Public,
+        Some("personal") => Personal,
+        Some("private") => Private,
+        Some("confidential") => Secret,
+        _ if value.is_null() => return Ok(None),
+        _ => return Err("invalid sensitivity".into()),
+    }))
+}
+
 fn build_event_from_create(
     fix: &mut Fixture,
     account_id: &str,
@@ -1953,14 +1999,16 @@ fn build_event_from_create(
         id,
         account_id: account_id.to_string(),
         calendar_id: calendar_id.to_string(),
+        status: None,
+        availability: graph_availability(&body["showAs"]).map_err(bad)?,
+        privacy: graph_privacy(&body["sensitivity"]).map_err(bad)?,
         subject,
         body_preview: None,
         body_text,
         start,
         end,
         location,
-        organizer: None,
-        attendees,
+        participants: attendees,
         is_all_day,
         recurrence_rule,
         // Graph models exceptions as exception-event resources
@@ -2099,6 +2147,8 @@ fn apply_event_patch(
     }
     for (k, v) in obj {
         match k.as_str() {
+            "showAs" => event.availability = graph_availability(v).map_err(bad)?,
+            "sensitivity" => event.privacy = graph_privacy(v).map_err(bad)?,
             "subject" => {
                 event.subject = v.as_str().unwrap_or("").to_string();
             }
@@ -2115,10 +2165,16 @@ fn apply_event_patch(
                     .map(str::to_string);
             }
             "attendees" => {
-                event.attendees = v
+                let incoming = v
                     .as_array()
                     .map(|arr| arr.iter().filter_map(parse_graph_attendee).collect())
                     .unwrap_or_default();
+                event.participants = crate::fixture::replace_mailbox_attendees(
+                    incoming,
+                    &event.participants,
+                    |row, old| row.graph_type() == old.graph_type(),
+                    |_, _| true,
+                );
             }
             "recurrence" => {
                 // A PATCH carrying `recurrence: null` clears
@@ -2341,7 +2397,7 @@ fn canonical_frame(name: &str) -> String {
         .map_or_else(|| name.to_string(), |tz| frame_name(&tz))
 }
 
-fn parse_graph_attendee(v: &Value) -> Option<EventAttendee> {
+fn parse_graph_attendee(v: &Value) -> Option<EventParticipant> {
     let email = v
         .get("emailAddress")
         .and_then(|e| e.get("address"))
@@ -2361,13 +2417,16 @@ fn parse_graph_attendee(v: &Value) -> Option<EventAttendee> {
         .and_then(Value::as_str)
         .and_then(ParticipationStatus::parse)
         .unwrap_or_default();
-    Some(EventAttendee {
-        address: Address {
-            email: email.to_string(),
-            name,
-        },
+    let mut row = EventParticipant {
         status,
-    })
+        ..EventParticipant::new(CalendarAddress::from_mailbox(email.to_owned(), name)?)
+    };
+    match v.get("type").and_then(Value::as_str) {
+        Some("optional") => row.roles = std::collections::BTreeSet::from(["optional".into()]),
+        Some("resource") => row.kind = Some("resource".into()),
+        _ => {}
+    }
+    Some(row)
 }
 
 // Err is an axum `Response` (large); allow rather than box (every `?`
@@ -2507,6 +2566,36 @@ fn serialize_event(fixture: &Fixture, e: &Event) -> Value {
         Value::String(e.calendar_id.clone()),
     );
     out.insert("subject".to_string(), Value::String(e.subject.clone()));
+    out.insert(
+        "isCancelled".into(),
+        Value::Bool(e.status == Some(crate::fixture::EventStatus::Cancelled)),
+    );
+    if let Some(availability) = e.availability {
+        use crate::fixture::EventAvailability::*;
+        out.insert(
+            "showAs".into(),
+            json!(match availability {
+                Free => "free",
+                Tentative => "tentative",
+                Busy => "busy",
+                OutOfOffice => "oof",
+                WorkingElsewhere => "workingElsewhere",
+                Unknown => "unknown",
+            }),
+        );
+    }
+    if let Some(privacy) = e.privacy {
+        use crate::fixture::EventPrivacy::*;
+        out.insert(
+            "sensitivity".into(),
+            json!(match privacy {
+                Public => "normal",
+                Private => "private",
+                Personal => "personal",
+                Secret => "confidential",
+            }),
+        );
+    }
     if let Some(p) = &e.body_preview {
         out.insert("bodyPreview".to_string(), Value::String(p.clone()));
     }
@@ -2550,41 +2639,41 @@ fn serialize_event(fixture: &Fixture, e: &Event) -> Value {
     if let Some(loc) = &e.location {
         out.insert("location".to_string(), json!({ "displayName": loc }));
     }
-    if let Some(org) = &e.organizer {
+    if let Some(org) = e.organizer()
+        && let Some(email) = org.address.mailbox()
+    {
         out.insert(
             "organizer".to_string(),
             json!({
                 "emailAddress": {
-                    "name": org.name.clone().unwrap_or_default(),
-                    "address": org.email,
+                    "name": org.address.name.clone().unwrap_or_default(),
+                    "address": email,
                 }
             }),
         );
     }
     let attendees: Vec<Value> = e
-        .attendees
+        .participants
         .iter()
-        .map(|a| {
-            json!({
+        .filter(|row| row.attends())
+        .filter_map(|a| {
+            Some(json!({
                 "emailAddress": {
                     "name": a.address.name.clone().unwrap_or_default(),
-                    "address": a.address.email,
+                    "address": a.address.mailbox()? ,
                 },
-                "type": "required",
+                "type": a.graph_type(),
                 "status": graph_response_status(a.status),
-            })
+            }))
         })
         .collect();
     out.insert("attendees".to_string(), Value::Array(attendees));
     if let Some(account) = fixture.account(&e.account_id)
-        && let Some(attendee) = e
-            .attendees
-            .iter()
-            .find(|attendee| attendee.email().eq_ignore_ascii_case(&account.name))
+        && let Ok(Some(index)) = account_attendee(e, &account.name)
     {
         out.insert(
             "responseStatus".to_string(),
-            graph_response_status(attendee.status),
+            graph_response_status(e.participants[index].status),
         );
     }
     // A pattern is served only when the schedule adds no slot to it: an

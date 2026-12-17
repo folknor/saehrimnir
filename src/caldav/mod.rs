@@ -298,7 +298,7 @@ fn propfind_principal(
         props.add(xml::CALDAV, "calendar-user-address-set", || {
             href_property(
                 "C:calendar-user-address-set",
-                &format!("mailto:{}", principal_email(fixture, user)),
+                &crate::fixture::mailto_address(&principal_email(fixture, user)),
             )
         });
         props.add(xml::CALDAV, "schedule-outbox-URL", || {
@@ -958,18 +958,41 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
     // URL. The calendar exists in this principal's space (we already
     // checked `calendars_for(&user)` above), so `user` is the
     // authoritative source.
+    let prior = existing_idx.map(|idx| &fixture.events[idx]);
+    let old_availability = prior.and_then(|event| event.availability);
+    let availability = match parsed.availability {
+        Some(value) => Some(crate::fixture::EventAvailability::from_free(
+            value.is_free(),
+            old_availability,
+        )),
+        None => old_availability.filter(|value| !value.is_free()),
+    };
+    let privacy = if parsed.privacy == Some(crate::fixture::EventPrivacy::Private)
+        && prior.is_some_and(|event| event.privacy == Some(crate::fixture::EventPrivacy::Personal))
+    {
+        Some(crate::fixture::EventPrivacy::Personal)
+    } else {
+        parsed.privacy
+    };
     let mut new_event = crate::fixture::Event {
         id: id.clone(),
         account_id: user.clone(),
         calendar_id: calendar_id.clone(),
+        status: parsed.status,
+        availability,
+        privacy,
         subject: parsed.summary.unwrap_or_default(),
         body_preview: None,
         body_text: parsed.description,
         start: parsed.start,
         end: parsed.end,
         location: parsed.location,
-        organizer: parsed.organizer,
-        attendees: parsed.attendees,
+        participants: crate::fixture::join_organizer(
+            parsed.attendees,
+            parsed
+                .organizer
+                .map(crate::fixture::EventParticipant::organizer),
+        ),
         is_all_day: parsed.is_all_day,
         recurrence_rule: parsed.recurrence_rule,
         recurrence_exdates: parsed.recurrence_exdates,
@@ -985,6 +1008,9 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
         raw_ical: None,
         overrides: Default::default(),
     };
+    if let Some(prior) = prior {
+        ical::carry_participants(&mut new_event.participants, &prior.participants);
+    }
     if let Err(msg) = new_event.check_series() {
         return bad_request(&format!("PUT body: {msg}"));
     }

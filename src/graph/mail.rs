@@ -1313,24 +1313,13 @@ async fn rename_folder_impl(
             "mailFolder rename requires a displayName",
         );
     };
-    let Some(folder_id) = resolve_folder_id(&state, folder, account_id) else {
-        return error(
-            StatusCode::NOT_FOUND,
-            "ErrorItemNotFound",
-            &format!("mailFolder {folder:?} not found"),
-        );
-    };
-    let projected = {
+    let result = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        rename_folder_core(&mut fix, account_id, &folder_id, name)
+        rename_folder_core(&mut fix, account_id, folder, name)
     };
-    match projected {
-        Some(v) => ok_json(v),
-        None => error(
-            StatusCode::NOT_FOUND,
-            "ErrorItemNotFound",
-            "mailFolder vanished",
-        ),
+    match result {
+        Ok(folder) => ok_json(folder),
+        Err((status, code, message)) => error(status, code, &message),
     }
 }
 
@@ -1368,16 +1357,9 @@ async fn delete_folder_impl(state: AppState, account_id: &str, folder: &str) -> 
     if let Some(o) = super::maybe_override(&state, "delete_folder", |_| Ok(())) {
         return o;
     }
-    let Some(folder_id) = resolve_folder_id(&state, folder, account_id) else {
-        return error(
-            StatusCode::NOT_FOUND,
-            "ErrorItemNotFound",
-            &format!("mailFolder {folder:?} not found"),
-        );
-    };
     let outcome = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        delete_folder_core(&mut fix, account_id, &folder_id)
+        delete_folder_core(&mut fix, account_id, folder)
     };
     match outcome {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1385,14 +1367,29 @@ async fn delete_folder_impl(state: AppState, account_id: &str, folder: &str) -> 
     }
 }
 
-/// Resolve a folder id-or-alias to its real mailbox id under a brief
-/// read guard (dropped before any subsequent write).
-fn resolve_folder_id(state: &AppState, folder: &str, account_id: &str) -> Option<String> {
-    let fixture = state.fixture();
-    resolve_folder(&fixture, folder, account_id).map(|m| m.id.clone())
+type FolderWriteError = (StatusCode, &'static str, String);
+
+fn folder_not_found(folder: &str) -> FolderWriteError {
+    (
+        StatusCode::NOT_FOUND,
+        "ErrorItemNotFound",
+        format!("mailFolder {folder:?} not found"),
+    )
 }
 
-type FolderWriteError = (StatusCode, &'static str, String);
+fn commit_folder_tree(
+    fix: &mut Fixture,
+    mailboxes: Vec<Mailbox>,
+    diff: MutationDiff,
+) -> Result<(), FolderWriteError> {
+    fix.check_mailbox_edit(&mailboxes, &diff)
+        .map_err(|reason| (StatusCode::BAD_REQUEST, "ErrorInvalidRequest", reason))?;
+    fix.mutate(|f| {
+        f.mailboxes = mailboxes;
+        diff
+    });
+    Ok(())
+}
 
 fn create_folder_core(
     fix: &mut Fixture,
@@ -1413,6 +1410,7 @@ fn create_folder_core(
                 })
         })
         .transpose()?;
+    let saved_seq = fix.synthetic_mailbox_seq;
     let new_id = fix.mint_mailbox_id();
     let mailbox = Mailbox {
         id: new_id.clone(),
@@ -1423,42 +1421,48 @@ fn create_folder_core(
         sort_order: None,
         is_subscribed: true,
     };
-    fix.mutate(|f| {
-        f.mailboxes.push(mailbox.clone());
+    let mut mailboxes = fix.mailboxes.clone();
+    mailboxes.push(mailbox.clone());
+    if let Err(err) = commit_folder_tree(
+        fix,
+        mailboxes,
         MutationDiff {
             mailbox_created: vec![new_id],
             ..Default::default()
-        }
-    });
+        },
+    ) {
+        fix.synthetic_mailbox_seq = saved_seq;
+        return Err(err);
+    }
     Ok(folder_value(fix, &mailbox))
 }
 
 fn rename_folder_core(
     fix: &mut Fixture,
     account_id: &str,
-    folder_id: &str,
+    folder: &str,
     name: &str,
-) -> Option<Value> {
-    let acct = account_id.to_string();
-    let fid = folder_id.to_string();
-    let mut projected = None;
-    let _ = fix.mutate(|f| {
-        let Some(idx) = f
-            .mailboxes
-            .iter()
-            .position(|m| m.account_id == acct && m.id == fid)
-        else {
-            return MutationDiff::default();
-        };
-        f.mailboxes[idx].name = name.to_string();
-        let m = f.mailboxes[idx].clone();
-        projected = Some(folder_value(f, &m));
+) -> Result<Value, FolderWriteError> {
+    let id = resolve_folder(fix, folder, account_id)
+        .ok_or_else(|| folder_not_found(folder))?
+        .id
+        .clone();
+    let mut mailboxes = fix.mailboxes.clone();
+    let mailbox = mailboxes
+        .iter_mut()
+        .find(|m| m.id == id)
+        .expect("source mailFolder resolved under the write guard");
+    mailbox.name = name.to_string();
+    let mailbox = mailbox.clone();
+    commit_folder_tree(
+        fix,
+        mailboxes,
         MutationDiff {
-            mailbox_updated: vec![fid.clone()],
+            mailbox_updated: vec![id],
             ..Default::default()
-        }
-    });
-    projected
+        },
+    )?;
+    Ok(folder_value(fix, &mailbox))
 }
 
 fn move_folder_core(
@@ -1467,13 +1471,7 @@ fn move_folder_core(
     folder: &str,
     dest: &str,
 ) -> Result<Value, FolderWriteError> {
-    let source = resolve_folder(fix, folder, account_id).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            "ErrorItemNotFound",
-            format!("mailFolder {folder:?} not found"),
-        )
-    })?;
+    let source = resolve_folder(fix, folder, account_id).ok_or_else(|| folder_not_found(folder))?;
     let parent_id = if dest.eq_ignore_ascii_case("msgfolderroot") {
         None
     } else {
@@ -1489,19 +1487,22 @@ fn move_folder_core(
     };
 
     let folder_id = source.id.clone();
-    let idx = fix
-        .mailboxes
-        .iter()
-        .position(|mailbox| mailbox.id == folder_id)
+    let mut mailboxes = fix.mailboxes.clone();
+    let mailbox = mailboxes
+        .iter_mut()
+        .find(|m| m.id == folder_id)
         .expect("source mailFolder resolved under the write guard");
-    fix.mutate(|f| {
-        f.mailboxes[idx].parent_id = parent_id;
+    mailbox.parent_id = parent_id;
+    let mailbox = mailbox.clone();
+    commit_folder_tree(
+        fix,
+        mailboxes,
         MutationDiff {
             mailbox_updated: vec![folder_id],
             ..Default::default()
-        }
-    });
-    Ok(folder_value(fix, &fix.mailboxes[idx]))
+        },
+    )?;
+    Ok(folder_value(fix, &mailbox))
 }
 
 /// `DELETE mailFolders/{id}` with Exchange's folder lifecycle:
@@ -1522,21 +1523,13 @@ fn move_folder_core(
 fn delete_folder_core(
     fix: &mut Fixture,
     account_id: &str,
-    folder_id: &str,
+    folder: &str,
 ) -> Result<(), FolderWriteError> {
-    if !fix
-        .mailboxes
-        .iter()
-        .any(|m| m.account_id == account_id && m.id == folder_id)
-    {
-        return Err((
-            StatusCode::NOT_FOUND,
-            "ErrorItemNotFound",
-            format!("mailFolder {folder_id:?} not found"),
-        ));
-    }
+    let folder_id = &resolve_folder(fix, folder, account_id)
+        .ok_or_else(|| folder_not_found(folder))?
+        .id;
     // Subtree, parents before children; reversed it is leaves first.
-    let mut subtree = vec![folder_id.to_string()];
+    let mut subtree = vec![folder_id.clone()];
     let mut i = 0;
     while i < subtree.len() {
         let parent = subtree[i].clone();
@@ -1586,19 +1579,31 @@ fn delete_folder_core(
         }
         cur = fix.mailbox_by_id(&p).and_then(|m| m.parent_id.clone());
     }
-    let fid = folder_id.to_string();
-    let _ = fix.mutate(move |f| {
-        let mut diff = MutationDiff::default();
-        if inside_trash {
+    if inside_trash {
+        fix.mutate(|f| {
+            let mut diff = MutationDiff::default();
             for id in subtree.iter().rev() {
                 f.destroy_mailbox_cascade(id, MemberPolicy::DestroyAll, &mut diff);
             }
-        } else if let Some(m) = f.mailboxes.iter_mut().find(|m| m.id == fid) {
-            m.parent_id = Some(trash);
-            diff.mailbox_updated.push(fid.clone());
-        }
-        diff
-    });
+            diff
+        });
+    } else {
+        let id = folder_id.clone();
+        let mut mailboxes = fix.mailboxes.clone();
+        let mailbox = mailboxes
+            .iter_mut()
+            .find(|m| m.id == id)
+            .expect("source mailFolder resolved under the write guard");
+        mailbox.parent_id = Some(trash);
+        commit_folder_tree(
+            fix,
+            mailboxes,
+            MutationDiff {
+                mailbox_updated: vec![id],
+                ..Default::default()
+            },
+        )?;
+    }
     Ok(())
 }
 

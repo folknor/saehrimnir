@@ -849,12 +849,16 @@ fn builder_contact(state: &mut State) -> dellingr::Result<u8> {
     let notes = read_string_opt(state, 1, "notes")?;
     let photo = read_photo_opt(state, 1)?;
     let groups = read_string_array_opt(state, 1, "groups")?;
+    let created_at = read_string_opt(state, 1, "created_at")?;
+    let updated_at = read_string_opt(state, 1, "updated_at")?;
     let malformed_vcard = read_bool_opt(state, 1, "malformed_vcard")?.unwrap_or(false);
     let account_id = read_string_opt(state, 1, "account_id")?;
     builder_mut(state)?
         .contacts
         .push(crate::fixture::RawContact {
             id,
+            created_at,
+            updated_at,
             folder_id,
             display_name,
             emails,
@@ -2172,6 +2176,8 @@ fn read_contact_create(
         let entry_idx = state.get_top() as isize;
         let raw = crate::fixture::RawContact {
             id: read_string(state, entry_idx, "id")?,
+            created_at: read_string_opt(state, entry_idx, "created_at")?,
+            updated_at: read_string_opt(state, entry_idx, "updated_at")?,
             folder_id: read_string(state, entry_idx, "folder_id")?,
             display_name: read_string_opt(state, entry_idx, "display_name")?,
             emails: read_contact_email_array_opt(state, entry_idx, "emails")?,
@@ -2229,6 +2235,8 @@ fn read_contact_update(
         let folder_id = read_string_opt(state, entry_idx, "folder_id")?;
         let raw = crate::fixture::RawContactUpdate {
             id: id.clone(),
+            updated_at: read_string_opt(state, entry_idx, "updated_at")?,
+            clear_updated_at: read_bool_opt(state, entry_idx, "clear_updated_at")?.unwrap_or(false),
             display_name,
             folder_id,
             emails: read_contact_email_array_opt_present(state, entry_idx, "emails")?,
@@ -2697,6 +2705,9 @@ fn read_raw_event(state: &mut State, t: isize) -> dellingr::Result<crate::fixtur
     Ok(crate::fixture::RawEvent {
         id: read_string(state, t, "id")?,
         calendar_id: read_string(state, t, "calendar_id")?,
+        status: read_event_status(state, t)?,
+        availability: read_event_enum(state, t, "availability")?,
+        privacy: read_event_enum(state, t, "privacy")?,
         subject: read_string(state, t, "subject")?,
         body_preview: read_string_opt(state, t, "body_preview")?,
         body_text: read_string_opt(state, t, "body_text")?,
@@ -2704,7 +2715,7 @@ fn read_raw_event(state: &mut State, t: isize) -> dellingr::Result<crate::fixtur
         end: read_string_opt(state, t, "end")?,
         duration: read_string_opt(state, t, "duration")?,
         location: read_string_opt(state, t, "location")?,
-        organizer: read_address_opt(state, t, "organizer")?,
+        organizer: read_event_organizer(state, t)?,
         attendees: read_event_attendee_array_opt(state, t, "attendees")?,
         is_all_day: read_bool_opt(state, t, "is_all_day")?.unwrap_or(false),
         recurrence_rule: read_string_opt(state, t, "recurrence_rule")?,
@@ -2716,6 +2727,45 @@ fn read_raw_event(state: &mut State, t: isize) -> dellingr::Result<crate::fixtur
         raw_ical: read_string_opt(state, t, "raw_ical")?,
         account_id: read_string_opt(state, t, "account_id")?,
     })
+}
+
+fn read_event_organizer(state: &mut State, t: isize) -> dellingr::Result<Option<RawEventAttendee>> {
+    let typ = lookup(state, t, "organizer")?;
+    let result = match typ {
+        LuaType::Nil => None,
+        LuaType::String => Some(RawEventAttendee::Bare(state.to_string(-1)?)),
+        LuaType::Table => Some(read_event_attendee_table_at_top(state)?),
+        _ => return fail(state, "organizer must be a mailbox or participant table"),
+    };
+    state.pop(1)?;
+    Ok(result)
+}
+
+fn read_event_enum<T: serde::de::DeserializeOwned>(
+    state: &mut State,
+    t: isize,
+    field: &str,
+) -> dellingr::Result<Option<T>> {
+    let Some(value) = read_string_opt(state, t, field)? else {
+        return Ok(None);
+    };
+    match serde_json::from_value(serde_json::Value::String(value)) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) => fail(state, format!("{field}: {error}")),
+    }
+}
+
+fn read_event_status(
+    state: &mut State,
+    t: isize,
+) -> dellingr::Result<Option<crate::fixture::EventStatus>> {
+    let Some(value) = read_string_opt(state, t, "status")? else {
+        return Ok(None);
+    };
+    match crate::fixture::EventStatus::parse(&value) {
+        Some(status) => Ok(Some(status)),
+        None => fail(state, "status must be confirmed, tentative or cancelled"),
+    }
 }
 
 fn read_reminders(
@@ -2742,6 +2792,7 @@ fn read_occurrence_edits(
         })?;
         Ok(crate::fixture::RawOccurrenceEdit {
             slot: read_string(state, entry, "slot")?,
+            status: read_event_status(state, entry)?,
             start: read_string_opt(state, entry, "start")?,
             end: read_string_opt(state, entry, "end")?,
             duration: read_string_opt(state, entry, "duration")?,
@@ -2814,24 +2865,19 @@ fn read_event_update(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
             return fail(state, format!("event_update entry {i} must be a table"));
         }
         let entry_idx = state.get_top() as isize;
-        let id = read_string(state, entry_idx, "id")?;
-        let subject = read_string_opt(state, entry_idx, "subject")?;
-        let start = read_string_opt(state, entry_idx, "start")?;
-        let end = read_string_opt(state, entry_idx, "end")?;
-        let location = read_string_opt(state, entry_idx, "location")?;
-        let body_text = read_string_opt(state, entry_idx, "body_text")?;
-        let occurrence_edits = read_occurrence_edits(state, entry_idx)?;
+        let update = crate::fixture::RawEventUpdate {
+            id: read_string(state, entry_idx, "id")?,
+            status: read_event_status(state, entry_idx)?,
+            subject: read_string_opt(state, entry_idx, "subject")?,
+            start: read_string_opt(state, entry_idx, "start")?,
+            end: read_string_opt(state, entry_idx, "end")?,
+            location: read_string_opt(state, entry_idx, "location")?,
+            body_text: read_string_opt(state, entry_idx, "body_text")?,
+            occurrence_edits: read_occurrence_edits(state, entry_idx)?,
+        };
         state.pop(1)?;
-        let op = crate::fixture::event_update_op(
-            id,
-            subject,
-            start,
-            end,
-            location,
-            body_text,
-            occurrence_edits,
-        )
-        .map_err(|e| state.error(host_error(format!("event_update entry {i}: {e}"))))?;
+        let op = crate::fixture::event_update_op(update)
+            .map_err(|e| state.error(host_error(format!("event_update entry {i}: {e}"))))?;
         ops.push(op);
     }
     state.pop(1)?;
@@ -3188,7 +3234,7 @@ fn read_event_attendee_array_at_top(
         let typ = state.typ(-1);
         let entry = match typ {
             LuaType::String => RawEventAttendee::Bare(state.to_string(-1)?),
-            LuaType::Table => read_event_attendee_table_at_top(state, key)?,
+            LuaType::Table => read_event_attendee_table_at_top(state)?,
             _ => {
                 state.pop(1)?;
                 return fail(state, format!("field {key:?} entry {i} bad shape"));
@@ -3205,27 +3251,19 @@ fn read_event_attendee_array_at_top(
 //
 // Same stack-top cast story as `read_string_array_at_top`.
 #[allow(clippy::cast_possible_wrap)]
-fn read_event_attendee_table_at_top(
-    state: &mut State,
-    key: &str,
-) -> dellingr::Result<RawEventAttendee> {
+fn read_event_attendee_table_at_top(state: &mut State) -> dellingr::Result<RawEventAttendee> {
     let t = state.get_top() as isize;
-    let name = read_string_opt(state, t, "name")?;
-    let status = read_string_opt(state, t, "status")?;
-    let typ = lookup(state, t, "email")?;
-    if typ != LuaType::String {
-        state.pop(1)?;
-        return fail(
-            state,
-            format!("field {key:?} attendee table needs a string `email`"),
-        );
-    }
-    let email = state.to_string(-1)?;
-    state.pop(1)?;
+    let roles = read_table_opt(state, t, "roles", |state| {
+        read_string_array_at_top(state, "roles")
+    })?;
     Ok(RawEventAttendee::Full {
-        name,
-        email,
-        status,
+        name: read_string_opt(state, t, "name")?,
+        email: read_string_opt(state, t, "email")?,
+        uri: read_string_opt(state, t, "uri")?,
+        status: read_string_opt(state, t, "status")?,
+        roles,
+        kind: read_string_opt(state, t, "kind")?,
+        expect_reply: read_bool_opt(state, t, "expect_reply")?,
     })
 }
 

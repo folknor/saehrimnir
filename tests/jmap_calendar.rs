@@ -322,7 +322,7 @@ async fn calendar_event_set_projects_whole_maps_and_keeps_supported_alerts() {
     );
     assert_eq!(
         created["participants"]["org"]["participationStatus"],
-        "accepted"
+        "tentative"
     );
 
     let response = jmap_call(
@@ -841,17 +841,21 @@ async fn calendar_event_set_keeps_out_of_range_data_editable() {
     event.end = "1960-01-15T09:15:00Z".parse().unwrap();
     let extras = (0..256)
         .map(|n| {
-            let mut attendee = event.attendees[0].clone();
-            attendee.address.email = format!("extra{n}@example.test");
+            let mut attendee = event.participants[0].clone();
+            attendee.address = saehrimnir::fixture::CalendarAddress::from_mailbox(
+                format!("extra{n}@example.test"),
+                None,
+            )
+            .unwrap();
             attendee
         })
         .collect::<Vec<_>>();
-    event.attendees.extend(extras);
+    event.participants.extend(extras);
     event.recurrence_rule = Some("FREQ=DAILY;COUNT=2".into());
     event.overrides.insert(
         saehrimnir::recurrence::Stamp::Utc(event.start),
         saehrimnir::recurrence::EventOverride {
-            attendees: Some(Vec::new()),
+            participants: Some(Vec::new()),
             ..Default::default()
         },
     );
@@ -1146,8 +1150,8 @@ async fn participant_ids_survive_an_attendee_list_rewrite() {
 }
 
 /// A status write that would store nothing is refused, not reported
-/// `updated`: an id naming no attendee (a stale positional `att1`), the
-/// organizer (no status slot), and an unknown status value.
+/// `updated`: an id naming no participant, an unsupported property or
+/// an unknown status value.
 #[tokio::test]
 async fn participant_path_patch_refuses_what_it_cannot_store() {
     let r = router();
@@ -1155,10 +1159,6 @@ async fn participant_path_patch_refuses_what_it_cannot_store() {
     for (path, value) in [
         (
             "participants/att1/participationStatus".to_string(),
-            "accepted",
-        ),
-        (
-            "participants/org/participationStatus".to_string(),
             "accepted",
         ),
         (format!("participants/{bob}/participationStatus"), "maybe"),
@@ -2348,4 +2348,344 @@ async fn graph_omits_recurrence_it_cannot_express() {
         let g = graph_get(&graph_r, &format!("/v1.0/me/events/{id}")).await;
         assert!(g.get("recurrence").is_none(), "{rule}: {g}");
     }
+}
+
+#[tokio::test]
+async fn cancelled_calendar_events_hydrate_and_stay_live_across_protocols() {
+    let (jmap, graph) = cross_protocol_routers();
+    let update = jmap_call(
+        &jmap,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1",
+            "update": {"ev-001": {"status": "cancelled"}},
+        }),
+    )
+    .await;
+    assert!(update[1]["notUpdated"].is_null(), "{update}");
+
+    let query = jmap_call(
+        &jmap,
+        "CalendarEvent/query",
+        json!({"accountId": "account-1", "filter": {"inCalendar": "cal-work"}}),
+    )
+    .await;
+    assert_eq!(query[1]["ids"], json!(["ev-001", "ev-002"]));
+    let hydrated = jmap_call(
+        &jmap,
+        "CalendarEvent/get",
+        json!({"accountId": "account-1", "ids": ["ev-001", "ev-002"]}),
+    )
+    .await;
+    assert_eq!(hydrated[1]["list"][0]["status"], "cancelled");
+    assert_eq!(hydrated[1]["list"][1]["status"], "confirmed");
+    let row = graph_get(&graph, "/v1.0/me/events/ev-001").await;
+    assert_eq!(row["isCancelled"], true);
+}
+
+fn calendar_routers() -> (axum::Router, axum::Router, axum::Router, axum::Router) {
+    let fixture = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+    let shared = SharedHandles::for_test(fixture);
+    (
+        routes::router(routes::AppState::for_test(shared.clone())),
+        graph::router(graph::AppState {
+            shared: shared.clone(),
+        }),
+        saehrimnir::caldav::router(saehrimnir::caldav::AppState::for_test(shared.clone())),
+        saehrimnir::gcal::router(saehrimnir::gcal::AppState { shared }),
+    )
+}
+
+async fn calendar_request(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: &str,
+) -> axum::response::Response {
+    router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(
+                    header::CONTENT_TYPE,
+                    if method == "PUT" {
+                        "text/calendar"
+                    } else {
+                        "application/json"
+                    },
+                )
+                .body(Body::from(body.to_owned()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn draft_calendar_properties_store_or_fail_atomically() {
+    let (jmap, graph) = cross_protocol_routers();
+    let create = jmap_call(
+        &jmap,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1",
+            "create": {
+                "a": {
+                    "@type": "Event", "calendarIds": {"cal-work": true},
+                    "start": "2026-05-02T09:00:00", "title": "Draft recurrence",
+                    "status": "tentative", "freeBusyStatus": "free", "privacy": "secret",
+                    "recurrenceRule": {"frequency": "weekly", "count": 3},
+                }
+            }
+        }),
+    )
+    .await;
+    let id = create[1]["created"]["a"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{create}"));
+    let rejected = jmap_call(&jmap, "CalendarEvent/set", json!({
+        "accountId": "account-1", "update": {id: {"title": "Dropped", "excludedRecurrenceRules": []}},
+    })).await;
+    assert_eq!(
+        rejected[1]["notUpdated"][id]["properties"],
+        json!(["excludedRecurrenceRules"])
+    );
+    let read = jmap_call(
+        &jmap,
+        "CalendarEvent/get",
+        json!({"accountId":"account-1", "ids":[id]}),
+    )
+    .await;
+    let row = &read[1]["list"][0];
+    assert_eq!(row["title"], "Draft recurrence");
+    assert_eq!(row["recurrenceRules"][0]["count"], 3);
+    assert_eq!(row["freeBusyStatus"], "free");
+    assert_eq!(row["privacy"], "secret");
+    let graph_row = graph_get(&graph, &format!("/v1.0/me/events/{id}")).await;
+    assert_eq!(graph_row["showAs"], "free");
+    assert_eq!(graph_row["sensitivity"], "confidential");
+}
+
+#[tokio::test]
+async fn calendar_roster_round_trips_uri_addresses_and_owner_rsvp() {
+    let (jmap, graph, caldav, _) = calendar_routers();
+    let uri = "/calendars/account-1/cal-work/ev-001.ics";
+    let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-001\r\n\
+        DTSTART:20260501T090000Z\r\nDTEND:20260501T100000Z\r\n\
+        ORGANIZER;CN=Chair:mailto:ops%2Bday@example.test\r\n\
+        ATTENDEE;ROLE=CHAIR;CUTYPE=INDIVIDUAL;PARTSTAT=TENTATIVE;RSVP=TRUE:mailto:ops%2Bday@example.test\r\n\
+        ATTENDEE;ROLE=OPT-PARTICIPANT;CUTYPE=ROOM:urn:uuid:room\r\n\
+        END:VEVENT\r\nEND:VCALENDAR\r\n";
+    let written = calendar_request(&caldav, "PUT", uri, body).await;
+    assert_eq!(written.status(), StatusCode::NO_CONTENT);
+    let read = jmap_call(
+        &jmap,
+        "CalendarEvent/get",
+        json!({"accountId":"account-1", "ids":["ev-001"]}),
+    )
+    .await;
+    let participants = read[1]["list"][0]["participants"].as_object().unwrap();
+    assert_eq!(participants.len(), 2);
+    assert_eq!(participants["org"]["email"], "ops+day@example.test");
+    assert_eq!(
+        participants["org"]["roles"],
+        json!({"chair":true,"owner":true})
+    );
+    assert_eq!(participants["org"]["participationStatus"], "tentative");
+    assert_eq!(participants["org"]["expectReply"], true);
+    let room = participants
+        .values()
+        .find(|row| row["calendarAddress"] == "urn:uuid:room")
+        .unwrap();
+    assert_eq!(room["kind"], "location");
+    assert!(room.get("email").is_none());
+
+    let patch = jmap_call(
+        &jmap,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1",
+            "update": {"ev-001": {"participants/org/participationStatus": "declined"}},
+        }),
+    )
+    .await;
+    assert!(patch[1]["notUpdated"].is_null(), "{patch}");
+    let body = json!({"attendees": [{"emailAddress": {"address": "ops+day@example.test"}, "type":"required"}]});
+    let written =
+        calendar_request(&graph, "PATCH", "/v1.0/me/events/ev-001", &body.to_string()).await;
+    assert_eq!(written.status(), StatusCode::OK);
+    let graph_row = body_json(written).await;
+    assert_eq!(graph_row["attendees"].as_array().unwrap().len(), 1);
+    assert_eq!(graph_row["attendees"][0]["status"]["response"], "declined");
+
+    let served = calendar_request(&caldav, "GET", uri, "").await;
+    let served = String::from_utf8(
+        served
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        served.contains("ORGANIZER;CN=Chair:mailto:ops%2Bday@example.test"),
+        "{served}"
+    );
+    assert!(
+        served.contains("PARTSTAT=DECLINED:mailto:ops%2Bday@example.test"),
+        "{served}"
+    );
+    assert!(served.contains("urn:uuid:room"), "{served}");
+    assert!(served.contains("ROLE=CHAIR"), "{served}");
+    assert!(!served.contains("\r\nSTATUS:"), "{served}");
+}
+
+#[tokio::test]
+async fn caldav_alarm_bytes_survive_jmap_override_echo_and_cancelled_rows_stay_live() {
+    let (jmap, _, caldav, google) = calendar_routers();
+    let uri = "/calendars/account-1/cal-work/ev-001.ics";
+    let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-001\r\n\
+        DTSTART:20260501T090000Z\r\nDTEND:20260501T100000Z\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEND:VEVENT\r\n\
+        BEGIN:VEVENT\r\nUID:ev-001\r\nRECURRENCE-ID:20260502T090000Z\r\n\
+        DTSTART:20260502T090000Z\r\nDTEND:20260502T100000Z\r\nSTATUS:CANCELLED\r\n\
+        BEGIN:VALARM\r\nACTION:AUDIO\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\n\
+        BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT60M\r\nDESCRIPTION:Original\r\n\
+        REPEAT:2\r\nDURATION:PT5M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    assert_eq!(
+        calendar_request(&caldav, "PUT", uri, body).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let read = jmap_call(
+        &jmap,
+        "CalendarEvent/get",
+        json!({"accountId":"account-1", "ids":["ev-001"]}),
+    )
+    .await;
+    let mut overrides = read[1]["list"][0]["recurrenceOverrides"].clone();
+    let slot = "2026-05-02T09:00:00";
+    assert_eq!(overrides[slot]["status"], "cancelled");
+    assert_eq!(overrides[slot]["alerts"].as_object().unwrap().len(), 1);
+    overrides[slot]["alerts"]["alert1"]["trigger"]["offset"] = json!("-PT1H");
+    let echo = jmap_call(
+        &jmap,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1", "update": {"ev-001": {"recurrenceOverrides": overrides}},
+        }),
+    )
+    .await;
+    assert!(echo[1]["notUpdated"].is_null(), "{echo}");
+    let served = calendar_request(&caldav, "GET", uri, "").await;
+    let served = String::from_utf8(
+        served
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(served.contains("ACTION:AUDIO"), "{served}");
+    assert!(
+        served.contains("TRIGGER:-PT60M\r\nDESCRIPTION:Original\r\nREPEAT:2"),
+        "{served}"
+    );
+    assert_eq!(served.matches("STATUS:CANCELLED").count(), 1);
+
+    let list = "/calendar/v3/calendars/cal-work/events?singleEvents=true";
+    for show_deleted in [false, true] {
+        let response = calendar_request(
+            &google,
+            "GET",
+            &format!("{list}&showDeleted={show_deleted}"),
+            "",
+        )
+        .await;
+        let rows = body_json(response).await;
+        let cancelled = rows["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["status"] == "cancelled");
+        assert_eq!(cancelled.is_some(), show_deleted, "{rows}");
+        if let Some(row) = cancelled {
+            assert_eq!(row["recurringEventId"], "ev-001");
+            assert!(row.get("end").is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn detached_caldav_echo_does_not_pin_inherited_participants() {
+    let (jmap, _, caldav, _) = calendar_routers();
+    let slot = "2026-01-16T09:00:00";
+    let updated = jmap_call(
+        &jmap,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1",
+            "update": {"ev-001": {
+                "recurrenceRule": {"frequency":"daily", "count":2},
+                "recurrenceOverrides": {slot: {"title":"Edited slot"}},
+            }}
+        }),
+    )
+    .await;
+    assert!(updated[1]["notUpdated"].is_null(), "{updated}");
+    let uri = "/calendars/account-1/cal-work/ev-001.ics";
+    let served = calendar_request(&caldav, "GET", uri, "").await;
+    let body = String::from_utf8(
+        served
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(
+        calendar_request(&caldav, "PUT", uri, &body).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let read = jmap_call(
+        &jmap,
+        "CalendarEvent/get",
+        json!({"accountId":"account-1", "ids":["ev-001"]}),
+    )
+    .await;
+    assert_eq!(
+        read[1]["list"][0]["recurrenceOverrides"][slot],
+        json!({"title":"Edited slot"})
+    );
+}
+
+#[tokio::test]
+async fn graph_rsvp_refuses_ambiguous_account_match() {
+    let (jmap, graph) = cross_protocol_routers();
+    let updated = jmap_call(
+        &jmap,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1",
+            "update": {"ev-001": {"participants":{
+                "p1":{"email": "test@example.com"},
+                "p2":{"email": "Test@example.com"}
+            }}}
+        }),
+    )
+    .await;
+    assert!(updated[1]["notUpdated"].is_null(), "{updated}");
+    let response = calendar_request(&graph, "POST", "/v1.0/me/events/ev-001/accept", "{}").await;
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "{}",
+        body_json(response).await
+    );
 }

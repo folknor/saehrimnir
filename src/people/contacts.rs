@@ -1413,6 +1413,8 @@ async fn create_contact(
     };
     // Built and judged before an id is minted, so a refusal mints nothing.
     let mut contact = Contact {
+        created_at: None,
+        updated_at: None,
         id: String::new(),
         account_id: account_id.clone(),
         folder_id,
@@ -1551,6 +1553,7 @@ async fn patch_person(
     if let Err(msg) = write.apply(&mut merged) {
         return invalid_argument(&msg);
     }
+    merged.settle_revision(current, None);
     let id_for_diff = id.clone();
     let acct = account_id.clone();
     fix.mutate(|f| {
@@ -1693,7 +1696,7 @@ async fn update_contact_photo(
             .iter_mut()
             .find(|c| c.account_id == acct && c.id == id_for_diff)
         {
-            c.photo = Some(photo);
+            c.set_photo_without_revision(Some(photo));
         }
         MutationDiff {
             contact_updated: vec![id_for_diff.clone()],
@@ -1770,7 +1773,7 @@ async fn delete_contact_photo(
                 .iter_mut()
                 .find(|c| c.account_id == acct && c.id == id_for_diff)
             {
-                c.photo = None;
+                c.set_photo_without_revision(None);
             }
             MutationDiff {
                 contact_updated: vec![id_for_diff.clone()],

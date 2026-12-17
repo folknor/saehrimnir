@@ -407,3 +407,26 @@ async fn jmap_create_after_destroy_gets_a_fresh_id() {
     let second = again["created"]["b"]["id"].as_str().unwrap();
     assert_ne!(second, first, "destroyed mailbox id reissued");
 }
+
+#[tokio::test]
+async fn recoverable_graph_delete_refuses_an_occupied_destination() {
+    let fixture = saehrimnir::lua::load_source(
+        r#"
+        fixture({ name = "recoverable-collision" })
+        account({ id = "account-1", name = "test@example.com" })
+        mailbox({ id = "trash", name = "Deleted Items", role = "trash" })
+        mailbox({ id = "old-work", name = "work", parent_id = "trash" })
+        mailbox({ id = "work", name = "Work" })
+    "#,
+        "@recoverable-collision",
+    )
+    .unwrap();
+    let handles = SharedHandles::for_test(fixture);
+    let app = graph::router(graph::AppState::for_test(handles.clone()));
+    let (status, body) = send(&app, "DELETE", "/v1.0/me/mailFolders/work").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "ErrorInvalidRequest");
+    let fix = handles.fixture.read().unwrap();
+    assert_eq!(fix.primary_state(), handles.baseline.primary_state());
+    assert_eq!(fix.mailbox_by_id("work").unwrap().parent_id, None);
+}

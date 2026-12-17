@@ -1393,7 +1393,8 @@ async fn jmap_queries_validate_common_arguments() {
     }
 
     for (sort, expected) in [
-        (json!([{"property": "created"}]), "unsupportedSort"),
+        (json!([{"property": "name/given"}]), "unsupportedSort"),
+        (json!([{"property": "created"}]), "ContactCard/query"),
         (json!([]), "ContactCard/query"),
         (Value::Null, "ContactCard/query"),
     ] {

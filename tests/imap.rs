@@ -1612,7 +1612,7 @@ async fn rename_inbox_can_create_a_mailbox_under_an_inbox_child() {
         "a2 OK CREATE completed",
         "a3 OK RENAME completed",
         "* STATUS \"INBOX\" (MESSAGES 0)",
-        "* STATUS \"Inbox/Child/OldInbox\" (MESSAGES 2)",
+        "* STATUS \"INBOX/Child/OldInbox\" (MESSAGES 2)",
     ] {
         assert!(out.contains(expected), "missing {expected:?}: {out}");
     }
@@ -1642,7 +1642,7 @@ async fn rename_inbox_moves_messages_and_keeps_inbox_and_its_children() {
         "a3 NO RENAME target",
         "* STATUS \"INBOX\" (MESSAGES 2 UIDNEXT 3 UIDVALIDITY 1)",
         "a5 OK RENAME completed",
-        "\"/\" \"Inbox/Child\"\r\n",
+        "\"/\" \"INBOX/Child\"\r\n",
         "* STATUS \"INBOX\" (MESSAGES 0 UIDNEXT 3 UIDVALIDITY 1)",
         "* STATUS \"Work\" (MESSAGES 2)",
         "* STATUS \"Tag\" (MESSAGES 1)",
@@ -3381,4 +3381,43 @@ async fn append_limit_and_large_eight_bit_message_round_trip() {
         format!(")\r\nf OK UID FETCH completed\r\n* 2 FETCH (UID 2 BODY[]<{origin}> {{2}}\r\n");
     let remaining = remaining.strip_prefix(prefix.as_bytes()).unwrap();
     assert!(remaining.starts_with(b"\n\xff)\r\ng OK UID FETCH completed\r\n"));
+}
+
+#[tokio::test]
+async fn mailbox_responses_quote_and_literal_encode_the_address() {
+    let name = r#""Q\"uote\\back~2Fslash""#;
+    let script = format!(
+        "a1 LOGIN test@example.com p\r\na2 CREATE {name}\r\na3 LIST \"\" {name}\r\n\
+         a4 STATUS {name} (UIDVALIDITY)\r\na5 MYRIGHTS {name}\r\n\
+         a6 CREATE {{2}}\r\n\u{e9}\r\na7 LIST \"\" *\r\na8 LOGOUT\r\n"
+    );
+    let out = run_with_fixture_path("fixtures/imap-small.toml", script.as_bytes()).await;
+    for expected in [
+        format!("* LIST () \"/\" {name}\r\n"),
+        format!("* STATUS {name} (UIDVALIDITY 1)\r\n"),
+        format!("* MYRIGHTS {name} lrswipkxtea\r\n"),
+        "* LIST () \"/\" {2}\r\n\u{e9}\r\n".to_string(),
+    ] {
+        assert!(out.contains(&expected), "missing {expected:?}: {out}");
+    }
+}
+
+#[tokio::test]
+async fn rename_onto_a_vacated_path_advances_parent_and_child_uidvalidity() {
+    let out = run_with_fixture_path(
+        "fixtures/imap-small.toml",
+        b"a1 LOGIN test@example.com p\r\n\
+           a2 CREATE X\r\na3 CREATE X/Child\r\na4 RENAME X Y\r\n\
+           a5 CREATE Z\r\na6 CREATE Z/Child\r\na7 RENAME Z X\r\n\
+           a8 STATUS X (UIDVALIDITY)\r\na9 STATUS X/Child (UIDVALIDITY)\r\n\
+           a10 STATUS Y/Child (UIDVALIDITY)\r\na11 LOGOUT\r\n",
+    )
+    .await;
+    for expected in [
+        "* STATUS \"X\" (UIDVALIDITY 2)",
+        "* STATUS \"X/Child\" (UIDVALIDITY 2)",
+        "* STATUS \"Y/Child\" (UIDVALIDITY 1)",
+    ] {
+        assert!(out.contains(expected), "missing {expected:?}: {out}");
+    }
 }

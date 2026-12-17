@@ -104,6 +104,8 @@ async fn assert_update_refused(
 async fn card_projects_every_stored_field() {
     let (app, _) = app();
     let c = card(&app, "contact-full").await;
+    assert_eq!(c["created"], "2025-12-01T10:00:00Z");
+    assert_eq!(c["updated"], "2025-12-02T10:00:00Z");
 
     assert_eq!(
         c["emails"],
@@ -598,4 +600,79 @@ async fn photo_clear_is_a_recorded_update() {
     )
     .await;
     assert_eq!(changes["updated"], json!(["contact-full"]), "{changes}");
+}
+
+#[tokio::test]
+async fn dates_sort_before_missing_values_and_echoed_revisions_clear_on_edit() {
+    let (app, handle) = app();
+    let first = "contact-full";
+    let old = "2026-01-01T00:00:00Z";
+    let earlier = "2026-01-02T00:00:00.12Z";
+    let later = "2026-01-02T00:00:00.121Z";
+    let updated = update(&app, first, json!({"created": old, "updated": earlier})).await;
+    assert_eq!(updated["updated"].get(first), Some(&Value::Null));
+    let updated = update(&app, "contact-plain", json!({"created": old})).await;
+    assert_eq!(updated["updated"].get("contact-plain"), Some(&Value::Null));
+    let book = stored(&handle, first).folder_id;
+    let result = create(
+        &app,
+        json!({"addressBookIds": {book: true}, "created": old, "updated": later}),
+    )
+    .await;
+    let second = result["created"]["k"]["id"].as_str().unwrap();
+    let sort = json!([
+        {"property": "created", "collation": "ignored"},
+        {"property": "updated", "isAscending": false}
+    ]);
+    let result = call(
+        &app,
+        "ContactCard/query",
+        json!({"accountId": ACCOUNT, "sort": sort, "limit": 2}),
+    )
+    .await;
+    assert_eq!(result["ids"], json!([second, first]));
+    let result = call(
+        &app,
+        "ContactCard/query",
+        json!({"accountId": ACCOUNT, "sort": sort, "anchor": second, "anchorOffset": 1, "limit": 1}),
+    )
+    .await;
+    assert_eq!(result["ids"], json!([first]));
+
+    let result = update(
+        &app,
+        first,
+        json!({"updated": earlier, "name": {"full": "Changed"}}),
+    )
+    .await;
+    assert_eq!(result["updated"][first], json!({"updated": null}));
+    let changed = card(&app, first).await;
+    assert_eq!(changed["created"], old);
+    assert!(changed.get("updated").is_none());
+}
+
+#[test]
+fn lua_and_toml_contacts_load_the_same_dates() {
+    let (.., handle) = app();
+    let toml = stored(&handle, "contact-full");
+    let lua = saehrimnir::lua::load_source(
+        r#"
+        fixture { name = "contact-dates" }
+        account { id = "account-1", name = "test@example.com", is_personal = true }
+        mailbox { id = "mbx-inbox", name = "Inbox", role = "inbox", sort_order = 0 }
+        contact_folder { id = "cf-default", display_name = "Contacts" }
+        contact {
+            id = "contact-full", folder_id = "cf-default",
+            created_at = "2025-12-01T11:00:00+01:00",
+            updated_at = "2025-12-02T10:00:00Z"
+        }
+        contact { id = "undated", folder_id = "cf-default" }
+        "#,
+        "contact-dates",
+    )
+    .unwrap();
+    assert_eq!(lua.contacts[0].created_at, toml.created_at);
+    assert_eq!(lua.contacts[0].updated_at, toml.updated_at);
+    assert_eq!(lua.contacts[1].created_at, None);
+    assert_eq!(lua.contacts[1].updated_at, None);
 }

@@ -158,7 +158,14 @@ NOT advertised in v0:
   mailboxes other accounts have shared with the authenticated one
   (fixture `[[acl]]` grants), projected as `#user/<owner>/<path>`. A
   bare `LIST "" "*"` stays personal-only. See "Shared folders" below.
-- Untagged response: `* LIST (attributes) "delimiter" "name"`. Parser:
+- The Inbox role anchors the path `INBOX`, including for its
+  descendants. Its stored parent still participates in ancestry
+  checks. Other names join mailbox components with `/`. A component
+  encodes a literal slash as `~2F` and a tilde as `~7E`. The root
+  names `INBOX` without the Inbox role and `#user` carry the prefix
+  `~00` to keep their addresses distinct. CREATE and RENAME take
+  these same component spellings. Path matching folds ASCII case.
+- Untagged response: `* LIST (attributes) "delimiter" name`. Parser:
   `parse.rs`.
   - Attributes: `\Noselect` skips the folder. RFC 6154 special-use
     flags (`\Sent`, `\Trash`, `\Drafts`, `\Junk`, `\Archive`, `\All`,
@@ -489,10 +496,12 @@ and the Graph / Gmail folder CRUD alike.
 - A mailbox that leaves a path - destroyed, or renamed / re-parented
   away (including through a parent's rename) - records the UIDVALIDITY
   it held against `(account, lowercased path)`.
-- A mailbox CREATED at such a path, or under a mailbox id that existed
-  before, gets one more than the highest UIDVALIDITY ever held there.
-  Every other mailbox reports 1, so a fixture that never recreates a
-  mailbox emits exactly what it did before the ledger existed.
+- Any arrival at a previously occupied path keeps its UIDVALIDITY if
+  it is already above the path's high-water mark. Otherwise it takes
+  the next value above that mark. This includes moves by an ancestor
+  rename, same-transition swaps, and transfers of the Inbox role.
+  A reissued mailbox id also advances above its last UIDVALIDITY.
+  A mailbox with an unused id at a fresh path starts at 1.
 - A destroyed mailbox's UID history is dropped, so a recreate that
   reuses the id starts again at UID 1 / UIDNEXT 1. Only a change
   script that authors a destroyed id again does that: every protocol's
@@ -502,8 +511,8 @@ and the Graph / Gmail folder CRUD alike.
   destroyed and recreated inside ONE transition keeps its history (its
   new UIDs continue past the old ones - still never a reuse); the
   UIDVALIDITY moves regardless.
-- An ordinary RENAME keeps the moving mailbox's UIDVALIDITY and UIDs.
-  Renaming onto a vacated path does not bump UIDVALIDITY.
+- An ordinary RENAME keeps the moving mailbox's UIDs. The arrival
+  rule determines whether its UIDVALIDITY advances.
 - An ordinary RENAME whose destination parent is the source mailbox
   or one of its descendants returns tagged `NO` before changing the
   tree or advancing account state.
@@ -544,7 +553,7 @@ create and destroy / rename.
   advances and push / IDLE wake.
 
 A session whose selected mailbox stops being the incarnation its
-SELECT announced - the UIDVALIDITY moved by this reset, the mailbox
+SELECT announced - the UIDVALIDITY advanced, the mailbox
 was deleted, or any `POST /test/fixture/reset` rewind happened since -
 holds UIDs that no longer mean
 what they did, which RFC 3501 2.3.1.1 forbids within a session. The
@@ -798,8 +807,9 @@ rights = "lr"                  # RFC 4314 rights; default "lr"
   stays personal-only. Listing needs the lookup right `l`: a grant
   without it is left out of the listing (not an error) but still
   resolves by name for `SELECT` / `STATUS`, which need `r` instead.
-  The owner segment is unambiguous because the loader rejects two
-  accounts whose names differ only in case.
+  The owner segment uses the same slash and tilde escapes as
+  mailbox components. The loader rejects two account names
+  differing only in ASCII case.
 - `MYRIGHTS <mailbox>` -> the authenticated account's rights: full
   `lrswipkxtea` on a personal mailbox it owns, the granted rights on
   a shared one. `NO` when the name doesn't resolve or the account

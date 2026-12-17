@@ -452,7 +452,7 @@ async fn put_photo_impl(
     if fix.contacts[idx].photo.as_ref() != Some(&photo) {
         let id = contact.to_string();
         let _ = fix.mutate(|f| {
-            f.contacts[idx].photo = Some(photo);
+            f.contacts[idx].set_photo_without_revision(Some(photo));
             MutationDiff {
                 contact_updated: vec![id],
                 ..Default::default()
@@ -1284,6 +1284,8 @@ fn create_contact_core(
         id: String::new(),
         account_id: account_id.to_string(),
         folder_id: folder_id.to_string(),
+        created_at: None,
+        updated_at: None,
         display_name: None,
         emails: Vec::new(),
         phones: Vec::new(),
@@ -1312,7 +1314,9 @@ fn create_contact_core(
 }
 
 fn update_contact_core(fix: &mut Fixture, idx: usize, body: &Value) -> Result<Value, String> {
-    let updated = apply_graph_body(&fix.contacts[idx], body)?;
+    let previous = &fix.contacts[idx];
+    let mut updated = apply_graph_body(previous, body)?;
+    updated.settle_revision(previous, None);
     let cid = updated.id.clone();
     fix.mutate(|f| {
         f.contacts[idx] = updated;
@@ -1325,7 +1329,7 @@ fn update_contact_core(fix: &mut Fixture, idx: usize, body: &Value) -> Result<Va
 }
 
 /// The Graph contact properties a write may carry. Read-only echoes
-/// (`id`, `parentFolderId`, `@odata.*`) are accepted and ignored; any
+/// (`id`, `parentFolderId`, dates, `@odata.*`) are accepted and ignored; any
 /// other non-null property is refused, since the model has no slot for
 /// it and dropping it would acknowledge a write that did not happen.
 const WRITABLE_KEYS: &[&str] = &[
@@ -1355,7 +1359,10 @@ fn apply_graph_body(stored: &Contact, body: &Value) -> Result<Contact, String> {
     for (k, v) in obj {
         if WRITABLE_KEYS.contains(&k.as_str())
             || k == "id"
-            || k == "parentFolderId"
+            || matches!(
+                k.as_str(),
+                "parentFolderId" | "createdDateTime" | "lastModifiedDateTime"
+            )
             || k.starts_with("@odata.")
             || v.is_null()
         {
@@ -1812,6 +1819,14 @@ fn serialize_contact(fixture: &Fixture, contact: &Contact) -> Value {
         "parentFolderId".to_string(),
         Value::String(contact.folder_id.clone()),
     );
+    for (key, date) in [
+        ("createdDateTime", contact.created_at),
+        ("lastModifiedDateTime", contact.updated_at),
+    ] {
+        if let Some(date) = date {
+            obj.insert(key.into(), Value::String(date.to_string()));
+        }
+    }
     if let Some(name) = &contact.display_name {
         obj.insert("displayName".to_string(), Value::String(name.clone()));
     }

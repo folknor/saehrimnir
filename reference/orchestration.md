@@ -439,7 +439,9 @@ feature gate guards these. All routes are scoped under `/test/`.
   - 422 + `{"error": "step apply failed", "step": "...",
     "op_index": N, "kind": "...", "detail": "..."}` when an op
     rejects (unknown id, duplicate id, invalid patch, ...).
-    The fixture is not mutated; the cursor does not advance.
+    `invalidMailboxTree` reports a conflict in the final tree or
+    exhausted UIDVALIDITY and names the last mailbox operation's
+    index. A refused step leaves the fixture and cursor unchanged.
 - `POST /test/email` -> deliver one raw RFC 822 message on demand,
   with no authored change step. Body:
   ```text

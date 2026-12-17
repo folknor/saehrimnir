@@ -31,7 +31,7 @@ use serde_json::{Map, Value, json};
 
 use super::{AppState, error, ok_json};
 use crate::fixture::{
-    Address, Calendar, Event, EventAttendee, Fixture, MutationDiff, ParticipationStatus,
+    Calendar, CalendarAddress, Event, EventParticipant, Fixture, MutationDiff, ParticipationStatus,
 };
 use crate::recurrence::{Occurrence, Series};
 
@@ -211,13 +211,18 @@ impl ListRow<'_> {
 /// Match the lowercased literal against Google's searchable event fields.
 fn matches_event_text(event: &Event, query: &str) -> bool {
     let matches = |text: &str| text.to_lowercase().contains(query);
-    let matches_address =
-        |address: &Address| matches(&address.email) || address.name.as_deref().is_some_and(matches);
+    let matches_address = |address: &CalendarAddress| {
+        address
+            .mailbox()
+            .is_some_and(|email| matches(email) || address.name.as_deref().is_some_and(matches))
+    };
     matches(&event.subject)
         || event.body_text.as_deref().is_some_and(matches)
         || event.location.as_deref().is_some_and(matches)
-        || event.organizer.as_ref().is_some_and(matches_address)
-        || event.attendees.iter().any(|a| matches_address(&a.address))
+        || event
+            .participants
+            .iter()
+            .any(|a| matches_address(&a.address))
 }
 
 async fn list_events(
@@ -384,6 +389,11 @@ async fn list_events(
                 query.as_deref(),
             ));
         } else {
+            if e.status == Some(crate::fixture::EventStatus::Cancelled)
+                && params.show_deleted != Some(true)
+            {
+                continue;
+            }
             let frame = calendar_frame(&fixture, e);
             if query.as_deref().is_none_or(|q| matches_event_text(e, q))
                 && event_in_window(&frame, e, time_min, time_max)
@@ -474,6 +484,60 @@ fn cancelled_tombstone(id: &str) -> Value {
     })
 }
 
+fn google_availability(
+    value: &Value,
+    prior: Option<crate::fixture::EventAvailability>,
+) -> Result<Option<crate::fixture::EventAvailability>, Box<Response>> {
+    use crate::fixture::EventAvailability;
+    match value.as_str() {
+        Some("transparent") => Ok(Some(EventAvailability::Free)),
+        Some("opaque") => Ok(Some(EventAvailability::from_free(false, prior))),
+        _ if value.is_null() => Ok(None),
+        _ => Err(Box::new(error(
+            StatusCode::BAD_REQUEST,
+            "invalid transparency",
+            "invalid",
+        ))),
+    }
+}
+
+fn google_privacy(
+    value: &Value,
+    prior: Option<crate::fixture::EventPrivacy>,
+) -> Result<Option<crate::fixture::EventPrivacy>, Box<Response>> {
+    use crate::fixture::EventPrivacy::*;
+    match value.as_str() {
+        Some("public") => Ok(Some(Public)),
+        Some("private") if prior == Some(Personal) => Ok(prior),
+        Some("private") => Ok(Some(Private)),
+        Some("confidential") => Ok(Some(Secret)),
+        Some("default") => Ok(None),
+        _ if value.is_null() => Ok(None),
+        _ => Err(Box::new(error(
+            StatusCode::BAD_REQUEST,
+            "invalid visibility",
+            "invalid",
+        ))),
+    }
+}
+
+fn parse_status(value: &Value) -> Result<Option<crate::fixture::EventStatus>, Box<Response>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_str()
+        .and_then(crate::fixture::EventStatus::parse)
+        .map(Some)
+        .ok_or_else(|| {
+            Box::new(error(
+                StatusCode::BAD_REQUEST,
+                "status must be confirmed, tentative or cancelled",
+                "invalid",
+            ))
+        })
+}
+
 fn serialize_event(fix: &Fixture, e: &Event) -> Value {
     // Google has no floating time: a floating event reads as it does in
     // its calendar's zone (`recurrence::floating`).
@@ -486,7 +550,31 @@ fn serialize_event(fix: &Fixture, e: &Event) -> Value {
         Value::String(format!("{}@saehrimnir.test", e.id)),
     );
     obj.insert("etag".into(), Value::String(event_etag(fix, e)));
-    obj.insert("status".into(), Value::String("confirmed".into()));
+    obj.insert(
+        "status".into(),
+        json!(e.status.unwrap_or_default().as_str()),
+    );
+    if let Some(availability) = e.availability {
+        obj.insert(
+            "transparency".into(),
+            json!(if availability.is_free() {
+                "transparent"
+            } else {
+                "opaque"
+            }),
+        );
+    }
+    if let Some(privacy) = e.privacy {
+        use crate::fixture::EventPrivacy::*;
+        obj.insert(
+            "visibility".into(),
+            json!(match privacy {
+                Public => "public",
+                Private | Personal => "private",
+                Secret => "confidential",
+            }),
+        );
+    }
     obj.insert("summary".into(), Value::String(e.subject.clone()));
     if let Some(d) = &e.body_text {
         obj.insert("description".into(), Value::String(d.clone()));
@@ -499,21 +587,24 @@ fn serialize_event(fix: &Fixture, e: &Event) -> Value {
     obj.insert("start".into(), start_obj);
     obj.insert("end".into(), end_obj);
 
-    if let Some(org) = &e.organizer {
+    if let Some(org) = e.organizer()
+        && let Some(email) = org.address.mailbox()
+    {
         let mut o = Map::new();
-        o.insert("email".into(), Value::String(org.email.clone()));
-        if let Some(n) = &org.name {
+        o.insert("email".into(), json!(email));
+        if let Some(n) = &org.address.name {
             o.insert("displayName".into(), Value::String(n.clone()));
         }
         obj.insert("organizer".into(), Value::Object(o));
     }
-    if !e.attendees.is_empty() {
+    if !e.participants.is_empty() {
         let attendees: Vec<Value> = e
-            .attendees
+            .participants
             .iter()
-            .map(|a| {
+            .filter(|row| row.attends())
+            .filter_map(|a| {
                 let mut m = Map::new();
-                m.insert("email".into(), Value::String(a.address.email.clone()));
+                m.insert("email".into(), json!(a.address.mailbox()?));
                 if let Some(n) = &a.address.name {
                     m.insert("displayName".into(), Value::String(n.clone()));
                 }
@@ -521,10 +612,21 @@ fn serialize_event(fix: &Fixture, e: &Event) -> Value {
                     "responseStatus".into(),
                     Value::String(a.status.as_google().into()),
                 );
-                Value::Object(m)
+                if a.graph_type() == "optional" {
+                    m.insert("optional".into(), Value::Bool(true));
+                }
+                if a.graph_type() == "resource" {
+                    m.insert("resource".into(), Value::Bool(true));
+                }
+                if a.owner {
+                    m.insert("organizer".into(), Value::Bool(true));
+                }
+                Some(Value::Object(m))
             })
             .collect();
-        obj.insert("attendees".into(), Value::Array(attendees));
+        if !attendees.is_empty() {
+            obj.insert("attendees".into(), Value::Array(attendees));
+        }
     }
     // Google Calendar v3 emits a `recurrence` array carrying the
     // full iCal RRULE / EXDATE / RDATE lines verbatim (per
@@ -687,8 +789,15 @@ fn expanded_rows<'a>(
         if !crate::recurrence::overlaps(span, min, max) {
             continue;
         }
-        if occ.excluded && !show_deleted {
-            continue;
+        if !show_deleted {
+            let status = e
+                .overrides
+                .get(&occ.stamp())
+                .and_then(|edit| edit.status)
+                .or(e.status);
+            if occ.excluded || status == Some(crate::fixture::EventStatus::Cancelled) {
+                continue;
+            }
         }
         // A cancelled slot has no edit and matches the master. A live
         // edit can add, replace or clear searchable fields.
@@ -903,6 +1012,15 @@ fn patch_instance(
     if start_given || end_given {
         ov.end = Some(OverrideEnd::Instant(eff.end, eff.end_spelling));
     }
+    if obj.contains_key("visibility") {
+        return Err(bad("an instance cannot change its series' visibility"));
+    }
+    if obj.contains_key("transparency") {
+        ov.availability = Some(eff.availability.unwrap_or_default());
+    }
+    if obj.contains_key("status") {
+        ov.status = Some(eff.status.unwrap_or_default());
+    }
     if obj.contains_key("summary") {
         ov.subject = Some(eff.subject.clone());
     }
@@ -914,7 +1032,7 @@ fn patch_instance(
     }
     if obj.get("attendees").is_some_and(Value::is_array) {
         // The replacement list carries each attendee's own status.
-        ov.attendees = Some(eff.attendees.clone());
+        ov.participants = Some(eff.participants.clone());
         ov.statuses.clear();
     }
     let mut next = master.clone();
@@ -1287,10 +1405,10 @@ async fn move_event(
         return resp;
     }
     let owner = fix.account(&account_id).map(|a| a.name.clone());
-    if let Some(org) = &fix.events[idx].organizer
+    if let Some(org) = fix.events[idx].organizer()
         && owner
             .as_deref()
-            .is_none_or(|o| !o.eq_ignore_ascii_case(&org.email))
+            .is_none_or(|o| !org.address.matches_account(o))
     {
         return error(
             StatusCode::FORBIDDEN,
@@ -1367,7 +1485,7 @@ fn build_event_from_create(
     let time_zone = start_when.zone.clone().filter(|_| !is_all_day);
 
     let organizer = obj.get("organizer").and_then(parse_address);
-    let attendees: Vec<EventAttendee> = obj
+    let attendees: Vec<EventParticipant> = obj
         .get("attendees")
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(parse_attendee).collect())
@@ -1393,14 +1511,19 @@ fn build_event_from_create(
         id,
         account_id,
         calendar_id: calendar.to_string(),
+        status: obj.get("status").map(parse_status).transpose()?.flatten(),
+        availability: google_availability(&body["transparency"], None)?,
+        privacy: google_privacy(&body["visibility"], None)?,
         subject: summary,
         body_preview: None,
         body_text: description,
         start: start_when.at,
         end: end_when.at,
         location,
-        organizer,
-        attendees,
+        participants: crate::fixture::join_organizer(
+            attendees,
+            organizer.map(EventParticipant::organizer),
+        ),
         is_all_day,
         recurrence_rule: recurrence.rule,
         recurrence_exdates: recurrence.exdates,
@@ -1509,6 +1632,15 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
             "badRequest",
         ))
     })?;
+    if let Some(value) = obj.get("transparency") {
+        event.availability = google_availability(value, event.availability)?;
+    }
+    if let Some(value) = obj.get("visibility") {
+        event.privacy = google_privacy(value, event.privacy)?;
+    }
+    if let Some(value) = obj.get("status") {
+        crate::fixture::EventStatus::apply_json(&mut event.status, parse_status(value)?);
+    }
     if let Some(s) = obj.get("summary").and_then(Value::as_str) {
         event.subject = s.to_string();
     }
@@ -1596,7 +1728,12 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
         }
     }
     if let Some(arr) = obj.get("attendees").and_then(Value::as_array) {
-        event.attendees = arr.iter().filter_map(parse_attendee).collect();
+        event.participants = crate::fixture::replace_mailbox_attendees(
+            arr.iter().filter_map(parse_attendee).collect(),
+            &event.participants,
+            |row, old| row.graph_type() == old.graph_type(),
+            |new, old| new.as_google() == old.as_google(),
+        );
     }
     // Real Google Calendar clients can repoint `organizer` on a
     // PATCH (with appropriate ACLs); ratatoskr does not currently
@@ -1605,8 +1742,37 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
     // `organizer` on patch (Microsoft Graph clients can't
     // repoint), so the divergence between the two surfaces is
     // intentional.
-    if let Some(v) = obj.get("organizer") {
-        event.organizer = parse_address(v);
+    if let Some(value) = obj.get("organizer") {
+        if let Some(mut organizer) = parse_address(value) {
+            if let Some(prior) = event.organizer() {
+                organizer.carry_dav_spelling(&prior.address);
+            }
+            if let Some(old) = event.participants.iter_mut().find(|row| row.owner) {
+                if old.address.key() == organizer.key() {
+                    old.address = organizer;
+                } else {
+                    old.owner = false;
+                    event.participants.retain(EventParticipant::attends);
+                    event.participants = crate::fixture::join_organizer(
+                        std::mem::take(&mut event.participants),
+                        Some(EventParticipant::organizer(organizer)),
+                    );
+                }
+            } else {
+                event.participants = crate::fixture::join_organizer(
+                    std::mem::take(&mut event.participants),
+                    Some(EventParticipant::organizer(organizer)),
+                );
+            }
+        } else if event
+            .organizer()
+            .is_some_and(|row| row.address.mailbox().is_some())
+        {
+            for row in &mut event.participants {
+                row.owner = false;
+            }
+            event.participants.retain(EventParticipant::attends);
+        }
     }
     // A PATCH carrying `recurrence: null` clears recurrence on the
     // event; an array replaces it; any other shape silently leaves
@@ -1715,13 +1881,13 @@ fn parse_date_time(v: &Value) -> Option<GcalDateTime> {
     Some((at, tz, written))
 }
 
-fn parse_address(v: &Value) -> Option<Address> {
+fn parse_address(v: &Value) -> Option<CalendarAddress> {
     let email = v.get("email").and_then(Value::as_str)?.to_string();
     let name = v
         .get("displayName")
         .and_then(Value::as_str)
         .map(str::to_string);
-    Some(Address { email, name })
+    CalendarAddress::from_mailbox(email, name)
 }
 
 /// Parse a Google Calendar attendee: the `{email, displayName}`
@@ -1729,14 +1895,24 @@ fn parse_address(v: &Value) -> Option<Address> {
 /// `declined` / `tentative`). This is the slot the client's RSVP round
 /// trip mutates: it GETs the event, flips the self attendee's
 /// `responseStatus`, and PATCHes the whole `attendees[]` back.
-fn parse_attendee(v: &Value) -> Option<EventAttendee> {
+fn parse_attendee(v: &Value) -> Option<EventParticipant> {
     let address = parse_address(v)?;
     let status = v
         .get("responseStatus")
         .and_then(Value::as_str)
         .and_then(ParticipationStatus::parse)
         .unwrap_or_default();
-    Some(EventAttendee { address, status })
+    let mut row = EventParticipant {
+        status,
+        ..EventParticipant::new(address)
+    };
+    if v.get("optional") == Some(&Value::Bool(true)) {
+        row.roles = std::collections::BTreeSet::from(["optional".into()]);
+    }
+    if v.get("resource") == Some(&Value::Bool(true)) {
+        row.kind = Some("resource".into());
+    }
+    Some(row)
 }
 
 // Err is an axum `Response` (large); boxing would force every `?`

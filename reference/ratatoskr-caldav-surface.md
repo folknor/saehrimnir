@@ -346,13 +346,25 @@ The structured projection emits one VCALENDAR with a master VEVENT:
 - `LOCATION` - `event.location` if set.
 - `DTSTART` / `DTEND` - UTC timestamps, TZID wall-clock times,
   or DATE values for all-day events.
-- `ORGANIZER` - `mailto:{email}` with optional `CN`.
-- `ATTENDEE` - one line per attendee with `mailto:{email}`, optional
-  `CN`, and `PARTSTAT`. PUT reads back the attendee participation status.
-  PUT accepts mailto values (case-insensitive scheme) and legacy bare
-  mailbox values. URI schemes other than mailto return 400 because the
-  shared organizer and attendee fields hold mailbox addresses.
-  Escapes on a mailto value are carried through as written.
+- `STATUS` is optional and accepts `CONFIRMED`, `TENTATIVE` or
+  `CANCELLED`. A cancelled VEVENT remains a live resource and can
+  match a calendar-query. A detached VEVENT inherits the master status
+  when it omits `STATUS`; use `STATUS:CONFIRMED` to assign a confirmed
+  occurrence and `EXDATE` to delete one from the schedule.
+- `TRANSP` projects availability as `OPAQUE` or `TRANSPARENT`.
+  A full PUT that echoes the coarse availability keeps any finer
+  state set by Graph. `CLASS` is series-wide and projects as
+  `PUBLIC`, `PRIVATE` or `CONFIDENTIAL`.
+- `ORGANIZER` and `ATTENDEE` carry a calendar URI with optional
+  `CN`. PUT also accepts a legacy bare mailbox. A header-free,
+  single-mailbox `mailto:` is decoded once for the shared address
+  model, while its ASCII URI spelling is kept for the CalDAV wire.
+  Other absolute URIs are stored as calendar addresses. Relative
+  addresses and malformed escapes are refused. The attendee can
+  write `ROLE`, `CUTYPE`, `PARTSTAT` and `RSVP`. An organizer
+  with exactly one matching attendee is one participant, projected
+  as both lines. A PUT echo preserves same-participant metadata the
+  wire cannot express, including an organizer-only response.
 - `CN` is a parameter value, not TEXT: RFC 6868 caret escapes (`^^`,
   `^'` for a quote, `^n` for a line break), quoted when it holds `:`,
   `;` or `,`. PUT reads content lines quote-aware, so a colon or
@@ -390,7 +402,7 @@ by name.
 ### What a PUT stores
 
 PUT stores every modeled VEVENT field: summary, description,
-location, organizer, attendees with PARTSTAT, the times, the zone,
+location, status, transparency, classification, participants, the times, the zone,
 recurrence, exclusions and alarms. A PUT replaces any authored raw
 body (which would otherwise go on serving the bytes it replaced).
 
@@ -603,8 +615,8 @@ PUT accepts one master and any detached VEVENTs with its UID. Each
 all-day slot, a UTC value names an instant, and local values match the
 series' civil keys, including aliases at a DST gap. Two detached
 components claiming one slot, a resource with no master, and
-`RECURRENCE-ID;RANGE=THISANDFUTURE` return 400. Use an EXDATE on the
-master for a cancelled instance.
+`RECURRENCE-ID;RANGE=THISANDFUTURE` return 400. A detached VEVENT can
+assign a cancelled status. An EXDATE removes the slot from the schedule.
 
 A detached component is compared with the original slot and the
 prior effective instance. Values carried over from the prior resource

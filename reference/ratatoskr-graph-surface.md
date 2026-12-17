@@ -75,9 +75,9 @@ fixture.
 | `GET /v1.0/me/calendars/{id}/calendarView/delta` | The client's event inventory and change lane (a `now-90d` to `now+365d` window, `Prefer: odata.maxpagesize=50, outlook.timezone="UTC"`). Rows are exactly what `calendarView` serves for the window: one-offs and occurrences, never a series master. Served from server-side sync state (`src/delta_rounds.rs`): the initial request needs both bounds (400 otherwise) and pages out one FROZEN round, so a write during the walk lands in the next round rather than shifting rows across pages; `@odata.nextLink` is `$skiptoken=r.{round}.{position}.{tag}` (an unkeyed digest binding the position to the round, so a mangled or edited link is 410 rather than skipping rows; it is no proof against a caller recomputing it, which a deterministic mock cannot keep a secret for) and replays the page size fixed when the round was built (`Prefer: odata.maxpagesize`, else `$top`). A request carrying both `$skiptoken` and `$deltatoken` is 400. The final page's `@odata.deltaLink` is `$deltatoken=s.{snapshot}`, a content id of the window and every row's digest. A follow-up round serves each row that is new or changed since that snapshot, then a tombstone (`{ id, "@removed": { reason: "deleted" } }`) for every id that left the window - deleted, excluded, moved to another calendar, moved out of the window, or replaced by a different instance id after a rule or start change - and an unchanged state hands back the same delta link. A token is bound to its calendar and window; a request naming other bounds is 400. An unknown or evicted token or round is 410 `syncStateNotFound` (the client restarts the scope); `$deltatoken=latest` is not served here. A round larger than the server retains is 507. Tokens survive `POST /test/fixture/reset` and are then diffed against the rewound fixture. An edited occurrence keeps its instance id, so an edit inside the window is one changed row (`type: exception`), a move out of the window its tombstone and a move in its row. Not modelled: Graph's extra tombstones for activity outside the window, replays of intermediate changes (a round reports the net difference). The contract is checkpoint-based reconciliation: a client holding the previous round's window that applies the whole new round reaches the same final rows; the change events it would emit for the missing rows, and a tombstone for an id it holds from another source, are not exercised. |
 | `GET /v1.0/me/events/{id}` | Single event (`type` `singleInstance` or `seriesMaster`). 404 if not declared. An occurrence id serves that occurrence; a deleted or never-generated one is 404. Occurrence ids are a reserved namespace: they route only through the series, and a fixture event stored under one is a 500 here and on `calendarView`. `DELETE` of an occurrence adds an exclusion to the master (`event_updated`), replacing any edit of it. `PATCH` and the RSVP actions on one edit that occurrence alone (see "Edited occurrences" below). Every calendar-scoped form (`/calendars/{cal}/events/{id}[/{action}]`, `me` and `users/{user}`) addresses the event only inside that calendar. |
 | `POST /v1.0/me/calendars/{id}/events` | 201 with the freshly created event projected via `serialize_event`. Server id is `mock-event-N` from `Fixture::mint_event_id`, never reissued within a run. Mutates the fixture under a write guard, bumps `Fixture::state`, records `event_created` in the change log. Logs `(graph, "POST /v1.0/me/calendars/{id}/events", { body })` to the request log. |
-| `PATCH /v1.0/me/events/{id}` | 200 with the post-patch event. Honours `subject`, `start`, `end`, `body.content`, `location.displayName`, `isAllDay`, `attendees`. Records `event_updated`. |
+| `PATCH /v1.0/me/events/{id}` | 200 with the post-patch event. Honours `subject`, `start`, `end`, `body.content`, `location.displayName`, `isAllDay`, `attendees`, `showAs` and `sensitivity`. Records `event_updated`. |
 | `DELETE /v1.0/me/events/{id}` | 204 with no body. Removes the event and records `event_destroyed`. Logs `(graph, "DELETE /v1.0/me/events/{id}", { id })`. |
-| `POST /v1.0/me/events/{id}/{accept\|decline\|tentativelyAccept}` | RSVP. The client uses the calendar-scoped route for calendar-scoped event ids and the mailbox-scoped route for mailbox-scoped search hits. It sends `{"comment":null,"sendResponse":false}`. The mock returns 202 and changes the account's own attendee status, recording `event_updated` when the response changes (see "Edited occurrences" for per-slot answers). A caller absent from the attendee list gets 202 without a change. Unknown action -> 400, unknown event -> 404. |
+| `POST /v1.0/me/events/{id}/{accept\|decline\|tentativelyAccept}` | RSVP. The client uses the calendar-scoped route for calendar-scoped event ids and the mailbox-scoped route for mailbox-scoped search hits. It sends `{"comment":null,"sendResponse":false}`. The mock returns 202 and changes the account's own attendee status, recording `event_updated` when the response changes (see "Edited occurrences" for per-slot answers). A caller absent from the attendee list gets 202 without a change. An ambiguous account match returns 400. Unknown action -> 400, unknown event -> 404. |
 
 Event writes (POST and PATCH) read `start` / `end` as Graph
 `dateTimeTimeZone`: `dateTime` is a strict RFC 3339 date-time,
@@ -136,10 +136,15 @@ Event projection populates `subject`, `bodyPreview`, `body`
 (`contentType: "text"`), `start`/`end` (`{ dateTime, timeZone }`,
 ordinarily `UTC`), `originalStartTimeZone` / `originalEndTimeZone`
 (the stored zone for timed events, `UTC` for none), `isAllDay`, `location.displayName`, `organizer.
-emailAddress`, and attendees with `emailAddress`, `type: "required"`
-and `status` (the response and a fixed timestamp). For an account on
-the effective attendee list, the same status is served as the event's
-`responseStatus`, which the client reads as its own RSVP answer.
+emailAddress`, and attendees with `emailAddress`, `type` (required,
+optional or resource) and RSVP status. A matching account attendee's
+response also appears as the event's `responseStatus`. `isCancelled`
+is read-only on all rows, including occurrences and delta results.
+Availability and privacy are writable as `showAs` and `sensitivity`
+on a series; an occurrence can assign `showAs`. Graph omits
+URI-only participants and carries them through a mailbox roster
+replacement. A retained row keeps its current RSVP and any richer
+metadata that projects as the unchanged attendee type.
 
 A single-event GET with `Prefer: outlook.timezone="<originalStartTimeZone>"`
 renders an all-day event's stored dates as offsetless civil midnights, with
@@ -202,7 +207,7 @@ occurrence alone: the master keeps a sparse per-slot override
 Google, CalDAV and JMAP.
 
 - `PATCH` on an occurrence id records exactly the properties the body
-  names (`subject`, `body`, `location`, `attendees`, `start`, `end`);
+  names (`subject`, `body`, `location`, `attendees`, `start`, `end`, `showAs`);
   every other property keeps following the master, including later
   master edits. A `start` without an `end` keeps the occurrence's end
   instant, as a stored event's PATCH does. `isAllDay` other than the
@@ -262,6 +267,10 @@ change-script ops mutate them. The contact projection is what
 the client reads when it opens a contact:
 
 - `id`, `parentFolderId`, `displayName`, `personalNotes`.
+- `createdDateTime` and `lastModifiedDateTime` when the shared contact
+  dates are known, emitted in UTC. Both are read-only. A Graph content
+  or photo edit clears the modification date because the write
+  supplies no new revision.
 - `emailAddresses`: `[{ address, name? }]`, the model's email
   `address` / `name`. The email `label` and `primary` have no Graph
   slot.
@@ -281,7 +290,7 @@ Writes (create and sparse PATCH share one rule, `apply_graph_body`)
 store or refuse; omitted = untouched, `null` = clear:
 
 - Any non-null top-level property outside the projection above (other
-  than the read-only `id` / `parentFolderId` / `@odata.*` echoes) is a
+  than the read-only id, folder id, date and `@odata.*` echoes) is a
   400 `ErrorInvalidProperty`, as is an email entry with no address or
   with a key other than `name` / `address`, and a wrongly typed value.
 - `emailAddresses` replaces the list; each entry's `label` / `primary`
@@ -740,12 +749,16 @@ fixture write guard. The parent may be a folder id or a well-known
 alias in the request account. An absent or foreign parent returns
 404 `ErrorItemNotFound` before a folder id is allocated.
 
-Folder moves resolve both the source and destination under the write
-guard. A destination alias resolves to the account's canonical folder
+Rename and delete resolve the folder id or well-known alias under
+the write guard that applies the mutation. Folder moves resolve
+both the source and destination under that same guard. A destination alias resolves to the account's canonical folder
 id. A missing source returns 404 `ErrorItemNotFound`. Missing, empty,
 unknown, or foreign destinations and destinations that would make a
 folder its own ancestor return 400 `ErrorInvalidRequest`. A refused
-move leaves the tree and account state unchanged.
+move leaves the tree and account state unchanged. Create, rename,
+move, and recoverable delete also return `400 ErrorInvalidRequest`
+if the proposed tree would give a sibling or projected mailbox name
+two owners.
 
 `DELETE` follows Exchange's folder lifecycle (the client sends a plain
 `DELETE`, never `permanentDelete`):

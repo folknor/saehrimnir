@@ -7,10 +7,15 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use serde::Deserialize;
+
+mod calendar_address;
+pub use calendar_address::CalendarAddress;
+pub(crate) use calendar_address::mailto_address;
 
 pub(crate) mod blob_ids;
 mod jmap_changes;
@@ -442,20 +447,12 @@ pub const MAX_UIDVALIDITY_EPOCH: u32 = i32::MAX as u32;
 /// IMAP mailbox incarnations (RFC 3501 2.3.1.1 / RFC 9051 2.3.1.1).
 ///
 /// A UID is only meaningful under the `(mailbox name, UIDVALIDITY)` it
-/// was assigned in; a mailbox deleted and recreated under the same name
-/// must come back with a strictly greater UIDVALIDITY so a client's
-/// cached UIDs cannot resolve against the new incarnation. Every
-/// mailbox reports UIDVALIDITY 1 until it is a *re*-incarnation: a
-/// mailbox created (by any protocol or the change script) at a path a
-/// previous mailbox vacated - by delete or by renaming away - or
-/// under a mailbox id that previously existed, gets one more than the
-/// highest UIDVALIDITY ever held there. Mailboxes that are never
-/// recreated therefore keep reporting exactly 1, so pre-existing
-/// transcripts stay byte-stable. A RENAME keeps the moving mailbox's
-/// UIDVALIDITY (its UIDs move with it). A UID-space reset
-/// ([`MutationDiff::reset_mailbox_uids`]) is the third mover: the
-/// mailbox stays live and takes the next value above its own and its
-/// path's high-water marks.
+/// was assigned in. A mailbox taking a previously occupied path must
+/// report a validity above that path's high-water mark. Path arrivals
+/// normally keep their UIDs and validity, raising the validity when
+/// needed to cross that mark. A reissued fixture id must also advance
+/// past its own previous validity. An explicit UID-space reset raises
+/// validity and compacts the UID history.
 ///
 /// Opt-in epoch: under `--uidvalidity-epoch` every reported value is the
 /// ledger value plus the epoch, and `/test/fixture/reset` moves the epoch
@@ -487,6 +484,64 @@ pub struct MailboxIncarnations {
     /// a client detects through its normal UIDVALIDITY handling. `0`
     /// (the default) keeps the deterministic 1-based numbering.
     epoch: u32,
+}
+
+impl MailboxIncarnations {
+    fn next_validity(&self, floor: u32) -> Result<u32, &'static str> {
+        floor
+            .checked_add(1)
+            .filter(|next| *next <= u32::MAX - self.epoch)
+            .ok_or("UIDVALIDITY is exhausted")
+    }
+
+    fn advance(
+        &mut self,
+        live: HashMap<String, (String, String)>,
+        diff: &MutationDiff,
+    ) -> Result<(), &'static str> {
+        let created: HashSet<&str> = diff.mailbox_created.iter().map(String::as_str).collect();
+        // Record every vacancy before assigning arrivals. This also
+        // covers swaps and descendants moved by an ancestor.
+        for (id, old) in &self.paths {
+            if live.get(id) == Some(old) {
+                continue;
+            }
+            let validity = self.uidvalidity.get(id).copied().unwrap_or(1);
+            let slot = self.vacated.entry(old.clone()).or_insert(validity);
+            *slot = (*slot).max(validity);
+            if !live.contains_key(id) {
+                self.uidvalidity.insert(id.clone(), validity);
+            }
+        }
+        for (id, key) in &live {
+            let reissued = created.contains(id.as_str())
+                && (self.uidvalidity.contains_key(id) || self.paths.contains_key(id));
+            if !reissued && self.paths.get(id) == Some(key) {
+                continue;
+            }
+            let current = self.uidvalidity.get(id).copied().unwrap_or(1);
+            let by_path = self
+                .vacated
+                .get(key)
+                .copied()
+                .filter(|floor| *floor >= current);
+            let by_id = reissued.then_some(current);
+            if let Some(floor) = by_path.into_iter().chain(by_id).max() {
+                self.uidvalidity
+                    .insert(id.clone(), self.next_validity(floor)?);
+            }
+        }
+        for id in &diff.mailbox_uids_reset {
+            if let Some(key) = live.get(id) {
+                let current = self.uidvalidity.get(id).copied().unwrap_or(1);
+                let floor = self.vacated.get(key).copied().unwrap_or(1).max(current);
+                self.uidvalidity
+                    .insert(id.clone(), self.next_validity(floor)?);
+            }
+        }
+        self.paths = live;
+        Ok(())
+    }
 }
 
 /// Bounded ring of recent state transitions.
@@ -1785,29 +1840,33 @@ impl Fixture {
                 .unwrap_or(1)
     }
 
-    /// `mailbox id -> (account_id, lowercased IMAP path)` for every live
-    /// mailbox. The path mirrors the IMAP LIST projection: the INBOX
-    /// role is always `INBOX`, otherwise the parent chain joined by `/`.
-    fn live_mailbox_paths(&self) -> HashMap<String, (String, String)> {
-        let by_id: HashMap<&str, &Mailbox> =
-            self.mailboxes.iter().map(|m| (m.id.as_str(), m)).collect();
-        self.mailboxes
+    /// Check the complete proposed tree before anything is published.
+    /// Close to UIDVALIDITY exhaustion, preflight the exact ledger
+    /// changes with the same calculation used at commit.
+    pub(crate) fn check_mailbox_edit(
+        &self,
+        mailboxes: &[Mailbox],
+        diff: &MutationDiff,
+    ) -> Result<(), String> {
+        crate::mailbox_tree::validate(mailboxes)?;
+        if !self.uidvalidity_has_headroom() {
+            self.account_logs
+                .incarnations
+                .clone()
+                .advance(Self::live_mailbox_paths(mailboxes), diff)?;
+        }
+        Ok(())
+    }
+
+    fn live_mailbox_paths(mailboxes: &[Mailbox]) -> HashMap<String, (String, String)> {
+        let mut paths =
+            crate::mailbox_tree::imap_paths(mailboxes).expect("live mailbox tree is valid");
+        mailboxes
             .iter()
             .map(|m| {
-                let path = if m.role == Some(Role::Inbox) {
-                    "INBOX".to_string()
-                } else {
-                    let mut chain: Vec<&str> = vec![m.name.as_str()];
-                    let mut cur = m;
-                    while let Some(parent) =
-                        cur.parent_id.as_deref().and_then(|p| by_id.get(p).copied())
-                    {
-                        chain.push(parent.name.as_str());
-                        cur = parent;
-                    }
-                    chain.reverse();
-                    chain.join("/")
-                };
+                let path = paths
+                    .remove(m.id.as_str())
+                    .expect("every mailbox has a path");
                 (
                     m.id.clone(),
                     (m.account_id.clone(), path.to_ascii_lowercase()),
@@ -1816,106 +1875,42 @@ impl Fixture {
             .collect()
     }
 
-    /// Snapshot every live mailbox's path into the incarnation ledger.
-    /// The loader calls this once; hand-built fixtures that mutate
-    /// mailboxes and care about UIDVALIDITY should call it after
-    /// construction. `record_transition` refreshes it on its own.
+    /// Snapshot live paths after loading a fixture.
     pub fn observe_mailbox_paths(&mut self) {
-        self.account_logs.incarnations.paths = self.live_mailbox_paths();
+        self.account_logs.incarnations.paths = Self::live_mailbox_paths(&self.mailboxes);
     }
 
-    /// Advance the incarnation ledger across a mailbox-touching diff
-    /// (called from `record_transition` after the mutation landed).
     fn track_mailbox_incarnations(&mut self, diff: &MutationDiff) {
         if diff.mailbox_created.is_empty()
             && diff.mailbox_updated.is_empty()
             && diff.mailbox_destroyed.is_empty()
+            && diff.mailbox_uids_reset.is_empty()
         {
             return;
         }
-        let live = self.live_mailbox_paths();
         let inc = &mut self.account_logs.incarnations;
-        // Every previously observed mailbox that is gone, or whose path
-        // moved (rename / re-parent, including a parent's rename), vacated
-        // its old path. Sorted so the ledger update is order-independent
-        // of HashMap iteration (it is a max, but keep it obviously so).
-        let mut previous: Vec<(&String, &(String, String))> = inc.paths.iter().collect();
-        previous.sort();
-        for (id, old) in previous {
-            if live.get(id) == Some(old) {
-                continue;
-            }
-            let uv = inc.uidvalidity.get(id).copied().unwrap_or(1);
-            let slot = inc.vacated.entry(old.clone()).or_insert(uv);
-            *slot = (*slot).max(uv);
-            if !live.contains_key(id) {
-                // Destroyed: pin its UIDVALIDITY so a recreate under the
-                // same id lands above it even at a different path.
-                inc.uidvalidity.insert(id.clone(), uv);
-            }
-        }
-        for id in &diff.mailbox_created {
-            let Some(key) = live.get(id) else { continue };
-            let by_path = inc.vacated.get(key).copied();
-            // A created id the ledger already knows is a reused id
-            // (destroyed earlier, or destroyed and recreated in this
-            // same diff).
-            let by_id = (inc.uidvalidity.contains_key(id) || inc.paths.contains_key(id))
-                .then(|| inc.uidvalidity.get(id).copied().unwrap_or(1));
-            if let Some(floor) = by_path.into_iter().chain(by_id).max() {
-                inc.uidvalidity.insert(id.clone(), floor + 1);
-            }
-        }
-        // A destroyed mailbox's UID space dies with it: a later mailbox
-        // reusing the id starts again at UID 1 under its new
-        // UIDVALIDITY. An id destroyed and recreated inside one diff
-        // keeps its history (the new incarnation's first UIDs may
-        // already sit in it); its UIDs continue past the old ones, which
-        // is still never a reuse, and the UIDVALIDITY moved regardless.
+        inc.advance(Self::live_mailbox_paths(&self.mailboxes), diff)
+            .expect("UIDVALIDITY headroom is checked before committing a mailbox edit");
+        // A destroyed mailbox loses its UID history. A same-transition
+        // reissue keeps already allocated slots under its new validity.
         for id in &diff.mailbox_destroyed {
-            if !live.contains_key(id) {
+            if !inc.paths.contains_key(id) {
                 self.mailbox_uid_history.remove(id);
             }
         }
-        // A UID-space reset on a mailbox that stays live: the next
-        // UIDVALIDITY above anything this mailbox or its current path has
-        // held, and the live messages renumbered 1..n in their existing
-        // order. Dropping the retired slots is sound only because the
-        // UIDVALIDITY moves with it: a QRESYNC client's known-UID set
-        // names the old epoch, which SELECT ignores, so no VANISHED is
-        // ever computed across the reset. A reset naming a mailbox that
-        // is not live is skipped; the change-script applier refuses one
-        // before it gets here, so this is only a guard.
         for id in &diff.mailbox_uids_reset {
-            let Some(key) = live.get(id) else { continue };
-            let inc = &mut self.account_logs.incarnations;
-            let current = inc.uidvalidity.get(id).copied().unwrap_or(1);
-            let floor = inc.vacated.get(key).copied().unwrap_or(1).max(current);
-            let next = floor
-                .checked_add(1)
-                .expect("UIDVALIDITY headroom is checked before a reset is queued");
-            inc.uidvalidity.insert(id.clone(), next);
-            if let Some(history) = self.mailbox_uid_history.get_mut(id) {
+            if inc.paths.contains_key(id)
+                && let Some(history) = self.mailbox_uid_history.get_mut(id)
+            {
                 history.retain(Option::is_some);
             }
         }
-        self.account_logs.incarnations.paths = live;
     }
 
-    /// Whether the incarnation ledger has room for a UID-space reset in
-    /// the diff being built. One diff can lift the ledger-wide maximum
-    /// by at most two: a create in the same diff takes the max + 1 (its
-    /// floor is a value already in the ledger), and a reset takes one
-    /// above that. So a ledger whose maximum is at most `u32::MAX - 2`
-    /// can always take it, whatever else the step does. Callers queuing
-    /// [`MutationDiff::reset_mailbox_uids`] check this first, because
-    /// the bump runs inside the infallible `record_transition`.
-    pub fn uidvalidity_has_headroom(&self) -> bool {
-        let inc = &self.account_logs.incarnations;
-        inc.uidvalidity
-            .values()
-            .chain(inc.vacated.values())
-            .all(|&uv| uv <= u32::MAX - 2 - inc.epoch)
+    /// A path arrival or an id reissue can raise the maximum by one,
+    /// followed by one more for an explicit reset in the same diff.
+    fn uidvalidity_has_headroom(&self) -> bool {
+        self.uidvalidity_high_water() <= u32::MAX - 2
     }
 
     /// Allocate the next UID slot in `mailbox_id` for `email_id`.
@@ -3657,6 +3652,8 @@ impl Fixture {
     /// roleless mailbox in fixture order, then every keyword-only label
     /// by suffix. One entry per wire id.
     pub fn gmail_user_labels(&self, account_id: &str) -> Vec<GmailUserLabel> {
+        let paths = crate::mailbox_tree::gmail_paths(self.mailboxes_for(account_id))
+            .expect("live mailbox tree is valid");
         let row = |suffix: &str| {
             self.gmail_labels
                 .get(&(account_id.to_string(), suffix.to_string()))
@@ -3666,7 +3663,7 @@ impl Fixture {
             .filter(|m| m.role.is_none())
             .map(|m| GmailUserLabel {
                 suffix: m.id.clone(),
-                name: m.name.clone(),
+                name: paths[m.id.as_str()].clone(),
                 color: row(&m.id).and_then(|r| r.color.clone()),
                 mailbox: true,
             })
@@ -4769,6 +4766,126 @@ pub struct Reminder {
     pub ical: Option<Vec<String>>,
 }
 
+impl Reminder {
+    pub(crate) fn absolute_time(&self) -> Option<Timestamp> {
+        if !self.absolute || self.related_end {
+            return None;
+        }
+        let utc = self.trigger.strip_suffix('Z')?;
+        let date = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", utc).ok()?;
+        crate::timeutil::parse_utc_date(&date.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()).ok()
+    }
+
+    pub(crate) fn relative_time(&self) -> Option<(bool, crate::recurrence::Nominal)> {
+        if self.absolute {
+            return None;
+        }
+        let unsigned = self
+            .trigger
+            .strip_prefix(['-', '+'])
+            .unwrap_or(&self.trigger);
+        if !unsigned.starts_with('P') || unsigned.trim() != unsigned {
+            return None;
+        }
+        let nominal = crate::recurrence::Nominal::parse(unsigned)?;
+        (nominal.exact.subsec_nanos() == 0).then_some((self.trigger.starts_with('-'), nominal))
+    }
+
+    pub(crate) fn normalize_offset(offset: &str) -> Option<String> {
+        let unsigned = offset.strip_prefix(['-', '+']).unwrap_or(offset);
+        if !unsigned.starts_with('P') || unsigned.trim() != unsigned {
+            return None;
+        }
+        let nominal = crate::recurrence::Nominal::parse(unsigned)?;
+        if nominal.exact.subsec_nanos() != 0 {
+            return None;
+        }
+        let mixed_week = unsigned.contains('W') && !unsigned.ends_with('W');
+        let skipped_minutes =
+            unsigned.contains('H') && unsigned.ends_with('S') && !unsigned.contains('M');
+        if mixed_week || skipped_minutes {
+            let sign = &offset[..offset.len() - unsigned.len()];
+            return Some(format!("{sign}{nominal}"));
+        }
+        Some(offset.to_owned())
+    }
+}
+
+/// Calendar availability, including distinctions that only Graph exposes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventAvailability {
+    Free,
+    Tentative,
+    #[default]
+    Busy,
+    OutOfOffice,
+    WorkingElsewhere,
+    Unknown,
+}
+
+impl EventAvailability {
+    pub(crate) fn is_free(self) -> bool {
+        self == Self::Free
+    }
+
+    pub(crate) fn from_free(free: bool, prior: Option<Self>) -> Self {
+        prior
+            .filter(|old| old.is_free() == free)
+            .unwrap_or(if free { Self::Free } else { Self::Busy })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventPrivacy {
+    #[default]
+    Public,
+    Private,
+    Secret,
+    Personal,
+}
+
+/// Scheduling status of a live event. Cancellation does not retire the row
+/// or exclude a recurrence slot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventStatus {
+    #[default]
+    Confirmed,
+    Tentative,
+    Cancelled,
+}
+
+impl EventStatus {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "confirmed" => Some(Self::Confirmed),
+            "tentative" => Some(Self::Tentative),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    /// A JSON read echoes the default for an unstated status. Keep the
+    /// original omission when that echo is written through another API.
+    pub(crate) fn apply_json(slot: &mut Option<Self>, value: Option<Self>) {
+        match value {
+            None => *slot = None,
+            Some(status) if slot.unwrap_or_default() != status => *slot = Some(status),
+            Some(_) => {}
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Tentative => "tentative",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     pub id: String,
@@ -4778,14 +4895,17 @@ pub struct Event {
     /// account is rejected.
     pub account_id: String,
     pub calendar_id: String,
+    /// An absent STATUS is served as confirmed on JSON calendar surfaces.
+    pub status: Option<EventStatus>,
+    pub availability: Option<EventAvailability>,
+    pub privacy: Option<EventPrivacy>,
     pub subject: String,
     pub body_preview: Option<String>,
     pub body_text: Option<String>,
     pub start: Timestamp,
     pub end: Timestamp,
     pub location: Option<String>,
-    pub organizer: Option<Address>,
-    pub attendees: Vec<EventAttendee>,
+    pub participants: Vec<EventParticipant>,
     pub is_all_day: bool,
     /// RFC 5545 RRULE value (no `RRULE:` prefix - just the body,
     /// e.g. `"FREQ=WEEKLY;BYDAY=MO,WE,FR;COUNT=10"`). None means
@@ -4886,6 +5006,10 @@ pub struct Event {
 }
 
 impl Event {
+    pub(crate) fn organizer(&self) -> Option<&EventParticipant> {
+        self.participants.iter().find(|row| row.owner)
+    }
+
     /// The occurrence `occ` (from [`crate::recurrence::Series::of`] on
     /// this event) as a single event: the master's fields with the slot's
     /// override applied, the effective times, no recurrence. Every
@@ -4919,6 +5043,12 @@ impl Event {
                 .written_start
                 .filter(|w| !e.is_all_day && *w != e.local(e.start));
         }
+        if let Some(availability) = ov.availability {
+            e.availability = Some(availability);
+        }
+        if let Some(status) = ov.status {
+            e.status = Some(status);
+        }
         if let Some(s) = &ov.subject {
             e.subject = s.clone();
         }
@@ -4929,11 +5059,11 @@ impl Event {
         if let Some(l) = &ov.location {
             e.location = l.clone();
         }
-        if let Some(a) = &ov.attendees {
-            e.attendees = a.clone();
+        if let Some(a) = &ov.participants {
+            e.participants = a.clone();
         }
-        for att in &mut e.attendees {
-            if let Some(s) = ov.statuses.get(&att.email().to_ascii_lowercase()) {
+        for att in &mut e.participants {
+            if let Some(s) = ov.statuses.get(&att.address.key()) {
                 att.status = *s;
             }
         }
@@ -4989,13 +5119,10 @@ impl Event {
                 self.overrides.remove(&stamp);
                 continue;
             }
-            let master = self.attendees.clone();
+            let master = self.participants.clone();
             if let Some(ov) = self.overrides.get_mut(&stamp) {
-                let list = ov.attendees.as_ref().unwrap_or(&master);
-                let present: BTreeSet<String> = list
-                    .iter()
-                    .map(|a| a.email().to_ascii_lowercase())
-                    .collect();
+                let list = ov.participants.as_ref().unwrap_or(&master);
+                let present: BTreeSet<String> = list.iter().map(|a| a.address.key()).collect();
                 ov.statuses.retain(|k, _| present.contains(k));
                 if ov.is_empty() {
                     self.overrides.remove(&stamp);
@@ -5248,6 +5375,8 @@ pub struct ContactFolder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contact {
     pub id: String,
+    pub created_at: Option<Timestamp>,
+    pub updated_at: Option<Timestamp>,
     /// Account this contact belongs to. Derived from the parent
     /// folder's account at load time.
     pub account_id: String,
@@ -5309,11 +5438,12 @@ pub struct VCardResidue {
     pub name: Option<VCardName>,
 }
 
-/// One unfolded, unmodelled content line: its group (`item1` of
-/// `item1.URL`) and the rest of the line verbatim (`URL;TYPE=home:...`).
+/// One unfolded, unmodelled content line. Groups are stored by their
+/// zero-based order of first appearance, so a read that renames them
+/// can be written back unchanged. The text after the group is verbatim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VCardLine {
-    pub group: Option<String>,
+    pub group: Option<usize>,
     pub text: String,
 }
 
@@ -5477,6 +5607,38 @@ impl ContactPhoto {
 }
 
 impl Contact {
+    /// A supplied revision can set or explicitly clear the instant. An
+    /// omitted or echoed revision becomes unknown when card data changes.
+    /// Creation metadata and address-book placement are independent of
+    /// the revision of the card data.
+    pub(crate) fn settle_revision(&mut self, before: &Self, supplied: Option<Option<Timestamp>>) {
+        let revision = supplied.unwrap_or(before.updated_at);
+        self.updated_at = if revision == before.updated_at && !self.same_card_data(before) {
+            None
+        } else {
+            revision
+        };
+    }
+
+    fn same_card_data(&self, other: &Self) -> bool {
+        self.display_name == other.display_name
+            && self.emails == other.emails
+            && self.phones == other.phones
+            && self.organizations == other.organizations
+            && self.addresses == other.addresses
+            && self.notes == other.notes
+            && self.photo == other.photo
+            && self.groups == other.groups
+            && self.vcard == other.vcard
+    }
+
+    pub(crate) fn set_photo_without_revision(&mut self, photo: Option<ContactPhoto>) {
+        if self.photo != photo {
+            self.photo = photo;
+            self.updated_at = None;
+        }
+    }
+
     /// The preference invariant every loader and writer holds a contact
     /// to: at most one primary email, one primary phone and one primary
     /// address. People always marks exactly one entry of a non-empty
@@ -6234,6 +6396,7 @@ pub enum ParticipationStatus {
     Accepted,
     Declined,
     Tentative,
+    Delegated,
 }
 
 impl ParticipationStatus {
@@ -6246,13 +6409,14 @@ impl ParticipationStatus {
             Self::Accepted => "accepted",
             Self::Declined => "declined",
             Self::Tentative => "tentative",
+            Self::Delegated => "delegated",
         }
     }
 
     /// Google Calendar v3 `attendees[].responseStatus` value.
     pub fn as_google(self) -> &'static str {
         match self {
-            Self::NeedsAction => "needsAction",
+            Self::NeedsAction | Self::Delegated => "needsAction",
             Self::Accepted => "accepted",
             Self::Declined => "declined",
             Self::Tentative => "tentative",
@@ -6264,7 +6428,7 @@ impl ParticipationStatus {
     /// `tentativelyAccepted`.
     pub fn as_graph(self) -> &'static str {
         match self {
-            Self::NeedsAction => "notResponded",
+            Self::NeedsAction | Self::Delegated => "notResponded",
             Self::Accepted => "accepted",
             Self::Declined => "declined",
             Self::Tentative => "tentativelyAccepted",
@@ -6278,6 +6442,7 @@ impl ParticipationStatus {
             Self::Accepted => "ACCEPTED",
             Self::Declined => "DECLINED",
             Self::Tentative => "TENTATIVE",
+            Self::Delegated => "DELEGATED",
         }
     }
 
@@ -6290,6 +6455,7 @@ impl ParticipationStatus {
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().replace(['_', '-'], "").as_str() {
             "needsaction" | "notresponded" | "none" | "organizer" => Some(Self::NeedsAction),
+            "delegated" => Some(Self::Delegated),
             "accepted" => Some(Self::Accepted),
             "declined" => Some(Self::Declined),
             "tentative" | "tentativelyaccepted" => Some(Self::Tentative),
@@ -6298,30 +6464,169 @@ impl ParticipationStatus {
     }
 }
 
-/// An event attendee: an email/name [`Address`] plus its RSVP
-/// [`ParticipationStatus`]. The status is event-specific and must not
-/// leak onto the shared [`Address`] type (which also backs email
-/// from/to/cc), so attendees carry their own shape rather than a bare
-/// `Address`.
+/// One participant. The organizer can also have attendee roles.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EventAttendee {
-    pub address: Address,
+pub struct EventParticipant {
+    pub address: CalendarAddress,
     pub status: ParticipationStatus,
+    pub owner: bool,
+    pub roles: BTreeSet<String>,
+    pub kind: Option<String>,
+    pub expect_reply: Option<bool>,
+    pub(crate) dav_organizer: Option<CalendarAddress>,
 }
 
-impl EventAttendee {
-    /// Wrap an address with the default (`NeedsAction`) status.
-    pub fn new(address: Address) -> Self {
+impl EventParticipant {
+    pub fn new(address: CalendarAddress) -> Self {
         Self {
             address,
             status: ParticipationStatus::default(),
+            owner: false,
+            roles: BTreeSet::from(["attendee".into()]),
+            kind: None,
+            expect_reply: None,
+            dav_organizer: None,
         }
     }
 
-    /// The attendee's email address.
-    pub fn email(&self) -> &str {
-        &self.address.email
+    pub(crate) fn is_role(role: &str) -> bool {
+        matches!(
+            role,
+            "attendee" | "optional" | "informational" | "chair" | "contact" | "resource"
+        )
     }
+
+    pub(crate) fn is_kind(kind: &str) -> bool {
+        matches!(kind, "individual" | "group" | "resource" | "location")
+    }
+
+    pub(crate) fn organizer(address: CalendarAddress) -> Self {
+        Self {
+            owner: true,
+            roles: BTreeSet::new(),
+            status: ParticipationStatus::Accepted,
+            ..Self::new(address)
+        }
+    }
+
+    pub(crate) fn attends(&self) -> bool {
+        self.roles.iter().any(|role| role != "contact")
+    }
+
+    pub(crate) fn graph_type(&self) -> &'static str {
+        if self.kind.as_deref() == Some("resource") || self.roles.contains("resource") {
+            "resource"
+        } else if self.roles.contains("optional") || self.roles.contains("informational") {
+            "optional"
+        } else {
+            "required"
+        }
+    }
+
+    pub(crate) fn dav_role(&self) -> &'static str {
+        if self.roles.contains("chair") {
+            "CHAIR"
+        } else if self.roles.contains("informational") {
+            "NON-PARTICIPANT"
+        } else if self.roles.contains("optional") {
+            "OPT-PARTICIPANT"
+        } else {
+            "REQ-PARTICIPANT"
+        }
+    }
+
+    pub(crate) fn dav_kind(&self) -> Option<&'static str> {
+        match self.kind.as_deref() {
+            Some("individual") => Some("INDIVIDUAL"),
+            Some("group") => Some("GROUP"),
+            Some("resource") => Some("RESOURCE"),
+            Some("location") => Some("ROOM"),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn join_organizer(
+    mut participants: Vec<EventParticipant>,
+    organizer: Option<EventParticipant>,
+) -> Vec<EventParticipant> {
+    let Some(mut owner) = organizer else {
+        return participants;
+    };
+    let key = owner.address.key();
+    let mut matches = participants
+        .iter_mut()
+        .filter(|row| !row.owner && row.address.key() == key);
+    if let Some(row) = matches.next().filter(|_| matches.next().is_none()) {
+        row.owner = true;
+        row.dav_organizer = Some(owner.dav_organizer.unwrap_or(owner.address));
+        owner.roles.append(&mut row.roles);
+        row.roles = owner.roles;
+    } else {
+        participants.push(owner);
+    }
+    participants
+}
+
+pub(crate) fn carry_dav_spelling(incoming: &mut [EventParticipant], prior: &[EventParticipant]) {
+    let keys: Vec<_> = incoming.iter().map(|row| row.address.key()).collect();
+    for (row, key) in incoming.iter_mut().zip(&keys) {
+        let mut previously = prior.iter().filter(|old| old.address.key() == *key);
+        if keys.iter().filter(|other| *other == key).count() == 1
+            && let Some(old) = previously.next().filter(|_| previously.next().is_none())
+        {
+            row.address.carry_dav_spelling(&old.address);
+            if row.owner
+                && old.owner
+                && row.address.name == old.address.name
+                && row.dav_organizer.is_none()
+            {
+                row.dav_organizer.clone_from(&old.dav_organizer);
+            }
+        }
+    }
+}
+
+pub(crate) fn replace_mailbox_attendees(
+    mut incoming: Vec<EventParticipant>,
+    prior: &[EventParticipant],
+    same_role: impl Fn(&EventParticipant, &EventParticipant) -> bool,
+    same_status: impl Fn(ParticipationStatus, ParticipationStatus) -> bool,
+) -> Vec<EventParticipant> {
+    let keys: Vec<_> = incoming.iter().map(|row| row.address.key()).collect();
+    for (idx, attendee) in incoming.iter_mut().enumerate() {
+        let key = &keys[idx];
+        if keys.iter().filter(|other| *other == key).count() > 1 {
+            continue;
+        }
+        let mut matches = prior.iter().filter(|old| old.address.key() == *key);
+        if let Some(old) = matches.next().filter(|_| matches.next().is_none()) {
+            attendee.address.carry_dav_spelling(&old.address);
+            if same_role(attendee, old) {
+                if old.attends() {
+                    attendee.roles.clone_from(&old.roles);
+                }
+                attendee.kind.clone_from(&old.kind);
+            }
+            if same_status(attendee.status, old.status) {
+                attendee.status = old.status;
+            }
+            attendee.expect_reply = old.expect_reply;
+        }
+    }
+    incoming.extend(
+        prior
+            .iter()
+            .filter(|old| old.address.mailbox().is_none() && !old.owner)
+            .cloned(),
+    );
+    let owner = prior.iter().find(|row| row.owner).cloned().map(|mut row| {
+        if row.address.mailbox().is_some() {
+            row.roles.clear();
+        }
+        row
+    });
+    join_organizer(incoming, owner)
 }
 
 /// The body representations a structured email stores: a plain-text
@@ -6642,6 +6947,7 @@ pub(crate) struct RawMailboxUpdate {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct RawEventUpdate {
     pub(crate) id: String,
+    pub(crate) status: Option<EventStatus>,
     #[serde(default)]
     pub(crate) subject: Option<String>,
     #[serde(default)]
@@ -6668,6 +6974,9 @@ pub(crate) struct RawContactFolderUpdate {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct RawContactUpdate {
     pub(crate) id: String,
+    pub(crate) updated_at: Option<String>,
+    #[serde(default)]
+    pub(crate) clear_updated_at: bool,
     #[serde(default)]
     pub(crate) display_name: Option<String>,
     #[serde(default)]
@@ -6716,6 +7025,8 @@ pub(crate) struct RawContactFolder {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct RawContact {
     pub(crate) id: String,
+    pub(crate) created_at: Option<String>,
+    pub(crate) updated_at: Option<String>,
     pub(crate) folder_id: String,
     #[serde(default)]
     pub(crate) display_name: Option<String>,
@@ -7110,15 +7421,38 @@ pub(crate) struct RawReminder {
     pub(crate) action: Option<String>,
 }
 
-impl From<RawReminder> for Reminder {
-    fn from(raw: RawReminder) -> Self {
-        Self {
+impl TryFrom<RawReminder> for Reminder {
+    type Error = String;
+
+    fn try_from(raw: RawReminder) -> Result<Self, String> {
+        let mut reminder = Self {
             trigger: raw.trigger,
             absolute: raw.absolute,
             related_end: raw.related_end,
             action: raw.action,
             ical: None,
+        };
+        if reminder.absolute {
+            if reminder.absolute_time().is_none() {
+                return Err(format!(
+                    "invalid absolute reminder trigger {:?}",
+                    reminder.trigger
+                ));
+            }
+        } else {
+            reminder.trigger = Reminder::normalize_offset(&reminder.trigger).ok_or_else(|| {
+                format!("invalid relative reminder trigger {:?}", reminder.trigger)
+            })?;
         }
+        if reminder.action.as_deref().is_some_and(|action| {
+            action.is_empty()
+                || !action
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }) {
+            return Err("reminder action must be an iCalendar token".into());
+        }
+        Ok(reminder)
     }
 }
 
@@ -7127,6 +7461,7 @@ impl From<RawReminder> for Reminder {
 #[serde(deny_unknown_fields)]
 pub struct RawOccurrenceEdit {
     pub(crate) slot: String,
+    pub(crate) status: Option<EventStatus>,
     pub(crate) start: Option<String>,
     pub(crate) end: Option<String>,
     pub(crate) duration: Option<String>,
@@ -7145,6 +7480,10 @@ pub struct RawOccurrenceEdit {
 pub(crate) struct RawEvent {
     pub(crate) id: String,
     pub(crate) calendar_id: String,
+    #[serde(default)]
+    pub(crate) status: Option<EventStatus>,
+    pub(crate) availability: Option<EventAvailability>,
+    pub(crate) privacy: Option<EventPrivacy>,
     pub(crate) subject: String,
     #[serde(default)]
     pub(crate) body_preview: Option<String>,
@@ -7161,7 +7500,7 @@ pub(crate) struct RawEvent {
     #[serde(default)]
     pub(crate) location: Option<String>,
     #[serde(default)]
-    pub(crate) organizer: Option<RawAddress>,
+    pub(crate) organizer: Option<RawEventAttendee>,
     #[serde(default)]
     pub(crate) attendees: Vec<RawEventAttendee>,
     #[serde(default)]
@@ -7495,30 +7834,85 @@ impl From<RawAddress> for Address {
 pub(crate) enum RawEventAttendee {
     Bare(String),
     Full {
-        #[serde(default)]
         name: Option<String>,
-        email: String,
-        #[serde(default)]
+        email: Option<String>,
+        uri: Option<String>,
         status: Option<String>,
+        roles: Option<Vec<String>>,
+        kind: Option<String>,
+        expect_reply: Option<bool>,
     },
 }
 
-impl From<RawEventAttendee> for EventAttendee {
-    fn from(raw: RawEventAttendee) -> Self {
-        match raw {
-            RawEventAttendee::Bare(email) => Self::new(Address { name: None, email }),
-            RawEventAttendee::Full {
+impl RawEventAttendee {
+    fn into_participant(self, owner: bool) -> Result<EventParticipant, String> {
+        let (mut row, status, roles, kind, expect_reply) = match self {
+            Self::Bare(email) => {
+                let address =
+                    CalendarAddress::from_mailbox(email, None).ok_or("invalid calendar mailbox")?;
+                (EventParticipant::new(address), None, None, None, None)
+            }
+            Self::Full {
                 name,
                 email,
+                uri,
                 status,
-            } => Self {
-                address: Address { name, email },
-                status: status
-                    .as_deref()
-                    .and_then(ParticipationStatus::parse)
-                    .unwrap_or_default(),
-            },
+                roles,
+                kind,
+                expect_reply,
+            } => {
+                let address = match (email, uri) {
+                    (Some(email), None) => CalendarAddress::from_mailbox(email, name),
+                    (None, Some(uri)) => CalendarAddress::from_uri(&uri, name),
+                    _ => {
+                        return Err(
+                            "calendar participant requires exactly one of email or uri".into()
+                        );
+                    }
+                }
+                .ok_or("invalid calendar participant address")?;
+                (
+                    EventParticipant::new(address),
+                    status,
+                    roles,
+                    kind,
+                    expect_reply,
+                )
+            }
+        };
+        row.owner = owner;
+        if owner {
+            row.roles.clear();
+            row.status = ParticipationStatus::Accepted;
         }
+        if let Some(status) = status {
+            row.status = ParticipationStatus::parse(&status).ok_or("invalid participant status")?;
+        }
+        if let Some(roles) = roles {
+            if roles.iter().any(|role| !EventParticipant::is_role(role))
+                || (!owner && roles.is_empty())
+            {
+                return Err("invalid participant roles".into());
+            }
+            row.roles = roles.into_iter().collect();
+        }
+        if kind
+            .as_deref()
+            .is_some_and(|kind| !EventParticipant::is_kind(kind))
+        {
+            return Err("invalid participant kind".into());
+        }
+        row.kind = kind;
+        row.expect_reply = expect_reply;
+        Ok(row)
+    }
+}
+
+impl TryFrom<RawEventAttendee> for EventParticipant {
+    type Error = String;
+
+    fn try_from(raw: RawEventAttendee) -> Result<Self, String> {
+        raw.into_participant(false)
     }
 }
 
@@ -7735,21 +8129,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
             sort_order: mb.sort_order,
         });
     }
-    detect_cycles(&mailboxes)?;
-    // A child mailbox must share an account with its parent;
-    // cross-account nesting has no real-world analogue and would
-    // confuse the UID history walk.
-    for mb in &mailboxes {
-        if let Some(parent) = &mb.parent_id
-            && let Some(parent_acct) = mb_accounts.get(parent)
-            && parent_acct != &mb.account_id
-        {
-            return Err(format!(
-                "mailbox {:?}: account_id {:?} disagrees with parent {parent:?} on account {parent_acct:?}",
-                mb.id, mb.account_id
-            ));
-        }
-    }
+    crate::mailbox_tree::validate(&mailboxes)?;
 
     let mut email_ids: HashMap<String, ()> = HashMap::new();
     for em in &raw.emails {
@@ -8749,14 +9129,24 @@ fn authored_event(raw: RawEvent, account_id: String) -> Result<Event, String> {
         id: raw.id,
         account_id,
         calendar_id: raw.calendar_id,
+        status: raw.status,
+        availability: raw.availability,
+        privacy: raw.privacy,
         subject: raw.subject,
         body_preview: raw.body_preview,
         body_text: raw.body_text,
         start,
         end: start,
         location: raw.location,
-        organizer: raw.organizer.map(Address::from),
-        attendees: raw.attendees.into_iter().map(EventAttendee::from).collect(),
+        participants: join_organizer(
+            raw.attendees
+                .into_iter()
+                .map(EventParticipant::try_from)
+                .collect::<Result<_, _>>()?,
+            raw.organizer
+                .map(|row| row.into_participant(true))
+                .transpose()?,
+        ),
         is_all_day: raw.is_all_day,
         recurrence_rule: raw.recurrence_rule,
         recurrence_exdates,
@@ -8766,7 +9156,11 @@ fn authored_event(raw: RawEvent, account_id: String) -> Result<Event, String> {
         written_start: None,
         start_spelling: Default::default(),
         end_spelling: Default::default(),
-        reminders: raw.reminders.into_iter().map(Reminder::from).collect(),
+        reminders: raw
+            .reminders
+            .into_iter()
+            .map(Reminder::try_from)
+            .collect::<Result<_, _>>()?,
         raw_ical: raw.raw_ical,
         overrides: BTreeMap::new(),
     };
@@ -8854,17 +9248,30 @@ pub(crate) fn replace_authored_occurrence_edits(
         let edit = EventOverride {
             start: raw.start.as_deref().map(instant).transpose()?,
             end,
+            status: raw.status,
             subject: raw.subject.clone(),
             location: nullable(&raw.location, raw.clear_location, "location")?,
             body_text: nullable(&raw.body_text, raw.clear_body_text, "body_text")?,
-            attendees: raw
+            participants: raw
                 .attendees
                 .clone()
-                .map(|rows| rows.into_iter().map(EventAttendee::from).collect()),
+                .map(|rows| {
+                    let attendees = rows
+                        .into_iter()
+                        .map(EventParticipant::try_from)
+                        .collect::<Result<_, _>>()?;
+                    Ok::<_, String>(join_organizer(attendees, event.organizer().cloned()))
+                })
+                .transpose()?,
             reminders: raw
                 .reminders
                 .clone()
-                .map(|rows| rows.into_iter().map(Reminder::from).collect()),
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(Reminder::try_from)
+                        .collect::<Result<_, _>>()
+                })
+                .transpose()?,
             ..Default::default()
         };
         if edit.is_empty() || overrides.insert(stamp, edit).is_some() {
@@ -8882,38 +9289,36 @@ pub(crate) fn replace_authored_occurrence_edits(
 /// Build an `EventUpdate` op. Field names follow the change-script
 /// projection (snake_case `body_text`, plain RFC 3339 `start` / `end`
 /// strings rather than the Graph nested `start.dateTime` form).
-pub(crate) fn event_update_op(
-    id: String,
-    subject: Option<String>,
-    start: Option<String>,
-    end: Option<String>,
-    location: Option<String>,
-    body_text: Option<String>,
-    occurrence_edits: Option<Vec<RawOccurrenceEdit>>,
-) -> Result<ChangeOp, &'static str> {
+pub(crate) fn event_update_op(update: RawEventUpdate) -> Result<ChangeOp, &'static str> {
     let mut patch = serde_json::Map::new();
-    if let Some(s) = subject {
+    if let Some(s) = update.subject {
         patch.insert("subject".into(), serde_json::Value::String(s));
     }
-    if let Some(s) = start {
+    if let Some(s) = update.start {
         patch.insert("start".into(), serde_json::Value::String(s));
     }
-    if let Some(s) = end {
+    if let Some(s) = update.end {
         patch.insert("end".into(), serde_json::Value::String(s));
     }
-    if let Some(s) = location {
+    if let Some(s) = update.location {
         patch.insert("location".into(), serde_json::Value::String(s));
     }
-    if let Some(s) = body_text {
+    if let Some(s) = update.body_text {
         patch.insert("body_text".into(), serde_json::Value::String(s));
     }
-    if patch.is_empty() && occurrence_edits.is_none() {
+    if let Some(status) = update.status {
+        patch.insert(
+            "status".into(),
+            serde_json::Value::String(status.as_str().into()),
+        );
+    }
+    if patch.is_empty() && update.occurrence_edits.is_none() {
         return Err("at least one field must be set");
     }
     Ok(ChangeOp::EventUpdate {
-        id,
+        id: update.id,
         patch: serde_json::Value::Object(patch),
-        occurrence_edits,
+        occurrence_edits: update.occurrence_edits,
     })
 }
 
@@ -9010,6 +9415,18 @@ pub(crate) fn build_contact(raw: RawContact, account_id: String) -> Result<Conta
     let photo = raw.photo.map(RawContactPhoto::resolve).transpose()?;
     let contact = Contact {
         id: raw.id,
+        created_at: raw
+            .created_at
+            .as_deref()
+            .map(crate::timeutil::parse_authored)
+            .transpose()
+            .map_err(|err| format!("created_at: {err}"))?,
+        updated_at: raw
+            .updated_at
+            .as_deref()
+            .map(crate::timeutil::parse_authored)
+            .transpose()
+            .map_err(|err| format!("updated_at: {err}"))?,
         account_id,
         folder_id: raw.folder_id,
         display_name: raw.display_name,
@@ -9044,6 +9461,7 @@ pub(crate) fn contact_create_op(raw: RawContact) -> Result<ChangeOp, String> {
 /// the contact has none) and may not ride with `organizations`.
 #[derive(Debug, Default)]
 pub(crate) struct ContactUpdateFields {
+    pub updated_at: Option<Option<Timestamp>>,
     pub display_name: Option<String>,
     pub folder_id: Option<String>,
     pub emails: Option<Vec<ContactEmail>>,
@@ -9068,7 +9486,19 @@ impl ContactUpdateFields {
             (None, true) => Some(None),
             (None, false) => None,
         };
+        let updated_at = match (u.updated_at, u.clear_updated_at) {
+            (Some(_), true) => {
+                return Err("give either updated_at or clear_updated_at, not both".into());
+            }
+            (Some(date), false) => Some(Some(
+                crate::timeutil::parse_authored(&date)
+                    .map_err(|err| format!("updated_at: {err}"))?,
+            )),
+            (None, true) => Some(None),
+            (None, false) => None,
+        };
         Ok(Self {
+            updated_at,
             display_name: u.display_name,
             folder_id: u.folder_id,
             emails: u
@@ -9110,6 +9540,12 @@ pub(crate) fn contact_update_op(id: String, f: ContactUpdateFields) -> Result<Ch
     }
     if let Some(v) = f.folder_id {
         put("folder_id", Value::String(v));
+    }
+    if let Some(date) = f.updated_at {
+        put(
+            "updated_at",
+            date.map_or(Value::Null, |date| Value::String(date.to_string())),
+        );
     }
     if let Some(v) = f.emails {
         put("emails", json!(v));
@@ -9220,10 +9656,10 @@ fn string_or_null(v: &serde_json::Value, field: &str) -> Result<Option<String>, 
 }
 
 pub(crate) fn apply_contact_patch(
-    contact: &mut Contact,
+    before: &Contact,
     patch: &serde_json::Value,
     folders: &[ContactFolder],
-) -> Result<(), String> {
+) -> Result<Contact, String> {
     fn list<T: serde::de::DeserializeOwned>(
         v: &serde_json::Value,
         field: &str,
@@ -9233,8 +9669,19 @@ pub(crate) fn apply_contact_patch(
     let obj = patch
         .as_object()
         .ok_or_else(|| "patch must be an object".to_string())?;
+    let mut contact = before.clone();
+    let mut revision = None;
     for (k, v) in obj {
         match k.as_str() {
+            "updated_at" => {
+                revision = Some(
+                    string_or_null(v, k)?
+                        .as_deref()
+                        .map(crate::timeutil::parse_utc_date)
+                        .transpose()
+                        .map_err(|err| format!("updated_at: {err}"))?,
+                );
+            }
             "display_name" => contact.display_name = string_or_null(v, "display_name")?,
             "folder_id" => {
                 let id = v
@@ -9281,7 +9728,9 @@ pub(crate) fn apply_contact_patch(
             other => return Err(format!("unknown patch field {other:?}")),
         }
     }
-    contact.check_preferences()
+    contact.settle_revision(before, revision);
+    contact.check_preferences()?;
+    Ok(contact)
 }
 
 /// Apply a flat-RFC3339 patch (`subject`, `start`, `end`,
@@ -9301,6 +9750,13 @@ pub(crate) fn apply_change_event_patch(
     let mut end_written = false;
     for (k, v) in obj {
         match k.as_str() {
+            "status" => {
+                event.status = Some(
+                    v.as_str()
+                        .and_then(EventStatus::parse)
+                        .ok_or("status must be confirmed, tentative or cancelled")?,
+                );
+            }
             "subject" => {
                 event.subject = v
                     .as_str()
@@ -9476,16 +9932,8 @@ fn normalize_change_step(
     for u in raw.event_update {
         let entry_id = u.id.clone();
         ops.push(
-            event_update_op(
-                u.id,
-                u.subject,
-                u.start,
-                u.end,
-                u.location,
-                u.body_text,
-                u.occurrence_edits,
-            )
-            .map_err(|e| format!("change step {id:?}: event_update entry {entry_id:?}: {e}"))?,
+            event_update_op(u)
+                .map_err(|e| format!("change step {id:?}: event_update entry {entry_id:?}: {e}"))?,
         );
     }
     for d in raw.event_destroy {
@@ -10127,30 +10575,6 @@ fn is_email_shaped(s: &str) -> bool {
     !local.is_empty() && !domain.is_empty()
 }
 
-/// Walk parent_id chains starting from each mailbox; report any cycle.
-///
-/// Each parent_id is already validated to exist by the caller, so the
-/// `expect()` below is sound.
-fn detect_cycles(mailboxes: &[Mailbox]) -> Result<(), String> {
-    let by_id: HashMap<&str, &Mailbox> = mailboxes.iter().map(|m| (m.id.as_str(), m)).collect();
-    for start in mailboxes {
-        let mut cur = start;
-        for _ in 0..mailboxes.len() {
-            let Some(parent_id) = &cur.parent_id else {
-                break;
-            };
-            cur = by_id
-                .get(parent_id.as_str())
-                .copied()
-                .expect("parent_id existence validated upstream");
-            if cur.id == start.id {
-                return Err(format!("mailbox parent cycle including {:?}", start.id));
-            }
-        }
-    }
-    Ok(())
-}
-
 // ── Tests ───────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -10267,9 +10691,11 @@ mod tests {
             end = "2026-03-21T13:00:00Z"
             recurrence_rule = "FREQ=DAILY;COUNT=2"
             location = "Office"
+            status = "tentative"
             [[event.occurrence_edits]]
             slot = "2026-03-22T12:00:00Z"
             subject = "Edited"
+            status = "cancelled"
             clear_location = true
             attendees = []
         "#,
@@ -10279,11 +10705,11 @@ mod tests {
             account { id = "a", name = "a@example.test" }
             calendar { id = "cal", name = "C", time_zone = "Europe/Oslo" }
             event {
-                id = "series", calendar_id = "cal", subject = "s", location = "Office",
+                id = "series", calendar_id = "cal", subject = "s", location = "Office", status = "tentative",
                 start = "2026-03-21T12:00:00Z", ["end"] = "2026-03-21T13:00:00Z",
                 recurrence_rule = "FREQ=DAILY;COUNT=2",
                 occurrence_edits = {
-                    { slot = "2026-03-22T12:00:00Z", subject = "Edited", clear_location = true, attendees = {} }
+                    { slot = "2026-03-22T12:00:00Z", subject = "Edited", status = "cancelled", clear_location = true, attendees = {} }
                 },
             }
             change { id = "clear", event_update = { { id = "series", occurrence_edits = {} } } }
@@ -10293,7 +10719,7 @@ mod tests {
         assert_eq!(from_toml, lua.events[0]);
         let edit = from_toml.overrides.values().next().expect("authored edit");
         assert_eq!(edit.location, Some(None));
-        assert_eq!(edit.attendees, Some(Vec::new()));
+        assert_eq!(edit.participants, Some(Vec::new()));
         assert!(parse(&toml.replace("2026-03-22T12:00:00Z", "2026-03-22T13:00:00Z")).is_err());
         assert!(
             parse(&toml.replace(

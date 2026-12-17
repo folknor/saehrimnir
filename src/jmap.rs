@@ -3324,247 +3324,313 @@ fn mailbox_set(
         .unwrap_or_default();
     let destroys = destroy_ids(args)?;
 
+    let saved_mailboxes = fixture.mailboxes.clone();
+    let saved_seq = fixture.synthetic_mailbox_seq;
+    let saved_ids = created.clone();
+    let first = apply_mailbox_set(
+        fixture,
+        &account_id,
+        &creates,
+        &updates,
+        &destroys,
+        created,
+        false,
+    );
+    // RFC 8620 section 5.3 judges a batch against its final state.
+    // If that state is invalid, process the operations sequentially.
+    // Neither the provisional assignments nor their ids have been sent
+    // to any observer at this point.
+    let (diff, mut response) = if fixture
+        .check_mailbox_edit(&fixture.mailboxes, &first.0)
+        .is_ok()
+    {
+        first
+    } else {
+        fixture.mailboxes = saved_mailboxes;
+        fixture.synthetic_mailbox_seq = saved_seq;
+        *created = saved_ids;
+        apply_mailbox_set(
+            fixture,
+            &account_id,
+            &creates,
+            &updates,
+            &destroys,
+            created,
+            true,
+        )
+    };
+    fixture.record_transition(diff);
+    response["newState"] = Value::String(fixture.state_for(&account_id).to_string());
+    Ok(response)
+}
+
+fn apply_mailbox_set(
+    fix: &mut Fixture,
+    account_id: &str,
+    creates: &Map<String, Value>,
+    updates: &Map<String, Value>,
+    destroys: &[String],
+    created: &mut CreatedIds,
+    sequential: bool,
+) -> (crate::fixture::MutationDiff, Value) {
     let mut created_out = Map::new();
     let mut not_created = Map::new();
     let mut updated_out = Map::new();
     let mut not_updated = Map::new();
     let mut destroyed_out: Vec<String> = Vec::new();
     let mut not_destroyed = Map::new();
+    let mut diff = crate::fixture::MutationDiff::default();
 
-    // Per-account state token captured around the mutation; see the
-    // matching note in `email_set`.
-    let old_state = fixture.state_for(&account_id).to_string();
-    fixture.mutate(|fix| {
-        let mut diff = crate::fixture::MutationDiff::default();
-
-        // Creates run in dependency order (RFC 8620 §5.3: a create may
-        // reference another create in the same call, and the server must
-        // order them so the reference resolves). A create whose
-        // `parentId` is `#x`, with `x` a create of this call not yet
-        // processed, waits for a later pass. A pass that makes no
-        // progress leaves only creates waiting on each other - a cycle -
-        // and those are refused. A create that FAILS leaves any earlier
-        // mapping of its creation id in place, so `#x` then resolves to
-        // that (RFC 8620 §5.3: the most recent successful create wins).
-        let mut pending: Vec<(&String, &Value)> = creates.iter().collect();
-        while !pending.is_empty() {
-            let waiting_on_pending = |body: &Value, pending: &[(&String, &Value)]| {
-                body.get("parentId")
-                    .and_then(Value::as_str)
-                    .and_then(|p| p.strip_prefix('#'))
-                    .is_some_and(|x| pending.iter().any(|(cid, _)| cid.as_str() == x))
-            };
-            let (ready, rest): (Vec<_>, Vec<_>) = pending
-                .iter()
-                .copied()
-                .partition(|(_, body)| !waiting_on_pending(body, &pending));
-            if ready.is_empty() {
-                for (client_id, _) in rest {
-                    not_created.insert(
-                        client_id.clone(),
-                        invalid_property(
-                            "parentId",
-                            "parentId references a mailbox created in this call that \
-                             itself waits on this one (creation reference cycle)",
-                        ),
-                    );
-                }
-                break;
-            }
-            for (client_id, body) in ready {
-                let built =
-                    build_mailbox_from_create(fix, SetScope::new(&account_id, created), body);
-                match built {
-                    Ok(mailbox) => {
-                        let server_id = mailbox.id.clone();
-                        fix.mailboxes.push(mailbox);
-                        diff.mailbox_created.push(server_id.clone());
-                        created.insert(client_id, &server_id);
-                        created_out.insert(
-                            client_id.clone(),
-                            json!({
-                                "id": server_id,
-                                "totalEmails": 0,
-                                "unreadEmails": 0,
-                                "totalThreads": 0,
-                                "unreadThreads": 0,
-                                "myRights": {
-                                    "mayReadItems": true,
-                                    "mayAddItems": true,
-                                    "mayRemoveItems": true,
-                                    "maySetSeen": true,
-                                    "maySetKeywords": true,
-                                    "mayCreateChild": true,
-                                    "mayRename": true,
-                                    "mayDelete": true,
-                                    "maySubmit": true,
-                                },
-                            }),
-                        );
-                    }
-                    Err(err) => {
-                        not_created.insert(client_id.clone(), err);
-                    }
-                }
-            }
-            pending = rest;
-        }
-
-        // Updates: locate by (accountId, id), patch a clone. `parentId`
-        // is checked per record (exists in the account, not the mailbox
-        // itself) inside `apply_mailbox_patch`, but a CYCLE is a property
-        // of the batch's final forest, not of one record: RFC 8620 §5.3
-        // allows a transiently invalid intermediate state when the final
-        // state is valid (A drops its parent B while B moves under A), so
-        // the check runs on the overlay of every accepted clone. Each
-        // round refuses the parent-changing updates sitting on a cycle
-        // and re-checks; the pre-call forest is acyclic, so reverting
-        // converges.
-        let scope = SetScope::new(&account_id, created);
-        let mut accepted: Vec<(String, usize, Mailbox)> = Vec::new();
-        for (raw_id, patch) in &updates {
-            let Some((id, idx)) = scope.record_id(raw_id).and_then(|id| {
-                fix.mailboxes
-                    .iter()
-                    .position(|m| m.id == id && m.account_id == account_id)
-                    .map(|idx| (id, idx))
-            }) else {
-                not_updated.insert(raw_id.clone(), set_error("notFound", "no such mailbox"));
-                continue;
-            };
-            let mut clone = accepted
-                .iter()
-                .find(|(_, i, _)| *i == idx)
-                .map_or_else(|| fix.mailboxes[idx].clone(), |(_, _, m)| m.clone());
-            match apply_mailbox_patch(fix, scope, &mut clone, patch) {
-                Ok(()) => {
-                    accepted.retain(|(_, i, _)| *i != idx);
-                    accepted.push((id, idx, clone));
-                }
-                Err(err) => {
-                    not_updated.insert(id, err);
-                }
-            }
-        }
-        loop {
-            let mut overlay = fix.mailboxes.clone();
-            for (_, idx, clone) in &accepted {
-                overlay[*idx] = clone.clone();
-            }
-            let on_cycle = crate::jmap_scope::mailbox_parent_cycles(&overlay);
-            if on_cycle.is_empty() {
-                break;
-            }
-            let before = accepted.len();
-            accepted.retain(|(id, idx, clone)| {
-                let refuse =
-                    on_cycle.contains(id) && clone.parent_id != fix.mailboxes[*idx].parent_id;
-                if refuse {
-                    not_updated.insert(id.clone(), mailbox_cycle_error());
-                }
-                !refuse
-            });
-            if accepted.len() == before {
-                // Unreachable: every cycle in the overlay contains at
-                // least one changed parent edge. Refuse the lot rather
-                // than commit a cycle.
-                for (id, _, _) in accepted.drain(..) {
-                    not_updated.insert(id, mailbox_cycle_error());
-                }
-                break;
-            }
-        }
-        for (id, idx, clone) in accepted {
-            fix.mailboxes[idx] = clone;
-            diff.mailbox_updated.push(id.clone());
-            updated_out.insert(id, Value::Null);
-        }
-
-        // Destroys, judged against the state the call leaves behind.
-        // RFC 8621 §2.5: a mailbox still holding emails is
-        // `mailboxHasEmail`, one still parenting another mailbox is
-        // `mailboxHasChild`. A child destroyed in the same call stops
-        // blocking its parent, but only once it has ACTUALLY gone - a
-        // child refused for its emails keeps its parent alive, or the
-        // parent's destroy would strand it with a dangling `parentId`.
-        // So destroys run in waves: each wave takes every pending
-        // mailbox no surviving mailbox names as parent.
-        let mut pending: Vec<String> = Vec::new();
-        for raw in &destroys {
-            let id = scope.record_id(raw).filter(|id| {
-                fix.mailboxes
-                    .iter()
-                    .any(|m| &m.id == id && m.account_id == account_id)
-            });
-            match id {
-                Some(id) if !pending.contains(&id) => pending.push(id),
-                _ => {
-                    not_destroyed.insert(raw.clone(), set_error("notFound", "no such mailbox"));
-                }
-            }
-        }
-        pending.retain(|id| {
-            // Counts messages JMAP cannot see (IMAP `\Deleted`) too, on
-            // purpose: this destroy drops the mailbox without touching its
-            // members, so letting it through would leave a hidden email
-            // naming a gone mailbox. The cost is that a mailbox holding
-            // only hidden messages refuses with `mailboxHasEmail` while
-            // reporting `totalEmails: 0`, until IMAP expunges them.
-            let has_email = fix.emails.iter().any(|e| e.mailbox_ids.contains(id));
-            if has_email {
-                not_destroyed.insert(
-                    id.clone(),
-                    set_error(
-                        "mailboxHasEmail",
-                        "mailbox still contains emails; destroy them first",
+    // Creates run in dependency order (RFC 8620 §5.3: a create may
+    // reference another create in the same call, and the server must
+    // order them so the reference resolves). A create whose
+    // `parentId` is `#x`, with `x` a create of this call not yet
+    // processed, waits for a later pass. A pass that makes no
+    // progress leaves only creates waiting on each other - a cycle -
+    // and those are refused. A create that FAILS leaves any earlier
+    // mapping of its creation id in place, so `#x` then resolves to
+    // that (RFC 8620 §5.3: the most recent successful create wins).
+    let mut pending: Vec<(&String, &Value)> = creates.iter().collect();
+    while !pending.is_empty() {
+        let waiting_on_pending = |body: &Value, pending: &[(&String, &Value)]| {
+            body.get("parentId")
+                .and_then(Value::as_str)
+                .and_then(|p| p.strip_prefix('#'))
+                .is_some_and(|x| pending.iter().any(|(cid, _)| cid.as_str() == x))
+        };
+        let (ready, rest): (Vec<_>, Vec<_>) = pending
+            .iter()
+            .copied()
+            .partition(|(_, body)| !waiting_on_pending(body, &pending));
+        if ready.is_empty() {
+            for (client_id, _) in rest {
+                not_created.insert(
+                    client_id.clone(),
+                    invalid_property(
+                        "parentId",
+                        "parentId references a mailbox created in this call that \
+                         itself waits on this one (creation reference cycle)",
                     ),
                 );
             }
-            !has_email
-        });
-        loop {
-            let (ready, blocked): (Vec<String>, Vec<String>) =
-                pending.into_iter().partition(|id| {
-                    !fix.mailboxes
-                        .iter()
-                        .any(|m| m.parent_id.as_deref() == Some(id.as_str()))
+            break;
+        }
+        for (client_id, body) in ready {
+            let seq = fix.synthetic_mailbox_seq;
+            let built = build_mailbox_from_create(fix, SetScope::new(account_id, created), body)
+                .and_then(|mailbox| {
+                    if sequential {
+                        let mut candidate = fix.mailboxes.clone();
+                        candidate.push(mailbox.clone());
+                        fix.check_mailbox_edit(&candidate, &diff)
+                            .map_err(|reason| set_error("invalidProperties", &reason))?;
+                    }
+                    Ok(mailbox)
                 });
-            pending = blocked;
-            if ready.is_empty() {
-                break;
-            }
-            fix.mailboxes.retain(|m| !ready.contains(&m.id));
-            for id in ready {
-                diff.mailbox_destroyed.push(id.clone());
-                diff.mailbox_destroyed_accounts.push(account_id.clone());
-                destroyed_out.push(id);
+            match built {
+                Ok(mailbox) => {
+                    let server_id = mailbox.id.clone();
+                    fix.mailboxes.push(mailbox);
+                    diff.mailbox_created.push(server_id.clone());
+                    created.insert(client_id, &server_id);
+                    created_out.insert(
+                        client_id.clone(),
+                        json!({
+                            "id": server_id,
+                            "totalEmails": 0,
+                            "unreadEmails": 0,
+                            "totalThreads": 0,
+                            "unreadThreads": 0,
+                            "myRights": {
+                                "mayReadItems": true,
+                                "mayAddItems": true,
+                                "mayRemoveItems": true,
+                                "maySetSeen": true,
+                                "maySetKeywords": true,
+                                "mayCreateChild": true,
+                                "mayRename": true,
+                                "mayDelete": true,
+                                "maySubmit": true,
+                            },
+                        }),
+                    );
+                }
+                Err(err) => {
+                    fix.synthetic_mailbox_seq = seq;
+                    not_created.insert(client_id.clone(), err);
+                }
             }
         }
-        for id in pending {
+        pending = rest;
+    }
+
+    // Updates: locate by (accountId, id), patch a clone. `parentId`
+    // is checked per record (exists in the account, not the mailbox
+    // itself) inside `apply_mailbox_patch`, but a CYCLE is a property
+    // of the batch's final forest, not of one record: RFC 8620 §5.3
+    // allows a transiently invalid intermediate state when the final
+    // state is valid (A drops its parent B while B moves under A), so
+    // the check runs on the overlay of every accepted clone. Each
+    // round refuses the parent-changing updates sitting on a cycle
+    // and re-checks; the pre-call forest is acyclic, so reverting
+    // converges.
+    let scope = SetScope::new(account_id, created);
+    let mut accepted: Vec<(String, usize, Mailbox)> = Vec::new();
+    for (raw_id, patch) in updates {
+        let Some((id, idx)) = scope.record_id(raw_id).and_then(|id| {
+            fix.mailboxes
+                .iter()
+                .position(|m| m.id == id && m.account_id == account_id)
+                .map(|idx| (id, idx))
+        }) else {
+            not_updated.insert(raw_id.clone(), set_error("notFound", "no such mailbox"));
+            continue;
+        };
+        let mut clone = accepted
+            .iter()
+            .find(|(_, i, _)| *i == idx)
+            .map_or_else(|| fix.mailboxes[idx].clone(), |(_, _, m)| m.clone());
+        let result = apply_mailbox_patch(fix, scope, &mut clone, patch).and_then(|()| {
+            if sequential {
+                let mut candidate = fix.mailboxes.clone();
+                candidate[idx] = clone.clone();
+                fix.check_mailbox_edit(&candidate, &diff)
+                    .map_err(|reason| set_error("invalidProperties", &reason))?;
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) if sequential => {
+                fix.mailboxes[idx] = clone;
+                diff.mailbox_updated.push(id.clone());
+                updated_out.insert(id, Value::Null);
+            }
+            Ok(()) => {
+                accepted.retain(|(_, i, _)| *i != idx);
+                accepted.push((id, idx, clone));
+            }
+            Err(err) => {
+                not_updated.insert(id, err);
+            }
+        }
+    }
+    while !accepted.is_empty() {
+        let mut overlay = fix.mailboxes.clone();
+        for (_, idx, clone) in &accepted {
+            overlay[*idx] = clone.clone();
+        }
+        let on_cycle = crate::jmap_scope::mailbox_parent_cycles(&overlay);
+        if on_cycle.is_empty() {
+            break;
+        }
+        let before = accepted.len();
+        accepted.retain(|(id, idx, clone)| {
+            let refuse = on_cycle.contains(id) && clone.parent_id != fix.mailboxes[*idx].parent_id;
+            if refuse {
+                not_updated.insert(id.clone(), mailbox_cycle_error());
+            }
+            !refuse
+        });
+        if accepted.len() == before {
+            // Unreachable: every cycle in the overlay contains at
+            // least one changed parent edge. Refuse the lot rather
+            // than commit a cycle.
+            for (id, _, _) in accepted.drain(..) {
+                not_updated.insert(id, mailbox_cycle_error());
+            }
+            break;
+        }
+    }
+    for (id, idx, clone) in accepted {
+        fix.mailboxes[idx] = clone;
+        diff.mailbox_updated.push(id.clone());
+        updated_out.insert(id, Value::Null);
+    }
+
+    // Destroys, judged against the state the call leaves behind.
+    // RFC 8621 §2.5: a mailbox still holding emails is
+    // `mailboxHasEmail`, one still parenting another mailbox is
+    // `mailboxHasChild`. A child destroyed in the same call stops
+    // blocking its parent, but only once it has ACTUALLY gone - a
+    // child refused for its emails keeps its parent alive, or the
+    // parent's destroy would strand it with a dangling `parentId`.
+    // So destroys run in waves: each wave takes every pending
+    // mailbox no surviving mailbox names as parent.
+    let mut pending: Vec<String> = Vec::new();
+    for raw in destroys {
+        let id = scope.record_id(raw).filter(|id| {
+            fix.mailboxes
+                .iter()
+                .any(|m| &m.id == id && m.account_id == account_id)
+        });
+        match id {
+            Some(id) if !pending.contains(&id) => pending.push(id),
+            _ => {
+                not_destroyed.insert(raw.clone(), set_error("notFound", "no such mailbox"));
+            }
+        }
+    }
+    pending.retain(|id| {
+        // Counts messages JMAP cannot see (IMAP `\Deleted`) too, on
+        // purpose: this destroy drops the mailbox without touching its
+        // members, so letting it through would leave a hidden email
+        // naming a gone mailbox. The cost is that a mailbox holding
+        // only hidden messages refuses with `mailboxHasEmail` while
+        // reporting `totalEmails: 0`, until IMAP expunges them.
+        let has_email = fix.emails.iter().any(|e| e.mailbox_ids.contains(id));
+        if has_email {
             not_destroyed.insert(
-                id,
+                id.clone(),
                 set_error(
-                    "mailboxHasChild",
-                    "mailbox still has child mailboxes; move or destroy them first",
+                    "mailboxHasEmail",
+                    "mailbox still contains emails; destroy them first",
                 ),
             );
         }
-
-        diff
+        !has_email
     });
-    let new_state = fixture.state_for(&account_id).to_string();
+    loop {
+        let (ready, blocked): (Vec<String>, Vec<String>) = pending.into_iter().partition(|id| {
+            !fix.mailboxes
+                .iter()
+                .any(|m| m.parent_id.as_deref() == Some(id.as_str()))
+        });
+        pending = blocked;
+        if ready.is_empty() {
+            break;
+        }
+        fix.mailboxes.retain(|m| !ready.contains(&m.id));
+        for id in ready {
+            diff.mailbox_destroyed.push(id.clone());
+            diff.mailbox_destroyed_accounts.push(account_id.to_string());
+            destroyed_out.push(id);
+        }
+    }
+    for id in pending {
+        not_destroyed.insert(
+            id,
+            set_error(
+                "mailboxHasChild",
+                "mailbox still has child mailboxes; move or destroy them first",
+            ),
+        );
+    }
 
-    Ok(set_response(
-        &account_id,
-        &old_state,
-        &new_state,
-        created_out,
-        not_created,
-        updated_out,
-        not_updated,
-        destroyed_out,
-        not_destroyed,
-    ))
+    let state = fix.state_for(account_id);
+    (
+        diff,
+        set_response(
+            account_id,
+            state,
+            state,
+            created_out,
+            not_created,
+            updated_out,
+            not_updated,
+            destroyed_out,
+            not_destroyed,
+        ),
+    )
 }
 
 /// The `SetError` for a `parentId` change that would put a mailbox on a
@@ -4028,6 +4094,48 @@ pub(crate) fn set_response(
 mod tests {
     use super::*;
     use crate::fixture::{Account, Body, Email, Fixture, Mailbox, Role};
+
+    #[test]
+    fn mailbox_set_validates_the_final_paths_and_replays_conflicts() {
+        let mut fixture = fix();
+        fixture.observe_mailbox_paths();
+        let mut ids = CreatedIds::default();
+        let initial = mailbox_set(
+            &mut fixture,
+            &json!({
+                "accountId": "acct",
+                "create": { "a": { "name": "A" }, "b": { "name": "B" } }
+            }),
+            &mut ids,
+        )
+        .unwrap();
+        let a = initial["created"]["a"]["id"].as_str().unwrap();
+        let b = initial["created"]["b"]["id"].as_str().unwrap();
+        let swapped = mailbox_set(
+            &mut fixture,
+            &json!({
+                "accountId": "acct",
+                "update": { (a): { "name": "B" }, (b): { "name": "A" } }
+            }),
+            &mut ids,
+        )
+        .unwrap();
+        assert!(swapped["updated"].get(a).is_some(), "{swapped}");
+        assert!(swapped["updated"].get(b).is_some(), "{swapped}");
+        assert_eq!(fixture.imap_uidvalidity(a), 2);
+        assert_eq!(fixture.imap_uidvalidity(b), 2);
+        let failed = mailbox_set(&mut fixture, &json!({
+            "accountId": "acct",
+            "create": { "a": { "name": "archive" }, "child": { "name": "Child", "parentId": "#a" } }
+        }), &mut ids).unwrap();
+        assert_eq!(failed["notCreated"]["a"]["type"], "invalidProperties");
+        let child = failed["created"]["child"]["id"].as_str().unwrap();
+        assert_eq!(
+            fixture.mailbox_by_id(child).unwrap().parent_id.as_deref(),
+            Some(a)
+        );
+        assert_eq!(ids.resolve("#a").as_deref(), Some(a));
+    }
 
     /// Test-local stand-in for the old `Utc.with_ymd_and_hms`.
     fn utc_ymd_hms(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> Option<jiff::Timestamp> {

@@ -3511,3 +3511,48 @@ async fn gmail_write_verbs_consult_lua_hooks_before_any_change() {
     );
     assert_eq!(fix.emails.len(), 5);
 }
+
+#[tokio::test]
+async fn nested_labels_round_trip_and_refuse_conflicting_renames() {
+    let handle = label_scenario();
+    let app = bulk_router(&handle);
+    let labels = "/gmail/v1/users/me/labels";
+    for name in ["A", "B", "A/X", "B/X", "Missing/a~b"] {
+        let (status, label) =
+            post_json(app.clone(), labels, serde_json::json!({ "name": name })).await;
+        assert_eq!(status, StatusCode::OK, "{label}");
+        assert_eq!(label["name"], name);
+    }
+    let (_, list) = get_json_with(app.clone(), labels).await;
+    let listed = user_labels(&list);
+    let (child_id, _) = listed.iter().find(|(_, name)| name == "A/X").unwrap();
+    let uri = format!("{labels}/{child_id}");
+    let (status, _) = write_json(
+        app.clone(),
+        "PATCH",
+        &uri,
+        serde_json::json!({ "name": "B/x" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, patched) = write_json(
+        app.clone(),
+        "PATCH",
+        &uri,
+        serde_json::json!({ "name": "B/Y" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["name"], "B/Y");
+    assert_eq!(patched["id"], child_id.as_str());
+    let suffix = child_id.strip_prefix("Label_").unwrap();
+    let fix = handle.fixture.read().unwrap();
+    let mailbox = fix.mailbox_by_id(suffix).unwrap();
+    assert_eq!(mailbox.name, "Y");
+    assert_eq!(
+        fix.mailbox_by_id(mailbox.parent_id.as_deref().unwrap())
+            .unwrap()
+            .name,
+        "B"
+    );
+}

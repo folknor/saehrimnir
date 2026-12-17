@@ -709,7 +709,7 @@ async fn put_keeps_unmodelled_properties_and_reads_apple_labels() {
         item1.X-ABLabel:_$!<Work>!$_\r\n\
         ORG:A\r\nitem2.ORG:B\r\n\
         item7.URL:https://example.test\r\nITEM7.X-ABLabel:Homepage\r\n\
-        END:VCARD\r\n";
+        REV:20260102T030405,5+0200\r\nEND:VCARD\r\n";
     let (status, etag) = put(&app, C1, card).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     // The served card is not the body sent: no strong ETag on the PUT.
@@ -727,6 +727,7 @@ async fn put_keeps_unmodelled_properties_and_reads_apple_labels() {
         "X-CUSTOM;X-P=1:value\\, kept\r\n",
         "item3.URL:https://example.test\r\n",
         "item3.X-ABLabel:Homepage\r\n",
+        "REV:2026-01-02T01:04:05.5Z\r\n",
     ] {
         assert!(body.contains(line), "missing {line:?} in {body}");
     }
@@ -1325,4 +1326,35 @@ async fn addressbook_query_uses_the_registered_unicode_casemap() {
     let (status, response) = dav_xml(&app, "REPORT", BOOK, &query).await;
     assert_eq!(status, StatusCode::MULTI_STATUS);
     assert!(response.contains(&href), "{response}");
+}
+
+#[tokio::test]
+async fn revision_round_trips_and_graph_content_edit_clears_it() {
+    let (app, handle) = shared_router();
+    let card = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:contact-001\r\nFN:Ada\r\n\
+        REV;VALUE=timestamp:20260102T030405+0200\r\nEND:VCARD\r\n";
+    assert_eq!(put(&app, C1, card).await.0, StatusCode::NO_CONTENT);
+    let (_, _, body) = get(&app, C1).await;
+    assert!(body.contains("REV:2026-01-02T01:04:05Z\r\n"), "{body}");
+    assert!(stored(&handle).vcard.lines.is_empty());
+    assert!(put(&app, C1, &body).await.1.is_some());
+
+    let graph = saehrimnir::graph::router(saehrimnir::graph::AppState::for_test(handle));
+    let response = graph
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/v1.0/me/contacts/contact-001")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"displayName":"Changed","lastModifiedDateTime":"2026-01-02T01:04:05Z"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (_, _, body) = get(&app, C1).await;
+    assert!(body.contains("FN:Changed\r\n"), "{body}");
+    assert!(!body.contains("REV:"), "{body}");
 }

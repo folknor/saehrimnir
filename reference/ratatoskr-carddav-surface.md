@@ -201,10 +201,25 @@ cleared name binds no N, and neither does a PUT that changes FN while
 echoing the N this server served for the old name (the client's rename
 keeps every line it did not edit).
 
+### Revision dates
+
+`REV` carries the shared contact modification instant. PUT accepts a
+single ungrouped `REV` with a complete date-time and explicit offset.
+Both the extended vCard 3.0 and basic vCard 4.0 forms are understood.
+A date-only or floating revision and the vCard 4.0 `CREATED` property
+are refused with 400. The mock accepts fractional seconds in either form. The served vCard
+3.0 writes a known revision as an extended UTC date-time.
+
+A content edit with an omitted or echoed revision clears it. A PUT
+with no content change retains the previous revision when it omits
+`REV`. MOVE keeps the date because it changes only the address book.
+Edits made through another protocol use the same shared revision
+rule. Creation metadata is carried through PUT and MOVE.
+
 ### Properties the model has no slot for
 
-The model stores UID, FN, N, EMAIL, TEL, ORG, TITLE, ADR, NOTE and
-PHOTO. Every other property a PUT carries (`BDAY`, `URL`, `NICKNAME`,
+The model stores UID, FN, N, EMAIL, TEL, ORG, TITLE, ADR, NOTE, PHOTO
+and REV. Every other property a PUT carries (`BDAY`, `URL`, `NICKNAME`,
 `X-...`) is stored or refused, never dropped:
 
 - Stored as CardDAV-only residue (`Contact::vcard`), each unfolded
