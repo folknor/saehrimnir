@@ -86,22 +86,29 @@ const PROPFIND_CALENDARS: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 
 #[tokio::test]
 async fn options_advertises_dav_class_and_caldav_verbs() {
-    let resp = router()
-        .oneshot(
-            Request::builder()
-                .method("OPTIONS")
-                .uri("/")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let dav = resp.headers().get("DAV").unwrap().to_str().unwrap();
-    assert!(dav.contains("calendar-access"), "DAV header: {dav}");
-    let allow = resp.headers().get("Allow").unwrap().to_str().unwrap();
-    for verb in ["PROPFIND", "REPORT", "GET", "PUT", "DELETE"] {
-        assert!(allow.contains(verb), "Allow missing {verb}: {allow}");
+    let app = router();
+    for path in [
+        "/",
+        "/principals/account-1/",
+        "/calendars/account-1/cal-work/",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["DAV"], "1, calendar-access");
+        let allow = resp.headers().get("Allow").unwrap().to_str().unwrap();
+        for verb in ["PROPFIND", "REPORT", "GET", "PUT", "DELETE"] {
+            assert!(allow.contains(verb), "Allow missing {verb}: {allow}");
+        }
     }
 }
 
@@ -1517,6 +1524,62 @@ END:VCALENDAR\r\n";
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=4"));
     assert!(body.contains("EXDATE:20260415T140000Z"));
+}
+
+#[tokio::test]
+async fn fixture_email_alarms_serve_custom_fields_and_keep_legacy_defaults() {
+    let lua = r#"
+        fixture { name = "custom alarm" }
+        account { id = "owner", name = "owner@example.test" }
+        calendar { id = "work", name = "Work" }
+        event {
+            id = "ev", calendar_id = "work", subject = "Meeting",
+            start = "2026-06-02T09:00:00Z", ["end"] = "2026-06-02T10:00:00Z",
+            reminders = {{
+                trigger = "-PT15M", action = "email",
+                email = {
+                    recipients = {"ops%team@example.test", "watch@example.test"},
+                    subject = "Ops, review", body = "First; line\nSecond line"
+                }
+            }}
+        }
+    "#;
+    let fix = saehrimnir::lua::load_source(lua, "custom alarm").unwrap();
+    let app = caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)));
+    let uri = "/calendars/owner/work/ev.ics";
+    let (status, body) = send_with(app.clone(), "GET", uri, None, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains(concat!(
+            "BEGIN:VALARM\r\nACTION:email\r\n",
+            "DESCRIPTION:First\\; line\\nSecond line\r\nSUMMARY:Ops\\, review\r\n",
+            "ATTENDEE:mailto:ops%25team@example.test\r\nATTENDEE:mailto:watch@example.test\r\n",
+            "TRIGGER:-PT15M\r\nEND:VALARM\r\n",
+        )),
+        "{body}"
+    );
+    let (status, _) = send_with(app.clone(), "PUT", uri, None, &body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, echoed) = send_with(app, "GET", uri, None, "").await;
+    assert_eq!(echoed, body);
+
+    let fix = fixture::load(std::path::Path::new("fixtures/calendar-pull-small.toml")).unwrap();
+    let app = caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)));
+    let (_, body) = send_with(
+        app,
+        "GET",
+        "/calendars/account-1/cal-work/ev-reminders.ics",
+        None,
+        "",
+    )
+    .await;
+    assert!(
+        body.contains(concat!(
+            "ACTION:EMAIL\r\nDESCRIPTION:Reminder\r\nSUMMARY:Reminder\r\n",
+            "ATTENDEE:mailto:test@example.com\r\nTRIGGER;RELATED=END:-PT5M\r\n"
+        )),
+        "{body}"
+    );
 }
 
 /// A zoned event survives the GET -> edit -> PUT round trip a CalDAV
@@ -3322,6 +3385,9 @@ async fn scheduling_outbox_reserves_the_calendar_name_only_when_enabled() {
         let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), status);
         assert_eq!(response.headers()[header::ALLOW], "POST, OPTIONS");
+        if method == "OPTIONS" {
+            assert_eq!(response.headers()["DAV"], "1, calendar-access");
+        }
     }
     handle.write().unwrap().caldav.scheduling = false;
     assert_eq!(
@@ -3332,6 +3398,19 @@ async fn scheduling_outbox_reserves_the_calendar_name_only_when_enabled() {
         call_with(&app, "PROPFIND", path, &[], "").await,
         StatusCode::MULTI_STATUS
     );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri(path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["DAV"], "1, calendar-access");
     assert_eq!(
         call_with(&app, "POST", path, &[], "").await,
         StatusCode::NOT_FOUND

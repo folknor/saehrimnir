@@ -737,6 +737,7 @@ pub(super) fn parse_alerts(
                 absolute,
                 related_end,
                 action,
+                email: None,
                 ical: None,
             };
             let existing = key
@@ -1749,6 +1750,7 @@ mod tests {
                     absolute: false,
                     related_end: false,
                     action: Some("DISPLAY".into()),
+                    email: None,
                     ical: None,
                 },
                 crate::fixture::Reminder {
@@ -1756,6 +1758,7 @@ mod tests {
                     absolute: true,
                     related_end: false,
                     action: None,
+                    email: None,
                     ical: None,
                 },
             ],

@@ -628,10 +628,9 @@ time_zone = "Europe/Oslo"    # optional; the zone a timed event is
 reminders = [                # optional; VALARM (CalDAV) + JSCalendar
                              # `alerts` (JMAP). Graph / Google omit.
     { trigger = "-PT15M" },                       # relative-to-start
-    { trigger = "-PT5M", related_end = true,      # relative-to-end
-      action = "EMAIL" },
-    { trigger = "20260602T133000Z",               # absolute (iCal UTC)
-      absolute = true },
+    # Relative to the end, with explicit email delivery fields.
+    { trigger = "-PT5M", related_end = true, action = "EMAIL", email = { recipients = ["me@example.test"], subject = "Reminder", body = "Check the agenda" } },
+    { trigger = "20260602T133000Z", absolute = true }, # absolute (iCal UTC)
 ]
 raw_ical = """..."""         # optional; verbatim iCalendar body served
                              # by CalDAV GET / REPORT instead of the
@@ -651,6 +650,14 @@ raw_ical = """..."""         # optional; verbatim iCalendar body served
                              # reference/ratatoskr-caldav-surface.md).
                              # Graph / JMAP / Google ignore it.
 ```
+
+An EMAIL reminder may include an `email` table with `recipients` (a
+nonempty array of bare mailbox addresses), `subject`, and `body`.
+This table is available in TOML and Lua, including occurrence edits.
+Subject and body are iCalendar TEXT. Tabs and line breaks are accepted,
+and other ASCII control characters are refused. Without the table,
+CalDAV uses the calendar owner's address and `Reminder` for both text
+fields. JMAP projects the trigger and action.
 
 All-day events emit a `VALUE=DATE` DTSTART/DTEND on CalDAV (not a
 bare `X-MICROSOFT-CDO-ALLDAYEVENT` hint) with an exclusive end
@@ -1349,7 +1356,7 @@ scheduling = true   # default
 caldav({ scheduling = false })
 ```
 
-Whether the CalDAV surface advertises RFC 6638 scheduling. It exists
+Whether the CalDAV surface exposes explicit RSVP discovery and reply capture. It exists
 because a client can DERIVE a capability from discovery rather than
 hardcoding it: ratatoskr's client reports whether event RSVP is supported from whether
 the principal PROPFIND returns BOTH a `CALDAV:schedule-outbox-URL`

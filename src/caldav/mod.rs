@@ -206,7 +206,7 @@ enum ResourcePath {
         calendar_id: String,
         event_id: String,
     },
-    /// RFC 6638 scheduling outbox (`/calendars/{user}/outbox/`).
+    /// Explicit scheduling outbox (`/calendars/{user}/outbox/`).
     /// The client POSTs the iTIP REPLY here during an RSVP.
     ScheduleOutbox,
     Unknown,
@@ -298,7 +298,7 @@ fn propfind_principal(
         props.add(xml::CALDAV, "calendar-user-address-set", || {
             href_property(
                 "C:calendar-user-address-set",
-                &crate::fixture::mailto_address(&principal_email(fixture, user)),
+                &principal_calendar_address(fixture, user),
             )
         });
         props.add(xml::CALDAV, "schedule-outbox-URL", || {
@@ -313,11 +313,13 @@ fn propfind_principal(
     ms.respond()
 }
 
-/// The principal's email, falling back to a deterministic mock address.
-fn principal_email(fixture: &crate::fixture::Fixture, user: &str) -> String {
+/// The principal's calendar address, shared by discovery and email alarms.
+fn principal_calendar_address(fixture: &crate::fixture::Fixture, user: &str) -> String {
     match fixture.account(user) {
-        Some(a) if a.name.contains('@') => a.name.clone(),
-        _ => format!("{user}@saehrimnir.test"),
+        Some(account) if account.name.contains('@') => {
+            crate::fixture::mailto_address(&account.name)
+        }
+        _ => crate::fixture::mailto_address(&format!("{user}@saehrimnir.test")),
     }
 }
 
@@ -752,7 +754,7 @@ impl ReportProps {
         props.add(xml::CALDAV, "calendar-data", || {
             format!(
                 "<C:calendar-data>{}</C:calendar-data>",
-                xml::escape(&event_body(ev))
+                xml::escape(&event_body(fixture, ev))
             )
         });
         props.write(ms, href);
@@ -806,10 +808,11 @@ fn report_multiget(
 /// or a deliberately malformed body staging a per-resource parse
 /// failure), otherwise the structured projection through
 /// `ical::event_to_ical`.
-fn event_body(ev: &crate::fixture::Event) -> String {
-    ev.raw_ical
-        .clone()
-        .unwrap_or_else(|| ical::event_to_ical(ev))
+fn event_body(fixture: &crate::fixture::Fixture, ev: &crate::fixture::Event) -> String {
+    ev.raw_ical.clone().unwrap_or_else(|| {
+        let owner_address = principal_calendar_address(fixture, &ev.account_id);
+        ical::event_to_ical(ev, &owner_address)
+    })
 }
 
 fn handle_get(state: &AppState, path: &str) -> Response {
@@ -824,7 +827,7 @@ fn handle_get(state: &AppState, path: &str) -> Response {
         } if fixture.calendars_for(&user).any(|c| c.id == calendar_id) => {
             match calendar_events(&fixture, &user, &calendar_id).find(|e| e.id == event_id) {
                 Some(ev) => {
-                    let body = event_body(ev);
+                    let body = event_body(&fixture, ev);
                     let etag = event_etag(&fixture, &ev.id);
                     Response::builder()
                         .status(StatusCode::OK)
@@ -1014,10 +1017,12 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
     if let Err(msg) = new_event.check_series() {
         return bad_request(&format!("PUT body: {msg}"));
     }
+    let owner_address = principal_calendar_address(&fixture, &user);
     if let Err(msg) = ical::apply_detached(
         &mut new_event,
         existing_idx.map(|idx| &fixture.events[idx]),
         detached,
+        &owner_address,
     ) {
         return bad_request(&format!("PUT body: {msg}"));
     }
@@ -1026,7 +1031,7 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
     // record and serves its own projection, so the tag is returned only
     // when that projection IS the request body, byte for byte; otherwise
     // the client must GET (or PROPFIND) for the validator.
-    let stored_verbatim = ical::event_to_ical(&new_event) == body_str;
+    let stored_verbatim = ical::event_to_ical(&new_event, &owner_address) == body_str;
     let was_create = existing_idx.is_none();
     fixture.mutate(|f| match existing_idx {
         Some(idx) => {
@@ -1176,13 +1181,9 @@ fn delete_calendar(
         .expect("static calendar DELETE response builds")
 }
 
-/// Accept an iTIP REPLY POSTed to the scheduling outbox. The client's
-/// CalDAV RSVP posts a `text/calendar` REPLY here carrying `Originator`
-/// (the replying user) and `Recipient` (the organizer) headers, and
-/// checks the HTTP status only - no schedule-response XML, no inbox, no
-/// free-busy. v0 records the reply (headers + iTIP body) in the request
-/// log for observability and returns a bare 200. The durable
-/// participation-status change lands via the follow-up PUT, not here.
+/// Capture the client's explicit iTIP REPLY with its Originator and
+/// Recipient headers and return a bare 200. The client accepts the empty
+/// body as success. Its follow-up PUT persists the participation status.
 fn handle_schedule_outbox(
     state: &AppState,
     path: &str,
@@ -1222,11 +1223,10 @@ fn precondition_failed(msg: &str) -> Response {
     (StatusCode::PRECONDITION_FAILED, msg.to_string()).into_response()
 }
 
-/// `OPTIONS *` and `OPTIONS /` advertise the verbs we support plus
-/// the DAV class headers ratatoskr's client checks during
-/// discovery. v0 advertises class 1 (WebDAV) plus
-/// `calendar-access` (RFC 4791); ACLs and free-busy are out of
-/// scope.
+/// OPTIONS advertises WebDAV class 1 and calendar access on every path.
+/// The explicit RSVP POST captures a reply. RFC 6638 calendar-auto-schedule
+/// promises server-generated scheduling messages on calendar writes, and the
+/// draft calendar-schedule token promises per-recipient results and an inbox.
 fn handle_options(allow: &str) -> Response {
     Response::builder()
         .status(StatusCode::OK)

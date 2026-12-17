@@ -181,8 +181,9 @@ contract harness scripts can rely on.
   and never reaches the recorder. A command carrying client
   literals is recorded once, whole, each literal in its wire form
   `{n}\r\n<payload>`, except `APPEND`, whose literal is the whole
-  message: its `detail.args` is `"<mailbox>" <n> octets` (empty when
-  the command does not parse). A command refused while it is being framed
+  message: its `detail.args` is `"<mailbox>" <n> octets`, with the
+  mailbox operand still in its wire encoding (empty when the command
+  does not parse). A command refused while it is being framed
   (oversized literal, `{n+}`, non-UTF-8 bytes) is answered `BAD`
   and not recorded.
 - `detail.attrs` (UID FETCH only): the parsed FETCH item list as a
@@ -327,7 +328,7 @@ Every CalDAV request records a middleware-style row:
   `Destination` is not recorded.
 - `detail.query`: the raw query string (or `null`).
 
-The RFC 6638 scheduling-outbox POST
+The explicit scheduling-outbox POST
 (`POST /calendars/{user}/outbox/`, the iTIP REPLY the client submits
 during an RSVP) additionally appends a second row:
 

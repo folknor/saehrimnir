@@ -153,8 +153,7 @@ pub struct Fixture {
     pub oauth: OAuthConfig,
     pub jmap: JmapConfig,
     /// CalDAV server-capability configuration. Defaults to
-    /// "advertises RFC 6638 scheduling", which is what every fixture
-    /// authored before the block existed gets. See [`CalDavConfig`].
+    /// exposing explicit RSVP discovery and reply capture. See [`CalDavConfig`].
     pub caldav: CalDavConfig,
     /// SMTP provider behaviour. Defaults to "a submission is captured
     /// and filed nowhere". See [`SmtpConfig`].
@@ -487,6 +486,15 @@ pub struct MailboxIncarnations {
 }
 
 impl MailboxIncarnations {
+    fn max_validity(&self) -> u32 {
+        self.uidvalidity
+            .values()
+            .chain(self.vacated.values())
+            .copied()
+            .max()
+            .unwrap_or(1)
+    }
+
     fn next_validity(&self, floor: u32) -> Result<u32, &'static str> {
         floor
             .checked_add(1)
@@ -1813,31 +1821,30 @@ impl Fixture {
         true
     }
 
-    /// Move a nonzero epoch past `high_water` (a reset's rewind: the
-    /// value [`Self::uidvalidity_high_water`] read before the image was
-    /// swapped). No-op without an epoch, keeping resets deterministic.
-    pub fn advance_uidvalidity_epoch(&mut self, high_water: u32) {
-        let inc = &mut self.account_logs.incarnations;
-        if inc.epoch != 0 {
-            inc.epoch = inc.epoch.max(high_water);
-        }
+    /// Prepare a rewind from the current image. The caller holds the
+    /// fixture write guard through this check and the eventual swap.
+    pub(crate) fn rewound(&self, baseline: &Self) -> Result<Self, &'static str> {
+        let epoch = if self.uidvalidity_epoch() == 0 {
+            0
+        } else {
+            let high_water = self.uidvalidity_high_water();
+            high_water
+                .checked_add(baseline.account_logs.incarnations.max_validity())
+                .ok_or("UIDVALIDITY is exhausted")?;
+            high_water
+        };
+        let mut rewound = baseline.clone();
+        rewound.account_logs.incarnations.epoch = epoch;
+        // Even a deterministic rewind invalidates existing selections.
+        rewound.reset_epoch = self.reset_epoch + 1;
+        Ok(rewound)
     }
 
-    /// Highest UIDVALIDITY this fixture has ever reported for any
-    /// mailbox or path (live, destroyed or vacated), epoch included. A
-    /// reset under an epoch moves the epoch to this value, so every
-    /// rewound mailbox reports strictly above anything the previous run
-    /// handed out.
+    /// Highest UIDVALIDITY for any mailbox or path (live, destroyed or
+    /// vacated), including the epoch.
     pub fn uidvalidity_high_water(&self) -> u32 {
         let inc = &self.account_logs.incarnations;
-        inc.epoch
-            + inc
-                .uidvalidity
-                .values()
-                .chain(inc.vacated.values())
-                .copied()
-                .max()
-                .unwrap_or(1)
+        inc.epoch + inc.max_validity()
     }
 
     /// Check the complete proposed tree before anything is published.
@@ -4327,7 +4334,7 @@ pub struct AnnounceTrigger {
 
 /// Fixture-side CalDAV server capabilities.
 ///
-/// One knob today: whether the server advertises RFC 6638 scheduling.
+/// One knob today: whether the mock exposes explicit RSVP discovery and the outbox.
 /// It exists because a client can DERIVE a capability from discovery
 /// rather than hardcoding it - the CalDAV client computes
 /// whether it supports event RSVP from whether the principal PROPFIND
@@ -4755,6 +4762,8 @@ pub struct Reminder {
     /// Provider action (`DISPLAY` / `EMAIL` / `AUDIO`). Defaults to
     /// `DISPLAY` on emit when absent.
     pub action: Option<String>,
+    /// Fixture-authored delivery fields for a synthesized EMAIL alarm.
+    pub email: Option<ReminderEmail>,
     /// The alarm exactly as a CalDAV PUT wrote it: its unfolded content
     /// lines between `BEGIN:VALARM` and `END:VALARM`, in order. CalDAV
     /// serves these instead of the form synthesized from the fields above
@@ -4764,6 +4773,14 @@ pub struct Reminder {
     /// Only CalDAV can spell that content; JMAP projects the fields.
     /// `None` for an alarm authored any other way.
     pub ical: Option<Vec<String>>,
+}
+
+/// Delivery fields a fixture can supply for an EMAIL alarm.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ReminderEmail {
+    pub recipients: Vec<String>,
+    pub subject: String,
+    pub body: String,
 }
 
 impl Reminder {
@@ -7419,6 +7436,8 @@ pub(crate) struct RawReminder {
     pub(crate) related_end: bool,
     #[serde(default)]
     pub(crate) action: Option<String>,
+    #[serde(default)]
+    pub(crate) email: Option<ReminderEmail>,
 }
 
 impl TryFrom<RawReminder> for Reminder {
@@ -7430,6 +7449,7 @@ impl TryFrom<RawReminder> for Reminder {
             absolute: raw.absolute,
             related_end: raw.related_end,
             action: raw.action,
+            email: raw.email,
             ical: None,
         };
         if reminder.absolute {
@@ -7451,6 +7471,34 @@ impl TryFrom<RawReminder> for Reminder {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         }) {
             return Err("reminder action must be an iCalendar token".into());
+        }
+        if let Some(email) = &reminder.email {
+            if !reminder
+                .action
+                .as_deref()
+                .is_some_and(|action| action.eq_ignore_ascii_case("EMAIL"))
+            {
+                return Err("reminder email fields require action EMAIL".into());
+            }
+            if email.recipients.is_empty()
+                || email
+                    .recipients
+                    .iter()
+                    .any(|address| crate::addr_spec::AddrSpec::parse(address).is_none())
+            {
+                return Err(
+                    "reminder email recipients must contain at least one bare mailbox address"
+                        .into(),
+                );
+            }
+            if [&email.subject, &email.body].into_iter().any(|text| {
+                text.bytes()
+                    .any(|byte| byte.is_ascii_control() && !matches!(byte, b'\r' | b'\n' | b'\t'))
+            }) {
+                return Err(
+                    "reminder email subject and body contain an invalid control character".into(),
+                );
+            }
         }
         Ok(reminder)
     }
@@ -10581,6 +10629,85 @@ fn is_email_shaped(s: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn fixture_reset_preserves_live_state_when_uidvalidity_is_exhausted() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt as _;
+
+        let mut fixture = load(Path::new("fixtures/imap-uid-reset.toml")).unwrap();
+        // Use a baseline ledger above 1 to exercise the complete fit
+        // check, independently of the CLI's startup cap.
+        let inc = &mut fixture.account_logs.incarnations;
+        inc.epoch = 1000;
+        inc.uidvalidity.insert("mbx-inbox".into(), 2);
+        let shared = crate::shared::SharedHandles::for_test(fixture);
+        let router = crate::routes::router(crate::routes::AppState::for_test(shared.clone()));
+        let reset = || {
+            router.clone().oneshot(
+                Request::post("/test/fixture/reset")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+
+        {
+            let mut live = shared.fixture.write().unwrap();
+            let inc = &mut live.account_logs.incarnations;
+            inc.epoch = u32::MAX - 5;
+            inc.vacated.insert(("account-1".into(), "old".into()), 3);
+            assert_eq!(live.uidvalidity_high_water(), u32::MAX - 2);
+        }
+        assert_eq!(reset().await.unwrap().status(), StatusCode::NO_CONTENT);
+        {
+            let live = shared.fixture.read().unwrap();
+            assert_eq!(live.imap_uidvalidity("mbx-inbox"), u32::MAX);
+            assert_eq!(live.reset_epoch, 1);
+        }
+
+        *shared.change_cursor.lock().unwrap() = 1;
+        shared.latency.set("imap", 25);
+        shared
+            .request_log
+            .record("imap", "SELECT", serde_json::json!({}));
+        {
+            let mut live = shared.fixture.write().unwrap();
+            live.mutate(|f| {
+                let mut diff = MutationDiff::default();
+                f.destroy_mailbox_cascade(
+                    "mbx-archive",
+                    MemberPolicy::UnlinkDestroyOrphans,
+                    &mut diff,
+                );
+                diff
+            });
+        }
+        // MAX - 1 leaves room for a single unit, but the baseline needs
+        // two. MAX leaves no room at all.
+        for high_water in [u32::MAX, u32::MAX - 1] {
+            {
+                let mut live = shared.fixture.write().unwrap();
+                live.account_logs.incarnations.epoch = high_water - 2;
+            }
+            let response = reset().await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({ "error": "UIDVALIDITY is exhausted" })
+            );
+            assert_eq!(*shared.change_cursor.lock().unwrap(), 1);
+            assert_eq!(shared.latency.snapshot().get("imap"), Some(&25));
+            assert_eq!(shared.request_log.snapshot().len(), 1);
+            let live = shared.fixture.read().unwrap();
+            assert_eq!(live.imap_uidvalidity("mbx-inbox"), high_water);
+            assert_eq!(live.reset_epoch, 1);
+            assert!(live.mailbox_by_id("mbx-archive").is_none());
+        }
+    }
+
     /// A message's MODSEQ survives its transition leaving the bounded
     /// ring: a client that disconnected before the change must still
     /// see it through `CHANGEDSINCE`. A destroy drops the entry, and a
@@ -10665,6 +10792,28 @@ mod tests {
     fn parse(s: &str) -> Result<Fixture, String> {
         let raw: RawFixture = toml::from_str(s).map_err(|e| e.to_string())?;
         normalize(raw)
+    }
+
+    #[test]
+    fn toml_reminder_email_requires_an_email_action_and_valid_delivery_fields() {
+        let source = r#"
+            trigger = "-PT15M"
+            action = "EMAIL"
+            email = { recipients = ["user@example.test"], subject = "Subject", body = "Message" }
+        "#;
+        let parse = |text: &str| Reminder::try_from(toml::from_str::<RawReminder>(text).unwrap());
+        let email = parse(source).unwrap().email.unwrap();
+        assert_eq!(email.recipients, ["user@example.test"]);
+        assert_eq!(email.subject, "Subject");
+        assert_eq!(email.body, "Message");
+        for (from, to) in [
+            ("EMAIL", "DISPLAY"),
+            ("\"user@example.test\"", ""),
+            ("user@example.test", "mailto:user@example.test"),
+            ("Subject", "Subject\\u0000"),
+        ] {
+            assert!(parse(&source.replace(from, to)).is_err(), "{from} -> {to}");
+        }
     }
 
     #[test]

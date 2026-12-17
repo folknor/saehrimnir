@@ -164,7 +164,8 @@ NOT advertised in v0:
   encodes a literal slash as `~2F` and a tilde as `~7E`. The root
   names `INBOX` without the Inbox role and `#user` carry the prefix
   `~00` to keep their addresses distinct. CREATE and RENAME take
-  these same component spellings. Path matching folds ASCII case.
+  these same component spellings after modified UTF-7 decoding. Path
+  matching folds ASCII case on the decoded path.
 - Untagged response: `* LIST (attributes) "delimiter" name`. Parser:
   `parse.rs`.
   - Attributes: `\Noselect` skips the folder. RFC 6154 special-use
@@ -173,7 +174,7 @@ NOT advertised in v0:
     and used to tag folders.
   - Delimiter: string or NIL. Folder hierarchy separator (e.g., `/`).
   - Name: modified UTF-7 (RFC 3501 sec 5.1.3). Client decodes it to
-    UTF-8 (`client/mod.rs`). All-ASCII names need no encoding.
+    UTF-8 (`client/mod.rs`). A literal ampersand is spelled `&-`.
   - Casing: case-insensitive flag matching via `eq_ignore_ascii_case`
     in `client/mod.rs` and `parse.rs`.
 - After LIST, client sends `STATUS "folder" (MESSAGES UNSEEN)` per
@@ -585,6 +586,9 @@ transcripts stay byte-identical to a fresh process. The opt-in
 every reported UIDVALIDITY is the ledger value plus the epoch, and a
 reset moves the epoch to the highest value the run reported, so each
 rewound mailbox is a new incarnation a reconnecting client detects.
+When that offset plus the highest baseline ledger value would exceed
+`u32::MAX`, reset returns HTTP 409 and leaves the running fixture,
+cursor and volatile state intact.
 Without it: A client that
 reconnects and kept its UID cache from before the reset would see
 expunged UIDs return under the same UIDVALIDITY. A harness that
@@ -618,10 +622,16 @@ has no `MODSEQ` criterion in the mock, so it is not an enabler here.
   forms in server responses. The mock writes an astring as a quoted
   string unless it is non-ASCII or holds CR / LF, which go out as
   literals (`imap_astring`); message bodies go out as literals.
+- Mailbox operands (including LIST reference and pattern) are decoded
+  from canonical modified UTF-7 after string framing and before path
+  lookup or matching. Invalid encodings receive tagged `BAD`.
+  LIST, STATUS, MYRIGHTS and ACL emit the projected mailbox path in
+  modified UTF-7 as a quoted string. LOGIN credentials and ACL
+  identifiers use ordinary astring framing.
 - Client-sent literals (RFC 3501 4.3) are read by octet count wherever
   the grammar takes a string: every astring argument (LOGIN, SELECT,
   LIST, CREATE, RENAME, DELETE, STATUS, MYRIGHTS, GETACL, the COPY /
-  MOVE target) and every SEARCH string operand. A synchronizing `{n}`
+  MOVE target and the APPEND mailbox) and every SEARCH string operand. A synchronizing `{n}`
   is answered `+ Ready for literal data` before its octets are read.
   The client's command writer sends a literal for any string it cannot
   quote. One command may occupy at most 1 MiB, lines and literals

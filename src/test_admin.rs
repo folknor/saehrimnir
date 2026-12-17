@@ -332,7 +332,7 @@ async fn clear_requests(State(state): State<AppState>) -> StatusCode {
 /// binary - the cursor goes back to 0 and the next
 /// `POST /test/fixture/step` applies step-1 against a pristine
 /// image. The fixture's read lock is held only briefly.
-async fn reset_fixture(State(state): State<AppState>) -> StatusCode {
+async fn reset_fixture(State(state): State<AppState>) -> Response {
     // Lock-ordering convention: when both the cursor mutex and the
     // fixture rwlock are needed, acquire the cursor first. Matches
     // `step_fixture`'s order so a future change that holds both
@@ -342,6 +342,19 @@ async fn reset_fixture(State(state): State<AppState>) -> StatusCode {
         .change_cursor
         .lock()
         .expect("cursor lock poisoned");
+    {
+        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+        let rewound = match fix.rewound(&state.shared.baseline) {
+            Ok(rewound) => rewound,
+            Err(error) => {
+                return (StatusCode::CONFLICT, Json(json!({ "error": error }))).into_response();
+            }
+        };
+        *fix = rewound;
+        state.shared.push.clear();
+        state.shared.token_store.clear();
+        state.shared.announce_barriers.reset();
+    }
     // Announce-trigger match counts are per-run, not fixture state, so
     // a reset must zero them or a replayed script's `nth = 2` trigger
     // would fire on the first request of the second run.
@@ -362,23 +375,6 @@ async fn reset_fixture(State(state): State<AppState>) -> StatusCode {
     if let Some(d) = &state.shared.dispatcher {
         d.reset_counts();
     }
-    {
-        let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        state.shared.push.clear();
-        // The epoch survives the rewind and moves, under the same guard
-        // that swaps the image, so an IMAP session that SELECTed before
-        // it is stale even when every UIDVALIDITY came back unchanged.
-        let epoch = fix.reset_epoch + 1;
-        let high_water = fix.uidvalidity_high_water();
-        *fix = (*state.shared.baseline).clone();
-        fix.reset_epoch = epoch;
-        // Under `--uidvalidity-epoch` the rewind is also a new
-        // incarnation of every mailbox: report strictly above anything
-        // the run handed out, so a client's cache resyncs on its own.
-        fix.advance_uidvalidity_epoch(high_water);
-        state.shared.token_store.clear();
-        state.shared.announce_barriers.reset();
-    }
     *cursor = 0;
     // Only after the new image is installed and the guard released: a
     // woken idler re-reads the fixture, sees its stale selection and
@@ -391,7 +387,7 @@ async fn reset_fixture(State(state): State<AppState>) -> StatusCode {
     // writer guard orders the hub clear against committed publications.
     // Already emitted frames and HTTP deliveries can still be in flight.
     state.shared.push.wake_all_imap();
-    StatusCode::NO_CONTENT
+    StatusCode::NO_CONTENT.into_response()
 }
 
 // ── Test-only timing knob + state snapshot ──────────────────────────

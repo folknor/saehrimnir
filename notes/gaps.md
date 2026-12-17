@@ -17,7 +17,7 @@ unsolicited FETCH responses (bifrost#9).
 
 ## CalDAV: scheduling delivery (deliberate slice)
 
-Beyond RFC 6638 RSVP discovery and outbox reply logging, there is no
-scheduling inbox, no schedule-response XML, and no delivery to the
-organizer. bifrost drives none of it; see
-`reference/ratatoskr-caldav-surface.md`.
+The mock serves explicit RSVP discovery and logs outbox replies. The
+client accepts its empty success response and also supports
+per-recipient statuses in scheduling response XML. See
+`reference/ratatoskr-caldav-surface.md` for the modeled surface.

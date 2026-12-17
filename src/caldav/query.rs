@@ -343,13 +343,18 @@ fn series_hits(
 /// structured series slots instead (its edited occurrences ignored: the
 /// served bytes are the raw ones), the documented fixture contract for
 /// such bodies.
-fn selects(selection: &Selection, frame: &jiff::tz::TimeZone, ev: &crate::fixture::Event) -> bool {
+fn selects(
+    fixture: &crate::fixture::Fixture,
+    selection: &Selection,
+    frame: &jiff::tz::TimeZone,
+    ev: &crate::fixture::Event,
+) -> bool {
     let (range, props) = match selection {
         Selection::All => return true,
         Selection::Nothing => return false,
         Selection::Vevent { range, props } => (range, props),
     };
-    let body = event_body(ev);
+    let body = event_body(fixture, ev);
     let all_props = ical::vevent_properties(&body);
     let props_hold = |i: usize| {
         props.is_empty()
@@ -466,8 +471,8 @@ pub(super) fn report(
     // empty-pull deletion guard (a populated previous snapshot diffed
     // against an empty current one must not mass-delete).
     if !cal.caldav_empty_report {
-        for ev in
-            calendar_events(fixture, user, &cal.id).filter(|ev| selects(&selection, &frame, ev))
+        for ev in calendar_events(fixture, user, &cal.id)
+            .filter(|ev| selects(fixture, &selection, &frame, ev))
         {
             props.write_row(&mut ms, fixture, &event_href(user, &cal.id, &ev.id), ev);
         }

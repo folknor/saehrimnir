@@ -49,12 +49,12 @@ pub(crate) fn parse_dt(s: &str) -> Option<Timestamp> {
 /// ([`crate::recurrence::Series::live_overrides`], slot order), each the
 /// occurrence materialized from the master ([`Event::materialize`]). The
 /// calendar-query evaluator pairs filters with VEVENTs in this order.
-pub(crate) fn event_to_ical(event: &Event) -> String {
+pub(crate) fn event_to_ical(event: &Event, owner_address: &str) -> String {
     let mut out = String::new();
     out.push_str("BEGIN:VCALENDAR\r\n");
     out.push_str("VERSION:2.0\r\n");
     out.push_str("PRODID:-//saehrimnir//mock CalDAV//EN\r\n");
-    write_vevent(&mut out, event, None);
+    write_vevent(&mut out, event, None, owner_address);
     for occ in crate::recurrence::Series::of(event).live_overrides() {
         let mut instance = event.materialize(&occ);
         if let Some(crate::recurrence::OverrideEnd::Duration(duration)) = event
@@ -64,7 +64,7 @@ pub(crate) fn event_to_ical(event: &Event) -> String {
         {
             instance.duration = Some(*duration);
         }
-        write_vevent(&mut out, &instance, Some((event, &occ)));
+        write_vevent(&mut out, &instance, Some((event, &occ)), owner_address);
     }
     out.push_str("END:VCALENDAR\r\n");
     out
@@ -104,6 +104,7 @@ fn write_vevent(
     out: &mut String,
     event: &Event,
     detached: Option<(&Event, &crate::recurrence::Occurrence)>,
+    owner_address: &str,
 ) {
     out.push_str("BEGIN:VEVENT\r\n");
     write_line(out, "UID", &event.id);
@@ -209,7 +210,7 @@ fn write_vevent(
         write_attendee_line(out, attendee);
     }
     for reminder in &event.reminders {
-        write_valarm(out, reminder);
+        write_valarm(out, reminder, owner_address);
     }
     out.push_str("END:VEVENT\r\n");
 }
@@ -313,7 +314,7 @@ fn tzid_param(tz: &str) -> String {
 /// absolute trigger) and the optional `ACTION`.
 /// An alarm a CalDAV PUT wrote is served as its stored lines, unfolded
 /// like every line this emitter writes.
-fn write_valarm(out: &mut String, reminder: &crate::fixture::Reminder) {
+fn write_valarm(out: &mut String, reminder: &crate::fixture::Reminder, owner_address: &str) {
     out.push_str("BEGIN:VALARM\r\n");
     if let Some(lines) = &reminder.ical {
         for line in lines {
@@ -329,6 +330,21 @@ fn write_valarm(out: &mut String, reminder: &crate::fixture::Reminder) {
     // one so a strict client accepts the component.
     if action.eq_ignore_ascii_case("DISPLAY") {
         write_line(out, "DESCRIPTION", "Reminder");
+    } else if action.eq_ignore_ascii_case("EMAIL") {
+        if let Some(email) = &reminder.email {
+            write_line(out, "DESCRIPTION", &email.body);
+            write_line(out, "SUMMARY", &email.subject);
+            for recipient in &email.recipients {
+                let address = crate::fixture::mailto_address(recipient);
+                out.push_str(&format!("ATTENDEE:{address}\r\n"));
+            }
+        } else {
+            // The JSCalendar email action addresses the user. Fixed text
+            // lets a detached VEVENT inherit the alarm across title edits.
+            write_line(out, "DESCRIPTION", "Reminder");
+            write_line(out, "SUMMARY", "Reminder");
+            out.push_str(&format!("ATTENDEE:{owner_address}\r\n"));
+        }
     }
     let trigger = sanitize_line_value(&reminder.trigger);
     if reminder.absolute {
@@ -350,6 +366,7 @@ fn write_valarm(out: &mut String, reminder: &crate::fixture::Reminder) {
 fn same_served_alarms(
     left: &[crate::fixture::Reminder],
     right: &[crate::fixture::Reminder],
+    owner_address: &str,
 ) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(left, right)| {
@@ -358,8 +375,8 @@ fn same_served_alarms(
             }
             let mut left_wire = String::new();
             let mut right_wire = String::new();
-            write_valarm(&mut left_wire, left);
-            write_valarm(&mut right_wire, right);
+            write_valarm(&mut left_wire, left, owner_address);
+            write_valarm(&mut right_wire, right, owner_address);
             left_wire == right_wire
         })
 }
@@ -949,6 +966,7 @@ fn parse_valarm(lines: &[(OwnedProperty, String)]) -> Result<crate::fixture::Rem
         absolute,
         related_end,
         action,
+        email: None,
         ical: Some(lines.iter().map(|(_, raw)| raw.clone()).collect()),
     })
 }
@@ -1354,6 +1372,7 @@ pub(crate) fn apply_detached(
     master: &mut Event,
     prior: Option<&Event>,
     detached: Vec<ParsedEvent>,
+    owner_address: &str,
 ) -> Result<(), String> {
     use crate::recurrence::{EventOverride, OverrideEnd, Series, Stamp};
     let series = Series::of(master).slots_only();
@@ -1458,9 +1477,11 @@ pub(crate) fn apply_detached(
         diff!(body_text, edit.description);
         diff!(location, edit.location);
         let prior_reminders = previous.as_ref().map(|event| event.reminders.as_slice());
-        if !prior_reminders.is_some_and(|prior| same_served_alarms(prior, &edit.reminders)) {
+        if !prior_reminders
+            .is_some_and(|prior| same_served_alarms(prior, &edit.reminders, owner_address))
+        {
             result.reminders = (stored.reminders.is_some()
-                || !same_served_alarms(&base.reminders, &edit.reminders))
+                || !same_served_alarms(&base.reminders, &edit.reminders, owner_address))
             .then_some(edit.reminders);
         }
         let mut participants = crate::fixture::join_organizer(
@@ -2304,7 +2325,7 @@ mod tests {
             end: dt(2026, 6, 2, 11, 0, 0),
             ..base_event()
         };
-        let ical = event_to_ical(&event);
+        let ical = event_to_ical(&event, "mailto:owner@example.test");
         assert!(
             ical.contains("DTSTART;TZID=Europe/Oslo:20260602T120000\r\n"),
             "{ical}"
@@ -2324,7 +2345,7 @@ mod tests {
             is_all_day: true,
             ..base_event()
         };
-        let ical = event_to_ical(&event);
+        let ical = event_to_ical(&event, "mailto:owner@example.test");
         assert!(ical.contains("DTSTART;VALUE=DATE:20260602\r\n"), "{ical}");
         assert!(ical.contains("DTEND;VALUE=DATE:20260603\r\n"), "{ical}");
         // Round-trips back to all-day via the value-length inference.
@@ -2354,6 +2375,7 @@ mod tests {
                     absolute: false,
                     related_end: false,
                     action: None,
+                    email: None,
                     ical: None,
                 },
                 crate::fixture::Reminder {
@@ -2361,12 +2383,13 @@ mod tests {
                     absolute: false,
                     related_end: true,
                     action: Some("EMAIL".into()),
+                    email: None,
                     ical: None,
                 },
             ],
             ..base_event()
         };
-        let ical = event_to_ical(&event);
+        let ical = event_to_ical(&event, "mailto:owner@example.test");
         assert!(
             ical.contains("EXDATE;TZID=Europe/Oslo:20260609T120000\r\n"),
             "{ical}"
@@ -2476,7 +2499,7 @@ mod tests {
             reminders: parsed.reminders.clone(),
             ..base_event()
         };
-        let ical = event_to_ical(&event);
+        let ical = event_to_ical(&event, "mailto:owner@example.test");
         assert!(
             ical.contains("BEGIN:VALARM\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n"),
             "{ical}"
@@ -2501,6 +2524,7 @@ mod tests {
                     absolute: false,
                     related_end: false,
                     action: None,
+                    email: None,
                     ical: None,
                 },
                 crate::fixture::Reminder {
@@ -2508,6 +2532,7 @@ mod tests {
                     absolute: false,
                     related_end: true,
                     action: Some("EMAIL".into()),
+                    email: None,
                     ical: None,
                 },
                 crate::fixture::Reminder {
@@ -2515,12 +2540,13 @@ mod tests {
                     absolute: true,
                     related_end: false,
                     action: Some("DISPLAY".into()),
+                    email: None,
                     ical: None,
                 },
             ],
             ..base_event()
         };
-        let ical = event_to_ical(&event);
+        let ical = event_to_ical(&event, "mailto:owner@example.test");
         assert_eq!(ical.matches("BEGIN:VALARM").count(), 3, "{ical}");
         assert!(ical.contains("TRIGGER:-PT15M\r\n"), "{ical}");
         assert!(ical.contains("TRIGGER;RELATED=END:-PT5M\r\n"), "{ical}");
@@ -2568,7 +2594,7 @@ mod tests {
             end_spelling: Default::default(),
             written_start: None,
         };
-        let ical = event_to_ical(&event);
+        let ical = event_to_ical(&event, "mailto:owner@example.test");
         let parsed = parse_vevent(&ical).expect("parse");
         assert_eq!(parsed.uid.as_deref(), Some("ev-1"));
         assert_eq!(parsed.summary.as_deref(), Some("Standup"));
@@ -2647,7 +2673,7 @@ mod tests {
             end_spelling: Default::default(),
             written_start: None,
         };
-        let ical = event_to_ical(&event);
+        let ical = event_to_ical(&event, "mailto:owner@example.test");
         assert!(ical.contains("Q1\\; budget review"));
         let parsed = parse_vevent(&ical).expect("parse");
         assert_eq!(parsed.summary.as_deref(), Some("Q1; budget review"));

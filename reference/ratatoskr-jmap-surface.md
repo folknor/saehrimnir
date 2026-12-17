@@ -1390,15 +1390,25 @@ omitted or echoed `updated` clears the revision and reports
 `{"updated": null}` for that card in the SetResponse. An address-book
 move alone preserves the revision.
 
-- `ContactCard/query` - `Email/query`-shaped envelope. Supports
-  `inAddressBook` (folder membership) and `text` (case-insensitive
-  substring over display name + email address) filters, plus
-  `position`, `limit`, `calculateTotal`, and anchor continuation.
+- `ContactCard/query` - `Email/query`-shaped envelope. Filter conditions
+  are AND-ed. Supports `inAddressBook` (folder membership), `text`
+  (case-insensitive substring over display name + email address),
+  `createdBefore`, `createdAfter`, `updatedBefore` and `updatedAfter`.
+  A date bound must be a UTCDate string or the method returns
+  `invalidArguments`. Before is exclusive and After is inclusive.
+  A missing date fails any bound on that property. This includes
+  `updated` after a content edit clears the revision. FilterOperator
+  objects return `unsupportedFilter`.
+  Supports `position`, `limit`, `calculateTotal`, and anchor continuation.
   Sort keys `created` and `updated` compare instants in the requested
   direction. Missing dates sort last in either direction. Ties fall
   through to the next key, then to ascending id, the default order.
   Collation is ignored for dates. Other sort properties return
-  `unsupportedSort`. The anchor resolves against the filtered and
+  `unsupportedSort`, including `name/given`, `name/surname` and
+  `name/surname2`. The shared model stores a display name. Using
+  CardDAV's retained `N` would give sort keys only to cards with
+  CardDAV-authored components, and its family slot has no second
+  surname field. The anchor resolves against the filtered and
   sorted result set. A missing anchor returns `anchorNotFound`.
 - `ContactCard/changes` - the account-wide walk
   (`contact_delta_since_any`; JMAP has no per-address-book filter on
@@ -1691,9 +1701,11 @@ objects. The wire shape needs:
   the JMAP-visible alerts. Unrepresentable CalDAV alarms, including
   AUDIO, are omitted on reads and survive an alerts-map write. An
   unchanged visible alarm with the same projected key preserves
-  its original VALARM lines, even when the duration spelling
-  differs. Replacing or deleting a visible alarm removes its old
-  VALARM data. Occurrence alert echoes match the pre-write occurrence
+  its original VALARM lines or fixture-authored email fields, even when
+  the duration spelling differs. Replacing or deleting a visible alarm
+  removes its old VALARM data. CalDAV projects a new JMAP email alert
+  with the owning principal as recipient and `Reminder` as subject
+  and body. Occurrence alert echoes match the pre-write occurrence
   at its served slot. Removing the whole slot edit removes its
   alarm override.
   An omitted nested `@type` implies Location or Alert respectively.

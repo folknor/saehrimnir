@@ -2768,6 +2768,7 @@ fn read_event_status(
     }
 }
 
+#[allow(clippy::cast_possible_wrap)]
 fn read_reminders(
     state: &mut State,
     t: isize,
@@ -2776,6 +2777,14 @@ fn read_reminders(
         Ok(crate::fixture::RawReminder {
             trigger: read_string(state, entry, "trigger")?,
             action: read_string_opt(state, entry, "action")?,
+            email: read_table_opt(state, entry, "email", |state| {
+                let table = state.get_top() as isize;
+                Ok(crate::fixture::ReminderEmail {
+                    recipients: read_string_array(state, table, "recipients")?,
+                    subject: read_string(state, table, "subject")?,
+                    body: read_string(state, table, "body")?,
+                })
+            })?,
             absolute: read_bool_opt(state, entry, "absolute")?.unwrap_or(false),
             related_end: read_bool_opt(state, entry, "related_end")?.unwrap_or(false),
         })

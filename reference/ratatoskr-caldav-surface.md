@@ -27,7 +27,7 @@ backends.
 | `DELETE`   | `/calendars/{user}/{cal}/`                      | Unlist the calendar collection (its events stay; `MKCALENDAR` restores it). |
 | `MOVE`     | `/calendars/{user}/{cal}/{event}.ics`           | Relocate the event to another calendar of the same principal (see "Mutations"). |
 | `MKCALENDAR` | `/calendars/{user}/{cal}/`                    | Create a calendar collection; 405 when it exists. |
-| `POST`     | `/calendars/{user}/outbox/`                     | RFC 6638 iTIP REPLY (only while `[caldav] scheduling` is on). |
+| `POST`     | `/calendars/{user}/outbox/`                     | Capture an explicit iTIP REPLY while `[caldav] scheduling` is on. |
 | OPTIONS    | `/calendars/{user}/outbox/`                     | When scheduling is on, advertises `Allow: POST, OPTIONS`; other verbs there receive 405. |
 | other      | any                                             | `405 Method Not Allowed` with `Allow`. |
 
@@ -393,7 +393,12 @@ The structured projection emits one VCALENDAR with a master VEVENT:
 - `VALARM` - an alarm a PUT wrote is served as its stored content
   lines, verbatim and unfolded; any other reminder (fixture, JMAP) as
   `ACTION`, `DESCRIPTION:Reminder` for a DISPLAY alarm, and `TRIGGER`
-  (`RELATED=END`, `VALUE=DATE-TIME`).
+  (`RELATED=END`, `VALUE=DATE-TIME`). An EMAIL alarm also emits
+  `ATTENDEE` for each fixture-authored recipient, `SUMMARY` for the
+  subject and `DESCRIPTION` for the body. For a JMAP alert or a fixture
+  EMAIL reminder without an `email` table, the attendee is the owning
+  principal's `mailto:` address, and both text fields are `Reminder`.
+  This fallback applies to masters and edited occurrences.
 
 An authored raw iCalendar body overrides the structured projection.
 No `VTIMEZONE` is emitted beside a TZID; the reader resolves the zone
@@ -485,6 +490,13 @@ body (which would otherwise go on serving the bytes it replaced).
   address occurrences by it): a PUT to such a name is 403.
 
 ## Scheduling
+
+OPTIONS always returns `DAV: 1, calendar-access`, including on
+principals and the scheduling outbox. The RSVP flow uses explicit
+iTIP REPLY POSTs as in draft-desruisseaux-caldav-sched-04. The draft's
+`calendar-schedule` token requires a scheduling inbox and per-recipient
+responses. RFC 6638's `calendar-auto-schedule` token covers automatic
+scheduling on calendar writes. The mock models reply capture only.
 
 With `[caldav] scheduling = true` (the default), principal PROPFIND
 returns the requested `calendar-user-address-set` (the account's
@@ -650,9 +662,10 @@ Bearer header, 401 `invalid_token` for a rejected token); see
 - Structured VEVENT attachments. A body's VTIMEZONE is accepted but
   never evaluated: its TZID is resolved from the bundled tzdb, and none
   is emitted.
-- The schedule-response XML (the outbox answers with its status only).
+- The schedule-response XML. The client accepts an empty successful
+  response and reads per-recipient status when an XML body is present.
 
-None of the above is driven by the client: it sends no PROPPATCH, ACL,
+The client sends no PROPPATCH, ACL,
 free-busy, schedule-inbox or `param-filter` request, and writes RDATE
 values bare, never as a PERIOD.
 

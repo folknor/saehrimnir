@@ -3384,19 +3384,58 @@ async fn append_limit_and_large_eight_bit_message_round_trip() {
 }
 
 #[tokio::test]
-async fn mailbox_responses_quote_and_literal_encode_the_address() {
+async fn mailbox_responses_quote_projected_paths_in_modified_utf7() {
     let name = r#""Q\"uote\\back~2Fslash""#;
     let script = format!(
         "a1 LOGIN test@example.com p\r\na2 CREATE {name}\r\na3 LIST \"\" {name}\r\n\
          a4 STATUS {name} (UIDVALIDITY)\r\na5 MYRIGHTS {name}\r\n\
-         a6 CREATE {{2}}\r\n\u{e9}\r\na7 LIST \"\" *\r\na8 LOGOUT\r\n"
+         a6 CREATE {{5}}\r\n&AOk-\r\na7 LIST \"\" *\r\na8 LOGOUT\r\n"
     );
     let out = run_with_fixture_path("fixtures/imap-small.toml", script.as_bytes()).await;
     for expected in [
         format!("* LIST () \"/\" {name}\r\n"),
         format!("* STATUS {name} (UIDVALIDITY 1)\r\n"),
         format!("* MYRIGHTS {name} lrswipkxtea\r\n"),
-        "* LIST () \"/\" {2}\r\n\u{e9}\r\n".to_string(),
+        "* LIST () \"/\" \"&AOk-\"\r\n".to_string(),
+    ] {
+        assert!(out.contains(&expected), "missing {expected:?}: {out}");
+    }
+}
+
+#[tokio::test]
+async fn mailbox_wire_encoding_round_trips_across_commands() {
+    let name = "R&-D-&AOk-~2F&2D3eAA-";
+    let other = "R&-D-&aok-~2F&2D3eAA-";
+    let message = "Subject: encoded mailbox\r\n\r\nbody";
+    let len = message.len();
+    let script = format!(
+        "a LOGIN test@example.com p\r\nb CREATE {name}\r\n\
+         c LIST \"\" R&-D-*\r\nd GETACL {name}\r\ne MYRIGHTS {name}\r\n\
+         f STATUS {other} (UIDVALIDITY)\r\ng APPEND {name} {{{len}}}\r\n{message}\r\n\
+         h SELECT {name}\r\ni CREATE {other}\r\nj UID COPY 1 {other}\r\n\
+         k UID MOVE 1 {other}\r\nl CLOSE\r\nm DELETE {name}\r\n\
+         n RENAME {other} {name}\r\no STATUS {name} (UIDVALIDITY)\r\n\
+         p APPEND R&D {{{len}}}\r\n{message}\r\n\
+         q CREATE \"\u{e9}\"\r\nr NOOP\r\ns LOGOUT\r\n"
+    );
+    let out = run_with_fixture_path("fixtures/imap-small.toml", script.as_bytes()).await;
+    for expected in [
+        format!("* LIST () \"/\" \"{name}\"\r\n"),
+        format!("* ACL \"{name}\" \"test@example.com\" lrswipkxtea\r\n"),
+        format!("* MYRIGHTS \"{name}\" lrswipkxtea\r\n"),
+        "f NO STATUS unknown mailbox".to_string(),
+        "g OK [APPENDUID 1 1]".to_string(),
+        "h OK [READ-WRITE] SELECT".to_string(),
+        "i OK CREATE".to_string(),
+        "j OK [COPYUID 1 1 1]".to_string(),
+        "* OK [COPYUID 1 1 1] Moved".to_string(),
+        "k OK [HIGHESTMODSEQ ".to_string(),
+        "m OK DELETE".to_string(),
+        "n OK RENAME".to_string(),
+        format!("* STATUS \"{name}\" (UIDVALIDITY 2)"),
+        "p BAD APPEND invalid mailbox encoding".to_string(),
+        "q BAD CREATE".to_string(),
+        "r OK NOOP".to_string(),
     ] {
         assert!(out.contains(&expected), "missing {expected:?}: {out}");
     }

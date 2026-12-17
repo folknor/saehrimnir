@@ -344,8 +344,12 @@ feature gate guards these. All routes are scoped under `/test/`.
   change a reconnecting client can detect: quiesce the consumer, clear
   its sync state, reset, then resume it. Under the opt-in
   `--uidvalidity-epoch` (below) the reset IS one: every mailbox comes
-  back above any UIDVALIDITY the run reported. See
-  `reference/ratatoskr-imap-surface.md` § "UID-space reset".
+  back above any UIDVALIDITY the run reported. If the resulting values
+  would exceed `u32::MAX`, the endpoint returns HTTP 409 with
+  `{"error":"UIDVALIDITY is exhausted"}`. The fixture, cursor, volatile
+  state and selected sessions remain intact. Further resets in that
+  process will also fail. See `reference/ratatoskr-imap-surface.md`
+  § "UID-space reset".
 
   `--uidvalidity-epoch <N|now>` offsets every IMAP UIDVALIDITY by `N`
   (`now` = process start in unix seconds; at most `2^31 - 1`), so a

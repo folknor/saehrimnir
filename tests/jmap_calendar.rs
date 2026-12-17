@@ -2545,6 +2545,73 @@ async fn calendar_roster_round_trips_uri_addresses_and_owner_rsvp() {
 }
 
 #[tokio::test]
+async fn jmap_email_alarm_uses_the_calendar_owner_and_survives_caldav_echo() {
+    use saehrimnir::caldav;
+
+    let fix = fixture::load(Path::new("fixtures/multi-account-small.toml")).unwrap();
+    let shared = SharedHandles::for_test(fix);
+    let jmap = routes::router(routes::AppState::for_test(shared.clone()));
+    let dav = caldav::router(caldav::AppState::for_test(shared));
+    let slot = "2026-05-02T09:00:00";
+    let created = jmap_call(
+        &jmap,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-secondary",
+            "create": {"s": {
+                "calendarIds": {"cal-secondary": true},
+                "title": "Series",
+                "start": "2026-05-01T09:00:00",
+                "recurrenceRules": [{"frequency": "daily", "count": 2}],
+                "recurrenceOverrides": {(slot): {"title": "Different title"}},
+                "alerts": {"a": {"action": "email", "trigger": {
+                    "@type": "OffsetTrigger", "offset": "-PT10M"
+                }}}
+            }}
+        }),
+    )
+    .await;
+    let id = created[1]["created"]["s"]["id"]
+        .as_str()
+        .expect("event created");
+    let uri = format!("/calendars/account-secondary/cal-secondary/{id}.ics");
+    let response = calendar_request(&dav, "GET", &uri, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let alarm = concat!(
+        "ACTION:EMAIL\r\nDESCRIPTION:Reminder\r\nSUMMARY:Reminder\r\n",
+        "ATTENDEE:mailto:secondary@example.com\r\nTRIGGER:-PT10M\r\n"
+    );
+    assert_eq!(body.matches(alarm).count(), 2, "{body}");
+    let reply = calendar_request(&dav, "PUT", &uri, &body).await;
+    assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+    assert!(reply.headers().contains_key(header::ETAG));
+
+    let read = jmap_call(
+        &jmap,
+        "CalendarEvent/get",
+        json!({
+            "accountId": "account-secondary", "ids": [id]
+        }),
+    )
+    .await;
+    let event = &read[1]["list"][0];
+    assert_eq!(event["alerts"]["alert1"]["action"], "email");
+    let exception = &event["recurrenceOverrides"][slot];
+    assert_eq!(exception["title"], "Different title");
+    assert!(exception.get("alerts").is_none(), "{exception}");
+}
+
+#[tokio::test]
 async fn caldav_alarm_bytes_survive_jmap_override_echo_and_cancelled_rows_stay_live() {
     let (jmap, _, caldav, google) = calendar_routers();
     let uri = "/calendars/account-1/cal-work/ev-001.ics";

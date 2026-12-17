@@ -13,6 +13,8 @@
 //! `BAD`. See `reference/ratatoskr-imap-surface.md` for what the client
 //! expects on the wire.
 
+mod utf7;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1105,7 +1107,7 @@ impl Conn {
                 .write_line(&format!("{tag} BAD LIST requires authentication"))
                 .await;
         }
-        let (reference, pattern) = match parse_two_astrings(args) {
+        let (reference, pattern) = match parse_two_mailbox_operands(args) {
             Some(p) => p,
             None => {
                 return self
@@ -1157,8 +1159,11 @@ impl Conn {
             } else {
                 e.attributes.join(" ")
             };
-            self.write_line(&format!("* LIST ({attrs}) \"/\" {}", imap_astring(&e.path)))
-                .await?;
+            self.write_line(&format!(
+                "* LIST ({attrs}) \"/\" {}",
+                quote_mailbox(&e.path)
+            ))
+            .await?;
         }
         self.write_line(&format!("{tag} OK LIST completed")).await
     }
@@ -1207,7 +1212,7 @@ impl Conn {
                 .write_line(&format!("{tag} BAD MYRIGHTS requires authentication"))
                 .await;
         }
-        let Some(name) = parse_one_astring(args) else {
+        let Some(name) = parse_mailbox_operand(args) else {
             return self
                 .write_line(&format!("{tag} BAD MYRIGHTS expects \"mailbox\""))
                 .await;
@@ -1221,7 +1226,7 @@ impl Conn {
         };
         self.write_line(&format!(
             "* MYRIGHTS {} {}",
-            imap_astring(&resolved.path),
+            quote_mailbox(&resolved.path),
             resolved.rights
         ))
         .await?;
@@ -1246,7 +1251,7 @@ impl Conn {
                 .write_line(&format!("{tag} BAD GETACL requires authentication"))
                 .await;
         }
-        let Some(name) = parse_one_astring(args) else {
+        let Some(name) = parse_mailbox_operand(args) else {
             return self
                 .write_line(&format!("{tag} BAD GETACL expects \"mailbox\""))
                 .await;
@@ -1288,7 +1293,7 @@ impl Conn {
             .map(|(id, rights)| format!("{} {rights}", imap_astring(id)))
             .collect::<Vec<_>>()
             .join(" ");
-        self.write_line(&format!("* ACL {} {rendered}", imap_astring(&path)))
+        self.write_line(&format!("* ACL {} {rendered}", quote_mailbox(&path)))
             .await?;
         self.write_line(&format!("{tag} OK GETACL completed")).await
     }
@@ -1476,7 +1481,7 @@ impl Conn {
         }
         self.write_line(&format!(
             "* STATUS {} ({})",
-            imap_astring(&entry.path),
+            quote_mailbox(&entry.path),
             items.join(" ")
         ))
         .await?;
@@ -1760,7 +1765,7 @@ impl Conn {
                 .write_line(&format!("{tag} BAD CREATE requires authentication"))
                 .await;
         }
-        let Some(name) = parse_one_astring(args) else {
+        let Some(name) = parse_mailbox_operand(args) else {
             return self
                 .write_line(&format!("{tag} BAD CREATE expects \"mailbox\""))
                 .await;
@@ -1825,7 +1830,7 @@ impl Conn {
                 .write_line(&format!("{tag} BAD RENAME requires authentication"))
                 .await;
         }
-        let Some((old_name, new_name)) = parse_two_astrings(args) else {
+        let Some((old_name, new_name)) = parse_two_mailbox_operands(args) else {
             return self
                 .write_line(&format!("{tag} BAD RENAME expects \"old\" \"new\""))
                 .await;
@@ -1837,14 +1842,14 @@ impl Conn {
             let id = &entries
                 .iter()
                 .find(|e| e.path.eq_ignore_ascii_case(&old_name))
-                .ok_or_else(|| format!("unknown mailbox {old_name:?}"))?
+                .ok_or_else(|| format!("unknown mailbox {}", quote_mailbox(&old_name)))?
                 .fixture_id;
             let (parent_id, leaf) = mailbox_destination(&entries, &new_name)?;
             if old_name.eq_ignore_ascii_case("INBOX") {
                 return rename_inbox(&mut fix, &self.account_id, id, leaf, parent_id);
             }
             crate::mailbox_tree::check_reparent(&fix, &self.account_id, id, parent_id.as_deref())
-                .map_err(|reason| format!("target {new_name:?} {reason}"))?;
+                .map_err(|reason| format!("target {} {reason}", quote_mailbox(&new_name)))?;
             let mut mailboxes = fix.mailboxes.clone();
             let mailbox = mailboxes
                 .iter_mut()
@@ -1887,7 +1892,7 @@ impl Conn {
                 .write_line(&format!("{tag} BAD DELETE requires authentication"))
                 .await;
         }
-        let Some(name) = parse_one_astring(args) else {
+        let Some(name) = parse_mailbox_operand(args) else {
             return self
                 .write_line(&format!("{tag} BAD DELETE expects \"mailbox\""))
                 .await;
@@ -1901,7 +1906,7 @@ impl Conn {
                 .find(|e| e.path.eq_ignore_ascii_case(&name))
                 .map(|e| e.fixture_id.clone());
             match target {
-                None => Err(format!("DELETE unknown mailbox {name:?}")),
+                None => Err(format!("DELETE unknown mailbox {}", quote_mailbox(&name))),
                 Some(id) => {
                     let has_children = fix
                         .mailboxes
@@ -1913,7 +1918,10 @@ impl Conn {
                     if is_inbox {
                         Err("DELETE of INBOX is not permitted".to_string())
                     } else if has_children {
-                        Err(format!("DELETE mailbox {name:?} has inferior mailboxes"))
+                        Err(format!(
+                            "DELETE mailbox {} has inferior mailboxes",
+                            quote_mailbox(&name)
+                        ))
                     } else {
                         let _ = fix.mutate(move |f| {
                             let mut diff = crate::fixture::MutationDiff::default();
@@ -2542,7 +2550,7 @@ impl Conn {
                     .await;
             }
         };
-        let target_name = match parse_one_astring(target_raw) {
+        let target_name = match parse_mailbox_operand(target_raw) {
             Some(n) => n,
             None => {
                 return self
@@ -2664,13 +2672,26 @@ impl Conn {
                 ))
                 .await;
         };
+        // The framer parses the prefix before reading the message literal.
+        // Decode only now so an invalid name still consumes that literal.
+        let Some(mailbox) = utf7::decode(&req.mailbox) else {
+            return self
+                .write_line(&format!("{tag} BAD APPEND invalid mailbox encoding"))
+                .await;
+        };
         let outcome: Result<String, String> = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
-            match resolve_mailbox_in(&fix, &self.account_id, &req.mailbox) {
-                None if shared_mailbox_path_exists(&fix, &self.account_id, &req.mailbox) => Err(
-                    format!("NO [NOPERM] APPEND target {:?} access revoked", req.mailbox),
-                ),
-                None => Err(format!("NO [TRYCREATE] unknown mailbox {:?}", req.mailbox)),
+            match resolve_mailbox_in(&fix, &self.account_id, &mailbox) {
+                None if shared_mailbox_path_exists(&fix, &self.account_id, &mailbox) => {
+                    Err(format!(
+                        "NO [NOPERM] APPEND target {} access revoked",
+                        quote_mailbox(&mailbox)
+                    ))
+                }
+                None => Err(format!(
+                    "NO [TRYCREATE] unknown mailbox {}",
+                    quote_mailbox(&mailbox)
+                )),
                 Some(target) if !holds(&target.rights, "i") => Err(format!(
                     "NO [NOPERM] APPEND not permitted on the target folder (requires \"i\", holds {:?})",
                     target.rights
@@ -2758,7 +2779,7 @@ impl Conn {
                     .await;
             }
         };
-        let target_name = match parse_one_astring(target_raw) {
+        let target_name = match parse_mailbox_operand(target_raw) {
             Some(n) => n,
             None => {
                 return self
@@ -3316,20 +3337,20 @@ fn mailbox_destination(
     path: &str,
 ) -> Result<(Option<String>, String), String> {
     if entries.iter().any(|e| e.path.eq_ignore_ascii_case(path)) {
-        return Err(format!("target {path:?} already exists"));
+        return Err(format!("target {} already exists", quote_mailbox(path)));
     }
     let (parent, wire_leaf) = path
         .rsplit_once('/')
         .map_or((None, path), |(parent, leaf)| (Some(parent), leaf));
     let leaf = crate::mailbox_tree::decode_imap_leaf(wire_leaf, parent.is_none())
-        .ok_or_else(|| format!("invalid mailbox name {path:?}"))?;
+        .ok_or_else(|| format!("invalid mailbox name {}", quote_mailbox(path)))?;
     let parent = parent
         .map(|parent| {
             entries
                 .iter()
                 .find(|e| e.path.eq_ignore_ascii_case(parent))
                 .map(|entry| entry.fixture_id.clone())
-                .ok_or_else(|| format!("unknown parent for {path:?}"))
+                .ok_or_else(|| format!("unknown parent for {}", quote_mailbox(path)))
         })
         .transpose()?;
     Ok((parent, leaf))
@@ -3512,10 +3533,14 @@ fn copy_move_target(
     let Some(target) = resolve_mailbox_in(fix, viewer, target_name) else {
         if shared_mailbox_path_exists(fix, viewer, target_name) {
             return Err(format!(
-                "NO [NOPERM] {verb} target {target_name:?} access revoked"
+                "NO [NOPERM] {verb} target {} access revoked",
+                quote_mailbox(target_name)
             ));
         }
-        return Err(format!("NO [TRYCREATE] unknown mailbox {target_name:?}"));
+        return Err(format!(
+            "NO [TRYCREATE] unknown mailbox {}",
+            quote_mailbox(target_name)
+        ));
     };
     if let Some(gate) = move_gate {
         let needed = if target.fixture_id == selected_id {
@@ -3785,16 +3810,16 @@ fn mailbox_counts(fixture: &Fixture, account_id: &str, mailbox_id: &str) -> Coun
 
 // ── Tiny IMAP-arg parsers ───────────────────────────────────────────
 
-/// Parse exactly one astring, returning its raw content. Returns
+/// Parse exactly one mailbox astring, decoding its wire spelling. Returns
 /// `None` on empty input or trailing junk.
-fn parse_one_astring(args: &str) -> Option<String> {
+fn parse_mailbox_operand(args: &str) -> Option<String> {
     let mut p = AstringParser { s: args, i: 0 };
     let a = p.next_astring()?;
     p.skip_spaces();
     if p.i != p.s.len() {
         return None;
     }
-    Some(a)
+    utf7::decode(&a)
 }
 
 /// Parse exactly two astrings (either quoted or atom), returning their
@@ -3811,6 +3836,12 @@ fn parse_two_astrings(args: &str) -> Option<(String, String)> {
     Some((a, b))
 }
 
+// Both LIST operands are mailbox strings too, even when empty or patterned.
+fn parse_two_mailbox_operands(args: &str) -> Option<(String, String)> {
+    let (first, second) = parse_two_astrings(args)?;
+    Some((utf7::decode(&first)?, utf7::decode(&second)?))
+}
+
 #[derive(Debug)]
 struct StatusArgs {
     name: String,
@@ -3819,7 +3850,7 @@ struct StatusArgs {
 
 fn parse_status_args(args: &str) -> Option<StatusArgs> {
     let mut p = AstringParser { s: args, i: 0 };
-    let name = p.next_astring()?;
+    let name = utf7::decode(&p.next_astring()?)?;
     p.skip_spaces();
     if !p.consume('(') {
         return None;
@@ -5237,7 +5268,7 @@ fn parse_seq_match_set(s: &str) -> Option<u64> {
 /// Returns `None` on any syntax error so the caller replies `BAD`.
 fn parse_select_args(args: &str) -> Option<SelectArgs> {
     let mut p = AstringParser { s: args, i: 0 };
-    let name = p.next_astring()?;
+    let name = utf7::decode(&p.next_astring()?)?;
     p.skip_spaces();
     let mut out = SelectArgs {
         name,
@@ -5611,6 +5642,12 @@ fn envelope_fields(
     format!(
         "({date} {subject} {from} {sender} {reply_to} {to} {cc} {bcc} {in_reply_to} {message_id})"
     )
+}
+
+/// Frame a projected mailbox path. Modified UTF-7 uses printable ASCII,
+/// so the wire mailbox always fits in an ordinary quoted string.
+fn quote_mailbox(path: &str) -> String {
+    imap_nstring(Some(&utf7::encode(path)))
 }
 
 /// Quote an astring, using a literal when quoted syntax cannot carry it.
