@@ -146,6 +146,116 @@ async fn calendar_defaults_scope_by_account_through_delete_recreate_and_reset() 
 }
 
 #[tokio::test]
+async fn graph_addresses_a_listed_default_id_with_or_without_a_marked_default() {
+    let fixture = saehrimnir::lua::load_source(
+        r#"
+        fixture({ name = "calendar-default-id" })
+        account({ id = "primary", name = "primary@example.test", primary = true })
+        account({ id = "secondary", name = "secondary@example.test" })
+        calendar({ id = "primary-first", name = "Primary" })
+        calendar({ id = "secondary-first", name = "First", account_id = "secondary" })
+        calendar({ id = "secondary-marked", name = "Marked", account_id = "secondary", is_default = true })
+        calendar({ id = "default", name = "Literal", account_id = "secondary" })
+        "#,
+        "@calendar-default-id",
+    )
+    .unwrap();
+    let (graph, _, caldav) = calendar_routers(fixture);
+    let secondary = "/v1.0/users/secondary/calendars";
+    let (status, list) = json_call(&graph, "GET", secondary, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["value"][1]["isDefaultCalendar"], true);
+    let listed = &list["value"][2];
+    assert_eq!(listed["id"], "default");
+    let path = format!("{secondary}/{}", listed["id"].as_str().unwrap());
+    let (status, calendar) = json_call(&graph, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&calendar, listed);
+    assert_eq!(calendar["isDefaultCalendar"], false);
+
+    let (status, calendar) =
+        json_call(&graph, "GET", "/v1.0/me/calendars/default", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(calendar["id"], "primary-first");
+
+    let (status, body) = send(
+        &caldav,
+        "DELETE",
+        "/calendars/secondary/secondary-marked/",
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, calendar) = json_call(&graph, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&calendar, listed);
+}
+
+#[tokio::test]
+async fn graph_alias_links_keep_their_calendar_when_caldav_creates_a_literal_default() {
+    let fixture = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+    let (graph, _, caldav) = calendar_routers(fixture);
+    let alias = "/v1.0/me/calendars/default";
+    let window = "startDateTime=2026-01-01T00:00:00Z&endDateTime=2027-01-01T00:00:00Z&$top=1";
+    let requests = [
+        format!("{alias}/events?$top=1"),
+        format!("{alias}/calendarView?{window}"),
+        format!("{alias}/calendarView/delta?{window}"),
+    ];
+    let mut continuations = Vec::new();
+    for request in &requests {
+        let (status, page) = json_call(&graph, "GET", request, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["value"][0]["id"], "ev-001");
+        let link = page["@odata.nextLink"].as_str().unwrap();
+        continuations.push(link[link.find("/v1.0/").unwrap()..].to_string());
+    }
+
+    let (status, body) = send(
+        &caldav,
+        "MKCALENDAR",
+        "/calendars/account-1/default/",
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let events = format!("{alias}/events");
+    let (status, created) = json_call(
+        &graph,
+        "POST",
+        &events,
+        json!({
+            "subject": "Literal calendar event",
+            "start": {"dateTime": "2026-03-10T09:00:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-03-10T10:00:00", "timeZone": "UTC"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let (status, page) = json_call(&graph, "GET", &events, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["value"].as_array().unwrap().len(), 1);
+    assert_eq!(page["value"][0]["id"], created["id"]);
+
+    for (index, path) in continuations.into_iter().enumerate() {
+        assert!(path.starts_with("/v1.0/me/calendars/cal-work/"), "{path}");
+        let (status, page) = json_call(&graph, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["value"][0]["id"], "ev-002");
+        if index == 2 {
+            let link = page["@odata.deltaLink"].as_str().unwrap();
+            let path = &link[link.find("/v1.0/").unwrap()..];
+            assert!(path.starts_with("/v1.0/me/calendars/cal-work/"), "{path}");
+            let (status, page) = json_call(&graph, "GET", path, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            assert_eq!(page["value"], json!([]));
+        }
+    }
+}
+
+#[tokio::test]
 async fn graph_projects_can_edit_and_refuses_writes_the_role_withholds() {
     let (g, _, _) = routers();
     let (_, v) = json_call(&g, "GET", "/v1.0/me/calendars", Value::Null).await;

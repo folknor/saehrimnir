@@ -758,8 +758,6 @@ async fn list_events_impl(
         return o;
     }
     let fixture = state.fixture();
-    // The `default` alias resolves to the calendar it names before the
-    // events are filtered by it.
     let Some(calendar_id) = resolve_calendar(&fixture, calendar, account_id).map(|c| c.id.clone())
     else {
         return error(
@@ -788,12 +786,11 @@ async fn list_events_impl(
         .nth(next_skip)
         .is_some();
     let next_link = if has_more {
+        let (cal, acct) = (encode_segment(&calendar_id), encode_segment(account_id));
         let base = if me_path {
-            format!("https://graph.microsoft.com/v1.0/me/calendars/{calendar}/events")
+            format!("https://graph.microsoft.com/v1.0/me/calendars/{cal}/events")
         } else {
-            format!(
-                "https://graph.microsoft.com/v1.0/users/{account_id}/calendars/{calendar}/events"
-            )
+            format!("https://graph.microsoft.com/v1.0/users/{acct}/calendars/{cal}/events")
         };
         Some(format!("{base}?$skiptoken=s.{next_skip}"))
     } else {
@@ -864,7 +861,7 @@ async fn calendar_view_impl(
         .collect();
     let next_skip = (skip as usize) + page.len();
     let next_link = if matching.len() > next_skip {
-        let (cal, acct) = (encode_segment(calendar), encode_segment(account_id));
+        let (cal, acct) = (encode_segment(&calendar_id), encode_segment(account_id));
         let base = if me_path {
             format!("https://graph.microsoft.com/v1.0/me/calendars/{cal}/calendarView")
         } else {
@@ -1070,9 +1067,8 @@ async fn delta_events_impl(
     let store = fixture.calendar_delta.clone();
     let raw = raw_query.as_deref();
     let host = host_or_default(&headers);
-    // Route parameters arrive decoded; the links re-encode them so an id
-    // holding `/`, `?` or `#` stays one path segment.
-    let (cal_seg, acct_seg) = (encode_segment(calendar), encode_segment(account_id));
+    // Keep continuations on the selected calendar when the alias changes.
+    let (cal_seg, acct_seg) = (encode_segment(&calendar_id), encode_segment(account_id));
     let path = if me_path {
         format!("/v1.0/me/calendars/{cal_seg}/calendarView/delta")
     } else {
@@ -2447,25 +2443,24 @@ async fn parse_json_body(body: AxumBody) -> Result<Value, Response> {
 
 // ── Serialisation ───────────────────────────────────────────────────
 
-/// Resolve a calendar within one account. `default` resolves to that
-/// account's default calendar (or its first if none is flagged
-/// default). Scoping prevents the alias from leaking across accounts.
+/// Every listed id addresses its calendar within the account. When no
+/// calendar has the id `default`, that path selects the marked default
+/// or the first calendar in the account.
 fn resolve_calendar<'a>(
     fixture: &'a Fixture,
     id_or_alias: &str,
     account_id: &'a str,
 ) -> Option<&'a Calendar> {
-    if id_or_alias == "default" {
-        let mut iter = fixture.calendars_for(account_id);
-        let first = iter.next();
-        return fixture
-            .calendars_for(account_id)
-            .find(|c| c.is_default)
-            .or(first);
+    let literal = fixture
+        .calendars_for(account_id)
+        .find(|c| c.id == id_or_alias);
+    if literal.is_some() || id_or_alias != "default" {
+        return literal;
     }
     fixture
         .calendars_for(account_id)
-        .find(|c| c.id == id_or_alias)
+        .find(|c| c.is_default)
+        .or_else(|| fixture.calendars_for(account_id).next())
 }
 
 fn serialize_calendar(_fixture: &Fixture, c: &Calendar) -> Value {
