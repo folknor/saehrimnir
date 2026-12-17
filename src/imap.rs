@@ -1107,7 +1107,7 @@ impl Conn {
                 .write_line(&format!("{tag} BAD LIST requires authentication"))
                 .await;
         }
-        let (reference, pattern) = match parse_two_mailbox_operands(args) {
+        let (mut reference, pattern) = match parse_two_mailbox_operands(args) {
             Some(p) => p,
             None => {
                 return self
@@ -1115,55 +1115,89 @@ impl Conn {
                     .await;
             }
         };
-        // RFC 3501 sec 6.3.8: empty pattern with empty reference asks
-        // for the hierarchy delimiter only.
+        // The reserved namespace prefix overrides the reference. Otherwise
+        // the reference names a hierarchy level and is matched literally.
+        if shared_namespace_path(&pattern).is_some() {
+            reference.clear();
+        } else if !reference.is_empty() && !reference.ends_with('/') {
+            reference.push('/');
+        }
+        let shared = shared_namespace_path(if reference.is_empty() {
+            &pattern
+        } else {
+            &reference
+        })
+        .is_some();
+
         if pattern.is_empty() {
-            self.write_line("* LIST (\\Noselect) \"/\" \"\"").await?;
-            return self.write_line(&format!("{tag} OK LIST completed")).await;
-        }
-        // We accept both `*` and exact-name patterns; everything else
-        // falls back to substring matching, which is enough for
-        // ratatoskr (it only ever sends `*`).
-        let _ = reference; // hierarchy reference is unused in v0.
-        let mut entries = list_mailboxes(&self.fix_read(), &self.account_id);
-        // Other-users namespace: a `LIST "" "#user/*"` (or any pattern
-        // naming the `#user/` prefix) enumerates mailboxes other
-        // accounts have shared with this one. A bare `LIST "" "*"`
-        // stays personal-only - matching real servers, where the
-        // other-users namespace is not walked unless explicitly named
-        // - so shared entries are appended only when the pattern
-        // references the prefix. Listing needs the lookup right `l`
-        // (RFC 4314 section 4); a grant without it is omitted, not an
-        // error, and still resolves for SELECT / STATUS (which need `r`).
-        if pattern
-            .to_ascii_lowercase()
-            .contains(SHARED_NAMESPACE_PREFIX)
-        {
-            entries.extend(
-                list_shared_mailboxes(&self.fix_read(), &self.account_id)
-                    .into_iter()
-                    .filter(|s| holds(&s.rights, "l"))
-                    .map(|s| ListEntry {
-                        fixture_id: s.fixture_id,
-                        path: s.path,
-                        attributes: s.attributes,
-                    }),
-            );
-        }
-        for e in &entries {
-            if !pattern_matches(&pattern, &e.path) {
-                continue;
-            }
-            let attrs = if e.attributes.is_empty() {
-                String::new()
+            let root = if shared && self.fix_read().imap_advertises_other_namespace() {
+                SHARED_NAMESPACE_PREFIX
             } else {
-                e.attributes.join(" ")
+                ""
             };
             self.write_line(&format!(
-                "* LIST ({attrs}) \"/\" {}",
-                quote_mailbox(&e.path)
+                "* LIST (\\Noselect) \"/\" {}",
+                quote_mailbox(root)
             ))
             .await?;
+            return self.write_line(&format!("{tag} OK LIST completed")).await;
+        }
+        let pattern = if reference.is_empty() {
+            pattern.as_str()
+        } else {
+            pattern.strip_prefix('/').unwrap_or(&pattern)
+        };
+        let matches = |path: &str| {
+            strip_list_prefix(path, &reference).is_some_and(|name| pattern_matches(pattern, name))
+        };
+        let entries: Vec<_> = {
+            let fixture = self.fix_read();
+            // Only an explicitly named #user/ namespace can reach shared
+            // paths. Filter by the lookup right before deriving any names.
+            if shared {
+                list_shared_mailboxes(&fixture, &self.account_id)
+                    .into_iter()
+                    .filter(|s| holds(&s.rights, "l"))
+                    .map(|s| (s.path, s.attributes))
+                    .collect()
+            } else {
+                list_mailboxes(&fixture, &self.account_id)
+                    .into_iter()
+                    .map(|e| (e.path, e.attributes))
+                    .collect()
+            }
+        };
+
+        // A trailing % also lists matching hierarchy levels. Infer them
+        // from visible descendants, and let a real LIST entry take priority.
+        let mut parents = BTreeMap::new();
+        if pattern.ends_with('%') {
+            let names: HashSet<_> = entries
+                .iter()
+                .map(|(path, _)| path.to_ascii_lowercase())
+                .collect();
+            for (path, _) in &entries {
+                for (delimiter, _) in path.match_indices('/') {
+                    let parent = &path[..delimiter];
+                    if matches(parent) {
+                        let key = parent.to_ascii_lowercase();
+                        if !names.contains(&key) {
+                            parents.entry(key).or_insert(parent);
+                        }
+                    }
+                }
+            }
+        }
+        let mailboxes = entries
+            .iter()
+            .filter(|(path, _)| matches(path))
+            .map(|(path, attrs)| (path.as_str(), attrs.join(" ")));
+        let parents = parents
+            .into_values()
+            .map(|path| (path, "\\Noselect".to_string()));
+        for (path, attrs) in mailboxes.chain(parents) {
+            self.write_line(&format!("* LIST ({attrs}) \"/\" {}", quote_mailbox(path)))
+                .await?;
         }
         self.write_line(&format!("{tag} OK LIST completed")).await
     }
@@ -5936,33 +5970,46 @@ pub(crate) fn format_address_list(xs: &[Address]) -> String {
     xs.iter().map(format_address).collect::<Vec<_>>().join(", ")
 }
 
-/// Match an IMAP LIST pattern. v0 supports `*` (match anything) and
-/// exact strings; the `%` non-hierarchy wildcard is not implemented
-/// because ratatoskr never sends it.
+fn strip_list_prefix<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, tail) = name.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+/// Match the glob against a decoded path. Literal comparisons fold only
+/// ASCII, and the hierarchy separator is a single ASCII byte.
 fn pattern_matches(pattern: &str, candidate: &str) -> bool {
-    if pattern == "*" {
-        return true;
+    let first_wildcard = pattern.find(['*', '%']).unwrap_or(pattern.len());
+    let (prefix, pattern) = pattern.split_at(first_wildcard);
+    let Some(candidate) = strip_list_prefix(candidate, prefix) else {
+        return false;
+    };
+    match pattern {
+        "" => return candidate.is_empty(),
+        "*" => return true,
+        "%" => return !candidate.contains('/'),
+        _ => {}
     }
-    if pattern.eq_ignore_ascii_case(candidate) {
-        return true;
+
+    // Row i says whether the first i candidate bytes match the tokens
+    // seen so far. Wildcards extend this row, literals use the prior row.
+    let mut matched = vec![false; candidate.len() + 1];
+    matched[0] = true;
+    for token in pattern.bytes() {
+        match token {
+            b'*' | b'%' => {
+                for (i, byte) in candidate.bytes().enumerate() {
+                    matched[i + 1] |= matched[i] && (token == b'*' || byte != b'/');
+                }
+            }
+            literal => {
+                for (i, byte) in candidate.bytes().enumerate().rev() {
+                    matched[i + 1] = matched[i] && literal.eq_ignore_ascii_case(&byte);
+                }
+                matched[0] = false;
+            }
+        }
     }
-    // Allow trailing `*` and leading `*` so things like `Inbox*`
-    // continue to work on whatever the client decides to throw.
-    if let Some(prefix) = pattern.strip_suffix('*')
-        && candidate
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-    {
-        return true;
-    }
-    if let Some(suffix) = pattern.strip_prefix('*')
-        && candidate
-            .get(candidate.len().saturating_sub(suffix.len())..)
-            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
-    {
-        return true;
-    }
-    false
+    matched[candidate.len()]
 }
 
 fn strip_crlf(s: &str) -> &str {

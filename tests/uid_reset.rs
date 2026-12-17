@@ -379,5 +379,31 @@ async fn reset_under_an_epoch_presents_new_incarnations() {
 fn epoch_above_the_cap_is_refused() {
     let mut fix = fixture::load(std::path::Path::new(FIXTURE)).unwrap();
     assert!(!fix.set_uidvalidity_epoch(fixture::MAX_UIDVALIDITY_EPOCH + 1));
-    assert_eq!(fix.uidvalidity_epoch(), 0);
+    assert_eq!(fix.uidvalidity_epoch(), None);
+}
+
+#[tokio::test]
+async fn explicit_zero_epoch_advances_uidvalidity_when_rewind_reuses_a_uid() {
+    async fn append_and_fetch(h: &Harness, subject: &str, validity: u32) {
+        let mut c = connect(h);
+        let message = format!("From: sender@example.com\r\nSubject: {subject}\r\n\r\nBody.\r\n");
+        let script = format!(
+            "a LOGIN u p\r\nb APPEND INBOX {{{}}}\r\n{message}\r\n\
+             c SELECT INBOX\r\nd UID FETCH 4 (ENVELOPE)\r\n",
+            message.len()
+        );
+        let out = exchange(&mut c, &script, "d OK").await;
+        assert!(
+            out.contains(&format!("b OK [APPENDUID {validity} 4]")),
+            "{out}"
+        );
+        assert!(out.contains(&format!("[UIDVALIDITY {validity}]")), "{out}");
+        assert!(out.contains(&format!(" \"{subject}\" ")), "{out}");
+    }
+
+    for (h, rewound_validity) in [(harness_with_epoch(0), 2), (harness(), 1)] {
+        append_and_fetch(&h, "Before reset", 1).await;
+        fixture_reset(&h.router).await;
+        append_and_fetch(&h, "After reset", rewound_validity).await;
+    }
 }

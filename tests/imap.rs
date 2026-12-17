@@ -1946,6 +1946,96 @@ async fn list_shared_namespace_scopes_to_user_prefix() {
     );
 }
 
+#[tokio::test]
+async fn list_matches_relative_patterns_on_decoded_paths() {
+    let out = run_with_lua_scenario(
+        r##"
+        fixture({ name = "list-paths" })
+        account({ id = "me", name = "me@example.com", primary = true })
+        mailbox({ id = "work", name = "Café%" })
+        mailbox({ id = "other", name = "CaféX" })
+        mailbox({ id = "child", name = "#Draft/2026", parent_id = "work" })
+        mailbox({ id = "nested", name = "End", parent_id = "child" })
+        mailbox({ id = "other-child", name = "#Draft/2026", parent_id = "other" })
+        "##,
+        b"a LOGIN me p\r\n\
+          b LIST caf&AOk-% %\r\n\
+          c LIST caf&AOk-%/ /#D%2026\r\n\
+          d LIST caf&AOk-%/ *aft%/E*d\r\n\
+          e LIST caf&AOk-%/ \"\"\r\n\
+          f LOGOUT\r\n",
+    )
+    .await;
+    let child = "* LIST () \"/\" \"Caf&AOk-%/#Draft~2F2026\"";
+    for (from, to, expected) in [
+        ("a", "b", child),
+        ("b", "c", child),
+        ("c", "d", "* LIST () \"/\" \"Caf&AOk-%/#Draft~2F2026/End\""),
+        ("d", "e", "* LIST (\\Noselect) \"/\" \"\""),
+    ] {
+        let lines: Vec<_> = window(&out, from, to)
+            .lines()
+            .filter(|line| line.starts_with("* LIST"))
+            .collect();
+        assert_eq!(lines, [expected], "{out}");
+    }
+}
+
+#[tokio::test]
+async fn list_shared_percent_projects_only_lookup_visible_hierarchy() {
+    let out = run_with_lua_scenario(
+        r##"
+        fixture({ name = "list-shares" })
+        account({ id = "me", name = "me@example.com", primary = true })
+        account({ id = "owner", name = "bob%tag@example.com" })
+        account({ id = "hidden", name = "hidden@example.com" })
+        mailbox({ id = "personal", name = "#user", account_id = "me" })
+        mailbox({ id = "work", name = "Work", account_id = "owner" })
+        mailbox({ id = "item", name = "Item", parent_id = "work", account_id = "owner" })
+        mailbox({ id = "other", name = "Other", parent_id = "work", account_id = "owner" })
+        mailbox({ id = "secret", name = "Secret", account_id = "hidden" })
+        acl({ mailbox_id = "item", identifier = "me", rights = "lr" })
+        acl({ mailbox_id = "other", identifier = "me", rights = "lr" })
+        acl({ mailbox_id = "secret", identifier = "me", rights = "r" })
+        "##,
+        b"a LOGIN me p\r\n\
+          b LIST \"\" %\r\n\
+          c LIST \"\" *#user/*\r\n\
+          d LIST #USER %\r\n\
+          e LIST #user/bob%tag@example.com/ %\r\n\
+          f LIST ~00#user/ #user/%/%/I*\r\n\
+          g LIST #user/bob%tag@example.com/Work \"\"\r\n\
+          h LOGOUT\r\n",
+    )
+    .await;
+    for (from, to, expected) in [
+        ("a", "b", Some("* LIST () \"/\" \"~00#user\"")),
+        ("b", "c", None),
+        (
+            "c",
+            "d",
+            Some("* LIST (\\Noselect) \"/\" \"#user/bob%tag@example.com\""),
+        ),
+        (
+            "d",
+            "e",
+            Some("* LIST (\\Noselect) \"/\" \"#user/bob%tag@example.com/Work\""),
+        ),
+        (
+            "e",
+            "f",
+            Some("* LIST () \"/\" \"#user/bob%tag@example.com/Work/Item\""),
+        ),
+        ("f", "g", Some("* LIST (\\Noselect) \"/\" \"#user/\"")),
+    ] {
+        let lines: Vec<_> = window(&out, from, to)
+            .lines()
+            .filter(|line| line.starts_with("* LIST"))
+            .collect();
+        assert_eq!(lines, expected.as_slice(), "{out}");
+    }
+}
+
 /// MYRIGHTS reports full owner rights on a personal mailbox and the
 /// granted rights on a shared folder; GETACL lists owner + grants.
 #[tokio::test]

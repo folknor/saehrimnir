@@ -158,6 +158,17 @@ NOT advertised in v0:
   mailboxes other accounts have shared with the authenticated one
   (fixture `[[acl]]` grants), projected as `#user/<owner>/<path>`. A
   bare `LIST "" "*"` stays personal-only. See "Shared folders" below.
+- A nonempty reference names a hierarchy level. LIST adds a trailing
+  `/` if needed and matches the reference literally, treating a leading
+  `/` in the relative pattern as the joining delimiter. A pattern
+  beginning with `#user/` overrides the reference. Shared paths are
+  considered only when the resulting search starts explicitly in
+  `#user/`. An empty pattern reports the delimiter and the reference's
+  advertised namespace root (`""` for personal, `#user/` for other users).
+- In the pattern, `*` matches zero or more characters across delimiters
+  and `%` matches zero or more characters within a level. A trailing
+  `%` also returns matching levels inferred from visible descendants
+  as `\Noselect` when they have no visible mailbox of their own.
 - The Inbox role anchors the path `INBOX`, including for its
   descendants. Its stored parent still participates in ancestry
   checks. Other names join mailbox components with `/`. A component
@@ -581,11 +592,11 @@ UIDs and is left open.
 
 Across sessions the rewind is by default NOT an incarnation change:
 the baseline comes back with its original UIDVALIDITYs, so post-reset
-transcripts stay byte-identical to a fresh process. The opt-in
-`--uidvalidity-epoch` (`reference/orchestration.md`) changes that:
-every reported UIDVALIDITY is the ledger value plus the epoch, and a
-reset moves the epoch to the highest value the run reported, so each
-rewound mailbox is a new incarnation a reconnecting client detects.
+transcripts stay byte-identical to a fresh process. With the opt-in
+`--uidvalidity-epoch` (`reference/orchestration.md`), every reported
+UIDVALIDITY is the ledger value plus the epoch. Reset moves the epoch
+to the run's high-water mark, even when it started at zero. Each
+rewound mailbox is then a new incarnation a reconnecting client detects.
 When that offset plus the highest baseline ledger value would exceed
 `u32::MAX`, reset returns HTTP 409 and leaves the running fixture,
 cursor and volatile state intact.

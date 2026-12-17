@@ -458,8 +458,8 @@ pub const MAX_UIDVALIDITY_EPOCH: u32 = i32::MAX as u32;
 /// to the highest value reported so far, so neither a fresh process nor a
 /// rewind can hand out a UIDVALIDITY a client already holds with
 /// different UID contents (given a strictly growing epoch across
-/// restarts). Without it the epoch is 0 and the numbering is the
-/// deterministic one above.
+/// restarts). With no epoch the rewind keeps the baseline numbering.
+/// An explicit zero uses that same numbering until the first rewind.
 ///
 /// Bookkeeping runs inside `Fixture::record_transition`, the one point
 /// every mailbox mutation passes through. Paths are resolved against the
@@ -477,15 +477,16 @@ pub struct MailboxIncarnations {
     /// `mailbox id -> (account_id, lowercased IMAP path)` as of the
     /// last observation.
     paths: HashMap<String, (String, String)>,
-    /// Opt-in UIDVALIDITY epoch (`--uidvalidity-epoch`): added to every
-    /// ledger value on the wire, so a process start or a
-    /// `/test/fixture/reset` presents every mailbox as a new incarnation
-    /// a client detects through its normal UIDVALIDITY handling. `0`
-    /// (the default) keeps the deterministic 1-based numbering.
-    epoch: u32,
+    /// Opt-in offset added to every ledger value on the wire. Presence
+    /// enables epoch advancement on reset, including when the offset is 0.
+    epoch: Option<u32>,
 }
 
 impl MailboxIncarnations {
+    fn offset(&self) -> u32 {
+        self.epoch.unwrap_or(0)
+    }
+
     fn max_validity(&self) -> u32 {
         self.uidvalidity
             .values()
@@ -498,7 +499,7 @@ impl MailboxIncarnations {
     fn next_validity(&self, floor: u32) -> Result<u32, &'static str> {
         floor
             .checked_add(1)
-            .filter(|next| *next <= u32::MAX - self.epoch)
+            .filter(|next| *next <= u32::MAX - self.offset())
             .ok_or("UIDVALIDITY is exhausted")
     }
 
@@ -1800,12 +1801,12 @@ impl Fixture {
     /// [`MailboxIncarnations`].
     pub fn imap_uidvalidity(&self, mailbox_id: &str) -> u32 {
         let inc = &self.account_logs.incarnations;
-        inc.epoch + inc.uidvalidity.get(mailbox_id).copied().unwrap_or(1)
+        inc.offset() + inc.uidvalidity.get(mailbox_id).copied().unwrap_or(1)
     }
 
     /// The opt-in UIDVALIDITY epoch every reported value is offset by
-    /// (see [`MailboxIncarnations`]); `0` unless set.
-    pub fn uidvalidity_epoch(&self) -> u32 {
+    /// (see [`MailboxIncarnations`]); `None` unless set.
+    pub fn uidvalidity_epoch(&self) -> Option<u32> {
         self.account_logs.incarnations.epoch
     }
 
@@ -1817,21 +1818,21 @@ impl Fixture {
         if epoch > MAX_UIDVALIDITY_EPOCH {
             return false;
         }
-        self.account_logs.incarnations.epoch = epoch;
+        self.account_logs.incarnations.epoch = Some(epoch);
         true
     }
 
     /// Prepare a rewind from the current image. The caller holds the
     /// fixture write guard through this check and the eventual swap.
     pub(crate) fn rewound(&self, baseline: &Self) -> Result<Self, &'static str> {
-        let epoch = if self.uidvalidity_epoch() == 0 {
-            0
-        } else {
+        let epoch = if self.uidvalidity_epoch().is_some() {
             let high_water = self.uidvalidity_high_water();
             high_water
                 .checked_add(baseline.account_logs.incarnations.max_validity())
                 .ok_or("UIDVALIDITY is exhausted")?;
-            high_water
+            Some(high_water)
+        } else {
+            None
         };
         let mut rewound = baseline.clone();
         rewound.account_logs.incarnations.epoch = epoch;
@@ -1844,7 +1845,7 @@ impl Fixture {
     /// vacated), including the epoch.
     pub fn uidvalidity_high_water(&self) -> u32 {
         let inc = &self.account_logs.incarnations;
-        inc.epoch + inc.max_validity()
+        inc.offset() + inc.max_validity()
     }
 
     /// Check the complete proposed tree before anything is published.
@@ -10652,7 +10653,7 @@ mod tests {
         // Use a baseline ledger above 1 to exercise the complete fit
         // check, independently of the CLI's startup cap.
         let inc = &mut fixture.account_logs.incarnations;
-        inc.epoch = 1000;
+        inc.epoch = Some(1000);
         inc.uidvalidity.insert("mbx-inbox".into(), 2);
         let shared = crate::shared::SharedHandles::for_test(fixture);
         let router = crate::routes::router(crate::routes::AppState::for_test(shared.clone()));
@@ -10667,7 +10668,7 @@ mod tests {
         {
             let mut live = shared.fixture.write().unwrap();
             let inc = &mut live.account_logs.incarnations;
-            inc.epoch = u32::MAX - 5;
+            inc.epoch = Some(u32::MAX - 5);
             inc.vacated.insert(("account-1".into(), "old".into()), 3);
             assert_eq!(live.uidvalidity_high_water(), u32::MAX - 2);
         }
@@ -10700,7 +10701,7 @@ mod tests {
         for high_water in [u32::MAX, u32::MAX - 1] {
             {
                 let mut live = shared.fixture.write().unwrap();
-                live.account_logs.incarnations.epoch = high_water - 2;
+                live.account_logs.incarnations.epoch = Some(high_water - 2);
             }
             let response = reset().await.unwrap();
             assert_eq!(response.status(), StatusCode::CONFLICT);

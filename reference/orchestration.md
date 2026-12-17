@@ -358,8 +358,10 @@ feature gate guards these. All routes are scoped under `/test/`.
   messages under old UIDs. Across restarts it is only as good as the
   epoch is strictly growing past what the previous run reported: `now`
   is, unless a run recreated or reset mailboxes more times than it ran
-  seconds. Absent, numbering starts at 1 and transcripts are
-  byte-stable; with it they are not.
+  seconds. An explicit `0` keeps the initial 1-based numbering and
+  enables incarnation changes on reset. With the option absent,
+  reset restores the original numbering. A fixed numeric offset is
+  reproducible for the same sequence of operations.
 
   `--time-anchor <RFC 3339|now>` fixes the instant relative authored
   timestamps (`start-2d3h`) resolve against; absent, it is the process
