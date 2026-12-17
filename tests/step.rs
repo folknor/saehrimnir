@@ -209,6 +209,52 @@ async fn fixture_step_expect_mismatch_returns_409_without_advancing() {
     assert_eq!(v["step"], "new");
 }
 
+/// An `email_create` whose id extends a live email's id by a generated
+/// part suffix is refused: `blob-e1-html` would be both the new email's
+/// whole-message blob and `e1`'s HTML part, and the download route
+/// would serve one under the other's advertised id.
+#[tokio::test]
+async fn fixture_step_refuses_an_email_id_aliasing_a_generated_blob_id() {
+    let scenario = r#"
+        fixture({ name = "blob-alias" })
+        account({ id = "a", name = "test@example.com" })
+        mailbox({ id = "mb", name = "Inbox", role = "inbox" })
+        email({
+            id = "e1", mailbox_ids = { "mb" }, received_at = "2026-01-15T10:00:00Z",
+            body_text = "plain", body_html = "<p>html</p>",
+        })
+        change({
+            id = "alias",
+            email_create = {
+                {
+                    id = "e1-html", mailbox_ids = { "mb" },
+                    received_at = "2026-01-15T11:00:00Z", body_text = "other",
+                },
+            },
+        })
+    "#;
+    let fix = lua::load_source(scenario, "@blob-alias").unwrap();
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let app = routes::router(routes::AppState::for_test(handles));
+
+    let (status, v) = step(&app, json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["kind"], "blobIdConflict", "{v}");
+    assert!(
+        v["detail"].as_str().unwrap().contains("blob-e1-html"),
+        "{v}"
+    );
+    let ids: Vec<String> = handle
+        .read()
+        .unwrap()
+        .emails
+        .iter()
+        .map(|e| e.id.clone())
+        .collect();
+    assert_eq!(ids, ["e1"]);
+}
+
 #[tokio::test]
 async fn fixture_step_rewind_covers_contacts_and_contact_folders() {
     // Regression: a step that successfully creates a contact and

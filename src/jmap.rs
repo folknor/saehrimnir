@@ -1698,7 +1698,7 @@ fn message_size(e: &Email) -> i64 {
 pub(crate) fn message_blob_id(e: &Email) -> String {
     e.import_blob_id
         .clone()
-        .unwrap_or_else(|| format!("blob-{}", e.id))
+        .unwrap_or_else(|| crate::fixture::blob_ids::message(&e.id))
 }
 
 /// The `created` entry `Email/set` and `Email/import` report for a new
@@ -1780,7 +1780,7 @@ fn serialize_body_structure(e: &Email, entity: &crate::mime::Entity) -> Value {
                 let (slot, mime, value) = jmap_body_slots(e)[usize::from(role == Role::Html)];
                 body_part_leaf(
                     &format!("{}:{slot}", e.id),
-                    &format!("blob-{}-{slot}", e.id),
+                    &crate::fixture::blob_ids::body_slot(&e.id, slot),
                     mime,
                     i64::try_from(value.map_or(0, str::len)).unwrap_or(i64::MAX),
                 )
@@ -1802,7 +1802,7 @@ fn raw_body_part(e: &Email, leaf: &crate::mime::Leaf) -> Value {
     };
     let mut part = body_part_leaf(
         &format!("{}:raw-{index}", e.id),
-        &format!("blob-{}-raw-body-{index}", e.id),
+        &crate::fixture::blob_ids::raw_body(&e.id, index),
         mime,
         i64::try_from(leaf.decoded.len()).unwrap_or(i64::MAX),
     );
@@ -1816,10 +1816,7 @@ fn raw_body_part(e: &Email, leaf: &crate::mime::Leaf) -> Value {
 }
 
 pub(crate) fn raw_body_blob<'a>(e: &'a Email, blob_id: &str) -> Option<(&'static str, &'a [u8])> {
-    let index: u32 = blob_id
-        .strip_prefix(&format!("blob-{}-raw-body-", e.id))?
-        .parse()
-        .ok()?;
+    let index = crate::fixture::blob_ids::raw_body_index(&e.id, blob_id)?;
     let mut leaves = Vec::new();
     e.raw_mime.as_ref()?.leaves(&mut leaves);
     leaves.into_iter().find_map(|leaf| {
@@ -1853,10 +1850,7 @@ pub(crate) fn body_blob<'a>(e: &'a Email, id: &str) -> Option<(&'static str, &'a
     if e.raw_mime.is_some() {
         return None;
     }
-    let slot = id
-        .strip_prefix("blob-")?
-        .strip_prefix(&e.id)?
-        .strip_prefix('-')?;
+    let slot = crate::fixture::blob_ids::body_slot_of(&e.id, id)?;
     jmap_body_slots(e)
         .into_iter()
         .find_map(|(name, mime, value)| value.filter(|_| name == slot).map(|value| (mime, value)))
@@ -1911,7 +1905,7 @@ fn body_parts_and_values(
             return Value::Array(vec![]);
         };
         let part_id = format!("{}:{slot}", e.id);
-        let blob_id = format!("blob-{}-{slot}", e.id);
+        let blob_id = crate::fixture::blob_ids::body_slot(&e.id, slot);
         let size = i64::try_from(value.len()).unwrap_or(i64::MAX);
         if fetch {
             body_values.insert(

@@ -356,7 +356,7 @@ fn raw_entity(
             _ => {
                 let position = attachments.len();
                 attachments.push(Attachment {
-                    blob_id: format!("blob-{id}-raw-attachment-{index}"),
+                    blob_id: crate::fixture::blob_ids::raw_attachment(id, index),
                     name: name.unwrap_or_default().to_owned(),
                     content_type: format!(
                         "{}/{}",

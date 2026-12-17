@@ -6,9 +6,8 @@ scoped to JMAP only; now growing to cover every protocol ratatoskr's
 sync code talks to (JMAP, IMAP, SMTP, Microsoft Graph, Gmail), all
 backed by one shared fixture authored as either TOML or Lua.
 
-All five protocols are implemented for v0. See `TODO.md` for what's
-left per protocol (mostly future fixture-format growth and sibling
-resource modules), and `reference/` for the per-protocol surface docs.
+All five protocols are implemented for v0. Open work is tracked in
+`bz` (`bz ls`), and `reference/` holds the per-protocol surface docs.
 
 ## Where to read
 
@@ -55,7 +54,6 @@ resource modules), and `reference/` for the per-protocol surface docs.
 - `reference/request-log.md` - cross-protocol request log
   (`/test/requests`): per-protocol command / detail-key
   contract harness scripts can rely on.
-- `TODO.md` - what's left, per protocol.
 
 These surface docs are binding protocol contracts (see Document
 folders below). Read them before referring to siblings
@@ -468,6 +466,14 @@ there.
 - `src/fixture/jmap_changes.rs` - `Fixture::jmap_changes`, the walk
   behind every JMAP `/changes` and its `maxChanges` paging. See
   `reference/ratatoskr-jmap-surface.md` § "`/changes` paging".
+- `src/fixture/blob_ids.rs` - the generated blob ids (`blob-<id>`,
+  its `-text` / `-html` / `-raw-body-<n>` / `-raw-attachment-<n>`
+  part forms), spelled and parsed in one place, and the rule that
+  keeps each naming one email's bytes: no email id extends another's
+  by a part suffix, and no authored attachment spells a generated id.
+  Checked at load, on change-script `email_create`, and by
+  `Fixture::mint_email_id`. See `reference/fixture-format.md`
+  § "Generated blob ids".
 - `src/jmap_identity.rs` - JMAP Identity surface (RFC 8621 §6):
   `Identity/get` / `Identity/changes` / `Identity/set` (update only)
   over the fixture's `[[send_as]]` sending identities, scoped to the
@@ -1140,8 +1146,10 @@ listener observe, so a JMAP write surfaces cross-protocol.
 scope by `accountId`. Unlike `Thread/get` this is NOT an
 account-open probe (open only probes email / mailbox / thread
 state); it drives bifrost's contacts sync flow (`AddressBook/get`
--> `ContactCard/query` -> `ContactCard/get`; delta via
-`ContactCard/changes`; write-back via `ContactCard/set`).
+-> `ContactCard/query` -> `ContactCard/get`; write-back via
+`ContactCard/set`). bifrost defines
+`ContactCard/changes` but never issues it, so that handler is RFC
+surface kept for completeness, like `Thread/changes`.
 `AddressBook/set` + `ContactCard/query` sort comparators +
 `ContactCard/copy` stay out of scope (`unknownMethod`).
 

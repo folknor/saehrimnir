@@ -197,7 +197,10 @@ values without checking `type`, so the RFC fallback would hand it HTML
 as plain text. A message with neither stored serves an empty plain
 leaf. A raw-bytes email serves its whole raw block as the plain value.
 Each body blob downloads exactly the value (and size) its list
-reports.
+reports. Every generated blob id names one email's bytes: the
+fixture never holds an email id or attachment blob id that would make
+two of them spell the same string (`reference/fixture-format.md`
+"Generated blob ids").
 
 ## What ratatoskr reads off `Email/get` responses
 
@@ -1136,8 +1139,9 @@ contacts.rs`):
   `Thread/get`, a missing contacts surface does not block open.
 - Initial sync: `AddressBook/get` (all) -> `ContactCard/query`
   (paged, `calculateTotal`, optional `inAddressBook` / `text`
-  filter) -> `ContactCard/get` (by ids) -> upsert. Delta sync uses
-  `ContactCard/changes`; write-back uses `ContactCard/set`.
+  filter) -> `ContactCard/get` (by ids) -> upsert; write-back uses
+  `ContactCard/set`. bifrost defines `ContactCard/changes` but never
+  issues it, so there is no contacts delta call.
 - bifrost reaches the contacts account only when the session
   advertises `urn:ietf:params:jmap:contacts` in both
   `accounts[].accountCapabilities` and `primaryAccounts`. The mock

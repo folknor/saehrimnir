@@ -1470,6 +1470,14 @@ fn apply_change_step(
                         &format!("email_create email {:?}: id already exists", email.id),
                     ));
                 }
+                if let Some(why) = fix.new_email_alias(&email) {
+                    return Err(step_apply_error(
+                        &step.id,
+                        i,
+                        "blobIdConflict",
+                        &format!("email_create {why}"),
+                    ));
+                }
                 let id = email.id.clone();
                 let mailboxes = email.mailbox_ids.clone();
                 diff.raw_accounts.insert(

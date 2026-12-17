@@ -72,7 +72,6 @@ seeded `SmallRng`. `fixtures/jmap-bulk.lua` shows the shape; loads
 
 - `AGENTS.md` - project rules, layout, and the `brokkr check` /
   `scripts/smoke.sh` workflow.
-- `TODO.md` - pending work.
 - `reference/orchestration.md` - how brokkr drives us: lifecycle,
   sentinel, env vars.
 - `reference/fixture-format.md` - fixture shape and validation rules

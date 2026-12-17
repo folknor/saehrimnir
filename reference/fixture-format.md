@@ -163,6 +163,30 @@ The optional `from` field also accepts an ordered array of addresses,
 such as `from = ["alice@example.com", { name = "Bea", email = "bea@example.com" }]`.
 Lua uses the same string, named table, or array-of-addresses forms.
 
+### Generated blob ids
+
+The mock generates blob ids from the email id: `blob-<id>` for the
+whole message, `blob-<id>-text` / `blob-<id>-html` for the body
+slots, and `blob-<id>-raw-body-<n>` / `blob-<id>-raw-attachment-<n>`
+for the leaves of a raw MIME body (`<n>` a decimal index with no
+leading zero). Each must name one email's bytes, so two rules hold
+across the whole fixture (`src/fixture/blob_ids.rs`):
+
+- No email id is another email's id plus one of the suffixes `-text`,
+  `-html`, `-raw-body-<n>` or `-raw-attachment-<n>`. With `e1` and
+  `e1-html` both declared, `blob-e1-html` would be both `e1-html`'s
+  whole message and `e1`'s HTML part.
+- An authored attachment `blob_id` never spells a generated id of any
+  email, its own included: `blob-e1`, `blob-e1-html` and the rest are
+  refused while an email `e1` exists. `blob-001` above is fine unless
+  an email `001` exists.
+
+Both rules are syntactic: `e1-html` is refused even when `e1` stores
+no HTML. A fixture breaking one fails to load, a change-script
+`email_create` breaking one fails the step with kind
+`blobIdConflict`, and a minted `mock-email-<n>` skips any candidate an
+authored id or attachment already claims.
+
 ### Body sources
 
 An email declares `body_text`, `body_html`, or both (neither is a

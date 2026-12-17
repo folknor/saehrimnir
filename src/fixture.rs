@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use serde::Deserialize;
 
+pub(crate) mod blob_ids;
 mod jmap_changes;
 pub use jmap_changes::{ChangesPage, ChangesRefusal, JmapChangesKind};
 
@@ -1995,12 +1996,16 @@ impl Fixture {
     /// as [`Self::mint_mailbox_id`]: the counter only grows,
     /// `record_transition` teaches it every `mock-email-N` id any path
     /// created (a change script may author one), and the live-id probe
-    /// covers an authored id the high-water mark has not seen yet.
+    /// covers an authored id the high-water mark has not seen yet. A
+    /// candidate whose generated blob ids an authored id or attachment
+    /// already spells is skipped too (see [`blob_ids`]).
     pub fn mint_email_id(&mut self) -> String {
         loop {
             self.synthetic_email_seq += 1;
             let candidate = format!("mock-email-{}", self.synthetic_email_seq);
-            if !self.emails.iter().any(|e| e.id == candidate) {
+            if !self.emails.iter().any(|e| e.id == candidate)
+                && self.id_alias(&candidate).is_none()
+            {
                 return candidate;
             }
         }
@@ -7398,6 +7403,9 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
             fixture_dir,
         )?;
         emails.push(email);
+    }
+    if let Some(why) = blob_ids::load_alias(&emails) {
+        return Err(why);
     }
 
     let oauth = match raw.oauth {
