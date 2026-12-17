@@ -28,21 +28,6 @@ can run side by side.
   a later untouched contact before the next offset and skip it. Cover
   this separately from a change to the default folder's identity.
 
-### B-353 TOML group updates cannot clear mail
-
-- Lua accepts `mail = false` as an explicit clear. TOML group updates
-  deserialize `mail` as `Option<Option<String>>`, with no way to author the
-  inner absence. Add an explicit TOML clear while retaining omission.
-
-### B-354 JMAP surface still describes a Graph tombstone gap for moves
-
-- The account-scoping section says Graph deltas for the source calendar or
-  contact folder cannot report a record moved through JMAP as gone. The
-  container delta walks recorded placement, so it can report a tombstone
-  when the record's placement leaves that container.
-- Verify both JMAP move paths against the Graph projections and correct the
-  stale gap description in the JMAP surface.
-
 ## Docs
 
 ### B-17 Remaining client rationale to verify

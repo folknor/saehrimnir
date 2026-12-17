@@ -1032,9 +1032,9 @@ Change scripts can mutate this read surface without advancing an account
 mail delta: `group_create` accepts the full shape above, `group_update`
 accepts `{ id, display_name?, mail?, group_types?, members? }` (arrays are
 full replacements, so `{}` clears), and `group_destroy` is an array of ids.
-Group members are validated against declared accounts at apply time. Lua uses
-`mail = false` to clear mail because an absent table key and `nil` are the
-same value there.
+Group members are validated against declared accounts at apply time. In
+TOML and Lua, omit `mail` to keep it, give a string to replace it, or set
+`mail = false` to clear it.
 
 ## Shared-folder ACLs (optional)
 

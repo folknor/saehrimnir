@@ -7293,12 +7293,30 @@ pub(crate) struct RawGroupUpdate {
     pub(crate) id: String,
     #[serde(default)]
     pub(crate) display_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_group_mail_patch")]
     pub(crate) mail: Option<Option<String>>,
     #[serde(default)]
     pub(crate) group_types: Option<Vec<String>>,
     #[serde(default)]
     pub(crate) members: Option<Vec<String>>,
+}
+
+fn deserialize_group_mail_patch<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum MailPatch {
+        Address(String),
+        Clear(bool),
+    }
+
+    match MailPatch::deserialize(deserializer)? {
+        MailPatch::Address(address) => Ok(Some(Some(address))),
+        MailPatch::Clear(false) => Ok(Some(None)),
+        MailPatch::Clear(true) => Err(serde::de::Error::custom("mail must be a string or false")),
+    }
 }
 
 /// TOML / Lua projection of one `[[acl]]` grant. `rights` is optional;
@@ -10754,6 +10772,22 @@ fn is_email_shaped(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toml_group_mail_patch_distinguishes_omission_replacement_and_clear() {
+        for (field, expected) in [
+            ("", None),
+            ("mail = false", Some(None)),
+            (
+                "mail = \"group@example.com\"",
+                Some(Some("group@example.com".into())),
+            ),
+        ] {
+            let update: RawGroupUpdate = toml::from_str(&format!("id = \"g\"\n{field}")).unwrap();
+            assert_eq!(update.mail, expected);
+        }
+        assert!(toml::from_str::<RawGroupUpdate>("id = \"g\"\nmail = true").is_err());
+    }
 
     #[tokio::test]
     async fn fixture_reset_preserves_live_state_when_uidvalidity_is_exhausted() {

@@ -1138,11 +1138,13 @@ RFC 8620 §5.3 scopes every id in a `/set` call to the request's
   `calendarIds/<new>: true`, or the corresponding `addressBookIds`
   paths. These two properties also accept `false` as a compatibility
   spelling for removal by path. A patch must leave exactly one
-  container or it returns `invalidProperties`. Known
-  gap: a moved event or card is reported only as `updated`, so the
-  per-container Graph deltas (`calendarView/delta`,
-  `contactFolders/{id}/contacts/delta`) of the container it LEFT do not
-  report it gone.
+  container or it returns `invalidProperties`. A move is an update in
+  the account-wide JMAP changes. Graph's source `calendarView/delta`
+  emits a tombstone for each row that leaves the tracked window, and
+  the destination delta emits the rows that enter its window. Graph's
+  `contactFolders/{id}/contacts/delta` uses the contact's recorded
+  placement to emit a tombstone in the source and a contact row in the
+  destination.
 
 `EmailSubmission/set` scopes only what it models: the `emailId` it
 submits must be a JMAP-visible email of the request's account

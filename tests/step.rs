@@ -973,6 +973,60 @@ async fn fixture_step_drives_reaction_add_change_and_clear() {
     );
 }
 
+#[tokio::test]
+async fn jmap_contact_move_reconciles_both_graph_folder_deltas() {
+    let fix = saehrimnir::fixture::load(std::path::Path::new("fixtures/graph-contacts-small.toml"))
+        .unwrap();
+    let shared = SharedHandles::for_test(fix);
+    let graph = saehrimnir::graph::router(saehrimnir::graph::AppState {
+        shared: shared.clone(),
+    });
+    let jmap = routes::router(routes::AppState::for_test(shared));
+    let mut links = Vec::new();
+    for folder in ["cf-default", "cf-vendors"] {
+        let baseline = graph_get_json(
+            &graph,
+            &format!("/v1.0/me/contactFolders/{folder}/contacts/delta"),
+        )
+        .await;
+        let link = baseline["@odata.deltaLink"].as_str().unwrap();
+        links.push(format!("/v1.0/{}", link.split_once("/v1.0/").unwrap().1));
+    }
+
+    let response = jmap_call(
+        &jmap,
+        "ContactCard/set",
+        json!({
+            "accountId": "account-1",
+            "update": {"contact-001": {
+                "addressBookIds/cf-default": null,
+                "addressBookIds/cf-vendors": true
+            }}
+        }),
+        "move",
+    )
+    .await;
+    assert!(
+        response["methodResponses"][0][1]["updated"]
+            .get("contact-001")
+            .is_some(),
+        "{response}"
+    );
+
+    let source = graph_get_json(&graph, &links[0]).await;
+    assert_eq!(
+        source["value"],
+        json!([
+            {"id": "contact-001", "@removed": {"reason": "deleted"}}
+        ])
+    );
+    let destination = graph_get_json(&graph, &links[1]).await;
+    let rows = destination["value"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{destination}");
+    assert_eq!(rows[0]["id"], "contact-001");
+    assert!(rows[0].get("@removed").is_none(), "{destination}");
+}
+
 async fn graph_get_json(app: &axum::Router, uri: &str) -> Value {
     let resp = app
         .clone()
