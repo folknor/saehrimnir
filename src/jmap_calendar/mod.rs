@@ -35,8 +35,9 @@ use crate::jmap::{invalid_property, set_error, set_error_with_properties};
 use crate::jmap_query::{Collation, Comparator, QueryKind, QueryWindow, unsupported_sort};
 use crate::jmap_scope::{CreatedIds, SetScope};
 use jscalendar::{
-    Nominal, apply_participant_path_patch, parse_jscalendar_recurrence_rules,
-    parse_jscalendar_times, parse_participants, parse_written_zone, serialize_event,
+    Nominal, apply_participant_path_patch, parse_alerts, parse_jscalendar_recurrence_rules,
+    parse_jscalendar_times, parse_location, parse_participants, parse_written_zone,
+    serialize_event,
 };
 pub(crate) use limits::account_capabilities;
 
@@ -340,6 +341,9 @@ pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Va
     out.insert("canCalculateChanges".into(), Value::Bool(false));
     out.insert("position".into(), Value::Number(page.position.into()));
     out.insert("ids".into(), Value::Array(ids));
+    if let Some(served) = page.reduced_limit {
+        out.insert("limit".into(), Value::Number(served.into()));
+    }
     if calculate_total {
         out.insert("total".into(), Value::Number(total.into()));
     }
@@ -527,13 +531,13 @@ pub(crate) fn calendar_event_set(
         for (client_id, body) in &creates {
             match build_event_from_create(fix, SetScope::new(&account_id, created), body) {
                 Ok((server_id, event)) => {
+                    let mut result = projected_maps(&event, body);
+                    result.insert("id".into(), json!(server_id));
+                    result.insert("uid".into(), json!(server_id));
                     fix.events.push(event);
                     diff.event_created.push(server_id.clone());
                     created.insert(client_id, &server_id);
-                    created_out.insert(
-                        client_id.clone(),
-                        json!({"id": server_id, "uid": server_id}),
-                    );
+                    created_out.insert(client_id.clone(), Value::Object(result));
                 }
                 Err(err) => {
                     not_created.insert(client_id.clone(), err);
@@ -568,9 +572,17 @@ pub(crate) fn calendar_event_set(
                 Ok(()) => {
                     // A calendar move needs nothing extra: the change log
                     // derives where the event sat at both ends.
+                    let result = projected_maps(&clone, patch);
                     fix.events[idx] = clone;
                     diff.event_updated.push(id.clone());
-                    updated_out.insert(id, Value::Null);
+                    updated_out.insert(
+                        id,
+                        if result.is_empty() {
+                            Value::Null
+                        } else {
+                            Value::Object(result)
+                        },
+                    );
                 }
                 Err(err) => {
                     not_updated.insert(id, err);
@@ -609,6 +621,58 @@ pub(crate) fn calendar_event_set(
         "destroyed": if destroyed_out.is_empty() { Value::Null } else { Value::Array(destroyed_out.into_iter().map(Value::String).collect()) },
         "notDestroyed": if not_destroyed.is_empty() { Value::Null } else { Value::Object(not_destroyed) },
     }))
+}
+
+/// Values computed by the mock for whole-map writes. A correction to one
+/// recurrence override is returned as the enclosing property.
+fn projected_maps(event: &Event, write: &Value) -> Map<String, Value> {
+    const MAPS: [&str; 3] = ["locations", "alerts", "participants"];
+    let mut result = Map::new();
+    let Some(write) = write.as_object() else {
+        return result;
+    };
+    let override_writes: Vec<_> = write
+        .get("recurrenceOverrides")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| (key.as_str(), value))
+        .chain(write.iter().filter_map(|(path, value)| {
+            path.strip_prefix("recurrenceOverrides/")
+                .map(|key| (key, value))
+        }))
+        .filter(|(_, value)| MAPS.iter().any(|name| value.get(name).is_some()))
+        .collect();
+    if override_writes.is_empty() && !MAPS.iter().any(|name| write.contains_key(*name)) {
+        return result;
+    }
+    let projected = serialize_event(event);
+    for name in MAPS {
+        if write.get(name).is_some_and(|sent| sent != &projected[name]) {
+            result.insert(name.into(), projected[name].clone());
+        }
+    }
+    let overrides = &projected["recurrenceOverrides"];
+    if override_writes.iter().any(|(key, sent)| {
+        MAPS.iter().any(|name| {
+            sent.get(name)
+                .is_some_and(|value| value != &overrides[key][name])
+        })
+    }) && jscalendar::override_keys_are_distinct(event)
+    {
+        result.insert("recurrenceOverrides".into(), overrides.clone());
+    }
+    result
+}
+
+fn check_default_alerts(value: &Value) -> Result<(), Value> {
+    if value.is_null() || value == &Value::Bool(false) {
+        return Ok(());
+    }
+    Err(invalid_property(
+        "useDefaultAlerts",
+        "default alerts are unavailable",
+    ))
 }
 
 fn build_event_from_create(
@@ -664,13 +728,10 @@ fn build_event_from_create(
             )
         })?;
 
-    let location = obj
-        .get("locations")
-        .and_then(Value::as_object)
-        .and_then(|m| m.values().next())
-        .and_then(|v| v.get("name"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let location = parse_location(&body["locations"])
+        .map_err(|message| invalid_property("locations", message))?;
+    let reminders = parse_alerts(&body["alerts"], "alerts")?;
+    check_default_alerts(&body["useDefaultAlerts"])?;
 
     let (organizer, attendees) = parse_participants(obj.get("participants"))
         .map_err(|message| invalid_property("participants", &message))?;
@@ -697,15 +758,13 @@ fn build_event_from_create(
         recurrence_exdates: Vec::new(),
         recurrence_rdates: Vec::new(),
         // The written zone anchors the event (`Event::time_zone`).
-        // Reminders and a raw CalDAV body are not authored here; the
-        // static `[[event]]` fixture shape stages those for reads.
         time_zone: time_zone.filter(|_| !is_all_day),
         // JSCalendar writes a duration, kept as written.
         duration: Some(times.duration),
         start_spelling: Default::default(),
         end_spelling: Default::default(),
         written_start: times.written,
-        reminders: Vec::new(),
+        reminders,
         raw_ical: None,
         overrides: Default::default(),
     };
@@ -834,13 +893,11 @@ fn apply_event_patch(
                 // half-apply when only one of the two is patched.
             }
             "locations" => {
-                event.location = v
-                    .as_object()
-                    .and_then(|m| m.values().next())
-                    .and_then(|val| val.get("name"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                event.location =
+                    parse_location(v).map_err(|message| invalid_property("locations", message))?;
             }
+            "alerts" => event.reminders = parse_alerts(v, "alerts")?,
+            "useDefaultAlerts" => check_default_alerts(v)?,
             "participants" => {
                 let (org, atts) = parse_participants(Some(v))
                     .map_err(|message| invalid_property("participants", &message))?;
@@ -874,8 +931,16 @@ fn apply_event_patch(
     // since reporting `updated` for an RSVP that recorded no answer is a
     // false success the client would trust.
     for entry in &entries {
-        if entry.path.len() > 1 && entry.path[0] == "participants" {
-            apply_participant_path_patch(event, &entry.path[1..], entry.value)?;
+        if let [property, _, ..] = entry.path.as_slice() {
+            match property.as_str() {
+                "participants" => {
+                    apply_participant_path_patch(event, &entry.path[1..], entry.value)?;
+                }
+                "locations" | "alerts" | "useDefaultAlerts" => {
+                    return Err(invalid_property(property, "replace the whole property"));
+                }
+                _ => {}
+            }
         }
     }
     // Recompute start/end whenever any of `start` / `duration` /

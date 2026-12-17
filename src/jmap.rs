@@ -1016,6 +1016,9 @@ fn email_query(stalwart: bool, fixture: &Fixture, args: &Value) -> Result<Value,
     out.insert("canCalculateChanges".to_string(), Value::Bool(false));
     out.insert("position".to_string(), Value::Number(page.position.into()));
     out.insert("ids".to_string(), Value::Array(ids));
+    if let Some(served) = page.reduced_limit {
+        out.insert("limit".into(), Value::Number(served.into()));
+    }
     if calculate_total {
         out.insert("total".to_string(), Value::Number(total.into()));
     }
@@ -4891,21 +4894,21 @@ mod tests {
     }
 
     #[test]
-    fn email_query_negative_position_errors() {
+    fn email_query_negative_position_counts_from_the_end() {
         let f = fix_for_query();
-        let err =
-            email_query(false, &f, &json!({"accountId": "acct", "position": -1})).unwrap_err();
-        assert_eq!(err.get("type").unwrap(), "invalidArguments");
+        let result = email_query(false, &f, &json!({"accountId": "acct", "position": -1})).unwrap();
+        assert_eq!(result["position"], 4);
+        assert_eq!(result["ids"].as_array().unwrap().len(), 1);
+        assert_eq!(result["limit"], 50);
     }
 
     #[test]
-    fn email_query_caps_limit_at_256() {
+    fn email_query_reports_limit_cap() {
         let f = fix_for_query();
-        // Limit 1_000_000 is silently clamped; with 5 emails the result
-        // is the full list either way, so the visible signal is just
-        // "no error".
-        let r = email_query(false, &f, &json!({"accountId": "acct", "limit": 1_000_000})).unwrap();
-        assert_eq!(r.get("ids").unwrap().as_array().unwrap().len(), 5);
+        let result =
+            email_query(false, &f, &json!({"accountId": "acct", "limit": 1_000_000})).unwrap();
+        assert_eq!(result["ids"].as_array().unwrap().len(), 5);
+        assert_eq!(result["limit"], 256);
     }
 
     // ── Email/get tests ─────────────────────────────────────────────

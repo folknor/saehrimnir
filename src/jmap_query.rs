@@ -4,6 +4,7 @@ use std::{cmp::Ordering, ops::Range};
 
 use serde_json::{Map, Value, json};
 
+const MAX_JMAP_INT: i64 = (1 << 53) - 1;
 const QUERY_LIMIT_CAP: u64 = 256;
 const QUERY_LIMIT_DEFAULT: u64 = 50;
 
@@ -130,21 +131,20 @@ impl<'a> QueryWindow<'a> {
                 .map(|value| {
                     value
                         .as_i64()
-                        .ok_or_else(|| invalid(&format!("{field} must be an integer")))
+                        .filter(|value| (-MAX_JMAP_INT..=MAX_JMAP_INT).contains(value))
+                        .ok_or_else(|| invalid(&format!("{field} must be a JMAP Int")))
                 })
                 .transpose()
                 .map(Option::unwrap_or_default)
         };
 
         let position = integer("position")?;
-        if position < 0 && kind == QueryKind::Records {
-            return Err(invalid("negative position not supported in v0"));
-        }
         let limit = value("limit")
             .map(|value| {
                 value
                     .as_u64()
-                    .ok_or_else(|| invalid("limit must be a non-negative integer"))
+                    .filter(|&value| value <= MAX_JMAP_INT as u64)
+                    .ok_or_else(|| invalid("limit must be a JMAP UnsignedInt"))
             })
             .transpose()?;
         let anchor = value("anchor")
@@ -190,7 +190,7 @@ impl<'a> QueryWindow<'a> {
         let start = usize::try_from(position).unwrap_or(usize::MAX).min(total);
         let (limit, reduced_limit) = match (self.kind, self.limit) {
             (QueryKind::Submission, limit) => (limit, None),
-            (QueryKind::Records, None) => (Some(QUERY_LIMIT_DEFAULT), None),
+            (QueryKind::Records, None) => (Some(QUERY_LIMIT_DEFAULT), Some(QUERY_LIMIT_DEFAULT)),
             (_, Some(limit)) if limit > QUERY_LIMIT_CAP => {
                 (Some(QUERY_LIMIT_CAP), Some(QUERY_LIMIT_CAP))
             }
@@ -203,7 +203,7 @@ impl<'a> QueryWindow<'a> {
         });
         let position = if self.kind == QueryKind::Records {
             // Retain the reported position for empty pages beyond the end.
-            u64::try_from(position.min(i128::from(i64::MAX))).unwrap_or_default()
+            u64::try_from(position.min(i128::from(MAX_JMAP_INT))).unwrap_or_default()
         } else {
             start as u64
         };

@@ -199,18 +199,31 @@ impl SubmissionFilter {
 
 pub(crate) fn email_submission_query(fix: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fix, args)?;
-    for key in ["sort", "anchor", "anchorOffset"] {
-        if args.get(key).is_some_and(|value| !value.is_null()) {
-            return Err(
-                json!({ "type": "invalidArguments", "description": format!("{key} is unsupported") }),
-            );
-        }
-    }
+    use crate::jmap_query::{Comparator, QueryKind, QueryWindow, unsupported_sort};
+
+    let sort = Comparator::parse_sort(args.get("sort"))?
+        .into_iter()
+        .map(|comparator| {
+            // RFC 8621 section 7.3 calls the comparator sentAt. Its
+            // value is the submission's sendAt, including a scheduled hold.
+            let compare: fn(&Submission, &Submission) -> std::cmp::Ordering =
+                match comparator.property {
+                    "emailId" => |a, b| a.email_id.cmp(&b.email_id),
+                    "threadId" => |a, b| a.thread_id.cmp(&b.thread_id),
+                    "sentAt" => |a, b| a.send_at.cmp(&b.send_at),
+                    other => {
+                        return Err(unsupported_sort(&format!(
+                            "EmailSubmission/query cannot sort by {other:?}"
+                        )));
+                    }
+                };
+            Ok((compare, comparator.ascending))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let filter: Option<SubmissionFilter> = serde_json::from_value(args["filter"].clone())
         .map_err(|_| json!({ "type": "unsupportedFilter" }))?;
-    let window =
-        crate::jmap_query::QueryWindow::parse(args, crate::jmap_query::QueryKind::Submission)?;
-    let matches: Vec<_> = fix
+    let window = QueryWindow::parse(args, QueryKind::Submission)?;
+    let mut matches: Vec<_> = fix
         .account_logs
         .submissions
         .get(account_id)
@@ -218,6 +231,18 @@ pub(crate) fn email_submission_query(fix: &Fixture, args: &Value) -> Result<Valu
         .flat_map(|ledger| &ledger.rows)
         .filter(|row| filter.as_ref().is_none_or(|filter| filter.matches(row)))
         .collect();
+    if !sort.is_empty() {
+        // A stable sort keeps ledger order when all comparators tie.
+        matches.sort_by(|a, b| {
+            sort.iter()
+                .map(|(compare, ascending)| {
+                    let order = compare(a, b);
+                    if *ascending { order } else { order.reverse() }
+                })
+                .find(|order| !order.is_eq())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
     let total = matches.len();
     let page = window.resolve(&matches, |row| row.id.as_str())?;
     let ids: Vec<_> = matches[page.range].iter().map(|row| &row.id).collect();

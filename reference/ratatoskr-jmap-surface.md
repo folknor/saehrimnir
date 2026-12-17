@@ -295,11 +295,16 @@ What ratatoskr sends:
 The [common query rules in RFC 8620 section 5.5](https://www.rfc-editor.org/rfc/rfc8620.html#section-5.5)
 apply across the mock's query methods. `calculateTotal` defaults to
 false and requires a Boolean when sent. `position` and `anchorOffset`
-default to zero and require integers when sent. `anchor` and `limit`
-accept null as omission, subject to the method's paging support.
+default to zero and require RFC 8620 `Int` values (within +/-(2^53-1)).
+Negative positions count from the end of the filtered, sorted list and
+clamp to zero. `anchor` and `limit` accept null as omission. An explicit
+limit is an RFC 8620 `UnsignedInt`. If the mock applies a default or
+reduces a requested limit, the response includes the applied `limit`.
+Email, contact and calendar queries default to 50 and cap explicit
+limits at 256. Mailbox queries cap explicit limits at 256. Submission
+queries serve the requested limit as-is.
 
-Email, mailbox, contact and calendar queries accept a comparator array
-or null for `sort`. A comparator requires a string `property`.
+All five queries accept a comparator array or null for `sort`. A comparator requires a string `property`.
 `isAscending` defaults to true and requires a Boolean when sent.
 `collation` requires a string when sent. Malformed fields return
 `invalidArguments`. Unsupported sort properties or text collations
@@ -565,9 +570,12 @@ re-reads, sees `canceled` and stops.
 Before replacing a draft, the client also calls `EmailSubmission/query`
 with `limit: 1` and a filter matching the draft's `emailIds` and either
 `pending` or `final` `undoStatus`. The query walks the account's
-submission ledger in creation order and supports `AND` and `OR` over
-those two conditions. Its query state is the submission revision and
-`canCalculateChanges` is false.
+submission ledger in creation order by default and supports `AND` and
+`OR` over those two conditions. It sorts by `emailId`, `threadId` and
+`sentAt` in comparator order, retaining ledger order for ties. The
+`sentAt` comparator uses the row's `sendAt` instant, including scheduled
+holds. Anchors resolve against the filtered, sorted result set. Its query
+state is the submission revision and `canCalculateChanges` is false.
 
 Mock contract:
 
@@ -1359,7 +1367,8 @@ nothing carries to it.
   substring over display name + email address) filters, plus
   `position`, `limit`, `calculateTotal`, and anchor continuation. Ids
   sort ascending. A well-formed nonempty `sort` list returns
-  `unsupportedSort`. An anchor is resolved against the filtered result
+  `unsupportedSort`, including `created` and `updated` (the fixture has
+  no contact date-time fields). An anchor is resolved against the filtered result
   set. An anchor missing from that set returns `anchorNotFound`.
 - `ContactCard/changes` - the account-wide walk
   (`contact_delta_since_any`; JMAP has no per-address-book filter on
@@ -1650,6 +1659,24 @@ objects. The wire shape needs:
   `invalidProperties` when it would store nothing: an id naming no
   attendee, `org` (no organizer status slot), an address shared by
   several rows, another sub-property, or an unknown status.
+- Master and occurrence `locations` writes accept one named location.
+  The projected key is `loc1`. Other location fields and additional
+  locations are refused. `alerts` writes accept whole-second absolute
+  UTC or signed relative triggers measured from the start or end, and
+  `display` (the default) or `email` actions. The mock assigns
+  `alert1`, `alert2`, and so on, reading existing `alertN` keys in numeric
+  order before other keys in byte order. Relative offsets
+  with weeks mixed with other units become nominal days plus exact time
+  in iCalendar syntax. `null` or an empty map clears either property.
+  An omitted nested `@type` implies Location or Alert respectively.
+  Alert metadata, enabled default alerts and paths below either map
+  are refused.
+- A successful whole `locations`, `alerts` or `participants` write
+  returns the canonical property in the item's `created` or `updated`
+  result when it differs from the supplied value. An occurrence map
+  correction returns the enclosing `recurrenceOverrides` property
+  when the stored slots have distinct projected keys. A cleared map
+  reads as absent and is echoed as null when it needs a correction.
 - Whole `participants` writes accept null or an object of participant
   objects. Each requires a mailbox address in a supported field.
   Malformed entries and maps with more than one owner return

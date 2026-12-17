@@ -111,6 +111,45 @@ async fn draft_guard(app: &axum::Router, id: &str) -> Value {
     response[0][1]["ids"].clone()
 }
 
+#[tokio::test]
+async fn submission_query_sorts_before_resolving_an_anchor() {
+    let app = app();
+    let created = call(
+        &app,
+        "EmailSubmission/set",
+        json!({"accountId": "account-1", "create": {
+            "first": {"identityId": IDENTITY, "emailId": "draft-001",
+                "envelope": held_envelope("2026-03-02T09:00:00Z")},
+            "second": {"identityId": IDENTITY, "emailId": "draft-001",
+                "envelope": held_envelope("2026-03-01T09:00:00Z")}
+        }}),
+    )
+    .await;
+    let first = &created[0][1]["created"]["first"]["id"];
+    let second = &created[0][1]["created"]["second"]["id"];
+    assert!(first.is_string() && second.is_string(), "{created}");
+    let args = json!({
+        "accountId": "account-1", "anchor": second, "anchorOffset": 1, "position": -1,
+        "sort": [{"property": "emailId"}, {"property": "threadId"}, {"property": "sentAt"}]
+    });
+    let result = call(&app, "EmailSubmission/query", args).await;
+    assert_eq!(result[0][1]["position"], 1, "{result}");
+    assert_eq!(result[0][1]["ids"], json!([first]));
+
+    for (sort, error) in [
+        (json!([{"property": "other"}]), "unsupportedSort"),
+        (json!([false]), "invalidArguments"),
+    ] {
+        let result = call(
+            &app,
+            "EmailSubmission/query",
+            json!({"accountId": "account-1", "sort": sort}),
+        )
+        .await;
+        assert_eq!(result[0][1]["type"], error);
+    }
+}
+
 /// The reschedule preflight reads the row by id and requires
 /// it pending, with an identity, the email, an envelope and recipients;
 /// it then cancels with `ifInState` set to the read's state. A stale

@@ -218,6 +218,24 @@ async fn calendar_event_set_refuses_malformed_whole_maps_atomically() {
     .await;
     for (property, value) in [
         ("calendarIds", json!({"cal-work": true, "cal-home": false})),
+        ("locations", json!({"a": {"name": "A"}, "b": {"name": "B"}})),
+        (
+            "locations",
+            json!({"a": {"name": "A", "coordinates": "geo:0,0"}}),
+        ),
+        (
+            "alerts",
+            json!({"a": {"trigger": {"@type": "OffsetTrigger", "offset": "PT1S", "relativeTo": false}}}),
+        ),
+        (
+            "alerts",
+            json!({"a": {"trigger": {"@type": "OffsetTrigger", "offset": "PT0.5S"}}}),
+        ),
+        (
+            "alerts",
+            json!({"a": {"trigger": {"@type": "AbsoluteTrigger", "when": "2100-01-01T00:00:00Z"}}}),
+        ),
+        ("useDefaultAlerts", json!(true)),
         ("participants", json!(0)),
         (
             "participants",
@@ -271,6 +289,151 @@ async fn calendar_event_set_refuses_malformed_whole_maps_atomically() {
     )
     .await;
     assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn calendar_event_set_projects_whole_maps_and_keeps_supported_alerts() {
+    let r = router();
+    let maps = json!({
+        "locations": {"room": {"name": "Room A"}},
+        "alerts": {"reminder": {"trigger": {
+            "@type": "OffsetTrigger", "offset": "+P1W2DT1H1S", "relativeTo": "end"
+        }}},
+        "participants": {
+            "owner": {"email": "host@example.test", "roles": {"owner": true}, "participationStatus": "tentative"},
+            "guest": {"email": "guest@example.test", "roles": {"optional": true}}
+        }
+    });
+    let mut create = maps.clone();
+    create["calendarIds"] = json!({"cal-work": true});
+    create["start"] = json!("2026-01-15T09:00:00");
+    let response = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({"accountId": "account-1", "create": {"new": create}}),
+    )
+    .await;
+    let created = &response[1]["created"]["new"];
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(created["locations"]["loc1"]["name"], "Room A");
+    assert_eq!(
+        created["alerts"]["alert1"]["trigger"]["offset"],
+        "+P9DT1H0M1S"
+    );
+    assert_eq!(
+        created["participants"]["org"]["participationStatus"],
+        "accepted"
+    );
+
+    let response = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({"accountId": "account-1", "update": {(id): maps}}),
+    )
+    .await;
+    let got = jmap_call(
+        &r,
+        "CalendarEvent/get",
+        json!({"accountId": "account-1", "ids": [id]}),
+    )
+    .await;
+    for name in ["locations", "alerts", "participants"] {
+        let canonical = &got[1]["list"][0][name];
+        assert_eq!(created[name], *canonical);
+        assert_eq!(response[1]["updated"][id][name], *canonical);
+    }
+
+    let response = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({"accountId": "account-1", "update": {
+            (id): {"alerts": {}, "locations": null, "participants": {}}
+        }}),
+    )
+    .await;
+    assert_eq!(
+        response[1]["updated"][id],
+        json!({"alerts": null, "participants": null})
+    );
+    let got = jmap_call(
+        &r,
+        "CalendarEvent/get",
+        json!({"accountId": "account-1", "ids": [id]}),
+    )
+    .await;
+    for name in ["locations", "alerts", "participants"] {
+        assert!(got[1]["list"][0].get(name).is_none());
+    }
+}
+
+#[tokio::test]
+async fn calendar_event_set_keeps_read_back_alert_order_after_a_deletion() {
+    let r = router();
+    let mut alerts = serde_json::Map::new();
+    for n in 1..=11 {
+        alerts.insert(format!("alert{n}"), json!({
+            "@type": "Alert", "action": "display",
+            "trigger": {"@type": "OffsetTrigger", "offset": format!("PT{n}M"), "relativeTo": "start"}
+        }));
+    }
+    let response = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({"accountId": "account-1", "update": {
+            "ev-001": {"alerts": alerts}
+        }}),
+    )
+    .await;
+    assert_eq!(response[1]["updated"]["ev-001"], Value::Null);
+
+    alerts.remove("alert3");
+    let response = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({"accountId": "account-1", "update": {
+            "ev-001": {"alerts": alerts}
+        }}),
+    )
+    .await;
+    let projected = &response[1]["updated"]["ev-001"]["alerts"];
+    assert_eq!(projected["alert3"]["trigger"]["offset"], "PT4M");
+    assert_eq!(projected["alert9"]["trigger"]["offset"], "PT10M");
+    assert_eq!(projected["alert10"]["trigger"]["offset"], "PT11M");
+}
+
+#[tokio::test]
+async fn calendar_event_set_echoes_occurrence_map_changes_with_their_enclosing_property() {
+    let r = router();
+    let key = "2026-02-02T14:00:00";
+    let write = json!({
+        "title": "Preserved title",
+        "alerts": {"a": {"trigger": {"@type": "AbsoluteTrigger", "when": "2026-02-01T14:00:00Z"}}},
+        "participants": {"guest": {"email": "guest@example.test"}}
+    });
+    let response = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({"accountId": "account-1", "update": {
+            "ev-002": {(format!("recurrenceOverrides/{key}")): write}
+        }}),
+    )
+    .await;
+    let got = jmap_call(
+        &r,
+        "CalendarEvent/get",
+        json!({"accountId": "account-1", "ids": ["ev-002"]}),
+    )
+    .await;
+    let overrides = &got[1]["list"][0]["recurrenceOverrides"];
+    assert_eq!(overrides[key]["title"], "Preserved title");
+    assert_eq!(
+        overrides[key]["alerts"]["alert1"]["trigger"]["when"],
+        "2026-02-01T14:00:00Z"
+    );
+    assert_eq!(
+        response[1]["updated"]["ev-002"]["recurrenceOverrides"],
+        *overrides
+    );
 }
 
 #[tokio::test]

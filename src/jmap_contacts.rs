@@ -358,9 +358,6 @@ fn card_map(c: &Contact) -> Map<String, Value> {
 /// `inAddressBook` (folder membership) and `text` (case-insensitive
 /// substring across display name + email addresses). Results sort by
 /// contact id ascending for byte-stable paging.
-// `expect()` calls below are bounds-checked one line above each use
-// (position/limit non-negative, start/end <= matches.len()); they
-// cannot panic and are not wire errors to surface.
 pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
     let filter = parse_filter(args.get("filter"))?;
@@ -368,7 +365,8 @@ pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Valu
     let window = QueryWindow::parse(args, QueryKind::Records)?;
     let calculate_total = window.calculate_total;
     // The contact fixture has neither created/updated timestamps nor the
-    // structured name parts defined by RFC 9610 section 3.3.2.
+    // structured name parts defined by RFC 9610 section 3.3.2. State
+    // revisions give mutation order, not timestamps a client can read.
     if !Comparator::parse_sort(args.get("sort"))?.is_empty() {
         return Err(unsupported_sort(
             "ContactCard/query does not implement sort comparators",
@@ -397,6 +395,9 @@ pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Valu
     out.insert("canCalculateChanges".into(), Value::Bool(false));
     out.insert("position".into(), Value::Number(page.position.into()));
     out.insert("ids".into(), Value::Array(ids));
+    if let Some(served) = page.reduced_limit {
+        out.insert("limit".into(), Value::Number(served.into()));
+    }
     if calculate_total {
         out.insert("total".into(), Value::Number(total.into()));
     }

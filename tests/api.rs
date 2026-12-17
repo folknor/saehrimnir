@@ -5047,8 +5047,8 @@ async fn mailbox_query_clamps_extreme_anchor_offsets() {
     let ids = initial[1]["ids"].as_array().unwrap();
     assert!(ids.len() > 1);
     for (offset, want_position, want_ids) in [
-        (i64::MAX, ids.len(), json!([])),
-        (i64::MIN, 0, json!([ids[0]])),
+        ((1_i64 << 53) - 1, ids.len(), json!([])),
+        (-((1_i64 << 53) - 1), 0, json!([ids[0]])),
     ] {
         let result = mailbox_query_call(json!({
             "anchor": ids[1],
@@ -5058,6 +5058,18 @@ async fn mailbox_query_clamps_extreme_anchor_offsets() {
         .await;
         assert_eq!(result[1]["position"], want_position);
         assert_eq!(result[1]["ids"], want_ids);
+    }
+}
+
+#[tokio::test]
+async fn mailbox_query_rejects_integers_outside_the_jmap_range() {
+    for (key, value) in [
+        ("position", json!(1_i64 << 53)),
+        ("anchorOffset", json!(-(1_i64 << 53))),
+        ("limit", json!(1_u64 << 53)),
+    ] {
+        let result = mailbox_query_call(json!({(key): value})).await;
+        assert_eq!(result[1]["type"], "invalidArguments", "{key}: {result}");
     }
 }
 

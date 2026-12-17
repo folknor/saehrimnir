@@ -545,22 +545,7 @@ fn parse_occurrence_patch(
                 "title" => edit.subject = Some(text()?.to_owned()),
                 "description" => edit.body_text = Some(optional_text()?),
                 "locations" => {
-                    edit.location = Some(if value.is_null() {
-                        None
-                    } else {
-                        let map = value
-                            .as_object()
-                            .filter(|m| m.len() == 1)
-                            .ok_or_else(|| bad("expected one location or null"))?;
-                        Some(
-                            map.values()
-                                .next()
-                                .and_then(|v| v.get("name"))
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| bad("expected a location name"))?
-                                .to_owned(),
-                        )
-                    });
+                    edit.location = Some(parse_location(value).map_err(bad)?);
                 }
                 "participants" => {
                     let (organizer, attendees) =
@@ -573,7 +558,8 @@ fn parse_occurrence_patch(
                     }
                     edit.attendees = Some(attendees);
                 }
-                "alerts" => edit.reminders = Some(parse_override_alerts(value)?),
+                "alerts" => edit.reminders = Some(parse_alerts(value, "recurrenceOverrides")?),
+                "useDefaultAlerts" if value.is_null() || value == &Value::Bool(false) => {}
                 _ => return Err(bad("unsupported occurrence patch property")),
             },
             [name, ..] if name == "participants" => participant_paths.push(entry),
@@ -595,28 +581,98 @@ fn parse_occurrence_patch(
     Ok(edit)
 }
 
-fn parse_override_alerts(value: &Value) -> Result<Vec<crate::fixture::Reminder>, Value> {
-    let bad = || invalid_property("recurrenceOverrides", "invalid occurrence alert");
+pub(super) fn parse_location(value: &Value) -> Result<Option<String>, &'static str> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let map = value.as_object().ok_or("expected a location map or null")?;
+    if map.len() > 1 {
+        return Err("the mock stores one location name");
+    }
+    map.values()
+        .next()
+        .map(|location| {
+            let object = location.as_object().ok_or("expected a Location object")?;
+            if !object
+                .keys()
+                .all(|key| matches!(key.as_str(), "@type" | "name"))
+                || object
+                    .get("@type")
+                    .is_some_and(|value| value.as_str() != Some("Location"))
+            {
+                return Err("only the location name can be stored");
+            }
+            object
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or("expected a location name")
+        })
+        .transpose()
+}
+
+pub(super) fn parse_alerts(
+    value: &Value,
+    property: &str,
+) -> Result<Vec<crate::fixture::Reminder>, Value> {
+    let bad = || {
+        invalid_property(
+            property,
+            "expected a supported whole-second JSCalendar alert",
+        )
+    };
     if value.is_null() {
         return Ok(Vec::new());
     }
     let map = value.as_object().ok_or_else(bad)?;
-    map.values()
-        .map(|alert| {
-            let trigger = alert.get("trigger").ok_or_else(bad)?;
+    let mut alerts: Vec<_> = map.iter().collect();
+    // Keep the relative order of read-back keys even when a client
+    // removes a reminder from the middle of the map.
+    alerts.sort_by_key(|&(key, _)| {
+        let index = key
+            .strip_prefix("alert")
+            .filter(|suffix| !suffix.starts_with(['0', '+']))
+            .and_then(|suffix| suffix.parse::<usize>().ok());
+        (index.is_none(), index, key)
+    });
+    alerts
+        .into_iter()
+        .map(|(_, alert)| {
+            let alert = alert.as_object().ok_or_else(bad)?;
+            if !alert
+                .keys()
+                .all(|key| matches!(key.as_str(), "@type" | "trigger" | "action"))
+                || alert
+                    .get("@type")
+                    .is_some_and(|value| value.as_str() != Some("Alert"))
+            {
+                return Err(bad());
+            }
+            let trigger = alert
+                .get("trigger")
+                .and_then(Value::as_object)
+                .ok_or_else(bad)?;
             let string = |key| trigger.get(key).and_then(Value::as_str).ok_or_else(bad);
             let (trigger, absolute, related_end) = match string("@type")? {
-                "OffsetTrigger" => {
-                    let offset = string("offset")?;
-                    Nominal::parse(offset.strip_prefix('-').unwrap_or(offset)).ok_or_else(bad)?;
-                    let related_end = match trigger.get("relativeTo").and_then(Value::as_str) {
-                        None | Some("start") => false,
-                        Some("end") => true,
+                "OffsetTrigger"
+                    if trigger
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "@type" | "offset" | "relativeTo")) =>
+                {
+                    let offset = alert_offset(string("offset")?).ok_or_else(bad)?;
+                    let related_end = match trigger.get("relativeTo") {
+                        None => false,
+                        Some(value) if value.as_str() == Some("start") => false,
+                        Some(value) if value.as_str() == Some("end") => true,
                         _ => return Err(bad()),
                     };
-                    (offset.to_owned(), false, related_end)
+                    (offset, false, related_end)
                 }
-                "AbsoluteTrigger" => {
+                "AbsoluteTrigger"
+                    if trigger
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "@type" | "when")) =>
+                {
                     let at = crate::timeutil::parse_utc_date(string("when")?).map_err(|_| bad())?;
                     if at.subsec_nanosecond() != 0 {
                         return Err(bad());
@@ -644,6 +700,27 @@ fn parse_override_alerts(value: &Value) -> Result<Vec<crate::fixture::Reminder>,
         .collect()
 }
 
+fn alert_offset(offset: &str) -> Option<String> {
+    let unsigned = offset.strip_prefix(['-', '+']).unwrap_or(offset);
+    if !unsigned.starts_with('P') || unsigned.trim() != unsigned {
+        return None;
+    }
+    let nominal = Nominal::parse(unsigned)?;
+    if nominal.exact.subsec_nanos() != 0 {
+        return None;
+    }
+    // RFC 5545 keeps weeks alone and requires a minute component
+    // between hours and seconds. Keep the nominal days and exact time.
+    let mixed_week = unsigned.contains('W') && !unsigned.ends_with('W');
+    let skipped_minutes =
+        unsigned.contains('H') && unsigned.ends_with('S') && !unsigned.contains('M');
+    if mixed_week || skipped_minutes {
+        let sign = &offset[..offset.len() - unsigned.len()];
+        return Some(format!("{sign}{nominal}"));
+    }
+    Some(offset.to_owned())
+}
+
 /// The `recurrenceOverrides` projection of an event's exclusions and
 /// edited occurrences: each keyed by its LocalDateTime in the event's
 /// zone (midnight of the date for all-day). A key cannot tell a fold's
@@ -667,13 +744,7 @@ pub(super) fn serialize_recurrence_overrides(e: &Event) -> Option<Value> {
         let Some(ov) = e.overrides.get(&occ.stamp()) else {
             continue;
         };
-        let key = if e.is_all_day {
-            crate::timeutil::civil_utc(occ.slot)
-                .date()
-                .to_datetime(civil::Time::midnight())
-        } else {
-            slot_key(e, occ.slot)
-        };
+        let key = override_output_key(e, occ);
         let mut eff = e.materialize(occ);
         if let Some(crate::recurrence::OverrideEnd::Duration(duration)) = &ov.end {
             eff.duration = Some(*duration);
@@ -729,6 +800,40 @@ pub(super) fn serialize_recurrence_overrides(e: &Event) -> Option<Value> {
         map.insert(key.to_string(), json!({ "excluded": true }));
     }
     Some(Value::Object(map))
+}
+
+fn override_output_key(e: &Event, occurrence: &crate::recurrence::Occurrence) -> civil::DateTime {
+    if e.is_all_day {
+        crate::timeutil::civil_utc(occurrence.slot)
+            .date()
+            .at(0, 0, 0, 0)
+    } else {
+        slot_key(e, occurrence.slot)
+    }
+}
+
+/// An inclusion and its own edit or exclusion share one key by design.
+/// Two distinct slots at the same wall-clock time cannot share one.
+pub(super) fn override_keys_are_distinct(e: &Event) -> bool {
+    let series = crate::recurrence::Series::of(e);
+    let mut slots = std::collections::BTreeMap::new();
+    let dates = e
+        .recurrence_rdates
+        .iter()
+        .chain(&e.recurrence_exdates)
+        .map(|&at| (slot_key(e, at), series.stamp_at(at)));
+    let edits = series.live_overrides();
+    dates
+        .chain(
+            edits
+                .iter()
+                .map(|occ| (override_output_key(e, occ), occ.stamp())),
+        )
+        .all(|(key, stamp)| {
+            slots
+                .insert(key, stamp)
+                .is_none_or(|previous| previous == stamp)
+        })
 }
 
 /// Read the first `RecurrenceRule` of a `recurrenceRules` array into the
@@ -1030,6 +1135,10 @@ pub(super) fn parse_participants(
     let obj = v
         .as_object()
         .ok_or("participants must be an object or null")?;
+    // The shared roster stores addresses, one organizer and attendee
+    // responses. JMAP-specific roles and metadata would become stale
+    // when another protocol replaces that roster, so the set response
+    // returns the canonical projection after a whole-map write.
     let mut organizer = None;
     let mut attendees = Vec::new();
     for (id, p) in obj {
