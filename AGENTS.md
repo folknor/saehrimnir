@@ -215,6 +215,9 @@ there.
   `/query` and the `ShareNotification` family stay `unknownMethod`.
   See `reference/ratatoskr-jmap-surface.md` for the shapes and the two
   silent-failure traps.
+- A fixture can set `[jmap] stalwart_jmap = true` to advertise
+  `urn:stalwart:jmap`. `Email/query` accepts `sentAfter` and `sentBefore`
+  when the request names that capability in `using`.
 - The session advertises `urn:ietf:params:jmap:calendars` iff the
   fixture carries any `[[calendar]]` entries; this gates the JMAP
   `Calendar/*` and `CalendarEvent/*` surface.
@@ -1174,7 +1177,7 @@ in `src/jmap_contacts.rs`. Session advertises
 `AddressBook/get` (projects each `ContactFolder` - `id` / `name` /
 `isDefault` / `myRights` all-true), `ContactCard/get` (no-ids list +
 filtered + notFound), `ContactCard/query` (`inAddressBook` + `text`
-filters, `position` / `limit` / `calculateTotal` paging, id-sorted),
+filters, position and anchor paging over id-sorted matches),
 `ContactCard/changes` (the account-wide `contact_delta_since_any`
 walk; JMAP carries no address-book filter on `/changes`, and a union
 of the per-folder walks would report a moved card destroyed), and `ContactCard/set` create /
@@ -1213,10 +1216,10 @@ mailto:...}`, attendee ids derived from the address so they survive
 a list rewrite),
 `CalendarEvent/query` (range reads send the viewer's `timeZone` and
 widened `after` / `before` labels with `inCalendar`; search supports
-`text`; the mock matches live occurrence overlap and returns start-sorted
-series ids with `position` / `limit` / `calculateTotal`). After hydration,
-the consumer prunes candidates it can prove are outside the requested
-window and relies on server selection for recurring and floating events.
+`text`). Each civil time predicate can match a different live occurrence
+of the series. The mock returns start-sorted series ids and supports
+position and anchor paging. After hydration, the consumer prunes
+candidates it can prove are outside the requested window.
 `CalendarEvent/changes` (the shared account-wide
 `/changes` walk; JMAP carries no per-calendar filter on `/changes`),
 and `CalendarEvent/set`
@@ -1771,9 +1774,8 @@ The client's mutation pipeline splits on target: a
 `MutationTarget::Message` goes to `messages/{id}/modify` and a
 `MutationTarget::Thread` to `threads/{id}/modify` (`delete_thread`
 issues `DELETE /threads/{id}` only for an already-trashed thread).
-The `batch*` forms are driven by the client's separate BULK driver
-(`google account/mutation.rs`: `bulk_set_flags` / `bulk_move` ->
-`batchModify`, `bulk_destroy` -> `batchDelete`). Every modify form
+The client's bulk path uses `batchModify` for flag changes and moves,
+and `batchDelete` for permanent deletion. Every modify form
 plans the whole request under one write guard before committing
 anything (`plan_patch`), then commits one transition per changed
 message, so a refused thread or batch changes nothing and

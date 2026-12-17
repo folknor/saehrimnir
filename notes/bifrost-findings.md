@@ -11,13 +11,6 @@ can run side by side.
 
 ## Mock divergences (code)
 
-### B-6 JMAP search-filtered `Email/query`
-
-- Status: verified by the reference agent against the client (known gap).
-- The client issues search-filtered `Email/query`; the mock answers
-  `unsupportedFilter`. Listed in the jmap-surface table already.
-- Footprint: `src/jmap.rs`, `tests/api.rs`, `reference/ratatoskr-jmap-surface.md`.
-
 ### B-37 Gmail Lua hooks cannot select a reason for HTTP 403
 
 - A quoted `"403"` in a Gmail callback always produces `forbidden`.
@@ -28,76 +21,94 @@ can run side by side.
 - Footprint: `src/gmail/mod.rs`, `src/lua.rs`, `tests/gmail.rs`,
   `reference/ratatoskr-gmail-surface.md`.
 
-### B-30 EWS public mail FindItem ignores mail walk controls
+### B-89 JMAP calendar search cannot stage cancelled events
 
-- The client's public mail walker sends received/created-time restrictions,
-  numbered/un-numbered article-window restrictions, ascending sort order
-  and indexed page size and offset
-  (`research/bifrost/crates/graph/src/ews/ops.rs`). Its parser reads the
-  server's next offset on non-final pages.
-- The mock's mail lane enumerates the full folder in fixture order and
-  always marks the result final, regardless of those controls. This leaves
-  bounded and multi-page public mail polling untestable at the wire.
-- Footprint: `src/ews/mod.rs`, `tests/ews.rs`,
-  `reference/ratatoskr-ews-surface.md`.
+- The event projection hardcodes `status: confirmed`. The client's
+  calendar search applies `include_cancelled` after hydration, so a
+  fixture needs a cancelled event to exercise either choice on the wire.
+- A canonical event status requires updating direct Event constructors in
+  Graph, CalDAV, Google Calendar and JMAP. Coordinate those constructors
+  with the protocol owners.
+- Footprint: fixture event status, protocol event constructors,
+  `src/jmap_calendar/jscalendar.rs`, calendar query tests, fixture and
+  JMAP references.
 
+### B-117 JMAP calendar query silently ignores recurrence expansion
 
-## Unverified claims (reworded, not checked)
+- `CalendarEvent/query` always returns series ids, including when a
+  request explicitly sets `expandRecurrences: true`. The draft specifies
+  occurrence ids and a single matching occurrence for the expanded mode.
+  Return a clear error for an unsupported expansion request or implement
+  expanded ids and their corresponding get/set behavior.
+- Footprint: `src/jmap_calendar/mod.rs`, JMAP calendar query tests and
+  reference. [JMAP Calendars draft-26](https://www.ietf.org/archive/id/draft-ietf-jmap-calendars-26.html#section-5.11)
 
-Each of these now reads as client behaviour with its original content.
-Check against `research/bifrost` and fix or delete. Grouped by footprint.
+### B-113 EWS streaming success element order
 
-### B-10 IMAP claims
+- `GetStreamingEvents` success emits `ConnectionStatus` before
+  `Notifications`. The response type in MS-OXWSNTIF places
+  `Notifications` before `ConnectionStatus`.
+- Footprint: `src/ews/mod.rs`, `tests/ews.rs`.
 
-- The inventory FETCH attribute list `(UID FLAGS ENVELOPE RFC822.SIZE
-  MODSEQ)`: no literal match found in `crates/imap/src/account/inventory.rs`
-  or `hydration.rs`.
-- The UID SEARCH criteria set the client sends.
-- Footprint: `src/imap.rs`, `tests/imap.rs`, `AGENTS.md`, `reference/ratatoskr-imap-surface.md`.
+## DAV follow-ups
 
-### B-11 Graph claims
+### B-109 CalDAV attendee text search can omit encoded mailboxes
 
-- `$batch` write set (PATCH / DELETE / POST move).
-- Reaction clear tolerates 404 but not 501.
-- Cached etags and `If-Match`, RSVP shape, `canEdit` read as write
-  capability, "reads in UTC" on PATCH.
-- Footprint: `src/graph/`, `tests/graph.rs`, `AGENTS.md`, `reference/ratatoskr-graph-surface.md`.
+- The `calendar-query` ATTENDEE leg matches the served URI. The client
+  percent-decodes `mailto:` mailboxes before its local event match. An
+  event with `ATTENDEE:mailto:ops%2Bday@example.test` can be selected
+  locally for `ops+day` but be dropped before hydration. Decide how to
+  stage a conservative prefilter while preserving literal wire matching.
+- Footprint: `src/caldav/query.rs`, `src/caldav/ical.rs`, `tests/caldav.rs`.
 
-### B-12 JMAP claims
+### B-110 DAV PROPFIND selects local names without checking XML structure
 
-- The client refuses a re-served mailbox anchor.
-- `sessionState` vs session `state` equality.
-- The `Thread/changes` comment in AGENTS.md says the delta cycle walks
-  `Email/changes` / `Mailbox/changes` (not checked directly).
-- The unfiltered inventory / anchor walks, `maxDelayedSend` gating
-  scheduled send.
-- `tests/jmap_calendar.rs`: the old "re-filters the time range
-  client-side" claim was dropped; `calendar_ops.rs` says only cancelled
-  events are filtered client-side. Check the mock's coarse overlap test is
-  still good enough.
-- Footprint: `src/jmap*.rs`, `src/jmap_calendar/`, `tests/api.rs`, `tests/jmap_calendar.rs`, `AGENTS.md`, `reference/ratatoskr-jmap-surface.md`.
+- The shared `requested_props` scanner ignores namespaces and nesting.
+  CalDAV and CardDAV PROPFIND can accept malformed XML and omit missing
+  requested props from the multistatus. Evaluate a shared namespace-aware
+  selection and rendering path, including empty bodies, allprop and
+  missing-property propstats. Changing the scheduling omission behavior
+  would require updating its contract and tests.
+- Footprint: `src/caldav/xml.rs`, `src/caldav/mod.rs`, `src/carddav/mod.rs`.
 
-### B-13 CalDAV / CardDAV claims
+### B-111 CardDAV text-query reports ignore property selection and XML escapes
 
-- The four CalDAV event-search legs.
-- The scheduling PROPFIND walk (single-prop, Depth 0).
-- `MOVE` with fallback to PUT-then-DELETE only on 405 / 501.
-- The sync-token use.
-- The vCard tokenizer message.
-- Footprint: `src/caldav/`, `src/carddav/`, `tests/caldav.rs`, `tests/carddav.rs`, `AGENTS.md`, `reference/ratatoskr-caldav-surface.md`, `reference/ratatoskr-carddav-surface.md`.
+- The client requests `DAV:resourcetype` and `DAV:getetag` in each text
+  search leg. The mock instead emits ETags and full card bodies, and
+  `parse_query_filter` reads escaped text literally, so a query containing
+  `&` can miss matching cards. Check namespace-aware filter parsing,
+  unsupported-filter responses and requested-property projection together.
+- Footprint: `src/carddav/mod.rs`, `tests/carddav.rs`, `reference/ratatoskr-carddav-surface.md`.
 
-### B-14 EWS claims
+### B-112 DAV discovery and report hrefs can contain raw path segments
 
-- The public-folder write set (UpdateItem / DeleteItem / MoveItem forms).
-- Public folders polled rather than subscribed.
-- Footprint: `src/ews/`, `tests/ews.rs`, `AGENTS.md`, `reference/ratatoskr-ews-surface.md`.
+- CalDAV principal discovery interpolates the account id directly into
+  principal, home and scheduling outbox URLs. CardDAV query REPORT does
+  the same with user, book and contact ids. Check href round trips for ids
+  containing URI delimiters and XML-sensitive characters, and use the
+  shared segment encoder before XML escaping.
+- Footprint: `src/caldav/mod.rs`, `src/carddav/mod.rs`, `tests/caldav.rs`, `tests/carddav.rs`.
 
-### B-15 Gmail claims
+### B-122 CardDAV directory query uses an any-of filter over four properties
 
-- `batchModify` request shapes; "reads no body from batchModify".
-- Footprint: `src/gmail/`, `tests/gmail.rs`, `reference/ratatoskr-gmail-surface.md`.
+- The client's directory lookup sends one `addressbook-query` with
+  `test="anyof"`, prop-filters on FN, EMAIL, N and NICKNAME, a
+  `contains` match type and a `C:limit`. The mock applies a single
+  `(property, needle)` pair, and `reference/ratatoskr-carddav-surface.md`
+  says the query "accepts a single `prop-filter`", which fits only the
+  per-property text lane. Decide whether to evaluate the any-of filter
+  and the limit or document the refusal. Related to B-111.
+- Footprint: `src/carddav/mod.rs`, `tests/carddav.rs`, `reference/ratatoskr-carddav-surface.md`.
 
 ## Docs
+
+### B-123 Dangling doc comment before the Gmail send section
+
+- `src/gmail/mail.rs` has a `///` line for `messages/{id}/modify`
+  directly above the `messages.send` section banner, so it attaches to
+  whatever item follows the banner, while `modify_message` is documented
+  elsewhere. Move or delete it.
+- Footprint: `src/gmail/mail.rs`.
 
 ### B-16 Stale source headers in reference docs
 
