@@ -1701,6 +1701,11 @@ impl Fixture {
             .filter(move |c| c.account_id == account_id)
     }
 
+    /// The contact folder marked as this account's default.
+    pub fn default_contact_folder<'a>(&'a self, account_id: &'a str) -> Option<&'a ContactFolder> {
+        self.contact_folders_for(account_id).find(|f| f.is_default)
+    }
+
     /// Contacts scoped to one account.
     pub fn contacts_for<'a>(
         &'a self,
@@ -5386,10 +5391,7 @@ pub struct ContactFolder {
     /// flat, but the field is here so future scenarios can grow into
     /// it without a schema change.
     pub parent_folder_id: Option<String>,
-    /// At most one folder per fixture may be `is_default = true`. The
-    /// loader rejects fixtures with multiple defaults; the Graph
-    /// layer surfaces it as the canonical "Contacts" folder a fresh
-    /// Outlook profile creates by default.
+    /// At most one folder per account can be marked as the default Contacts folder.
     pub is_default: bool,
 }
 
@@ -8416,41 +8418,35 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     // Contact folders + contacts. Same shape as calendars + events:
     // every contact references a declared folder, ids are unique
     // within their kind.
-    let mut contact_folder_ids: HashMap<String, ()> = HashMap::new();
     let mut contact_folder_accounts: HashMap<String, String> = HashMap::new();
     let mut contact_folders = Vec::with_capacity(raw.contact_folders.len());
-    let mut default_contact_folder_seen: Option<String> = None;
+    let mut default_contact_folders_by_account = HashMap::new();
     for cf in raw.contact_folders {
         check_resource_id("contact_folder", &cf.id)?;
-        if contact_folder_ids.insert(cf.id.clone(), ()).is_some() {
+        if contact_folder_accounts.contains_key(&cf.id) {
             return Err(format!("duplicate contact_folder id {:?}", cf.id));
         }
-        if cf.is_default {
-            if let Some(prev) = &default_contact_folder_seen {
+        let acct = resolve_account(cf.account_id.as_ref(), "contact_folder", &cf.id)?;
+        if let Some(parent) = &cf.parent_folder_id {
+            let Some(parent_acct) = contact_folder_accounts.get(parent) else {
                 return Err(format!(
-                    "fixture has two default contact folders: {prev:?} and {:?} - is_default = true must be unique",
+                    "contact_folder {:?}: parent_folder_id {parent:?} must name a previously-declared folder",
+                    cf.id
+                ));
+            };
+            if parent_acct != &acct {
+                return Err(format!(
+                    "contact_folder {:?}: account {acct:?} disagrees with parent {parent:?} on account {parent_acct:?}",
                     cf.id
                 ));
             }
-            default_contact_folder_seen = Some(cf.id.clone());
         }
-        if let Some(parent) = &cf.parent_folder_id
-            && !contact_folder_ids.contains_key(parent)
-        {
-            // Forward reference: same rule as mailbox parent_id, the
-            // parent must already have been declared.
-            return Err(format!(
-                "contact_folder {:?}: parent_folder_id {parent:?} does not exist",
-                cf.id
-            ));
-        }
-        let acct = resolve_account(cf.account_id.as_ref(), "contact_folder", &cf.id)?;
-        if let Some(parent) = &cf.parent_folder_id
-            && let Some(parent_acct) = contact_folder_accounts.get(parent)
-            && parent_acct != &acct
+        if cf.is_default
+            && let Some(prev) =
+                default_contact_folders_by_account.insert(acct.clone(), cf.id.clone())
         {
             return Err(format!(
-                "contact_folder {:?}: account {acct:?} disagrees with parent {parent:?} on account {parent_acct:?}",
+                "account {acct:?} has two default contact folders: {prev:?} and {:?}",
                 cf.id
             ));
         }
@@ -8469,15 +8465,14 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         if contact_ids.insert(c.id.clone(), ()).is_some() {
             return Err(format!("duplicate contact id {:?}", c.id));
         }
-        if !contact_folder_ids.contains_key(&c.folder_id) {
-            return Err(format!(
-                "contact {:?} references unknown folder {:?}",
-                c.id, c.folder_id
-            ));
-        }
         let parent_acct = contact_folder_accounts
             .get(&c.folder_id)
-            .expect("folder existence checked above")
+            .ok_or_else(|| {
+                format!(
+                    "contact {:?} references unknown folder {:?}",
+                    c.id, c.folder_id
+                )
+            })?
             .clone();
         if let Some(declared) = &c.account_id {
             if !account_ids.contains_key(declared) {
@@ -11473,6 +11468,42 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
         assert_eq!(
             error,
             "account \"a1\" has two default calendars: \"cal-1\" and \"cal-2\""
+        );
+    }
+
+    #[test]
+    fn contact_folder_defaults_use_resolved_account_ids() {
+        let source = r#"
+            name = "contact-folder-defaults"
+            [[account]]
+            id = "a"
+            name = "a@example.com"
+            primary = true
+            [[account]]
+            id = "b"
+            name = "b@example.com"
+            [[contact_folder]]
+            id = "a-default"
+            display_name = "A"
+            is_default = true
+            [[contact_folder]]
+            id = "b-default"
+            display_name = "B"
+            is_default = true
+        "#;
+        let fix = parse(&format!("{source}\naccount_id = \"b\"")).unwrap();
+        assert_eq!(fix.default_contact_folder("a").unwrap().id, "a-default");
+        assert_eq!(fix.default_contact_folder("b").unwrap().id, "b-default");
+        assert!(
+            parse(source)
+                .unwrap_err()
+                .contains("two default contact folders")
+        );
+        let self_parent = format!("{source}\naccount_id = \"b\"\nparent_folder_id = \"b-default\"");
+        assert!(
+            parse(&self_parent)
+                .unwrap_err()
+                .contains("previously-declared folder")
         );
     }
 

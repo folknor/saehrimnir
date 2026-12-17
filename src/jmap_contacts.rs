@@ -179,27 +179,34 @@ enum Entry {
     Address,
 }
 
-/// Write a stored label onto a JSContact entry: `home` is the `private`
-/// context, `work` the `work` context, an address's `billing` /
-/// `delivery` their own contexts, a phone feature kind a `features`
-/// key, anything else the free-text `label`.
+enum Label<'a> {
+    Context(&'a str),
+    Feature(&'a str),
+    Text(&'a str),
+}
+
+/// A stored label can become a JSContact context, phone feature, or text.
+fn project_label(label: &str, entry: Entry) -> Label<'_> {
+    match label {
+        "home" => Label::Context("private"),
+        "work" => Label::Context("work"),
+        "billing" | "delivery" if entry == Entry::Address => Label::Context(label),
+        _ if entry == Entry::Phone && PHONE_FEATURES.contains(&label) => Label::Feature(label),
+        _ => Label::Text(label),
+    }
+}
+
 fn emit_label(obj: &mut Map<String, Value>, label: Option<&str>, entry: Entry) {
     let Some(label) = label else { return };
-    match label {
-        "home" => {
-            obj.insert("contexts".into(), json!({ "private": true }));
+    match project_label(label, entry) {
+        Label::Context(context) => {
+            obj.insert("contexts".into(), json!({ context: true }));
         }
-        "work" => {
-            obj.insert("contexts".into(), json!({ "work": true }));
+        Label::Feature(feature) => {
+            obj.insert("features".into(), json!({ feature: true }));
         }
-        l @ ("billing" | "delivery") if entry == Entry::Address => {
-            obj.insert("contexts".into(), json!({ l: true }));
-        }
-        l if entry == Entry::Phone && PHONE_FEATURES.contains(&l) => {
-            obj.insert("features".into(), json!({ l: true }));
-        }
-        l => {
-            obj.insert("label".into(), Value::String(l.to_string()));
+        Label::Text(text) => {
+            obj.insert("label".into(), Value::String(text.to_string()));
         }
     }
 }
@@ -467,20 +474,52 @@ impl ContactCondition {
     fn matches(&self, c: &Contact) -> bool {
         match self {
             Self::InAddressBook(book) => c.folder_id == *book,
-            Self::Text(needle) => {
-                c.display_name
-                    .as_deref()
-                    .is_some_and(|name| name.to_lowercase().contains(needle))
-                    || c.emails
-                        .iter()
-                        .any(|email| email.address.to_lowercase().contains(needle))
-            }
+            Self::Text(needle) => matches_contact_text(c, needle),
             Self::CreatedAfter(bound) => c.created_at.is_some_and(|date| date >= *bound),
             Self::CreatedBefore(bound) => c.created_at.is_some_and(|date| date < *bound),
             Self::UpdatedAfter(bound) => c.updated_at.is_some_and(|date| date >= *bound),
             Self::UpdatedBefore(bound) => c.updated_at.is_some_and(|date| date < *bound),
         }
     }
+}
+
+/// Search the displayed card content, including free-text labels. Walk the
+/// stored fields directly so filtering never serializes or encodes a photo.
+fn matches_contact_text(contact: &Contact, needle: &str) -> bool {
+    let matches = |text: &str| text.to_lowercase().contains(needle);
+    let label_matches = |label: Option<&str>, entry| {
+        label.is_some_and(
+            |label| matches!(project_label(label, entry), Label::Text(text) if matches(text)),
+        )
+    };
+    contact.display_name.as_deref().is_some_and(matches)
+        || contact.notes.as_deref().is_some_and(matches)
+        || contact.emails.iter().any(|email| {
+            matches(&email.address) || label_matches(email.label.as_deref(), Entry::Email)
+        })
+        || contact.phones.iter().any(|phone| {
+            matches(&phone.number) || label_matches(phone.kind.as_deref(), Entry::Phone)
+        })
+        || contact.organizations.iter().any(|org| {
+            org.name.as_deref().is_some_and(matches) || org.title.as_deref().is_some_and(matches)
+        })
+        || contact.addresses.iter().any(|address| {
+            address.formatted.as_deref().is_some_and(matches)
+                || address
+                    .street
+                    .as_deref()
+                    .is_some_and(|street| street.split('\n').any(matches))
+                || [
+                    &address.locality,
+                    &address.region,
+                    &address.postal_code,
+                    &address.country,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|part| matches(part))
+                || label_matches(address.label.as_deref(), Entry::Address)
+        })
 }
 
 fn parse_date_bound(key: &str, value: &Value) -> Result<Timestamp, Value> {

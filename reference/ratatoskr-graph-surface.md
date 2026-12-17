@@ -323,15 +323,15 @@ store or refuse; omitted = untouched, `null` = clear:
 | `GET /v1.0/me/contactFolders/{id}/contacts` | Paged via `$top` / `$skiptoken`; default top 50, max 999 (matches ratatoskr's `?$top=999`). `$select` is parsed and ignored; we always emit the full contact projection above. |
 | `GET /v1.0/me/contactFolders/{id}/contacts/{cid}` | Single contact scoped to a folder. 404 if id mismatches the folder. |
 | `GET /v1.0/me/contacts/{cid}` | Folder-agnostic single-contact resolver. |
-| `GET /v1.0/me/contacts` | Folder-agnostic list across the whole account (the client's contact list and search when no address book is named). `$top` / `$skiptoken` paginate; `$select` ignored (full projection always). |
-| `POST /v1.0/me/contacts` / `POST .../contactFolders/{id}/contacts` | Resolves the folder and creates the contact under one fixture write guard. The bare route uses the account's default folder or its first declared folder. The folder route accepts an id or the `default` alias, which requires a declared default. 201 with the contact; mints `mock-contact-N`; 400 stores nothing. |
+| `GET /v1.0/me/contacts` | Lists the account's declared default Contacts folder, or an empty collection when it has none. The client uses this route for contact list and search when no address book is named. `$top` / `$skiptoken` paginate; `$select` ignored (full projection always). |
+| `POST /v1.0/me/contacts` / `POST .../contactFolders/{id}/contacts` | Resolves the folder and creates the contact under one fixture write guard. The bare route and the `default` alias use the account's declared default Contacts folder and return 404 when it has none. The folder route also accepts a folder id in the account. 201 with the contact; mints `mock-contact-N`; 400 stores nothing. |
 | `PATCH /v1.0/me/contacts/{id}` | Sparse update under the write rules above. 200 / 400 / 404. |
 | `DELETE /v1.0/me/contacts/{id}` | 204 / 404. Records `contact_destroyed`. |
 | `$filter=emailAddresses/any(a:a/address eq '...')` | The one contact-list filter, on both list endpoints and both prefixes: exactly this shape (any lambda variable, the same on both sides; optional whitespace around the parentheses and the `:`, at least one space either side of `eq`; none inside `emailAddresses/any` or `/address`), its literal OData-unescaped (`''` is one `'`; the client doubles a quote in the address), matched case-insensitively against each stored address. Any other filter, an empty one, or `$filter` given twice is 400 `BadRequest`, as on the message lists: never the full list or a different match. |
 | `PUT /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The client's contact photo upload (the photo leg after any field PATCH or move). Body: `Content-Type: image/jpeg`, JPEG start-of-image signature, at most 4 MB (Graph's documented bound, which the client enforces too); anything else is 400 `ErrorInvalidImage` with the photo untouched. Stores the bytes as the contact's photo (read by People, JMAP and CardDAV). 200, empty. Re-sending the stored JPEG is a no-op with no transition (the client replays it as idempotent); any other upload records `contact_updated`. No If-Match (none is documented), no DELETE (Graph documents photo deletion for users and groups, not contacts). |
 | `GET /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The stored inline photo bytes with their media type. 404 `ImageNotFound` when there is none or the stored photo is only a URI (Graph has no URI carrier). The client reads it on every contact open and treats a 404 as "no photo", a non-image or error answer as a photo outage that still opens the card. |
 | `GET /v1.0/me/contactFolders/{id}/contacts/delta` | First call (no `$deltatoken`) paginates the full contact dump for the folder, emitting `@odata.deltaLink` only on the final page. Follow-ups walk `Fixture::change_log` between the supplied state and the current state. Created/updated contacts project as full bodies; destroyed contacts emit Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`), as does a contact that has moved out of the folder since the token's state (the calendar delta's rule). `$deltatoken=latest` returns an empty page with a fresh deltaLink (no contact dump). Unknown / evicted token falls back to bootstrap (real Graph emits 410 Gone; ratatoskr handles that by retriggering full sync, so an immediate bootstrap is a coherent v0 stand-in). |
-| `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. The client syncs its synthetic default book (id `contacts`) through this, on every Graph account, so a fixture with no contact folders answers an empty page plus deltaLink rather than 404 (a 404 here terminates the consumer's sync stream at open). The static `delta` segment outranks `/me/contacts/{cid}`. |
+| `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. The client syncs its synthetic default book (id `contacts`) through this, on every Graph account, so an account with no declared default answers an empty page plus deltaLink rather than 404 (a 404 here terminates the consumer's sync stream at open). The static `delta` segment outranks `/me/contacts/{cid}`. |
 | `GET /v1.0/me/contactFolders/{id}/childFolders` | Folders whose wire parent (see the list row above) is `{id}` - so the default folder's children equal the top-level listing, `$top` / `$skiptoken` paged. The client's address-book discovery walks this for every folder `/contactFolders` lists, so a leaf answers an empty collection; an unknown `{id}` 404s `ErrorItemNotFound`. |
 
 Live contact reads and create/PATCH responses carry `@odata.etag`.
@@ -344,12 +344,15 @@ tag for a same-folder field edit performed as part of a move request.
 Change-script ops (Lua `change({...})`):
 
 - `contact_folder_create`: array of `{ id, display_name,
-  parent_folder_id?, is_default? }`. Apply rejects duplicate ids
-  and forward references to undeclared parents.
+  account_id?, parent_folder_id?, is_default? }`. Apply rejects duplicate
+  ids, missing or foreign parents, unknown accounts, and a second
+  default in the resolved account.
 - `contact_folder_update`: array of `{ id, display_name?,
-  parent_folder_id? }`. At least one field must be set.
+  parent_folder_id? }`. At least one field must be set. A new parent
+  must exist in the same account and preserve an acyclic hierarchy.
 - `contact_folder_destroy`: array of folder-id strings. Apply
-  rejects destroy if any contact still references the folder.
+  rejects destruction while any contact or child folder references
+  the folder.
 - `contact_create`: array of `{ id, folder_id, display_name?,
   emails }`. Same `emails` shape as the static builder: bare
   string sugar or `{ address, name }` table per entry. Folder is

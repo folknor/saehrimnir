@@ -1941,18 +1941,43 @@ fn apply_change_step(
                 } else {
                     None
                 };
-                let primary_id = fix.primary_account().id.clone();
-                let default_account = parent_account.unwrap_or(primary_id);
                 if folder.account_id.is_empty() {
-                    folder.account_id = default_account;
-                } else if folder.account_id != default_account {
+                    folder.account_id = parent_account
+                        .clone()
+                        .unwrap_or_else(|| fix.primary_account().id.clone());
+                } else if fix.account(&folder.account_id).is_none() {
+                    return Err(step_apply_error(
+                        &step.id,
+                        i,
+                        "unknownAccount",
+                        &format!(
+                            "contact_folder_create {:?}: unknown account {:?}",
+                            folder.id, folder.account_id
+                        ),
+                    ));
+                } else if let Some(parent_account) = &parent_account
+                    && &folder.account_id != parent_account
+                {
                     return Err(step_apply_error(
                         &step.id,
                         i,
                         "accountMismatch",
                         &format!(
-                            "contact_folder_create {:?}: account {:?} disagrees with parent {:?}",
-                            folder.id, folder.account_id, default_account
+                            "contact_folder_create {:?}: account {:?} disagrees with parent's account {parent_account:?}",
+                            folder.id, folder.account_id
+                        ),
+                    ));
+                }
+                if folder.is_default
+                    && let Some(existing) = fix.default_contact_folder(&folder.account_id)
+                {
+                    return Err(step_apply_error(
+                        &step.id,
+                        i,
+                        "duplicateDefault",
+                        &format!(
+                            "account {:?} has two default contact folders: {:?} and {:?}",
+                            folder.account_id, existing.id, folder.id
                         ),
                     ));
                 }
@@ -1989,6 +2014,33 @@ fn apply_change_step(
                         &format!("contact_folder_update {id:?}: {err}"),
                     ));
                 }
+                let mut parent = clone.parent_folder_id.as_deref();
+                // Earlier operations preserve the stored forest, so a new
+                // cycle must visit the folder being moved.
+                while let Some(parent_id) = parent {
+                    if parent_id == id {
+                        return Err(step_apply_error(
+                            &step.id,
+                            i,
+                            "invalidPatch",
+                            &format!("contact_folder_update {id:?}: would create a parent cycle"),
+                        ));
+                    }
+                    let Some(folder) = fix
+                        .contact_folders_for(&clone.account_id)
+                        .find(|f| f.id == parent_id)
+                    else {
+                        return Err(step_apply_error(
+                            &step.id,
+                            i,
+                            "invalidPatch",
+                            &format!(
+                                "contact_folder_update {id:?}: parent {parent_id:?} is not a folder in this account"
+                            ),
+                        ));
+                    };
+                    parent = folder.parent_folder_id.as_deref();
+                }
                 fix.contact_folders[idx] = clone;
                 diff.raw_accounts.insert(
                     (
@@ -2008,6 +2060,18 @@ fn apply_change_step(
                         i,
                         "folderHasContacts",
                         &format!("contact_folder_destroy {id:?}: folder still has contacts"),
+                    ));
+                }
+                if fix
+                    .contact_folders
+                    .iter()
+                    .any(|f| f.parent_folder_id.as_deref() == Some(id))
+                {
+                    return Err(step_apply_error(
+                        &step.id,
+                        i,
+                        "folderHasChildren",
+                        &format!("contact_folder_destroy {id:?}: folder still has child folders"),
                     ));
                 }
                 let destroyed_account = fix

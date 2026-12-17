@@ -3081,8 +3081,7 @@ async fn graph_single_contact_folder_agnostic_resolves_by_id() {
 }
 
 #[tokio::test]
-async fn graph_list_all_contacts_spans_folders() {
-    // An unscoped contact listing hits the folder-agnostic list.
+async fn graph_bare_contact_list_only_lists_the_default_folder() {
     let (status, v) = get_json_with(
         router_contacts(),
         "/v1.0/me/contacts?$select=id,displayName",
@@ -3095,10 +3094,7 @@ async fn graph_list_all_contacts_spans_folders() {
         .iter()
         .map(|c| c["id"].as_str().unwrap())
         .collect();
-    // All four fixture contacts, across cf-default and cf-vendors.
-    assert_eq!(ids.len(), 4);
-    assert!(ids.contains(&"contact-001"));
-    assert!(ids.contains(&"contact-100")); // lives in cf-vendors
+    assert_eq!(ids, ["contact-001", "contact-002", "contact-003"]);
 
     // $top paginates with an @odata.nextLink.
     let (status, v) = get_json_with(router_contacts(), "/v1.0/me/contacts?$top=2").await;
@@ -3823,7 +3819,7 @@ async fn graph_users_contact_folders_scope_by_account() {
 }
 
 #[tokio::test]
-async fn graph_contact_create_distinguishes_default_alias_from_folder_fallback() {
+async fn graph_default_contact_routes_without_a_declared_default() {
     let app = multi_account_graph_router();
     let (status, body) = send_json(
         &app,
@@ -3839,6 +3835,28 @@ async fn graph_contact_create_distinguishes_default_alias_from_folder_fallback()
         &app,
         "POST",
         "/v1.0/users/account-secondary/contacts",
+        Some(json!({"displayName": "New Contact"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "ResourceNotFound");
+
+    for path in [
+        "/v1.0/users/account-secondary/contacts",
+        "/v1.0/users/account-secondary/contacts/delta",
+    ] {
+        let (status, body) = get_json_with(app.clone(), path).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["value"], json!([]));
+        if path.ends_with("/delta") {
+            assert!(body["@odata.deltaLink"].is_string());
+        }
+    }
+
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1.0/users/account-secondary/contactFolders/cf-secondary/contacts",
         Some(json!({"displayName": "New Contact"})),
     )
     .await;

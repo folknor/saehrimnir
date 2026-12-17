@@ -323,6 +323,116 @@ async fn fixture_step_rewind_covers_contacts_and_contact_folders() {
 }
 
 #[tokio::test]
+async fn scripted_contact_folder_defaults_are_unique_per_account() {
+    let fix = lua::load_source(
+        r#"
+        fixture({ name = "contact-defaults" })
+        account({ id = "a", name = "a@example.com", primary = true })
+        account({ id = "b", name = "b@example.com" })
+        contact_folder({ id = "a-default", display_name = "A", is_default = true })
+        change({
+            id = "secondary-default",
+            contact_folder_create = {{
+                id = "b-default", display_name = "B", account_id = "b", is_default = true,
+            }},
+        })
+        change({
+            id = "duplicate-default",
+            contact_folder_create = {{
+                id = "b-duplicate", display_name = "Duplicate", parent_folder_id = "b-default",
+                is_default = true,
+            }},
+        })
+        "#,
+        "@contact-defaults",
+    )
+    .unwrap();
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let app = routes::router(routes::AppState::for_test(handles));
+    let (status, body) = step(&app, json!({"expect": "secondary-default"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let before = {
+        let fix = handle.read().unwrap();
+        assert_eq!(fix.default_contact_folder("a").unwrap().id, "a-default");
+        assert_eq!(fix.default_contact_folder("b").unwrap().id, "b-default");
+        fix.state_for("b").to_owned()
+    };
+    let (status, body) = step(&app, json!({"expect": "duplicate-default"})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["kind"], "duplicateDefault");
+    let fix = handle.read().unwrap();
+    assert_eq!(fix.state_for("b"), before);
+    assert_eq!(fix.contact_folders_for("b").count(), 1);
+}
+
+#[tokio::test]
+async fn scripted_contact_folders_preserve_the_parent_forest() {
+    for (op, expected) in [
+        (
+            r#"contact_folder_update = {{ id = "root", parent_folder_id = "child" }}"#,
+            Some("invalidPatch"),
+        ),
+        (
+            r#"contact_folder_update = {{ id = "child", parent_folder_id = "child" }}"#,
+            Some("invalidPatch"),
+        ),
+        (
+            r#"contact_folder_update = {{ id = "child", parent_folder_id = "missing" }}"#,
+            Some("invalidPatch"),
+        ),
+        (
+            r#"contact_folder_update = {{ id = "child", parent_folder_id = "foreign" }}"#,
+            Some("invalidPatch"),
+        ),
+        (
+            r#"contact_folder_destroy = { "root" }"#,
+            Some("folderHasChildren"),
+        ),
+        (
+            r#"contact_folder_update = {{ id = "child", parent_folder_id = "other" }}"#,
+            None,
+        ),
+    ] {
+        let fix = lua::load_source(
+            &format!(r#"
+                fixture({{ name = "contact-folder-forest" }})
+                account({{ id = "a", name = "a@example.com", primary = true }})
+                account({{ id = "b", name = "b@example.com" }})
+                contact_folder({{ id = "root", display_name = "Root" }})
+                contact_folder({{ id = "child", display_name = "Child", parent_folder_id = "root" }})
+                contact_folder({{ id = "other", display_name = "Other root" }})
+                contact_folder({{ id = "foreign", display_name = "Foreign", account_id = "b" }})
+                change({{ id = "step", {op} }})
+            "#),
+            "@contact-folder-forest",
+        )
+        .unwrap();
+        let before = fix.state_for("a").to_owned();
+        let handles = SharedHandles::for_test(fix);
+        let handle = std::sync::Arc::clone(&handles.fixture);
+        let app = routes::router(routes::AppState::for_test(handles));
+        let (status, body) = step(&app, json!({})).await;
+        let fix = handle.read().unwrap();
+        let child = fix
+            .contact_folders_for("a")
+            .find(|f| f.id == "child")
+            .unwrap();
+        if let Some(kind) = expected {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{op}: {body}");
+            assert_eq!(body["kind"], kind, "{op}: {body}");
+            assert_eq!(fix.state_for("a"), before);
+            assert_eq!(child.parent_folder_id.as_deref(), Some("root"));
+            assert_eq!(fix.contact_folders_for("a").count(), 3);
+        } else {
+            assert_eq!(status, StatusCode::OK, "{op}: {body}");
+            assert_ne!(fix.state_for("a"), before);
+            assert_eq!(child.parent_folder_id.as_deref(), Some("other"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn fixture_step_reset_rewinds_image_and_cursor() {
     let (app, _handle) = router();
     let s0 = current_state(&app).await;

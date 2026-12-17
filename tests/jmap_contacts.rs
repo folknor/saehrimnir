@@ -737,3 +737,30 @@ async fn scoped_search_composes_text_and_address_book_before_paging() {
         assert_eq!(result["total"], expected.as_array().unwrap().len());
     }
 }
+
+#[tokio::test]
+async fn text_search_matches_card_content() {
+    let (app, _) = app();
+    for (text, expected) in [
+        ("ANALYTICAL ENGINES", json!(["contact-full"])),
+        ("Countess", json!(["contact-full"])),
+        ("+2222", json!(["contact-full"])),
+        ("OSLO", json!(["contact-full"])),
+        ("Flat 2,", json!(["contact-full"])),
+        ("first programmer", json!(["contact-full"])),
+        ("chess club", json!(["contact-full"])),
+        ("evening", json!(["contact-full"])),
+        ("R&D", json!([])),
+        ("mobile", json!([])),
+        ("ada.jpg", json!([])),
+        ("contact-full", json!([])),
+    ] {
+        let result = call(
+            &app,
+            "ContactCard/query",
+            json!({"accountId": ACCOUNT, "filter": {"text": text}}),
+        )
+        .await;
+        assert_eq!(result["ids"], expected, "{text}");
+    }
+}

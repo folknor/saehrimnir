@@ -1393,7 +1393,9 @@ move alone preserves the revision.
 
 - `ContactCard/query` - `Email/query`-shaped envelope. Filter conditions
   are AND-ed. Supports `inAddressBook` (folder membership), `text`
-  (case-insensitive substring over display name + email address),
+  (case-insensitive substring within a displayed name, email address,
+  phone number, organization name, title, postal address component or
+  full address, note, or free-text label),
   `createdBefore`, `createdAfter`, `updatedBefore` and `updatedAfter`.
   A date bound must be a UTCDate string or the method returns
   `invalidArguments`. Before is exclusive and After is inclusive.

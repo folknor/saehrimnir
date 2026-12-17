@@ -74,7 +74,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/v1.0/me/contacts",
-            get(list_all_contacts_me).post(create_contact_default_me),
+            get(list_default_contacts_me).post(create_contact_default_me),
         )
         // /users/{user}/...
         .route("/v1.0/users/{user}/contactFolders", get(list_folders_user))
@@ -110,7 +110,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/v1.0/users/{user}/contacts",
-            get(list_all_contacts_user).post(create_contact_default_user),
+            get(list_default_contacts_user).post(create_contact_default_user),
         )
         // Contact photo. The client uploads through the two folder-agnostic
         // forms only (`put_photo` in its Graph contacts module).
@@ -147,16 +147,16 @@ async fn list_contacts_me(
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    list_contacts_impl(state, &account_id, &folder, headers, raw_query, true).await
+    list_contacts_impl(state, &account_id, Some(&folder), headers, raw_query, true).await
 }
 
-async fn list_all_contacts_me(
+async fn list_default_contacts_me(
     State(state): State<AppState>,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    list_all_contacts_impl(state, &account_id, headers, raw_query, true).await
+    list_contacts_impl(state, &account_id, None, headers, raw_query, true).await
 }
 
 async fn delta_contacts_me(
@@ -237,10 +237,10 @@ async fn list_contacts_user(
         Ok(id) => id,
         Err(r) => return r,
     };
-    list_contacts_impl(state, &account_id, &folder, headers, raw_query, false).await
+    list_contacts_impl(state, &account_id, Some(&folder), headers, raw_query, false).await
 }
 
-async fn list_all_contacts_user(
+async fn list_default_contacts_user(
     State(state): State<AppState>,
     Path(user): Path<String>,
     headers: HeaderMap,
@@ -250,7 +250,7 @@ async fn list_all_contacts_user(
         Ok(id) => id,
         Err(r) => return r,
     };
-    list_all_contacts_impl(state, &account_id, headers, raw_query, false).await
+    list_contacts_impl(state, &account_id, None, headers, raw_query, false).await
 }
 
 async fn delta_contacts_user(
@@ -637,109 +637,28 @@ async fn list_child_folders_impl(
 async fn list_contacts_impl(
     state: AppState,
     account_id: &str,
-    folder: &str,
+    folder: Option<&str>,
     headers: HeaderMap,
     raw_query: Option<String>,
     me_path: bool,
 ) -> Response {
-    let folder_owned = folder.to_string();
-    if let Some(o) = super::maybe_override(&state, "list_contacts", move |s| {
-        crate::lua::req_set_str(s, "folder", &folder_owned)
+    let folder_owned = folder.map(str::to_owned);
+    if let Some(o) = super::maybe_override(&state, "list_contacts", move |s| match folder_owned {
+        Some(folder) => crate::lua::req_set_str(s, "folder", &folder),
+        None => Ok(()),
     }) {
         return o;
     }
     let fixture = state.fixture();
-    let folder_id = match resolve_folder(&fixture, folder, account_id) {
-        Some(f) => f.id.clone(),
-        None => {
-            return error(
-                StatusCode::NOT_FOUND,
-                "ResourceNotFound",
-                &format!("contact folder {folder:?} not declared in fixture"),
-            );
-        }
-    };
-    let q = odata::OdataQuery::parse(raw_query.as_deref());
-    let top = q.page_size(CONTACTS_DEFAULT_TOP, CONTACTS_MAX_TOP);
-    let offset = match q.offset() {
-        Some(o) => o,
-        None => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "InvalidQueryParameter",
-                "$skiptoken did not decode - reset pagination by retrying without it",
-            );
-        }
-    };
-    let host = host_or_default(&headers);
-    let path = if me_path {
-        format!("/v1.0/me/contactFolders/{folder}/contacts")
-    } else {
-        format!("/v1.0/users/{account_id}/contactFolders/{folder}/contacts")
-    };
-    let email = match contact_email_filter(raw_query.as_deref()) {
-        Ok(e) => e,
-        Err(r) => return *r,
-    };
-
-    let value: Vec<Value> = fixture
-        .contacts_for(account_id)
-        .filter(|c| c.folder_id == folder_id)
-        .filter(|c| contact_email_matches(c, email.as_deref()))
-        .skip(offset as usize)
-        .take(top as usize)
-        .map(|c| serialize_contact(&fixture, c))
-        .collect();
-    let next_offset_val = (offset as usize) + value.len();
-    let has_more = fixture
-        .contacts_for(account_id)
-        .filter(|c| c.folder_id == folder_id)
-        .filter(|c| contact_email_matches(c, email.as_deref()))
-        .nth(next_offset_val)
-        .is_some();
-
-    let mut envelope = Map::new();
-    envelope.insert(
-        "@odata.context".to_string(),
-        Value::String(format!(
-            "https://graph.microsoft.com/v1.0/$metadata#me/contactFolders(\"{folder_id}\")/contacts"
-        )),
-    );
-    envelope.insert("value".to_string(), Value::Array(value));
-    if has_more {
-        let next_off = u32::try_from(next_offset_val).unwrap_or(u32::MAX);
-        envelope.insert(
-            "@odata.nextLink".to_string(),
-            Value::String(odata::build_next_link(
-                &host,
-                &path,
-                raw_query.as_deref(),
-                next_off,
-            )),
+    let folder_id =
+        resolve_folder(&fixture, folder.unwrap_or("default"), account_id).map(|f| f.id.as_str());
+    if let (Some(folder), None) = (folder, folder_id) {
+        return error(
+            StatusCode::NOT_FOUND,
+            "ResourceNotFound",
+            &format!("contact folder {folder:?} not declared in fixture"),
         );
     }
-    ok_json(Value::Object(envelope))
-}
-
-/// `GET /v1.0/me/contacts` (account-wide, folder-agnostic). The client's
-/// `contacts_list(None)` / `contact_search(None)` hit this when no
-/// address book is named (the mock only had the folder-scoped
-/// `/contactFolders/{id}/contacts` and the single `/contacts/{id}`).
-/// Lists every contact in the account across folders, `$top` /
-/// `$skiptoken` paginated; `$select` is parsed and ignored (we always
-/// emit the full projection, matching the folder-scoped handler) and
-/// `$filter` goes through `contact_email_filter`.
-async fn list_all_contacts_impl(
-    state: AppState,
-    account_id: &str,
-    headers: HeaderMap,
-    raw_query: Option<String>,
-    me_path: bool,
-) -> Response {
-    if let Some(o) = super::maybe_override(&state, "list_contacts", |_| Ok(())) {
-        return o;
-    }
-    let fixture = state.fixture();
     let q = odata::OdataQuery::parse(raw_query.as_deref());
     let top = q.page_size(CONTACTS_DEFAULT_TOP, CONTACTS_MAX_TOP);
     let offset = match q.offset() {
@@ -753,10 +672,13 @@ async fn list_all_contacts_impl(
         }
     };
     let host = host_or_default(&headers);
-    let path = if me_path {
-        "/v1.0/me/contacts".to_string()
-    } else {
-        format!("/v1.0/users/{account_id}/contacts")
+    let path = match (folder, me_path) {
+        (Some(folder), true) => format!("/v1.0/me/contactFolders/{folder}/contacts"),
+        (Some(folder), false) => {
+            format!("/v1.0/users/{account_id}/contactFolders/{folder}/contacts")
+        }
+        (None, true) => "/v1.0/me/contacts".to_string(),
+        (None, false) => format!("/v1.0/users/{account_id}/contacts"),
     };
     let email = match contact_email_filter(raw_query.as_deref()) {
         Ok(e) => e,
@@ -765,6 +687,7 @@ async fn list_all_contacts_impl(
 
     let value: Vec<Value> = fixture
         .contacts_for(account_id)
+        .filter(|c| Some(c.folder_id.as_str()) == folder_id)
         .filter(|c| contact_email_matches(c, email.as_deref()))
         .skip(offset as usize)
         .take(top as usize)
@@ -773,15 +696,20 @@ async fn list_all_contacts_impl(
     let next_offset_val = (offset as usize) + value.len();
     let has_more = fixture
         .contacts_for(account_id)
+        .filter(|c| Some(c.folder_id.as_str()) == folder_id)
         .filter(|c| contact_email_matches(c, email.as_deref()))
         .nth(next_offset_val)
         .is_some();
 
+    let context = if let (Some(_), Some(folder_id)) = (folder, folder_id) {
+        format!(
+            "https://graph.microsoft.com/v1.0/$metadata#me/contactFolders(\"{folder_id}\")/contacts"
+        )
+    } else {
+        "https://graph.microsoft.com/v1.0/$metadata#contacts".to_string()
+    };
     let mut envelope = Map::new();
-    envelope.insert(
-        "@odata.context".to_string(),
-        Value::String("https://graph.microsoft.com/v1.0/$metadata#contacts".to_string()),
-    );
+    envelope.insert("@odata.context".to_string(), Value::String(context));
     envelope.insert("value".to_string(), Value::Array(value));
     if has_more {
         let next_off = u32::try_from(next_offset_val).unwrap_or(u32::MAX);
@@ -1017,8 +945,7 @@ async fn delta_contacts_impl(
 /// The account's default Contacts folder id, if one is declared.
 fn default_folder_id(fixture: &Fixture, account_id: &str) -> Option<String> {
     fixture
-        .contact_folders_for(account_id)
-        .find(|f| f.is_default)
+        .default_contact_folder(account_id)
         .map(|f| f.id.clone())
 }
 
@@ -1245,31 +1172,13 @@ fn create_contact_core(
 ) -> Response {
     // Resolve the selector in the same fixture image the new contact
     // will be published into.
-    let folder_id = match folder {
-        Some(key) => match resolve_folder(fix, key, account_id) {
-            Some(folder) => folder.id.clone(),
-            None => {
-                return error(
-                    StatusCode::NOT_FOUND,
-                    "ResourceNotFound",
-                    &format!("contact folder {key:?} not found"),
-                );
-            }
-        },
-        None => match fix
-            .contact_folders_for(account_id)
-            .find(|folder| folder.is_default)
-            .or_else(|| fix.contact_folders_for(account_id).next())
-        {
-            Some(folder) => folder.id.clone(),
-            None => {
-                return error(
-                    StatusCode::NOT_FOUND,
-                    "ResourceNotFound",
-                    "account has no contact folder",
-                );
-            }
-        },
+    let selector = folder.unwrap_or("default");
+    let Some(folder_id) = resolve_folder(fix, selector, account_id).map(|f| f.id.clone()) else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "ResourceNotFound",
+            &format!("contact folder {selector:?} not found"),
+        );
     };
     let base = Contact {
         id: String::new(),
@@ -1894,19 +1803,14 @@ fn graph_contact_tombstone(id: &str) -> Value {
     })
 }
 
-/// Look up a folder by id (within the named account), by
-/// `is_default = true` ("default" alias), or by lower-case display
-/// name. Scoping to one account prevents the `default` alias from
-/// resolving across accounts.
+/// Resolve a Graph folder id or the declared default in the named account.
 fn resolve_folder<'a>(
     fixture: &'a Fixture,
     key: &str,
     account_id: &'a str,
 ) -> Option<&'a ContactFolder> {
     if key == "default" {
-        return fixture
-            .contact_folders_for(account_id)
-            .find(|f| f.is_default);
+        return fixture.default_contact_folder(account_id);
     }
     fixture
         .contact_folders_for(account_id)

@@ -761,7 +761,7 @@ shape).
 [[contact_folder]]
 id = "cf-default"
 display_name = "Contacts"
-is_default = true             # optional; at most one default per fixture
+is_default = true             # optional; at most one default per account
 parent_folder_id = "cf-root"  # optional; must reference a declared folder
 
 [[contact]]
@@ -826,9 +826,9 @@ malformed_vcard = false      # when true, the CardDAV mock serves an
 Validation:
 
 - `contact_folder.id` is unique across folders.
-- At most one folder may have `is_default = true`.
+- Each account may have at most one folder with `is_default = true`.
 - `contact_folder.parent_folder_id`, if present, references a
-  previously-declared folder (no forward references).
+  previously declared folder in the same account.
 - `contact.id` is unique across contacts.
 - `contact.folder_id` references a declared folder.
 - At most one email, one phone and one address of a contact is
@@ -1709,15 +1709,17 @@ Op contracts:
   for `start` / `end` (the change-script projection), not the
   Graph nested `start.dateTime` form.
 - **`contact_folder_create`**: array of `{ id, display_name,
-  parent_folder_id?, is_default? }`. Same shape as the top-level
-  `contact_folder` builder. Apply rejects duplicate ids and
-  forward references to undeclared parents.
+  account_id?, parent_folder_id?, is_default? }`. A folder with a parent
+  inherits its account when `account_id` is omitted. A root with no
+  `account_id` belongs to the primary account. Apply rejects duplicate
+  ids, missing or foreign parents, unknown accounts, and a second
+  default in the resolved account.
 - **`contact_folder_update`**: array of `{ id, display_name?,
-  parent_folder_id? }`. At least one field must be set.
+  parent_folder_id? }`. At least one field must be set. A new parent
+  must exist in the same account and preserve an acyclic hierarchy.
 - **`contact_folder_destroy`**: array of folder-id strings. Apply
-  rejects destroy if any contact still references the folder
-  (forces the script author to destroy the contained contacts
-  first).
+  rejects destruction while any contact or child folder references
+  the folder.
 - **`contact_create`**: array of `{ id, folder_id, display_name?,
   emails, phones?, organizations? or company? / job_title? /
   department?, addresses?, notes?, photo?, groups?, malformed_vcard?,

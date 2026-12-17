@@ -152,9 +152,11 @@ Refused:
 - an address `poBox`, `extendedAddress` or `countryCode` (no slot), an
   address or organization entry carrying no value;
 - more than one `names` or `biographies` entry;
-- a name part beyond `givenName` / `familyName` / `displayName`, an
-  organization key beyond `name` / `title` / `department`, a biography
-  `contentType` other than `TEXT_PLAIN`;
+- writable name fields beyond `givenName` / `familyName` /
+  `displayName`, including a non-empty `unstructuredName`. The
+  output-only `displayNameLastFirst` is ignored.
+- Organization keys beyond `name` / `title` / `department` or a biography
+  `contentType` other than `TEXT_PLAIN`.
 - on create, any output-only content field carrying something: the
   Person fields a read can return but `updatePersonFields` cannot name,
   other than `metadata` (`photos`, `coverPhotos`, `ageRanges`,

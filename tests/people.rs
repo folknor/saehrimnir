@@ -893,6 +893,7 @@ async fn writes_refuse_what_the_fixture_cannot_store() {
         serde_json::json!({ "coverPhotos": {} }),
         serde_json::json!({ "coverPhotos": "" }),
         serde_json::json!({ "names": [{ "givenName": "A", "middleName": "B" }] }),
+        serde_json::json!({ "names": [{ "unstructuredName": "Ada" }] }),
         serde_json::json!({ "memberships": [{ "contactGroupMembership": {
             "contactGroupResourceName": "contactGroups/nope"
         } }] }),
@@ -922,6 +923,30 @@ async fn writes_refuse_what_the_fixture_cannot_store() {
     });
     let (status, v) = send_json(&r, "POST", "/v1/people:createContact", &quiet).await;
     assert_eq!(status, StatusCode::OK, "{v}");
+}
+
+#[tokio::test]
+async fn unstructured_name_update_preserves_the_existing_name() {
+    let r = people_router();
+    let path = "/v1/people/contact-001?personFields=names,metadata";
+    let (_, before) = get(&r, path).await;
+    let mut body = before.clone();
+    body["names"] = serde_json::json!([{ "unstructuredName": "Ada" }]);
+    let (status, error) = send_json(
+        &r,
+        "PATCH",
+        "/v1/people/contact-001:updateContact?updatePersonFields=names",
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unstructuredName")
+    );
+    assert_eq!(get(&r, path).await, (StatusCode::OK, before));
 }
 
 #[tokio::test]

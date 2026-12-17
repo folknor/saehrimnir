@@ -1099,7 +1099,10 @@ fn decode_write(
                             field,
                             n,
                             &["givenName", "familyName", "displayName"],
-                            &["displayNameLastFirst", "unstructuredName"],
+                            // A free-form unstructuredName can be distinct from
+                            // the structured parts and the display name. Refuse
+                            // it through the unsupported field check.
+                            &["displayNameLastFirst"],
                         )?;
                         WrittenName::parse(n)
                     }
@@ -1416,8 +1419,7 @@ async fn create_contact(
         Err(msg) => return invalid_argument(&msg),
     };
     let folder = fix
-        .contact_folders_for(&account_id)
-        .find(|f| f.is_default)
+        .default_contact_folder(&account_id)
         .or_else(|| fix.contact_folders_for(&account_id).next())
         .map(|f| f.id.clone());
     let Some(folder_id) = folder else {
