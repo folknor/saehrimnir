@@ -85,8 +85,8 @@ async fn jmap_call(r: &axum::Router, method: &str, args: Value) -> Value {
 
 #[tokio::test]
 async fn calendar_event_query_filters_by_calendar_and_range() {
-    // A calendar read is an AND of inCalendar + after + before; before this method existed
-    // the JMAP calendar flow could not run.
+    // Range reads combine the calendar and time predicates. The server
+    // selects candidate ids before a client can hydrate and prune them.
     let r = router();
 
     // inCalendar only: both cal-work events, sorted by start.

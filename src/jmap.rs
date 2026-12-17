@@ -87,9 +87,8 @@ pub fn handle(
             responses.push((implicit_name, implicit_args, call_id.clone()));
         }
     }
-    // Session state, NOT data state: RFC 8620 §3.4 ties `sessionState`
-    // to the Session object, and the client reopens the account on any
-    // mismatch with the session resource's `state`.
+    // RFC 8620 §3.4 ties `sessionState` to the Session object. A mismatch
+    // with the session resource's `state` marks the client's session stale.
     let session_state =
         crate::routes::session_state(&fixture.read().expect("fixture lock poisoned"));
     JmapResponse {
@@ -1116,8 +1115,8 @@ fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     // negative overshoot). An anchor absent from the result set is a hard
     // `anchorNotFound` error, never a silent fallback to `position`:
     // the client's inventory walk anchors every page after the first on the
-    // previous page's last id, so a server that ignores the anchor serves
-    // page one forever and the walk never terminates.
+    // previous page's last id and terminates with a contract violation
+    // if any continuation page returns that id again.
     let position = if let Some(anchor_id) = anchor {
         let Some(idx) = matches.iter().position(|e| e.id == anchor_id) else {
             return Err(json!({
@@ -2015,9 +2014,9 @@ fn serialize_thread(fixture: &Fixture, account_id: &str, thread_id: &str) -> Val
 
 // ── Thread/changes ──────────────────────────────────────────────────
 //
-// RFC 8621 section 3.2. The client does not currently drive it (its JMAP delta
-// cycle rejects a Thread cursor and derives threads from the Email
-// inventory); it is RFC surface kept for completeness.
+// RFC 8621 section 3.2. Mail sync uses `Email/changes` and
+// `Mailbox/changes`. The client rejects Thread cursors and derives
+// thread inventory from Email inventory.
 //
 // The mock has no thread-specific change log - threads are derived from
 // each email's `thread_id` - so the thread delta is projected from the
@@ -4550,9 +4549,8 @@ mod tests {
         assert_eq!(call_id, "c0");
     }
 
-    /// RFC 8620 §3.4: `sessionState` names the Session object, so a data
-    /// mutation must not move it. The client reopens the account on any
-    /// change, so a drifting value fails every sync at start.
+    /// RFC 8620 §3.4 ties `sessionState` to the Session object. An email
+    /// mutation leaves that token stable while advancing the data state.
     #[test]
     fn session_state_survives_email_set() {
         let f = crate::shared::handle(fix());

@@ -266,13 +266,12 @@ pub(crate) fn calendar_event_get(fixture: &Fixture, args: &Value) -> Result<Valu
 
 // ── CalendarEvent/query ─────────────────────────────────────────────
 
-/// RFC 8621 (JMAP Calendars) `CalendarEvent/query`. Same envelope as
-/// `Email/query`. The client's calendar read
-/// sends an AND FilterOperator of `inCalendar` + `after` + `before`
-/// (and `text` for search). The time filter matches a series when one
-/// of its live occurrences overlaps the window (the shared expander in
-/// `crate::recurrence`); the result is still the stored event, since
-/// the client never asks for `expandRecurrences`. Results sort by
+/// `CalendarEvent/query` uses the same envelope as `Email/query`.
+/// Range reads send `inCalendar`, `after`, and `before` in an AND
+/// filter and name the viewer's `timeZone`. Search can send `text`.
+/// The time filter uses `crate::recurrence` to match a series when one
+/// live occurrence overlaps the window and returns the stored event's
+/// id. Results sort by
 /// `start` ascending with `id` lexicographic as a deterministic
 /// tiebreak, for byte-stable paging.
 // `expect()` calls are bounds-checked one line above each use; they
@@ -499,10 +498,9 @@ fn apply_event_condition(
 /// argument (default `Etc/UTC`), so that is the only form accepted:
 /// a `UTCDate` (`...Z`) or a unix-seconds integer is `invalidArguments`,
 /// as a real server would answer - the mock used to take both, which
-/// hid a client sending the wrong type. The client sends bare UTC clock
-/// values with no `timeZone`, which is the default-zone case. The
-/// fraction is kept. The bound is a real instant, compared against each
-/// event's stored instants.
+/// hid a client sending the wrong type. Range reads send widened
+/// wall-clock labels and the viewer's zone. The mock resolves each
+/// bound to an instant with its fraction intact.
 fn parse_query_bound(
     field: &str,
     val: &Value,

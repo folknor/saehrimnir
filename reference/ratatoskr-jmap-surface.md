@@ -50,8 +50,11 @@ Capabilities the session MUST advertise:
 - `urn:ietf:params:jmap:principals` - advertised unconditionally.
   Principals are a property of the server, not of what the fixture
   declares, and every fixture has at least one account with an owner.
-- `urn:ietf:params:jmap:submission` - advertised (the send surface
-  landed); `maxDelayedSend` is non-zero so scheduled send enables.
+- `urn:ietf:params:jmap:submission` - advertised with a non-zero
+  `maxDelayedSend` in each account's `accountCapabilities`. The primary
+  Submission account's window enables scheduled send. Draft send also
+  checks the draft owner's window, and rescheduling uses the window of
+  the account that owns the submission.
 - `urn:ietf:params:jmap:websocket` - advertised (push landed).
 
 The client tolerates missing capabilities; it just won't take those
@@ -76,12 +79,11 @@ In order, every method `jmap_initial_sync` reaches:
    The first page sends `position: 0`; every later page instead sends
    `anchor: <last id of the previous page>` + `anchorOffset: 1`
    (RFC 8620 section 5.5) so churn behind the cursor cannot shift the
-   window. A server that ignores the anchor serves page one forever
-   and the walk never terminates.
-   Source: `crates/jmap/src/sync/inventory.rs`.
-4. `Email/get` per batch of 50 ids, with the property list below,
-   `fetchTextBodyValues: true`, `fetchHTMLBodyValues: true`.
-   Source: `crates/jmap/src/sync/`.
+   window. The client rejects a continuation that repeats the anchor.
+4. `Email/get` for each page of ids, with `id`, `mailboxIds`, `threadId`,
+   `blobId`, `size`, `keywords`, `messageId`, `references`, `inReplyTo`,
+   and `receivedAt`. The query page limit is the account's
+   `maxObjectsInGet`.
 5. `Email/get` once more with empty ids - called by `get_email_state`
    purely to read a state token. **Mock must return a `state` field
    even when no ids were requested.**
@@ -263,8 +265,9 @@ email in Trash does for Trash.
 What the client sends (`crates/jmap/src/sync/`):
 
 - `accountId` - defaulted to the session's primary mail account.
-- `filter` - for initial sync: `{ "after": <UTCDate> }`. Per RFC 8621
-  §4.4.1, `after`/`before` are `UTCDate` strings (RFC3339, "Z"-suffixed,
+- `filter` - omitted in primary and account-wide foreign inventory.
+  A legacy per-mailbox foreign scope sends `inMailbox`. Per RFC 8621
+  §4.4.1, `after`/`before` filters are `UTCDate` strings (RFC3339, "Z"-suffixed,
   e.g. `"2026-01-15T11:00:00Z"`). The mock parser also accepts a
   unix-seconds integer for legacy callers. The string form is held to
   RFC 8620 §1.4 exactly - upper-case `T` and `Z`, `Z` only (`+00:00`
@@ -305,9 +308,8 @@ What the client reads off the response:
   anchor (not the state) is what keeps the walk coherent.
 - Loop terminates when `ids` comes back EMPTY (not on a partial
   page - a partial page still advances the anchor and re-queries).
-- A page that contains the previous page's anchor id is a contract
-  violation (`InventoryWalk::observe_inventory_page`): the walk
-  terminates rather than looping. `anchorOffset: 1` must exclude it.
+- A page that contains the previous page's anchor id ends the walk
+  with a contract violation. `anchorOffset: 1` must exclude that id.
 
 So the mock must:
 - Honor `position` and `limit`, AND honor `anchor`/`anchorOffset` -
@@ -1175,9 +1177,10 @@ What the mock serves:
 - `state` reuses the fixture-level state token, like the other
   `/get` responses.
 
-`Thread/changes` (RFC 8621 §3.2) is implemented, though the
-client never issues it. The mock has no
-thread-specific change log, so it is projected from the same
+`Thread/changes` (RFC 8621 §3.2) is served. Mail sync uses
+`Email/changes` and `Mailbox/changes`, rejects Thread cursors, and
+builds thread inventory from Email inventory. The mock projects
+thread changes from the same
 per-email JMAP visibility record `Email/changes` walks (below): a
 thread whose visible membership appeared in the window is `created`,
 one that emptied (its last visible email destroyed or hidden) is
@@ -1396,12 +1399,9 @@ always orders by id).
   silently yields no owner email.
 - An `Email/query` server that ignores `anchor`/`anchorOffset`. The
   inventory walk anchors every page after the first on the previous
-  page's last id and terminates only on an EMPTY page, so ignoring
-  the anchor replays page one forever - the walk floods the change
-  stream until the consumer lags, which is how the whole jmap-* mail
-  harness family went red at once. Resolve the anchor against the
-  filtered, sorted result set and return `anchorNotFound` when it is
-  absent.
+  page's last id. An empty page completes the walk, and a page that
+  repeats the anchor fails it. Resolve the anchor against the filtered,
+  sorted result set and return `anchorNotFound` when it is absent.
 
 ## Principals (RFC 9670)
 
@@ -1526,25 +1526,27 @@ objects. The wire shape needs:
   `extract_location`, `resolve_calendar_id`,
   `extract_organizer_email`, `extract_attendees_json`,
   `parse_jscalendar_times`.
-- `CalendarEvent/query` - the read path the client's calendar sync
-  actually drives: an
-  `Email/query`-shaped envelope. Supports an AND FilterOperator
-  (`{ operator, conditions }`) of `inCalendar` + `after` + `before`
-  (and `text` for search), plus `position` / `limit` /
-  `calculateTotal`. Events sort by `start` ascending (id tiebreak).
-  An event matches when one of its live OCCURRENCES ends after
-  `after` and starts before `before` (the shared expander in
-  `src/recurrence.rs`: wall clock kept in the event's zone across DST,
-  COUNT and UNTIL exact, excluded occurrences skipped, each occurrence
-  lasting the exact span or the written duration); the result is still
-  the stored event, since the client
-  never sets `expandRecurrences`. `after` / `before` are JSCalendar
+- `CalendarEvent/query` serves an `Email/query`-shaped envelope.
+  Range reads send the viewer's `timeZone` and an AND filter of
+  `inCalendar`, `after`, and `before`. The client widens the wall-clock
+  bounds around clock transitions and sets `after` below the window
+  start so a zero-duration event at the start can pass the strict
+  comparison. After hydration it prunes candidates whose timed span or
+  all-day dates are provably outside the original window. It relies on
+  server selection for recurring and floating events and keeps a series
+  whole when its master or an edited occurrence passes the guard.
+  Search can use `text` and omit cancelled results after hydration.
+
+  The mock accepts `position`, `limit`, and `calculateTotal`. It sorts
+  by `start` ascending with an id tiebreak. One live occurrence must
+  end strictly after `after` and start strictly before `before`. The
+  shared recurrence expander handles exclusions and overrides, and the
+  response lists stored event ids. Bounds are JSCalendar
   `LocalDateTime`s (no suffix, upper-case `T`, normalised fraction
-  kept) read in the query's `timeZone` argument (an IANA id; absent
-  or null = `Etc/UTC`, which is what the client relies on - it sends bare
-  UTC clock values and no `timeZone`); an all-day occurrence's dates
-  are read in that zone too. A `UTCDate`, a unix integer, an unknown
-  zone, or `before` not after `after` is `invalidArguments`.
+  kept). The mock resolves them to instants in the query's `timeZone`
+  (an IANA id, default `Etc/UTC`) and frames floating events and all-day
+  dates in that zone. A `UTCDate`, a unix integer, an unknown zone, or
+  `before` resolving at or before `after` is `invalidArguments`.
 - `recurrenceRules`: every JSCalendar `RecurrenceRule` property is
   stored or refused (`invalidProperties`): a sub-daily `frequency`, a
   non-Gregorian `rscale`, a `skip` other than `omit`, a leap month, an
@@ -1726,10 +1728,9 @@ Things that WILL break calendar sync if wrong:
   does (an account added, a calendar / contacts capability flipping),
   never on a mail / calendar / contacts mutation. It is NOT the
   per-account data state (`{seed}.{N}`). The client compares the response
-  value to the session's `state` by exact string equality and reopens
-  the account on any difference (surfacing as
-  `SyncState(CapabilityChanged)`), so reporting the data state here
-  breaks every sync at start. The WebSocket push channel carries only
+  value to the session's `state` by exact string equality. A mismatch
+  marks the session stale and the account lifecycle requests a reopen.
+  The WebSocket push channel carries only
   `StateChange` frames, which have no `sessionState`.
 - The client's HTTP layer handles 401/redirects/retries - v0
   always returns 200 on the API endpoint.

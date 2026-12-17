@@ -152,10 +152,16 @@ async fn session_advertises_submission_capability_and_max_delayed_send() {
         .get("urn:ietf:params:jmap:submission")
         .expect("submission capability advertised");
     assert!(submission["maxDelayedSend"].as_u64().unwrap() > 0);
-    // The submission account is resolvable from primaryAccounts.
+    // Clients read the delay window from the primary Submission account.
+    let account = v["primaryAccounts"]["urn:ietf:params:jmap:submission"]
+        .as_str()
+        .unwrap();
+    assert_eq!(account, "account-1");
+    let account_submission =
+        &v["accounts"][account]["accountCapabilities"]["urn:ietf:params:jmap:submission"];
     assert_eq!(
-        v["primaryAccounts"]["urn:ietf:params:jmap:submission"],
-        "account-1"
+        account_submission["maxDelayedSend"],
+        submission["maxDelayedSend"]
     );
 }
 
@@ -1047,11 +1053,9 @@ async fn email_get_refuses_a_header_form_the_rfc_forbids() {
 
 #[tokio::test]
 async fn thread_get_null_ids_lists_every_thread() {
-    // JMAP account open probes Thread/get during discovery;
-    // before the method landed this returned an `unknownMethod` error
-    // envelope and the account failed to open. Each fixture email
-    // defaults its threadId to its own id, so the two emails are two
-    // single-message threads, sorted by id.
+    // Omitting ids lists all threads in the requested account. Each
+    // fixture email defaults to its own thread, so the list contains
+    // two single-message threads sorted by id.
     let v = jmap_call("Thread/get", json!({ "accountId": "account-1" }), "t0").await;
     let result = &v["methodResponses"][0][1];
     assert_eq!(v["methodResponses"][0][0], "Thread/get");
@@ -1799,10 +1803,9 @@ async fn full_initial_sync_dispatch_in_a_single_request() {
     assert_eq!(mr[3][1]["state"], "fixture-state");
 }
 
-/// RFC 8620 §2 / §3.4: `sessionState` identifies the Session object.
-/// It must equal the session resource's `state` (a client compares the
-/// two by exact string equality and reopens the account on mismatch)
-/// and must NOT move when mail data does.
+/// RFC 8620 §2 / §3.4 ties `sessionState` to the Session object.
+/// Its value equals the session resource's `state` before and after
+/// a mail mutation.
 #[tokio::test]
 async fn session_state_matches_session_resource_and_survives_email_set() {
     let app = router();
@@ -4862,8 +4865,8 @@ fn ids_of(response: &Value) -> Vec<String> {
 /// `sortOrder` asc then `name` asc, `limit` = page size, first page
 /// `position: 0`, later pages `anchor` = previous last id with
 /// `anchorOffset: 1`, each page followed by a `Mailbox/get` of its ids,
-/// stopping on an empty ids page. A client also refuses a page that
-/// re-serves the previous anchor, which this asserts too.
+/// stopping on an empty ids page. Every continuation must exclude
+/// the previous anchor so the client can advance the walk.
 #[tokio::test]
 async fn mailbox_query_serves_sorted_inventory_walk_across_pages() {
     let app = router_with_lua_scenario(MAILBOX_QUERY_SCENARIO);

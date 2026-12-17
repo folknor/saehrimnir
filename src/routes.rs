@@ -176,9 +176,10 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// Advertised JMAP `urn:ietf:params:jmap:submission` `maxDelayedSend`
-/// (seconds). Non-zero so the client enables scheduled send; generous
-/// (365 days) so a harness can stage a hold-until well into the future
-/// without tripping the client's scheduled-send window check. The
+/// (seconds). The client uses the primary Submission account's window
+/// to enable scheduled send. Draft submission and rescheduling also
+/// read the owning account's window. The 365-day window lets a harness
+/// stage a hold-until well into the future. The
 /// mock has no clock: a held submission stays `pending` until canceled
 /// (`src/jmap_submission.rs`), and a `holdfor` above this value is
 /// refused.
@@ -238,9 +239,9 @@ async fn session(
 /// urls), never on mail / calendar / contacts data churn. The session
 /// resource's `state` and every `/jmap/api` response's `sessionState`
 /// read it here (the WebSocket channel carries only `StateChange` push
-/// frames, which have no `sessionState`), and the client compares them by exact
-/// string equality: any drift makes the client reopen the account
-/// (`SyncState(CapabilityChanged)`).
+/// frames, which have no `sessionState`). The client compares the tokens
+/// by exact string equality. A mismatch marks the open session stale
+/// and the account lifecycle requests a reopen.
 ///
 /// Derived as FNV-1a 64 over the canonical session document - projected
 /// for the fixture primary, with an empty base URL - serialized through
@@ -289,7 +290,7 @@ fn session_document(
         // Every fixture account is submission-capable in v0 (the send
         // cut routes SEND / drafts / scheduled-send / raw-MDN through
         // this surface). `maxDelayedSend` advertises the deferred-send
-        // window; the client gates scheduled send on it being non-zero.
+        // window in the account capability block the client reads.
         caps.insert(
             "urn:ietf:params:jmap:submission".to_string(),
             json!({
@@ -425,9 +426,8 @@ fn session_document(
         }),
     );
     top_caps.insert("urn:ietf:params:jmap:mail".to_string(), json!({}));
-    // Session-level submission capability. The client reads
-    // `maxDelayedSend` here to decide whether scheduled send is
-    // supported (non-zero => enabled).
+    // Keep the session-level advertisement aligned with the window in
+    // every Submission account's capability block.
     top_caps.insert(
         "urn:ietf:params:jmap:submission".to_string(),
         json!({

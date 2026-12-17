@@ -143,7 +143,8 @@ there.
   `sessionState` and the session resource's `state` are NOT data
   state: both read `routes::session_state`, a hash of the session
   document that moves only when the session would (RFC 8620 §3.4);
-  the consumer reopens the account on any mismatch.
+  a token mismatch marks the client's session stale and the
+  account lifecycle requests a reopen.
   Every JMAP `/changes` walks the requesting account's log via
   `Fixture::jmap_changes` (`src/fixture/jmap_changes.rs`), which also
   pages by `maxChanges`: the longest prefix ending at a transition
@@ -1128,8 +1129,8 @@ email's JMAP visibility at both ends of the window onto its thread
 (visible membership appeared -> `created`, emptied -> `destroyed`,
 changed while it persisted -> `updated`; a member's keyword change
 reports nothing, a Thread being only its `emailIds`). The consumer's
-delta cycle walks `Email/changes` / `Mailbox/changes`, so this handler
-is RFC surface kept for completeness.
+mail delta walks `Email/changes` and `Mailbox/changes` and rejects
+Thread cursors. It derives thread inventory from Email inventory.
 A message carrying IMAP `\Deleted` (fixture keyword `$deleted`) is
 invisible to JMAP (RFC 8621 §4.1.1, a MUST): every JMAP read and id
 lookup goes through `Fixture::jmap_emails_for`, mailbox counts leave
@@ -1210,12 +1211,13 @@ JSCalendar (`@type: Event`, `id` / `uid`, `calendarIds`,
 `participants` with owner + attendee roles + `sendTo: {imip:
 mailto:...}`, attendee ids derived from the address so they survive
 a list rewrite),
-`CalendarEvent/query` (the read path the consumer drives -
-`Email/query`-shaped envelope with an AND FilterOperator of
-`inCalendar` + `after` + `before` plus `text`, `position` /
-`limit` / `calculateTotal` paging, start-sorted; the consumer
-re-filters the time range client-side so the mock's overlap
-test stays coarse), `CalendarEvent/changes` (the shared account-wide
+`CalendarEvent/query` (range reads send the viewer's `timeZone` and
+widened `after` / `before` labels with `inCalendar`; search supports
+`text`; the mock matches live occurrence overlap and returns start-sorted
+series ids with `position` / `limit` / `calculateTotal`). After hydration,
+the consumer prunes candidates it can prove are outside the requested
+window and relies on server selection for recurring and floating events.
+`CalendarEvent/changes` (the shared account-wide
 `/changes` walk; JMAP carries no per-calendar filter on `/changes`),
 and `CalendarEvent/set`
 create / update / destroy through `Fixture::mutate`. Mutations
