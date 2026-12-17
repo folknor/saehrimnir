@@ -134,8 +134,9 @@ POX is not SOAP and is not envelope-wrapped.
 
 ## Public folders
 
-Backed by the fixture `[[public_folder]]` / `[[public_item]]` tables
-(org-wide, no account scope). Dispatch on `/EWS/Exchange.asmx` is by
+Backed by the fixture `[[public_folder]]`, `[[public_item]]`,
+`[[public_event]]` and `[[public_contact]]` tables (org-wide, no account
+scope). Dispatch on `/EWS/Exchange.asmx` is by
 operation local name anywhere in the body, checked in a fixed priority
 order (`ews_endpoint`), not by parsing the first `soap:Body` child.
 Request-side ids, ChangeKeys and category strings are entity-decoded,
@@ -192,6 +193,55 @@ so an authored id holding `&` resolves when a client escapes it.
   context, so the loader enforces org-wide uniqueness of public
   attachment blob ids. An unknown id degrades that one message to
   `ErrorInvalidAttachmentId`.
+
+### Public calendar and contact reads
+
+The client discovers readable `IPF.Appointment` and `IPF.Contact`
+folders, including subclasses, in the public hierarchy and uses EWS
+for their reads. Mailbox calendars and contacts use Graph. The client
+rejects writes to public calendars and contact books before sending
+a request. The mock also refuses writes to their typed items.
+
+- Calendar range reads use `FindItem` with `CalendarView`. The mock
+  collects singles and fixture-staged occurrences and exceptions whose
+  effective intervals overlap the half-open window. A zero-duration
+  event matches when its start falls inside the window. Rows sort by
+  effective start, then id. The cap and `IncludesLastItemInRange` let
+  the client bisect a dense window. Recurring masters appear only in
+  stored-item reads. The master rule is available for hydration and the
+  fixture determines which instances exist.
+- Calendar search and contact list/search use `IndexedPageItemView`
+  with `BasePoint="Beginning"`, an offset, and a positive
+  `MaxEntriesReturned`. The mock filters before slicing in declaration
+  order, reports the filtered count, and supplies an advancing
+  `IndexedPagingOffset` on non-final pages. Calendar search sees singles
+  and masters. Contact list and search include distribution-list rows,
+  which the client can skip.
+- The supported typed-item restriction is substring `Contains` with
+  `IgnoreCase`, alone or under a single `Or`. Calendar search matches
+  subject, location and plain body. Contact search matches display name,
+  given name, surname and the requested indexed email field
+  (`EmailAddress1` through `EmailAddress3`). `CalendarView` takes a
+  window and cap.
+- `IdOnly` includes `ItemId` and the requested additional fields.
+  Calendar range and search ask for class and calendar item kind before
+  hydration. Contact list and search also ask for names, company, job
+  title, and keyed email, phone and address dictionaries, so the
+  client can project them directly. Email entries preserve the staged
+  `RoutingType`.
+- `GetItem` returns one message per selector in request order, including
+  missing ids. `ItemId` hydrates a stored item or staged instance.
+  `RecurringMasterItemId OccurrenceId="..."` resolves an instance to its
+  same-folder master so the client can read the master's zone and
+  all-day mode. Typed hydration serves the requested calendar or contact
+  fields, including plain-text body or notes. Calendar times and
+  `OriginalStart` are instants and the item reports its named zone.
+
+Typed rows require the corresponding folder class and have stable
+ChangeKeys. `FindFolder` and `GetFolder` count singles, masters and
+contact rows in `TotalCount`. The legacy mail-shaped `[[public_item]]`
+remains available for existing fixtures that use a non-mail folder
+class to exercise the mail path.
 
 ### Folder class
 
@@ -415,18 +465,15 @@ push fired; add a real item id if a client reacts to the event by
 
 ## Out of scope
 
-Each of these was checked against the client and is either not driven or
-not reachable over this mock's wire:
+The following limitations cover client behavior outside this mock's EWS
+surface.
 
 - `CreateItem`, `CreateFolder` and the other folder writes, and
   `SyncFolderHierarchy` / `SyncFolderItems`: the client issues none of
   them (public folders are walked with FindFolder / FindItem).
-- Public calendar and contact folders: the client reads them with
-  `FindItem` carrying a `CalendarView` (start / end window) or a
-  `Restriction` (a contact `Contains` search, over `IndexedPageItemView`
-  paging), then `GetItem` with calendar / contact property shapes. The
-  mock serves `FindItem` / `GetItem` over the public tree but models
-  neither the `CalendarView` window nor the `Restriction`.
+- Mail `FindItem` still enumerates the folder in fixture order. The
+  client's mail-specific comparison, sort and paging controls are outside
+  the mock's mail read surface.
 - Pull / push subscriptions (only streaming is modelled; the client
   subscribes with `StreamingSubscriptionRequest`).
 - A held-open long-poll `GetStreamingEvents` (see above).

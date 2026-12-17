@@ -216,6 +216,8 @@ struct Builder {
     public_folders: Vec<crate::fixture::RawPublicFolder>,
     /// EWS public items accumulated via `public_item({...})`.
     public_items: Vec<crate::fixture::RawPublicItem>,
+    public_events: Vec<crate::fixture::public_pim::RawPublicEvent>,
+    public_contacts: Vec<crate::fixture::public_pim::RawPublicContact>,
     /// Autodiscover redirects accumulated via `autodiscover_redirect({...})`.
     autodiscover_redirects: Vec<crate::fixture::RawAutodiscoverRedirect>,
     /// Served files accumulated via `download({...})`.
@@ -255,6 +257,8 @@ impl Builder {
             acls: self.acls,
             public_folders: self.public_folders,
             public_items: self.public_items,
+            public_events: self.public_events,
+            public_contacts: self.public_contacts,
             send_as: self.send_as,
             // Lua change_script lives in `Builder::change_script`
             // (fully-typed `Vec<ChangeStep>`) and is grafted onto
@@ -296,6 +300,8 @@ fn install_builders(state: &mut State) -> dellingr::Result<()> {
         ("acl", builder_acl),
         ("public_folder", builder_public_folder),
         ("public_item", builder_public_item),
+        ("public_event", builder_public_event),
+        ("public_contact", builder_public_contact),
         ("autodiscover_redirect", builder_autodiscover_redirect),
         ("discovery", builder_discovery),
         ("download", builder_download),
@@ -648,6 +654,134 @@ fn builder_public_item(state: &mut State) -> dellingr::Result<u8> {
         categories: read_string_array_opt(state, 1, "categories")?,
     };
     builder_mut(state)?.public_items.push(it);
+    Ok(0)
+}
+
+fn builder_public_event(state: &mut State) -> dellingr::Result<u8> {
+    use crate::fixture::public_pim::{EventFields, EventKind, RawPublicEvent};
+
+    require_one_table_arg(state, "public_event")?;
+    let kind = match read_string_opt(state, 1, "kind")?.as_deref() {
+        None | Some("single") => EventKind::Single,
+        Some("recurring_master") => EventKind::RecurringMaster,
+        Some("occurrence") => EventKind::Occurrence,
+        Some("exception") => EventKind::Exception,
+        Some(other) => return fail(state, format!("unknown public_event kind {other:?}")),
+    };
+    let event = RawPublicEvent {
+        id: read_string(state, 1, "id")?,
+        folder_id: read_string(state, 1, "folder_id")?,
+        start: read_string(state, 1, "start")?,
+        end: read_string(state, 1, "end")?,
+        original_start: read_string_opt(state, 1, "original_start")?,
+        fields: EventFields {
+            kind,
+            master_id: read_string_opt(state, 1, "master_id")?,
+            uid: read_string_opt(state, 1, "uid")?,
+            subject: read_string_opt(state, 1, "subject")?,
+            body_text: read_string_opt(state, 1, "body_text")?,
+            preview: read_string_opt(state, 1, "preview")?,
+            location: read_string_opt(state, 1, "location")?,
+            time_zone: read_string_opt(state, 1, "time_zone")?,
+            is_all_day: read_bool_opt(state, 1, "is_all_day")?.unwrap_or_default(),
+            cancelled: read_bool_opt(state, 1, "cancelled")?.unwrap_or_default(),
+            sensitivity: read_string_opt(state, 1, "sensitivity")?,
+            free_busy: read_string_opt(state, 1, "free_busy")?,
+            self_response: read_string_opt(state, 1, "self_response")?,
+            organizer: read_table_opt(state, 1, "organizer", |state| {
+                read_public_mailbox(state, -1)
+            })?,
+            attendees: read_table_array_present(state, 1, "attendees", read_public_mailbox)?
+                .unwrap_or_default(),
+            recurrence: read_table_opt(state, 1, "recurrence", |state| {
+                #[allow(clippy::cast_possible_wrap)]
+                let t = state.get_top() as isize;
+                Ok(crate::fixture::public_pim::Recurrence {
+                    pattern: read_string(state, t, "pattern")?,
+                    interval: read_public_number(state, t, "interval")?,
+                    days_of_week: read_string_opt(state, t, "days_of_week")?,
+                    first_day_of_week: read_string_opt(state, t, "first_day_of_week")?,
+                    day_of_month: read_public_number(state, t, "day_of_month")?,
+                    month: read_string_opt(state, t, "month")?,
+                    day_of_week_index: read_string_opt(state, t, "day_of_week_index")?,
+                    count: read_public_number(state, t, "count")?,
+                    until: read_string_opt(state, t, "until")?,
+                })
+            })?,
+        },
+    };
+    builder_mut(state)?.public_events.push(event);
+    Ok(0)
+}
+
+fn read_public_number(state: &mut State, t: isize, key: &str) -> dellingr::Result<Option<u32>> {
+    match read_int_opt(state, t, key)? {
+        None => Ok(None),
+        Some(n) => match u32::try_from(n) {
+            Ok(n) => Ok(Some(n)),
+            Err(_) => fail(
+                state,
+                format!("field {key:?} must be an unsigned 32-bit integer"),
+            ),
+        },
+    }
+}
+
+fn read_public_mailbox(
+    state: &mut State,
+    t: isize,
+) -> dellingr::Result<crate::fixture::public_pim::Mailbox> {
+    #[allow(clippy::cast_possible_wrap)]
+    let t = if t == -1 { state.get_top() as isize } else { t };
+    Ok(crate::fixture::public_pim::Mailbox {
+        address: read_string(state, t, "address")?,
+        name: read_string_opt(state, t, "name")?,
+        routing_type: read_string_opt(state, t, "routing_type")?,
+        role: read_string_opt(state, t, "role")?,
+        response: read_string_opt(state, t, "response")?,
+    })
+}
+
+fn builder_public_contact(state: &mut State) -> dellingr::Result<u8> {
+    use crate::fixture::public_pim::{
+        ContactAddress, ContactEntry, PublicContact, RawPublicContact,
+    };
+
+    require_one_table_arg(state, "public_contact")?;
+    let entry = |state: &mut State, t| -> dellingr::Result<_> {
+        Ok(ContactEntry {
+            key: read_string(state, t, "key")?,
+            value: read_string(state, t, "value")?,
+            routing_type: read_string_opt(state, t, "routing_type")?,
+        })
+    };
+    let contact = RawPublicContact {
+        id: read_string(state, 1, "id")?,
+        folder_id: read_string(state, 1, "folder_id")?,
+        contact: PublicContact {
+            distribution_list: read_bool_opt(state, 1, "distribution_list")?.unwrap_or_default(),
+            display_name: read_string_opt(state, 1, "display_name")?,
+            given_name: read_string_opt(state, 1, "given_name")?,
+            surname: read_string_opt(state, 1, "surname")?,
+            company_name: read_string_opt(state, 1, "company_name")?,
+            job_title: read_string_opt(state, 1, "job_title")?,
+            notes: read_string_opt(state, 1, "notes")?,
+            emails: read_table_array_present(state, 1, "emails", entry)?.unwrap_or_default(),
+            phones: read_table_array_present(state, 1, "phones", entry)?.unwrap_or_default(),
+            addresses: read_table_array_present(state, 1, "addresses", |state, t| {
+                Ok(ContactAddress {
+                    key: read_string(state, t, "key")?,
+                    street: read_string_opt(state, t, "street")?,
+                    city: read_string_opt(state, t, "city")?,
+                    state: read_string_opt(state, t, "state")?,
+                    postal_code: read_string_opt(state, t, "postal_code")?,
+                    country: read_string_opt(state, t, "country")?,
+                })
+            })?
+            .unwrap_or_default(),
+        },
+    };
+    builder_mut(state)?.public_contacts.push(contact);
     Ok(0)
 }
 

@@ -1172,6 +1172,78 @@ Lua authoring: `autodiscover_redirect({ mailbox, endpoint?,
 redirect_address? | redirect_url? })`, the same validation. Semantics:
 `reference/ratatoskr-ews-surface.md` "Autodiscover redirects".
 
+### Public events and contacts
+
+Declare `[[public_event]]` in an `IPF.Appointment` public folder and
+`[[public_contact]]` in an `IPF.Contact` public folder. Both allow folder
+class subclasses. These records are org-wide, and their ids share the
+namespace of `[[public_item]]` and ids minted by EWS mail moves. A folder
+with typed rows cannot also contain legacy `[[public_item]]` rows.
+
+```toml
+[[public_event]]
+id = "offsite"
+folder_id = "pf-team-calendar"
+start = "2026-06-02"
+end = "2026-06-03"
+is_all_day = true
+time_zone = "America/New_York"
+subject = "Offsite"
+
+[[public_contact]]
+id = "ada"
+folder_id = "pf-contacts"
+display_name = "Ada Lovelace"
+given_name = "Ada"
+surname = "Lovelace"
+notes = "Call after 10."
+emails = [{ key = "EmailAddress1", value = "ada@example.test", routing_type = "SMTP" }]
+phones = [{ key = "BusinessPhone", value = "+47 555 0100" }]
+addresses = [{ key = "Business", street = "First & Main", city = "Oslo" }]
+```
+
+- Events require `id`, `folder_id`, `start` and `end`. For timed events
+  the endpoints carry an offset and use the authored timestamp grammar,
+  including the relative form. For all-day events they are dates
+  converted at midnight in `time_zone` (default UTC). A named zone can be
+  IANA or Windows. Optional fields include `uid`, `subject`,
+  `body_text`, `preview`, `location`, `cancelled`, `sensitivity`,
+  `free_busy`, `self_response`, `organizer` and `attendees`.
+  Organizer and attendee tables use `address` plus optional `name`
+  and `routing_type`. An attendee may also specify `role` (default
+  `required`, or `optional` / `resource`) and an EWS `response`.
+- An event's `kind` defaults to `single`. A `recurring_master` can carry
+  a `recurrence` table. Set `pattern` to `daily`, `weekly`,
+  `absolute_monthly`, `relative_monthly`, `absolute_yearly` or
+  `relative_yearly`. Supply `interval` for daily, weekly and monthly
+  patterns, `days_of_week` for weekly and relative patterns,
+  `day_of_month` for absolute patterns, `day_of_week_index` for relative
+  patterns, and `month` for yearly patterns. Weekly patterns may set
+  `first_day_of_week`. Use EWS spellings for weekdays, months and indices
+  such as `Monday`, `June` and `First`. The range ends at a positive
+  `count`, at `until` (a date), or has no end if both are omitted.
+- Each `occurrence` or `exception` is its own row with an opaque fixture
+  id, a `master_id` in the same folder and an `original_start` instant
+  in the master's recurrence slot. Supply the original instant even for
+  all-day instances, using the master's zone to determine the slot's
+  midnight. This lets a moved exception carry a different zone. The
+  effective `start` and `end` belong to that row. Fixtures supply the
+  instances for the windows they intend to query. The recurrence table
+  controls the master's wire projection.
+- Contacts require `id` and `folder_id`. Optional fields include
+  `display_name`, `given_name`, `surname`, `company_name`, `job_title`,
+  `notes` and `distribution_list`. Address dictionaries use
+  `street`, `city`, `state`, `postal_code` and `country` under a unique
+  key. Email dictionaries use unique keys `EmailAddress1` through
+  `EmailAddress3` and can stage SMTP or other routing types.
+  A distribution list projects its identity, display name and notes.
+- Lua uses `public_event({...})` and `public_contact({...})` with the
+  same field names and shared validation. Spell the reserved Lua key as
+  `["end"]`.
+
+See `fixtures/ews-public-pim.toml` and its Lua twin for staged examples.
+
+
 ## OAuth (optional)
 
 ```toml

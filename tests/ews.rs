@@ -1466,3 +1466,194 @@ async fn move_item_mints_a_fresh_id_and_never_reissues() {
     .await;
     assert_eq!(code(&att), "ErrorInvalidAttachmentId", "{att}");
 }
+
+#[test]
+fn public_calendar_and_contact_builders_match_toml() {
+    let load = |path| {
+        let mut fixture = saehrimnir::fixture::load(std::path::Path::new(path)).unwrap();
+        fixture.identity = saehrimnir::fixture::FixtureIdentity::default();
+        fixture
+    };
+    assert_eq!(
+        load("fixtures/ews-public-pim.toml"),
+        load("fixtures/ews-public-pim.lua")
+    );
+}
+
+async fn public_pim_request(app: &axum::Router, body: &str) -> String {
+    let (status, response) = post(app.clone(), "/EWS/Exchange.asmx", &envelope(body)).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    response
+}
+
+#[tokio::test]
+async fn public_calendar_view_slices_instances_and_hydrates_in_request_order() {
+    let app = graph_mounted_router(handle_for("fixtures/ews-public-pim.toml"));
+    let view = |start, end, cap| {
+        format!(
+            r#"<m:FindItem Traversal="Shallow"><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>
+<t:AdditionalProperties><t:FieldURI FieldURI="item:ItemClass"/><t:FieldURI FieldURI="calendar:CalendarItemType"/></t:AdditionalProperties></m:ItemShape>
+<m:CalendarView StartDate="{start}" EndDate="{end}" MaxEntriesReturned="{cap}"/>
+<m:ParentFolderIds><t:FolderId Id="calendar"/></m:ParentFolderIds></m:FindItem>"#
+        )
+    };
+    let page = public_pim_request(
+        &app,
+        &view("2026-06-01T09:30:00Z", "2026-06-03T00:00:00Z", 1),
+    )
+    .await;
+    assert!(
+        page.contains(r#"TotalItemsInView="3" IncludesLastItemInRange="false""#),
+        "{page}"
+    );
+    assert!(page.contains(r#"Id="occ&amp;1""#), "{page}");
+    assert!(
+        page.contains("<t:ItemClass>IPM.Appointment.Team</t:ItemClass>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("<t:CalendarItemType>Occurrence</t:CalendarItemType>"),
+        "{page}"
+    );
+    assert!(!page.contains("<t:Subject>"), "{page}");
+
+    let first_end = public_pim_request(
+        &app,
+        &view("2026-06-01T10:00:00Z", "2026-06-02T04:00:00Z", 10),
+    )
+    .await;
+    assert!(
+        first_end.contains(r#"TotalItemsInView="0" IncludesLastItemInRange="true""#),
+        "{first_end}"
+    );
+
+    let rows = public_pim_request(
+        &app,
+        r#"<m:GetItem><m:ItemShape><t:BaseShape>AllProperties</t:BaseShape></m:ItemShape>
+<m:ItemIds><t:ItemId Id="exc"/><t:RecurringMasterItemId OccurrenceId="occ&amp;1"/>
+<t:RecurringMasterItemId OccurrenceId="master"/><t:ItemId Id="all-day"/></m:ItemIds></m:GetItem>"#,
+    )
+    .await;
+    let exception = rows.find(r#"Id="exc""#).unwrap();
+    let master = rows.find(r#"Id="master""#).unwrap();
+    let missing = rows.find("ErrorItemNotFound").unwrap();
+    let all_day = rows.find(r#"Id="all-day""#).unwrap();
+    assert!(
+        exception < master && master < missing && missing < all_day,
+        "{rows}"
+    );
+    assert!(
+        rows.contains("<t:OriginalStart>2026-06-02T09:00:00Z</t:OriginalStart>"),
+        "{rows}"
+    );
+    assert!(
+        rows.contains("<t:NumberOfOccurrences>2</t:NumberOfOccurrences>"),
+        "{rows}"
+    );
+    assert!(
+        rows.contains("<t:Start>2026-06-02T04:00:00Z</t:Start>"),
+        "{rows}"
+    );
+    assert!(
+        rows.contains(r#"<t:StartTimeZone Id="America/New_York"/>"#),
+        "{rows}"
+    );
+}
+
+fn indexed_public_find(folder: &str, offset: u32, fields: &str, restriction: &str) -> String {
+    format!(
+        r#"<m:FindItem Traversal="Shallow"><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>
+<t:AdditionalProperties><t:FieldURI FieldURI="item:ItemClass"/>{fields}</t:AdditionalProperties></m:ItemShape>
+<m:IndexedPageItemView MaxEntriesReturned="1" Offset="{offset}" BasePoint="Beginning"/>
+{restriction}<m:ParentFolderIds><t:FolderId Id="{folder}"/></m:ParentFolderIds></m:FindItem>"#
+    )
+}
+
+#[tokio::test]
+async fn public_item_search_filters_before_paging_and_projects_contact_fields() {
+    let app = ews::router(ews::AppState::for_test(handle_for(
+        "fixtures/ews-public-pim.toml",
+    )));
+    let contact_fields = r#"<t:FieldURI FieldURI="contacts:DisplayName"/><t:FieldURI FieldURI="contacts:EmailAddresses"/>
+<t:FieldURI FieldURI="contacts:PhoneNumbers"/><t:FieldURI FieldURI="contacts:PhysicalAddresses"/>"#;
+    let query = r#"<m:Restriction><t:Or>
+<t:Contains ContainmentMode="Substring" ContainmentComparison="IgnoreCase"><t:FieldURI FieldURI="contacts:DisplayName"/><t:Constant Value="ADA &amp; G"/></t:Contains>
+<t:Contains ContainmentMode="Substring" ContainmentComparison="IgnoreCase"><t:IndexedFieldURI FieldURI="contacts:EmailAddress" FieldIndex="EmailAddress1"/><t:Constant Value="GRACE@"/></t:Contains>
+</t:Or></m:Restriction>"#;
+    let first = public_pim_request(
+        &app,
+        &indexed_public_find("contacts", 0, contact_fields, query),
+    )
+    .await;
+    assert!(
+        first.contains(
+            r#"TotalItemsInView="2" IncludesLastItemInRange="false" IndexedPagingOffset="1""#
+        ),
+        "{first}"
+    );
+    assert!(
+        first.contains("<t:DisplayName>Ada &amp; Grace</t:DisplayName>"),
+        "{first}"
+    );
+    assert!(
+        first.contains(r#"Key="EmailAddress1" RoutingType="EX""#),
+        "{first}"
+    );
+    assert!(
+        first.contains("<t:Street>First &amp; Main</t:Street>"),
+        "{first}"
+    );
+    assert!(first.contains(r#"Key="BusinessPhone""#), "{first}");
+    assert!(!first.contains("Call after 10."), "{first}");
+    let next = public_pim_request(
+        &app,
+        &indexed_public_find("contacts", 1, contact_fields, query),
+    )
+    .await;
+    assert!(
+        next.contains(r#"TotalItemsInView="2" IncludesLastItemInRange="true""#),
+        "{next}"
+    );
+    assert!(next.contains(r#"Id="grace""#), "{next}");
+    assert!(!next.contains("IndexedPagingOffset"), "{next}");
+    let list = public_pim_request(
+        &app,
+        &indexed_public_find("contacts", 2, contact_fields, ""),
+    )
+    .await;
+    assert!(
+        list.contains("<t:ItemClass>IPM.DistList</t:ItemClass>"),
+        "{list}"
+    );
+    assert!(list.contains("<t:DistributionList>"), "{list}");
+
+    let get = public_pim_request(&app, r#"<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape>
+<t:AdditionalProperties><t:FieldURI FieldURI="item:Body"/><t:FieldURI FieldURI="item:ItemClass"/></t:AdditionalProperties>
+</m:ItemShape><m:ItemIds><t:ItemId Id="ada"/></m:ItemIds></m:GetItem>"#).await;
+    assert!(
+        get.contains(r#"<t:Body BodyType="Text">Call after 10.</t:Body>"#),
+        "{get}"
+    );
+    assert!(!get.contains("<t:EmailAddresses>"), "{get}");
+
+    let search = r#"<m:Restriction><t:Contains ContainmentMode="Substring" ContainmentComparison="IgnoreCase">
+<t:FieldURI FieldURI="calendar:Location"/><t:Constant Value="MEETING"/></t:Contains></m:Restriction>"#;
+    let rows = public_pim_request(
+        &app,
+        &indexed_public_find(
+            "calendar",
+            0,
+            r#"<t:FieldURI FieldURI="calendar:CalendarItemType"/>"#,
+            search,
+        ),
+    )
+    .await;
+    assert!(
+        rows.contains(r#"TotalItemsInView="1" IncludesLastItemInRange="true""#),
+        "{rows}"
+    );
+    assert!(
+        rows.contains("<t:CalendarItemType>RecurringMaster</t:CalendarItemType>"),
+        "{rows}"
+    );
+}

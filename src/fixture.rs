@@ -16,6 +16,8 @@ pub(crate) mod blob_ids;
 mod jmap_changes;
 pub use jmap_changes::{ChangesPage, ChangesRefusal, JmapChangesKind};
 
+pub(crate) mod public_pim;
+
 /// Identity of the fixture *source* this process was loaded from.
 ///
 /// Published verbatim on `GET /test/fixture/identity` so a consumer
@@ -1503,6 +1505,19 @@ impl Fixture {
         self.public_items.iter().find(|i| !i.retired && i.id == id)
     }
 
+    pub(crate) fn public_pim_item(
+        &self,
+        id: &str,
+    ) -> Option<(&PublicFolder, &public_pim::PublicPim)> {
+        self.public_folders.iter().find_map(|folder| {
+            folder
+                .pim_items
+                .iter()
+                .find(|item| item.id == id)
+                .map(|item| (folder, item))
+        })
+    }
+
     /// Mutable twin of [`Self::public_item`], for the EWS write surface.
     pub fn public_item_mut(&mut self, id: &str) -> Option<&mut PublicItem> {
         self.public_items
@@ -1523,7 +1538,8 @@ impl Fixture {
             .checked_add(1)?;
         loop {
             let id = format!("pubitem-{n}");
-            if !self.public_items.iter().any(|i| i.id == id) {
+            if !self.public_items.iter().any(|i| i.id == id) && self.public_pim_item(&id).is_none()
+            {
                 return Some(id);
             }
             n = n.checked_add(1)?;
@@ -5703,6 +5719,7 @@ pub struct PublicFolder {
     /// so one fixture can stage a read-only and a writable public
     /// folder side by side.
     pub effective_rights: EffectiveRights,
+    pub(crate) pim_items: Vec<public_pim::PublicPim>,
 }
 
 /// One item (message) inside a [`PublicFolder`]. A deliberately small
@@ -6389,6 +6406,10 @@ pub(crate) struct RawFixture {
     pub(crate) public_folders: Vec<RawPublicFolder>,
     #[serde(default, rename = "public_item")]
     pub(crate) public_items: Vec<RawPublicItem>,
+    #[serde(default, rename = "public_event")]
+    pub(crate) public_events: Vec<public_pim::RawPublicEvent>,
+    #[serde(default, rename = "public_contact")]
+    pub(crate) public_contacts: Vec<public_pim::RawPublicContact>,
     #[serde(default, rename = "send_as")]
     pub(crate) send_as: Vec<RawSendAs>,
     #[serde(default, rename = "change")]
@@ -8069,6 +8090,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
             ));
         }
         public_folders.push(PublicFolder {
+            pim_items: Vec::new(),
             id: pf.id,
             display_name: pf.display_name,
             parent_id: pf.parent_id,
@@ -8150,6 +8172,14 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
             message: None,
         });
     }
+
+    public_pim::normalize(
+        raw.public_events,
+        raw.public_contacts,
+        &mut public_folders,
+        &public_items,
+        &mut public_item_ids,
+    )?;
 
     let send_as_entries = normalize_send_as(raw.send_as, &accounts, &resolve_account)?;
 

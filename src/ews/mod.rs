@@ -48,6 +48,7 @@
 //! events carry Watermark + TimeStamp only (no fabricated ItemId or
 //! ParentFolderId) - enough to prove the push fired.
 
+mod public_pim;
 pub mod xml;
 
 use axum::{
@@ -275,7 +276,16 @@ fn item_state_xml(item: &crate::fixture::PublicItem, element: &str) -> (String, 
 /// Per-folder `ChangeKey`, same rationale as [`item_change_key`]: a
 /// hash of the folder's own properties.
 fn folder_change_key(folder: &crate::fixture::PublicFolder) -> String {
-    format!("CK-{:016x}", xml::fnv1a64(format!("{folder:?}").as_bytes()))
+    // Keep the metadata encoding used before typed items lived on the folder.
+    let metadata = format!(
+        "PublicFolder {{ id: {:?}, display_name: {:?}, parent_id: {:?}, folder_class: {:?}, effective_rights: {:?} }}",
+        folder.id,
+        folder.display_name,
+        folder.parent_id,
+        folder.folder_class,
+        folder.effective_rights,
+    );
+    format!("CK-{:016x}", xml::fnv1a64(metadata.as_bytes()))
 }
 
 /// `ChangeKey` for a folder reference by id (a `ParentFolderId`): the
@@ -721,7 +731,11 @@ fn folder_xml(
     f: &crate::fixture::PublicFolder,
     extended: &str,
 ) -> String {
-    let total = fixture.public_items_in(&f.id).count();
+    let total = fixture.public_items_in(&f.id).count()
+        + f.pim_items
+            .iter()
+            .filter(|item| !item.is_instance())
+            .count();
     let children = fixture.public_folders_under(Some(&f.id)).count();
     // A top-level public folder hangs off the synthetic root.
     let parent_id = f.parent_id.as_deref().unwrap_or("publicfoldersroot");
@@ -841,14 +855,19 @@ fn find_item(state: &AppState, body: &str) -> Response {
             "FindItem requires a ParentFolderIds/FolderId",
         );
     };
-    if fixture.public_folder(&folder_id).is_none() {
+    let Some(folder) = fixture.public_folder(&folder_id) else {
         return response_message_error("FindItem", "ErrorFolderNotFound", "no such public folder");
+    };
+    let class = &folder.folder_class;
+    let typed_folder = crate::fixture::public_pim::is_folder_class(class, "IPF.Appointment")
+        || crate::fixture::public_pim::is_folder_class(class, "IPF.Contact");
+    if xml::has_element(body, "CalendarView")
+        || (typed_folder && fixture.public_items_in(&folder_id).next().is_none())
+    {
+        return public_pim::find(folder, body);
     }
 
-    let (class, element) = fixture
-        .public_folder(&folder_id)
-        .map(|f| item_class_for(&f.folder_class))
-        .unwrap_or(("IPM.Note".to_string(), "Message"));
+    let (class, element) = item_class_for(&folder.folder_class);
     let mut rows = String::new();
     let mut count = 0usize;
     for it in fixture.public_items_in(&folder_id) {
@@ -966,14 +985,47 @@ fn attachments_xml(item: &crate::fixture::PublicItem) -> String {
 /// body (HTML when the fixture declares one, else text) plus the
 /// attachment metadata. Attachment *bytes* come from `GetAttachment`.
 fn get_item(state: &AppState, body: &str) -> Response {
-    let ids: Vec<String> = xml::all_element_attr(body, "ItemId", "Id")
-        .iter()
-        .map(|id| xml::unescape(id))
-        .collect();
+    use public_pim::{GetRequest, ItemSelector};
+
+    let request = GetRequest::read(body);
     let fixture = state.fixture();
+    let ids;
+    let selectors = match &request {
+        Ok(request) => &request.ids,
+        Err(why)
+            if xml::has_element(body, "RecurringMasterItemId")
+                || xml::all_element_attr(body, "ItemId", "Id")
+                    .iter()
+                    .any(|id| fixture.public_pim_item(&xml::unescape(id)).is_some()) =>
+        {
+            return response_message_error("GetItem", "ErrorInvalidRequest", why);
+        }
+        Err(_) => {
+            // Keep the tolerant legacy mailbox-item grammar for older harness bodies.
+            ids = xml::all_element_attr(body, "ItemId", "Id")
+                .iter()
+                .map(|id| ItemSelector::Item(xml::unescape(id)))
+                .collect::<Vec<_>>();
+            &ids
+        }
+    };
 
     let mut messages = String::new();
-    for id in &ids {
+    for selector in selectors {
+        if let Ok(request) = &request
+            && let Some(row) = request.item(&fixture, selector)
+        {
+            messages.push_str(&row);
+            continue;
+        }
+        let ItemSelector::Item(id) = selector else {
+            let (code, why) = match selector {
+                ItemSelector::Master(_) => ("ErrorItemNotFound", "recurring master not found"),
+                _ => ("ErrorInvalidIdMalformed", "invalid item selector"),
+            };
+            messages.push_str(&public_pim::get_error(code, why));
+            continue;
+        };
         match fixture.public_item(id) {
             Some(it) => {
                 let recipients: String = it
@@ -1265,12 +1317,8 @@ fn update_item(state: &AppState, body: &str) -> Response {
             }
         };
         let Some(item) = fixture.public_item(&id) else {
-            messages.push_str(&write_error(
-                "UpdateItem",
-                "ErrorItemNotFound",
-                "item not found",
-                true,
-            ));
+            let (code, why) = missing_writable_item(&fixture, &id);
+            messages.push_str(&write_error("UpdateItem", code, why, true));
             continue;
         };
         let Some((_, element)) = writable_mail(&fixture, item) else {
@@ -1362,6 +1410,20 @@ fn item_ids(body: &str) -> Vec<String> {
         .collect()
 }
 
+fn missing_writable_item(
+    fixture: &crate::fixture::Fixture,
+    id: &str,
+) -> (&'static str, &'static str) {
+    if fixture.public_pim_item(id).is_some() {
+        (
+            "ErrorInvalidOperation",
+            "only public mail items are writable",
+        )
+    } else {
+        ("ErrorItemNotFound", "item not found")
+    }
+}
+
 /// `DeleteItem` - permanently remove public items (the client sends
 /// `HardDelete`; every `DeleteType` is treated the same, there being no
 /// recoverable-items store). The entry is retired, not removed, so its
@@ -1371,12 +1433,8 @@ fn delete_item(state: &AppState, body: &str) -> Response {
     let mut messages = String::new();
     for id in item_ids(body) {
         let Some(item) = fixture.public_item(&id) else {
-            messages.push_str(&write_error(
-                "DeleteItem",
-                "ErrorItemNotFound",
-                "item not found",
-                false,
-            ));
+            let (code, why) = missing_writable_item(&fixture, &id);
+            messages.push_str(&write_error("DeleteItem", code, why, false));
             continue;
         };
         if writable_mail(&fixture, item).is_none() {
@@ -1461,6 +1519,13 @@ fn move_item(state: &AppState, body: &str) -> Response {
     let mut messages = String::new();
     for id in item_ids(body) {
         let error = |code: &str, text: &str| write_error("MoveItem", code, text, true);
+        if fixture.public_pim_item(&id).is_some() {
+            messages.push_str(&error(
+                "ErrorInvalidOperation",
+                "only public mail items are writable",
+            ));
+            continue;
+        }
         // Source: a public item, else a mailbox message named by its handle.
         let source_email = if fixture.public_item(&id).is_some() {
             None
