@@ -526,9 +526,9 @@ async fn delete_label(
         std::slice::from_ref(&label_id),
     ) {
         Ok(plans) => plans,
-        Err(gap) => {
+        Err(outcome) => {
             drop(fix);
-            return modify_gap_error(&gap);
+            return modify_error(&outcome);
         }
     };
     commit_plans(&mut fix, plans);
@@ -1513,9 +1513,9 @@ async fn modify_message(
         &remove,
     ) {
         Ok(plans) => commit_plans(&mut fix, plans),
-        Err(gap) => {
+        Err(outcome) => {
             drop(fix);
-            return modify_gap_error(&gap);
+            return modify_error(&outcome);
         }
     }
     let e = fix
@@ -1585,9 +1585,9 @@ async fn modify_thread(
     }
     match plan_patch(&fix, &account_id, &ids, &add, &remove) {
         Ok(plans) => commit_plans(&mut fix, plans),
-        Err(gap) => {
+        Err(outcome) => {
             drop(fix);
-            return modify_gap_error(&gap);
+            return modify_error(&outcome);
         }
     }
     let fixture = &*fix;
@@ -1672,9 +1672,9 @@ async fn batch_modify(
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
     match plan_patch(&fix, &account_id, &ids, &add, &remove) {
         Ok(plans) => commit_plans(&mut fix, plans),
-        Err(gap) => {
+        Err(outcome) => {
             drop(fix);
-            return modify_gap_error(&gap);
+            return modify_error(&outcome);
         }
     }
     drop(fix);
@@ -1696,16 +1696,10 @@ struct PlannedPatch {
 /// anything mutates: either every target's final state is representable
 /// or the request is refused untouched.
 ///
-/// Unknown ids are a silent skip: real Gmail's `batchModify` is a bulk
-/// verb over a client-supplied id list and does not itemise per-id
-/// failures, and the client reads no body from it (the singular and thread
-/// verbs 404 before planning). A gap in the FIXTURE is different in kind
-/// (it means the mock cannot express what was asked), so it surfaces as
-/// a request-level 400: an invalid label id or an undeclared system
-/// container (a function of the request alone), or a message the patch
-/// would leave in no mailbox with no archive mailbox to land it in (a
-/// function of each target's membership, found here for every target
-/// before the first commit).
+/// Validate the shared label operands, then resolve every target in the
+/// account before checking per-message placement. A missing batch member
+/// refuses the whole request with 404 so the client can retry smaller batches.
+/// An invalid label or a fixture that cannot represent the patch is a 400.
 ///
 /// A message whose final sets equal its current ones is left out of the
 /// plan: a no-op records no transition. Duplicate ids are planned once.
@@ -1724,14 +1718,20 @@ fn plan_patch(
         .find(|m| m.role == Some(Role::Archive))
         .map(|m| m.id.clone());
     let mut seen = std::collections::HashSet::new();
-    let mut plans = Vec::new();
+    let mut targets = Vec::new();
     for id in ids {
         if !seen.insert(id.as_str()) {
             continue;
         }
-        let Some(e) = fix.emails_for(account_id).find(|e| &e.id == id) else {
-            continue;
-        };
+        let email = fix
+            .emails_for(account_id)
+            .find(|email| &email.id == id)
+            .ok_or_else(|| ModifyOutcome::MissingMessage(id.clone()))?;
+        targets.push(email);
+    }
+
+    let mut plans = Vec::new();
+    for e in targets {
         let mut mailboxes = e.mailbox_ids.clone();
         let mut keywords = e.keywords.clone();
         for label in add {
@@ -1765,7 +1765,7 @@ fn plan_patch(
         }
         plans.push(PlannedPatch {
             account_id: account_id.to_string(),
-            message_id: id.clone(),
+            message_id: e.id.clone(),
             mailboxes,
             keywords,
             category,
@@ -1869,7 +1869,8 @@ pub(super) fn writable_label(fix: &Fixture, account_id: &str, label: &str) -> bo
 }
 
 /// `POST /gmail/v1/users/me/messages/batchDelete`. Permanently
-/// destroys every listed id; 204 No Content.
+/// destroys every listed id found in the account. Missing ids are already
+/// absent, so they need no deletion and the request still returns 204.
 async fn batch_delete(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1934,16 +1935,16 @@ fn label_patch(body: &Value) -> Result<(Vec<String>, Vec<String>), Response> {
     ))
 }
 
-/// Turn a fixture-authoring gap surfaced by [`plan_patch`] into a
-/// Gmail-shaped 400 that names the missing fixture declaration.
-///
-/// Loud on purpose. Both arms describe a state the mock cannot
-/// represent, and the alternative - applying part of the patch, or
-/// none of it, behind a 2xx - is the failure mode this repo keeps
-/// hitting: the mock serves a shape the client did not drive and the
-/// gate passes anyway.
-fn modify_gap_error(outcome: &ModifyOutcome) -> Response {
+/// Render the planner's request-level error in Gmail's envelope.
+fn modify_error(outcome: &ModifyOutcome) -> Response {
     let message = match outcome {
+        ModifyOutcome::MissingMessage(id) => {
+            return error(
+                StatusCode::NOT_FOUND,
+                &format!("message {id:?} not found"),
+                "notFound",
+            );
+        }
         ModifyOutcome::NoArchiveMailbox => "label patch would leave the message in no mailbox, \
              and the account declares no `role = \"archive\"` mailbox to model Gmail All Mail; \
              add one to the fixture"
@@ -1957,12 +1958,11 @@ fn modify_gap_error(outcome: &ModifyOutcome) -> Response {
     error(StatusCode::BAD_REQUEST, &message, "invalidArgument")
 }
 
-/// Why [`plan_patch`] refused a whole label patch. Each is a request the
-/// mock cannot express, refused loudly: a patch that lands nowhere is
-/// worse than a patch that is refused, because the client believes it
-/// succeeded.
+/// Why [`plan_patch`] refused a whole label patch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ModifyOutcome {
+    /// A target id has no live message in the account.
+    MissingMessage(String),
     /// The patch would have left a message in no mailbox at all and
     /// the account declares no `role = "archive"` mailbox to hold it.
     /// See the module comment on Gmail archive semantics. Nothing was

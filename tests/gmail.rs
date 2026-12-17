@@ -1941,6 +1941,128 @@ async fn gmail_add_of_an_undeclared_system_container_is_refused() {
 /// there is, and its 204-with-no-body contract is the same one
 /// `batchModify` relies on.
 #[tokio::test]
+async fn gmail_batch_modify_missing_id_refuses_the_batch_until_split() {
+    use serde_json::json;
+
+    let handle = bulk_fixture();
+    let app = bulk_router(&handle);
+    let path = "/gmail/v1/users/me/messages/batchModify";
+    let ids = ["msg-1", "missing"];
+
+    let (status, body) = post_json(
+        app.clone(),
+        path,
+        json!({ "ids": ids, "addLabelIds": ["UNKNOWN_LABEL"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["errors"][0]["reason"], "invalidArgument");
+
+    let (status, body) = post_json(
+        app.clone(),
+        path,
+        json!({ "ids": ids, "addLabelIds": ["STARRED"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["errors"][0]["reason"], "notFound");
+    assert_eq!(message_labels(app.clone(), "msg-1").await, vec!["INBOX"]);
+    assert_eq!(
+        handle.fixture.read().unwrap().gmail_history_id("account-1"),
+        1
+    );
+
+    let (status, body) = post_json(
+        app.clone(),
+        path,
+        json!({ "ids": ["msg-1"], "addLabelIds": ["STARRED"] }),
+    )
+    .await;
+    assert_eq!((status, body), (StatusCode::NO_CONTENT, Value::Null));
+    let (status, body) = post_json(
+        app.clone(),
+        path,
+        json!({ "ids": ["missing"], "addLabelIds": ["STARRED"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["errors"][0]["reason"], "notFound");
+    assert_eq!(message_labels(app, "msg-1").await, vec!["INBOX", "STARRED"]);
+    assert_eq!(
+        handle.fixture.read().unwrap().gmail_history_id("account-1"),
+        2
+    );
+}
+
+#[tokio::test]
+async fn gmail_batch_modify_treats_another_accounts_id_as_missing() {
+    let app = multi_account_router();
+    let (status, body) = post_json(
+        app.clone(),
+        "/gmail/v1/users/me/messages/batchModify",
+        serde_json::json!({
+            "ids": ["email-primary-001", "email-secondary-001"],
+            "addLabelIds": ["STARRED"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["errors"][0]["reason"], "notFound");
+    assert!(
+        !message_labels(app, "email-primary-001")
+            .await
+            .iter()
+            .any(|label| label == "STARRED")
+    );
+}
+
+#[tokio::test]
+async fn gmail_batch_delete_forbidden_leaves_messages_available_for_trash_patch() {
+    use serde_json::json;
+
+    let scenario = format!(
+        "{}{}",
+        std::fs::read_to_string("fixtures/gmail-bulk-move.lua").unwrap(),
+        r#"
+        on("gmail", "batch_delete", function()
+            return { status = "403", message = "Permanent deletion is forbidden" }
+        end)
+        "#
+    );
+    let app = router_with_lua_scenario(&scenario);
+    let me = "/gmail/v1/users/me";
+    let ids = ["msg-1", "msg-spam"];
+    let (status, body) = post_json(
+        app.clone(),
+        &format!("{me}/messages/batchDelete"),
+        json!({ "ids": ids }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["errors"][0]["reason"], "forbidden");
+    assert_eq!(message_labels(app.clone(), "msg-1").await, vec!["INBOX"]);
+    assert_eq!(
+        message_labels(app.clone(), "msg-spam").await,
+        vec!["SPAM", "UNREAD"]
+    );
+    let (_, profile) = get_json_with(app.clone(), &format!("{me}/profile")).await;
+    assert_eq!(profile["historyId"], "1");
+
+    let (status, body) = post_json(
+        app.clone(),
+        &format!("{me}/messages/batchModify"),
+        json!({ "ids": ids, "addLabelIds": ["TRASH"], "removeLabelIds": ["INBOX", "SPAM"] }),
+    )
+    .await;
+    assert_eq!((status, body), (StatusCode::NO_CONTENT, Value::Null));
+    assert_eq!(message_labels(app.clone(), "msg-1").await, vec!["TRASH"]);
+    assert_eq!(
+        message_labels(app, "msg-spam").await,
+        vec!["TRASH", "UNREAD"]
+    );
+}
+
+#[tokio::test]
 async fn gmail_batch_delete_destroys_the_listed_ids_only() {
     let handle = bulk_fixture();
     let app = bulk_router(&handle);
@@ -1948,7 +2070,7 @@ async fn gmail_batch_delete_destroys_the_listed_ids_only() {
     let (status, body) = post_json(
         app.clone(),
         "/gmail/v1/users/me/messages/batchDelete",
-        serde_json::json!({ "ids": ["msg-1", "msg-trash"] }),
+        serde_json::json!({ "ids": ["msg-1", "missing", "msg-trash"] }),
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);

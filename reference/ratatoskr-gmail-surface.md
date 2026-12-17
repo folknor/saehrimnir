@@ -410,6 +410,14 @@ posts `messages/batchModify` for bulk flag changes and moves and
 `messages/batchDelete` for bulk destroys, batching up to 1000 ids per
 request.
 
+To stage the client's permanent-delete fallback, return
+`{ status = "403", message = "Permanent deletion is forbidden" }` from
+`on("gmail", "batch_delete", fn)`. The mock answers HTTP 403 with
+`error.errors[0].reason = "forbidden"` before deleting any messages. The
+client can then send `batchModify` with `addLabelIds: ["TRASH"]` and
+`removeLabelIds: ["INBOX", "SPAM"]`. Declare a trash-role mailbox in the
+fixture so the mock can apply the patch.
+
 #### Combined add-and-remove
 
 Gmail has no move verb, so a bulk move is ONE `batchModify` carrying
@@ -482,7 +490,14 @@ the thread's messages and changing them). A thread or batch whose
 LAST message would need the missing archive mailbox leaves the earlier
 messages untouched too. A message whose final sets equal its current
 ones is not written at all, so a repeated patch records no transition.
-Duplicate batch ids are applied once; unknown batch ids are skipped.
+Duplicate modify ids are applied once. For `batchModify`, a message
+that is absent from the requesting account refuses the entire patch
+with `404 notFound`. The mock checks shared label operands first, then
+resolves all message ids before planning individual patches. This lets
+a fixture drive the client's 404 bisection with a batch that mixes live
+and absent ids. Retries containing only live ids can succeed.
+`batchDelete` skips absent ids and returns 204 after deleting the live
+ones in the requesting account.
 
 #### Label ids a client may write
 
