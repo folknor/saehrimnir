@@ -1,0 +1,4 @@
+* text=auto eol=lf
+
+# Fixture identity hashes the source bytes, and payloads are served verbatim.
+/fixtures/** -text !eol
