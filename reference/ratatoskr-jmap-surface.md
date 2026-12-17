@@ -1543,8 +1543,16 @@ objects. The wire shape needs:
   evaluation. Malformed operators return `invalidArguments`, and unknown
   conditions return `unsupportedFilter`.
 
-  The query returns stored series ids. Each time predicate matches
-  independently, as specified for unexpanded series in
+  With `expandRecurrences` omitted or false, the query returns stored
+  series ids. A true value returns `cannotCalculateOccurrences` with
+  a description identifying expanded queries as unsupported, before
+  validating the filter and even for a zero-width window. Other values,
+  including null, return `invalidArguments`. The calendar account
+  capability reports `maxExpandedQueryDuration: "PT0S"` because the
+  JMAP surface only serves unexpanded queries.
+
+  Each time predicate matches independently, as specified for unexpanded
+  series in
   [JMAP Calendars draft-26 section 5.11.1](https://www.ietf.org/archive/id/draft-ietf-jmap-calendars-26.html#section-5.11.1).
   A live occurrence must end strictly after `after`, and a live
   occurrence must start strictly before `before`. A recurring series

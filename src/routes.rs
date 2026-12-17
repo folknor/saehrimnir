@@ -305,7 +305,8 @@ fn session_document(
                 json!({
                     "minDateTime": "1970-01-01T00:00:00",
                     "maxDateTime": "2099-12-31T23:59:59",
-                    "maxExpandedQueryDuration": "P1Y",
+                    // CalendarEvent/query serves the unexpanded mode only.
+                    "maxExpandedQueryDuration": "PT0S",
                     "maxParticipantsPerEvent": 256,
                     "mayCreateCalendar": true,
                 }),

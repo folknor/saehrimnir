@@ -173,6 +173,50 @@ async fn calendar_event_query_filters_by_calendar_and_range() {
 }
 
 #[tokio::test]
+async fn calendar_event_query_requires_unexpanded_mode() {
+    let fix = fixture::load(Path::new("fixtures/calendar-occurrences.toml")).unwrap();
+    let r = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
+    let mut args = json!({
+        "accountId": "account-1",
+        "filter": {
+            "inCalendar": "cal-1",
+            "after": "2026-03-29T05:30:00",
+            "before": "2026-03-29T05:40:00",
+        },
+    });
+    let omitted = jmap_call(&r, "CalendarEvent/query", args.clone()).await;
+    assert_eq!(omitted[0], "CalendarEvent/query");
+    assert_eq!(omitted[1]["ids"], json!(["ev-daily", "ev-night"]));
+
+    args["expandRecurrences"] = json!(false);
+    assert_eq!(
+        jmap_call(&r, "CalendarEvent/query", args.clone()).await,
+        omitted
+    );
+
+    args["expandRecurrences"] = json!(true);
+    let expanded = jmap_call(&r, "CalendarEvent/query", args.clone()).await;
+    assert_eq!(expanded[0], "error");
+    assert_eq!(expanded[1]["type"], "cannotCalculateOccurrences");
+    assert_eq!(
+        expanded[1]["description"],
+        "Expanded CalendarEvent queries are unsupported"
+    );
+    args["filter"]["before"] = args["filter"]["after"].clone();
+    assert_eq!(
+        jmap_call(&r, "CalendarEvent/query", args.clone()).await,
+        expanded
+    );
+
+    for invalid in [Value::Null, json!("true"), json!(1)] {
+        args["expandRecurrences"] = invalid;
+        let malformed = jmap_call(&r, "CalendarEvent/query", args.clone()).await;
+        assert_eq!(malformed[0], "error");
+        assert_eq!(malformed[1]["type"], "invalidArguments");
+    }
+}
+
+#[tokio::test]
 async fn calendar_event_query_pages_nested_filters_and_validates_all_branches() {
     let r = router();
     let nested = json!({"operator": "OR", "conditions": [
@@ -323,10 +367,8 @@ async fn session_advertises_calendars_when_fixture_has_calendars() {
     let v = body_json(resp).await;
     let caps = v["capabilities"].as_object().unwrap();
     assert!(caps.contains_key("urn:ietf:params:jmap:calendars"));
-    let acct = v["accounts"]["account-1"]["accountCapabilities"]
-        .as_object()
-        .unwrap();
-    assert!(acct.contains_key("urn:ietf:params:jmap:calendars"));
+    let acct = &v["accounts"]["account-1"]["accountCapabilities"]["urn:ietf:params:jmap:calendars"];
+    assert_eq!(acct["maxExpandedQueryDuration"], "PT0S");
     assert_eq!(
         v["primaryAccounts"]["urn:ietf:params:jmap:calendars"],
         "account-1"

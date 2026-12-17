@@ -270,10 +270,23 @@ pub(crate) fn calendar_event_get(fixture: &Fixture, args: &Value) -> Result<Valu
 /// `CalendarEvent/query` uses the same envelope as `Email/query`.
 /// Range reads send `inCalendar`, `after`, and `before` in an AND
 /// filter and name the viewer's `timeZone`. Search can send `text`.
+/// This surface addresses stored events. Expanded ids would also need
+/// occurrence addressing in `CalendarEvent/get` and `CalendarEvent/set`.
 /// Each time predicate can match a different occurrence of the series.
 /// Results are stored event ids sorted by start, then id.
 pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
+    match args.get("expandRecurrences") {
+        None | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            return Err(json!({
+                "type": "cannotCalculateOccurrences",
+                "description": "Expanded CalendarEvent queries are unsupported",
+            }));
+        }
+        Some(_) => return Err(invalid_args("expandRecurrences must be a boolean")),
+    }
+
     // The zone the filter's LocalDateTime bounds are read in (JMAP
     // Calendars `CalendarEvent/query` `timeZone`, default `Etc/UTC`).
     let tz = match args.get("timeZone") {
