@@ -667,6 +667,12 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   sub-request has its own status, including 404 for an unknown
   route and 501 for an unmodelled method on a message path.
 
+  A message hydration GET runs the direct route's `get_message` Lua
+  hook after account resolution and before query validation or message
+  lookup. The hook runs outside the fixture guard and receives the
+  decoded `req.message_id`. Direct and batched GETs share its
+  `call_index`, and failures affect only the current request or item.
+
   After resolving the account, a message PATCH, move, DELETE or
   permanentDelete runs the same `patch_message`, `move_message` or
   `delete_message` Lua hook as the direct route. Direct and batched

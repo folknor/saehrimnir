@@ -1689,11 +1689,8 @@ async fn get_message_impl(
     message_id: &str,
     raw: Option<String>,
 ) -> Response {
-    let message_owned = message_id.to_string();
-    if let Some(r) = super::maybe_override(&state, "get_message", move |s| {
-        crate::lua::req_set_str(s, "message_id", &message_owned)
-    }) {
-        return r;
+    if let Some(refusal) = message_override(&state, "get_message", message_id) {
+        return refusal.into_response();
     }
     let fixture = state.fixture();
     let q = odata::OdataQuery::parse(raw.as_deref());
@@ -1810,7 +1807,7 @@ async fn patch_message_impl(
     if_match: Option<String>,
     body: Value,
 ) -> Response {
-    if let Some(reply) = message_write_override(&state, "patch_message", message_id) {
+    if let Some(reply) = message_override(&state, "patch_message", message_id) {
         return reply.into_response();
     }
     let outcome = {
@@ -2312,7 +2309,7 @@ async fn delete_message_impl(
     message_id: &str,
     if_match: Option<String>,
 ) -> Response {
-    if let Some(reply) = message_write_override(&state, "delete_message", message_id) {
+    if let Some(reply) = message_override(&state, "delete_message", message_id) {
         return reply.into_response();
     }
     let outcome = {
@@ -2338,7 +2335,7 @@ async fn move_message_impl(
     if_match: Option<String>,
     body: Value,
 ) -> Response {
-    if let Some(reply) = message_write_override(&state, "move_message", message_id) {
+    if let Some(reply) = message_override(&state, "move_message", message_id) {
         return reply.into_response();
     }
     let Some(dest) = body
@@ -2880,7 +2877,7 @@ fn collection_selection(filter: Option<&str>) -> Result<xprops::Selection, Strin
     }
 }
 
-fn message_write_override(
+fn message_override(
     state: &AppState,
     command: &str,
     message_id: &str,
@@ -2896,7 +2893,7 @@ fn batch_message_write(
     message_id: &str,
     apply: impl FnOnce() -> (u16, Value),
 ) -> (u16, Value) {
-    if let Some((status, Json(body))) = message_write_override(state, command, message_id) {
+    if let Some((status, Json(body))) = message_override(state, command, message_id) {
         return (status.as_u16(), body);
     }
     apply()
@@ -3057,6 +3054,9 @@ fn dispatch_batch_request(
 
     match (method, suffix) {
         ("GET", None) => {
+            if let Some((status, Json(body))) = message_override(state, "get_message", message_id) {
+                return (status.as_u16(), body);
+            }
             let expand = match Expand::parse(odata::OdataQuery::parse(query).expand.as_deref()) {
                 Ok(x) => x,
                 Err(e) => return (400, batch_error("BadRequest", &e)),

@@ -1396,6 +1396,60 @@ async fn delta_messages_callback_call_index_increments() {
 }
 
 #[tokio::test]
+async fn graph_batch_hydration_shares_the_direct_read_hook() {
+    let app = router_with_lua_scenario(
+        r#"
+        fixture({ name = "hydration-hooks" })
+        account({ id = "a", name = "a@example.com" })
+        mailbox({ id = "inbox", name = "Inbox", role = "inbox" })
+        email({
+            id = "e/1", mailbox_ids = {"inbox"},
+            received_at = "2026-01-15T10:00:00Z", body_text = "hello",
+        })
+        on("graph", "get_message", function(req)
+            if req.call_index == 2 then
+                return { status = "BlockedRead", message = req.message_id }
+            end
+            if req.call_index == 3 then
+                return false
+            end
+            return nil
+        end)
+        "#,
+    );
+    let (status, _) = get_json_with(app.clone(), "/v1.0/me/messages/e%2F1").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let invalid_expand = enc("singleValueExtendedProperties($filter=id ne 'String 0x1042')");
+    let (status, batch) = post_batch(
+        app,
+        &json!({ "requests": [
+            { "id": "unknown", "method": "GET", "url": "/users/missing/messages/e%2F1" },
+            { "id": "refusal", "method": "GET",
+              "url": format!("/users/a%40example.com/messages/e%2F1?$expand={invalid_expand}") },
+            { "id": "invalid-hook", "method": "GET", "url": "/me/messages/e%2F1" },
+            { "id": "retry", "method": "GET", "url": "/me/messages/e%2F1" },
+        ] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let responses = batch["responses"].as_array().unwrap();
+    assert_eq!(responses[0]["status"], 404);
+    assert_eq!(responses[1]["status"], 400);
+    assert_eq!(
+        responses[1]["body"]["error"],
+        json!({ "code": "BlockedRead", "message": "e/1" })
+    );
+    assert_eq!(responses[2]["status"], 500);
+    assert_eq!(
+        responses[2]["body"]["error"]["code"],
+        "ErrorInternalServerError"
+    );
+    assert_eq!(responses[3]["status"], 200);
+    assert_eq!(responses[3]["body"]["id"], "e/1");
+}
+
+#[tokio::test]
 async fn graph_batch_write_hooks_refuse_individual_items() {
     let app = router_with_lua_scenario(
         r#"
