@@ -4921,6 +4921,48 @@ async fn graph_draft_threading_updates_and_clears_with_fresh_uids() {
 }
 
 #[tokio::test]
+async fn graph_importance_patch_preserves_mime_and_uid() {
+    let (app, handle) = send_router();
+    let id = "draft-001";
+    let path = "/v1.0/me/messages/draft-001";
+    let uid = || handle.read().unwrap().live_uid("mbx-drafts", id).unwrap();
+    let initial_uid = uid();
+    let initial_bytes = message_bytes(&app, id).await;
+    let (_, original) = get_json_with(app.clone(), path).await;
+    assert_eq!(original["importance"], "normal");
+
+    let (status, value) = send_json(&app, "PATCH", path, Some(json!({"importance": "high"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["importance"], "high");
+
+    let (_, batch) = post_batch(
+        app.clone(),
+        &json!({ "requests": [{
+            "id": "importance", "method": "PATCH", "url": "/me/messages/draft-001",
+            "headers": { "If-Match": value["@odata.etag"] },
+            "body": { "importance": "low" }
+        }] }),
+    )
+    .await;
+    assert_eq!(batch["responses"][0]["status"], 200, "{batch}");
+    assert_eq!(batch["responses"][0]["body"]["importance"], "low");
+
+    let (status, _) = send_json(
+        &app,
+        "PATCH",
+        path,
+        Some(json!({"importance": null, "subject": "Dropped"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, saved) = get_json_with(app.clone(), path).await;
+    assert_eq!(saved["importance"], "low");
+    assert_eq!(saved["subject"], original["subject"]);
+    assert_eq!(uid(), initial_uid);
+    assert_eq!(message_bytes(&app, id).await, initial_bytes);
+}
+
+#[tokio::test]
 async fn graph_draft_content_patch_stores_or_refuses_atomically() {
     let (app, handle) = send_router();
     let path = "/v1.0/me/messages/draft-001";

@@ -5911,6 +5911,7 @@ pub struct Email {
     pub reaction_count: Option<i64>,
     /// Graph message metadata. Does not affect the rendered MIME.
     pub graph_read_receipt_requested: bool,
+    pub graph_importance: GraphImportance,
     /// Single-value extended properties supplied on Graph JSON draft create.
     pub(crate) graph_extended_properties: Vec<(String, String)>,
     /// The Graph item id this row answers to when it differs from `id`:
@@ -5918,6 +5919,34 @@ pub struct Email {
     /// (see [`Fixture::replace_email_content`]), carrying the first row's
     /// id forward. Never authored. See [`Email::graph_id`].
     pub(crate) graph_id: Option<String>,
+}
+
+/// Graph's exclusive message importance, independent of MIME content.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GraphImportance {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl GraphImportance {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "low" => Some(Self::Low),
+            "normal" => Some(Self::Normal),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+        }
+    }
 }
 
 impl Email {
@@ -6027,6 +6056,7 @@ impl Email {
             import_blob_id: None,
             extra_headers: Vec::new(),
             reaction_type: None,
+            graph_importance: Default::default(),
             graph_read_receipt_requested: false,
             graph_extended_properties: Vec::new(),
             graph_id: None,
@@ -9643,6 +9673,7 @@ pub(crate) fn normalize_email(
         import_blob_id: None,
         extra_headers: Vec::new(),
         reaction_type: em.reaction_type,
+        graph_importance: Default::default(),
         graph_read_receipt_requested: em.graph_read_receipt_requested,
         graph_extended_properties: Vec::new(),
         graph_id: None,

@@ -23,9 +23,9 @@
 //! client may still hold its JMAP blob URLs.
 //! The rule is syntactic (it does not ask whether the other email
 //! really has an HTML part), so it holds whatever the email later becomes.
-//! An attachment carried into another email keeps its id along with its
-//! bytes, so a carry is never an alias; only an authored attachment, or
-//! an email id, can introduce one.
+//! A public item carrying a former mailbox message holds its original
+//! attachment ids until it retires. A restore checks those ids against
+//! the generated namespace before putting the message back.
 
 use std::collections::HashSet;
 
@@ -130,7 +130,7 @@ pub(crate) fn load_alias(emails: &[Email]) -> Option<String> {
         if let Some(why) = suffix_alias(&e.id, |id| ids.contains(id)) {
             return Some(why);
         }
-        if let Some(why) = attachment_alias(e, |id| ids.contains(id)) {
+        if let Some(why) = attachment_alias(e, authored_attachments(e), |id| ids.contains(id)) {
             return Some(why);
         }
     }
@@ -147,11 +147,14 @@ fn suffix_alias(id: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
     ))
 }
 
-/// Why one of `e`'s authored attachments spells a generated blob id of
-/// an existing email or of `e` itself, if one does.
-fn attachment_alias(e: &Email, exists: impl Fn(&str) -> bool) -> Option<String> {
-    authored_attachments(e).iter().find_map(|a| {
-        let owner = owners(&a.blob_id).find(|owner| *owner == e.id || exists(owner))?;
+/// Why one of these attachments spells a generated blob id of a held email.
+fn attachment_alias(
+    e: &Email,
+    attachments: &[super::Attachment],
+    held: impl Fn(&str) -> bool,
+) -> Option<String> {
+    attachments.iter().find_map(|a| {
+        let owner = owners(&a.blob_id).find(|owner| held(owner))?;
         Some(format!(
             "email {:?}: attachment blob_id {:?} is a blob id the mock generates for email {owner:?}",
             e.id, a.blob_id
@@ -166,8 +169,20 @@ impl Fixture {
     /// already spells one of its generated ids, or one of its own
     /// authored attachments spells a live email's (or its own).
     pub(crate) fn new_email_alias(&self, email: &Email) -> Option<String> {
-        self.id_alias(&email.id)
-            .or_else(|| attachment_alias(email, |id| self.email_id_held(id)))
+        self.id_alias(&email.id).or_else(|| {
+            attachment_alias(email, authored_attachments(email), |id| {
+                id == email.id || self.email_id_held(id)
+            })
+        })
+    }
+
+    /// Check the attachments a public item will restore under a fresh
+    /// email id. Raw MIME attachments keep their original ids too, so
+    /// here they can conflict with a different email's generated ids.
+    /// The mint separately checks the fresh id against every carried
+    /// attachment, including these.
+    pub(crate) fn carried_attachment_alias(&self, email: &Email) -> Option<String> {
+        attachment_alias(email, &email.attachments, |id| self.email_id_held(id))
     }
 
     /// Whether `id` is a live email's id or one a Graph content edit
@@ -202,6 +217,13 @@ impl Fixture {
                     e.id
                 ));
             }
+        }
+        let carried = self
+            .public_items
+            .iter()
+            .filter(|item| !item.retired)
+            .filter_map(|item| item.message.as_deref());
+        for e in self.emails.iter().chain(carried) {
             if let Some(a) = e
                 .attachments
                 .iter()

@@ -320,7 +320,12 @@ handle is never ambiguous with the public tree.
   and mailbox, returned under `ReturnNewItemIds` as its `ews.` handle
   (bifrost translates it back). The message is the one the item
   carries, else one built from the projection (subject, sender, To,
-  bodies, attachments re-minted `mock-email-N.<blob>`). Its placement
+  bodies, attachments re-minted `mock-email-N.<blob>`). Carried
+  attachments retain their original mailbox blob ids. Those ids stay
+  reserved against generated blob ids while the item is in the public
+  tree. If a carried attachment conflicts with a live or reserved
+  generated id, the restore returns `ErrorInvalidOperation` and leaves
+  the item in place. Its mailbox placement
   is the destination's: keywords rebuilt as `$seen` iff `IsRead`,
   `$flagged` iff `Flag`, plus the categories - every other keyword of a
   carried message (`$draft`, `$deleted`, ...) belonged to its former

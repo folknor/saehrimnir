@@ -203,6 +203,12 @@ counts as held for the rest of the run, until `POST
 with kind `reservedId`, the two rules above still apply against it, and
 the mint skips it. A client may still hold its JMAP blob URLs.
 
+An EWS public item carrying a former mailbox message holds the original
+attachment blob ids while it is in the public tree. Change-script email
+creation and the email id mint both check those attachments. A restore
+keeps the attachment ids after checking them against the generated ids
+of live and replaced emails.
+
 ### Body sources
 
 An email declares `body_text`, `body_html`, or both (neither is a

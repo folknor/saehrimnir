@@ -1750,6 +1750,11 @@ fn public_to_mailbox(
     else {
         return error("ErrorFolderNotFound", "destination folder not found");
     };
+    if let Some(carried) = &item.message
+        && let Some(conflict) = fix.carried_attachment_alias(carried)
+    {
+        return error("ErrorInvalidOperation", &conflict);
+    }
     let new_id = fix.mint_email_id();
     let mut email = match &item.message {
         Some(carried) => (**carried).clone(),
@@ -1799,6 +1804,7 @@ fn public_to_mailbox(
             extra_headers: Vec::new(),
             reaction_type: None,
             gmail_category: None,
+            graph_importance: Default::default(),
             graph_read_receipt_requested: false,
             graph_extended_properties: Vec::new(),
             graph_id: None,

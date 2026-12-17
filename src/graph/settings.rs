@@ -1,8 +1,7 @@
 //! Graph account-settings + opt-in surfaces, all accept-and-ignore.
 //!
 //! These three families have no fixture slot, so v0 services them
-//! with shaped-but-non-durable responses (the same philosophy as
-//! Graph `importance` and the People-API write-back):
+//! with shaped-but-non-durable responses:
 //!
 //! - `mailboxSettings` (vacation / automaticReplies) - bifrost's
 //!   `vacation_get` / `vacation_set` (`pim.rs`). GET reports a

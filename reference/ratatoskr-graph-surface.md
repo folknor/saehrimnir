@@ -456,7 +456,11 @@ v0 serves:
   writeback (`isRead` <-> `$seen`, `flag.flagStatus: flagged` <->
   `$flagged`, `categories[]` <-> user keywords) through
   `Fixture::mutate`, recording an `email_updated` transition.
-  `importance` is accepted but not durably stored (no fixture slot).
+  Direct and batched PATCH store `importance` as Graph metadata on
+  any message. The value must be `"low"`, `"normal"`, or `"high"`.
+  Other values, including null, return 400 and leave the whole PATCH
+  unapplied. An importance-only PATCH keeps the email id, MIME bytes
+  and UIDs and records an `email_updated` transition.
   Draft content PATCH accepts `subject`, `body`, `from`,
   `toRecipients`, `ccRecipients`, `bccRecipients`, `replyTo`, and
   the boolean `isReadReceiptRequested`.
@@ -776,8 +780,8 @@ immediate `@odata.deltaLink`.
 - `receivedDateTime`, `sentDateTime`: ISO 8601 strings (RFC 3339 or
   naive accepted).
 - `isRead`, `isDraft`, `hasAttachments`: bool.
-- `importance`: `"low"|"normal"|"high"`. Currently unused by
-  ratatoskr but reserved.
+- `importance`: stored Graph metadata, `"low"|"normal"|"high"`.
+  Messages start at `"normal"` and message PATCH can overwrite it.
 - `parentFolderId`: opaque folder id.
 - `categories`: array of strings (custom keyword labels).
 - `flag`: `{"flagStatus": "flagged"|"notFlagged"|"complete"}`.

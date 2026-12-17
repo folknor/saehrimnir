@@ -30,8 +30,8 @@ use axum::response::IntoResponse;
 use super::extended_properties as xprops;
 use super::{AppState, error, odata, ok_json, search};
 use crate::fixture::{
-    Address, Attachment, Body, Disposition, Email, Fixture, Mailbox, MemberPolicy, MutationDiff,
-    Role,
+    Address, Attachment, Body, Disposition, Email, Fixture, GraphImportance, Mailbox, MemberPolicy,
+    MutationDiff, Role,
 };
 
 /// Default page size for messages, matching ratatoskr's BATCH_SIZE.
@@ -1776,8 +1776,7 @@ async fn get_message_value_impl(state: AppState, account_id: &str, message_id: &
 /// sub-requests. Maps the Graph fields onto fixture keywords:
 /// `isRead` <-> `$seen`, `flag.flagStatus: flagged` <-> `$flagged`,
 /// `categories[]` <-> the email's non-`$` (user) keywords.
-/// `importance` is accepted but not durably stored (the fixture
-/// `Email` has no importance field; reads always project "normal").
+/// `importance` is stored as Graph metadata, independently of MIME.
 /// Records an `email_updated` transition so the change surfaces in
 /// the next `messages/delta`. The optional `If-Match` precondition is
 /// honoured against the message's `@odata.etag` (see [`email_etag`] /
@@ -1972,6 +1971,14 @@ fn patch_message_core(
         return WriteOutcome::Refused(r);
     }
     let mut email = stored.clone();
+    if let Some(value) = body.get("importance") {
+        let Some(importance) = value.as_str().and_then(GraphImportance::parse) else {
+            return WriteOutcome::Refused(xprops::Refusal::invalid(
+                "importance must be low, normal, or high".to_string(),
+            ));
+        };
+        email.graph_importance = importance;
+    }
     if let Err(r) = apply_draft_content_patch(&mut email, body) {
         return WriteOutcome::Refused(r);
     }
@@ -2162,7 +2169,6 @@ fn apply_graph_message_patch(email: &mut Email, body: &Value) {
             }
         }
     }
-    // `importance` has no fixture slot; accepted and ignored.
 }
 
 /// Validate and apply the draft fields to a proposed copy. All gates
@@ -2788,6 +2794,7 @@ fn create_draft_core(
         extra_headers: Vec::new(),
         reaction_type: None,
         gmail_category: None,
+        graph_importance: Default::default(),
         graph_read_receipt_requested: false,
         graph_extended_properties: properties,
         graph_id: None,
@@ -3254,7 +3261,7 @@ fn message_value(e: &Email, parent_folder_id: &str, expand: Expand, etag: &str) 
         Value::Bool(e.keywords.iter().any(|k| k == "$draft")),
     );
     obj.insert("hasAttachments".to_string(), Value::Bool(e.has_attachment));
-    obj.insert("importance".to_string(), Value::String("normal".into()));
+    obj.insert("importance".to_string(), json!(e.graph_importance.as_str()));
     obj.insert(
         "parentFolderId".to_string(),
         Value::String(parent_folder_id.to_string()),

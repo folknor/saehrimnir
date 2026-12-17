@@ -221,6 +221,55 @@ async fn a_round_trip_through_a_public_folder_is_lossless() {
     assert_eq!(e.reaction_count, None);
 }
 
+#[tokio::test]
+async fn carried_attachments_reserve_their_blob_ids() {
+    use saehrimnir::fixture::{ChangeOp, ChangeStep};
+    use saehrimnir::routes;
+
+    let h = handle();
+    let (candidate, blob_id) = {
+        let mut fix = h.fixture.write().unwrap();
+        let candidate = fix.clone().mint_email_id();
+        let blob_id = format!("blob-{candidate}-text");
+        let email = fix.emails.iter_mut().find(|e| e.id == "m-rich").unwrap();
+        email.attachments[0].blob_id.clone_from(&blob_id);
+        let mut alias = email.clone();
+        alias.id.clone_from(&candidate);
+        alias.attachments.clear();
+        fix.change_script.push(ChangeStep {
+            id: "alias".to_string(),
+            ops: vec![ChangeOp::EmailCreate(Box::new(alias))],
+        });
+        (candidate, blob_id)
+    };
+    let app = app(&h).merge(routes::router(routes::AppState::for_test(h.clone())));
+    let out = ews_op(&app, &move_body(&encode("m-rich"), "pf-mail")).await;
+    assert_eq!(code(&out), "NoError", "{out}");
+    let pub_id = new_item_id(&out);
+
+    let (status, out) = send(
+        &app,
+        "POST",
+        "/test/fixture/step",
+        "application/json",
+        "{}".into(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["kind"],
+        "blobIdConflict"
+    );
+
+    let out = ews_op(&app, &move_body(&pub_id, &encode("archive"))).await;
+    assert_eq!(code(&out), "NoError", "{out}");
+    let rest = decode(&new_item_id(&out)).unwrap();
+    assert_ne!(rest, candidate);
+    let f = h.fixture.read().unwrap();
+    let email = f.emails.iter().find(|e| e.id == rest).unwrap();
+    assert_eq!(email.attachments[0].blob_id, blob_id);
+}
+
 /// An authored public item lands in another account's mailbox, built
 /// from its projection.
 #[tokio::test]
