@@ -857,6 +857,36 @@ async fn graph_patch(handle: &SharedHandles, body: serde_json::Value) -> StatusC
 }
 
 #[tokio::test]
+async fn put_refuses_combined_inline_and_url_photos() {
+    let (app, handle) = shared_router();
+    let url = "PHOTO;VALUE=URI:https://example.test/a.jpg\r\n";
+    for (version, first, second) in [
+        ("3.0", url, "PHOTO;ENCODING=b;TYPE=PNG:AQIDBA==\r\n"),
+        ("4.0", "PHOTO:data:image/png;base64,AQIDBA==\r\n", url),
+    ] {
+        let card = |photos: &str| {
+            format!(
+                "BEGIN:VCARD\r\nVERSION:{version}\r\nUID:contact-001\r\nFN:A\r\n{photos}END:VCARD\r\n"
+            )
+        };
+        for photo in [first, second] {
+            assert_eq!(put(&app, C1, &card(photo)).await.0, StatusCode::NO_CONTENT);
+        }
+        let state = handle
+            .fixture
+            .read()
+            .unwrap()
+            .state_for("account-1")
+            .to_string();
+        assert_eq!(
+            put(&app, C1, &card(&format!("{first}{second}"))).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(handle.fixture.read().unwrap().state_for("account-1"), state);
+    }
+}
+
+#[tokio::test]
 async fn put_refuses_what_neither_the_model_nor_the_residue_can_hold() {
     let (app, handle) = shared_router();
     let s0 = handle

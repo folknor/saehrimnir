@@ -487,6 +487,11 @@ pub(crate) fn parse_vcard(body: &str) -> Result<ParsedVCard, String> {
             }
             "NOTE" if !text.is_empty() => parsed.notes = Some(text),
             "PHOTO" if !content.value.is_empty() => {
+                // The sync client can retain a URL and inline bytes independently.
+                // The shared contact has one picture: Graph reads its inline bytes,
+                // while People and JMAP read its URI projection. Keeping a second
+                // PHOTO would require choosing what those readers see and what
+                // their writes replace or clear. Reject the PUT before losing either.
                 if parsed.photo.is_some() {
                     return Err("PHOTO: the contact holds one photo; the card carries more".into());
                 }

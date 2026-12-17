@@ -173,6 +173,8 @@ ADR, NOTE and PHOTO when present, then the stored residue.
   `base64` or `VALUE=binary`, with at most one media-type hint (`TYPE`
   or `MEDIATYPE`). PUT returns 400 for any other encoding or value
   type, two hints even when they agree, or a hint on a URI photo.
+  The shared contact stores one picture. A second non-empty PHOTO
+  returns 400, including when one PHOTO is inline and the other is a URL.
 
 A PUT is a full representation: a property the card omits is
 cleared, PHOTO and residue included. It accepts folded lines, escaped
