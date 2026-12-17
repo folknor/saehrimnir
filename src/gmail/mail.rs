@@ -1489,6 +1489,9 @@ async fn modify_message(
     ) {
         return r;
     }
+    if let Err(r) = check_modify_label_limits(&add, &remove) {
+        return r;
+    }
     // Target, plan, commit and response under one write guard, so no
     // concurrent step can land between them.
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
@@ -1566,6 +1569,9 @@ async fn modify_thread(
         &[("thread_id", &thread_id)],
         &[("add_label_ids", &add), ("remove_label_ids", &remove)],
     ) {
+        return r;
+    }
+    if let Err(r) = check_modify_label_limits(&add, &remove) {
         return r;
     }
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
@@ -1662,6 +1668,9 @@ async fn batch_modify(
             ("remove_label_ids", &remove),
         ],
     ) {
+        return r;
+    }
+    if let Err(r) = check_modify_list_limit("ids", ids.len(), 1000) {
         return r;
     }
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
@@ -1928,6 +1937,25 @@ fn label_patch(body: &Value) -> Result<(Vec<String>, Vec<String>), Response> {
         label_list(body, "addLabelIds")?,
         label_list(body, "removeLabelIds")?,
     ))
+}
+
+fn check_modify_label_limits(add: &[String], remove: &[String]) -> Result<(), Response> {
+    check_modify_list_limit("addLabelIds", add.len(), 100)?;
+    check_modify_list_limit("removeLabelIds", remove.len(), 100)
+}
+
+// Apply the endpoint's cap to the original array, before target lookup
+// or the planner's deduplication. The planner also handles internal targets
+// such as thread members and the carriers of a deleted label.
+fn check_modify_list_limit(key: &str, count: usize, limit: usize) -> Result<(), Response> {
+    if count > limit {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            &format!("{key} allows at most {limit} entries"),
+            "invalidArgument",
+        ));
+    }
+    Ok(())
 }
 
 /// Render the planner's request-level error in Gmail's envelope.

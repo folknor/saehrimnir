@@ -1988,6 +1988,90 @@ async fn gmail_batch_modify_missing_id_refuses_the_batch_until_split() {
 }
 
 #[tokio::test]
+async fn gmail_batch_modify_counts_wire_ids_before_resolving_targets() {
+    use serde_json::json;
+
+    let handle = bulk_fixture();
+    let app = bulk_router(&handle);
+    let path = "/gmail/v1/users/me/messages/batchModify";
+    let mut ids = vec!["msg-1"; 1001];
+    for last in ["msg-1", "missing"] {
+        ids[1000] = last;
+        let (status, body) = post_json(
+            app.clone(),
+            path,
+            json!({ "ids": ids, "addLabelIds": ["STARRED"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["errors"][0]["reason"], "invalidArgument");
+        assert_eq!(body["error"]["message"], "ids allows at most 1000 entries");
+    }
+    assert_eq!(message_labels(app.clone(), "msg-1").await, ["INBOX"]);
+    assert_eq!(
+        handle.fixture.read().unwrap().gmail_history_id("account-1"),
+        1
+    );
+
+    ids.truncate(1000);
+    let (status, body) = post_json(
+        app.clone(),
+        path,
+        json!({ "ids": ids, "addLabelIds": ["STARRED"] }),
+    )
+    .await;
+    assert_eq!((status, body), (StatusCode::NO_CONTENT, Value::Null));
+    assert_eq!(message_labels(app, "msg-1").await, ["INBOX", "STARRED"]);
+    assert_eq!(
+        handle.fixture.read().unwrap().gmail_history_id("account-1"),
+        2
+    );
+}
+
+#[tokio::test]
+async fn gmail_message_and_thread_modify_cap_each_wire_label_list() {
+    use serde_json::json;
+
+    for target in ["messages/msg-1", "threads/thread-1"] {
+        let handle = bulk_fixture();
+        let app = bulk_router(&handle);
+        let path = format!("/gmail/v1/users/me/{target}/modify");
+        for (key, patch) in [
+            (
+                "addLabelIds",
+                json!({ "addLabelIds": vec!["STARRED"; 101] }),
+            ),
+            (
+                "removeLabelIds",
+                json!({ "addLabelIds": ["STARRED"], "removeLabelIds": vec!["INBOX"; 101] }),
+            ),
+        ] {
+            let (status, body) = post_json(app.clone(), &path, patch).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{target}: {body}");
+            assert_eq!(body["error"]["errors"][0]["reason"], "invalidArgument");
+            assert_eq!(
+                body["error"]["message"],
+                format!("{key} allows at most 100 entries")
+            );
+        }
+        assert_eq!(message_labels(app.clone(), "msg-1").await, ["INBOX"]);
+        assert_eq!(
+            handle.fixture.read().unwrap().gmail_history_id("account-1"),
+            1
+        );
+
+        let (status, body) = post_json(
+            app.clone(),
+            &path,
+            json!({ "addLabelIds": vec!["STARRED"; 100], "removeLabelIds": vec!["UNREAD"; 100] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{target}: {body}");
+        assert_eq!(message_labels(app, "msg-1").await, ["INBOX", "STARRED"]);
+    }
+}
+
+#[tokio::test]
 async fn gmail_batch_modify_treats_another_accounts_id_as_missing() {
     let app = multi_account_router();
     let (status, body) = post_json(
@@ -3259,6 +3343,27 @@ async fn gmail_write_verbs_consult_lua_hooks_before_any_change() {
             "{method} {path}: {v}"
         );
         assert_eq!(v["error"]["message"], expected, "{method} {path}");
+    }
+    for (target, body, expected) in [
+        (
+            "messages/msg-1/modify",
+            json!({ "addLabelIds": vec!["TRASH"; 101] }),
+            format!("account-1 msg-1{}", " TRASH".repeat(101)),
+        ),
+        (
+            "threads/thread-1/modify",
+            json!({ "removeLabelIds": vec!["INBOX"; 101] }),
+            format!("account-1 thread-1{}", " INBOX".repeat(101)),
+        ),
+        (
+            "messages/batchModify",
+            json!({ "ids": vec!["msg-1"; 1001] }),
+            format!("account-1{}", " msg-1".repeat(1001)),
+        ),
+    ] {
+        let (status, body) = post_json(app.clone(), &format!("{me}/{target}"), body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{target}: {body}");
+        assert_eq!(body["error"]["message"], expected);
     }
     let fix = handle.fixture.read().unwrap();
     assert_eq!(

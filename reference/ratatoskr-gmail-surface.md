@@ -511,6 +511,17 @@ and absent ids. Retries containing only live ids can succeed.
 `batchDelete` skips absent ids and returns 204 after deleting the live
 ones in the requesting account.
 
+`batchModify` allows up to 1000 entries in `ids`. Message and thread
+`modify` each allow up to 100 entries in `addLabelIds` and independently
+up to 100 in `removeLabelIds`. Duplicate entries count toward these
+limits. After the Lua hook and before resolving any target, the mock
+returns `400 invalidArgument` for an over-limit array, with the field
+name and maximum in `error.message`. No message or history is changed
+by the rejected mutation.
+[Gmail batchModify](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/batchModify),
+[Gmail message modify](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/modify),
+and [Gmail thread modify](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.threads/modify).
+
 #### Label ids a client may write
 
 Before any message is touched, every id in BOTH `addLabelIds` and
