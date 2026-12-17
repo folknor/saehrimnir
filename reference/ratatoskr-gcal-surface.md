@@ -171,11 +171,14 @@ A stored fractional second is printed on a timed `dateTime`.
 ## Lua callbacks
 
 `on("gcal", <command>, fn)` hooks: `calendar_list`, `list_events`
-(`req.calendar`, `req.sync_token`), `get_event`, and the mutating
+(`req.calendar`, `req.sync_token`, `req.q`), `get_event`, and the mutating
 verbs `create_event` (`req.calendar`), `patch_event` / `delete_event`
 (`req.calendar`, `req.event`) and `move_event` (`req.calendar`,
 `req.event`, `req.destination`). The mutating hooks fire after the
 request is logged and before any fixture lock or placement check.
+For `list_events`, `req.q` is the decoded search query as supplied,
+including an empty string for `?q=`. It is absent when the request omits `q`.
+
 An override's `status` that is a quoted HTTP error code
 (`status = "429"`, 400 to 599) is answered with that HTTP status and
 the Google reason real Calendar sends for it (401 `authError`, 403

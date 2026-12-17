@@ -1028,6 +1028,35 @@ fn router_with_lua_scenario(scenario: &str) -> axum::Router {
     )
 }
 
+#[tokio::test]
+async fn list_events_lua_callback_receives_search_query() {
+    let scenario = r#"
+        fixture({ name = "cb" })
+        account({ id = "account-1", name = "test@example.com" })
+        mailbox({ id = "mb", name = "Inbox", role = "inbox" })
+        on("gcal", "list_events", function(req)
+            if req.q == nil then
+                return { status = "400", message = "plain list" }
+            end
+            return { status = "429", message = "search: " .. req.q }
+        end)
+    "#;
+    let r = router_with_lua_scenario(scenario);
+    for (uri, code, message) in [
+        ("/calendar/v3/calendars/c1/events", 400, "plain list"),
+        ("/calendar/v3/calendars/c1/events?q=", 429, "search: "),
+        (
+            "/calendar/v3/calendars/c1/events?q=planning+%26+review",
+            429,
+            "search: planning & review",
+        ),
+    ] {
+        let (status, v) = http(&r, "GET", uri, None).await;
+        assert_eq!(status.as_u16(), code, "{uri}: {v}");
+        assert_eq!(v["error"]["message"], message);
+    }
+}
+
 /// The mutating verbs consult Lua callbacks before touching the
 /// fixture, with the path segments on `req`. A quoted 4xx / 5xx status
 /// becomes that HTTP status with the matching Google reason, which is

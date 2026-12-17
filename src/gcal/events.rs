@@ -231,6 +231,9 @@ async fn list_events(
         if let Some(t) = &params.sync_token {
             crate::lua::req_set_str(s, "sync_token", t)?;
         }
+        if let Some(q) = &params.q {
+            crate::lua::req_set_str(s, "q", q)?;
+        }
         Ok(())
     }) {
         return o;
