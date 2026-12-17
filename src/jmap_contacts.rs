@@ -179,33 +179,32 @@ enum Entry {
 enum Label<'a> {
     Context(&'a str),
     Feature(&'a str),
-    Text(&'a str),
+    Custom(&'a str),
 }
 
-/// A stored label can become a JSContact context, phone feature, or text.
+/// Classify the stored label for both wire projection and text search.
 fn project_label(label: &str, entry: Entry) -> Label<'_> {
     match label {
         "home" => Label::Context("private"),
         "work" => Label::Context("work"),
         "billing" | "delivery" if entry == Entry::Address => Label::Context(label),
         _ if entry == Entry::Phone && PHONE_FEATURES.contains(&label) => Label::Feature(label),
-        _ => Label::Text(label),
+        _ => Label::Custom(label),
     }
 }
 
 fn emit_label(obj: &mut Map<String, Value>, label: Option<&str>, entry: Entry) {
     let Some(label) = label else { return };
-    match project_label(label, entry) {
-        Label::Context(context) => {
-            obj.insert("contexts".into(), json!({ context: true }));
-        }
-        Label::Feature(feature) => {
-            obj.insert("features".into(), json!({ feature: true }));
-        }
-        Label::Text(text) => {
-            obj.insert("label".into(), Value::String(text.to_string()));
-        }
-    }
+    let (key, value) = match project_label(label, entry) {
+        Label::Context(context) => ("contexts", json!({ context: true })),
+        Label::Feature(feature) => ("features", json!({ feature: true })),
+        // The JMAP client reads postal kinds only from contexts and only
+        // writes the four standard kinds. A custom kind can still reach
+        // it through a fixture, another listener, or a raw JMAP write.
+        Label::Custom(label) if entry == Entry::Address => ("contexts", json!({ label: true })),
+        Label::Custom(label) => ("label", Value::String(label.to_owned())),
+    };
+    obj.insert(key.into(), value);
 }
 
 fn card_map(c: &Contact) -> Map<String, Value> {
@@ -480,13 +479,13 @@ impl ContactCondition {
     }
 }
 
-/// Search the displayed card content, including free-text labels. Walk the
+/// Search the displayed card content, including custom labels. Walk the
 /// stored fields directly so filtering never serializes or encodes a photo.
 fn matches_contact_text(contact: &Contact, needle: &str) -> bool {
     let matches = |text: &str| text.to_lowercase().contains(needle);
     let label_matches = |label: Option<&str>, entry| {
         label.is_some_and(
-            |label| matches!(project_label(label, entry), Label::Text(text) if matches(text)),
+            |label| matches!(project_label(label, entry), Label::Custom(text) if matches(text)),
         )
     };
     contact.display_name.as_deref().is_some_and(matches)
@@ -723,6 +722,7 @@ fn apply_contact_patch(
     patch: &Value,
 ) -> Result<(), Value> {
     let entries = parse_patch(patch)?;
+    let writes_addresses = entries.iter().any(|entry| entry.path[0] == "addresses");
     // The client moves a card by replacing the whole `addressBookIds`
     // map with its destination. Member paths are also accepted. Either
     // patch shape must leave exactly one book in the fixture model.
@@ -754,7 +754,12 @@ fn apply_contact_patch(
             card.insert(head.to_string(), e.value.clone());
         }
     }
-    let fields = parse_card(&card, Some(contact), Some(&contact.id))?;
+    let mut fields = parse_card(&card, Some(contact), Some(&contact.id))?;
+    // Both stored `private` and `home` project as the same context.
+    // Only an explicit addresses write should apply that canonicalization.
+    if !writes_addresses {
+        fields.addresses.clone_from(&contact.addresses);
+    }
     let mut next = contact.clone();
     fields.apply(&mut next);
     if let Some(folder) = folder {

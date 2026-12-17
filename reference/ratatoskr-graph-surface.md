@@ -283,6 +283,8 @@ change-script ops mutate them. The full mock projection includes:
   `business`), `otherAddress` (label `other` or none): the FIRST stored
   address with a matching label, as `physicalAddress { street, city,
   state, postalCode, countryOrRegion }` (street lines newline-joined).
+  Addresses with labels outside these slots are omitted from the Graph
+  projection.
   The photo is not in the contact JSON; it is the
   `contacts/{id}/photo/$value` subresource (rows below).
 

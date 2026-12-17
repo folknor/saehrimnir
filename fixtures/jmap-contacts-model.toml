@@ -44,6 +44,7 @@ organizations = [
 addresses = [
     { label = "home", street = "1 Example St\nFlat 2", locality = "London", region = "England", postal_code = "N1", country = "UK", formatted = "1 Example St, Flat 2, London", primary = true },
     { label = "billing", locality = "Oslo" },
+    { label = "summer", locality = "Bergen" },
 ]
 notes = "first programmer"
 photo = { uri = "https://example.test/ada.jpg" }

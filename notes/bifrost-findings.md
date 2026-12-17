@@ -11,17 +11,6 @@ can run side by side.
 
 ## Mock divergences (code)
 
-### B-382 JMAP custom postal address kinds disappear on contact read
-
-- Bifrost writes a custom postal address kind as a true key in
-  `addresses.*.contexts` and reads the kind from that map. The mock
-  accepts and stores the context, but `project_label` emits custom
-  address kinds as `label`, which Bifrost's address projector does
-  not read. For example, `contexts: { "summer": true }` comes back
-  as `label: "summer"` and the hydrated contact loses the kind.
-- Verify the provider's address context rules and decide which kinds
-  the mock can round-trip in a form the client reads.
-
 ### B-386 Graph mailbox-scoped routes expose events in a deleted calendar
 
 - CalDAV collection DELETE unlists a calendar and retains its events
@@ -31,3 +20,14 @@ can run side by side.
   calendar, so PATCH, DELETE and RSVP can change those retained rows.
 - Decide when mailbox-scoped Graph routes should hide events in an
   unlisted calendar and cover what reappears after restoration.
+
+### B-400 Sparse JMAP contact patches depend on lossless read projections
+
+- `apply_contact_patch` in `src/jmap_contacts.rs` builds a card with
+  `card_map`, overlays the patch and reparses it. An asymmetric
+  projection can therefore change fields omitted from the patch.
+  The address list now stays as stored when omitted because the
+  `private` context cannot distinguish two stored spellings.
+- Cover preservation of untouched fields when exercising the contact
+  fixtures. Check whether other fields should be held directly while
+  keeping the joint interpretation of organizations and titles.

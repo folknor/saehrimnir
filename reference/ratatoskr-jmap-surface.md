@@ -1316,8 +1316,10 @@ What the client reads off a card:
   skipped) joined to `titles` by `organizationId`.
 - `addresses` - `components` (street kinds joined as lines, plus
   `locality` / `region` / `postcode` / `country`), `full` as the
-  formatted text, kind from the first `contexts` key ONLY (the client
-  does not read an address `label`), `pref`.
+  formatted text, kind from the first true `contexts` key, and `pref`.
+  The client reads custom postal kinds but refuses an address write
+  that includes a kind outside `private`, `work`, `billing` and
+  `delivery` before sending a request.
 - `notes` (`note`), `media` (`kind == "photo"` -> `uri`).
 
 What the mock serves:
@@ -1344,11 +1346,20 @@ Card projection (one codec, `src/jmap_contacts.rs`, read and write):
 
 Label rule (`<label>` above): `home` is `contexts: { private: true }`,
 `work` is `contexts: { work: true }`, an address's `billing` /
-`delivery` their own contexts, a phone's RFC 9553 feature kinds
+`delivery` their own contexts, and a phone's RFC 9553 feature kinds
 (`mobile`, `voice`, `text`, `video`, `main-number`, `textphone`,
-`fax`, `pager`) a `features` key, anything else the free-text `label`.
-On write the inverse: `contexts` `private` -> `home`, any other single
-context verbatim, a phone `features` key verbatim, `label` verbatim.
+`fax`, `pager`) a `features` key. For custom labels, email and phone
+entries use free-text `label`. RFC 9553 has no `Address.label`.
+The mock puts a custom postal label in one `contexts` key. It preserves
+the exact spelling, including case, commas and empty strings. Bare
+unregistered keys such as `summer` are a mock extension to RFC 9553's
+registered or vendor-defined context values.
+
+On write, a `private` context stores `home`. Every other single
+context, a phone feature key, and a legacy `label` input store their
+strings verbatim. A stored literal `private` and stored `home` both
+appear as the `private` context. Echoing that context in an explicit
+address write stores `home`.
 Preference: `pref: 1` marks the stored primary (at most one per list).
 
 Write rule: store or refuse, never drop. `ContactCard/set` create and
@@ -1356,6 +1367,8 @@ update read the card through the same codec; an update is the stored
 card with the patch's top-level properties replaced (`null` removes),
 so a property the patch does not name is untouched (patching
 `organizations` alone keeps the stored `titles`, and vice versa).
+An omitted `addresses` property preserves the stored address list,
+including a literal `private` label.
 Each of these is `invalidProperties` naming the property, with nothing
 written: a `pref` other than 1 (the model keeps a flag, not a rank);
 two `pref: 1` in one list (`Contact::check_preferences` on the final
@@ -1393,7 +1406,8 @@ move alone preserves the revision.
   are AND-ed. Supports `inAddressBook` (folder membership), `text`
   (case-insensitive substring within a displayed name, email address,
   phone number, organization name, title, postal address component or
-  full address, note, or free-text label),
+  full address, note, or custom label, including postal labels carried
+  in `contexts`),
   `createdBefore`, `createdAfter`, `updatedBefore` and `updatedAfter`.
   A date bound must be a UTCDate string or the method returns
   `invalidArguments`. Before is exclusive and After is inclusive.

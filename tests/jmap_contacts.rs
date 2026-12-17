@@ -14,13 +14,17 @@ use tower::ServiceExt;
 use saehrimnir::fixture::{ContactPhoto, Fixture};
 use saehrimnir::shared::FixtureHandle;
 use saehrimnir::shared::SharedHandles;
-use saehrimnir::{fixture, routes};
+use saehrimnir::{fixture, people, routes};
 
 const ACCOUNT: &str = "account-1";
 
-fn app() -> (axum::Router, FixtureHandle) {
+fn handles() -> SharedHandles {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-contacts-model.toml")).unwrap();
-    let handles = SharedHandles::for_test(fix);
+    SharedHandles::for_test(fix)
+}
+
+fn app() -> (axum::Router, FixtureHandle) {
+    let handles = handles();
     let handle = std::sync::Arc::clone(&handles.fixture);
     let router = routes::router(routes::AppState::for_test(handles));
     (router, handle)
@@ -166,6 +170,14 @@ async fn card_projects_every_stored_field() {
                 "isOrdered": false,
                 "contexts": { "billing": true },
             },
+            "a3": {
+                "@type": "Address",
+                "components": [
+                    { "@type": "AddressComponent", "kind": "locality", "value": "Bergen" },
+                ],
+                "isOrdered": false,
+                "contexts": { "summer": true },
+            },
         })
     );
     assert_eq!(
@@ -217,6 +229,49 @@ async fn whole_card_echo_is_a_no_op() {
     assert_eq!(stored(&handle, "contact-full"), before);
     assert_eq!(before.emails[0].name.as_deref(), Some("Ada (work)"));
     assert_eq!(before.organizations[0].department.as_deref(), Some("R&D"));
+}
+
+#[tokio::test]
+async fn private_address_label_is_canonicalized_only_when_addresses_are_written() {
+    let handles = handles();
+    let app = routes::router(routes::AppState::for_test(handles.clone()));
+    let result = create(
+        &app,
+        json!({
+            "addressBookIds": { "cf-default": true },
+            "addresses": { "a1": { "full": "Bergen", "label": "private" } },
+        }),
+    )
+    .await;
+    let id = result["created"]["k"]["id"].as_str().unwrap();
+    let addresses = card(&app, id).await["addresses"].clone();
+    assert_eq!(addresses["a1"]["contexts"], json!({ "private": true }));
+
+    let result = update(&app, id, json!({ "name": { "full": "Renamed" } })).await;
+    assert!(result["updated"].get(id).is_some(), "{result}");
+    assert_eq!(
+        stored(&handles.fixture, id).addresses[0].label.as_deref(),
+        Some("private")
+    );
+    let response = people::router(people::AppState::for_test(handles.clone()))
+        .oneshot(
+            Request::get(format!("/v1/people/{id}?personFields=addresses"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let person: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(person["addresses"][0]["type"], "private");
+
+    let result = update(&app, id, json!({ "addresses": addresses })).await;
+    assert!(result["updated"].get(id).is_some(), "{result}");
+    assert_eq!(
+        stored(&handles.fixture, id).addresses[0].label.as_deref(),
+        Some("home")
+    );
 }
 
 /// Exercise the indexed maps and values accepted by ContactCard/set:
@@ -750,8 +805,10 @@ async fn text_search_matches_card_content() {
         ("first programmer", json!(["contact-full"])),
         ("chess club", json!(["contact-full"])),
         ("evening", json!(["contact-full"])),
+        ("SUMM", json!(["contact-full"])),
         ("R&D", json!([])),
         ("mobile", json!([])),
+        ("billing", json!([])),
         ("ada.jpg", json!([])),
         ("contact-full", json!([])),
     ] {
