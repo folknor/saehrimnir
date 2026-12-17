@@ -30,6 +30,7 @@ use serde_json::{Map, Value, json};
 
 use crate::fixture::{Calendar, Event, Fixture, MutationDiff};
 use crate::jmap::{invalid_property, set_error, set_error_with_properties};
+use crate::jmap_query::{QueryKind, QueryWindow};
 use crate::jmap_scope::{CreatedIds, SetScope};
 use jscalendar::{
     Nominal, apply_participant_path_patch, parse_jscalendar_recurrence_rules,
@@ -269,14 +270,8 @@ pub(crate) fn calendar_event_get(fixture: &Fixture, args: &Value) -> Result<Valu
 /// `CalendarEvent/query` uses the same envelope as `Email/query`.
 /// Range reads send `inCalendar`, `after`, and `before` in an AND
 /// filter and name the viewer's `timeZone`. Search can send `text`.
-/// The time filter uses `crate::recurrence` to match a series when one
-/// live occurrence overlaps the window and returns the stored event's
-/// id. Results sort by
-/// `start` ascending with `id` lexicographic as a deterministic
-/// tiebreak, for byte-stable paging.
-// `expect()` calls are bounds-checked one line above each use; they
-// cannot panic and are not wire errors to surface.
-#[allow(clippy::unwrap_in_result)]
+/// Each time predicate can match a different occurrence of the series.
+/// Results are stored event ids sorted by start, then id.
 pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
     // The zone the filter's LocalDateTime bounds are read in (JMAP
@@ -288,34 +283,9 @@ pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Va
             .and_then(|z| crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::Iana))
             .ok_or_else(|| invalid_args("timeZone must be a known IANA time zone id"))?,
     };
-    let filter = parse_event_filter(args.get("filter"), &tz)?;
+    let filter = crate::jmap_filter::Filter::parse(args.get("filter"), EventCondition::parse)?;
 
-    let position = match args.get("position") {
-        None | Some(Value::Null) => 0u64,
-        Some(v) => {
-            let n = v
-                .as_i64()
-                .ok_or_else(|| invalid_args("position must be an integer"))?;
-            if n < 0 {
-                return Err(invalid_args("negative position not supported in v0"));
-            }
-            u64::try_from(n).expect("position non-negative checked above")
-        }
-    };
-    let limit = match args.get("limit") {
-        None | Some(Value::Null) => 50u64,
-        Some(v) => {
-            let n = v
-                .as_i64()
-                .ok_or_else(|| invalid_args("limit must be an integer"))?;
-            if n < 0 {
-                return Err(invalid_args("limit must be non-negative"));
-            }
-            u64::try_from(n)
-                .expect("limit non-negative checked above")
-                .min(256)
-        }
-    };
+    let window = QueryWindow::parse(args, QueryKind::Records)?;
     let calculate_total = args
         .get("calculateTotal")
         .and_then(Value::as_bool)
@@ -323,14 +293,13 @@ pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Va
 
     let mut matches: Vec<&Event> = fixture
         .events_for(account_id)
-        .filter(|e| filter.matches(e))
+        .filter(|e| filter.matches(&|condition| condition.matches(e, &tz)))
         .collect();
     matches.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
 
-    let total = matches.len() as u64;
-    let start = usize::try_from(position.min(total)).expect("start <= matches.len()");
-    let end = usize::try_from((position + limit).min(total)).expect("end <= matches.len()");
-    let ids: Vec<Value> = matches[start..end]
+    let total = matches.len();
+    let page = window.resolve(&matches, |e| e.id.as_str())?;
+    let ids: Vec<Value> = matches[page.range]
         .iter()
         .map(|e| Value::String(e.id.clone()))
         .collect();
@@ -342,7 +311,7 @@ pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Va
         Value::String(fixture.state_for(account_id).to_string()),
     );
     out.insert("canCalculateChanges".into(), Value::Bool(false));
-    out.insert("position".into(), Value::Number(position.into()));
+    out.insert("position".into(), Value::Number(page.position.into()));
     out.insert("ids".into(), Value::Array(ids));
     if calculate_total {
         out.insert("total".into(), Value::Number(total.into()));
@@ -350,170 +319,110 @@ pub(crate) fn calendar_event_query(fixture: &Fixture, args: &Value) -> Result<Va
     Ok(Value::Object(out))
 }
 
-/// v0 `CalendarEvent/query` filter. Supports the conditions the client
-/// sends: `inCalendar`, `after`, `before`, `text`.
-struct EventFilter {
-    in_calendar: Option<String>,
-    after: Option<Timestamp>,
-    before: Option<Timestamp>,
-    text: Option<String>,
-    /// The query's `timeZone`, the frame floating (all-day) times are
-    /// read in.
-    frame: jiff::tz::TimeZone,
+/// Each condition applies to the series id returned by the query.
+enum EventCondition {
+    InCalendar(String),
+    After(jiff::civil::DateTime),
+    Before(jiff::civil::DateTime),
+    Text(String),
 }
 
-impl EventFilter {
-    fn matches(&self, e: &Event) -> bool {
-        if let Some(c) = &self.in_calendar
-            && &e.calendar_id != c
-        {
-            return false;
+impl EventCondition {
+    fn parse(key: &str, value: &Value) -> Result<Self, Value> {
+        let string = || {
+            value
+                .as_str()
+                .ok_or_else(|| invalid_args(&format!("filter.{key} must be a string")))
+        };
+        let bound = || {
+            string().and_then(|s| {
+                crate::timeutil::parse_local_date_time(s).map_err(|_| {
+                    invalid_args(&format!("filter.{key} must be a JSCalendar LocalDateTime"))
+                })
+            })
+        };
+        match key {
+            "inCalendar" => Ok(Self::InCalendar(string()?.to_string())),
+            "after" => bound().map(Self::After),
+            "before" => bound().map(Self::Before),
+            "text" => Ok(Self::Text(string()?.to_lowercase())),
+            _ => Err(json!({
+                "type": "unsupportedFilter",
+                "description": format!("v0 does not support CalendarEvent filter.{key:?}"),
+            })),
         }
-        // `after` is the range start, `before` the range end: the event
-        // matches when one of its live occurrences ends after `after` and
-        // starts before `before` (JMAP Calendars query filters). An
-        // all-day occurrence is a floating date, made concrete in the
-        // query's `timeZone`, and so is a floating time.
-        if (self.after.is_some() || self.before.is_some())
-            && !crate::recurrence::any_occurrence(
-                &crate::recurrence::Series::of(e).in_frame(&self.frame),
-                &self.frame,
-                self.after,
-                self.before,
-                crate::recurrence::overlaps,
-            )
-        {
-            return false;
-        }
-        // `text` is a SERIES-level test (the query returns series ids):
-        // it searches the master and every live edited occurrence, so an
-        // occurrence retitled alone is found, and it is judged apart from
-        // the time range (an in-window occurrence and an out-of-window
-        // retitled one satisfy the two conditions independently).
-        if let Some(t) = &self.text {
-            let needle = t.to_lowercase();
-            let hit = |ev: &Event| {
-                ev.subject.to_lowercase().contains(&needle)
-                    || ev
-                        .body_text
-                        .as_deref()
-                        .is_some_and(|d| d.to_lowercase().contains(&needle))
-            };
-            let edited = crate::recurrence::Series::of(e).live_overrides();
-            if !hit(e) && !edited.iter().any(|o| hit(&e.materialize(o))) {
-                return false;
+    }
+
+    fn matches(&self, event: &Event, zone: &jiff::tz::TimeZone) -> bool {
+        match self {
+            Self::InCalendar(id) => event.calendar_id == *id,
+            Self::After(bound) => matches_event_bound(event, zone, *bound, true),
+            Self::Before(bound) => matches_event_bound(event, zone, *bound, false),
+            Self::Text(needle) => {
+                let hit = |ev: &Event| {
+                    ev.subject.to_lowercase().contains(needle)
+                        || ev
+                            .body_text
+                            .as_deref()
+                            .is_some_and(|d| d.to_lowercase().contains(needle))
+                };
+                hit(event)
+                    || crate::recurrence::Series::of(event)
+                        .live_overrides()
+                        .iter()
+                        .any(|occ| hit(&event.materialize(occ)))
             }
         }
-        true
     }
 }
 
-fn parse_event_filter(raw: Option<&Value>, tz: &jiff::tz::TimeZone) -> Result<EventFilter, Value> {
-    let mut f = parse_event_conditions(raw, tz)?;
-    if let (Some(a), Some(b)) = (f.after, f.before)
-        && b <= a
-    {
-        return Err(invalid_args(
-            "filter.before must be later than filter.after",
-        ));
-    }
-    f.frame = tz.clone();
-    Ok(f)
-}
+fn matches_event_bound(
+    event: &Event,
+    zone: &jiff::tz::TimeZone,
+    bound: jiff::civil::DateTime,
+    after: bool,
+) -> bool {
+    use crate::timeutil::{civil_utc, instant_to_local, utc};
 
-fn parse_event_conditions(
-    raw: Option<&Value>,
-    tz: &jiff::tz::TimeZone,
-) -> Result<EventFilter, Value> {
-    let mut f = EventFilter {
-        in_calendar: None,
-        after: None,
-        before: None,
-        text: None,
-        frame: jiff::tz::TimeZone::UTC,
+    // All-day midnights are date labels. Floating timed endpoints need
+    // the query frame for durations that cross a clock transition.
+    let labels = event.is_all_day;
+    let series = crate::recurrence::Series::of(event);
+    let series = if labels {
+        series
+    } else {
+        series.in_frame(zone)
     };
-    let Some(v) = raw else { return Ok(f) };
-    if v.is_null() {
-        return Ok(f);
-    }
-    let obj = v
-        .as_object()
-        .ok_or_else(|| invalid_args("filter must be an object"))?;
-    // FilterOperator form (`{ operator, conditions }`): the client only
-    // sends AND, so v0 ANDs every condition regardless of the operator
-    // (OR / NOT are not used on the calendar read path).
-    if obj.contains_key("operator") {
-        let conditions = obj
-            .get("conditions")
-            .and_then(Value::as_array)
-            .ok_or_else(|| invalid_args("filter.conditions must be an array"))?;
-        for c in conditions {
-            apply_event_condition(&mut f, c, tz)?;
+    let local = |ts| {
+        if labels {
+            civil_utc(ts)
+        } else {
+            instant_to_local(ts, zone)
         }
-        return Ok(f);
-    }
-    apply_event_condition(&mut f, v, tz)?;
-    Ok(f)
-}
+    };
 
-fn apply_event_condition(
-    f: &mut EventFilter,
-    c: &Value,
-    tz: &jiff::tz::TimeZone,
-) -> Result<(), Value> {
-    let obj = c
-        .as_object()
-        .ok_or_else(|| invalid_args("filter condition must be an object"))?;
-    for (k, val) in obj {
-        match k.as_str() {
-            "inCalendar" => {
-                f.in_calendar = Some(
-                    val.as_str()
-                        .ok_or_else(|| invalid_args("filter.inCalendar must be a string"))?
-                        .to_string(),
-                );
-            }
-            "after" => f.after = Some(parse_query_bound("after", val, tz)?),
-            "before" => f.before = Some(parse_query_bound("before", val, tz)?),
-            "text" => {
-                f.text = Some(
-                    val.as_str()
-                        .ok_or_else(|| invalid_args("filter.text must be a string"))?
-                        .to_string(),
-                );
-            }
-            other => {
-                return Err(json!({
-                    "type": "unsupportedFilter",
-                    "description": format!("v0 does not support CalendarEvent filter.{other:?}"),
-                }));
-            }
-        }
+    // Beyond this offset envelope, an instant cannot read on the wrong
+    // side of the label in any zone. The hint never decides a match. In
+    // particular, local starts can go backward during a fall transition.
+    let margin = if labels { 0 } else { 26 };
+    let limit = bound
+        .checked_add(jiff::SignedDuration::from_hours(if after {
+            -margin
+        } else {
+            margin
+        }))
+        .ok()
+        .and_then(utc);
+    if after {
+        series
+            .occurrences(limit)
+            .any(|occ| !occ.excluded && local(occ.end) > bound)
+    } else {
+        series
+            .occurrences(None)
+            .take_while(|occ| limit.is_none_or(|stop| occ.start < stop))
+            .any(|occ| !occ.excluded && local(occ.start) < bound)
     }
-    Ok(())
-}
-
-/// A `CalendarEvent/query` `after` / `before` bound. JMAP Calendars
-/// types both as a `LocalDateTime` read in the query's `timeZone`
-/// argument (default `Etc/UTC`), so that is the only form accepted:
-/// a `UTCDate` (`...Z`) or a unix-seconds integer is `invalidArguments`,
-/// as a real server would answer - the mock used to take both, which
-/// hid a client sending the wrong type. Range reads send widened
-/// wall-clock labels and the viewer's zone. The mock resolves each
-/// bound to an instant with its fraction intact.
-fn parse_query_bound(
-    field: &str,
-    val: &Value,
-    tz: &jiff::tz::TimeZone,
-) -> Result<Timestamp, Value> {
-    val.as_str()
-        .and_then(|s| crate::timeutil::parse_local_date_time(s).ok())
-        .and_then(|dt| crate::timeutil::local_to_instant(dt, tz))
-        .ok_or_else(|| {
-            invalid_args(&format!(
-                "filter.{field} must be a JSCalendar LocalDateTime"
-            ))
-        })
 }
 
 // ── CalendarEvent/set ───────────────────────────────────────────────

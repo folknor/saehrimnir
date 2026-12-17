@@ -1292,6 +1292,19 @@ scenario (a second call returns a load-time error).
 and demonstrates the revoked-token-recovery flow harness scripts can
 drive against `/oauth/token` + `/test/oauth/invalidate`.
 
+## JMAP server capabilities (optional)
+
+Set `stalwart_jmap` to advertise `urn:stalwart:jmap` and enable
+the sent-date query dialect described in the JMAP surface. The default
+is false.
+
+```toml
+[jmap]
+stalwart_jmap = true
+```
+
+In Lua, use `jmap({ stalwart_jmap = true })`.
+
 ## CalDAV server capabilities (optional)
 
 ```toml

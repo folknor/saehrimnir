@@ -3,65 +3,23 @@
 use serde_json::{Value, json};
 
 use crate::fixture::{Address, Email};
+use crate::timeutil::floor_second;
 
 use super::{jmap_body_slots, unsupported_filter};
 
-pub(super) enum Filter {
-    And(Vec<Self>),
-    Or(Vec<Self>),
-    Not(Vec<Self>),
+pub(super) enum Condition {
     After(jiff::Timestamp),
     Before(jiff::Timestamp),
+    SentAfter(i64),
+    SentBefore(i64),
     InMailbox(String),
     HasAttachment(bool),
     HasKeyword(String),
     Search(SearchField, String),
 }
 
-impl Filter {
-    pub(super) fn parse(raw: Option<&Value>) -> Result<Self, Value> {
-        match raw {
-            None | Some(Value::Null) => Ok(Self::And(Vec::new())),
-            Some(value) => Self::parse_node(value),
-        }
-    }
-
-    fn parse_node(value: &Value) -> Result<Self, Value> {
-        let object = value
-            .as_object()
-            .ok_or_else(|| invalid("filter must be an object"))?;
-        if let Some(operator) = object.get("operator") {
-            let conditions = object
-                .get("conditions")
-                .and_then(Value::as_array)
-                .filter(|_| object.len() == 2)
-                .ok_or_else(|| {
-                    invalid("FilterOperator must contain only operator and a conditions array")
-                })?;
-            let combine = match operator.as_str() {
-                Some("AND") => Self::And,
-                Some("OR") => Self::Or,
-                Some("NOT") => Self::Not,
-                _ => return Err(invalid("operator must be AND, OR, or NOT")),
-            };
-            let children = conditions
-                .iter()
-                .map(Self::parse_node)
-                .collect::<Result<Vec<_>, _>>()?;
-            return Ok(combine(children));
-        }
-        if object.contains_key("conditions") {
-            return Err(invalid("filter.conditions requires an operator"));
-        }
-
-        let children = object
-            .iter()
-            .map(|(key, value)| Self::parse_condition(key, value))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self::And(children))
-    }
-
-    fn parse_condition(key: &str, value: &Value) -> Result<Self, Value> {
+impl Condition {
+    pub(super) fn parse(key: &str, value: &Value, stalwart: bool) -> Result<Self, Value> {
         let string = || {
             value
                 .as_str()
@@ -70,6 +28,8 @@ impl Filter {
         let field = match key {
             "after" => return parse_utc_date(key, value).map(Self::After),
             "before" => return parse_utc_date(key, value).map(Self::Before),
+            "sentAfter" if stalwart => return parse_sent_bound(key, value).map(Self::SentAfter),
+            "sentBefore" if stalwart => return parse_sent_bound(key, value).map(Self::SentBefore),
             "inMailbox" => return Ok(Self::InMailbox(string()?.to_owned())),
             "hasKeyword" => return Ok(Self::HasKeyword(string()?.to_owned())),
             "hasAttachment" => {
@@ -96,17 +56,24 @@ impl Filter {
 
     pub(super) fn matches(&self, email: &Email) -> bool {
         match self {
-            Self::And(children) => children.iter().all(|child| child.matches(email)),
-            Self::Or(children) => children.iter().any(|child| child.matches(email)),
-            Self::Not(children) => !children.iter().any(|child| child.matches(email)),
             Self::After(after) => email.received_at >= *after,
             Self::Before(before) => email.received_at < *before,
+            Self::SentAfter(after) => floor_second(email.sent_at) > *after,
+            Self::SentBefore(before) => floor_second(email.sent_at) < *before,
             Self::InMailbox(id) => email.mailbox_ids.contains(id),
             Self::HasAttachment(want) => email.has_attachment == *want,
             Self::HasKeyword(keyword) => has_keyword(email, keyword),
             Self::Search(field, needle) => field.matches(email, needle),
         }
     }
+}
+
+fn parse_sent_bound(key: &str, value: &Value) -> Result<i64, Value> {
+    value
+        .as_str()
+        .and_then(|date| crate::timeutil::parse_utc_date(date).ok())
+        .map(floor_second)
+        .ok_or_else(|| invalid(format!("filter.{key} must be a UTCDate")))
 }
 
 pub(super) fn has_keyword(email: &Email, keyword: &str) -> bool {

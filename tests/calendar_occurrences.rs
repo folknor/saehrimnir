@@ -313,7 +313,7 @@ async fn graph_calendar_view_serves_occurrences() {
 }
 
 #[tokio::test]
-async fn jmap_query_matches_by_occurrence() {
+async fn jmap_query_matches_series_with_independent_time_predicates() {
     let (_, _, j) = routers();
     let query = |after: &str, before: &str| {
         json!({
@@ -345,7 +345,17 @@ async fn jmap_query_matches_by_occurrence() {
     )
     .await;
     assert_eq!(ids_of(&v), vec!["ev-daily", "ev-night"]);
-    // The excluded night of 4 April does not match.
+    // This window falls between scheduled nights. Separate occurrences
+    // can satisfy the lower and upper bounds of the unexpanded query.
+    let (_, v) = http(
+        &j,
+        "POST",
+        "/jmap/api",
+        Some(query("2026-03-22T22:00:00", "2026-03-22T23:00:00")),
+    )
+    .await;
+    assert_eq!(ids_of(&v), vec!["ev-daily", "ev-night"]);
+    // The excluded final night cannot supply a qualifying end.
     let (_, v) = http(
         &j,
         "POST",

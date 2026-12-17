@@ -146,6 +146,7 @@ pub struct Fixture {
     pub mailboxes: Vec<Mailbox>,
     pub emails: Vec<Email>,
     pub oauth: OAuthConfig,
+    pub jmap: JmapConfig,
     /// CalDAV server-capability configuration. Defaults to
     /// "advertises RFC 6638 scheduling", which is what every fixture
     /// authored before the block existed gets. See [`CalDavConfig`].
@@ -4326,6 +4327,13 @@ impl Default for CalDavConfig {
     }
 }
 
+/// Fixture-side JMAP capability switches.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct JmapConfig {
+    #[serde(default)]
+    pub stalwart_jmap: bool,
+}
+
 /// Fixture-side SMTP provider behaviour.
 ///
 /// One knob today: whether an accepted submission is filed into the
@@ -6369,6 +6377,8 @@ pub(crate) struct RawFixture {
     #[serde(default)]
     pub(crate) oauth: Option<RawOAuth>,
     #[serde(default)]
+    pub(crate) jmap: JmapConfig,
+    #[serde(default)]
     pub(crate) caldav: Option<RawCalDav>,
     #[serde(default)]
     pub(crate) smtp: Option<RawSmtp>,
@@ -8297,6 +8307,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         mailboxes,
         emails,
         oauth,
+        jmap: raw.jmap,
         caldav,
         smtp,
         announce,
@@ -10102,6 +10113,13 @@ mod tests {
     fn parse(s: &str) -> Result<Fixture, String> {
         let raw: RawFixture = toml::from_str(s).map_err(|e| e.to_string())?;
         normalize(raw)
+    }
+
+    #[test]
+    fn stalwart_jmap_capability_defaults_off_and_loads_from_toml() {
+        assert!(!parse(MINIMAL).unwrap().jmap.stalwart_jmap);
+        let enabled = format!("{MINIMAL}\n[jmap]\nstalwart_jmap = true");
+        assert!(parse(&enabled).unwrap().jmap.stalwart_jmap);
     }
 
     /// `MINIMAL` plus one calendar and one event with `extra` lines.

@@ -295,9 +295,7 @@ impl Until {
             }));
         }
         let at = self.last_instant(zone)?;
-        // A floor, never past the cutoff: `as_second` truncates toward
-        // zero, which rounds a pre-1970 fraction up.
-        let floor = at.as_second() - i64::from(at.subsec_nanosecond() < 0);
+        let floor = crate::timeutil::floor_second(at);
         Some(Self::Utc(Timestamp::from_second(floor).ok()?))
     }
 

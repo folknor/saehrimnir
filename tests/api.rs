@@ -1379,6 +1379,21 @@ async fn contact_card_query_filters_and_paginates() {
     assert_eq!(result["ids"], json!(["contact-001", "contact-002"]));
     assert_eq!(result["total"], 4);
     assert_eq!(result["position"], 0);
+    let v = contacts_jmap_call(
+        "ContactCard/query",
+        json!({
+            "accountId": "account-1", "anchor": "contact-002", "anchorOffset": 1,
+            "position": 100, "limit": 2, "calculateTotal": true
+        }),
+        "q4",
+    )
+    .await;
+    assert_eq!(
+        v["methodResponses"][0][1]["ids"],
+        json!(["contact-003", "contact-100"])
+    );
+    assert_eq!(v["methodResponses"][0][1]["position"], 2);
+    assert_eq!(v["methodResponses"][0][1]["total"], 4);
 }
 
 #[tokio::test]
@@ -1911,7 +1926,13 @@ fn router_with_lua_scenario(scenario: &str) -> axum::Router {
 }
 
 async fn post_jmap(router: axum::Router, body: Value) -> Value {
-    let resp = router
+    let resp = post_jmap_response(router, body).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    body_json(resp).await
+}
+
+async fn post_jmap_response(router: axum::Router, body: Value) -> axum::response::Response {
+    router
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -1921,9 +1942,7 @@ async fn post_jmap(router: axum::Router, body: Value) -> Value {
                 .unwrap(),
         )
         .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    body_json(resp).await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -4942,6 +4961,26 @@ async fn mailbox_query_anchor_continuation_reports_resolved_position() {
 }
 
 #[tokio::test]
+async fn mailbox_query_clamps_extreme_anchor_offsets() {
+    let initial = mailbox_query_call(json!({})).await;
+    let ids = initial[1]["ids"].as_array().unwrap();
+    assert!(ids.len() > 1);
+    for (offset, want_position, want_ids) in [
+        (i64::MAX, ids.len(), json!([])),
+        (i64::MIN, 0, json!([ids[0]])),
+    ] {
+        let result = mailbox_query_call(json!({
+            "anchor": ids[1],
+            "anchorOffset": offset,
+            "limit": 1
+        }))
+        .await;
+        assert_eq!(result[1]["position"], want_position);
+        assert_eq!(result[1]["ids"], want_ids);
+    }
+}
+
+#[tokio::test]
 async fn mailbox_query_unknown_anchor_is_anchor_not_found() {
     let resp = mailbox_query_call(json!({"anchor": "no-such", "anchorOffset": 1})).await;
     assert_eq!(resp[0], "error");
@@ -5460,6 +5499,64 @@ async fn email_query_search_matches_fields_and_validates_the_entire_tree() {
     )
     .await;
     assert_eq!(got["methodResponses"][0][1]["type"], "invalidArguments");
+}
+
+#[tokio::test]
+async fn email_query_stalwart_sent_dates_require_both_opt_ins() {
+    const CAP: &str = "urn:stalwart:jmap";
+    const SCENARIO: &str = r#"
+fixture({ name = "sent-date" })
+account({ id = "acct", name = "test@example.com" })
+mailbox({ id = "in", name = "Inbox", role = "inbox" })
+email({ id = "lo", mailbox_ids = {"in"}, body_text = "sent", sent_at = "1969-12-31T23:59:58Z", received_at = "2026-01-01T00:00:00Z" })
+email({ id = "hit", mailbox_ids = {"in"}, body_text = "sent", sent_at = "1969-12-31T23:59:59Z", received_at = "2026-01-01T00:00:00Z" })
+email({ id = "hi", mailbox_ids = {"in"}, body_text = "sent", sent_at = "1970-01-01T00:00:00Z", received_at = "2026-01-01T00:00:00Z" })
+"#;
+    let disabled = router_with_lua_scenario(SCENARIO);
+    let enabled =
+        router_with_lua_scenario(&format!("{SCENARIO}\njmap({{ stalwart_jmap = true }})"));
+    let session = |app: axum::Router| async move {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/jmap/session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        body_json(response).await
+    };
+    let off = session(disabled.clone()).await;
+    let on = session(enabled.clone()).await;
+    assert!(off["capabilities"][CAP].is_null());
+    assert_eq!(on["capabilities"][CAP], json!({}));
+    assert_ne!(off["state"], on["state"]);
+
+    let mut request = json!({
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", CAP],
+        "methodCalls": [["Email/query", {
+            "accountId": "acct",
+            "filter": {"operator": "AND", "conditions": [
+                {"sentAfter": "1969-12-31T23:59:58.5Z"},
+                {"sentBefore": "1970-01-01T00:00:00.5Z"}
+            ]}
+        }, "q"]]
+    });
+    let response = post_jmap_response(disabled, request.clone()).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["type"],
+        "urn:ietf:params:jmap:error:unknownCapability"
+    );
+
+    let result = post_jmap(enabled.clone(), request.clone()).await;
+    assert_eq!(result["methodResponses"][0][1]["ids"], json!(["hit"]));
+
+    request["using"].as_array_mut().unwrap().pop();
+    let result = post_jmap(enabled, request).await;
+    assert_eq!(result["methodResponses"][0][1]["type"], "unsupportedFilter");
 }
 
 // ── Email/query sort (RFC 8621 §4.4.2) ──────────────────────────────

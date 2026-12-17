@@ -353,12 +353,18 @@ determines totals, positions and anchors. Anchoring on a collapsed-away
 id returns `anchorNotFound`. A missing or null `collapseThreads`
 defaults to false.
 
-The session advertises neither the Cyrus attachment-name capability
-nor the Stalwart sent-date capability. The client verifies attachment
-names through `Email/get` body structure and residual `Email/query`
-calls, and refuses bounded sent-date search on this session.
-`attachmentName`, `sentBefore`, `sentAfter`, and `inThread` return
-`unsupportedFilter` when sent directly.
+The session advertises no Cyrus attachment-name capability. The client
+verifies attachment names through `Email/get` body structure and residual
+`Email/query` calls. `attachmentName` and `inThread` return `unsupportedFilter`.
+
+Set `[jmap] stalwart_jmap = true` in a fixture to advertise `urn:stalwart:jmap`
+in the session's top-level capabilities. A query using `sentBefore` or
+`sentAfter` must list that capability in the request's `using` array.
+Without it those conditions return `unsupportedFilter`. Requesting the
+capability on a session where it is disabled returns an HTTP 400
+`unknownCapability` problem before any calls run. Both filters take
+`UTCDate` bounds. The mock floors each bound and the message's `sentAt` to
+the containing Unix second. Equality matches neither condition. Standard `after` and `before` still compare `receivedAt`.
 
 ## `Mailbox/query` shape
 
@@ -1340,8 +1346,9 @@ nothing carries to it.
 - `ContactCard/query` - `Email/query`-shaped envelope. Supports
   `inAddressBook` (folder membership) and `text` (case-insensitive
   substring over display name + email address) filters, plus
-  `position` / `limit` / `calculateTotal`. Ids sort ascending for
-  byte-stable paging.
+  `position`, `limit`, `calculateTotal`, and anchor continuation. Ids
+  sort ascending. An anchor is resolved against the filtered result set;
+  an absent anchor returns `anchorNotFound`.
 - `ContactCard/changes` - the account-wide walk
   (`contact_delta_since_any`; JMAP has no per-address-book filter on
   `/changes`). A card moved between address books is one update here,
@@ -1537,16 +1544,32 @@ objects. The wire shape needs:
   whole when its master or an edited occurrence passes the guard.
   Search can use `text` and omit cancelled results after hydration.
 
-  The mock accepts `position`, `limit`, and `calculateTotal`. It sorts
-  by `start` ascending with an id tiebreak. One live occurrence must
-  end strictly after `after` and start strictly before `before`. The
-  shared recurrence expander handles exclusions and overrides, and the
-  response lists stored event ids. Bounds are JSCalendar
-  `LocalDateTime`s (no suffix, upper-case `T`, normalised fraction
-  kept). The mock resolves them to instants in the query's `timeZone`
-  (an IANA id, default `Etc/UTC`) and frames floating events and all-day
-  dates in that zone. A `UTCDate`, a unix integer, an unknown zone, or
-  `before` resolving at or before `after` is `invalidArguments`.
+  The mock accepts `position`, `limit`, `calculateTotal`, and
+  `anchor` / `anchorOffset`. It sorts by `start` ascending with an id
+  tiebreak and resolves the anchor against those filtered, sorted ids.
+  An absent anchor returns `anchorNotFound`.
+
+  Filters accept nested `AND`, `OR` and `NOT`. `NOT` matches
+  when none of its children match. Every branch is validated before
+  evaluation. Malformed operators return `invalidArguments`, and unknown
+  conditions return `unsupportedFilter`.
+
+  The query returns stored series ids. Each time predicate matches
+  independently, as specified for unexpanded series in
+  [JMAP Calendars draft-26 section 5.11.1](https://www.ietf.org/archive/id/draft-ietf-jmap-calendars-26.html#section-5.11.1).
+  A live occurrence must end strictly after `after`, and a live
+  occurrence must start strictly before `before`. A recurring series
+  may therefore match even if no occurrence overlaps the window.
+  Exclusions and overrides apply to each occurrence before evaluation.
+
+  Bounds are JSCalendar `LocalDateTime`s (no suffix, upper-case `T`,
+  fractional precision kept). Timed occurrence endpoints are read as
+  civil labels in the query's `timeZone` (an IANA id, default `Etc/UTC`).
+  Floating endpoints and durations are evaluated in that zone. All-day
+  events compare their date labels at midnight. Gap labels are valid
+  thresholds, and the repeated readings of a fold compare by their
+  local digits. A `UTCDate`, a Unix integer or an unknown zone returns
+  `invalidArguments`.
 - `recurrenceRules`: every JSCalendar `RecurrenceRule` property is
   stored or refused (`invalidProperties`): a sub-daily `frequency`, a
   non-Gregorian `rscale`, a `skip` other than `omit`, a leap month, an

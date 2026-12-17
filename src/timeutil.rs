@@ -32,6 +32,12 @@ pub fn civil_utc(ts: Timestamp) -> civil::DateTime {
     Offset::UTC.to_datetime(ts)
 }
 
+/// The whole Unix second containing this instant. Jiff truncates toward
+/// zero, which puts a pre-epoch fraction in the following second.
+pub(crate) fn floor_second(ts: Timestamp) -> i64 {
+    ts.as_second() - i64::from(ts.subsec_nanosecond() < 0)
+}
+
 /// Render an instant as an RFC 2822 date-time, the form a mail `Date:`
 /// header takes: `Thu, 15 Jan 2026 10:00:00 +0000`. Spelled out via
 /// `strftime` rather than `jiff::fmt::rfc2822` because that printer

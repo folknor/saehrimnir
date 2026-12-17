@@ -174,6 +174,7 @@ struct Builder {
     calendars: Vec<crate::fixture::RawCalendar>,
     events: Vec<crate::fixture::RawEvent>,
     oauth: Option<RawOAuth>,
+    jmap: Option<crate::fixture::JmapConfig>,
     /// CalDAV server-capability block set via `caldav({...})`.
     caldav: Option<crate::fixture::RawCalDav>,
     /// SMTP provider block set via `smtp({...})`.
@@ -239,6 +240,7 @@ impl Builder {
             mailboxes: self.mailboxes,
             emails: self.emails,
             oauth: self.oauth,
+            jmap: self.jmap.unwrap_or_default(),
             caldav: self.caldav,
             smtp: self.smtp,
             announce: self.announce,
@@ -277,6 +279,7 @@ fn install_builders(state: &mut State) -> dellingr::Result<()> {
         ("fixture", builder_fixture),
         ("account", builder_account),
         ("oauth", builder_oauth),
+        ("jmap", builder_jmap),
         ("caldav", builder_caldav),
         ("smtp", builder_smtp),
         ("announce", builder_announce),
@@ -437,6 +440,18 @@ fn builder_oauth(state: &mut State) -> dellingr::Result<u8> {
         return fail(state, "oauth { ... } may only be called once");
     }
     builder.oauth = Some(RawOAuth { enforce, issuer });
+    Ok(0)
+}
+
+/// Lua twin of the TOML [jmap] table.
+fn builder_jmap(state: &mut State) -> dellingr::Result<u8> {
+    require_one_table_arg(state, "jmap")?;
+    let stalwart_jmap = read_bool_opt(state, 1, "stalwart_jmap")?.unwrap_or(false);
+    let builder = builder_mut(state)?;
+    if builder.jmap.is_some() {
+        return fail(state, "jmap { ... } may only be called once");
+    }
+    builder.jmap = Some(crate::fixture::JmapConfig { stalwart_jmap });
     Ok(0)
 }
 

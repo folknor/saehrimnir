@@ -426,6 +426,9 @@ fn session_document(
         }),
     );
     top_caps.insert("urn:ietf:params:jmap:mail".to_string(), json!({}));
+    if fixture.jmap.stalwart_jmap {
+        top_caps.insert(jmap::STALWART_CAPABILITY.to_string(), json!({}));
+    }
     // Keep the session-level advertisement aligned with the window in
     // every Submission account's capability block.
     top_caps.insert(
@@ -551,6 +554,24 @@ async fn api(
     // Reject the envelope before any method call runs or is logged.
     if let Some(problem) = jmap_limits::calls_problem(req.method_calls.len()) {
         return Err(problem_response(StatusCode::BAD_REQUEST, &problem));
+    }
+    if req.uses_stalwart()
+        && !state
+            .shared
+            .fixture
+            .read()
+            .expect("fixture lock poisoned")
+            .jmap
+            .stalwart_jmap
+    {
+        return Err(problem_response(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "type": "urn:ietf:params:jmap:error:unknownCapability",
+                "status": 400,
+                "detail": format!("The session does not advertise {}", jmap::STALWART_CAPABILITY),
+            }),
+        ));
     }
     state.shared.latency.sleep_for("jmap").await;
     // Record one request-log entry per method-call in the envelope so

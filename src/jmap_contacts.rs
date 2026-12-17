@@ -33,15 +33,8 @@ use crate::fixture::{
     ContactPhoto, Fixture, MutationDiff, carry_hidden,
 };
 use crate::jmap::{invalid_property, parse_patch, set_error};
+use crate::jmap_query::{QueryKind, QueryWindow};
 use crate::jmap_scope::{CreatedIds, SetScope};
-
-/// Server-side cap on `ContactCard/query` `limit` (mirrors
-/// `Email/query`).
-const QUERY_LIMIT_CAP: u64 = 256;
-/// Default page size when the client omits `limit`.
-const QUERY_LIMIT_DEFAULT: u64 = 50;
-
-// ── AddressBook/get ─────────────────────────────────────────────────
 
 /// RFC 9610 §1.4 (a JMAP `/get`). Projects each fixture
 /// `ContactFolder` to an AddressBook. The client reads `id`, `name`,
@@ -356,37 +349,11 @@ fn card_map(c: &Contact) -> Map<String, Value> {
 // `expect()` calls below are bounds-checked one line above each use
 // (position/limit non-negative, start/end <= matches.len()); they
 // cannot panic and are not wire errors to surface.
-#[allow(clippy::unwrap_in_result)]
 pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
     let filter = parse_filter(args.get("filter"))?;
 
-    let position = match args.get("position") {
-        None | Some(Value::Null) => 0u64,
-        Some(v) => {
-            let n = v
-                .as_i64()
-                .ok_or_else(|| invalid_args("position must be an integer"))?;
-            if n < 0 {
-                return Err(invalid_args("negative position not supported in v0"));
-            }
-            u64::try_from(n).expect("position non-negative checked above")
-        }
-    };
-    let limit = match args.get("limit") {
-        None | Some(Value::Null) => QUERY_LIMIT_DEFAULT,
-        Some(v) => {
-            let n = v
-                .as_i64()
-                .ok_or_else(|| invalid_args("limit must be an integer"))?;
-            if n < 0 {
-                return Err(invalid_args("limit must be non-negative"));
-            }
-            u64::try_from(n)
-                .expect("limit non-negative checked above")
-                .min(QUERY_LIMIT_CAP)
-        }
-    };
+    let window = QueryWindow::parse(args, QueryKind::Records)?;
     let calculate_total = args
         .get("calculateTotal")
         .and_then(Value::as_bool)
@@ -398,10 +365,9 @@ pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Valu
         .collect();
     matches.sort_by(|a, b| a.id.cmp(&b.id));
 
-    let total = matches.len() as u64;
-    let start = usize::try_from(position.min(total)).expect("start <= matches.len()");
-    let end = usize::try_from((position + limit).min(total)).expect("end <= matches.len()");
-    let ids: Vec<Value> = matches[start..end]
+    let total = matches.len();
+    let page = window.resolve(&matches, |c| c.id.as_str())?;
+    let ids: Vec<Value> = matches[page.range]
         .iter()
         .map(|c| Value::String(c.id.clone()))
         .collect();
@@ -413,7 +379,7 @@ pub(crate) fn contact_card_query(fixture: &Fixture, args: &Value) -> Result<Valu
         Value::String(fixture.state_for(account_id).to_string()),
     );
     out.insert("canCalculateChanges".into(), Value::Bool(false));
-    out.insert("position".into(), Value::Number(position.into()));
+    out.insert("position".into(), Value::Number(page.position.into()));
     out.insert("ids".into(), Value::Array(ids));
     if calculate_total {
         out.insert("total".into(), Value::Number(total.into()));

@@ -173,6 +173,143 @@ async fn calendar_event_query_filters_by_calendar_and_range() {
 }
 
 #[tokio::test]
+async fn calendar_event_query_pages_nested_filters_and_validates_all_branches() {
+    let r = router();
+    let nested = json!({"operator": "OR", "conditions": [
+        {"operator": "NOT", "conditions": [{"text": "quarterly"}]},
+        {"text": "quarterly"}
+    ]});
+    let page = jmap_call(
+        &r,
+        "CalendarEvent/query",
+        json!({
+            "accountId": "account-1", "filter": nested, "limit": 1,
+            "anchor": "ev-001", "anchorOffset": 1, "position": 99, "calculateTotal": true
+        }),
+    )
+    .await;
+    assert_eq!(page[1]["ids"], json!(["ev-002"]));
+    assert_eq!(page[1]["position"], 1);
+    assert_eq!(page[1]["total"], 2);
+
+    for (filter, error) in [
+        (
+            json!({"operator": "XOR", "conditions": []}),
+            "invalidArguments",
+        ),
+        (
+            json!({"operator": "AND", "conditions": [], "text": "quarterly"}),
+            "invalidArguments",
+        ),
+        (
+            json!({"operator": "OR", "conditions": [{}, {"newProp": true}]}),
+            "unsupportedFilter",
+        ),
+    ] {
+        let result = jmap_call(
+            &r,
+            "CalendarEvent/query",
+            json!({
+                "accountId": "account-1", "filter": filter
+            }),
+        )
+        .await;
+        assert_eq!(result[1]["type"], error, "{result}");
+    }
+    let result = jmap_call(
+        &r,
+        "CalendarEvent/query",
+        json!({
+            "accountId": "account-1", "filter": {"text": "quarterly"}, "anchor": "ev-001"
+        }),
+    )
+    .await;
+    assert_eq!(result[1]["type"], "anchorNotFound");
+}
+
+#[tokio::test]
+async fn calendar_event_query_compares_civil_labels_across_clock_changes() {
+    let r = router();
+    let created = jmap_call(
+        &r,
+        "CalendarEvent/set",
+        json!({
+            "accountId": "account-1",
+            "create": {
+                "first": {"calendarIds": {"cal-work": true}, "title": "Fold first",
+                    "start": "2026-10-25T00:45:00", "timeZone": "UTC", "duration": "PT0S"},
+                "second": {"calendarIds": {"cal-work": true}, "title": "Fold second",
+                    "start": "2026-10-25T01:15:00", "timeZone": "UTC", "duration": "PT0S"},
+                "gap": {"calendarIds": {"cal-work": true}, "title": "Gap",
+                    "start": "2026-03-29T01:05:00", "timeZone": "UTC", "duration": "PT0S"}
+            }
+        }),
+    )
+    .await;
+    let query = |filter| {
+        jmap_call(
+            &r,
+            "CalendarEvent/query",
+            json!({
+                "accountId": "account-1", "timeZone": "Europe/Oslo", "filter": filter
+            }),
+        )
+    };
+    let second = created[1]["created"]["second"]["id"].as_str().unwrap();
+    let gap = created[1]["created"]["gap"]["id"].as_str().unwrap();
+    let result = query(json!({"text": "Fold", "before": "2026-10-25T02:30:00"})).await;
+    assert_eq!(result[1]["ids"], json!([second]));
+    let result = query(json!({"text": "Fold", "before": "2026-10-25T02:15:00"})).await;
+    assert_eq!(result[1]["ids"], json!([]));
+    let result = query(json!({"text": "Fold", "after": "2026-10-25T02:45:00"})).await;
+    assert_eq!(result[1]["ids"], json!([]));
+    let result = query(json!({
+        "text": "Gap", "after": "2026-03-29T02:45:00", "before": "2026-03-29T03:15:00"
+    }))
+    .await;
+    assert_eq!(result[1]["ids"], json!([gap]));
+}
+
+#[tokio::test]
+async fn calendar_event_query_places_floating_duration_in_query_zone() {
+    let fix = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+    let shared = SharedHandles::for_test(fix);
+    let dav = saehrimnir::caldav::router(saehrimnir::caldav::AppState {
+        shared: shared.clone(),
+    });
+    let jmap = routes::router(routes::AppState::for_test(shared));
+    let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:floating-gap\r\n\
+                DTSTART:20260329T013000\r\nDURATION:PT1H\r\nSUMMARY:Floating gap\r\n\
+                END:VEVENT\r\nEND:VCALENDAR\r\n";
+    let response = dav
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/calendars/account-1/cal-work/floating-gap.ics")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let query = |zone| {
+        jmap_call(
+            &jmap,
+            "CalendarEvent/query",
+            json!({
+                "accountId": "account-1", "timeZone": zone,
+                "filter": {"text": "Floating gap", "after": "2026-03-29T03:00:00"}
+            }),
+        )
+    };
+    let oslo = query("Europe/Oslo").await;
+    assert_eq!(oslo[1]["ids"], json!(["floating-gap"]));
+    let utc = query("Etc/UTC").await;
+    assert_eq!(utc[1]["ids"], json!([]));
+}
+
+#[tokio::test]
 async fn session_advertises_calendars_when_fixture_has_calendars() {
     let resp = router()
         .oneshot(

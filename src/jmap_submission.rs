@@ -208,11 +208,8 @@ pub(crate) fn email_submission_query(fix: &Fixture, args: &Value) -> Result<Valu
     }
     let filter: Option<SubmissionFilter> = serde_json::from_value(args["filter"].clone())
         .map_err(|_| json!({ "type": "unsupportedFilter" }))?;
-    let limit: Option<usize> = serde_json::from_value(args["limit"].clone())
-        .map_err(|_| json!({ "type": "invalidArguments", "description": "limit must be an unsigned integer" }))?;
-    let position: Option<i64> = serde_json::from_value(args["position"].clone()).map_err(
-        |_| json!({ "type": "invalidArguments", "description": "position must be an integer" }),
-    )?;
+    let window =
+        crate::jmap_query::QueryWindow::parse(args, crate::jmap_query::QueryKind::Submission)?;
     let calculate_total: Option<bool> = serde_json::from_value(args["calculateTotal"].clone())
         .map_err(|_| json!({ "type": "invalidArguments", "description": "calculateTotal must be a boolean" }))?;
     let matches: Vec<_> = fix
@@ -224,22 +221,14 @@ pub(crate) fn email_submission_query(fix: &Fixture, args: &Value) -> Result<Valu
         .filter(|row| filter.as_ref().is_none_or(|filter| filter.matches(row)))
         .collect();
     let total = matches.len();
-    let position = match position.unwrap_or(0) {
-        n if n < 0 => total.saturating_sub(usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX)),
-        n => usize::try_from(n).unwrap_or(usize::MAX).min(total),
-    };
-    let ids: Vec<_> = matches
-        .iter()
-        .skip(position)
-        .take(limit.unwrap_or(total))
-        .map(|row| &row.id)
-        .collect();
+    let page = window.resolve(&matches, |row| row.id.as_str())?;
+    let ids: Vec<_> = matches[page.range].iter().map(|row| &row.id).collect();
     let mut result = json!({
         "accountId": account_id,
         "queryState": state(fix, account_id),
         "canCalculateChanges": false,
         "ids": ids,
-        "position": position,
+        "position": page.position,
     });
     if calculate_total == Some(true) {
         result["total"] = json!(total);

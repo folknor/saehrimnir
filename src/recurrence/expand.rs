@@ -572,8 +572,8 @@ pub fn framed(occ: &Occurrence, all_day: bool, frame: &TimeZone) -> (Timestamp, 
     (at(occ.start), at(occ.end))
 }
 
-/// The half-open overlap Google (`timeMin` / `timeMax`), Graph
-/// (`calendarView`) and JMAP (`after` / `before`) use: the occurrence
+/// The half-open overlap Google (`timeMin` / `timeMax`) and Graph
+/// (`calendarView`) use: the occurrence
 /// ends strictly after the lower bound and starts strictly before the
 /// upper one. An absent bound is open.
 pub fn overlaps(

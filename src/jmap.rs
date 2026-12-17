@@ -12,19 +12,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::fixture::{Address, Attachment, Body, Disposition, Email, Fixture, Mailbox};
+use crate::jmap_query::{QueryKind, QueryWindow};
 use crate::jmap_scope::{CreatedIds, SetScope};
 use crate::shared::FixtureHandle;
+
+pub(crate) const STALWART_CAPABILITY: &str = "urn:stalwart:jmap";
 
 /// Wire-level request envelope.
 #[derive(Debug, Deserialize)]
 pub struct JmapRequest {
-    #[allow(dead_code)]
     pub using: Vec<String>,
     #[serde(rename = "methodCalls")]
     pub method_calls: Vec<MethodCall>,
     /// RFC 8620 §3.3 `Id[Id]`: seeds the request-wide creation-id map.
     #[serde(rename = "createdIds", default)]
     pub created_ids: Option<std::collections::BTreeMap<String, String>>,
+}
+
+impl JmapRequest {
+    pub(crate) fn uses_stalwart(&self) -> bool {
+        self.using.iter().any(|cap| cap == STALWART_CAPABILITY)
+    }
 }
 
 /// Wire-level response envelope.
@@ -53,6 +61,7 @@ pub fn handle(
     dispatcher: Option<&std::sync::Arc<crate::lua::Dispatcher>>,
     req: JmapRequest,
 ) -> JmapResponse {
+    let uses_stalwart = req.uses_stalwart();
     let mut responses = Vec::with_capacity(req.method_calls.len());
     // Prior results in this envelope, keyed by callId, so a later
     // method can resolve an RFC 8620 §3.7 back-reference against an
@@ -73,9 +82,12 @@ pub fn handle(
             dispatcher,
             &name,
             &args,
-            &prior,
-            &mut created,
-            &mut implicit,
+            CallContext {
+                uses_stalwart,
+                prior: &prior,
+                created: &mut created,
+                implicit: &mut implicit,
+            },
         );
         prior.push((call_id.clone(), out_args.clone()));
         responses.push((out_name, out_args, call_id.clone()));
@@ -111,10 +123,20 @@ fn dispatch(
         dispatcher,
         name,
         args,
-        prior,
-        &mut CreatedIds::default(),
-        &mut Vec::new(),
+        CallContext {
+            uses_stalwart: false,
+            prior,
+            created: &mut CreatedIds::default(),
+            implicit: &mut Vec::new(),
+        },
     )
+}
+
+struct CallContext<'a> {
+    uses_stalwart: bool,
+    prior: &'a [(String, Value)],
+    created: &'a mut CreatedIds,
+    implicit: &'a mut Vec<(String, Value)>,
 }
 
 /// Dispatch one method call. `implicit` collects the responses of any
@@ -125,17 +147,14 @@ fn dispatch_with_implicit(
     dispatcher: Option<&std::sync::Arc<crate::lua::Dispatcher>>,
     name: &str,
     args: &Value,
-    prior: &[(String, Value)],
-    created: &mut CreatedIds,
-    implicit: &mut Vec<(String, Value)>,
+    context: CallContext<'_>,
 ) -> (String, Value) {
     // Advertised limits (see `jmap_limits`): checked before the Lua
     // override so a script cannot mask them.
     if let Err(err) = crate::jmap_limits::preflight(name, args) {
         return ("error".to_string(), err);
     }
-    let (out_name, out_args) =
-        dispatch_unchecked(fixture, dispatcher, name, args, prior, created, implicit);
+    let (out_name, out_args) = dispatch_unchecked(fixture, dispatcher, name, args, context);
     if out_name == name
         && let Err(err) = crate::jmap_limits::check_get_all(name, args, &out_args)
     {
@@ -149,10 +168,14 @@ fn dispatch_unchecked(
     dispatcher: Option<&std::sync::Arc<crate::lua::Dispatcher>>,
     name: &str,
     args: &Value,
-    prior: &[(String, Value)],
-    created: &mut CreatedIds,
-    implicit: &mut Vec<(String, Value)>,
+    context: CallContext<'_>,
 ) -> (String, Value) {
+    let CallContext {
+        uses_stalwart,
+        prior,
+        created,
+        implicit,
+    } = context;
     // Reactive callback: a registered handler can override the
     // method response. Surfaced fields: `account_id` (when present),
     // and `ids` as a 1-based Lua array when the call carries a
@@ -250,7 +273,7 @@ fn dispatch_unchecked(
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
         },
-        "Email/query" => match email_query(&fix, args) {
+        "Email/query" => match email_query(uses_stalwart && fix.jmap.stalwart_jmap, &fix, args) {
             Ok(v) => (name.to_string(), v),
             Err(err) => ("error".to_string(), err),
         },
@@ -664,9 +687,6 @@ fn optional_bool(args: &Value, key: &str) -> Result<bool, Value> {
 /// `Mailbox/get`s each page. Before it existed the dispatcher answered
 /// `unknownMethod`, which the client maps to `CapabilityChanged`, so every
 /// JMAP initial sync terminated in mailbox inventory.
-// The `expect`s convert bounded mailbox counts / clamped indices; they
-// cannot fire and are not wire errors.
-#[allow(clippy::unwrap_in_result)]
 fn mailbox_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?;
     let filter = match args.get("filter") {
@@ -677,33 +697,7 @@ fn mailbox_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let sort_as_tree = optional_bool(args, "sortAsTree")?;
     let filter_as_tree = optional_bool(args, "filterAsTree")?;
 
-    let position = match args.get("position") {
-        None | Some(Value::Null) => 0i64,
-        Some(v) => v.as_i64().ok_or_else(
-            || json!({"type": "invalidArguments", "description": "position must be an integer"}),
-        )?,
-    };
-    let limit = match args.get("limit") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let n = v.as_u64().ok_or_else(|| {
-                json!({"type": "invalidArguments", "description": "limit must be a non-negative integer"})
-            })?;
-            Some(n)
-        }
-    };
-    let anchor = match args.get("anchor") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_str().ok_or_else(
-            || json!({"type": "invalidArguments", "description": "anchor must be a string"}),
-        )?),
-    };
-    let anchor_offset = match args.get("anchorOffset") {
-        None | Some(Value::Null) => 0i64,
-        Some(v) => v.as_i64().ok_or_else(|| {
-            json!({"type": "invalidArguments", "description": "anchorOffset must be an integer"})
-        })?,
-    };
+    let window = QueryWindow::parse(args, QueryKind::Mailbox)?;
     let calculate_total = optional_bool(args, "calculateTotal")?;
 
     let mut all: Vec<&Mailbox> = fixture.mailboxes_for(account_id).collect();
@@ -772,33 +766,8 @@ fn mailbox_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     };
     let matches: Vec<&Mailbox> = ordered.into_iter().filter(|m| included(m)).collect();
     let total = matches.len();
-
-    let start = if let Some(anchor_id) = anchor {
-        let Some(idx) = matches.iter().position(|m| m.id == anchor_id) else {
-            return Err(json!({
-                "type": "anchorNotFound",
-                "description": format!("anchor {anchor_id:?} is not in the query results"),
-            }));
-        };
-        let idx = i64::try_from(idx).expect("mailbox count fits in i64");
-        usize::try_from((idx + anchor_offset).max(0)).expect("clamped at zero")
-    } else if position < 0 {
-        // RFC 8620 §5.5: a negative position counts back from the end,
-        // clamped at the head.
-        let total_i = i64::try_from(total).expect("mailbox count fits in i64");
-        usize::try_from((total_i + position).max(0)).expect("clamped at zero")
-    } else {
-        usize::try_from(position).unwrap_or(usize::MAX)
-    };
-    let start = start.min(total);
-    let capped = limit.map(|n| n.min(QUERY_LIMIT_CAP));
-    let end = match capped {
-        Some(n) => start
-            .saturating_add(usize::try_from(n).unwrap_or(usize::MAX))
-            .min(total),
-        None => total,
-    };
-    let ids: Vec<Value> = matches[start..end]
+    let page = window.resolve(&matches, |m| m.id.as_str())?;
+    let ids: Vec<Value> = matches[page.range]
         .iter()
         .map(|m| Value::String(m.id.clone()))
         .collect();
@@ -813,14 +782,12 @@ fn mailbox_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         Value::String(fixture.state_for(account_id).to_string()),
     );
     out.insert("canCalculateChanges".to_string(), Value::Bool(false));
-    out.insert("position".to_string(), Value::Number(start.into()));
+    out.insert("position".to_string(), Value::Number(page.position.into()));
     out.insert("ids".to_string(), Value::Array(ids));
     if calculate_total {
         out.insert("total".to_string(), Value::Number(total.into()));
     }
-    if let (Some(asked), Some(served)) = (limit, capped)
-        && asked != served
-    {
+    if let Some(served) = page.reduced_limit {
         out.insert("limit".to_string(), Value::Number(served.into()));
     }
     Ok(Value::Object(out))
@@ -862,8 +829,6 @@ fn my_rights_all_true() -> Value {
 
 // ── Email/query ─────────────────────────────────────────────────────
 
-/// Server-side cap on `limit`. Above this we silently truncate.
-const QUERY_LIMIT_CAP: u64 = 256;
 // ── /changes ────────────────────────────────────────────────────────
 //
 // RFC 8620 section 5.2, for every JMAP type the mock tracks: Email and
@@ -974,15 +939,9 @@ fn require_since_state(args: &Value) -> Result<&str, Value> {
         })
 }
 
-/// Default page size when the client omits `limit`.
-const QUERY_LIMIT_DEFAULT: u64 = 50;
-
 /// RFC 8621 §4.4. Filter account-visible mail, sort it, optionally
 /// keep the first match per thread, and then take the requested page.
-// `expect()` calls inside this fn are bounds-checked one line above
-// each use - they cannot panic and aren't wire errors to surface.
-#[allow(clippy::unwrap_in_result)]
-fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
+fn email_query(stalwart: bool, fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = args
         .get("accountId")
         .and_then(Value::as_str)
@@ -999,7 +958,9 @@ fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         }));
     }
 
-    let filter = email_filter::Filter::parse(args.get("filter"))?;
+    let filter = crate::jmap_filter::Filter::parse(args.get("filter"), |key, value| {
+        email_filter::Condition::parse(key, value, stalwart)
+    })?;
     let collapse_threads = match args.get("collapseThreads") {
         None | Some(Value::Null) => false,
         Some(value) => value.as_bool().ok_or_else(|| {
@@ -1010,63 +971,7 @@ fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         })?,
     };
 
-    let position = match args.get("position") {
-        None | Some(Value::Null) => 0i64,
-        Some(v) => v.as_i64().ok_or_else(|| {
-            json!({
-                "type": "invalidArguments",
-                "description": "position must be an integer",
-            })
-        })?,
-    };
-    if position < 0 {
-        return Err(json!({
-            "type": "invalidArguments",
-            "description": "negative position not supported in v0",
-        }));
-    }
-    let position = u64::try_from(position).expect("position non-negative checked above");
-
-    let limit = match args.get("limit") {
-        None | Some(Value::Null) => QUERY_LIMIT_DEFAULT,
-        Some(v) => {
-            let n = v.as_i64().ok_or_else(|| {
-                json!({
-                    "type": "invalidArguments",
-                    "description": "limit must be an integer",
-                })
-            })?;
-            if n < 0 {
-                return Err(json!({
-                    "type": "invalidArguments",
-                    "description": "limit must be non-negative",
-                }));
-            }
-            u64::try_from(n)
-                .expect("limit non-negative checked above")
-                .min(QUERY_LIMIT_CAP)
-        }
-    };
-
-    let anchor = match args.get("anchor") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_str().ok_or_else(|| {
-            json!({
-                "type": "invalidArguments",
-                "description": "anchor must be a string",
-            })
-        })?),
-    };
-    let anchor_offset = match args.get("anchorOffset") {
-        None | Some(Value::Null) => 0i64,
-        Some(v) => v.as_i64().ok_or_else(|| {
-            json!({
-                "type": "invalidArguments",
-                "description": "anchorOffset must be an integer",
-            })
-        })?,
-    };
-
+    let window = QueryWindow::parse(args, QueryKind::Records)?;
     let calculate_total = args
         .get("calculateTotal")
         .and_then(Value::as_bool)
@@ -1081,7 +986,7 @@ fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
     // comparators in order, then `id` ascending as the final tiebreak.
     let mut matches: Vec<&crate::fixture::Email> = fixture
         .jmap_emails_for(account_id)
-        .filter(|e| filter.matches(e))
+        .filter(|e| filter.matches(&|condition| condition.matches(e)))
         .collect();
     if sort.is_empty() {
         matches.sort_by(|a, b| {
@@ -1109,33 +1014,9 @@ fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         matches.retain(|email| threads.insert(email.thread_id.as_str()));
     }
 
-    // RFC 8620 section 5.5: when `anchor` is supplied it OVERRIDES
-    // `position` - the window starts at the anchor's index in the current
-    // result set plus `anchorOffset` (clamped at the list head for a
-    // negative overshoot). An anchor absent from the result set is a hard
-    // `anchorNotFound` error, never a silent fallback to `position`:
-    // the client's inventory walk anchors every page after the first on the
-    // previous page's last id and terminates with a contract violation
-    // if any continuation page returns that id again.
-    let position = if let Some(anchor_id) = anchor {
-        let Some(idx) = matches.iter().position(|e| e.id == anchor_id) else {
-            return Err(json!({
-                "type": "anchorNotFound",
-                "description": format!("anchor {anchor_id:?} is not in the query results"),
-            }));
-        };
-        let idx = i64::try_from(idx).expect("fixture email count fits in i64");
-        u64::try_from(idx.saturating_add(anchor_offset).max(0)).expect("clamped at zero")
-    } else {
-        position
-    };
-
-    let total = matches.len() as u64;
-    // start/end are bounded by `total = matches.len()` which already
-    // fits in usize (it came from a Vec).
-    let start = usize::try_from(position.min(total)).expect("start <= matches.len()");
-    let end = usize::try_from((position + limit).min(total)).expect("end <= matches.len()");
-    let ids: Vec<Value> = matches[start..end]
+    let total = matches.len();
+    let page = window.resolve(&matches, |e| e.id.as_str())?;
+    let ids: Vec<Value> = matches[page.range]
         .iter()
         .map(|e| Value::String(e.id.clone()))
         .collect();
@@ -1150,7 +1031,7 @@ fn email_query(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         Value::String(fixture.state_for(account_id).to_string()),
     );
     out.insert("canCalculateChanges".to_string(), Value::Bool(false));
-    out.insert("position".to_string(), Value::Number(position.into()));
+    out.insert("position".to_string(), Value::Number(page.position.into()));
     out.insert("ids".to_string(), Value::Array(ids));
     if calculate_total {
         out.insert("total".to_string(), Value::Number(total.into()));
@@ -4400,6 +4281,7 @@ mod tests {
                 },
             ],
             oauth: crate::fixture::OAuthConfig::default(),
+            jmap: crate::fixture::JmapConfig::default(),
             caldav: crate::fixture::CalDavConfig::default(),
             smtp: crate::fixture::SmtpConfig::default(),
             announce: vec![],
@@ -4686,6 +4568,7 @@ mod tests {
                 email("d", "mb-archive", mk(2026, 1, 15, 9)),
             ],
             oauth: crate::fixture::OAuthConfig::default(),
+            jmap: crate::fixture::JmapConfig::default(),
             caldav: crate::fixture::CalDavConfig::default(),
             smtp: crate::fixture::SmtpConfig::default(),
             announce: vec![],
@@ -4722,7 +4605,7 @@ mod tests {
     #[test]
     fn email_query_sorts_desc_by_received_at_with_id_tiebreak() {
         let f = fix_for_query();
-        let resp = email_query(&f, &json!({"accountId": "acct"})).unwrap();
+        let resp = email_query(false, &f, &json!({"accountId": "acct"})).unwrap();
         let ids: Vec<&str> = resp
             .get("ids")
             .unwrap()
@@ -4739,6 +4622,7 @@ mod tests {
     fn email_query_in_mailbox_filter() {
         let f = fix_for_query();
         let resp = email_query(
+            false,
             &f,
             &json!({"accountId": "acct", "filter": {"inMailbox": "mb-archive"}}),
         )
@@ -4759,7 +4643,12 @@ mod tests {
         let f = fix_for_query();
         // 2026-01-15T11:00:00Z -> matches "a", "a2", "b".
         let ts = utc_ymd_hms(2026, 1, 15, 11, 0, 0).unwrap().as_second();
-        let resp = email_query(&f, &json!({"accountId": "acct", "filter": {"after": ts}})).unwrap();
+        let resp = email_query(
+            false,
+            &f,
+            &json!({"accountId": "acct", "filter": {"after": ts}}),
+        )
+        .unwrap();
         let ids: Vec<&str> = resp
             .get("ids")
             .unwrap()
@@ -4777,6 +4666,7 @@ mod tests {
         // Same cutoff as the unix-seconds test, expressed as a JMAP
         // UTCDate string per RFC 8621 §4.4.1.
         let resp = email_query(
+            false,
             &f,
             &json!({
                 "accountId": "acct",
@@ -4802,6 +4692,7 @@ mod tests {
         // ("a", "a2", "b") and keeps the earlier "c" (10:00) and "d"
         // (09:00).
         let resp = email_query(
+            false,
             &f,
             &json!({
                 "accountId": "acct",
@@ -4824,6 +4715,7 @@ mod tests {
     fn email_query_after_filter_rejects_garbage_string() {
         let f = fix_for_query();
         let err = email_query(
+            false,
             &f,
             &json!({"accountId": "acct", "filter": {"after": "not-a-date"}}),
         )
@@ -4835,15 +4727,31 @@ mod tests {
     fn email_query_pagination_terminates_below_limit() {
         let f = fix_for_query();
         // limit 2 across 5 ids -> pages of 2, 2, 1.
-        let p1 = email_query(&f, &json!({"accountId": "acct", "limit": 2, "position": 0})).unwrap();
-        let p2 = email_query(&f, &json!({"accountId": "acct", "limit": 2, "position": 2})).unwrap();
-        let p3 = email_query(&f, &json!({"accountId": "acct", "limit": 2, "position": 4})).unwrap();
+        let p1 = email_query(
+            false,
+            &f,
+            &json!({"accountId": "acct", "limit": 2, "position": 0}),
+        )
+        .unwrap();
+        let p2 = email_query(
+            false,
+            &f,
+            &json!({"accountId": "acct", "limit": 2, "position": 2}),
+        )
+        .unwrap();
+        let p3 = email_query(
+            false,
+            &f,
+            &json!({"accountId": "acct", "limit": 2, "position": 4}),
+        )
+        .unwrap();
         let len = |v: &Value| v.get("ids").unwrap().as_array().unwrap().len();
         assert_eq!(len(&p1), 2);
         assert_eq!(len(&p2), 2);
         assert_eq!(len(&p3), 1);
         // Position past total returns empty without erroring.
         let p4 = email_query(
+            false,
             &f,
             &json!({"accountId": "acct", "limit": 2, "position": 99}),
         )
@@ -4867,9 +4775,15 @@ mod tests {
                 .map(|v| v.as_str().unwrap().to_string())
                 .collect()
         };
-        let p1 = email_query(&f, &json!({"accountId": "acct", "limit": 2, "position": 0})).unwrap();
+        let p1 = email_query(
+            false,
+            &f,
+            &json!({"accountId": "acct", "limit": 2, "position": 0}),
+        )
+        .unwrap();
         assert_eq!(ids_of(&p1), vec!["a", "a2"]);
         let p2 = email_query(
+            false,
             &f,
             &json!({"accountId": "acct", "limit": 2, "anchor": "a2", "anchorOffset": 1}),
         )
@@ -4877,12 +4791,14 @@ mod tests {
         assert_eq!(ids_of(&p2), vec!["b", "c"]);
         assert_eq!(p2.get("position").unwrap().as_u64().unwrap(), 2);
         let p3 = email_query(
+            false,
             &f,
             &json!({"accountId": "acct", "limit": 2, "anchor": "c", "anchorOffset": 1}),
         )
         .unwrap();
         assert_eq!(ids_of(&p3), vec!["d"]);
         let p4 = email_query(
+            false,
             &f,
             &json!({"accountId": "acct", "limit": 2, "anchor": "d", "anchorOffset": 1}),
         )
@@ -4895,6 +4811,7 @@ mod tests {
         // RFC 8620 section 5.5: anchor wins over position when both are sent.
         let f = fix_for_query();
         let resp = email_query(
+            false,
             &f,
             &json!({"accountId": "acct", "limit": 2, "position": 0, "anchor": "b"}),
         )
@@ -4915,6 +4832,7 @@ mod tests {
     fn email_query_anchor_negative_offset_clamps_at_head() {
         let f = fix_for_query();
         let resp = email_query(
+            false,
             &f,
             &json!({"accountId": "acct", "limit": 2, "anchor": "a2", "anchorOffset": -5}),
         )
@@ -4934,8 +4852,12 @@ mod tests {
     #[test]
     fn email_query_unknown_anchor_is_anchor_not_found() {
         let f = fix_for_query();
-        let err =
-            email_query(&f, &json!({"accountId": "acct", "anchor": "no-such-id"})).unwrap_err();
+        let err = email_query(
+            false,
+            &f,
+            &json!({"accountId": "acct", "anchor": "no-such-id"}),
+        )
+        .unwrap_err();
         assert_eq!(err.get("type").unwrap().as_str().unwrap(), "anchorNotFound");
     }
 
@@ -4945,6 +4867,7 @@ mod tests {
         // filter excludes is anchorNotFound even though the email exists.
         let f = fix_for_query();
         let err = email_query(
+            false,
             &f,
             &json!({
                 "accountId": "acct",
@@ -4959,16 +4882,21 @@ mod tests {
     #[test]
     fn email_query_calculate_total_only_when_requested() {
         let f = fix_for_query();
-        let r1 = email_query(&f, &json!({"accountId": "acct", "calculateTotal": true})).unwrap();
+        let r1 = email_query(
+            false,
+            &f,
+            &json!({"accountId": "acct", "calculateTotal": true}),
+        )
+        .unwrap();
         assert_eq!(r1.get("total").unwrap().as_u64().unwrap(), 5);
-        let r2 = email_query(&f, &json!({"accountId": "acct"})).unwrap();
+        let r2 = email_query(false, &f, &json!({"accountId": "acct"})).unwrap();
         assert!(r2.get("total").is_none());
     }
 
     #[test]
     fn email_query_response_has_query_state_and_can_calculate_changes_false() {
         let f = fix_for_query();
-        let r = email_query(&f, &json!({"accountId": "acct"})).unwrap();
+        let r = email_query(false, &f, &json!({"accountId": "acct"})).unwrap();
         assert_eq!(r.get("queryState").unwrap(), "s1");
         assert_eq!(r.get("canCalculateChanges").unwrap(), false);
         assert_eq!(r.get("accountId").unwrap(), "acct");
@@ -4978,7 +4906,7 @@ mod tests {
     #[test]
     fn email_query_unknown_account_errors() {
         let f = fix_for_query();
-        let err = email_query(&f, &json!({"accountId": "nope"})).unwrap_err();
+        let err = email_query(false, &f, &json!({"accountId": "nope"})).unwrap_err();
         assert_eq!(err.get("type").unwrap(), "accountNotFound");
     }
 
@@ -4991,6 +4919,7 @@ mod tests {
         let f = fix_for_query();
         let cutoff = utc_ymd_hms(2026, 1, 15, 11, 0, 0).unwrap().as_second();
         let resp = email_query(
+            false,
             &f,
             &json!({
                 "accountId": "acct",
@@ -5016,6 +4945,7 @@ mod tests {
     fn email_query_unsupported_filter_errors() {
         let f = fix_for_query();
         let err = email_query(
+            false,
             &f,
             &json!({"accountId": "acct", "filter": {"attachmentName": "invoice"}}),
         )
@@ -5026,7 +4956,8 @@ mod tests {
     #[test]
     fn email_query_negative_position_errors() {
         let f = fix_for_query();
-        let err = email_query(&f, &json!({"accountId": "acct", "position": -1})).unwrap_err();
+        let err =
+            email_query(false, &f, &json!({"accountId": "acct", "position": -1})).unwrap_err();
         assert_eq!(err.get("type").unwrap(), "invalidArguments");
     }
 
@@ -5036,7 +4967,7 @@ mod tests {
         // Limit 1_000_000 is silently clamped; with 5 emails the result
         // is the full list either way, so the visible signal is just
         // "no error".
-        let r = email_query(&f, &json!({"accountId": "acct", "limit": 1_000_000})).unwrap();
+        let r = email_query(false, &f, &json!({"accountId": "acct", "limit": 1_000_000})).unwrap();
         assert_eq!(r.get("ids").unwrap().as_array().unwrap().len(), 5);
     }
 
@@ -5106,6 +5037,7 @@ mod tests {
                 reaction_count: None,
             }],
             oauth: crate::fixture::OAuthConfig::default(),
+            jmap: crate::fixture::JmapConfig::default(),
             caldav: crate::fixture::CalDavConfig::default(),
             smtp: crate::fixture::SmtpConfig::default(),
             announce: vec![],
