@@ -597,6 +597,8 @@ async fn smtp_dispatch_records_request_log_entries() {
 
     let script = b"\
         EHLO me\r\n\
+        AUTH PLAIN\r\n\
+        continuation-secret\xff\r\n\
         MAIL FROM:<a@b>\r\n\
         MAIL FROM:<\xff@b>\r\n\
         AUTH PLAIN secret\xff\r\n\
@@ -615,6 +617,8 @@ async fn smtp_dispatch_records_request_log_entries() {
     task.await.unwrap().unwrap();
 
     let replies = String::from_utf8(buf).unwrap();
+    assert!(replies.contains("334 \r\n501 AUTH response is not valid UTF-8\r\n"));
+    assert!(!replies.contains("235 authentication accepted"));
     assert_eq!(
         replies
             .matches("501 command line is not valid UTF-8\r\n")
@@ -636,6 +640,7 @@ async fn smtp_dispatch_records_request_log_entries() {
         commands,
         [
             "EHLO",
+            "AUTH",
             "MAIL",
             "INVALID_COMMAND",
             "INVALID_COMMAND",
@@ -647,7 +652,8 @@ async fn smtp_dispatch_records_request_log_entries() {
         ]
     );
     assert!(snapshot[0].connection_id.is_some());
-    for rejected in &snapshot[2..4] {
+    assert_eq!(snapshot[1].detail, serde_json::json!({ "args": "PLAIN" }));
+    for rejected in &snapshot[3..5] {
         assert_eq!(
             rejected.detail,
             serde_json::json!({ "reason": "invalid_utf8" })
@@ -655,13 +661,14 @@ async fn smtp_dispatch_records_request_log_entries() {
         assert_eq!(rejected.connection_id, snapshot[0].connection_id);
     }
     // The DATA_END row names the message without carrying its body.
-    let end = &snapshot[6].detail;
-    assert_eq!(end["attempt"], snapshot[7].detail["attempt"]);
-    assert_eq!(snapshot[7].detail["outcome"], "accepted");
+    let end = &snapshot[7].detail;
+    assert_eq!(end["attempt"], snapshot[8].detail["attempt"]);
+    assert_eq!(snapshot[8].detail["outcome"], "accepted");
     assert_eq!(end["message_id"], "m1@natle");
     assert_eq!(end["subject"], "hi");
     let submissions = log.snapshot();
     assert_eq!(submissions[0].from, "a@b");
+    assert!(submissions[0].auth_mechanism.is_none());
     assert_eq!(end["size"], submissions[0].data.len());
     assert!(!end.to_string().contains("body"));
 }

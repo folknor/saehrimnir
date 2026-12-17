@@ -125,6 +125,10 @@ UTF-8`. The server logs `INVALID_COMMAND` with `detail.reason` set to
 `invalid_utf8` and omits the input bytes from the log and reply. It keeps
 the session open and leaves the current envelope intact.
 
+An AUTH continuation containing invalid UTF-8 after a `334` challenge gets
+`501 AUTH response is not valid UTF-8`. The session stays open. The request
+log records the AUTH command with its mechanism and skips the continuation.
+
 ## Fault injection (Lua hooks)
 
 Lua fixtures register `on("smtp", <command>, fn)` for `AUTH`, `MAIL`,

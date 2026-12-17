@@ -757,12 +757,17 @@ impl Conn {
                         // continuation line.
                         self.stream_mut().write_all(b"334 \r\n").await?;
                         self.stream_mut().flush().await?;
-                        let mut buf = String::new();
-                        let n = self.stream_mut().read_line(&mut buf).await?;
+                        let mut buf = Vec::new();
+                        let n = self.stream_mut().read_until(b'\n', &mut buf).await?;
                         if n == 0 {
                             return Ok(());
                         }
-                        let stripped = strip_crlf(&buf).to_string();
+                        let Ok(line) = std::str::from_utf8(&buf) else {
+                            return self
+                                .write_line(501, "AUTH response is not valid UTF-8")
+                                .await;
+                        };
+                        let stripped = strip_crlf(line).to_string();
                         if stripped == "*" {
                             return self.write_line(501, "AUTH cancelled").await;
                         }

@@ -206,7 +206,7 @@ contract harness scripts can rely on.
 - `detail.args`: the rest of the line. `AUTH` records only the
   mechanism token (e.g. `"PLAIN"`); the SASL initial-response is
   redacted. The 334 continuation line is read inside `cmd_auth`
-  and never reaches the recorder.
+  and produces no row, even when rejected for invalid UTF-8.
 - `INVALID_COMMAND`: one row for an undecodable UTF-8 command line, with
   `detail` equal to `{ "reason": "invalid_utf8" }`. The line may contain
   credentials, so its bytes are omitted.
