@@ -6,6 +6,16 @@
 //! against `fixtures/graph-contacts-small.toml` (whose contacts
 //! tables already cover multiple email shapes) via
 //! `tower::ServiceExt::oneshot`.
+//!
+//! Covers the no-token bootstrap and paging via `nextPageToken`, the
+//! same-token empty-delta contract, the unknown-token 410 recovery, the
+//! `/v1/otherContacts` list and single read, field-mask enforcement,
+//! `searchContacts`, `createContact`, the selected-field and
+//! etag-guarded `updateContact`, the store-or-refuse write rule
+//! (labels, preferences, addresses, organizations) and the photo verbs.
+//! `fixtures/people-small.toml` adds a contact group and an other
+//! contact; directory access permitted-empty vs refused runs against
+//! `fixtures/people-directory-empty.toml`.
 
 use std::path::Path;
 

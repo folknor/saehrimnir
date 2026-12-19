@@ -1,3 +1,10 @@
+# EWS public-folder PIM content: a team calendar (a recurring master,
+# an occurrence, an exception and an all-day event, with reserved
+# characters in ids and text) and a contacts folder (people and a
+# distribution list). Drives the public calendar-view and contact-search
+# tests in tests/ews.rs. `ews-public-pim.lua` is the Lua twin, asserted
+# to load to the same Fixture there.
+
 name = "EWS public calendar and contacts"
 
 [[account]]

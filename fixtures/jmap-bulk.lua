@@ -1,3 +1,7 @@
+-- Drives the scale tests in tests/scale.rs (plus tests/limits.rs and
+-- the Graph paging tests in tests/graph.rs); a hand-authored marker
+-- email sits in Archive.
+--
 -- Bulk-generated fixture demonstrating `bulk_emails`. 10k emails in
 -- the inbox plus a handful of hand-authored ones, all backed by the
 -- same template pools dev-seed uses (sans the locales / attachments

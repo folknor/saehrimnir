@@ -1,4 +1,4 @@
--- Cold-start backfill race, CREATED arm.
+-- Cold-start backfill race, CREATED arm. Drives tests/backfill_race.rs.
 --
 -- A consumer opening an account walks a paginated inventory while a
 -- live change feed runs alongside it. The shape staged here is the

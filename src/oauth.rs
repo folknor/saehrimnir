@@ -14,20 +14,19 @@
 //!     v0 doesn't validate `client_id` / `client_secret` /
 //!     `redirect_uri` because the binary is a test mock; any
 //!     well-formed body succeeds. Returns a deterministic
-//!     `access_token` derived from the request body and a counter
-//!     that resets on `POST /test/fixture/reset`. `expires_in` is
+//!     `access_token` (see Determinism below). `expires_in` is
 //!     pinned at 3600 (one hour); the mock never advances time so
 //!     tokens never expire on their own.
 //!   - `GET /oauth/userinfo` - reads `Authorization: Bearer
 //!     <token>`, looks the token up in the store, returns
-//!     `{ sub, email, email_verified, name, iss }`. 401 if absent
-//!     or invalidated. Email + name come from the fixture's
-//!     `[account]`; `sub` is the account id; `iss` is
+//!     `{ sub, email, email_verified, name, iss }`; denials follow
+//!     RFC 6750 ([`BearerFailure`]). Email + name come from the token's
+//!     account `name`; `sub` is the account id; `iss` is
 //!     `fixture.oauth.issuer`.
 //!   - `POST /test/oauth/invalidate` - admin route. Body
 //!     `{"token": "..."}`. Removes the token from the store so
-//!     subsequent userinfo / bearer-validated requests 401. 204 on
-//!     success; 404 if the token wasn't issued. Also REVOKES the
+//!     subsequent userinfo / bearer-validated requests are refused. 204 on
+//!     success; 404 if the token wasn't active. Also REVOKES the
 //!     associated refresh token: invalidating an access token
 //!     revokes the refresh token it was minted with, and
 //!     invalidating a refresh token revokes it directly. A revoked
@@ -44,7 +43,7 @@
 //! `Authorization: Bearer <active-token>` header receive a
 //! protocol-shaped 401 / error envelope. Each listener applies the
 //! shared [`check_bearer`] decision in its own middleware (JMAP per
-//! handler); `reference/ratatoskr-oauth-surface.md` lists them. IMAP
+//! handler); `reference/protocols/oauth.md` lists them. IMAP
 //! and SMTP have their own auth surfaces and are unaffected.
 //!
 //! Determinism: token strings are `mock-access-{n}` and

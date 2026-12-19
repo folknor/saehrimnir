@@ -1,3 +1,9 @@
+# One public mail folder of items shaped for the FindItem timestamp and
+# article-number windows: numbered articles, one with no article number,
+# and a created-time-only item. Drives the public mail window walk in
+# tests/ews.rs. `ews-public-walk.lua` is the Lua twin, asserted to load
+# to the same Fixture there.
+
 name = "ews-public-walk"
 
 [[account]]

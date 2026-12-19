@@ -12,6 +12,12 @@
 //! - unused trailing bits need not be zero (`Zh` decodes to `f`);
 //! - a lone trailing character (six bits, which no byte count encodes
 //!   to) is truncated input and refused.
+//!
+//! Three entry points differ in alphabet and whitespace handling: [`decode`]
+//! (standard alphabet, any ASCII whitespace), `decode_raw_mail` (Gmail and
+//! Graph raw mail: both the standard and URL-safe alphabets, CR / LF
+//! folding) and `decode_sasl` (standard alphabet, optional padding).
+//! `encode_url` is the unpadded URL-safe form Gmail payloads use.
 
 use base64::Engine as _;
 use base64::alphabet::STANDARD;

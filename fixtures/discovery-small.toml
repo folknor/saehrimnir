@@ -1,3 +1,6 @@
+# Drives tests/discovery.rs; `discovery-small.lua` is its twin, asserted
+# equal in tests/lua_fixture.rs.
+
 name = "discovery-small"
 
 [[account]]

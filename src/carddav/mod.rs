@@ -27,6 +27,25 @@
 //! tokenize (`vcard::contact_to_vcard`), so the client fetches it, fails
 //! to parse it, and records its id as failed rather than
 //! treating the absence as a deletion.
+//!
+//! Principals and the directory: `/principals/{user}/` and the address
+//! book homes resolve against every declared account, as in CalDAV. The
+//! requesting account's read-only directory gateway lives at
+//! `/directory/{user}/`, outside every writable address book home; the
+//! principal advertises `directory-gateway` only to its own user and only
+//! when `Fixture::directory_permitted` allows it, and the collection
+//! reuses the People directory's permission and fixture rows
+//! (`directory_people_for`). Its `addressbook-query` is in `query.rs`.
+//!
+//! Writes and identity: `PUT` requires the body `UID` (when present) to
+//! equal the URL's contact id (400), and an id live at another resource
+//! is refused 409 ahead of the preconditions (`caldav::id_live_elsewhere`;
+//! relocation goes through `MOVE`, which keeps the contact id and moves
+//! it between address books of one principal). An unmodelled verb is 405
+//! with `Allow`. Contact ETags and address book CTags are
+//! `Fixture::dav_record_tag` / `dav_collection_tag` (see `crate::caldav`
+//! for why they never return to an earlier value); the PUT response
+//! carries an ETag only for a byte-identical card.
 
 mod query;
 pub mod vcard;

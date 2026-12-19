@@ -30,13 +30,10 @@ of the JRD's `href`.
 | OIDC discovery    | `GET /{prefix}/.well-known/openid-configuration`          | `discovery::openid_configuration`|
 | Autoconfig (XML)  | `GET /{prefix}/mail/config-v1.1.xml`                      | `discovery::autoconfig`          |
 
-Axum 0.8 only allows the `{*name}` wildcard in terminal position,
-so the three shapes share one `/{*discovery_path}` route that
-suffix-matches in `discovery::dispatch` before fanning out. Paths
-that don't end with a known suffix fall through to a plain 404 -
-the catch-all does not shadow the unrelated JMAP routes
-(`/jmap/session`, `/.well-known/jmap`, etc.) because literal
-segments win over wildcards in axum's matcher.
+Paths that do not end in a known suffix are a plain 404, and the
+discovery routes do not shadow the JMAP routes (`/jmap/session`,
+`/.well-known/jmap`, ...). A known suffix with no matching prefix or
+doc is 404 (JSON body, or `<error>` XML for autoconfig).
 
 ## Fixture format
 
@@ -73,9 +70,9 @@ raw_body = "<?xml ...?>\n<clientConfig version=\"1.1\">...</clientConfig>"
 raw_content_type = "application/xml"  # optional
 ```
 
-Three of the fields (`issuer`, `authorization_endpoint`,
-`token_endpoint`, plus `userinfo_endpoint` if present, plus every
-WebFinger `links[].href`) accept either an absolute URL
+`issuer`, `authorization_endpoint`, `token_endpoint`,
+`userinfo_endpoint` (if present) and every WebFinger `links[].href`
+accept either an absolute URL
 (`http://...` / `https://...`) or a path-relative string starting
 with `/`. Path-relative values are prefixed with the live listener
 base URL at emit time so fixtures stay free of bound-port coupling.
@@ -84,9 +81,8 @@ tests rely on (a `http://` href in a JRD must remain `http://` in
 the wire response so ratatoskr's scheme check rejects it).
 
 `${BASE}` substring substitution applies inside the autoconfig
-`raw_body` only. v0 hand-authors IMAP / SMTP host:port in the
-autoconfig XML; the port plumbing for ratatoskr stage 2 hasn't
-landed yet so the values aren't load-bearing.
+`raw_body` only. IMAP / SMTP host:port in the XML are hand-authored;
+the mock does not emit them.
 
 ### Negative-test escape hatches
 
@@ -134,21 +130,12 @@ Every discovery response appends one `RequestEntry` with
 `protocol = "discovery"` and `command = "webfinger" |
 "openid-configuration" | "autoconfig"`. `detail` carries
 `prefix` always, and `resource` / `rel` when present on the
-WebFinger query string. The cross-connection grouping rules from
-`request-log.md` apply: each accepted TCP socket gets a fresh
-`connection_id`, so `tower::oneshot`-driven tests see `null` ids
-while live-binary harness scripts see a per-request id.
+WebFinger query string. `connection_id` rules are in
+`docs/request-log.md`.
 
 ## What sæhrimnir intentionally does NOT do
 
-- No DNS / MX simulation - ratatoskr's stage 3 is unit-tested
-  in isolation. Plumbing fake MX records through sæhrimnir would
-  require a fake resolver, which is a larger surface than the
-  test value warrants.
-- No port-probe simulation. Stage 5 (TCP probes against ports
-  143/993/465/587/...) is already covered by the listener-bound
-  ports themselves: a fixture that binds IMAP and SMTP will pass
-  ratatoskr's probe naturally.
-- No IMAP / SMTP host:port emission in the autoconfig XML. v0
-  leaves these hand-authored; the substitution mechanism can grow
-  later if ratatoskr stage 2 starts running against sæhrimnir.
+- No DNS / MX simulation.
+- No port-probe simulation: the bound listener ports answer a probe
+  themselves.
+- No IMAP / SMTP host:port emission in the autoconfig XML.

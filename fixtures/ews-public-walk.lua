@@ -1,3 +1,4 @@
+-- Lua twin of ews-public-walk.toml, asserted equal by tests/ews.rs.
 fixture { name = "ews-public-walk" }
 account { id = "a", name = "user@example.com", is_personal = true, primary = true }
 public_folder { id = "poll", display_name = "Polled mail" }

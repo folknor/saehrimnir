@@ -5,13 +5,11 @@ ratatoskr.
 
 ## Connection lifecycle
 
-- Client connects via TCP to `host:port` with security mode: `"tls"`
-  (direct TLS), `"starttls"` (plain to upgrade), or `"none"`
-  (plaintext). Source: `connection.rs`.
-- Server greeting line required (`* OK ...`). For plain and starttls
-  paths the client reads and validates the greeting; STARTTLS path
-  explicitly checks for `OK` in the response (plain greeting and
-  STARTTLS response). `connection.rs`.
+- The client connects with security mode `"tls"` (direct TLS),
+  `"starttls"` (plain to upgrade) or `"none"` (plaintext).
+- A server greeting line (`* OK ...`) is required; the client
+  validates it, and on the STARTTLS path also checks the STARTTLS
+  response for `OK`. The mock greets `* OK saehrimnir IMAP4rev1 ready`.
 - The mock serves all three modes:
   - `"none"` and `"starttls"`: the plain IMAP listener (sentinel
     `IMAP`). Its pre-auth `CAPABILITY` reply appends `STARTTLS` to the
@@ -34,25 +32,21 @@ ratatoskr.
     client's side. See `reference/orchestration.md`.
   - A handshake that has not completed within 10 seconds, or is
     interrupted by shutdown, drops the connection.
-- No compression.
-- After connection the client sends `CAPABILITY`, then authenticates.
-  QRESYNC negotiation also requires the `ENABLE` capability.
+- No compression. The client sends `CAPABILITY`, then authenticates;
+  QRESYNC negotiation also requires `ENABLE`.
 
 ## Authentication
 
-- Three auth methods supported: LOGIN (password), XOAUTH2,
-  OAUTHBEARER. Determined by `config.auth_method`. Source:
-  `connection.rs`.
-- v0 mock: every credential and method succeeds (no validation).
-  Stage 5 of the multi-account refactor grew **per-connection
-  account binding** on top: the credential's identity is parsed
-  and matched against the fixture's declared `[[account]]`s. A
-  match rebinds the connection's `account_id`; subsequent LIST /
+- The client authenticates with LOGIN (password), XOAUTH2 or
+  OAUTHBEARER, by its configured auth method.
+- Every credential and method succeeds (no validation), but the
+  credential's identity is parsed and matched against the fixture's
+  declared `[[account]]`s. A match rebinds the connection's
+  `account_id`; subsequent LIST /
   STATUS / SELECT / FETCH return only that account's mailboxes
   and messages, plus whatever other accounts share with it through
   the `#user/` namespace (see "Shared folders"). An unrecognised user (or no AUTH at all) keeps
-  the connection on the fixture's primary account, matching the
-  v0 no-auth baseline.
+  the connection on the fixture's primary account.
   - **LOGIN**: the (quoted) username arg is matched
     case-insensitively against `account.name` (unique
     case-insensitively, loader-enforced).
@@ -85,12 +79,16 @@ ratatoskr.
 
 ## Capabilities
 
-The mock advertises:
+The full advertised list, post-authentication and pre-STARTTLS alike
+(`STARTTLS` is added only pre-auth on an unencrypted connection):
+`IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR
+IDLE ENABLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL
+APPENDLIMIT=26214400`.
 
 - `IMAP4REV1` - baseline.
 - `CONDSTORE` (RFC 4551) - enables HIGHESTMODSEQ in SELECT and the
-  `CHANGEDSINCE` modifier in FETCH. Probed in `connection.rs`,
-  used in `client/commands.rs`.
+  `CHANGEDSINCE` modifier in FETCH. Probed by the
+  client's delta path.
 - `QRESYNC` (RFC 7162) - efficient resync. The mock advertises
   `ENABLE` and `QRESYNC` in CAPABILITY and post-authentication
   capability responses. It answers `ENABLE QRESYNC` with
@@ -107,10 +105,10 @@ The mock advertises:
   personal-server shape where no `#user/` root exists.
 - `ACL` (RFC 4314) - advertised; `MYRIGHTS` and `GETACL` implemented
   (read-only ACL surface, no SETACL/DELETEACL in v0).
-- Optional but recognized: `MOVE`. Used if present, graceful
-  fallback otherwise.
+- `MOVE` (RFC 6851) and `UIDPLUS` (RFC 4315) - `UID MOVE`, `COPYUID`,
+  `APPENDUID` and `UID EXPUNGE`.
 
-Advertised in v0:
+Also advertised:
 
 - `STARTTLS` (RFC 3501 6.2.1) - only in the pre-auth `CAPABILITY`
   reply of an unencrypted connection. See "Connection lifecycle".
@@ -139,20 +137,19 @@ Advertised in v0:
   is always zero on SELECT, EXAMINE, STATUS and IDLE. RFC 3501 7.3.2
   counts flagged messages. RFC 9051 deprecates the flag and response.
 
-NOT advertised in v0:
+NOT advertised:
 
 - `NOTIFY`, `COMPRESS`, `MULTIAPPEND`, `LITERAL+`, `BINARY`,
   `XLIST` (Google extension; client falls back to LIST + attributes).
   Plain `APPEND` is base IMAP4rev1, not a capability, and is served
   (see "Mutation surface").
-- `SPECIAL-USE` is fine to advertise or omit; only the per-folder
-  attribute flags matter (`\Sent`, `\Trash`, etc.) and those are
-  emitted on LIST regardless.
+- `SPECIAL-USE` is not advertised; the per-folder attribute flags
+  (`\Sent`, `\Trash`, etc.) are emitted on LIST regardless.
 
 ## Folder listing
 
-- Bifrost lists personal folders with `LIST "" "*"`.
-- Bifrost lists other-user and shared namespaces with
+- The client lists personal folders with `LIST "" "*"`.
+- The client lists other-user and shared namespaces with
   `LIST "" "{prefix}*"` for each prefix from NAMESPACE. The mock serves the
   other-users prefix `#user/`: a `LIST "" "#user/*"` enumerates
   mailboxes other accounts have shared with the authenticated one
@@ -177,17 +174,13 @@ NOT advertised in v0:
   `~00` to keep their addresses distinct. CREATE and RENAME take
   these same component spellings after modified UTF-7 decoding. Path
   matching folds ASCII case on the decoded path.
-- Untagged response: `* LIST (attributes) "delimiter" name`. Parser:
-  `parse.rs`.
-  - Attributes: `\Noselect` skips the folder. RFC 6154 special-use
-    flags (`\Sent`, `\Trash`, `\Drafts`, `\Junk`, `\Archive`, `\All`,
-    `\Flagged`, `\Important`, plus `\Inbox` for the inbox) are parsed
-    and used to tag folders.
-  - Delimiter: string or NIL. Folder hierarchy separator (e.g., `/`).
-  - Name: modified UTF-7 (RFC 3501 sec 5.1.3). Client decodes it to
-    UTF-8 (`client/mod.rs`). A literal ampersand is spelled `&-`.
-  - Casing: case-insensitive flag matching via `eq_ignore_ascii_case`
-    in `client/mod.rs` and `parse.rs`.
+- Untagged response: `* LIST (attributes) "/" name`.
+  - Attributes: RFC 6154 special-use flags (`\Sent`, `\Trash`,
+    `\Drafts`, `\Junk`, ...) from the mailbox role; the client matches
+    them case-insensitively and skips `\Noselect`.
+  - Delimiter: `/`.
+  - Name: modified UTF-7 (RFC 3501 sec 5.1.3). A literal ampersand is
+    spelled `&-`.
 
 ## SELECT / EXAMINE / folder state
 
@@ -197,10 +190,8 @@ NOT advertised in v0:
   A QRESYNC parameter before `ENABLE QRESYNC` returns `BAD` (RFC 7162
   3.2.3). The mock validates seq-match-data and computes VANISHED from
   UID history.
-  Bifrost uses read-only selection for sync and asks for QRESYNC
-  when enabled and its cursor has a complete UID baseline. It supplies
-  known UIDs when that baseline is nonempty. It uses read-write
-  selection for mutations.
+  The client uses `EXAMINE` for sync (with QRESYNC and known UIDs when
+  it holds a baseline) and `SELECT` for mutations.
   `uidvalidity` and `modseq` must be non-zero and `modseq` at most
   2^63-1 (RFC 7162 section 7), and seq-match-data must be a
   `(<known-seqs> <known-uids>)` pair with no `*`, each set written as
@@ -216,19 +207,16 @@ NOT advertised in v0:
 - A SELECT / EXAMINE issued while a mailbox is selected closes it
   first and says so with `* OK [CLOSED] previous mailbox closed`
   before anything else it sends, even when the new mailbox then fails
-  to open (RFC 7162 3.2.11). Bifrost uses the delimiter to attribute
-  subsequent rows to the new selection. A QRESYNC walk falls back to
-  CONDSTORE when a missing delimiter leaves the replay ambiguous.
+  to open (RFC 7162 3.2.11); it delimits the previous selection's rows from
+  the new one's.
 - Untagged responses parsed, in any order, until the tagged OK:
   - `* <n> EXISTS` - total messages.
-  - `* OK [UIDVALIDITY <u32>]` - folder identity. Cached per-folder;
-    Bifrost treats a mismatch on resync as a new incarnation and
-    invalidates the old cursor. Value: `Fixture::imap_uidvalidity`, see "Mailbox
+  - `* OK [UIDVALIDITY <u32>]` - folder identity. Value: `Fixture::imap_uidvalidity`, see "Mailbox
     incarnations" below.
   - `* OK [UIDNEXT <u32>]` - predicted next UID.
-  - `* <n> RECENT` - recent messages.
+  - `* 0 RECENT` - always zero: the mock never sets `\Recent`.
   - `* OK [HIGHESTMODSEQ <u64>]` - required for CONDSTORE/QRESYNC
-    paths. Cached per-folder. Real value: `Fixture::imap_highestmodseq`
+    paths. Value: `Fixture::imap_highestmodseq`
     = the per-account change counter plus one, so it is `1` on a
     never-mutated fixture and advances on every mutation. It is
     account-wide by design, not per mailbox: it is always `>=` every
@@ -241,7 +229,6 @@ NOT advertised in v0:
     opened with a `(QRESYNC (...))` parameter. Lists UIDs whose
     history slot has retired to `None` (expunged / moved out /
     destroyed), bounded to the client's known-UID set when supplied.
-    Bifrost removes these UIDs from its baseline during a QRESYNC walk.
   - `* <seq> FETCH (UID <u> FLAGS (...) MODSEQ (<m>))` - after the
     VANISHED, one per live message whose `MODSEQ` is above the
     parameter's `modseq` (the filter `UID FETCH (CHANGEDSINCE)`
@@ -280,20 +267,16 @@ NOT advertised in v0:
 
 ## Inventory and message FETCH
 
-Bifrost's inventory builds `UID FETCH <set> (UID FLAGS ENVELOPE
-RFC822.SIZE)` from typed attributes. It adds `MODSEQ` when the selected
-mailbox reports a nonzero `HIGHESTMODSEQ`, yielding
-`(UID FLAGS ENVELOPE RFC822.SIZE MODSEQ)` against the mock. The client
-can also request native thread attributes on servers that advertise
-`OBJECTID` or `X-GM-EXT-1`. The mock advertises neither. See
-`account/inventory.rs` and `account/hydration.rs` in Bifrost's IMAP
-crate.
+The client's inventory issues `UID FETCH <set> (UID FLAGS ENVELOPE
+RFC822.SIZE MODSEQ)` (`MODSEQ` because the mock reports a nonzero
+`HIGHESTMODSEQ`). It requests native thread attributes only on servers
+advertising `OBJECTID` or `X-GM-EXT-1`; the mock advertises neither.
 
-The mock serves one inventory FETCH row per matched UID and the client
-chooses the batch size through its UID set. The mock also supports
+The mock serves one FETCH row per matched UID; batch size is the
+client's UID set. The mock also supports
 `INTERNALDATE` for the server timestamp and `BODY.PEEK[]` for the
-whole RFC 822 message without setting `\Seen`. The legacy transcript
-combines these as `UID FETCH 1:* (UID FLAGS INTERNALDATE BODY.PEEK[])`.
+whole RFC 822 message without setting `\Seen`. A transcript can combine them as
+`UID FETCH 1:* (UID FLAGS INTERNALDATE BODY.PEEK[])`.
 
 - `ENVELOPE` (RFC 3501 7.4.2) must parse and emit - the client reads
   sender, subject and date from it for inventory. `src/imap.rs`
@@ -383,11 +366,9 @@ respectively. A FETCH can request both names for a section.
   differs from `EXISTS`. The search enumerates the live UIDs for the
   membership diff.
 
-See `account/poll.rs` and `account/changes.rs` in Bifrost's IMAP crate.
-
 ## Search / UID SEARCH
 
-The client's account operations use these UID SEARCH criteria:
+The client uses these UID SEARCH criteria:
 
 - `ALL` enumerates live UIDs and is also the default message filter.
   `UID <set>` covers numeric polling windows, subdivided inventory
@@ -398,18 +379,9 @@ The client's account operations use these UID SEARCH criteria:
   filters use nested `NOT`, `OR` and parenthesised groups. The caller
   can also supply raw criteria. Attachment filters get candidate
   UIDs through SEARCH and inspect `BODYSTRUCTURE`.
-- `DELETED` is used before falling back to plain EXPUNGE when UID
-  EXPUNGE is unavailable. The mock supplies `UIDPLUS`.
-- If selection omits `UIDNEXT`, the client can probe the UID ceiling
-  with `UID SEARCH RETURN (MAX) ALL` on ESEARCH servers. Native thread
-  membership keys `THREADID` and `X-GM-THRID`, and the separate
-  `UID THREAD REFERENCES` command, also depend on capabilities the
-  mock does not advertise.
-
-See `account/search.rs`, `account/inventory.rs`, `account/poll.rs`,
-`account/changes.rs`, `account/get.rs`, `account/mutate.rs` and
-`account/message_targets.rs` in Bifrost's IMAP crate. The mock supports
-`SINCE` as a core search key, including for caller-supplied criteria.
+- The mock advertises `UIDPLUS`, so `UID EXPUNGE` is available. ESEARCH
+  (`RETURN (MAX)`), `THREADID` / `X-GM-THRID` and `UID THREAD` are not
+  advertised and not served.
 
 The mock parses the RFC 3501 6.4.4 grammar: an optional
 `CHARSET <astring>` (`US-ASCII` / `UTF-8`; any other is
@@ -443,11 +415,6 @@ empty). The mock emits them in ascending UID order.
 
 ## State persistence
 
-Bifrost's folder cursors carry UIDVALIDITY for incarnation checks.
-CONDSTORE and QRESYNC cursors also carry a MODSEQ and UID membership
-information. The basic cursor carries a UID baseline and can carry
-UIDNEXT.
-
 Every mailbox reports
 UIDVALIDITY 1 unless it is a recreated incarnation or had its UID
 space reset by the change script (both below), and the
@@ -473,124 +440,72 @@ history.len() + 1) only grows while the UIDVALIDITY holds. A mailbox
 that stays live gets a smaller UIDNEXT only from a UID-space reset,
 which moves the UIDVALIDITY with it (see "UID-space reset" below); a
 recreated mailbox starts a fresh UID space under its own new
-UIDVALIDITY ("Mailbox incarnations"). Pre-fix
-the mock derived UIDs from filter-then-enumerate over the live
-email list, so a delete / move would silently shift sibling UIDs
-- a real client treating the new message at the freed UID as a
-content update for the original would corrupt its cache. Reported
-by ratatoskr 2026-05-10.
+UIDVALIDITY ("Mailbox incarnations"). A delete or
+move therefore never shifts a sibling's UID.
 
 ### Mailbox incarnations
 
-RFC 3501 / 9051 2.3.1.1: a mailbox deleted and recreated under the same
-name must not let the old `(UIDVALIDITY, UID)` names resolve. The mock
-keeps a per-fixture ledger (`MailboxIncarnations`, carried inside
-`Fixture::account_logs`) advanced by `Fixture::record_transition`, the
-point every mailbox mutation passes through - IMAP `CREATE` / `DELETE`
-/ `RENAME`, JMAP `Mailbox/set`, the change script's `mailbox_*` ops,
-and the Graph / Gmail folder CRUD alike.
+A mailbox deleted and recreated under the same name must not let old
+`(UIDVALIDITY, UID)` names resolve (RFC 3501 2.3.1.1). The wire-visible
+rules (the ledger is `MailboxIncarnations` in `src/fixture.rs`):
 
-- A mailbox that leaves a path - destroyed, or renamed / re-parented
-  away (including through a parent's rename) - records the UIDVALIDITY
-  it held against `(account, lowercased path)`.
-- Any arrival at a previously occupied path keeps its UIDVALIDITY if
-  it is already above the path's high-water mark. Otherwise it takes
-  the next value above that mark. This includes moves by an ancestor
-  rename, same-transition swaps, and transfers of the Inbox role.
-  A reissued mailbox id also advances above its last UIDVALIDITY.
-  A mailbox with an unused id at a fresh path starts at 1.
-- A destroyed mailbox's UID history is dropped, so a recreate that
-  reuses the id starts again at UID 1 / UIDNEXT 1. Only a change
-  script that authors a destroyed id again does that: every protocol's
-  create mints through `Fixture::mint_mailbox_id`, which never
-  reissues an id, so an IMAP `CREATE` after `DELETE` gets a new id and
-  is a recreate by PATH. An id
-  destroyed and recreated inside ONE transition keeps its history (its
-  new UIDs continue past the old ones - still never a reuse); the
-  UIDVALIDITY moves regardless.
-- An ordinary RENAME keeps the moving mailbox's UIDs. The arrival
-  rule determines whether its UIDVALIDITY advances.
-- An ordinary RENAME whose destination parent is the source mailbox
-  or one of its descendants returns tagged `NO` before changing the
-  tree or advancing account state.
-- RENAME INBOX creates a mailbox at the destination and moves the
-  INBOX messages there in source UID order, with new destination UID
-  assignments. INBOX retains its identity, UIDVALIDITY, UIDNEXT and
-  children, and the destination can be under INBOX or one of those
-  children. Its old message UIDs are retired, and each moved message
-  keeps its memberships in any other mailbox.
-- `STATUS ... (UIDVALIDITY)`, the SELECT / EXAMINE `[UIDVALIDITY]`
-  code and `UID MOVE`'s `COPYUID` (destination incarnation) all read
-  the ledger.
-- `POST /test/fixture/reset` rewinds the ledger with the rest of the
-  fixture image (and moves the opt-in epoch, see below).
+- A mailbox that leaves a path (destroyed, renamed or re-parented away,
+  including through a parent's rename) records the UIDVALIDITY it held
+  against that path. Any later arrival at the path reports a value above
+  the path's high-water mark; a never-occupied path starts at 1.
+- A reissued mailbox id also reports a value above its last one. IMAP
+  `CREATE` after `DELETE` mints a new id, so it is a recreate by path.
+  Only a change script that authors a destroyed id again reuses an id:
+  the destroyed mailbox's UID history is dropped and UIDs restart at 1,
+  except when destroyed and recreated in one transition, where UIDs
+  continue past the old ones.
+- An ordinary RENAME keeps the mailbox's UIDs. A RENAME whose
+  destination parent is the source or one of its descendants is a
+  tagged `NO` and changes nothing.
+- RENAME INBOX creates the destination mailbox and moves the INBOX
+  messages there in source UID order with new destination UIDs. INBOX
+  keeps its identity, UIDVALIDITY, UIDNEXT and children, its old UIDs
+  are retired, and each moved message keeps its other-mailbox
+  memberships.
+- `STATUS (UIDVALIDITY)`, the SELECT / EXAMINE `[UIDVALIDITY]` code and
+  `COPYUID` all report the same value.
+- `POST /test/fixture/reset` rewinds the ledger with the fixture.
 
 ### UID-space reset
 
-A server that rebuilds its index keeps the mailbox (same name, same
-id) but hands it a new UIDVALIDITY and renumbers its messages from 1.
-The change script's `mailbox_reset_uids` op stages exactly that (see
-`reference/fixture-format.md`); it is the ledger's third mover besides
-create and destroy / rename.
+The change script's `mailbox_reset_uids` op (see
+`reference/fixture-format.md`) models a server that rebuilds its index:
+same mailbox, new UIDVALIDITY (one above the higher of its own and the
+highest ever held at its path), live messages renumbered from 1 in their
+order, UIDNEXT n + 1. A QRESYNC SELECT naming the old UIDVALIDITY is
+ignored (RFC 7162 3.2.5.1), so no VANISHED spans the reset. Per-message
+MODSEQ is untouched. The step commits atomically, and the owner's state
+token advances, waking push and IDLE.
 
-- The new UIDVALIDITY is one more than the higher of the mailbox's own
-  and the highest ever held at its current path, so it is strictly
-  greater than any value a client could have cached for that name.
-- The live messages keep their order and take UIDs 1..n; the retired
-  slots are dropped, so UIDNEXT becomes n + 1. Dropping them is sound
-  only because the UIDVALIDITY moved: a QRESYNC SELECT naming the old
-  value is ignored (RFC 7162 3.2.5.1), so no VANISHED is ever computed
-  across the reset.
-- Per-message MODSEQ is untouched; a client discards its cached
-  HIGHESTMODSEQ on a UIDVALIDITY change anyway.
-- The reset commits with its step, inside `record_transition`. A step
-  that fails after queuing one leaves the ledger and UID history as
-  they were.
-- The mailbox lands in `mailbox_updated`, so the owner's state token
-  advances and push / IDLE wake.
+### Stale sessions and rewinds
 
-A session whose selected mailbox stops being the incarnation its
-SELECT announced - the UIDVALIDITY advanced, the mailbox
-was deleted, or any `POST /test/fixture/reset` rewind happened since -
-holds UIDs that no longer mean
-what they did, which RFC 3501 2.3.1.1 forbids within a session. The
-mock ends it with `* BYE selected mailbox changed incarnation` and
-closes the connection (RFC 2683 3.4.3), the way real servers handle
-it. The check runs before every command (NOOP included) and again
-under the fixture guard each UID-resolving command (`UID FETCH` /
-`SEARCH` / `STORE` / `COPY` / `MOVE` / `EXPUNGE`) resolves its UIDs
-with, so a reset landing mid-command cannot be served against
-renumbered UIDs. `STATUS` and `SELECT` likewise read every value they
-report under one guard, and a `UID FETCH` answered by a Lua override
-re-checks after the callback. An idling session is closed on the wake
-the reset's step sends.
+A session whose selected mailbox stops being the incarnation its SELECT
+announced (UIDVALIDITY advanced, mailbox deleted, or a
+`POST /test/fixture/reset` rewind) is ended with
+`* BYE selected mailbox changed incarnation` and closed (RFC 2683
+3.4.3). The check runs before every command, NOOP included, and again
+under the fixture guard each UID-resolving command uses; an idling
+session is closed on the wake the change sends. A session with nothing
+selected is left open. A rewind is caught even when it leaves
+UIDVALIDITY unchanged (the usual case: still 1). See `src/imap.rs`
+module docs for the mechanism.
 
-A fixture rewind is caught even when it leaves the UIDVALIDITY where
-it was (the common case: never reset, still 1), where a UID the
-session saw expunged would otherwise reappear. The fixture carries a
-process-volatile `reset_epoch` that the reset endpoint keeps across
-the baseline clone and bumps; SELECT records it beside the
-UIDVALIDITY, under the same guard, and the check compares both. The
-endpoint then wakes every IDLE waiter on every account, so an idling
-session is closed at once. A session with nothing selected holds no
-UIDs and is left open.
-
-Across sessions the rewind is by default NOT an incarnation change:
-the baseline comes back with its original UIDVALIDITYs, so post-reset
-transcripts stay byte-identical to a fresh process. With the opt-in
-`--uidvalidity-epoch` (`reference/orchestration.md`), every reported
-UIDVALIDITY is the ledger value plus the epoch. Reset moves the epoch
-to the run's high-water mark, even when it started at zero. Each
-rewound mailbox is then a new incarnation a reconnecting client detects.
-When that offset plus the highest baseline ledger value would exceed
-`u32::MAX`, reset returns HTTP 409 and leaves the running fixture,
-cursor and volatile state intact.
-Without it: A client that
-reconnects and kept its UID cache from before the reset would see
-expunged UIDs return under the same UIDVALIDITY. A harness that
-resets the fixture must therefore quiesce its consumer (no reconnect
-across the reset), clear the consumer's sync state, reset, then
-resume it.
+Across sessions the rewind is by default NOT an incarnation change: the
+baseline returns with its original UIDVALIDITYs, so post-reset
+transcripts match a fresh process. A client that reconnects holding its
+pre-reset UID cache would then see expunged UIDs return under the same
+UIDVALIDITY, so a harness must quiesce its consumer, clear its sync
+state, reset, then resume. With the opt-in `--uidvalidity-epoch`
+(`reference/orchestration.md`) every reported UIDVALIDITY is the ledger
+value plus the epoch, and reset moves the epoch to the run's high-water
+mark, so each rewound mailbox is a new incarnation a reconnecting client
+detects. If that would exceed `u32::MAX`, reset returns HTTP 409 and
+leaves the running state intact.
 
 ## CONDSTORE enablement
 
@@ -609,8 +524,7 @@ has no `MODSEQ` criterion in the mock, so it is not an enabler here.
 
 ## Wire format strictness
 
-- Parser uses `async_imap::imap_proto`. Keywords (commands,
-  capabilities, flags) are case-insensitive. `connection.rs`.
+- Keywords (commands, capabilities, flags) are case-insensitive.
 - Untagged responses can arrive in any order between command tag and
   tagged OK.
 - The client parser accepts both quoted-string and literal-string
@@ -639,14 +553,14 @@ has no `MODSEQ` criterion in the mock, so it is not an enabler here.
   or literal that is not is a tagged `BAD` after the command is framed,
   so the next command is read in step.
 - All lines end `\r\n`.
-- Bifrost decodes the structured NAMESPACE response before listing
+- The client decodes the structured NAMESPACE response before listing
   foreign namespace prefixes. See "Shared folders".
 
-## Mutation surface (v0)
+## Mutation surface
 
-`UID STORE`, `UID COPY`, `UID EXPUNGE` are persistent and bump
-`Fixture::state` so the change shows up in the JMAP `Email/changes`
-delta on the same fixture.
+`UID STORE`, `UID COPY`, `UID MOVE` and `UID EXPUNGE` are persistent:
+each records a transition, so the change shows up in every other
+protocol's change feed on the same fixture.
 
 - `UID STORE <set> <flag-op> <flags>` mutates `Email::keywords`
   for every matched message. IMAP wire flags map to fixture
@@ -659,10 +573,7 @@ delta on the same fixture.
   UID history (like `UID FETCH`), and each untagged response is
   `* <seq> FETCH (UID <uid> ...)` with the real sequence number.
 - `UID STORE <set> (UNCHANGEDSINCE <modseq>) <flag-op> <flags>`
-  (RFC 7162 3.1.3) sets a guard for the command. Bifrost uses a caller
-  version or an available cached MODSEQ for flag updates, and an
-  available cached MODSEQ for a destroy's `\Deleted` STORE.
-  A message whose `email_modseq` exceeds the value is left untouched
+  (RFC 7162 3.1.3) sets a guard for the command.   A message whose `email_modseq` exceeds the value is left untouched
   and named in a tagged `OK [MODIFIED <uids>]`. The modifier enables
   CONDSTORE, and with CONDSTORE enabled (see "CONDSTORE enablement")
   every applied message reports its new `MODSEQ`, even under `.SILENT`
@@ -775,16 +686,13 @@ delta on the same fixture.
   Shared with the Graph and Gmail deletes through
   `Fixture::destroy_mailbox_cascade`.
 
-## Out of scope for v0
+## Out of scope
 
-- Plain (non-`UID`) `MOVE` - the client moves with `UID MOVE`.
-  (`UID MOVE`, `APPEND` and `CREATE` / `RENAME` / `DELETE` are
-  implemented.)
-- NOTIFY, COMPRESS - bandwidth / push-refinement optimisations
-  (`IDLE` itself is implemented; see above).
-- SETACL / DELETEACL / LISTRIGHTS - the ACL surface is read-only in
-  v0 (`GETACL` / `MYRIGHTS` only; the *grants themselves* are
-  fixture-authored and cannot be changed over the wire). Whether a
+- Plain (non-`UID`) `MOVE`; the client moves with `UID MOVE`.
+- NOTIFY, COMPRESS.
+- SETACL / DELETEACL / LISTRIGHTS - the ACL surface is read-only
+  (`GETACL` / `MYRIGHTS` only; grants are fixture-authored or
+  change-script-driven and cannot be changed over the wire). Whether a
   shared folder accepts writes is a different question, and is driven
   by the granted rights - see "Shared folders" below.
 - XLIST - client falls back to LIST + attributes.
@@ -832,17 +740,13 @@ rights = "lr"                  # RFC 4314 rights; default "lr"
   authenticated as the borrowing account (per-selection account
   override). A `#user/` path naming a real mailbox the account holds
   no grant on (typically one whose grant was revoked after discovery)
-  returns `NO [NOPERM] SELECT access revoked`. Bifrost maps the
-  permission denial on a previously shared folder to a scoped revocation.
+  returns `NO [NOPERM] SELECT access revoked`.
   A path naming no mailbox at all is `NO SELECT unknown
   mailbox`. `STATUS` and `EXAMINE` answer the same way.
-- Writes are gated on the granted rights, not blanket-refused, by one
-  gate every selection write goes through (personal selections hold
-  `lrswipkxtea` and so pass it). The rights are read live from the
-  fixture under the same write guard the mutation then runs under (the
-  view `MYRIGHTS` reports), so a mid-session `acl_revoke` or
-  `acl_grant` moves the gate without a reselect and cannot land
-  between check and write. `UID EXPUNGE` needs `e`; a selection
+- Writes are gated on the granted rights, not blanket-refused
+  (personal selections hold `lrswipkxtea` and so pass). Rights are read
+  live (the view `MYRIGHTS` reports), so a mid-session `acl_revoke` or
+  `acl_grant` moves the gate without a reselect. `UID EXPUNGE` needs `e`; a selection
   lacking it gets `NO [NOPERM] UID EXPUNGE not permitted on the
   selected folder (requires "e", holds "lr")`. `UID STORE` is judged
   per flag (RFC 4314 section 4): changing `\Seen` needs `s`,
@@ -933,25 +837,10 @@ same way an email or mailbox change would surface.
 then revoke) against a live connection; `tests/acl_lifecycle.rs`
 drives it.
 
-## Things that WILL break sync if wrong
+## Guarantees the client depends on
 
-- Missing server greeting on initial connect.
-- Missing `UID` field in any FETCH response item.
-- Missing `UIDVALIDITY` in SELECT (defaults to 0; any later non-zero
-  triggers mismatch).
-- `CHANGEDSINCE` accepted when CONDSTORE was not advertised - the
-  server error short-circuits the sync.
-- `ENABLE QRESYNC` advertised but never echoed back as
-  `* ENABLED QRESYNC` - Bifrost requires confirmation to use QRESYNC
-  and can fall back to CONDSTORE.
-
-## Constants worth knowing
-
-These are the earlier ratatoskr-direct client's; the current client's
-differ.
-
-- TCP_CONNECT_TIMEOUT: 30s. `connection.rs`.
-- IMAP_CMD_TIMEOUT: 30s (SELECT, STATUS, LIST, CAPABILITY).
-- IMAP_FETCH_TIMEOUT: 120s (UID FETCH with bodies).
-- IMAP_SEARCH_TIMEOUT: 60s.
-- CHUNK_SIZE: 200 messages per FETCH batch. `sync_pipeline.rs`.
+- The greeting is sent on connect.
+- Every FETCH response carries `UID`, listed or not.
+- Every SELECT / EXAMINE reports `UIDVALIDITY`.
+- `CHANGEDSINCE` is accepted because CONDSTORE is advertised.
+- `ENABLE QRESYNC` is answered with `* ENABLED QRESYNC`.

@@ -1,3 +1,5 @@
+-- Drives tests/backfill_race.rs.
+--
 -- Hold page two until history lists the tombstones. Both retired rows
 -- still occupy their original inventory positions on that page.
 fixture({ name = "backfill-stale-inventory", state = "stale" })

@@ -7,6 +7,28 @@
 //! contact's `id` lexicographically. Folder-scoped sync remains
 //! visible through the existing Graph contacts surface.
 //!
+//! Reads scope to the bearer token's account through
+//! `oauth::account_from_bearer` (primary for a missing or unknown
+//! token). Besides connections: `GET /v1/people/{id}` (one Person, the
+//! read `contact_get` and the pre-`updateContact` etag fetch drive;
+//! `{id}:verb` custom-verb forms still route to PATCH / DELETE),
+//! `GET /v1/otherContacts` and `/{id}`, `GET /v1/contactGroups`
+//! (projects `[[contact_group]]` rows, and `memberships[]` on each
+//! Person), `people:searchContacts` (phrase-prefix at word boundaries,
+//! cursorless) and the directory verbs. Directory access is
+//! `Fixture::directory_permitted`: refused is 403, permitted with no
+//! people an empty page. A single contact is addressed as
+//! `/v1/people/{id}[:verb]`; `fixture_contact_id` strips a `people/`
+//! prefix in either spelling (plain or percent-encoded).
+//!
+//! Every Person carries `etag` and a CONTACT source etag, a content hash
+//! of the unmasked projection (`person_etag`), so it moves with any
+//! protocol's write. `updateContact` requires the presented etag to match
+//! (400 `failedPrecondition` otherwise) and writes only the
+//! `updatePersonFields` selection; `deleteContact` records
+//! `contact_destroyed`, which the next delta emits as a tombstone.
+//! `createContact` mints `mock-contact-<n>` in the default contact folder.
+//!
 //! Sync tokens piggy-back on `Fixture::state`. A follow-up call
 //! with a token that matches the current state returns an empty
 //! delta + the same token. A token the fixture doesn't recognize
@@ -28,7 +50,7 @@
 //! naming the first field the fixture `Contact` cannot hold. The photo
 //! verbs (`updateContactPhoto`, `deleteContactPhoto`) store and clear
 //! the contact's inline photo. See
-//! `reference/ratatoskr-people-surface.md` § "Writes: store or
+//! `reference/protocols/people.md` § "Writes: store or
 //! refuse" and § "Photos".
 
 use std::collections::BTreeSet;

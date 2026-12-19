@@ -3,7 +3,13 @@
 //! End-to-end test that the Lua scenario loader produces a `Fixture`
 //! byte-identical to the equivalent TOML fixture. With this guarantee,
 //! any test that validates wire output against the TOML fixture also
-//! validates the Lua loader for free.
+//! validates the Lua loader for free. The `.lua` / `.toml` twins
+//! asserted equal are named in each fixture's own header.
+//!
+//! Also: loader error paths, the callback dispatcher (`on(...)`,
+//! `call_index`, drop action), the `bulk_emails` / `bulk_threads` /
+//! `bulk_mailboxes` builders (seed determinism, limits), the control
+//! helpers `wait` / `mock_done` / `mock_fail`, and the `oauth` builder.
 
 use std::path::Path;
 

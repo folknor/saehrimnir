@@ -2,7 +2,114 @@
 //!
 //! Reads a TOML fixture, normalises raw values into typed structs, and
 //! enforces the invariants documented in `reference/fixture-format.md`. The
-//! returned [`Fixture`] is read-only and feeds every JMAP response.
+//! returned [`Fixture`] is the canonical model every protocol projects
+//! its own wire shape from. `load` dispatches to [`crate::lua`] for
+//! `.lua` files and to the TOML loader otherwise; both hand a
+//! `RawFixture` to the one `normalize` validator.
+//!
+//! # Determinism
+//!
+//! Same fixture in, byte-stable bytes out. Responses derive entirely from
+//! the fixture: no clocks, no random ids, no unsorted iteration (JSON
+//! output goes through `serde_json::Map`, which is BTreeMap-backed).
+//!
+//! # Accounts
+//!
+//! Every resource type carries an `account_id`, derived from its parent
+//! and validated against the declared `[[account]]` set at load time. The
+//! `Fixture::*_for(account_id)` helpers expose the filtered iterators the
+//! protocol layers read through. Per-protocol account scoping (which
+//! bearer, SASL login or path segment picks the account) is documented in
+//! each protocol's module and in `reference/`.
+//!
+//! # State, change logs and transitions
+//!
+//! State is per account (RFC 8620 section 1.5.2). A `Fixture` carries a
+//! shared `state_seed` plus one [`ChangeLog`] per account (held in
+//! [`AccountLogs`]). Each log owns its monotonic counter, its current
+//! state token (`{seed}.{N}`) and its own bounded transition ring
+//! ([`ChangeLog::MAX_TRANSITIONS`]). A mutation advances only the logs of
+//! the accounts it touched ([`Fixture::record_transition`] splits the
+//! [`MutationDiff`] per owning account), so one account's churn never
+//! moves another's token nor evicts its `sinceState` boundary. Reporting
+//! sites read [`Fixture::state_for`]; [`Fixture::primary_state`] serves the
+//! process-wide admin sites. JMAP `sessionState` is NOT data state; it is
+//! a hash of the session document (see `routes::session_state`).
+//!
+//! Two accounts may both read the same token string; a token resolves only
+//! in the log of the account the request names (the request's `accountId`,
+//! the bearer, the principal), so tokens never collide across accounts.
+//! Thread and session state carry no log of their own: Thread rides the
+//! email log, and the session resource's state is the session hash above.
+//! `POST /test/fixture/reset` restores the baseline `Fixture`, so the logs
+//! rewind with it. Ordered change steps capture the account of each raw
+//! create and update as it happens; Gmail history keeps individual adds and
+//! deletes, derived from presence and ordered retirement observations, with
+//! each added message's body and labels stored in the owning account's
+//! transition, and delete and label records carrying the thread id observed
+//! for their own lifetime.
+//!
+//! An unknown or evicted `sinceState` is `cannotCalculateChanges`; the
+//! seed counts as evicted once the ring has dropped anything. Destroyed
+//! ids keep their account / parent in parallel vectors captured at retire
+//! time (`*_destroyed_accounts`, `*_destroyed_parents`), because the
+//! record is gone from the live fixture by the time a walker reads it.
+//!
+//! ## Derived entries and the observed ledger
+//!
+//! Producers fill only the raw id lists of a [`MutationDiff`].
+//! `record_transition` derives the rest by diffing the fixture against
+//! [`Fixture::observed`] ([`Observed`]: each email's account, thread, JMAP
+//! visibility and Gmail labels, each mailbox's JMAP counts, and every
+//! record's placement, all as of the previous transition):
+//! `email_jmap`, `email_label_changes`, `mailbox_counts_moved`,
+//! `presence` and `listed_events`; it then moves the ledger forward.
+//! Every mutation must therefore land inside a transition: a write after
+//! `record_transition` is invisible to the next diff.
+//! [`Fixture::mutate`] is the closure form; the change-script step path
+//! mutates in place across many ops and calls `record_transition` once.
+//!
+//! ## Presence
+//!
+//! Every record-lifecycle walk (the `*_delta_since*` family behind Graph,
+//! gcal and People, the JMAP `/changes` walks, per-container
+//! `ChangeLog::container_delta_since`, the CalDAV / CardDAV CTags) reads
+//! [`Presence`], never the producer id lists; JMAP `Email/changes` and
+//! `Thread/changes` apply the same end-to-end rule to `email_jmap`
+//! visibility. An id is classified by its placement at the window's two
+//! ends (both = updated, end only = created, start only = destroyed,
+//! neither = omitted, the RFC 8620 section 5.2 net result), "present"
+//! meaning "in this container" for a per-container walk. That is what
+//! makes a reissued id correct: the raw id lists carry no cross-list
+//! order to tell destroy-then-create from create-then-destroy. A
+//! cross-container move is an update account-wide, a tombstone in the
+//! container it left and a create in the one it joined. A reissued email
+//! that changes account or thread is recorded as the old message leaving
+//! and a new one arriving. `listed_events` is event presence restricted
+//! to listed calendars, which JMAP `CalendarEvent/changes` and Graph
+//! event notifications read; stored presence still drives per-calendar
+//! sync and record versions across CalDAV unlisting and restoration. The
+//! walks themselves for JMAP live in `fixture/jmap_changes.rs`.
+//!
+//! ## Validators outside the ring
+//!
+//! IMAP per-message `MODSEQ`, CalDAV / CardDAV ETags and CTags and the
+//! Gmail label versions are kept in per-log touch maps outside the
+//! bounded ring, so a validator never falls back to an earlier value
+//! after eviction (see the fields on [`ChangeLog`]).
+//!
+//! # Locking
+//!
+//! One shared fixture per process behind `shared::FixtureHandle`: a
+//! single `RwLock` guards the live image, and a writer additionally holds
+//! the publication mutex through push fan-out after releasing the fixture
+//! lock (see [`crate::shared`] and [`crate::push`]). Guards are never held
+//! across `.await` or Lua dispatcher callbacks.
+//!
+//! # Wire shapes
+//!
+//! Each protocol projects its own wire shape from these canonical types;
+//! none owns a private copy of the data.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -130,23 +237,14 @@ pub struct Fixture {
     /// account's state string is `{seed}` at load and `{seed}.{N}`
     /// after its Nth mutation; the seed is the same value for every
     /// account so the primary's wire tokens stay byte-identical to
-    /// the pre-per-account-state format (~40 tests pin
-    /// `"fixture-state.N"`). Per-account independence comes from each
-    /// account owning its own counter inside [`Self::account_logs`],
-    /// not from a per-account seed string. See
-    /// `reference/per-account-state.md`.
+    /// the single-counter format. Per-account independence comes from
+    /// each account owning its own counter inside [`Self::account_logs`],
+    /// not from a per-account seed string.
     pub state_seed: String,
-    /// Declared accounts. v0 ships at least one and at most one is
-    /// flagged `primary` (the v0 mail account every protocol surface
-    /// scopes to today). Multi-account fixtures are accepted by the
-    /// loader but until Stage 2 of the multi-account refactor lands,
-    /// every resource (mailbox, email, calendar, contact, category)
-    /// is implicitly scoped to the primary account: declaring an
-    /// extra account today simply means the OAuth provider knows
-    /// about it and the JMAP session resource could enumerate it
-    /// later, but no listener serves resources for it yet. The
-    /// follow-up that lands Graph groups / shared mailbox sync grows
-    /// per-resource `account_id` and per-protocol scoping.
+    /// Declared accounts: at least one, exactly one flagged `primary`
+    /// (the fallback when a request names no account). Every resource
+    /// carries an `account_id`, and each listener scopes reads and
+    /// writes through it.
     pub accounts: Vec<Account>,
     pub mailboxes: Vec<Mailbox>,
     pub emails: Vec<Email>,
@@ -201,7 +299,7 @@ pub struct Fixture {
     /// exposing it under that account's `#user/<owner>/...` other-
     /// users namespace. Empty by default; fixtures that don't need
     /// shared-folder coverage omit the `[[acl]]` table. See
-    /// `AclGrant` and `reference/ratatoskr-imap-surface.md`.
+    /// `AclGrant` and `reference/protocols/imap.md`.
     pub acls: Vec<AclGrant>,
     /// Org-wide EWS public-folder tree. Empty by default; fixtures
     /// that don't exercise the EWS public-folder surface omit the
@@ -212,7 +310,7 @@ pub struct Fixture {
     pub public_items: Vec<PublicItem>,
     /// Gmail SendAs identities. Flat per-account: an account may
     /// declare zero or more `[[send_as]]` rows. Real Gmail uses the
-    /// `sendAsEmail` as the primary key; v0 enforces uniqueness per
+    /// `sendAsEmail` as the primary key; the mock enforces uniqueness per
     /// `(account_id, send_as_email)` so a multi-account fixture can
     /// reuse the same address across accounts. Empty by default;
     /// fixtures that don't need sendAs coverage can omit the table.
@@ -242,8 +340,7 @@ pub struct Fixture {
     /// mutated; its state is the bare seed. Empty at load time. JMAP
     /// `Email/changes` / `Mailbox/changes` and the Graph / gcal /
     /// People / CalDAV delta surfaces walk the requesting account's
-    /// log to compute deltas between two known states. See
-    /// `reference/per-account-state.md`.
+    /// log to compute deltas between two known states.
     ///
     /// Derefs to `BTreeMap<String, ChangeLog>`; it also carries the
     /// IMAP mailbox-incarnation ledger (`MailboxIncarnations`), which
@@ -330,7 +427,7 @@ pub struct Fixture {
     /// on its messages. The mailbox backing is read live; the keyword
     /// backing is DURABLE, the row's `keyword` bit, so a keyword label
     /// outlives its last carrier as a real Gmail label does. See
-    /// [`GmailLabelRow`] and `reference/ratatoskr-gmail-surface.md`
+    /// [`GmailLabelRow`] and `reference/protocols/gmail.md`
     /// § "User labels". Seeded at load from the authored keywords; reset
     /// rewinds it with the fixture.
     pub gmail_labels: BTreeMap<(String, String), GmailLabelRow>,
@@ -646,7 +743,7 @@ pub struct Transition {
     /// label set at the previous transition ([`Observed::emails`]) and
     /// now for the same lifetime, so a multi-op step reports its net
     /// label change. See
-    /// `reference/ratatoskr-gmail-surface.md`.
+    /// `reference/protocols/gmail.md`.
     pub email_label_changes: Vec<EmailLabelChange>,
     /// Message lifetimes that began or ended in this transition, in
     /// lifetime order per id (see [`GmailEvent`]).
@@ -1336,7 +1433,7 @@ impl Fixture {
     /// account has never been mutated, else `{seed}.{counter}` from
     /// its log. Every per-protocol reporting site resolves the state
     /// it emits through here so a mutation on one account never moves
-    /// a sibling's wire token. See `reference/per-account-state.md`.
+    /// a sibling's wire token.
     pub fn state_for(&self, account_id: &str) -> &str {
         self.account_logs
             .get(account_id)
@@ -1450,11 +1547,9 @@ impl Fixture {
         format!("{}-{counter}-{hex}", self.reset_epoch)
     }
 
-    /// The single account v0 protocol surfaces serve. Multi-account
-    /// fixtures still expose exactly one primary; Stage 2 of the
-    /// refactor will let listeners scope to a non-primary on a
-    /// per-account basis. Normalize guarantees exactly one primary
-    /// exists, so the unwrap is structural.
+    /// The account requests fall back to when they name none. Normalize
+    /// guarantees exactly one primary exists, so the unwrap is
+    /// structural.
     pub fn primary_account(&self) -> &Account {
         self.accounts
             .iter()
@@ -3152,7 +3247,7 @@ impl Fixture {
     }
 
     /// The thread a message the SERVER is creating joins, from its reply
-    /// headers - the v0 form of the RFC 8621 section 3 suggestion. The
+    /// headers - the mock's form of the RFC 8621 section 3 suggestion. The
     /// parents are tried in order: each `in_reply_to` id, then the
     /// `references` ids last to first (nearest ancestor first). The first
     /// email of the same account (fixture order) carrying that
@@ -4059,7 +4154,7 @@ impl Fixture {
 /// A subject as [`Fixture::reply_thread`] compares it: leading list tags
 /// (`[...]`) and reply / forward prefixes (`Re`, `Fwd`, `Fw`, `Aw`, `Sv`,
 /// `Vs`, each followed by `:`) stripped repeatedly, then every whitespace
-/// character dropped and the rest lowercased. A fixed v0 predicate, not
+/// character dropped and the rest lowercased. A fixed predicate, not
 /// an exhaustive list of localized prefixes.
 pub fn thread_subject(subject: &str) -> String {
     let mut s = subject.trim();
@@ -4420,8 +4515,7 @@ pub enum ChangeOp {
 }
 
 /// Fixture-side OAuth configuration. Optional in TOML/Lua; defaults
-/// to `enforce = false` so existing fixtures keep behaving like the
-/// "no auth in v0" baseline. When `enforce = true`, the JMAP /
+/// to `enforce = false` (every credential accepted). When `enforce = true`, the JMAP /
 /// Graph / Gmail HTTP listeners reject requests whose
 /// `Authorization: Bearer <token>` is not in the active token set
 /// (managed by `crate::oauth::TokenStore`). IMAP and SMTP have
@@ -4583,7 +4677,7 @@ pub struct SmtpConfig {
 /// the bare domain (`corp.test`) but may be any sub-path
 /// (`idp/realms/corp`) when a WebFinger response chained the
 /// client onto a sub-issuer. See
-/// `reference/ratatoskr-discovery-surface.md`.
+/// `reference/protocols/discovery.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DiscoveryConfig {
     pub entries: Vec<DiscoveryEntry>,
@@ -4604,7 +4698,7 @@ impl DiscoveryConfig {
 /// user-level `RedirectAddress` / `RedirectUrl`, POX `redirectAddr` /
 /// `redirectUrl`). `endpoint` `None` matches the canonical Autodiscover
 /// paths; an exact endpoint row wins over such a default row. See
-/// `reference/ratatoskr-ews-surface.md` "Autodiscover redirects".
+/// `reference/protocols/ews.md` "Autodiscover redirects".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutodiscoverRedirect {
     /// The asked address, compared case-insensitively.
@@ -5551,9 +5645,7 @@ pub struct ContactFolder {
     pub account_id: String,
     pub display_name: String,
     /// Optional parent for nested folders. Graph supports nesting via
-    /// `/v1.0/me/contactFolders/{id}/childFolders`; v0 fixtures stay
-    /// flat, but the field is here so future scenarios can grow into
-    /// it without a schema change.
+    /// `/v1.0/me/contactFolders/{id}/childFolders`.
     pub parent_folder_id: Option<String>,
     /// At most one folder per account can be marked as the default Contacts folder.
     pub is_default: bool,
@@ -5639,7 +5731,7 @@ impl ContactNameParts {
 /// stores the card it is handed; the mock instead serves its own
 /// canonical interpretation (so every protocol reads the same contact)
 /// and keeps here what that interpretation cannot hold, re-emitting it
-/// on every read. See `reference/ratatoskr-carddav-surface.md`
+/// on every read. See `reference/protocols/carddav.md`
 /// "Properties the model has no slot for".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VCardResidue {
@@ -6049,7 +6141,7 @@ pub enum DirectoryEntry {
 }
 
 /// Outlook master category. Real Graph stores these flat on the
-/// account; v0 mirrors that shape. `color` is a Graph preset
+/// account; the mock mirrors that shape. `color` is a Graph preset
 /// string ("preset0".."preset24" or "none"); the mock does not
 /// validate the enum (real Graph accepts unknown presets too and
 /// renders them as the default colour).
@@ -6068,7 +6160,7 @@ pub struct Category {
 /// this account may send as"). Every account holds an implicit primary
 /// row for its own address (`Account::name`) unless one is authored;
 /// see `reference/fixture-format.md`. Real Gmail tracks many more
-/// fields (`smtpMsa`, `verificationStatus`, etc.); v0 carries the
+/// fields (`smtpMsa`, `verificationStatus`, etc.); the mock carries the
 /// subset ratatoskr's sync code reads or writes. A change to a
 /// JMAP-visible field (name, reply-to, either signature) from either
 /// protocol goes through `Fixture::mutate` with `identity_updated`, so
@@ -6103,7 +6195,7 @@ pub struct SendAs {
 /// Microsoft Graph group. Distinct from the account-scoped
 /// resources above: a group is a directory object whose `members`
 /// list points at one or more declared accounts. The Graph
-/// `Group` resource carries a lot of fields v0 doesn't model
+/// `Group` resource carries a lot of fields the mock doesn't model
 /// (groupTypes, classifications, ...); the projection emits a
 /// minimal `{ id, displayName, description, mail, mailEnabled,
 /// securityEnabled, members[] }` shape.
@@ -6133,9 +6225,8 @@ pub struct Account {
     /// staging a shared-mailbox scenario declares the shared account
     /// with `is_personal = false`.
     pub is_personal: bool,
-    /// The v0 account every protocol surface scopes to today.
-    /// Exactly one declared account is the primary. Single-account
-    /// fixtures (the v0 majority) get their lone account flagged
+    /// The account requests fall back to when they name none. Exactly
+    /// one declared account is the primary; a lone account is flagged
     /// primary automatically by the loader.
     pub primary: bool,
 }
@@ -6144,9 +6235,7 @@ pub struct Account {
 pub struct Mailbox {
     pub id: String,
     /// Account this mailbox belongs to. Defaults to the primary
-    /// account when the fixture omits the field. Stage 2 of the
-    /// multi-account refactor introduces this field; per-protocol
-    /// scoping (Stage 3) lets handlers serve non-primary accounts.
+    /// account when the fixture omits the field.
     pub account_id: String,
     pub name: String,
     pub role: Option<Role>,
@@ -6162,7 +6251,7 @@ pub const OWNER_RIGHTS: &str = "lrswipkxtea";
 
 /// Default rights a shared-folder grant confers when a fixture
 /// `[[acl]]` entry omits `rights`: lookup + read only (a read-only
-/// shared folder). Enough for the v0 shared-folder sync read path.
+/// shared folder).
 pub const DEFAULT_SHARED_RIGHTS: &str = "lr";
 
 /// One RFC 4314 access-control grant on a mailbox. Decoupled from
@@ -6431,7 +6520,7 @@ pub struct Email {
     /// stored" from "reaction cleared to the empty string", so the
     /// mock omits the whole property entry rather than emitting an
     /// empty value. See [`Email::reaction_count`] and
-    /// `reference/ratatoskr-graph-surface.md`.
+    /// `reference/protocols/graph.md`.
     pub reaction_type: Option<String>,
     /// Total number of reactions on the message across all reactors.
     /// Projected as `Integer {41F28F13-83F4-4114-A584-EEDB5A6B0BFF}
@@ -7119,8 +7208,9 @@ pub(crate) struct RawFixture {
 /// email_destroy,
 /// then mailbox, then event, then contact_folder, then contact. The
 /// step handler walks ops in the produced order, so this also fixes
-/// the apply order (mailbox_create runs before email_create that
-/// references it within the same step, etc.).
+/// the apply order: an email_create runs before the step's
+/// mailbox_create, while contact_folder_create runs before
+/// contact_create.
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct RawChangeStep {
     pub(crate) id: String,
@@ -7543,7 +7633,7 @@ impl From<RawEffectiveRights> for EffectiveRights {
 
 /// TOML projection of one `[[public_item]]` message. `body_html` and
 /// `[[public_item.attachment]]` are optional; without them the item is
-/// the plain-text, attachment-free shape v0 shipped with.
+/// the plain-text, attachment-free shape.
 #[derive(Debug, Deserialize)]
 pub(crate) struct RawPublicItem {
     pub(crate) id: String,
@@ -8000,8 +8090,8 @@ pub(crate) struct RawAccount {
     /// Optional, defaulting to `true` (the Lua builder's default).
     #[serde(default = "default_is_personal")]
     pub(crate) is_personal: bool,
-    /// Marks this entry as the v0 protocol-scoped account when the
-    /// fixture declares more than one. Optional; for single-account
+    /// Marks this entry as the primary account when the fixture
+    /// declares more than one. Optional; for single-account
     /// fixtures the loader flags the lone entry primary
     /// automatically. Exactly one declared account may be primary.
     #[serde(default)]
@@ -8380,14 +8470,10 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     // serves `account.name` as the `email` / `name` claims).
     //
     // `is_personal = false` is accepted and carried through to the
-    // JMAP session's per-account `isPersonal` flag. It used to be a
-    // hard load-time rejection (a Stage 1 invariant of the multi-
-    // account refactor); relaxing it is what lets a fixture stage a
-    // foreign / shared mailbox at all, which is the whole point of a
-    // shared-mailbox scenario. Nothing else in the mock branches on
-    // the flag - a non-personal account is served exactly like a
-    // personal one - so the relaxation cannot regress an existing
-    // fixture, which by construction sets it true.
+    // JMAP session's per-account `isPersonal` flag, which is what lets a
+    // fixture stage a foreign / shared mailbox. Nothing else in the mock
+    // branches on the flag: a non-personal account is served exactly
+    // like a personal one.
     let mut accounts: Vec<Account> = Vec::with_capacity(accounts_raw.len());
     // Explicit `[[account]] directory = ...` declarations; joined with
     // the `[[directory_person]]` rows below.
@@ -11411,9 +11497,7 @@ mod tests {
     }
 
     /// A public folder that declares neither `folder_class` nor
-    /// `effective_rights` is a read-only mail folder - the shape v0
-    /// shipped with, so adding the two fields cannot change an
-    /// existing fixture's meaning.
+    /// `effective_rights` is a read-only mail folder.
     #[test]
     fn public_folder_defaults_to_a_read_only_mail_folder() {
         let s = format!("{MINIMAL}\n[[public_folder]]\nid = \"pf1\"\ndisplay_name = \"Notices\"\n");

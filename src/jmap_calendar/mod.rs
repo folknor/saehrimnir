@@ -22,6 +22,40 @@
 //! depend on the event being written (which fields a patch supplied,
 //! the zone the event had before it). `jscalendar` is the RFC 8984 wire
 //! codec in both directions.
+//!
+//! # Surface
+//!
+//! `Calendar/get` (`myRights` projected from `Calendar::access_role`:
+//! the one role rule every calendar listener shares, with event writes
+//! enforced by `CalendarEvent/set` through
+//! `Fixture::calendar_writes_events` as per-item `forbidden`),
+//! `Calendar/changes`, `ParticipantIdentity/get`, `CalendarEvent/get`
+//! (a fixture `Event` projected to JSCalendar `Event`: `uid`,
+//! `calendarIds`, `title`, `description`, `start` as a LocalDateTime in
+//! the event's zone, `duration`, `timeZone`, `showWithoutTime` for
+//! all-day, `locations`, `participants` with owner and attendee roles and
+//! `sendTo`; the server-set `isOrigin` is ignored on write),
+//! `CalendarEvent/query` (range reads carry the viewer's `timeZone` and
+//! widened `after` / `before` labels with `inCalendar`; `text` search;
+//! `start` / `uid` / `recurrenceId` comparators, default by start;
+//! position and anchor paging after sorting), `CalendarEvent/changes`
+//! and `CalendarEvent/set`. The session advertises the calendars
+//! capability for the whole fixture iff it carries any `[[calendar]]`;
+//! the per-account block is `limits::account_capabilities` (one
+//! calendar per event, participant cap, inclusive UTC write bounds,
+//! `mayCreateCalendar: false`, `maxExpandedQueryDuration: "PT0S"`, so
+//! an explicit `expandRecurrences: true` is
+//! `cannotCalculateOccurrences`). Events and calendars all scope by the
+//! request's `accountId`.
+//!
+//! Recurrence rides `recurrenceRules` / `recurrenceOverrides` (exclusions
+//! as `{"excluded": true}`, RDATE inclusions as `{}`, edited instances as
+//! patches); the shared model and expander are `recurrence`. Calendar
+//! status, participants and time-zone framing follow the rules held on
+//! `Event` and `Series::in_frame` in the fixture; this module reads an
+//! event's zone in the query's frame. See
+//! `reference/protocols/jmap.md` for the date bounds and how
+//! updates treat already-staged records beyond the limits.
 
 mod jscalendar;
 mod limits;

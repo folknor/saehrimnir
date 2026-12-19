@@ -3,7 +3,26 @@
 //! Everything lives here, the process entry included ([`run::run`];
 //! `main.rs` only calls it), so integration tests can drive the router
 //! via `tower::ServiceExt::oneshot` without binding a port, and a
-//! consumer depending on this crate can build the binary itself.
+//! consumer depending on this crate can build the binary itself (Cargo
+//! builds only a dependency's library; `main.rs` is a one-line call).
+//!
+//! Module map for the core and cross-cutting layer:
+//!
+//! - [`run`]: process entry. Parses argv ([`cli`]), loads the scenario,
+//!   binds every listener from one table in readiness-sentinel order,
+//!   writes the sentinel and serves until SIGTERM / SIGINT with a
+//!   one-second graceful budget. `--listeners` drops entries from that
+//!   table (JMAP always stays).
+//! - [`fixture`]: canonical types, validation, change logs. [`scenario`]
+//!   pairs a loaded fixture with the optional [`lua`] dispatcher;
+//!   [`shared`] holds the process handles and the locking contract.
+//! - [`listener`], [`request_log`], [`latency`], [`announce`],
+//!   [`oauth`], [`push`], [`test_admin`]: the cross-protocol plumbing
+//!   every listener shares.
+//! - [`discovery`], [`downloads`]: unauthenticated routes on the JMAP
+//!   listener. [`mime`], [`timeutil`], [`templates`]: shared helpers.
+//!
+//! Per-protocol surface contracts live in `reference/`.
 
 // `unwrap_used` is denied at the crate level for production safety, but
 // in test code panicking is the assertion mechanism - keep it

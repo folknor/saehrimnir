@@ -101,14 +101,14 @@ and lets the mock choose the listener ports.
 - `requests.jsonl` is streamed beside the readiness file by default.
   It includes a status line per HTTP response. Use
   `--request-log-file <PATH>` to move it or `--no-request-log` to
-  disable it. See `reference/request-log.md` for the format.
+  disable it. See `docs/request-log.md` for the format.
 - `tls-cert.pem` is written beside the sentinel by default. Use
   `--tls-cert-out <PATH>` to move it.
 - `smtp/` beside the sentinel receives every logged SMTP submission as
   `<n>.eml` + `<n>.json`, each pair published before the client's
   reply. Use `--smtp-spool-dir <PATH>` to move it or `--no-smtp-spool`
   to disable it. Claimed (earlier spool files removed) before the
-  sentinel is written. See `reference/ratatoskr-smtp-surface.md`
+  sentinel is written. See `reference/protocols/smtp.md`
   § "Submission spool".
 
 On SIGTERM, sæhrimnir gives in-flight requests up to one second to
@@ -122,34 +122,16 @@ feature gate guards these. All routes are scoped under `/test/`.
 
 - `GET /test/smtp/submissions` - JSON array of captured SMTP
   submissions (parsed projection, see
-  `reference/ratatoskr-smtp-surface.md`).
+  `reference/protocols/smtp.md`).
 - `DELETE /test/smtp/submissions` -> 204; clears the SMTP log.
 - `GET /test/requests` - JSON array of the retained protocol-level
-  dispatch events across every listener, in arrival order (a
-  capped ring; see `reference/request-log.md`). Each entry is
-  `{ protocol, command, received_at, detail }`:
-  - `protocol`: lowercase listener tag; `reference/request-log.md`
-    lists every tag.
-  - `command`: the protocol-native verb. JMAP method name (e.g.
-    `"Mailbox/get"`), IMAP keyword (`"CAPABILITY"`, `"UID FETCH"`
-    - `UID` sub-commands are recorded as `"UID <SUB>"`), SMTP verb
-    (`"EHLO"`, `"MAIL"`, ...), or for HTTP-based protocols the
-    request `METHOD path` with the query string stripped.
-  - `received_at`: wall-clock RFC 3339 UTC timestamp with exactly
-    nine fractional digits (`2026-01-15T10:00:00.100000000Z`), so
-    the strings sort as text in time order. The same form is used by
-    the `requests.jsonl` sink lines and `GET /test/smtp/submissions`.
-    The only
-    non-deterministic field saehrimnir emits anywhere; tests
-    asserting on byte-stable JSON should ignore it.
-  - `detail`: free-form JSON object with protocol-specific extras
-    (JMAP `call_id`, IMAP `tag` + `args`, SMTP `args`, HTTP
-    `query`).
+  dispatch events across every listener, in arrival order. Entry
+  shape, tags, commands and the ring cap are in
+  `docs/request-log.md`. `received_at` is the one
+  non-deterministic field the mock emits anywhere.
 - `DELETE /test/requests` -> 204; clears the request log.
-- `GET /test/requests?stable=true` -> same array, but each entry
-  drops `received_at` so the rendered JSON is byte-deterministic
-  across runs. Useful for snapshot-style assertions; without
-  `?stable=true` the response carries the wall-clock timestamp.
+- `GET /test/requests?stable=true` -> same array with `received_at`
+  dropped, for byte-deterministic snapshots.
 - `GET /test/snapshot-state` -> JSON projection of the fixture's
   current mutable state across every resource family:
   ```text
@@ -191,15 +173,12 @@ feature gate guards these. All routes are scoped under `/test/`.
   hub emitted: JMAP `StateChange` frames, and Graph change
   notifications as `{ "notification_url", "namespace", "body" }`.
 
-  Each account transition recorded on the live fixture, whether from a
-  direct protocol write, a scripted or announced step, a raw mail injection
-  or an SMTP Sent filing, supplies one snapshot for that account. The server
-  releases the fixture write lock before publishing snapshots in commit order
-  to the in-process queues, logs and sinks. Graph and Gmail HTTP callbacks are
-  scheduled in that order and run asynchronously. Gmail publishes only when
-  the account transition carries Gmail history. EWS queues only matching
-  mailbox item and folder events. A request that records no transition emits
-  no state push.
+  Every account transition on the live fixture (protocol write,
+  scripted or announced step, raw injection, SMTP Sent filing) pushes
+  once for that account, in commit order. Graph and Gmail HTTP
+  callbacks run asynchronously. Gmail publishes only when the
+  transition carries Gmail history. A request that records no
+  transition emits no push.
 - `GET /test/push/subscriptions` -> every registered Graph
   subscription as `{ "id", "account_id", "resource", "change_type",
   "notification_url", "namespace", "emits" }`, ordered by id.
@@ -262,11 +241,7 @@ feature gate guards these. All routes are scoped under `/test/`.
   to open the account) consumes one attempt from the knob before serving, so
   each open attempt while armed fails with the chosen status and a
   JMAP-shaped `urn:ietf:params:jmap:error:serverUnavailable` body.
-  This is the connection-establishment analogue of
-  `POST /test/oauth/invalidate`: a token error surfaces as a 401 the
-  client treats as auth, and a method-level Lua override never
-  reaches the open path, so neither exercises the reopen-budget-
-  exhaustion path; this knob does. Cleared by
+  Cleared by
   `DELETE /test/jmap/fail-open` (204) and by
   `POST /test/fixture/reset`.
 - `GET /test/fixture/identity` -> 200 +
@@ -284,22 +259,12 @@ feature gate guards these. All routes are scoped under `/test/`.
   never went through a loader, which a consumer should read as
   "cannot verify".
 
-  The route exists for drift detection across a repo boundary. A
-  consumer keeping its own copy of a fixture file has nothing
-  enforcing that the two copies stay in step, so the gate can quietly
-  drift into proving something else. Hashing its own copy and
-  comparing at setup turns that into a loud failure.
-
-  Deliberately one-directional and fixture-agnostic: sæhrimnir
-  publishes, and never reaches across the boundary to look at a
-  consumer's copy or to decide that a mismatch matters. Whether to
-  check is the consumer's call. The value survives
-  `POST /test/fixture/reset`.
+  It lets a consumer holding its own copy of a fixture detect drift
+  between the copies. Publish-only: whether to compare is the
+  consumer's call. The value survives `POST /test/fixture/reset`.
 - `POST /test/fixture/reset` -> 204; reset in-process mutable
-  state to the post-load baseline. The route is the source of
-  truth on what "reset" means; the handler in
-  `src/test_admin.rs::reset_fixture` defers to this section. v0
-  reset clears:
+  state to the post-load baseline. This section defines what
+  "reset" means. It clears:
   - the SMTP submission log,
   - the cross-protocol request log (everything `GET /test/requests`
     would otherwise return - including the OAuth-mint envelopes
@@ -323,8 +288,7 @@ feature gate guards these. All routes are scoped under `/test/`.
     window).
 
   Reset additionally rewinds the fixture image itself to the
-  post-load baseline (cloned once at startup into
-  `SharedHandles::baseline`), zeros the `change_cursor`, drops
+  post-load baseline, zeros the `change_cursor`, drops
   every entry from the latency knob, disarms the
   `/test/jmap/fail-open` session-open failure knob, and drops every
   cloud upload session and uploaded file (OneDrive, Google Drive).
@@ -347,7 +311,7 @@ feature gate guards these. All routes are scoped under `/test/`.
   would exceed `u32::MAX`, the endpoint returns HTTP 409 with
   `{"error":"UIDVALIDITY is exhausted"}`. The fixture, cursor, volatile
   state and selected sessions remain intact. Further resets in that
-  process will also fail. See `reference/ratatoskr-imap-surface.md`
+  process will also fail. See `reference/protocols/imap.md`
   § "UID-space reset".
 
   `--uidvalidity-epoch <N|now>` offsets every IMAP UIDVALIDITY by `N`
@@ -492,22 +456,8 @@ feature gate guards these. All routes are scoped under `/test/`.
   - 404 + `{ "error": "unknownMailbox", "detail": "..." }`.
   A refused request mutates nothing and mints no id.
 
-The request log is process-scoped: a fresh saehrimnir start is
-always an empty log. The log is a 100k-entry drop-oldest ring
-(see `reference/request-log.md`).
+The request log is process-scoped: a fresh start is an empty log.
 
-OAuth provider routes (also mounted on the JMAP listener):
-
-- `POST /oauth/token` - issue an access + refresh token from an
-  authorization-code or refresh-token grant. v0 doesn't validate
-  client credentials.
-- `GET /oauth/userinfo` - read `Authorization: Bearer <token>`,
-  return the fixture account's identity claims, or 401 if the
-  token is unknown.
-- `POST /test/oauth/invalidate` - admin route, body
-  `{"token": "..."}`; drops the token so subsequent requests 401.
-
-Full surface details in `reference/ratatoskr-oauth-surface.md`. Bearer
-enforcement on the HTTP protocol listeners is
-opt-in via `[oauth] enforce = true` in the fixture; default keeps
-the v0 "no auth" baseline.
+The OAuth provider routes (`/oauth/token`, `/oauth/userinfo`,
+`/test/oauth/invalidate`) are also on the JMAP listener; see
+`reference/protocols/oauth.md`.

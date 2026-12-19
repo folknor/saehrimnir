@@ -6,6 +6,22 @@
 //! GetItem / GetAttachment), the Graph co-mount, and the streaming-
 //! notification lifecycle (Subscribe / GetStreamingEvents /
 //! Unsubscribe) wired through the PushHub.
+//!
+//! Detail: Autodiscover GetUserSettings (ExternalEwsUrl), POX
+//! Autodiscover (AlternativeMailboxes projection, unknown-mailbox
+//! fallback to primary, non-Autodiscover body gives a POX error doc),
+//! the dedicated-listener vs Graph-mount response identity (and that
+//! the merge loses no Graph route), FindFolder shallow / deep with
+//! child / item counts, FolderClass and per-folder EffectiveRights,
+//! FindItem default and IdOnly shapes, GetItem body hydration (HTML
+//! preferred) with attachment metadata and per-item not-found,
+//! GetAttachment bytes and per-item invalid-id error, and the streaming
+//! lifecycle (Subscribe, empty heartbeat, raw delivery, NewMailEvent
+//! drain, one-shot, Unsubscribe, Closed). Batch polls exercise request
+//! order, duplicate ids and mixed-owner rejection without draining.
+//! Move events carry both folder handles. Public-item writes
+//! (UpdateItem / DeleteItem / MoveItem), read-right gating and the
+//! public PIM views are covered too.
 
 use axum::{
     body::Body,

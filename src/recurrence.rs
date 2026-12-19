@@ -17,6 +17,46 @@
 //! ([`check_written_rule`]) and the expander ([`Series::occurrences`])
 //! serves it as its DTSTART alone. Each structured projection (Graph, JSCalendar)
 //! emits a rule only where it can say the same series.
+//!
+//! A series is DTSTART, the rule's slots and every RDATE inclusion
+//! (`Event::recurs`: a rule or an inclusion is what makes an event a
+//! series); COUNT and UNTIL bound the rule alone. Fixtures author
+//! `recurrence_rule`, `recurrence_exdates` and `recurrence_rdates` on a
+//! TOML `[[event]]` and on the Lua change-script `event_create` op.
+//!
+//! Per-protocol projections, read and write:
+//! - CalDAV: an `RRULE:` line plus one `EXDATE:` / `RDATE:` per date;
+//!   PUT parses them back.
+//! - Google Calendar: a `recurrence` array of `RRULE:` / `EXDATE:` /
+//!   `RDATE:` lines on GET / POST / PATCH (read-side lines carry no
+//!   parameters).
+//! - Microsoft Graph: a structured `recurrence: { pattern, range }`
+//!   (daily, weekly, absoluteMonthly, relativeMonthly, absoluteYearly
+//!   patterns; noEnd, endDate, numbered ranges), translated back to an
+//!   RRULE by the inverse translator; `recurrence: null` on PATCH clears
+//!   the rule. A series whose inclusion is not one of the rule's slots
+//!   omits the master pattern and serves its occurrences. A stored rule is
+//!   projected only when a pattern says the same series.
+//! - JMAP JSCalendar: a `recurrenceRules` array of `RecurrenceRule`
+//!   objects (every RFC 5545 part the model holds; an unmodelled property
+//!   is refused), with `recurrenceOverrides` carrying exclusions
+//!   (`{"excluded": true}`), `{}` inclusions and patches for edited
+//!   instances; `recurrenceRules: null` on update clears.
+//!
+//! Every write runs [`check_series`] on the merged record, and
+//! [`format_rrule`] is the write-side inverse of the parser. Google and
+//! Graph address an occurrence by the instance id
+//! `{master}_{YYYYMMDDTHHMMSSZ}` of its generated slot (a reserved
+//! namespace, see [`is_reserved_instance_id`]): GET serves it, DELETE adds
+//! an exclusion to the master, and PATCH (for Graph also an RSVP) edits
+//! that occurrence alone. Edited occurrences are described in
+//! `overrides.rs` (they project as Graph `type: exception`, Google with
+//! `originalStartTime`, a CalDAV detached `RECURRENCE-ID` VEVENT, a JMAP
+//! `recurrenceOverrides` patch); `Event::settle_overrides` runs on every
+//! event write and drops the edits and exclusions of slots a reshaped
+//! series no longer generates. Floating times on surfaces that cannot
+//! spell one are in `floating.rs`; the one occurrence expander every
+//! range read uses is in `expand.rs`.
 
 mod expand;
 pub mod floating;

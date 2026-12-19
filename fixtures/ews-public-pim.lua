@@ -1,3 +1,4 @@
+-- Lua twin of ews-public-pim.toml, asserted equal by tests/ews.rs.
 fixture { name = "EWS public calendar and contacts" }
 account { id = "primary", name = "user@example.test" }
 

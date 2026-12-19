@@ -1,3 +1,8 @@
+# Drives the namespace tests in tests/push.rs: push fires per account,
+# and a public-folder Graph subscription is excluded from the fan-out
+# instead of poisoning the personal subscription set. Also loaded by
+# tests/submission.rs.
+
 name = "push-namespaces"
 state = "push-0"
 

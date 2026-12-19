@@ -1,4 +1,26 @@
-//! Draft handles survive replacement of their underlying Gmail message.
+//! Gmail drafts: `POST /drafts`, `GET` / `PUT` / `DELETE /drafts/{id}`
+//! and `POST /drafts/send`.
+//!
+//! A draft handle (`draft-<message id>`, scoped to the bearer account and
+//! kept in `GmailState::drafts`) names a message in the account's
+//! Drafts-role mailbox. It survives replacement of that message: `PUT`
+//! and send retire the old email and create a new one (new id, new UID)
+//! in a single `Fixture::mutate`, so JMAP / IMAP see a destroy plus a
+//! create, and the handle is repointed. A `PUT` whose bytes, thread and
+//! mailbox equal the stored message is a no-op returning the existing
+//! one. With no explicit `threadId` a replacement inherits the old
+//! message's thread.
+//!
+//! One `write` serves create, update and send; they differ in the target
+//! role (Drafts, or Sent for send), the keywords (`$draft` only on
+//! drafts) and the Lua command (`create_draft` / `update_draft` /
+//! `send_draft`). A send with no `message` re-files the stored draft's
+//! assembled bytes. The hook runs before any validation. A missing
+//! Drafts or Sent mailbox is 404 `notFound`; a malformed body, an
+//! unknown key, undecodable or unparseable `raw`, or a bad `threadId` is
+//! 400 `invalidArgument`, with nothing changed. Send answers the new
+//! Message, not a draft wrapper. Handles of a replaced Graph draft are
+//! repointed through `GmailState::repoint_draft_message`.
 
 use axum::{
     Json,

@@ -7,11 +7,12 @@ ratatoskr.
 
 - The client opens the session by calling `Client::connect(&jmap_url)`
   directly with whatever URL is in the account row's `jmap_url` column.
-  No `.well-known/jmap` probe in the ratatoskr path. **v0 mock does
-  not need a `.well-known` route**; the configured endpoint is hit as
-  the session URL.
-- Auth is bearer (OAuth) or basic. v0 ignores credentials entirely;
-  the listener accepts any header.
+  No `.well-known/jmap` probe in the ratatoskr path, so the mock serves
+  no such route; the configured endpoint is hit as the session URL.
+- Auth is bearer (OAuth) or basic. The listener accepts any header
+  unless the fixture sets `[oauth] enforce = true`
+  (`reference/protocols/oauth.md`). The `/jmap/ws` upgrade is
+  never enforced.
 
 ## Session resource
 
@@ -31,13 +32,26 @@ What ratatoskr reads off the session object:
   override) comes from `request.default_account_id()`, populated from
   the session's `primaryAccounts["urn:ietf:params:jmap:mail"]`.
 
+`primaryAccounts` holds `core`, `mail` and `submission` for the caller,
+plus `calendars` / `contacts` when the caller's account has a calendar /
+contact folder. Principals and websocket have no entry. The caller is
+the bearer's account (`oauth::account_from_bearer`), falling back to the
+fixture primary without a bearer or with an unknown token, so a
+secondary account's bearer sees itself as the default scope. `username`
+resolves the same way.
+
 Capabilities the session MUST advertise:
 
 - `urn:ietf:params:jmap:core`
 - `urn:ietf:params:jmap:mail`
 - `urn:ietf:params:jmap:calendars` - advertised iff the fixture
   carries any `[[calendar]]` entry. Pulls the client into the
-  calendar sync flow through `sync_calendars`.
+  calendar sync flow through `sync_calendars`; gates the whole
+  `Calendar/*` / `CalendarEvent/*` surface.
+- `urn:ietf:params:jmap:contacts` - advertised iff the fixture carries
+  any `[[contact_folder]]`; gates `AddressBook/*` and `ContactCard/*`.
+- `urn:stalwart:jmap` - advertised iff `[jmap] stalwart_jmap = true`
+  (see "Search-filtered `Email/query`").
 
 - `urn:ietf:params:jmap:principals` - advertised unconditionally.
   Principals are a property of the server, not of what the fixture
@@ -47,7 +61,9 @@ Capabilities the session MUST advertise:
   Submission account's window enables scheduled send. Draft send also
   checks the draft owner's window, and rescheduling uses the window of
   the account that owns the submission.
-- `urn:ietf:params:jmap:websocket` - advertised (push landed).
+- `urn:ietf:params:jmap:websocket` - advertised, `{ url: ws://.../jmap/ws,
+  supportsPush: true }`; `GET /jmap/ws` upgrades with subprotocol `jmap`
+  and pushes RFC 8620 §7.1 `StateChange` frames.
 
 The client tolerates missing capabilities; it just won't take those
 code paths.
@@ -89,7 +105,6 @@ right):
    capability to plan a lookup or name fallback per foreign account.
    See "Principals" below.
 8. `jmap_contacts_initial_sync` - fails soft, just logs a warning.
-   Plan 2 can ignore.
 9. Calendar sync flows through a separate `CalendarRuntime` (the
    JMAP arm calls `sync_calendars`); see "Calendar surface" below.
 
@@ -110,11 +125,8 @@ MessageIds form (RFC 8621 §4.1.2.5), so bare ids without angle
 brackets, whatever spelling the fixture stores. `sender` is
 `header:Sender:asAddresses` by definition (§4.1.4); the Email has no
 Sender slot, so it is read from the assembled header block (`null`
-when the message has no Sender field). The current client requests no
-custom `header:*` property on any `Email/get` (the legacy ratatoskr
-client asked for `header:List-Unsubscribe:asText` and two siblings, a
-form RFC 8621 §4.1.2.2 forbids on an RFC 2369 list header). Its only
-header use is writing `header:Disposition-Notification-To:asAddresses`
+when the message has no Sender field). The client requests no custom
+`header:*` property on any `Email/get`. Its only header use is writing `header:Disposition-Notification-To:asAddresses`
 on an `Email/set` create (see "`Email/set` create" below).
 
 For a structured draft replacement, the client requests `headers` and
@@ -176,8 +188,8 @@ under the importing account. Parsed MIME parts are available in `bodyStructure`,
 
 `fetchTextBodyValues` / `fetchHTMLBodyValues` are sent as arguments
 on the `Email/get` call (see RFC 8621 §4.2.2). Both are `true` for
-ratatoskr's path. The mock also honours the non-RFC spelling
-`fetchHtmlBodyValues` it historically read.
+ratatoskr's path. The mock also accepts the non-RFC spelling
+`fetchHtmlBodyValues`.
 
 Body lists: `textBody` holds the plain leaf (`<id>:text`, blob
 `blob-<id>-text`) when one is stored and `htmlBody` the HTML leaf
@@ -624,9 +636,7 @@ Mock contract:
   one (the client's reschedule does): one that fails it refuses the create
   with `invalidRecipients`, the SetError's `invalidRecipients` array
   listing every failing address (RFC 8621 §7.5). An envelope with no
-  recipients is `noRecipients`. Stalwart derives MAIL FROM from the
-  identity alone; the mock follows the RFC.
-- FUTURERELEASE (RFC 4865) on MAIL FROM, keyword case-insensitive:
+  recipients is `noRecipients`.- FUTURERELEASE (RFC 4865) on MAIL FROM, keyword case-insensitive:
   `holduntil` must be an RFC 3339 instant, `holdfor` whole seconds no
   larger than the advertised `maxDelayedSend`, never both, and neither
   given twice under two spellings; anything else is
@@ -656,8 +666,7 @@ Mock contract:
   actions when the submission operation succeeds, so a held send is
   filed in Sent at create time, and a cancel does not undo that.
 - The `created` entry is `{ id, threadId, sendAt, undoStatus }`.
-- `EmailSubmission/changes` and `/query` stay `unknownMethod`; no flow
-  issues them.
+- `EmailSubmission/changes` stays `unknownMethod`; no flow issues it.
 
 ## Methods the client can issue that the mock does not serve
 
@@ -673,8 +682,10 @@ method never reaches the wire against this mock.
 | `VacationResponse/get`, `/set` | settings; gated on `urn:ietf:params:jmap:vacationresponse`, not advertised |
 | `Quota/get` | settings; gated on `urn:ietf:params:jmap:quota`, not advertised |
 | `SieveScript/query`, `/get`, `/set`, `/validate` | server-side filters |
-| `Thread/changes` | served, but no current sync path calls it |
-| `Email/copy`, `Email/parse`, `SearchSnippet/get`, `Blob/copy`, `Blob/get`, `Blob/lookup`, `Principal/getAvailability`, `CalendarEvent/parse`, `ContactCard/parse`, `Core/echo`, every `*/queryChanges` but Mailbox's and Email's, `AddressBook/set`, `Calendar/set`, `ShareNotification/*` | no sync path |
+| `Email/copy`, `Email/parse`, `SearchSnippet/get`, `Blob/copy`, `Blob/get`, `Blob/lookup`, `Principal/getAvailability`, `CalendarEvent/parse`, `ContactCard/parse`, `Core/echo`, `AddressBook/set`, `Calendar/set`, `ShareNotification/*`, `EmailSubmission/changes`, `Principal/set` / `/changes` / `/query` | no sync path |
+
+`*/queryChanges` is `cannotCalculateChanges` for Mailbox and Email and
+`unknownMethod` for the rest.
 
 The WebSocket upgrade sends `Sec-WebSocket-Protocol: jmap`
 and the client rejects a response without it, so the mock's
@@ -713,9 +724,8 @@ monotonic). Semantics:
   writer): both = updated, end only = created, start only =
   destroyed, neither = omitted. That is the RFC 8620 §5.2 result
   (created+destroyed cancels, created+updated is created, updated+
-  destroyed is destroyed) and also covers a REISSUED id, which the
-  order-blind list union got wrong: destroyed and re-created under the
-  same id (a change script, a CalDAV PUT after DELETE, or both inside
+  destroyed is destroyed) and also covers a REISSUED id: destroyed and
+  re-created under the same id (a change script, a CalDAV PUT after DELETE, or both inside
   one step) is an update, because the client's copy is stale, not
   gone. Lists keep first-touch order so the byte-stable invariant
   holds. `Email/changes` reaches the same
@@ -826,18 +836,14 @@ the HTTP and method limits.
   429 with an `application/problem+json` JMAP limit problem naming
   `maxConcurrentRequests` or `maxConcurrentUpload`.
 
-A fixture with no recorded mutations (the post-load steady state)
-hits the first branch: any `sinceState == seed` returns empty.
-That preserves the v0 "no change history" behaviour for read-only
-fixtures while letting tests that mutate prove the round-trip
-through delta.
+On a fixture with no recorded mutations `sinceState == seed` returns an
+empty delta.
 
 ## `Email/set` and `Mailbox/set`
 
-RFC 8621 §4.6 (`Email/set`) and §2.5 (`Mailbox/set`). v0 accepts
-the canonical create / update / destroy maps; mutations apply
-in-place to the fixture, bump `state`, and record a transition
-visible to the next `Email/changes` / `Mailbox/changes`.
+RFC 8621 §4.6 (`Email/set`) and §2.5 (`Mailbox/set`). Create / update /
+destroy maps apply in place to the fixture, bump `state`, and record a
+transition visible to the next `Email/changes` / `Mailbox/changes`.
 
 `ifInState`, when present, is checked against the current state
 before any mutation; mismatch returns `stateMismatch`.
@@ -1052,7 +1058,7 @@ Contrast with the other protocols, which genuinely disagree here:
 - **Gmail** treats "no container" as a real state (All Mail), so
   `batchModify`/`modify` removing the last container is an ARCHIVE and
   the message lands in the `role = "archive"` mailbox. See
-  `reference/ratatoskr-gmail-surface.md`.
+  `reference/protocols/gmail.md`.
 - **IMAP** destroys it: `EXPUNGE` on the last mailbox membership
   removes the message outright.
 - **Graph** never reaches the case; a move always writes exactly one
@@ -1193,8 +1199,7 @@ reference is the `#<submissionCreateId>` key of `onSuccessUpdateEmail`
 
 RFC 8621 §3. Not part of the initial sync, but the client probes it
 when it opens an account; if the method returns `unknownMethod` the
-open fails and no sync runs at all. The legacy client's open path
-never needed it.
+open fails and no sync runs at all.
 
 What the mock serves:
 
@@ -1219,7 +1224,7 @@ What the mock serves:
 - Reads scope to the request's `accountId` via `jmap_emails_for`, so a
   multi-account fixture's secondary threads don't leak and a message
   hidden by IMAP `\Deleted` is not a member.
-- `state` reuses the fixture-level state token, like the other
+- `state` is the requesting account's data state token, like the other
   `/get` responses.
 
 `Thread/changes` (RFC 8621 §3.2) is served. Mail sync uses
@@ -1246,7 +1251,7 @@ and every JMAP read and id lookup goes through
 - `Email/get` reports it `notFound`; `Email/query`, `Thread/get` and
   `Mailbox/get` counts (`totalEmails`, `unreadEmails`, the thread
   counts) leave it out; the `/jmap/download/{accountId}/...` blobs of
-  it 404 (that route now resolves within its path `accountId`).
+  it 404 (that route resolves within its path `accountId`).
 - `Email/set` update / destroy of it is `notFound`; `EmailSubmission/set`
   naming it is `invalidProperties` on `emailId`, as for any missing
   email.
@@ -1381,7 +1386,7 @@ title of `kind` other than `title`, a title naming no organization, or
 two titles on one organization; more than one note; a `media` entry of
 any kind but `photo`, more than one photo, or a base64 `data:` URI
 with invalid bytes or an invalid inline media type (see
-[fixture photo rules](fixture-format.md)); a Card property with no slot
+[fixture photo rules](../fixture-format.md)); a Card property with no slot
 (`nicknames`, `onlineServices`, ...); a client-chosen `id` / `uid`, or
 a `@type` / `version` / `kind` other than `Card` / `1.0` /
 `individual`; and a pointer below a stored map (`emails/e1/pref`),
@@ -1435,8 +1440,9 @@ move alone preserves the revision.
   never a destroy. Unknown / evicted
   `sinceState` returns `cannotCalculateChanges`.
 - `ContactCard/set` - create / update / destroy through
-  `Fixture::mutate`, recording `contact_*` transitions (so a JMAP
-  create surfaces in a follow-up Graph `contacts/delta`). Create
+  `Fixture::mutate`, recording the `contact_*` transitions Graph and
+  People observe (a JMAP create surfaces in a follow-up Graph
+  `contacts/delta`). Create
   mints `mock-contact-<n>` and pins the card's account from its
   `addressBookIds` folder, only once the card is known good (a refused
   create mints nothing). Every Card property applies per the write rule
@@ -1451,20 +1457,10 @@ All reads scope by `accountId`. Still out of scope
 (`unknownMethod`): `AddressBook/set`, `AddressBook/changes`,
 `ContactCard/copy` and `ContactCard/queryChanges`.
 
-## Constants worth knowing
-
-- `BATCH_SIZE = 50` - `Email/query` limit, `Email/get` chunk size.
-- `JMAP_MAX_CHANGES = 500` - `Email/changes` / `Mailbox/changes`
-  batch cap. v1+ concern.
-- `MAILBOX_CACHE_TTL = 60s` - client-side TTL on the mailbox list.
-  Doesn't affect the wire protocol.
-
 ## Things the mock can return as null/empty without breaking sync
 
 - `bcc`, `replyTo`, `inReplyTo`, `references`, `messageId`.
-- `attachments` (empty array).
-- `hasAttachment: false` paired with empty `attachments`.
-- The non-mail capabilities (`submission`, `websocket`, `sieve`).
+- `attachments` (empty array), with `hasAttachment: false`.
 - `parentId`, `role`, `myRights`, `isSubscribed` on mailboxes.
 
 ## Things that WILL break sync if wrong
@@ -1551,8 +1547,8 @@ objects. The wire shape needs:
   `isDefault` and `myRights` per entry; ignores `isVisible` /
   `isSubscribed` / `sortOrder` but they must serialize cleanly.
   `timeZone` is the fixture calendar zone (UTC for none). `state` is
-  read for the calendar-list state token; we reuse the fixture-level
-  `state` here.
+  read for the calendar-list state token; it is the requesting
+  account's data state, shared with every other JMAP type.
 - `myRights` projects the fixture calendar role (`[[calendar]]
   access_role`, Google's vocabulary): an owner holds every right; a
   writer every one but `mayShare` and `mayDelete` (rights over the
@@ -1723,7 +1719,9 @@ objects. The wire shape needs:
   UTC or signed relative triggers measured from the start or end, and
   `display` (the default) or `email` actions. The mock assigns
   `alert1`, `alert2`, and so on, reading existing `alertN` keys in numeric
-  order before other keys in byte order. Relative offsets
+  order before other keys in byte order; a key such as `alert0`,
+  `alert+1` or `alert01` is not numeric and sorts with the others, and
+  never matches an existing alarm by position. Relative offsets
   with weeks mixed with other units become nominal days plus exact time
   in iCalendar syntax. `null` or an empty map clears locations or
   the JMAP-visible alerts. Unrepresentable CalDAV alarms, including
@@ -1884,7 +1882,9 @@ Things that WILL break calendar sync if wrong:
 - `CalendarEvent/set` accepts durations in weeks, days, hours,
   minutes, and seconds. Years and calendar months are rejected with
   `invalidProperties`. Seconds may have a nonzero fraction of up to
-  nine digits with no trailing zero. Timed events retain fractional
+  nine digits with no trailing zero. A negative duration and a leading
+  sign other than `+` are refused, and an all-day event takes only a
+  positive whole number of days. Timed events retain fractional
   starts and durations on reads and when a patch moves the start.
 
 ## Headers, transport, status codes
@@ -1910,22 +1910,8 @@ Things that WILL break calendar sync if wrong:
   always returns 200 on the API endpoint.
 - The session URL accepts `GET` and returns `application/json`.
 
-## Cross-plan contract (resolved)
+## Process contract
 
-These were open questions until plans 1 and 3 were read; resolutions
-recorded here so we don't have to fan out again. Full detail in
-`orchestration.md`.
-
-- **Readiness sentinel.** Brokkr's `wait_for_sentinel` is
-  presence-only (returns `Appeared` / `BackstopExpired`). The
-  sentinel's `JMAP <port>\n` line content is for plan-3-side port
-  extraction, not for the watcher. Atomic write (temp + rename)
-  required.
-- **Endpoint env var name.** Default `RATATOSKR_TEST_JMAP_ENDPOINT`,
-  overridable via `[ratatoskr] test_endpoint_env_jmap` in
-  ratatoskr's brokkr.toml. We don't read it; the harness binary
-  does. We just bind a port and report it via the sentinel.
-- **Fixture directory contract.** No manifest file. Brokkr resolves
-  `<fixtures_dir>/<name>.toml` and passes the path to us via
-  `--fixture`. The fixture's internal `name = "..."` field is
-  informational, not load-bearing.
+The readiness sentinel (`JMAP <port>` line), the endpoint env var
+(`RATATOSKR_TEST_JMAP_ENDPOINT`) and the fixture path hand-off are
+documented in `reference/orchestration.md`.

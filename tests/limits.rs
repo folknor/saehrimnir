@@ -2,6 +2,12 @@
 
 //! The JMAP core limits the session advertises are the ones enforced
 //! (`src/jmap_limits.rs`). Also covers `/changes` paging by `maxChanges`.
+//!
+//! Advertised equals enforced, `maxCallsInRequest`, `requestTooLarge` on
+//! `/get` (explicit ids and `ids: null`, an over-limit identity listing
+//! included) and `/set` (changing nothing), request body size and
+//! concurrency caps, `maxChanges` validation and paging through
+//! intermediate states.
 
 use axum::{
     body::Body,

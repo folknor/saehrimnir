@@ -1,3 +1,6 @@
+# Drives the recurrence projection tests in tests/gcal.rs,
+# tests/caldav.rs, tests/graph.rs and tests/jmap_calendar.rs.
+
 name = "calendar-recurrence-small"
 
 [[account]]

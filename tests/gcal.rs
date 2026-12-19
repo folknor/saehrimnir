@@ -4,6 +4,13 @@
 //! `fixtures/graph-calendar-small.toml`. Drives the same data the
 //! Graph and JMAP calendar tests use, projected through the
 //! Google-shaped wire format.
+//!
+//! Covers calendarList, events listing with paging + syncToken + 410
+//! recovery, the create / patch / delete round trip, and a
+//! cross-protocol assertion that a Google Calendar create surfaces in a
+//! Graph `calendarView/delta`. Google's own role projection (access
+//! role gating writes, etag / If-Match) runs against
+//! `fixtures/gcal-roles.toml`.
 
 use std::path::Path;
 

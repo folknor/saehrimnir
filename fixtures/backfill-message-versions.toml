@@ -1,3 +1,9 @@
+# Gmail message versions under a derived label change: an Inbox message
+# whose mailbox role changes (inbox to trash) beside a control message in
+# a custom mailbox that must stay at the seed version. Also a `delete`
+# step held behind an `[[announce]]` so a threads listing holds until
+# history lists the tombstone. Drives tests/backfill_race.rs.
+
 name = "backfill-message-versions"
 state = "version"
 

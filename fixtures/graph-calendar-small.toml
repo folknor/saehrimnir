@@ -1,3 +1,7 @@
+# The shared calendar scenario: drives tests/graph.rs, tests/gcal.rs,
+# tests/jmap_calendar.rs, tests/caldav.rs and the cross-protocol
+# assertions between them.
+
 name = "graph-calendar-small"
 
 [[account]]

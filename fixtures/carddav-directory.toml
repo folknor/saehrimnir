@@ -1,3 +1,9 @@
+# Three accounts for the CardDAV directory gateway: the primary with
+# directory access permitted (`directory = true`), a second account that
+# owns the `[[directory_person]]` rows, and one with directory access
+# refused (`directory = false`). Drives the directory test in
+# tests/carddav.rs.
+
 name = "CardDAV account directories"
 
 [[account]]

@@ -10,8 +10,73 @@
 //! the process has a TLS acceptor, or TLS from the first byte on the
 //! opt-in implicit-TLS listener ([`Transport`]). The commands handled
 //! are the arms of `Conn::dispatch`; anything else returns tagged
-//! `BAD`. See `reference/ratatoskr-imap-surface.md` for what the client
+//! `BAD`. See `reference/protocols/imap.md` for what the client
 //! expects on the wire.
+//!
+//! # Transport
+//!
+//! Connections run over a type-erased `Box<dyn tls::Stream>` so
+//! `STARTTLS` swaps the stream in place. [`Handles`] bundles the process
+//! handles (fixture, dispatcher, token store, request log, latency knob,
+//! optional TLS acceptor) a connection is served with. The opt-in
+//! `--imaps-port` listener ([`Transport::ImplicitTls`]) is announced as
+//! a conditional `IMAPS` sentinel line. See
+//! `reference/protocols/imap.md` § "Connection lifecycle".
+//!
+//! # Selection, rights and shared folders
+//!
+//! `SELECT #user/<owner>/<path>` records the owner on the connection's
+//! `Selection`, and every selected-mailbox read (`UID FETCH`,
+//! `UID SEARCH`, `IDLE`) scopes through `Conn::effective_account`, so a
+//! shared SELECT reads the owner's messages while the connection stays
+//! authenticated as the borrowing account. Rights are read LIVE from the
+//! fixture per command (`Fixture::rights_for`), never snapshotted at
+//! SELECT, so a change-script `acl_grant` / `acl_revoke` is visible on an
+//! open connection. Every write to the selection (`UID STORE`,
+//! `UID EXPUNGE`, the source of `UID MOVE`) goes through the one gate
+//! `Conn::selection_write_refusal` under the mutation's own write guard:
+//! an EXAMINE selection refuses `NO [READ-ONLY]`, then the live rights
+//! must hold `e` (EXPUNGE) or `te` (MOVE); STORE is judged per flag
+//! through `flag_right`, the same table PERMANENTFLAGS derives from.
+//! `UID COPY` / `UID MOVE` resolve personal and `#user/` targets alike
+//! and check both sides under their write guard (`copy_move_target`).
+//! Rights changes on the open selection are announced untagged before
+//! the next command and on IDLE wakes; read access stays latched. See
+//! `reference/protocols/imap.md` for the rights table and the
+//! NAMESPACE / ACL surface.
+//!
+//! # UID space and incarnations
+//!
+//! UIDs come from `Fixture::mailbox_uid_history` (slots are never
+//! reclaimed, so UIDNEXT only grows) and UIDVALIDITY from
+//! `Fixture::imap_uidvalidity`. A session whose selected mailbox changed
+//! incarnation (deleted, UID-space reset, or a `/test/fixture/reset`
+//! rewind, tracked by `reset_epoch`) is closed with `* BYE`: checked
+//! before every command and again under the guard each UID-resolving
+//! command uses (`Conn::selection_is_stale`). See
+//! `reference/protocols/imap.md` § "Mailbox incarnations" and
+//! § "UID-space reset".
+//!
+//! # IDLE
+//!
+//! `Conn::cmd_idle` registers a waiter on the shared `PushHub` for the
+//! owning account (before its first sync, so no change is lost). On each
+//! wake, and once on entry, `emit_idle_updates` diffs the selected
+//! mailbox against the session's view (the UIDs it was told of, each
+//! with the modseq its flags were last reported at) and emits removals
+//! (`* VANISHED` once QRESYNC is enabled, else `* n EXPUNGE` highest
+//! first), arrivals (`EXISTS` / `RECENT`) and flag changes. The wake
+//! carries no payload, so coalesced wakes still yield one correct diff.
+//! IDLE has no observability log of its own.
+//!
+//! # Mutations
+//!
+//! `UID STORE`, `UID COPY`, `UID MOVE`, `UID EXPUNGE` and the mailbox
+//! commands `CREATE` / `RENAME` / `DELETE` each take a brief write guard,
+//! mutate the shared `Fixture` and record a transition, so the change
+//! surfaces on every other protocol's change feed. Mailbox ids mint
+//! through `Fixture::mint_mailbox_id` and `DELETE` through
+//! `Fixture::destroy_mailbox_cascade`, both shared with Graph and Gmail.
 
 mod utf7;
 
@@ -717,7 +782,7 @@ impl Conn {
         // `false` for metadata-only fetches (FLAGS, UID, MODSEQ,
         // INTERNALDATE, BODYSTRUCTURE, RFC822.SIZE). Lets a script
         // assert "no body refetch" while still permitting a flag-only
-        // reconciliation pass. See `reference/request-log.md`.
+        // reconciliation pass. See `docs/request-log.md`.
         //
         // One `json!` value and one log-mutex acquire per command LINE
         // (never per matched message) is the accepted cost of the log
@@ -3914,8 +3979,8 @@ pub(crate) fn sasl_extract_bearer(decoded: &[u8]) -> Option<String> {
 /// Extract the username from a SASL PLAIN / LOGIN / XOAUTH2 /
 /// OAUTHBEARER response. PLAIN uses `\0authzid\0user\0pass` (authzid
 /// is usually empty). XOAUTH2 / OAUTHBEARER prefix with `user=...`.
-/// LOGIN's first round-trip is literally the username (we don't yet
-/// support the second `+ Password:` round-trip; tests can extend).
+/// LOGIN's first round-trip is literally the username; the
+/// `AUTHENTICATE LOGIN` handler runs the `Password:` prompt itself.
 /// Returns None on malformed bytes; the caller leaves the binding
 /// unchanged.
 pub(crate) fn sasl_extract_username(mech: &str, decoded: &[u8]) -> Option<String> {

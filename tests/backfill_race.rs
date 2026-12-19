@@ -15,6 +15,14 @@
 //! 3. The pages either side of it reflect the mutation exactly as an
 //!    offset-paged server would.
 //!
+//! Ceiling: the mock places the change in the request sequence; it does
+//! not schedule what the consumer's tasks do with it. Also pinned: the
+//! offset-shift hole a mid-walk delete opens, and that
+//! `POST /test/fixture/reset` rewinds the trigger counters with the
+//! fixture. Fixtures: `backfill-race-{created,updated}.lua`,
+//! `backfill-late-tombstone.lua`, `backfill-stale-inventory.lua` and
+//! `backfill-message-versions.toml`.
+//!
 //! ## What the mock can and cannot guarantee
 //!
 //! Gmail history can release a held inventory page once it builds the

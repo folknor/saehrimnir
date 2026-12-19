@@ -1,3 +1,5 @@
+-- Drives tests/backfill_race.rs.
+--
 -- Late tombstone: an id the backfill already delivered is retracted by
 -- the live feed while the walk is still running.
 --

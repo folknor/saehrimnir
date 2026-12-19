@@ -1,10 +1,10 @@
 # Ratatoskr's CardDAV client surface
 
-The CardDAV listener (`src/carddav/`) projects the shared
-`[[contact_folder]]` and `[[contact]]` fixture records and the
-account directory. Start it with
-`--carddav-port` and read the bound port from the `CARDDAV` readiness
-line.
+The CardDAV listener projects the shared `[[contact_folder]]` and
+`[[contact]]` fixture records and the account directory, so a write
+through CardDAV is visible through Graph, JMAP and People and the
+reverse. Start it with `--carddav-port` and read the bound port from the
+`CARDDAV` readiness line.
 
 ## Wire shape at a glance
 
@@ -222,7 +222,7 @@ The model stores UID, FN, N, EMAIL, TEL, ORG, TITLE, ADR, NOTE, PHOTO
 and REV. Every other property a PUT carries (`BDAY`, `URL`, `NICKNAME`,
 `X-...`) is stored or refused, never dropped:
 
-- Stored as CardDAV-only residue (`Contact::vcard`), each unfolded
+- Stored as CardDAV-only residue, each unfolded
   line verbatim, and re-emitted after the modelled lines on every
   read. Graph, People and JMAP cannot see it and carry it through
   their writes; CardDAV MOVE keeps it; the next PUT replaces it. The client
@@ -286,20 +286,17 @@ name another address book. An invalid destination resource returns
 201 with the new ETag and Location. The listener ignores
 `Overwrite` because the fixture cannot hold two cards with one id.
 
-Writes use the shared fixture change log. MOVE records one account-wide
+Every write is recorded in the fixture change log. MOVE records one account-wide
 update, a removal from the source book, and a creation in the
 destination book.
 
 ## ETag / CTag derivation
 
-An ETag derives from a durable per-record touch counter, plus the
-fixture's reset epoch and the owning account. A CTag derives the same
-way from a per-collection counter that moves on the book's own
-lifecycle and on every contact placed in it at either end of a write,
-moves in or out included. The counters are not read from the bounded
-change log, so neither tag returns to an earlier value: not after the
-transitions that touched the record are evicted, and not across
-`POST /test/fixture/reset`. Treat both as opaque equality tokens.
+A card's ETag moves whenever that card is written through any protocol.
+A book's CTag moves on the book's own lifecycle and on every contact
+placed in it at either end of a write, moves in or out included. Neither
+tag returns to an earlier value: not after change-log eviction and not
+across `POST /test/fixture/reset`. Treat both as opaque equality tokens.
 
 ## Authentication
 
@@ -307,9 +304,9 @@ The listener accepts any credentials by default, including requests
 without credentials. With `[oauth] enforce = true`, it requires a
 valid bearer token and otherwise answers with an empty body and the
 status and `WWW-Authenticate` challenge of the refusal class (see
-`reference/ratatoskr-oauth-surface.md`). The URL principal determines the
+`reference/protocols/oauth.md`). The URL principal determines the
 scope of resource lookups.
 
 ## Out of scope
 
-Collection creation and mutation, COPY and sync-collection.
+Collection creation and mutation, COPY, sync-collection and PROPPATCH.

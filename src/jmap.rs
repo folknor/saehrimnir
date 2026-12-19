@@ -3,6 +3,79 @@
 //! RFC 8620 §3.3 (request) and §3.4 (response). Method handlers live
 //! here so `routes.rs` can stay just routing. The dispatcher returns
 //! `("error", {...})` for unknown or per-call failures, per RFC §3.5.2.
+//!
+//! # Dispatch and locking
+//!
+//! `handle` walks the envelope one call at a time. Per call it runs the
+//! advertised-limit checks (`jmap_limits`, before any Lua override so a
+//! script cannot mask them), then the Lua `on("jmap", ...)` hook (an
+//! `Override::Tagged` becomes a method-level error envelope; callbacks
+//! run with no fixture lock held), then the handler. The mutating
+//! methods (`Email/set`, `Mailbox/set`, `CalendarEvent/set`,
+//! `ContactCard/set`, `Email/import`, `EmailSubmission/set`,
+//! `Identity/set`) take a write guard for the handler; everything else a
+//! brief read guard, so readers and a writer exclude per call only.
+//! `EmailSubmission/set` can append an implicit `Email/set` response
+//! under the same call id. Every `sessionState` is
+//! `routes::session_state`, never a data state token. Methods that are
+//! not dispatched (`Email/copy`, VacationResponse, Quota, SieveScript,
+//! `Principal/set`, ...) answer `unknownMethod`; the consumer flow that
+//! reaches each is tabled in `reference/protocols/jmap.md`.
+//!
+//! The one request-wide creation-id map and the per-account id scope are
+//! `jmap_scope`; the per-method limits are `jmap_limits`.
+//!
+//! # Mail surface
+//!
+//! - `Mailbox/get`, `Mailbox/query` (all five RFC 8621 §2.3 filter
+//!   conditions under the shared AND / OR / NOT tree, `sortOrder` /
+//!   `name` / `parentId` comparators with an `id` tiebreak,
+//!   `sortAsTree` / `filterAsTree`, and the shared position / anchor /
+//!   limit window of `jmap_query`). The consumer's mailbox inventory
+//!   pages through it.
+//! - `Email/query` (RFC 8621 §4.4): the RFC comparators with an `id`
+//!   tiebreak, the collations named in `collation`, `unsupportedSort`
+//!   for anything else, and, with no `sort`, the `receivedAt`-descending
+//!   order the consumer's inventory walk anchors on. The Stalwart
+//!   extension capability (`urn:stalwart:jmap`, advertised iff the
+//!   fixture sets `[jmap] stalwart_jmap = true`, and refused with
+//!   `unknownCapability` by the route otherwise) unlocks the
+//!   `sentAfter` / `sentBefore` filter conditions when the request
+//!   names it in `using`.
+//! - `Mailbox/queryChanges` and `Email/queryChanges` always answer
+//!   `cannotCalculateChanges` (both `/query` responses advertise
+//!   `canCalculateChanges: false`).
+//! - Every `/changes` method is the one `changes` handler over
+//!   `Fixture::jmap_changes` (see `fixture/jmap_changes.rs`).
+//! - `Thread/get` derives threads from each email's `thread_id`;
+//!   `Thread/changes` is projected from the JMAP visibility each touched
+//!   email had at both ends of the window (the mock keeps no thread log).
+//!   The consumer derives thread inventory from Email inventory and
+//!   rejects Thread cursors.
+//! - IMAP `\Deleted` (fixture keyword `$deleted`) is invisible to JMAP
+//!   (RFC 8621 §4.1.1): every read goes through
+//!   `Fixture::jmap_emails_for`, mailbox counts leave such mail out, and
+//!   a JMAP write may not set the keyword. See the reference doc's
+//!   "IMAP `\Deleted` is invisible to JMAP".
+//! - `Email/set`, `Email/import` and `Mailbox/set` mutate the shared
+//!   fixture. Updates run `parse_patch` (RFC 6901 unescaping): a
+//!   malformed patch is `invalidPatch`, a well-formed one naming an
+//!   unknown or immutable property or carrying a wrongly typed value is
+//!   `invalidProperties` (RFC 8620 §5.3). Any create, update or import
+//!   that would leave an email in no mailbox is a per-item
+//!   `invalidProperties` (no All Mail exists in JMAP; the Gmail listener
+//!   answers the same shape with an archive). Create stores or refuses
+//!   every property it names, never dropping one (`sentAt`, `inReplyTo`,
+//!   `references`, `sender` and `header:*` included; the last two are
+//!   kept as `Email::extra_headers`). A server-created message joins the
+//!   thread its `inReplyTo` / `references` name when the subjects match
+//!   (`Fixture::reply_thread`); authored mail keeps its `thread_id`.
+//!   `Mailbox/set` accepts `shareWith` (RFC 9670) without storing it.
+//!   `Email/import` projects bytes stashed by `Blob/upload`
+//!   (`Fixture::uploaded_blobs`) into an `Email` that keeps the raw
+//!   octets, which is the raw-send path before `EmailSubmission/set`.
+//!   See the reference doc's "`mailboxIds` can never end up empty" and
+//!   "`Email/set` create".
 
 mod email_filter;
 
@@ -724,8 +797,6 @@ fn my_rights_all_true() -> Value {
     }
     Value::Object(r)
 }
-
-// ── Email/query ─────────────────────────────────────────────────────
 
 // ── /changes ────────────────────────────────────────────────────────
 //

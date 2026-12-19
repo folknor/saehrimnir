@@ -9,6 +9,12 @@
 //! off-by-ones, pagination-token mishandling, and any "we
 //! materialise everything into a Vec then OOM" bugs that don't
 //! show up at the 2-email scale of `jmap-small`.
+//!
+//! Pagination is verified through four protocol layers (JMAP
+//! `Email/query`, Graph `messages` and `messages/delta`, Gmail
+//! `threads`) without drops or dupes. The shape checks cover
+//! `fixtures/jmap-medium.lua`, `fixtures/jmap-huge-thread.lua` and
+//! `fixtures/jmap-many-folders.lua`.
 
 use axum::{
     body::Body,

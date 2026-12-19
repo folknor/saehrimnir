@@ -12,7 +12,7 @@
 //! pre-authenticated credential so a request to it carries no token. The
 //! `uploadUrl` is built from the listener's [`crate::cloud::MountBase`],
 //! because the client admits a plain-http upload URL only on its configured
-//! Graph origin. See `reference/ratatoskr-graph-surface.md` "OneDrive".
+//! Graph origin. See `reference/protocols/graph.md` "OneDrive".
 
 use axum::{
     Extension, Router,

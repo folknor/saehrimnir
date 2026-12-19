@@ -39,7 +39,7 @@ pub(super) fn serialize_event(e: &Event) -> Value {
     // first and reads back an hour early (RFC 8984 resolves an ambiguous
     // LocalDateTime to the earlier instant). Kept deliberately: the named
     // zone is the series frame, and no JMAP write creates such a start.
-    // See reference/ratatoskr-jmap-surface.md "Durations".
+    // See reference/protocols/jmap.md "Durations".
     let (start_str, duration_str) = format_jscalendar_times(e);
     out.insert("start".into(), Value::String(start_str));
     out.insert("duration".into(), Value::String(duration_str));

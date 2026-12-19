@@ -3,10 +3,8 @@
 //! `GraphAccountFactory::open` issues `GET /me?$select=displayName,
 //! mail,userPrincipalName` as its FIRST request, to learn
 //! the account's own address: the returned `mail` /
-//! `userPrincipalName` becomes that address. Without this route the bare `/v1.0/me`
-//! path fell through to the Graph 404 catchall, so `open()` failed
-//! with a `Discover` error and no Graph account could open against
-//! the mock at all.
+//! `userPrincipalName` becomes that address. If the route failed, `open()`
+//! would fail with a `Discover` error and no account could open.
 //!
 //! `me` resolves to the bearer's account (parallel to
 //! `/me/memberOf` in `group_sync`); `/users/{id}` resolves the named

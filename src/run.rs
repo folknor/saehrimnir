@@ -60,8 +60,8 @@ where
     }
 }
 
-/// Hard budget on graceful drain after SIGTERM. Plan-2 acceptance #6
-/// requires a clean shutdown within ~1 second.
+/// Hard budget on graceful drain after SIGTERM: a clean shutdown
+/// within about a second.
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(1);
 
 /// One bound listener socket. `sentinel` is the readiness-file name it

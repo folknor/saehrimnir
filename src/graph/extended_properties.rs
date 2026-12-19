@@ -2,7 +2,7 @@
 //! one rule per property that every surface goes through: the `$expand`
 //! and nested-collection reads, the property `DELETE`, the draft
 //! create and PATCH writes, and the message-list `$filter`.
-//! See `reference/ratatoskr-graph-surface.md`.
+//! See `reference/protocols/graph.md`.
 //!
 //! Each modelled property reads a fixture slot:
 //!

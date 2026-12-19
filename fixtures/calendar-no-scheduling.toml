@@ -1,3 +1,5 @@
+# Drives the scheduling-off tests in tests/caldav.rs.
+
 name = "calendar-no-scheduling"
 
 # A plain RFC 4791 CalDAV store: it can hold events, but it advertises

@@ -16,8 +16,12 @@
 //! well-known suffix. Axum 0.8 only allows the `{*name}` wildcard
 //! at the end of a route, so the three shapes share a single
 //! `/{*discovery_path}` route that suffix-matches in the handler.
-//! Unmatched suffixes return 404 (preserving the prior behaviour
-//! for unknown paths).
+//! Unmatched suffixes return 404. Literal routes (`/jmap/session`,
+//! `/.well-known/jmap`) win over the wildcard in axum's matcher, so
+//! they are not shadowed. A prefix with no entry (or no doc of the
+//! requested kind) is 404: JSON for WebFinger / OIDC, `<error>` XML
+//! for autoconfig. An absent `resource` echoes `acct:unknown@{prefix}`
+//! as the JRD subject.
 //!
 //! Lookup against `Fixture::discovery` is a flat string compare
 //! on the captured prefix. No entry = 404. Path-relative URLs in

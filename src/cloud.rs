@@ -30,6 +30,9 @@
 //! the acknowledgment it earned, never a later offset the client would
 //! refuse. Only a window whose acknowledgment reaches the total sees the
 //! file, which is minted once and returned again on a replay.
+//!
+//! Completed uploads of both clouds are listed on `GET /test/cloud/files`
+//! (`test_admin`).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

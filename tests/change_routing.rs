@@ -1,5 +1,12 @@
 #![allow(clippy::unwrap_used)]
 
+//! Per-lifetime change routing: an id reissued across accounts inside
+//! one step lands each raw create in its own account's Gmail history
+//! exactly once, Graph push `changeType` follows each account's
+//! presence ends (a same-account reissue notifies `updated`), and
+//! `Email/import` projects Cc, Bcc, Reply-To and the Date-derived
+//! `sentAt`.
+
 use std::path::Path;
 
 use axum::{

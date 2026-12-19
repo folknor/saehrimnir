@@ -1,7 +1,68 @@
 //! Gmail mail-sync endpoints.
 //!
 //! Implements mail sync under `/gmail/v1/users/me/...`. See
-//! `reference/ratatoskr-gmail-surface.md` for the wire contract.
+//! `reference/protocols/gmail.md` for the wire contract.
+//!
+//! Routes: profile, labels (list plus create / patch / delete of user
+//! labels), threads and messages (list, get, mutation verbs, attachment
+//! bytes), history, `watch` / `stop` and `settings/sendAs`. Every handler
+//! resolves its account through `crate::oauth::account_from_bearer`
+//! (no or unknown bearer falls back to the primary account) and consults
+//! the Lua hook for its command before doing any work.
+//!
+//! - Labels: the user-label CRUD is backed by one durable label per
+//!   `Label_<x>` id in `Fixture::gmail_labels`. A roleless mailbox and a
+//!   registered keyword both back the same id, a keyword label outlives
+//!   its last carrier, and writes refuse an id the account has no label
+//!   for. A label's `color` round-trips through `labels.list`.
+//! - Lists: `threads.list` and `messages.list` page by `nextPageToken`
+//!   and evaluate `q` through [`super::search`]; Spam and Trash are
+//!   listed only under `includeSpamTrash=true` or a query that opens
+//!   them. `messages.get` serves `metadata` / `full` / `minimal` through
+//!   the same `message_value` projection the thread surface uses, and
+//!   `raw` replaces `payload` with a top-level base64url `raw` of the
+//!   assembled RFC 822 bytes.
+//! - History: `historyId` is the per-account change-log counter plus one.
+//!   The handler walks the account's log and emits a record only for a
+//!   transition that carries a change of a requested `historyTypes` type
+//!   (a category, identity, calendar or contact transition moves the
+//!   `historyId` and emits no record). Label deltas
+//!   (`Fixture::email_label_changes`) are derived by `record_transition`
+//!   from each email's label set at the previous and the current
+//!   transition, so every protocol's write reports them, and they are
+//!   always message-scoped, never thread-scoped. A step that deletes and
+//!   re-adds one id is cut into records sharing the transition id, so a
+//!   client draining adds before deletes still ends on the live
+//!   replacement. An evicted `startHistoryId` answers 404 so the client
+//!   resyncs; a malformed one is 400. Non-mail transitions share the
+//!   account log's bounded ring (256 entries), but the log remembers the
+//!   newest evicted transition that carried Gmail history, so only a
+//!   cursor from before an evicted mail change is refused. The label
+//!   delta is computed against `Observed::emails`, the ledger of each
+//!   email's label set at the previous transition. A message's `historyId`
+//!   is the counter of its last email or label change and survives
+//!   eviction. `Transition::carries_gmail_history` also gates Pub/Sub
+//!   publication, so every notification's `history.list` finds a record.
+//! - Mutations: every modify form (message, thread, `batchModify`) plans
+//!   the whole request under one write guard (`plan_patch`) before
+//!   committing, then commits one transition per changed message, so a
+//!   refused thread or batch changes nothing and `history.list` stays one
+//!   record per message. Single and thread modify answer 200 with the
+//!   updated resource, `batchModify` / `batchDelete` an empty 204, and
+//!   `DELETE /threads/{id}` is a permanent destroy. The patch rules
+//!   (adds before removes, archive, refused containers) are on
+//!   `plan_patch`'s rules documentation below.
+//! - sendAs: `[[send_as]]` rows (the sending identities JMAP `Identity`
+//!   projects) scoped to the bearer's account; PATCH is a sparse merge on
+//!   `displayName` / `replyToAddress` / `signature` / `isDefault` /
+//!   `treatAsAlias` (`isPrimary` is read-only and ignored on write;
+//!   `isDefault: true` clears the other rows' flag). A change to a
+//!   JMAP-visible field goes through `Fixture::mutate` with
+//!   `identity_updated`, advancing the account state; Gmail-only flags
+//!   record nothing.
+//! - Push: `watch` / `stop` register and cancel a Cloud Pub/Sub watch in
+//!   the shared `PushHub` (`crate::push`); the response expiration is a
+//!   fixed far-future value so it stays byte-stable.
 
 use axum::{
     Router,
@@ -676,7 +737,7 @@ fn email_carries_label(email: &Email, fixture: &Fixture, label_id: &str) -> bool
 /// Compute the full label set for a fixture email. The projection
 /// rules live on `Fixture::gmail_label_ids` so the read path and the
 /// `history.list` label-delta capture share one source of truth; see
-/// `reference/ratatoskr-gmail-surface.md`.
+/// `reference/protocols/gmail.md`.
 fn label_ids_for(email: &Email, fixture: &Fixture) -> Vec<String> {
     fixture.gmail_label_ids(email)
 }

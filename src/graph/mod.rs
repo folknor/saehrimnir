@@ -2,13 +2,36 @@
 //!
 //! axum router serving `/v1.0/me/...` and `/v1.0/users/{id}/...` over
 //! plain HTTP: mail, calendar, contacts, categories, groups, profile
-//! and settings, one sibling file per resource family (see the
-//! resource-category table in `reference/ratatoskr-graph-surface.md`).
+//! and settings, one sibling file per resource family; the wire
+//! contract is `reference/protocols/graph.md`. A new family is a
+//! new file merged in [`router`].
 //! A path no route models falls through to a Graph-shaped 404
 //! `ResourceNotImplemented`. That stays 404, not 501: it is what real
 //! Graph answers for an unknown resource, while an unmodelled METHOD
 //! on a modelled `$batch` message path answers 501 so an
 //! absence-tolerant consumer cannot mistake it for "already gone".
+//!
+//! Bearer enforcement (fixture `[oauth] enforce`) wraps the request tap,
+//! so a denied request is neither logged nor fires an announce trigger;
+//! the OneDrive upload-session routes sit outside the bearer layer
+//! because their `uploadUrl` is a pre-authenticated credential (see
+//! [`router`]). The EWS router is merged into this listener by `run.rs`
+//! and carries its own bearer layer, since the merged routes sit outside
+//! Graph's layers.
+//!
+//! `me` aliases the bearer-resolved primary account; `users/{id}` twins
+//! exist per resource family, and an unknown id answers 404
+//! `ResourceNotFound`. Mutations write through `Fixture::mutate` and
+//! record the same transitions the other protocols observe. Module map:
+//! `mail` (folders, messages, `$batch`, drafts, delta), `search`
+//! (message `$filter` / KQL `$search`), `calendar`, `contacts`,
+//! `label_sync` (master categories), `group_sync` (read-only groups),
+//! `profile` (`/me`, the first call a Graph account makes),
+//! `directory` (GAL search), `settings` (accept-and-ignore stubs),
+//! `drive` (OneDrive hosting over `crate::cloud`), `exchange_ids`
+//! (`translateExchangeIds`) and `extended_properties` (modelled
+//! `singleValueExtendedProperties`: reactions, reply threading, last
+//! verb). `calendarView/delta` state lives in `crate::delta_rounds`.
 
 pub mod calendar;
 pub mod contacts;

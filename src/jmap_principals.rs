@@ -16,6 +16,14 @@
 //! ([`principal_id_for`]), so the mapping is total, deterministic, and
 //! reversible without any fixture-side authoring.
 //!
+//! Each fixture `Account` projects as its own owner principal
+//! (`principal-<account_id>`, `type: "individual"`, `email` = the account
+//! `name`), which is what lets a client resolve a shared / foreign
+//! mailbox's owner address: the request is issued against the caller's
+//! account and may ask for a foreign account's principal. The session
+//! advertises `urn:ietf:params:jmap:principals` unconditionally and every
+//! account `urn:ietf:params:jmap:principals:owner` (see `routes.rs`).
+//!
 //! `Principal/set`, `/changes`, `/query`, and the `ShareNotification`
 //! family return `unknownMethod`.
 

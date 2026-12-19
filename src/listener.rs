@@ -3,10 +3,10 @@
 //!
 //! Each protocol module keeps its own router, `AppState` and body
 //! envelopes (axum types state per router, and the envelopes are
-//! protocol contracts). What used to be copied into every module - the
-//! bearer middleware, the logging / announce middleware, the serve loop,
-//! the Google-family error envelope - lives here once, parameterised by
-//! the protocol tag and the protocol's deny body.
+//! protocol contracts). The bearer middleware, the logging / announce
+//! middleware, the serve loop and the Google-family error envelope live
+//! here once, parameterised by the protocol tag and the protocol's deny
+//! body.
 //!
 //! Layer order is part of the contract. [`with_bearer`] wraps
 //! [`with_request_tap`], so a bearer-denied request never reaches the

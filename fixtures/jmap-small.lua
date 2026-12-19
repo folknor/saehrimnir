@@ -1,3 +1,4 @@
+-- Asserted equal to jmap-small.toml by tests/lua_fixture.rs.
 -- Same scenario as fixtures/jmap-small.toml. Authored as a Lua
 -- script via dellingr so we exercise the same code path the dynamic
 -- features (reactive callbacks, etc.) will use.

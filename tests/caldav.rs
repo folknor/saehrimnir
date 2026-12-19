@@ -3,6 +3,18 @@
 //! End-to-end CalDAV tests against the canonical fixture, driven via
 //! `tower::ServiceExt::oneshot` (no socket bind). Exercises the
 //! discovery walk + event listing + REPORT + PUT/DELETE round-trips.
+//!
+//! Also: OPTIONS and PROPFIND on a calendar (Depth 0 / 1); GET of the
+//! event iCalendar body + ETag; REPORT calendar-multiget (status-only
+//! 404 for unknown hrefs) and calendar-query (time-range, text-match /
+//! prop-filter, with the 403 refusals); PUT / DELETE with If-Match and
+//! If-None-Match; `MOVE` between calendars and its refusals; the PUT
+//! 409 for an id live at another resource; 405 for unmodelled verbs;
+//! the RFC 6578 sync-collection lifecycle (initial, no-change, create /
+//! update / delete / MOVE deltas, token binding to collection and reset
+//! epoch, request-shape refusals, the delete-and-restore window, the
+//! tokenless `caldav_empty_report` calendar); and a cross-protocol
+//! assertion that a CalDAV PUT surfaces in Graph `calendarView/delta`.
 
 use axum::{
     body::Body,

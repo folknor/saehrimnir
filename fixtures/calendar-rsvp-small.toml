@@ -1,3 +1,6 @@
+# Drives the RSVP and scheduling tests in tests/gcal.rs, tests/graph.rs
+# and tests/caldav.rs.
+
 name = "calendar-rsvp-small"
 
 # A single-account calendar fixture whose account address

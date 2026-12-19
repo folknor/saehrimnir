@@ -23,6 +23,14 @@
 //!   `GET /test/push/graph/excluded`, `GET /test/push/subscriptions`
 //! - `GET /test/latency`, `POST /test/latency` -> `get_latency` /
 //!   `set_latency`
+//! - `GET /test/cloud/files`, `POST` / `DELETE /test/jmap/fail-open`,
+//!   `/test/gmail/pubsub/*`
+//!
+//! Internals behind the contract in `reference/orchestration.md`:
+//! reset rewinds the fixture image to `SharedHandles::baseline` (cloned
+//! once at startup) and clears the volatile handles; a step applies all
+//! its ops as one `MutationDiff` through one `Fixture::mutate`, so a
+//! failing op rewinds the whole step and leaves the cursor in place.
 
 use axum::{
     Json, Router,
@@ -1372,9 +1380,11 @@ fn apply_change_step(
                 crate::fixture::check_thread_id(&email.thread_id)
                     .map_err(|why| step_apply_error(&step.id, i, "invalidId", why))?;
                 // Cross-ref guard: every mailbox the email points at
-                // must exist in the *current* fixture. Earlier ops in
-                // this step might have created the mailboxes, so we
-                // check at apply time, not at script load.
+                // must exist in the *current* fixture. The loaders order
+                // a step's ops by kind (email ops before mailbox ops), so
+                // no op in this step can have created it; but an earlier
+                // step can have destroyed it, which load-time validation
+                // against the baseline cannot see.
                 let mut first_mb_account: Option<String> = None;
                 for mid in &email.mailbox_ids {
                     let Some(mb) = fix.mailboxes.iter().find(|m| &m.id == mid) else {
@@ -1404,8 +1414,8 @@ fn apply_change_step(
                         _ => {}
                     }
                 }
-                // Inherit account from the mailbox set (Stage 2 of
-                // the loader does the same for static fixtures).
+                // Inherit account from the mailbox set, as the loader
+                // does for static fixtures.
                 let derived_account =
                     first_mb_account.unwrap_or_else(|| fix.primary_account().id.clone());
                 if email.account_id.is_empty() {

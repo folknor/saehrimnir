@@ -1,4 +1,22 @@
-//! Account-scoped Gmail settings restored with the fixture baseline.
+//! Account-scoped Gmail settings: `settings/filters` (list, create,
+//! delete) and `settings/vacation` (get, put), plus `GmailState`, the
+//! per-account store (`Fixture::account_logs.gmail`) that also holds the
+//! draft handles `drafts.rs` uses. Fixture reset rewinds it with the rest
+//! of the baseline.
+//!
+//! These model persistence only: a stored filter is never applied to
+//! delivery and vacation never auto-replies, and no write touches mail
+//! history. Filter ids are `mock-filter-<n>` from a per-account counter.
+//! Create validates strictly and answers 400 `invalidArgument` for
+//! anything else: the body holds only `criteria` and `action` objects;
+//! criteria keys are `from` / `to` / `subject` / `query` / `negatedQuery`
+//! (strings), `hasAttachment` / `excludeChats` (booleans) and `size` with
+//! `sizeComparison` (`smaller` or `larger`) together; action keys are
+//! `addLabelIds` / `removeLabelIds` (each id writable under
+//! `mail::writable_label`) and `forward`. A stored action naming a later
+//! deleted label is left as written. Vacation accepts the Gmail boolean,
+//! string and numeric-string (`startTime` / `endTime`) fields and nothing
+//! else, and reads `{"enableAutoReply": false}` until written.
 
 use std::collections::BTreeMap;
 

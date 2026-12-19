@@ -1,3 +1,5 @@
+# Drives the Gmail category tests in tests/gmail.rs.
+
 name = "gmail-categories"
 state = "gc-0"
 

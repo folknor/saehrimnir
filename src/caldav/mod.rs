@@ -22,7 +22,63 @@
 //! Graph `calendarView/delta` walk observes the CalDAV write
 //! through the same `event_*` id sets, and vice versa.
 //!
-//! See `reference/ratatoskr-caldav-surface.md` for the wire shape.
+//! See `reference/protocols/caldav.md` for the wire shape.
+//!
+//! Layout: this file dispatches and holds PROPFIND discovery, the
+//! mutating verbs and MKCALENDAR; `query.rs` is the calendar-query filter
+//! grammar, `sync.rs` the RFC 6578 sync-collection, `xml.rs` the strict
+//! namespace-resolved request parser, property selection and `Multistatus`
+//! writer shared with CardDAV, `etag.rs` the strict `If-Match` matcher
+//! shared with Google Calendar, and `ical.rs` the VCALENDAR / VEVENT
+//! round trip (its module docs list the modelled subset).
+//!
+//! Principals: the `{user}` segment of `/principals/{user}/` and
+//! `/calendars/{user}/...` resolves against every declared account id,
+//! and listings and lookups scope through `Fixture::calendars_for`, so a
+//! cross-principal calendar reference 404s, as does an unknown principal.
+//! Members are scoped by owner as well as calendar id, so a deleted
+//! calendar's retained events never surface under another principal.
+//! Discovery is `PROPFIND /` (and `/.well-known/caldav`) to
+//! current-user-principal, then calendar-home-set, then the calendar
+//! listing (displayname, ctag, Apple `calendar-color`, the role's
+//! privilege set, `supported-calendar-component-set` and the
+//! `calendar-timezone` a MKCALENDAR submitted, whose zone frames DATE
+//! values on REPORTs that name no `C:timezone`). The calendar role is
+//! `Calendar::access_role`: event writes it withholds are 403
+//! `need-privileges`, and deleting the collection is the owner's alone.
+//!
+//! Scheduling: the principal PROPFIND selects `calendar-user-address-set`
+//! and `schedule-outbox-URL` independently (RFC 6638). `[caldav]
+//! scheduling = false` answers an explicit request for either with a 404
+//! propstat and refuses an outbox `POST` with 404, staging a plain RFC
+//! 4791 store. An outbox `POST` captures the iTIP REPLY, logging
+//! `schedule_reply` / `originator` / `recipient` / `itip` to the request
+//! log, and answers 200 with `[caldav] schedule_response_xml` (empty by
+//! default). The scheduling inbox and delivery are not modelled.
+//!
+//! Writes: `PUT` stores the VEVENT (TZID zone kept, each VALARM stored
+//! line for line) under `Fixture::mutate`, and returns an `ETag` only when
+//! the stored projection is the request body byte for byte. It honours
+//! `If-Match` (412) and create-only `If-None-Match: *`. A PUT whose id is
+//! live at another resource is refused 409 ahead of the preconditions
+//! (see [`id_live_elsewhere`]). `MOVE` relocates an event between two
+//! calendars of one principal as one `event_updated`; a 405 or 501 on it
+//! lets the client fall back to PUT plus source cleanup. `MKCALENDAR`
+//! creates a `Calendar` for the principal's account and records
+//! `calendar_created` (405 on an existing id, 404 under an unknown
+//! principal, 403 for an id another principal's retained events hold).
+//! An unmodelled verb is 405 with `Allow`; PROPPATCH and ACLs are not
+//! implemented. The CardDAV listener applies the same three rules
+//! (MOVE, the 409, 405) to contacts.
+//!
+//! Validators: ETags and CTags (CalDAV and CardDAV alike) are
+//! `Fixture::dav_record_tag` / `dav_collection_tag`: reset epoch, account
+//! and the counter of the last transition touching the record (or the
+//! collection or any member at either end), read from per-account touch
+//! maps kept outside the bounded change ring, so a validator never falls
+//! back to an earlier value after eviction. Mutations land on the change
+//! log, so a Graph `calendarView/delta` observes a CalDAV write through
+//! the same `event_*` id sets.
 
 pub(crate) mod etag;
 pub mod ical;

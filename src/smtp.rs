@@ -1,15 +1,61 @@
 //! SMTP submission server.
 //!
-//! Submission-only, single-message-per-connection. Per-connection
+//! Submission-only. Per-connection
 //! state machine driven by [`serve_connection`] over any
 //! `AsyncRead + AsyncWrite`. Captured submissions land in the shared
 //! [`SubmissionLog`] which the test harness reads directly.
 //!
-//! v0 scope: plaintext with STARTTLS when the listener holds an
-//! acceptor, accept any credential, one message per connection.
+//! Scope: plaintext with STARTTLS when the listener holds an
+//! acceptor, accept any credential. A connection may carry several
+//! transactions: the envelope clears after each DATA, `RSET` and `EHLO`.
 //! CHUNKING, DSN, and PIPELINING are deliberately not advertised. The
 //! `MAIL FROM:` / `RCPT TO:` argument grammar is [`crate::smtp_path`].
-//! See `reference/ratatoskr-smtp-surface.md` for the wire surface.
+//! See `reference/protocols/smtp.md` for the wire surface.
+//!
+//! Supported commands: greeting, EHLO, `AUTH` (PLAIN / LOGIN / XOAUTH2 /
+//! OAUTHBEARER, sharing the SASL helpers with IMAP, recording the
+//! resolved account on the [`Submission`]), MAIL FROM, RCPT TO, DATA
+//! (dot-stuffing reversed, octets kept as sent), RSET, NOOP, QUIT.
+//! Path extension parameters (SIZE, BODY, ENVID, NOTIFY, ORCPT, ...)
+//! surface as `Submission::from_params` / `rcpt_params`, BTreeMaps keyed
+//! upper-case. On `STARTTLS` the connection swaps its boxed stream to
+//! TLS and discards prior session knowledge per RFC 3207.
+//!
+//! # Capture and observability
+//!
+//! Accepted submissions land in [`SubmissionLog`], which tests read
+//! directly and which is also served over HTTP on the JMAP listener:
+//! `GET /test/smtp/submissions` (the [`SubmissionJson`] projection:
+//! envelope, subject, body counts, attachment metadata with `sha256`;
+//! raw bytes are not serialized) and `DELETE` of the same path (204,
+//! clears the log). [`Submission::parse_mime`] gives tests a parsed
+//! projection without each pulling in `mail-parser`. With a spool
+//! configured, every logged submission is also written to disk
+//! ([`crate::smtp_spool`]) and each DATA attempt gets one terminal
+//! `SUBMISSION` request-log row.
+//!
+//! # Fault injection
+//!
+//! Lua hooks `MAIL`, `RCPT`, `DATA`, `DATA_END` and `AUTH` can override
+//! the reply with `<code> <message>` (a non-numeric `status` falls back
+//! to `550`). `AUTH` fires after the SASL response is read but before
+//! the account binds; `req.payload` is the mechanism, and the decoded
+//! response is deliberately withheld because it carries credentials.
+//! `DATA_END` fires after the payload is read; a reply override there
+//! logs the submission iff its code is 2xx. SMTP alone honours
+//! `Override::Drop` (no reply, connection closed; at `DATA_END`
+//! `record` decides whether the submission counts as received). See
+//! `reference/protocols/smtp.md` § "Fault injection".
+//!
+//! # Filing into Sent
+//!
+//! Under `[smtp] file_sent = true`, an `AUTH`-ed connection's logged
+//! submission (a recorded `DATA_END` drop included) is also filed byte
+//! for byte into the account's Sent mailbox as a one-op `email_create`
+//! step through `test_admin::commit_step`, the same transaction as
+//! `POST /test/email`, so every protocol observes one transition and
+//! push fans out. The submission JSON carries `sent_email_id`. See
+//! `reference/protocols/smtp.md` § "Filing into Sent (opt-in)".
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -930,10 +976,8 @@ impl Conn {
             sent_email_id: None,
             seq: 0,
         };
-        // Reset envelope state - even though v0 only handles one
-        // submission per connection, leaving the slate clean keeps
-        // future RSET / second-message paths from inheriting stale
-        // values.
+        // Reset envelope state so a second transaction on this
+        // connection starts clean.
         self.state.from = None;
         self.state.rcpts.clear();
         self.state.rcpt_params.clear();

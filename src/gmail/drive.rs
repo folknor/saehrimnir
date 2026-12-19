@@ -19,7 +19,7 @@
 //! `{base}/upload/drive/v3/files/session/{id}` (a subpath rather than
 //! Google's `?upload_id=` query, so the anonymous session verbs have a
 //! path of their own outside the bearer layer). See
-//! `reference/ratatoskr-gmail-surface.md` "Drive".
+//! `reference/protocols/gmail.md` "Drive".
 
 use axum::{
     Extension, Router,

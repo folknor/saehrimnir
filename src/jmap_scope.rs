@@ -12,10 +12,7 @@
 //! The rule is implemented once per container kind here - resolve the
 //! reference, then require the record to exist AND belong to the scope's
 //! account - and every create, update patch and destroy reaches its
-//! containers through it, so the paths cannot drift apart. (`ContactCard`
-//! was fixed alone first, and Email / Mailbox / CalendarEvent kept the
-//! cross-account lookups it had shed; one shared rule is what prevents a
-//! repeat.)
+//! containers through it, so the paths cannot drift apart.
 
 use std::collections::BTreeMap;
 

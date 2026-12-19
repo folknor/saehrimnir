@@ -11,6 +11,59 @@
 //! consults [`Dispatcher::dispatch`] before generating its default
 //! response; the callback can return a table to override the wire
 //! response, or `nil` to pass through.
+//!
+//! # Builders and helpers
+//!
+//! Builders: `fixture`, `account`, `mailbox`, `email`, `calendar`,
+//! `event` (and further per-resource builders), plus `bulk_emails`,
+//! `bulk_threads` and `bulk_mailboxes` for synthetic scale data
+//! (deterministic and byte-stable at the same seed; pools in
+//! [`crate::templates`]; `count` is capped by `MAX_BULK_COUNT`). All of
+//! them accumulate into a `Builder` held in the `State`'s user data
+//! (wrapped in `LuaExtras` beside the [`MockExit`] slot), and the result
+//! goes through `fixture::normalize` so validation is shared with the TOML
+//! path. `LuaExtras` stays installed past load so dispatch-time
+//! `mock_done()` / `mock_fail()` can record their signal.
+//!
+//! `on(protocol, command, fn)` is itself a `RustFunc` that anchors the
+//! callback (dellingr's `Anchor`, the `luaL_ref`-style registry) into a
+//! Rust-side `HandlerMap`, so the script's globals stay clean.
+//! `wait(ms)` blocks the current dispatch turn with
+//! `std::thread::sleep`; that is safe under the dispatcher mutex (other
+//! connections queue briefly on the lock, unrelated handling continues on
+//! other tokio workers). `mock_done()` / `mock_fail(reason)` record a
+//! [`MockExit`] that `Dispatcher::wait_for_exit` resolves on and `run.rs`
+//! races against the shutdown signal: `Done` exits 0, `Fail` prints the
+//! reason to stderr and exits non-zero. The first call wins, so a later
+//! `mock_done` cannot override an earlier `mock_fail`.
+//!
+//! # Dispatcher
+//!
+//! [`Dispatcher`] retains the dellingr `State` behind a `Mutex` (`State`
+//! is `Send` but not `Sync`), so protocol handlers fire callbacks through
+//! `call_anchor`. The mutex covers brief synchronous Lua calls and is
+//! never held across `.await`. Per-(protocol, command) call counts are
+//! kept alongside so the built-in `req.call_index` is a strictly
+//! increasing 1-based count for that exact wire event; protocol-specific
+//! extras (`uid_set`, `attrs`, `mailbox`, `folder`, `thread_id`,
+//! `account_id`, `payload`, JMAP `ids`) are added by each protocol's
+//! `build_req` closure where natural. A callback that errors or returns
+//! an unusable value skips the default operation, logs to stderr and
+//! yields a protocol-specific refusal (see `reference/fixture-format.md`
+//! "Lua callback execution failures"). Per-protocol `Override::Tagged`
+//! wire mapping is documented in each protocol module and
+//! `reference/`.
+//!
+//! # dellingr notes
+//!
+//! dellingr is a pure-Rust, deterministic, sandboxed Lua VM with
+//! cost-bounded execution. It deliberately omits Lua's unparenthesized
+//! call sugar, so builder calls in `.lua` fixtures are written
+//! `mailbox({...})`, not `mailbox{...}`. The table helpers here capture a
+//! table's absolute index with `state.get_top()` before pushing a key
+//! and index by that absolute value; a relative `-1` would name the key,
+//! not the table, and `get_table_raw` consumes the key before it checks
+//! the table index.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1878,11 +1931,10 @@ fn builder_change(state: &mut State) -> dellingr::Result<u8> {
     // against the builder's current mailbox set. We deliberately
     // resolve mailbox refs against the *baseline* mailboxes (the
     // ones declared in the script before `change(...)` ran);
-    // mailboxes added by an earlier `mailbox_create` op in another
-    // step are not visible at script-load time, which means
-    // create-mailbox-then-create-email-into-it must live inside the
-    // same `change({...})` step (handled below by mailbox_create
-    // running first at apply time).
+    // mailboxes added by a `mailbox_create` op are not visible at
+    // script-load time. Ops apply in the order they are pushed below
+    // (emails before mailboxes), so an email_create cannot target a
+    // mailbox created in its own step.
     read_email_create(state, 1, &mut ops)?;
 
     // email_update / email_move: shaped as { id, ... }; each op

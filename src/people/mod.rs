@@ -38,6 +38,11 @@
 //!   removes the contact and records a `contact_destroyed`
 //!   transition so the next delta emits a `metadata.deleted`
 //!   tombstone).
+//!
+//! Anything else falls to a catchall that answers the People error
+//! envelope. The readiness sentinel carries a `PEOPLE <port>` line, which
+//! the harness maps to the base URL the People client takes. The handler
+//! rules (account scoping, etags, sync tokens, masks) are in `contacts.rs`.
 
 pub mod contacts;
 

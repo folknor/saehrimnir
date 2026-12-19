@@ -6,8 +6,7 @@
 //! list and single reads, delta, and contact writes. Both wire writes
 //! and change-script operations update the shared fixture.
 //!
-//! Stage 3 of the multi-account refactor routes per-account on
-//! this surface: `/v1.0/me/...` scopes to the primary;
+//! Routing is per account: `/v1.0/me/...` scopes to the primary;
 //! `/v1.0/users/{userId}/...` scopes to the named account
 //! (`me` aliases the primary; unknown user returns 404).
 //! Folder-agnostic `/v1.0/me/contacts/{cid}` looks up the contact

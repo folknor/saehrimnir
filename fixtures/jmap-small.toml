@@ -1,3 +1,8 @@
+# The canonical v0 scenario, and the default fixture of most protocol
+# tests (tests/api.rs, imap.rs, smtp.rs, gmail.rs, graph.rs, push.rs and
+# others). `jmap-small.lua` is its Lua twin, asserted equal in
+# tests/lua_fixture.rs.
+
 name = "jmap-small"
 
 [[account]]

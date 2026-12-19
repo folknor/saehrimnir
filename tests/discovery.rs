@@ -4,7 +4,13 @@
 //! HTTP listener: WebFinger (`/.well-known/webfinger`), OIDC
 //! discovery (`/.well-known/openid-configuration`), and Mozilla
 //! autoconfig (`/mail/config-v1.1.xml`). See
-//! `reference/ratatoskr-discovery-surface.md` for the wire contract.
+//! `reference/protocols/discovery.md` for the wire contract.
+//!
+//! Covers WebFinger JRD shape, rel filter and emit-time href prefixing,
+//! OIDC discovery (chained and direct, issuer mismatch passthrough),
+//! autoconfig XML with `${BASE}` substitution, the negative-test escape
+//! hatches (404, `raw_body`, `http://` href, issuer mismatch), and that
+//! the catch-all does not shadow the existing JMAP routes.
 
 use axum::{
     body::Body,

@@ -1,4 +1,5 @@
 -- Cold-start backfill race, UPDATED arm. The negative control.
+-- Drives tests/backfill_race.rs.
 --
 -- An `Updated` on the live feed must NOT suppress the backfill's own
 -- emission of that object. A de-dup set that swallows anything the

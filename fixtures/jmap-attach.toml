@@ -1,3 +1,7 @@
+# Messages carrying attachments, read through every mail protocol in
+# tests/api.rs, tests/imap.rs, tests/gmail.rs and tests/graph.rs.
+# `jmap-attach.lua` is its twin, asserted equal in tests/lua_fixture.rs.
+
 name = "jmap-attach"
 
 [[account]]

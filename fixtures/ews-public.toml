@@ -1,3 +1,6 @@
+# Drives tests/ews.rs: POX alternatives, folder classes, and an item
+# with an HTML body plus attachment.
+
 name = "ews-public"
 
 # Two accounts (the second makes the POX Autodiscover

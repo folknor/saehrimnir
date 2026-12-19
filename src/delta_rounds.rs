@@ -21,6 +21,11 @@
 //!   so a write landing mid-walk never shifts a row past an offset; it
 //!   is reported by the next round. Next links name the round and a
 //!   position and replay the page size fixed when the round was built.
+//!   The link carries an unkeyed digest binding the position to the
+//!   round, so a mangled or edited link is a 410 rather than skipped
+//!   rows. It is no defence against a caller recomputing it, which a
+//!   deterministic mock cannot keep secret. Token formats are in the
+//!   `calendarView/delta` handler docs in `graph/calendar.rs`.
 //! - Retention is per server: a [`DeltaStore`] handle on the `Fixture`,
 //!   whose clones share it, so the live image and the post-load
 //!   baseline that reset restores hold the same store while two

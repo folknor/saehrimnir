@@ -1,3 +1,6 @@
+# Drives tests/downloads.rs; `downloads.lua` is its twin, asserted equal
+# there.
+
 name = "downloads"
 
 # Link-hosted file downloads (a Mail Drop stand-in). Each [[download]]

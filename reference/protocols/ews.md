@@ -5,9 +5,7 @@ Autodiscover flow expect on the wire, and what the mock serves. Drives
 A5b (public folders + EWS-streaming push).
 
 The consumer is ratatoskr's Graph account client (vendored under
-`research/bifrost`, `crates/graph/src/ews/` for the SOAP client). The
-doc began from the published EWS / Autodiscover schemas; the sections
-below that name a client behavior were checked against that source.
+`research/bifrost`, `crates/graph/src/ews/` for the SOAP client).
 Streaming moves carry both folder handles as defined by EWS. The client
 currently routes by the destination handle.
 
@@ -33,30 +31,18 @@ case-sensitively. A fixture can add redirect-target paths under
 
 ### Also mounted on the Graph listener
 
-The same router is merged into the Graph listener's router
-(`run.rs`), so every path above answers identically on the Graph
-port. The reason is harness plumbing, not protocol modelling: brokkr
-injects a fixed set of `RATATOSKR_TEST_*_ENDPOINT` variables into the
-process under test and there is no EWS slot among them, so a harness
-run cannot reach the dedicated EWS listener at all. Co-mounting makes
-the surface reachable without changing the harness contract. The
-dedicated listener keeps working unchanged.
-
-The two mounts are separate routers over the same `SharedHandles`,
-each with its own `base_url`, so the EWS / Autodiscover URLs a client
-gets back point at the listener its request arrived on. The merged
-routes sit outside the Graph router's bearer-enforcement and
-request-log middleware (they are added after those layers), so they
-carry their own: the EWS router applies its own bearer layer (see
-below), identically on both mounts, and EWS logs its own entries
-under the `ews` protocol tag. Graph's `log_request` side effects (a
-`graph`-tagged request row, announce triggers, the `graph` latency
-knob) do not fire for EWS paths on the Graph port.
+The same routes are merged into the Graph listener, so every path
+above answers identically on the Graph port. Harness runs use this
+mount because the harness has no EWS endpoint variable. Each mount
+advertises its own base URL, so the EWS / Autodiscover URLs a client
+gets back point at the listener its request arrived on. Bearer
+enforcement (below) is identical on both mounts. EWS requests log
+under the `ews` protocol tag; on the Graph port they do not produce a
+`graph`-tagged request row, fire announce triggers or take the
+`graph` latency knob.
 
 SOAP over plain HTTP; every response is `text/xml; charset=utf-8`
-wrapped in a `<s:Envelope><s:Body>...</s:Body></s:Envelope>`. XML is
-hand-rolled (`src/ews/xml.rs`) in the CalDAV small-well-known-bodies
-style.
+wrapped in a `<s:Envelope><s:Body>...</s:Body></s:Envelope>`.
 
 Auth follows the fixture's `[oauth] enforce` switch like every other
 HTTP listener. Off (the default): accept-all, and a streaming
@@ -66,7 +52,7 @@ answers a request without an active bearer with an empty body and the
 status and `WWW-Authenticate` challenge of its refusal class (401 bare
 `Bearer` with no credentials, 400 `invalid_request` for a malformed
 Bearer header, 401 `invalid_token` for a rejected token; see
-`reference/ratatoskr-oauth-surface.md`), not a SOAP fault - a SOAP
+`reference/protocols/oauth.md`), not a SOAP fault - a SOAP
 client classifies the HTTP status before parsing a body. No route is
 exempt; the client sends a bearer on Autodiscover and EWS alike. Under
 enforcement a streaming subscription is also owner-only: see below.
@@ -80,8 +66,9 @@ carrying `ErrorCode = NoError` and these `UserSetting`s:
 - `ExternalEwsUrl = <this listener>/EWS/Exchange.asmx`, always
   (requested or not). Built from the mount's own base URL, so a client
   that autodiscovers binds back to this process.
-- `PublicFolderInformation`, when requested: the public-folder
-  hierarchy mailbox, `PFMailbox1@<domain of the asked Mailbox>`.
+- `PublicFolderInformation`, when requested and the asked Mailbox has a
+  domain: the public-folder hierarchy mailbox,
+  `PFMailbox1@<domain of the asked Mailbox>`.
 - `AutoDiscoverSMTPAddress`, when requested: for the synthetic replica
   address `<PF mailbox GUID>@<domain>` (braces optional, GUID compared
   case-insensitively) the public-folder mailbox
@@ -93,7 +80,7 @@ hierarchy routing, `GetFolder` per folder for `PR_REPLICA_LIST`, then
 GetUserSettings (`AutoDiscoverSMTPAddress`) on `<guid>@<domain>` for
 each folder's content mailbox. Each unanswered link costs a
 support-only warning and a fallback route. One synthetic mailbox
-(GUID `PUBLIC_FOLDER_MAILBOX_GUID` in `src/ews/mod.rs`) holds both
+holds both
 hierarchy and every folder's content, which is the small-tenant shape;
 consequently the client tags public items with that mailbox as owner.
 Other settings (CasVersion, InternalRpcClientServer,
@@ -123,11 +110,9 @@ an unknown address falls back to the primary). The response carries:
 
 Deviation from the published POX schema, deliberate: real POX emits
 repeated bare `<AlternativeMailbox>` children of `<Account>` with no
-container element. We wrap them in an `<AlternativeMailboxes>`
-container (the name the SOAP `AlternateMailboxes` setting uses) so a
-consumer can key off either the container or the individual entries;
-a parser walking by local name sees the entries unchanged. Tighten
-this if the real client turns out to require the bare form.
+container element. The mock wraps them in an `<AlternativeMailboxes>`
+container (the name the SOAP `AlternateMailboxes` setting uses); a
+parser walking by local name sees the entries unchanged.
 
 A body that is not an Autodiscover request gets the POX in-band error
 document (HTTP 400, `<ErrorCode>600</ErrorCode>`), not a SOAP fault -
@@ -149,8 +134,8 @@ code is available for support diagnostics.
 Backed by the fixture `[[public_folder]]`, `[[public_item]]`,
 `[[public_event]]` and `[[public_contact]]` tables (org-wide, no account
 scope). Dispatch on `/EWS/Exchange.asmx` is by
-operation local name anywhere in the body, checked in a fixed priority
-order (`ews_endpoint`), not by parsing the first `soap:Body` child.
+operation local name anywhere in the body, in a fixed priority order,
+not by parsing the first `soap:Body` child.
 Request-side ids, ChangeKeys and category strings are entity-decoded,
 so an authored id holding `&` resolves when a client escapes it.
 
@@ -198,7 +183,10 @@ so an authored id holding `&` resolves when a client escapes it.
   IsRead (message elements only). Omitted fixture timestamps are
   absent from the response. The shape ignores `BaseShape`: an
   `IdOnly` plus `item:Categories` observation (the client's category
-  read-before-write) gets the full item, which the client tolerates. The body
+  read-before-write) gets the full item, which the client tolerates. A
+  mail `GetItem` body that is not a strictly parsed SOAP request is
+  read leniently for its `ItemId` values; one naming a typed item or
+  a `RecurringMasterItemId` gets `ErrorInvalidRequest`. The body
   is `BodyType="HTML"` when the fixture item stages `body_html`, else
   `BodyType="Text"` from `body_text`.
 - `GetAttachment` - attachment bytes by `AttachmentIds/AttachmentId`,
@@ -245,7 +233,9 @@ a request. The mock also refuses writes to their typed items.
 - Calendar range reads use `FindItem` with `CalendarView`. The mock
   collects singles and fixture-staged occurrences and exceptions whose
   effective intervals overlap the half-open window. A zero-duration
-  event matches when its start falls inside the window. Rows sort by
+  event matches when its start falls inside the window. `StartDate`
+  must precede `EndDate`, the folder must be a public calendar and no
+  `Restriction` is allowed. Rows sort by
   effective start, then id. The cap and `IncludesLastItemInRange` let
   the client bisect a dense window. Recurring masters appear only in
   stored-item reads. The master rule is available for hydration and the
@@ -260,7 +250,7 @@ a request. The mock also refuses writes to their typed items.
 - The supported typed-item restriction is substring `Contains` with
   `IgnoreCase`, alone or under a single `Or`. Calendar search matches
   subject, location and plain body. Contact search matches display name,
-  given name, surname and the requested indexed email field
+  given name, surname, notes (`item:Body`) and the requested indexed email field
   (`EmailAddress1` through `EmailAddress3`). `CalendarView` takes a
   window and cap.
 - `IdOnly` includes `ItemId` and the requested additional fields.
@@ -320,9 +310,7 @@ A to B to A edit still yields a new key (a content hash would revive
 the old one and let a stale `NeverOverwrite` through). A folder's is an
 FNV-1a hash of its own fixture properties (folders are not writable).
 Either way a key changes only when its own resource does: the client
-carries it as the item's server version, so a store-wide key (as this
-once was, from the primary account's mail state) re-fingerprinted every
-public item on any unrelated primary mutation. The synthetic
+carries it as the item's server version. The synthetic
 `publicfoldersroot` reports `ChangeKey="CK-root"`.
 
 ### Writes (UpdateItem / DeleteItem / MoveItem)
@@ -375,7 +363,7 @@ fails its siblings. Error messages carry no item identity.
   between missing items and access denials.
 
 A retired item (deleted, or a move's source) stays in
-`Fixture::public_items` with its payload dropped, so its id stays
+the public item table with its payload dropped, so its id stays
 reserved: within a run an id a client still holds never comes to name a
 different item. Every read path skips it, and an attachment id whose
 last live owner is retired answers `ErrorInvalidAttachmentId`.
@@ -395,7 +383,7 @@ writes, retirements and minted ids with the rest of the image.
 The client moves a message between a public folder and a mailbox folder
 (either direction) through EWS, after converting the mailbox side with
 Graph `translateExchangeIds` (the Graph side
-is `reference/ratatoskr-graph-surface.md` "`translateExchangeIds`").
+is `reference/protocols/graph.md` "`translateExchangeIds`").
 The mock's EWS id of a mailbox message or folder is `ews.` + the hex of
 its REST id; EWS types it by position - an `ItemId` resolves only to a
 message, a `ToFolderId` `FolderId` only to a mailbox. Public-folder and
@@ -439,9 +427,7 @@ handle is never ambiguous with the public tree.
 ## Autodiscover redirects
 
 `[[autodiscover_redirect]]` fixture rows (`reference/fixture-format.md`)
-stage the redirect answers the client follows (loop detection on
-(address, endpoint), a five-hop cap, `RedirectUrl` admitted only on the
-configured Outlook origin).
+stage the redirect answers the client follows.
 
 Every Autodiscover request goes through one handler on
 `/autodiscover/...` and `/Autodiscover/...`. It serves the four
@@ -475,7 +461,7 @@ A loop is staged as written; detecting it is the client's job.
 
 ## Streaming notifications (wired to PushHub)
 
-Streaming subscriptions use the shared `crate::push::PushHub` and the same
+Streaming subscriptions use the shared push hub and the same
 account transitions as the JMAP, Gmail and Graph push surfaces.
 
 - `Subscribe` registers the bearer-resolved account's mailbox folders and
@@ -486,8 +472,10 @@ account transitions as the JMAP, Gmail and Graph push surfaces.
   selects the account's synthetic mailbox root. The root's event handle is
   `ews.<lowercase hex of account id>.root` and is also accepted as an explicit
   `FolderId` for that account. Graph translation covers fixture records.
-  Unknown, public and foreign folders return `ErrorFolderNotFound`.
+  Unknown, public and foreign folders return `ErrorFolderNotFound`, as
+  does a request naming no folder without `SubscribeToAllFolders`.
   `SubscribeToAllFolders="true"` covers the account's mailbox folders.
+  A request with no `EventType` returns `ErrorInvalidArgument`.
 - `GetStreamingEvents` validates every requested id before draining queues.
   Repeated ids count once at their first occurrence. A successful poll
   emits `ResponseCode`, `Notifications` (one `t:Notification` per subscription

@@ -1,6 +1,6 @@
 //! RFC 5321 envelope arguments: the payload of `MAIL FROM:` / `RCPT TO:`
 //! parsed into the mailbox its path names and the extension parameters
-//! that follow it. Contract in `reference/ratatoskr-smtp-surface.md`
+//! that follow it. Contract in `reference/protocols/smtp.md`
 //! § "What the mock must capture".
 //!
 //! The path grammar (RFC 5321 4.1.2) is parsed component by component,

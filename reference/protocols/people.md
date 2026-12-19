@@ -1,7 +1,8 @@
 # The People API client surface
 
-The Google contacts client pages connections with `pageToken`.
-The mock also serves the `syncToken` delta path for callers that use it.
+The Google contacts client does a full `pageToken` walk of connections.
+The mock also serves the `syncToken` delta path (and its 410 recovery)
+for callers that send a token.
 
 ## Connection
 
@@ -30,8 +31,8 @@ fixture id.
 | Request | Client flow | Mock |
 |---|---|---|
 | `GET /v1/people/me/connections?personFields=..&pageSize=1000[&pageToken]` | `contacts_list` | Every contact of the account, id-sorted, `p.<offset>` page tokens; final page carries `nextSyncToken`. |
-| same with `syncToken` | sync-token delta | Current token: empty delta, same token. Known older token: created / updated as Persons, destroyed as tombstones. Unknown / evicted: 410 `expired`. The client never sends one. |
-| `GET /v1/otherContacts?readMask=..&pageSize=1000[&pageToken]` | the synthetic other-contacts book | Pages `[[other_contact]]`. |
+| same with `syncToken` | sync-token delta | Current token: empty delta, same token. Known older token: created / updated as Persons, destroyed as tombstones. Unknown / evicted: 410 `expired`. Page size defaults to 100 and is clamped to 1..1000. |
+| `GET /v1/otherContacts?readMask=..&pageSize=1000[&pageToken]` | the synthetic other-contacts book | Pages `[[other_contact]]`; the final page carries `nextSyncToken`. A `syncToken` the fixture never issued is 410 `expired`; a known one still returns the full list. |
 | `GET /v1/otherContacts/{id}?personFields=..` | `contact_get` of an `otherContacts/*` card | One other contact, or 404. |
 | `GET /v1/people/{id}?personFields=..` | `contact_get`, and the prefetch before `updateContact` | One contact, or 404. |
 | `GET /v1/contactGroups?groupFields=..&pageSize=1000` | address-book discovery | `[[contact_group]]` rows; an empty collection returns 200. |

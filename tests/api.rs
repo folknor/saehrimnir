@@ -4295,7 +4295,7 @@ async fn multi_account_mailbox_changes_partition_by_account() {
 
 #[tokio::test]
 async fn multi_account_secondary_write_does_not_move_primary_state() {
-    // Exercise the isolation described in reference/per-account-state.md:
+    // Exercise the per-account state isolation (src/fixture.rs module docs):
     //   1. Initial sync of primary -> persist primary's Email state
     //      token S_p (the value Email/get returns).
     //   2. Raw Email/set on the SECONDARY flips $seen. Its own

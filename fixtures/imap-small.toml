@@ -1,3 +1,6 @@
+# Drives the initial-sync and persistent mutation tests in
+# tests/imap.rs.
+
 name = "imap-small"
 
 # Semantic sibling of fixtures/jmap-small.toml: same two-message

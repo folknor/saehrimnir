@@ -3,6 +3,11 @@
 //! Integration tests for `POST /test/email`: on-demand delivery of a
 //! raw RFC 822 message with no authored change step, committed as one
 //! transition through the same path a scripted `email_create` takes.
+//!
+//! One transition visible through `Email/changes`, raw headers and MIME
+//! parts reaching `bodyValues`, the script cursor left alone,
+//! never-reissued ids, reset dropping the message, and refusals that
+//! mint nothing.
 
 use axum::{
     body::Body,

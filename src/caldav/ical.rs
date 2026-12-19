@@ -1,10 +1,36 @@
 //! iCalendar (RFC 5545) projection + parsing for CalDAV.
 //!
-//! Emits the VCALENDAR / VEVENT shape the CalDAV client reads: `UID`,
-//! `SUMMARY`, `DESCRIPTION`, `LOCATION`, `DTSTART`, `DTEND`, `RRULE`,
-//! `EXDATE`, `ORGANIZER`, `ATTENDEE`, plus a `VALARM` per fixture
-//! reminder. Parses the PUT body back (alarms and attachments are not
-//! read), and reads content lines for the calendar-query text filter.
+//! The VEVENT subset the mock models, in both directions: `UID`,
+//! `SUMMARY`, `DESCRIPTION`, `LOCATION`, `DTSTART`, `DTEND` / `DURATION`,
+//! `STATUS`, `TRANSP`, `CLASS`, `ORGANIZER`, `ATTENDEE`, `RRULE`, `RDATE`,
+//! `EXDATE`, `VALARM` and, for edited occurrences, detached VEVENTs keyed
+//! by `RECURRENCE-ID`. `EXRULE`, a second
+//! `RRULE`, both `DTEND` and `DURATION`, and a malformed modelled value are
+//! refused. Any other property (attachments, `X-` properties, ...) has no
+//! slot: the parser skips it and the stored record never holds it. A PUT
+//! never stores its body as `Event::raw_ical` (it clears any authored one),
+//! so such a property is gone on the next GET, and because the served
+//! projection then differs from the body the PUT response carries no
+//! `ETag`. Raw bodies come only from fixtures. The
+//! wire rules a client sees are in `reference/protocols/caldav.md`
+//! ("iCalendar projection", "What a PUT stores", "Edited instances").
+//!
+//! Emit: one VCALENDAR with the master VEVENT, then one detached VEVENT
+//! per edited occurrence in slot order. An authored raw body, when the
+//! record has one, is served in place of the projection until a PUT
+//! replaces it. No `VTIMEZONE` is emitted; readers resolve a TZID by name.
+//! `UNTIL` is lowered to the kind of the emitted DTSTART, so the served
+//! rule and the expander's occurrences agree to the whole second.
+//!
+//! Parse: the body's line grammar is validated first (unfolding,
+//! quote-aware content lines, parameter grammar), then components must
+//! nest, then the VEVENTs are read. Zones come from the bundled tzdb
+//! (IANA and Windows ids); a body's own `VTIMEZONE` is never consulted.
+//! TEXT and RFC 6868 parameter escaping are applied both ways. A
+//! `VALARM` is stored as its content lines and served back verbatim; the
+//! fields JMAP projects are read from it. A separate lenient reader (used
+//! by the calendar-query evaluator) reads raw bodies the strict PUT path
+//! would refuse.
 
 use jiff::Timestamp;
 

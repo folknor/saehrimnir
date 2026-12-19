@@ -1,3 +1,7 @@
+-- A 3-step contact change script (new + change + delete) driving the
+-- `contacts/delta` round trip in tests/step.rs; also used by
+-- tests/people.rs and tests/push.rs.
+--
 -- Incremental Graph contact-sync scenario. Mirrors
 -- jmap-incremental.lua's new/change/delete shape but for the Graph
 -- /contactFolders/{id}/contacts/delta surface.

@@ -22,6 +22,16 @@
 //! `event_*` transitions Graph / CalDAV / JMAP write, so a Google
 //! Calendar create surfaces in a Graph `calendarView/delta` follow-
 //! up. An unknown or evicted sync token returns HTTP 410 Gone.
+//!
+//! Also served: `GET .../events/{eid}` and
+//! `POST .../events/{eid}/move?destination=` (Google `events.move`: the id
+//! is kept, one `event_updated` is recorded).
+//!
+//! The readiness sentinel carries a `GCAL <port>` line, which the
+//! harness maps to `RATATOSKR_TEST_GCAL_ENDPOINT`, the base URL the
+//! Google Calendar client takes (parallel to the Gmail endpoint).
+//! Unmatched paths get the Google error envelope (404). Details of the handlers (sync
+//! tokens, roles, etags, recurrence) are in `events.rs`.
 
 pub mod events;
 

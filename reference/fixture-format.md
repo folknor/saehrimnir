@@ -1,24 +1,22 @@
 # Fixture format
 
-The TOML shape sæhrimnir loads at startup. v0 supports exactly one
-fixture per process. Open questions are flagged inline; the format
-will grow as new protocol surfaces (calendar, contacts, attachments,
-drive files) need fixture-side data.
+The TOML shape sæhrimnir loads at startup (the Lua loader produces the
+same model; see "TOML projection"). One fixture per process.
 
 ## Top level
 
 ```toml
 name = "jmap-small"
 
-# Optional. Used as the session's `state` token and the per-collection
-# `state` strings unless overridden. Any non-empty string is fine; v0
-# never advances state.
+# Optional, default "fixture-state". The seed of every account's data
+# state token: the bare seed until the account is first mutated, then
+# `{seed}.{N}` with a per-account counter.
 state = "fixture-state"
 
 [[account]]
 id = "account-1"
-# Used as both the JMAP account name and the address ratatoskr stores
-# in its accounts row, and the account's primary sending identity
+# Used as the JMAP account name, the address a client stores for the
+# account, and the account's primary sending identity
 # (see "Sending identities"). Must be a concrete RFC 5321 mailbox: it
 # parses as one (`src/addr_spec.rs`), its local part is not the bare
 # `*` wildcard (`a*b@x` and `"*"@x` are fine), it holds exactly one
@@ -44,11 +42,13 @@ is_personal = true
 ```
 
 Multi-account fixtures repeat the `[[account]]` block. Exactly one
-entry must be flagged `primary = true`; that account is the one
-non-JMAP protocols (Graph `/me/...`, IMAP, SMTP, Gmail, gcal,
-People, CalDAV) scope to. JMAP advertises every declared account
-in the session resource and method handlers honour the request's
-`accountId` argument.
+entry is the primary account: a lone account is promoted
+automatically, while several require exactly one `primary = true`
+(none, or more than one, is a load error). Requests that name no
+account (no bearer, an unknown token, `/me/...` before login) fall
+back to the primary. JMAP advertises every declared account in the
+session resource and honours the request's `accountId`; the other
+protocols scope by bearer, login or path as their surface docs say.
 
 Resources (mailboxes, emails, calendars, contacts, categories)
 accept an optional `account_id` field; the loader defaults to
@@ -62,12 +62,6 @@ the primary account when absent. Validation rules:
   mailboxes across accounts).
 - Mailbox / contact-folder hierarchies (parent / child) must
   share an account.
-
-Stage 3 of the refactor adds the Graph `/v1.0/users/{id}/...`
-parallel routes plus the universal primary-filter rewrite for
-non-JMAP protocols; in the interim, fixtures should declare
-resources on non-primary accounts only when they're exercised
-through JMAP.
 
 `name` is a fixture identifier brokkr resolves against (typically
 `<fixtures_dir>/<name>.toml`); sæhrimnir just consumes whatever file
@@ -101,9 +95,9 @@ Validation at load time:
   `A/X` in Gmail. A standalone slash name is valid and is escaped in
   IMAP. The same validation applies to the final tree after writes.
 
-`my_rights` defaults to all-true on serialization (the mock has no
-notion of permissions). If a fixture wants to test rights-aware code
-paths, add a `[mailbox.rights]` sub-table; not needed for v0.
+A mailbox has no rights of its own: its owner holds every right (JMAP
+`myRights` all true). Sharing with another account, and the rights that
+grant carries, are declared by `[[acl]]` (see "Shared-folder ACLs").
 
 ## Emails
 
@@ -147,7 +141,7 @@ body_html = "<p>First message body.</p>"
 # fixture file's parent directory; the loader reads the bytes at
 # startup. `has_attachment` is auto-derived to true when any entry is
 # present (declaring `has_attachment = false` while listing
-# attachments is rejected).
+# attachments is rejected; `blob_id` is unique within the email).
 [[email.attachment]]
 blob_id = "blob-001"            # opaque, fixture-controlled. Echoed
                                 # as the JMAP attachments[].blobId,
@@ -208,7 +202,7 @@ authored id or attachment already claims.
 
 An email id a Graph draft content edit retired (the email under the
 Graph item is replaced by a new one; see
-`reference/ratatoskr-graph-surface.md` § "Draft content identity")
+`reference/protocols/graph.md` § "Draft content identity")
 counts as held for the rest of the run, until `POST
 /test/fixture/reset`: a change-script `email_create` of that id fails
 with kind `reservedId`, the two rules above still apply against it, and
@@ -237,7 +231,7 @@ JMAP serves the plain part in `textBody` and the HTML part in
 `htmlBody`; Gmail's payload is the same tree; Graph's single `body` is
 the HTML when one is stored, else the text. The Lua `email({...})`
 builder takes the same two keys. Multipart boundaries derive from the
-content, never the email id (`reference/ratatoskr-imap-surface.md`
+content, never the email id (`reference/protocols/imap.md`
 "Message bodies").
 
 ### Parsed RFC 822 messages
@@ -278,32 +272,19 @@ what the wire layers emit for the body section. When set, the
 mock hands those bytes back verbatim instead of composing from
 the canonical `body_text` + `attachments`:
 
-- IMAP: `BODY[]` / `RFC822.SIZE` / `BODY[HEADER]` / `BODY[TEXT]` /
-  `BODY[1]` / `BODY[1.MIME]` all read from the raw block. The
-  bytes are split at the first `\r\n\r\n` to derive the header /
-  text sub-fetches. Any other section (`BODY[2]`, `BODY[1.1]`, ...)
-  returns NIL -
-  the mock does not parse the raw block. `BODYSTRUCTURE` projects
-  a single `text/plain` leaf reporting the raw octet count, which
-  is a deliberate lie when the bytes claim multipart but is the
-  best syntactically-valid answer the mock can give without
-  parsing.
-- JMAP: `Email/get`'s `bodyValues[<text part>].value` carries the
-  raw bytes lossily decoded as UTF-8; ill-formed sequences
-  collapse to U+FFFD since JSON strings cannot carry arbitrary
-  bytes. `textBody[0].size` reflects raw byte length. Useful for
-  injecting anomalous body content (CRLF-only, bare-LF, weird
-  encoded-words) through ratatoskr's JMAP parser.
-- Gmail: `threads.get`'s `payload.body.data` carries the raw
-  bytes base64url-encoded, with no `parts[]` tree (the raw block
-  is the entire body, so a multipart wrapper is suppressed).
-  `payload.headers[]` keeps the structured headers so ratatoskr's
-  Gmail metadata path still finds From / To / Subject. `snippet`
-  and `sizeEstimate` read off the raw bytes too.
-- Graph: `GET .../messages/{id}/$value` returns the raw bytes
-  verbatim (it shares the IMAP assembly). The JSON message
-  projection still reads the structured fields and does not
-  consult the raw block.
+- IMAP: the whole-message and header / text fetches read the raw
+  block; other sections are NIL (the block is never parsed) and
+  `BODYSTRUCTURE` reports one `text/plain` leaf of the raw size. See
+  `reference/protocols/imap.md` "Message bodies".
+- JMAP: `bodyValues` carries the raw bytes lossily decoded as UTF-8
+  (JSON cannot carry arbitrary bytes). See
+  `reference/protocols/jmap.md`.
+- Gmail: `payload.body.data` carries the raw bytes base64url-encoded
+  with no `parts[]`; headers stay structured. See
+  `reference/protocols/gmail.md`.
+- Graph: `$value` returns the raw bytes; the JSON message projection
+  still reads the structured fields. See
+  `reference/protocols/graph.md`.
 
 ```toml
 [[email]]
@@ -395,7 +376,7 @@ debuggable. Only a message the server creates at run time with no
 thread named - JMAP `Email/set` create and `Email/import`, Graph JSON
 and raw-MIME draft creation, `POST /test/email` without `thread_id` -
 joins the thread its reply headers name (see the `Thread/get` section of
-`reference/ratatoskr-jmap-surface.md`). Gmail `messages.send` joins a
+`reference/protocols/jmap.md`). Gmail `messages.send` joins a
 thread only on the client's explicit `threadId`, as real Gmail does.
 
 ### Timestamps
@@ -416,7 +397,7 @@ Gmail `internalDate` milliseconds, RFC 2822 `Date:` headers). The
 protocol-data path never reads system time: every protocol timestamp
 comes from the fixture or from a client write. The request log and the
 SMTP submission log carry a wall-clock `received_at` (see
-`reference/request-log.md`).
+`docs/request-log.md`).
 
 Relative form: anywhere an authored timestamp goes, the string may
 instead be `start`, or `start` followed by `-` / `+` and one or more
@@ -425,7 +406,7 @@ instead be `start`, or `start` followed by `-` / `+` and one or more
 three hours before the time anchor. It resolves once, at load (or, for
 a change script / `POST /test/email`, when read), against the
 process-wide anchor: `--time-anchor <RFC 3339|now>` when given, else
-the process start in whole seconds. A reset rewinds to the values
+the current time, in whole seconds, at the first relative read. A reset rewinds to the values
 resolved at load; it does not re-resolve. A fixture that uses the
 relative form is byte-stable only under a fixed `--time-anchor`; one
 that uses only absolute timestamps is unaffected by the anchor.
@@ -540,32 +521,11 @@ An `UNTIL` keeps the value kind it is written in (DATE `YYYYMMDD`,
 floating `YYYYMMDDTHHMMSS`, or UTC with `Z`); a DATE or floating bound
 is read in the event's zone. The iCalendar projections lower it to the
 kind beside the start they emit (see
-`reference/ratatoskr-caldav-surface.md`).
+`reference/protocols/caldav.md`).
 
-Recurrence per protocol:
-
-- CalDAV: emits one `RRULE:` line, one `RDATE` per inclusion and one
-  `EXDATE` per excluded date in the VEVENT body (`VALUE=DATE` all-day,
-  `TZID` wall clock zoned, UTC otherwise); parses the same on PUT for
-  full round-trip. Unknown RRULE keys travel through verbatim.
-- Google Calendar v3: emits a `recurrence: ["RRULE:...",
-  "RDATE:...", "EXDATE:..."]` array per
-  developers.google.com/calendar/api/v3/reference/events, dates
-  parameter-less (see `reference/ratatoskr-gcal-surface.md`).
-- Microsoft Graph: parses the RRULE and emits a structured
-  `recurrence: { pattern, range }` object covering daily /
-  weekly / absoluteMonthly / relativeMonthly / absoluteYearly /
-  relativeYearly patterns with `noEnd` / `endDate` / `numbered`
-  range types; a rule outside them projects no `recurrence`, and
-  neither does a series with an inclusion its rule does not generate
-  (its occurrences carry it).
-- JMAP JSCalendar: emits a `recurrenceRules: [{ ... }]` array
-  with every modelled rule part (`frequency`, `interval`,
-  `firstDayOfWeek`, the `by*` lists, `bySetPosition`, `count`,
-  `until`), and the inclusions (`{}`) and exclusions as
-  `recurrenceOverrides`.
-
-Every listener's range read expands occurrences through the one
+Each calendar listener projects the rule, inclusions and exclusions in
+its own shape and parses them back on writes; see the CalDAV, Google
+Calendar, Graph and JMAP surface docs. Every listener's range read expands occurrences through the one
 expander in `src/recurrence.rs` (Google `singleEvents`, Graph
 `calendarView`, the JMAP query and CalDAV time-range matches). An
 authored rule must be one it models: a sub-daily `FREQ`, `RSCALE`, an
@@ -580,11 +540,6 @@ and every `recurrence_exdates` and `recurrence_rdates` entry must name
 a whole second: a
 fraction is refused before the authored parser would drop it (which
 would silently exclude a different, whole-second occurrence).
-
-The four projections derive deterministically from the raw RRULE
-+ EXDATE inputs in `src/recurrence.rs`. Every protocol's write path
-stores recurrence too (Graph stores no exclusions: it models them as
-exception events).
 
 ### Calendar PULL read affordances
 
@@ -647,7 +602,7 @@ raw_ical = """..."""         # optional; verbatim iCalendar body served
                              # using a construct the evaluator does not
                              # model, falls back to the structured
                              # start / end / rule (see
-                             # reference/ratatoskr-caldav-surface.md).
+                             # reference/protocols/caldav.md).
                              # Graph / JMAP / Google ignore it.
 ```
 
@@ -668,13 +623,15 @@ matching the uniform exclusive all-day end contract.
 The Google `events.list` no-token path honours `timeMin` /
 `timeMax` (half-open overlap) and `orderBy=startTime`, and a
 per-event GET (`.../events/{id}`) serves the event-detail read.
-Graph `calendarView` requires both bounds and accepts spans up to
-its ~1095-day maximum with no clamp. `fixtures/calendar-pull-small.toml` is a worked
-example covering every affordance above.
+`fixtures/calendar-pull-small.toml` is a worked example covering every
+affordance above (Graph `calendarView` bounds are in the Graph surface
+doc).
 
 Validation rules:
 
-- `calendar.id` is unique within the fixture.
+- `calendar.id` is unique within the fixture, and is not `outbox`
+  while CalDAV scheduling is enabled (see "CalDAV server
+  capabilities").
 - Each account can have zero or one calendar with `is_default = true`.
   Both TOML and Lua resolve an omitted calendar `account_id` to the
   primary account before checking uniqueness. CalDAV creates unmarked
@@ -702,7 +659,8 @@ mailbox) and `uri` (absolute calendar URI). Optional fields are
 `name`, `status`, `roles`, `kind` and `expect_reply`. Status defaults
 to `accepted` for an organizer and `needs-action` for an attendee.
 The other responses are `declined`, `tentative` and `delegated`.
-Kind is one of `individual`, `group`, `resource` or `location`.
+Kind is one of `individual`, `group`, `resource` or `location`. A
+non-organizer `roles` list must not be empty.
 Roles can include `attendee`, `optional`, `informational`, `chair`,
 `contact` or `resource`. The organizer declaration confers the owner
 role independently of attendance. CalDAV and JMAP serve URI-only
@@ -744,16 +702,9 @@ In TOML and Lua, `event_create` accepts the same list and
 the list to keep surviving edits, or supply an empty list to clear
 all edits. Exclusions are separate.
 
-Calendars and events project over the Microsoft Graph
-`/v1.0/me/calendars/...` surface AND the CalDAV listener (same
-canonical `Calendar` / `Event` types feed both backends). Graph
-covers GET / POST / PATCH / DELETE on `/v1.0/me/events/...` and
-the `calendarView/delta` walker; CalDAV covers PROPFIND
-discovery, REPORT calendar-multiget / calendar-query, GET
-event.ics, and PUT / DELETE with `If-Match`. Mutations in either
-protocol surface in the other's delta path through the shared
-change_log (see `reference/ratatoskr-caldav-surface.md` for the wire
-shape).
+Every calendar listener (Graph, Google, JMAP, CalDAV) projects the same
+`Calendar` / `Event` records, and a write through one surfaces in the
+others' change feeds. Wire shapes are in the per-protocol surface docs.
 
 ## Contact folders and contacts (optional)
 
@@ -825,8 +776,7 @@ malformed_vcard = false      # when true, the CardDAV mock serves an
 
 Validation:
 
-- `contact_folder.id` is unique across folders.
-- Each account may have at most one folder with `is_default = true`.
+- `contact_folder.id` is unique across folders.- Each account may have at most one folder with `is_default = true`.
 - `contact_folder.parent_folder_id`, if present, references a
   previously declared folder in the same account.
 - `contact.id` is unique across contacts.
@@ -929,9 +879,7 @@ Validation:
 
 Categories project flat over the Graph
 `/v1.0/me/outlook/masterCategories` surface (no folder scope -
-they're per-account in real Graph). The mock supports the full
-CRUD set; mutations land via `Fixture::mutate` and bump
-`fixture.state`. The Lua loader exposes the same block via
+they're per-account in real Graph). The Lua loader exposes the same block via
 `category({...})`.
 
 ## Sending identities (optional)
@@ -960,7 +908,7 @@ empty.
 
 Addresses are judged by the one identity rule the JMAP submission
 checks also use (`src/sending_identity.rs`, see
-`reference/ratatoskr-jmap-surface.md` § "Identities"): a row is the
+`reference/protocols/jmap.md` § "Identities"): a row is the
 account's OWN address when it is concretely the same mailbox - domain
 compared ASCII case-insensitively, local part exactly once a
 quoted-string is unquoted. So for account `sales@example.com` the rows
@@ -1046,8 +994,7 @@ TOML and Lua, omit `mail` to keep it, give a string to replace it, or set
 RFC 4314 access-control grants for the IMAP other-users namespace.
 Each `[[acl]]` shares an owned mailbox with another declared
 account, exposing it under that account's `#user/<owner>/...`
-namespace. Decoupled from `[[mailbox]]` (a top-level table) so
-adding shared-folder coverage doesn't touch mailbox rows.
+namespace. A top-level table, separate from `[[mailbox]]`.
 
 ```toml
 [[acl]]
@@ -1068,26 +1015,17 @@ Validation:
   `acl_grant` entries at load time.
 - `(mailbox_id, identifier)` pairs are unique.
 
-Drives IMAP `NAMESPACE` / `LIST "" "#user/*"` / `MYRIGHTS` /
-`GETACL` and shared-folder `SELECT` / `STATUS` + read. The granted
-`rights` are honoured letter by letter: `l` lists the mailbox under
-`#user/`, `r` lets `SELECT` / `EXAMINE` / `STATUS` open it, and writes
-are gated per command - `UID STORE` per flag (`s` for `\Seen`, `t` for
-`\Deleted`, `w` for the rest, applying what the rights cover), `UID
-EXPUNGE` needs `e`, `UID COPY` needs `i` on the target, `UID MOVE`
-needs `t` + `e` on the source and `i` on the target (`#user/...`
-targets resolve too; `fixtures/imap-shared-copy.toml` stages the
-splits, `fixtures/imap-rights.toml` the `lrs` / `lte` / `r` ones), and
-a `SELECT` with no write-shaped right completes `OK [READ-ONLY]`. See
-`reference/ratatoskr-imap-surface.md` "Shared folders".
-So `rights = "lr"` is a read-only shared folder and
-`rights = "lrswipkxte"` is a writable one; `fixtures/shared-rights.toml`
-stages both in one fixture. The Lua loader exposes the same shape via
-`acl({...})`. Grants are also mutable mid-run through the change
-script's `acl_grant` / `acl_revoke` ops (see "Incremental change
-scripts"); `fixtures/imap-acl-lifecycle.toml` stages a mid-session
-grant and revoke. See `reference/ratatoskr-imap-surface.md` "Shared
-folders".
+The granted `rights` are honoured letter by letter by IMAP (listing,
+opening, and per-command write gates); the mapping is in
+`reference/protocols/imap.md` "Shared folders". So
+`rights = "lr"` is a read-only shared folder and
+`rights = "lrswipkxte"` a writable one. Fixtures:
+`fixtures/shared-rights.toml` (both in one fixture),
+`fixtures/imap-shared-copy.toml`, `fixtures/imap-rights.toml`. The Lua
+loader exposes the same shape via `acl({...})`. Grants are also mutable
+mid-run through the change script's `acl_grant` / `acl_revoke` ops (see
+"Incremental change scripts"); `fixtures/imap-acl-lifecycle.toml`
+stages a mid-session grant and revoke.
 
 ## EWS public folders (optional)
 
@@ -1195,13 +1133,13 @@ two stores at runtime. Public-to-public moves carry the staged times
 and article number. Moving a creation-only item into a mailbox uses its
 creation time for the mailbox timestamps. A move from a mailbox into
 a public folder supplies its mailbox receipt time, with creation time
-and article number absent. See `reference/ratatoskr-ews-surface.md`.
+and article number absent. See `reference/protocols/ews.md`.
 
 ### Autodiscover redirects (optional)
 
-Staged EWS Autodiscover redirect answers, for a client that follows
-them (ratatoskr's client: loop detection, a five-hop cap, same-origin
-`RedirectUrl` only). Served on both EWS mounts.
+Staged EWS Autodiscover redirect answers. A row answers a settings
+request with a redirect instead of settings, so chains, loops and
+cross-origin targets can be staged. Served on both EWS mounts.
 
 ```toml
 # Asked for this address at a canonical Autodiscover path: re-ask for
@@ -1236,7 +1174,7 @@ redirect_url = "https://elsewhere.example/autodiscover/autodiscover.svc"
 
 Lua authoring: `autodiscover_redirect({ mailbox, endpoint?,
 redirect_address? | redirect_url? })`, the same validation. Semantics:
-`reference/ratatoskr-ews-surface.md` "Autodiscover redirects".
+`reference/protocols/ews.md` "Autodiscover redirects".
 
 ### Public events and contacts
 
@@ -1314,20 +1252,19 @@ See `fixtures/ews-public-pim.toml` and its Lua twin for staged examples.
 
 ```toml
 [oauth]
-enforce = false                          # default; existing v0 "no auth" baseline
+enforce = false                          # default: any credential accepted
 issuer = "https://saehrimnir.test/oauth" # default; echoed in /oauth/userinfo
 ```
 
 When `enforce = false` (default), every HTTP listener (JMAP, Graph,
 Gmail, Google Calendar, People, CalDAV, CardDAV, EWS) accepts any
-(or no) `Authorization: Bearer` header, matching the v0 "no auth"
-rule. When `enforce = true`, those listeners reject requests whose
+(or no) `Authorization: Bearer` header. When `enforce = true`, those listeners reject requests whose
 bearer is not an active access token (managed by
 `crate::oauth::TokenStore`); IMAP and SMTP have their own auth
 surfaces and are unaffected. Each listener answers in its own body
 envelope (the DAV and EWS listeners with an empty body) under the
 RFC 6750 status and challenge of the refusal class. See
-`reference/ratatoskr-oauth-surface.md` for the full token-issuance /
+`reference/protocols/oauth.md` for the full token-issuance /
 userinfo / invalidation contract.
 
 The Lua loader exposes the same block via the `oauth` builder:
@@ -1367,9 +1304,9 @@ caldav({ scheduling = false })
 ```
 
 Whether the CalDAV surface exposes explicit RSVP discovery and reply
-capture. Bifrost enables RSVP when discovery supplies both a usable
-scheduling email address from `CALDAV:calendar-user-address-set` and
-a `CALDAV:schedule-outbox-URL`.
+capture. The mock advertises RSVP by answering both
+`CALDAV:calendar-user-address-set` (a usable scheduling email address)
+and `CALDAV:schedule-outbox-URL` on the principal.
 
 `scheduling = false` stages the FALSE branch - a plain RFC 4791 store
 that can hold events but cannot transmit a reply to an organizer:
@@ -1387,8 +1324,7 @@ calendar-home-set, listings, event GET/PUT/DELETE. Only `event_rsvp`
 moves. The knob is all-or-nothing on purpose; a fixture advertising
 one prop but not the other would be a half-scheduling server, which
 is a different (and much rarer) scenario than the one this stages.
-Defaults to `true`, so a fixture without the block behaves exactly as
-it did before the block existed. Canonical fixture:
+Defaults to `true`. Canonical fixture:
 `fixtures/calendar-no-scheduling.toml`.
 
 `schedule_response_xml` is an optional UTF-8 string in `[caldav]` or
@@ -1424,7 +1360,7 @@ When true, every submission the SMTP listener records is also filed
 byte for byte into the authenticated account's `role = "sent"` mailbox
 as one `email_create` transition, as Gmail and Exchange file a relayed
 message. Defaults to off. Full contract:
-`reference/ratatoskr-smtp-surface.md` § "Filing into Sent (opt-in)".
+`reference/protocols/smtp.md` § "Filing into Sent (opt-in)".
 Canonical fixture: `fixtures/smtp-file-sent.toml`.
 
 ## Request-ordered change triggers (optional)
@@ -1489,7 +1425,7 @@ the consumer.
   cancels outstanding holds with a 409 response. An old history
   request cannot release a hold from the replay.
 - Each fire and its barrier outcome appear in the
-  [request log](request-log.md#announce-triggers-srcannouncers).
+  [request log](../docs/request-log.md#announce-triggers).
 - Graph, Gmail, Google Calendar and People can fire triggers. Gmail
   history supplies completion. JMAP, DAV and EWS do not fire triggers.
 
@@ -1514,7 +1450,7 @@ The mock refuses to start (non-zero exit, stderr message) if:
   projection deliberately renders as NO Gmail label (Gmail's All Mail
   is not a label). Mutations that could otherwise empty the set are
   responsible for honouring this; see the archive section of
-  `reference/ratatoskr-gmail-surface.md`.
+  `reference/protocols/gmail.md`.
 - Any `mailbox.parent_id` references a mailbox not declared in the
   fixture.
 - A mailbox's role is set but not one of the seven recognized values.
@@ -1547,16 +1483,11 @@ that adversarial-shape fixtures can be authored:
   per-protocol projections key on `Message-Id`; it is emitted as a
   header (IMAP, Gmail) or as the `messageId` array on each email
   (JMAP), so duplicates are wire-safe and only differ from
-  unique-id fixtures in the header value clients see. Useful for
-  testing how ratatoskr's incremental sync handles the case where
-  two distinct messages happen to share a Message-Id (a real-world
-  edge case from broken senders).
-- `account.is_personal = false`. It used to be a hard rejection (a
-  Stage 1 invariant of the multi-account refactor). A shared-mailbox
-  scenario cannot be staged without it, and no protocol surface
-  branches on the flag beyond reporting it, so the rejection bought
-  nothing. A fixture may also declare the *primary* account
-  non-personal - unusual, but the mock has no reason to care.
+  unique-id fixtures in the header value clients see. This stages the
+  real-world case of distinct messages sharing a Message-Id.
+- `account.is_personal = false`, which stages a shared mailbox. No
+  protocol surface branches on the flag beyond reporting it, and the
+  *primary* account may be non-personal too.
 
 ## Determinism contract
 
@@ -1568,8 +1499,9 @@ runs:
   lexicographic.
 - `partId`s are derived from email id + body type
   (e.g. `"email-001:text"`, `"email-001:html"`), never random.
-- `state` tokens are the fixture-level `state` field, or a stable
-  default if absent. They never change during a run.
+- `state` tokens derive from the fixture-level `state` seed (or its
+  default) and a per-account mutation counter, so they move only when
+  that account is mutated.
 
 ## Incremental change scripts
 
@@ -1580,8 +1512,13 @@ script. Each entry is a `ChangeStep` with an `id` plus zero-or-more
 op buckets. The harness drives steps via `POST /test/fixture/step`
 (see `reference/orchestration.md`); each step's ops accumulate into a
 single `Fixture::mutate` call so the change_log gains exactly one
-transition per step. Ops inside a step run in authored order, but the
-change log does not depend on it: every delta walk nets a touched id
+transition per step. Ops inside a step run in a fixed order by kind,
+not authored order: email ops, then mailbox ops, then event ops, then
+contact-folder ops, then contact ops, then group and ACL ops (the
+last two as listed under "Op contracts"). An `email_create` therefore
+runs before any `mailbox_create` of the same step and cannot target
+it; create the mailbox in an earlier step. The change log does not
+depend on the order: every delta walk nets a touched id
 by where it was at the window's two ends (JMAP `Email/changes` by its
 JMAP visibility there), so `event_destroy` of `ev-1` followed by
 `event_create` of a new `ev-1` in the same calendar (in a later step
@@ -1641,22 +1578,15 @@ Op contracts:
   top-level `email` builder, `attachments` included (TOML
   `[[change.email_create.attachment]]`), under the same rules as a
   baseline email's attachments (`data_path` relative to the fixture,
-  never together with `body_raw_bytes`). Mailbox ids are validated against the
-  fixture state at apply time, so a step that creates a mailbox
-  earlier in its op list can then create an email into it.
-  Lua-only ergonomics note: when authoring in Lua, place every
-  `mailbox(...)` declaration before any `change(...)` call. The
-  Lua loader runs an early sanity check on `email_create` mailbox
-  references using whichever mailboxes were declared *so far in
-  script order*; if a `change(...)` precedes the `mailbox(...)`
-  declaration, that early check sees an empty set and rejects
-  even though apply-time would have allowed it. The TOML loader
-  has no equivalent ordering pitfall (the whole document is
-  parsed before validation runs).
+  never together with `body_raw_bytes`). Mailbox ids are validated
+  against the live fixture when the op runs. In Lua, `email_create`
+  mailbox references are also checked at load against the mailboxes
+  declared so far in script order, so declare every `mailbox(...)`
+  before any `change(...)` call. The TOML loader has no such
+  ordering constraint.
 - **`email_update`**: array of `{ id, keywords?, mailbox_ids? }`.
-  Each emits a JMAP-shape patch (`keywords` and / or `mailboxIds`
-  full-replace) routed through the same `apply_email_patch` the
-  JMAP `Email/set` mutator uses. At least one of the two fields
+  Each is a full-replace of `keywords` and / or the mailbox set, applied
+  as JMAP `Email/set` would. At least one of the two fields
   must be present. A `mailbox_ids` that is present but EMPTY is
   rejected at apply time (`invalidPatch`), for the same reason
   `email_move` rejects it at build time and the loader rejects it at
@@ -1664,9 +1594,7 @@ Op contracts:
   Removing a message is `email_destroy`.
 - **`email_reaction`**: array of `{ id, reaction_type?,
   reaction_count?, clear? }`. Sets or clears the Graph reaction
-  extended properties on an existing message. Does NOT route through
-  `apply_email_patch` - reactions have no JMAP `Email/set` equivalent,
-  so the op writes the two fixture slots directly. Applies as a
+  extended properties on an existing message. Applies as a
   regular update (the id lands in `email_updated`), so the next Graph
   `messages/delta` / JMAP `Email/changes` cycle re-hydrates the
   message. `clear = true` removes BOTH properties (the "reaction
@@ -1687,8 +1615,7 @@ Op contracts:
   the top-level `mailbox` builder). Loading rejects an empty `id`.
   Apply time validates the declared `parent_id` and rejects duplicates.
 - **`mailbox_update`**: array of `{ id, name?, parent_id?,
-  sort_order?, role?, is_subscribed? }`. Routes through
-  `apply_mailbox_patch`.
+  sort_order?, role?, is_subscribed? }`.
 - **`mailbox_destroy`**: array of mailbox-id strings. Apply
   rejects destroy if any email still references the mailbox.
 - **`mailbox_reset_uids`**: array of mailbox-id strings. Resets each
@@ -1701,7 +1628,7 @@ Op contracts:
   messages the step creates in the mailbox are renumbered with the
   rest, and a step that fails leaves no partial reset. Apply rejects
   an unknown id and the same id twice in one step. An IMAP session with the mailbox selected is closed
-  with `* BYE` (see `reference/ratatoskr-imap-surface.md`
+  with `* BYE` (see `reference/protocols/imap.md`
   § "UID-space reset"). To stage a message that comes back with
   different bytes under the same Message-ID across the rebuild, put an
   `email_destroy` of the old message and an `email_create` of the new
@@ -1852,8 +1779,7 @@ mailbox_id = "mbx-bob-inbox"
 identifier = "account-alice"
 ```
 
-Same op contracts apply (attachments rejected in `email_create`,
-`email_move.mailbox_ids` non-empty, every `*_update` requires at
+Same op contracts apply (`email_move.mailbox_ids` non-empty, every `*_update` requires at
 least one field set, etc.). TOML patches never use the JMAP
 camelCase wire form directly; the fields are the friendly Lua names
 (`mailbox_ids`, `parent_id`, `sort_order`, `is_subscribed`) and the
@@ -1888,15 +1814,14 @@ missing or non-string `status` and `message`, respectively.
 
 ## Slow-paging recipe (Lua-only)
 
-Tests that need to assert client behaviour under a slow server -
-client-side timeouts, mid-page progress UI, retry policies - drive
-delay through a Lua `on()` callback that calls `wait(ms)` before
-returning `nil` (pass-through). The dispatcher holds a mutex while
-the callback runs, so `wait(ms)` is `std::thread::sleep` under the
-hood: other connections briefly queue on the lock, but unrelated
-protocol traffic continues on other tokio workers.
+A fixture that needs a slow server (to exercise client timeouts or
+retries) drives delay through a Lua `on()` callback that calls
+`wait(ms)` before returning `nil` (pass-through). The dispatcher holds
+a mutex while the callback runs, so `wait(ms)` is `std::thread::sleep`:
+other connections briefly queue on the lock, but unrelated protocol
+traffic continues on other tokio workers.
 
-Two worked examples ratatoskr-side scripts can lift verbatim:
+Two worked examples:
 
 ### Slow N-th JMAP `Email/query` page
 
@@ -1908,7 +1833,7 @@ bulk_emails({ count = 250, mailbox = "mb-inbox", seed = 1 })
 
 -- Pages 1 and 2 stream at full speed; page 3 (the call_index=3
 -- Email/query) holds the connection for 4s before passing
--- through. ratatoskr's per-call timeout fires here.
+-- through, so a client deadline shorter than that fires here.
 on("jmap", "Email/query", function(req)
     if req.call_index == 3 then
         wait(4000)
@@ -1917,14 +1842,13 @@ on("jmap", "Email/query", function(req)
 end)
 ```
 
-### Slow Graph `messages` `$skiptoken` page
+### Slow Graph `messages` page
 
 ```lua
 on("graph", "list_messages", function(req)
-    -- req.skiptoken (when populated) is the s.<offset> token
-    -- ratatoskr uses to drive subsequent pages. Slow only the
-    -- second skiptoken page to mid-stream test partial-progress.
-    if req.skiptoken == "s.50" then
+    -- req carries call_index and folder; the paging token is not
+    -- exposed, so select the page by call count.
+    if req.call_index == 2 then
         wait(2500)
     end
     return nil
@@ -1948,7 +1872,7 @@ and `record` decides whether it was (`true` by default; it lands in
 angle brackets. Under `[smtp] file_sent` a recorded drop is also filed
 into Sent. `wait(ms)` in the same callback stalls the outcome past
 a client deadline instead. Full contract:
-`reference/ratatoskr-smtp-surface.md` § "Fault injection (Lua hooks)".
+`reference/protocols/smtp.md` § "Fault injection (Lua hooks)".
 
 ```lua
 -- First attempt of the reply: taken, but the client never hears so.
@@ -1959,9 +1883,3 @@ on("smtp", "DATA_END", function(req)
     end
 end)
 ```
-
-## Reserved for v1+
-
-- Per-mailbox `rights` overrides.
-- Failure injection: `[fault]` blocks scoped to method calls (slow
-  responses, retryable errors, `cannotCalculateChanges`).

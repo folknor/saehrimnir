@@ -157,7 +157,7 @@ pub struct Args {
     /// `requests.jsonl` beside the readiness file.
     ///
     /// One line per recorded request plus one per HTTP response status,
-    /// written as it happens (see `reference/request-log.md`).
+    /// written as it happens (see `docs/request-log.md`).
     #[arg(
         long,
         value_name = "PATH",
@@ -175,7 +175,7 @@ pub struct Args {
     ///
     /// Spool files left by an earlier run are removed at startup; other
     /// files in the directory are left alone. See
-    /// `reference/ratatoskr-smtp-surface.md` § "Submission spool".
+    /// `reference/protocols/smtp.md` § "Submission spool".
     #[arg(
         long,
         value_name = "PATH",

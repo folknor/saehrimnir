@@ -1,3 +1,5 @@
+# Drives the reserved-id batch tests in tests/graph.rs.
+
 name = "graph-reserved-ids"
 state = "rid-0"
 

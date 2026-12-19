@@ -2,6 +2,23 @@
 //!
 //! Each router keeps its own state type for protocol-specific fields and
 //! shares the live fixture, callback dispatcher and process services here.
+//!
+//! # Locking contract
+//!
+//! One fixture per process, behind [`FixtureHandle`]. Its read and write
+//! guards protect the live image with a single `RwLock`. A writer takes
+//! the publication mutex first, and keeps it through push fan-out after
+//! releasing the fixture lock, so snapshots reach the
+//! [`PushHub`] in commit order without holding the fixture lock while
+//! publishing. Guards are never held across `.await` or Lua dispatcher
+//! callbacks. A publication panic happens after the fixture has committed
+//! and must not poison it, hence the publication mutex is recovered from
+//! poisoning while the fixture lock reports failed mutations.
+//!
+//! [`SharedHandles`] bundles the volatile process handles (request log,
+//! token store, latency knob, push hub, announce counters, cloud store)
+//! plus the immutable post-load `baseline` that
+//! `POST /test/fixture/reset` rewinds to.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::{

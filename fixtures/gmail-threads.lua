@@ -1,4 +1,5 @@
--- Gmail multi-message-thread scenario.
+-- Gmail multi-message-thread scenario. Drives the thread-mutation
+-- tests in tests/gmail.rs.
 --
 -- Stages the shape a consumer needs to gate the difference between a
 -- MESSAGE-target and a THREAD-target label change:

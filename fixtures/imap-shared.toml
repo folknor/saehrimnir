@@ -1,3 +1,7 @@
+# Drives the shared-folder discovery walk, listing scope, rights
+# reporting, cross-account FETCH isolation and write gate in
+# tests/imap.rs.
+
 name = "imap-shared"
 
 # Two accounts. `alice` is primary, so a default IMAP connection

@@ -3,16 +3,38 @@
 //! Implements the subset of `/v1.0/me/mailFolders/...` and the
 //! parallel `/v1.0/users/{userId}/mailFolders/...` paths
 //! ratatoskr's Graph client exercises during initial and delta
-//! sync. See `reference/ratatoskr-graph-surface.md`.
+//! sync. See `reference/protocols/graph.md`.
 //!
-//! Stage 3 of the multi-account refactor introduces per-account
-//! routing on the Graph mail surface: `/v1.0/me/...` continues to
-//! scope to the primary account (matching every v0 single-account
-//! fixture); `/v1.0/users/{userId}/...` scopes to the
+//! Routing is per account: `/v1.0/me/...` scopes to the primary
+//! account; `/v1.0/users/{userId}/...` scopes to the
 //! `userId`-named declared account (`me` is accepted as an alias
 //! for the primary). Unknown `userId` returns 404
 //! `ResourceNotFound`. The same set of inner `*_impl` handlers
 //! powers both paths.
+//!
+//! `POST /v1.0/$batch` runs sub-requests in order, each taking its own
+//! fixture guard, through the same message cores the routed handlers use
+//! (hydration GET, PATCH, `move`, `permanentDelete`, DELETE,
+//! extended-property reads and clears), each with its own status. The
+//! client percent-encodes sub-request URLs (`@`, `/`, `+`, `=`), and the
+//! parser is hand-rolled, so `dispatch_batch_request` splits the path on
+//! its raw `/` separators and only then decodes each segment
+//! (`odata::decode_path_segment`). Both halves of that order matter:
+//! without decoding `/users/shared%40contoso.com` misses the account;
+//! decoding first turns a `%2F` inside a message id into a segment
+//! boundary. Only the path is decoded; the query keeps the OData rules,
+//! where `+` is a space.
+//!
+//! Drafts: `POST /me/messages` branches on `Content-Type`.
+//! `application/json` stores a structured `$draft`; `text/plain` is the
+//! raw-MIME import (standard base64 of the RFC 822 octets, via
+//! `create_draft_mime_core`). A write that changes a draft's content
+//! replaces the email under the Graph item
+//! (`Fixture::replace_email_content`): reply threading and that identity
+//! rule are specified in `reference/protocols/graph.md`
+//! ("Reply threading", "Draft content identity"), and the reaction,
+//! last-verb and threading property shapes live in
+//! `extended_properties.rs`.
 
 use axum::{
     Json, Router,
@@ -2032,20 +2054,16 @@ fn delete_message_core(
 /// Clear ONE extended property on a message:
 /// `DELETE .../messages/{id}/singleValueExtendedProperties/{propertyId}`.
 ///
-/// Bifrost batches reaction clears. An ordinary 404 eligible for
-/// absence inference settles the clear. A 501 fails the item. Return
-/// 404 when the account has no such message, the property id is
+/// Answers 404 when the account has no such message, the property id is
 /// unmodelled, or the message does not carry the property. The read
 /// and clear paths share `xprops::Property::parse_id`.
 ///
-/// The reply-threading properties are also cleared here: the client's
-/// draft update clears In-Reply-To / References by DELETE after its
-/// PATCH (an empty value would still be a header), and reads a 404 as
-/// "already clear" once a GET shows the draft exists. So a PRESENT
-/// threading property the mock may not clear (the message is not a
-/// structured draft, see `xprops::check_clear`) is a 400, never a 404:
-/// a 404 there would let the consumer report a clear while the header
-/// survives.
+/// The reply-threading properties are also cleared here (a draft update
+/// clears In-Reply-To / References by DELETE after its PATCH; an empty
+/// value would still be a header). A PRESENT threading property the mock
+/// may not clear (the message is not a structured draft, see
+/// `xprops::check_clear`) is a 400, never a 404: a 404 would read as an
+/// already-clear property while the header survives.
 fn delete_extended_property_core(
     fix: &mut Fixture,
     account_id: &str,
@@ -2721,7 +2739,7 @@ fn send_core(fix: &mut Fixture, account_id: &str, message_id: &str) -> bool {
 /// Reply threading arrives as the extended properties `String 0x1042`
 /// (In-Reply-To) and `String 0x1039` (References) - Graph refuses the
 /// standard headers in `internetMessageHeaders`, and `createReply` needs
-/// a parent Graph id the consumer does not have - and lands in the
+/// a parent Graph id a draft create does not carry - and lands in the
 /// canonical `in_reply_to` / `references`, so the draft's header block,
 /// and the Sent copy its send files, carry the fields (see
 /// `super::extended_properties`). Unmodelled pairs are kept verbatim in
@@ -2847,10 +2865,8 @@ fn message_get_value(
 /// caller turns that into a per-item 404).
 ///
 /// A message with no staged reaction is a clean 200 with an empty
-/// `value` array, NOT an error. The consumer reads an absent property
-/// as "no reaction", which is a real answer it acts on; degrading it to
-/// a non-2xx would push the item into the failed lane and strand the
-/// cached state instead.
+/// `value` array, NOT an error: an absent property is the answer for
+/// "no reaction", and a non-2xx would read as a failed lookup instead.
 fn message_extended_properties_value(
     fixture: &Fixture,
     account_id: &str,
@@ -3035,8 +3051,7 @@ fn dispatch_batch_request(
     };
 
     // Reaction removal sends a property-scoped DELETE whose trailing
-    // segment is the property id. Bifrost's already-clear policy can
-    // accept an eligible item-level 404.
+    // segment is the property id.
     if method == "DELETE"
         && let Some(property_id) = suffix
             .and_then(|s| s.strip_prefix(SVEP))
@@ -3062,8 +3077,8 @@ fn dispatch_batch_request(
                 None => not_found(),
             }
         }
-        // Bifrost refreshes reactions with a collection GET and an id
-        // filter for the owner-reaction and reaction-count properties.
+        // The nested property collection with an id filter (the reaction
+        // refresh shape).
         ("GET", Some(SVEP)) => {
             let filter = odata::OdataQuery::parse(query).filter;
             let selection = match collection_selection(filter.as_deref()) {

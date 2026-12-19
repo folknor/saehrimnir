@@ -9,6 +9,18 @@
 //! which captures *parsed messages* rather than per-command
 //! envelopes.
 //!
+//! [`RequestLog`] is a cheap-to-clone `Arc<Mutex<..>>` handle threaded
+//! into every protocol layer; each command / dispatch event appends one
+//! entry. Each entry carries an optional `connection_id` (allocated by
+//! `connection_id::next()` once per accepted TCP socket) so harness
+//! scripts can group entries by session without this crate fixing an
+//! aggregation schema. `GET /test/requests?stable=true` rewrites raw ids
+//! to dense first-seen indices for byte-deterministic snapshots. Cleared
+//! by `DELETE /test/requests` or `POST /test/fixture/reset`. The
+//! consumer-facing contract (routes, entry shape, the on-disk mirror
+//! format, and the per-protocol command / detail keys) is in
+//! `docs/request-log.md`; this module doc holds the implementation.
+//!
 //! Determinism note: `received_at` is a wall-clock timestamp
 //! (`timeutil::wall_clock`: RFC 3339 UTC, nine fractional digits), so
 //! rendered JSON is *not* byte-identical across runs. Tests that
@@ -17,6 +29,53 @@
 //! non-deterministic field saehrimnir emits anywhere; we accept the
 //! impurity here because timestamps are useful for diagnosing
 //! ordering issues in CI logs.
+//!
+//! # Ring and eviction
+//!
+//! The ring holds at most [`REQUEST_LOG_CAP`] rows; an append past the
+//! cap drops the front row and bumps an eviction counter that lives
+//! under the same lock as the rows (`Ring`). `snapshot_counted` clones
+//! the rows and reads the counter in one critical section, so the
+//! `x-saehrimnir-requests-evicted` header (`test_admin::EVICTED_HEADER`)
+//! always describes the snapshot it came with, and a concurrent push
+//! waits for the clone rather than racing the cap. `clear` resets rows
+//! and counter together. `extend` applies the cap row by row, so a batch
+//! larger than the cap still leaves a coherent capped tail.
+//!
+//! # File mirror ordering
+//!
+//! The file sink is written before, and outside, the ring lock, so the
+//! file and the ring each keep a consistent order of their own but two
+//! concurrent recorders may land in opposite orders in the two. See
+//! [`FileSink`] for the line format and durability.
+//!
+//! # Connection ids
+//!
+//! `connection_id::next()` is called once per accepted socket by the
+//! IMAP / SMTP `serve_connection` paths; HTTP listeners are built with
+//! `into_make_service_with_connect_info::<ConnInfo>` and handlers read
+//! the id through the infallible `OptConnId` extractor, so paths that
+//! bypass connect-info (`tower::ServiceExt::oneshot`) and direct
+//! `RequestLog::record` calls record `None`. The `?stable=true`
+//! projection (`test_admin::list_requests`) builds its dense index per
+//! request from the snapshot, so it is stable across restarts.
+//!
+//! # Adding a protocol or detail key
+//!
+//! `RequestLog::record` takes any `serde_json::Value`; the contract is
+//! conventional, so keep `docs/request-log.md` in step with what you
+//! record. Prefer:
+//!
+//! - One row per logical client request. A request may fan into more
+//!   than one recording (Graph and Google mutations add a body row to
+//!   the middleware row) but each such second row must be documented.
+//! - Stable lower-snake-case keys so scripts can match without
+//!   translating.
+//! - No secrets. The log is served unauthenticated on `/test/requests`
+//!   and mirrored to disk, so SASL payloads, bearer tokens and similar
+//!   follow the IMAP / SMTP pattern: record the mechanism, never the
+//!   credential. Route mutation bodies through [`body_detail`].
+//! - `record_with_conn` with the connection id wherever one is known.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -40,7 +99,7 @@ use serde_json::Value;
 pub const REQUEST_LOG_CAP: usize = 100_000;
 
 /// One dispatch event. `protocol` is the lowercase protocol tag
-/// (`"jmap"`, `"imap"`, `"graph"`, ...; `reference/request-log.md`
+/// (`"jmap"`, `"imap"`, `"graph"`, ...; `docs/request-log.md`
 /// lists every tag). `command`
 /// is the protocol-native verb: a JMAP method name, an IMAP command
 /// keyword, an SMTP verb, or for HTTP-based protocols the request
@@ -68,7 +127,7 @@ pub struct RequestEntry {
     /// behavior (e.g. "one LOGIN + one SELECT per folder").
     /// `GET /test/requests?stable=true` rewrites raw ids to
     /// dense first-seen indices for byte-deterministic snapshots;
-    /// see `routes::requests_get`.
+    /// see `test_admin::list_requests`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connection_id: Option<u64>,
 }
@@ -219,11 +278,8 @@ impl RequestLog {
     /// The ring lock is held only for the append; the per-protocol
     /// callers build the `RequestEntry` first and hand it over.
     ///
-    /// Ordering: the file sink is written before, and outside, the
-    /// ring lock, so the file and the ring each hold a consistent
-    /// order of their own but two concurrent writers may land in
-    /// opposite orders in the two. The file is a forensic record in
-    /// its own write order; `GET /test/requests` is the ordered view.
+    /// The file sink is written first, outside the ring lock; see the
+    /// module docs, "File mirror ordering".
     pub fn push(&self, entry: RequestEntry) {
         self.sink_entry(&entry);
         self.entries
@@ -289,12 +345,8 @@ impl RequestLog {
     /// for the duration of the clone so a concurrent `record` /
     /// `extend` blocks briefly (typical: a 100k-entry clone is on
     /// the order of milliseconds; the deque is bounded at
-    /// `REQUEST_LOG_CAP`). Pre-fix this used a steal-clone-restore
-    /// dance that released the lock during the clone, but a
-    /// concurrent push could then arrive and the cap-reapplication
-    /// after splicing could evict entries from the LIVE deque that
-    /// had just been handed back in the snapshot - a follow-up
-    /// `GET /test/requests` would silently return fewer rows.
+    /// `REQUEST_LOG_CAP`). The lock is never released mid-clone, so a
+    /// push cannot slip in and evict rows the snapshot just returned.
     pub fn snapshot(&self) -> Vec<RequestEntry> {
         self.snapshot_counted().0
     }

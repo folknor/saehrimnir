@@ -4,6 +4,15 @@
 //! `translateExchangeIds`, and staged Autodiscover redirects, against
 //! `fixtures/ews-mixed-moves.toml`. Request bodies are spelled the way
 //! a client builds them.
+//!
+//! Covers per-input `translateExchangeIds` verdicts and account scope (a
+//! mailbox and a message sharing a REST id), the lossless round trip of
+//! a mailbox message through a public folder and back (Cc, Message-ID,
+//! HTML body and attachment kept; `$draft` and the owner reaction
+//! dropped; attachment ids re-minted), an authored public item landing
+//! in another account, the refusals that change nothing, and the staged
+//! Autodiscover redirect chain (SOAP address then URL redirect then
+//! settings at the target, POX, a loop, unserved paths).
 
 use axum::{
     body::Body,

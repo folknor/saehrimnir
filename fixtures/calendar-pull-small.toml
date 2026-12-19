@@ -1,3 +1,7 @@
+# Drives the windowed-pull tests in tests/caldav.rs, tests/graph.rs,
+# tests/jmap_calendar.rs and tests/calendar_occurrences.rs (the raw
+# CalDAV override path uses its `ev-series`).
+
 name = "calendar-pull-small"
 
 # Exercises the windowed calendar PULL surface (Google events.list

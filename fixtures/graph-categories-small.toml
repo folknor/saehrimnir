@@ -1,3 +1,5 @@
+# Drives the master-category tests in tests/graph.rs.
+
 name = "graph-categories-small"
 
 [[account]]

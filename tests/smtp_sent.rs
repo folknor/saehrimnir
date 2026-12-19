@@ -3,6 +3,11 @@
 //! `[smtp] file_sent`: an accepted submission filed byte for byte into
 //! the submitting account's Sent mailbox, against
 //! `fixtures/smtp-file-sent.toml`.
+//!
+//! An accepted submission is served byte for byte over IMAP; a recorded
+//! drop is filed and an unrecorded one is not; nothing is filed for a
+//! refused reply, an unauthenticated connection, an account without
+//! Sent, or the default (off).
 
 use base64::Engine as _;
 use saehrimnir::fixture::Role;

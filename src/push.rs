@@ -15,6 +15,39 @@
 //! Every recorded account transition supplies a push snapshot. The live
 //! fixture write guard releases the fixture lock and hands the snapshots to
 //! the hub in commit order. A mutation on account B never pushes account A.
+//! `Fixture::record_transition` stages one snapshot ([`AccountPush`]) per
+//! account log that advances on a live write; direct protocol writes,
+//! fixture steps, raw mail deliveries and SMTP Sent filing all use that
+//! same boundary. The announce path arms its hold before the guard
+//! releases (see [`crate::announce`]). Graph and Gmail HTTP delivery runs
+//! in tasks after dispatch, asynchronously. The locking contract is in
+//! [`crate::shared`].
+//!
+//! ## Subscription lifetime
+//!
+//! Subscriptions (Graph), watches (Gmail), WebSocket and IMAP IDLE
+//! listeners are process-volatile registry state, not fixture-backed, so
+//! they record no change-log transition. `POST /test/fixture/reset`
+//! clears the logs, sinks, watches and subscriptions, but keeps live
+//! WebSocket registrations so a connected client's socket survives.
+//!
+//! ## IMAP IDLE
+//!
+//! A connection parked on `IDLE` registers a payload-free waiter; on a
+//! wake it diffs its selected mailbox against the session's view and
+//! emits the unsolicited responses itself (see `src/imap.rs`). IDLE has no
+//! observability log of its own; assert through a live IMAP connection.
+//!
+//! ## Graph namespaces
+//!
+//! Each Graph subscription's `resource` classifies into a
+//! [`PushNamespace`]. `Shared` (`users/{id}/...`) also binds the
+//! subscription to that principal's account rather than the bearer's.
+//! `Public` resources have no owning account or state token, so they are
+//! skipped individually at fan-out (personal / shared subscriptions on
+//! the same account still fire) and the skip is recorded on
+//! `GET /test/push/graph/excluded`. Graph and EWS streaming push read the
+//! same committed message memberships at both ends of a transition.
 //!
 //! ## Wire contracts (real, so a real client consumes them unchanged)
 //!

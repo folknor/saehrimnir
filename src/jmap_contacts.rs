@@ -22,6 +22,28 @@
 //! and searches cards with `ContactCard/query` followed by
 //! `ContactCard/get`, and writes through `ContactCard/set`.
 //! `ContactCard/changes` also exposes the account's contact changes.
+//!
+//! The session advertises `urn:ietf:params:jmap:contacts` for the
+//! account iff it owns a `[[contact_folder]]` (and at top level iff the
+//! fixture has any); the client resolves its contacts account from that
+//! capability, so a fixture without folders never enters the contacts
+//! sync flow. The per-account block (`account_capabilities`) is one
+//! address book per card and `mayCreateAddressBook: false`.
+//!
+//! A `Contact` projects to a JSContact Card: `@type`, `version`, `uid`,
+//! `kind`, `id`, `addressBookIds` (the contact's folder), `name.full`,
+//! `emails` / `phones` (contexts or label, `pref: 1`), `addresses`,
+//! `organizations` with `titles`, `notes`, a photo `media` entry, and the
+//! optional `created` / `updated` dates (`ContactCard/query` sorts by
+//! those, then ascending id; CardDAV projects the same revision as
+//! `REV`). `ContactCard/set` stores or refuses every property it names
+//! (`invalidProperties`, never a silent drop). An update reads only the
+//! properties it names, interpreting `organizations` and `titles`
+//! together, and writes to those lists and `emails` carry a matching
+//! stored entry's hidden department or email display name. Every read
+//! scopes by `accountId`.
+//! `AddressBook/set` and `ContactCard/copy` are `unknownMethod`. See the
+//! contacts section of `reference/protocols/jmap.md`.
 
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};

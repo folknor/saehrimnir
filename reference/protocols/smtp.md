@@ -4,35 +4,30 @@ The SMTP wire contract for the mock.
 
 ## Connection lifecycle
 
-- Client connects via TCP with security mode: `"tls"` (direct TLS,
-  port 465), `"starttls"` (plain to upgrade, port 587), or `"none"`
-  (plaintext, port 25). Source: `client.rs`.
+- The client connects with security mode `"tls"` (direct TLS),
+  `"starttls"` (plain to upgrade) or `"none"` (plaintext).
 - Server greeting line required before any commands. `lettre` parses
   any `220 ...` greeting; mock will emit
   `220 saehrimnir ESMTP ready\r\n`.
-- v0 mock: plaintext + STARTTLS, offered in the EHLO capability list
-  until the upgrade. The certificate is the per-process self-signed
-  one every TLS listener shares; a client either trusts the PEM the
-  mock writes beside the readiness file or skips verification (see
-  `reference/orchestration.md`). No direct TLS on
-  port 465 (`lettre`'s `tls`/`starttls` modes both work, but the
-  former needs a connected TLS handshake before the greeting which
-  v0 does not support).
+- The mock serves plaintext plus STARTTLS, offered in the EHLO
+  capability list until the upgrade. The certificate is the per-process
+  self-signed one every TLS listener shares; a client either trusts the
+  PEM the mock writes beside the readiness file or skips verification
+  (see `reference/orchestration.md`). There is no direct-TLS listener
+  (port 465 style): `"tls"` mode cannot be served.
 
 ## Authentication
 
 - Three mechanisms attempted, gated on `config.auth_method`:
   XOAUTH2 (when `auth_method == "oauth2"`), otherwise PLAIN and LOGIN
   in that order. Source: `client.rs`.
-- v0 mock: every credential succeeds (no validation). Stage 5 of
-  the multi-account refactor wires **per-connection account
-  binding**: the SASL response is parsed and matched against the
-  fixture's declared `[[account]]`s. A match rebinds the
-  connection state; the resulting `Submission` lands tagged with
-  the resolved `account_id` (exposed via
-  `GET /test/smtp/submissions`). An unrecognised credential (or
-  no AUTH at all) leaves the submission on primary, matching the
-  v0 no-auth baseline. Parsing rules:
+- Every credential succeeds (no validation), but the SASL response is
+  parsed and matched against the fixture's declared `[[account]]`s. A
+  match binds the connection to that account; the resulting
+  `Submission` is tagged with the resolved `account_id` (exposed via
+  `GET /test/smtp/submissions`). An unrecognised credential (or no
+  AUTH at all) leaves the submission on the primary account. Parsing
+  rules:
   - **PLAIN**: base64 of `\0user\0pass`. `user` matched case-
     insensitively against `account.name`.
   - **LOGIN**: the single continuation line is treated as the
@@ -60,17 +55,13 @@ The SMTP wire contract for the mock.
 - Client sends EHLO with the configured hostname. `lettre` parses the
   capability list but ratatoskr's code does not actively probe any
   extension.
-- Capabilities the mock advertises (just enough for `lettre` to be
-  happy):
-  - `SIZE 268435456` (256 MiB) - well above any message a gate
-    sends. The client parses the advertised SIZE limit and refuses
-    (client-side, before DATA) any message larger than it, so the
-    old 50MB limit fast-failed a ~67MB send (50MB attachment) with a
-    transport.network error. The mock never enforces this; it buffers
-    and accepts the full DATA regardless.
-  - `8BITMIME` - so we don't have to advertise a quoted-printable
-    transformation.
-  - `AUTH PLAIN LOGIN XOAUTH2` - for the three mechanisms above.
+- Capabilities the mock advertises:
+  - `SIZE 268435456` (256 MiB). The client parses the advertised
+    limit and refuses, before DATA, any message larger than it. The
+    mock never enforces it: it accepts the full DATA regardless.
+  - `8BITMIME`.
+  - `AUTH PLAIN LOGIN XOAUTH2` - the mechanisms the client tries.
+    `AUTH OAUTHBEARER` is also accepted though not advertised.
   - `FUTURERELEASE 999999999 9999-12-31T23:59:59Z` advertises fixed
     interval and UTC date limits for scheduled-send tests. The mock
     records `HOLDFOR` or `HOLDUNTIL` in the submission's
@@ -81,7 +72,7 @@ The SMTP wire contract for the mock.
 
 ## Submission flow
 
-Per outbound message, exactly:
+Per outbound message the client sends:
 
 1. Greeting (`220`) on connect.
 2. EHLO from client, mock answers with the capability list.
@@ -93,7 +84,11 @@ Per outbound message, exactly:
    queued`.
 7. QUIT -> mock returns `221 bye` and closes.
 
-No RSET in the read path. One message per connection.
+The client sends no RSET and one message per connection. The mock
+also supports more: after DATA completes the envelope is cleared and the
+same connection may run another `MAIL FROM` ... `DATA` transaction; each
+becomes its own submission. `RSET` (`250`) clears the envelope and
+`NOOP` answers `250`.
 
 Recipients come from To, Cc, Bcc headers extracted client-side
 (`client.rs`); the mock just sees them as RCPT TO commands.
@@ -109,8 +104,8 @@ after the code is informational. Codes ratatoskr's path needs:
 - `354` DATA prompt.
 - `221` QUIT goodbye.
 
-Errors are not exercised by the happy path. The mock emits `500` /
-`501` / `503` on protocol violations (`501` for a refused path or
+The mock emits `500` (unknown or empty command), `501`, `502`
+(`VRFY` / `EXPN` / `HELP`) and `503` on protocol violations (`501` for a refused path or
 parameter, see "What the mock must capture").
 
 A command line containing invalid UTF-8 gets `501 command line is not valid
@@ -149,7 +144,7 @@ A callback returns one of:
 A callback execution failure or malformed return (such as an unknown
 `action` or a non-boolean `record` on a drop) returns `454` at `AUTH`
 or `451` at the other hooks. At `DATA_END` the attempt is refused and
-no submission is accepted. See [Lua callback execution failures](fixture-format.md#lua-callback-execution-failures).
+no submission is accepted. See [Lua callback execution failures](../fixture-format.md#lua-callback-execution-failures).
 
 A stalled final reply is `wait(ms)` inside the `DATA_END` callback,
 before it returns: the reply (or the drop) goes out after the delay, so
@@ -203,7 +198,7 @@ For tests to verify:
   fires before the argument is parsed, so a script can fault a
   malformed path too. (A line whose verb is not followed by exactly one
   space and `FROM:` / `TO:` is refused before any hook.) The request log's `detail.args` is likewise the raw line
-  tail (see `reference/request-log.md`).
+  tail (see `docs/request-log.md`).
 - Extension parameters: `MAIL FROM` params land in
   `Submission::from_params` (BTreeMap, keys upper-cased: `SIZE`,
   `BODY`, `ENVID`, `RET`, ...); `RCPT TO` params land in
@@ -216,11 +211,9 @@ For tests to verify:
   flat `ParsedSubmission { subject, text_bodies, html_bodies,
   attachments }` so tests can assert without re-implementing a
   parser.
-- Per-connection: which AUTH mechanism, which (raw) credential
-  string. Useful for tracing OAuth-vs-password regressions even
-  though we never validate.
-- Connection time / submission count - cheap, lets tests assert
-  timing and ordering across multiple submissions.
+- Per-connection: the AUTH mechanism (`auth_mechanism`), the bound
+  `account_id`, and `received_at`; ordering across submissions is
+  `seq`.
 
 Captured submissions are exposed to harness scripts over the JMAP
 HTTP listener as a test-only route:
@@ -243,8 +236,7 @@ HTTP listener as a test-only route:
   does not touch the spool.
 
 Process-scoped: a fresh sæhrimnir start is always an empty log.
-No auth or feature gate guards the route - sæhrimnir is a test-only
-binary. `sent_email_id` names the Sent copy as filed; a later
+No auth or feature gate guards the route. `sent_email_id` names the Sent copy as filed; a later
 `POST /test/fixture/reset` may already have removed it.
 
 ## Submission spool
@@ -312,9 +304,6 @@ writable) can tell "nothing accepted" from "accepted, not captured":
 A scripted 2xx reply at the earlier `DATA` hook is not a submission:
 nothing was read, so nothing is logged or spooled.
 
-The client never reads back a Message-ID or any DSN handle, so the
-mock does not have to generate one.
-
 ## Filing into Sent (opt-in)
 
 By default a submission is captured and filed in no mailbox. A fixture
@@ -341,20 +330,14 @@ sender whose Sent it belongs in) or an account without a Sent mailbox;
 `sent_email_id` is then `null`. A refused reply or `record = false`
 drop logs nothing and files nothing.
 
-## Out of scope for v0
+## Out of scope
 
-- Direct TLS on port 465 (STARTTLS is wired; the bare-TLS path is
-  not).
-- CHUNKING / BDAT - client uses DATA.
-- DSN result codes back to the client (NOTIFY/ORCPT are captured but
-  the mock never emits a DSN).
-- SIZE negotiation - we advertise `SIZE 268435456` (256 MiB) and
-  capture the `SIZE=` param if sent, but do not enforce.
-- PIPELINING - `lettre` sends sequentially.
-- VRFY / EXPN / HELP / NOOP (we'll accept NOOP for politeness, the
-  others stay BAD).
-- Multiple submissions per connection. Doable trivially via RSET
-  but no fixture currently needs it.
+- Direct TLS (STARTTLS only).
+- CHUNKING / BDAT: the client uses DATA.
+- DSN: NOTIFY / ORCPT are captured but the mock never emits a DSN.
+- SIZE enforcement: `SIZE=` is captured, never checked.
+- PIPELINING.
+- VRFY / EXPN / HELP (`502`).
 
 ## Wire format strictness
 
@@ -363,9 +346,9 @@ drop logs nothing and files nothing.
 - Casing: SMTP verbs are case-insensitive. Local parts in addresses
   are technically case-sensitive but in practice we just round-trip
   the bytes the client sends.
-- Response continuation: a multi-line reply uses `<code>-text` for
-  each line except the last, which uses `<code> text`. The mock's
-  EHLO reply is the only multi-line response we emit.
+- A multi-line reply uses `<code>-text` for each line except the
+  last, which uses `<code> text`. The EHLO reply is the only
+  multi-line response.
 - DATA terminator: a line containing only `.\r\n` ends the message
   (`.\n` is accepted leniently). Capture is octet-exact: every byte of
   the payload is kept as sent - each line's own ending, bare CR, bare

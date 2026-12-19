@@ -1,14 +1,12 @@
 # Ratatoskr's CalDAV client surface
 
-What the v0 CalDAV mock has to satisfy. The consuming client is
-ratatoskr's CalDAV client (vendored under `research/bifrost`);
-source-of-truth lives there, and this file is a cheat sheet so we
-don't have to fan out every turn.
-
-The CalDAV listener is wired in v0 (`src/caldav/`). It reuses the
-same `[[calendar]]` / `[[event]]` fixture types the Graph calendar
-surface already projects, so a single fixture exercises both
-backends.
+The CalDAV wire contract the mock serves to ratatoskr's CalDAV client.
+The listener projects the same `[[calendar]]` / `[[event]]` fixture
+records Graph, Google and JMAP serve, so a write through any of them is
+visible through the others (a CalDAV PUT surfaces in a Graph
+`calendarView/delta`, and the reverse). Principals resolve against every
+declared account id: a calendar addressed under the wrong principal is
+404, as is an unknown principal.
 
 ## Wire shape at a glance
 
@@ -66,7 +64,7 @@ Depth defaults to 0, and the mock lists at most one level of members.
    <propfind xmlns="DAV:"><prop><current-user-principal/></prop></propfind>
    ```
 
-   v0 returns `207 Multi-Status` with `current-user-principal`
+   The mock returns `207 Multi-Status` with `current-user-principal`
    resolving to `/principals/{user}/`. The fallback path
    responds identically; ratatoskr doesn't redirect so we don't
    either. A recognized bearer token or a Basic username matching an
@@ -139,11 +137,10 @@ the event, a PUT create `bind` on the calendar, a DELETE `unbind` on
 the calendar, a MOVE `unbind` on the source calendar or `bind` on the
 destination one. A DELETE of the calendar collection is the owner's
 alone (403 naming `unbind` on the calendar home for a writer). The
-role is judged under the write guard once
-the target resolves, before If-Match / If-None-Match. Reads are not
-gated: the role simulates write capability, not free/busy isolation.
-Every calendar listener enforces the same rule
-(`CalendarRole::can_write_events`).
+role is judged once the target resolves, before If-Match /
+If-None-Match. Reads are not gated: the role simulates write
+capability, not free/busy isolation. Every calendar listener enforces
+the same rule.
 
 ## Event listing and fetch
 
@@ -187,8 +184,8 @@ status-only 404 row.
   instance matches when its start lies in `[start, end)`). Either
   attribute may be absent (that side is open); a present one that does
   not parse, or an end not after the start, is 400. A recurring event
-  is expanded by the shared expander in `src/recurrence.rs` (wall
-  clock kept in its zone across DST, COUNT, UNTIL, excluded
+  is expanded by the expander shared with every calendar listener
+  (wall clock kept in its zone across DST, COUNT, UNTIL, excluded
   occurrences skipped). DATE values are read in the zone the request's
   `<C:timezone>` names by TZID, else the collection's zone (RFC 4791
   7.3: the fixture `[[calendar]] time_zone`, or the zone a MKCALENDAR
@@ -252,14 +249,13 @@ status-only 404 row.
   filtering locally, rather than answered unfiltered.
 
 A calendar flagged `caldav_empty_report` answers every
-calendar-query with an empty 207 (see `reference/fixture-format.md`).
+calendar-query with an empty 207 (see [fixture-format.md](../fixture-format.md)).
 
 ### Floating times
 
 A floating DTSTART / DTEND / EXDATE / RECURRENCE-ID / `UNTIL` is a civil
 reading with no instant of its own (RFC 4791 7.3 reads it in the
-REPORT's `C:timezone`, else the collection zone). The rules, all in
-`src/recurrence/expand.rs` and `src/recurrence/floating.rs`:
+REPORT's `C:timezone`, else the collection zone). The rules:
 
 - A floating-start series recurs in the civil domain: `UNTIL`, `COUNT`,
   exclusions and detached edits all apply to civil readings, so its
@@ -296,8 +292,7 @@ opaque.
 
 The position is the account's current state, not the calendar's last
 change: a quiet calendar in a busy account keeps a valid token until
-the account's bounded change log (256 transitions) has moved past it,
-instead of losing it while nothing in the calendar changed.
+the account's bounded change log has moved past it.
 
 `REPORT sync-collection` (Depth 0 or absent; anything else is 400)
 takes exactly one `<D:sync-token>`, one `<D:sync-level>` (`1`, or
@@ -405,6 +400,12 @@ No `VTIMEZONE` is emitted beside a TZID; the reader resolves the zone
 by name.
 
 ### What a PUT stores
+
+PUT skips VEVENT properties with no slot (attachments, `X-`
+properties and the like): they are not stored, a later GET does not serve
+them, and the PUT response carries no ETag because the served bytes
+differ from the body. The body is never kept verbatim. A modelled property it cannot hold is
+400, as are `EXRULE` and a VEVENT carrying both `DTEND` and `DURATION`.
 
 PUT stores every modeled VEVENT field: summary, description,
 location, status, transparency, classification, participants, the times, the zone,
@@ -528,11 +529,7 @@ attendee's PARTSTAT.
 
 `PUT` parses the request body as iCalendar and either creates
 a new event (when no event with that id exists) or updates the
-matching one. The mutation runs through `Fixture::mutate` so
-the `event_created` / `event_updated` id sets land on the
-change_log. Subsequent Graph `calendarView/delta` walks
-observe the same mutation - the fixture image is the single
-source of truth across both surfaces.
+matching one.
 
 PUT, DELETE, and MOVE check `If-Match` using strong ETag comparison
 (RFC 9110 section 13.1.1). The field is a bare `*`, which matches any
@@ -595,31 +592,20 @@ listener's `Allow` list.
 
 ## ETag / CTag derivation
 
-ETags and CTags are deterministic and opaque (`Fixture::dav_record_tag`
-/ `Fixture::dav_collection_tag`): the reset epoch, a counter, and the
-owning account. An event ETag's counter is that of the account's last
-transition that touched the event; a CTag's is the later of the
-calendar's own last touch (created, recreated, properties changed) and
-the last transition that had an event in it at either end (created,
-updated, destroyed in it, or moved in or out). Untouched since load is
-`0`. Both counters are read from per-account maps kept outside the
-bounded change-log ring, so neither falls back to its load-time value
-once the touching transition is evicted, and both are monotone, so a
-validator never returns to an earlier value while the bytes it stood
-for have changed: the client pairs a CTag with a LATER listing, and a
-repeating CTag would strand it on a stale one. A fixture reset bumps
-the epoch, so no pre-reset value is reissued. The tag names no
-resource: it is only ever compared with the same resource's current
-tag, so two resources touched in one transition may share a value.
-
-Tests may rely on exactly this: the value changes whenever the
-resource is written (through any protocol) and stays stable when
-nothing has touched it. The client only checks byte equality.
+ETags and CTags are deterministic and opaque. An event's ETag moves
+whenever that event is written through any protocol and stays put
+otherwise; a calendar's CTag moves when the calendar itself changes
+(created, recreated, properties) or when an event is created, updated,
+destroyed in it or moved in or out. Both are monotone: a validator
+never returns to an earlier value, not after change-log eviction and not
+across `POST /test/fixture/reset`. Two resources touched in one
+transition may share a value; a tag is only meaningful against the same
+resource's earlier tag. The client only checks byte equality.
 
 ## Edited instances
 
 An instance edited through Graph or Google (the per-slot override every
-calendar listener shares, `src/recurrence/overrides.rs`) is served as a
+calendar listener shares) is served as a
 detached VEVENT after the master, one per edited instance in slot
 order: the master's `UID`, a `RECURRENCE-ID` naming the slot (`VALUE=DATE`
 for an all-day series, the slot's generated wall clock with the series
@@ -652,7 +638,7 @@ require a valid bearer token. A refusal has an empty body and the
 status and `WWW-Authenticate` challenge of its class (401 bare
 `Bearer` with no credentials, 400 `invalid_request` for a malformed
 Bearer header, 401 `invalid_token` for a rejected token); see
-`reference/ratatoskr-oauth-surface.md`.
+`reference/protocols/oauth.md`.
 
 ## Out of scope for v0
 

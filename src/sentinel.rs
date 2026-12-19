@@ -1,3 +1,10 @@
+//! Atomic file publication. The readiness sentinel (`<name> <port>` per
+//! line) is what brokkr polls for, so it is written to a hidden sibling
+//! temp file and renamed into place: a reader sees either nothing or the
+//! whole file. `write_atomic` is shared by anything else published
+//! beside it (the TLS cert PEM, written before the sentinel). Which
+//! lines are written and when: `reference/orchestration.md`.
+
 use std::io;
 use std::path::Path;
 

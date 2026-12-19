@@ -13,7 +13,32 @@
 //!   `nextSyncToken`; mid-pages emit `nextPageToken` only.
 //! - Token equals current `state`: empty `items[]`, same token
 //!   echoed as `nextSyncToken`.
-//! - Token unknown / evicted: HTTP 410 with reason `fullSyncRequired`.
+//! - Token unknown / evicted: HTTP 410 with reason `fullSyncRequired`
+//!   (matches the substrings the client's recovery checks for).
+//! - A sync token with `singleEvents=true` is refused.
+//!
+//! Account and role: reads scope to the bearer token's account via
+//! `oauth::account_from_bearer` (primary for a missing or unknown
+//! token). `calendarList` carries the fixture `access_role` as
+//! `accessRole` and the calendar zone as `timeZone`. The role gates the
+//! write verbs through `Fixture::calendar_writes_events` (403
+//! `requiredAccessLevel`), the rule every calendar listener shares.
+//!
+//! ETags: an event's `etag` is its quoted DAV record tag
+//! (`Fixture::dav_record_tag`), which moves on any protocol's write.
+//! PATCH and DELETE honour `If-Match` through the shared strict matcher in
+//! `crate::caldav::etag` (412 `conditionNotMet` on a stale tag).
+//!
+//! Recurrence: `recurrence` carries `RRULE:` / `EXDATE:` / `RDATE:` lines
+//! in and out (on read, `EXDATE` / `RDATE` parameters are dropped and values
+//! printed bare or in UTC). With
+//! `singleEvents=true` a series expands through the shared expander in
+//! `crate::recurrence`; an occurrence is addressed by the instance id
+//! `{master}_{YYYYMMDDTHHMMSSZ}` (GET serves it, DELETE adds an exclusion
+//! to the master, PATCH edits that occurrence alone, with
+//! `originalStartTime` the slot). Floating events read in the calendar
+//! zone, and a timing write commits that reading first
+//! (`crate::recurrence::floating`).
 
 use axum::{
     Router,

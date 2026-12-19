@@ -1,5 +1,8 @@
 name = "send-small"
 
+# Drives the send tests in tests/submission.rs, tests/gmail.rs,
+# tests/graph.rs and tests/graph_draft_identity.rs.
+#
 # Fixture for the client-send paths (JMAP EmailSubmission / Gmail
 # messages.send / Graph send). Carries the Drafts + Sent role mailboxes
 # those flows file into, plus one existing draft so a draft-send can be

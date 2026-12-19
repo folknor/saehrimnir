@@ -5,7 +5,7 @@
 //! DATA payload kept octet for octet, one terminal `SUBMISSION`
 //! request-log row per attempt, numbering that survives a clear, and the
 //! startup claim of the directory. Contract in
-//! `reference/ratatoskr-smtp-surface.md` § "Submission spool".
+//! `reference/protocols/smtp.md` § "Submission spool".
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

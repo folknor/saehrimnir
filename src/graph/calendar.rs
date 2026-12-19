@@ -14,8 +14,7 @@
 //! - `PATCH  /events/{id}` (update).
 //! - `DELETE /events/{id}` (drop).
 //!
-//! Stage 3 of the multi-account refactor routes per-account on
-//! this surface: `/v1.0/me/...` scopes to the primary;
+//! Routing is per account: `/v1.0/me/...` scopes to the primary;
 //! `/v1.0/users/{userId}/...` scopes to the named declared
 //! account (`me` aliases primary; unknown user returns 404).
 //! Mailbox-scoped `/events/{id}` looks up the event in a listed
@@ -2732,8 +2731,8 @@ fn serialize_occurrence(fix: &Fixture, e: &Event, occ: &crate::recurrence::Occur
 }
 
 /// Translate a parsed RRULE into Graph's structured `recurrence`
-/// object. See `reference/ratatoskr-graph-surface.md` for the schema
-/// reference and Stage-1 scope. `start` is the series' LOCAL start in
+/// object. See `reference/protocols/graph.md` for the
+/// projection rules. `start` is the series' LOCAL start in
 /// `zone` (the event's own zone): Graph reads `range.startDate` and
 /// every implicit weekday / day-of-month / month default as local
 /// values, so an Oslo Monday 00:30 series is a Monday series even

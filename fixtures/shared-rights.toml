@@ -1,3 +1,7 @@
+# Drives the rights tests in tests/imap.rs and tests/ews.rs, and the
+# non-personal (`is_personal = false`) account's JMAP session
+# `isPersonal` projection in tests/api.rs.
+
 name = "shared-rights"
 
 # Shared-access rights, staged at two different levels in ONE fixture so

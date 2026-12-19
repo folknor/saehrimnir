@@ -1,3 +1,10 @@
+# One email whose bytes are the authored `body-raw.eml` (`body_path`),
+# served verbatim instead of re-synthesized: a multipart/mixed message
+# with a quoted-printable plain part, an HTML part, a base64 attachment,
+# a display-named From list, a Sender and a group-syntax To. Drives the
+# raw-body tests in tests/api.rs, tests/imap.rs, tests/gmail.rs and
+# tests/graph.rs.
+
 name = "body-raw"
 state = "raw-state"
 

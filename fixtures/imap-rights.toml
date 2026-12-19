@@ -1,3 +1,5 @@
+# Drives the rights and EXAMINE tests in tests/imap.rs.
+
 name = "imap-rights"
 
 # IMAP rights that are not all-or-nothing (RFC 4314). Bob shares three

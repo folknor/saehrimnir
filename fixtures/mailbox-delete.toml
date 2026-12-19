@@ -1,3 +1,6 @@
+# Drives tests/mailbox_delete.rs (also loaded by tests/graph.rs and
+# tests/imap.rs).
+
 name = "mailbox-delete"
 
 # Deleting a mailbox that still holds messages, across the three

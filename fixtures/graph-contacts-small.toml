@@ -1,3 +1,9 @@
+# 2 contact folders and 4 contacts exercising the full Graph contact
+# wire shape (bare-string sugar, `{name, address}` tables,
+# multi-address contacts, an empty-emails contact). Drives the read-path
+# tests in tests/graph.rs; also reused by tests/people.rs,
+# tests/carddav.rs and tests/step.rs.
+
 name = "graph-contacts-small"
 
 [[account]]

@@ -1,3 +1,8 @@
+//! Process shutdown plumbing: [`wait_for_signal`] turns SIGTERM / SIGINT
+//! into a future, and [`requested`] is the one way a connection-level
+//! `select!` observes the shared shutdown watch that `run.rs` flips
+//! (with a short graceful budget before it stops waiting on tasks).
+
 /// Resolve when SIGTERM or SIGINT (Ctrl-C) arrives.
 ///
 /// On non-unix platforms, falls back to Ctrl-C only. The mock is

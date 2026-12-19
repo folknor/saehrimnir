@@ -1,3 +1,9 @@
+# Contacts shaped to prove a sparse update leaves unmentioned data
+# alone: duplicate emails, duplicate organizations, upper-case photo
+# media types and an empty organization name. Drives the sparse-patch
+# tests in tests/jmap_contacts.rs, tests/carddav.rs and
+# tests/graph_contacts_model.rs.
+
 name = "jmap-contacts-sparse-patch"
 
 [[account]]

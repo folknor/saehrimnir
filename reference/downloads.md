@@ -80,4 +80,4 @@ Downloads are static: no protocol mutates them, and
   zero is cut again.
 
 Every request is logged under protocol `download`; see
-`reference/request-log.md`.
+`docs/request-log.md`.

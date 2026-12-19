@@ -1,7 +1,23 @@
 //! JMAP `/changes` paging (RFC 8620 section 5.2 `maxChanges`).
 //!
 //! Every JMAP `/changes` method resolves through [`Fixture::jmap_changes`],
-//! which walks the requesting account's change log. A `maxChanges` cap
+//! which walks the requesting account's change log. State is per account
+//! (RFC 8620 §1.5.2), so the log already holds only that account's ids and
+//! no post-walk account filter is needed. An unknown or evicted
+//! `sinceState` is [`ChangesRefusal::UnknownState`] (reported as
+//! `cannotCalculateChanges`); an account never mutated knows only the
+//! seed. Each type reads the record placements the log derived at
+//! `record_transition` time, never the producer id lists: Email and
+//! Thread read `email_jmap` (JMAP visibility, so a reissued email that
+//! changes account or thread is the old one leaving and a new one
+//! arriving), CalendarEvent reads `listed_events` (event and calendar
+//! presence at both ends, so an event is visible while its calendar is
+//! listed), and Calendar, Mailbox and ContactCard read `presence`. An id
+//! is classified by its placement at the window's two ends (both =
+//! updated, end only = created, start only = destroyed, neither =
+//! omitted: the RFC 8620 §5.2 net result), which is what makes a
+//! reissued id correct. A cross-container move is an update account-wide.
+//! A `maxChanges` cap
 //! can cut the window at an intermediate
 //! state: the end of one retained transition, whose `to_state` is a
 //! `sinceState` the next call resumes from.

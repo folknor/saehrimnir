@@ -1,5 +1,6 @@
-//! JMAP EmailSubmission surface (RFC 8621 section 7): `EmailSubmission/get`
-//! and `EmailSubmission/set` (create, cancel through `update`, destroy).
+//! JMAP EmailSubmission surface (RFC 8621 section 7): `EmailSubmission/get`,
+//! `EmailSubmission/query` and `EmailSubmission/set` (create, cancel
+//! through `update`, destroy). `EmailSubmission/changes` is `unknownMethod`.
 //!
 //! Every created submission is a row of the account's
 //! [`SubmissionLedger`], which lives in `Fixture::account_logs` (beside the
@@ -30,6 +31,19 @@
 //!
 //! Every create must name an `identityId` of the request's account
 //! (RFC 8621 section 7). The From check uses that identity.
+//!
+//! An omitted, unknown or foreign `identityId` is `invalidProperties`
+//! before any `onSuccess*` action runs; a `#creationId` resolves first.
+//! The message From (read from the assembled header block) must be an
+//! address the identity covers (`forbiddenFrom`), and so must an explicit
+//! envelope MAIL FROM (`forbiddenMailFrom`). Coverage is the one rule in
+//! `crate::sending_identity`, shared with the `[[send_as]]` loader. An
+//! omitted envelope is derived from the message (falling back to the
+//! identity's address, see `derive_envelope`), and a derived recipient
+//! the explicit rule would refuse is `invalidRecipients`. Cancel runs
+//! through `update` (`ifInState`-guarded; a `final` row is
+//! `cannotUnsend`). The consumer-side flow is in
+//! `reference/protocols/jmap.md` section "Submissions".
 
 use std::collections::{BTreeMap, BTreeSet};
 

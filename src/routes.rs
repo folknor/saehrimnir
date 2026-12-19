@@ -4,6 +4,51 @@
 //! contract: same fixture in → byte-identical responses out (modulo
 //! json key-ordering, which is alphabetical by virtue of `serde_json`'s
 //! default `BTreeMap`-backed `Map`).
+//!
+//! This is the JMAP HTTP listener's router: the session resource
+//! (`/.well-known/jmap`, `/jmap/session`), `/jmap/api`, `Blob/upload`
+//! (`POST /jmap/upload/{accountId}`, stashing bytes in
+//! `Fixture::uploaded_blobs`), blob download, the WebSocket push endpoint
+//! (`/jmap/ws`), and the discovery catch-all. It also merges in routers
+//! that share this listener: fixture downloads, the test / admin control
+//! plane (`test_admin`: `/test/requests`, `/test/fixture/*`,
+//! `/test/email`, `/test/snapshot-state`, `/test/latency`,
+//! `/test/smtp/submissions`, ...), and the OAuth provider, whose
+//! endpoints are deliberately NOT bearer-gated (they are how a token is
+//! minted). Bearer enforcement here is therefore per handler
+//! (`enforce_bearer`), not a layer. Method dispatch lives in `jmap.rs`;
+//! the advertised limits in `jmap_limits.rs`.
+//!
+//! # Session resource
+//!
+//! The session lists every declared account, each with its fixture-declared
+//! `isPersonal` (`[[account]] is_personal = false` stages a foreign /
+//! shared mailbox) and per-account capabilities: mail and submission
+//! always (submission with a non-zero `maxDelayedSend`), calendars /
+//! contacts on accounts that own a calendar / address book, and
+//! `principals:owner` on every account (carrying that account's
+//! `principalId`) with `principals` on the caller's. Top-level
+//! capabilities add core limits, `websocket`, `principals`,
+//! `urn:stalwart:jmap` iff `[jmap] stalwart_jmap` is set, and
+//! `calendars` / `contacts` iff the fixture carries any `[[calendar]]` /
+//! `[[contact_folder]]` (that gates the whole JMAP calendar / contacts
+//! surface). `primaryAccounts` carries core, mail and submission for the
+//! caller, plus calendars / contacts when the caller's account has any
+//! calendar / contact folder (no entry for principals or websocket).
+//! `primaryAccounts` and `username` resolve the caller through
+//! `oauth::account_from_bearer`, so a secondary account's bearer sees
+//! that account as its default scope; no bearer or an unknown token falls
+//! back to the fixture primary. `session_state` is a hash of the session
+//! document, not a data state (see its docs).
+//!
+//! # Push and request log
+//!
+//! `/jmap/ws` upgrades with the `jmap` subprotocol, resolves the bearer's
+//! account and registers a `PushHub` listener that receives RFC 8620
+//! §7.1 `StateChange` frames. It performs no bearer enforcement, even
+//! under `[oauth] enforce`. Every method call in an envelope appends one
+//! `jmap` request-log row (`accountId`, string `ids` and `properties`
+//! are surfaced in `detail`; filters and result references are not).
 
 use std::sync::Arc;
 
@@ -193,7 +238,7 @@ async fn root() -> &'static str {
 ///
 /// Capabilities are `core` + `mail` + `submission` + `websocket` +
 /// `principals`, plus `calendars` / `contacts` gated on the fixture
-/// carrying those resources. See `reference/ratatoskr-jmap-surface.md`.
+/// carrying those resources. See `reference/protocols/jmap.md`.
 /// `principals` is served narrowly (`Principal/get` only, for
 /// owner-email resolution); the `ShareNotification` family it nominally
 /// unlocks stays `unknownMethod`.
@@ -223,7 +268,8 @@ async fn session(
     // enforced, which keeps single-account fixtures and the
     // no-auth baseline working unchanged. Without this, every
     // bearer (including a secondary-account token minted via
-    // `/oauth/token`) sees `primaryAccounts.{mail,calendars}`
+    // `/oauth/token`) sees `primaryAccounts` (core, mail, submission,
+    // and calendars / contacts when present)
     // pinned to the fixture primary - and ratatoskr's JMAP client
     // then routes every subsequent method call under the wrong
     // accountId.
@@ -426,7 +472,7 @@ fn session_document(
     // `supportsPush` advertises that the server emits `StateChange`
     // objects (vs. WebSocket-as-request-transport only). Derived from
     // the advertised HTTP base by swapping the scheme so it tracks the
-    // actually-bound listener. See `reference/ratatoskr-jmap-surface.md`.
+    // actually-bound listener. See `reference/protocols/jmap.md`.
     let ws_base = base
         .strip_prefix("https://")
         .map(|rest| format!("wss://{rest}"))

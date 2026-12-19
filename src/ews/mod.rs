@@ -46,6 +46,23 @@
 //! folder's `EffectiveRights` enforced; see the public-item writes
 //! section. Streaming events identify the mailbox items and folders touched
 //! by a fixture step.
+//!
+//! `ChangeKey`: an item's is `CK-<FNV-1a of its id>-<write revision>`;
+//! the revision advances on every effective write and never goes back,
+//! so an A to B to A edit still yields a new key (a content hash would
+//! revive the old one and let a stale `NeverOverwrite` through). A
+//! folder's is an FNV-1a hash of its own fixture properties, and the
+//! synthetic `publicfoldersroot` reports `CK-root`. Keys are per
+//! resource because the client carries one as the item's server version.
+//! One synthetic public-folder mailbox (`PUBLIC_FOLDER_MAILBOX_GUID`)
+//! holds the hierarchy and every folder's content.
+//!
+//! The wire contract (operation shapes, rights, write rules, mailbox
+//! moves, redirects, streaming events) is
+//! `reference/protocols/ews.md`. Internals: public writes take
+//! the fixture write guard but record no change-log transition (public
+//! items belong to no account), and a mailbox handle is `ews.` + hex of
+//! the REST id (`crate::graph::exchange_ids`).
 
 mod item_read;
 mod public_mail;
@@ -115,11 +132,9 @@ impl AppState {
 /// without a valid `Authorization: Bearer` header are refused before
 /// dispatch. The layer lives on THIS router, not the Graph one,
 /// because `run.rs` merges this router into the Graph listener after
-/// Graph's own layers are applied: without it, an enforcing fixture
-/// had an unauthenticated hole on the Graph port (every Graph path,
-/// even the 404 fallback, 401s, while the EWS paths answered 200),
-/// and the dedicated `--ews-port` listener was open too. Owning the
-/// check here makes both mounts answer identically.
+/// Graph's own layers are applied, so Graph's bearer layer does not
+/// cover the EWS paths. Owning the check here makes both mounts answer
+/// identically.
 ///
 /// The denial is the bare class status and `WWW-Authenticate`
 /// challenge with an empty body (CalDAV's shape, and what Exchange
@@ -201,13 +216,9 @@ fn log(state: &AppState, detail: &str) {
         .record("ews", detail.to_string(), serde_json::json!({}));
 }
 
-/// Deterministic opaque `ChangeKey` for one public item. EWS's
-/// `ChangeKey` is a per-item version: it moves when THAT item changes
-/// and never because something else in the store did. The client carries
-/// it as the item's server version (its fingerprint), so a key derived
-/// from a store-wide counter - as this once was, from the primary
-/// account's mail state - re-fingerprinted every public item on any
-/// unrelated primary-account mutation.
+/// Deterministic opaque `ChangeKey` for one public item: a per-item
+/// version that moves when THAT item changes and never because something
+/// else in the store did.
 ///
 /// The key is the item's id hash plus its literal write `revision`.
 /// The id part keeps keys distinct across items; the revision part is

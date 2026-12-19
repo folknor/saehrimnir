@@ -4,15 +4,16 @@ This document describes the Microsoft Graph behavior Sæhrimnir supports for
 ratatoskr.
 
 One section per resource family the mock serves, each naming its
-`src/graph/` file; the module layout is at the end.
+`src/graph/` file. How the router and modules are built is in the `//!`
+docs of `src/graph/mod.rs`. EWS and Autodiscover are a separate SOAP
+listener: see `reference/protocols/ews.md`.
 
 ## Profile / account-open (`src/graph/profile.rs`)
 
 When ratatoskr opens a Graph account, it issues `GET /me?$select=displayName,mail,userPrincipalName` as its
 FIRST request, then derives the account's own address from
 `profile.mail.or(profile.user_principal_name)`. This must succeed or
-the account never opens (the bare `/v1.0/me` path used to fall to the
-catchall 404).
+the account never opens.
 
 | Endpoint | Behaviour |
 |---|---|
@@ -57,7 +58,7 @@ responses use HTTP 400. For example, return `Request_UnsupportedQuery` when
 
 A callback execution failure at this or any other Graph hook returns
 HTTP 500 `ErrorInternalServerError` before the operation runs. See
-[Lua callback execution failures](fixture-format.md#lua-callback-execution-failures).
+[Lua callback execution failures](../fixture-format.md#lua-callback-execution-failures).
 
 ## Calendar (`src/graph/calendar.rs`)
 
@@ -67,12 +68,12 @@ can assert on what the client sent.
 
 | Endpoint | Notes |
 |----------|-------|
-| `GET /v1.0/me/calendars` | OData-shaped envelope. Order = fixture declaration order. `canEdit` projects the fixture calendar role (`[[calendar]] access_role`): true for owner and writer, which the client reads as its event-write capability. Every event write in a calendar whose `canEdit` is false - create, PATCH, DELETE (an occurrence's too) and the RSVP actions - is 403 `ErrorAccessDenied`, judged after the target resolves and before any occurrence-specific handling, through `CalendarRole::can_write_events`, the rule every calendar listener enforces. Reads are not gated by role. |
+| `GET /v1.0/me/calendars` | OData-shaped envelope. Order = fixture declaration order. `canEdit` projects the fixture calendar role (`[[calendar]] access_role`): true for owner and writer, the event-write capability. Every event write in a calendar whose `canEdit` is false - create, PATCH, DELETE (an occurrence's too) and the RSVP actions - is 403 `ErrorAccessDenied`, judged after the target resolves and before any occurrence-specific handling, through `CalendarRole::can_write_events`, the rule every calendar listener enforces. Reads are not gated by role. |
 | `GET /v1.0/me/calendars/{id}` | Every id is literal, including `default`. A missing calendar returns 404 `ResourceNotFound`. Calendar-scoped event routes follow the same rule under both `me` and `users/{userId}`. Event list and calendarView continuation links, including delta links, address the literal calendar id. A link returns 404 while its calendar is unlisted. If CalDAV restores that collection with MKCALENDAR, a retained delta link can resume from its saved snapshot. |
 | `GET /v1.0/me/calendar` | Selects the account's marked default or its first calendar in declaration order. An empty account returns 404. `isDefaultCalendar` reports the stored flag. Also served under `/v1.0/users/{userId}/calendar`. The Lua `get_calendar` hook receives `req.calendar` for the plural route and an absent field for the singular route. |
 | `GET /v1.0/me/calendars/{id}/events` | `$top` / `$skiptoken` paginate; default top is 50, max 256. `@odata.nextLink` is emitted while a window remains. |
-| `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=` | The non-delta time-range read the client drives. Serves every single event (`type: singleInstance`) and every live OCCURRENCE of every series ending after `startDateTime` and starting before `endDateTime`, start-ordered; series masters are not listed. Occurrences come from the shared expander in `src/recurrence.rs` (wall clock kept in the series zone across DST, exact span per occurrence, deleted occurrences absent) and carry `type: occurrence` (`exception` once edited), id `{masterId}_{YYYYMMDDTHHMMSSZ}` (`_{YYYYMMDD}` all-day, the generated SLOT's start), `seriesMasterId`, `originalStart` (the slot's UTC start - the recurrence id the client reads, unchanged by a time move) and no `recurrence`. An edited occurrence is listed at its effective time, never at its slot, and found wherever it was moved (see "Edited occurrences" below). Both bounds are required, as on real Graph: a missing bound, one that is not a strict RFC 3339 date-time, or an end not after the start is 400 `ErrorInvalidParameter`. A window is never capped. An offsetless bound is UTC; the fraction is kept. An all-day event's dates are placed at the midnights of the zone a Graph write named for it (`UTC` kept explicit), else its calendar's fixture `time_zone`, else UTC; the row still emits the date labels at UTC midnight, the dates the client reads. An occurrence ends after the exact stored span, or by the duration written for the event (nominal days counted from that occurrence's wall clock). `$top` / `$skiptoken` paginate; the `@odata.nextLink` keeps every other request parameter. |
-| `GET /v1.0/me/calendars/{id}/calendarView/delta` | The client's event inventory and change lane (a `now-90d` to `now+365d` window, `Prefer: odata.maxpagesize=50, outlook.timezone="UTC"`). Rows are exactly what `calendarView` serves for the window: one-offs and occurrences, never a series master. Served from server-side sync state (`src/delta_rounds.rs`): the initial request needs both bounds (400 otherwise) and pages out one FROZEN round, so a write during the walk lands in the next round rather than shifting rows across pages; `@odata.nextLink` is `$skiptoken=r.{round}.{position}.{tag}` (an unkeyed digest binding the position to the round, so a mangled or edited link is 410 rather than skipping rows; it is no proof against a caller recomputing it, which a deterministic mock cannot keep a secret for) and replays the page size fixed when the round was built (`Prefer: odata.maxpagesize`, else `$top`). A request carrying both `$skiptoken` and `$deltatoken` is 400. The final page's `@odata.deltaLink` is `$deltatoken=s.{snapshot}`, a content id of the window and every row's digest. A follow-up round serves each row that is new or changed since that snapshot, then a tombstone (`{ id, "@removed": { reason: "deleted" } }`) for every id that left the window - deleted, excluded, moved to another calendar, moved out of the window, or replaced by a different instance id after a rule or start change - and an unchanged state hands back the same delta link. A token is bound to its calendar and window; a request naming other bounds is 400. An unknown or evicted token or round is 410 `syncStateNotFound` (the client restarts the scope); `$deltatoken=latest` is not served here. A round larger than the server retains is 507. Tokens survive `POST /test/fixture/reset` and are then diffed against the rewound fixture. An edited occurrence keeps its instance id, so an edit inside the window is one changed row (`type: exception`), a move out of the window its tombstone and a move in its row. Not modelled: Graph's extra tombstones for activity outside the window, replays of intermediate changes (a round reports the net difference). The contract is checkpoint-based reconciliation: a client holding the previous round's window that applies the whole new round reaches the same final rows; the change events it would emit for the missing rows, and a tombstone for an id it holds from another source, are not exercised. |
+| `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=` | The non-delta time-range read the client drives. Serves every single event (`type: singleInstance`) and every live OCCURRENCE of every series ending after `startDateTime` and starting before `endDateTime`, start-ordered; series masters are not listed. Occurrences come from the shared expander in `src/recurrence.rs` (wall clock kept in the series zone across DST, exact span per occurrence, deleted occurrences absent) and carry `type: occurrence` (`exception` once edited), id `{masterId}_{YYYYMMDDTHHMMSSZ}` (`_{YYYYMMDD}` all-day, the generated SLOT's start), `seriesMasterId`, `originalStart` (the slot's UTC start - the recurrence id, unchanged by a time move) and no `recurrence`. An edited occurrence is listed at its effective time, never at its slot, and found wherever it was moved (see "Edited occurrences" below). Both bounds are required, as on real Graph: a missing bound, one that is not a strict RFC 3339 date-time, or an end not after the start is 400 `ErrorInvalidParameter`. A window is never capped. An offsetless bound is UTC; the fraction is kept. An all-day event's dates are placed at the midnights of the zone a Graph write named for it (`UTC` kept explicit), else its calendar's fixture `time_zone`, else UTC; the row still emits the date labels at UTC midnight, the date labels. An occurrence ends after the exact stored span, or by the duration written for the event (nominal days counted from that occurrence's wall clock). `$top` / `$skiptoken` paginate; the `@odata.nextLink` keeps every other request parameter. |
+| `GET /v1.0/me/calendars/{id}/calendarView/delta` | The client's event inventory and change lane (a `now-90d` to `now+365d` window, `Prefer: odata.maxpagesize=50, outlook.timezone="UTC"`). Rows are exactly what `calendarView` serves for the window: one-offs and occurrences, never a series master. Served from server-side sync state (see the `src/delta_rounds.rs` module docs): the initial request needs both bounds (400 otherwise) and pages out one frozen round, so a write during the walk lands in the next round rather than shifting rows across pages. `@odata.nextLink` replays the page size fixed when the round was built (`Prefer: odata.maxpagesize`, else `$top`); a mangled or edited `$skiptoken` is 410, not skipped rows. A request carrying both `$skiptoken` and `$deltatoken` is 400. The final page's `@odata.deltaLink` is a content-derived token of the window and every row's digest. A follow-up round serves each row that is new or changed since that snapshot, then a tombstone (`{ id, "@removed": { reason: "deleted" } }`) for every id that left the window - deleted, excluded, moved to another calendar, moved out of the window, or replaced by a different instance id after a rule or start change - and an unchanged state hands back the same delta link. A token is bound to its calendar and window; a request naming other bounds is 400. An unknown or evicted token or round is 410 `syncStateNotFound` (the client restarts the scope); `$deltatoken=latest` is not served here. A round larger than the server retains is 507. Tokens survive `POST /test/fixture/reset` and are then diffed against the rewound fixture. An edited occurrence keeps its instance id, so an edit inside the window is one changed row (`type: exception`), a move out of the window its tombstone and a move in its row. Not modelled: Graph's extra tombstones for activity outside the window, replays of intermediate changes (a round reports the net difference). The contract is checkpoint-based reconciliation: a client holding the previous round's window that applies the whole new round reaches the same final rows; the change events it would emit for the missing rows, and a tombstone for an id it holds from another source, are not exercised. |
 | `GET /v1.0/me/events/{id}` | Single event (`type` `singleInstance` or `seriesMaster`). 404 if not declared. An occurrence id serves that occurrence; a deleted or never-generated one is 404. Occurrence ids are a reserved namespace: they route only through the series, and a fixture event stored under one is a 500 here and on `calendarView`. `DELETE` of an occurrence adds an exclusion to the master (`event_updated`), replacing any edit of it. `PATCH` and the RSVP actions on one edit that occurrence alone (see "Edited occurrences" below). Every calendar-scoped form (`/calendars/{cal}/events/{id}[/{action}]`, `me` and `users/{user}`) addresses the event only inside that calendar. |
 | `POST /v1.0/me/calendars/{id}/events` | 201 with the freshly created event projected via `serialize_event`. Server id is `mock-event-N` from `Fixture::mint_event_id`, never reissued within a run. Mutates the fixture under a write guard, bumps `Fixture::state`, records `event_created` in the change log. Logs `(graph, "POST /v1.0/me/calendars/{id}/events", { body })` to the request log. |
 | `POST /v1.0/me/calendar/events` | Applies the same create rules to the default selection in the named account, also served under `/v1.0/users/{userId}/calendar/events`. Selects under the write guard. A selected calendar without write access returns 403. The request log records the singular route and parsed body. |
@@ -186,12 +187,12 @@ Recurrence patterns: `daily`, `weekly`, `absoluteMonthly`,
 `relativeMonthly`, `absoluteYearly` and `relativeYearly` (the nth
 weekday of a named month) are read and written. A relative pattern
 must name exactly ONE weekday (Graph picks one qualifying day of a
-set, which the stored RRULE cannot hold) and a known `index`;
+set, which the stored RRULE cannot hold) and an `index` of first..fourth or last (absent means first);
 `relativeYearly` needs a `month`; every `daysOfWeek` entry must be a
 day name. A pattern or range type outside that set is 400, never
 stored as a different series or dropped. A weekly pattern's
-`firstDayOfWeek` is stored as written (Sunday when absent, Graph's
-default) and read back; it decides which weeks an `interval` skips. A
+`firstDayOfWeek` is stored as written (Sunday when absent on a write, Graph's
+default) and read back; a stored rule with no week start reads as Monday (RFC 5545's default); it decides which weeks an `interval` skips. A
 write whose start is not an occurrence of its own pattern is 400
 (Graph would move the first occurrence; the mock refuses rather than
 inject the start). On read, a stored rule is projected only when a
@@ -336,8 +337,8 @@ store or refuse; omitted = untouched, `null` = clear:
 | `PATCH /v1.0/me/contacts/{id}` | Sparse update under the write rules above. 200 / 400 / 404. |
 | `DELETE /v1.0/me/contacts/{id}` | 204 / 404. Records `contact_destroyed`. |
 | `$filter=emailAddresses/any(a:a/address eq '...')` | The one contact-list filter, on both list endpoints and both prefixes: exactly this shape (any lambda variable, the same on both sides; optional whitespace around the parentheses and the `:`, at least one space either side of `eq`; none inside `emailAddresses/any` or `/address`), its literal OData-unescaped (`''` is one `'`; the client doubles a quote in the address), matched case-insensitively against each stored address. Any other filter, an empty one, or `$filter` given twice is 400 `BadRequest`, as on the message lists: never the full list or a different match. |
-| `PUT /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The client's contact photo upload (the photo leg after any field PATCH or move). Body: `Content-Type: image/jpeg`, JPEG start-of-image signature, at most 4 MB (Graph's documented bound, which the client enforces too); anything else is 400 `ErrorInvalidImage` with the photo untouched. Stores the bytes as the contact's photo (read by People, JMAP and CardDAV). 200, empty. Re-sending the stored JPEG is a no-op with no transition (the client replays it as idempotent); any other upload records `contact_updated`. No If-Match (none is documented), no DELETE (Graph documents photo deletion for users and groups, not contacts). |
-| `GET /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The stored inline photo bytes with their canonical lowercase media type. 404 `ImageNotFound` when there is none or the stored photo is only a URI (Graph has no URI carrier). The client reads it on every contact open and treats a 404 as "no photo", a non-image or error answer as a photo outage that still opens the card. |
+| `PUT /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The client's contact photo upload (the photo leg after any field PATCH or move). Body: `Content-Type: image/jpeg`, JPEG start-of-image signature, at most 4 MB (Graph's documented bound); anything else is 400 `ErrorInvalidImage` with the photo untouched. Stores the bytes as the contact's photo (read by People, JMAP and CardDAV). 200, empty. Re-sending the stored JPEG is a no-op with no transition ; any other upload records `contact_updated`. No If-Match (none is documented), no DELETE (Graph documents photo deletion for users and groups, not contacts). |
+| `GET /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The stored inline photo bytes with their canonical lowercase media type. 404 `ImageNotFound` when there is none or the stored photo is only a URI (Graph has no URI carrier). |
 | `GET /v1.0/me/contactFolders/{id}/contacts/delta` | A fresh walk pages through the folder by contact id, emitting `@odata.deltaLink` on the final page. Follow-ups walk the account's retained transition history. Created/updated contacts project as full bodies; destroyed contacts emit Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`), as does a contact that has moved out of the folder since the token's state (the calendar delta's rule). `$deltatoken=latest` returns an empty page with a fresh deltaLink (no contact dump). An unknown or expired continuation returns 410 `syncStateNotFound`. The client restarts the affected scope. |
 | `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. The client syncs its synthetic default book (id `contacts`) through this route. An account without a declared default returns an empty page with a deltaLink. The static `delta` segment outranks `/me/contacts/{cid}`. |
 | `GET /v1.0/me/contactFolders/{id}/childFolders` | Folders whose wire parent (see the list row above) is `{id}` - so the default folder's children equal the top-level listing, `$top` / `$skiptoken` paged. The client's address-book discovery walks this for every folder `/contactFolders` lists, so a leaf answers an empty collection; an unknown `{id}` 404s `ErrorItemNotFound`. |
@@ -395,8 +396,7 @@ Change-script ops (Lua `change({...})`):
 - `contact_destroy`: array of contact-id strings.
 
 `fixtures/graph-contacts-incremental.lua` exercises the
-new/change/delete trio end-to-end through `contacts/delta`; see
-`tests/step.rs::fixture_step_mutations_visible_through_graph_contacts_delta`.
+new/change/delete trio through `contacts/delta`.
 
 ## Master categories (`src/graph/label_sync.rs`)
 
@@ -423,8 +423,7 @@ entries are purely observability for tests asserting state
 moved.
 
 The fixture format adds a flat `[[category]]` block (see
-`reference/fixture-format.md`); the Lua loader exposes the same
-shape via `category({...})`.
+`reference/fixture-format.md`).
 
 ## Groups (`src/graph/group_sync.rs`)
 
@@ -484,9 +483,8 @@ mail (`mailFolders`, `messages`, `messages/delta`,
 - Bearer auth: `Authorization: Bearer <token>` on every request.
   Refresh-token cycle is invisible to us. The mock accepts any token
   unless the fixture sets `[oauth] enforce = true`, which refuses an
-  inactive one (see `reference/ratatoskr-oauth-surface.md`).
-- The mock applies no per-mailbox concurrency cap. Bifrost's
-  Graph client uses a shared limit of four per mailbox.
+  inactive one (see `reference/protocols/oauth.md`).
+- The mock applies no per-mailbox concurrency cap.
 
 ## OData envelope
 
@@ -527,7 +525,7 @@ Per `types.rs`, `parse.rs`, and `folder_mapper.rs`:
 }
 ```
 
-Well-known aliases (case-insensitive) and their corresponding labels:
+Well-known aliases (case-insensitive) and their corresponding labels. A folder with the role reports its `wellKnownName` camelCased (`sentItems`, `deletedItems`, `junkEmail`); a role-less folder, and the Important role, report null:
 
 | alias          | label   |
 |----------------|---------|
@@ -635,7 +633,11 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   are stored in the draft and remain on the Sent copy. Unsupported
   fields (including `internetMessageHeaders` and `importance`),
   malformed fields, and unsupported attachment
-  types return 400 before creating any draft. The text/plain path decodes
+  types return 400 `ErrorInvalidRequest` before creating any draft. A
+  body that is not valid JSON, or a `text/plain` body that is not UTF-8
+  base64, returns 400 `InvalidRequest` (no `Error` prefix), as does a
+  `singleValueExtendedProperties` value that is not an array of string
+  `id` / `value` pairs. The text/plain path decodes
   the base64 and parses the MIME (subject / from / to / message-id /
   in-reply-to / references / body). Both paths join the reply's parent
   conversation at create when the headers and subject match, as
@@ -659,7 +661,7 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   Graph `$value` and IMAP `BODY[]` surfaces are byte-identical (the
   shared MIME tree: `multipart/alternative` when both body
   representations are stored, `multipart/mixed` around it when the
-  email carries attachments; see `reference/ratatoskr-imap-surface.md`
+  email carries attachments; see `reference/protocols/imap.md`
   "Message bodies").
 - `GET /v1.0/me/messages` (+ `/users/{u}` twin) - account-wide
   message collection (not folder-scoped). The client fetches a whole
@@ -673,23 +675,26 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   (`parentFolderId` is the folder the row is served under; the
   account-wide collection uses the first mailbox). `$filter` subset:
   `and` / `or` / `not`, `contains()` on `subject` / `body/content`
-  (case-insensitive substring), `eq` on `conversationId` /
-  `parentFolderId` / `id` / `subject` / `from/emailAddress/address`,
-  `eq` / `ne` on `isRead` / `isDraft` / `hasAttachments`, comparisons on
+  (case-insensitive substring), `eq` / `ne` on `conversationId` /
+  `parentFolderId` / `id` / `subject` / `from/emailAddress/address`
+  (`subject` and the address compare case-insensitively, the ids
+  exactly), `eq` / `ne` on `isRead` / `isDraft` / `hasAttachments`, comparisons on
   `receivedDateTime` / `sentDateTime` (offsetless literal = UTC,
   fraction kept), `categories/any(c:c eq '...')` (exact membership).
   `$search` (KQL) subset: `AND` / `OR` / `NOT`, implicit AND, parens,
   `from` / `to` / `cc` / `bcc` / `recipients` (address or display
   name; `to` is To only), `subject`, `body`, `attachment` (per
-  filename), `category` (per category), `hasattachment`, and `sent` /
-  `received` against a UTC `YYYY-MM-DD`; a bare term searches from /
+  filename), `category` (per category), `hasattachment` (also spelled
+  `hasattachments`; `:` or `=` with `true` / `false`), and `sent` /
+  `received` against a UTC `YYYY-MM-DD` (`:` or `=` for the day, or
+  `>=` `>` `<=` `<`; every other property takes only `:`); a bare term searches from /
   subject / body. Text follows Exchange AQS word semantics: a quoted
   value is a whole-word phrase within one value (`category:"Red"`
   matches `Dark Red`, not `Redo`), an unquoted one a word prefix
   (`category:red` matches `Redo`). Graph's message-search docs do not
   list `category`; the AQS rule is the modelled stand-in. `$search`
   results sort by `sentDateTime` descending and stop at 1000 per
-  collection (Graph's ceiling, which the client reads as truncation); a
+  collection (Graph's ceiling); a
   `$filter` list keeps `receivedDateTime` descending, uncapped.
   Everything else is a 400 `BadRequest` naming the unmodelled piece,
   never a silent full list: `$search` with `$filter` or `$orderby`
@@ -708,12 +713,16 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   own fixture guard, so other requests can run between items. The
   client batches GET hydration, PATCH, POST
   `.../move`, POST `.../permanentDelete`, and extended-property
-  collection GET and property DELETE. Bifrost's observed item ETags
+  collection GET and property DELETE. Item ETags
   can travel in each write's `If-Match` header. The mock also accepts a
   batched message DELETE. URLs are relative (`/me/...` or
   `/users/{u}/...`, with or without the `/v1.0` prefix). Each
   sub-request has its own status, including 404 for an unknown
-  route and 501 for an unmodelled method on a message path.
+  route (any path that is not `me/messages/{id}...` or
+  `users/{u}/messages/{id}...`; an unknown `{u}` is 404
+  `ResourceNotFound`) and 501 `ResourceNotImplemented` for any other
+  method or suffix under a message path. A missing or non-array
+  `requests` yields an empty `responses` array.
 
   A message hydration GET runs the direct route's `get_message` Lua
   hook after account resolution and before query validation or message
@@ -731,47 +740,34 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   `ErrorInternalServerError` for that item. The batch returns 200
   and continues with later items.
 
-  Sub-request URLs are PERCENT-ENCODED. The client percent-encodes
-  each id component, escaping `@`, `/`, `+`,
-  `=`, `:` and friends, so a shared-mailbox hydration GET arrives as
-  `/users/shared%40contoso.com/messages/AAMk%2Bx%2Fy%3D` - real
-  Microsoft mailbox ids are SMTP addresses and real message ids are
-  base64-shaped, so this is the ordinary case, not an exotic one.
-  Unlike the routed endpoints (axum's `Path` extractor decodes for
-  free) this parser is hand-rolled, so it splits the path on its RAW
-  `/` separators and decodes each segment afterwards
-  (`odata::decode_path_segment`). The order is load-bearing in both
-  directions: no decoding at all and the `/users/{owner}` segment
-  misses `Fixture::account`; decoding before the split and a `%2F`
-  inside a message id becomes a segment boundary, so the id is
-  mis-read as an `{id}/{suffix}` pair and the hydration GET routes
-  into the `move` / property-collection arms. Only the path is
-  decoded - the query keeps its own rules, where `+` means a space.
-  `fixtures/graph-reserved-ids.toml` stages both reserved-character
-  ids; every other fixture uses hyphenated ASCII that survives a
-  missing decode unchanged.
+  Sub-request URLs are percent-encoded per id component, as the client
+  sends them (`@`, `/`, `+`, `=`, `:` escaped), so a shared-mailbox
+  hydration GET arrives as
+  `/users/shared%40contoso.com/messages/AAMk%2Bx%2Fy%3D`. The mock
+  decodes the path segments (not the query, where `+` is a space) and
+  resolves the decoded account and message ids.
+  `fixtures/graph-reserved-ids.toml` stages both reserved-character ids.
 
   `DELETE .../messages/{id}/singleValueExtendedProperties/{propId}` is
-  Bifrost's batched extended-property clear, including reaction removal.
-  Served on both the `$batch` arm and the routed twin. The client
-  treats a 404 eligible for absence inference as an already-cleared
-  property and treats a 501 as a failure. The mock answers 404 for an
+  A batched extended-property clear, including reaction removal.
+  Served on both the `$batch` arm and the routed twin. The mock
+  answers 404 for an
   unknown message, a property id the fixture models nothing for, and a
   property the item does not carry (real Graph has no navigation
   entry to delete either). Property ids resolve through the same
-  parser as the read path's `$filter`, so a consumer's casing or
+  parser as the read path's `$filter`, so a casing or
   spacing variant resolves the same way on read and on clear. The
   same verb clears a reply-threading property (the client's
   draft-update clear, sent unbatched); a PRESENT threading property
   on a message whose threading may not be written is a 400, never a
-  404, because the consumer reads that 404 as a completed clear (see
+  404, because a 404 would read as a completed clear (see
   "Reply threading").
 
 ### Folder mutation
 
 `src/graph/mail.rs` serves the mailFolder write surface: `POST .../mailFolders` (top-level) and
 `POST .../mailFolders/{parent}/childFolders` create
-(`{ displayName }` -> 201 folder); `PATCH .../mailFolders/{id}`
+(`{ displayName }`, non-empty -> 201 folder); `PATCH .../mailFolders/{id}`
 rename (`{ displayName }`); `POST .../mailFolders/{id}/move`
 (`{ destinationId }`, the literal `msgfolderroot` re-parents to top);
 `DELETE .../mailFolders/{id}`. All mutate the shared `Mailbox` set
@@ -896,7 +892,7 @@ messages to the folder's plain message list and its tokenless delta
 bootstrap. The saved rows participate in sorting and paging. Single
 message reads, writes and tokened delta resolve against live mail
 and the ordinary change log. See
-[fixture change scripts](fixture-format.md#incremental-change-scripts).
+[fixture change scripts](../fixture-format.md#incremental-change-scripts).
 
 ### Delta sync query
 
@@ -1018,9 +1014,8 @@ GET /v1.0/me/messages/{id}/singleValueExtendedProperties
 Shape 1 returns the whole message projection with a
 `singleValueExtendedProperties` array on it; shape 2 returns only
 `{ "@odata.context": ..., "value": [ { id, value } ] }`. Do not
-conflate them: a consumer driving shape 2 reads `value`, and serving
-it the message projection (or a 501) is invisible to it except as a
-failure.
+conflate them: shape 2 answers only `value`; serving it the message
+projection (or a 501) is wrong.
 
 Serving rules (both shapes):
 
@@ -1042,28 +1037,27 @@ Serving rules (both shapes):
   carries, including reply threading and the last-verb marker.
 - A selected property whose fixture slot is unset is OMITTED, not
   emitted with an empty value. "Absent" and "present but empty" are
-  different states to a consumer reconciling reaction rows: absent is
+  different states on the wire: absent is
   how a removed reaction reads back.
 - `value` is a JSON string on both properties, including the count -
   Graph's `singleValueLegacyExtendedProperty` resource types `value`
   as `String` regardless of the underlying MAPI type.
 - The `singleValueExtendedProperties` key is always present on a
-  projected message (an unexpanded read gets `[]`), so a consumer can
-  read it unconditionally.
+  projected message (an unexpanded read gets `[]`), so it can be
+  read unconditionally.
 - A property id matches by its parts: the type must be the property's
   own (`Integer` for the count, `String` for the owner reaction). The type, the
   GUID, the `Name` keyword and the name compare case-insensitively and
   any run of whitespace separates them - deliberately more liberal
-  than real Graph, which is case-sensitive on the name, so a consumer
-  spelling variant still resolves.
+  than real Graph, which is case-sensitive on the name, so a spelling
+  variant still resolves.
 - The same projection backs the folder message list and
   `messages/delta`, so an initial-sync page carries reactions without
   a per-message follow-up.
 - A reaction-only collection read for a message with no reaction
-  staged returns a clean 200 with an empty collection. The consumer's three-lane batch accounting
-  treats a non-2xx item as `failed` and refuses to read it as a state,
-  so degrading "no reaction" to an error strands the cached reaction
-  instead of clearing it. A genuinely unknown message id is still a
+  staged returns a clean 200 with an empty collection. "No reaction" is
+  never an error, since a non-2xx item reads as a failed lookup rather
+  than an absent reaction. A genuinely unknown message id is still a
   per-item 404.
 
 Reactions are authorable in a fixture (`reaction_type` /
@@ -1071,9 +1065,6 @@ Reactions are authorable in a fixture (`reaction_type` /
 `email_reaction` change-script op, which applies as a regular email
 update so the change surfaces in the next delta cycle. See
 `reference/fixture-format.md` and `fixtures/graph-reactions.{toml,lua}`.
-Tests: `tests/graph.rs` (standalone + batched reads, per-property
-filter, absent case) and
-`tests/step.rs::fixture_step_drives_reaction_add_change_and_clear`.
 
 Graph serves reaction property reads and DELETE clears. Direct and
 batched message PATCH return 400 `ErrorInvalidRequest` when the body
@@ -1085,7 +1076,7 @@ DELETE all use the canonical reaction slots.
 ## Last verb executed (`Integer 0x1081`)
 
 Direct and batched message PATCH store one signed 32-bit
-`PidTagLastVerbExecuted` value per message. Bifrost sends `"102"` for
+`PidTagLastVerbExecuted` value per message. The values the mock is driven with are `"102"` for
 reply and `"104"` for forward. The next write replaces the value. A
 duplicate marker id or an invalid integer string refuses the whole PATCH
 with 400 `ErrorInvalidRequest`. A non-string value fails the property-array
@@ -1096,7 +1087,6 @@ extended-property projection returns it as a decimal string, the
 message-list property filter compares that string, and property DELETE
 clears it. Microsoft documents the property and verb values in
 [MS-OXOMSG § 2.2.1.14](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxomsg/87a8b6b8-59a4-4859-9dcd-8b0f36e3d729).
-Bifrost's marker-only Graph PATCH remains unverified against a live tenant.
 
 ## Reply threading (`String 0x1042` / `String 0x1039`)
 
@@ -1155,11 +1145,6 @@ silent one: Exchange stores the string verbatim; the mock refuses a
 valid value it cannot reproduce byte for byte, such as a parent
 Message-ID carrying a comment with a double space.
 
-Tests: `tests/graph.rs` (`graph_json_draft_threading_reaches_the_sent_headers`,
-`graph_draft_threading_updates_and_clears_with_fresh_uids`,
-`graph_threading_writes_refuse_what_they_cannot_store`,
-`graph_threading_properties_read_any_message_header`).
-
 ### Draft content identity
 
 Exchange edits a draft in place: the Graph item id a create returned
@@ -1206,9 +1191,6 @@ Graph message id is a handle over replaceable content
 - The conversation (`conversationId`, the JMAP thread) and the email's
   position in fixture order are kept.
 
-Tests: `tests/graph_draft_identity.rs`, plus the threading and content
-PATCH tests in `tests/graph.rs`.
-
 ## Attachment model
 
 `types.rs`:
@@ -1225,10 +1207,13 @@ PATCH tests in `tests/graph.rs`.
 }
 ```
 
-`contentBytes` is null for attachments larger than ~100 KiB; the
-client downloads them via `/$value`. v0 mock has no fixture
-attachments yet so the array is always empty. When fixtures grow
-attachments, this is the moment to fill it in.
+The mock projects each fixture attachment as a
+`#microsoft.graph.fileAttachment` and always includes `contentBytes`
+(standard base64), whatever the size. Attachments are served on the
+message's `attachments` expand and at
+`GET /v1.0/{me | users/{u}}/messages/{id}/attachments/{aid}` (JSON and
+`/$value`), with the fixture blob id as the attachment id. The `attachment`
+latency tag applies to the byte reads.
 
 ## Wire-format strictness
 
@@ -1253,16 +1238,18 @@ These routes do not advance the fixture change log. Mailbox settings
 and message rules return shaped responses without storing writes.
 
 - `GET /v1.0/me/mailboxSettings` (+ `/users/{u}`) -> a disabled
-  `automaticRepliesSetting` (the client reads it as "vacation off").
-  `PATCH` echoes the submitted setting (`vacation_set` ignores the
-  response body).
+  `automaticRepliesSetting` (vacation off).
+  `PATCH` echoes the submitted setting; nothing is stored.
 - `GET /v1.0/me/mailFolders/{folder}/messageRules` -> empty `value`;
-  POST create echoes the body with a minted id; PATCH echoes; DELETE
-  204; GET-by-id 404 (no rules stored).
+  POST create echoes the body with id `mock-rule-1` (unless the body
+  names one); PATCH echoes the body; DELETE 204; GET-by-id 404 (no rules
+  are stored). These are `me` routes only, with no `users/{u}` twin.
 - `POST /v1.0/subscriptions` -> 201 with a minted id + echoed
-  `expirationDateTime` / `resource`; PATCH renew echoes the new
-  expiration; DELETE 204. Only driven in
-  `PushMode::GraphSubscriptions`. Supported collections are `messages`,
+  `expirationDateTime` / `resource` (an omitted expiration is a fixed
+  far-future constant); PATCH renew echoes the new expiration, and an
+  unknown id still answers 200; DELETE is 204 even for an unknown id.
+  A `?validationToken=` on the POST is echoed back as `text/plain` 200
+  and stores nothing. Supported collections are `messages`,
   `events`, `contacts`, and `mailFolders/{folder}/messages` under `me`
   or `users/{user}`. The folder also accepts the
   `mailFolders('inbox')/messages` spelling. User and folder path
@@ -1271,7 +1258,8 @@ and message rules return shaped responses without storing writes.
   404 and unsupported resources return 400. Public-folder
   registrations are retained for the exclusion log.
 - `changeType` accepts a comma-separated list of `created`, `updated`
-  and `deleted` (all three when omitted). Each committed account
+  and `deleted` (all three when omitted; any other value is 400 `ErrorInvalidRequest`).
+  Each committed account
   transition sends one POST per matching subscription with every
   matching item in transition order. Presence at both ends of the
   subscribed collection is `updated`; presence only after is
@@ -1284,15 +1272,6 @@ and message rules return shaped responses without storing writes.
   events while the calendar is unlisted are silent. Restoring the
   collection sends `created` for its retained events. Per-calendar
   delta links resume from stored event history on restoration.
-
-## Constants worth knowing
-
-- `BATCH_SIZE = 50` (messages per page on initial sync).
-- `CONCURRENCY_LIMIT = 3` (per mailbox).
-- Folder pagination `$top = 250`.
-- Reactions GUID: `{41F28F13-83F4-4114-A584-EEDB5A6B0BFF}` (see the
-  message-reactions section).
-- Reaction `$batch` chunk size: ~20 messages per batch.
 
 ## OneDrive attachment hosting (`src/graph/drive.rs`)
 
@@ -1347,10 +1326,12 @@ EWS move between a public folder and a mailbox
 mailbox folders (`account/push/ews.rs`).
 
 - Only `restId` -> `ewsId` and `ewsId` -> `restId` are modelled; any
-  other pair is 400. More than 1000 inputs is 400.
+  other pair, or an `inputIds` that is not an array of strings, is 400
+  `invalidRequest`. For `me` the account is the bearer's (primary when
+  none). More than 1000 inputs is 400.
 - The mock's EWS id of a mailbox record is `ews.` + the lowercase hex of
   its REST id: a pure function, always free of whitespace and control
-  characters (the client refuses a translated id holding either). It is
+  characters (the client requires a translated id to hold neither). It is
   untyped - EWS types a handle by position, so a message and a mailbox
   may share a REST id. Authored message and mailbox ids are non-empty. A
   public-folder id may never start `ews.`.
@@ -1359,17 +1340,5 @@ mailbox folders (`account/push/ews.rs`).
   `{ sourceId, errorDetails: { code: "ErrorInvalidIdMalformed",
   message } }`. Never a whole-request failure for one bad id.
 
-The EWS side of these ids is `reference/ratatoskr-ews-surface.md`
+The EWS side of these ids is `reference/protocols/ews.md`
 "MoveItem across a mailbox".
-
-## Module layout
-
-EWS + Autodiscover (public folders, EWS-streaming push) is its own
-listener (`src/ews/`, `--ews-port`), not under `src/graph/` - it's a
-separate SOAP wire paradigm. See `reference/ratatoskr-ews-surface.md`.
-
-`src/graph/` keeps one sibling file per resource family (`mail.rs`,
-`calendar.rs`, `contacts.rs`, `label_sync.rs`, `group_sync.rs`,
-`profile.rs`, `directory.rs`, `settings.rs`, `drive.rs`, `exchange_ids.rs`) with OData
-plumbing in `odata.rs`; a new family is a new file merged in
-`graph::router`.
