@@ -29,7 +29,7 @@ ratatoskr.
     greeting over TLS, never offering `STARTTLS`.
   - Both serve the one per-process self-signed certificate whose PEM
     the mock writes beside the readiness file; trusting it is the
-    client's side. See `reference/orchestration.md`.
+    client's side. See `docs/orchestration.md`.
   - A handshake that has not completed within 10 seconds, or is
     interrupted by shutdown, drops the connection.
 - No compression. The client sends `CAPABILITY`, then authenticates;
@@ -337,7 +337,7 @@ and reads `BODYSTRUCTURE` for its attachment search filter. Parsed RFC 822 mail 
 same part tree with its original MIME boundaries, transfer encodings
 and part slices. The opaque `body_raw_bytes` fixture override
 answers `BODYSTRUCTURE` with one text/plain leaf and only section `1`
-(see `reference/fixture-format.md`).
+(see `docs/fixture-format.md`).
 
 Every supported `BODY[...]` and `BODY.PEEK[...]` section accepts
 `<offset.count>` (RFC 3501 sections 6.4.5 and 9). The offset is a
@@ -474,7 +474,7 @@ rules (the ledger is `MailboxIncarnations` in `src/fixture.rs`):
 ### UID-space reset
 
 The change script's `mailbox_reset_uids` op (see
-`reference/fixture-format.md`) models a server that rebuilds its index:
+`docs/fixture-format.md`) models a server that rebuilds its index:
 same mailbox, new UIDVALIDITY (one above the higher of its own and the
 highest ever held at its path), live messages renumbered from 1 in their
 order, UIDNEXT n + 1. A QRESYNC SELECT naming the old UIDVALIDITY is
@@ -501,7 +501,7 @@ transcripts match a fresh process. A client that reconnects holding its
 pre-reset UID cache would then see expunged UIDs return under the same
 UIDVALIDITY, so a harness must quiesce its consumer, clear its sync
 state, reset, then resume. With the opt-in `--uidvalidity-epoch`
-(`reference/orchestration.md`) every reported UIDVALIDITY is the ledger
+(`docs/orchestration.md`) every reported UIDVALIDITY is the ledger
 value plus the epoch, and reset moves the epoch to the run's high-water
 mark, so each rewound mailbox is a new incarnation a reconnecting client
 detects. If that would exceed `u32::MAX`, reset returns HTTP 409 and
@@ -806,7 +806,7 @@ rights = "lr"                  # RFC 4314 rights; default "lr"
 ### Mid-session grant / revoke
 
 Grants are not load-time-only. The change script's `acl_grant` /
-`acl_revoke` ops (see `reference/fixture-format.md` "Incremental change
+`acl_revoke` ops (see `docs/fixture-format.md` "Incremental change
 scripts") mutate the grant set through the same
 `POST /test/fixture/step` path every other op uses, and every
 shared-folder read path re-resolves grants from the live fixture on

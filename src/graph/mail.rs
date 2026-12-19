@@ -3,7 +3,7 @@
 //! Implements the subset of `/v1.0/me/mailFolders/...` and the
 //! parallel `/v1.0/users/{userId}/mailFolders/...` paths
 //! ratatoskr's Graph client exercises during initial and delta
-//! sync. See `reference/protocols/graph.md`.
+//! sync. See `docs/protocols/graph.md`.
 //!
 //! Routing is per account: `/v1.0/me/...` scopes to the primary
 //! account; `/v1.0/users/{userId}/...` scopes to the
@@ -31,7 +31,7 @@
 //! `create_draft_mime_core`). A write that changes a draft's content
 //! replaces the email under the Graph item
 //! (`Fixture::replace_email_content`): reply threading and that identity
-//! rule are specified in `reference/protocols/graph.md`
+//! rule are specified in `docs/protocols/graph.md`
 //! ("Reply threading", "Draft content identity"), and the reaction,
 //! last-verb and threading property shapes live in
 //! `extended_properties.rs`.

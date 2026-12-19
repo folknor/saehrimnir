@@ -223,7 +223,7 @@ async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
     let dispatcher = scenario.dispatcher.clone();
 
     // Every listener binds here, in readiness-sentinel order (the
-    // contract in reference/orchestration.md: JMAP IMAP SMTP GRAPH
+    // contract in docs/orchestration.md: JMAP IMAP SMTP GRAPH
     // GMAIL CALDAV CARDDAV PEOPLE GCAL always, then IMAPS when asked
     // for). A new listener is one line in this table plus its serving
     // arm below.

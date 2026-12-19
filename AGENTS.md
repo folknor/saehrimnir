@@ -13,14 +13,14 @@ Open work is tracked in `bz` (`bz ls`).
 
 Durable facts live in three places, and this file only points at them:
 
-- **Protocol contracts:** `reference/protocols/<protocol>.md`, one per
+- **Protocol contracts:** `docs/protocols/<protocol>.md`, one per
   protocol (`jmap`, `imap`, `smtp`, `graph`, `gmail`, `gcal`, `people`,
   `caldav`, `carddav`, `ews`, `oauth`, `discovery`). What the mock
   accepts, answers and guarantees on the wire.
-- **Other contracts:** `reference/fixture-format.md` (fixture shape and
+- **Other contracts:** `docs/fixture-format.md` (fixture shape and
   validation, shared by the TOML and Lua loaders),
-  `reference/orchestration.md` (lifecycle, readiness sentinel, CLI,
-  the `/test/*` control plane), `reference/downloads.md`
+  `docs/orchestration.md` (lifecycle, readiness sentinel, CLI,
+  the `/test/*` control plane), `docs/downloads.md`
   (`[[download]]` files), `docs/request-log.md` (the `/test/requests`
   and `requests.jsonl` contract harness scripts match on).
 - **How it is built:** the `//!` module docs. Start at `src/lib.rs`
@@ -54,7 +54,7 @@ reaching for the siblings (`../ratatoskr`, `../brokkr`).
   through every other.
 - Writes store or refuse; they do not silently drop what the client
   sent. Known exception: CalDAV PUT drops iCalendar properties it has
-  no slot for (see `reference/protocols/caldav.md`).
+  no slot for (see `docs/protocols/caldav.md`).
 
 ## Layout
 

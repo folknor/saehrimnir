@@ -43,7 +43,7 @@
 //! `Authorization: Bearer <active-token>` header receive a
 //! protocol-shaped 401 / error envelope. Each listener applies the
 //! shared [`check_bearer`] decision in its own middleware (JMAP per
-//! handler); `reference/protocols/oauth.md` lists them. IMAP
+//! handler); `docs/protocols/oauth.md` lists them. IMAP
 //! and SMTP have their own auth surfaces and are unaffected.
 //!
 //! Determinism: token strings are `mock-access-{n}` and
@@ -299,7 +299,7 @@ impl TokenStore {
     /// n-th issued before it - possibly bound to a DIFFERENT account,
     /// since nothing but the counter goes into the string. That is the
     /// contract (byte-identical wire output across resets), and it is
-    /// why `reference/orchestration.md` requires a client to discard
+    /// why `docs/orchestration.md` requires a client to discard
     /// every credential it holds across a reset: a pre-reset token
     /// that is presented again may have been re-registered for someone
     /// else. Tests that need resurrected-token detection should compare

@@ -43,7 +43,7 @@
 //! stored entry's hidden department or email display name. Every read
 //! scopes by `accountId`.
 //! `AddressBook/set` and `ContactCard/copy` are `unknownMethod`. See the
-//! contacts section of `reference/protocols/jmap.md`.
+//! contacts section of `docs/protocols/jmap.md`.
 
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};

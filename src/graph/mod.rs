@@ -3,7 +3,7 @@
 //! axum router serving `/v1.0/me/...` and `/v1.0/users/{id}/...` over
 //! plain HTTP: mail, calendar, contacts, categories, groups, profile
 //! and settings, one sibling file per resource family; the wire
-//! contract is `reference/protocols/graph.md`. A new family is a
+//! contract is `docs/protocols/graph.md`. A new family is a
 //! new file merged in [`router`].
 //! A path no route models falls through to a Graph-shaped 404
 //! `ResourceNotImplemented`. That stays 404, not 501: it is what real

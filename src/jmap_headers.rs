@@ -8,7 +8,7 @@
 //! `body_raw_bytes` / raw-delivery email it is the raw block verbatim
 //! (while the convenience properties `from`, `subject`, ... stay
 //! canonical: the documented raw-bytes escape hatch in
-//! `reference/fixture-format.md`).
+//! `docs/fixture-format.md`).
 //!
 //! Only header properties the request NAMES are served; the mock emits
 //! none unprompted. Each one is validated up front (syntax, known form,

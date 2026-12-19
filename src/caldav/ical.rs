@@ -12,7 +12,7 @@
 //! so such a property is gone on the next GET, and because the served
 //! projection then differs from the body the PUT response carries no
 //! `ETag`. Raw bodies come only from fixtures. The
-//! wire rules a client sees are in `reference/protocols/caldav.md`
+//! wire rules a client sees are in `docs/protocols/caldav.md`
 //! ("iCalendar projection", "What a PUT stores", "Edited instances").
 //!
 //! Emit: one VCALENDAR with the master VEVENT, then one detached VEVENT

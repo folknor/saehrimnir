@@ -54,7 +54,7 @@
 //! status, participants and time-zone framing follow the rules held on
 //! `Event` and `Series::in_frame` in the fixture; this module reads an
 //! event's zone in the query's frame. See
-//! `reference/protocols/jmap.md` for the date bounds and how
+//! `docs/protocols/jmap.md` for the date bounds and how
 //! updates treat already-staged records beyond the limits.
 
 mod jscalendar;

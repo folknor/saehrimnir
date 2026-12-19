@@ -26,7 +26,7 @@
 //! - `GET /test/cloud/files`, `POST` / `DELETE /test/jmap/fail-open`,
 //!   `/test/gmail/pubsub/*`
 //!
-//! Internals behind the contract in `reference/orchestration.md`:
+//! Internals behind the contract in `docs/orchestration.md`:
 //! reset rewinds the fixture image to `SharedHandles::baseline` (cloned
 //! once at startup) and clears the volatile handles; a step applies all
 //! its ops as one `MutationDiff` through one `Fixture::mutate`, so a
@@ -329,7 +329,7 @@ async fn clear_requests(State(state): State<AppState>) -> StatusCode {
 // ── Test-only fixture admin ─────────────────────────────────────────
 
 /// `POST /test/fixture/reset` -> 204. Contract is documented in
-/// `reference/orchestration.md` (the "Test / admin control plane"
+/// `docs/orchestration.md` (the "Test / admin control plane"
 /// section) and tracked there as the source of truth: this
 /// handler is the implementation, not the spec.
 ///
@@ -679,7 +679,7 @@ async fn fixture_identity(State(state): State<AppState>) -> Json<Value> {
 /// Instants (`received_at`, `start`, `end`) render as jiff `Display`:
 /// RFC 3339 UTC with a `Z` suffix and the shortest fraction, which for
 /// an authored instant (always a whole second) is no fraction at all.
-/// This is the contract (`reference/orchestration.md`), chosen over
+/// This is the contract (`docs/orchestration.md`), chosen over
 /// chrono's former `+00:00`: it matches every protocol wire's form,
 /// and it reports the stored instant truthfully, so a sub-second
 /// instant a protocol write path stored shows its fraction rather

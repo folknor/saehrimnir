@@ -20,7 +20,7 @@
 //! `routes::session_state`, never a data state token. Methods that are
 //! not dispatched (`Email/copy`, VacationResponse, Quota, SieveScript,
 //! `Principal/set`, ...) answer `unknownMethod`; the consumer flow that
-//! reaches each is tabled in `reference/protocols/jmap.md`.
+//! reaches each is tabled in `docs/protocols/jmap.md`.
 //!
 //! The one request-wide creation-id map and the per-account id scope are
 //! `jmap_scope`; the per-method limits are `jmap_limits`.
@@ -947,7 +947,7 @@ fn email_query(stalwart: bool, fixture: &Fixture, args: &Value) -> Result<Value,
 
     // Filtered + sorted id list. With no `sort` the order is descending
     // by receivedAt with id-lexicographic tiebreak (the determinism
-    // contract in reference/fixture-format.md, and what the client's
+    // contract in docs/fixture-format.md, and what the client's
     // inventory walk anchors against). An explicit `sort` applies its
     // comparators in order, then `id` ascending as the final tiebreak.
     let mut matches: Vec<&crate::fixture::Email> = fixture

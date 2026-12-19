@@ -2,7 +2,7 @@
 //! one rule per property that every surface goes through: the `$expand`
 //! and nested-collection reads, the property `DELETE`, the draft
 //! create and PATCH writes, and the message-list `$filter`.
-//! See `reference/protocols/graph.md`.
+//! See `docs/protocols/graph.md`.
 //!
 //! Each modelled property reads a fixture slot:
 //!

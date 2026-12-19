@@ -202,7 +202,7 @@ authored id or attachment already claims.
 
 An email id a Graph draft content edit retired (the email under the
 Graph item is replaced by a new one; see
-`reference/protocols/graph.md` § "Draft content identity")
+`docs/protocols/graph.md` § "Draft content identity")
 counts as held for the rest of the run, until `POST
 /test/fixture/reset`: a change-script `email_create` of that id fails
 with kind `reservedId`, the two rules above still apply against it, and
@@ -231,7 +231,7 @@ JMAP serves the plain part in `textBody` and the HTML part in
 `htmlBody`; Gmail's payload is the same tree; Graph's single `body` is
 the HTML when one is stored, else the text. The Lua `email({...})`
 builder takes the same two keys. Multipart boundaries derive from the
-content, never the email id (`reference/protocols/imap.md`
+content, never the email id (`docs/protocols/imap.md`
 "Message bodies").
 
 ### Parsed RFC 822 messages
@@ -275,16 +275,16 @@ the canonical `body_text` + `attachments`:
 - IMAP: the whole-message and header / text fetches read the raw
   block; other sections are NIL (the block is never parsed) and
   `BODYSTRUCTURE` reports one `text/plain` leaf of the raw size. See
-  `reference/protocols/imap.md` "Message bodies".
+  `docs/protocols/imap.md` "Message bodies".
 - JMAP: `bodyValues` carries the raw bytes lossily decoded as UTF-8
   (JSON cannot carry arbitrary bytes). See
-  `reference/protocols/jmap.md`.
+  `docs/protocols/jmap.md`.
 - Gmail: `payload.body.data` carries the raw bytes base64url-encoded
   with no `parts[]`; headers stay structured. See
-  `reference/protocols/gmail.md`.
+  `docs/protocols/gmail.md`.
 - Graph: `$value` returns the raw bytes; the JSON message projection
   still reads the structured fields. See
-  `reference/protocols/graph.md`.
+  `docs/protocols/graph.md`.
 
 ```toml
 [[email]]
@@ -376,7 +376,7 @@ debuggable. Only a message the server creates at run time with no
 thread named - JMAP `Email/set` create and `Email/import`, Graph JSON
 and raw-MIME draft creation, `POST /test/email` without `thread_id` -
 joins the thread its reply headers name (see the `Thread/get` section of
-`reference/protocols/jmap.md`). Gmail `messages.send` joins a
+`docs/protocols/jmap.md`). Gmail `messages.send` joins a
 thread only on the client's explicit `threadId`, as real Gmail does.
 
 ### Timestamps
@@ -521,7 +521,7 @@ An `UNTIL` keeps the value kind it is written in (DATE `YYYYMMDD`,
 floating `YYYYMMDDTHHMMSS`, or UTC with `Z`); a DATE or floating bound
 is read in the event's zone. The iCalendar projections lower it to the
 kind beside the start they emit (see
-`reference/protocols/caldav.md`).
+`docs/protocols/caldav.md`).
 
 Each calendar listener projects the rule, inclusions and exclusions in
 its own shape and parses them back on writes; see the CalDAV, Google
@@ -602,7 +602,7 @@ raw_ical = """..."""         # optional; verbatim iCalendar body served
                              # using a construct the evaluator does not
                              # model, falls back to the structured
                              # start / end / rule (see
-                             # reference/protocols/caldav.md).
+                             # docs/protocols/caldav.md).
                              # Graph / JMAP / Google ignore it.
 ```
 
@@ -908,7 +908,7 @@ empty.
 
 Addresses are judged by the one identity rule the JMAP submission
 checks also use (`src/sending_identity.rs`, see
-`reference/protocols/jmap.md` § "Identities"): a row is the
+`docs/protocols/jmap.md` § "Identities"): a row is the
 account's OWN address when it is concretely the same mailbox - domain
 compared ASCII case-insensitively, local part exactly once a
 quoted-string is unquoted. So for account `sales@example.com` the rows
@@ -1017,7 +1017,7 @@ Validation:
 
 The granted `rights` are honoured letter by letter by IMAP (listing,
 opening, and per-command write gates); the mapping is in
-`reference/protocols/imap.md` "Shared folders". So
+`docs/protocols/imap.md` "Shared folders". So
 `rights = "lr"` is a read-only shared folder and
 `rights = "lrswipkxte"` a writable one. Fixtures:
 `fixtures/shared-rights.toml` (both in one fixture),
@@ -1133,7 +1133,7 @@ two stores at runtime. Public-to-public moves carry the staged times
 and article number. Moving a creation-only item into a mailbox uses its
 creation time for the mailbox timestamps. A move from a mailbox into
 a public folder supplies its mailbox receipt time, with creation time
-and article number absent. See `reference/protocols/ews.md`.
+and article number absent. See `docs/protocols/ews.md`.
 
 ### Autodiscover redirects (optional)
 
@@ -1174,7 +1174,7 @@ redirect_url = "https://elsewhere.example/autodiscover/autodiscover.svc"
 
 Lua authoring: `autodiscover_redirect({ mailbox, endpoint?,
 redirect_address? | redirect_url? })`, the same validation. Semantics:
-`reference/protocols/ews.md` "Autodiscover redirects".
+`docs/protocols/ews.md` "Autodiscover redirects".
 
 ### Public events and contacts
 
@@ -1264,7 +1264,7 @@ bearer is not an active access token (managed by
 surfaces and are unaffected. Each listener answers in its own body
 envelope (the DAV and EWS listeners with an empty body) under the
 RFC 6750 status and challenge of the refusal class. See
-`reference/protocols/oauth.md` for the full token-issuance /
+`docs/protocols/oauth.md` for the full token-issuance /
 userinfo / invalidation contract.
 
 The Lua loader exposes the same block via the `oauth` builder:
@@ -1360,7 +1360,7 @@ When true, every submission the SMTP listener records is also filed
 byte for byte into the authenticated account's `role = "sent"` mailbox
 as one `email_create` transition, as Gmail and Exchange file a relayed
 message. Defaults to off. Full contract:
-`reference/protocols/smtp.md` § "Filing into Sent (opt-in)".
+`docs/protocols/smtp.md` § "Filing into Sent (opt-in)".
 Canonical fixture: `fixtures/smtp-file-sent.toml`.
 
 ## Request-ordered change triggers (optional)
@@ -1425,7 +1425,7 @@ the consumer.
   cancels outstanding holds with a 409 response. An old history
   request cannot release a hold from the replay.
 - Each fire and its barrier outcome appear in the
-  [request log](../docs/request-log.md#announce-triggers).
+  [request log](request-log.md#announce-triggers).
 - Graph, Gmail, Google Calendar and People can fire triggers. Gmail
   history supplies completion. JMAP, DAV and EWS do not fire triggers.
 
@@ -1450,7 +1450,7 @@ The mock refuses to start (non-zero exit, stderr message) if:
   projection deliberately renders as NO Gmail label (Gmail's All Mail
   is not a label). Mutations that could otherwise empty the set are
   responsible for honouring this; see the archive section of
-  `reference/protocols/gmail.md`.
+  `docs/protocols/gmail.md`.
 - Any `mailbox.parent_id` references a mailbox not declared in the
   fixture.
 - A mailbox's role is set but not one of the seven recognized values.
@@ -1510,7 +1510,7 @@ loaded fixture. A Lua `change(...)` call (or one TOML `[[change]]`
 table) adds one named entry to the fixture's incremental-sync
 script. Each entry is a `ChangeStep` with an `id` plus zero-or-more
 op buckets. The harness drives steps via `POST /test/fixture/step`
-(see `reference/orchestration.md`); each step's ops accumulate into a
+(see `docs/orchestration.md`); each step's ops accumulate into a
 single `Fixture::mutate` call so the change_log gains exactly one
 transition per step. Ops inside a step run in a fixed order by kind,
 not authored order: email ops, then mailbox ops, then event ops, then
@@ -1628,7 +1628,7 @@ Op contracts:
   messages the step creates in the mailbox are renumbered with the
   rest, and a step that fails leaves no partial reset. Apply rejects
   an unknown id and the same id twice in one step. An IMAP session with the mailbox selected is closed
-  with `* BYE` (see `reference/protocols/imap.md`
+  with `* BYE` (see `docs/protocols/imap.md`
   § "UID-space reset"). To stage a message that comes back with
   different bytes under the same Message-ID across the rebuild, put an
   `email_destroy` of the old message and an `email_create` of the new
@@ -1858,7 +1858,7 @@ end)
 For batched per-protocol slowdowns that don't depend on call shape,
 prefer `POST /test/latency` (per-protocol or `global` knob) over an
 `on()` hook - it skips the dispatcher mutex entirely. See
-`reference/orchestration.md` "Test / admin control plane".
+`docs/orchestration.md` "Test / admin control plane".
 
 ## Ambiguous SMTP submission (Lua-only)
 
@@ -1872,7 +1872,7 @@ and `record` decides whether it was (`true` by default; it lands in
 angle brackets. Under `[smtp] file_sent` a recorded drop is also filed
 into Sent. `wait(ms)` in the same callback stalls the outcome past
 a client deadline instead. Full contract:
-`reference/protocols/smtp.md` § "Fault injection (Lua hooks)".
+`docs/protocols/smtp.md` § "Fault injection (Lua hooks)".
 
 ```lua
 -- First attempt of the reply: taken, but the client never hears so.

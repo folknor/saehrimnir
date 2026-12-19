@@ -7,7 +7,7 @@ use clap::Parser;
 /// Loads a fixture (TOML or Lua), binds one TCP port per protocol, writes
 /// a readiness file of `<NAME> <port>` lines, and serves until SIGTERM.
 /// Every port defaults to 0 (ephemeral); read the chosen ports from the
-/// readiness file. See `reference/orchestration.md`.
+/// readiness file. See `docs/orchestration.md`.
 #[derive(Debug, Parser)]
 #[command(version)]
 pub struct Args {
@@ -175,7 +175,7 @@ pub struct Args {
     ///
     /// Spool files left by an earlier run are removed at startup; other
     /// files in the directory are left alone. See
-    /// `reference/protocols/smtp.md` § "Submission spool".
+    /// `docs/protocols/smtp.md` § "Submission spool".
     #[arg(
         long,
         value_name = "PATH",

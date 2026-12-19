@@ -43,7 +43,7 @@
 //! the explicit rule would refuse is `invalidRecipients`. Cancel runs
 //! through `update` (`ifInState`-guarded; a `final` row is
 //! `cannotUnsend`). The consumer-side flow is in
-//! `reference/protocols/jmap.md` section "Submissions".
+//! `docs/protocols/jmap.md` section "Submissions".
 
 use std::collections::{BTreeMap, BTreeSet};
 

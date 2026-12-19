@@ -14,7 +14,7 @@
 //! accept a self-signed leaf as an explicit trust anchor), or by
 //! turning verification off. `run.rs` writes its PEM to a file before
 //! the readiness sentinel, so the first case has something to load;
-//! see `reference/orchestration.md`.
+//! see `docs/orchestration.md`.
 //!
 //! [`Stream`] is the bound that lets a connection hold a boxed stream and
 //! swap it to TLS mid-session, and [`accept`] performs the handshake

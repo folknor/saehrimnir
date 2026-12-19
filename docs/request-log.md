@@ -196,7 +196,7 @@ One row per command line, even when `UID FETCH 1:*` matches many messages.
   `{dir}`, `{dir, error}` or `{disabled: true}`.
 
 The `SUBMISSION` and `SPOOL` fields are specified with the spool in
-`reference/protocols/smtp.md`.
+`docs/protocols/smtp.md`.
 
 ### Microsoft Graph
 
@@ -284,7 +284,7 @@ delay, with `command` `"GET /files/{id}"` (the name segment dropped) and:
 
 A fixture `[[announce]]` trigger applies a change step before a nominated
 request is served (see
-[fixture change triggers](../reference/fixture-format.md#request-ordered-change-triggers-optional)).
+[fixture change triggers](fixture-format.md#request-ordered-change-triggers-optional)).
 Triggers fire on the Graph, Gmail, Google Calendar and People listeners. Each
 fire appends a row under the held request's protocol tag, before that request's
 own row (other requests can log in between). It has no connection id.

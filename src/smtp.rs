@@ -10,7 +10,7 @@
 //! transactions: the envelope clears after each DATA, `RSET` and `EHLO`.
 //! CHUNKING, DSN, and PIPELINING are deliberately not advertised. The
 //! `MAIL FROM:` / `RCPT TO:` argument grammar is [`crate::smtp_path`].
-//! See `reference/protocols/smtp.md` for the wire surface.
+//! See `docs/protocols/smtp.md` for the wire surface.
 //!
 //! Supported commands: greeting, EHLO, `AUTH` (PLAIN / LOGIN / XOAUTH2 /
 //! OAUTHBEARER, sharing the SASL helpers with IMAP, recording the
@@ -45,7 +45,7 @@
 //! logs the submission iff its code is 2xx. SMTP alone honours
 //! `Override::Drop` (no reply, connection closed; at `DATA_END`
 //! `record` decides whether the submission counts as received). See
-//! `reference/protocols/smtp.md` § "Fault injection".
+//! `docs/protocols/smtp.md` § "Fault injection".
 //!
 //! # Filing into Sent
 //!
@@ -55,7 +55,7 @@
 //! step through `test_admin::commit_step`, the same transaction as
 //! `POST /test/email`, so every protocol observes one transition and
 //! push fans out. The submission JSON carries `sent_email_id`. See
-//! `reference/protocols/smtp.md` § "Filing into Sent (opt-in)".
+//! `docs/protocols/smtp.md` § "Filing into Sent (opt-in)".
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

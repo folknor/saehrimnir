@@ -6,7 +6,7 @@ ratatoskr.
 One section per resource family the mock serves, each naming its
 `src/graph/` file. How the router and modules are built is in the `//!`
 docs of `src/graph/mod.rs`. EWS and Autodiscover are a separate SOAP
-listener: see `reference/protocols/ews.md`.
+listener: see `docs/protocols/ews.md`.
 
 ## Profile / account-open (`src/graph/profile.rs`)
 
@@ -423,7 +423,7 @@ entries are purely observability for tests asserting state
 moved.
 
 The fixture format adds a flat `[[category]]` block (see
-`reference/fixture-format.md`).
+`docs/fixture-format.md`).
 
 ## Groups (`src/graph/group_sync.rs`)
 
@@ -483,7 +483,7 @@ mail (`mailFolders`, `messages`, `messages/delta`,
 - Bearer auth: `Authorization: Bearer <token>` on every request.
   Refresh-token cycle is invisible to us. The mock accepts any token
   unless the fixture sets `[oauth] enforce = true`, which refuses an
-  inactive one (see `reference/protocols/oauth.md`).
+  inactive one (see `docs/protocols/oauth.md`).
 - The mock applies no per-mailbox concurrency cap.
 
 ## OData envelope
@@ -641,7 +641,7 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   the base64 and parses the MIME (subject / from / to / message-id /
   in-reply-to / references / body). Both paths join the reply's parent
   conversation at create when the headers and subject match, as
-  described in `reference/fixture-format.md` ("Threading"), and file
+  described in `docs/fixture-format.md` ("Threading"), and file
   the result as a `$draft`-keyworded Email in the Drafts-role mailbox
   (or the first mailbox if none). Mailbox selection, UID allocation,
   and the `email_created` transition run under one fixture write
@@ -661,7 +661,7 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   Graph `$value` and IMAP `BODY[]` surfaces are byte-identical (the
   shared MIME tree: `multipart/alternative` when both body
   representations are stored, `multipart/mixed` around it when the
-  email carries attachments; see `reference/protocols/imap.md`
+  email carries attachments; see `docs/protocols/imap.md`
   "Message bodies").
 - `GET /v1.0/me/messages` (+ `/users/{u}` twin) - account-wide
   message collection (not folder-scoped). The client fetches a whole
@@ -1064,7 +1064,7 @@ Reactions are authorable in a fixture (`reaction_type` /
 `reaction_count` on `[[email]]`) and mutable mid-run through the
 `email_reaction` change-script op, which applies as a regular email
 update so the change surfaces in the next delta cycle. See
-`reference/fixture-format.md` and `fixtures/graph-reactions.{toml,lua}`.
+`docs/fixture-format.md` and `fixtures/graph-reactions.{toml,lua}`.
 
 Graph serves reaction property reads and DELETE clears. Direct and
 batched message PATCH return 400 `ErrorInvalidRequest` when the body
@@ -1185,7 +1185,7 @@ Graph message id is a handle over replaceable content
 - The retired id stays reserved until `POST /test/fixture/reset`: never
   minted again, and a change-script `email_create` of it, or of an id
   whose blob ids would alias its own, is refused (see
-  `reference/fixture-format.md`). The Graph item id is always the
+  `docs/fixture-format.md`). The Graph item id is always the
   first id of its chain, so it is reserved too and never collides with
   another email's own id.
 - The conversation (`conversationId`, the JMAP thread) and the email's
@@ -1315,7 +1315,7 @@ always uses the primary `/me` client, even for a shared mailbox.
 
 Uploads are process-volatile (`SharedHandles::cloud`), visible on
 `GET /test/cloud/files`, and cleared by `POST /test/fixture/reset`,
-whose id counters never rewind (see `reference/orchestration.md`).
+whose id counters never rewind (see `docs/orchestration.md`).
 
 ## `translateExchangeIds` (`src/graph/exchange_ids.rs`)
 
@@ -1340,5 +1340,5 @@ mailbox folders (`account/push/ews.rs`).
   `{ sourceId, errorDetails: { code: "ErrorInvalidIdMalformed",
   message } }`. Never a whole-request failure for one bad id.
 
-The EWS side of these ids is `reference/protocols/ews.md`
+The EWS side of these ids is `docs/protocols/ews.md`
 "MoveItem across a mailbox".

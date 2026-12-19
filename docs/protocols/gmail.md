@@ -8,11 +8,11 @@ internals are in the module docs of `src/gmail/mail.rs`.
 
 - Real base URL: `https://www.googleapis.com/gmail/v1/users/me`. The mock
   serves `/gmail/v1/users/me/...` over plain HTTP (`--gmail-port`).
-- People API is its own listener; see `reference/protocols/people.md`.
+- People API is its own listener; see `docs/protocols/people.md`.
 - HTTP/1.1, JSON, UTF-8, camelCase keys.
 - Bearer auth on every request. The client refreshes on 401; the mock
   returns 401 only under `[oauth] enforce = true` (see
-  `reference/protocols/oauth.md`). Reads scope to the bearer's
+  `docs/protocols/oauth.md`). Reads scope to the bearer's
   account, falling back to the primary account for a missing or unknown
   token.
 - The mock never emits 429 on its own and caps no concurrency; a Lua hook
@@ -399,7 +399,7 @@ Gmail label, so an archived message reads back exactly as real Gmail
 serves it. A patch that would empty the mailbox set therefore lands the
 message in the archive mailbox. That fallback is Gmail-only: the same
 shape on JMAP (`Email/set` emptying `mailboxIds`) is refused with
-`invalidProperties`; see `reference/protocols/jmap.md`
+`invalidProperties`; see `docs/protocols/jmap.md`
 § "`mailboxIds` can never end up empty".
 
 Two cases the fixture cannot represent are refused with `400
@@ -479,7 +479,7 @@ PATCH /gmail/v1/users/me/settings/sendAs/{email}
 ```
 
 Rows project from the fixture's sending identities (`[[send_as]]`, see
-`reference/fixture-format.md`), the same rows JMAP `Identity` serves, and
+`docs/fixture-format.md`), the same rows JMAP `Identity` serves, and
 scope to the bearer's account. The list is never empty: every account
 carries its own address as the primary (and, unless another row is
 authored default, the default) identity. `{email}` is the row's
@@ -632,7 +632,7 @@ attachments by `attachmentId` when one blob appears in multiple parts.
 ### What the mock emits
 
 A structured message's payload walks the same MIME tree IMAP serves
-(`src/mime.rs`; `reference/protocols/imap.md` "Message bodies"): a
+(`src/mime.rs`; `docs/protocols/imap.md` "Message bodies"): a
 root `text/plain` or `text/html` leaf, a root `multipart/alternative`
 (plain then HTML) when both are stored, and a root `multipart/mixed`
 holding that body first and one attachment leaf per attachment. The root
@@ -757,7 +757,7 @@ would reject. A harness run reaches it only once the consumer points
   is the credential): `308` with `Range: bytes=0-N` and no `Location` until
   the last byte, then 200 `{ kind, id: "gdrive-file-N", name, mimeType }`.
   The total must equal the declared `X-Upload-Content-Length`. The byte
-  rule is the one OneDrive shares (see `reference/protocols/graph.md`
+  rule is the one OneDrive shares (see `docs/protocols/graph.md`
   "OneDrive"): gaps and differing overlaps are refused (400 here), a window
   is acknowledged at most to its own end, a replayed final window returns
   the same file.

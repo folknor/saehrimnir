@@ -60,7 +60,7 @@ extension when both files share a stem.
   rejects it. The plain `IMAP` listener offers STARTTLS.
 
   `--files-tls-port <PORT>` binds an HTTPS listener serving only the
-  fixture downloads (`reference/downloads.md`). It has no sentinel
+  fixture downloads (`docs/downloads.md`). It has no sentinel
   entry, so give it a fixed port.
 
   `--listeners <list>` (comma-separated: `jmap`, `imap`, `smtp`,
@@ -108,7 +108,7 @@ and lets the mock choose the listener ports.
   `<n>.eml` + `<n>.json`, each pair published before the client's
   reply. Use `--smtp-spool-dir <PATH>` to move it or `--no-smtp-spool`
   to disable it. Claimed (earlier spool files removed) before the
-  sentinel is written. See `reference/protocols/smtp.md`
+  sentinel is written. See `docs/protocols/smtp.md`
   § "Submission spool".
 
 On SIGTERM, sæhrimnir gives in-flight requests up to one second to
@@ -122,7 +122,7 @@ feature gate guards these. All routes are scoped under `/test/`.
 
 - `GET /test/smtp/submissions` - JSON array of captured SMTP
   submissions (parsed projection, see
-  `reference/protocols/smtp.md`).
+  `docs/protocols/smtp.md`).
 - `DELETE /test/smtp/submissions` -> 204; clears the SMTP log.
 - `GET /test/requests` - JSON array of the retained protocol-level
   dispatch events across every listener, in arrival order. Entry
@@ -311,7 +311,7 @@ feature gate guards these. All routes are scoped under `/test/`.
   would exceed `u32::MAX`, the endpoint returns HTTP 409 with
   `{"error":"UIDVALIDITY is exhausted"}`. The fixture, cursor, volatile
   state and selected sessions remain intact. Further resets in that
-  process will also fail. See `reference/protocols/imap.md`
+  process will also fail. See `docs/protocols/imap.md`
   § "UID-space reset".
 
   `--uidvalidity-epoch <N|now>` offsets every IMAP UIDVALIDITY by `N`
@@ -329,7 +329,7 @@ feature gate guards these. All routes are scoped under `/test/`.
   `--time-anchor <RFC 3339|now>` fixes the instant relative authored
   timestamps (`start-2d3h`) resolve against; absent, it is the process
   start. Pass a fixed instant for reproducible runs of a relative
-  fixture. See `reference/fixture-format.md` § "Timestamps".
+  fixture. See `docs/fixture-format.md` § "Timestamps".
 
   Push state: reset drops every push registration except live
   connections - Gmail watches and push endpoints, the Pub/Sub sink,
@@ -428,11 +428,11 @@ feature gate guards these. All routes are scoped under `/test/`.
   MIME-encoded (base64 / quoted-printable), as they are on the wire
   anyway. The bytes are stored verbatim in the email's raw-bytes slot.
   The structured fields follow the shared raw-delivery projection in
-  `reference/fixture-format.md`, including Cc, Bcc, Reply-To and the
+  `docs/fixture-format.md`, including Cc, Bcc, Reply-To and the
   sent timestamp from Date when valid, exactly as the protocol
   raw-delivery paths (JMAP `Email/import`, Gmail `messages.send`, Graph raw-MIME
   create) do; what each protocol then shows of the raw bytes is the
-  raw-bytes section of `reference/fixture-format.md` (MIME parts are
+  raw-bytes section of `docs/fixture-format.md` (MIME parts are
   not projected into structured attachments). With no `received_at`
   the message is stamped with the newest `received_at` in the whole
   fixture (or `2026-01-01T00:00:00Z` when it holds no mail), not the
@@ -460,4 +460,4 @@ The request log is process-scoped: a fresh start is an empty log.
 
 The OAuth provider routes (`/oauth/token`, `/oauth/userinfo`,
 `/test/oauth/invalidate`) are also on the JMAP listener; see
-`reference/protocols/oauth.md`.
+`docs/protocols/oauth.md`.

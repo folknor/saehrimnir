@@ -59,7 +59,7 @@
 //!
 //! The wire contract (operation shapes, rights, write rules, mailbox
 //! moves, redirects, streaming events) is
-//! `reference/protocols/ews.md`. Internals: public writes take
+//! `docs/protocols/ews.md`. Internals: public writes take
 //! the fixture write guard but record no change-log transition (public
 //! items belong to no account), and a mailbox handle is `ews.` + hex of
 //! the REST id (`crate::graph::exchange_ids`).

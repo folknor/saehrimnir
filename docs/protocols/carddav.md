@@ -304,7 +304,7 @@ The listener accepts any credentials by default, including requests
 without credentials. With `[oauth] enforce = true`, it requires a
 valid bearer token and otherwise answers with an empty body and the
 status and `WWW-Authenticate` challenge of the refusal class (see
-`reference/protocols/oauth.md`). The URL principal determines the
+`docs/protocols/oauth.md`). The URL principal determines the
 scope of resource lookups.
 
 ## Out of scope

@@ -5,7 +5,7 @@
 //! (`drive.rs`, co-mounted here because the Google client's Drive base is
 //! configurable and a listener of its own would need a sentinel name the
 //! harness rejects); everything else falls through to the Gmail error
-//! envelope on 404. See `reference/protocols/gmail.md`.
+//! envelope on 404. See `docs/protocols/gmail.md`.
 
 mod drafts;
 pub mod drive;

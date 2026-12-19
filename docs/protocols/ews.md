@@ -52,7 +52,7 @@ answers a request without an active bearer with an empty body and the
 status and `WWW-Authenticate` challenge of its refusal class (401 bare
 `Bearer` with no credentials, 400 `invalid_request` for a malformed
 Bearer header, 401 `invalid_token` for a rejected token; see
-`reference/protocols/oauth.md`), not a SOAP fault - a SOAP
+`docs/protocols/oauth.md`), not a SOAP fault - a SOAP
 client classifies the HTTP status before parsing a body. No route is
 exempt; the client sends a bearer on Autodiscover and EWS alike. Under
 enforcement a streaming subscription is also owner-only: see below.
@@ -383,7 +383,7 @@ writes, retirements and minted ids with the rest of the image.
 The client moves a message between a public folder and a mailbox folder
 (either direction) through EWS, after converting the mailbox side with
 Graph `translateExchangeIds` (the Graph side
-is `reference/protocols/graph.md` "`translateExchangeIds`").
+is `docs/protocols/graph.md` "`translateExchangeIds`").
 The mock's EWS id of a mailbox message or folder is `ews.` + the hex of
 its REST id; EWS types it by position - an `ItemId` resolves only to a
 message, a `ToFolderId` `FolderId` only to a mailbox. Public-folder and
@@ -426,7 +426,7 @@ handle is never ambiguous with the public tree.
 
 ## Autodiscover redirects
 
-`[[autodiscover_redirect]]` fixture rows (`reference/fixture-format.md`)
+`[[autodiscover_redirect]]` fixture rows (`docs/fixture-format.md`)
 stage the redirect answers the client follows.
 
 Every Autodiscover request goes through one handler on

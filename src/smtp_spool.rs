@@ -2,7 +2,7 @@
 //! `<n>.eml` (the captured octets) plus `<n>.json` (the
 //! `GET /test/smtp/submissions` object), for consumers that can read
 //! files but cannot make HTTP calls. Contract in
-//! `reference/protocols/smtp.md` § "Submission spool".
+//! `docs/protocols/smtp.md` § "Submission spool".
 //!
 //! Publication rules:
 //! - `<n>` is the submission's acceptance order (its

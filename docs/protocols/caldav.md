@@ -638,7 +638,7 @@ require a valid bearer token. A refusal has an empty body and the
 status and `WWW-Authenticate` challenge of its class (401 bare
 `Bearer` with no credentials, 400 `invalid_request` for a malformed
 Bearer header, 401 `invalid_token` for a rejected token); see
-`reference/protocols/oauth.md`.
+`docs/protocols/oauth.md`.
 
 ## Out of scope for v0
 

@@ -22,7 +22,7 @@
 //! Graph `calendarView/delta` walk observes the CalDAV write
 //! through the same `event_*` id sets, and vice versa.
 //!
-//! See `reference/protocols/caldav.md` for the wire shape.
+//! See `docs/protocols/caldav.md` for the wire shape.
 //!
 //! Layout: this file dispatches and holds PROPFIND discovery, the
 //! mutating verbs and MKCALENDAR; `query.rs` is the calendar-query filter

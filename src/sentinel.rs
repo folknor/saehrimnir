@@ -3,7 +3,7 @@
 //! temp file and renamed into place: a reader sees either nothing or the
 //! whole file. `write_atomic` is shared by anything else published
 //! beside it (the TLS cert PEM, written before the sentinel). Which
-//! lines are written and when: `reference/orchestration.md`.
+//! lines are written and when: `docs/orchestration.md`.
 
 use std::io;
 use std::path::Path;
@@ -14,7 +14,7 @@ use tokio::fs;
 #[derive(Debug, Clone, Copy)]
 pub struct ProtocolPort {
     /// Wire name as it appears in the sentinel: the protocol name
-    /// in upper-case (`JMAP`, `IMAP`, ...). `reference/orchestration.md`
+    /// in upper-case (`JMAP`, `IMAP`, ...). `docs/orchestration.md`
     /// lists which names are written and when.
     pub name: &'static str,
     pub port: u16,

@@ -10,7 +10,7 @@
 //! the process has a TLS acceptor, or TLS from the first byte on the
 //! opt-in implicit-TLS listener ([`Transport`]). The commands handled
 //! are the arms of `Conn::dispatch`; anything else returns tagged
-//! `BAD`. See `reference/protocols/imap.md` for what the client
+//! `BAD`. See `docs/protocols/imap.md` for what the client
 //! expects on the wire.
 //!
 //! # Transport
@@ -21,7 +21,7 @@
 //! optional TLS acceptor) a connection is served with. The opt-in
 //! `--imaps-port` listener ([`Transport::ImplicitTls`]) is announced as
 //! a conditional `IMAPS` sentinel line. See
-//! `reference/protocols/imap.md` § "Connection lifecycle".
+//! `docs/protocols/imap.md` § "Connection lifecycle".
 //!
 //! # Selection, rights and shared folders
 //!
@@ -42,7 +42,7 @@
 //! and check both sides under their write guard (`copy_move_target`).
 //! Rights changes on the open selection are announced untagged before
 //! the next command and on IDLE wakes; read access stays latched. See
-//! `reference/protocols/imap.md` for the rights table and the
+//! `docs/protocols/imap.md` for the rights table and the
 //! NAMESPACE / ACL surface.
 //!
 //! # UID space and incarnations
@@ -54,7 +54,7 @@
 //! rewind, tracked by `reset_epoch`) is closed with `* BYE`: checked
 //! before every command and again under the guard each UID-resolving
 //! command uses (`Conn::selection_is_stale`). See
-//! `reference/protocols/imap.md` § "Mailbox incarnations" and
+//! `docs/protocols/imap.md` § "Mailbox incarnations" and
 //! § "UID-space reset".
 //!
 //! # IDLE

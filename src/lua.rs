@@ -49,10 +49,10 @@
 //! `account_id`, `payload`, JMAP `ids`) are added by each protocol's
 //! `build_req` closure where natural. A callback that errors or returns
 //! an unusable value skips the default operation, logs to stderr and
-//! yields a protocol-specific refusal (see `reference/fixture-format.md`
+//! yields a protocol-specific refusal (see `docs/fixture-format.md`
 //! "Lua callback execution failures"). Per-protocol `Override::Tagged`
 //! wire mapping is documented in each protocol module and
-//! `reference/`.
+//! `docs/protocols/`.
 //!
 //! # dellingr notes
 //!

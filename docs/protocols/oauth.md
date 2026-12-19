@@ -69,7 +69,7 @@ one counter that advances per token and that
 body enters a token. The same request sequence after a reset
 therefore reissues the same strings - possibly bound to different
 accounts, which is why a client must discard its credentials across
-a reset (`reference/orchestration.md`). `expires_in` is pinned at
+a reset (`docs/orchestration.md`). `expires_in` is pinned at
 3600; the mock never advances time so tokens never expire on their
 own.
 
@@ -106,7 +106,7 @@ Denials follow RFC 6750 section 3:
 ```
 
 Email and name both source from the token's account `name` field
-(which is email-shaped, see `reference/fixture-format.md`).
+(which is email-shaped, see `docs/fixture-format.md`).
 
 ### `POST /test/oauth/invalidate`
 

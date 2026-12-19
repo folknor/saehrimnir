@@ -50,7 +50,7 @@
 //! naming the first field the fixture `Contact` cannot hold. The photo
 //! verbs (`updateContactPhoto`, `deleteContactPhoto`) store and clear
 //! the contact's inline photo. See
-//! `reference/protocols/people.md` § "Writes: store or
+//! `docs/protocols/people.md` § "Writes: store or
 //! refuse" and § "Photos".
 
 use std::collections::BTreeSet;

@@ -238,7 +238,7 @@ async fn root() -> &'static str {
 ///
 /// Capabilities are `core` + `mail` + `submission` + `websocket` +
 /// `principals`, plus `calendars` / `contacts` gated on the fixture
-/// carrying those resources. See `reference/protocols/jmap.md`.
+/// carrying those resources. See `docs/protocols/jmap.md`.
 /// `principals` is served narrowly (`Principal/get` only, for
 /// owner-email resolution); the `ShareNotification` family it nominally
 /// unlocks stays `unknownMethod`.
@@ -472,7 +472,7 @@ fn session_document(
     // `supportsPush` advertises that the server emits `StateChange`
     // objects (vs. WebSocket-as-request-transport only). Derived from
     // the advertised HTTP base by swapping the scheme so it tracks the
-    // actually-bound listener. See `reference/protocols/jmap.md`.
+    // actually-bound listener. See `docs/protocols/jmap.md`.
     let ws_base = base
         .strip_prefix("https://")
         .map(|rest| format!("wss://{rest}"))

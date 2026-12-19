@@ -1,7 +1,7 @@
 //! Fixture loader and validator.
 //!
 //! Reads a TOML fixture, normalises raw values into typed structs, and
-//! enforces the invariants documented in `reference/fixture-format.md`. The
+//! enforces the invariants documented in `docs/fixture-format.md`. The
 //! returned [`Fixture`] is the canonical model every protocol projects
 //! its own wire shape from. `load` dispatches to [`crate::lua`] for
 //! `.lua` files and to the TOML loader otherwise; both hand a
@@ -20,7 +20,7 @@
 //! `Fixture::*_for(account_id)` helpers expose the filtered iterators the
 //! protocol layers read through. Per-protocol account scoping (which
 //! bearer, SASL login or path segment picks the account) is documented in
-//! each protocol's module and in `reference/`.
+//! each protocol's module and in `docs/protocols/`.
 //!
 //! # State, change logs and transitions
 //!
@@ -299,7 +299,7 @@ pub struct Fixture {
     /// exposing it under that account's `#user/<owner>/...` other-
     /// users namespace. Empty by default; fixtures that don't need
     /// shared-folder coverage omit the `[[acl]]` table. See
-    /// `AclGrant` and `reference/protocols/imap.md`.
+    /// `AclGrant` and `docs/protocols/imap.md`.
     pub acls: Vec<AclGrant>,
     /// Org-wide EWS public-folder tree. Empty by default; fixtures
     /// that don't exercise the EWS public-folder surface omit the
@@ -427,7 +427,7 @@ pub struct Fixture {
     /// on its messages. The mailbox backing is read live; the keyword
     /// backing is DURABLE, the row's `keyword` bit, so a keyword label
     /// outlives its last carrier as a real Gmail label does. See
-    /// [`GmailLabelRow`] and `reference/protocols/gmail.md`
+    /// [`GmailLabelRow`] and `docs/protocols/gmail.md`
     /// § "User labels". Seeded at load from the authored keywords; reset
     /// rewinds it with the fixture.
     pub gmail_labels: BTreeMap<(String, String), GmailLabelRow>,
@@ -743,7 +743,7 @@ pub struct Transition {
     /// label set at the previous transition ([`Observed::emails`]) and
     /// now for the same lifetime, so a multi-op step reports its net
     /// label change. See
-    /// `reference/protocols/gmail.md`.
+    /// `docs/protocols/gmail.md`.
     pub email_label_changes: Vec<EmailLabelChange>,
     /// Message lifetimes that began or ended in this transition, in
     /// lifetime order per id (see [`GmailEvent`]).
@@ -3260,7 +3260,7 @@ impl Fixture {
     /// caller named no thread: JMAP `Email/set` create and `Email/import`,
     /// Graph JSON and raw-MIME draft creation, and `POST /test/email`.
     /// Never for authored fixture mail (explicit `thread_id`,
-    /// `reference/fixture-format.md`)
+    /// `docs/fixture-format.md`)
     /// or Gmail `messages.send` (Gmail joins a thread only on an explicit
     /// `threadId`).
     pub fn reply_thread(&self, email: &Email) -> Option<String> {
@@ -4677,7 +4677,7 @@ pub struct SmtpConfig {
 /// the bare domain (`corp.test`) but may be any sub-path
 /// (`idp/realms/corp`) when a WebFinger response chained the
 /// client onto a sub-issuer. See
-/// `reference/protocols/discovery.md`.
+/// `docs/protocols/discovery.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DiscoveryConfig {
     pub entries: Vec<DiscoveryEntry>,
@@ -4698,7 +4698,7 @@ impl DiscoveryConfig {
 /// user-level `RedirectAddress` / `RedirectUrl`, POX `redirectAddr` /
 /// `redirectUrl`). `endpoint` `None` matches the canonical Autodiscover
 /// paths; an exact endpoint row wins over such a default row. See
-/// `reference/protocols/ews.md` "Autodiscover redirects".
+/// `docs/protocols/ews.md` "Autodiscover redirects".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutodiscoverRedirect {
     /// The asked address, compared case-insensitively.
@@ -5731,7 +5731,7 @@ impl ContactNameParts {
 /// stores the card it is handed; the mock instead serves its own
 /// canonical interpretation (so every protocol reads the same contact)
 /// and keeps here what that interpretation cannot hold, re-emitting it
-/// on every read. See `reference/protocols/carddav.md`
+/// on every read. See `docs/protocols/carddav.md`
 /// "Properties the model has no slot for".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VCardResidue {
@@ -6159,7 +6159,7 @@ pub struct Category {
 /// project (real Gmail and real JMAP servers both model "an address
 /// this account may send as"). Every account holds an implicit primary
 /// row for its own address (`Account::name`) unless one is authored;
-/// see `reference/fixture-format.md`. Real Gmail tracks many more
+/// see `docs/fixture-format.md`. Real Gmail tracks many more
 /// fields (`smtpMsa`, `verificationStatus`, etc.); the mock carries the
 /// subset ratatoskr's sync code reads or writes. A change to a
 /// JMAP-visible field (name, reply-to, either signature) from either
@@ -6496,7 +6496,7 @@ pub struct Email {
     /// from the canonical headers + `body` + `attachments` wherever a
     /// protocol serves message bytes. Parsed deliveries and `body_path`
     /// also populate the MIME tree. The `body_raw_bytes` fixture override
-    /// leaves it opaque. See `reference/fixture-format.md`.
+    /// leaves it opaque. See `docs/fixture-format.md`.
     pub raw_bytes: Option<Vec<u8>>,
     /// Parsed MIME for deliveries and body_path. The opaque fixture
     /// override body_raw_bytes intentionally has no parsed tree.
@@ -6520,7 +6520,7 @@ pub struct Email {
     /// stored" from "reaction cleared to the empty string", so the
     /// mock omits the whole property entry rather than emitting an
     /// empty value. See [`Email::reaction_count`] and
-    /// `reference/protocols/graph.md`.
+    /// `docs/protocols/graph.md`.
     pub reaction_type: Option<String>,
     /// Total number of reactions on the message across all reactors.
     /// Projected as `Integer {41F28F13-83F4-4114-A584-EEDB5A6B0BFF}

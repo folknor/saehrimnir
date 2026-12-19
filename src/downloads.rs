@@ -20,7 +20,7 @@
 //! is served whole, so a client resumes only the file it started. The
 //! same routes are also served over TLS on the opt-in
 //! `--files-tls-port` listener (`run.rs`). A query string is ignored.
-//! See `reference/downloads.md`.
+//! See `docs/downloads.md`.
 
 use std::collections::BTreeMap;
 use std::path::Path as FsPath;

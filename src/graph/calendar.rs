@@ -2731,7 +2731,7 @@ fn serialize_occurrence(fix: &Fixture, e: &Event, occ: &crate::recurrence::Occur
 }
 
 /// Translate a parsed RRULE into Graph's structured `recurrence`
-/// object. See `reference/protocols/graph.md` for the
+/// object. See `docs/protocols/graph.md` for the
 /// projection rules. `start` is the series' LOCAL start in
 /// `zone` (the event's own zone): Graph reads `range.startDate` and
 /// every implicit weekday / day-of-month / month default as local

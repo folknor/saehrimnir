@@ -1,7 +1,7 @@
 //! Gmail mail-sync endpoints.
 //!
 //! Implements mail sync under `/gmail/v1/users/me/...`. See
-//! `reference/protocols/gmail.md` for the wire contract.
+//! `docs/protocols/gmail.md` for the wire contract.
 //!
 //! Routes: profile, labels (list plus create / patch / delete of user
 //! labels), threads and messages (list, get, mutation verbs, attachment
@@ -737,7 +737,7 @@ fn email_carries_label(email: &Email, fixture: &Fixture, label_id: &str) -> bool
 /// Compute the full label set for a fixture email. The projection
 /// rules live on `Fixture::gmail_label_ids` so the read path and the
 /// `history.list` label-delta capture share one source of truth; see
-/// `reference/protocols/gmail.md`.
+/// `docs/protocols/gmail.md`.
 fn label_ids_for(email: &Email, fixture: &Fixture) -> Vec<String> {
     fixture.gmail_label_ids(email)
 }

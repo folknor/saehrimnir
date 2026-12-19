@@ -12,7 +12,7 @@ state during a run.
 
 ## Protocols
 
-See the [protocol surface references](reference/) for supported
+See the [protocol contracts](docs/protocols/) for supported
 commands, routes, authentication, and fixture behavior. Run
 `saehrimnir --help` for the available listeners and port flags.
 
@@ -38,7 +38,7 @@ script before generating its default response; the callback receives
 a `req` table with `call_index` plus protocol-specific fields, and
 can return `{ status = "...", message = "..." }` to override the
 wire response (or `nil` to pass through). See the
-[fixture format](reference/fixture-format.md) for callback details.
+[fixture format](docs/fixture-format.md) for callback details.
 
 Inside callbacks (or at script load), three control helpers are
 also available:
@@ -54,10 +54,6 @@ also available:
   Lets brokkr observe scenario success/failure via exit code
   instead of polling.
 
-Note that dellingr deliberately omits Lua's unparenthesized
-function-call sugar, so builder calls are written `mailbox({...})`
-not `mailbox{...}`.
-
 For scale-testing scenarios (test sync against tens of thousands of
 emails), `bulk_emails({ count = N, mailbox = "...", seed = ... })`
 generates synthetic emails directly into the fixture without going
@@ -72,11 +68,11 @@ seeded `SmallRng`. `fixtures/jmap-bulk.lua` shows the shape; loads
 
 - `AGENTS.md` - project rules, layout, and the `brokkr check` /
   `scripts/smoke.sh` workflow.
-- `reference/orchestration.md` - how brokkr drives us: lifecycle,
+- `docs/orchestration.md` - how brokkr drives us: lifecycle,
   sentinel, env vars.
-- `reference/fixture-format.md` - fixture shape and validation rules
+- `docs/fixture-format.md` - fixture shape and validation rules
   (shared by the TOML and Lua loaders).
-- [Protocol surface references](reference/) - wire contracts for the mock listeners.
+- [Protocol contracts](docs/protocols/) - wire contracts for the mock listeners.
 
 ## Running
 
@@ -122,7 +118,7 @@ across cohort cycles without restarting it:
   store so subsequent userinfo / bearer-enforced requests reject
   it.
 
-See `reference/orchestration.md` for the full contract.
+See `docs/orchestration.md` for the full contract.
 
 ## License
 

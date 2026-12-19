@@ -22,7 +22,7 @@
 //! - [`discovery`], [`downloads`]: unauthenticated routes on the JMAP
 //!   listener. [`mime`], [`timeutil`], [`templates`]: shared helpers.
 //!
-//! Per-protocol surface contracts live in `reference/`.
+//! Per-protocol wire contracts live in `docs/protocols/`.
 
 // `unwrap_used` is denied at the crate level for production safety, but
 // in test code panicking is the assertion mechanism - keep it

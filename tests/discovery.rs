@@ -4,7 +4,7 @@
 //! HTTP listener: WebFinger (`/.well-known/webfinger`), OIDC
 //! discovery (`/.well-known/openid-configuration`), and Mozilla
 //! autoconfig (`/mail/config-v1.1.xml`). See
-//! `reference/protocols/discovery.md` for the wire contract.
+//! `docs/protocols/discovery.md` for the wire contract.
 //!
 //! Covers WebFinger JRD shape, rel filter and emit-time href prefixing,
 //! OIDC discovery (chained and direct, issuer mismatch passthrough),

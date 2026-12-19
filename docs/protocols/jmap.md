@@ -11,7 +11,7 @@ ratatoskr.
   no such route; the configured endpoint is hit as the session URL.
 - Auth is bearer (OAuth) or basic. The listener accepts any header
   unless the fixture sets `[oauth] enforce = true`
-  (`reference/protocols/oauth.md`). The `/jmap/ws` upgrade is
+  (`docs/protocols/oauth.md`). The `/jmap/ws` upgrade is
   never enforced.
 
 ## Session resource
@@ -165,7 +165,7 @@ names them; none is emitted unrequested:
   For a raw message (`body_raw_bytes`, `Email/import`,
   `POST /test/email`, every raw delivery) it is the raw block, while
   `from` / `subject` / ... stay canonical - the raw-bytes escape hatch
-  in `reference/fixture-format.md`.
+  in `docs/fixture-format.md`.
 - `asRaw` keeps the leading whitespace and internal folds and drops the
   final CRLF; `asText` unfolds, decodes RFC 2047 words, trims and
   NFC-normalises. The typed decoding is `mail-parser`'s
@@ -202,7 +202,7 @@ leaf. A raw-bytes email serves its whole raw block as the plain value.
 Each body blob downloads exactly the value (and size) its list
 reports. Every generated blob id names one email's bytes: the
 fixture never holds an email id or attachment blob id that would make
-two of them spell the same string (`reference/fixture-format.md`
+two of them spell the same string (`docs/fixture-format.md`
 "Generated blob ids").
 
 ## What ratatoskr reads off `Email/get` responses
@@ -480,7 +480,7 @@ envelope to the server.
 Mock contract:
 
 - Identities are the fixture's sending identities (`[[send_as]]`,
-  `reference/fixture-format.md`), the same rows Gmail `sendAs`
+  `docs/fixture-format.md`), the same rows Gmail `sendAs`
   serves. Every account has at least its own address as a row (the
   loader requires the account name to be a concrete mailbox), so every
   account holds one concrete primary identity. Several rows
@@ -1058,7 +1058,7 @@ Contrast with the other protocols, which genuinely disagree here:
 - **Gmail** treats "no container" as a real state (All Mail), so
   `batchModify`/`modify` removing the last container is an ARCHIVE and
   the message lands in the `role = "archive"` mailbox. See
-  `reference/protocols/gmail.md`.
+  `docs/protocols/gmail.md`.
 - **IMAP** destroys it: `EXPUNGE` on the last mailbox membership
   removes the message outright.
 - **Graph** never reaches the case; a move always writes exactly one
@@ -1211,7 +1211,7 @@ What the mock serves:
   `thread_id` (which defaults to the email's own id when the fixture
   doesn't set one, so an un-threaded fixture is all single-message
   threads). Server-created replies in the paths listed under "Threading"
-  in `reference/fixture-format.md` can join their parent's thread
+  in `docs/fixture-format.md` can join their parent's thread
   (`Fixture::reply_thread`, the v0 form of the RFC 8621 §3 suggestion):
   its `inReplyTo` ids, then its `references` last to first, are looked
   up as Message-IDs in the same account, and the first match whose
@@ -1914,4 +1914,4 @@ Things that WILL break calendar sync if wrong:
 
 The readiness sentinel (`JMAP <port>` line), the endpoint env var
 (`RATATOSKR_TEST_JMAP_ENDPOINT`) and the fixture path hand-off are
-documented in `reference/orchestration.md`.
+documented in `docs/orchestration.md`.

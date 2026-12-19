@@ -13,7 +13,7 @@ The SMTP wire contract for the mock.
   capability list until the upgrade. The certificate is the per-process
   self-signed one every TLS listener shares; a client either trusts the
   PEM the mock writes beside the readiness file or skips verification
-  (see `reference/orchestration.md`). There is no direct-TLS listener
+  (see `docs/orchestration.md`). There is no direct-TLS listener
   (port 465 style): `"tls"` mode cannot be served.
 
 ## Authentication
