@@ -11,7 +11,22 @@ edition = "2024"
 description = "Deterministic mock email-protocol server for testing mail clients."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/folknor/saehrimnir"
+readme = "README.md"
+keywords = ["email", "mock", "jmap", "imap", "testing"]
+categories = ["development-tools::testing", "email"]
 rust-version = "1.99"
+# Tests, fixtures and scripts stay out of the package: the one
+# `include_str!` of a fixture is inside `#[cfg(test)]`, so a normal
+# build needs only `src/`. `docs/` ships because it is the wire and
+# fixture contract consumers code against.
+include = [
+    "src/**",
+    "docs/**",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+]
 
 [[bin]]
 name = "saehrimnir"
