@@ -165,6 +165,8 @@ One row per command line, even when `UID FETCH 1:*` matches many messages.
   labels: `"UID"`, `"FLAGS"`, `"INTERNALDATE"`, `"RFC822.SIZE"`,
   `"ENVELOPE"`, `"MODSEQ"`, `"BODYSTRUCTURE"`, `"RFC822"`, `"RFC822.HEADER"`,
   `"RFC822.TEXT"`, `"BODY[]"`, `"BODY[HEADER]"`, `"BODY[TEXT]"`,
+  `"BODY[HEADER.FIELDS (FROM SUBJECT)]"` and its `HEADER.FIELDS.NOT` form
+  (names upper-cased, in the order sent),
   `"BODY[1.2]"` and `"BODY[1.2.MIME]"` (the part path as sent). `BODY.PEEK` is
   labelled `BODY`. A partial fetch carries its range, e.g.
   `"BODY[]<0.4194304>"`. The array is empty when the list fails to parse; the

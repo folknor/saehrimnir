@@ -795,13 +795,11 @@ impl Conn {
             // == "FETCH <set> <attrs> [<modifiers>]"`. Drop the FETCH
             // sub-verb and the sequence-set, then strip any trailing
             // modifier list before parsing the attribute set.
-            let attr_tail = parsed
-                .args
-                .split_whitespace()
-                .skip(2)
-                .collect::<Vec<_>>()
-                .join(" ");
-            let (attrs_str, _modifiers) = split_attrs_and_modifiers(&attr_tail);
+            // The tail stays verbatim: a header name in it can be a literal.
+            let attr_tail = split_after_set(parsed.args)
+                .and_then(|(_, rest)| split_after_set(rest))
+                .map_or("", |(_, tail)| tail);
+            let (attrs_str, _modifiers) = split_attrs_and_modifiers(attr_tail);
             let attrs = parse_fetch_attrs(attrs_str).unwrap_or_default();
             let body = attrs.iter().any(|a| matches!(a, FetchAttr::Body { .. }));
             let attr_names: Vec<String> = attrs.iter().map(fetch_attr_name).collect();
@@ -5045,6 +5043,7 @@ fn parse_flag_list(s: &str) -> Option<Vec<String>> {
 /// Split the FETCH attribute list from any trailing modifier list.
 /// `(UID FLAGS) (CHANGEDSINCE 0)` -> (`(UID FLAGS)`, `(CHANGEDSINCE 0)`).
 /// `(UID FLAGS)` -> (`(UID FLAGS)`, `""`).
+/// Parentheses inside a quoted or literal header name do not nest.
 fn split_attrs_and_modifiers(s: &str) -> (&str, &str) {
     let s = s.trim();
     if !s.starts_with('(') {
@@ -5053,18 +5052,26 @@ fn split_attrs_and_modifiers(s: &str) -> (&str, &str) {
     }
     let mut depth = 0i32;
     let mut end = 0usize;
-    for (i, b) in s.bytes().enumerate() {
+    let mut p = AstringParser { s, i: 0 };
+    while let Some(b) = s.as_bytes().get(p.i) {
         match b {
+            b'"' | b'{' => {
+                if p.next_astring().is_none() {
+                    break;
+                }
+                continue;
+            }
             b'(' => depth += 1,
             b')' => {
                 depth -= 1;
                 if depth == 0 {
-                    end = i + 1;
+                    end = p.i + 1;
                     break;
                 }
             }
             _ => {}
         }
+        p.i += 1;
     }
     if end == 0 {
         return (s, "");
@@ -5127,6 +5134,16 @@ impl BodySection {
             Self::Header => "BODY[HEADER]".into(),
             Self::HeaderFields { names, exclude } => {
                 let suffix = if *exclude { ".NOT" } else { "" };
+                let names: Vec<String> = names
+                    .iter()
+                    .map(|name| {
+                        if is_header_name_atom(name) {
+                            name.clone()
+                        } else {
+                            imap_astring(name)
+                        }
+                    })
+                    .collect();
                 format!("BODY[HEADER.FIELDS{suffix} ({})]", names.join(" "))
             }
             Self::Text => "BODY[TEXT]".into(),
@@ -5180,21 +5197,24 @@ fn parse_fetch_attrs(s: &str) -> Option<Vec<FetchAttr>> {
         s
     };
     let mut out = Vec::new();
-    let mut in_section = false;
-    let tokens = inner.split(|c: char| match c {
-        '[' => {
-            in_section = true;
-            false
+    let mut p = AstringParser { s: inner, i: 0 };
+    loop {
+        let rest = inner[p.i..].trim_ascii_start();
+        if rest.is_empty() {
+            break;
         }
-        ']' => {
-            in_section = false;
-            false
-        }
-        _ => !in_section && c.is_ascii_whitespace(),
-    });
-    for raw in tokens.filter(|raw| !raw.is_empty()) {
-        let upper = raw.to_ascii_uppercase();
-        let attr = match upper.as_str() {
+        let end = rest
+            .find(|c: char| c == '[' || c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        p.i = inner.len() - rest.len() + end;
+        let whole = |section| FetchAttr::Body {
+            section,
+            partial: None,
+        };
+        let attr = match rest[..end].to_ascii_uppercase().as_str() {
+            "BODY" | "BODY.PEEK" => parse_body_attr(&mut p)?,
+            // Only BODY takes a bracketed section.
+            _ if rest[end..].starts_with('[') => return None,
             "UID" => FetchAttr::Uid,
             "FLAGS" => FetchAttr::Flags,
             "INTERNALDATE" => FetchAttr::InternalDate,
@@ -5202,7 +5222,10 @@ fn parse_fetch_attrs(s: &str) -> Option<Vec<FetchAttr>> {
             "ENVELOPE" => FetchAttr::Envelope,
             "MODSEQ" => FetchAttr::ModSeq,
             "BODYSTRUCTURE" => FetchAttr::BodyStructure,
-            other => parse_body_attr(other)?,
+            "RFC822" => whole(BodySection::Rfc822),
+            "RFC822.HEADER" => whole(BodySection::Rfc822Header),
+            "RFC822.TEXT" => whole(BodySection::Rfc822Text),
+            _ => return None,
         };
         if !out.contains(&attr) {
             out.push(attr);
@@ -5233,64 +5256,66 @@ fn fetch_attr_name(attr: &FetchAttr) -> String {
     }
 }
 
-/// Parse an upper-cased BODY section with an optional partial suffix,
-/// or an exact RFC822 alias.
-fn parse_body_attr(token: &str) -> Option<FetchAttr> {
-    let alias = match token {
-        "RFC822" => Some(BodySection::Rfc822),
-        "RFC822.HEADER" => Some(BodySection::Rfc822Header),
-        "RFC822.TEXT" => Some(BodySection::Rfc822Text),
-        _ => None,
-    };
-    if let Some(section) = alias {
-        return Some(FetchAttr::Body {
-            section,
-            partial: None,
-        });
+/// Whether a header name can be written as a bare atom. `]` is legal in
+/// an astring atom but is excluded: it reads as the end of the section.
+fn is_header_name_atom(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b"(){%*\"\\]".contains(&b))
+}
+
+/// Parse a `HEADER.FIELDS` name list, `(` through `)`. Each name is an
+/// astring (RFC 9051 `header-fld-name`), upper-cased here because field
+/// names compare case-insensitively.
+fn parse_header_names(p: &mut AstringParser<'_>) -> Option<Vec<String>> {
+    if !p.consume('(') {
+        return None;
     }
-    let (section, suffix) = token
-        .strip_prefix("BODY[")
-        .or_else(|| token.strip_prefix("BODY.PEEK["))?
-        .split_once(']')?;
+    let mut names = Vec::new();
+    while !p.consume(')') {
+        let is_string = p.peek('"') || p.peek('{');
+        let name = p.next_astring()?;
+        if !(is_string || is_header_name_atom(&name)) || !p.s[p.i..].starts_with([' ', ')']) {
+            return None;
+        }
+        names.push(name.to_ascii_uppercase());
+    }
+    if names.is_empty() { None } else { Some(names) }
+}
+
+/// Parse the bracketed section after `BODY` / `BODY.PEEK` and its
+/// optional partial suffix, leaving `p` just past the item.
+fn parse_body_attr(p: &mut AstringParser<'_>) -> Option<FetchAttr> {
+    let rest = p.s[p.i..].strip_prefix('[')?;
+    let end = rest.find([']', ' '])?;
+    let section = rest[..end].to_ascii_uppercase();
+    p.i += 1 + end;
     // A section path is one or more non-zero part numbers joined by `.`.
     let path = |s: &str| -> Option<Vec<u32>> {
         s.split('.')
             .map(|n| n.parse::<u32>().ok().filter(|&n| n != 0))
             .collect()
     };
-    let section = match section {
+    let section = match section.as_str() {
         "" => BodySection::Full,
         "HEADER" => BodySection::Header,
         "TEXT" => BodySection::Text,
-        other if other.starts_with("HEADER.FIELDS") => {
-            let (kind, list) = other.split_once(' ')?;
-            let exclude = match kind {
-                "HEADER.FIELDS" => false,
-                "HEADER.FIELDS.NOT" => true,
-                _ => return None,
-            };
-            let names: Vec<String> = list
-                .strip_prefix('(')?
-                .strip_suffix(')')?
-                .split_ascii_whitespace()
-                .map(str::to_owned)
-                .collect();
-            if names.is_empty()
-                || names.iter().any(|name| {
-                    !name
-                        .bytes()
-                        .all(|b| b.is_ascii_graphic() && !b"(){%*\"\\]:".contains(&b))
-                })
-            {
-                return None;
-            }
-            BodySection::HeaderFields { names, exclude }
-        }
+        kind @ ("HEADER.FIELDS" | "HEADER.FIELDS.NOT") => BodySection::HeaderFields {
+            names: parse_header_names(p)?,
+            exclude: kind == "HEADER.FIELDS.NOT",
+        },
         other => match other.strip_suffix(".MIME") {
             Some(num) => BodySection::PartMime(path(num)?),
             None => BodySection::Part(path(other)?),
         },
     };
+    let rest = p.s[p.i..].strip_prefix(']')?;
+    let end = rest
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(rest.len());
+    let suffix = &rest[..end];
+    p.i += 1 + end;
     let partial = if suffix.is_empty() {
         None
     } else {
@@ -5556,6 +5581,13 @@ impl<'a> RenderedRfc822<'a> {
             full: full.into(),
         }
     }
+
+    /// The header block with its blank separator line, which RFC 9051
+    /// section 6.4.5 includes in every header fetch. A message without
+    /// the separator has none to include.
+    fn header_section(&self) -> &[u8] {
+        &self.full[..self.full.len() - self.text.len()]
+    }
 }
 
 /// The full assembled RFC 822 message for `email` - headers + body,
@@ -5639,11 +5671,11 @@ fn fetch_response_line(
                     }
                     BodySection::Header | BodySection::Rfc822Header => {
                         let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
-                        Some(Cow::Borrowed(r.headers.as_ref()))
+                        Some(Cow::Borrowed(r.header_section()))
                     }
                     BodySection::HeaderFields { names, exclude } => {
                         let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
-                        let delimiter = &r.full[r.headers.len()..r.full.len() - r.text.len()];
+                        let delimiter = &r.header_section()[r.headers.len()..];
                         Some(Cow::Owned(subset_headers(
                             &r.headers, delimiter, names, *exclude,
                         )))
@@ -6013,7 +6045,7 @@ fn render_part_n_mime(email: &Email, path: &[u32]) -> Option<Vec<u8>> {
     if let Some(raw) = &email.raw_bytes
         && email.raw_mime.is_none()
     {
-        return (path == [1]).then(|| split_raw(raw).0.to_vec());
+        return (path == [1]).then(|| raw[..raw.len() - split_raw(raw).1.len()].to_vec());
     }
     crate::mime::tree(email)
         .section(path)
@@ -6995,6 +7027,61 @@ mod tests {
                 out.contains(&format!("{item} {{{}}}\r\n{value})", value.len())),
                 "{out:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn uid_fetch_header_fields_accepts_quoted_and_literal_names() {
+        let fixture = fixture_with_folders();
+        fixture.write().unwrap().emails[0].raw_bytes =
+            Some(b"From: a@b\r\nX-(]: odd\r\nSubject: one\r\n\r\nbody".to_vec());
+        let out = run_script_with(
+            b"a LOGIN \"u\" \"p\"\r\nb SELECT \"INBOX\"\r\n\
+              c UID FETCH 1 (BODY.PEEK[HEADER.FIELDS (\"From\" \"x-(]\")] FLAGS) (CHANGEDSINCE 0)\r\n\
+              d UID FETCH 1 (BODY.PEEK[HEADER.FIELDS ({7}\r\nSubject)])\r\n\
+              e UID FETCH 1 BODY.PEEK[HEADER.FIELDS (\"no such\")]\r\n\
+              f UID FETCH 1 (BODY.PEEK[HEADER] RFC822.HEADER BODY.PEEK[1.MIME])\r\n",
+            fixture,
+        )
+        .await;
+        let head = "From: a@b\r\nX-(]: odd\r\nSubject: one\r\n\r\n";
+        for (item, value) in [
+            (
+                "BODY[HEADER.FIELDS (FROM \"X-(]\")]",
+                "From: a@b\r\nX-(]: odd\r\n\r\n",
+            ),
+            ("BODY[HEADER.FIELDS (SUBJECT)]", "Subject: one\r\n\r\n"),
+            ("BODY[HEADER.FIELDS (\"NO SUCH\")]", "\r\n"),
+            ("BODY[HEADER]", head),
+            ("RFC822.HEADER", head),
+            ("BODY[1.MIME]", head),
+        ] {
+            assert!(
+                out.contains(&format!("{item} {{{}}}\r\n{value}", value.len())),
+                "{item}: {out:?}"
+            );
+        }
+        assert!(out.contains("c OK UID FETCH completed"), "{out:?}");
+    }
+
+    #[test]
+    fn parse_fetch_attrs_rejects_malformed_header_fields() {
+        for bad in [
+            "BODY[HEADER.FIELDS]",
+            "BODY[HEADER.FIELDS ()]",
+            "BODY[HEADER.FIELDS From]",
+            "BODY[HEADER.FIELDS (From]",
+            "BODY[HEADER.FIELDS (From)",
+            "BODY[HEADER.FIELDS (\"From)]",
+            "BODY[HEADER.FIELDS (\"From\"\"To\")]",
+            "BODY[HEADER.FIELDS (Fr*m)]",
+            "BODY[HEADER.FIELDS ({9}\r\nFrom)]",
+            "BODY[HEADER.FIELDS.ONLY (From)]",
+            "BODY[HEADER (From)]",
+            "FLAGS[HEADER]",
+            "BODY",
+        ] {
+            assert!(parse_fetch_attrs(bad).is_none(), "{bad}");
         }
     }
 

@@ -341,9 +341,16 @@ answers `BODYSTRUCTURE` with one text/plain leaf and only section `1`
 
 Top-level `BODY[HEADER.FIELDS (Name ...)]` and
 `BODY[HEADER.FIELDS.NOT (Name ...)]` select or omit case-insensitive
-header names supplied as atoms. They preserve field order, repeated
-fields and folded lines, and include the terminating blank line when present.
+header names, each an atom, a quoted string or a literal. They preserve
+field order, repeated fields and folded lines. The response echoes the
+names upper-cased, as atoms where they fit and as strings otherwise.
 The `BODY.PEEK` forms return the same section names and bytes.
+
+Every header fetch (`BODY[HEADER]`, the `HEADER.FIELDS` forms,
+`RFC822.HEADER` and `BODY[section.MIME]`) includes the blank line that
+ends the header block (RFC 9051 section 6.4.5), so `BODY[HEADER]`
+followed by `BODY[TEXT]` is exactly `BODY[]`. A raw message with no
+blank line has none to include.
 
 Every supported `BODY[...]` and `BODY.PEEK[...]` section accepts
 `<offset.count>` (RFC 3501 sections 6.4.5 and 9). The offset is a

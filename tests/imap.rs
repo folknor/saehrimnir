@@ -648,7 +648,8 @@ async fn imap_uid_fetch_log_distinguishes_body_from_metadata() {
         a6 UID FETCH 1 (body.peek[]<00.4> BODY[]<4.4>)\r\n\
         a7 UID FETCH 1 (FLAGS BODY.PEEK[]<0.0>)\r\n\
         a8 UID FETCH 1 (rfc822 rfc822.header rfc822.text BODY.PEEK[] BODY.PEEK[HEADER] BODY.PEEK[TEXT])\r\n\
-        a9 LOGOUT\r\n";
+        a9 UID FETCH 1 (BODY.PEEK[HEADER.FIELDS ({4}\r\nFrom \"To\")])\r\n\
+        a10 LOGOUT\r\n";
     client.write_all(script).await.unwrap();
     client.shutdown().await.unwrap();
     let mut buf = Vec::new();
@@ -660,7 +661,12 @@ async fn imap_uid_fetch_log_distinguishes_body_from_metadata() {
         .into_iter()
         .filter(|e| e.command == "UID FETCH")
         .collect();
-    assert_eq!(fetches.len(), 6);
+    assert_eq!(fetches.len(), 7);
+    // A literal header name survives into the logged item list.
+    assert_eq!(
+        fetches[6].detail["attrs"],
+        serde_json::json!(["BODY[HEADER.FIELDS (FROM TO)]"])
+    );
 
     // Metadata-only fetch.
     let attrs0: Vec<&str> = fetches[0].detail["attrs"]
@@ -720,6 +726,10 @@ async fn imap_uid_fetch_log_distinguishes_body_from_metadata() {
             &bytes.as_bytes()[..size.parse::<usize>().unwrap()]
         };
         assert_eq!(literal(alias), literal(body), "{alias}");
+        // The structured render path includes the separator line too.
+        if *body == "BODY[HEADER]" {
+            assert!(literal(body).ends_with(b"\r\n\r\n"));
+        }
     }
 }
 
@@ -873,11 +883,9 @@ async fn body_raw_bytes_emits_verbatim_through_imap_fetch() {
     );
     assert!(out.contains("c OK UID FETCH completed"));
 
-    // BODY[HEADER] = headers terminated by the last field's CRLF
-    // (NOT the blank-line CRLF; that's the separator, not part of
-    // the header section per the BODY[HEADER] convention used by
-    // the structured render path).
-    let head = &raw[..raw.find("\r\n\r\n").unwrap() + 2];
+    // BODY[HEADER] = headers through the blank separator line, which
+    // RFC 9051 section 6.4.5 includes in every header fetch.
+    let head = &raw[..raw.find("\r\n\r\n").unwrap() + 4];
     assert!(
         out.contains(&format!("BODY[HEADER] {{{}}}\r\n{head}", head.len())),
         "BODY[HEADER] slice wrong: {out:?}"
