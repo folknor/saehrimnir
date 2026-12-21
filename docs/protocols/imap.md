@@ -339,6 +339,12 @@ and part slices. The opaque `body_raw_bytes` fixture override
 answers `BODYSTRUCTURE` with one text/plain leaf and only section `1`
 (see `docs/fixture-format.md`).
 
+Top-level `BODY[HEADER.FIELDS (Name ...)]` and
+`BODY[HEADER.FIELDS.NOT (Name ...)]` select or omit case-insensitive
+header names supplied as atoms. They preserve field order, repeated
+fields and folded lines, and include the terminating blank line when present.
+The `BODY.PEEK` forms return the same section names and bytes.
+
 Every supported `BODY[...]` and `BODY.PEEK[...]` section accepts
 `<offset.count>` (RFC 3501 sections 6.4.5 and 9). The offset is a
 zero-based unsigned 32-bit octet position and the count is a positive

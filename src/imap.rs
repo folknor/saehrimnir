@@ -5101,6 +5101,10 @@ enum FetchAttr {
 enum BodySection {
     Full,
     Header,
+    HeaderFields {
+        names: Vec<String>,
+        exclude: bool,
+    },
     Text,
     Rfc822,
     Rfc822Header,
@@ -5121,6 +5125,10 @@ impl BodySection {
         match self {
             Self::Full => "BODY[]".into(),
             Self::Header => "BODY[HEADER]".into(),
+            Self::HeaderFields { names, exclude } => {
+                let suffix = if *exclude { ".NOT" } else { "" };
+                format!("BODY[HEADER.FIELDS{suffix} ({})]", names.join(" "))
+            }
             Self::Text => "BODY[TEXT]".into(),
             Self::Rfc822 => "RFC822".into(),
             Self::Rfc822Header => "RFC822.HEADER".into(),
@@ -5172,7 +5180,19 @@ fn parse_fetch_attrs(s: &str) -> Option<Vec<FetchAttr>> {
         s
     };
     let mut out = Vec::new();
-    for raw in inner.split_whitespace() {
+    let mut in_section = false;
+    let tokens = inner.split(|c: char| match c {
+        '[' => {
+            in_section = true;
+            false
+        }
+        ']' => {
+            in_section = false;
+            false
+        }
+        _ => !in_section && c.is_ascii_whitespace(),
+    });
+    for raw in tokens.filter(|raw| !raw.is_empty()) {
         let upper = raw.to_ascii_uppercase();
         let attr = match upper.as_str() {
             "UID" => FetchAttr::Uid,
@@ -5242,6 +5262,30 @@ fn parse_body_attr(token: &str) -> Option<FetchAttr> {
         "" => BodySection::Full,
         "HEADER" => BodySection::Header,
         "TEXT" => BodySection::Text,
+        other if other.starts_with("HEADER.FIELDS") => {
+            let (kind, list) = other.split_once(' ')?;
+            let exclude = match kind {
+                "HEADER.FIELDS" => false,
+                "HEADER.FIELDS.NOT" => true,
+                _ => return None,
+            };
+            let names: Vec<String> = list
+                .strip_prefix('(')?
+                .strip_suffix(')')?
+                .split_ascii_whitespace()
+                .map(str::to_owned)
+                .collect();
+            if names.is_empty()
+                || names.iter().any(|name| {
+                    !name
+                        .bytes()
+                        .all(|b| b.is_ascii_graphic() && !b"(){%*\"\\]:".contains(&b))
+                })
+            {
+                return None;
+            }
+            BodySection::HeaderFields { names, exclude }
+        }
         other => match other.strip_suffix(".MIME") {
             Some(num) => BodySection::PartMime(path(num)?),
             None => BodySection::Part(path(other)?),
@@ -5597,6 +5641,13 @@ fn fetch_response_line(
                         let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
                         Some(Cow::Borrowed(r.headers.as_ref()))
                     }
+                    BodySection::HeaderFields { names, exclude } => {
+                        let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
+                        let delimiter = &r.full[r.headers.len()..r.full.len() - r.text.len()];
+                        Some(Cow::Owned(subset_headers(
+                            &r.headers, delimiter, names, *exclude,
+                        )))
+                    }
                     BodySection::Text | BodySection::Rfc822Text => {
                         let r = rendered.get_or_insert_with(|| RenderedRfc822::for_email(email));
                         Some(Cow::Borrowed(r.text.as_ref()))
@@ -5619,6 +5670,26 @@ fn fetch_response_line(
         }
     }
     out.extend_from_slice(b")\r\n");
+    out
+}
+
+fn subset_headers(headers: &[u8], delimiter: &[u8], names: &[String], exclude: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut keep = false;
+    for line in headers.split_inclusive(|&b| b == b'\n') {
+        if !line.starts_with(b" ") && !line.starts_with(b"\t") {
+            keep = line.iter().position(|&b| b == b':').is_some_and(|colon| {
+                names
+                    .iter()
+                    .any(|name| line[..colon].eq_ignore_ascii_case(name.as_bytes()))
+                    != exclude
+            });
+        }
+        if keep {
+            out.extend_from_slice(line);
+        }
+    }
+    out.extend_from_slice(delimiter);
     out
 }
 
@@ -6890,6 +6961,41 @@ mod tests {
         )
         .await;
         assert!(out.contains("c BAD UID FETCH bad attribute list"));
+    }
+
+    #[tokio::test]
+    async fn uid_fetch_header_fields_filters_and_preserves_wire_headers() {
+        let fixture = fixture_with_folders();
+        fixture.write().unwrap().emails[0].raw_bytes = Some(
+            b"Subject: one\r\n folded\r\nFrom: a@b\r\nReceived: first\r\nReceived: second\r\n\r\nbody"
+                .to_vec(),
+        );
+        let out = run_script_with(
+            b"a LOGIN \"u\" \"p\"\r\nb SELECT \"INBOX\"\r\n\
+              c UID FETCH 1 (UID RFC822.SIZE FLAGS BODY.PEEK[HEADER.FIELDS (Received Subject)])\r\n\
+              d UID FETCH 1 BODY.PEEK[HEADER.FIELDS.NOT (Subject Received)]\r\n\
+              e UID FETCH 1 BODY.PEEK[HEADER.FIELDS (Missing)]\r\n\
+              f UID FETCH 1 BODY.PEEK[HEADER.FIELDS (From)]<6.3>\r\n",
+            fixture,
+        )
+        .await;
+        for (item, value) in [
+            (
+                "BODY[HEADER.FIELDS (RECEIVED SUBJECT)]",
+                "Subject: one\r\n folded\r\nReceived: first\r\nReceived: second\r\n\r\n",
+            ),
+            (
+                "BODY[HEADER.FIELDS.NOT (SUBJECT RECEIVED)]",
+                "From: a@b\r\n\r\n",
+            ),
+            ("BODY[HEADER.FIELDS (MISSING)]", "\r\n"),
+            ("BODY[HEADER.FIELDS (FROM)]<6>", "a@b"),
+        ] {
+            assert!(
+                out.contains(&format!("{item} {{{}}}\r\n{value})", value.len())),
+                "{out:?}"
+            );
+        }
     }
 
     #[tokio::test]
