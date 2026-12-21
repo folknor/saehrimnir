@@ -5,10 +5,11 @@
 //! `AsyncRead + AsyncWrite`. Captured submissions land in the shared
 //! [`SubmissionLog`] which the test harness reads directly.
 //!
-//! Scope: plaintext with STARTTLS when the listener holds an
-//! acceptor, accept any credential. A connection may carry several
+//! By default, the listener serves plaintext with STARTTLS when it holds
+//! an acceptor. The Altibox fixture profile uses implicit TLS. SMTP accepts
+//! any credential. A connection may carry several
 //! transactions: the envelope clears after each DATA, `RSET` and `EHLO`.
-//! CHUNKING, DSN, and PIPELINING are deliberately not advertised. The
+//! The default EHLO omits CHUNKING, DSN, and PIPELINING. The
 //! `MAIL FROM:` / `RCPT TO:` argument grammar is [`crate::smtp_path`].
 //! See `docs/protocols/smtp.md` for the wire surface.
 //!
@@ -411,8 +412,8 @@ pub const GREETING: &str = "220 saehrimnir ESMTP ready\r\n";
 
 /// Run the accept loop until `shutdown` flips. One task per accepted
 /// connection. Cancels accept on shutdown. When `tls_acceptor` is
-/// `Some`, EHLO advertises `STARTTLS` and the upgrade path is wired
-/// through the per-connection state machine.
+/// `Some`, the default profile offers STARTTLS. Altibox uses the
+/// acceptor for implicit TLS.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listener: TcpListener,
@@ -460,8 +461,9 @@ pub async fn serve(
 /// consult it before applying default behaviour. An
 /// `Override::Tagged { status, message, .. }` becomes a wire response
 /// `<status> <message>`, where `status` is interpreted as the SMTP
-/// numeric code (e.g. `"452"`). When `tls_acceptor` is `Some`, EHLO
-/// advertises `STARTTLS` and the connection accepts a TLS upgrade.
+/// numeric code (e.g. `"452"`). The default profile accepts a TLS
+/// upgrade when `tls_acceptor` is present. The Altibox profile requires
+/// an acceptor and negotiates TLS before sending the greeting.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_connection<S>(
     stream: S,
@@ -477,7 +479,19 @@ pub async fn serve_connection<S>(
 where
     S: AsyncStream + 'static,
 {
-    let boxed: Box<dyn AsyncStream> = Box::new(stream);
+    let altibox = fixture.read().expect("fixture lock poisoned").altibox;
+    let boxed: Box<dyn AsyncStream> = if altibox {
+        let acceptor = tls_acceptor
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("Altibox SMTP requires a TLS identity"))?;
+        tokio::select! {
+            biased;
+            _ = crate::shutdown::requested(shutdown) => return Ok(()),
+            stream = acceptor.accept(stream) => Box::new(stream?),
+        }
+    } else {
+        Box::new(stream)
+    };
     let primary_account_id = fixture
         .read()
         .expect("fixture lock poisoned")
@@ -492,7 +506,8 @@ where
         fixture,
         token_store,
         tls_acceptor,
-        tls_active: false,
+        tls_active: altibox,
+        altibox,
         request_log,
         latency,
         account_id: primary_account_id,
@@ -511,7 +526,9 @@ where
         };
         conn.latency.sleep_for("smtp").await;
         if conn.dispatch(&line).await? {
-            // Handler signalled QUIT.
+            if conn.altibox {
+                conn.stream_mut().shutdown().await?;
+            }
             return Ok(());
         }
     }
@@ -523,6 +540,7 @@ where
 #[derive(Debug, Default)]
 struct SmtpState {
     ehlo: Option<String>,
+    post_auth_ehlo: bool,
     auth: Option<String>,
     /// `None` until a `MAIL FROM:` is accepted; `Some("")` is an
     /// accepted null reverse path.
@@ -546,6 +564,7 @@ struct Conn {
     token_store: crate::oauth::TokenStore,
     tls_acceptor: Option<Arc<TlsAcceptor>>,
     tls_active: bool,
+    altibox: bool,
     request_log: crate::request_log::RequestLog,
     latency: crate::latency::LatencyKnob,
     /// Account this connection's pending submission belongs to.
@@ -656,7 +675,7 @@ impl Conn {
         }
     }
 
-    /// Returns `true` if the connection should close (QUIT).
+    /// Returns `true` if the connection should close.
     async fn dispatch(&mut self, line: &[u8]) -> std::io::Result<bool> {
         let Ok(line) = std::str::from_utf8(line) else {
             // The undecodable line could contain an AUTH initial response.
@@ -696,12 +715,25 @@ impl Conn {
             Some(self.connection_id),
         );
         let quit = match upper.as_str() {
-            "EHLO" | "HELO" => self.cmd_ehlo(rest).await.map(|_| false),
+            "EHLO" | "HELO" => self.cmd_ehlo(rest, upper == "EHLO").await.map(|_| false),
             "STARTTLS" => self.cmd_starttls().await.map(|_| false),
             "AUTH" => self.cmd_auth(rest).await.map(|_| false),
             "MAIL" => self.cmd_mail(rest).await.map(|_| false),
             "RCPT" => self.cmd_rcpt(rest).await.map(|_| false),
             "DATA" => self.cmd_data().await.map(|_| false),
+            "NOOP" | "RSET" if self.altibox && self.state.post_auth_ehlo => self
+                .write_str(concat!(
+                    "250 2.0.0 Ok\r\n",
+                    "421 4.7.0 alti-v7-smtp3.altibox.no Error: too many errors\r\n",
+                ))
+                .await
+                .map(|_| true),
+            "NOOP" | "RSET" if self.altibox => {
+                if upper == "RSET" {
+                    self.reset_envelope();
+                }
+                self.write_line(250, "2.0.0 Ok").await.map(|_| false)
+            }
             "RSET" => self.cmd_rset().await.map(|_| false),
             "NOOP" => self.write_line(250, "OK").await.map(|_| false),
             "VRFY" | "EXPN" | "HELP" => self
@@ -721,14 +753,30 @@ impl Conn {
 
     // ── Commands ────────────────────────────────────────────────────
 
-    async fn cmd_ehlo(&mut self, rest: &str) -> std::io::Result<()> {
+    async fn cmd_ehlo(&mut self, rest: &str, extended: bool) -> std::io::Result<()> {
         let host = rest.trim();
         self.state.ehlo = Some(host.to_string());
-        // Reset envelope state on every (EH)LO.
-        self.state.from = None;
-        self.state.from_params.clear();
-        self.state.rcpts.clear();
-        self.state.rcpt_params.clear();
+        self.reset_envelope();
+        if self.altibox {
+            if !extended {
+                return self.write_line(250, "alti-v7-smtp3.altibox.no").await;
+            }
+            self.state.post_auth_ehlo |= self.state.auth.is_some();
+            return self
+                .write_str(concat!(
+                    "250-alti-v7-smtp3.altibox.no\r\n",
+                    "250-PIPELINING\r\n",
+                    "250-SIZE 52428800\r\n",
+                    "250-ETRN\r\n",
+                    "250-STARTTLS\r\n",
+                    "250-AUTH PLAIN LOGIN\r\n",
+                    "250-AUTH=PLAIN LOGIN\r\n",
+                    "250-ENHANCEDSTATUSCODES\r\n",
+                    "250-8BITMIME\r\n",
+                    "250 DSN\r\n",
+                ))
+                .await;
+        }
         let advertise_starttls = self.tls_acceptor.is_some() && !self.tls_active;
         // Multi-line 250 reply per RFC 5321: each line except the
         // last uses `250-`; the last uses `250 ` (space).
@@ -1177,11 +1225,15 @@ impl Conn {
         }
     }
 
-    async fn cmd_rset(&mut self) -> std::io::Result<()> {
+    fn reset_envelope(&mut self) {
         self.state.from = None;
         self.state.from_params.clear();
         self.state.rcpts.clear();
         self.state.rcpt_params.clear();
+    }
+
+    async fn cmd_rset(&mut self) -> std::io::Result<()> {
+        self.reset_envelope();
         self.write_line(250, "OK").await
     }
 

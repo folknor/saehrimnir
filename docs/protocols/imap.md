@@ -857,3 +857,19 @@ drives it.
 - Every SELECT / EXAMINE reports `UIDVALIDITY`.
 - `CHANGEDSINCE` is accepted because CONDSTORE is advertised.
 - `ENABLE QRESYNC` is answered with `* ENABLED QRESYNC`.
+
+## Altibox profile
+
+Set the fixture's top-level `altibox = true` to use the observed
+Altibox pre-authentication and authenticated CAPABILITY lists, including
+the authenticated list in the tagged LOGIN or AUTHENTICATE reply.
+These lists mirror the observed advertisement. Command support follows
+the mock implementation. For implicit TLS use `--imaps-port 993` or
+`--imaps-port 0` for an ephemeral port, and add
+`--tls-san imap.altibox.no` when the client verifies that hostname.
+
+Plain LIST reports `\HasChildren` or `\HasNoChildren` for visible
+mailboxes and adds `\UnMarked` to Archives and its descendants.
+`LIST "" "*" RETURN (SPECIAL-USE)` lists the same mailboxes without
+the child flags. Both forms preserve the Junk, Trash, Sent and Drafts
+role flags and suppress the Inbox and Archive role flags.

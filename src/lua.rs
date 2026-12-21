@@ -220,6 +220,7 @@ struct LuaExtras {
 #[derive(Debug, Default)]
 struct Builder {
     name: Option<String>,
+    altibox: bool,
     state_token: Option<String>,
     accounts: Vec<RawAccount>,
     mailboxes: Vec<RawMailbox>,
@@ -288,6 +289,7 @@ impl Builder {
         }
         let raw = RawFixture {
             name,
+            altibox: self.altibox,
             state: self.state_token,
             accounts: self.accounts,
             mailboxes: self.mailboxes,
@@ -470,11 +472,13 @@ fn builder_fixture(state: &mut State) -> dellingr::Result<u8> {
     require_one_table_arg(state, "fixture")?;
     let name = read_string(state, 1, "name")?;
     let state_token = read_string_opt(state, 1, "state")?;
+    let altibox = read_bool_opt(state, 1, "altibox")?.unwrap_or(false);
     let builder = builder_mut(state)?;
     if builder.name.is_some() {
         return fail(state, "fixture { ... } may only be called once");
     }
     builder.name = Some(name);
+    builder.altibox = altibox;
     builder.state_token = state_token;
     Ok(0)
 }

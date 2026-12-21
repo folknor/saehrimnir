@@ -216,6 +216,8 @@ fn absolutise(path: &Path) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fixture {
     pub name: String,
+    /// Opt in to the Altibox IMAP and SMTP wire profile.
+    pub altibox: bool,
     /// Source-identity digest of the file this fixture was loaded
     /// from. Populated by the loaders; see [`FixtureIdentity`].
     pub identity: FixtureIdentity,
@@ -7129,6 +7131,8 @@ pub(crate) fn parse_message_headers(msg: mail_parser::MessageRef<'_>) -> ParsedR
 pub(crate) struct RawFixture {
     pub(crate) name: String,
     #[serde(default)]
+    pub(crate) altibox: bool,
+    #[serde(default)]
     pub(crate) state: Option<String>,
     /// `[[account]]` repeated. At least one entry; exactly one
     /// flagged `primary = true` (or, when none is flagged, the
@@ -9196,6 +9200,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     let mut fixture = Fixture {
         observed: Observed::default(),
         name: raw.name,
+        altibox: raw.altibox,
         // Stamped by the loader that owns the source bytes; normalize
         // only ever sees the parsed `RawFixture`.
         identity: FixtureIdentity::default(),

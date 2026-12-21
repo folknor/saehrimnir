@@ -9,12 +9,12 @@ The SMTP wire contract for the mock.
 - Server greeting line required before any commands. `lettre` parses
   any `220 ...` greeting; mock will emit
   `220 saehrimnir ESMTP ready\r\n`.
-- The mock serves plaintext plus STARTTLS, offered in the EHLO
+- The default SMTP listener serves plaintext plus STARTTLS, offered in the EHLO
   capability list until the upgrade. The certificate is the per-process
   self-signed one every TLS listener shares; a client either trusts the
   PEM the mock writes beside the readiness file or skips verification
-  (see `docs/orchestration.md`). There is no direct-TLS listener
-  (port 465 style): `"tls"` mode cannot be served.
+  (see `docs/orchestration.md`). The [Altibox profile](#altibox-profile)
+  enables direct TLS.
 
 ## Authentication
 
@@ -357,3 +357,29 @@ drop logs nothing and files nothing.
   terminator is recognised first, so `..\r\n` is a data line holding
   one dot). A peer that closes before the terminator has submitted
   nothing: no `DATA_END` row, no attempt, no submission.
+
+## Altibox profile
+
+Set the fixture's top-level `altibox = true` to negotiate TLS on the
+SMTP listener before sending the greeting. Use `--smtp-port 465` or
+`--smtp-port 0` for an ephemeral port, and add
+`--tls-san smtp.altibox.no` when the client verifies that hostname.
+
+EHLO advertises, in order, `PIPELINING`, `SIZE 52428800`, `ETRN`,
+`STARTTLS`, `AUTH PLAIN LOGIN`, `AUTH=PLAIN LOGIN`,
+`ENHANCEDSTATUSCODES`, `8BITMIME` and `DSN`. STARTTLS appears in
+the list even on implicit TLS. HELO sends a single hostname reply.
+The capability list reproduces the observed wire advertisement.
+Command support and message limits still follow the mock implementation.
+
+After successful AUTH followed by EHLO on the same connection, NOOP
+or RSET sends both lines below in one flush and closes the connection.
+
+```text
+250 2.0.0 Ok
+421 4.7.0 alti-v7-smtp3.altibox.no Error: too many errors
+```
+
+Before that sequence, NOOP and RSET reply with just `250 2.0.0 Ok`,
+and RSET clears the envelope. QUIT and direct submission work even
+after the post-authentication EHLO.

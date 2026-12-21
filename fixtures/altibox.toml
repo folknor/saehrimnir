@@ -1,0 +1,49 @@
+# Altibox wire profile with an archive hierarchy and special-use folders.
+# Exercised by tests/altibox.rs.
+
+name = "altibox-wire"
+altibox = true
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+
+[[mailbox]]
+id = "inbox"
+name = "Inbox"
+role = "inbox"
+
+[[mailbox]]
+id = "archives"
+name = "Archives"
+role = "archive"
+
+[[mailbox]]
+id = "2025"
+name = "2025"
+parent_id = "archives"
+
+[[mailbox]]
+id = "2026"
+name = "2026"
+parent_id = "archives"
+
+[[mailbox]]
+id = "sent"
+name = "Sent"
+role = "sent"
+
+[[mailbox]]
+id = "drafts"
+name = "Drafts"
+role = "drafts"
+
+[[mailbox]]
+id = "junk"
+name = "Junk"
+role = "junk"
+
+[[mailbox]]
+id = "trash"
+name = "Trash"
+role = "trash"

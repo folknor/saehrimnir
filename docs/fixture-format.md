@@ -67,6 +67,13 @@ the primary account when absent. Validation rules:
 `<fixtures_dir>/<name>.toml`); sæhrimnir just consumes whatever file
 path it's handed via `--fixture`.
 
+Set the top-level `altibox = true` in TOML or use
+`fixture({ name = "altibox-wire", altibox = true })` in Lua to select
+the Altibox IMAP and SMTP wire profile. It defaults to false.
+See the [IMAP](protocols/imap.md#altibox-profile) and
+[SMTP](protocols/smtp.md#altibox-profile) wire contracts and the
+example in `fixtures/altibox.toml`.
+
 ## Mailboxes
 
 ```toml
