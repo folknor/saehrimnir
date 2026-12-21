@@ -6,7 +6,7 @@
 //! [`SubmissionLog`] which the test harness reads directly.
 //!
 //! By default, the listener serves plaintext with STARTTLS when it holds
-//! an acceptor. The Altibox fixture profile uses implicit TLS. SMTP accepts
+//! an acceptor. Fixtures can opt into implicit TLS. SMTP accepts
 //! any credential. A connection may carry several
 //! transactions: the envelope clears after each DATA, `RSET` and `EHLO`.
 //! The default EHLO omits CHUNKING, DSN, and PIPELINING. The
@@ -412,8 +412,8 @@ pub const GREETING: &str = "220 saehrimnir ESMTP ready\r\n";
 
 /// Run the accept loop until `shutdown` flips. One task per accepted
 /// connection. Cancels accept on shutdown. When `tls_acceptor` is
-/// `Some`, the default profile offers STARTTLS. Altibox uses the
-/// acceptor for implicit TLS.
+/// `Some`, the default configuration offers STARTTLS. With implicit
+/// TLS enabled, the acceptor negotiates TLS before the greeting.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listener: TcpListener,
@@ -462,7 +462,7 @@ pub async fn serve(
 /// `Override::Tagged { status, message, .. }` becomes a wire response
 /// `<status> <message>`, where `status` is interpreted as the SMTP
 /// numeric code (e.g. `"452"`). The default profile accepts a TLS
-/// upgrade when `tls_acceptor` is present. The Altibox profile requires
+/// upgrade when `tls_acceptor` is present. Implicit TLS requires
 /// an acceptor and negotiates TLS before sending the greeting.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_connection<S>(
@@ -479,11 +479,12 @@ pub async fn serve_connection<S>(
 where
     S: AsyncStream + 'static,
 {
-    let altibox = fixture.read().expect("fixture lock poisoned").altibox;
-    let boxed: Box<dyn AsyncStream> = if altibox {
+    let config = fixture.read().expect("fixture lock poisoned").smtp.clone();
+    let implicit_tls = config.implicit_tls;
+    let boxed: Box<dyn AsyncStream> = if implicit_tls {
         let acceptor = tls_acceptor
             .as_ref()
-            .ok_or_else(|| std::io::Error::other("Altibox SMTP requires a TLS identity"))?;
+            .ok_or_else(|| std::io::Error::other("Implicit SMTP TLS requires a TLS identity"))?;
         tokio::select! {
             biased;
             _ = crate::shutdown::requested(shutdown) => return Ok(()),
@@ -506,8 +507,8 @@ where
         fixture,
         token_store,
         tls_acceptor,
-        tls_active: altibox,
-        altibox,
+        tls_active: implicit_tls,
+        config,
         request_log,
         latency,
         account_id: primary_account_id,
@@ -526,7 +527,7 @@ where
         };
         conn.latency.sleep_for("smtp").await;
         if conn.dispatch(&line).await? {
-            if conn.altibox {
+            if conn.tls_active {
                 conn.stream_mut().shutdown().await?;
             }
             return Ok(());
@@ -564,7 +565,7 @@ struct Conn {
     token_store: crate::oauth::TokenStore,
     tls_acceptor: Option<Arc<TlsAcceptor>>,
     tls_active: bool,
-    altibox: bool,
+    config: crate::fixture::SmtpConfig,
     request_log: crate::request_log::RequestLog,
     latency: crate::latency::LatencyKnob,
     /// Account this connection's pending submission belongs to.
@@ -714,6 +715,22 @@ impl Conn {
             serde_json::json!({ "args": logged_args }),
             Some(self.connection_id),
         );
+        if let Some(rule) = &self.config.post_auth_ehlo
+            && rule.commands.contains(&upper)
+        {
+            let (reply, disconnect) = if self.state.post_auth_ehlo {
+                (Some(rule.replies.join("\r\n")), rule.disconnect)
+            } else {
+                (rule.before.clone(), false)
+            };
+            if let Some(reply) = reply {
+                if upper == "RSET" && !disconnect {
+                    self.reset_envelope();
+                }
+                self.write_str(&format!("{reply}\r\n")).await?;
+                return Ok(disconnect);
+            }
+        }
         let quit = match upper.as_str() {
             "EHLO" | "HELO" => self.cmd_ehlo(rest, upper == "EHLO").await.map(|_| false),
             "STARTTLS" => self.cmd_starttls().await.map(|_| false),
@@ -721,19 +738,6 @@ impl Conn {
             "MAIL" => self.cmd_mail(rest).await.map(|_| false),
             "RCPT" => self.cmd_rcpt(rest).await.map(|_| false),
             "DATA" => self.cmd_data().await.map(|_| false),
-            "NOOP" | "RSET" if self.altibox && self.state.post_auth_ehlo => self
-                .write_str(concat!(
-                    "250 2.0.0 Ok\r\n",
-                    "421 4.7.0 alti-v7-smtp3.altibox.no Error: too many errors\r\n",
-                ))
-                .await
-                .map(|_| true),
-            "NOOP" | "RSET" if self.altibox => {
-                if upper == "RSET" {
-                    self.reset_envelope();
-                }
-                self.write_line(250, "2.0.0 Ok").await.map(|_| false)
-            }
             "RSET" => self.cmd_rset().await.map(|_| false),
             "NOOP" => self.write_line(250, "OK").await.map(|_| false),
             "VRFY" | "EXPN" | "HELP" => self
@@ -757,32 +761,36 @@ impl Conn {
         let host = rest.trim();
         self.state.ehlo = Some(host.to_string());
         self.reset_envelope();
-        if self.altibox {
-            if !extended {
-                return self.write_line(250, "alti-v7-smtp3.altibox.no").await;
-            }
-            self.state.post_auth_ehlo |= self.state.auth.is_some();
-            return self
-                .write_str(concat!(
-                    "250-alti-v7-smtp3.altibox.no\r\n",
-                    "250-PIPELINING\r\n",
-                    "250-SIZE 52428800\r\n",
-                    "250-ETRN\r\n",
-                    "250-STARTTLS\r\n",
-                    "250-AUTH PLAIN LOGIN\r\n",
-                    "250-AUTH=PLAIN LOGIN\r\n",
-                    "250-ENHANCEDSTATUSCODES\r\n",
-                    "250-8BITMIME\r\n",
-                    "250 DSN\r\n",
-                ))
-                .await;
+        self.state.post_auth_ehlo |= extended && self.state.auth.is_some();
+        let greeting = self
+            .config
+            .ehlo_greeting
+            .as_deref()
+            .unwrap_or("saehrimnir greets you");
+        if !extended
+            && (self.config.ehlo_greeting.is_some() || self.config.ehlo_capabilities.is_some())
+        {
+            let reply = format!("250 {greeting}\r\n");
+            return self.write_str(&reply).await;
         }
+        if let Some(capabilities) = &self.config.ehlo_capabilities {
+            let reply = if let Some((last, preceding)) = capabilities.split_last() {
+                let mut reply = format!("250-{greeting}\r\n");
+                for capability in preceding {
+                    reply.push_str(&format!("250-{capability}\r\n"));
+                }
+                reply.push_str(&format!("250 {last}\r\n"));
+                reply
+            } else {
+                format!("250 {greeting}\r\n")
+            };
+            return self.write_str(&reply).await;
+        }
+        let greeting = format!("250-{greeting}\r\n");
         let advertise_starttls = self.tls_acceptor.is_some() && !self.tls_active;
         // Multi-line 250 reply per RFC 5321: each line except the
         // last uses `250-`; the last uses `250 ` (space).
-        self.stream_mut()
-            .write_all(b"250-saehrimnir greets you\r\n")
-            .await?;
+        self.stream_mut().write_all(greeting.as_bytes()).await?;
         // Advertise a SIZE limit well above any message a harness gate
         // sends. The SMTP client parses this advertised limit and refuses
         // (client-side, before DATA) any message whose octet length

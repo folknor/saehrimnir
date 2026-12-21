@@ -26,16 +26,28 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(io: &mut BufReader<S>, commands
 }
 
 #[test]
-fn lua_selects_profile_explicitly() {
-    for (setting, expected) in [("", false), (", altibox = true", true)] {
-        let source = format!(
-            "fixture({{ name = \"fylgja-altibox\"{setting} }})\naccount({{ id = \"a\", name = \"test@example.com\" }})"
-        );
-        assert_eq!(
-            lua::load_source(&source, "altibox").unwrap().altibox,
-            expected
-        );
-    }
+fn lua_protocol_settings_are_independent() {
+    let source = r#"
+        fixture { name = "wire" }
+        account { id = "a", name = "test@example.com" }
+        smtp {
+            ehlo_capabilities = {},
+            post_auth_ehlo = {
+                commands = {"noop"}, replies = {"421 closing"}, disconnect = true
+            }
+        }
+        imap { capabilities = {"IMAP4rev1"}, list_children = true }
+    "#;
+    let fixture = lua::load_source(source, "wire").unwrap();
+    assert!(!fixture.smtp.implicit_tls);
+    assert_eq!(fixture.smtp.ehlo_capabilities, Some(vec![]));
+    let rule = fixture.smtp.post_auth_ehlo.unwrap();
+    assert_eq!(rule.commands, ["NOOP"]);
+    assert_eq!(rule.replies, ["421 closing"]);
+    assert!(rule.disconnect);
+    assert_eq!(fixture.imap.capabilities, Some(vec!["IMAP4rev1".into()]));
+    assert!(fixture.imap.list_children);
+    assert!(!fixture.imap.list_special_use);
 }
 
 #[tokio::test]

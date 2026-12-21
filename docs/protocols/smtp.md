@@ -13,8 +13,7 @@ The SMTP wire contract for the mock.
   capability list until the upgrade. The certificate is the per-process
   self-signed one every TLS listener shares; a client either trusts the
   PEM the mock writes beside the readiness file or skips verification
-  (see `docs/orchestration.md`). The [Altibox profile](#altibox-profile)
-  enables direct TLS.
+  (see `docs/orchestration.md`). Set `smtp.implicit_tls = true` in the fixture to enable direct TLS.
 
 ## Authentication
 
@@ -358,28 +357,32 @@ drop logs nothing and files nothing.
   one dot). A peer that closes before the terminator has submitted
   nothing: no `DATA_END` row, no attempt, no submission.
 
-## Altibox profile
+## Fixture controls
 
-Set the fixture's top-level `altibox = true` to negotiate TLS on the
-SMTP listener before sending the greeting. Use `--smtp-port 465` or
-`--smtp-port 0` for an ephemeral port, and add
-`--tls-san smtp.altibox.no` when the client verifies that hostname.
+In `[smtp]`, set `implicit_tls = true` to negotiate TLS before the
+server greeting. Use `--smtp-port 465` or `--smtp-port 0` for an
+ephemeral port, and add `--tls-san` with the hostname the client
+verifies. The port alone does not select the TLS mode.
 
-EHLO advertises, in order, `PIPELINING`, `SIZE 52428800`, `ETRN`,
-`STARTTLS`, `AUTH PLAIN LOGIN`, `AUTH=PLAIN LOGIN`,
-`ENHANCEDSTATUSCODES`, `8BITMIME` and `DSN`. STARTTLS appears in
-the list even on implicit TLS. HELO sends a single hostname reply.
-The capability list reproduces the observed wire advertisement.
-Command support and message limits still follow the mock implementation.
+Set `ehlo_greeting` to override the first EHLO reply line's text.
+Set `ehlo_capabilities` to replace the advertised extensions with an
+ordered list, including an empty list for a single-line EHLO reply.
+With either override, HELO replies with just the greeting text.
+The advertisement is literal, independent of TLS state, command
+support and message limits.
 
-After successful AUTH followed by EHLO on the same connection, NOOP
-or RSET sends both lines below in one flush and closes the connection.
+An optional `[smtp.post_auth_ehlo]` rule replaces handling for the
+case-insensitive verbs in `commands`. After successful AUTH followed
+by EHLO, the server sends the ordered `replies` in one flush and closes
+the connection if `disconnect = true` (default false). Each reply is
+a complete SMTP status line without its line ending. Before the
+sequence, a matching verb uses the optional single `before` reply
+or normal command handling when omitted. A matching override bypasses
+normal command handling, with RSET still clearing the envelope when
+the connection stays open.
 
-```text
-250 2.0.0 Ok
-421 4.7.0 alti-v7-smtp3.altibox.no Error: too many errors
-```
-
-Before that sequence, NOOP and RSET reply with just `250 2.0.0 Ok`,
-and RSET clears the envelope. QUIT and direct submission work even
-after the post-authentication EHLO.
+`fixtures/altibox.toml` combines implicit TLS, a literal EHLO
+advertisement and a rule for NOOP and RSET. Both verbs reply with
+`250 2.0.0 Ok` before the sequence. After it, both send that reply
+followed by `421 4.7.0 alti-v7-smtp3.altibox.no Error: too many errors`
+and disconnect. QUIT and message submission still work.

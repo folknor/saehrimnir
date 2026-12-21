@@ -858,18 +858,27 @@ drives it.
 - `CHANGEDSINCE` is accepted because CONDSTORE is advertised.
 - `ENABLE QRESYNC` is answered with `* ENABLED QRESYNC`.
 
-## Altibox profile
+## Fixture controls
 
-Set the fixture's top-level `altibox = true` to use the observed
-Altibox pre-authentication and authenticated CAPABILITY lists, including
-the authenticated list in the tagged LOGIN or AUTHENTICATE reply.
-These lists mirror the observed advertisement. Command support follows
-the mock implementation. For implicit TLS use `--imaps-port 993` or
-`--imaps-port 0` for an ephemeral port, and add
-`--tls-san imap.altibox.no` when the client verifies that hostname.
+In `[imap]`, `capabilities` and `authenticated_capabilities` can
+independently replace the ordered CAPABILITY tokens before and after
+authentication. The authenticated list also appears in the tagged
+LOGIN and AUTHENTICATE completion. A configured advertisement is
+literal, including STARTTLS if present. Command support still follows
+the mock implementation.
 
-Plain LIST reports `\HasChildren` or `\HasNoChildren` for visible
-mailboxes and adds `\UnMarked` to Archives and its descendants.
-`LIST "" "*" RETURN (SPECIAL-USE)` lists the same mailboxes without
-the child flags. Both forms preserve the Junk, Trash, Sent and Drafts
-role flags and suppress the Inbox and Archive role flags.
+For LIST, `list_children = true` adds `\HasChildren` or
+`\HasNoChildren` based on visible mailbox paths.
+`list_special_use = true` accepts `RETURN (SPECIAL-USE)`, which
+returns the same matching mailboxes and omits the child flags.
+`list_suppress_flags` removes the specified role flags
+case-insensitively. `list_unmarked_subtrees` adds `\UnMarked` to
+each listed mailbox path and its descendants, with case-sensitive
+path matching. These settings apply to real mailbox entries.
+Synthesized hierarchy parents keep their normal `\Noselect` reply.
+
+`fixtures/altibox.toml` supplies both observed capability lists and
+configures LIST to suppress the Inbox and Archive flags and mark the
+Archives subtree as `\UnMarked`. For implicit TLS use
+`--imaps-port 993` or `--imaps-port 0` for an ephemeral port, with
+`--tls-san imap.altibox.no` if the client verifies that hostname.

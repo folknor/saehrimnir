@@ -847,33 +847,28 @@ impl Conn {
         self.tls.is_some() && !self.tls_active && self.state == State::NotAuthenticated
     }
 
-    fn altibox(&self) -> bool {
-        self.fix_read().altibox
+    fn capability_override(&self) -> Option<String> {
+        let fixture = self.fix_read();
+        let capabilities = if self.is_authenticated() {
+            &fixture.imap.authenticated_capabilities
+        } else {
+            &fixture.imap.capabilities
+        };
+        capabilities.as_ref().map(|tokens| tokens.join(" "))
     }
 
-    fn capabilities(&self) -> &'static str {
-        if !self.altibox() {
-            CAPABILITIES
-        } else if self.is_authenticated() {
-            concat!(
-                "IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY ",
-                "THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND ",
-                "URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED ",
-                "I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH ",
-                "LIST-STATUS BINARY MOVE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW STATUS=SIZE ",
-                "SAVEDATE LITERAL+ NOTIFY SPECIAL-USE QUOTA ACL RIGHTS=texk",
-            )
-        } else {
-            "IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE LITERAL+ STARTTLS AUTH=PLAIN AUTH=LOGIN"
-        }
+    fn capabilities(&self) -> std::borrow::Cow<'static, str> {
+        self.capability_override().map_or(
+            std::borrow::Cow::Borrowed(CAPABILITIES),
+            std::borrow::Cow::Owned,
+        )
     }
 
     async fn cmd_capability(&mut self, tag: &str) -> std::io::Result<()> {
-        let capabilities = self.capabilities();
-        let line = if !self.altibox() && self.offers_starttls() {
-            format!("* CAPABILITY {capabilities} STARTTLS")
-        } else {
-            format!("* CAPABILITY {capabilities}")
+        let line = match self.capability_override() {
+            Some(capabilities) => format!("* CAPABILITY {capabilities}"),
+            None if self.offers_starttls() => format!("* CAPABILITY {CAPABILITIES} STARTTLS"),
+            None => format!("* CAPABILITY {CAPABILITIES}"),
         };
         self.write_line(&line).await?;
         self.write_line(&format!("{tag} OK CAPABILITY completed"))
@@ -1186,8 +1181,9 @@ impl Conn {
                 .write_line(&format!("{tag} BAD LIST requires authentication"))
                 .await;
         }
-        let altibox = self.altibox();
-        let special_use = altibox && args.to_ascii_uppercase().ends_with(" RETURN (SPECIAL-USE)");
+        let config = self.fix_read().imap.clone();
+        let special_use =
+            config.list_special_use && args.to_ascii_uppercase().ends_with(" RETURN (SPECIAL-USE)");
         let args = if special_use {
             &args[..args.len() - " RETURN (SPECIAL-USE)".len()]
         } else {
@@ -1279,24 +1275,30 @@ impl Conn {
             .filter(|(path, _)| matches(path))
             .map(|(path, attrs)| {
                 let mut attrs = attrs.clone();
-                if altibox {
-                    attrs.retain(|attr| !matches!(attr.as_str(), "\\Inbox" | "\\Archive"));
+                attrs.retain(|attr| {
+                    !config
+                        .list_suppress_flags
+                        .iter()
+                        .any(|flag| flag.eq_ignore_ascii_case(attr))
+                });
+                if config.list_unmarked_subtrees.iter().any(|root| {
+                    path.strip_prefix(root)
+                        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+                }) {
+                    attrs.push("\\UnMarked".into());
+                }
+                if config.list_children && !special_use {
                     let prefix = format!("{path}/");
-                    if path == "Archives" || path.starts_with("Archives/") {
-                        attrs.push("\\UnMarked".into());
-                    }
-                    if !special_use {
-                        let children = entries.iter().any(|(name, _)| name.starts_with(&prefix));
-                        attrs.insert(
-                            0,
-                            if children {
-                                "\\HasChildren"
-                            } else {
-                                "\\HasNoChildren"
-                            }
-                            .into(),
-                        );
-                    }
+                    let children = entries.iter().any(|(name, _)| name.starts_with(&prefix));
+                    attrs.insert(
+                        0,
+                        if children {
+                            "\\HasChildren"
+                        } else {
+                            "\\HasNoChildren"
+                        }
+                        .into(),
+                    );
                 }
                 (path.as_str(), attrs.join(" "))
             });
@@ -6261,7 +6263,7 @@ mod tests {
     fn fixture() -> crate::shared::FixtureHandle {
         crate::shared::handle(Fixture {
             name: "t".into(),
-            altibox: false,
+            imap: crate::fixture::ImapConfig::default(),
             identity: crate::fixture::FixtureIdentity::default(),
             reset_epoch: 0,
             calendar_delta: Default::default(),
@@ -6348,7 +6350,7 @@ mod tests {
         };
         let mut fix = Fixture {
             name: "f".into(),
-            altibox: false,
+            imap: crate::fixture::ImapConfig::default(),
             identity: crate::fixture::FixtureIdentity::default(),
             reset_epoch: 0,
             calendar_delta: Default::default(),

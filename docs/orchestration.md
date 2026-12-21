@@ -59,7 +59,7 @@ extension when both files share a stem.
   that supports `IMAPS`. The ratatoskr harness parser currently
   rejects it. The plain `IMAP` listener offers STARTTLS.
 
-  With the [Altibox fixture profile](protocols/smtp.md#altibox-profile),
+  With [`smtp.implicit_tls = true`](protocols/smtp.md#fixture-controls),
   the `SMTP` endpoint from `--smtp-port` uses implicit TLS.
 
   `--files-tls-port <PORT>` binds an HTTPS listener serving only the
