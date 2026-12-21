@@ -8664,6 +8664,23 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         return Err("imap capabilities and LIST flags must be nonempty ASCII tokens".into());
     }
 
+    for tokens in raw
+        .imap
+        .capabilities
+        .iter()
+        .chain(&raw.imap.authenticated_capabilities)
+    {
+        if tokens
+            .iter()
+            .any(|token| token.eq_ignore_ascii_case("LITERAL+"))
+            && tokens
+                .iter()
+                .any(|token| token.eq_ignore_ascii_case("LITERAL-"))
+        {
+            return Err("an imap capability list cannot contain both LITERAL+ and LITERAL-".into());
+        }
+    }
+
     let mut announce = Vec::with_capacity(raw.announce.len());
     for raw_trigger in raw.announce {
         if raw_trigger.step.is_empty() {

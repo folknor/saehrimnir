@@ -139,7 +139,7 @@ Also advertised:
 
 NOT advertised:
 
-- `NOTIFY`, `COMPRESS`, `MULTIAPPEND`, `LITERAL+`, `BINARY`,
+- `NOTIFY`, `COMPRESS`, `MULTIAPPEND`, `BINARY`,
   `XLIST` (Google extension; client falls back to LIST + attributes).
   Plain `APPEND` is base IMAP4rev1, not a capability, and is served
   (see "Mutation surface").
@@ -559,9 +559,15 @@ has no `MODSEQ` criterion in the mock, so it is not an enabler here.
   quote. One command may occupy at most 1 MiB, lines and literals
   together: a `{n}` past that is refused with a tagged `BAD` instead
   of `+`, so the client sends nothing; a line past it closes the
-  connection with `* BYE`, since it cannot be skipped. `{n+}`
-  (LITERAL+) is not advertised: its octets are consumed and the
-  command refused `BAD`. The mock reads commands as UTF-8 (a
+  connection with `* BYE`, since it cannot be skipped. With `LITERAL+`
+  or `LITERAL-` enabled for the current authentication phase, `{n+}`
+  takes the same literal without a continuation. `LITERAL-` limits
+  each non-synchronizing literal to 4096 octets (RFC 7888). The mock
+  consumes refused non-synchronizing literals within its framing limits
+  and replies with tagged `BAD`, including `[TOOBIG]` for an APPEND
+  that exceeds the LITERAL- limit. An oversized literal beyond the
+  framing limits closes the connection with `* BYE [TOOBIG]`.
+  The mock reads commands as UTF-8 (a
   supported-subset choice, not byte-faithful literal support): a line
   or literal that is not is a tagged `BAD` after the command is framed,
   so the next command is read in step.
@@ -865,7 +871,9 @@ independently replace the ordered CAPABILITY tokens before and after
 authentication. The authenticated list also appears in the tagged
 LOGIN and AUTHENTICATE completion. A configured advertisement is
 literal, including STARTTLS if present. Command support still follows
-the mock implementation.
+the mock implementation. Each list can enable either `LITERAL+` or
+`LITERAL-`; the loader rejects a list containing both. The default
+capability list enables neither extension.
 
 For LIST, `list_children = true` adds `\HasChildren` or
 `\HasNoChildren` based on visible mailbox paths.

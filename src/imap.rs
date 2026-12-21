@@ -326,8 +326,8 @@ async fn run_connection(
                 conn.write_line(&format!("{tag} BAD {reason}")).await?;
                 continue;
             }
-            ReadOutcome::Unframeable => {
-                let _ = conn.write_line("* BYE command too long").await;
+            ReadOutcome::Unframeable(reason) => {
+                let _ = conn.write_line(&format!("* BYE {reason}")).await;
                 return Ok(());
             }
             ReadOutcome::PeerClosed => return Ok(()),
@@ -495,7 +495,7 @@ enum ReadOutcome {
     },
     /// The command cannot be framed, so the stream cannot be resynced:
     /// answer `* BYE` and close.
-    Unframeable,
+    Unframeable(&'static str),
     PeerClosed,
     Shutdown,
 }
@@ -579,9 +579,9 @@ impl Conn {
     /// it ends in a literal marker, read that many octets and the line
     /// that follows. A synchronizing `{n}` is answered `+` before its
     /// octets are read, or refused with a tagged BAD instead (the client
-    /// then abandons the command and sends no octets). `{n+}` is
-    /// LITERAL+, which is not advertised: its octets are already on the
-    /// way, so they are consumed and the command refused once framed.
+    /// then abandons the command and sends no octets). A `{n+}` needs no
+    /// continuation. If refused, its octets are still consumed within
+    /// the framing budget.
     /// Framing counts octets first and checks UTF-8 after, per line and
     /// per text literal, keeping every splice on a char boundary. The
     /// final APPEND literal gets its own size budget and byte buffer.
@@ -606,7 +606,7 @@ impl Conn {
             }
             if raw.last() != Some(&b'\n') {
                 return Ok(if n as u64 == limit {
-                    ReadOutcome::Unframeable
+                    ReadOutcome::Unframeable("command too long")
                 } else {
                     // EOF inside a line.
                     ReadOutcome::PeerClosed
@@ -646,21 +646,45 @@ impl Conn {
                     refusal.get_or_insert("command is not valid UTF-8");
                 }
             }
-            let append_message = !plus
+            let parsed = parse_command_line(&command);
+            let is_append = parsed
+                .as_ref()
+                .is_some_and(|p| p.command.eq_ignore_ascii_case("APPEND"));
+            let append_message = is_append
                 && refusal.is_none()
                 && message.is_none()
                 && text.ends_with(b" ")
-                && parse_command_line(&command).is_some_and(|p| {
-                    p.command.eq_ignore_ascii_case("APPEND") && parse_append(p.args).is_some()
-                });
+                && parsed.is_some_and(|p| parse_append(p.args).is_some());
+            if plus {
+                let capabilities = self.capabilities();
+                match capabilities.split_ascii_whitespace().find(|token| {
+                    token.eq_ignore_ascii_case("LITERAL+") || token.eq_ignore_ascii_case("LITERAL-")
+                }) {
+                    Some(token) if token.eq_ignore_ascii_case("LITERAL-") && len > 4096 => {
+                        refusal.get_or_insert(if is_append {
+                            "[TOOBIG] LITERAL- exceeds 4096 octets"
+                        } else {
+                            "LITERAL- exceeds 4096 octets"
+                        });
+                    }
+                    None => {
+                        refusal.get_or_insert("LITERAL+ is not advertised");
+                    }
+                    _ => {}
+                }
+            }
             if append_message && len > APPEND_LIMIT {
-                return Ok(ReadOutcome::AppendTooBig(tag.unwrap_or_default()));
+                return Ok(if plus {
+                    ReadOutcome::Unframeable("[TOOBIG] APPEND message too large")
+                } else {
+                    ReadOutcome::AppendTooBig(tag.unwrap_or_default())
+                });
             }
             if len > budget && !append_message {
                 if plus {
                     // Its octets are already in flight and too many to
                     // skip: the stream cannot be resynced.
-                    return Ok(ReadOutcome::Unframeable);
+                    return Ok(ReadOutcome::Unframeable("[TOOBIG] literal too large"));
                 }
                 refusal.get_or_insert("literal too large");
             }
@@ -674,8 +698,6 @@ impl Conn {
                     });
                 }
                 self.write_line("+ Ready for literal data").await?;
-            } else {
-                refusal.get_or_insert("LITERAL+ is not advertised");
             }
             let mut payload = vec![0u8; len];
             match self.io.read_exact(&mut payload).await {
