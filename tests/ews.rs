@@ -13,7 +13,7 @@
 //! the dedicated-listener vs Graph-mount response identity (and that
 //! the merge loses no Graph route), FindFolder shallow / deep with
 //! child / item counts, FolderClass and per-folder EffectiveRights,
-//! FindItem default and IdOnly shapes, GetItem body hydration (HTML
+//! FindItem shapes and message-only fields, GetItem body hydration (HTML
 //! preferred) with attachment metadata and per-item not-found,
 //! GetAttachment bytes and per-item invalid-id error, and the streaming
 //! lifecycle (Subscribe, empty heartbeat, raw delivery, NewMailEvent
@@ -658,6 +658,7 @@ async fn find_item_lists_folder_items() {
     let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &body).await;
     assert!(out.contains("<t:ItemId Id=\"pi-eng-001\""), "{out}");
     assert!(!out.contains("<t:Subject>"), "IdOnly leaked subject: {out}");
+    assert!(!out.contains("<t:From>"), "IdOnly leaked From: {out}");
 
     // Unknown folder -> ErrorFolderNotFound.
     let body = envelope(
@@ -672,6 +673,40 @@ async fn find_item_lists_folder_items() {
         ),
         "{out}"
     );
+}
+
+#[tokio::test]
+async fn find_item_limits_from_and_is_read_to_messages() {
+    let (fixture, app) = writes_app();
+    // Keep a legacy public_item in each folder so all three use the mail projection.
+    fixture
+        .write()
+        .unwrap()
+        .public_folders
+        .iter_mut()
+        .find(|folder| folder.id == "pf-ro")
+        .unwrap()
+        .folder_class = "IPF.Contact.Team".into();
+
+    let fields = r#"<t:FieldURI FieldURI="message:From"/><t:FieldURI FieldURI="message:IsRead"/>"#;
+    for (folder, element) in [
+        ("pf-rw", "Message"),
+        ("pf-cal", "CalendarItem"),
+        ("pf-ro", "Contact"),
+    ] {
+        for request in [
+            format!(
+                r#"<m:FindItem><m:ItemShape><t:BaseShape>Default</t:BaseShape></m:ItemShape>
+<m:ParentFolderIds><t:FolderId Id="{folder}"/></m:ParentFolderIds></m:FindItem>"#
+            ),
+            indexed_public_find(folder, 0, fields, ""),
+        ] {
+            let out = ews(&app, &request).await;
+            assert!(out.contains(&format!("<t:{element}><t:ItemId ")), "{out}");
+            assert_eq!(out.contains("<t:From>"), element == "Message", "{out}");
+            assert_eq!(out.contains("<t:IsRead>"), element == "Message", "{out}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1777,7 +1812,11 @@ async fn move_item_mints_a_fresh_id_and_never_reissues() {
         code(&ews(&app, &get_item_body("pi-rw-1")).await),
         "ErrorItemNotFound"
     );
-    let read = ews(&app, &get_item_body("pubitem-6")).await;
+    let (moved_id, key) = change_keys(&out).into_iter().next().unwrap();
+    let page = ews(&app, &indexed_public_find("pf-rw2", 0, "", "")).await;
+    assert_eq!(item_key(&page, &moved_id), key);
+    let read = ews(&app, &get_item_body(&moved_id)).await;
+    assert_eq!(item_key(&read, &moved_id), key);
     assert!(read.contains("<t:ParentFolderId Id=\"pf-rw2\""), "{read}");
     assert!(
         read.contains("<t:Subject>Quarterly numbers</t:Subject>"),
@@ -1791,7 +1830,7 @@ async fn move_item_mints_a_fresh_id_and_never_reissues() {
     assert_eq!(code(&att), "NoError", "{att}");
 
     // Back again: a third id, never the first.
-    let out = ews(&app, &move_body("pubitem-6", "pf-rw")).await;
+    let out = ews(&app, &move_body(&moved_id, "pf-rw")).await;
     assert!(out.contains("<t:ItemId Id=\"pubitem-7\""), "{out}");
     // Same folder: no mint, same id.
     let out = ews(&app, &move_body("pubitem-7", "pf-rw")).await;

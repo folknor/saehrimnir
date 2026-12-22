@@ -161,7 +161,10 @@ so an authored id holding `&` resolves when a client escapes it.
   On the mail path, `IdOnly` emits `ItemId` and any requested fields
   from the supported projection. The default projection also includes
   ItemClass, Subject, DateTimeReceived when present, Categories when
-  nonempty, Flag, From, and IsRead (message elements only).
+  nonempty, and Flag. Only `t:Message` rows include From and IsRead.
+  Legacy `[[public_item]]` rows projected as `t:CalendarItem` or
+  `t:Contact` omit both even when explicitly requested. See Microsoft's
+  [default item properties, table 3](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/property-sets-and-response-shapes-in-ews-in-exchange).
   DateTimeCreated is included when present and requested, or with
   `AllProperties`. An unknown folder returns `ErrorFolderNotFound`.
 - Item class: a `[[public_item]]` has no class of its own and inherits
@@ -179,8 +182,10 @@ so an authored id holding `&` resolves when a client escapes it.
   ItemId, ParentFolderId, ItemClass, Subject, `Body`, `Attachments`
   (metadata only, omitted when there are none), DateTimeReceived,
   Categories (omitted when empty), DateTimeCreated, `HasAttachments`, Flag
-  (`FlagStatus` `Flagged` / `NotFlagged`), ToRecipients, From, and
-  IsRead (message elements only). Omitted fixture timestamps are
+  (`FlagStatus` `Flagged` / `NotFlagged`), ToRecipients and From.
+  Legacy `[[public_item]]` hydration emits ToRecipients and From even
+  on calendar and contact elements. Only messages carry IsRead.
+  Omitted fixture timestamps are
   absent from the response. The shape ignores `BaseShape`: an
   `IdOnly` plus `item:Categories` observation (the client's category
   read-before-write) gets the full item, which the client tolerates. A
@@ -504,6 +509,14 @@ produces `MovedEvent` with both folder ids. A move and flag change in the
 same transition produce one move event. Other membership changes produce creates
 and deletes per affected folder, and an item still in a folder produces a
 modify event when the transition touches it.
+
+Known difference from [Exchange message moves](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/how-to-move-and-copy-email-messages-by-using-ews-in-exchange):
+the mock keeps the Graph REST id across mailbox folder moves. Graph
+`translateExchangeIds` always encodes that id the same way, so
+`OldItemId` and `ItemId` carry the same usable handle in a mailbox
+`MovedEvent`. Only the parent handles differ. Public-folder `MoveItem`
+operations issue replacement ids as described above and do not generate
+mailbox `MovedEvent` notifications.
 
 Folder-object events compare the committed mailbox records before and after
 the transition. Creation emits `CreatedEvent`, deletion emits `DeletedEvent` with

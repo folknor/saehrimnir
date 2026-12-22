@@ -1,4 +1,7 @@
 //! Public-mail FindItem restrictions, sorting and row projection.
+//!
+//! Legacy public items inherit their wire type from the folder. Only
+//! Message rows can carry From and IsRead, even when explicitly requested.
 
 use std::fmt::Write;
 
@@ -227,7 +230,7 @@ fn row(
     if shape.wants("item:Flag") {
         row.push_str(&flag);
     }
-    if shape.wants("message:From") {
+    if element == "Message" && shape.wants("message:From") {
         let _ = write!(
             row,
             "<t:From><t:Mailbox><t:EmailAddress>{}</t:EmailAddress></t:Mailbox></t:From>",

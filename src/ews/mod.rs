@@ -45,7 +45,9 @@
 //! writable (read state, flag, categories, delete, move) with the
 //! folder's `EffectiveRights` enforced; see the public-item writes
 //! section. Streaming events identify the mailbox items and folders touched
-//! by a fixture step.
+//! by a fixture step. Mailbox moves preserve the Graph id and thus the
+//! translated EWS handle in both ItemId and OldItemId. Public moves
+//! mint fresh ids and are outside the streaming subscription scope.
 //!
 //! `ChangeKey`: an item's is `CK-<FNV-1a of its id>-<write revision>`;
 //! the revision advances on every effective write and never goes back,
