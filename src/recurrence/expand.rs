@@ -366,7 +366,9 @@ impl<'a> Series<'a> {
     pub fn max_span(&self) -> Option<SignedDuration> {
         match self.duration {
             Some(d) if !self.all_day => d.max_span(),
-            _ => Some(self.end.duration_since(self.start)),
+            // Generated slots clamp a reversed span to zero. A negative
+            // seek bound would skip live slots beyond the window start.
+            _ => Some(self.end.max(self.start).duration_since(self.start)),
         }
     }
 

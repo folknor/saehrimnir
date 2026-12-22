@@ -241,6 +241,13 @@ The result is `t:CalendarItem` for `IPM.Appointment` and subclasses,
   unique across the tree. An unknown id gives
   `ErrorInvalidAttachmentId` for that entry.
 
+With [`quirks.ews.legacy_message_addresses`](../fixture-format.md#server-quirks),
+legacy `[[public_item]]` rows in calendar and contact folders can also
+carry message addresses. `FindItem` includes `From` by default or when
+requested. `GetItem` includes `From` and `ToRecipients`. `IsRead` remains
+message-only. The separate public calendar and contact models are
+unaffected.
+
 ### Public mail polling
 
 Mail `FindItem` evaluates a `Restriction` over `item:DateTimeReceived`,
@@ -378,6 +385,14 @@ rejects the entire `t:ItemChange` with `ErrorInvalidPropertySet`.
 The same applies to an empty update, unsupported field path or invalid
 field value. Even valid edits in that change leave the item and its
 `ChangeKey` untouched. Other changes in the request still run.
+
+With [`quirks.ews.partial_update_item`](../fixture-format.md#server-quirks),
+the server skips unknown actions in the EWS types namespace when the
+same `t:Updates` contains at least one supported edit. For example,
+setting `IsRead` and appending a category can return `NoError` with only
+the read flag changed. Check both fields with `GetItem`. An unknown
+action alone, a foreign action namespace or a malformed set or delete
+still rejects the whole change. Rights and key checks still apply.
 
 Only `ConflictResolution="NeverOverwrite"` checks the item key.
 A missing or blank key gives `ErrorChangeKeyRequiredForWriteOperations`

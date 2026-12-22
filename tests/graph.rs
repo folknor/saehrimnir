@@ -7080,3 +7080,425 @@ async fn graph_raw_mime_projects_html_and_serves_decoded_attachment() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(bytes, [0, 1, 255]);
 }
+
+// Server quirks. Load the same baseline for both sides of each wire comparison.
+fn graph_quirks(path: &str, configure: impl FnOnce(&mut graph::Quirks)) -> saehrimnir::web::Router {
+    let mut fix = fixture::load(std::path::Path::new(path)).unwrap();
+    configure(&mut fix.quirks.graph);
+    graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
+}
+
+#[tokio::test]
+async fn graph_quirks_category_ids_and_renames_are_independent() {
+    let primary = "/v1.0/me/outlook/masterCategories";
+    let secondary = "/v1.0/users/account-secondary/outlook/masterCategories";
+    for (ids, rename) in [(false, false), (true, false), (false, true), (true, true)] {
+        let app = graph_quirks("fixtures/multi-account-small.toml", |q| {
+            q.client_category_ids = ids;
+            q.rename_categories = rename;
+        });
+        for id in [
+            json!(null),
+            json!(""),
+            json!("cat-primary-work"),
+            json!("cat-secondary-urgent"),
+        ] {
+            let (status, _) = send_json(
+                &app,
+                "POST",
+                secondary,
+                Some(json!({"id":id,"displayName":"Duplicate"})),
+            )
+            .await;
+            assert!(status.is_client_error());
+        }
+        let supplied = json!({"id":"mock-category-8","displayName":"Import"});
+        let (status, created) = send_json(&app, "POST", secondary, Some(supplied.clone())).await;
+        if ids {
+            assert_eq!(status, StatusCode::CREATED);
+            assert_eq!(created, supplied);
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let path = format!("{primary}/cat-primary-work");
+        let (_, before) = get_json_with(app.clone(), &path).await;
+        let (status, _) = send_json(
+            &app,
+            "PATCH",
+            &path,
+            Some(json!({"displayName":null,"color":"preset2"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = send_json(
+            &app,
+            "PATCH",
+            &path,
+            Some(json!({"displayName":"Renamed","color":"preset5"})),
+        )
+        .await;
+        assert_eq!(
+            status,
+            if rename {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        );
+        let (_, list) = get_json_with(app.clone(), primary).await;
+        assert_eq!(list["value"].as_array().unwrap().len(), 1);
+        if rename {
+            assert_eq!(
+                list["value"][0],
+                json!({"id":"cat-primary-work","displayName":"Renamed","color":"preset5"})
+            );
+        } else {
+            assert_eq!(list["value"][0], before);
+        }
+        let (_, list) = get_json_with(app.clone(), secondary).await;
+        assert_eq!(
+            list["value"].as_array().unwrap().len(),
+            if ids { 2 } else { 1 }
+        );
+        if ids {
+            assert_eq!(list["value"][1], supplied);
+        }
+        let (_, next) = send_json(&app, "POST", primary, Some(json!({"displayName":"Next"}))).await;
+        assert_eq!(
+            next["id"],
+            if ids {
+                "mock-category-9"
+            } else {
+                "mock-category-3"
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn graph_quirks_category_counter_cannot_wrap_after_deletion() {
+    let fix = lua::load_source(
+        r#"
+        fixture({ name = "category-counter" })
+        account({ id = "a", name = "a@example.test" })
+        quirks({ graph = { client_category_ids = true } })
+        "#,
+        "category-counter",
+    )
+    .unwrap();
+    let app = graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)));
+    let path = "/v1.0/me/outlook/masterCategories";
+    let id = format!("mock-category-{}", u64::MAX);
+    let body = json!({"id":id,"displayName":"Last"});
+    let (status, _) = send_json(&app, "POST", path, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = send_json(&app, "DELETE", &format!("{path}/{id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send_json(&app, "POST", path, Some(json!({"displayName":"Next"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, list) = get_json_with(app, path).await;
+    assert_eq!(list["value"], json!([]));
+}
+
+#[tokio::test]
+async fn graph_quirks_lossy_categories_keep_system_flags_separate() {
+    for enabled in [false, true] {
+        let app = graph_quirks("fixtures/multi-account-small.toml", |q| {
+            q.lossy_message_categories = enabled;
+        });
+        for url in [
+            "/me/messages/email-primary-001",
+            "/users/account-secondary/messages/email-secondary-001",
+        ] {
+            let path = format!("/v1.0{url}");
+            let patch =
+                json!({"isRead":true,"categories":["Work",null,"$draft","$flagged","Work","work"]});
+            let (status, _) = send_json(&app, "PATCH", &path, Some(patch)).await;
+            assert_eq!(status.as_u16(), if enabled { 200 } else { 400 });
+            let (_, stored) = get_json_with(app.clone(), &path).await;
+            assert_eq!(
+                stored["categories"],
+                if enabled {
+                    json!(["Work", "work"])
+                } else {
+                    json!([])
+                }
+            );
+            assert_eq!(stored["isRead"], enabled);
+            assert_eq!(stored["isDraft"], false);
+            assert_eq!(stored["flag"]["flagStatus"], "notFlagged");
+
+            let (_, batch) = post_batch(app.clone(), &json!({"requests":[
+                {"id":"1","method":"PATCH","url":url,"body":{"categories":"Ignored","importance":"high"}},
+                {"id":"2","method":"GET","url":url},
+                {"id":"3","method":"PATCH","url":url,"body":{"categories":["New","$draft",42]}},
+                {"id":"4","method":"GET","url":url}
+            ]})).await;
+            let rows = &batch["responses"];
+            for i in [0, 2] {
+                assert_eq!(
+                    rows[i]["status"],
+                    if enabled { 200 } else { 400 },
+                    "{batch}"
+                );
+            }
+            assert_eq!(rows[1]["body"]["categories"], stored["categories"]);
+            assert_eq!(
+                rows[1]["body"]["importance"],
+                if enabled { "high" } else { "normal" }
+            );
+            assert_eq!(
+                rows[3]["body"]["categories"],
+                if enabled { json!(["New"]) } else { json!([]) }
+            );
+            assert_eq!(rows[3]["body"]["isDraft"], false);
+            assert_eq!(rows[3]["body"]["isRead"], enabled);
+        }
+    }
+}
+
+#[tokio::test]
+async fn graph_quirks_lossy_attendees_on_create_patch_and_occurrence() {
+    let rows = json!([
+        {"emailAddress":{"address":"guest@example.com","name":false},"type":"guest","status":{"response":"maybe"}},
+        {"emailAddress":{"address":"invalid"}},
+        {},
+        {"emailAddress":{"address":"room@example.com","name":"Room"},"type":"resource","status":{"response":"accepted"}}
+    ]);
+    for enabled in [false, true] {
+        let app = graph_quirks("fixtures/calendar-recurrence-small.toml", |q| {
+            q.lossy_attendees = enabled;
+        });
+        for (method, path) in [
+            ("POST", "/v1.0/users/account-1/calendar/events"),
+            ("PATCH", "/v1.0/me/events/ev-single"),
+            (
+                "PATCH",
+                "/v1.0/users/account-1/events/ev-weekly_20260119T090000Z",
+            ),
+        ] {
+            let mut body = json!({"attendees":rows, "subject":"Roster"});
+            if method == "POST" {
+                body["start"] = json!({"dateTime":"2026-03-01T09:00:00Z"});
+                body["end"] = json!({"dateTime":"2026-03-01T10:00:00Z"});
+            }
+            let (status, result) = send_json(&app, method, path, Some(body)).await;
+            if !enabled {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+                continue;
+            }
+            assert!(status.is_success(), "{result}");
+            let uri = format!("/v1.0/me/events/{}", result["id"].as_str().unwrap());
+            let (_, saved) = get_json_with(app.clone(), &uri).await;
+            assert_eq!(saved["subject"], "Roster");
+            let attendees = &saved["attendees"];
+            assert_eq!(attendees.as_array().unwrap().len(), 2);
+            assert_eq!(
+                attendees[0]["emailAddress"],
+                json!({"address":"guest@example.com","name":""})
+            );
+            assert_eq!(attendees[0]["type"], "required");
+            assert_eq!(attendees[0]["status"]["response"], "notResponded");
+            assert_eq!(attendees[1]["type"], "resource");
+            assert_eq!(attendees[1]["status"]["response"], "accepted");
+            let (status, patched) = send_json(
+                &app,
+                "PATCH",
+                &uri,
+                Some(json!({"attendees":null,"subject":"Kept"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(patched["attendees"], *attendees);
+        }
+    }
+}
+
+const PERSONAL_EVENTS: &str = "/v1.0/users/account-1/calendars/cal-personal/events";
+const PERSONAL_VIEW: &str = "/v1.0/me/calendars/cal-personal/calendarView?startDateTime=2026-04-01T00:00:00Z&endDateTime=2026-07-01T00:00:00Z";
+
+fn april_event() -> Value {
+    json!({
+        "start":{"dateTime":"2026-04-01T09:00:00Z"},
+        "end":{"dateTime":"2026-04-01T10:00:00Z"}
+    })
+}
+
+#[tokio::test]
+async fn graph_quirks_reversed_timed_events_keep_endpoints_and_all_day_validation() {
+    for enabled in [false, true] {
+        let app = graph_quirks("fixtures/graph-calendar-small.toml", |q| {
+            q.reversed_timed_events = enabled;
+        });
+        let mut event = april_event();
+        event["end"]["dateTime"] = json!("2026-03-22T09:00:00Z");
+        let (status, created) = send_json(&app, "POST", PERSONAL_EVENTS, Some(event.clone())).await;
+        assert_eq!(status.as_u16(), if enabled { 201 } else { 400 });
+        let path = "/v1.0/me/events/ev-001";
+        let (status, _) = send_json(&app, "PATCH", path, Some(event.clone())).await;
+        assert_eq!(status.as_u16(), if enabled { 200 } else { 400 });
+        let (_, stored) = get_json_with(app.clone(), path).await;
+        assert_eq!(
+            stored["end"]["dateTime"] == event["end"]["dateTime"],
+            enabled
+        );
+        let all_day = json!({
+            "isAllDay":true,
+            "start":{"dateTime":"2026-04-01T00:00:00Z"},
+            "end":{"dateTime":"2026-03-31T00:00:00Z"}
+        });
+        let (status, _) = send_json(&app, "POST", PERSONAL_EVENTS, Some(all_day)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        if enabled {
+            assert_eq!(created["end"]["dateTime"], event["end"]["dateTime"]);
+            let (_, view) = get_json_with(app.clone(), PERSONAL_VIEW).await;
+            assert_eq!(view["value"], json!([]));
+            // Generated occurrences have zero duration. Seeking to a window
+            // must not skip them by subtracting the master's negative span.
+            let daily = json!({"recurrence":{"pattern":{"type":"daily"},"range":{}}});
+            let (status, _) = send_json(&app, "PATCH", path, Some(daily)).await;
+            assert_eq!(status, StatusCode::OK);
+            let (_, view) = get_json_with(app, "/v1.0/me/calendars/cal-work/calendarView?startDateTime=2026-05-01T00:00:00Z&endDateTime=2026-05-03T00:00:00Z").await;
+            assert_eq!(view["value"].as_array().unwrap().len(), 2, "{view}");
+            assert_eq!(view["value"][0]["start"], view["value"][0]["end"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn graph_quirks_lenient_recurrence_defaults_optional_fields_only() {
+    for enabled in [false, true] {
+        let app = graph_quirks("fixtures/graph-calendar-small.toml", |q| {
+            q.lenient_recurrence = enabled;
+        });
+        let mut event = april_event();
+        event["recurrence"] = json!({
+            "pattern":{"type":"weekly","interval":0,"daysOfWeek":"wednesday","firstDayOfWeek":false},
+            "range":{"type":null,"startDate":"bad","recurrenceTimeZone":2}
+        });
+        let (status, created) = send_json(&app, "POST", PERSONAL_EVENTS, Some(event)).await;
+        assert_eq!(status.as_u16(), if enabled { 201 } else { 400 });
+        if !enabled {
+            continue;
+        }
+        let rule = &created["recurrence"];
+        assert_eq!(
+            rule["pattern"],
+            json!({"type":"weekly","interval":1,"daysOfWeek":["wednesday"],"firstDayOfWeek":"sunday"})
+        );
+        assert_eq!(rule["range"]["type"], "noEnd");
+        assert_eq!(rule["range"]["startDate"], "2026-04-01");
+        let path = format!("/v1.0/me/events/{}", created["id"].as_str().unwrap());
+        for bad in [
+            json!({"pattern":{"type":"relativeYearly","daysOfWeek":["wednesday"]},"range":{}}),
+            json!({"pattern":{"type":"weekly","daysOfWeek":["bad"]},"range":{}}),
+            json!({"pattern":{"type":"daily"},"range":{"type":"numbered"}}),
+            json!({"pattern":{"type":"daily"},"range":{"type":"endDate"}}),
+            json!({"pattern":{"type":"daily"},"range":{"recurrenceTimeZone":"Unknown/Zone"}}),
+        ] {
+            let (status, _) =
+                send_json(&app, "PATCH", &path, Some(json!({"recurrence":bad}))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let yearly = json!({"recurrence":{"pattern":{"type":"absoluteYearly","month":13,"dayOfMonth":-1},"range":{}}});
+        let (status, _) = send_json(&app, "PATCH", &path, Some(yearly)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, saved) = get_json_with(app.clone(), &path).await;
+        assert_eq!(
+            saved["recurrence"]["pattern"],
+            json!({"type":"absoluteYearly","month":4,"dayOfMonth":1,"interval":1})
+        );
+        let (_, view) = get_json_with(app, PERSONAL_VIEW).await;
+        assert_eq!(view["value"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn graph_quirks_yearly_month_and_numbered_range_change_the_actual_slots() {
+    for (monthly, unbounded) in [(false, false), (true, false), (false, true), (true, true)] {
+        let app = graph_quirks("fixtures/graph-calendar-small.toml", |q| {
+            q.yearly_day_in_every_month = monthly;
+            q.unbounded_numbered_range = unbounded;
+        });
+        let mut event = april_event();
+        let pattern = json!({"type":"absoluteYearly","dayOfMonth":1});
+        event["recurrence"] =
+            json!({"pattern":pattern, "range":{"type":"numbered","numberOfOccurrences":2}});
+        let (status, created) = send_json(&app, "POST", PERSONAL_EVENTS, Some(event)).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created.get("recurrence").is_none(), monthly);
+        let (_, view) = get_json_with(app.clone(), PERSONAL_VIEW).await;
+        assert_eq!(
+            view["value"].as_array().unwrap().len(),
+            if monthly { 2 } else { 1 }
+        );
+        let path = format!("/v1.0/me/events/{}", created["id"].as_str().unwrap());
+        for range in [
+            json!({"type":"numbered"}),
+            json!({"type":"numbered","numberOfOccurrences":"2"}),
+        ] {
+            let patch = json!({"recurrence":{"pattern":pattern,"range":range}});
+            let (status, _) = send_json(&app, "PATCH", &path, Some(patch)).await;
+            assert_eq!(status.as_u16(), if unbounded { 200 } else { 400 });
+        }
+        let (_, saved) = get_json_with(app.clone(), &path).await;
+        if !monthly {
+            assert_eq!(
+                saved["recurrence"]["range"]["type"],
+                if unbounded { "noEnd" } else { "numbered" }
+            );
+        }
+        let (_, view) = get_json_with(app, PERSONAL_VIEW).await;
+        let dates: Vec<_> = view["value"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| &v["start"]["dateTime"].as_str().unwrap()[..10])
+            .collect();
+        let mut expected = vec!["2026-04-01"];
+        if monthly {
+            expected.push("2026-05-01");
+            if unbounded {
+                expected.push("2026-06-01");
+            }
+        }
+        assert_eq!(dates, expected);
+    }
+}
+
+#[tokio::test]
+async fn graph_quirks_calendar_links_drop_only_top_and_delta_keeps_page_size() {
+    let app = graph_quirks("fixtures/graph-calendar-small.toml", |q| {
+        q.omit_calendar_top = true;
+    });
+    let (_, created) = send_json(
+        &app,
+        "POST",
+        "/v1.0/me/calendar/events",
+        Some(april_event()),
+    )
+    .await;
+    for prefix in ["me", "users/test%40example.com"] {
+        for collection in ["events", "calendarView"] {
+            let path = format!("/v1.0/{prefix}/calendars/cal%2Dwork/{collection}");
+            let mut query = "$select=id%2Csubject".to_owned();
+            if collection == "calendarView" {
+                query.push_str(&format!("&{CAL_WINDOW}"));
+            }
+            let uri = format!("{path}?%24skip=0&%24top=1&{query}");
+            let (_, first) = get_json_with(app.clone(), &uri).await;
+            assert_eq!(first["value"].as_array().unwrap().len(), 1);
+            let next = link_path(&first, "@odata.nextLink");
+            assert_eq!(next, format!("{path}?{query}&$skiptoken=s.1"));
+            let (_, rest) = get_json_with(app.clone(), &next).await;
+            assert_eq!(rest["value"][0]["id"], "ev-002");
+            assert_eq!(rest["value"][1]["id"], created["id"]);
+            assert!(rest.get("@odata.nextLink").is_none());
+        }
+    }
+    let delta = format!("/v1.0/me/calendars/cal-work/calendarView/delta?$top=1&{CAL_WINDOW}");
+    let (_, first) = get_json_with(app.clone(), &delta).await;
+    let (_, second) = get_json_with(app, &link_path(&first, "@odata.nextLink")).await;
+    assert_eq!(second["value"].as_array().unwrap().len(), 1);
+    assert!(second.get("@odata.nextLink").is_some());
+}

@@ -1994,7 +1994,9 @@ fn patch_message_core(
     // `Fixture::replace_email_content`); a replayed edit, or one that
     // only touches flags, keeps the email, its id and its UIDs.
     let content_changed = !stored.same_content(&email);
-    if let Err(r) = apply_graph_message_patch(&mut email, body) {
+    if let Err(r) =
+        apply_graph_message_patch(&mut email, body, fix.quirks.graph.lossy_message_categories)
+    {
         return WriteOutcome::Refused(r);
     }
     fix.mutate(|f| {
@@ -2136,7 +2138,11 @@ fn move_message_core(
 
 /// Apply Graph message PATCH fields to the fixture email's keyword set.
 /// See `patch_message_impl` for the mapping.
-fn apply_graph_message_patch(email: &mut Email, body: &Value) -> Result<(), xprops::Refusal> {
+fn apply_graph_message_patch(
+    email: &mut Email,
+    body: &Value,
+    lossy_categories: bool,
+) -> Result<(), xprops::Refusal> {
     if let Some(read) = body.get("isRead").and_then(Value::as_bool) {
         set_system_keyword(&mut email.keywords, "$seen", read);
     }
@@ -2157,15 +2163,23 @@ fn apply_graph_message_patch(email: &mut Email, body: &Value) -> Result<(), xpro
                 "categories must be an array of strings without a leading $".into(),
             )
         };
-        let cats = value.as_array().ok_or_else(invalid)?;
+        let Some(cats) = value.as_array() else {
+            return if lossy_categories {
+                Ok(())
+            } else {
+                Err(invalid())
+            };
+        };
         // Only user keywords are replaceable. System flags have their own
         // write rules, including the draft content gate above.
         email.keywords.retain(|k| k.starts_with('$'));
         for c in cats {
-            let name = c
-                .as_str()
-                .filter(|s| !s.starts_with('$'))
-                .ok_or_else(invalid)?;
+            let Some(name) = c.as_str().filter(|s| !s.starts_with('$')) else {
+                if lossy_categories {
+                    continue;
+                }
+                return Err(invalid());
+            };
             if !email.keywords.iter().any(|k| k == name) {
                 email.keywords.push(name.to_owned());
             }

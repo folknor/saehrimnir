@@ -32,7 +32,7 @@ use crate::web::{
 use http::{HeaderMap, StatusCode};
 use serde_json::{Map, Value, json};
 
-use super::{AppState, error, odata, ok_json};
+use super::{AppState, Quirks, error, odata, ok_json};
 use crate::fixture::{
     Calendar, CalendarAddress, Event, EventParticipant, Fixture, MutationDiff, ParticipationStatus,
 };
@@ -718,8 +718,13 @@ async fn get_calendar(State(state): State<AppState>, Path(path): Path<CalendarPa
 }
 
 /// Both ordinary event collections replay the request on the mock listener.
-/// Keep the encoded path and every query parameter except the old offset.
-fn calendar_next_link(headers: &HeaderMap, uri: &http::Uri, next_skip: usize) -> String {
+/// Keep the encoded path and replace the offset. Only the page size is optional.
+fn calendar_next_link(
+    headers: &HeaderMap,
+    uri: &http::Uri,
+    next_skip: usize,
+    omit_top: bool,
+) -> String {
     let mut parts: Vec<&str> = uri
         .query()
         .unwrap_or_default()
@@ -728,7 +733,7 @@ fn calendar_next_link(headers: &HeaderMap, uri: &http::Uri, next_skip: usize) ->
             !seg.is_empty()
                 && !odata::parse_query_pairs(seg)
                     .iter()
-                    .any(|(k, _)| k == "$skip" || k == "$skiptoken")
+                    .any(|(k, _)| k == "$skip" || k == "$skiptoken" || (omit_top && k == "$top"))
         })
         .collect();
     let skiptoken = format!("$skiptoken=s.{next_skip}");
@@ -826,7 +831,14 @@ fn event_page(
             ("calendarView", page, rows.next().is_some())
         }
     };
-    let next_link = has_more.then(|| calendar_next_link(headers, uri, skip + page.len()));
+    let next_link = has_more.then(|| {
+        calendar_next_link(
+            headers,
+            uri,
+            skip + page.len(),
+            fixture.quirks.graph.omit_calendar_top,
+        )
+    });
     let context = format!(
         "https://graph.microsoft.com/v1.0/$metadata#me/calendars(\"{calendar}\")/{resource}"
     );
@@ -1428,7 +1440,12 @@ fn patch_occurrence(
         .find(|c| c.id == master.calendar_id && c.account_id == master.account_id)
         .and_then(|c| c.time_zone.clone());
     let mut eff = master.materialize(occ);
-    apply_event_patch(&mut eff, &Value::Object(body), calendar_zone)?;
+    apply_event_patch(
+        &mut eff,
+        &Value::Object(body),
+        calendar_zone,
+        fix.quirks.graph,
+    )?;
     let stamp = occ.stamp();
     let mut ov = master.overrides.get(&stamp).cloned().unwrap_or_default();
     let (start_given, end_given) = (obj.contains_key("start"), obj.contains_key("end"));
@@ -1461,7 +1478,7 @@ fn patch_occurrence(
     if obj.contains_key("location") {
         ov.location = Some(eff.location.clone());
     }
-    if obj.contains_key("attendees") {
+    if obj.get("attendees").is_some_and(Value::is_array) {
         // The replacement list carries each attendee's own status.
         ov.participants = Some(eff.participants.clone());
         ov.statuses.clear();
@@ -1509,7 +1526,11 @@ fn patch_occurrence(
 /// all-day that would carry exclusions into the other kind, and a series
 /// whose start is not an occurrence of its pattern (Graph would move the
 /// first occurrence; the mock refuses instead of injecting the start).
-fn check_graph_series(before: Option<&Event>, after: &Event) -> Result<(), Response> {
+fn check_graph_series(
+    before: Option<&Event>,
+    after: &Event,
+    quirks: Quirks,
+) -> Result<(), Response> {
     let bad = |m: &str| error(StatusCode::BAD_REQUEST, "ErrorInvalidRequest", m);
     if let Some(b) = before
         && b.is_all_day != after.is_all_day
@@ -1527,7 +1548,7 @@ fn check_graph_series(before: Option<&Event>, after: &Event) -> Result<(), Respo
             "a series with extra occurrences cannot switch between timed and all-day",
         ));
     }
-    if after.end < after.start {
+    if after.end < after.start && (after.is_all_day || !quirks.reversed_timed_events) {
         return Err(bad("the event ends before it starts"));
     }
     after.check_series().map_err(|m| bad(&m))?;
@@ -1618,11 +1639,12 @@ async fn create_event(
         if let Err(resp) = deny_unwritable(&fix, &account_id, &calendar_id) {
             return resp;
         }
-        let mut event = match build_event_from_create(&account_id, &calendar_id, &parsed) {
-            Ok(e) => e,
-            Err(resp) => return *resp,
-        };
-        if let Err(resp) = check_graph_series(None, &event) {
+        let mut event =
+            match build_event_from_create(&account_id, &calendar_id, &parsed, fix.quirks.graph) {
+                Ok(e) => e,
+                Err(resp) => return *resp,
+            };
+        if let Err(resp) = check_graph_series(None, &event, fix.quirks.graph) {
             return resp;
         }
         event.id = fix.mint_event_id();
@@ -1707,10 +1729,10 @@ async fn patch_event_impl(
             .iter()
             .find(|c| c.id == clone.calendar_id && c.account_id == clone.account_id)
             .and_then(|c| c.time_zone.clone());
-        if let Err(resp) = apply_event_patch(&mut clone, &parsed, zone_name) {
+        if let Err(resp) = apply_event_patch(&mut clone, &parsed, zone_name, fix.quirks.graph) {
             return *resp;
         }
-        if let Err(resp) = check_graph_series(Some(&base), &clone) {
+        if let Err(resp) = check_graph_series(Some(&base), &clone, fix.quirks.graph) {
             return resp;
         }
         if let Err(m) = clone.settle_overrides(&base) {
@@ -1840,6 +1862,7 @@ fn build_event_from_create(
     account_id: &str,
     calendar_id: &str,
     body: &Value,
+    quirks: Quirks,
 ) -> Result<Event, Box<Response>> {
     let obj = body.as_object().ok_or_else(|| {
         Box::new(error(
@@ -1860,7 +1883,8 @@ fn build_event_from_create(
         .unwrap_or(false);
     let start = parse_graph_datetime(obj.get("start"), "start").map_err(bad)?;
     let end = parse_graph_datetime(obj.get("end"), "end").map_err(bad)?;
-    let recurrence_zone = graph_recurrence_zone(obj.get("recurrence")).map_err(bad)?;
+    let recurrence_zone =
+        graph_recurrence_zone(obj.get("recurrence"), quirks.lenient_recurrence).map_err(bad)?;
     let times = resolve_graph_times(GraphTimeWrite {
         start: Some(start),
         end: Some(end),
@@ -1889,7 +1913,7 @@ fn build_event_from_create(
         .map(str::to_string);
     let attendees = obj
         .get("attendees")
-        .map(parse_graph_attendees)
+        .map(|v| parse_graph_attendees(v, quirks.lossy_attendees))
         .transpose()
         .map_err(bad)?
         .unwrap_or_default();
@@ -1929,7 +1953,8 @@ fn build_event_from_create(
         overrides: Default::default(),
     };
     if let Some(v) = obj.get("recurrence") {
-        event.recurrence_rule = parse_graph_recurrence(v, event.anchor_civil()).map_err(bad)?;
+        event.recurrence_rule =
+            parse_graph_recurrence(v, event.anchor_civil(), quirks).map_err(bad)?;
     }
     Ok(event)
 }
@@ -1940,6 +1965,7 @@ fn apply_event_patch(
     event: &mut Event,
     body: &Value,
     calendar_zone: Option<String>,
+    quirks: Quirks,
 ) -> Result<(), Box<Response>> {
     let obj = body.as_object().ok_or_else(|| {
         Box::new(error(
@@ -1988,7 +2014,8 @@ fn apply_event_patch(
         .map(|v| parse_graph_datetime(Some(v), "end"))
         .transpose()
         .map_err(bad)?;
-    let recurrence_zone = graph_recurrence_zone(obj.get("recurrence")).map_err(bad)?;
+    let recurrence_zone =
+        graph_recurrence_zone(obj.get("recurrence"), quirks.lenient_recurrence).map_err(bad)?;
     if start.is_some() || end.is_some() || recurrence_zone.is_some() {
         let start_given = start.is_some();
         let times = resolve_graph_times(GraphTimeWrite {
@@ -2067,9 +2094,10 @@ fn apply_event_patch(
                     .and_then(Value::as_str)
                     .map(str::to_string);
             }
+            "attendees" if quirks.lossy_attendees && !v.is_array() => {}
             "attendees" => {
                 event.participants = crate::fixture::replace_mailbox_attendees(
-                    parse_graph_attendees(v).map_err(bad)?,
+                    parse_graph_attendees(v, quirks.lossy_attendees).map_err(bad)?,
                     &event.participants,
                     |row, old| row.graph_type() == old.graph_type(),
                     |_, _| true,
@@ -2077,7 +2105,7 @@ fn apply_event_patch(
             }
             "recurrence" => {
                 event.recurrence_rule =
-                    parse_graph_recurrence(v, event.anchor_civil()).map_err(bad)?;
+                    parse_graph_recurrence(v, event.anchor_civil(), quirks).map_err(bad)?;
                 // A Graph recurrence is the whole schedule: the dates it
                 // does not say go (edits on surviving slots carry).
                 event.recurrence_exdates.clear();
@@ -2226,16 +2254,22 @@ fn resolve_graph_times(w: GraphTimeWrite) -> Result<ResolvedTimes, String> {
 
 /// `recurrence.range.recurrenceTimeZone` as the event would store it:
 /// `None` when absent, `Some(None)` for UTC.
-fn graph_recurrence_zone(recurrence: Option<&Value>) -> Result<Option<Option<String>>, String> {
+fn graph_recurrence_zone(
+    recurrence: Option<&Value>,
+    lenient: bool,
+) -> Result<Option<Option<String>>, String> {
     let Some(z) = recurrence
         .and_then(|r| r.get("range"))
         .and_then(|r| r.get("recurrenceTimeZone"))
     else {
         return Ok(None);
     };
-    let z = z
-        .as_str()
-        .ok_or("recurrence.range.recurrenceTimeZone must be a string")?;
+    let Some(z) = z.as_str() else {
+        if lenient {
+            return Ok(None);
+        }
+        return Err("recurrence.range.recurrenceTimeZone must be a string".into());
+    };
     let tz = crate::timeutil::resolve_zone(z, crate::timeutil::ZoneIds::IanaAndWindows)
         .ok_or_else(|| format!("unknown recurrence.range.recurrenceTimeZone '{z}'"))?;
     Ok(Some(crate::timeutil::stored_zone_name(&tz)))
@@ -2287,21 +2321,30 @@ fn canonical_frame(name: &str) -> String {
         .map_or_else(|| name.to_string(), |tz| frame_name(&tz))
 }
 
-fn parse_graph_attendees(value: &Value) -> Result<Vec<EventParticipant>, String> {
-    value
-        .as_array()
-        .ok_or("attendees must be an array")?
-        .iter()
-        .enumerate()
-        .map(|(i, v)| parse_graph_attendee(v).map_err(|why| format!("attendees[{i}].{why}")))
-        .collect()
+fn parse_graph_attendees(value: &Value, lossy: bool) -> Result<Vec<EventParticipant>, String> {
+    let Some(rows) = value.as_array() else {
+        if lossy {
+            return Ok(Vec::new());
+        }
+        return Err("attendees must be an array".into());
+    };
+    let mut participants = Vec::new();
+    for (i, v) in rows.iter().enumerate() {
+        match parse_graph_attendee(v, lossy) {
+            Ok(row) => participants.push(row),
+            Err(_) if lossy => continue,
+            Err(why) => return Err(format!("attendees[{i}].{why}")),
+        }
+    }
+    Ok(participants)
 }
 
-fn parse_graph_attendee(v: &Value) -> Result<EventParticipant, &'static str> {
+fn parse_graph_attendee(v: &Value, lossy: bool) -> Result<EventParticipant, &'static str> {
     let email = &v["emailAddress"];
     let name = match &email["name"] {
         Value::Null => None,
         Value::String(s) => (!s.is_empty()).then(|| s.clone()),
+        _ if lossy => None,
         _ => return Err("emailAddress.name must be a string"),
     };
     let address = email["address"]
@@ -2310,16 +2353,21 @@ fn parse_graph_attendee(v: &Value) -> Result<EventParticipant, &'static str> {
         .ok_or("emailAddress.address must be a valid mailbox")?;
     let mut row = EventParticipant::new(address);
     if let Some(status) = v.get("status") {
-        row.status = status["response"]
+        if let Some(response) = status["response"]
             .as_str()
             .and_then(ParticipationStatus::parse)
-            .ok_or("status.response must be a recognized RSVP")?;
+        {
+            row.status = response;
+        } else if !lossy {
+            return Err("status.response must be a recognized RSVP");
+        }
     }
     if let Some(t) = v.get("type") {
         match t.as_str() {
             Some("required") => {}
             Some("optional") => row.roles = std::collections::BTreeSet::from(["optional".into()]),
             Some("resource") => row.kind = Some("resource".into()),
+            _ if lossy => {}
             _ => return Err("type must be required, optional or resource"),
         }
     }
@@ -2974,11 +3022,13 @@ fn graph_index_to_ordinal(index: &str) -> Option<i32> {
 fn parse_graph_recurrence(
     v: &Value,
     start: jiff::civil::DateTime,
+    quirks: Quirks,
 ) -> Result<Option<String>, String> {
     use crate::recurrence::{ByDay, Frequency, ParsedRule, Weekday};
     if v.is_null() {
         return Ok(None);
     }
+    let lenient = quirks.lenient_recurrence;
     let refuse = |what: &str| format!("recurrence: {what}");
     let obj = v.as_object().ok_or_else(|| refuse("must be an object"))?;
     let pattern = obj
@@ -2999,9 +3049,13 @@ fn parse_graph_recurrence(
         let Some(days) = pattern.get("daysOfWeek") else {
             return Ok(Vec::new());
         };
-        days.as_array()
-            .ok_or_else(|| refuse("daysOfWeek must be an array"))?
-            .iter()
+        let Some(days) = days.as_array() else {
+            if lenient {
+                return Ok(Vec::new());
+            }
+            return Err(refuse("daysOfWeek must be an array"));
+        };
+        days.iter()
             .map(|d| {
                 d.as_str()
                     .and_then(Weekday::parse_long)
@@ -3018,49 +3072,40 @@ fn parse_graph_recurrence(
         };
         let index = match pattern.get("index") {
             None => "first",
-            Some(v) => v
-                .as_str()
-                .filter(|s| graph_index_to_ordinal(s).is_some())
-                .ok_or_else(|| refuse(&format!("index {v} is not first..fourth or last")))?,
+            Some(v) => match v.as_str().filter(|s| graph_index_to_ordinal(s).is_some()) {
+                Some(index) => index,
+                None if lenient => "first",
+                None => return Err(refuse(&format!("index {v} is not first..fourth or last"))),
+            },
         };
         Ok(ByDay {
             ordinal: graph_index_to_ordinal(index),
             weekday: *day,
         })
     };
-    // Only omission supplies a default. A malformed selector would
-    // otherwise change the set of dates the client asked for.
-    let month = || {
-        pattern
-            .get("month")
-            .map(|v| {
-                v.as_u64()
-                    .and_then(|n| u8::try_from(n).ok())
-                    .filter(|m| (1..=12).contains(m))
-                    .ok_or_else(|| refuse("month must be an integer from 1 to 12"))
-            })
-            .transpose()
+    // Check only selectors used by the chosen pattern. Defaulting a bad
+    // optional value must never supply a required relative-yearly month.
+    let selector = |key: &str, max: u64| {
+        let Some(value) = pattern.get(key) else {
+            return Ok(None);
+        };
+        let n = value.as_u64().filter(|n| (1..=max).contains(n));
+        if n.is_none() && !lenient {
+            return Err(refuse(&format!("{key} must be an integer from 1 to {max}")));
+        }
+        Ok(n)
     };
-    let day_of_month = || {
-        pattern
-            .get("dayOfMonth")
-            .map(|v| {
-                v.as_u64()
-                    .and_then(|n| i8::try_from(n).ok())
-                    .filter(|d| (1..=31).contains(d))
-                    .ok_or_else(|| refuse("dayOfMonth must be an integer from 1 to 31"))
-            })
-            .transpose()
-    };
+    let month = || selector("month", 12).map(|n| n.and_then(|m| u8::try_from(m).ok()));
+    let day_of_month = || selector("dayOfMonth", 31).map(|n| n.and_then(|d| i8::try_from(d).ok()));
     let positive = |v: &Value| {
         v.as_u64()
             .and_then(|n| u32::try_from(n).ok())
             .filter(|n| *n > 0)
     };
-    let interval = pattern
-        .get("interval")
-        .map(|v| positive(v).ok_or_else(|| refuse("interval must be a positive 32-bit integer")))
-        .transpose()?;
+    let interval = pattern.get("interval").and_then(positive);
+    if interval.is_none() && pattern.contains_key("interval") && !lenient {
+        return Err(refuse("interval must be a positive 32-bit integer"));
+    }
     let mut rule = ParsedRule {
         freq: None,
         interval,
@@ -3082,10 +3127,11 @@ fn parse_graph_recurrence(
             // pattern reads back as it was sent.
             rule.wkst = Some(match pattern.get("firstDayOfWeek") {
                 None => Weekday::Su,
-                Some(v) => v
-                    .as_str()
-                    .and_then(Weekday::parse_long)
-                    .ok_or_else(|| refuse(&format!("firstDayOfWeek {v} is not a day name")))?,
+                Some(v) => match v.as_str().and_then(Weekday::parse_long) {
+                    Some(day) => day,
+                    None if lenient => Weekday::Su,
+                    None => return Err(refuse(&format!("firstDayOfWeek {v} is not a day name"))),
+                },
             });
         }
         "absolutemonthly" => {
@@ -3110,7 +3156,7 @@ fn parse_graph_recurrence(
             }
             if let Some(m) = month()? {
                 rule.by_month.push(m);
-            } else if !rule.by_month_day.is_empty() {
+            } else if !rule.by_month_day.is_empty() && !quirks.yearly_day_in_every_month {
                 // RRULE BYMONTHDAY alone selects every month of the year.
                 rule.by_month.push(start.month().unsigned_abs());
             }
@@ -3123,11 +3169,12 @@ fn parse_graph_recurrence(
             .filter(|s| s.len() == 10)
             .and_then(|s| jiff::civil::Date::strptime("%Y-%m-%d", s).ok())
     };
-    if range.get("startDate").is_some_and(|v| date(v).is_none()) {
+    if !lenient && range.get("startDate").is_some_and(|v| date(v).is_none()) {
         return Err(refuse("range.startDate must be a yyyy-MM-dd date"));
     }
     let rtype = match range.get("type") {
         None => "noEnd",
+        Some(v) if lenient && !v.is_string() => "noEnd",
         Some(v) => v
             .as_str()
             .ok_or_else(|| refuse("range.type must be a string"))?,
@@ -3142,11 +3189,12 @@ fn parse_graph_recurrence(
             rule.until = Some(crate::recurrence::Until::Date(d));
         }
         "numbered" => {
-            let n = range
-                .get("numberOfOccurrences")
-                .and_then(positive)
-                .ok_or_else(|| refuse("a numbered range needs a positive numberOfOccurrences"))?;
-            rule.count = Some(n);
+            rule.count = range.get("numberOfOccurrences").and_then(positive);
+            if rule.count.is_none() && !quirks.unbounded_numbered_range {
+                return Err(refuse(
+                    "a numbered range needs a positive numberOfOccurrences",
+                ));
+            }
         }
         other => return Err(refuse(&format!("range.type {other:?} is not modelled"))),
     }

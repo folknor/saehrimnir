@@ -180,9 +180,19 @@ pub(super) fn find(
     let count = items.len();
     let page = view.map_or_else(|| Page::unindexed(count, count), |view| view.select(count));
     let (class, element) = item_class_for(&folder.folder_class);
+    let include_from = fixture.quirks.ews.message_addresses(element) && shape.wants("message:From");
     let rows = items[page.rows.clone()]
         .iter()
-        .map(|item| row(item, &class, element, &shape, article_requested))
+        .map(|item| {
+            row(
+                item,
+                &class,
+                element,
+                &shape,
+                article_requested,
+                include_from,
+            )
+        })
         .collect::<String>();
     Ok(page.respond(&rows))
 }
@@ -199,6 +209,7 @@ fn row(
     element: &str,
     shape: &Shape,
     article_requested: bool,
+    include_from: bool,
 ) -> String {
     let ck = item_change_key(item);
     let mut row = format!(
@@ -230,7 +241,7 @@ fn row(
     if shape.wants("item:Flag") {
         row.push_str(&flag);
     }
-    if element == "Message" && shape.wants("message:From") {
+    if include_from {
         let _ = write!(
             row,
             "<t:From><t:Mailbox><t:EmailAddress>{}</t:EmailAddress></t:Mailbox></t:From>",

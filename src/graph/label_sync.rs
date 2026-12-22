@@ -6,7 +6,7 @@
 //! account) and `/v1.0/users/{userId}/outlook/masterCategories`
 //! (any declared account). v0 covers GET list/single + POST /
 //! PATCH / DELETE. `userId = me` aliases the primary; unknown
-//! userIds return 404 `ResourceNotFound`. POST rejects any explicit
+//! userIds return 404 `ResourceNotFound`. By default POST rejects any explicit
 //! `id` with 400 `BadRequest` and mints a deterministic id on success.
 //!
 //! Mutations land via `Fixture::mutate` and record
@@ -240,13 +240,32 @@ async fn create_category_impl(
         );
     };
     let color = obj.get("color").and_then(Value::as_str).map(str::to_string);
-    if obj.contains_key("id") {
-        return error(StatusCode::BAD_REQUEST, "BadRequest", "id is read-only");
-    }
-
     let category = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        let id = fix.mint_category_id();
+        let id = match obj.get("id") {
+            // A supplied mock-category-N advances the shared high-water mark.
+            None if fix.synthetic_category_seq == u64::MAX => {
+                return error(StatusCode::CONFLICT, "Conflict", "category ids exhausted");
+            }
+            None => fix.mint_category_id(),
+            Some(_) if !fix.quirks.graph.client_category_ids => {
+                return error(StatusCode::BAD_REQUEST, "BadRequest", "id is read-only");
+            }
+            Some(value) => {
+                // Transition attribution and server allocation both use global ids.
+                let Some(id) = value.as_str().filter(|s| !s.trim().is_empty()) else {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "BadRequest",
+                        "expected a nonblank id",
+                    );
+                };
+                if fix.categories.iter().any(|c| c.id == id) {
+                    return error(StatusCode::CONFLICT, "Conflict", "category id in use");
+                }
+                id.to_owned()
+            }
+        };
         let cat = Category {
             id: id.clone(),
             account_id: account_id.to_string(),
@@ -306,14 +325,6 @@ async fn patch_category_impl(
         }
     };
 
-    if obj.contains_key("displayName") {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "BadRequest",
-            "displayName is read-only",
-        );
-    }
-
     let result: Result<Value, Response> = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
         let idx = match fix
@@ -325,6 +336,23 @@ async fn patch_category_impl(
             None => return not_found(category),
         };
         let mut clone = fix.categories[idx].clone();
+        if let Some(value) = obj.get("displayName") {
+            if !fix.quirks.graph.rename_categories {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "BadRequest",
+                    "displayName is read-only",
+                );
+            }
+            let Some(name) = value.as_str().filter(|s| !s.trim().is_empty()) else {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "BadRequest",
+                    "expected a nonblank displayName",
+                );
+            };
+            clone.display_name = name.to_owned();
+        }
         // Ignore unknown fields, including echoed ids.
         if let Some(color) = obj.get("color") {
             clone.color = color.as_str().map(str::to_string);

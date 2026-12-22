@@ -60,7 +60,17 @@ use crate::shared::SharedHandles;
 /// Fixture opt-ins under `[quirks.graph]`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Quirks {}
+pub struct Quirks {
+    pub client_category_ids: bool,
+    pub rename_categories: bool,
+    pub lossy_message_categories: bool,
+    pub lossy_attendees: bool,
+    pub reversed_timed_events: bool,
+    pub lenient_recurrence: bool,
+    pub unbounded_numbered_range: bool,
+    pub yearly_day_in_every_month: bool,
+    pub omit_calendar_top: bool,
+}
 
 #[derive(Clone)]
 pub struct AppState {

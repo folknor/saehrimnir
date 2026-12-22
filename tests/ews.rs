@@ -694,17 +694,24 @@ async fn find_item_lists_folder_items() {
 }
 
 #[tokio::test]
-async fn legacy_item_reads_limit_message_fields_to_messages() {
-    let (fixture, app) = writes_app();
+async fn legacy_item_reads_can_include_addresses_but_keep_is_read_message_only() {
+    for enabled in [false, true] {
+        check_legacy_addresses(enabled).await;
+    }
+}
+
+async fn check_legacy_addresses(enabled: bool) {
+    let mut fixture =
+        saehrimnir::fixture::load(std::path::Path::new("fixtures/ews-public-writes.toml")).unwrap();
+    fixture.quirks.ews.legacy_message_addresses = enabled;
     // Keep a legacy public_item in each folder so all three use the mail projection.
     fixture
-        .write()
-        .unwrap()
         .public_folders
         .iter_mut()
         .find(|folder| folder.id == "pf-ro")
         .unwrap()
         .folder_class = "IPF.Contact.Team".into();
+    let app = ews::router(ews::AppState::for_test(SharedHandles::for_test(fixture)));
 
     let fields = r#"<t:FieldURI FieldURI="message:From"/><t:FieldURI FieldURI="message:IsRead"/>"#;
     for (folder, id, element) in [
@@ -712,6 +719,8 @@ async fn legacy_item_reads_limit_message_fields_to_messages() {
         ("pf-cal", "pi-cal-1", "CalendarItem"),
         ("pf-ro", "pubitem-5", "Contact"),
     ] {
+        let minimal = ews(&app, &indexed_public_find(folder, 0, "", "")).await;
+        assert!(!minimal.contains("<t:From>"), "{minimal}");
         for request in [
             format!(
                 r#"<m:FindItem><m:ItemShape><t:BaseShape>Default</t:BaseShape></m:ItemShape>
@@ -721,7 +730,11 @@ async fn legacy_item_reads_limit_message_fields_to_messages() {
         ] {
             let out = ews(&app, &request).await;
             assert!(out.contains(&format!("<t:{element}><t:ItemId ")), "{out}");
-            assert_eq!(out.contains("<t:From>"), element == "Message", "{out}");
+            assert_eq!(
+                out.contains("<t:From>"),
+                enabled || element == "Message",
+                "{out}"
+            );
             assert_eq!(out.contains("<t:IsRead>"), element == "Message", "{out}");
         }
 
@@ -737,7 +750,7 @@ async fn legacy_item_reads_limit_message_fields_to_messages() {
         for field in ["From", "ToRecipients", "IsRead"] {
             assert_eq!(
                 out.contains(&format!("<t:{field}>")),
-                element == "Message",
+                element == "Message" || (enabled && field != "IsRead"),
                 "{out}"
             );
         }
@@ -2344,4 +2357,69 @@ fn public_mail_walk_builders_match_toml() {
         load("fixtures/ews-public-walk.toml"),
         load("fixtures/ews-public-walk.lua")
     );
+}
+
+#[tokio::test]
+async fn partial_update_item_skips_only_unknown_types_actions_alongside_valid_edits() {
+    let read = set_field("message:IsRead", "Message", "<t:IsRead>true</t:IsRead>");
+    let append = r#"<t:AppendToItemField><t:FieldURI FieldURI="item:Categories"/>
+        <t:Item><t:Categories><t:String>Lost</t:String></t:Categories></t:Item></t:AppendToItemField>"#;
+    for enabled in [false, true] {
+        let mut fixture =
+            saehrimnir::fixture::load(std::path::Path::new("fixtures/ews-public-writes.toml"))
+                .unwrap();
+        fixture.quirks.ews.partial_update_item = enabled;
+        let app = ews::router(ews::AppState::for_test(SharedHandles::for_test(fixture)));
+        let before = ews(&app, &get_item_body("pi-rw-1")).await;
+        let key = item_key(&before, "pi-rw-1");
+        for edits in [
+            append.to_string(),
+            format!("<t:Unknown>{read}</t:Unknown>"),
+            format!("{read}<m:Unknown/>"),
+            format!("{read}<t:DeleteItemField/>"),
+            format!(
+                "{read}{}",
+                set_field("message:IsRead", "Message", "<t:IsRead>maybe</t:IsRead>")
+            ),
+        ] {
+            let out = ews(
+                &app,
+                &update_body("AlwaysOverwrite", "pi-rw-1", None, &edits),
+            )
+            .await;
+            assert_eq!(code(&out), "ErrorInvalidPropertySet", "{edits}");
+        }
+        let mixed = format!("{append}{read}");
+        if enabled {
+            for (id, expected) in [
+                ("pi-rw-1", "ErrorIrresolvableConflict"),
+                ("pubitem-5", "ErrorAccessDenied"),
+                ("pi-cal-1", "ErrorInvalidOperation"),
+            ] {
+                let out = ews(
+                    &app,
+                    &update_body("NeverOverwrite", id, Some("stale"), &mixed),
+                )
+                .await;
+                assert_eq!(code(&out), expected, "{out}");
+            }
+        }
+        assert_eq!(ews(&app, &get_item_body("pi-rw-1")).await, before);
+        let out = ews(
+            &app,
+            &update_body("NeverOverwrite", "pi-rw-1", Some(&key), &mixed),
+        )
+        .await;
+        let after = ews(&app, &get_item_body("pi-rw-1")).await;
+        if enabled {
+            assert_eq!(code(&out), "NoError");
+            assert_ne!(item_key(&after, "pi-rw-1"), key);
+            assert!(after.contains("<t:IsRead>true</t:IsRead>"));
+            assert!(after.contains("<t:String>Blue &amp; Green</t:String>"));
+            assert!(!after.contains("Lost"));
+        } else {
+            assert_eq!(code(&out), "ErrorInvalidPropertySet");
+            assert_eq!(after, before);
+        }
+    }
 }

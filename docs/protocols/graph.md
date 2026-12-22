@@ -276,6 +276,11 @@ and writes. Category names are case-sensitive.
   `$`, including `$draft`, are reserved for system flags. A reserved
   name, a non-string entry or a non-array value rejects the whole
   PATCH with 400 `ErrorInvalidRequest`, including in a batch.
+  With [`quirks.graph.lossy_message_categories`](../fixture-format.md#server-quirks),
+  a non-array leaves categories alone. An array replaces them with only
+  its valid entries. For example, `["Work", null, "$draft"]` stores
+  just `Work` and leaves draft status alone. Other valid edits in the
+  same PATCH still apply.
 - `importance` accepts `low`, `normal` or `high`. Anything else,
   including null, refuses the entire PATCH with 400 `ErrorInvalidRequest`.
   An importance change leaves MIME bytes and IMAP UIDs intact.
@@ -588,6 +593,11 @@ follow `@odata.nextLink` as returned. It keeps the account and calendar
 path, `$top`, any window bounds and other query parameters. A new
 `$skiptoken` replaces the previous offset. Each page reads live data.
 
+With [`quirks.graph.omit_calendar_top`](../fixture-format.md#server-quirks),
+the first page honors `$top` but the link omits it. Following the link
+uses the default page size of 50. The cursor, host, path, window and
+other query parameters stay intact. Delta paging is unchanged.
+
 To sync the same window, append `/delta` before the question mark.
 
 1. Start with both bounds. Each round freezes the rows and page size
@@ -655,6 +665,12 @@ when available. Unrecognized properties are ignored.
   in `emailAddress.address`. Use a string for a display name. If you
   supply `status`, include a recognized `response` such as `accepted`,
   `declined`, `tentativelyAccepted` or `notResponded`.
+- With [`quirks.graph.lossy_attendees`](../fixture-format.md#server-quirks),
+  POST and PATCH ignore a non-array `attendees`. An array replaces the
+  roster even if every row is skipped. Rows without a valid mailbox
+  disappear. A malformed name, type or RSVP defaults to an empty name,
+  `required` or `notResponded` respectively. The usual rules for retained
+  attendees still apply. This includes edits to one occurrence.
 - RSVP updates the selected account's own attendee. The reply is 202
   even if that address is absent and nothing changes. Multiple matches
   or an unsupported action give 400. Read the answer in
@@ -690,6 +706,11 @@ written clock for future occurrences in that zone.
   Equal instants are allowed. Moving just the start keeps the end
   instant unless the event has a stored duration. To move both ends
   of a Graph-created event, send both in the same PATCH.
+- With [`quirks.graph.reversed_timed_events`](../fixture-format.md#server-quirks),
+  POST and PATCH can store an earlier end on a timed single event or
+  series master. GET returns the reversed endpoints. A single event
+  still has to pass both window bounds. Generated occurrences have zero
+  duration. Individual exception edits and all-day checks stay strict.
 - A series normally repeats the exact elapsed span. A duration written
   through another protocol counts nominal days from each occurrence's
   local clock. Moving only the start carries that duration along.
@@ -747,6 +768,16 @@ start on a whole second and match its own pattern or the write gives 400.
   4 or -1 can read as an ordinal. Rules using week numbers, days of
   year, multiple month days or unsupported ordinals can have no
   `recurrence` on the master. Use `calendarView` for the actual slots.
+
+Three independent [fixture switches](../fixture-format.md#server-quirks)
+under `[quirks.graph]` change recurrence writes on POST and PATCH.
+Check a bounded `calendarView` to see which dates the server stored.
+
+| Switch | Effect when true |
+|---|---|
+| `lenient_recurrence` | Treat malformed optional `interval`, `month`, `dayOfMonth`, `index`, `firstDayOfWeek` and `range.startDate` as omitted. Also ignore a non-array `daysOfWeek` and non-string `range.type` or `range.recurrenceTimeZone`. Invalid weekday entries, unknown zone or range names and missing required selectors still give 400. |
+| `unbounded_numbered_range` | A numbered range with a missing or invalid count becomes `noEnd`. A valid count still limits expansion. |
+| `yearly_day_in_every_month` | For `absoluteYearly` with a day and no month, repeat on that day in every month that has it in each selected year. The master omits `recurrence` because Graph cannot express this rule. |
 
 ### Edited occurrences
 
@@ -936,6 +967,18 @@ Deleting a master category leaves message categories alone.
   changes nothing. Other fields are ignored.
 - DELETE by id returns 204. An unknown id gives 404 on individual
   reads, updates and deletes.
+
+Two independent [fixture switches](../fixture-format.md#server-quirks)
+apply on both `/me` and `/users/{user}`.
+
+- `quirks.graph.client_category_ids` accepts a nonblank string `id` on
+  POST. A collision with a live category in any account gives 409.
+  A supplied `mock-category-N` advances the shared counter if N is
+  higher. Once the counter reaches the unsigned 64-bit maximum,
+  automatic allocation gives 409.
+- `quirks.graph.rename_categories` accepts a nonblank string `displayName`
+  on PATCH. The next list shows the new name under the same id.
+  Message keywords keep their original spelling.
 
 ## Profile and directory
 

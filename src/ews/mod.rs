@@ -93,6 +93,14 @@ xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\"";
 #[serde(default, deny_unknown_fields)]
 pub struct Quirks {
     pub stable_move_ids: bool,
+    pub legacy_message_addresses: bool,
+    pub partial_update_item: bool,
+}
+
+impl Quirks {
+    fn message_addresses(self, element: &str) -> bool {
+        element == "Message" || self.legacy_message_addresses
+    }
 }
 
 #[derive(Clone)]
@@ -979,7 +987,7 @@ fn get_item(state: &AppState, body: &str) -> Response {
             Ok(Item::Pim(item)) => messages.push_str(&public_pim::get(item, &shape)),
             Ok(Item::Mail(folder, it)) => {
                 let (class, element) = item_class_for(&folder.folder_class);
-                let message_addresses = if element == "Message" {
+                let message_addresses = if fixture.quirks.ews.message_addresses(element) {
                     let recipients: String = it
                         .to
                         .iter()
@@ -1219,9 +1227,12 @@ fn parse_set_field(uri: &str, item: &Element) -> Result<FieldEdit, &'static str>
     }
 }
 
-/// Validate every direct child of Updates before applying any edit.
-/// Searching for known descendants would silently skip unknown actions.
-fn parse_item_change(change: &Element) -> Result<(&Element, Vec<FieldEdit>), &'static str> {
+/// Only direct children of Updates can contribute edits. Even when skipping
+/// unknown actions, validate every recognized edit before applying any.
+fn parse_item_change(
+    change: &Element,
+    partial: bool,
+) -> Result<(&Element, Vec<FieldEdit>), &'static str> {
     let [id, updates] = change.children.as_slice() else {
         return Err("expected ItemId and Updates");
     };
@@ -1234,6 +1245,12 @@ fn parse_item_change(change: &Element) -> Result<(&Element, Vec<FieldEdit>), &'s
     let mut edits = Vec::new();
     let mut clear_categories = false;
     for action in &updates.children {
+        if partial
+            && action.ns.as_deref() == Some(TYPES)
+            && !matches!(action.local.as_str(), "SetItemField" | "DeleteItemField")
+        {
+            continue;
+        }
         let Some((field, values)) = action.children.split_first() else {
             return Err("missing field path");
         };
@@ -1256,6 +1273,9 @@ fn parse_item_change(change: &Element) -> Result<(&Element, Vec<FieldEdit>), &'s
     // Preserve the existing precedence of category deletion over sets.
     if clear_categories {
         edits.push(FieldEdit::Categories(Vec::new()));
+    }
+    if edits.is_empty() {
+        return Err("Updates must contain a supported field edit");
     }
     Ok((id, edits))
 }
@@ -1292,8 +1312,9 @@ fn update_item(state: &AppState, body: &str) -> Response {
     let guarded = op.attr("ConflictResolution") == Some("NeverOverwrite");
     let mut fixture = state.shared.fixture.write().expect("fixture lock poisoned");
     let mut messages = String::new();
+    let partial = fixture.quirks.ews.partial_update_item;
     for change in &changes.children {
-        let (selector, edits) = match parse_item_change(change) {
+        let (selector, edits) = match parse_item_change(change, partial) {
             Ok(parsed) => parsed,
             Err(why) => {
                 messages.push_str(&write_error(
