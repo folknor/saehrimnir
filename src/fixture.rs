@@ -391,9 +391,8 @@ pub struct Fixture {
     /// same shape as `synthetic_event_seq`.
     pub synthetic_email_seq: u64,
     /// Monotonic counter for synthesized `mock-category-N` ids
-    /// produced by `POST /v1.0/me/outlook/masterCategories` when
-    /// the client omits the id. Same shape as
-    /// `synthetic_event_seq`.
+    /// assigned by Graph master category creation under both
+    /// `/me` and `/users/{userId}`. Same shape as `synthetic_event_seq`.
     pub synthetic_category_seq: u64,
     /// Monotonic counter for synthesized `mock-contact-N` ids
     /// produced by JMAP `ContactCard/set` create. Same shape as
@@ -964,6 +963,8 @@ pub struct EmailLabelChange {
     pub message: GmailMessageRef,
     pub added: Vec<String>,
     pub removed: Vec<String>,
+    /// Labels on the message before or after the change, for Gmail watches.
+    watch_labels: Vec<String>,
 }
 
 /// The message and thread ids observed together during one Gmail lifetime.
@@ -2217,8 +2218,8 @@ impl Fixture {
     }
 
     /// Category-side analogue of [`Self::mint_event_id`]. Drives
-    /// `POST /v1.0/me/outlook/masterCategories` when the client
-    /// posts a body without an `id` field.
+    /// Graph master category creation under `/me` and `/users/{userId}`.
+    /// Both routes reject client-supplied ids.
     pub fn mint_category_id(&mut self) -> String {
         loop {
             self.synthetic_category_seq += 1;
@@ -2483,7 +2484,7 @@ impl Fixture {
                 && diff.listed_events.is_empty(),
             "derived diff fields are filled by record_transition, not by a producer"
         );
-        let (email_jmap, label_changes) = self.observe_emails(&diff);
+        let (email_jmap, label_changes, previous_emails) = self.observe_emails(&diff);
         diff.email_jmap = email_jmap;
         diff.email_label_changes = label_changes;
         diff.presence = self.observe_presence(&diff);
@@ -2493,7 +2494,7 @@ impl Fixture {
             self.observed.ews = Some(observed);
             events
         });
-        self.observe_gmail_lifetimes(&mut diff);
+        self.observe_gmail_lifetimes(&mut diff, &previous_emails);
         let touched: Vec<String> = diff
             .email_created
             .iter()
@@ -2562,7 +2563,7 @@ impl Fixture {
             let trans = transition_from_diff(from, to, sub);
             let notification = capture_push.then(|| {
                 (
-                    trans.carries_gmail_history(),
+                    trans.gmail_change_labels(),
                     trans
                         .presence
                         .iter()
@@ -2576,7 +2577,7 @@ impl Fixture {
                 )
             });
             log.push(trans);
-            if let Some((gmail_history, graph_changes, listed_events_changed)) = notification {
+            if let Some((gmail_change_labels, graph_changes, listed_events_changed)) = notification {
                 // Removing the last calendar can still change CalendarEvent state.
                 let has_calendars =
                     listed_events_changed || self.calendars_for(&account_id).next().is_some();
@@ -2588,7 +2589,7 @@ impl Fixture {
                         .unwrap_or_default(),
                     state: self.state_for(&account_id).to_string(),
                     history_id: self.gmail_history_id(&account_id),
-                    gmail_history,
+                    gmail_change_labels,
                     has_calendars,
                     has_contacts,
                     graph_changes,
@@ -2635,7 +2636,7 @@ impl Fixture {
     fn observe_emails(
         &mut self,
         diff: &MutationDiff,
-    ) -> (Vec<JmapVisibility>, Vec<EmailLabelChange>) {
+    ) -> (Vec<JmapVisibility>, Vec<EmailLabelChange>, HashMap<String, EmailSeen>) {
         let gone: HashMap<&str, &str> = diff
             .email_destroyed
             .iter()
@@ -2739,17 +2740,23 @@ impl Fixture {
                 ledger.push((e.id.clone(), Some(seen)));
             }
         }
+        let mut previous = HashMap::new();
         for (id, seen) in ledger {
-            match seen {
-                Some(s) => {
-                    self.observed.emails.insert(id, s);
-                }
-                None => {
-                    self.observed.emails.remove(&id);
-                }
+            let old = match seen {
+                Some(s) => self.observed.emails.insert(id.clone(), s),
+                None => self.observed.emails.remove(&id),
+            };
+            if let Some(old) = old
+                && self
+                    .observed
+                    .emails
+                    .get(&id)
+                    .is_none_or(|now| now.account_id != old.account_id)
+            {
+                previous.insert(id, old);
             }
         }
-        (visibility, labels)
+        (visibility, labels, previous)
     }
 
     /// Capture the actual retired email at an ordered mutation boundary.
@@ -2808,7 +2815,11 @@ impl Fixture {
         new_id
     }
 
-    fn observe_gmail_lifetimes(&self, diff: &mut MutationDiff) {
+    fn observe_gmail_lifetimes(
+        &self,
+        diff: &mut MutationDiff,
+        previous_emails: &HashMap<String, EmailSeen>,
+    ) {
         let presence: BTreeMap<_, _> = diff
             .presence
             .iter()
@@ -2829,6 +2840,7 @@ impl Fixture {
                     thread_id: snapshot.email.thread_id.clone(),
                 },
                 account_id: snapshot.email.account_id.clone(),
+                labels: snapshot.labels.clone(),
             };
             // Only the first retirement can end the lifetime observed
             // before the transition. Any other retired email was also
@@ -2838,7 +2850,6 @@ impl Fixture {
             }
             diff.gmail_events.push(deleted);
         }
-        let mut previous_threads = None;
         for p in diff.presence.iter().filter(|p| p.kind == RecordKind::Email) {
             let account_changed = p
                 .before
@@ -2850,28 +2861,16 @@ impl Fixture {
                 && let Some(before) = &p.before
                 && (p.after.is_none() || account_changed)
             {
-                // The first observation for this id belongs to the
-                // previous lifetime, even if it was hidden from JMAP.
-                let threads = previous_threads.get_or_insert_with(|| {
-                    diff.email_jmap
-                        .iter()
-                        .rev()
-                        .map(|observation| {
-                            (observation.id.as_str(), observation.thread_id.as_str())
-                        })
-                        .collect::<HashMap<_, _>>()
-                });
-                let thread_id = threads
-                    .get(p.id.as_str())
-                    .copied()
-                    .unwrap_or(p.id.as_str())
-                    .to_string();
+                let previous = previous_emails.get(&p.id);
+                let thread_id =
+                    previous.map_or_else(|| p.id.clone(), |email| email.thread_id.clone());
                 diff.gmail_events.push(GmailEvent::Deleted {
                     message: GmailMessageRef {
                         id: p.id.clone(),
                         thread_id,
                     },
                     account_id: before.account_id.clone(),
+                    labels: previous.map_or_else(Vec::new, |email| email.labels.clone()),
                 });
             }
             if p.after.is_some()
@@ -4223,6 +4222,7 @@ fn gmail_label_change(
                 id: id.to_string(),
                 thread_id: thread_id.to_string(),
             },
+            watch_labels: old.iter().chain(&added).cloned().collect(),
             added,
             removed,
         })
@@ -4232,13 +4232,28 @@ fn gmail_label_change(
 impl Transition {
     /// Whether this transition produces Gmail `history.list` content: a
     /// message lifetime that began or ended, or a label-set change. The
-    /// one predicate behind both the Gmail cursor eviction floor
-    /// (`ChangeLog::gmail_evicted_through`) and the Pub/Sub publish gate,
-    /// so a notification is sent exactly when its follow-up history read
-    /// can find a record. Call it on a PER-ACCOUNT transition; the
-    /// aggregate `record_transition` returns mixes accounts.
+    /// predicate used for the Gmail cursor eviction floor
+    /// (`ChangeLog::gmail_evicted_through`). Call it on a per-account
+    /// transition because the aggregate transition mixes accounts.
     pub fn carries_gmail_history(&self) -> bool {
         !self.gmail_events.is_empty() || !self.email_label_changes.is_empty()
+    }
+
+    /// One label set per Gmail history change in this account.
+    fn gmail_change_labels(&self) -> Vec<Vec<String>> {
+        self.gmail_events
+            .iter()
+            .map(|event| match event {
+                GmailEvent::Added(snapshot) => &snapshot.labels,
+                GmailEvent::Deleted { labels, .. } => labels,
+            })
+            .chain(
+                self.email_label_changes
+                    .iter()
+                    .map(|change| &change.watch_labels),
+            )
+            .cloned()
+            .collect()
     }
 }
 
@@ -4295,6 +4310,7 @@ pub enum GmailEvent {
     Deleted {
         message: GmailMessageRef,
         account_id: String,
+        labels: Vec<String>,
     },
 }
 

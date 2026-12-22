@@ -120,7 +120,7 @@ impl Barriers {
                 prefix,
                 records: pushes
                     .iter()
-                    .filter(|push| push.gmail_history)
+                    .filter(|push| !push.gmail_change_labels.is_empty())
                     .map(|push| (push.account_id.clone(), push.history_id))
                     .collect(),
                 deadline,

@@ -323,8 +323,16 @@ returns `{ "historyId": "<string>", "expiration": "<unix-ms-string>" }`
 (a fixed far-future expiration, so responses stay byte-stable). Each
 successful registration or renewal immediately publishes a notification
 with the account email address and the same history checkpoint. `stop`
-cancels it with 204. The watch's `labelIds` filter is stored but not
-applied.
+cancels it with 204.
+
+With a nonempty `labelIds` list, the default `include` behavior publishes
+if any message change overlaps the list. `exclude` publishes if any
+message change has no overlap, so a transition with both excluded and
+eligible changes still publishes once. The mock matches additions using
+the added message's labels, deletions using the retired message's labels,
+and label changes using the union of the message's before and after
+labels. An empty or omitted list accepts all Gmail history changes.
+`labelFilterBehavior` takes precedence over the legacy `labelFilterAction`.
 
 A state advance publishes to a watching account only when that account's
 own transition carries Gmail history (a message added or deleted, or a

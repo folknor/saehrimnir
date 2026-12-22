@@ -41,7 +41,7 @@
 //!   delta is computed against `Observed::emails`, the ledger of each
 //!   email's label set at the previous transition. A message's `historyId`
 //!   is the counter of its last email or label change and survives
-//!   eviction. `Transition::carries_gmail_history` also gates Pub/Sub
+//!   eviction. Per-account Gmail history changes also gate Pub/Sub
 //!   publication, so every notification's `history.list` finds a record.
 //! - Mutations: every modify form (message, thread, `batchModify`) plans
 //!   the whole request under one write guard (`plan_patch`) before
@@ -220,6 +220,11 @@ async fn watch(
                 .collect()
         })
         .unwrap_or_default();
+    let exclude_labels = body
+        .get("labelFilterBehavior")
+        .or_else(|| body.get("labelFilterAction"))
+        .and_then(Value::as_str)
+        == Some("exclude");
     // Serialize registration and its baseline notification with fixture writes.
     let fixture = state.shared.fixture.write().expect("fixture lock poisoned");
     let history_id = fixture.gmail_history_id(&account_id);
@@ -231,6 +236,7 @@ async fn watch(
             account_id,
             topic_name,
             label_ids,
+            exclude_labels,
         },
         &account.name,
         history_id,

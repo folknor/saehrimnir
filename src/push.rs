@@ -106,12 +106,9 @@ pub struct AccountPush {
     pub state: String,
     /// The account's new Gmail `historyId` (`Fixture::gmail_history_id`).
     pub history_id: u64,
-    /// Whether this account's own transition carries Gmail history
-    /// content (`Transition::carries_gmail_history`). Gates the Pub/Sub
-    /// publish: a calendar-, contact- or identity-only advance moves the
-    /// `historyId` but would hand the consumer a notification whose
-    /// follow-up `history.list` finds no record.
-    pub gmail_history: bool,
+    /// One label set per Gmail history change in this account. An empty
+    /// outer vector means the transition produces no Gmail history.
+    pub gmail_change_labels: Vec<Vec<String>>,
     /// Whether JMAP `StateChange` includes `CalendarEvent`: the account
     /// lists a calendar or this transition changed its visible events.
     pub has_calendars: bool,
@@ -149,6 +146,7 @@ pub struct GmailWatch {
     pub account_id: String,
     pub topic_name: String,
     pub label_ids: Vec<String>,
+    pub exclude_labels: bool,
 }
 
 /// Which namespace a subscribed resource lives in.
@@ -650,12 +648,20 @@ impl PushHub {
     }
 
     fn emit_gmail(&self, p: &AccountPush) {
-        if !p.gmail_history {
+        if p.gmail_change_labels.is_empty() {
             return;
         }
         let Some(watch) = self.gmail_watch_get(&p.account_id) else {
             return;
         };
+        if !watch.label_ids.is_empty()
+            && !p.gmail_change_labels.iter().any(|labels| {
+                let overlaps = labels.iter().any(|label| watch.label_ids.contains(label));
+                overlaps != watch.exclude_labels
+            })
+        {
+            return;
+        }
         let subscription = watch.topic_name.replace("/topics/", "/subscriptions/");
         let env = self.pubsub_envelope(&p.email_address, p.history_id, &subscription);
         self.publish_pubsub(env, &p.account_id);
@@ -889,7 +895,7 @@ mod tests {
             email_address: "a@example.com".to_string(),
             state: "s.3".to_string(),
             history_id: 4,
-            gmail_history: false,
+            gmail_change_labels: Vec::new(),
             has_calendars: false,
             has_contacts: false,
             graph_changes: Vec::new(),

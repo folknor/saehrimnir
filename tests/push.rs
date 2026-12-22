@@ -320,6 +320,43 @@ async fn gmail_pubsub_publishes_on_step_after_watch() {
 }
 
 #[tokio::test]
+async fn gmail_watch_filters_message_history() {
+    for (watch, counts) in [
+        (json!({"labelIds": ["STARRED"]}), [1, 2, 2, 3]),
+        (
+            json!({"labelIds": ["INBOX"], "labelFilterBehavior": "include"}),
+            [2, 3, 4, 5],
+        ),
+        (
+            json!({"labelIds": ["INBOX"], "labelFilterBehavior": "exclude"}),
+            [1, 1, 1, 1],
+        ),
+        (
+            json!({"labelIds": ["STARRED"], "labelFilterAction": "exclude"}),
+            [2, 2, 3, 3],
+        ),
+        (
+            json!({"labelIds": [], "labelFilterBehavior": "exclude"}),
+            [2, 3, 4, 5],
+        ),
+    ] {
+        let (jmap, gmail, _, _) = routers();
+        let sink = "/test/gmail/pubsub/messages";
+        let response = post(&gmail, "/gmail/v1/users/me/watch", watch.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(get(&jmap, sink).await.as_array().unwrap().len(), 1);
+        for (name, count) in ["new", "change", "delete", "move"].into_iter().zip(counts) {
+            step(&jmap, name).await;
+            assert_eq!(
+                get(&jmap, sink).await.as_array().unwrap().len(),
+                count,
+                "after {name} with {watch}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn gmail_no_pubsub_without_watch() {
     let (jmap, _gmail, _graph, _shared) = routers();
     // No watch registered: a mutation publishes nothing.
