@@ -768,14 +768,14 @@ async fn list_threads(
     let history_id = fixture.gmail_history_id(&account_id).to_string();
     let base = list_base(&fixture, &account_id, &q, search);
     let mut threads = thread_summaries(&base.messages);
-    if let Some(search) = &base.search {
+    if base.search.is_some() || !q.label_ids.is_empty() {
         // A thread is listed when one of its base messages matches the
         // whole query; its summary (snippet, sort key) stays that of
         // all its base messages.
         let hits: std::collections::BTreeSet<&str> = base
             .messages
             .iter()
-            .filter(|e| search.matches(&fixture, e))
+            .filter(|e| matches_list_selection(&fixture, &q, base.search.as_ref(), e))
             .map(|e| e.thread_id.as_str())
             .collect();
         threads.retain(|t| hits.contains(t.id.as_str()));
@@ -838,13 +838,7 @@ fn list_base<'a>(
     q: &GmailQuery,
     search: Option<super::search::Query>,
 ) -> ListBase<'a> {
-    let search = search.map(|s| {
-        s.bind(
-            fixture,
-            account_id,
-            fixture.inventory_emails_for(account_id),
-        )
-    });
+    let search = search.map(|s| s.bind(fixture, account_id));
     let scope = if q.include_spam_trash.as_deref() == Some("true") {
         super::search::SpamTrashScope::ALL
     } else {
@@ -875,6 +869,19 @@ fn list_base<'a>(
         .filter(|e| !e.mailbox_ids.iter().any(|m| closed.contains(m.as_str())))
         .collect();
     ListBase { messages, search }
+}
+
+fn matches_list_selection(
+    fixture: &Fixture,
+    q: &GmailQuery,
+    search: Option<&super::search::Query>,
+    email: &Email,
+) -> bool {
+    let labels_match = q.label_ids.is_empty() || {
+        let labels = fixture.gmail_label_ids(email);
+        q.label_ids.iter().all(|id| labels.contains(id))
+    };
+    labels_match && search.is_none_or(|search| search.matches(fixture, email))
 }
 
 fn thread_summaries(messages: &[&Email]) -> Vec<ThreadSummary> {
@@ -1184,10 +1191,11 @@ async fn list_messages(
     };
     let fixture = state.fixture();
     let base = list_base(&fixture, &account_id, &q, search);
-    let mut messages = base.messages;
-    if let Some(search) = &base.search {
-        messages.retain(|e| search.matches(&fixture, e));
-    }
+    let ListBase {
+        mut messages,
+        search,
+    } = base;
+    messages.retain(|e| matches_list_selection(&fixture, &q, search.as_ref(), e));
     // Most-recent message first; id-lex tiebreak for byte determinism.
     messages.sort_by(|a, b| {
         b.received_at
@@ -2626,6 +2634,8 @@ struct GmailQuery {
     history_types: Vec<String>,
     /// `includeSpamTrash` on the list routes, kept raw for validation.
     include_spam_trash: Option<String>,
+    /// Repeated label IDs required on a matching message.
+    label_ids: Vec<String>,
 }
 
 impl GmailQuery {
@@ -2648,6 +2658,7 @@ fn parse_query(raw: Option<&str>) -> GmailQuery {
         let v = url_decode(v);
         match k {
             "q" => out.q = Some(v),
+            "labelIds" => out.label_ids.push(v),
             "maxResults" => out.max_results = v.parse().ok(),
             "pageToken" => out.page_token = Some(v),
             "format" => out.format = Some(v),

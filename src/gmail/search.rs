@@ -41,13 +41,9 @@
 //!   `in:anywhere` - every message of the list base. With
 //!   `includeSpamTrash` off, a positive `in:spam` / `in:trash` /
 //!   `in:anywhere` also widens the base itself ([`Query::scope`]).
-//! - `label:` - an exact label id first: if any label of the account
-//!   carries the value as its id, only that label matches. Otherwise the
-//!   value is a display name compared lower-cased with spaces and `/`
-//!   read as `-`, against every label `labels.list` would name, and
-//!   matches every label it names. Accepting an id is a compatibility
-//!   extension: Gmail documents display names for `label:`, and the client
-//!   sends container ids.
+//! - `label:` - a case-insensitive display name from `labels.list`.
+//!   Spaces and slashes can be written as hyphens. Quoting preserves
+//!   punctuation, operator text and non-ASCII characters.
 //! - `after:` (inclusive) / `before:` (exclusive) - all digits is Unix
 //!   seconds; otherwise `YYYY/M/D` at UTC midnight (Gmail uses Pacific
 //!   midnight; UTC is the mock's fixed frame). Compared to `received_at`
@@ -145,15 +141,8 @@ impl Query {
         Ok(Self { root })
     }
 
-    /// Resolve every `label:` against the account's labels. `emails` is
-    /// the listed inventory, so a keyword label only a listed (possibly
-    /// retired) message carries still resolves by id.
-    pub fn bind<'a>(
-        mut self,
-        fixture: &Fixture,
-        account_id: &str,
-        emails: impl Iterator<Item = &'a Email>,
-    ) -> Self {
+    /// Resolve every `label:` against the account's display names.
+    pub fn bind(mut self, fixture: &Fixture, account_id: &str) -> Self {
         let mut labels: Vec<(String, String)> = super::mail::system_labels()
             .map(|s| (s.to_string(), s.to_string()))
             .collect();
@@ -161,14 +150,6 @@ impl Query {
         // label answers to its new name, not its raw keyword).
         for l in fixture.gmail_user_labels(account_id) {
             labels.push((format!("Label_{}", l.suffix), l.name));
-        }
-        for e in emails {
-            // Ids a listed message carries count for exact-id
-            // precedence even when no live label names them; an empty
-            // name never matches (a `label:` value is never empty).
-            for id in fixture.gmail_label_ids(e) {
-                labels.push((id, String::new()));
-            }
         }
         resolve_labels(&mut self.root, &labels);
         self
@@ -237,24 +218,21 @@ fn resolve_labels(n: &mut Node, labels: &[(String, String)]) {
         Node::Not(c) => resolve_labels(c, labels),
         Node::Leaf(leaf) => {
             if let Leaf::Label(value) = leaf {
-                let ids: BTreeSet<String> = if labels.iter().any(|(id, _)| id == value) {
-                    BTreeSet::from([value.clone()])
-                } else {
-                    let exact: BTreeSet<_> = labels
-                        .iter()
-                        .filter(|(_, name)| name.eq_ignore_ascii_case(value))
-                        .map(|(id, _)| id.clone())
-                        .collect();
-                    if !exact.is_empty() {
-                        *leaf = Leaf::LabelIds(exact);
-                        return;
-                    }
+                let lower = value.to_lowercase();
+                let exact: BTreeSet<_> = labels
+                    .iter()
+                    .filter(|(_, name)| name.to_lowercase() == lower)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                let ids = if exact.is_empty() {
                     let want = normalize_label(value);
                     labels
                         .iter()
                         .filter(|(_, name)| normalize_label(name) == want)
                         .map(|(id, _)| id.clone())
                         .collect()
+                } else {
+                    exact
                 };
                 *leaf = Leaf::LabelIds(ids);
             }

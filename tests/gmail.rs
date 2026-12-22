@@ -357,6 +357,52 @@ async fn search(kind: &str, q: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn search_resolves_quoted_and_nested_label_display_names() {
+    let app = search_router();
+    for (name, operand) in [
+        ("Team A/B", "tEaM-a-b"),
+        ("{OR}:e", r#""{OR}:e""#),
+        ("Caf\u{e9}", "\"CAF\u{c9}\""),
+        ("Label_mb-work", r#""Label_mb-work""#),
+    ] {
+        let (status, label) = write_json(
+            app.clone(),
+            "PATCH",
+            "/gmail/v1/users/me/labels/Label_mb-work",
+            serde_json::json!({"name": name}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{label}");
+        for (kind, expected) in [("messages", "m3"), ("threads", "m3")] {
+            let uri = format!(
+                "/gmail/v1/users/me/{kind}?q={}",
+                enc(&format!("label:{operand}"))
+            );
+            assert_eq!(listed(app.clone(), &uri, kind).await, [expected]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn list_label_ids_require_ids_and_compose_with_search() {
+    let app = search_router();
+    for kind in ["messages", "threads"] {
+        let base = format!("/gmail/v1/users/me/{kind}");
+        for (query, expected) in [
+            ("labelIds=Label_mb-work&labelIds=Label_urgent", &["m3"][..]),
+            ("labelIds=Label_mb-work&labelIds=INBOX", &[][..]),
+            ("labelIds=Work-Projects", &[][..]),
+            ("labelIds=Label_mb-work&q=label%3Ainbox", &[][..]),
+        ] {
+            assert_eq!(
+                listed(app.clone(), &format!("{base}?{query}"), kind).await,
+                expected
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn search_evaluates_the_gmail_operator_grammar() {
     let cases: &[(&str, &[&str])] = &[
         // Address equality: the plus address is a different mailbox.
@@ -381,9 +427,11 @@ async fn search_evaluates_the_gmail_operator_grammar() {
             "-in:inbox -in:sent -in:drafts -in:trash -in:spam",
             &["m3", "m5"],
         ),
-        // Label by id, by display name, and a keyword label.
-        ("label:Label_mb-work", &["m3"]),
-        ("label:work-projects", &["m3"]),
+        // Display names, keyword labels and system labels.
+        ("label:Label_mb-work", &[]),
+        (r#"label:"Label_mb-work""#, &[]),
+        ("label:WoRK-pROJECTS", &["m3"]),
+        ("label:inbox", &["m1", "m2"]),
         ("label:urgent", &["m3"]),
         ("label:nothing-here", &[]),
         // Unix-second bounds: after inclusive, before exclusive.
@@ -2903,9 +2951,10 @@ async fn gmail_settings_round_trip_refuse_invalid_writes_and_reset() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let filter = json!({"criteria": {"subject": "reports", "hasAttachment": true}, "action": {"removeLabelIds": ["INBOX"], "addLabelIds": [label["id"]]}});
+    let filter = json!({"criteria": {"subject": "reports", "hasAttachment": true, "query": "label:Label_reports"}, "action": {"removeLabelIds": ["INBOX"], "addLabelIds": [label["id"]]}});
     let (status, created) = post_json(app.clone(), filters, filter).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(created["criteria"]["query"], "label:Label_reports");
     assert_eq!(
         get_json_with(app.clone(), filters).await.1,
         json!({"filter": [created]})

@@ -85,6 +85,8 @@ GET /gmail/v1/users/me/threads
   its search (thread-shaped on this route, message-shaped on the message
   list) sends the query its encoder builds plus any raw provider query.
   See "Search (`q`)".
+- `labelIds`: repeat to require all listed label IDs on one matching
+  message. A display name goes in a `label:` operand in `q`.
 - `maxResults`: page size, default 100, clamped to 1..500.
 - `pageToken`: opaque continuation cursor.
 
@@ -161,8 +163,8 @@ invalidQuery`) whose message names it, never a silent full-list dump.
   address compares equal, anything else is a word phrase), `subject:`,
   `filename:`, a bare term (senders, recipients, subject, body text and
   HTML text, attachment names), `has:attachment`,
-  `in:inbox|sent|drafts|trash|spam|anywhere`, `label:` (an exact label id
-  first, then a display name with spaces and `/` as `-`), `after:`
+  `in:inbox|sent|drafts|trash|spam|anywhere`, `label:` (a case-insensitive display
+  name with spaces and `/` optionally written as `-`), `after:`
   (inclusive) / `before:` (exclusive) as Unix seconds or `YYYY/M/D` at UTC
   midnight against `internalDate`, and `larger:` / `smaller:` (`K` / `M`,
   1024-based) against `sizeEstimate`.
@@ -170,8 +172,10 @@ invalidQuery`) whose message names it, never a silent full-list dump.
   quoted or not: no prefix matching.
 - A thread is listed when one of its messages matches the whole query.
 
-`label:<id>` is a compatibility extension: Gmail documents display names
-for `label:`, while the client sends container ids there.
+Quote a display name containing punctuation, operator text or non-ASCII
+characters, for example `label:"{OR}:e"`. An opaque label ID matches only
+if it is also a label's display name. Quoted, non-ASCII and nested name
+matching are mock rules whose behavior on live Gmail is unverified.
 
 The client's query encoder emits some shapes ungrouped: an `Or` whose
 operand is a multi-term `And` (or a two-sided date range, or the archive
@@ -536,7 +540,8 @@ deletion and the new message's creation in one account transition.
 /settings/filters` stores `criteria` and `action` and returns them with a
 deterministic id (`mock-filter-<n>`); action label ids follow the
 writable-label rules above, and criteria / action keys outside Gmail's
-filter vocabulary are 400 `invalidArgument`.
+filter vocabulary are 400 `invalidArgument`. Criteria query strings are
+stored and returned verbatim, including legacy `label:<id>` text.
 `DELETE /settings/filters/{id}` is 204, or 404 for an unknown id in that
 account. `GET /settings/vacation` starts with `enableAutoReply: false`;
 `PUT /settings/vacation` validates and replaces the settings object. These

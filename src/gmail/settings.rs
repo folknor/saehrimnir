@@ -10,7 +10,8 @@
 //! Create validates strictly and answers 400 `invalidArgument` for
 //! anything else: the body holds only `criteria` and `action` objects;
 //! criteria keys are `from` / `to` / `subject` / `query` / `negatedQuery`
-//! (strings), `hasAttachment` / `excludeChats` (booleans) and `size` with
+//! (strings, with query text stored verbatim), `hasAttachment` /
+//! `excludeChats` (booleans) and `size` with
 //! `sizeComparison` (`smaller` or `larger`) together; action keys are
 //! `addLabelIds` / `removeLabelIds` (each id writable under
 //! `mail::writable_label`) and `forward`. A stored action naming a later
