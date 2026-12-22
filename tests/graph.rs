@@ -7366,6 +7366,43 @@ async fn graph_quirks_reversed_timed_events_keep_endpoints_and_all_day_validatio
 }
 
 #[tokio::test]
+async fn graph_reversed_occurrence_keeps_its_slot_and_neighbour_checks() {
+    let master = "/v1.0/me/events/ev-weekly";
+    let slot = format!("{master}_20260119T090000Z");
+    for enabled in [false, true] {
+        let app = graph_quirks("fixtures/calendar-recurrence-small.toml", |q| {
+            q.reversed_timed_events = enabled;
+        });
+        let (_, before) = get_json_with(app.clone(), &slot).await;
+        let patch = json!({"start":{"dateTime":"2026-01-19T10:00:00Z"}});
+        let (status, reply) = send_json(&app, "PATCH", &slot, Some(patch)).await;
+        if !enabled {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+            assert_eq!(get_json_with(app, &slot).await.1, before);
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["type"], "exception");
+        assert_eq!(reply["start"]["dateTime"], "2026-01-19T10:00:00Z");
+        assert_eq!(reply["end"], before["end"]);
+        let crossing = json!({"start":{"dateTime":"2026-01-21T08:00:00Z"}});
+        let (status, err) = send_json(&app, "PATCH", &slot, Some(crossing)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(err["error"]["code"], "ErrorOccurrenceCrossingBoundary");
+
+        let rename = json!({"subject":"Updated series"});
+        assert_eq!(
+            send_json(&app, "PATCH", master, Some(rename)).await.0,
+            StatusCode::OK
+        );
+        let (_, saved) = get_json_with(app, &slot).await;
+        assert_eq!(saved["subject"], "Updated series");
+        assert_eq!(saved["start"], reply["start"]);
+        assert_eq!(saved["end"], reply["end"]);
+    }
+}
+
+#[tokio::test]
 async fn graph_quirks_lenient_recurrence_defaults_optional_fields_only() {
     for enabled in [false, true] {
         let app = graph_quirks("fixtures/graph-calendar-small.toml", |q| {

@@ -707,10 +707,11 @@ written clock for future occurrences in that zone.
   instant unless the event has a stored duration. To move both ends
   of a Graph-created event, send both in the same PATCH.
 - With [`quirks.graph.reversed_timed_events`](../fixture-format.md#server-quirks),
-  POST and PATCH can store an earlier end on a timed single event or
-  series master. GET returns the reversed endpoints. A single event
-  still has to pass both window bounds. Generated occurrences have zero
-  duration. Individual exception edits and all-day checks stay strict.
+  POST and PATCH can store an earlier end on a timed event, series
+  master or [individual occurrence](#edited-occurrences). GET returns
+  the reversed endpoints. A reversed master generates zero-duration
+  occurrences. An end set on one occurrence keeps its value. Both
+  window bounds, the adjacent-day rule and all-day checks still apply.
 - A series normally repeats the exact elapsed span. A duration written
   through another protocol counts nominal days from each occurrence's
   local clock. Moving only the start carries that duration along.
@@ -802,7 +803,8 @@ the reserved namespace, lookup and window reads can return 500.
   excludes that slot.
 - Reshaping a master discards edits and exclusions on slots it no
   longer generates. They do not revive when the pattern changes back.
-  A change leaving an edit with its end before its start gives 400.
+  A change leaving an edit with its end before its start gives 400
+  unless it is timed and `quirks.graph.reversed_timed_events` is on.
 
 ### Extra occurrences (RDATE)
 

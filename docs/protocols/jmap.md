@@ -810,7 +810,7 @@ Both operations also support these properties.
 |---|---|---|
 | `parentId` | Mailbox id or null for a top-level mailbox | null |
 | `role` | A [mailbox role](#mailboxget) or null | null |
-| `sortOrder` | Integer from 0 through 9007199254740991. On update, null resets it to 0 | 0 |
+| `sortOrder` | Integer from 0 through 2147483647 ([RFC 8621 section 2](https://www.rfc-editor.org/rfc/rfc8621.html#section-2)) unless [`quirks.jmap.out_of_range_sort_order`](#server-quirks) is enabled. On update, null resets it to 0 | 0 |
 | `isSubscribed` | Boolean | true |
 
 Wrong types, unknown fields and server-set fields such as `totalEmails`

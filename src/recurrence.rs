@@ -52,11 +52,11 @@
 //! that occurrence alone. Edited occurrences are described in
 //! `overrides.rs` (they project as Graph `type: exception`, Google with
 //! `originalStartTime`, a CalDAV detached `RECURRENCE-ID` VEVENT, a JMAP
-//! `recurrenceOverrides` patch); `Event::settle_overrides` runs on every
-//! event write and drops the edits and exclusions of slots a reshaped
-//! series no longer generates. Floating times on surfaces that cannot
-//! spell one are in `floating.rs`; the one occurrence expander every
-//! range read uses is in `expand.rs`.
+//! `recurrenceOverrides` patch). When a write reshapes a series,
+//! [`crate::fixture::Event::settle_overrides`] and its protocol-specific
+//! variant drop edits and exclusions of slots it no longer generates.
+//! `floating.rs` handles floating times on surfaces that cannot express
+//! them. Every range read uses the occurrence expander in `expand.rs`.
 
 mod expand;
 pub mod floating;

@@ -1022,7 +1022,8 @@ fn patch_instance(
     }
     let mut next = master.clone();
     next.overrides.insert(stamp, ov);
-    next.settle_overrides(master).map_err(|m| bad(&m))?;
+    next.settle_overrides_with_span_policy(master, fix.quirks.gcal.allow_reversed_spans)
+        .map_err(|m| bad(&m))?;
     let master_id = next.id.clone();
     let _ = fix.mutate(|f| {
         f.events[idx] = next;
@@ -1226,7 +1227,9 @@ async fn patch_event(
     if let Err(m) = clone.check_series() {
         return error(StatusCode::BAD_REQUEST, &m, "invalid");
     }
-    if let Err(m) = clone.settle_overrides(&base) {
+    if let Err(m) =
+        clone.settle_overrides_with_span_policy(&base, fix.quirks.gcal.allow_reversed_spans)
+    {
         return error(StatusCode::BAD_REQUEST, &m, "invalid");
     }
     let view = clone.clone();

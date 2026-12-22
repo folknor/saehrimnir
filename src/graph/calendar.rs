@@ -1504,7 +1504,7 @@ fn patch_occurrence(
     let mut next_event = master.clone();
     next_event.overrides.insert(stamp, ov);
     next_event
-        .settle_overrides(master)
+        .settle_overrides_with_span_policy(master, allow_reversed_span(master, fix.quirks.graph))
         .map_err(|m| bad("ErrorInvalidRequest", &m))?;
     let master_id = next_event.id.clone();
     let _ = fix.mutate(|f| {
@@ -1519,6 +1519,10 @@ fn patch_occurrence(
         .occurrence_at(&stamp)
         .ok_or_else(|| bad("ErrorInvalidRequest", "the occurrence left its series"))?;
     Ok(versioned_event(fix, e, serialize_occurrence(fix, e, &now)))
+}
+
+fn allow_reversed_span(event: &Event, quirks: Quirks) -> bool {
+    quirks.reversed_timed_events && !event.is_all_day
 }
 
 /// The merged-record series checks every Graph event write runs: the
@@ -1548,7 +1552,7 @@ fn check_graph_series(
             "a series with extra occurrences cannot switch between timed and all-day",
         ));
     }
-    if after.end < after.start && (after.is_all_day || !quirks.reversed_timed_events) {
+    if after.end < after.start && !allow_reversed_span(after, quirks) {
         return Err(bad("the event ends before it starts"));
     }
     after.check_series().map_err(|m| bad(&m))?;
@@ -1735,7 +1739,8 @@ async fn patch_event_impl(
         if let Err(resp) = check_graph_series(Some(&base), &clone, fix.quirks.graph) {
             return resp;
         }
-        if let Err(m) = clone.settle_overrides(&base) {
+        let allow_reversed = allow_reversed_span(&clone, fix.quirks.graph);
+        if let Err(m) = clone.settle_overrides_with_span_policy(&base, allow_reversed) {
             return error(StatusCode::BAD_REQUEST, "ErrorInvalidRequest", &m);
         }
         let updated_id = clone.id.clone();

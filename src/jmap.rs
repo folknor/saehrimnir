@@ -3859,10 +3859,19 @@ fn mailbox_cycle_error() -> Value {
 const MAILBOX_WRITABLE: &[&str] = &["name", "parentId", "sortOrder", "isSubscribed", "role"];
 
 fn mailbox_sort_order(value: &Value, allow_out_of_range: bool) -> Result<i64, Value> {
-    value
-        .as_i64()
-        .filter(|n| allow_out_of_range || (0..=crate::jmap_query::MAX_JMAP_INT).contains(n))
-        .ok_or_else(|| invalid_property("sortOrder", "sortOrder must be a JMAP UnsignedInt"))
+    let order = value.as_i64().ok_or_else(|| {
+        invalid_property("sortOrder", "sortOrder must be a signed 64-bit integer")
+    })?;
+    if !allow_out_of_range && !(0..=Mailbox::MAX_SORT_ORDER).contains(&order) {
+        return Err(invalid_property(
+            "sortOrder",
+            &format!(
+                "sortOrder must be between 0 and {}",
+                Mailbox::MAX_SORT_ORDER
+            ),
+        ));
+    }
+    Ok(order)
 }
 
 fn mailbox_subscription(value: &Value) -> Result<bool, Value> {

@@ -2,7 +2,7 @@
 //!
 //! Every JMAP `/changes` method resolves through [`Fixture::jmap_changes`],
 //! which walks the requesting account's change log. State is per account
-//! (RFC 8620 §1.5.2), so the log already holds only that account's ids and
+//! (RFC 8620 section 5.1), so the log already holds only that account's ids and
 //! no post-walk account filter is needed. An unknown or evicted
 //! `sinceState` is [`ChangesRefusal::UnknownState`] (reported as
 //! `cannotCalculateChanges`); an account never mutated knows only the

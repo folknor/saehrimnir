@@ -1476,6 +1476,42 @@ async fn duplicate_authored_attachment_ids_fail_load_or_roll_back_the_step() {
 }
 
 #[tokio::test]
+async fn jmap_sort_order_quirk_does_not_relax_scripted_updates() {
+    let fix = lua::load_source(
+        r#"
+        fixture({ name = "sort-order" })
+        account({ id = "a", name = "a@example.org" })
+        mailbox({ id = "in", name = "Inbox", sort_order = 2147483647 })
+        change({ id = "over", mailbox_update = {{ id = "in", sort_order = 2147483648 }} })
+        quirks({ jmap = { out_of_range_sort_order = true } })
+        "#,
+        "@sort-order",
+    )
+    .unwrap();
+    let app = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
+    let get = || jmap_call(&app, "Mailbox/get", json!({"accountId":"a"}), "g");
+    let before = get().await;
+    let (status, body) = step(&app, json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["kind"], "invalidPatch");
+    assert_eq!(get().await, before);
+
+    let set = jmap_call(
+        &app,
+        "Mailbox/set",
+        json!({"accountId":"a", "update":{"in":{"sortOrder":1_i64 << 31}}}),
+        "s",
+    )
+    .await;
+    assert_eq!(set["methodResponses"][0][1]["updated"], json!({"in":null}));
+    let after = get().await;
+    assert_eq!(
+        after["methodResponses"][0][1]["list"][0]["sortOrder"],
+        1_i64 << 31
+    );
+}
+
+#[tokio::test]
 async fn fixture_quirks_match_across_loaders_steps_and_reset() {
     let load = |path: &str| {
         let mut fix = saehrimnir::fixture::load(std::path::Path::new(path)).unwrap();
@@ -1509,10 +1545,11 @@ async fn fixture_quirks_match_across_loaders_steps_and_reset() {
         let after = get().await;
         let rows = &after["methodResponses"][0][1]["list"];
         assert_eq!(rows[0]["sortOrder"], -2);
-        assert_eq!(rows[1]["sortOrder"], 1_i64 << 53);
+        assert_eq!(rows[1]["sortOrder"], 1_i64 << 31);
         let emails = jmap_call(&app, "Email/get", json!({"accountId":"a"}), "e").await;
         let messages = emails["methodResponses"][0][1]["list"].as_array().unwrap();
         assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["keywords"], json!({"Work":true}));
         assert!(
             messages
                 .iter()

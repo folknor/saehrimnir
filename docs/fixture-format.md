@@ -151,28 +151,113 @@ quirks({
 })
 ```
 
-These settings allow the values. Set `sort_order = -1` on a mailbox
-and `truncate_at = 0` on a nonempty download to trigger them.
-Try [quirks.toml](../fixtures/quirks.toml) or [quirks.lua](../fixtures/quirks.lua).
-Check `Mailbox/get` before and after stepping `change`, then fetch
-`/files/cut`. Expect the Inbox order to go from -1 to -2 and the
-download to announce 100 bytes but send none.
+Set `sort_order = -1` on a mailbox and `truncate_at = 0` on a nonempty
+download to trigger these behaviours. For a ready-to-run example,
+load [quirks.toml](../fixtures/quirks.toml) or [quirks.lua](../fixtures/quirks.lua).
 
-| Group | Switch | Effect when true |
-|---|---|---|
-| `fixture` | `out_of_range_sort_order` | Allow signed 64-bit orders on initial mailboxes and scripted creates and updates. Client `Mailbox/set` still checks the JMAP range. |
-| `fixture` | `duplicate_attachment_ids` | Allow different emails in one account to reuse an authored attachment `blob_id` at load or during `email_create`. JMAP downloads return the first matching visible email's bytes in fixture order, even if the requested filename matches a later one. |
-| `downloads` | `truncate_at_zero` | Allow [downloads](downloads.md) to fail before the first byte. |
-| `downloads` | `empty_suffix_206` | Answer a positive suffix range on an empty file with a contradictory 206. |
-| `imap` | `conflicting_literals` | Accept both `LITERAL+` and `LITERAL-` in one [capability list](protocols/imap.md#fixture-controls). The first controls framing. |
-| `ews` | `stable_move_ids` | Keep the message handle on single-folder moves within an account, including in [streaming events](protocols/ews.md#streaming-notifications) and [Graph translation](protocols/graph.md#translateexchangeids). |
-| `gmail` | `silent_watch` | Skip the initial notification on [watch registration or renewal](protocols/gmail.md#push-notifications). |
-| `gmail` | `unfiltered_watch` | Publish every watched account's Gmail history changes regardless of its watch label filters. |
+- Check `Mailbox/get` before and after stepping `change`. The Inbox
+  order goes from -1 to -2. Trying the same update through `Mailbox/set`
+  gives `invalidProperties` because only the fixture switch is on.
+- Fetch `/files/cut`. The response announces 100 bytes but sends none.
+- Read email `first` with `Email/get` to see the capital W in `Work`.
+  Request `STATUS INBOX (MESSAGES UIDVALIDITY)` over IMAP to see the
+  message count alone.
+- In Graph or Google Calendar, PATCH the end of
+  `sync_20260115T090000Z` to `2026-01-15T08:00:00Z`. Read the
+  occurrence back. It starts at 09:00 UTC and ends an hour earlier.
 
 For a failure on a particular request, use a [Lua callback](lua.md#intercept-an-operation).
 For a change between pages, use a [request trigger](#request-ordered-change-triggers-optional).
 For delays or temporary JMAP open failures, use the
 [admin controls](orchestration.md#inject-delays-and-failures).
+
+### Fixture data and downloads
+
+| Group | Switch | Effect when true |
+|---|---|---|
+| `fixture` | `out_of_range_sort_order` | Allow signed 64-bit orders on initial mailboxes and scripted creates and updates. |
+| `fixture` | `duplicate_attachment_ids` | Allow different emails in one account to reuse an authored attachment `blob_id` at load or during `email_create`. JMAP downloads return the first matching visible email's bytes in fixture order, even if the requested filename matches a later one. |
+| `downloads` | `truncate_at_zero` | Allow [downloads](downloads.md) to fail before the first byte. |
+| `downloads` | `empty_suffix_206` | Answer a positive suffix range on an empty file with a contradictory 206. |
+
+### JMAP quirks
+
+| [JMAP](protocols/jmap.md#server-quirks) switch under `[quirks.jmap]` | Effect when true |
+|---|---|
+| `stored_keyword_spelling` | Return keywords as stored and preserve case variants in full keyword maps. |
+| `case_sensitive_keyword_patches` | Match individual keyword paths by exact case. Removing `work` can leave `Work` behind. |
+| `ignore_share_with` | Accept mailbox sharing edits without granting access. |
+| `default_malformed_mailbox_fields` | Use defaults for mistyped role, subscription and order fields on mailbox creation. |
+| `ignore_extra_mailbox_properties` | Discard unknown and server-set fields on mailbox creation. Sharing has its own switch. |
+| `out_of_range_sort_order` | Accept any signed 64-bit `sortOrder` in `Mailbox/set`. Fixture values and steps have a separate switch. |
+| `ignore_extra_import_properties` | Discard unsupported properties on `Email/import` items. |
+| `ignore_non_map_keywords` | Treat a non-object `keywords` as absent on email creation or import. |
+| `ignore_malformed_set_buckets` | Skip non-object `create` or `update` arguments in Email, Mailbox, CalendarEvent and ContactCard set calls. Other operations, including destroys, still run. |
+| `empty_invalid_import` | Return an empty import result for missing or non-object `emails`. |
+
+### IMAP quirks
+
+| [IMAP](protocols/imap.md#imap-quirks) switch under `[quirks.imap]` | Effect when true |
+|---|---|
+| `partial_status` | Ignore unknown STATUS items and trailing arguments. The returned list can be empty. |
+| `omit_status_uidvalidity` | Omit UIDVALIDITY from STATUS even when requested. |
+| `close_without_expunge` | Deselect on CLOSE and leave messages marked for deletion in place. |
+| `defer_read_updates` | Hold back unsolicited membership and flag updates during polls and reads. |
+| `omit_header_separator` | Omit the final blank line from fetched header and MIME sections. |
+| `reject_header_fields` | Reject UID FETCH requests for HEADER.FIELDS or HEADER.FIELDS.NOT with BAD. |
+| `reject_non_sync_literals` | Reject non-synchronizing literals even when advertised. |
+| `conflicting_literals` | Allow both LITERAL+ and LITERAL- in a [capability list](protocols/imap.md#fixture-controls). The first controls framing. |
+| `lenient_login` | In a single-account fixture, accept LOGIN with a missing password or unquoted password containing `*` or `%`. |
+| `lenient_plain` | In a single-account fixture, accept some malformed PLAIN payloads, including an empty password. |
+
+### Microsoft Graph quirks
+
+| [Graph](protocols/graph.md) switch under `[quirks.graph]` | Effect when true |
+|---|---|
+| `client_category_ids` | Accept a unique client id when creating a [master category](protocols/graph.md#master-categories). |
+| `rename_categories` | Allow a category rename. Message keywords keep the old spelling. |
+| `lossy_message_categories` | Ignore a non-array `categories` on message PATCH and discard invalid or reserved entries in an array. |
+| `lossy_attendees` | Ignore a non-array attendee list, skip invalid addresses and default malformed name, type or RSVP fields. |
+| `reversed_timed_events` | Accept an earlier end on a timed event, series or [individual occurrence](protocols/graph.md#edited-occurrences). |
+| `lenient_recurrence` | Treat malformed optional [recurrence fields](protocols/graph.md#recurrence) as omitted. |
+| `unbounded_numbered_range` | Repeat indefinitely for a numbered range with a missing or invalid count. |
+| `yearly_day_in_every_month` | Repeat an absolute yearly pattern with a day but no month in every matching month of each selected year. |
+| `omit_calendar_top` | Drop `$top` from event and calendarView next links. The next page uses the default size. |
+
+### EWS quirks
+
+| [EWS](protocols/ews.md) switch under `[quirks.ews]` | Effect when true |
+|---|---|
+| `stable_move_ids` | Keep the message handle on single-folder moves within an account, including in [streaming events](protocols/ews.md#streaming-notifications) and [Graph translation](protocols/graph.md#translateexchangeids). |
+| `legacy_message_addresses` | Show message addresses on legacy [public items](protocols/ews.md#public-mail-fields) in calendar or contact folders. |
+| `partial_update_item` | Skip unknown EWS actions alongside supported edits in the same UpdateItem change. |
+
+### Gmail quirks
+
+| [Gmail](protocols/gmail.md) switch under `[quirks.gmail]` | Effect when true |
+|---|---|
+| `silent_watch` | Skip the initial notification on [watch registration or renewal](protocols/gmail.md#push-notifications). |
+| `unfiltered_watch` | Publish every watched account's Gmail history changes regardless of its watch label filters. |
+| `search_by_label_id` | Try an exact label id before display names in `label:` searches. |
+| `ignore_label_ids` | Ignore `labelIds` on message and thread lists. The search query still applies. |
+| `drop_invalid_colors` | Treat an invalid [label color](protocols/gmail.md#user-labels) as null, clearing any previous color. |
+
+### Google Calendar quirks
+
+| [Google Calendar](protocols/gcal.md#read-and-write-one-event) switch under `[quirks.gcal]` | Effect when true |
+|---|---|
+| `allow_reversed_spans` | Accept an earlier end on timed and all-day events, including individual occurrences. |
+| `allow_zero_day_events` | Accept the same all-day date at both ends. |
+| `skip_invalid_attendees` | Skip attendee entries without a valid email address. |
+| `ignore_non_array_attendees` | Treat a non-array attendee list as omitted. |
+| `drop_invalid_organizer` | Treat an invalid organizer as absent on create or cleared on PATCH. An instance cannot change organizer. |
+
+### CalDAV quirks
+
+| [CalDAV](protocols/caldav.md#what-a-put-stores) switch under `[quirks.caldav]` | Effect when true |
+|---|---|
+| `drop_unmodelled_properties` | Discard extra VCALENDAR and VEVENT lines such as URL and ATTACH on PUT. |
+| `drop_unsupported_parameters` | Accept and discard unsupported parameters on structured VEVENT properties. |
 
 ## SMTP and IMAP settings
 
@@ -212,12 +297,15 @@ Validation at load time:
   `A/X` in Gmail. A standalone slash name is valid and is escaped in
   IMAP. The same validation applies to the final tree after writes.
 
-Unless [`out_of_range_sort_order`](#server-quirks) is enabled,
-use an integer from 0 through 9007199254740991 for `sort_order`.
-The default range check runs at load for an initial mailbox or a
-scripted `mailbox_create` and at step time for `mailbox_update`.
-[Mailbox/set](protocols/jmap.md#mailboxset) always enforces this range
-for `sortOrder`. JMAP reports 0 when you omit it.
+Use an integer from 0 through 2147483647 for `sort_order`
+([RFC 8621 section 2](https://www.rfc-editor.org/rfc/rfc8621.html#section-2)).
+JMAP reports 0 when you omit it. Two independent [switches](#server-quirks)
+allow values outside this range.
+
+- `quirks.fixture.out_of_range_sort_order` affects initial mailboxes and
+  scripted `mailbox_create` at load time and `mailbox_update` at step time.
+- `quirks.jmap.out_of_range_sort_order` affects client writes to
+  `sortOrder` through [Mailbox/set](protocols/jmap.md#mailboxset).
 
 A mailbox has no rights of its own: its owner holds every right (JMAP
 `myRights` all true). Sharing with another account, and the rights that
@@ -717,8 +805,9 @@ raw_ical = """..."""         # optional; verbatim iCalendar body served
                              # Graph / JMAP / Google ignore it.
 ```
 
-A CalDAV PUT replaces `raw_ical` with the structured event and keeps
-unmodelled properties as CalDAV-only lines. See
+A CalDAV PUT replaces `raw_ical` with the structured event. It keeps
+unmodelled properties as CalDAV-only lines unless you enable
+[`quirks.caldav.drop_unmodelled_properties`](#caldav-quirks). See
 [What a PUT stores](protocols/caldav.md#what-a-put-stores).
 
 An EMAIL reminder may include an `email` table with `recipients` (a
@@ -1695,8 +1784,8 @@ change({
   and duplicate ids.
 - **`mailbox_update`**: array of `{ id, name?, parent_id?,
   sort_order?, role?, is_subscribed? }`. Use an integer from 0 through
-  9007199254740991 for `sort_order` or the step fails with `invalidPatch`
-  unless [`out_of_range_sort_order`](#server-quirks) is enabled.
+  2147483647 for `sort_order` or the step fails with `invalidPatch`
+  unless [`quirks.fixture.out_of_range_sort_order`](#server-quirks) is enabled.
 - **`mailbox_destroy`**: array of mailbox-id strings. Apply
   rejects destruction while the mailbox has children or contains mail.
 - **`mailbox_reset_uids`**: array of mailbox-id strings. Resets each

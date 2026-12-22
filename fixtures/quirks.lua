@@ -10,7 +10,7 @@ local sample = {
 }
 email({
     id = "first", mailbox_ids = {"in"}, received_at = "2026-01-15T10:00:00Z",
-    body_text = "First copy", attachments = {sample}
+    body_text = "First copy", keywords = {"Work"}, attachments = {sample}
 })
 email({
     id = "second", mailbox_ids = {"in"}, received_at = "2026-01-15T11:00:00Z",
@@ -19,11 +19,17 @@ email({
         content_type = "message/rfc822", data_path = "body-raw.eml"
     }}
 })
+calendar({ id = "cal", name = "Work", is_default = true })
+event({
+    id = "sync", calendar_id = "cal", subject = "Team sync",
+    start = "2026-01-15T09:00:00Z", ["end"] = "2026-01-15T09:30:00Z",
+    recurrence_rule = "FREQ=DAILY;COUNT=3"
+})
 download({ id = "cut", size = 100, truncate_at = 0 })
 
 change({
     id = "change",
-    mailbox_create = {{id = "extra", name = "Extra", sort_order = 9007199254740992}},
+    mailbox_create = {{id = "extra", name = "Extra", sort_order = 2147483648}},
     mailbox_update = {{id = "in", sort_order = -2}},
     email_create = {{
         id = "third", mailbox_ids = {"in"}, received_at = "2026-01-15T12:00:00Z",
@@ -33,5 +39,12 @@ change({
 
 quirks({
     fixture = { out_of_range_sort_order = true, duplicate_attachment_ids = true },
-    downloads = { truncate_at_zero = true }
+    downloads = { truncate_at_zero = true },
+    jmap = { stored_keyword_spelling = true },
+    imap = { omit_status_uidvalidity = true },
+    gmail = { ignore_label_ids = true },
+    ews = { partial_update_item = true },
+    graph = { reversed_timed_events = true },
+    gcal = { allow_reversed_spans = true },
+    caldav = { drop_unmodelled_properties = true }
 })

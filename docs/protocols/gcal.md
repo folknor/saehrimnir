@@ -195,13 +195,17 @@ and time zones. An invalid interval returns 400 `invalid` and leaves
 the calendar unchanged.
 
 Two switches under `[quirks.gcal]` relax these comparisons on POST and
-PATCH. Set `allow_reversed_spans = true` to accept an end before the
-start, timed or all-day. Set `allow_zero_day_events = true` to accept
-the same all-day date at both ends. GET returns the stored endpoints.
-The usual window tests still apply, so a reversed event can appear in
-a wide window and disappear when `timeMin` reaches its end. Endpoint
-parsing, matching value kinds and recurrence checks still apply. In
-particular, an edited occurrence cannot end before it starts.
+PATCH, including [edits to one occurrence](#edit-a-single-occurrence).
+Set `allow_reversed_spans = true` to accept an end before the start,
+timed or all-day. Set `allow_zero_day_events = true` to accept the same
+all-day date at both ends. Endpoint parsing, matching value kinds and
+recurrence checks still apply.
+
+GET returns the stored endpoints. A reversed series master generates
+zero-duration occurrences. An explicit end on one occurrence keeps its
+value, even across later changes to the series title. The usual window
+tests still apply, so a reversed event can appear in a wide window and
+disappear when `timeMin` reaches its end.
 
 ### Move between calendars
 

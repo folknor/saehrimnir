@@ -5354,7 +5354,7 @@ async fn mailbox_create_refuses_unsupported_and_mistyped_fields_per_item() {
         ("sortOrder", json!("5")),
         ("sortOrder", json!(1.5)),
         ("sortOrder", json!(-1)),
-        ("sortOrder", json!(1_u64 << 53)),
+        ("sortOrder", json!(1_u64 << 31)),
         ("sortOrder", Value::Null),
         ("shareWith", json!({"u1": {"mayReadItems": true}})),
         ("shareWith", Value::Null),
@@ -5396,9 +5396,9 @@ async fn mailbox_create_refuses_unsupported_and_mistyped_fields_per_item() {
 }
 
 #[tokio::test]
-async fn mailbox_sort_order_accepts_unsigned_jmap_integers_and_resets_on_update() {
+async fn mailbox_sort_order_obeys_rfc_8621_and_resets_on_update() {
     let app = router();
-    let max = (1_u64 << 53) - 1;
+    let max = (1_u64 << 31) - 1;
     for n in [json!(-1), json!(max + 1)] {
         let body = mailbox_update(&app, json!({"sortOrder": n})).await;
         let err = &body["notUpdated"]["mbx-archive"];

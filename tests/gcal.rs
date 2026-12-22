@@ -436,6 +436,62 @@ async fn span_quirks_store_the_endpoints_and_keep_the_window_tests() {
 }
 
 #[tokio::test]
+async fn reversed_instance_edits_survive_series_updates() {
+    let events = "/calendar/v3/calendars/cal-personal/events";
+    for allow_reversed_spans in [false, true] {
+        let r = router_with_quirks(gcal::Quirks {
+            allow_reversed_spans,
+            ..Default::default()
+        });
+        for (start, end, earlier, stamp) in [
+            (
+                json!({"dateTime":"2026-06-01T09:00:00Z"}),
+                json!({"dateTime":"2026-06-01T10:00:00Z"}),
+                json!({"dateTime":"2026-06-01T08:00:00Z"}),
+                "20260601T090000Z",
+            ),
+            (
+                json!({"date":"2026-06-02"}),
+                json!({"date":"2026-06-03"}),
+                json!({"date":"2026-06-01"}),
+                "20260602",
+            ),
+        ] {
+            let series =
+                json!({"start":start, "end":end, "recurrence":["RRULE:FREQ=DAILY;COUNT=2"]});
+            let (status, created) = http(&r, "POST", events, Some(series)).await;
+            assert_eq!(status, StatusCode::OK, "{created}");
+            let master = format!("{events}/{}", created["id"].as_str().unwrap());
+            let slot = format!("{master}_{stamp}");
+            let token = sync_token(&r, "cal-personal").await;
+            let patch = json!({"end":earlier});
+            let (status, reply) = http(&r, "PATCH", &slot, Some(patch)).await;
+            if !allow_reversed_spans {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+                assert_eq!(sync_token(&r, "cal-personal").await, token);
+                continue;
+            }
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            assert_ne!(sync_token(&r, "cal-personal").await, token);
+            let rename = json!({"summary":"Updated series"});
+            assert_eq!(
+                http(&r, "PATCH", &master, Some(rename)).await.0,
+                StatusCode::OK
+            );
+            let (_, saved) = http(&r, "GET", &slot, None).await;
+            assert_eq!(saved["summary"], "Updated series");
+            let key = if start.get("date").is_some() {
+                "date"
+            } else {
+                "dateTime"
+            };
+            assert_eq!(saved["start"][key], start[key]);
+            assert_eq!(saved["end"][key], earlier[key]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn start_patch_carries_a_stored_duration_but_keeps_an_instances_end() {
     let fix = fixture::load(Path::new("fixtures/calendar-frames.toml")).unwrap();
     let r = gcal::router(gcal::AppState::for_test(SharedHandles::for_test(fix)));

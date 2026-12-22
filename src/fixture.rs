@@ -26,7 +26,7 @@
 //!
 //! # State, change logs and transitions
 //!
-//! State is per account (RFC 8620 section 1.5.2). A `Fixture` carries a
+//! State is per account (RFC 8620 section 5.1). A `Fixture` carries a
 //! shared `state_seed` plus one [`ChangeLog`] per account (held in
 //! [`AccountLogs`]). Each log owns its monotonic counter, its current
 //! state token (`{seed}.{N}`) and its own bounded transition ring
@@ -367,7 +367,7 @@ pub struct Fixture {
     /// [`Self::state_seed`]. A mutation advances only the logs of the
     /// accounts it actually touched, so account B's churn never moves
     /// account A's state token nor evicts A's `sinceState` boundary
-    /// (RFC 8620 §1.5.2). An account with no entry here has never been
+    /// (RFC 8620 section 5.1). An account with no entry here has never been
     /// mutated; its state is the bare seed. Empty at load time. JMAP
     /// `Email/changes` / `Mailbox/changes` and the Graph / gcal /
     /// People / CalDAV delta surfaces walk the requesting account's
@@ -2284,7 +2284,8 @@ impl Fixture {
 
     /// Category-side analogue of [`Self::mint_event_id`]. Drives
     /// Graph master category creation under `/me` and `/users/{userId}`.
-    /// Both routes reject client-supplied ids.
+    /// Both routes allocate an id here when the client omits it. With
+    /// `quirks.graph.client_category_ids`, a supplied id bypasses allocation.
     pub fn mint_category_id(&mut self) -> String {
         loop {
             self.synthetic_category_seq += 1;
@@ -5511,9 +5512,18 @@ impl Event {
     /// revive when a later edit brings the slot back), drop each
     /// participant status whose address left the slot's effective list,
     /// and refuse the write when a surviving edited occurrence would end
-    /// before it starts. Every event write calls it before committing, on
-    /// every surface.
+    /// before it starts.
     pub fn settle_overrides(&mut self, before: &Event) -> Result<(), String> {
+        self.settle_overrides_with_span_policy(before, false)
+    }
+
+    /// Graph and Google Calendar can allow reversed spans on both
+    /// instance and master writes. All other override checks still apply.
+    pub(crate) fn settle_overrides_with_span_policy(
+        &mut self,
+        before: &Event,
+        allow_reversed: bool,
+    ) -> Result<(), String> {
         self.recurrence_rdates.sort_unstable();
         self.recurrence_rdates.dedup();
         // An event that does not recur is its DTSTART alone: it keeps no
@@ -5585,7 +5595,7 @@ impl Event {
             if let Some(slot) = series.slot_at(stamp) {
                 let (start, end) = series.override_interval(&slot, edit);
                 let end = end.ok_or("an edited occurrence ends out of range")?;
-                if end < start {
+                if end < start && !allow_reversed {
                     return Err("an edited occurrence would end before it starts".into());
                 }
             }
@@ -6388,6 +6398,11 @@ pub struct Mailbox {
     pub parent_id: Option<String>,
     pub sort_order: Option<i64>,
     pub is_subscribed: bool,
+}
+
+impl Mailbox {
+    /// RFC 8621 section 2 restricts sortOrder to 0 <= n < 2^31.
+    pub(crate) const MAX_SORT_ORDER: i64 = i32::MAX as i64;
 }
 
 /// RFC 4314 rights an account holds on a mailbox it owns. The full
@@ -9658,7 +9673,7 @@ fn check_mailbox_id(mailbox: &RawMailbox) -> Result<(), String> {
 
 impl FixtureQuirks {
     fn check_sort_order(self, id: &str, order: Option<i64>) -> Result<(), String> {
-        let max = crate::jmap_query::MAX_JMAP_INT;
+        let max = Mailbox::MAX_SORT_ORDER;
         if !self.out_of_range_sort_order
             && let Some(order) = order
             && !(0..=max).contains(&order)
@@ -12096,8 +12111,8 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
     }
 
     #[test]
-    fn authored_mailbox_sort_order_must_fit_a_jmap_unsigned_int() {
-        let max = crate::jmap_query::MAX_JMAP_INT;
+    fn authored_mailbox_sort_order_obeys_rfc_8621() {
+        let max = (1_i64 << 31) - 1;
         for order in [-1, 0, max, max + 1] {
             let fields = format!(r#"id = "extra", name = "Extra", sort_order = {order}"#);
             let toml = [
