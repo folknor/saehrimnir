@@ -145,13 +145,17 @@ fn staging_path(path: &Path) -> Option<PathBuf> {
     Some(path.with_file_name(name))
 }
 
-fn check_output_paths(args: &cli::Args, cert: &Path, spool: Option<&Path>) -> Result<(), String> {
+fn check_output_paths(
+    args: &cli::Args,
+    cert: &Path,
+    spool: Option<&Path>,
+    referenced_files: &std::collections::BTreeSet<PathBuf>,
+) -> Result<(), String> {
     let ready = &args.readiness_file;
     let log = args.request_log_path();
     let ready_tmp = staging_path(ready);
     let cert_tmp = staging_path(cert);
-    let paths = [
-        ("fixture", Some(args.fixture.as_path())),
+    let outputs = [
         ("readiness file", Some(ready.as_path())),
         ("tls cert", Some(cert)),
         ("readiness staging file", ready_tmp.as_deref()),
@@ -160,8 +164,14 @@ fn check_output_paths(args: &cli::Args, cert: &Path, spool: Option<&Path>) -> Re
     ];
     let spool = spool.map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.to_owned()));
     let mut checked: Vec<(&str, &Path, Vec<PathBuf>)> = Vec::new();
-    for (what, path) in paths {
-        let Some(path) = path else { continue };
+    // Compare every input against all outputs, but allow multiple
+    // references to the same input (including links to it).
+    let inputs = std::iter::once(("fixture", &args.fixture))
+        .chain(referenced_files.iter().map(|p| ("fixture input", p)));
+    let outputs = outputs
+        .into_iter()
+        .filter_map(|(what, path)| path.map(|p| (what, p, true)));
+    for (what, path, output) in outputs.chain(inputs.map(|(what, p)| (what, p.as_path(), false))) {
         let entries = path_entries(path);
         if let Some(dir) = &spool
             && entries.iter().any(|p| {
@@ -186,7 +196,9 @@ fn check_output_paths(args: &cli::Args, cert: &Path, spool: Option<&Path>) -> Re
                 ));
             }
         }
-        checked.push((what, path, entries));
+        if output {
+            checked.push((what, path, entries));
+        }
     }
     Ok(())
 }
@@ -197,7 +209,9 @@ async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
     let anchor = args.time_anchor.unwrap_or_else(jiff::Timestamp::now);
     crate::timeutil::set_time_anchor(anchor).map_err(|e| format!("--time-anchor: {e}"))?;
 
-    let scenario = scenario::load(&args.fixture).map_err(|e| format!("fixture: {e}"))?;
+    let mut files = crate::fixture::FixtureFiles::for_source(&args.fixture);
+    let scenario = scenario::load_with_files(&args.fixture, &mut files)
+        .map_err(|e| format!("fixture: {e}"))?;
     if let Some(epoch) = args.uidvalidity_epoch {
         // Before the reset baseline is cloned, so a rewind keeps it.
         let mut f = scenario.fixture.write().expect("fixture lock poisoned");
@@ -302,7 +316,8 @@ async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
         // claim below fails the same way and turns the spool off.
         let _ = std::fs::create_dir_all(dir);
     }
-    check_output_paths(&args, &tls_cert_path, spool_path.as_deref())?;
+    check_output_paths(&args, &tls_cert_path, spool_path.as_deref(), &files.paths)?;
+    drop(files);
 
     let tls_identity = tls::make_identity_with(&args.tls_sans).map_err(|e| format!("tls: {e}"))?;
     sentinel::write_atomic(&tls_cert_path, tls_identity.cert_pem.as_bytes())

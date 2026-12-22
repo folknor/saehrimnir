@@ -23,7 +23,6 @@
 //! See `docs/downloads.md`.
 
 use std::collections::BTreeMap;
-use std::path::Path as FsPath;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -157,7 +156,7 @@ pub(crate) struct RawDownload {
 /// Validate the raw rows and load their bytes, keyed by id.
 pub(crate) fn normalize(
     raws: Vec<RawDownload>,
-    fixture_dir: &FsPath,
+    files: &mut crate::fixture::FixtureFiles,
 ) -> Result<BTreeMap<String, Download>, String> {
     let mut out = BTreeMap::new();
     for raw in raws {
@@ -181,7 +180,7 @@ pub(crate) fn normalize(
         }
         let content = match (raw.data_path, raw.size) {
             (Some(p), None) => {
-                let path = fixture_dir.join(&p);
+                let path = files.resolve(p);
                 let data = std::fs::read(&path)
                     .map_err(|e| format!("download {id:?}: read {}: {e}", path.display()))?;
                 DownloadContent::Bytes(Arc::new(data))
@@ -516,7 +515,8 @@ mod tests {
         for (body, want) in cases {
             let text = format!("name = \"x\"\n[[download]]\n{body}\n");
             let raw: crate::fixture::RawFixture = toml::from_str(&text).unwrap();
-            let err = normalize(raw.downloads, FsPath::new("fixtures")).unwrap_err();
+            let mut files = crate::fixture::FixtureFiles::new("fixtures");
+            let err = normalize(raw.downloads, &mut files).unwrap_err();
             assert!(err.contains(want), "{body:?}: {err}");
         }
         let unknown = "name = \"x\"\n[[download]]\nid = \"a\"\nsize = 1\nbogus = 1\n";

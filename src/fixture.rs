@@ -5,13 +5,15 @@
 //! returned [`Fixture`] is the canonical model every protocol projects
 //! its own wire shape from. `load` dispatches to [`crate::lua`] for
 //! `.lua` files and to the TOML loader otherwise; both hand a
-//! `RawFixture` to the one `normalize` validator.
+//! `RawFixture` to the shared `normalize_with_files` validator.
 //!
 //! # Determinism
 //!
-//! Same fixture in, byte-stable bytes out. Responses derive entirely from
-//! the fixture: no clocks, no random ids, no unsorted iteration (JSON
-//! output goes through `serde_json::Map`, which is BTreeMap-backed).
+//! Fixture projections are byte-stable for fixed inputs, run settings
+//! and request order. This includes referenced files, the time anchor,
+//! UIDVALIDITY offset and ports. TLS certificates, log and submission
+//! timestamps and concurrent arrival order can vary across runs. See
+//! "Reproducible runs" in `docs/orchestration.md`.
 //!
 //! # Accounts
 //!
@@ -2149,7 +2151,7 @@ impl Fixture {
     /// list, treating each email's membership in each mailbox as a
     /// fresh load-time declaration. Used by hand-built test
     /// fixtures (the canonical loader does this in
-    /// `normalize_with_dir`); not for production mutation paths,
+    /// `normalize_with_files`); not for production mutation paths,
     /// which must use `assign_uid` / `retire_uid` so existing UIDs
     /// stay stable.
     #[doc(hidden)]
@@ -2206,11 +2208,14 @@ impl Fixture {
     /// candidate whose generated blob ids an authored id or attachment
     /// already spells, or that a Graph content edit retired
     /// ([`Self::replaced_email_ids`]), is skipped too (see [`blob_ids`]).
+    /// Reserve scripted creates even before their steps run.
     pub fn mint_email_id(&mut self) -> String {
         loop {
             self.synthetic_email_seq += 1;
             let candidate = format!("mock-email-{}", self.synthetic_email_seq);
-            if !self.emails.iter().any(|e| e.id == candidate) && self.id_alias(&candidate).is_none()
+            if !self.scripted_email_conflict(&candidate)
+                && !self.emails.iter().any(|e| e.id == candidate)
+                && self.id_alias(&candidate).is_none()
             {
                 return candidate;
             }
@@ -2346,9 +2351,8 @@ impl Fixture {
     /// size to the first id neither an upload nor any email attachment
     /// carries at allocation time, so it is deterministic for a given
     /// request sequence (the store is insert-only short of
-    /// `/test/fixture/reset`). A change script that later authors an
-    /// attachment under a minted upload id is fault injection the
-    /// allocator cannot see. Drives JMAP `Blob/upload`.
+    /// `/test/fixture/reset`). Scripted attachments and messages carried
+    /// in the public tree also reserve their ids. Drives JMAP `Blob/upload`.
     pub fn store_uploaded_blob(
         &mut self,
         account_id: String,
@@ -2363,11 +2367,7 @@ impl Fixture {
         let blob_id = loop {
             let candidate = format!("uploadblob-{n}");
             let taken = self.uploaded_blobs.contains_key(&candidate)
-                || self
-                    .emails
-                    .iter()
-                    .flat_map(|e| e.attachments.iter())
-                    .any(|a| a.blob_id == candidate);
+                || self.attachment_id_reserved(&candidate);
             if !taken {
                 break candidate;
             }
@@ -8453,21 +8453,24 @@ pub fn load(path: &Path) -> Result<Fixture, String> {
     if path.extension().is_some_and(|e| e == "lua") {
         crate::lua::load(path)
     } else {
-        let text =
-            std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let raw: RawFixture =
-            toml::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
-        let dir = path.parent().unwrap_or(Path::new("."));
-        let mut fixture = normalize_with_dir(raw, dir)?;
-        fixture.identity = FixtureIdentity::of_source(text.as_bytes()).with_path(path);
-        validate_announce_triggers(&fixture)?;
-        Ok(fixture)
+        load_toml(path, &mut FixtureFiles::for_source(path))
     }
+}
+
+pub(crate) fn load_toml(path: &Path, files: &mut FixtureFiles) -> Result<Fixture, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let raw: RawFixture =
+        toml::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    let mut fixture = normalize_with_files(raw, files)?;
+    fixture.identity = FixtureIdentity::of_source(text.as_bytes()).with_path(path);
+    validate_announce_triggers(&fixture)?;
+    Ok(fixture)
 }
 
 /// Cross-check every [`AnnounceTrigger`] against the change script.
 ///
-/// Deliberately NOT inside `normalize_with_dir`: the Lua loader
+/// Deliberately NOT inside `normalize_with_files`: the Lua loader
 /// normalises before it attaches `change_script` (the script is
 /// accumulated on the Lua `Builder`, not on `RawFixture`), so a check
 /// living in normalize would reject every Lua-authored trigger. Both
@@ -8492,13 +8495,44 @@ pub(crate) fn validate_announce_triggers(fixture: &Fixture) -> Result<(), String
 /// Convenience wrapper for unit tests that build a `RawFixture` from
 /// inline strings without a fixture file on disk. Resolves any
 /// `data_path` references relative to the current working directory;
-/// fixture-file loading goes through [`normalize_with_dir`].
+/// fixture-file loading goes through [`normalize_with_files`].
 #[cfg(test)]
 pub(crate) fn normalize(raw: RawFixture) -> Result<Fixture, String> {
-    normalize_with_dir(raw, Path::new("."))
+    normalize_with_files(raw, &mut FixtureFiles::new("."))
 }
 
-pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<Fixture, String> {
+/// Track file references at the point of use. Lua normalizes scripted
+/// creates before the baseline, so both passes share this collector.
+/// Keep the spelling used for the read, including any symlink entries.
+#[derive(Debug, Default)]
+pub(crate) struct FixtureFiles {
+    dir: PathBuf,
+    pub(crate) paths: BTreeSet<PathBuf>,
+}
+
+impl FixtureFiles {
+    pub(crate) fn for_source(path: &Path) -> Self {
+        Self::new(path.parent().unwrap_or(Path::new(".")))
+    }
+
+    pub(crate) fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            paths: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn resolve(&mut self, path: impl AsRef<Path>) -> PathBuf {
+        let path = self.dir.join(path);
+        self.paths.insert(path.clone());
+        path
+    }
+}
+
+pub(crate) fn normalize_with_files(
+    raw: RawFixture,
+    files: &mut FixtureFiles,
+) -> Result<Fixture, String> {
     if raw.accounts.is_empty() {
         return Err("fixture must declare at least one `[[account]]`".into());
     }
@@ -8663,13 +8697,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
 
     let mut emails = Vec::with_capacity(raw.emails.len());
     for em in raw.emails {
-        let email = normalize_email(
-            em,
-            &mb_ids,
-            Some(&mb_accounts),
-            Some(&account_ids),
-            fixture_dir,
-        )?;
+        let email = normalize_email(em, &mb_ids, Some(&mb_accounts), Some(&account_ids), files)?;
         emails.push(email);
     }
     if let Some(why) = blob_ids::load_alias(&emails) {
@@ -8801,7 +8829,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
         });
     }
 
-    let downloads = crate::downloads::normalize(raw.downloads, fixture_dir)?;
+    let downloads = crate::downloads::normalize(raw.downloads, files)?;
     let mut discovery = normalize_discovery(raw.discovery)?;
     discovery.autodiscover_redirects =
         normalize_autodiscover_redirects(raw.autodiscover_redirects)?;
@@ -9221,11 +9249,8 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
                     it.id
                 )
             })?;
-        let attachments = normalize_attachments(
-            it.attachments,
-            fixture_dir,
-            &format!("public_item {:?}", it.id),
-        )?;
+        let attachments =
+            normalize_attachments(it.attachments, files, &format!("public_item {:?}", it.id))?;
         // Attachment blob ids are the EWS `AttachmentId`s, and
         // `GetAttachment` resolves one by id across the whole public
         // tree (a client hands back the id it read, with no folder or
@@ -9301,7 +9326,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
             &mb_ids,
             &mb_accounts,
             &account_ids,
-            fixture_dir,
+            files,
         )?);
     }
 
@@ -9567,14 +9592,17 @@ fn check_mailbox_id(id: &str) -> Result<(), String> {
 /// canonical [`Role`] enum if present.
 pub(crate) fn mailbox_create_op(raw: RawMailbox) -> Result<ChangeOp, String> {
     check_mailbox_id(&raw.id)?;
+    if raw.account_id.as_deref() == Some("") {
+        return Err(format!(
+            "mailbox {:?}: account_id must be non-empty",
+            raw.id
+        ));
+    }
     let role = raw.role.as_deref().map(Role::parse).transpose()?;
     Ok(ChangeOp::MailboxCreate(Box::new(Mailbox {
         id: raw.id,
-        // Empty string here signals "default to primary at apply
-        // time"; the applier in `test_admin.rs` substitutes the
-        // live fixture's primary account id. A fixture-authored
-        // `account_id` flows through verbatim; the applier
-        // validates the ref.
+        // Resolve an omitted owner at apply time, when the parent
+        // (possibly created earlier in the same step) is known.
         account_id: raw.account_id.unwrap_or_default(),
         name: raw.name,
         role,
@@ -10434,7 +10462,7 @@ fn normalize_change_step(
     mb_ids: &HashMap<String, ()>,
     mb_accounts: &HashMap<String, String>,
     account_ids: &HashMap<String, ()>,
-    fixture_dir: &Path,
+    files: &mut FixtureFiles,
 ) -> Result<ChangeStep, String> {
     let id = raw.id;
     let mut ops: Vec<ChangeOp> = Vec::new();
@@ -10444,14 +10472,8 @@ fn normalize_change_step(
         // baseline `[[email]]` (paths relative to the fixture, sizes,
         // dispositions, the raw-bytes exclusion).
         let email_id = em.id.clone();
-        let email = normalize_email(
-            em,
-            mb_ids,
-            Some(mb_accounts),
-            Some(account_ids),
-            fixture_dir,
-        )
-        .map_err(|e| format!("change step {id:?}: email_create entry {email_id:?}: {e}"))?;
+        let email = normalize_email(em, mb_ids, Some(mb_accounts), Some(account_ids), files)
+            .map_err(|e| format!("change step {id:?}: email_create entry {email_id:?}: {e}"))?;
         ops.push(ChangeOp::EmailCreate(Box::new(email)));
     }
     for u in raw.email_update {
@@ -10621,7 +10643,7 @@ pub fn parse_ts(s: &str) -> Result<Timestamp, String> {
 /// spliced into the error messages.
 fn normalize_attachments(
     raws: Vec<RawAttachment>,
-    fixture_dir: &Path,
+    files: &mut FixtureFiles,
     owner: &str,
 ) -> Result<Vec<Attachment>, String> {
     let mut attachments = Vec::with_capacity(raws.len());
@@ -10638,7 +10660,7 @@ fn normalize_attachments(
                 .map_err(|e| format!("{owner} attachment {:?}: {e}", raw_att.blob_id))?,
             None => Disposition::Attachment,
         };
-        let blob_path = fixture_dir.join(&raw_att.data_path);
+        let blob_path = files.resolve(&raw_att.data_path);
         let data = std::fs::read(&blob_path).map_err(|e| {
             format!(
                 "{owner} attachment {:?}: read {}: {e}",
@@ -10680,24 +10702,15 @@ pub(crate) fn check_thread_id(id: &str) -> Result<(), &'static str> {
 
 /// Normalise one [`RawEmail`] into a typed [`Email`]: timestamp parsing,
 /// body extraction, attachment loading, and cross-reference checks
-/// against `mb_ids` (the set of mailbox ids known to the surrounding
-/// fixture). Factored out so the change-script apply path can reuse the
-/// same validation when an `email_create` op fires at runtime.
-///
-/// `mb_ids` is the surrounding mailbox-id set keyed for `O(1)` lookup
-/// the same way the load-time validator builds it; the change-script
-/// path passes a freshly-built set from the live fixture's mailboxes.
-// `mb_accounts: None` skips account derivation entirely (the
-// resulting email gets `account_id = String::new()`, an apply-time
-// placeholder). The change-script Lua path uses None because it
-// doesn't yet have a resolved account context at load time; the
-// applier in `test_admin.rs` fills the placeholder in.
+/// against the fixture's initial mailboxes. Both loaders use this for
+/// baseline and scripted mail. The step handler checks mailbox membership
+/// again against the live fixture when the step runs.
 pub(crate) fn normalize_email(
     em: RawEmail,
     mb_ids: &HashMap<String, ()>,
     mb_accounts: Option<&HashMap<String, String>>,
     account_ids: Option<&HashMap<String, ()>>,
-    fixture_dir: &Path,
+    files: &mut FixtureFiles,
 ) -> Result<Email, String> {
     check_email_id(&em.id)?;
     let thread_id = em
@@ -10824,7 +10837,7 @@ pub(crate) fn normalize_email(
                 em.id
             ));
         }
-        let path = fixture_dir.join(path);
+        let path = files.resolve(path);
         let raw = std::fs::read_to_string(&path)
             .map_err(|err| format!("email {:?}: body_path {}: {err}", em.id, path.display()))?;
         let mut email = Email::from_raw_rfc822(
@@ -10840,6 +10853,7 @@ pub(crate) fn normalize_email(
             email.sent_at = sent_at;
         }
         email.gmail_category = gmail_category;
+        email.graph_read_receipt_requested = em.graph_read_receipt_requested;
         email.preview = em.preview;
         email.reaction_type = em.reaction_type;
         email.reaction_count = em.reaction_count;
@@ -10857,8 +10871,7 @@ pub(crate) fn normalize_email(
         html: em.body_html,
     };
 
-    let attachments =
-        normalize_attachments(em.attachments, fixture_dir, &format!("email {:?}", em.id))?;
+    let attachments = normalize_attachments(em.attachments, files, &format!("email {:?}", em.id))?;
 
     let has_attachment = match em.has_attachment {
         Some(false) if !attachments.is_empty() => {
@@ -11395,6 +11408,19 @@ mod tests {
     fn parse(s: &str) -> Result<Fixture, String> {
         let raw: RawFixture = toml::from_str(s).map_err(|e| e.to_string())?;
         normalize(raw)
+    }
+
+    #[test]
+    fn parsed_email_keeps_receipt_request_without_changing_the_message() {
+        let source = MINIMAL.replace(
+            r#"body_text = "hello""#,
+            r#"body_path = "fixtures/body-raw.eml""#,
+        );
+        let plain = parse(&source).unwrap();
+        let requested = parse(&format!("{source}\ngraph_read_receipt_requested = true")).unwrap();
+        assert!(!plain.emails[0].graph_read_receipt_requested);
+        assert!(requested.emails[0].graph_read_receipt_requested);
+        assert_eq!(requested.emails[0].raw_bytes, plain.emails[0].raw_bytes);
     }
 
     #[test]

@@ -1379,3 +1379,98 @@ async fn gmail_history_partial_cursor_and_unknown() {
     assert_eq!(caught_up["history"].as_array().unwrap().len(), 0);
     assert_eq!(caught_up["historyId"], "5");
 }
+
+#[tokio::test]
+async fn scripted_mailbox_owner_defaults_and_validation() {
+    let source = r#"
+        fixture { name = "owners" }
+        account { id = "a", name = "a@example.org", primary = true }
+        account { id = "b", name = "b@example.org" }
+        change { id = "secondary", mailbox_create = {
+            { id = "root", name = "Root", account_id = "b" },
+            { id = "child", name = "Child", parent_id = "root" },
+        } }
+        change { id = "primary", mailbox_create = {
+            { id = "default", name = "Root" },
+        } }
+        change { id = "invalid", mailbox_create = {
+            { id = "bad", name = "Bad", account_id = "a", parent_id = "child" },
+        } }
+    "#;
+    for (source, kind) in [
+        (source.to_owned(), "accountMismatch"),
+        (
+            source.replace(
+                r#"account_id = "a", parent_id = "child""#,
+                r#"account_id = "missing""#,
+            ),
+            "unknownAccount",
+        ),
+    ] {
+        let fix = lua::load_source(&source, "@owners").unwrap();
+        let handles = SharedHandles::for_test(fix);
+        let handle = std::sync::Arc::clone(&handles.fixture);
+        let app = routes::router(routes::AppState::for_test(handles));
+        let (status, v) = step(&app, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        {
+            let fix = handle.read().unwrap();
+            assert_eq!(fix.state_for("a"), fix.state_seed);
+            assert_eq!(fix.state_for("b"), format!("{}.1", fix.state_seed));
+            for id in ["root", "child"] {
+                assert_eq!(fix.mailbox_by_id(id).unwrap().account_id, "b");
+            }
+        }
+        let (status, v) = step(&app, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let (status, v) = step(&app, json!({})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert_eq!(v["kind"], kind, "{v}");
+        let fix = handle.read().unwrap();
+        assert_eq!(fix.mailbox_by_id("default").unwrap().account_id, "a");
+        assert!(fix.mailbox_by_id("bad").is_none());
+    }
+}
+
+#[tokio::test]
+async fn duplicate_authored_attachment_ids_fail_load_or_roll_back_the_step() {
+    let source = r#"
+        fixture { name = "attachments" }
+        account { id = "a", name = "a@example.org", primary = true }
+        account { id = "b", name = "b@example.org" }
+        mailbox { id = "ma", name = "Inbox" }
+        mailbox { id = "mb", name = "Inbox", account_id = "b" }
+        function message(id, mailbox, path)
+            return {
+                id = id, mailbox_ids = { mailbox }, received_at = "2026-01-15T10:00:00Z",
+                body_text = "body", attachments = {{
+                    blob_id = "shared", name = "file", content_type = "text/plain", data_path = path
+                }}
+            }
+        end
+        email(message("one", "ma", "fixtures/blobs/sample.txt"))
+        email(message("two", "mb", "fixtures/body-raw.eml"))
+    "#;
+    let invalid = source.replace(r#""two", "mb""#, r#""two", "ma""#);
+    let error = lua::load_source(&invalid, "@duplicate").unwrap_err();
+    for part in ["one", "two", "shared"] {
+        assert!(error.contains(part), "{error}");
+    }
+    let script = r#"
+        change { id = "duplicate", email_create = {
+            { id = "first", mailbox_ids = { "ma" }, received_at = "2026-01-15T10:00:00Z", body_text = "ok" },
+            message("later", "ma", "fixtures/body-raw.eml")
+        } }
+    "#;
+    let fix = lua::load_source(&format!("{source}{script}"), "@duplicate").unwrap();
+    let handles = SharedHandles::for_test(fix);
+    let handle = std::sync::Arc::clone(&handles.fixture);
+    let app = routes::router(routes::AppState::for_test(handles));
+    let (status, v) = step(&app, json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["kind"], "blobIdConflict", "{v}");
+    assert!(v["detail"].as_str().unwrap().contains("shared"), "{v}");
+    let fix = handle.read().unwrap();
+    assert_eq!(fix.emails.len(), 2);
+    assert_eq!(fix.state_for("a"), fix.state_seed);
+}

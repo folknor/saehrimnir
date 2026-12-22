@@ -21,7 +21,7 @@
 //! [`crate::templates`]; `count` is capped by `MAX_BULK_COUNT`). All of
 //! them accumulate into a `Builder` held in the `State`'s user data
 //! (wrapped in `LuaExtras` beside the [`MockExit`] slot), and the result
-//! goes through `fixture::normalize_with_dir` for validation with the TOML
+//! goes through `fixture::normalize_with_files` for validation with the TOML
 //! path. `LuaExtras` stays installed past load so dispatch-time
 //! `mock_done()` / `mock_fail()` can record their signal.
 //!
@@ -100,15 +100,18 @@ const MAX_BULK_COUNT: i64 = 10_000_000;
 /// Discards the dispatcher; for callback-aware loading, use
 /// [`crate::scenario::load`].
 pub fn load(path: &Path) -> Result<Fixture, String> {
-    load_with_dispatcher(path).map(|(fixture, _)| fixture)
+    load_with_dispatcher(path, &mut fixture::FixtureFiles::for_source(path))
+        .map(|(fixture, _)| fixture)
 }
 
-pub(crate) fn load_with_dispatcher(path: &Path) -> Result<(Fixture, Dispatcher), String> {
+pub(crate) fn load_with_dispatcher(
+    path: &Path,
+    files: &mut fixture::FixtureFiles,
+) -> Result<(Fixture, Dispatcher), String> {
     let source =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let chunk_name = format!("@{}", path.display());
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let (mut fixture, dispatcher) = load_source_with_dispatcher_and_dir(&source, &chunk_name, dir)?;
+    let (mut fixture, dispatcher) = load_source_with_files(&source, &chunk_name, files)?;
     fixture.identity = std::mem::take(&mut fixture.identity).with_path(path);
     Ok((fixture, dispatcher))
 }
@@ -153,9 +156,21 @@ pub fn load_source_with_dispatcher_and_dir(
     chunk_name: &str,
     fixture_dir: &Path,
 ) -> Result<(Fixture, Dispatcher), String> {
+    load_source_with_files(
+        source,
+        chunk_name,
+        &mut fixture::FixtureFiles::new(fixture_dir),
+    )
+}
+
+fn load_source_with_files(
+    source: &str,
+    chunk_name: &str,
+    files: &mut fixture::FixtureFiles,
+) -> Result<(Fixture, Dispatcher), String> {
     let mut state = State::new();
     let mut extras = LuaExtras::default();
-    extras.builder.fixture_dir = fixture_dir.to_owned();
+    extras.builder.files = std::mem::take(files);
     state.set_user_data(extras);
     install_builders(&mut state).map_err(|e| format!("install builders for {chunk_name}: {e}"))?;
 
@@ -169,22 +184,23 @@ pub fn load_source_with_dispatcher_and_dir(
     // Pull the builder out for normalisation, but leave LuaExtras in
     // place on the State so dispatch-time `mock_done()` / `mock_fail()`
     // calls can still record their signal into `extras.exit`.
-    let builder = {
+    let mut builder = {
         let extras = state
             .user_data_mut::<LuaExtras>()
             .ok_or_else(|| "internal: scenario extras lost".to_string())?;
         std::mem::take(&mut extras.builder)
     };
 
+    *files = std::mem::take(&mut builder.files);
     let (raw, change_script, handlers) = builder.into_parts()?;
-    let mut fixture = fixture::normalize_with_dir(raw, fixture_dir)?;
+    let mut fixture = fixture::normalize_with_files(raw, files)?;
+    fixture.change_script = change_script;
     // Digest the script source, not the normalised fixture: a
     // consumer with a byte-identical copy of the `.lua` reproduces
     // this with `sha256sum`. `load_with_dispatcher` attaches the path.
     fixture.identity = FixtureIdentity::of_source(source.as_bytes());
-    fixture.change_script = change_script;
     // Announce triggers name change-script steps, and the script is
-    // only attached here (normalize never sees it on the Lua path).
+    // attached after normalization on the Lua path.
     fixture::validate_announce_triggers(&fixture)?;
     let dispatcher = Dispatcher::new(state, handlers);
     Ok((fixture, dispatcher))
@@ -222,7 +238,7 @@ struct LuaExtras {
 
 #[derive(Debug, Default)]
 struct Builder {
-    fixture_dir: PathBuf,
+    files: fixture::FixtureFiles,
     name: Option<String>,
     imap: Option<crate::fixture::ImapConfig>,
     state_token: Option<String>,
@@ -323,7 +339,7 @@ impl Builder {
             send_as: self.send_as,
             // Lua change_script lives in `Builder::change_script`
             // (fully-typed `Vec<ChangeStep>`) and is grafted onto
-            // the Fixture after `normalize_with_dir` returns; the
+            // the Fixture after `normalize_with_files` returns; the
             // RawFixture pathway is TOML-only.
             change_script: vec![],
         };
@@ -2481,7 +2497,7 @@ fn read_email_create(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
             &mb_ids,
             Some(&mb_accounts),
             Some(&account_ids),
-            &builder.fixture_dir,
+            &mut builder.files,
         ) {
             Ok(e) => e,
             Err(e) => return fail(state, format!("email_create entry {}: {e}", i + 1)),

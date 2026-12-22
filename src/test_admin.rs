@@ -1653,23 +1653,29 @@ fn apply_change_step(
                 } else {
                     None
                 };
-                // Inherit account from parent when present; default
-                // to primary otherwise. The empty-string placeholder
-                // from `fixture::mailbox_create_op` triggers the
-                // default; an explicit `account_id` must match the
-                // parent's when there is one.
-                let primary_id = fix.primary_account().id.clone();
-                let default_account = parent_account.unwrap_or(primary_id);
                 if mailbox.account_id.is_empty() {
-                    mailbox.account_id = default_account;
-                } else if mailbox.account_id != default_account {
+                    mailbox.account_id =
+                        parent_account.unwrap_or_else(|| fix.primary_account().id.clone());
+                } else if fix.account(&mailbox.account_id).is_none() {
+                    return Err(step_apply_error(
+                        &step.id,
+                        i,
+                        "unknownAccount",
+                        &format!(
+                            "mailbox_create {:?}: unknown account {:?}",
+                            mailbox.id, mailbox.account_id
+                        ),
+                    ));
+                } else if let Some(parent_account) = parent_account
+                    && mailbox.account_id != parent_account
+                {
                     return Err(step_apply_error(
                         &step.id,
                         i,
                         "accountMismatch",
                         &format!(
-                            "mailbox_create {:?}: account {:?} disagrees with parent {:?}",
-                            mailbox.id, mailbox.account_id, default_account
+                            "mailbox_create {:?}: account {:?} disagrees with parent's account {parent_account:?}",
+                            mailbox.id, mailbox.account_id
                         ),
                     ));
                 }

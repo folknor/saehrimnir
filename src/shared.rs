@@ -139,12 +139,9 @@ pub struct SharedHandles {
     pub dispatcher: Option<Arc<Dispatcher>>,
     pub request_log: RequestLog,
     pub token_store: TokenStore,
-    /// Per-protocol latency knob. Each protocol's dispatch entry
-    /// calls `latency.sleep_for("<protocol>").await` once per
-    /// command before doing real work; the global knob applies on
-    /// top of any per-protocol setting. Defaults to all-zero so
-    /// fixtures that don't drive `POST /test/latency` see no
-    /// delay.
+    /// Shared delays for the operations covered by [`crate::latency`].
+    /// Each wait includes the global delay. Attachment fetches can
+    /// add a separate wait to the protocol delay. Defaults to zero.
     pub latency: LatencyKnob,
     /// Provider push hub: the shared registry behind the JMAP
     /// WebSocket, Gmail Pub/Sub, and Graph webhook surfaces. Cloning

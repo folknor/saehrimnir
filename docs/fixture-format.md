@@ -159,6 +159,11 @@ Validation at load time:
   `A/X` in Gmail. A standalone slash name is valid and is escaped in
   IMAP. The same validation applies to the final tree after writes.
 
+Use an integer from 0 through 9007199254740991 for `sort_order`.
+JMAP reports 0 when you omit it. [Mailbox/set](protocols/jmap.md#mailboxset)
+enforces this range for `sortOrder`, as does a scripted `mailbox_update`.
+The range check does not apply to initial mailboxes or `mailbox_create`.
+
 A mailbox has no rights of its own: its owner holds every right (JMAP
 `myRights` all true). Sharing with another account, and the rights that
 grant carries, are declared by `[[acl]]` (see "Shared-folder ACLs").
@@ -205,7 +210,7 @@ body_html = "<p>First message body.</p>"
 # fixture file's parent directory; the loader reads the bytes at
 # startup. `has_attachment` is auto-derived to true when any entry is
 # present (declaring `has_attachment = false` while listing
-# attachments is rejected; `blob_id` is unique within the email).
+# attachments is rejected).
 [[email.attachment]]
 blob_id = "blob-001"            # opaque, fixture-controlled. Echoed
                                 # as the JMAP attachments[].blobId,
@@ -229,11 +234,15 @@ data_path = "blobs/sample.txt"  # required; resolved relative to the
 
 In Lua nest an `attachments` array on the email, as in
 [jmap-attach.lua](../fixtures/jmap-attach.lua).
-Choose distinct blob ids even across emails. The JMAP download URL
-identifies only the account and blob, so a reused id can fetch the
-wrong attachment. Omit attachment `size` to report the actual byte
-count. A supplied size does not change the file bytes. To test a link
-in the message instead, use [`[[download]]`](downloads.md).
+Give every attachment in the same account a distinct `blob_id`, even
+across different emails and mailboxes. A JMAP download URL identifies
+only the account and blob. A duplicate across emails prevents startup
+or fails a scripted `email_create` with `blobIdConflict` if the id is
+still in use when the step runs.
+
+Omit attachment `size` to report the actual byte count. A supplied size
+does not change the file bytes. To test a link in the message instead,
+use [`[[download]]`](downloads.md).
 
 Use `graph_read_receipt_requested` in TOML or a Lua email table to
 stage Graph's `isReadReceiptRequested` value on an existing message.
@@ -270,8 +279,9 @@ Both rules are syntactic: `e1-html` is refused even when `e1` stores
 no HTML. A fixture breaking one fails to load, a change-script
 `email_create` breaking one fails the step with kind
 `blobIdConflict`, and the server skips conflicting `mock-email-<n>`
-ids when assigning new ids. Future `email_create` steps do not reserve
-their ids. Give scripted messages a different prefix.
+ids when assigning new ids. This includes ids that would conflict
+with an email id or attachment in a future `email_create` step.
+JMAP uploads also skip attachment ids declared in the script.
 
 A [Graph draft content edit](protocols/graph.md#draft-content-identity)
 reserves the old email id until `POST /test/fixture/reset`. A scripted
@@ -280,9 +290,10 @@ above still apply to it and the server skips it when assigning new ids.
 
 An EWS public item carrying a former mailbox message holds the original
 attachment blob ids while it is in the public tree. Change-script email
-creation and the email id mint both check those attachments. A restore
-keeps the attachment ids after checking them against the generated ids
-of live and replaced emails.
+creation and automatic id assignment both check those attachments.
+A restore keeps the original attachment ids. It fails if one conflicts
+with a generated id of a live or replaced email, or if a live attachment
+in any account uses the id for different bytes.
 
 ### Body sources
 
@@ -311,8 +322,9 @@ and received timestamp as usual. The file supplies message headers,
 the text and HTML bodies, and attachments. Omit `body_text`,
 `body_html`, `body_raw_bytes`, `has_attachment` and authored
 attachments when using `body_path`. The parsed headers take precedence
-over authored addresses, subject and message ids. `graph_read_receipt_requested` has no effect
-on this path. See [body-raw.toml](../fixtures/body-raw.toml).
+over authored addresses, subject and message ids. You can still set
+`graph_read_receipt_requested` to control Graph's `isReadReceiptRequested`
+without changing the file bytes. See [body-raw.toml](../fixtures/body-raw.toml).
 
 ```toml
 [[email]]
@@ -342,9 +354,11 @@ Supply `body_raw_bytes` as a string containing the complete message,
 including headers. The server does not parse its MIME structure.
 Use this to test clients handling broken messages.
 
-- IMAP: the whole-message and header / text fetches read the raw
-  block; other sections are NIL (the block is never parsed) and
-  `BODYSTRUCTURE` reports one `text/plain` leaf of the raw size. See
+- IMAP reads the whole message, headers and text from the raw block.
+  `BODY[1]` returns the body and `BODY[1.MIME]` returns the header block.
+  Without a blank line the entire block counts as headers. Other numbered
+  paths return `NIL`. `BODYSTRUCTURE` reports one `text/plain` leaf of
+  the full raw size. See
   [IMAP message bodies](protocols/imap.md#message-bodies).
 - JMAP: `bodyValues` carries the raw bytes lossily decoded as UTF-8
   (JSON cannot carry arbitrary bytes). See
@@ -1584,8 +1598,8 @@ change({
   and mailboxes before `change`. A mailbox added by a scripted
   `mailbox_create` cannot be the initial target even in a later step.
   Create the email in a baseline mailbox and use `email_move` after
-  the new mailbox exists. Avoid `mock-email-<n>` ids for future steps.
-  A delivery before that step can take the id.
+  the new mailbox exists. The server reserves scripted email ids
+  when assigning ids to incoming mail.
 - **`email_update`**: array of `{ id, keywords?, mailbox_ids? }`.
   Each is a full-replace of `keywords` and / or the mailbox set, applied
   as JMAP `Email/set` would. At least one of the two fields
@@ -1614,12 +1628,15 @@ change({
   distinguish a move from a flag flip.
 - **`email_destroy`**: array of email-id strings.
 - **`mailbox_create`**: array of mailbox tables (same fields as
-  the top-level `mailbox` builder). Loading rejects an empty `id`.
-  A child inherits its parent's account. A root currently uses the
-  primary account and rejects an explicit secondary account. Apply
-  rejects unknown parents and duplicate ids.
+  the top-level `mailbox` builder). Set `account_id` to create a root
+  in a secondary account. Omit it to use the primary account for a
+  root or the parent's account for a child. Loading rejects an empty
+  `id` or an explicitly empty `account_id`. The step rejects unknown
+  accounts or parents, a child in a different account from its parent,
+  and duplicate ids.
 - **`mailbox_update`**: array of `{ id, name?, parent_id?,
-  sort_order?, role?, is_subscribed? }`.
+  sort_order?, role?, is_subscribed? }`. Use an integer from 0 through
+  9007199254740991 for `sort_order` or the step fails with `invalidPatch`.
 - **`mailbox_destroy`**: array of mailbox-id strings. Apply
   rejects destruction while the mailbox has children or contains mail.
 - **`mailbox_reset_uids`**: array of mailbox-id strings. Resets each

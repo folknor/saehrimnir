@@ -1,6 +1,6 @@
 //! Scenario = fixture data + optional reactive-callback dispatcher.
 //!
-//! `scenario::load(path)` is the main entry point used by `run.rs`.
+//! `scenario::load_with_files` also records the inputs for `run.rs`.
 //! It dispatches by extension: `.lua` files go through the dellingr
 //! loader (which retains the VM as a [`Dispatcher`] for callbacks);
 //! everything else parses as TOML. Both support change scripts and
@@ -24,14 +24,21 @@ pub struct Scenario {
 /// dellingr-backed loader; everything else parses as TOML and the
 /// dispatcher is `None`.
 pub fn load(path: &Path) -> Result<Scenario, String> {
+    load_with_files(path, &mut fixture::FixtureFiles::for_source(path))
+}
+
+pub(crate) fn load_with_files(
+    path: &Path,
+    files: &mut fixture::FixtureFiles,
+) -> Result<Scenario, String> {
     if path.extension().is_some_and(|e| e == "lua") {
-        let (fixture, dispatcher) = lua::load_with_dispatcher(path)?;
+        let (fixture, dispatcher) = lua::load_with_dispatcher(path, files)?;
         Ok(Scenario {
             fixture: shared::handle(fixture),
             dispatcher: Some(Arc::new(dispatcher)),
         })
     } else {
-        let fixture = fixture::load(path)?;
+        let fixture = fixture::load_toml(path, files)?;
         Ok(Scenario {
             fixture: shared::handle(fixture),
             dispatcher: None,

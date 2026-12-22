@@ -13,10 +13,13 @@
 //! id by scanning, so such a pair would serve one email's bytes under an
 //! id advertised for the other.
 //!
-//! The fixture never holds such a pair. Every id that enters it is
-//! checked here: fixture load ([`load_alias`]), a change-script
-//! `email_create` ([`Fixture::new_email_alias`]) and
-//! [`Fixture::mint_email_id`], which skips a candidate that would alias.
+//! Authored attachments must also be distinct within an account, even
+//! on messages hidden by IMAP `\Deleted` that can become visible again.
+//! A JMAP client can still reference an existing blob on multiple emails.
+//!
+//! Checks run at fixture load ([`load_alias`]), during a change-script
+//! `email_create` ([`Fixture::new_email_alias`]) and in
+//! [`Fixture::mint_email_id`], which also looks ahead to scripted creates.
 //! An email id a Graph content edit retired
 //! ([`Fixture::replaced_email_ids`]) counts as held for the rest of the
 //! fixture epoch, so no later email reuses it or spells its blob ids: a
@@ -27,9 +30,9 @@
 //! attachment ids until it retires. A restore checks those ids against
 //! the generated namespace before putting the message back.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use super::{Email, Fixture};
+use super::{ChangeOp, Email, Fixture};
 
 const PREFIX: &str = "blob-";
 const RAW_BODY: &str = "-raw-body-";
@@ -126,6 +129,7 @@ fn authored_attachments(e: &Email) -> &[super::Attachment] {
 /// The first alias among a freshly loaded fixture's emails.
 pub(crate) fn load_alias(emails: &[Email]) -> Option<String> {
     let ids: HashSet<&str> = emails.iter().map(|e| e.id.as_str()).collect();
+    let mut attachments = HashMap::new();
     for e in emails {
         if let Some(why) = suffix_alias(&e.id, |id| ids.contains(id)) {
             return Some(why);
@@ -133,8 +137,21 @@ pub(crate) fn load_alias(emails: &[Email]) -> Option<String> {
         if let Some(why) = attachment_alias(e, authored_attachments(e), |id| ids.contains(id)) {
             return Some(why);
         }
+        for a in authored_attachments(e) {
+            let key = (&e.account_id, &a.blob_id);
+            if let Some(other) = attachments.insert(key, e.id.as_str()) {
+                return Some(duplicate_attachment(e, &a.blob_id, other));
+            }
+        }
     }
     None
+}
+
+fn duplicate_attachment(email: &Email, blob_id: &str, other: &str) -> String {
+    format!(
+        "email {:?}: duplicate attachment blob_id {blob_id:?} already used by email {other:?}",
+        email.id
+    )
 }
 
 /// Why `id` extends an existing email's id by a part suffix, if it does.
@@ -163,16 +180,66 @@ fn attachment_alias(
 }
 
 impl Fixture {
-    /// Why `email` cannot join the fixture without one of its blob ids
-    /// naming another email's bytes, if it cannot: its id extends a live
-    /// email's id by a part suffix or the reverse, a live attachment
-    /// already spells one of its generated ids, or one of its own
-    /// authored attachments spells a live email's (or its own).
-    pub(crate) fn new_email_alias(&self, email: &Email) -> Option<String> {
-        self.id_alias(&email.id).or_else(|| {
-            attachment_alias(email, authored_attachments(email), |id| {
-                id == email.id || self.email_id_held(id)
+    /// A carried message may return to a different account. Keep
+    /// its original attachment ids reserved throughout the public move.
+    fn carried_emails(&self) -> impl Iterator<Item = &Email> {
+        self.public_items
+            .iter()
+            .filter(|item| !item.retired)
+            .filter_map(|item| item.message.as_deref())
+    }
+
+    fn scripted_emails(&self) -> impl Iterator<Item = &Email> {
+        self.change_script
+            .iter()
+            .flat_map(|step| &step.ops)
+            .filter_map(|op| match op {
+                ChangeOp::EmailCreate(email) => Some(email.as_ref()),
+                _ => None,
             })
+    }
+
+    /// A minted `mock-email-N` has no part suffix of its own. Skip a
+    /// scripted id, a scripted extension of it, or an attachment that
+    /// would take any of its generated ids. Only the mint looks ahead:
+    /// scripted creates can still reissue a deliberately retired id.
+    pub(super) fn scripted_email_conflict(&self, id: &str) -> bool {
+        self.scripted_emails().any(|e| {
+            e.id == id
+                || part_owner(&e.id).is_some_and(|(owner, _)| owner == id)
+                || e.attachments
+                    .iter()
+                    .any(|a| owners(&a.blob_id).any(|owner| owner == id))
+        })
+    }
+
+    pub(super) fn attachment_id_reserved(&self, id: &str) -> bool {
+        self.emails
+            .iter()
+            .chain(self.carried_emails())
+            .chain(self.scripted_emails())
+            .any(|e| e.attachments.iter().any(|a| a.blob_id == id))
+    }
+
+    /// Check scripted creates against the live image, including earlier
+    /// operations in the same step. Generated ids are fixture-wide, while
+    /// JMAP resolves an authored attachment by account and blob id.
+    pub(crate) fn new_email_alias(&self, email: &Email) -> Option<String> {
+        if let Some(why) = self.id_alias(&email.id) {
+            return Some(why);
+        }
+        let attachments = authored_attachments(email);
+        for a in attachments {
+            if let Some(other) = self
+                .emails_for(&email.account_id)
+                .chain(self.carried_emails())
+                .find(|e| e.attachments.iter().any(|b| b.blob_id == a.blob_id))
+            {
+                return Some(duplicate_attachment(email, &a.blob_id, &other.id));
+            }
+        }
+        attachment_alias(email, attachments, |id| {
+            id == email.id || self.email_id_held(id)
         })
     }
 
@@ -182,6 +249,18 @@ impl Fixture {
     /// The mint separately checks the fresh id against every carried
     /// attachment, including these.
     pub(crate) fn carried_attachment_alias(&self, email: &Email) -> Option<String> {
+        // A public item can return to any account. Before the move,
+        // separate accounts could use this id for different bytes.
+        // JMAP reuse of the same stored blob remains safe.
+        for a in &email.attachments {
+            if let Some(other) = self.emails.iter().find(|e| {
+                e.attachments
+                    .iter()
+                    .any(|b| b.blob_id == a.blob_id && b.data != a.data)
+            }) {
+                return Some(duplicate_attachment(email, &a.blob_id, &other.id));
+            }
+        }
         attachment_alias(email, &email.attachments, |id| self.email_id_held(id))
     }
 
@@ -218,12 +297,7 @@ impl Fixture {
                 ));
             }
         }
-        let carried = self
-            .public_items
-            .iter()
-            .filter(|item| !item.retired)
-            .filter_map(|item| item.message.as_deref());
-        for e in self.emails.iter().chain(carried) {
+        for e in self.emails.iter().chain(self.carried_emails()) {
             if let Some(a) = e
                 .attachments
                 .iter()
@@ -349,6 +423,18 @@ mod tests {
         e.attachments = f.emails[0].attachments.clone();
         e.attachments[0].blob_id = "blob-email-001".to_string();
         assert!(f.new_email_alias(&e).is_some());
+    }
+
+    #[test]
+    fn public_restore_cannot_introduce_competing_attachment_bytes() {
+        let f = attach_fixture();
+        let mut carried = f.emails[0].clone();
+        carried.account_id = "other".into();
+        carried.id = "carried".into();
+        assert!(f.carried_attachment_alias(&carried).is_none());
+        carried.attachments[0].data.push(0);
+        let error = f.carried_attachment_alias(&carried).unwrap();
+        assert!(error.contains("blob-att-001"), "{error}");
     }
 
     #[test]

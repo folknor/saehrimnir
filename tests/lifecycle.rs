@@ -646,3 +646,111 @@ fn binary_serves_lua_fixture_identically() {
 
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn startup_protects_fixture_inputs_before_writing_outputs_or_cleaning_the_spool() {
+    let scratch = unique_scratch_dir("fixture-inputs");
+    let ready = scratch.join("ready");
+    let cert = scratch.join("tls-cert.pem");
+    let spool = scratch.join("spool");
+    std::fs::create_dir(&spool).unwrap();
+    let bytes = b"Subject: fixture input\r\n\r\nbody";
+    for file in ["body.eml", "attachment", "download", "spool/0001.eml"] {
+        std::fs::write(scratch.join(file), bytes).unwrap();
+    }
+    std::fs::hard_link(scratch.join("attachment"), scratch.join("hard")).unwrap();
+    std::os::unix::fs::symlink("download", scratch.join("link")).unwrap();
+
+    let toml = scratch.join("fixture.toml");
+    std::fs::write(
+        &toml,
+        r#"
+        name = "files"
+        [[account]]
+        id = "a"
+        name = "a@example.org"
+        [[mailbox]]
+        id = "mb"
+        name = "Inbox"
+        [[email]]
+        id = "parsed"
+        mailbox_ids = ["mb"]
+        received_at = "2026-01-15T10:00:00Z"
+        body_path = "body.eml"
+        [[change]]
+        id = "later"
+        [[change.email_create]]
+        id = "later"
+        mailbox_ids = ["mb"]
+        received_at = "2026-01-15T10:00:00Z"
+        body_text = "text"
+        [[change.email_create.attachment]]
+        blob_id = "file"
+        name = "sample"
+        content_type = "text/plain"
+        data_path = "attachment"
+        [[download]]
+        id = "file"
+        data_path = "download"
+        [[download]]
+        id = "same-input"
+        data_path = "link"
+    "#,
+    )
+    .unwrap();
+    let lua = scratch.join("fixture.lua");
+    std::fs::write(
+        &lua,
+        r#"
+        fixture { name = "files" }
+        account { id = "a", name = "a@example.org" }
+        mailbox { id = "mb", name = "Inbox" }
+        change { id = "later", email_create = {{
+            id = "parsed", mailbox_ids = {"mb"}, received_at = "2026-01-15T10:00:00Z",
+            body_path = "spool/0001.eml"
+        }} }
+    "#,
+    )
+    .unwrap();
+    for fixture in [&toml, &lua] {
+        saehrimnir::fixture::load(fixture).expect("valid fixture");
+    }
+    for (fixture, log) in [
+        (&toml, "body.eml"),
+        (&toml, "hard"),
+        (&toml, "download"),
+        (&lua, "requests.jsonl"),
+    ] {
+        let child = Command::new(binary())
+            .arg("--fixture")
+            .arg(fixture)
+            .arg("--readiness-file")
+            .arg(&ready)
+            .arg("--smtp-spool-dir")
+            .arg(&spool)
+            .arg("--request-log-file")
+            .arg(scratch.join(log))
+            .spawn()
+            .unwrap();
+        let status = wait_with_timeout(child, Duration::from_secs(5)).expect("exits");
+        assert!(!status.success(), "{fixture:?} {log}");
+        assert!(!ready.exists() && !cert.exists());
+        assert_eq!(std::fs::read(spool.join("0001.eml")).unwrap(), bytes);
+        if fixture == &toml {
+            assert_eq!(std::fs::read(scratch.join(log)).unwrap(), bytes);
+        }
+    }
+    // The downloads use two names for the same input.
+    let guard = ChildGuard::new(
+        Command::new(binary())
+            .args(["--listeners", "jmap", "--fixture"])
+            .arg(&toml)
+            .arg("--readiness-file")
+            .arg(&ready)
+            .spawn()
+            .unwrap(),
+    );
+    assert!(wait_for_file(&ready, Duration::from_secs(5)));
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&scratch);
+}

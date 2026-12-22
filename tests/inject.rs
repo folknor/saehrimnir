@@ -225,3 +225,44 @@ async fn refused_requests_change_nothing() {
     assert_eq!(got["list"][0]["receivedAt"], "2030-05-01T12:00:00Z");
     assert_eq!(got["list"][0]["threadId"], "pinned-thread");
 }
+
+#[tokio::test]
+async fn delivery_and_upload_leave_scripted_ids_available_after_reset_too() {
+    let source = r#"
+        fixture { name = "reserved" }
+        account { id = "a", name = "test@example.org" }
+        mailbox { id = "mb", name = "Inbox" }
+        function message(id)
+            return { id = id, mailbox_ids = {"mb"}, received_at = "2026-01-15T10:00:00Z", body_text = "test" }
+        end
+        local msg = message("attached")
+        msg.attachments = {}
+        for i, blob in ipairs({"blob-mock-email-3-text", "uploadblob-1"}) do
+            msg.attachments[i] = { blob_id = blob, name = "file", content_type = "text/plain",
+                                   data_path = "fixtures/blobs/sample.txt" }
+        end
+        change { id = "first", email_create = {message("mock-email-1")} }
+        change { id = "later", email_create = {message("mock-email-2-html"), msg, message("mock-email-99")} }
+    "#;
+    let fix = lua::load_source(source, "@reserved").unwrap();
+    let app = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
+    for _ in 0..2 {
+        let (status, v) = post(
+            &app,
+            "/test/email",
+            &json!({"mailbox_ids": ["mb"], "raw": RAW}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["email_id"], "mock-email-4");
+        let (status, v) = post(&app, "/jmap/upload/a", &json!("data")).await;
+        assert_eq!(status, StatusCode::CREATED, "{v}");
+        assert_eq!(v["blobId"], "uploadblob-2");
+        for id in ["first", "later"] {
+            let (status, v) = post(&app, "/test/fixture/step", &json!({"expect": id})).await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+        }
+        let (status, v) = post(&app, "/test/fixture/reset", &json!({})).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{v}");
+    }
+}

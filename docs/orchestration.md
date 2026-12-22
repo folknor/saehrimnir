@@ -127,13 +127,16 @@ TLS 1.2 with extended master secret, without ALPN or client certificates.
 
 ## Outputs and shutdown
 
-Use a fresh output directory separate from your fixtures. Startup fails
-if the fixture source, readiness file, TLS certificate or enabled request
-log share a path, including through symlinks or Unix hard links. The same
-check covers the temporary siblings `.<name>.tmp` used to publish readiness
-and the certificate. Keep these paths clear of names reserved by the
-active SMTP spool. The server does not check files referenced by
-`body_path` or `data_path`.
+Use a fresh output directory separate from your fixtures. Give the
+readiness file, TLS certificate and enabled request log distinct paths.
+Startup also checks the temporary siblings `.<name>.tmp` used to publish
+readiness and the certificate.
+
+Startup fails if any of these outputs share a path with each other,
+the fixture source or a file named by `body_path` or `data_path`.
+This includes symlinks, Unix hard links and files used only in later
+change steps. Multiple inputs can use the same file. Keep all inputs
+and outputs clear of names reserved by the active SMTP spool.
 
 Defaults are relative to the readiness file's directory.
 
@@ -465,8 +468,8 @@ fixture (or `2026-01-01T00:00:00Z` when it holds no mail), not the
 
 Delivery advances the owning account once, assigns IMAP UIDs per
 mailbox and triggers normal push notifications. It fires no announce
-trigger. The server assigns a `mock-email-<n>` id. Avoid this prefix
-in scripted creates to prevent collisions. Reset removes the message.
+trigger. The server assigns a `mock-email-<n>` id, skipping ids that
+would conflict with scripted email creates. Reset removes the message.
 
 Responses:
 - 200 + `{ "ok": true, "email_id": "<id>", "account_id": "<id>",
