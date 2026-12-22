@@ -52,9 +52,8 @@ reaching for the siblings (`../ratatoskr`, `../brokkr`).
 - Each protocol projects its own wire shape from the canonical types
   in `src/fixture.rs`, and a write through any protocol is visible
   through every other.
-- Writes store or refuse; they do not silently drop what the client
-  sent. Known exception: CalDAV PUT drops iCalendar properties it has
-  no slot for (see `docs/protocols/caldav.md`).
+- Writes store or refuse. They do not silently drop what the client
+  sent.
 
 ## Layout
 

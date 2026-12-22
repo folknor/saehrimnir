@@ -516,6 +516,9 @@ pub struct AccountLogs {
     pub(crate) submissions: BTreeMap<String, crate::jmap_submission::SubmissionLedger>,
     /// Gmail draft handles and settings, restored with the fixture baseline.
     pub(crate) gmail: BTreeMap<String, crate::gmail::settings::GmailState>,
+    /// CalDAV-only content lines by globally unique live event id. Follow
+    /// the event through moves and retire them with the event or slot.
+    pub(crate) caldav_residue: BTreeMap<String, crate::caldav::ical::Residue>,
     /// Snapshots staged by the current live write guard, drained on release.
     /// Absent on a detached fixture and in the reset baseline.
     pub(crate) pending_pushes: Option<Vec<crate::push::AccountPush>>,
@@ -2415,6 +2418,22 @@ impl Fixture {
             return transition_from_diff(agg_from.clone(), agg_from, MutationDiff::default());
         }
         self.track_mailbox_incarnations(&diff);
+        // Every writer can retire an event or remove a recurrence slot.
+        // Reusing the id or generating the slot again starts it clean.
+        for id in &diff.event_destroyed {
+            self.account_logs.caldav_residue.remove(id);
+        }
+        for id in &diff.event_updated {
+            if let Some(lines) = self.account_logs.caldav_residue.get_mut(id)
+                && !lines.detached.is_empty()
+                && let Some(event) = self.events.iter().find(|e| e.id == *id)
+            {
+                let series = crate::recurrence::Series::of(event).slots_only();
+                lines.detached.retain(|stamp, _| {
+                    series.recurs() && series.slot_at(stamp).is_some_and(|slot| !slot.excluded)
+                });
+            }
+        }
         // Reissuing the id ends the old inventory lifetime even if the
         // replacement is also destroyed inside this transition.
         for id in &diff.email_created {

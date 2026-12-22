@@ -568,6 +568,237 @@ async fn put_creates_new_event_and_returns_etag() {
 }
 
 #[tokio::test]
+async fn put_keeps_unmodelled_properties_alongside_live_structured_fields() {
+    let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+    let shared = SharedHandles::for_test(fix);
+    let app = caldav::router(caldav::AppState::for_test(shared.clone()));
+    let graph = saehrimnir::graph::router(saehrimnir::graph::AppState { shared });
+    let uri = "/calendars/account-1/cal-work/ev-001.ics";
+    let extra = concat!(
+        "ATTACH;FMTTYPE=application/pdf:https://example.test/file.pdf\r\n",
+        "x-Note;X-Label=\"a:b;c\":one\\,two\r\n",
+        "URL:https://example.test/meeting\r\n",
+        "X-NOTE:second\r\n",
+    );
+    let input = EV_001_ICAL
+        .replace("BEGIN:VEVENT", "X-CALENDAR:work\r\nBEGIN:VEVENT")
+        .replace("SUMMARY:", &format!("{extra}SUMMARY:"))
+        .replace("file.pdf", "file.\r\n pdf");
+    let response = app
+        .clone()
+        .oneshot(Request::put(uri).body(Body::from(input)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(!response.headers().contains_key(header::ETAG));
+
+    let (_, served) = send_with(app.clone(), "GET", uri, None, "").await;
+    assert!(
+        served.contains("X-CALENDAR:work\r\nBEGIN:VEVENT"),
+        "{served}"
+    );
+    assert!(served.contains(&format!("{extra}END:VEVENT")), "{served}");
+    let token = propfind_token(&app, "cal-work").await;
+    let edited = served.replace("X-NOTE:second", "X-NOTE:changed");
+    let response = app
+        .clone()
+        .oneshot(Request::put(uri).body(Body::from(edited.clone())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let etag = &response.headers()[header::ETAG];
+    let get = app
+        .clone()
+        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(get.headers()[header::ETAG], etag);
+    assert_eq!(get.into_body().collect().await.unwrap().to_bytes(), edited);
+    let (_, delta) = sync(&app, "cal-work", &token).await;
+    assert!(delta.contains(uri), "{delta}");
+    let query = text_query("X-NOTE", "changed", "").replace("<D:getetag/>", "<C:calendar-data/>");
+    let (status, report) = send_with(
+        app.clone(),
+        "REPORT",
+        "/calendars/account-1/cal-work/",
+        Some("1"),
+        &query,
+    )
+    .await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert!(
+        report.contains(uri) && report.contains("X-NOTE:changed"),
+        "{report}"
+    );
+
+    let status = call_with(
+        &graph,
+        "PATCH",
+        "/v1.0/me/events/ev-001",
+        &[("Content-Type", "application/json")],
+        r#"{"subject":"From Graph"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, patched) = send_with(app.clone(), "GET", uri, None, "").await;
+    assert_eq!(
+        patched,
+        edited.replace("SUMMARY:Again", "SUMMARY:From Graph")
+    );
+
+    // A rejected replacement cannot clear residue. A successful one can.
+    let token = propfind_token(&app, "cal-work").await;
+    for unsupported in [
+        "EXRULE:FREQ=DAILY",
+        "BEGIN:X-NESTED\r\nX-PROP:data\r\nEND:X-NESTED",
+        "X-NOTE:a\rb",
+    ] {
+        let bad = EV_001_ICAL.replace("SUMMARY:", &format!("{unsupported}\r\nSUMMARY:"));
+        assert_eq!(
+            call_with(&app, "PUT", uri, &[], &bad).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(propfind_token(&app, "cal-work").await, token);
+    assert_eq!(
+        send_with(app.clone(), "GET", uri, None, "").await.1,
+        patched
+    );
+    assert_eq!(
+        call_with(&app, "PUT", uri, &[], EV_001_ICAL).await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, replaced) = send_with(app, "GET", uri, None, "").await;
+    assert!(
+        !replaced.contains("X-CALENDAR")
+            && !replaced.contains("ATTACH")
+            && !replaced.contains("X-NOTE")
+    );
+}
+
+#[tokio::test]
+async fn detached_residue_alone_keeps_its_slot_and_retires_with_it() {
+    let (app, handle) = shared_router();
+    let uri = "/calendars/account-1/cal-work/ev-extra.ics";
+    let moved = "/calendars/account-1/cal-personal/ev-extra.ics";
+    let input = concat!(
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:ev-extra\r\n",
+        "DTSTART:20260601T120000Z\r\nRRULE:FREQ=DAILY;COUNT=3\r\nX-NOTE:master\r\nEND:VEVENT\r\n",
+        "BEGIN:VEVENT\r\nUID:ev-extra\r\nRECURRENCE-ID:20260603T120000Z\r\n",
+        "DTSTART:20260603T120000Z\r\nX-NOTE:third\r\nEND:VEVENT\r\n",
+        "BEGIN:VEVENT\r\nUID:ev-extra\r\nRECURRENCE-ID:20260602T120000Z\r\n",
+        "DTSTART:20260602T120000Z\r\nSUMMARY:Edit\r\nX-NOTE:second\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+    );
+    assert_eq!(
+        call_with(&app, "PUT", uri, &[], input).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call_with(&app, "MOVE", uri, &[("Destination", moved)], "").await,
+        StatusCode::CREATED
+    );
+    let (_, served) = send_with(app.clone(), "GET", moved, None, "").await;
+    let events: Vec<_> = served.split("BEGIN:VEVENT").skip(1).collect();
+    assert_eq!(events.len(), 3, "{served}");
+    assert_eq!(served.matches("X-NOTE:").count(), 3);
+    assert!(events[0].contains("X-NOTE:master"));
+    assert!(
+        events[1].contains("RECURRENCE-ID:20260602T120000Z") && events[1].contains("X-NOTE:second")
+    );
+    assert!(
+        events[2].contains("RECURRENCE-ID:20260603T120000Z") && events[2].contains("X-NOTE:third")
+    );
+
+    // Another writer shortens and then restores the series.
+    for count in [2, 3] {
+        handle.write().unwrap().mutate(|f| {
+            let event = f.events.iter_mut().find(|e| e.id == "ev-extra").unwrap();
+            event.recurrence_rule = Some(format!("FREQ=DAILY;COUNT={count}"));
+            fixture::MutationDiff {
+                event_updated: vec![event.id.clone()],
+                ..Default::default()
+            }
+        });
+    }
+    let (_, shortened) = send_with(app.clone(), "GET", moved, None, "").await;
+    assert!(!shortened.contains("third") && shortened.contains("X-NOTE:second"));
+    let mut replacement = handle
+        .read()
+        .unwrap()
+        .events
+        .iter()
+        .find(|e| e.id == "ev-extra")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        call_with(&app, "DELETE", moved, &[], "").await,
+        StatusCode::NO_CONTENT
+    );
+    replacement.calendar_id = "cal-work".into();
+    handle.write().unwrap().mutate(|f| {
+        f.events.push(replacement);
+        fixture::MutationDiff {
+            event_created: vec!["ev-extra".into()],
+            ..Default::default()
+        }
+    });
+    let (status, recreated) = send_with(app, "GET", uri, None, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!recreated.contains("X-NOTE"), "{recreated}");
+}
+
+#[tokio::test]
+async fn put_logs_readable_text_before_validation_and_preconditions() {
+    use saehrimnir::connection_id::ConnInfo;
+    use serde_json::json;
+    let log = saehrimnir::request_log::RequestLog::default();
+    let app = rsvp_router_with_log(log.clone());
+    let path = "/calendars/self/cal-1/ev%2Dlog.ics";
+    let body = EV_001_ICAL.replace("ev-001", "ev-log");
+    // Quotes and escapes put the serialized text over the cap.
+    let large = body.replace("Again", &"a".repeat(3940));
+    let size = json!(large).to_string().len();
+    assert!(large.len() <= 4096 && size > 4096);
+    for (bytes, status, expected) in [
+        (body.as_bytes(), StatusCode::CREATED, Some(json!(body))),
+        (
+            large.as_bytes(),
+            StatusCode::PRECONDITION_FAILED,
+            Some(json!({"truncated": true, "size": size})),
+        ),
+        (
+            b"broken".as_slice(),
+            StatusCode::BAD_REQUEST,
+            Some(json!("broken")),
+        ),
+        (b"".as_slice(), StatusCode::BAD_REQUEST, None),
+        (b"\xff".as_slice(), StatusCode::BAD_REQUEST, None),
+    ] {
+        log.clear();
+        let request = Request::put(format!("{path}?a=b"))
+            .header(header::IF_NONE_MATCH, "*")
+            .extension(axum::extract::ConnectInfo(ConnInfo {
+                peer: "127.0.0.1:1234".parse().unwrap(),
+                id: 77,
+            }))
+            .body(Body::from(bytes.to_vec()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+        let rows = log.snapshot();
+        assert_eq!(rows.len(), 1 + usize::from(expected.is_some()));
+        for row in &rows {
+            assert_eq!(row.protocol, "caldav");
+            assert_eq!(row.command, format!("PUT {path}"));
+            assert_eq!(row.connection_id, Some(77));
+        }
+        assert_eq!(rows[0].detail, json!({"query":"a=b"}));
+        if let Some(value) = expected {
+            assert_eq!(rows[1].detail, json!({"body":value}));
+        }
+    }
+}
+
+#[tokio::test]
 async fn put_updates_existing_event_and_etag_changes() {
     let app = router();
     // Get the baseline ETag for ev-001.

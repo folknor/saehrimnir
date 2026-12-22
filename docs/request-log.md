@@ -123,16 +123,16 @@ included, but not for a request refused for a missing or invalid bearer under
 `[oauth] enforce`.
 
 The contact and calendar body rows covered by this convention are the People,
-Google Calendar, CardDAV, and Graph routes listed below. Each covered write
-with a readable body appends one row after the normal request row. The second
-row carries the parsed JSON or vCard text as `detail.body`, alongside any
+Google Calendar, CalDAV, CardDAV, and Graph routes listed below. Each covered
+write with a readable body appends one row after the normal request row. The
+second row carries the parsed JSON, or the iCalendar or vCard text, as
+`detail.body`, alongside any
 identifiers the route records. When the JSON serialization of that value
 exceeds 4096 bytes, including quotes and escapes for text, `detail.body` is
 `{"truncated": true, "size": N}` with the serialized byte count. Bodyless
 writes such as delete and move retain their documented identifiers. People
 create/update and Google Calendar create/patch log `detail.body: null` when
-sent an empty body. Gmail's sendAs PATCH uses the same body format. CalDAV
-PUT records only its normal request row.
+sent an empty body. Gmail's sendAs PATCH uses the same body format.
 
 ### JMAP
 
@@ -268,6 +268,10 @@ row, so only the HTTP-convention row exists.
 - Every request: the HTTP convention above, including the extension verbs
   (`PROPFIND`, `REPORT`, `MKCALENDAR`, `MOVE`) and unmodelled verbs the
   listener answers 405. A `MOVE`'s `Destination` is not recorded.
+- A PUT handled by the event write route with nonempty UTF-8 text appends a
+  row with `detail.body` as the iCalendar string or truncation marker. The row
+  uses the same encoded path and connection id as the request row and is
+  recorded before iCalendar validation and write preconditions.
 - The scheduling-outbox `POST /calendars/{user}/outbox/` (the iTIP REPLY sent
   during an RSVP) appends a second row with `detail.schedule_reply: true`,
   `detail.originator` and `detail.recipient` (the headers of those names, or

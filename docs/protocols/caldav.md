@@ -401,11 +401,21 @@ by name.
 
 ### What a PUT stores
 
-PUT skips VEVENT properties with no slot (attachments, `X-`
-properties and the like): they are not stored, a later GET does not serve
-them, and the PUT response carries no ETag because the served bytes
-differ from the body. The body is never kept verbatim. A modelled property it cannot hold is
-400, as are `EXRULE` and a VEVENT carrying both `DTEND` and `DURATION`.
+PUT keeps unmodelled VEVENT properties such as `ATTACH`, `URL`, `DTSTAMP`
+and `X-` extensions as CalDAV-only content lines. GET and REPORT serve
+them after the structured properties and before alarms, unfolded with
+CRLF endings. They retain their spelling, parameters, repetitions and
+relative order. Each VEVENT has its own lines. A detached VEVENT can
+differ from its generated occurrence solely in these properties.
+The VCALENDAR wrapper keeps extra properties after the server's
+`VERSION` and `PRODID`.
+
+A full PUT replaces these lines, so omitting one removes it. MOVE
+and structured edits through other protocols preserve them. Deleting
+the event or removing a recurrence slot retires its lines, even if the
+id or slot is later reused. Property filters see the same VEVENT lines
+as GET. A modelled property the server cannot hold is 400, as are
+`EXRULE` and a VEVENT carrying both `DTEND` and `DURATION`.
 
 PUT stores every modeled VEVENT field: summary, description,
 location, status, transparency, classification, participants, the times, the zone,
@@ -447,8 +457,9 @@ body (which would otherwise go on serving the bytes it replaced).
   single event keeps no exclusion). In EXDATE and RDATE, a `VALUE` or
   `TZID` parameter written twice, a `TZID` on a DATE value, and a
   `TZID` beside a `Z` value are 400.
-- The body's line grammar is checked before anything is read: an
-  empty line (other than after the final line break), a continuation
+- The body's line grammar is checked before anything is read. An
+  ASCII control character inside a line (except tab), an empty line
+  (other than after the final line break), a continuation
   line with no line before it, and any line that is not
   `NAME *(;PARAM=VALUE *(,VALUE)):value` (token names, each value a
   closed quoted string or unquoted text, no parameter on BEGIN / END)
@@ -477,8 +488,10 @@ body (which would otherwise go on serving the bytes it replaced).
   component nested in the alarm, is 400. RFC 5545 per-action
   completeness (DESCRIPTION on DISPLAY, ATTENDEE on EMAIL, REPEAT with
   DURATION) is not enforced: a TRIGGER-only alarm is stored as written.
-- Components must nest properly (each END closing the innermost
-  BEGIN, the VEVENT at top level).
+- Each END must close the innermost BEGIN. PUT accepts top-level
+  VEVENT and VTIMEZONE components with an optional VCALENDAR wrapper,
+  VALARM inside VEVENT and STANDARD or DAYLIGHT inside VTIMEZONE.
+  Other components and properties outside a component are 400.
 
 - `EXRULE` has no slot and is 400, as is a second RRULE. An RRULE the expander
   does not model (a sub-daily `FREQ`, `RSCALE`, an extension part, an
@@ -652,7 +665,8 @@ Bearer header, 401 `invalid_token` for a rejected token); see
 - `RDATE;VALUE=PERIOD`, and of the detached VEVENTs a PUT writes, the
   shapes "Edited instances" refuses (`RANGE`, a slot claimed twice, no
   master).
-- Structured VEVENT attachments. A body's VTIMEZONE is accepted but
+- Structured VEVENT attachments (`ATTACH` survives as a content line).
+  A body's VTIMEZONE is accepted but
   never evaluated: its TZID is resolved from the bundled tzdb, and none
   is emitted.
 

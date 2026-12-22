@@ -606,6 +606,10 @@ raw_ical = """..."""         # optional; verbatim iCalendar body served
                              # Graph / JMAP / Google ignore it.
 ```
 
+A CalDAV PUT replaces `raw_ical` with the structured event and keeps
+unmodelled properties as CalDAV-only lines. See
+[What a PUT stores](protocols/caldav.md#what-a-put-stores).
+
 An EMAIL reminder may include an `email` table with `recipients` (a
 nonempty array of bare mailbox addresses), `subject`, and `body`.
 This table is available in TOML and Lua, including occurrence edits.

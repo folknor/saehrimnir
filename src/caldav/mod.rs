@@ -195,7 +195,7 @@ async fn dispatch(
     }
     match method {
         Method::GET => handle_get(&state, path),
-        Method::PUT => handle_put(&state, path, &headers, &body),
+        Method::PUT => handle_put(&state, path, &headers, &body, connection_id),
         Method::DELETE => handle_delete(&state, path, &headers),
         Method::POST => not_found(path),
         Method::OPTIONS => handle_options(ALLOW),
@@ -866,7 +866,8 @@ fn report_multiget(
 fn event_body(fixture: &crate::fixture::Fixture, ev: &crate::fixture::Event) -> String {
     ev.raw_ical.clone().unwrap_or_else(|| {
         let owner_address = principal_calendar_address(fixture, &ev.account_id);
-        ical::event_to_ical(ev, &owner_address)
+        let residue = fixture.account_logs.caldav_residue.get(&ev.id);
+        ical::event_to_ical(ev, &owner_address, residue.unwrap_or(&Default::default()))
     })
 }
 
@@ -901,11 +902,25 @@ fn handle_get(state: &AppState, path: &str) -> Response {
     }
 }
 
-fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) -> Response {
+fn handle_put(
+    state: &AppState,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    connection_id: Option<u64>,
+) -> Response {
     let body_str = match body_to_str(body) {
         Ok(s) => s,
         Err(r) => return r,
     };
+    if !body_str.is_empty() {
+        state.shared.request_log.record_with_conn(
+            "caldav",
+            format!("PUT {path}"),
+            crate::request_log::body_detail(&json!(body_str)),
+            connection_id,
+        );
+    }
     let if_match_field = etag::if_match_field(headers);
     let if_match = if_match_field.as_deref();
     let if_none_match = headers
@@ -917,7 +932,7 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
     // taking the write guard. The fixture image stays read-locked
     // for the duration of the parse + validate; we drop it before
     // re-acquiring as a write.
-    let (user, calendar_id, event_id, parsed, detached) = {
+    let (user, calendar_id, event_id, resource) = {
         let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
         let (user, cal, event_id) = match parse_path(&fixture, path) {
             ResourcePath::Event {
@@ -942,7 +957,7 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
                 )))
                 .expect("static PUT refusal builds");
         }
-        let (parsed, detached) = match ical::parse_resource(body_str) {
+        let resource = match ical::parse_resource(body_str) {
             Ok(p) => p,
             Err(msg) => return bad_request(&format!("PUT body: {msg}")),
         };
@@ -952,14 +967,14 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
         // URL ↔ id mapping (we'd create / update an event whose id
         // is the body's UID, leaving the URL pointing at nothing or
         // at a different event entirely).
-        if let Some(body_uid) = parsed.uid.as_deref()
+        if let Some(body_uid) = resource.master.uid.as_deref()
             && body_uid != event_id
         {
             return bad_request(&format!(
                 "PUT body UID {body_uid:?} does not match URL event id {event_id:?}"
             ));
         }
-        (user, cal, event_id, parsed, detached)
+        (user, cal, event_id, resource)
     };
 
     // Now acquire write. Re-validate the calendar (it might have
@@ -1011,6 +1026,7 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
     // calendar-id-shaped value the client sent under UID, but fall
     // back to the path's event_id so a malformed body still routes
     // to the URL.
+    let parsed = resource.master;
     let id = parsed.uid.unwrap_or_else(|| event_id.clone());
     // Derive the event's account from the principal that owns the
     // URL. The calendar exists in this principal's space (we already
@@ -1073,31 +1089,37 @@ fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) ->
         return bad_request(&format!("PUT body: {msg}"));
     }
     let owner_address = principal_calendar_address(&fixture, &user);
-    if let Err(msg) = ical::apply_detached(
-        &mut new_event,
-        existing_idx.map(|idx| &fixture.events[idx]),
+    let detached =
+        match ical::apply_detached(&mut new_event, prior, resource.detached, &owner_address) {
+            Ok(lines) => lines,
+            Err(msg) => return bad_request(&format!("PUT body: {msg}")),
+        };
+    let residue = ical::Residue {
+        calendar: resource.calendar,
+        master: parsed.residue,
         detached,
-        &owner_address,
-    ) {
-        return bad_request(&format!("PUT body: {msg}"));
-    }
+    };
     // RFC 4791 5.3.4: a strong ETag in the PUT response promises that a
     // GET serves the octets just written. The mock stores the parsed
     // record and serves its own projection, so the tag is returned only
     // when that projection IS the request body, byte for byte; otherwise
     // the client must GET (or PROPFIND) for the validator.
-    let stored_verbatim = ical::event_to_ical(&new_event, &owner_address) == body_str;
+    let stored_verbatim = ical::event_to_ical(&new_event, &owner_address, &residue) == body_str;
     let was_create = existing_idx.is_none();
-    fixture.mutate(|f| match existing_idx {
-        Some(idx) => {
-            f.events[idx] = new_event.clone();
+    fixture.mutate(|f| {
+        if residue == ical::Residue::default() {
+            f.account_logs.caldav_residue.remove(&id);
+        } else {
+            f.account_logs.caldav_residue.insert(id.clone(), residue);
+        }
+        if let Some(idx) = existing_idx {
+            f.events[idx] = new_event;
             crate::fixture::MutationDiff {
                 event_updated: vec![id.clone()],
                 ..Default::default()
             }
-        }
-        None => {
-            f.events.push(new_event.clone());
+        } else {
+            f.events.push(new_event);
             crate::fixture::MutationDiff {
                 event_created: vec![id.clone()],
                 ..Default::default()

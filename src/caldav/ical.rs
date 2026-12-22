@@ -6,13 +6,10 @@
 //! `EXDATE`, `VALARM` and, for edited occurrences, detached VEVENTs keyed
 //! by `RECURRENCE-ID`. `EXRULE`, a second
 //! `RRULE`, both `DTEND` and `DURATION`, and a malformed modelled value are
-//! refused. Any other property (attachments, `X-` properties, ...) has no
-//! slot: the parser skips it and the stored record never holds it. A PUT
-//! never stores its body as `Event::raw_ical` (it clears any authored one),
-//! so such a property is gone on the next GET, and because the served
-//! projection then differs from the body the PUT response carries no
-//! `ETag`. Raw bodies come only from fixtures. The
-//! wire rules a client sees are in `docs/protocols/caldav.md`
+//! refused. Unmodelled properties (attachments, `X-` properties, ...)
+//! survive as unfolded lines in [`Residue`] beside the structured event.
+//! A PUT clears any authored `Event::raw_ical`. Raw bodies come only
+//! from fixtures. See the wire rules in `docs/protocols/caldav.md`
 //! ("iCalendar projection", "What a PUT stores", "Edited instances").
 //!
 //! Emit: one VCALENDAR with the master VEVENT, then one detached VEVENT
@@ -32,6 +29,8 @@
 //! by the calendar-query evaluator) reads raw bodies the strict PUT path
 //! would refuse.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use jiff::Timestamp;
 
 use crate::fixture::{
@@ -39,6 +38,16 @@ use crate::fixture::{
     ParticipationStatus,
 };
 use crate::recurrence::EndpointSpelling::{self, Floating, Inherited, Named, Utc};
+use crate::recurrence::Stamp;
+
+/// Unmodelled properties in input order, unfolded and CRLF terminated.
+/// A detached component can differ from its master only in these lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Residue {
+    pub(super) calendar: String,
+    pub(super) master: String,
+    pub(crate) detached: BTreeMap<Stamp, String>,
+}
 
 /// Format `dt` as an RFC 5545 UTC date-time:
 /// `YYYYMMDDTHHMMSSZ`.
@@ -72,16 +81,26 @@ pub(crate) fn parse_dt(s: &str) -> Option<Timestamp> {
 
 /// Project an [`Event`] into a VCALENDAR text body: its VEVENT, then one
 /// detached `RECURRENCE-ID` VEVENT per edited occurrence
-/// ([`crate::recurrence::Series::live_overrides`], slot order), each the
+/// (including edits to unmodelled lines alone), in slot order, each the
 /// occurrence materialized from the master ([`Event::materialize`]). The
 /// calendar-query evaluator pairs filters with VEVENTs in this order.
-pub(crate) fn event_to_ical(event: &Event, owner_address: &str) -> String {
+pub(crate) fn event_to_ical(event: &Event, owner_address: &str, residue: &Residue) -> String {
     let mut out = String::new();
     out.push_str("BEGIN:VCALENDAR\r\n");
     out.push_str("VERSION:2.0\r\n");
     out.push_str("PRODID:-//saehrimnir//mock CalDAV//EN\r\n");
-    write_vevent(&mut out, event, None, owner_address);
-    for occ in crate::recurrence::Series::of(event).live_overrides() {
+    out.push_str(&residue.calendar);
+    write_vevent(&mut out, event, None, owner_address, &residue.master);
+    let series = crate::recurrence::Series::of(event);
+    let stamps: BTreeSet<_> = event
+        .overrides
+        .keys()
+        .chain(residue.detached.keys())
+        .collect();
+    for stamp in stamps {
+        let Some(occ) = series.occurrence_at(stamp).filter(|o| !o.excluded) else {
+            continue;
+        };
         let mut instance = event.materialize(&occ);
         if let Some(crate::recurrence::OverrideEnd::Duration(duration)) = event
             .overrides
@@ -90,7 +109,14 @@ pub(crate) fn event_to_ical(event: &Event, owner_address: &str) -> String {
         {
             instance.duration = Some(*duration);
         }
-        write_vevent(&mut out, &instance, Some((event, &occ)), owner_address);
+        let lines = residue.detached.get(stamp).map_or("", String::as_str);
+        write_vevent(
+            &mut out,
+            &instance,
+            Some((event, &occ)),
+            owner_address,
+            lines,
+        );
     }
     out.push_str("END:VCALENDAR\r\n");
     out
@@ -131,6 +157,7 @@ fn write_vevent(
     event: &Event,
     detached: Option<(&Event, &crate::recurrence::Occurrence)>,
     owner_address: &str,
+    residue: &str,
 ) {
     out.push_str("BEGIN:VEVENT\r\n");
     write_line(out, "UID", &event.id);
@@ -235,6 +262,7 @@ fn write_vevent(
     for attendee in event.participants.iter().filter(|row| row.attends()) {
         write_attendee_line(out, attendee);
     }
+    out.push_str(residue);
     for reminder in &event.reminders {
         write_valarm(out, reminder, owner_address);
     }
@@ -704,11 +732,10 @@ pub(crate) fn vevent_properties(body: &str) -> Vec<Vec<(String, String)>> {
 }
 
 /// Parsed fields from an inbound VEVENT, resolved to what the fixture
-/// `Event` stores. Properties the model has no slot for are dropped
-/// (CATEGORIES, SEQUENCE, ...), except inside a VALARM, where anything
-/// beyond the alarm subset the mock stores and serves back is refused.
+/// `Event` stores, plus the unmodelled lines for this component alone.
 #[derive(Debug)]
 pub(crate) struct ParsedEvent {
+    pub residue: String,
     pub uid: Option<String>,
     pub recurrence_id: Option<RecurrenceId>,
     pub status: Option<EventStatus>,
@@ -1031,17 +1058,25 @@ fn is_ical_token(s: &str) -> bool {
 
 #[cfg(test)]
 fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
-    let (master, detached) = parse_resource(body)?;
+    let ParsedResource {
+        master, detached, ..
+    } = parse_resource(body)?;
     if !detached.is_empty() {
         return Err("expected a single master VEVENT".into());
     }
     Ok(master)
 }
 
+pub(super) struct ParsedResource {
+    pub calendar: String,
+    pub master: ParsedEvent,
+    pub detached: Vec<ParsedEvent>,
+}
+
 /// Read one master and its detached VEVENTs from a calendar resource.
-pub(crate) fn parse_resource(body: &str) -> Result<(ParsedEvent, Vec<ParsedEvent>), String> {
-    type Props = Vec<OwnedProperty>;
-    check_line_grammar(body)?;
+pub(super) fn parse_resource(body: &str) -> Result<ParsedResource, String> {
+    let mut calendar = String::new();
+    let lines = checked_lines(body)?;
     let mut master = None;
     let mut detached = Vec::new();
     // Every open component, outermost first. Each END must close the
@@ -1049,18 +1084,11 @@ pub(crate) fn parse_resource(body: &str) -> Result<(ParsedEvent, Vec<ParsedEvent
     let mut stack: Vec<String> = Vec::new();
     // An open alarm's properties, each with its unfolded line as written.
     let mut alarm: Option<Vec<(OwnedProperty, String)>> = None;
-    let mut props: Props = Vec::new();
+    let mut props = Vec::new();
     let mut reminders = Vec::new();
-    for raw_line in unfold_lines(body) {
-        let line = raw_line.trim_end_matches(['\r', '\n']);
-        let Some(cl) = split_content_line(line) else {
-            // An alarm is stored line for line, so a line inside one that
-            // is not a content line cannot be kept or skipped.
-            if alarm.is_some() && !line.is_empty() {
-                return Err(format!("VALARM line {line:?} is not a content line"));
-            }
-            continue;
-        };
+    for line in &lines {
+        let cl = split_content_line(line)
+            .ok_or_else(|| format!("line {line:?} is not a content line"))?;
         if alarm.is_some() {
             if !is_ical_token(&cl.name) {
                 return Err(format!("VALARM property name {:?} is malformed", cl.name));
@@ -1072,25 +1100,22 @@ pub(crate) fn parse_resource(body: &str) -> Result<(ParsedEvent, Vec<ParsedEvent
                 return Err(format!("VALARM {} has a parameter with no value", cl.name));
             }
         }
-        let component = cl.value.trim().to_ascii_uppercase();
         fn inside(stack: &[String], name: &str) -> bool {
             stack.last().is_some_and(|c| c == name)
         }
         match cl.name.as_str() {
             "BEGIN" => {
-                if component == "VEVENT" {
-                    // A VEVENT is a top-level calendar component.
-                    if !(stack.is_empty() || stack == ["VCALENDAR"]) {
-                        return Err(format!("VEVENT nested inside {}", stack.join(" > ")));
-                    }
-                } else if inside(&stack, "VALARM") {
-                    return Err(format!("{component} nested inside a VALARM is not stored"));
-                } else if inside(&stack, "VEVENT") && component == "VALARM" {
-                    alarm = Some(Vec::new());
+                let component = cl.value.trim().to_ascii_uppercase();
+                match (stack.last().map(String::as_str), component.as_str()) {
+                    (None, "VCALENDAR") | (None | Some("VCALENDAR"), "VEVENT" | "VTIMEZONE") => {}
+                    (Some("VTIMEZONE"), "STANDARD" | "DAYLIGHT") => {}
+                    (Some("VEVENT"), "VALARM") => alarm = Some(Vec::new()),
+                    _ => return Err(format!("unsupported or misplaced component {component}")),
                 }
                 stack.push(component);
             }
             "END" => {
+                let component = cl.value.trim().to_ascii_uppercase();
                 if stack.last() != Some(&component) {
                     return Err(format!(
                         "END:{component} does not close {}",
@@ -1113,33 +1138,44 @@ pub(crate) fn parse_resource(body: &str) -> Result<(ParsedEvent, Vec<ParsedEvent
                     }
                 }
             }
-            _ => {
+            _ if inside(&stack, "VEVENT") => props.push((cl, line.as_str())),
+            _ if inside(&stack, "VALARM") => {
                 let entry = (
-                    cl.name.clone(),
+                    cl.name,
                     cl.params
-                        .iter()
-                        .map(|(p, v)| (p.clone(), (*v).to_string()))
+                        .into_iter()
+                        .map(|(p, v)| (p, v.to_owned()))
                         .collect(),
-                    cl.value.to_string(),
+                    cl.value.to_owned(),
                 );
-                if inside(&stack, "VEVENT") {
-                    props.push(entry);
-                } else if inside(&stack, "VALARM")
-                    && let Some(a) = alarm.as_mut()
-                {
-                    a.push((entry, line.to_string()));
+                alarm
+                    .as_mut()
+                    .expect("open VALARM")
+                    .push((entry, line.clone()));
+            }
+            _ if inside(&stack, "VCALENDAR") => {
+                if !matches!(cl.name.as_str(), "VERSION" | "PRODID") {
+                    calendar.push_str(line);
+                    calendar.push_str("\r\n");
                 }
             }
+            _ if stack.is_empty() => return Err(format!("{} outside a component", cl.name)),
+            // VTIMEZONE observances are resolved through the bundled tzdb.
+            _ => {}
         }
     }
     if let Some(open) = stack.last() {
         return Err(format!("BEGIN:{open} is never closed"));
     }
-    Ok((master.ok_or("body must contain a master VEVENT")?, detached))
+    Ok(ParsedResource {
+        calendar,
+        master: master.ok_or("body must contain a master VEVENT")?,
+        detached,
+    })
 }
 
 fn parse_component(
-    props: &[OwnedProperty],
+    props: &[(ContentLine<'_>, &str)],
     reminders: Vec<crate::fixture::Reminder>,
 ) -> Result<ParsedEvent, String> {
     let mut recurrence_id = None;
@@ -1157,18 +1193,13 @@ fn parse_component(
     let mut organizer = None;
     let mut attendees = Vec::new();
     let mut rrule = None;
-    let mut exdates: Vec<(Vec<(String, String)>, String)> = Vec::new();
-    let mut rdates: Vec<(Vec<(String, String)>, String)> = Vec::new();
-    for p in props {
-        // A ContentLine view of the stored property.
-        let (name, value) = (p.0.clone(), p.2.clone());
-        let cl = ContentLine {
-            name: name.clone(),
-            params: p.1.iter().map(|(k, v)| (k.clone(), v.as_str())).collect(),
-            value: &p.2,
-        };
-        match name.as_str() {
-            "UID" => uid = Some(unescape_text(&value)),
+    let mut exdates = Vec::new();
+    let mut rdates = Vec::new();
+    let mut residue = String::new();
+    for (cl, line) in props {
+        let value = cl.value;
+        match cl.name.as_str() {
+            "UID" => uid = Some(unescape_text(value)),
             "TRANSP" => {
                 availability = Some(match value.to_ascii_uppercase().as_str() {
                     "TRANSPARENT" => EventAvailability::Free,
@@ -1190,19 +1221,19 @@ fn parse_component(
                         .ok_or("invalid VEVENT STATUS")?,
                 );
             }
-            "SUMMARY" => summary = Some(unescape_text(&value)),
-            "DESCRIPTION" => description = Some(unescape_text(&value)),
-            "LOCATION" => location = Some(unescape_text(&value)),
-            "DTSTART" => start = Some(parse_date_time("DTSTART", &cl)?),
-            "DTEND" => end = Some(parse_date_time("DTEND", &cl)?),
+            "SUMMARY" => summary = Some(unescape_text(value)),
+            "DESCRIPTION" => description = Some(unescape_text(value)),
+            "LOCATION" => location = Some(unescape_text(value)),
+            "DTSTART" => start = Some(parse_date_time("DTSTART", cl)?),
+            "DTEND" => end = Some(parse_date_time("DTEND", cl)?),
             "DURATION" => {
                 duration = Some(
-                    ical_nominal(&value)
+                    ical_nominal(value)
                         .ok_or_else(|| format!("DURATION {value:?} does not parse"))?,
                 );
             }
-            "ORGANIZER" => organizer = Some(parse_address_cl(&cl)?),
-            "ATTENDEE" => attendees.push(parse_attendee_cl(&cl)?),
+            "ORGANIZER" => organizer = Some(parse_address_cl(cl)?),
+            "ATTENDEE" => attendees.push(parse_attendee_cl(cl)?),
             "X-MICROSOFT-CDO-ALLDAYEVENT" if value.eq_ignore_ascii_case("TRUE") => {
                 all_day_hint = true;
             }
@@ -1211,23 +1242,26 @@ fn parse_component(
             // gets the same bytes back even for rules we don't
             // structurally model.
             "RRULE" => {
-                if rrule.replace(value.clone()).is_some() {
+                if rrule.replace(value.to_owned()).is_some() {
                     return Err("VEVENT carries more than one RRULE".into());
                 }
             }
-            "EXDATE" => exdates.push((p.1.clone(), value.clone())),
-            "RDATE" => rdates.push((p.1.clone(), value.clone())),
+            "EXDATE" => exdates.push(cl),
+            "RDATE" => rdates.push(cl),
             // The model holds one rule, its inclusions and its exclusions;
             // an exclusion rule has no slot and would be lost on GET.
             "EXRULE" => {
-                return Err(format!("{name} is not stored by this server"));
+                return Err("EXRULE is not stored by this server".into());
             }
             "RECURRENCE-ID" => {
-                if recurrence_id.replace(parse_recurrence_id(&cl)?).is_some() {
+                if recurrence_id.replace(parse_recurrence_id(cl)?).is_some() {
                     return Err("VEVENT has more than one RECURRENCE-ID".into());
                 }
             }
-            _ => {}
+            _ => {
+                residue.push_str(line);
+                residue.push_str("\r\n");
+            }
         }
     }
     let start = start.ok_or("VEVENT missing DTSTART")?;
@@ -1281,17 +1315,13 @@ fn parse_component(
         crate::recurrence::check_written_rule(r, start.kind)?;
     }
     let floating_start = !is_all_day && start_spelling == Floating;
-    let read = |prop: &str, lines: &[(Vec<(String, String)>, String)]| {
+    let read = |prop: &str, lines: &[&ContentLine<'_>]| {
         let mut out = Vec::new();
-        for (params, value) in lines {
-            let params: Vec<(String, &str)> = params
-                .iter()
-                .map(|(p, v)| (p.clone(), v.as_str()))
-                .collect();
+        for line in lines {
             out.extend(date_values(
                 prop,
-                &params,
-                value,
+                &line.params,
+                line.value,
                 is_all_day,
                 floating_start,
                 start.zone.as_ref(),
@@ -1320,6 +1350,7 @@ fn parse_component(
         .filter(|_| !is_all_day)
         .and_then(crate::timeutil::stored_zone_name);
     Ok(ParsedEvent {
+        residue,
         uid,
         recurrence_id,
         status,
@@ -1399,11 +1430,12 @@ pub(crate) fn apply_detached(
     prior: Option<&Event>,
     detached: Vec<ParsedEvent>,
     owner_address: &str,
-) -> Result<(), String> {
-    use crate::recurrence::{EventOverride, OverrideEnd, Series, Stamp};
+) -> Result<BTreeMap<Stamp, String>, String> {
+    use crate::recurrence::{EventOverride, OverrideEnd, Series};
+    let mut residue = BTreeMap::new();
     let series = Series::of(master).slots_only();
-    let mut seen = std::collections::BTreeSet::new();
-    let mut overrides = std::collections::BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut overrides = BTreeMap::new();
     for edit in detached {
         if edit.uid.as_deref() != Some(master.id.as_str())
             || edit.is_all_day != master.is_all_day
@@ -1444,6 +1476,9 @@ pub(crate) fn apply_detached(
         let stamp = slot.stamp();
         if !seen.insert(stamp) {
             return Err("two detached VEVENTs claim the same slot".into());
+        }
+        if !edit.residue.is_empty() {
+            residue.insert(stamp, edit.residue);
         }
         let base = master.materialize(&slot);
         let previous = prior.and_then(|event| {
@@ -1627,7 +1662,8 @@ pub(crate) fn apply_detached(
     }
     master.overrides = overrides;
     let snapshot = master.clone();
-    master.settle_overrides(&snapshot)
+    master.settle_overrides(&snapshot)?;
+    Ok(residue)
 }
 
 /// One EXDATE or RDATE property's values for a master whose DTSTART is
@@ -2105,12 +2141,15 @@ fn is_utc_offset(v: &str) -> bool {
 /// `NAME *(;PARAM=VALUE *(,VALUE)) : value` with token names, each value
 /// a closed quoted string or unquoted text, and no parameter on BEGIN /
 /// END.
-pub(crate) fn check_line_grammar(body: &str) -> Result<(), String> {
+fn checked_lines(body: &str) -> Result<Vec<String>, String> {
     let physical: Vec<&str> = body.split('\n').collect();
     let last = physical.len().saturating_sub(1);
     let mut have_line = false;
     for (i, line) in physical.iter().enumerate() {
         let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+            return Err("control character in content line".into());
+        }
         if line.is_empty() {
             if i == last {
                 continue;
@@ -2125,15 +2164,15 @@ pub(crate) fn check_line_grammar(body: &str) -> Result<(), String> {
         }
         have_line = true;
     }
-    for line in unfold_lines(body) {
-        let line = line.trim_end_matches(['\r', '\n']);
+    let lines = unfold_lines(body);
+    for line in &lines {
         check_content_line(line).map_err(|why| format!("line {line:?} {why}"))?;
     }
-    Ok(())
+    Ok(lines)
 }
 
 /// One logical line against the content-line grammar (see
-/// [`check_line_grammar`]).
+/// [`checked_lines`]).
 pub(crate) fn check_content_line(line: &str) -> Result<(), &'static str> {
     let name_end = line.find([';', ':']).ok_or("is not a content line")?;
     let name = &line[..name_end];
@@ -2351,7 +2390,7 @@ mod tests {
             end: dt(2026, 6, 2, 11, 0, 0),
             ..base_event()
         };
-        let ical = event_to_ical(&event, "mailto:owner@example.test");
+        let ical = event_to_ical(&event, "mailto:owner@example.test", &Residue::default());
         assert!(
             ical.contains("DTSTART;TZID=Europe/Oslo:20260602T120000\r\n"),
             "{ical}"
@@ -2371,7 +2410,7 @@ mod tests {
             is_all_day: true,
             ..base_event()
         };
-        let ical = event_to_ical(&event, "mailto:owner@example.test");
+        let ical = event_to_ical(&event, "mailto:owner@example.test", &Residue::default());
         assert!(ical.contains("DTSTART;VALUE=DATE:20260602\r\n"), "{ical}");
         assert!(ical.contains("DTEND;VALUE=DATE:20260603\r\n"), "{ical}");
         // Round-trips back to all-day via the value-length inference.
@@ -2415,7 +2454,7 @@ mod tests {
             ],
             ..base_event()
         };
-        let ical = event_to_ical(&event, "mailto:owner@example.test");
+        let ical = event_to_ical(&event, "mailto:owner@example.test", &Residue::default());
         assert!(
             ical.contains("EXDATE;TZID=Europe/Oslo:20260609T120000\r\n"),
             "{ical}"
@@ -2525,7 +2564,7 @@ mod tests {
             reminders: parsed.reminders.clone(),
             ..base_event()
         };
-        let ical = event_to_ical(&event, "mailto:owner@example.test");
+        let ical = event_to_ical(&event, "mailto:owner@example.test", &Residue::default());
         assert!(
             ical.contains("BEGIN:VALARM\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n"),
             "{ical}"
@@ -2572,7 +2611,7 @@ mod tests {
             ],
             ..base_event()
         };
-        let ical = event_to_ical(&event, "mailto:owner@example.test");
+        let ical = event_to_ical(&event, "mailto:owner@example.test", &Residue::default());
         assert_eq!(ical.matches("BEGIN:VALARM").count(), 3, "{ical}");
         assert!(ical.contains("TRIGGER:-PT15M\r\n"), "{ical}");
         assert!(ical.contains("TRIGGER;RELATED=END:-PT5M\r\n"), "{ical}");
@@ -2620,7 +2659,7 @@ mod tests {
             end_spelling: Default::default(),
             written_start: None,
         };
-        let ical = event_to_ical(&event, "mailto:owner@example.test");
+        let ical = event_to_ical(&event, "mailto:owner@example.test", &Residue::default());
         let parsed = parse_vevent(&ical).expect("parse");
         assert_eq!(parsed.uid.as_deref(), Some("ev-1"));
         assert_eq!(parsed.summary.as_deref(), Some("Standup"));
@@ -2699,7 +2738,7 @@ mod tests {
             end_spelling: Default::default(),
             written_start: None,
         };
-        let ical = event_to_ical(&event, "mailto:owner@example.test");
+        let ical = event_to_ical(&event, "mailto:owner@example.test", &Residue::default());
         assert!(ical.contains("Q1\\; budget review"));
         let parsed = parse_vevent(&ical).expect("parse");
         assert_eq!(parsed.summary.as_deref(), Some("Q1; budget review"));
