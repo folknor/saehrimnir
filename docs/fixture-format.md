@@ -160,9 +160,11 @@ Validation at load time:
   IMAP. The same validation applies to the final tree after writes.
 
 Use an integer from 0 through 9007199254740991 for `sort_order`.
-JMAP reports 0 when you omit it. [Mailbox/set](protocols/jmap.md#mailboxset)
-enforces this range for `sortOrder`, as does a scripted `mailbox_update`.
-The range check does not apply to initial mailboxes or `mailbox_create`.
+An out-of-range value on an initial mailbox or a scripted
+`mailbox_create` prevents the fixture from loading. A scripted
+`mailbox_update` checks the range when the step runs.
+[Mailbox/set](protocols/jmap.md#mailboxset) enforces the same range
+for `sortOrder`. JMAP reports 0 when you omit it.
 
 A mailbox has no rights of its own: its owner holds every right (JMAP
 `myRights` all true). Sharing with another account, and the rights that
@@ -292,8 +294,9 @@ An EWS public item carrying a former mailbox message holds the original
 attachment blob ids while it is in the public tree. Change-script email
 creation and automatic id assignment both check those attachments.
 A restore keeps the original attachment ids. It fails if one conflicts
-with a generated id of a live or replaced email, or if a live attachment
-in any account uses the id for different bytes.
+with a generated id of a live or replaced email in any account, or if
+a live attachment in the destination account uses the id for different
+bytes.
 
 ### Body sources
 

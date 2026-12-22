@@ -52,7 +52,7 @@ use super::extended_properties as xprops;
 use super::{AppState, error, odata, ok_json, search};
 use crate::fixture::{
     Address, Attachment, Body, Disposition, Email, Fixture, GraphImportance, Mailbox, MemberPolicy,
-    MutationDiff, Role,
+    MutationDiff, Role, has_system_keyword, set_system_keyword,
 };
 
 /// Default page size for messages.
@@ -2305,19 +2305,6 @@ fn deferred_send_time(body: &Value) -> Option<String> {
         }
     }
     None
-}
-
-/// System flags share IMAP's case folding. Category names match exactly.
-pub(super) fn has_system_keyword(keywords: &[String], kw: &str) -> bool {
-    keywords.iter().any(|k| k.eq_ignore_ascii_case(kw))
-}
-
-fn set_system_keyword(keywords: &mut Vec<String>, kw: &str, present: bool) {
-    if !present {
-        keywords.retain(|k| !k.eq_ignore_ascii_case(kw));
-    } else if !has_system_keyword(keywords, kw) {
-        keywords.push(kw.to_owned());
-    }
 }
 
 /// `DELETE /v1.0/me/messages/{id}` - permanent delete. Mirrors the

@@ -430,6 +430,34 @@ async fn a_round_trip_through_a_public_folder_is_lossless() {
 }
 
 #[tokio::test]
+async fn carried_attachment_bytes_only_conflict_in_the_destination_account() {
+    let mut fix =
+        saehrimnir::fixture::load(std::path::Path::new("fixtures/ews-mixed-moves.toml")).unwrap();
+    let rich = fix.emails.iter().find(|e| e.id == "m-rich").unwrap();
+    let original = rich.attachments[0].clone();
+    let shared = fix.emails.iter_mut().find(|e| e.id == "inbox").unwrap();
+    let mut other = original.clone();
+    other.data[0] ^= 1;
+    shared.attachments.push(other);
+    shared.has_attachment = true;
+    let h = SharedHandles::for_test(fix);
+    let app = app(&h);
+
+    let out = ews_op(&app, &move_body(&encode("m-rich"), "pf-mail")).await;
+    assert_eq!(code(&out), "NoError", "{out}");
+    let public = new_item_id(&out);
+    let out = ews_op(&app, &move_body(&public, &encode("shared-inbox"))).await;
+    assert_eq!(code(&out), "ErrorInvalidOperation", "{out}");
+    let out = ews_op(&app, &move_body(&public, &encode("archive"))).await;
+    assert_eq!(code(&out), "NoError", "{out}");
+    let restored = decode(&new_item_id(&out)).unwrap();
+    let fix = h.fixture.read().unwrap();
+    let email = fix.emails.iter().find(|e| e.id == restored).unwrap();
+    assert_eq!(email.attachments[0].blob_id, original.blob_id);
+    assert_eq!(email.attachments[0].data, original.data);
+}
+
+#[tokio::test]
 async fn carried_attachments_reserve_their_blob_ids() {
     use saehrimnir::fixture::{ChangeOp, ChangeStep};
     use saehrimnir::routes;

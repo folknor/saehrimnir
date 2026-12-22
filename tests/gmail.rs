@@ -1497,6 +1497,63 @@ fn history_label_entries(history: &Value, key: &str) -> Vec<(String, Vec<String>
 }
 
 #[tokio::test]
+async fn gmail_system_keywords_ignore_ascii_case_on_read_and_modify() {
+    use serde_json::json;
+
+    let scenario = r#"
+        fixture { name = "mixed-flags" }
+        account { id = "a", name = "a@example.com" }
+        mailbox { id = "inbox", name = "Inbox", role = "inbox" }
+        email { id = "e", mailbox_ids = { "inbox" }, from = "a@example.com",
+            received_at = "2026-04-01T09:00:00Z", body_text = "Test",
+            keywords = { "$Seen", "$FLAGGED", "$Draft", "Project" } }
+    "#;
+    let shared = SharedHandles::for_test(lua::load_source(scenario, "@mixed-flags").unwrap());
+    let app = gmail::router(gmail::AppState::for_test(shared.clone()));
+    assert_eq!(
+        message_labels(app.clone(), "e").await,
+        ["DRAFT", "INBOX", "Label_Project", "STARRED"]
+    );
+    let (_, labels) = get_json_with(app.clone(), "/gmail/v1/users/me/labels").await;
+    let inbox = label_by_name(&labels, "INBOX").unwrap();
+    assert_eq!(inbox["messagesUnread"], 0);
+    assert_eq!(inbox["threadsUnread"], 0);
+
+    let modify = "/gmail/v1/users/me/messages/e/modify";
+    let (status, _) = post_json(
+        app.clone(),
+        modify,
+        json!({"addLabelIds": ["STARRED"], "removeLabelIds": ["UNREAD"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        shared.fixture.read().unwrap().emails[0].keywords,
+        ["$Seen", "$FLAGGED", "$Draft", "Project"]
+    );
+    let (status, _) = post_json(
+        app.clone(),
+        modify,
+        json!({"addLabelIds": ["UNREAD"], "removeLabelIds": ["STARRED"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        message_labels(app.clone(), "e").await,
+        ["DRAFT", "INBOX", "Label_Project", "UNREAD"]
+    );
+    let (_, history) = get_json_with(app, "/gmail/v1/users/me/history?startHistoryId=1").await;
+    assert_eq!(
+        history_label_entries(&history, "labelsAdded"),
+        [("e".into(), vec!["UNREAD".into()])]
+    );
+    assert_eq!(
+        history_label_entries(&history, "labelsRemoved"),
+        [("e".into(), vec!["STARRED".into()])]
+    );
+}
+
+#[tokio::test]
 async fn gmail_message_target_modify_leaves_thread_siblings_intact() {
     let app = threads_router();
 

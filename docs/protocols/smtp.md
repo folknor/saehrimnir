@@ -90,8 +90,9 @@ ASCII case.
 | LOGIN | Username alone. There is no second password prompt. |
 | XOAUTH2, OAUTHBEARER | An active access token in `auth=Bearer <token>` or `auth=bearer <token>` takes precedence. Otherwise the server looks for `user=...` or `n,a=<user>,` among the `\x01`-separated fields. |
 
-An unmatched response leaves the current account unchanged, including
-on repeated AUTH. Immediately after STARTTLS that account is the primary.
+Only XOAUTH2 and OAUTHBEARER use bearer fields to select an account.
+An unmatched or undecodable response leaves the current account unchanged,
+including on repeated AUTH. Immediately after STARTTLS that account is the primary.
 The request log records the mechanism and omits the initial response
 and continuation. To simulate denial, override AUTH in Lua.
 

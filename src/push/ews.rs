@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use super::AccountPush;
-use crate::fixture::{Email, Fixture, Mailbox, Presence, RecordKind, Role};
+use crate::fixture::{Email, Fixture, Mailbox, Presence, RecordKind, Role, has_system_keyword};
 use crate::graph::exchange_ids;
 
 /// An item or folder change with its parent at the relevant transition end.
@@ -313,8 +313,7 @@ fn item_events(fixture: &Fixture, presence: &[Presence]) -> BTreeMap<String, Vec
             });
             if change.before.is_none()
                 && !outgoing.contains(folder)
-                && new
-                    .is_some_and(|email| !email.keywords.iter().any(|keyword| keyword == "$draft"))
+                && new.is_some_and(|email| !has_system_keyword(&email.keywords, "$draft"))
             {
                 list.push(EwsEvent {
                     kind: EwsEventKind::NewMail,

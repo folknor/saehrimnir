@@ -431,9 +431,12 @@ item disappears and the destination account sees a new `mock-email-N`
 message. `ReturnNewItemIds` gives its EWS handle.
 
 - A previously carried message recovers its original content and
-  mailbox attachment ids. An attachment id conflict with a live or
-  reserved generated id gives `ErrorInvalidOperation` and leaves
-  the public item in place.
+  mailbox attachment ids. If a live attachment in the destination
+  account uses the same id for different bytes, the move returns
+  `ErrorInvalidOperation` and leaves the public item in place.
+  Identical bytes are allowed. A conflict with a live or reserved
+  generated blob id in any account also blocks the move with the
+  same error.
 - Otherwise the message uses the public subject, sender, To, bodies
   and attachments with new ids based on `mock-email-N.<blob>`. Both
   sent and received times use `received_at` or fall back to `created_at`.
@@ -521,7 +524,8 @@ transition count in seconds.
 
 A newly delivered item adds `NewMailEvent` to its
 `CreatedEvent` in each receiving folder other than Sent or Drafts, unless
-the message carries the draft flag. A single-folder move within an account
+the message carries `$draft` (ignoring ASCII case).
+A single-folder move within an account
 produces `MovedEvent` with both folder ids. A move and flag change in the
 same transition produce one move event. Other membership changes produce creates
 and deletes per affected folder, and an item still in a folder produces a

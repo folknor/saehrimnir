@@ -854,6 +854,30 @@ async fn smtp_auth_plain_binds_submission_to_matching_account() {
 }
 
 #[tokio::test]
+async fn smtp_auth_only_uses_bearer_fields_for_oauth_mechanisms() {
+    let store = saehrimnir::oauth::TokenStore::default();
+    let token = store.mint("authorization_code", "account-primary");
+    let field = format!("\x01auth=Bearer {token}\x01");
+    let plain = base64_encode(format!("\0secondary@example.com\0pass{field}").as_bytes());
+    let login = base64_encode(field.as_bytes());
+    let submit = "MAIL FROM:<x@y>\r\nRCPT TO:<z@w>\r\nDATA\r\nx\r\n.\r\n";
+    let script = format!(
+        "EHLO me\r\nAUTH PLAIN {plain}\r\n{submit}\
+         AUTH LOGIN {login}\r\n{submit}\
+         AUTH PLAIN\r\n!!!\r\n{submit}QUIT\r\n"
+    );
+    let (out, log) = run_with_multi_account(script.as_bytes(), store).await;
+    // An undecodable response still succeeds and keeps the previous binding.
+    assert_eq!(out.matches("235 authentication accepted").count(), 3);
+    let snap = log.snapshot();
+    assert_eq!(snap.len(), 3);
+    for (submission, mechanism) in snap.iter().zip(["PLAIN", "LOGIN", "PLAIN"]) {
+        assert_eq!(submission.account_id, "account-secondary");
+        assert_eq!(submission.auth_mechanism.as_deref(), Some(mechanism));
+    }
+}
+
+#[tokio::test]
 async fn smtp_auth_unrecognised_user_stays_on_primary() {
     let payload = b"\0nobody@example.com\0password";
     let encoded = base64_encode(payload);

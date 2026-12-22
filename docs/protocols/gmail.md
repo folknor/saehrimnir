@@ -595,9 +595,11 @@ Use `format=raw` on a message GET to retrieve the RFC 822 bytes.
 | archive | none (Gmail's "archive" means "no INBOX") |
 
 - A roleless mailbox gives a user label `Label_<mb-id>`.
-- Keywords: `$seen` absent adds `UNREAD`; `$flagged` adds `STARRED`;
-  `$draft` adds `DRAFT`; any other non-empty, non-`$`-prefixed keyword is
-  the user label `Label_<keyword>`.
+- System keywords ignore ASCII case. A message without `$seen` gets
+  `UNREAD`. The keywords `$flagged` and `$draft` add `STARRED` and
+  `DRAFT` respectively.
+- A non-empty keyword that does not start with `$` gives the user label
+  `Label_<keyword>` with its original spelling.
 
 ### Categories
 

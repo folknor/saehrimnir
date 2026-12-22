@@ -907,11 +907,16 @@ fn streaming_poll(ids: &[&str]) -> String {
     ))
 }
 
-async fn deliver_for_streaming(admin: &saehrimnir::web::Router, mailbox: &str) -> String {
+async fn deliver_for_streaming(
+    admin: &saehrimnir::web::Router,
+    mailbox: &str,
+    keywords: &[&str],
+) -> String {
     let response = admin.clone().oneshot(Request::post("/test/email")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::json!({
             "mailbox_ids": [mailbox],
+            "keywords": keywords,
             "received_at": "2025-12-31T20:00:00Z",
             "raw": "From: sender@example.com\r\nTo: user@example.com\r\nSubject: delivery\r\n\r\nHello"
         }).to_string())).unwrap()).await.unwrap();
@@ -948,7 +953,7 @@ async fn streaming_subscription_delivers_events_on_state_advance() {
     );
     let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &poll).await;
     assert!(out.contains(heartbeat), "{out}");
-    let item = deliver_for_streaming(&admin, "inbox").await;
+    let item = deliver_for_streaming(&admin, "inbox", &[]).await;
 
     let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &poll).await;
     assert!(
@@ -993,6 +998,23 @@ async fn streaming_subscription_delivers_events_on_state_advance() {
 }
 
 #[tokio::test]
+async fn streaming_mixed_case_draft_is_created_without_new_mail() {
+    let shared = handle_for("fixtures/ews-mixed-moves.toml");
+    let admin = saehrimnir::routes::router(saehrimnir::routes::AppState::for_test(shared.clone()));
+    let app = ews::router(ews::AppState::for_test(shared));
+    let subscribe = streaming_subscribe(
+        "<t:DistinguishedFolderId Id=\"inbox\"/>",
+        &["CreatedEvent", "NewMailEvent"],
+    );
+    let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &subscribe).await;
+    let poll = streaming_poll(&[subscription_id(&out)]);
+    deliver_for_streaming(&admin, "inbox", &["$Draft"]).await;
+    let (_, out) = post(app, "/EWS/Exchange.asmx", &poll).await;
+    assert!(out.contains("<t:CreatedEvent>"), "{out}");
+    assert!(!out.contains("<t:NewMailEvent>"), "{out}");
+}
+
+#[tokio::test]
 async fn streaming_item_move_carries_both_folders_and_ignores_unrelated_folder_changes() {
     use saehrimnir::fixture::{ChangeOp, ChangeStep};
     use saehrimnir::graph::exchange_ids;
@@ -1000,7 +1022,7 @@ async fn streaming_item_move_carries_both_folders_and_ignores_unrelated_folder_c
     let shared = handle_for("fixtures/ews-mixed-moves.toml");
     let admin = saehrimnir::routes::router(saehrimnir::routes::AppState::for_test(shared.clone()));
     let app = ews::router(ews::AppState::for_test(shared.clone()));
-    let id = deliver_for_streaming(&admin, "inbox").await;
+    let id = deliver_for_streaming(&admin, "inbox", &[]).await;
     shared.fixture.write().unwrap().change_script = vec![
         ChangeStep {
             id: "move".to_string(),
@@ -1327,8 +1349,8 @@ async fn streaming_subscription_is_owner_only_under_enforcement() {
     let (_, _, foreign) =
         post_as(app.clone(), "/EWS/Exchange.asmx", &subscribe, Some(&other)).await;
     let (local, foreign) = (subscription_id(&local), subscription_id(&foreign));
-    deliver_for_streaming(&admin, "inbox").await;
-    deliver_for_streaming(&admin, "shared-inbox").await;
+    deliver_for_streaming(&admin, "inbox", &[]).await;
+    deliver_for_streaming(&admin, "shared-inbox", &[]).await;
 
     let mixed = streaming_poll(&[local, "unknown&amp;id", foreign]);
     let (status, _, out) = post_as(app.clone(), "/EWS/Exchange.asmx", &mixed, Some(&owner)).await;

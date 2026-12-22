@@ -73,7 +73,7 @@ use serde_json::{Map, Value, json};
 use super::{AppState, error, ok_json};
 use crate::fixture::{
     Address, Attachment, Email, Fixture, GmailCategory, GmailLabelColor, GmailUserLabel, Mailbox,
-    MutationDiff, Role, ThreadId,
+    MutationDiff, Role, ThreadId, has_system_keyword, set_system_keyword,
 };
 
 /// Resolve the request's bearer to the account it authorizes.
@@ -723,7 +723,7 @@ fn label_counts(fixture: &Fixture, label_id: &str, account_id: &str) -> (u64, u6
     let total = in_label.len() as u64;
     let unread = in_label
         .iter()
-        .filter(|e| !e.keywords.iter().any(|k| k == "$seen"))
+        .filter(|e| !has_system_keyword(&e.keywords, "$seen"))
         .count() as u64;
 
     let mut threads: Vec<&str> = in_label.iter().map(|e| e.thread_id.as_str()).collect();
@@ -733,7 +733,7 @@ fn label_counts(fixture: &Fixture, label_id: &str, account_id: &str) -> (u64, u6
 
     let mut unread_threads: Vec<&str> = in_label
         .iter()
-        .filter(|e| !e.keywords.iter().any(|k| k == "$seen"))
+        .filter(|e| !has_system_keyword(&e.keywords, "$seen"))
         .map(|e| e.thread_id.as_str())
         .collect();
     unread_threads.sort_unstable();
@@ -2269,8 +2269,8 @@ fn apply_gmail_label(
     let container = match label {
         // `UNREAD` present == NOT `$seen`, so adding UNREAD clears
         // `$seen` and removing UNREAD sets it.
-        "UNREAD" => return toggle_keyword(keywords, "$seen", !add),
-        "STARRED" => return toggle_keyword(keywords, "$flagged", add),
+        "UNREAD" => return set_system_keyword(keywords, "$seen", !add),
+        "STARRED" => return set_system_keyword(keywords, "$flagged", add),
         "INBOX" => Role::Inbox,
         "TRASH" => Role::Trash,
         "SPAM" => Role::Junk,
@@ -2349,15 +2349,6 @@ fn delete_one(fix: &mut Fixture, account_id: &str, message_id: &str) -> bool {
         }
     });
     true
-}
-
-fn toggle_keyword(keywords: &mut Vec<String>, kw: &str, present: bool) {
-    let has = keywords.iter().any(|k| k == kw);
-    if present && !has {
-        keywords.push(kw.to_string());
-    } else if !present && has {
-        keywords.retain(|k| k != kw);
-    }
 }
 
 // ── Attachments ─────────────────────────────────────────────────────

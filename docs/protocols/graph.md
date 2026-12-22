@@ -304,7 +304,7 @@ returned item when testing writeback.
 | `isRead`, `isDraft`, `flag.flagStatus` | `$seen`, `$draft`, and `flagged` or `notFlagged` according to `$flagged` |
 | `categories` | Keywords without a leading `$` |
 | `importance`, `inferenceClassification` | Initially `normal` and always `focused`, respectively |
-| `isReadReceiptRequested` | Boolean, initially false. Persists on send without adding a MIME header |
+| `isReadReceiptRequested` | Defaults to `false`. Set `graph_read_receipt_requested = true` on a TOML or Lua email to request a receipt. Persists on send without adding a MIME header |
 | `internetMessageId` | First fixture `message_id` or null, even for raw mail |
 | `hasAttachments` | Stored attachment flag |
 | `attachments`, `singleValueExtendedProperties` | Empty arrays unless expanded |

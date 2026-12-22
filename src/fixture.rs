@@ -1001,6 +1001,19 @@ pub struct GmailMessageSnapshot {
     pub labels: Vec<String>,
 }
 
+/// System flags share IMAP's case folding. User labels and categories match exactly.
+pub(crate) fn has_system_keyword(keywords: &[String], kw: &str) -> bool {
+    keywords.iter().any(|k| k.eq_ignore_ascii_case(kw))
+}
+
+pub(crate) fn set_system_keyword(keywords: &mut Vec<String>, kw: &str, present: bool) {
+    if !present {
+        keywords.retain(|k| !k.eq_ignore_ascii_case(kw));
+    } else if !has_system_keyword(keywords, kw) {
+        keywords.push(kw.to_owned());
+    }
+}
+
 /// The fixture keyword spelling IMAP `\Deleted`. RFC 8621 section 4.1.1:
 /// a message carrying it MUST NOT be visible over JMAP.
 pub const IMAP_DELETED_KEYWORD: &str = "$deleted";
@@ -3369,8 +3382,9 @@ impl Fixture {
             .filter(|m| m.role == Some(Role::Trash))
             .map(|m| m.id.as_str())
             .collect();
-        let has = |e: &Email, kw: &str| e.keywords.iter().any(|k| k.eq_ignore_ascii_case(kw));
-        let unread = |e: &Email| !has(e, "$seen") && !has(e, "$draft");
+        let unread = |e: &Email| {
+            !has_system_keyword(&e.keywords, "$seen") && !has_system_keyword(&e.keywords, "$draft")
+        };
         let mut unread_outside_trash: std::collections::HashSet<&str> =
             std::collections::HashSet::new();
         let mut unread_in_trash: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -4036,13 +4050,13 @@ fn gmail_labels_with(roles: &HashMap<String, Option<Role>>, email: &Email) -> Ve
             None => out.push(format!("Label_{mb_id}")),
         }
     }
-    if !email.keywords.iter().any(|k| k == "$seen") {
+    if !has_system_keyword(&email.keywords, "$seen") {
         out.push("UNREAD".to_string());
     }
-    if email.keywords.iter().any(|k| k == "$flagged") {
+    if has_system_keyword(&email.keywords, "$flagged") {
         out.push("STARRED".to_string());
     }
-    if email.keywords.iter().any(|k| k == "$draft") {
+    if has_system_keyword(&email.keywords, "$draft") {
         out.push("DRAFT".to_string());
     }
     for keyword in &email.keywords {
@@ -8653,7 +8667,7 @@ pub(crate) fn normalize_with_files(
 
     let mut mb_ids: HashMap<String, ()> = HashMap::new();
     for mb in &raw.mailboxes {
-        check_mailbox_id(&mb.id)?;
+        check_authored_mailbox(mb)?;
         if mb_ids.insert(mb.id.clone(), ()).is_some() {
             return Err(format!("duplicate mailbox id {:?}", mb.id));
         }
@@ -9579,11 +9593,20 @@ pub(crate) fn email_move_op(
     Ok(ChangeOp::EmailMove { id, mailbox_ids })
 }
 
-// A mailbox id occupies a Graph path segment and must also be usable
-// as a JMAP id and as the payload of an Exchange handle.
-fn check_mailbox_id(id: &str) -> Result<(), String> {
-    if id.is_empty() {
+fn check_authored_mailbox(mailbox: &RawMailbox) -> Result<(), String> {
+    // A mailbox id occupies a Graph path segment and must also be usable
+    // as a JMAP id and as the payload of an Exchange handle.
+    if mailbox.id.is_empty() {
         return Err("mailbox id must be non-empty".into());
+    }
+    let max = crate::jmap_query::MAX_JMAP_INT;
+    if let Some(order) = mailbox.sort_order
+        && !(0..=max).contains(&order)
+    {
+        return Err(format!(
+            "mailbox {:?}: sort_order must be between 0 and {max}, got {order}",
+            mailbox.id
+        ));
     }
     Ok(())
 }
@@ -9591,7 +9614,7 @@ fn check_mailbox_id(id: &str) -> Result<(), String> {
 /// Build a `MailboxCreate` op. Role string is parsed into the
 /// canonical [`Role`] enum if present.
 pub(crate) fn mailbox_create_op(raw: RawMailbox) -> Result<ChangeOp, String> {
-    check_mailbox_id(&raw.id)?;
+    check_authored_mailbox(&raw)?;
     if raw.account_id.as_deref() == Some("") {
         return Err(format!(
             "mailbox {:?}: account_id must be non-empty",
@@ -11956,6 +11979,38 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
         "#;
         let error = crate::lua::load_source(lua, "empty-mailbox").unwrap_err();
         assert!(error.contains("mailbox id must be non-empty"), "{error}");
+    }
+
+    #[test]
+    fn authored_mailbox_sort_order_must_fit_a_jmap_unsigned_int() {
+        let max = crate::jmap_query::MAX_JMAP_INT;
+        for order in [-1, 0, max, max + 1] {
+            let fields = format!(r#"id = "extra", name = "Extra", sort_order = {order}"#);
+            let toml = [
+                format!("{MINIMAL}\n[[mailbox]]\n{}", fields.replace(", ", "\n")),
+                format!("{MINIMAL}\n[[change]]\nid = \"add\"\nmailbox_create = [{{ {fields} }}]"),
+            ];
+            let lua = [
+                format!("mailbox {{ {fields} }}"),
+                format!(r#"change {{ id = "add", mailbox_create = {{ {{ {fields} }} }} }}"#),
+            ];
+            let results = toml.iter().map(|s| parse(s)).chain(lua.iter().map(|s| {
+                let source = format!(
+                    r#"fixture {{ name = "sort-order" }}
+                       account {{ id = "a", name = "a@b" }}
+                       {s}"#
+                );
+                crate::lua::load_source(&source, "sort-order")
+            }));
+            for result in results {
+                if (0..=max).contains(&order) {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(error.contains("sort_order"), "{error}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -1711,14 +1711,8 @@ fn mailbox_to_public(
         received_at: Some(email.received_at),
         created_at: None,
         article_number: None,
-        is_read: email
-            .keywords
-            .iter()
-            .any(|k| k.eq_ignore_ascii_case("$seen")),
-        flagged: email
-            .keywords
-            .iter()
-            .any(|k| k.eq_ignore_ascii_case("$flagged")),
+        is_read: crate::fixture::has_system_keyword(&email.keywords, "$seen"),
+        flagged: crate::fixture::has_system_keyword(&email.keywords, "$flagged"),
         categories: email
             .keywords
             .iter()
@@ -1798,7 +1792,7 @@ fn public_to_mailbox(
         return error("ErrorFolderNotFound", "destination folder not found");
     };
     if let Some(carried) = &item.message
-        && let Some(conflict) = fix.carried_attachment_alias(carried)
+        && let Some(conflict) = fix.carried_attachment_alias(carried, &account_id)
     {
         return error("ErrorInvalidOperation", &conflict);
     }

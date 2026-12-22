@@ -248,12 +248,15 @@ impl Fixture {
     /// here they can conflict with a different email's generated ids.
     /// The mint separately checks the fresh id against every carried
     /// attachment, including these.
-    pub(crate) fn carried_attachment_alias(&self, email: &Email) -> Option<String> {
-        // A public item can return to any account. Before the move,
-        // separate accounts could use this id for different bytes.
-        // JMAP reuse of the same stored blob remains safe.
+    pub(crate) fn carried_attachment_alias(
+        &self,
+        email: &Email,
+        destination_account: &str,
+    ) -> Option<String> {
+        // JMAP resolves attachment bytes in the destination account.
+        // Reuse of the same stored blob there remains safe.
         for a in &email.attachments {
-            if let Some(other) = self.emails.iter().find(|e| {
+            if let Some(other) = self.emails_for(destination_account).find(|e| {
                 e.attachments
                     .iter()
                     .any(|b| b.blob_id == a.blob_id && b.data != a.data)
@@ -431,9 +434,11 @@ mod tests {
         let mut carried = f.emails[0].clone();
         carried.account_id = "other".into();
         carried.id = "carried".into();
-        assert!(f.carried_attachment_alias(&carried).is_none());
+        let destination = &f.emails[0].account_id;
+        assert!(f.carried_attachment_alias(&carried, destination).is_none());
         carried.attachments[0].data.push(0);
-        let error = f.carried_attachment_alias(&carried).unwrap();
+        assert!(f.carried_attachment_alias(&carried, "other").is_none());
+        let error = f.carried_attachment_alias(&carried, destination).unwrap();
         assert!(error.contains("blob-att-001"), "{error}");
     }
 

@@ -889,7 +889,8 @@ impl Conn {
                 if let Some(b64) = response_b64
                     && let Some(decoded) = crate::imap::sasl_decode_b64(&b64)
                 {
-                    if let Some(token) = crate::imap::sasl_extract_bearer(&decoded)
+                    if matches!(mech.as_str(), "XOAUTH2" | "OAUTHBEARER")
+                        && let Some(token) = crate::imap::sasl_extract_bearer(&decoded)
                         && let Some(id) = self.account_id_for_bearer(&token)
                     {
                         self.state.bound_account_id = Some(id);

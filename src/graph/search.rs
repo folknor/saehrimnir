@@ -250,8 +250,8 @@ impl Pred {
             }
             Self::BoolEq(f, want) => {
                 let have = match f {
-                    BoolField::IsRead => super::mail::has_system_keyword(&e.keywords, "$seen"),
-                    BoolField::IsDraft => super::mail::has_system_keyword(&e.keywords, "$draft"),
+                    BoolField::IsRead => crate::fixture::has_system_keyword(&e.keywords, "$seen"),
+                    BoolField::IsDraft => crate::fixture::has_system_keyword(&e.keywords, "$draft"),
                     BoolField::HasAttachments => e.has_attachment,
                 };
                 have == *want
