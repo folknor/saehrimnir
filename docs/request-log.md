@@ -215,8 +215,9 @@ The `SUBMISSION` and `SPOOL` fields are specified with the spool in
   `"deferred-send"`, `detail.message_id` (the path id) and `detail.hold_until`
   (the release time string as sent), and no connection id. A failed `PATCH` or
   a refused `$batch` stamp records nothing.
-- Event writes append a row with the same `command` as the request path
-  (`/v1.0/me/...` or `/v1.0/users/{user}/...`):
+- Event writes append a row with the same method and path as the HTTP row.
+  The path preserves percent-encoding and the scope used in the request
+  (`/v1.0/me/...` or `/v1.0/users/{userId}/...`):
   - `POST` event create (calendar-scoped, or the singular
     `/calendar/events`) and `PATCH` event: `detail.body`. The singular create
     records the route as addressed, without a calendar id.
@@ -225,8 +226,10 @@ The `SUBMISSION` and `SPOOL` fields are specified with the spool in
     `detail.event`, `detail.action`, and `detail.response`, the resolved
     `responseStatus.response` recorded for the authenticated attendee.
 - Master category writes (`POST`, `PATCH`, `DELETE` on
-  `/v1.0/me/outlook/masterCategories[/{id}]`) append a row with `detail.body`
-  (`POST`, `PATCH`) or `detail.id` (`DELETE`).
+  `/v1.0/me/outlook/masterCategories[/{id}]` and
+  `/v1.0/users/{userId}/outlook/masterCategories[/{id}]`) append a row
+  with the same method and path as the HTTP row, preserving percent-encoding.
+  The row carries `detail.body` (`POST`, `PATCH`) or `detail.id` (`DELETE`).
 
 An event `PATCH` or `DELETE` on an unknown event is refused before its second
 row, so only the HTTP-convention row exists.

@@ -2499,8 +2499,7 @@ fn parse_draft_body(headers: &HeaderMap, body: &[u8]) -> Result<DraftBody, xprop
             )));
         }
     }
-    let pairs = body_extended_properties(&body)
-        .map_err(|refusal| xprops::Refusal::invalid(refusal.message))?;
+    let pairs = body_extended_properties(&body)?;
     let (threading, properties) = xprops::plan(pairs)?;
     for (id, _) in &properties {
         if xprops::Property::parse_id(id).is_some() {
@@ -2633,12 +2632,12 @@ fn body_extended_properties(body: &Value) -> Result<Vec<(String, String)>, xprop
     let Some(raw) = body.get(SVEP) else {
         return Ok(Vec::new());
     };
-    let properties: Vec<ExtendedProperty> =
-        serde_json::from_value(raw.clone()).map_err(|_| xprops::Refusal {
-            code: "InvalidRequest",
-            message: "singleValueExtendedProperties must be an array of string id and value pairs"
+    let properties: Vec<ExtendedProperty> = serde_json::from_value(raw.clone()).map_err(|_| {
+        xprops::Refusal::invalid(
+            "singleValueExtendedProperties must be an array of string id and value pairs"
                 .to_string(),
-        })?;
+        )
+    })?;
     Ok(properties.into_iter().map(|p| (p.id, p.value)).collect())
 }
 

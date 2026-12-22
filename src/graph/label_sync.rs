@@ -18,7 +18,7 @@
 use axum::{
     Router,
     body::Body as AxumBody,
-    extract::{Path, State},
+    extract::{OriginalUri, Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
@@ -66,30 +66,41 @@ async fn get_category_me(State(state): State<AppState>, Path(category): Path<Str
 
 async fn create_category_me(
     State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     body: AxumBody,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    create_category_impl(state, &account_id, body, connection_id).await
+    create_category_impl(state, &account_id, body, connection_id, uri.path()).await
 }
 
 async fn patch_category_me(
     State(state): State<AppState>,
     Path(category): Path<String>,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     body: AxumBody,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    patch_category_impl(state, &account_id, &category, body, connection_id).await
+    patch_category_impl(
+        state,
+        &account_id,
+        &category,
+        body,
+        connection_id,
+        uri.path(),
+    )
+    .await
 }
 
 async fn delete_category_me(
     State(state): State<AppState>,
     Path(category): Path<String>,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
-    delete_category_impl(state, &account_id, &category, connection_id).await
+    delete_category_impl(state, &account_id, &category, connection_id, uri.path()).await
 }
 
 // ── /users/{user}/ wrappers ─────────────────────────────────────────
@@ -116,6 +127,7 @@ async fn get_category_user(
 async fn create_category_user(
     State(state): State<AppState>,
     Path(user): Path<String>,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     body: AxumBody,
 ) -> Response {
@@ -123,12 +135,13 @@ async fn create_category_user(
         Ok(id) => id,
         Err(r) => return r,
     };
-    create_category_impl(state, &account_id, body, connection_id).await
+    create_category_impl(state, &account_id, body, connection_id, uri.path()).await
 }
 
 async fn patch_category_user(
     State(state): State<AppState>,
     Path((user, category)): Path<(String, String)>,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     body: AxumBody,
 ) -> Response {
@@ -136,19 +149,28 @@ async fn patch_category_user(
         Ok(id) => id,
         Err(r) => return r,
     };
-    patch_category_impl(state, &account_id, &category, body, connection_id).await
+    patch_category_impl(
+        state,
+        &account_id,
+        &category,
+        body,
+        connection_id,
+        uri.path(),
+    )
+    .await
 }
 
 async fn delete_category_user(
     State(state): State<AppState>,
     Path((user, category)): Path<(String, String)>,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
         Ok(id) => id,
         Err(r) => return r,
     };
-    delete_category_impl(state, &account_id, &category, connection_id).await
+    delete_category_impl(state, &account_id, &category, connection_id, uri.path()).await
 }
 
 // ── Inner handlers (account-scoped) ─────────────────────────────────
@@ -190,6 +212,7 @@ async fn create_category_impl(
     account_id: &str,
     body: AxumBody,
     connection_id: Option<u64>,
+    path: &str,
 ) -> Response {
     let parsed = match parse_json_body(body).await {
         Ok(v) => v,
@@ -197,7 +220,7 @@ async fn create_category_impl(
     };
     state.shared.request_log.record_with_conn(
         "graph",
-        "POST /v1.0/me/outlook/masterCategories".to_string(),
+        format!("POST {path}"),
         crate::request_log::body_detail(&parsed),
         connection_id,
     );
@@ -259,6 +282,7 @@ async fn patch_category_impl(
     category: &str,
     body: AxumBody,
     connection_id: Option<u64>,
+    path: &str,
 ) -> Response {
     let known = {
         let fixture = state.fixture();
@@ -273,7 +297,7 @@ async fn patch_category_impl(
     };
     state.shared.request_log.record_with_conn(
         "graph",
-        format!("PATCH /v1.0/me/outlook/masterCategories/{category}"),
+        format!("PATCH {path}"),
         crate::request_log::body_detail(&parsed),
         connection_id,
     );
@@ -288,6 +312,14 @@ async fn patch_category_impl(
         }
     };
 
+    if obj.contains_key("displayName") {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "BadRequest",
+            "displayName is read-only",
+        );
+    }
+
     let result: Result<Value, Response> = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
         let idx = match fix
@@ -299,23 +331,9 @@ async fn patch_category_impl(
             None => return not_found(category),
         };
         let mut clone = fix.categories[idx].clone();
-        for (k, v) in obj {
-            match k.as_str() {
-                "displayName" => {
-                    if let Some(s) = v.as_str() {
-                        clone.display_name = s.to_string();
-                    }
-                }
-                "color" => {
-                    clone.color = v.as_str().map(str::to_string);
-                }
-                _ => {
-                    // Quietly ignore unknown fields - real Graph
-                    // accepts (and discards) `id` echoes in PATCH
-                    // bodies; mirroring that keeps clients that
-                    // do round-trip the full object working.
-                }
-            }
+        // Ignore unknown fields, including echoed ids.
+        if let Some(color) = obj.get("color") {
+            clone.color = color.as_str().map(str::to_string);
         }
         let id = clone.id.clone();
         let view = clone.clone();
@@ -339,6 +357,7 @@ async fn delete_category_impl(
     account_id: &str,
     category: &str,
     connection_id: Option<u64>,
+    path: &str,
 ) -> Response {
     let known = {
         let fixture = state.fixture();
@@ -349,7 +368,7 @@ async fn delete_category_impl(
     }
     state.shared.request_log.record_with_conn(
         "graph",
-        format!("DELETE /v1.0/me/outlook/masterCategories/{category}"),
+        format!("DELETE {path}"),
         json!({ "id": category }),
         connection_id,
     );

@@ -2223,7 +2223,7 @@ async fn graph_rsvp_records_participation_status() {
     let (status, _) = send_json(
         &app,
         "POST",
-        "/v1.0/me/events/ev-rsvp/accept",
+        "/v1.0/me/events/ev%2Drsvp/accept",
         Some(json!({ "comment": null, "sendResponse": false })),
     )
     .await;
@@ -2243,7 +2243,7 @@ async fn graph_rsvp_records_participation_status() {
     let (status, _) = send_json(
         &app,
         "POST",
-        "/v1.0/me/calendars/cal-1/events/ev-rsvp/tentativelyAccept",
+        "/v1.0/me/calendars/cal-1/events/ev%2Drsvp/tentativelyAccept",
         Some(json!({ "comment": null, "sendResponse": false })),
     )
     .await;
@@ -2259,11 +2259,16 @@ async fn graph_rsvp_records_participation_status() {
     let snap = log.snapshot();
     assert!(
         snap.iter()
-            .any(|e| e.command == "POST /v1.0/me/events/ev-rsvp/accept"
+            .any(|e| e.command == "POST /v1.0/me/events/ev%2Drsvp/accept"
                 && e.detail["response"] == "accepted"),
         "rsvp accept row missing: {:?}",
         snap.iter().map(|e| &e.command).collect::<Vec<_>>()
     );
+    assert!(snap.iter().any(|e| {
+        e.command == "POST /v1.0/me/calendars/cal-1/events/ev%2Drsvp/tentativelyAccept"
+            && e.detail["event"] == "ev-rsvp"
+            && e.detail["response"] == "tentativelyAccepted"
+    }));
 }
 
 #[tokio::test]
@@ -2282,7 +2287,7 @@ async fn graph_create_event_echoes_body_and_logs_request() {
     let (status, v) = json_request(
         app,
         "POST",
-        "/v1.0/me/calendars/cal-work/events",
+        "/v1.0/users/test%40example.com/calendars/cal%2Dwork/events",
         Some(body.clone()),
     )
     .await;
@@ -2303,7 +2308,8 @@ async fn graph_create_event_echoes_body_and_logs_request() {
     let mutation = snap
         .iter()
         .find(|e| {
-            e.command == "POST /v1.0/me/calendars/cal-work/events" && !e.detail["body"].is_null()
+            e.command == "POST /v1.0/users/test%40example.com/calendars/cal%2Dwork/events"
+                && !e.detail["body"].is_null()
         })
         .expect("mutation entry recorded");
     assert_eq!(mutation.detail["body"]["subject"], "New meeting");
@@ -2317,7 +2323,13 @@ async fn graph_patch_event_echoes_body_and_logs_request() {
         graph::AppState::for_test(SharedHandles::for_test(fix)).with_request_log(log.clone()),
     );
     let body = serde_json::json!({ "subject": "Renamed" });
-    let (status, v) = json_request(app, "PATCH", "/v1.0/me/events/ev-001", Some(body)).await;
+    let (status, v) = json_request(
+        app,
+        "PATCH",
+        "/v1.0/me/calendars/cal-work/events/ev%2D001",
+        Some(body),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     // PATCH now mutates the fixture: response is the post-patch
     // event projected via `serialize_event`.
@@ -2328,7 +2340,10 @@ async fn graph_patch_event_echoes_body_and_logs_request() {
     let snap = log.snapshot();
     let entry = snap
         .iter()
-        .find(|e| e.command == "PATCH /v1.0/me/events/ev-001" && !e.detail["body"].is_null())
+        .find(|e| {
+            e.command == "PATCH /v1.0/me/calendars/cal-work/events/ev%2D001"
+                && !e.detail["body"].is_null()
+        })
         .expect("patch entry recorded");
     assert_eq!(entry.detail["body"]["subject"], "Renamed");
 }
@@ -2345,7 +2360,7 @@ async fn graph_delete_event_returns_204_and_logs_request() {
         .oneshot(
             Request::builder()
                 .method("DELETE")
-                .uri("/v1.0/me/events/ev-001")
+                .uri("/v1.0/me/events/ev%2D001")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2356,7 +2371,7 @@ async fn graph_delete_event_returns_204_and_logs_request() {
     let snap = log.snapshot();
     assert!(
         snap.iter()
-            .any(|e| e.command == "DELETE /v1.0/me/events/ev-001" && e.detail["id"] == "ev-001")
+            .any(|e| e.command == "DELETE /v1.0/me/events/ev%2D001" && e.detail["id"] == "ev-001")
     );
 }
 
@@ -3751,27 +3766,26 @@ async fn graph_create_category_400s_without_display_name() {
 }
 
 #[tokio::test]
-async fn graph_patch_category_updates_fields_and_echoes_view() {
+async fn graph_patch_category_updates_color_and_refuses_display_name() {
     let app = categories_router();
-    let body = serde_json::json!({
-        "displayName": "Work (renamed)",
-        "color": "preset12",
-    });
-    let (status, v) = json_request(
-        app.clone(),
+    let path = "/v1.0/me/outlook/masterCategories/cat-work";
+    let (status, updated) =
+        send_json(&app, "PATCH", path, Some(json!({"color": "preset12"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["id"], "cat-work");
+    assert_eq!(updated["displayName"], "Work");
+    assert_eq!(updated["color"], "preset12");
+
+    let (status, error) = send_json(
+        &app,
         "PATCH",
-        "/v1.0/me/outlook/masterCategories/cat-work",
-        Some(body),
+        path,
+        Some(json!({"displayName": "Renamed", "color": "preset5"})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["id"], "cat-work");
-    assert_eq!(v["displayName"], "Work (renamed)");
-    assert_eq!(v["color"], "preset12");
-
-    // Follow-up GET reflects the patch.
-    let (_, v) = get_json_with(app, "/v1.0/me/outlook/masterCategories/cat-work").await;
-    assert_eq!(v["displayName"], "Work (renamed)");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["code"], "BadRequest");
+    assert_eq!(get_json_with(app, path).await, (StatusCode::OK, updated));
 }
 
 #[tokio::test]
@@ -3858,7 +3872,7 @@ async fn graph_category_mutation_records_change_log_transition() {
     let id = created["id"].as_str().unwrap();
     let path = format!("/v1.0/me/outlook/masterCategories/{id}");
 
-    let body = serde_json::json!({ "displayName": "Renamed" });
+    let body = serde_json::json!({ "color": "preset12" });
     let (s2, _) = json_request(app.clone(), "PATCH", &path, Some(body)).await;
     assert_eq!(s2, StatusCode::OK);
 
@@ -4202,6 +4216,44 @@ async fn graph_users_contacts_scope_by_account() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["displayName"], "Bob (secondary)");
+}
+
+#[tokio::test]
+async fn graph_users_category_writes_log_the_addressed_path() {
+    let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
+    let log = saehrimnir::request_log::RequestLog::default();
+    let app = graph::router(
+        graph::AppState::for_test(SharedHandles::for_test(fix)).with_request_log(log.clone()),
+    );
+    let collection = "/v1.0/users/account%2Dsecondary/outlook/masterCategories";
+    let (status, created) = send_json(
+        &app,
+        "POST",
+        &format!("{collection}?unused=true"),
+        Some(json!({"displayName": "New"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let member = format!("{collection}/{}", created["id"].as_str().unwrap());
+    let (status, _) = send_json(&app, "PATCH", &member, Some(json!({"color": "preset5"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_json(&app, "DELETE", &member, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let entries = log.snapshot();
+    for (command, detail_key) in [
+        (format!("POST {collection}"), "body"),
+        (format!("PATCH {member}"), "body"),
+        (format!("DELETE {member}"), "id"),
+    ] {
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.command == command && !e.detail[detail_key].is_null()),
+            "missing mutation row for {command}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -5029,7 +5081,7 @@ async fn graph_last_verb_is_one_property_across_direct_and_batch_patches() {
         ),
         (
             json!([{"id": LAST_VERB_ID, "value": 102}]),
-            "InvalidRequest",
+            "ErrorInvalidRequest",
         ),
         (
             json!([{"id": LAST_VERB_ID, "value": "102"}, {"id": "integer 0X1081", "value": "103"}]),
@@ -5048,6 +5100,25 @@ async fn graph_last_verb_is_one_property_across_direct_and_batch_patches() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
         assert_eq!(error["error"]["code"], code);
     }
+    assert_eq!(
+        get_json_with(app.clone(), &expanded).await,
+        (StatusCode::OK, forwarded.clone())
+    );
+
+    let (status, batch) = post_batch(
+        app.clone(),
+        &json!({"requests": [{
+            "id": "malformed", "method": "PATCH", "url": "/me/messages/email-001",
+            "body": {"isRead": false, "singleValueExtendedProperties": {}}
+        }]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(batch["responses"][0]["status"], 400);
+    assert_eq!(
+        batch["responses"][0]["body"]["error"]["code"],
+        "ErrorInvalidRequest"
+    );
     assert_eq!(
         get_json_with(app.clone(), &expanded).await,
         (StatusCode::OK, forwarded)

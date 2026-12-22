@@ -403,7 +403,8 @@ new/change/delete trio through `contacts/delta`.
 The Outlook master category list is the Graph analogue of Gmail
 labels / JMAP keywords. Flat per-account in real Graph - no
 folder scope - and exposed under
-`/v1.0/me/outlook/masterCategories`. Wire shape matches Graph's
+`/v1.0/me/outlook/masterCategories` and
+`/v1.0/users/{userId}/outlook/masterCategories`. Wire shape matches Graph's
 `OutlookCategory` resource: `id`, `displayName`, `color`
 (optional Graph preset enum string).
 
@@ -412,7 +413,7 @@ folder scope - and exposed under
 | `GET /v1.0/me/outlook/masterCategories` | List. No paging - the master category list is small and real Graph returns it unpaginated. |
 | `GET /v1.0/me/outlook/masterCategories/{id}` | Single. |
 | `POST /v1.0/me/outlook/masterCategories` | Body `{ displayName, color? }`. An explicit `id` (including null) or missing `displayName` returns 400 `BadRequest`. Successful creates mint a deterministic `mock-category-N` id and return it in the response. |
-| `PATCH /v1.0/me/outlook/masterCategories/{id}` | Body may patch `displayName` and `color`. Unknown fields are ignored. 404 on unknown id. |
+| `PATCH /v1.0/me/outlook/masterCategories/{id}` | Body may patch `color`. Supplying `displayName` returns 400 `BadRequest` and applies no changes. Unknown fields are ignored. 404 on unknown id. |
 | `DELETE /v1.0/me/outlook/masterCategories/{id}` | 204 on success, 404 on unknown id. |
 
 Mutations land via `Fixture::mutate` and append
@@ -1081,7 +1082,7 @@ Direct and batched message PATCH store one signed 32-bit
 reply and `"104"` for forward. The next write replaces the value. A
 duplicate marker id or an invalid integer string refuses the whole PATCH
 with 400 `ErrorInvalidRequest`. A non-string value fails the property-array
-validation with 400 `InvalidRequest`.
+validation with 400 `ErrorInvalidRequest`.
 
 The marker starts unset and updates Graph metadata in place. The
 extended-property projection returns it as a decimal string, the

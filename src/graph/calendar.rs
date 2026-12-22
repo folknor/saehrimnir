@@ -28,7 +28,7 @@
 use axum::{
     Router,
     body::Body as AxumBody,
-    extract::{Path, RawQuery, Request, State},
+    extract::{OriginalUri, Path, RawQuery, Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -165,6 +165,7 @@ async fn delta_events_me(
 async fn rsvp_me(
     State(state): State<AppState>,
     Path((event, action)): Path<(String, String)>,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
@@ -174,7 +175,7 @@ async fn rsvp_me(
         None,
         &event,
         &action,
-        true,
+        uri.path(),
         connection_id,
     )
     .await
@@ -183,6 +184,7 @@ async fn rsvp_me(
 async fn rsvp_user(
     State(state): State<AppState>,
     Path((user, event, action)): Path<(String, String, String)>,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
@@ -195,7 +197,7 @@ async fn rsvp_user(
         None,
         &event,
         &action,
-        false,
+        uri.path(),
         connection_id,
     )
     .await
@@ -208,6 +210,7 @@ async fn rsvp_user(
 async fn rsvp_cal_me(
     State(state): State<AppState>,
     Path((calendar, event, action)): Path<(String, String, String)>,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
@@ -217,7 +220,7 @@ async fn rsvp_cal_me(
         Some(&calendar),
         &event,
         &action,
-        true,
+        uri.path(),
         connection_id,
     )
     .await
@@ -226,6 +229,7 @@ async fn rsvp_cal_me(
 async fn rsvp_cal_user(
     State(state): State<AppState>,
     Path((user, calendar, event, action)): Path<(String, String, String, String)>,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
@@ -238,7 +242,7 @@ async fn rsvp_cal_user(
         Some(&calendar),
         &event,
         &action,
-        false,
+        uri.path(),
         connection_id,
     )
     .await
@@ -260,7 +264,7 @@ async fn rsvp_impl(
     calendar: Option<&str>,
     event: &str,
     action: &str,
-    me_path: bool,
+    request_path: &str,
     connection_id: Option<u64>,
 ) -> Response {
     let target = match action {
@@ -282,14 +286,9 @@ async fn rsvp_impl(
         return o;
     }
 
-    let log_path = if me_path {
-        format!("POST /v1.0/me/events/{event}/{action}")
-    } else {
-        format!("POST /v1.0/users/{account_id}/events/{event}/{action}")
-    };
     state.shared.request_log.record_with_conn(
         "graph",
-        log_path,
+        format!("POST {request_path}"),
         json!({ "event": event, "action": action, "response": target.as_graph() }),
         connection_id,
     );
@@ -407,6 +406,7 @@ async fn get_event_me(
 async fn patch_event_me(
     State(state): State<AppState>,
     Path(event): Path<String>,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     request: Request,
 ) -> Response {
@@ -417,7 +417,7 @@ async fn patch_event_me(
         None,
         &event,
         request,
-        true,
+        uri.path(),
         connection_id,
     )
     .await
@@ -427,6 +427,7 @@ async fn delete_event_me(
     State(state): State<AppState>,
     Path(event): Path<String>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
@@ -436,7 +437,7 @@ async fn delete_event_me(
         None,
         &event,
         headers,
-        true,
+        uri.path(),
         connection_id,
     )
     .await
@@ -462,6 +463,7 @@ async fn get_event_cal_me(
 async fn patch_event_cal_me(
     State(state): State<AppState>,
     Path((calendar, event)): Path<(String, String)>,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     request: Request,
 ) -> Response {
@@ -472,7 +474,7 @@ async fn patch_event_cal_me(
         Some(&calendar),
         &event,
         request,
-        true,
+        uri.path(),
         connection_id,
     )
     .await
@@ -482,6 +484,7 @@ async fn delete_event_cal_me(
     State(state): State<AppState>,
     Path((calendar, event)): Path<(String, String)>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
@@ -491,7 +494,7 @@ async fn delete_event_cal_me(
         Some(&calendar),
         &event,
         headers,
-        true,
+        uri.path(),
         connection_id,
     )
     .await
@@ -564,6 +567,7 @@ async fn get_event_user(
 async fn patch_event_user(
     State(state): State<AppState>,
     Path((user, event)): Path<(String, String)>,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     request: Request,
 ) -> Response {
@@ -577,7 +581,7 @@ async fn patch_event_user(
         None,
         &event,
         request,
-        false,
+        uri.path(),
         connection_id,
     )
     .await
@@ -587,6 +591,7 @@ async fn delete_event_user(
     State(state): State<AppState>,
     Path((user, event)): Path<(String, String)>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
@@ -599,7 +604,7 @@ async fn delete_event_user(
         None,
         &event,
         headers,
-        false,
+        uri.path(),
         connection_id,
     )
     .await
@@ -622,6 +627,7 @@ async fn get_event_cal_user(
 async fn patch_event_cal_user(
     State(state): State<AppState>,
     Path((user, calendar, event)): Path<(String, String, String)>,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     request: Request,
 ) -> Response {
@@ -635,7 +641,7 @@ async fn patch_event_cal_user(
         Some(&calendar),
         &event,
         request,
-        false,
+        uri.path(),
         connection_id,
     )
     .await
@@ -645,6 +651,7 @@ async fn delete_event_cal_user(
     State(state): State<AppState>,
     Path((user, calendar, event)): Path<(String, String, String)>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
@@ -657,7 +664,7 @@ async fn delete_event_cal_user(
         Some(&calendar),
         &event,
         headers,
-        false,
+        uri.path(),
         connection_id,
     )
     .await
@@ -1647,6 +1654,7 @@ async fn get_event_impl(
 async fn create_event(
     State(state): State<AppState>,
     Path(path): Path<CalendarPath>,
+    OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     body: AxumBody,
 ) -> Response {
@@ -1661,19 +1669,9 @@ async fn create_event(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let account_path = if path.user.is_some() {
-        format!("users/{account_id}")
-    } else {
-        "me".to_owned()
-    };
-    let calendar_path = match &path.calendar {
-        Some(id) => format!("calendars/{id}"),
-        None => "calendar".to_owned(),
-    };
-    let log_path = format!("POST /v1.0/{account_path}/{calendar_path}/events");
     state.shared.request_log.record_with_conn(
         "graph",
-        log_path,
+        format!("POST {}", uri.path()),
         crate::request_log::body_detail(&parsed),
         connection_id,
     );
@@ -1723,7 +1721,7 @@ async fn patch_event_impl(
     calendar: Option<&str>,
     event: &str,
     request: Request,
-    me_path: bool,
+    request_path: &str,
     connection_id: Option<u64>,
 ) -> Response {
     if let Err(resp) = resolve_write_target(&state.fixture(), account_id, calendar, event) {
@@ -1734,14 +1732,9 @@ async fn patch_event_impl(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let log_path = if me_path {
-        format!("PATCH /v1.0/me/events/{event}")
-    } else {
-        format!("PATCH /v1.0/users/{account_id}/events/{event}")
-    };
     state.shared.request_log.record_with_conn(
         "graph",
-        log_path,
+        format!("PATCH {request_path}"),
         crate::request_log::body_detail(&parsed),
         connection_id,
     );
@@ -1814,20 +1807,15 @@ async fn delete_event_impl(
     calendar: Option<&str>,
     event: &str,
     headers: HeaderMap,
-    me_path: bool,
+    request_path: &str,
     connection_id: Option<u64>,
 ) -> Response {
     if let Err(resp) = resolve_write_target(&state.fixture(), account_id, calendar, event) {
         return resp;
     }
-    let log_path = if me_path {
-        format!("DELETE /v1.0/me/events/{event}")
-    } else {
-        format!("DELETE /v1.0/users/{account_id}/events/{event}")
-    };
     state.shared.request_log.record_with_conn(
         "graph",
-        log_path,
+        format!("DELETE {request_path}"),
         json!({ "id": event }),
         connection_id,
     );
