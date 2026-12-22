@@ -68,6 +68,24 @@ async fn post(
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
+#[tokio::test]
+async fn ews_and_autodiscover_reject_bodies_over_two_mib() {
+    let app = graph_mounted_router(fixture());
+    let mut body = envelope("<m:FindFolder/>");
+    body.push_str(&" ".repeat(2 * 1024 * 1024 - body.len()));
+    let (status, _) = post(app.clone(), "/EWS/Exchange.asmx", &body).await;
+    assert_eq!(status, StatusCode::OK);
+    body.push(' ');
+    for path in [
+        "/EWS/Exchange.asmx",
+        "/autodiscover/autodiscover.svc",
+        "/autodiscover/autodiscover.xml",
+    ] {
+        let (status, _) = post(app.clone(), path, &body).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+    }
+}
+
 fn envelope(inner: &str) -> String {
     format!(
         "<?xml version=\"1.0\"?>\

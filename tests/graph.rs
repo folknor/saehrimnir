@@ -4768,37 +4768,152 @@ async fn graph_timed_writes_compare_resolved_instants_after_merging() {
     assert_eq!(v["id"], "mock-event-3");
 }
 
-#[tokio::test]
-async fn graph_numbered_range_requires_a_positive_count() {
+async fn assert_event_writes_refused(field: &str, values: Vec<Value>) {
     let app = calendar_router();
     let path = "/v1.0/me/events/ev-001";
     let (_, before) = get_json_with(app.clone(), path).await;
-    for count in [
-        None,
-        Some(json!(null)),
-        Some(json!(0)),
-        Some(json!(-1)),
-        Some(json!(1.5)),
-        Some(json!("2")),
-        Some(json!(4294967296_u64)),
-    ] {
-        let mut range = json!({"type": "numbered"});
-        if let Some(value) = count {
-            range["numberOfOccurrences"] = value;
-        }
-        let body = json!({
-            "start": {"dateTime": "2026-01-15T09:00:00Z"},
-            "end": {"dateTime": "2026-01-15T09:15:00Z"},
-            "recurrence": {"pattern": {"type": "daily"}, "range": range}
-        });
+    let valid = json!({
+        "subject": "Replacement",
+        "start": {"dateTime": "2026-01-15T09:00:00Z"},
+        "end": {"dateTime": "2026-01-15T09:15:00Z"}
+    });
+    for value in values {
+        let mut body = valid.clone();
+        body[field] = value;
         for (method, uri) in [("POST", "/v1.0/me/calendar/events"), ("PATCH", path)] {
             let (status, v) = send_json(&app, method, uri, Some(body.clone())).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {range}: {v}");
-            assert_eq!(v["error"]["code"], "BadRequest");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {body}: {v}");
+            assert_eq!(v["error"]["code"], "BadRequest", "{method} {body}: {v}");
         }
     }
+    let (_, after) = get_json_with(app.clone(), path).await;
+    assert_eq!(after, before);
+    let (status, created) = send_json(&app, "POST", "/v1.0/me/calendar/events", Some(valid)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["id"], "mock-event-3");
+}
+
+#[tokio::test]
+async fn graph_attendees_refuse_the_whole_write_on_a_bad_row() {
+    let good = json!({"emailAddress":{"address":"bob@example.com"}});
+    let mut cases = vec![Value::Null, good.clone()];
+    for bad in [
+        json!(null),
+        json!({}),
+        json!({"emailAddress":{"address":42}}),
+        json!({"emailAddress":{"address":"not a mailbox"}}),
+        json!({"emailAddress":{"address":"a@example.com", "name":5}}),
+        json!({"emailAddress":{"address":"a@example.com"}, "type":"guest"}),
+        json!({"emailAddress":{"address":"a@example.com"}, "status":{"response":"maybe"}}),
+    ] {
+        cases.push(json!([good, bad]));
+    }
+    assert_event_writes_refused("attendees", cases).await;
+
+    let app = calendar_router();
+    let (status, v) = send_json(
+        &app,
+        "PATCH",
+        "/v1.0/me/events/ev-001",
+        Some(json!({"attendees":[]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["attendees"], json!([]));
+    assert_eq!(
+        v["organizer"]["emailAddress"]["address"],
+        "alice@example.com"
+    );
+}
+
+#[tokio::test]
+async fn graph_invalid_attendee_cannot_create_an_exception() {
+    let app = recurrence_calendar_router();
+    let path = "/v1.0/me/events/ev-weekly_20260119T090000Z";
+    let (_, before) = get_json_with(app.clone(), path).await;
+    assert_eq!(before["type"], "occurrence");
+    let body = json!({
+        "subject":"Changed",
+        "attendees":[{"emailAddress":{"address":"bob@example.com"}}, {}]
+    });
+    let (status, v) = send_json(&app, "PATCH", path, Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("attendees[1]")
+    );
     let (_, after) = get_json_with(app, path).await;
     assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn graph_recurrence_defaults_only_omitted_fields() {
+    let mut cases = vec![json!({"pattern":{"type":"daily"}, "range":{"type":"numbered"}})];
+    for n in [
+        json!(null),
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!("2"),
+        json!(4294967296_u64),
+    ] {
+        cases.push(json!({
+            "pattern":{"type":"daily"}, "range":{"type":"numbered", "numberOfOccurrences":n}
+        }));
+        cases.push(json!({"pattern":{"type":"daily", "interval":n}, "range":{}}));
+    }
+    for pattern in [
+        json!({"type":"weekly","daysOfWeek":"thursday"}),
+        json!({"type":"weekly","daysOfWeek":null}),
+        json!({"type":"absoluteMonthly","dayOfMonth":"15"}),
+        json!({"type":"absoluteMonthly","dayOfMonth":-1}),
+        json!({"type":"absoluteMonthly","dayOfMonth":32}),
+        json!({"type":"absoluteYearly","dayOfMonth":256}),
+        json!({"type":"absoluteYearly","month":null}),
+        json!({"type":"absoluteYearly","month":13}),
+        json!({"type":"absoluteYearly","month":0}),
+    ] {
+        cases.push(json!({"pattern":pattern, "range":{}}));
+    }
+    for range in [
+        json!({"type":null}),
+        json!({"type":1}),
+        json!({"startDate":"2026-02-30"}),
+        json!({"recurrenceTimeZone":null}),
+    ] {
+        cases.push(json!({"pattern":{"type":"daily"}, "range":range}));
+    }
+    assert_event_writes_refused("recurrence", cases).await;
+}
+
+#[tokio::test]
+async fn graph_absolute_yearly_defaults_to_the_local_month() {
+    let app = calendar_router();
+    let (status, event) = send_json(
+        &app,
+        "POST",
+        "/v1.0/me/calendar/events",
+        Some(json!({
+            "start":{"dateTime":"2026-04-01T00:00:00","timeZone":"Europe/Oslo"},
+            "end":{"dateTime":"2026-04-01T01:00:00","timeZone":"Europe/Oslo"},
+            "recurrence":{"pattern":{"type":"absoluteYearly","dayOfMonth":1}, "range":{}}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{event}");
+    assert_eq!(
+        event["recurrence"]["pattern"],
+        json!({
+            "type":"absoluteYearly","month":4,"dayOfMonth":1,"interval":1
+        })
+    );
+    assert_eq!(event["recurrence"]["range"]["type"], "noEnd");
+    let (_, view) = get_json_with(app,
+        "/v1.0/me/calendars/cal-work/calendarView?startDateTime=2026-03-01T00:00:00Z&endDateTime=2027-05-01T00:00:00Z"
+    ).await;
+    assert_eq!(view["value"].as_array().unwrap().len(), 2, "{view}");
 }
 
 #[tokio::test]
@@ -6162,6 +6277,66 @@ fn send_router() -> (saehrimnir::web::Router, saehrimnir::shared::FixtureHandle)
     let handles = SharedHandles::for_test(fix);
     let handle = Arc::clone(&handles.fixture);
     (graph::router(graph::AppState::for_test(handles)), handle)
+}
+
+#[tokio::test]
+async fn graph_system_flags_ignore_case_but_categories_stay_distinct() {
+    let mut fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
+    let i = fix.graph_email_index("account-1", "draft-001").unwrap();
+    fix.emails[i].keywords = vec!["$DRAFT".into(), "$Seen".into(), "$Flagged".into()];
+    let handles = SharedHandles::for_test(fix);
+    let app = graph::router(graph::AppState::for_test(handles.clone()));
+    let path = "/v1.0/me/messages/draft-001";
+    let (_, drafts) = get_json_with(app.clone(), "/v1.0/me/mailFolders/drafts").await;
+    assert_eq!(drafts["unreadItemCount"], 0);
+    let filter = enc("isRead eq true and isDraft eq true");
+    let (_, list) =
+        get_json_with(app.clone(), &format!("/v1.0/me/messages?$filter={filter}")).await;
+    let row = &list["value"][0];
+    assert_eq!(row["id"], "draft-001");
+    assert_eq!(row["isRead"], true);
+    assert_eq!(row["isDraft"], true);
+    assert_eq!(row["flag"]["flagStatus"], "flagged");
+
+    let (status, edited) = send_json(
+        &app,
+        "PATCH",
+        path,
+        Some(json!({
+            "subject":"Edited", "isRead":true, "flag":{"flagStatus":"flagged"},
+            "categories":["Red","red","Red"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["subject"], "Edited");
+    assert_eq!(edited["categories"], json!(["Red", "red"]));
+    {
+        let f = handles.fixture.read().unwrap();
+        let draft = f.graph_email("account-1", "draft-001").unwrap();
+        assert_eq!(
+            draft.keywords,
+            ["$DRAFT", "$Seen", "$Flagged", "Red", "red"]
+        );
+    }
+    let (status, cleared) = send_json(
+        &app,
+        "PATCH",
+        path,
+        Some(json!({
+            "isRead":false, "flag":{"flagStatus":"notFlagged"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["isRead"], false);
+    assert_eq!(cleared["flag"]["flagStatus"], "notFlagged");
+
+    let (status, _) = send_json(&app, "POST", &format!("{path}/send"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (_, sent) = get_json_with(app, path).await;
+    assert_eq!(sent["isDraft"], false);
+    assert_eq!(sent["categories"], json!(["Red", "red"]));
 }
 
 /// A reply draft as a send posts it: the two threading

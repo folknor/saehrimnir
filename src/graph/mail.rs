@@ -1631,7 +1631,7 @@ fn folder_value(fixture: &Fixture, m: &Mailbox) -> Value {
     let total = messages_in.len() as u64;
     let unread = messages_in
         .iter()
-        .filter(|e| !e.keywords.iter().any(|k| k == "$seen"))
+        .filter(|e| !has_system_keyword(&e.keywords, "$seen"))
         .count() as u64;
     let child_count = fixture
         .mailboxes_for(&m.account_id)
@@ -2138,14 +2138,14 @@ fn move_message_core(
 /// See `patch_message_impl` for the mapping.
 fn apply_graph_message_patch(email: &mut Email, body: &Value) -> Result<(), xprops::Refusal> {
     if let Some(read) = body.get("isRead").and_then(Value::as_bool) {
-        set_keyword(&mut email.keywords, "$seen", read);
+        set_system_keyword(&mut email.keywords, "$seen", read);
     }
     if let Some(status) = body
         .get("flag")
         .and_then(|f| f.get("flagStatus"))
         .and_then(Value::as_str)
     {
-        set_keyword(
+        set_system_keyword(
             &mut email.keywords,
             "$flagged",
             status.eq_ignore_ascii_case("flagged"),
@@ -2166,7 +2166,9 @@ fn apply_graph_message_patch(email: &mut Email, body: &Value) -> Result<(), xpro
                 .as_str()
                 .filter(|s| !s.starts_with('$'))
                 .ok_or_else(invalid)?;
-            set_keyword(&mut email.keywords, name, true);
+            if !email.keywords.iter().any(|k| k == name) {
+                email.keywords.push(name.to_owned());
+            }
         }
     }
     Ok(())
@@ -2305,13 +2307,16 @@ fn deferred_send_time(body: &Value) -> Option<String> {
     None
 }
 
-/// Add or remove a single keyword, idempotently.
-fn set_keyword(keywords: &mut Vec<String>, kw: &str, present: bool) {
-    let has = keywords.iter().any(|k| k == kw);
-    if present && !has {
-        keywords.push(kw.to_string());
-    } else if !present && has {
-        keywords.retain(|k| k != kw);
+/// System flags share IMAP's case folding. Category names match exactly.
+pub(super) fn has_system_keyword(keywords: &[String], kw: &str) -> bool {
+    keywords.iter().any(|k| k.eq_ignore_ascii_case(kw))
+}
+
+fn set_system_keyword(keywords: &mut Vec<String>, kw: &str, present: bool) {
+    if !present {
+        keywords.retain(|k| !k.eq_ignore_ascii_case(kw));
+    } else if !has_system_keyword(keywords, kw) {
+        keywords.push(kw.to_owned());
     }
 }
 
@@ -2733,7 +2738,7 @@ fn send_core(fix: &mut Fixture, account_id: &str, message_id: &str) -> bool {
         let old = f.emails[idx].mailbox_ids.clone();
         let new = vec![sent];
         f.emails[idx].mailbox_ids = new.clone();
-        f.emails[idx].keywords.retain(|k| k != "$draft");
+        set_system_keyword(&mut f.emails[idx].keywords, "$draft", false);
         f.sync_mailbox_uids(&mid, &old, &new);
         MutationDiff {
             email_updated: vec![mid.clone()],
@@ -3251,11 +3256,11 @@ fn message_value_for(
     );
     obj.insert(
         "isRead".to_string(),
-        Value::Bool(e.keywords.iter().any(|k| k == "$seen")),
+        Value::Bool(has_system_keyword(&e.keywords, "$seen")),
     );
     obj.insert(
         "isDraft".to_string(),
-        Value::Bool(e.keywords.iter().any(|k| k == "$draft")),
+        Value::Bool(has_system_keyword(&e.keywords, "$draft")),
     );
     obj.insert("hasAttachments".to_string(), Value::Bool(e.has_attachment));
     obj.insert("importance".to_string(), json!(e.graph_importance.as_str()));
@@ -3368,7 +3373,7 @@ fn categories_value(keywords: &[String]) -> Value {
 }
 
 fn flag_value(keywords: &[String]) -> Value {
-    let status = if keywords.iter().any(|k| k == "$flagged") {
+    let status = if has_system_keyword(keywords, "$flagged") {
         "flagged"
     } else {
         "notFlagged"

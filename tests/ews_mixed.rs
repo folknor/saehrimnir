@@ -347,6 +347,24 @@ async fn a_move_retires_only_the_item_when_a_folder_shares_its_id() {
     assert_eq!(code(&out), "NoError", "{out}");
 }
 
+#[tokio::test]
+async fn mailbox_to_public_preserves_mixed_case_system_flags() {
+    let mut fixture =
+        saehrimnir::fixture::load(std::path::Path::new("fixtures/ews-mixed-moves.toml")).unwrap();
+    let i = fixture
+        .graph_email_index("account-primary", "m-rich")
+        .unwrap();
+    fixture.emails[i].keywords = vec!["$Seen".into(), "$FLAGGED".into(), "Red".into()];
+    let h = SharedHandles::for_test(fixture);
+    let out = ews_op(&app(&h), &move_body(&encode("m-rich"), "pf-mail")).await;
+    assert_eq!(code(&out), "NoError", "{out}");
+    let f = h.fixture.read().unwrap();
+    let item = f.public_item(&new_item_id(&out)).unwrap();
+    assert!(item.is_read);
+    assert!(item.flagged);
+    assert_eq!(item.categories, ["Red"]);
+}
+
 /// Out of a mailbox into a public folder and back: the message survives
 /// whole, its first placement's flags do not, and the mailbox side is a
 /// real transition.

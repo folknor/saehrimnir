@@ -265,7 +265,9 @@ A missing, empty, unknown or foreign destination gives 400
 `ErrorInvalidRequest`. A move keeps the Graph id but can change the
 [EWS handle](#translateexchangeids).
 
-PATCH can change any message's metadata.
+PATCH can change any message's metadata. System keywords such as
+`$seen`, `$flagged` and `$draft` are ASCII case-insensitive on reads
+and writes. Category names are case-sensitive.
 
 - `isRead` sets or clears `$seen`. A `flag.flagStatus` string of
   `flagged` (any case) sets `$flagged`. Other strings clear it.
@@ -643,10 +645,16 @@ when available. Unrecognized properties are ignored.
 - Supply `attendees` as a replacement array of `emailAddress` objects
   wrapped in attendee rows, for example
   `[{"emailAddress":{"address":"bob@example.com"},"type":"optional"}]`.
-  Types are `required`, `optional` and `resource`. Entries without
-  usable addresses are skipped. URI-only participants stay stored
-  but hidden. Retained attendees keep their RSVP and richer metadata
-  compatible with the supplied type.
+  Types are `required` (default), `optional` and `resource`. Omit
+  `attendees` on PATCH to keep the list or send `[]` to clear it.
+  URI-only participants stay stored but hidden. Retained attendees
+  keep their RSVP and richer metadata compatible with the supplied type.
+- A non-array `attendees` (including null) or a single malformed row
+  rejects the whole POST or PATCH with 400 `BadRequest`. For a bad row,
+  `error.message` gives its zero-based index. Each row needs a valid mailbox
+  in `emailAddress.address`. Use a string for a display name. If you
+  supply `status`, include a recognized `response` such as `accepted`,
+  `declined`, `tentativelyAccepted` or `notResponded`.
 - RSVP updates the selected account's own attendee. The reply is 202
   even if that address is absent and nothing changes. Multiple matches
   or an unsupported action give 400. Read the answer in
@@ -704,8 +712,9 @@ written clock for future occurrences in that zone.
 ### Recurrence
 
 `recurrence` needs both `pattern` and `range`. The event's `start`
-determines the first occurrence. A supplied `range.startDate` does
-not override it. The returned `range.startDate` and default weekday,
+determines the first occurrence. If you send `range.startDate`, use
+a valid `YYYY-MM-DD` date. It does not override the event start.
+The returned `range.startDate` and default weekday,
 month and day come from that local start. A reshaped series must
 start on a whole second and match its own pattern or the write gives 400.
 
@@ -713,8 +722,15 @@ start on a whole second and match its own pattern or the write gives 400.
   `absoluteYearly` and `relativeYearly`. A relative pattern requires
   one weekday in `daysOfWeek` and an `index` of `first` (default),
   `second`, `third`, `fourth` or `last`. Relative yearly also requires `month`.
-- Use weekday names such as `monday` in `daysOfWeek`. Invalid day
-  names on weekly and relative patterns give 400.
+- `pattern.interval` defaults to 1. Use integers from 1 to 4294967295
+  for the interval, 1 to 12 for a yearly `month` and 1 to 31 for
+  `dayOfMonth` on absolute patterns.
+  A malformed value, including null or a quoted number, rejects the
+  whole POST or PATCH with 400 `BadRequest`.
+- Use an array of weekday names such as `["monday"]` in `daysOfWeek`.
+  Weekly patterns default to the start weekday for an omitted or
+  empty array. A non-array or invalid day name on a weekly or relative
+  pattern gives 400.
   Weekly `firstDayOfWeek` controls which weeks an interval skips.
   Graph writes default to Sunday. A stored rule lacking a week start
   reads as Monday.
@@ -1010,7 +1026,7 @@ with 200 and stores nothing. Creation itself sends no validation probe.
   `2100-01-01T00:00:00Z`. Expiration is reported without a timer.
   PATCH `/v1.0/subscriptions/{id}` to renew (200) or DELETE to remove
   (204). Both succeed even for an unknown id.
-- Each matching account change triggers one asynchronous HTTP POST
+- Each matching account change queues one asynchronous HTTP POST
   per subscription. The `value` array contains one entry per matching
   item in change order, with `subscriptionId`,
   `subscriptionExpirationDateTime`, `changeType`,
@@ -1023,7 +1039,11 @@ with 200 and stores nothing. Creation itself sends no validation probe.
   CalDAV unlisting reports events as deleted. Edits while hidden are
   silent and restoration reports retained events as created.
 
-Use a plain HTTP receiver. Delivery does not retry. On the JMAP
+Delivery works only over **plain HTTP to loopback**. Use a loopback
+IP such as `127.0.0.1` or `[::1]`, or `localhost` (always `127.0.0.1`).
+Registration can succeed with an HTTPS URL, another hostname or a
+non-loopback IP, but no POST reaches that receiver. The mock does
+not follow redirects or retry. On the JMAP
 listener inspect `GET /test/push/subscriptions` for registrations,
 `GET /test/push/graph` for queued delivery attempts (even if the
 receiver failed) and `GET /test/push/graph/excluded` for skipped

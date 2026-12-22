@@ -388,7 +388,7 @@ fn gate(e: &Email, property: Property) -> Result<(), Refusal> {
 }
 
 pub(super) fn check_structured_draft(e: &Email, field: &str) -> Result<(), Refusal> {
-    if !e.keywords.iter().any(|k| k == "$draft") {
+    if !super::mail::has_system_keyword(&e.keywords, "$draft") {
         return Err(Refusal {
             code: "ErrorInvalidPropertyUpdateSentMessage",
             message: format!("{field} can only be written on a draft"),

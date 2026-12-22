@@ -28,6 +28,11 @@ to choose a fixed port for it. It has no readiness entry. With
 separate port. Both serve the same data and subscriptions. Each advertises
 its own URLs in Autodiscover.
 
+EWS and Autodiscover accept request bodies up to **2 MiB** (2,097,152
+bytes) by default on both ports. Larger bodies get HTTP 413 before
+XML processing. If you are sending a batch, split it into smaller
+requests and include the SOAP envelope in each size calculation.
+
 SOAP operation responses use `text/xml; charset=utf-8`
 wrapped in `<s:Envelope><s:Body>...</s:Body></s:Envelope>`.
 

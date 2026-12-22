@@ -1711,8 +1711,14 @@ fn mailbox_to_public(
         received_at: Some(email.received_at),
         created_at: None,
         article_number: None,
-        is_read: email.keywords.iter().any(|k| k == "$seen"),
-        flagged: email.keywords.iter().any(|k| k == "$flagged"),
+        is_read: email
+            .keywords
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case("$seen")),
+        flagged: email
+            .keywords
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case("$flagged")),
         categories: email
             .keywords
             .iter()
