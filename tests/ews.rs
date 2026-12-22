@@ -1713,6 +1713,51 @@ async fn category_writes_are_guarded_by_the_change_key() {
     assert_eq!(code(&out), "ErrorIrresolvableConflict", "{out}");
 }
 
+#[tokio::test]
+async fn unknown_update_actions_refuse_only_their_item_change() {
+    let (_, app) = writes_app();
+    let before = ews(&app, &get_item_body("pi-rw-1")).await;
+    let read = set_field("message:IsRead", "Message", "<t:IsRead>true</t:IsRead>");
+    let unread = set_field("message:IsRead", "Message", "<t:IsRead>false</t:IsRead>");
+    let body = format!(
+        r#"<m:UpdateItem><m:ItemChanges>
+        <t:ItemChange><t:ItemId Id="pi-rw-1"/><t:Updates>{read}<t:Unknown/></t:Updates></t:ItemChange>
+        <t:ItemChange><t:ItemId Id="a&amp;b"/><t:Updates>{unread}</t:Updates></t:ItemChange>
+        <t:ItemChange><t:ItemId Id="pi-rw-1"/><t:Updates><t:Other>{read}</t:Other></t:Updates></t:ItemChange>
+    </m:ItemChanges></m:UpdateItem>"#
+    );
+    let response = ews(&app, &body).await;
+    assert_eq!(
+        response_codes(&response).collect::<Vec<_>>(),
+        [
+            "ErrorInvalidPropertySet",
+            "NoError",
+            "ErrorInvalidPropertySet"
+        ],
+        "{response}"
+    );
+    assert_eq!(ews(&app, &get_item_body("pi-rw-1")).await, before);
+    let changed = ews(&app, &get_item_body("a&amp;b")).await;
+    assert!(changed.contains("<t:IsRead>false</t:IsRead>"), "{changed}");
+}
+
+#[tokio::test]
+async fn update_item_requires_one_nonempty_item_changes() {
+    let (_, app) = writes_app();
+    let before = ews(&app, &get_item_body("pi-rw-1")).await;
+    let read = set_field("message:IsRead", "Message", "<t:IsRead>true</t:IsRead>");
+    let update = update_body("AlwaysOverwrite", "pi-rw-1", None, &read);
+    for body in [
+        "<m:UpdateItem/>".to_string(),
+        "<m:UpdateItem><m:ItemChanges/></m:UpdateItem>".to_string(),
+        update.replace("</m:ItemChanges>", "</m:ItemChanges><m:ItemChanges/>"),
+    ] {
+        let response = ews(&app, &body).await;
+        assert_eq!(code(&response), "ErrorInvalidRequest", "{response}");
+    }
+    assert_eq!(ews(&app, &get_item_body("pi-rw-1")).await, before);
+}
+
 /// Each refusal is its own code, and none changes the item.
 #[tokio::test]
 async fn writes_enforce_rights_scope_and_shape() {
@@ -1760,6 +1805,13 @@ async fn writes_enforce_rights_scope_and_shape() {
         set_field("item:Flag", "Item", "<t:Flag/>"),
         set_field("item:Subject", "Item", "<t:Subject>x</t:Subject>"),
         format!("{read_true}<t:DeleteItemField/>"),
+        format!("<t:Unknown></t:Unknown>{read_true}"),
+        read_true.replace("t:SetItemField", "m:SetItemField"),
+        set_field(
+            "item:Categories",
+            "Item",
+            "<t:Categories>unwrapped</t:Categories>",
+        ),
     ] {
         let out = ews(
             &app,

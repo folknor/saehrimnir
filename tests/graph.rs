@@ -887,6 +887,38 @@ async fn graph_patch_message_updates_flags() {
 }
 
 #[tokio::test]
+async fn graph_message_categories_cannot_set_system_keywords() {
+    let app = router();
+    let path = "/v1.0/me/messages/email-001";
+    let (_, before) = get_json_with(app.clone(), path).await;
+    for categories in [
+        json!(["Work", "$draft"]),
+        json!(["$seen"]),
+        json!(["$custom"]),
+        json!(["Work", null]),
+        json!("Work"),
+    ] {
+        let patch = json!({"isRead": true, "categories": categories});
+        let (status, v) = send_json(&app, "PATCH", path, Some(patch)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{categories}: {v}");
+        assert_eq!(v["error"]["code"], "ErrorInvalidRequest");
+    }
+    let (_, batch) = post_batch(
+        app.clone(),
+        &json!({"requests": [{
+            "id": "1", "method": "PATCH", "url": "/me/messages/email-001",
+            "body": {"categories": ["$draft"]}
+        }]}),
+    )
+    .await;
+    let result = &batch["responses"][0];
+    assert_eq!(result["status"], 400, "{batch}");
+    assert_eq!(result["body"]["error"]["code"], "ErrorInvalidRequest");
+    let (_, after) = get_json_with(app, path).await;
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
 async fn graph_delete_message_removes_it() {
     let app = router();
     let resp = app
@@ -1942,7 +1974,7 @@ async fn graph_get_calendar_404s_unknown_id() {
 }
 
 #[tokio::test]
-async fn graph_list_events_filters_by_calendar_and_paginates() {
+async fn graph_list_events_filters_by_calendar() {
     let (status, v) = get_json_with(calendar_router(), "/v1.0/me/calendars/cal-work/events").await;
     assert_eq!(status, StatusCode::OK);
     let arr = v["value"].as_array().unwrap();
@@ -1958,28 +1990,47 @@ async fn graph_list_events_filters_by_calendar_and_paginates() {
     let attendees = arr[0]["attendees"].as_array().unwrap();
     assert_eq!(attendees.len(), 2);
     assert_eq!(attendees[1]["emailAddress"]["address"], "carol@example.com");
+}
 
-    // Paginate one at a time.
-    let (status, v) = get_json_with(
-        calendar_router(),
-        "/v1.0/me/calendars/cal-work/events?$top=1",
+#[tokio::test]
+async fn graph_event_pages_keep_origin_path_and_query() {
+    let app = calendar_router();
+    let (status, created) = send_json(
+        &app,
+        "POST",
+        "/v1.0/me/calendar/events",
+        Some(json!({
+            "start": {"dateTime": "2026-03-01T09:00:00Z"},
+            "end": {"dateTime": "2026-03-01T10:00:00Z"}
+        })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let arr = v["value"].as_array().unwrap();
-    assert_eq!(arr.len(), 1);
-    let next = v["@odata.nextLink"].as_str().unwrap();
-    assert!(next.contains("$skiptoken=s.1"));
-
-    let (_, v2) = get_json_with(
-        calendar_router(),
-        "/v1.0/me/calendars/cal-work/events?$top=1&$skiptoken=s.1",
-    )
-    .await;
-    let arr2 = v2["value"].as_array().unwrap();
-    assert_eq!(arr2.len(), 1);
-    assert_eq!(arr2[0]["id"], "ev-002");
-    assert!(v2.get("@odata.nextLink").is_none());
+    assert_eq!(status, StatusCode::CREATED);
+    for prefix in ["me", "users/test%40example.com"] {
+        for collection in ["events", "calendarView"] {
+            let path = format!("/v1.0/{prefix}/calendars/cal%2Dwork/{collection}");
+            let mut query = "%24top=1&$select=id%2Csubject".to_string();
+            if collection == "calendarView" {
+                query.push_str(&format!("&{CAL_WINDOW}"));
+            }
+            let mut uri = format!("{path}?%24skip=0&{query}");
+            for (index, id) in ["ev-001", "ev-002", created["id"].as_str().unwrap()]
+                .iter()
+                .enumerate()
+            {
+                let (status, page) = get_json_with(app.clone(), &uri).await;
+                assert_eq!(status, StatusCode::OK, "{uri}: {page}");
+                assert_eq!(page["value"].as_array().unwrap().len(), 1);
+                assert_eq!(page["value"][0]["id"], *id);
+                if index < 2 {
+                    uri = link_path(&page, "@odata.nextLink");
+                    assert_eq!(uri, format!("{path}?{query}&$skiptoken=s.{}", index + 1));
+                } else {
+                    assert!(page.get("@odata.nextLink").is_none());
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -2652,8 +2703,8 @@ async fn graph_event_write_stores_its_zone_as_the_recurrence_anchor() {
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["originalStartTimeZone"], "Europe/Oslo", "{v}");
     assert_eq!(v["recurrence"]["range"]["startDate"], "2026-03-09");
-    // A start-only PATCH of the recurring event also keeps the anchor.
-    let (_, v) = json_request(
+    // A start-only PATCH keeps the end, so jumping a week past it fails.
+    let (status, refused) = json_request(
         app.clone(),
         "PATCH",
         &format!("/v1.0/me/events/{id}"),
@@ -2662,6 +2713,19 @@ async fn graph_event_write_stores_its_zone_as_the_recurrence_anchor() {
         })),
     )
     .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    // A start-only edit within the interval keeps the series anchor.
+    let (status, v) = json_request(
+        app.clone(),
+        "PATCH",
+        &format!("/v1.0/me/events/{id}"),
+        Some(json!({
+            "start": { "dateTime": "2026-03-08T23:45:00", "timeZone": "UTC" },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["end"]["dateTime"], "2026-03-09T00:00:00Z");
     assert_eq!(v["originalStartTimeZone"], "Europe/Oslo", "{v}");
 
     // A UTC event reads back with UTC as its original zone.
@@ -4662,6 +4726,80 @@ async fn graph_memberof_group_type_cast_mirrors_plain_memberof() {
 }
 
 // ── Calendar recurrence writes ──────────────────────────────────────
+
+#[tokio::test]
+async fn graph_timed_writes_compare_resolved_instants_after_merging() {
+    let app = calendar_router();
+    let path = "/v1.0/me/events/ev-001";
+    let (_, before) = get_json_with(app.clone(), path).await;
+    let start = json!({"dateTime": "2026-01-15T09:00:00Z"});
+    let early = json!({"dateTime": "2026-01-15T09:59:59", "timeZone": "Europe/Oslo"});
+    for (method, uri, body) in [
+        (
+            "POST",
+            "/v1.0/me/calendar/events",
+            json!({"start": start, "end": early}),
+        ),
+        ("PATCH", path, json!({"subject": "Lost", "end": early})),
+        (
+            "PATCH",
+            path,
+            json!({"start": {"dateTime": "2026-01-15T09:15:00.001Z"}}),
+        ),
+    ] {
+        let (status, v) = send_json(&app, method, uri, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["code"], "ErrorInvalidRequest");
+    }
+    let (_, after) = get_json_with(app.clone(), path).await;
+    assert_eq!(after, before);
+
+    let (status, v) = send_json(
+        &app,
+        "POST",
+        "/v1.0/me/calendar/events",
+        Some(json!({
+            "start": start, "end": {"dateTime": "2026-01-15T10:00:00+01:00"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    assert_eq!(v["start"], v["end"]);
+    assert_eq!(v["id"], "mock-event-3");
+}
+
+#[tokio::test]
+async fn graph_numbered_range_requires_a_positive_count() {
+    let app = calendar_router();
+    let path = "/v1.0/me/events/ev-001";
+    let (_, before) = get_json_with(app.clone(), path).await;
+    for count in [
+        None,
+        Some(json!(null)),
+        Some(json!(0)),
+        Some(json!(-1)),
+        Some(json!(1.5)),
+        Some(json!("2")),
+        Some(json!(4294967296_u64)),
+    ] {
+        let mut range = json!({"type": "numbered"});
+        if let Some(value) = count {
+            range["numberOfOccurrences"] = value;
+        }
+        let body = json!({
+            "start": {"dateTime": "2026-01-15T09:00:00Z"},
+            "end": {"dateTime": "2026-01-15T09:15:00Z"},
+            "recurrence": {"pattern": {"type": "daily"}, "range": range}
+        });
+        for (method, uri) in [("POST", "/v1.0/me/calendar/events"), ("PATCH", path)] {
+            let (status, v) = send_json(&app, method, uri, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {range}: {v}");
+            assert_eq!(v["error"]["code"], "BadRequest");
+        }
+    }
+    let (_, after) = get_json_with(app, path).await;
+    assert_eq!(after, before);
+}
 
 #[tokio::test]
 async fn graph_create_event_with_weekly_recurrence_round_trips() {

@@ -1994,7 +1994,9 @@ fn patch_message_core(
     // `Fixture::replace_email_content`); a replayed edit, or one that
     // only touches flags, keeps the email, its id and its UIDs.
     let content_changed = !stored.same_content(&email);
-    apply_graph_message_patch(&mut email, body);
+    if let Err(r) = apply_graph_message_patch(&mut email, body) {
+        return WriteOutcome::Refused(r);
+    }
     fix.mutate(|f| {
         let mut diff = MutationDiff::default();
         if content_changed {
@@ -2134,7 +2136,7 @@ fn move_message_core(
 
 /// Apply Graph message PATCH fields to the fixture email's keyword set.
 /// See `patch_message_impl` for the mapping.
-fn apply_graph_message_patch(email: &mut Email, body: &Value) {
+fn apply_graph_message_patch(email: &mut Email, body: &Value) -> Result<(), xprops::Refusal> {
     if let Some(read) = body.get("isRead").and_then(Value::as_bool) {
         set_keyword(&mut email.keywords, "$seen", read);
     }
@@ -2149,18 +2151,25 @@ fn apply_graph_message_patch(email: &mut Email, body: &Value) {
             status.eq_ignore_ascii_case("flagged"),
         );
     }
-    if let Some(cats) = body.get("categories").and_then(Value::as_array) {
-        // categories replace the user (non-system) keyword set; the
-        // `$`-prefixed system flags ($seen / $flagged / ...) survive.
+    if let Some(value) = body.get("categories") {
+        let invalid = || {
+            xprops::Refusal::invalid(
+                "categories must be an array of strings without a leading $".into(),
+            )
+        };
+        let cats = value.as_array().ok_or_else(invalid)?;
+        // Only user keywords are replaceable. System flags have their own
+        // write rules, including the draft content gate above.
         email.keywords.retain(|k| k.starts_with('$'));
         for c in cats {
-            if let Some(s) = c.as_str()
-                && !email.keywords.iter().any(|k| k == s)
-            {
-                email.keywords.push(s.to_string());
-            }
+            let name = c
+                .as_str()
+                .filter(|s| !s.starts_with('$'))
+                .ok_or_else(invalid)?;
+            set_keyword(&mut email.keywords, name, true);
         }
     }
+    Ok(())
 }
 
 /// Validate and apply the draft fields to a proposed copy. All gates

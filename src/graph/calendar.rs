@@ -49,7 +49,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1.0/me/calendar/events", post(create_event))
         .route(
             "/v1.0/me/calendars/{calendar}/events",
-            get(list_events_me).post(create_event),
+            get(list_events).post(create_event),
         )
         .route(
             "/v1.0/me/calendars/{calendar}/calendarView/delta",
@@ -57,7 +57,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/v1.0/me/calendars/{calendar}/calendarView",
-            get(calendar_view_me),
+            get(calendar_view),
         )
         .route(
             "/v1.0/me/events/{event}",
@@ -87,7 +87,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1.0/users/{user}/calendar/events", post(create_event))
         .route(
             "/v1.0/users/{user}/calendars/{calendar}/events",
-            get(list_events_user).post(create_event),
+            get(list_events).post(create_event),
         )
         .route(
             "/v1.0/users/{user}/calendars/{calendar}/calendarView/delta",
@@ -95,7 +95,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/v1.0/users/{user}/calendars/{calendar}/calendarView",
-            get(calendar_view_user),
+            get(calendar_view),
         )
         .route(
             "/v1.0/users/{user}/events/{event}",
@@ -128,24 +128,6 @@ async fn list_calendars_me(
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
     list_calendars_impl(state, &account_id, headers, q).await
-}
-
-async fn list_events_me(
-    State(state): State<AppState>,
-    Path(calendar): Path<String>,
-    RawQuery(raw_query): RawQuery,
-) -> Response {
-    let account_id = state.fixture().primary_account().id.clone();
-    list_events_impl(state, &account_id, &calendar, raw_query, true).await
-}
-
-async fn calendar_view_me(
-    State(state): State<AppState>,
-    Path(calendar): Path<String>,
-    RawQuery(raw_query): RawQuery,
-) -> Response {
-    let account_id = state.fixture().primary_account().id.clone();
-    calendar_view_impl(state, &account_id, &calendar, raw_query, true).await
 }
 
 async fn delta_events_me(
@@ -511,30 +493,6 @@ async fn list_calendars_user(
     list_calendars_impl(state, &account_id, headers, q).await
 }
 
-async fn list_events_user(
-    State(state): State<AppState>,
-    Path((user, calendar)): Path<(String, String)>,
-    RawQuery(raw_query): RawQuery,
-) -> Response {
-    let account_id = match super::resolve_user_account(&state.fixture(), &user) {
-        Ok(id) => id,
-        Err(r) => return r,
-    };
-    list_events_impl(state, &account_id, &calendar, raw_query, false).await
-}
-
-async fn calendar_view_user(
-    State(state): State<AppState>,
-    Path((user, calendar)): Path<(String, String)>,
-    RawQuery(raw_query): RawQuery,
-) -> Response {
-    let account_id = match super::resolve_user_account(&state.fixture(), &user) {
-        Ok(id) => id,
-        Err(r) => return r,
-    };
-    calendar_view_impl(state, &account_id, &calendar, raw_query, false).await
-}
-
 async fn delta_events_user(
     State(state): State<AppState>,
     Path((user, calendar)): Path<(String, String)>,
@@ -759,71 +717,37 @@ async fn get_calendar(State(state): State<AppState>, Path(path): Path<CalendarPa
     }
 }
 
-async fn list_events_impl(
-    state: AppState,
-    account_id: &str,
-    calendar: &str,
-    raw_query: Option<String>,
-    me_path: bool,
-) -> Response {
-    let cal_owned = calendar.to_string();
-    if let Some(o) = super::maybe_override(&state, "list_events", move |s| {
-        crate::lua::req_set_str(s, "calendar", &cal_owned)
-    }) {
-        return o;
-    }
-    let fixture = state.fixture();
-    let Some(calendar_id) = resolve_calendar(&fixture, calendar, account_id).map(|c| c.id.clone())
-    else {
-        return error(
-            StatusCode::NOT_FOUND,
-            "ResourceNotFound",
-            &format!("calendar {calendar:?} not declared in fixture"),
-        );
-    };
-    let q = odata::OdataQuery::parse(raw_query.as_deref());
-    let top = q.top.unwrap_or(EVENTS_DEFAULT_TOP).clamp(1, EVENTS_MAX_TOP);
-    let skip = parse_skiptoken(q.skiptoken.as_deref())
-        .or(q.skip)
-        .unwrap_or(0);
-
-    let page: Vec<Value> = fixture
-        .events_for(account_id)
-        .filter(|e| e.calendar_id == calendar_id)
-        .skip(skip as usize)
-        .take(top as usize)
-        .map(|e| versioned_event(&fixture, e, serialize_event(&fixture, e)))
+/// Both ordinary event collections replay the request on the mock listener.
+/// Keep the encoded path and every query parameter except the old offset.
+fn calendar_next_link(headers: &HeaderMap, uri: &http::Uri, next_skip: usize) -> String {
+    let mut parts: Vec<&str> = uri
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|seg| {
+            !seg.is_empty()
+                && !odata::parse_query_pairs(seg)
+                    .iter()
+                    .any(|(k, _)| k == "$skip" || k == "$skiptoken")
+        })
         .collect();
-    let next_skip = (skip as usize) + page.len();
-    let has_more = fixture
-        .events_for(account_id)
-        .filter(|e| e.calendar_id == calendar_id)
-        .nth(next_skip)
-        .is_some();
-    let next_link = if has_more {
-        let (cal, acct) = (encode_segment(&calendar_id), encode_segment(account_id));
-        let base = if me_path {
-            format!("https://graph.microsoft.com/v1.0/me/calendars/{cal}/events")
-        } else {
-            format!("https://graph.microsoft.com/v1.0/users/{acct}/calendars/{cal}/events")
-        };
-        Some(format!("{base}?$skiptoken=s.{next_skip}"))
-    } else {
-        None
-    };
+    let skiptoken = format!("$skiptoken=s.{next_skip}");
+    parts.push(&skiptoken);
+    format!(
+        "http://{}{}?{}",
+        host_or_default(headers),
+        uri.path(),
+        parts.join("&")
+    )
+}
 
-    let mut envelope = Map::new();
-    envelope.insert(
-        "@odata.context".to_string(),
-        Value::String(format!(
-            "https://graph.microsoft.com/v1.0/$metadata#me/calendars(\"{calendar}\")/events"
-        )),
-    );
-    envelope.insert("value".to_string(), Value::Array(page));
-    if let Some(link) = next_link {
-        envelope.insert("@odata.nextLink".to_string(), Value::String(link));
-    }
-    ok_json(Value::Object(envelope))
+async fn list_events(
+    State(state): State<AppState>,
+    Path(path): Path<CalendarPath>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    event_page(&state, &path, &headers, &uri, EventCollection::Stored)
 }
 
 /// `GET /v1.0/me/calendars/{id}/calendarView` with `startDateTime` /
@@ -833,88 +757,82 @@ async fn list_events_impl(
 /// `startDateTime` and starts before `endDateTime`, start-ordered and
 /// offset-paged; series masters themselves are not listed, as on Graph
 /// (`serialize_occurrence` for the occurrence shape).
-async fn calendar_view_impl(
-    state: AppState,
-    account_id: &str,
-    calendar: &str,
-    raw_query: Option<String>,
-    me_path: bool,
+async fn calendar_view(
+    State(state): State<AppState>,
+    Path(path): Path<CalendarPath>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
 ) -> Response {
-    let cal_owned = calendar.to_string();
-    if let Some(o) = super::maybe_override(&state, "list_events", move |s| {
-        crate::lua::req_set_str(s, "calendar", &cal_owned)
+    event_page(&state, &path, &headers, &uri, EventCollection::View)
+}
+
+#[derive(Clone, Copy)]
+enum EventCollection {
+    Stored,
+    View,
+}
+
+fn event_page(
+    state: &AppState,
+    path: &CalendarPath,
+    headers: &HeaderMap,
+    uri: &http::Uri,
+    collection: EventCollection,
+) -> Response {
+    let account_id = match path.account_id(state) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let Some(calendar) = path.calendar.as_deref() else {
+        return path.not_found();
+    };
+    if let Some(o) = super::maybe_override(state, "list_events", |s| {
+        crate::lua::req_set_str(s, "calendar", calendar)
     }) {
         return o;
     }
     let fixture = state.fixture();
-    let Some(calendar_id) = resolve_calendar(&fixture, calendar, account_id).map(|c| c.id.clone())
-    else {
-        return error(
-            StatusCode::NOT_FOUND,
-            "ResourceNotFound",
-            &format!("calendar {calendar:?} not declared in fixture"),
-        );
-    };
-    let q = odata::OdataQuery::parse(raw_query.as_deref());
-    let (start, end) = match view_bounds(raw_query.as_deref()) {
-        Ok(b) => b,
-        Err(resp) => return *resp,
-    };
-    let top = q.top.unwrap_or(EVENTS_DEFAULT_TOP).clamp(1, EVENTS_MAX_TOP);
-    let skip = parse_skiptoken(q.skiptoken.as_deref())
-        .or(q.skip)
-        .unwrap_or(0);
-    let matching = match window_rows(&fixture, account_id, &calendar_id, start, end) {
-        Ok(rows) => rows,
-        Err(resp) => return *resp,
-    };
-    let page: Vec<Value> = matching
-        .iter()
-        .skip(skip as usize)
-        .take(top as usize)
-        .map(|(_, _, v)| v.clone())
-        .collect();
-    let next_skip = (skip as usize) + page.len();
-    let next_link = if matching.len() > next_skip {
-        let (cal, acct) = (encode_segment(&calendar_id), encode_segment(account_id));
-        let base = if me_path {
-            format!("https://graph.microsoft.com/v1.0/me/calendars/{cal}/calendarView")
-        } else {
-            format!("https://graph.microsoft.com/v1.0/users/{acct}/calendars/{cal}/calendarView")
-        };
-        // The continuation replays the same query (bounds, page size,
-        // projection) at the next offset against the current fixture:
-        // every request parameter is kept as sent except the offset.
-        let mut parts: Vec<&str> = raw_query
-            .as_deref()
-            .unwrap_or("")
-            .split('&')
-            .filter(|seg| {
-                !seg.is_empty()
-                    && !odata::parse_query_pairs(seg)
-                        .iter()
-                        .any(|(k, _)| k == "$skip" || k == "$skiptoken")
-            })
-            .collect();
-        let skiptoken = format!("$skiptoken=s.{next_skip}");
-        parts.push(&skiptoken);
-        Some(format!("{base}?{}", parts.join("&")))
-    } else {
-        None
-    };
-
-    let mut envelope = Map::new();
-    envelope.insert(
-        "@odata.context".to_string(),
-        Value::String(format!(
-            "https://graph.microsoft.com/v1.0/$metadata#me/calendars(\"{calendar}\")/calendarView"
-        )),
-    );
-    envelope.insert("value".to_string(), Value::Array(page));
-    if let Some(link) = next_link {
-        envelope.insert("@odata.nextLink".to_string(), Value::String(link));
+    if path.resolve(&fixture, &account_id).is_none() {
+        return path.not_found();
     }
-    ok_json(Value::Object(envelope))
+    let q = odata::OdataQuery::parse(uri.query());
+    let top = q.page_size(EVENTS_DEFAULT_TOP, EVENTS_MAX_TOP) as usize;
+    let skip = q.offset().or(q.skip).unwrap_or(0) as usize;
+
+    let (resource, page, has_more) = match collection {
+        EventCollection::Stored => {
+            let mut events = fixture
+                .events_for(&account_id)
+                .filter(|e| e.calendar_id == calendar)
+                .skip(skip);
+            let page: Vec<_> = events
+                .by_ref()
+                .take(top)
+                .map(|e| versioned_event(&fixture, e, serialize_event(&fixture, e)))
+                .collect();
+            ("events", page, events.next().is_some())
+        }
+        EventCollection::View => {
+            let (start, end) = match view_bounds(uri.query()) {
+                Ok(b) => b,
+                Err(resp) => return *resp,
+            };
+            let matching = match window_rows(&fixture, &account_id, calendar, start, end) {
+                Ok(rows) => rows,
+                Err(resp) => return *resp,
+            };
+            let mut rows = matching.into_iter().skip(skip);
+            let page = rows.by_ref().take(top).map(|(_, _, v)| v).collect();
+            ("calendarView", page, rows.next().is_some())
+        }
+    };
+    let next_link = has_more.then(|| calendar_next_link(headers, uri, skip + page.len()));
+    let context = format!(
+        "https://graph.microsoft.com/v1.0/$metadata#me/calendars(\"{calendar}\")/{resource}"
+    );
+    ok_json(odata::collection_envelope(
+        &context, page, next_link, None, None,
+    ))
 }
 
 /// The `startDateTime` / `endDateTime` window a `calendarView` (and the
@@ -1609,6 +1527,9 @@ fn check_graph_series(before: Option<&Event>, after: &Event) -> Result<(), Respo
             "a series with extra occurrences cannot switch between timed and all-day",
         ));
     }
+    if after.end < after.start {
+        return Err(bad("the event ends before it starts"));
+    }
     after.check_series().map_err(|m| bad(&m))?;
     // Judged only when the write shapes the series, so an unrelated edit
     // to an authored series is not refused for its authoring.
@@ -1697,13 +1618,14 @@ async fn create_event(
         if let Err(resp) = deny_unwritable(&fix, &account_id, &calendar_id) {
             return resp;
         }
-        let event = match build_event_from_create(&mut fix, &account_id, &calendar_id, &parsed) {
+        let mut event = match build_event_from_create(&account_id, &calendar_id, &parsed) {
             Ok(e) => e,
             Err(resp) => return *resp,
         };
         if let Err(resp) = check_graph_series(None, &event) {
             return resp;
         }
+        event.id = fix.mint_event_id();
         let server_id = event.id.clone();
         let event_for_serialize = event.clone();
         let _ = fix.mutate(|f| {
@@ -1915,7 +1837,6 @@ fn graph_privacy(value: &Value) -> Result<Option<crate::fixture::EventPrivacy>, 
 }
 
 fn build_event_from_create(
-    fix: &mut Fixture,
     account_id: &str,
     calendar_id: &str,
     body: &Value,
@@ -1971,13 +1892,13 @@ fn build_event_from_create(
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(parse_graph_attendee).collect())
         .unwrap_or_default();
-    let id = fix.mint_event_id();
     let recurrence_rule = match obj.get("recurrence") {
         None | Some(Value::Null) => None,
         Some(v) => parse_graph_recurrence(v).map_err(bad)?,
     };
     Ok(Event {
-        id,
+        // Allocate only once the complete event passes validation.
+        id: String::new(),
         account_id: account_id.to_string(),
         calendar_id: calendar_id.to_string(),
         status: None,
@@ -3189,13 +3110,13 @@ fn parse_graph_recurrence(v: &Value) -> Result<Option<String>, String> {
             rule.until = Some(crate::recurrence::Until::Date(d));
         }
         "numbered" => {
-            if let Some(n) = range
+            let n = range
                 .get("numberOfOccurrences")
                 .and_then(Value::as_u64)
                 .and_then(|n| u32::try_from(n).ok())
-            {
-                rule.count = Some(n);
-            }
+                .filter(|n| *n > 0)
+                .ok_or_else(|| refuse("a numbered range needs a positive numberOfOccurrences"))?;
+            rule.count = Some(n);
         }
         other => return Err(refuse(&format!("range.type {other:?} is not modelled"))),
     }
@@ -3217,11 +3138,6 @@ fn host_or_default(headers: &HeaderMap) -> String {
     headers
         .get(http::header::HOST)
         .and_then(|h| h.to_str().ok())
-        .unwrap_or("graph.microsoft.com")
+        .unwrap_or("127.0.0.1")
         .to_string()
-}
-
-fn parse_skiptoken(t: Option<&str>) -> Option<u32> {
-    let s = t?;
-    s.strip_prefix("s.")?.parse().ok()
 }

@@ -40,8 +40,8 @@
 //!
 //! Wire shapes follow the published EWS schemas
 //! (`.../exchange/services/2006/{messages,types}`) and the
-//! Autodiscover SOAP schema. XML is hand-rolled (`ews/xml.rs`) in the
-//! CalDAV module's small-well-known-bodies style. Public mail items are
+//! Autodiscover SOAP schema. Item reads and UpdateItem use the DAV XML
+//! tree parser. Other operations use `ews/xml.rs`. Public mail items are
 //! writable (read state, flag, categories, delete, move) with the
 //! folder's `EffectiveRights` enforced; see the public-item writes
 //! section. Streaming events identify the mailbox items and folders touched
@@ -75,10 +75,12 @@ pub mod xml;
 use crate::web::{IntoResponse, Response, Router, State, post};
 use http::{HeaderMap, StatusCode, header};
 
+use crate::caldav::xml::Element;
 use crate::graph::exchange_ids;
 use crate::push::ews::{EventObject, FolderId, QueuedEvent, SubscriptionError};
 use crate::shared::SharedHandles;
 
+use self::item_read::{MESSAGES, TYPES};
 use self::public_read::{DENIED_CODE, DENIED_MESSAGE, ReadError};
 
 /// EWS/types namespace prefix `t:`.
@@ -1163,68 +1165,92 @@ enum FieldEdit {
     Categories(Vec<String>),
 }
 
-/// Parse one `ItemChange`'s `Updates` into field edits, validating the
-/// whole change before any of it applies. Accepted forms are exactly the
-/// ones the client sends: `SetItemField` on `message:IsRead` (a `Message`
-/// carrying `IsRead`), `item:Flag` (an `Item` carrying one
-/// `Flag/FlagStatus` of `Flagged` / `NotFlagged`) or `item:Categories`
-/// (an `Item` carrying `Categories/String`s), and `DeleteItemField` on
-/// `item:Categories`. Anything else - an `AppendToItemField`, another
-/// field, a missing or malformed value - refuses the whole change.
-fn parse_item_change(change: &str) -> Result<Vec<FieldEdit>, &'static str> {
-    if xml::has_element(change, "AppendToItemField") {
-        return Err("AppendToItemField is not supported");
+/// A set writes exactly one property, nested under the corresponding
+/// item type. Do not pick a value out of an unrelated descendant.
+fn parse_set_field(uri: &str, item: &Element) -> Result<FieldEdit, &'static str> {
+    if !item.text.trim().is_empty() {
+        return Err("expected an item property");
+    }
+    let [value] = item.children.as_slice() else {
+        return Err("SetItemField needs one property");
+    };
+    match uri {
+        "message:IsRead" if item.is(TYPES, "Message") && value.is(TYPES, "IsRead") => {
+            match value.pcdata().map(str::trim) {
+                Ok("true" | "1") => Ok(FieldEdit::Read(true)),
+                Ok("false" | "0") => Ok(FieldEdit::Read(false)),
+                _ => Err("IsRead must be an xs:boolean"),
+            }
+        }
+        "item:Flag" if item.is(TYPES, "Item") && value.is(TYPES, "Flag") => {
+            let [status] = value.children.as_slice() else {
+                return Err("Flag needs one FlagStatus");
+            };
+            if !status.is(TYPES, "FlagStatus") || !value.text.trim().is_empty() {
+                return Err("unsupported Flag property");
+            }
+            match status.pcdata().map(str::trim) {
+                Ok("Flagged") => Ok(FieldEdit::Flag(true)),
+                Ok("NotFlagged") => Ok(FieldEdit::Flag(false)),
+                _ => Err("FlagStatus must be Flagged or NotFlagged"),
+            }
+        }
+        "item:Categories" if item.is(TYPES, "Item") && value.is(TYPES, "Categories") => {
+            if !value.text.trim().is_empty() {
+                return Err("expected a list of category strings");
+            }
+            let mut categories = Vec::new();
+            for name in &value.children {
+                if !name.is(TYPES, "String") || !name.children.is_empty() {
+                    return Err("Categories must contain only strings");
+                }
+                categories.push(name.text.clone());
+            }
+            Ok(FieldEdit::Categories(categories))
+        }
+        _ => Err("unsupported SetItemField"),
+    }
+}
+
+/// Validate every direct child of Updates before applying any edit.
+/// Searching for known descendants would silently skip unknown actions.
+fn parse_item_change(change: &Element) -> Result<(&Element, Vec<FieldEdit>), &'static str> {
+    let [id, updates] = change.children.as_slice() else {
+        return Err("expected ItemId and Updates");
+    };
+    if !change.is(TYPES, "ItemChange") || !id.is(TYPES, "ItemId") || !updates.is(TYPES, "Updates") {
+        return Err("expected ItemChange with ItemId and Updates");
+    }
+    if updates.children.is_empty() || !updates.text.trim().is_empty() {
+        return Err("Updates must contain one or more field edits");
     }
     let mut edits = Vec::new();
-    for set in xml::blocks(change, "SetItemField") {
-        let uri = xml::element_attr(set, "FieldURI", "FieldURI")
-            .ok_or("SetItemField without a FieldURI")?;
-        let edit = match uri.as_str() {
-            "message:IsRead" if xml::has_element(set, "Message") => {
-                match xml::element_text(set, "IsRead").as_deref() {
-                    Some("true" | "1") => FieldEdit::Read(true),
-                    Some("false" | "0") => FieldEdit::Read(false),
-                    _ => return Err("IsRead must be an xs:boolean"),
-                }
-            }
-            "item:Flag" if xml::has_element(set, "Item") => {
-                let statuses = xml::all_text_exact(set, "FlagStatus");
-                match statuses.as_slice() {
-                    [s] if s.trim() == "Flagged" => FieldEdit::Flag(true),
-                    [s] if s.trim() == "NotFlagged" => FieldEdit::Flag(false),
-                    _ => return Err("Flag must carry one FlagStatus of Flagged or NotFlagged"),
-                }
-            }
-            "item:Categories" if xml::has_element(set, "Item") => {
-                if !xml::has_element(set, "Categories") {
-                    return Err("SetItemField item:Categories without a Categories value");
-                }
-                FieldEdit::Categories(xml::all_text_exact(set, "String"))
-            }
-            _ => return Err("unsupported SetItemField"),
+    let mut clear_categories = false;
+    for action in &updates.children {
+        let Some((field, values)) = action.children.split_first() else {
+            return Err("missing field path");
         };
-        edits.push(edit);
-    }
-    for del in xml::blocks(change, "DeleteItemField") {
-        match xml::element_attr(del, "FieldURI", "FieldURI").as_deref() {
-            Some("item:Categories") => edits.push(FieldEdit::Categories(Vec::new())),
-            _ => return Err("unsupported DeleteItemField"),
+        if !action.text.trim().is_empty()
+            || !field.is(TYPES, "FieldURI")
+            || !field.children.is_empty()
+            || !field.text.trim().is_empty()
+        {
+            return Err("expected a FieldURI");
+        }
+        let uri = field.attr("FieldURI").ok_or("missing FieldURI")?;
+        match values {
+            [item] if action.is(TYPES, "SetItemField") => edits.push(parse_set_field(uri, item)?),
+            [] if action.is(TYPES, "DeleteItemField") && uri == "item:Categories" => {
+                clear_categories = true;
+            }
+            _ => return Err("unsupported update action or field"),
         }
     }
-    // A self-closing `<t:DeleteItemField/>` names no field; `blocks`
-    // skips it, so count every occurrence to catch it rather than
-    // silently ignoring the edit.
-    if xml::all_text_exact(change, "DeleteItemField").len()
-        != xml::blocks(change, "DeleteItemField").len()
-        || xml::all_text_exact(change, "SetItemField").len()
-            != xml::blocks(change, "SetItemField").len()
-    {
-        return Err("an empty SetItemField or DeleteItemField names no field");
+    // Preserve the existing precedence of category deletion over sets.
+    if clear_categories {
+        edits.push(FieldEdit::Categories(Vec::new()));
     }
-    if edits.is_empty() {
-        return Err("an ItemChange must carry at least one update");
-    }
-    Ok(edits)
+    Ok((id, edits))
 }
 
 /// `UpdateItem` - edit read state, flag and categories of public items.
@@ -1240,17 +1266,28 @@ fn parse_item_change(change: &str) -> Result<Vec<FieldEdit>, &'static str> {
 /// no-op write answers the same key. The success message echoes the item
 /// id with its new key, as Exchange does.
 fn update_item(state: &AppState, body: &str) -> Response {
-    let guarded = xml::element_attr(body, "UpdateItem", "ConflictResolution").as_deref()
-        == Some("NeverOverwrite");
+    let invalid = |why: &str| {
+        operation_response(
+            "UpdateItem",
+            &write_error("UpdateItem", "ErrorInvalidRequest", why, true),
+        )
+    };
+    let op = match item_read::operation(body, "UpdateItem") {
+        Ok(op) => op,
+        Err(why) => return invalid(&why),
+    };
+    let Ok(Some(changes)) = op.sole_child(MESSAGES, "ItemChanges") else {
+        return invalid("expected one ItemChanges");
+    };
+    if changes.children.is_empty() {
+        return invalid("empty ItemChanges");
+    }
+    let guarded = op.attr("ConflictResolution") == Some("NeverOverwrite");
     let mut fixture = state.shared.fixture.write().expect("fixture lock poisoned");
     let mut messages = String::new();
-    for change in xml::blocks(body, "ItemChange") {
-        let id = xml::element_attr(change, "ItemId", "Id")
-            .map(|id| xml::unescape(&id))
-            .unwrap_or_default();
-        let key = xml::element_attr(change, "ItemId", "ChangeKey").map(|k| xml::unescape(&k));
-        let edits = match parse_item_change(change) {
-            Ok(edits) => edits,
+    for change in &changes.children {
+        let (selector, edits) = match parse_item_change(change) {
+            Ok(parsed) => parsed,
             Err(why) => {
                 messages.push_str(&write_error(
                     "UpdateItem",
@@ -1261,8 +1298,10 @@ fn update_item(state: &AppState, body: &str) -> Response {
                 continue;
             }
         };
-        let Some(item) = fixture.public_item(&id) else {
-            let (code, why) = missing_writable_item(&fixture, &id);
+        let id = selector.attr("Id").unwrap_or_default();
+        let key = selector.attr("ChangeKey");
+        let Some(item) = fixture.public_item(id) else {
+            let (code, why) = missing_writable_item(&fixture, id);
             messages.push_str(&write_error("UpdateItem", code, why, true));
             continue;
         };
@@ -1288,7 +1327,7 @@ fn update_item(state: &AppState, body: &str) -> Response {
             continue;
         }
         if guarded {
-            match key.as_deref().map(str::trim) {
+            match key.map(str::trim) {
                 None | Some("") => {
                     messages.push_str(&write_error(
                         "UpdateItem",
@@ -1332,7 +1371,7 @@ fn update_item(state: &AppState, body: &str) -> Response {
         }
         let ck = item_change_key(&next);
         let out_id = next.id.clone();
-        if let Some(slot) = fixture.public_item_mut(&id) {
+        if let Some(slot) = fixture.public_item_mut(id) {
             *slot = next;
         }
         messages.push_str(&format!(

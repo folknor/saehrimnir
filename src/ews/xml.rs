@@ -132,8 +132,7 @@ pub fn all_element_text(xml: &str, tag: &str) -> Vec<String> {
 }
 
 /// Decode the five named XML entities and numeric character references,
-/// the inverse of [`escape`]. Request-side ids, ChangeKeys and category
-/// strings go through here: the EWS client escapes `&` in an authored id
+/// the inverse of [`escape`]. The EWS client escapes `&` in an authored id
 /// (`a&b` arrives as `a&amp;b`), and the lookup must see the id the
 /// fixture declared. An unrecognised or malformed reference is kept
 /// verbatim.
@@ -178,7 +177,7 @@ pub fn unescape(s: &str) -> String {
 /// The raw inner content of every non-self-closing element whose local
 /// name is `tag`, in document order. Not nesting-aware (it ends at the
 /// first matching close tag), which is enough for the EWS request blocks
-/// it slices (`ItemChange`, `SetItemField`, `DeleteItemField`), none of
+/// it slices (`ItemIds`, `ToFolderId`, `SubscriptionIds`), none of
 /// which nest in themselves.
 pub fn blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     let mut out = Vec::new();
@@ -203,8 +202,8 @@ pub fn blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
 }
 
 /// The untrimmed, entity-decoded text of every element whose local name
-/// is `tag`. A self-closing element yields the empty string. Category
-/// strings go through here: unlike [`element_text`] it keeps leading and
+/// is `tag`. A self-closing element yields the empty string. Subscription
+/// ids go through here: unlike [`element_text`] it keeps leading and
 /// trailing whitespace, which is part of the value.
 pub fn all_text_exact(xml: &str, tag: &str) -> Vec<String> {
     let mut out = Vec::new();
