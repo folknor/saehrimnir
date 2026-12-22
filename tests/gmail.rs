@@ -918,13 +918,14 @@ async fn send_as_patch_records_account_and_body_in_request_log() {
     let shared = SharedHandles::for_test(fix).with_token_store(store);
     let app = gmail::router(gmail::AppState { shared }.with_request_log(request_log.clone()));
 
+    let path = "/gmail/v1/users/me/settings/sendAs/secondary%40example.com";
     let patch = serde_json::json!({ "signature": "<p>secondary sig</p>" });
     let resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("PATCH")
-                .uri("/gmail/v1/users/me/settings/sendAs/secondary@example.com")
+                .uri(format!("{path}?fields=signature"))
                 .header(header::AUTHORIZATION, format!("Bearer {token_secondary}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(serde_json::to_vec(&patch).unwrap()))
@@ -940,13 +941,12 @@ async fn send_as_patch_records_account_and_body_in_request_log() {
     // The enriched handler entry carries account + sendAs target +
     // body, alongside the middleware's bare `METHOD path` entry.
     let snap = request_log.snapshot();
-    let enriched = snap
-        .iter()
-        .find(|e| {
-            e.command == "PATCH /gmail/v1/users/me/settings/sendAs/secondary@example.com"
-                && e.detail.get("account").is_some()
-        })
-        .expect("enriched sendAs PATCH entry recorded");
+    let [normal, enriched] = snap.as_slice() else {
+        panic!("expected a normal request row and an enriched sendAs PATCH row");
+    };
+    assert_eq!(normal.command, format!("PATCH {path}"));
+    assert_eq!(normal.detail["query"], "fields=signature");
+    assert_eq!(enriched.command, normal.command);
     assert_eq!(enriched.protocol, "gmail");
     assert_eq!(enriched.detail["account"], "account-secondary");
     assert_eq!(enriched.detail["sendAsEmail"], "secondary@example.com");

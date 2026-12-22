@@ -2448,6 +2448,7 @@ async fn get_send_as(
 
 async fn patch_send_as(
     State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Path(send_as_email): Path<String>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
@@ -2490,7 +2491,7 @@ async fn patch_send_as(
     }
     state.shared.request_log.record_with_conn(
         "gmail",
-        format!("PATCH /gmail/v1/users/me/settings/sendAs/{send_as_email}"),
+        format!("PATCH {}", uri.path()),
         detail,
         connection_id,
     );

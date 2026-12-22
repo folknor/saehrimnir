@@ -240,7 +240,9 @@ row, so only the HTTP-convention row exists.
 - `PATCH /gmail/v1/users/me/settings/sendAs/{sendAsEmail}` appends a row with
   `detail.body`, `detail.account` (the bearer-resolved account) and
   `detail.sendAsEmail`, recorded before the not-found check so a mis-targeted
-  write is still visible. No other Gmail route adds a second row.
+  write is still visible. Its `command` has the same encoded path as the
+  normal request row, while `detail.sendAsEmail` is the decoded address. No
+  other Gmail route adds a second row.
 
 ### Google Calendar
 
