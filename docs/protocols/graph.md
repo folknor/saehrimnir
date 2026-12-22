@@ -411,7 +411,7 @@ folder scope - and exposed under
 |----------|-------|
 | `GET /v1.0/me/outlook/masterCategories` | List. No paging - the master category list is small and real Graph returns it unpaginated. |
 | `GET /v1.0/me/outlook/masterCategories/{id}` | Single. |
-| `POST /v1.0/me/outlook/masterCategories` | Body `{ displayName, color?, id? }`. `id` is optional: if absent the mock mints `mock-category-N` via `Fixture::mint_category_id`; if present the mock honours it (real Graph rejects client-supplied ids with a 400, but v0 keeps this permissive so test fixtures can author predictable ids). Duplicate id returns 409 Conflict. Missing `displayName` returns 400. |
+| `POST /v1.0/me/outlook/masterCategories` | Body `{ displayName, color? }`. An explicit `id` (including null) or missing `displayName` returns 400 `BadRequest`. Successful creates mint a deterministic `mock-category-N` id and return it in the response. |
 | `PATCH /v1.0/me/outlook/masterCategories/{id}` | Body may patch `displayName` and `color`. Unknown fields are ignored. 404 on unknown id. |
 | `DELETE /v1.0/me/outlook/masterCategories/{id}` | 204 on success, 404 on unknown id. |
 
@@ -633,11 +633,12 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   are stored in the draft and remain on the Sent copy. Unsupported
   fields (including `internetMessageHeaders` and `importance`),
   malformed fields, and unsupported attachment
-  types return 400 `ErrorInvalidRequest` before creating any draft. A
-  body that is not valid JSON, or a `text/plain` body that is not UTF-8
-  base64, returns 400 `InvalidRequest` (no `Error` prefix), as does a
-  `singleValueExtendedProperties` value that is not an array of string
-  `id` / `value` pairs. The text/plain path decodes
+  types return 400 `ErrorInvalidRequest` before creating any draft.
+  A `singleValueExtendedProperties` value that is not an array of
+  string `id` / `value` pairs also returns 400 `ErrorInvalidRequest`.
+  Invalid JSON returns 400 `BadRequest`. A `text/plain` body that is
+  not UTF-8 base64 returns 400 `ErrorMimeContentInvalidBase64String`.
+  The text/plain path decodes
   the base64 and parses the MIME (subject / from / to / message-id /
   in-reply-to / references / body). Both paths join the reply's parent
   conversation at create when the headers and subject match, as

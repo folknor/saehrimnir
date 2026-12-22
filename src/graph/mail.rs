@@ -28,7 +28,10 @@
 //! Drafts: `POST /me/messages` branches on `Content-Type`.
 //! `application/json` stores a structured `$draft`; `text/plain` is the
 //! raw-MIME import (standard base64 of the RFC 822 octets, via
-//! `create_draft_mime_core`). A write that changes a draft's content
+//! `create_draft_mime_core`). Draft create returns 400 `BadRequest` for
+//! invalid JSON, `ErrorMimeContentInvalidBase64String` for invalid MIME
+//! base64, and `ErrorInvalidRequest` for structured validation failures.
+//! A write that changes a draft's content
 //! replaces the email under the Graph item
 //! (`Fixture::replace_email_content`): reply threading and that identity
 //! rule are specified in `docs/protocols/graph.md`
@@ -2457,20 +2460,21 @@ fn parse_draft_body(headers: &HeaderMap, body: &[u8]) -> Result<DraftBody, xprop
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("text/plain"));
 
-    let invalid_request = |message: &str| xprops::Refusal {
-        code: "InvalidRequest",
-        message: message.to_string(),
-    };
     if is_raw_mime {
-        let b64 = std::str::from_utf8(body)
-            .map_err(|_| invalid_request("raw MIME draft body is not UTF-8"))?;
-        return crate::b64::decode_raw_mail(b64)
+        return std::str::from_utf8(body)
+            .ok()
+            .and_then(crate::b64::decode_raw_mail)
             .map(DraftBody::Mime)
-            .ok_or_else(|| invalid_request("raw MIME draft body is not valid base64"));
+            .ok_or_else(|| xprops::Refusal {
+                code: "ErrorMimeContentInvalidBase64String",
+                message: "Invalid base64 string for MIME content.".to_string(),
+            });
     }
 
-    let mut body: Value = serde_json::from_slice(body)
-        .map_err(|_| invalid_request("draft body is not valid JSON"))?;
+    let mut body: Value = serde_json::from_slice(body).map_err(|_| xprops::Refusal {
+        code: "BadRequest",
+        message: "draft body is not valid JSON".to_string(),
+    })?;
     let fields = body
         .as_object()
         .ok_or_else(|| xprops::Refusal::invalid("draft body must be an object".to_string()))?;
@@ -2495,7 +2499,9 @@ fn parse_draft_body(headers: &HeaderMap, body: &[u8]) -> Result<DraftBody, xprop
             )));
         }
     }
-    let (threading, properties) = body_extended_properties(&body).and_then(xprops::plan)?;
+    let pairs = body_extended_properties(&body)
+        .map_err(|refusal| xprops::Refusal::invalid(refusal.message))?;
+    let (threading, properties) = xprops::plan(pairs)?;
     for (id, _) in &properties {
         if xprops::Property::parse_id(id).is_some() {
             return Err(xprops::Refusal::invalid(format!(

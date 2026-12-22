@@ -276,6 +276,12 @@ async fn graph_raw_mime_draft_create_then_send() {
         .await
         .unwrap();
     assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    let bytes = malformed.into_body().collect().await.unwrap().to_bytes();
+    let error: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        error["error"]["code"],
+        "ErrorMimeContentInvalidBase64String"
+    );
 
     let resp = app
         .clone()
@@ -453,6 +459,23 @@ async fn graph_json_draft_create_stores_file_attachments_and_refuses_unsupported
             fixture.synthetic_email_seq,
         )
     };
+    let malformed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1.0/me/messages")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    let bytes = malformed.into_body().collect().await.unwrap().to_bytes();
+    let error: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(error["error"]["code"], "BadRequest");
+
     for (field, value) in [
         (
             "internetMessageHeaders",
@@ -460,6 +483,11 @@ async fn graph_json_draft_create_stores_file_attachments_and_refuses_unsupported
         ),
         ("isReadReceiptRequested", json!("true")),
         ("importance", json!("high")),
+        ("singleValueExtendedProperties", json!({})),
+        (
+            "singleValueExtendedProperties",
+            json!([{ "id": "Integer 0x1081", "value": 102 }]),
+        ),
         ("unmodelled", Value::Null),
         (
             "attachments",
@@ -3688,34 +3716,28 @@ async fn graph_create_category_mints_id_when_absent_and_bumps_state() {
 }
 
 #[tokio::test]
-async fn graph_create_category_honours_client_supplied_id() {
+async fn graph_create_category_refuses_client_supplied_id() {
     let app = categories_router();
-    let body = serde_json::json!({
-        "id": "cat-custom",
-        "displayName": "Custom",
-    });
-    let (status, v) = json_request(
-        app.clone(),
-        "POST",
-        "/v1.0/me/outlook/masterCategories",
-        Some(body),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(v["id"], "cat-custom");
-}
+    let path = "/v1.0/me/outlook/masterCategories";
+    let before = get_json_with(app.clone(), path).await;
 
-#[tokio::test]
-async fn graph_create_category_409s_on_duplicate_id() {
-    let app = categories_router();
-    let body = serde_json::json!({
-        "id": "cat-work",
-        "displayName": "Work-2",
-    });
-    let (status, v) =
-        json_request(app, "POST", "/v1.0/me/outlook/masterCategories", Some(body)).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(v["error"]["code"], "Conflict");
+    for id in [
+        json!("cat-custom"),
+        json!("cat-work"),
+        Value::Null,
+        json!(42),
+    ] {
+        let body = json!({ "id": id, "displayName": "Custom" });
+        let (status, v) = json_request(app.clone(), "POST", path, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["code"], "BadRequest");
+    }
+
+    assert_eq!(get_json_with(app.clone(), path).await, before);
+    let (status, created) =
+        json_request(app, "POST", path, Some(json!({ "displayName": "Custom" }))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["id"], "mock-category-4");
 }
 
 #[tokio::test]
@@ -3824,8 +3846,8 @@ async fn graph_category_mutation_records_change_log_transition() {
     let initial_state = handle.read().unwrap().primary_state().to_string();
     let app = graph::router(graph::AppState::for_test(handles));
 
-    let body = serde_json::json!({ "id": "cat-new", "displayName": "New" });
-    let (s1, _) = json_request(
+    let body = serde_json::json!({ "displayName": "New" });
+    let (s1, created) = json_request(
         app.clone(),
         "POST",
         "/v1.0/me/outlook/masterCategories",
@@ -3833,22 +3855,18 @@ async fn graph_category_mutation_records_change_log_transition() {
     )
     .await;
     assert_eq!(s1, StatusCode::CREATED);
+    let id = created["id"].as_str().unwrap();
+    let path = format!("/v1.0/me/outlook/masterCategories/{id}");
 
     let body = serde_json::json!({ "displayName": "Renamed" });
-    let (s2, _) = json_request(
-        app.clone(),
-        "PATCH",
-        "/v1.0/me/outlook/masterCategories/cat-new",
-        Some(body),
-    )
-    .await;
+    let (s2, _) = json_request(app.clone(), "PATCH", &path, Some(body)).await;
     assert_eq!(s2, StatusCode::OK);
 
     let resp = app
         .oneshot(
             Request::builder()
                 .method("DELETE")
-                .uri("/v1.0/me/outlook/masterCategories/cat-new")
+                .uri(path.as_str())
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3861,12 +3879,12 @@ async fn graph_category_mutation_records_change_log_transition() {
     let account_id = fix.primary_account().id.clone();
     let trans: Vec<_> = fix.change_log_transitions_for(&account_id).collect();
     assert_eq!(trans.len(), 3);
-    assert_eq!(trans[0].category_created, vec!["cat-new".to_string()]);
-    assert_eq!(trans[1].category_updated, vec!["cat-new".to_string()]);
-    assert_eq!(trans[2].category_destroyed, vec!["cat-new".to_string()]);
+    assert_eq!(trans[0].category_created, [id]);
+    assert_eq!(trans[1].category_updated, [id]);
+    assert_eq!(trans[2].category_destroyed, [id]);
     // Sibling categories untouched.
     assert!(fix.categories.iter().any(|c| c.id == "cat-work"));
-    assert!(!fix.categories.iter().any(|c| c.id == "cat-new"));
+    assert!(!fix.categories.iter().any(|c| c.id == id));
 }
 
 // ── Calendar recurrence ─────────────────────────────────────────────

@@ -6,7 +6,8 @@
 //! account) and `/v1.0/users/{userId}/outlook/masterCategories`
 //! (any declared account). v0 covers GET list/single + POST /
 //! PATCH / DELETE. `userId = me` aliases the primary; unknown
-//! userIds return 404 `ResourceNotFound`.
+//! userIds return 404 `ResourceNotFound`. POST rejects any explicit
+//! `id` with 400 `BadRequest` and mints a deterministic id on success.
 //!
 //! Mutations land via `Fixture::mutate` and record
 //! `category_created` / `category_updated` / `category_destroyed`
@@ -222,23 +223,13 @@ async fn create_category_impl(
         );
     };
     let color = obj.get("color").and_then(Value::as_str).map(str::to_string);
-    let client_id = obj.get("id").and_then(Value::as_str).map(str::to_string);
+    if obj.contains_key("id") {
+        return error(StatusCode::BAD_REQUEST, "BadRequest", "id is read-only");
+    }
 
-    let result: Result<Value, Response> = {
+    let category = {
         let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
-        let id = match client_id {
-            Some(id) => {
-                if fix.categories_for(account_id).any(|c| c.id == id) {
-                    return error(
-                        StatusCode::CONFLICT,
-                        "Conflict",
-                        &format!("category {id:?} already exists"),
-                    );
-                }
-                id
-            }
-            None => fix.mint_category_id(),
-        };
+        let id = fix.mint_category_id();
         let cat = Category {
             id: id.clone(),
             account_id: account_id.to_string(),
@@ -253,12 +244,13 @@ async fn create_category_impl(
                 ..Default::default()
             }
         });
-        Ok(serialize_category(&view))
+        view
     };
-    match result {
-        Ok(v) => (StatusCode::CREATED, axum::Json(v)).into_response(),
-        Err(resp) => resp,
-    }
+    (
+        StatusCode::CREATED,
+        axum::Json(serialize_category(&category)),
+    )
+        .into_response()
 }
 
 async fn patch_category_impl(
