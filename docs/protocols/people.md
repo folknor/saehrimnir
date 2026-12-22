@@ -1,8 +1,6 @@
-# The People API client surface
+# Google People API mock protocol contract
 
-The Google contacts client does a full `pageToken` walk of connections.
-The mock also serves the `syncToken` delta path (and its 410 recovery)
-for callers that send a token.
+The mock serves paged contact inventories, token-based deltas, search and contact writes.
 
 ## Connection
 
@@ -19,29 +17,27 @@ for callers that send a token.
 ## Resource names in paths
 
 `serialize_person` projects a contact as `resourceName:
-"people/{id}"`. The client keeps the slash literal when it puts a
-resource name in a path (`/v1/people/{id}[:verb]`,
-`/v1/otherContacts/{id}`). The People route also accepts an encoded
+"people/{id}"`. The routes accept a literal resource id or an encoded
 prefix (`/v1/people/people%2F{id}`). `fixture_contact_id` strips a decoded
 or still-encoded `people/` prefix, so every form resolves the bare
 fixture id.
 
 ## Endpoints
 
-| Request | Client flow | Mock |
-|---|---|---|
-| `GET /v1/people/me/connections?personFields=..&pageSize=1000[&pageToken]` | `contacts_list` | Every contact of the account, id-sorted, `p.<offset>` page tokens; final page carries `nextSyncToken`. |
-| same with `syncToken` | sync-token delta | Current token: empty delta, same token. Known older token: created / updated as Persons, destroyed as tombstones. Unknown / evicted: 410 `expired`. Page size defaults to 100 and is clamped to 1..1000. |
-| `GET /v1/otherContacts?readMask=..&pageSize=1000[&pageToken]` | the synthetic other-contacts book | Pages `[[other_contact]]`; the final page carries `nextSyncToken`. A `syncToken` the fixture never issued is 410 `expired`; a known one still returns the full list. |
-| `GET /v1/otherContacts/{id}?personFields=..` | `contact_get` of an `otherContacts/*` card | One other contact, or 404. |
-| `GET /v1/people/{id}?personFields=..` | `contact_get`, and the prefetch before `updateContact` | One contact, or 404. |
-| `GET /v1/contactGroups?groupFields=..&pageSize=1000` | address-book discovery | `[[contact_group]]` rows; an empty collection returns 200. |
-| `GET /v1/people:searchContacts?query=&readMask=..` then `?query=Q&readMask=..[&pageSize]` | `contacts_search` (warmup, then the query) | See "Search". |
-| `GET /v1/people:listDirectoryPeople` / `:searchDirectoryPeople` | `directory_search` | `[[directory_person]]` rows, substring search over name / email / organization names. Access is `Fixture::directory_permitted`, judged before search and paging: the account's `[[account]] directory = true / false`, else whether it has any directory rows. A refused account answers 403. A permitted account with no matches gets an empty page. |
-| `POST /v1/people:createContact?personFields=..` | `contact_create` | See "Writes". |
-| `PATCH /v1/people/{id}:updateContact?updatePersonFields=..&personFields=..` | `contact_update` | See "Writes". |
-| `DELETE /v1/people/{id}:deleteContact` | `contact_delete` | Removes the contact, records `contact_destroyed`, returns `{}`; the next delta carries a tombstone. |
-| `PATCH /v1/people/{id}:updateContactPhoto`, `DELETE /v1/people/{id}:deleteContactPhoto` | a patch carrying a photo | Store / clear the photo, see "Photos". |
+| Request | Mock response |
+|---|---|
+| `GET /v1/people/me/connections?personFields=..&pageSize=1000[&pageToken]` | Every contact of the account, id-sorted, `p.<offset>` page tokens; final page carries `nextSyncToken`. |
+| same with `syncToken` | Current token: empty delta, same token. Known older token: created / updated as Persons, destroyed as tombstones. Unknown / evicted: 410 `expired`. Page size defaults to 100 and is clamped to 1..1000. |
+| `GET /v1/otherContacts?readMask=..&pageSize=1000[&pageToken]` | Pages `[[other_contact]]`; the final page carries `nextSyncToken`. A `syncToken` the fixture never issued is 410 `expired`; a known one still returns the full list. |
+| `GET /v1/otherContacts/{id}?personFields=..` | One other contact, or 404. |
+| `GET /v1/people/{id}?personFields=..` | One contact, or 404. |
+| `GET /v1/contactGroups?groupFields=..&pageSize=1000` | `[[contact_group]]` rows; an empty collection returns 200. |
+| `GET /v1/people:searchContacts?query=&readMask=..` then `?query=Q&readMask=..[&pageSize]` | See "Search". |
+| `GET /v1/people:listDirectoryPeople` / `:searchDirectoryPeople` | `[[directory_person]]` rows, substring search over name / email / organization names. Access is `Fixture::directory_permitted`, judged before search and paging: the account's `[[account]] directory = true / false`, else whether it has any directory rows. A refused account answers 403. A permitted account with no matches gets an empty page. |
+| `POST /v1/people:createContact?personFields=..` | See "Writes". |
+| `PATCH /v1/people/{id}:updateContact?updatePersonFields=..&personFields=..` | See "Writes". |
+| `DELETE /v1/people/{id}:deleteContact` | Removes the contact, records `contact_destroyed`, returns `{}`; the next delta carries a tombstone. |
+| `PATCH /v1/people/{id}:updateContactPhoto`, `DELETE /v1/people/{id}:deleteContactPhoto` | Store / clear the photo, see "Photos". |
 
 A People content or photo edit clears the shared contact's modification
 date. The Person projection and its ETag are based on People-visible
@@ -120,7 +116,7 @@ the record does not hold is absent.
 
 `people:searchContacts` searches the account's personal contacts
 (not other contacts, not the directory). A missing `query` is 400; an
-empty one is the client's warmup and answers `{ "results": [] }`. A
+empty one is accepted and answers `{ "results": [] }`. A
 contact matches when the query is a case-insensitive phrase prefix
 starting at a word boundary of its name, an email address, a phone
 number or an organization name (`ada l` matches `Ada Lovelace`, `ovelace` does

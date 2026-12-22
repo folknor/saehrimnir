@@ -387,11 +387,13 @@ The client moves a message between a public folder and a mailbox folder
 (either direction) through EWS, after converting the mailbox side with
 Graph `translateExchangeIds` (the Graph side
 is `docs/protocols/graph.md` "`translateExchangeIds`").
-The mock's EWS id of a mailbox message or folder is `ews.` + the hex of
-its REST id; EWS types it by position - an `ItemId` resolves only to a
-message, a `ToFolderId` `FolderId` only to a mailbox. Public-folder and
-public-item ids may never start `ews.` (the loader refuses one), so a
-handle is never ambiguous with the public tree.
+The base handle is `ews.` plus the lowercase hex of the REST id.
+A mailbox message that has moved carries a decimal move count suffix
+(see "Streaming notifications" below). A mailbox `ItemId` must be the
+message's current handle. An earlier handle returns `ErrorItemNotFound`.
+A mailbox `FolderId` accepts only the base handle, even when a message
+shares the folder's REST id. Public-folder and public-item ids may
+never start `ews.`, so a handle is never ambiguous with the public tree.
 
 - Mailbox message into a public folder: the destination needs
   `CreateContents` and a mail class. The message becomes a fresh public
@@ -499,8 +501,8 @@ Committed account transitions stage item events from the mailbox
 memberships at the two ends of each transition. Each event carries a
 watermark derived from the account state and event ordinal, a UTC timestamp
 at the mock epoch (2026-01-01) plus the account's transition count in seconds,
-and real `ItemId` and `ParentFolderId` handles. The item handle uses the
-Graph item id. A newly delivered item adds `NewMailEvent` to its
+and the `ItemId` and `ParentFolderId` handles at that transition.
+A newly delivered item adds `NewMailEvent` to its
 `CreatedEvent` in each receiving folder other than Sent or Drafts, unless
 the message carries the draft flag. A single-folder move within an account
 produces `MovedEvent` with both folder ids. A move and flag change in the
@@ -508,13 +510,16 @@ same transition produce one move event. Other membership changes produce creates
 and deletes per affected folder, and an item still in a folder produces a
 modify event when the transition touches it.
 
-Known difference from [Exchange message moves](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/how-to-move-and-copy-email-messages-by-using-ews-in-exchange):
-the mock keeps the Graph REST id across mailbox folder moves. Graph
-`translateExchangeIds` always encodes that id the same way, so
-`OldItemId` and `ItemId` carry the same usable handle in a mailbox
-`MovedEvent`. Only the parent handles differ. Public-folder `MoveItem`
-operations issue replacement ids as described above and do not generate
-mailbox `MovedEvent` notifications.
+As in [Exchange message moves](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/how-to-move-and-copy-email-messages-by-using-ews-in-exchange),
+`OldItemId` identifies the source and `ItemId` gives the replacement.
+The mock keeps the Graph REST id and adds `.1`, `.2`, and so on to the
+base EWS handle on successive moves, including moves back. Only a
+committed single-folder move in the same account advances this count.
+Both handles are captured when the event is queued. A poll after two
+moves shows the first replacement as the second move's `OldItemId`.
+Graph `translateExchangeIds` and EWS `MoveItem` resolve only the latest
+handle as a message. Moves between public folders use separate ids and
+produce no mailbox notifications.
 
 Folder-object events compare the committed mailbox records before and after
 the transition. Creation emits `CreatedEvent`, deletion emits `DeletedEvent` with

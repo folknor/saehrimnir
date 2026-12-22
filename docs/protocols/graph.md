@@ -611,7 +611,9 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   201 with the moved message, 404 for an unknown message, 412 for an
   `If-Match` mismatch, and 400 `ErrorInvalidRequest` for a missing,
   empty, unknown, or foreign destination. A refused move leaves state
-  and memberships unchanged.
+  and memberships unchanged. The Graph message id stays stable. A move
+  between two single-folder placements changes the EWS item handle
+  (see `translateExchangeIds` below).
 - `POST /v1.0/me/messages` (draft create) + `POST
   /v1.0/me/messages/{id}/send` (+ `/users/{u}` twins) - the client has
   TWO send paths, both create-draft-then-send, not
@@ -1169,8 +1171,8 @@ Graph message id is a handle over replaceable content
   a flag, category, reaction, last-verb or `isReadReceiptRequested` write,
   and a replayed edit, replace nothing.
 - Graph keeps the item id on every read and write (`id`,
-  attachment `@odata.id`, `$filter=id eq`, the EWS handle
-  `translateExchangeIds` returns), and its change feeds are keyed by it:
+  attachment `@odata.id`, `$filter=id eq`). A content edit alone also
+  preserves the current EWS handle. Graph change feeds use the item id:
   `messages/delta` reports the edit as one updated row, a later delete
   of the replacement through any protocol as the item's tombstone.
   Both direct writes and scripted changes publish on account state
@@ -1331,12 +1333,23 @@ mailbox folders (`account/push/ews.rs`).
   other pair, or an `inputIds` that is not an array of strings, is 400
   `invalidRequest`. For `me` the account is the bearer's (primary when
   none). More than 1000 inputs is 400.
-- The mock's EWS id of a mailbox record is `ews.` + the lowercase hex of
-  its REST id: a pure function, always free of whitespace and control
-  characters (the client requires a translated id to hold neither). It is
-  untyped - EWS types a handle by position, so a message and a mailbox
-  may share a REST id. Authored message and mailbox ids are non-empty. A
-  public-folder id may never start `ews.`.
+- A folder or unmoved message has the base handle `ews.` followed by the
+  lowercase hex of its REST id. Authored message and mailbox ids are
+  nonempty. Handles contain no whitespace or control characters. Public
+  folder and item ids cannot start with `ews.`.
+- A committed move from one folder to another in the same account
+  keeps the Graph message id and appends `.<N>` to the base EWS handle.
+  `N` counts these moves for that account and Graph message id in decimal
+  starting at 1. Moving back advances the count again. The count follows
+  the Graph id across draft edits and scripted reuse in the same account.
+  It advances even without a subscription. Same-folder writes, changes
+  involving multiple memberships and refused moves leave it unchanged.
+  `POST /test/fixture/reset` restores the baseline.
+- Translation returns the current message handle and rejects earlier
+  generations as message ids. If a message and folder share a REST id
+  in the same account, `restId` to `ewsId` selects the message. The base
+  handle still translates back as the folder and works as a `FolderId`.
+  A suffixed handle can only name a message.
 - One answer per input, in input order: `{ sourceId, targetId }` when
   the id names a message or mailbox of the prefix's account, else
   `{ sourceId, errorDetails: { code: "ErrorInvalidIdMalformed",

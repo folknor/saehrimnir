@@ -19,7 +19,7 @@
 //! lifecycle (Subscribe, empty heartbeat, raw delivery, NewMailEvent
 //! drain, one-shot, Unsubscribe, Closed). Batch polls exercise request
 //! order, duplicate ids and mixed-owner rejection without draining.
-//! Move events carry both folder handles. Public-item writes
+//! Item moves carry both item and folder handles. Public-item writes
 //! (UpdateItem / DeleteItem / MoveItem), read-right gating and the
 //! public PIM views are covered too.
 
@@ -1026,7 +1026,7 @@ async fn streaming_item_move_carries_both_folders_and_ignores_unrelated_folder_c
     let archive = exchange_ids::encode("archive");
     assert!(
         out.contains(&format!(
-            "<t:ItemId Id=\"{item}\"/><t:ParentFolderId Id=\"{archive}\"/>\
+            "<t:ItemId Id=\"{item}.1\"/><t:ParentFolderId Id=\"{archive}\"/>\
 <t:OldItemId Id=\"{item}\"/><t:OldParentFolderId Id=\"{inbox}\"/></t:MovedEvent>"
         )),
         "{out}"

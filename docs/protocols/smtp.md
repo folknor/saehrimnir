@@ -1,14 +1,10 @@
-# Ratatoskr's SMTP client surface
+# SMTP mock protocol contract
 
 The SMTP wire contract for the mock.
 
 ## Connection lifecycle
 
-- The client connects with security mode `"tls"` (direct TLS),
-  `"starttls"` (plain to upgrade) or `"none"` (plaintext).
-- Server greeting line required before any commands. `lettre` parses
-  any `220 ...` greeting; mock will emit
-  `220 saehrimnir ESMTP ready\r\n`.
+- The mock greets with `220 saehrimnir ESMTP ready\r\n`.
 - The mock serves plaintext plus STARTTLS, offered in the EHLO
   capability list until the upgrade. The certificate is the per-process
   self-signed one every TLS listener shares; a client either trusts the
@@ -18,9 +14,6 @@ The SMTP wire contract for the mock.
 
 ## Authentication
 
-- Three mechanisms attempted, gated on `config.auth_method`:
-  XOAUTH2 (when `auth_method == "oauth2"`), otherwise PLAIN and LOGIN
-  in that order. Source: `client.rs`.
 - Every credential succeeds (no validation), but the SASL response is
   parsed and matched against the fixture's declared `[[account]]`s. A
   match binds the connection to that account; the resulting
@@ -52,16 +45,10 @@ The SMTP wire contract for the mock.
 
 ## EHLO / capabilities
 
-- Client sends EHLO with the configured hostname. `lettre` parses the
-  capability list but ratatoskr's code does not actively probe any
-  extension.
 - Capabilities the mock advertises:
-  - `SIZE 268435456` (256 MiB). The client parses the advertised
-    limit and refuses, before DATA, any message larger than it. The
-    mock never enforces it: it accepts the full DATA regardless.
+  - `SIZE 268435456` (256 MiB) is advisory.
   - `8BITMIME`.
-  - `AUTH PLAIN LOGIN XOAUTH2` - the mechanisms the client tries.
-    `AUTH OAUTHBEARER` is also accepted though not advertised.
+  - `AUTH PLAIN LOGIN XOAUTH2`. `AUTH OAUTHBEARER` is also accepted.
   - `FUTURERELEASE 999999999 9999-12-31T23:59:59Z` advertises fixed
     interval and UTC date limits for scheduled-send tests. The mock
     records `HOLDFOR` or `HOLDUNTIL` in the submission's
@@ -72,11 +59,11 @@ The SMTP wire contract for the mock.
 
 ## Submission flow
 
-Per outbound message the client sends:
+A submission transaction follows this sequence.
 
 1. Greeting (`220`) on connect.
-2. EHLO from client, mock answers with the capability list.
-3. AUTH `<mechanism>` `<base64-creds>` (mock returns `235 OK`).
+2. EHLO returns the capability list.
+3. Optional AUTH `<mechanism>` `<base64-creds>` (mock returns `235 OK`).
 4. MAIL FROM:`<sender@x>` (mock returns `250 OK`).
 5. RCPT TO:`<r1@x>` repeated per recipient (mock returns `250 OK`).
 6. DATA -> mock returns `354 send data` -> client streams the RFC
@@ -84,19 +71,14 @@ Per outbound message the client sends:
    queued`.
 7. QUIT -> mock returns `221 bye` and closes.
 
-The client sends no RSET and one message per connection. The mock
-also supports more: after DATA completes the envelope is cleared and the
+After DATA completes the envelope is cleared and the
 same connection may run another `MAIL FROM` ... `DATA` transaction; each
 becomes its own submission. `RSET` (`250`) clears the envelope and
 `NOOP` answers `250`.
 
-Recipients come from To, Cc, Bcc headers extracted client-side
-(`client.rs`); the mock just sees them as RCPT TO commands.
+Recipients are the addresses supplied in RCPT TO commands.
 
-## Response codes the mock has to emit
-
-The `lettre` parser is strict on the leading numeric code; everything
-after the code is informational. Codes ratatoskr's path needs:
+## Response codes
 
 - `220` connection greeting.
 - `250` EHLO and per-step success.
@@ -333,7 +315,7 @@ drop logs nothing and files nothing.
 ## Out of scope
 
 - Direct TLS (STARTTLS only).
-- CHUNKING / BDAT: the client uses DATA.
+- CHUNKING / BDAT.
 - DSN: NOTIFY / ORCPT are captured but the mock never emits a DSN.
 - SIZE enforcement: `SIZE=` is captured, never checked.
 - PIPELINING.
@@ -341,8 +323,7 @@ drop logs nothing and files nothing.
 
 ## Wire format strictness
 
-- Line endings: CRLF. `lettre` enforces it on send; mock must emit
-  it on every reply.
+- Response lines end in CRLF.
 - Casing: SMTP verbs are case-insensitive. Local parts in addresses
   are technically case-sensitive but in practice we just round-trip
   the bytes the client sends.

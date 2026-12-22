@@ -1,4 +1,4 @@
-# Ratatoskr's CardDAV client surface
+# CardDAV mock protocol contract
 
 The CardDAV listener projects the shared `[[contact_folder]]` and
 `[[contact]]` fixture records and the account directory, so a write
@@ -182,9 +182,7 @@ cleared, PHOTO and residue included. It accepts folded lines, escaped
 prefixes. What vCard cannot carry is preserved on update: email
 display names (by address) and groups. The merged contact must hold at
 most one primary per list, else 400. Setting `malformed_vcard = true`
-serves a card with an unterminated quoted EMAIL parameter to exercise
-the client's `failed_ids` path. Hydration records the fetched href
-when the card fails to parse.
+serves a card with an unterminated quoted EMAIL parameter.
 
 ### Names
 
@@ -198,8 +196,7 @@ place of the derived N while the contact carries that name. A rename
 through any protocol therefore stops it being served; it serves again
 if the name returns, since it is retained source data for that name. A
 cleared name binds no N, and neither does a PUT that changes FN while
-echoing the N this server served for the old name (the client's rename
-keeps every line it did not edit).
+echoing the N this server served for the old name.
 
 ### Revision dates
 
@@ -225,9 +222,7 @@ and REV. Every other property a PUT carries (`BDAY`, `URL`, `NICKNAME`,
 - Stored as CardDAV-only residue, each unfolded
   line verbatim, and re-emitted after the modelled lines on every
   read. Graph, People and JMAP cannot see it and carry it through
-  their writes; CardDAV MOVE keeps it; the next PUT replaces it. The client
-  relies on this: its update re-sends the card it read with every
-  property it does not model untouched.
+  their writes; CardDAV MOVE keeps it; the next PUT replaces it.
 - A group of only residue lines (Apple's `item1.URL` +
   `item1.X-ABLabel`) stays together, re-emitted under a fresh `itemK`
   numbered past the groups the ORG / TITLE pairing uses.
@@ -261,7 +256,7 @@ PUT returns 201 on create or 204 on update. It carries the resulting
 strong ETag only when the card the mock now serves is byte for byte
 the request body (RFC 6352 section 6.3.2.3: a strong ETag on a PUT
 response promises a GET returns the octets sent). Otherwise there is
-no ETag header. The client accepts a successful PUT without an ETag.
+no ETag header.
 GET, PROPFIND and REPORT expose the current validator. A supplied UID
 that differs from the URL id returns 400.
 A live id at another resource returns 409 before evaluating

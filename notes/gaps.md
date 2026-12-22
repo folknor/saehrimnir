@@ -20,4 +20,4 @@ unsolicited FETCH responses (bifrost#9).
 The mock serves explicit RSVP discovery, logs outbox replies and can
 serve fixture-authored scheduling responses. Scheduling delivery and
 the inbox are outside the modeled surface. See
-`reference/ratatoskr-caldav-surface.md` for the modeled surface.
+[the CalDAV scheduling contract](../docs/protocols/caldav.md#scheduling).

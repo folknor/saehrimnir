@@ -1,28 +1,10 @@
-# Account-discovery surface
+# Account discovery mock protocol contract
 
-Account discovery runs a multi-stage cascade
-when a user adds an account: hardcoded registry -> Mozilla autoconfig
-XML -> MX -> `.well-known/jmap` -> TCP port probe -> OIDC discovery ->
-WebFinger -> chained OIDC. Sæhrimnir's discovery routes give the
-Lua harness a way to exercise the network-driven stages
-(autoconfig / `.well-known/jmap` / OIDC discovery / WebFinger)
-without standing up a real IdP.
-
-All three discovery routes mount on the JMAP HTTP listener, share
-its base URL, and are unauthenticated (real-world discovery is a
-public surface; bearer-gating would lock the cascade out of its
-own bootstrap).
+All three fixture-backed discovery routes are unauthenticated and share the JMAP listener.
 
 ## URL shape
 
-Ratatoskr's `RATATOSKR_TEST_DISCOVERY_BASE` rewrite turns
-`https://{domain}/.well-known/...` into
-`${BASE}/{domain}/.well-known/...` and relaxes the
-`https_only(true)` check on the `reqwest` client (gated on the env
-var being set; production builds are unaffected). That means the
-request URL sæhrimnir actually sees is path-prefixed by either the
-domain or, for WebFinger-chained OIDC discovery, the path component
-of the JRD's `href`.
+The request path includes a fixture-defined prefix, which can contain multiple segments.
 
 | Stage             | Request path                                              | Handler                          |
 |-------------------|-----------------------------------------------------------|----------------------------------|
@@ -76,11 +58,9 @@ accept either an absolute URL
 (`http://...` / `https://...`) or a path-relative string starting
 with `/`. Path-relative values are prefixed with the live listener
 base URL at emit time so fixtures stay free of bound-port coupling.
-Absolute URLs are passed through verbatim - the contract negative
-tests rely on (a `http://` href in a JRD must remain `http://` in
-the wire response so ratatoskr's scheme check rejects it).
+Absolute URLs are served verbatim, including their scheme.
 
-`${BASE}` substring substitution applies inside the autoconfig
+${BASE}` substring substitution applies inside the autoconfig
 `raw_body` only. IMAP / SMTP host:port in the XML are hand-authored;
 the mock does not emit them.
 
@@ -89,7 +69,7 @@ the mock does not emit them.
 | Field                        | Purpose                                                                                  |
 |------------------------------|------------------------------------------------------------------------------------------|
 | `webfinger.raw_body`         | Serves the literal string instead of computing a JRD. Drives the malformed-JSON path.    |
-| `webfinger.raw_content_type` | Overrides the default `application/jrd+json`. Asserts client tolerates `application/json` and rejects `text/html`. |
+| `webfinger.raw_content_type` | Overrides the default `application/jrd+json`. |
 | `oidc.raw_body`              | Same for the OIDC discovery doc. Drives the malformed-JSON path.                         |
 | `oidc.raw_content_type`      | Overrides `application/json`.                                                            |
 | `autoconfig.raw_content_type`| Overrides the default `application/xml`.                                                 |
@@ -98,8 +78,7 @@ The loader does NOT enforce OIDC's issuer-self-claim
 (`issuer == request_url - "/.well-known/openid-configuration"`) -
 so a fixture can stage `prefix = "wrong-issuer.test"` with
 `oidc.issuer = "/something-else"` and the route serves the
-mismatch verbatim. That's the test contract: ratatoskr's probe
-does the comparison; sæhrimnir's job is to give it the document.
+mismatch verbatim.
 
 ## Lua surface
 

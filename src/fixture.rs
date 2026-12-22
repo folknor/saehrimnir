@@ -506,6 +506,10 @@ pub struct UploadedBlob {
 pub struct AccountLogs {
     logs: BTreeMap<String, ChangeLog>,
     incarnations: MailboxIncarnations,
+    /// Move counts by account and Graph item id. Keep them across log
+    /// eviction, content replacement and scripted REST id reuse so a
+    /// move back never revives a previously retired EWS handle.
+    ews_moves: BTreeMap<String, BTreeMap<String, u64>>,
     /// Retired email snapshots visible only to the opt-in inventory lists.
     stale_inventory: BTreeMap<String, (std::sync::Arc<Email>, u64)>,
     /// JMAP EmailSubmission rows per account (`src/jmap_submission.rs`).
@@ -915,6 +919,20 @@ pub struct Presence {
 }
 
 impl Presence {
+    /// A mailbox item move has exactly one folder at each end within
+    /// one account. Share this test between EWS identity and streaming.
+    pub(crate) fn ews_move(&self) -> Option<(&str, &str, &str)> {
+        let before = self.before.as_ref()?;
+        let after = self.after.as_ref()?;
+        let ([from], [to]) = (before.containers.as_slice(), after.containers.as_slice()) else {
+            return None;
+        };
+        (self.kind == RecordKind::GraphMessage
+            && before.account_id == after.account_id
+            && from != to)
+            .then_some((&after.account_id, from, to))
+    }
+
     /// This presence as seen from `account_id`'s log.
     fn relative_to(&self, account_id: &str) -> Self {
         let keep = |p: &Option<Placement>| p.clone().filter(|p| p.account_id == account_id);
@@ -3203,12 +3221,24 @@ impl Fixture {
                     self.observed.records.remove(&key);
                 }
             }
-            out.push(Presence {
+            let change = Presence {
                 kind: RecordKind::GraphMessage,
                 id: g,
                 before,
                 after,
-            });
+            };
+            // Advance even on a detached fixture, independently of push
+            // capture. Each Graph item occurs only once per transition.
+            if let Some((account, _, _)) = change.ews_move() {
+                *self
+                    .account_logs
+                    .ews_moves
+                    .entry(account.to_string())
+                    .or_default()
+                    .entry(change.id.clone())
+                    .or_default() += 1;
+            }
+            out.push(change);
         }
         out
     }
@@ -3767,6 +3797,16 @@ impl Fixture {
         folder_id: &str,
     ) -> Option<DeltaSet> {
         self.walk_container(since, Some(account_id), RecordKind::GraphMessage, folder_id)
+    }
+
+    /// EWS item generation as of the last committed transition.
+    pub(crate) fn ews_generation(&self, account_id: &str, graph_id: &str) -> u64 {
+        self.account_logs
+            .ews_moves
+            .get(account_id)
+            .and_then(|moves| moves.get(graph_id))
+            .copied()
+            .unwrap_or_default()
     }
 
     /// The live email Graph item `graph_id` names in `account_id`.
@@ -6414,7 +6454,7 @@ pub struct PublicItem {
 }
 
 /// Prefix of the EWS id handle the mock gives a mailbox message or folder
-/// (`ews.` + hex of its REST id, see `crate::graph::exchange_ids`). An
+/// (see `crate::graph::exchange_ids` for the handle formats). An
 /// EWS `ItemId` / `FolderId` is resolved against the public tree and the
 /// mailbox store alike, so a public id may never take this shape: a later
 /// mailbox record would otherwise make an unchanged public id ambiguous.

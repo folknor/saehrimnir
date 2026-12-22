@@ -1,29 +1,19 @@
-# Ratatoskr's IMAP client surface
-
-This document describes the IMAP behavior Sæhrimnir supports for
-ratatoskr.
+# IMAP mock protocol contract
 
 ## Connection lifecycle
 
-- The client connects with security mode `"tls"` (direct TLS),
-  `"starttls"` (plain to upgrade) or `"none"` (plaintext).
-- A server greeting line (`* OK ...`) is required; the client
-  validates it, and on the STARTTLS path also checks the STARTTLS
-  response for `OK`. The mock greets `* OK saehrimnir IMAP4rev1 ready`.
+The server greets with `* OK saehrimnir IMAP4rev1 ready`.
+
 - The mock serves all three modes:
   - `"none"` and `"starttls"`: the plain IMAP listener (sentinel
     `IMAP`). Its pre-auth `CAPABILITY` reply appends `STARTTLS` to the
-    advertised set; the client refuses to upgrade unless it sees it, and
-    re-issues `CAPABILITY` after the handshake, which no longer lists
-    it. `STARTTLS` replies `OK Begin TLS negotiation now` and the next
+    advertised set. After the handshake, CAPABILITY omits STARTTLS. `STARTTLS` replies `OK Begin TLS negotiation now` and the next
     byte is the TLS handshake; the connection stays Not Authenticated.
     It is `BAD` once encrypted or after authentication. Bytes the
     client pipelined after the `STARTTLS` line (already in the
     server's read buffer, so they would be read as if sent over TLS)
-    get `* BYE` and a close instead of an upgrade. A plaintext client
-    ignores the advertisement (the client upgrades only when its mode is
-    `starttls`), and the post-auth `[CAPABILITY ...]` resp-texts on
-    LOGIN / AUTHENTICATE never carry `STARTTLS`.
+    get `* BYE` and a close instead of an upgrade. The post-auth `[CAPABILITY ...]` response text
+    on LOGIN / AUTHENTICATE omits `STARTTLS`.
   - `"tls"`: the implicit-TLS listener, bound only under
     `--imaps-port` (sentinel `IMAPS`): handshake first, then the same
     greeting over TLS, never offering `STARTTLS`.
@@ -32,13 +22,11 @@ ratatoskr.
     client's side. See `docs/orchestration.md`.
   - A handshake that has not completed within 10 seconds, or is
     interrupted by shutdown, drops the connection.
-- No compression. The client sends `CAPABILITY`, then authenticates;
-  QRESYNC negotiation also requires `ENABLE`.
+- Compression is unsupported. QRESYNC negotiation requires `ENABLE`.
 
 ## Authentication
 
-- The client authenticates with LOGIN (password), XOAUTH2 or
-  OAUTHBEARER, by its configured auth method.
+- The server accepts LOGIN (password), XOAUTH2 and OAUTHBEARER.
 - Every credential and method succeeds (no validation), but the
   credential's identity is parsed and matched against the fixture's
   declared `[[account]]`s. A match rebinds the connection's
@@ -96,7 +84,7 @@ APPENDLIMIT=26214400`.
 - `NAMESPACE` (RFC 2342) - advertised and implemented. Returns the
   personal namespace (`("" "/")`), the other-users namespace
   (`("#user/" "/")`) that surfaces shared folders, and a NIL shared
-  namespace. Drives ratatoskr's shared-folder (A5c) discovery. The
+  namespace. The
   other-users namespace is advertised only when the fixture can ever
   share a mailbox (`Fixture::imap_advertises_other_namespace`: any
   static `[[acl]]`, any change-script `acl_grant`, or a non-personal
@@ -148,8 +136,8 @@ NOT advertised:
 
 ## Folder listing
 
-- The client lists personal folders with `LIST "" "*"`.
-- The client lists other-user and shared namespaces with
+- `LIST "" "*"` lists personal folders.
+- List other-user and shared namespaces with
   `LIST "" "{prefix}*"` for each prefix from NAMESPACE. The mock serves the
   other-users prefix `#user/`: a `LIST "" "#user/*"` enumerates
   mailboxes other accounts have shared with the authenticated one
@@ -233,10 +221,7 @@ NOT advertised:
     VANISHED, one per live message whose `MODSEQ` is above the
     parameter's `modseq` (the filter `UID FETCH (CHANGEDSINCE)`
     applies), numbered in the mailbox as it now is (RFC 7162 3.2.5.1).
-    The client's QRESYNC walk reads these as changed messages; without
-    them a flag-only change on a UID it already holds is never seen on
-    that path (arrivals reconcile through EXISTS and `UID SEARCH ALL`,
-    expunges through VANISHED). Modseq is kept per email, not per
+    This includes flag-only changes. Modseq is kept per email, not per
     mailbox copy, so a change to one mailbox's copy also reports the
     others: an over-report, never a miss.
   - `* FLAGS (\Seen \Flagged \Draft ...)` - supported flags.
@@ -267,20 +252,13 @@ NOT advertised:
 
 ## Inventory and message FETCH
 
-The client's inventory issues `UID FETCH <set> (UID FLAGS ENVELOPE
-RFC822.SIZE MODSEQ)` (`MODSEQ` because the mock reports a nonzero
-`HIGHESTMODSEQ`). It requests native thread attributes only on servers
-advertising `OBJECTID` or `X-GM-EXT-1`; the mock advertises neither.
-
 The mock serves one FETCH row per matched UID; batch size is the
 client's UID set. The mock also supports
 `INTERNALDATE` for the server timestamp and `BODY.PEEK[]` for the
 whole RFC 822 message without setting `\Seen`. A transcript can combine them as
 `UID FETCH 1:* (UID FLAGS INTERNALDATE BODY.PEEK[])`.
 
-- `ENVELOPE` (RFC 3501 7.4.2) must parse and emit - the client reads
-  sender, subject and date from it for inventory. `src/imap.rs`
-  serves it via `render_envelope`.
+- `ENVELOPE` is rendered by `render_envelope` in `src/imap.rs`.
 - The mock emits a nonzero per-message `MODSEQ (<n>)`.
   `Fixture::email_modseq` resolves to
   the change-log counter of the email's last create/update plus one
@@ -292,13 +270,8 @@ whole RFC 822 message without setting `\Seen`. A transcript can combine them as
   advances. When `CHANGEDSINCE` is present the mock also auto-appends
   `MODSEQ` to the response even if the client did not list it
   (RFC 7162 3.1.4.1).
-- The client's raw body read is a `UID FETCH <uid> (BODY.PEEK[]<offset.count>)`
-  in chunks (the first is `<0.4194304>`), answered by `BODY[]<offset>`
-  data. The client also uses whole-message `BODY.PEEK[]` reads. The
-  request can omit the `UID` item, and the client keys
-  each response on its UID: a response without one counts as "no
-  answer for that UID", which it reports as a missing message (an
-  expunged message). RFC 3501 6.4.8 / RFC 9051 6.4.9 require the UID
+- `BODY.PEEK[]<offset.count>` returns partial `BODY[]<offset>` data.
+  RFC 3501 6.4.8 / RFC 9051 6.4.9 require the UID
   data item in every FETCH response a UID command causes, so the mock
   always emits `UID` first, listed or not.
 - A session with QRESYNC enabled can request the VANISHED modifier,
@@ -354,21 +327,15 @@ respectively. A FETCH can request both names for a section.
 
 ## Message fetching - delta / CONDSTORE
 
-- The client's UID poller enumerates new UIDs in bounded windows
-  with `UID SEARCH UID <lo>:<hi>`.
-- CONDSTORE delta uses `UID FETCH 1:* (UID FLAGS MODSEQ) (CHANGEDSINCE
-  <modseq>)`. The mock keeps messages whose modseq exceeds the given
-  value. The basic flag sweep fetches `(UID FLAGS)` in batches.
-- A QRESYNC delta reads changed FETCH rows and earlier removals from
-  `SELECT (QRESYNC (...))`. The account-level delta does not issue a
-  second FETCH with `VANISHED`.
-- A QRESYNC walk uses `UID SEARCH ALL` when the updated baseline count
-  differs from `EXISTS`. The search enumerates the live UIDs for the
-  membership diff.
+- `UID SEARCH UID <lo>:<hi>` enumerates live UIDs within a window.
+- `UID FETCH 1:* (UID FLAGS MODSEQ) (CHANGEDSINCE <modseq>)` returns
+  messages whose modseq exceeds the given value.
+- `SELECT (QRESYNC (...))` reports changed FETCH rows and earlier removals.
+  `UID SEARCH ALL` returns current membership.
 
 ## Search / UID SEARCH
 
-The client uses these UID SEARCH criteria:
+Supported UID SEARCH criteria
 
 - `ALL` enumerates live UIDs and is also the default message filter.
   `UID <set>` covers numeric polling windows, subdivided inventory
@@ -542,10 +509,9 @@ has no `MODSEQ` criterion in the mock, so it is not an enabler here.
   LIST, CREATE, RENAME, DELETE, STATUS, MYRIGHTS, GETACL, the COPY /
   MOVE target and the APPEND mailbox) and every SEARCH string operand. A synchronizing `{n}`
   is answered `+ Ready for literal data` before its octets are read.
-  The client's command writer sends a literal for any string it cannot
-  quote. One command may occupy at most 1 MiB, lines and literals
+  One command may occupy at most 1 MiB, lines and literals
   together: a `{n}` past that is refused with a tagged `BAD` instead
-  of `+`, so the client sends nothing; a line past it closes the
+  of `+`. A line past the limit closes the
   connection with `* BYE`, since it cannot be skipped. `{n+}`
   (LITERAL+) is not advertised: its octets are consumed and the
   command refused `BAD`. The mock reads commands as UTF-8 (a
@@ -553,8 +519,6 @@ has no `MODSEQ` criterion in the mock, so it is not an enabler here.
   or literal that is not is a tagged `BAD` after the command is framed,
   so the next command is read in step.
 - All lines end `\r\n`.
-- The client decodes the structured NAMESPACE response before listing
-  foreign namespace prefixes. See "Shared folders".
 
 ## Mutation surface
 
@@ -651,8 +615,7 @@ protocol's change feed on the same fixture.
   COPYUID untagged and before the expunges (RFC 6851 section 4.3
   advises it), so a client learns the destination UIDs before hearing
   the sources are gone; RFC 6851 section 4.4 requires the
-  HIGHESTMODSEQ. The client's MOVE handling reads the untagged COPYUID and
-  keeps a tagged HIGHESTMODSEQ alongside it. A MOVE that moved nothing
+  HIGHESTMODSEQ. A MOVE that moved nothing
   sends neither code, only `OK UID MOVE completed`. COPY keeps COPYUID
   on its tagged OK.
 - Neither COPY nor MOVE sends `COPYUID` when the viewer lacks `r` on
@@ -688,18 +651,18 @@ protocol's change feed on the same fixture.
 
 ## Out of scope
 
-- Plain (non-`UID`) `MOVE`; the client moves with `UID MOVE`.
+- Plain (non-`UID`) `MOVE`. Use `UID MOVE`.
 - NOTIFY, COMPRESS.
 - SETACL / DELETEACL / LISTRIGHTS - the ACL surface is read-only
   (`GETACL` / `MYRIGHTS` only; grants are fixture-authored or
   change-script-driven and cannot be changed over the wire). Whether a
   shared folder accepts writes is a different question, and is driven
   by the granted rights - see "Shared folders" below.
-- XLIST - client falls back to LIST + attributes.
+- XLIST.
 
 ## Shared folders (NAMESPACE / ACL, RFC 2342 + 4314)
 
-Drives ratatoskr's shared-folder sync (A5c). A fixture `[[acl]]`
+A fixture `[[acl]]`
 grant shares an owned mailbox with another declared account:
 
 ```toml
@@ -837,7 +800,7 @@ same way an email or mailbox change would surface.
 then revoke) against a live connection; `tests/acl_lifecycle.rs`
 drives it.
 
-## Guarantees the client depends on
+## Wire guarantees
 
 - The greeting is sent on connect.
 - Every FETCH response carries `UID`, listed or not.

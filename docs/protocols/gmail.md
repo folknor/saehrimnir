@@ -1,4 +1,4 @@
-# Ratatoskr's Gmail REST API client surface
+# Gmail REST API mock protocol contract
 
 The Gmail REST wire contract for mail sync, plus Drive attachment hosting
 co-mounted on the same listener (see "Drive attachment hosting"). Handler
@@ -10,11 +10,9 @@ internals are in the module docs of `src/gmail/mail.rs`.
   serves `/gmail/v1/users/me/...` over plain HTTP (`--gmail-port`).
 - People API is its own listener; see `docs/protocols/people.md`.
 - HTTP/1.1, JSON, UTF-8, camelCase keys.
-- Bearer auth on every request. The client refreshes on 401; the mock
-  returns 401 only under `[oauth] enforce = true` (see
-  `docs/protocols/oauth.md`). Reads scope to the bearer's
-  account, falling back to the primary account for a missing or unknown
-  token.
+- Bearer tokens scope requests to their bound account. Missing or unknown
+  tokens fall back to the primary account unless `[oauth] enforce = true`
+  requires a valid bearer (see [OAuth](oauth.md)).
 - The mock never emits 429 on its own and caps no concurrency; a Lua hook
   can stage a 429 (see "Lua hooks").
 - Errors use the Google envelope (`error.code`, `error.message`,
@@ -37,8 +35,7 @@ GET /gmail/v1/users/me/profile
 }
 ```
 
-`historyId` is the History API cursor; the client stores it after every
-cycle.
+`historyId` is the account checkpoint for the History API.
 
 ### Labels
 
@@ -66,9 +63,7 @@ GET /gmail/v1/users/me/labels
 ```
 
 System labels are always present, whether or not a fixture mailbox carries
-the role. The client recognises `INBOX`, `SENT`, `DRAFT`, `TRASH`, `SPAM`,
-`IMPORTANT`, `STARRED` and `UNREAD`; any other `type: "user"` label becomes
-a user-defined tag. User-label create / patch / delete are under "Label
+the role. User-label create / patch / delete are under "Label
 semantics".
 
 ### Thread list
@@ -78,13 +73,9 @@ GET /gmail/v1/users/me/threads
     ?includeSpamTrash=true&q=<gmail query>&maxResults=100&pageToken=<token>
 ```
 
-- `includeSpamTrash`: the client sends `true` on every list. Anything
-  other than `true` / `false` is 400 `invalidArgument`. See "Spam and
-  Trash in the list base".
-- `q`: Gmail search query. The client's inventory and history send none;
-  its search (thread-shaped on this route, message-shaped on the message
-  list) sends the query its encoder builds plus any raw provider query.
-  See "Search (`q`)".
+- `includeSpamTrash` accepts `true` or `false`. Other values return 400
+  `invalidArgument`. See "Spam and Trash in the list base".
+- `q` filters the list using the grammar under "Search (`q`)".
 - `labelIds`: repeat to require all listed label IDs on one matching
   message. A display name goes in a `label:` operand in `q`.
 - `maxResults`: page size, default 100, clamped to 1..500.
@@ -125,15 +116,12 @@ GET /gmail/v1/users/me/threads/{threadId}?format=full
 Returns a thread with nested `messages[]`, each in the "Message model"
 shape.
 
-### Message list (message-centric backfill)
+### Message list
 
 ```
 GET /gmail/v1/users/me/messages
     ?includeSpamTrash=true&q=<gmail query>&maxResults=100&pageToken=<token>
 ```
-
-The Google client is message-centric: it backfills via `messages.list` and
-hydrates each result through `messages.get`.
 
 ```json
 {
@@ -160,28 +148,27 @@ invalidQuery`) whose message names it, never a silent full-list dump.
   `\"` / `\\` escapes. Refused: `AND`, `{...}`, `+word`, `field:(...)`
   groups, every other operator.
 - Operators: `from:` / `to:` (`to:` covers To, Cc and Bcc; a bare mailbox
-  address compares equal, anything else is a word phrase), `subject:`,
+  address compares equal under ASCII case folding, anything else is a word phrase), `subject:`,
   `filename:`, a bare term (senders, recipients, subject, body text and
   HTML text, attachment names), `has:attachment`,
-  `in:inbox|sent|drafts|trash|spam|anywhere`, `label:` (a case-insensitive display
-  name with spaces and `/` optionally written as `-`), `after:`
+  `in:inbox|sent|drafts|trash|spam|anywhere`, `label:` (case-insensitive
+  display name, with exact folded names preferred over matches that
+  replace spaces and `/` with `-`), `after:`
   (inclusive) / `before:` (exclusive) as Unix seconds or `YYYY/M/D` at UTC
   midnight against `internalDate`, and `larger:` / `smaller:` (`K` / `M`,
-  1024-based) against `sizeEstimate`.
-- Text matches whole words, case-insensitively, within one field value,
-  quoted or not: no prefix matching.
-- A thread is listed when one of its messages matches the whole query.
+  1024-based, suffix case-insensitive) strictly against `sizeEstimate`.
+  The `has:`, `in:`, date and size operands must be unquoted.
+- Text matches whole words, case-insensitively, in adjacent order within
+  one field value, with the same rule for quoted and unquoted terms. Bare terms
+  search raw fixture bodies as lossy UTF-8 and structured HTML with
+  tags removed and supported entities decoded.
+- A thread is listed when one of its eligible messages matches both
+  the whole query and every supplied `labelIds` value.
 
 Quote a display name containing punctuation, operator text or non-ASCII
 characters, for example `label:"{OR}:e"`. An opaque label ID matches only
 if it is also a label's display name. Quoted, non-ASCII and nested name
 matching are mock rules whose behavior on live Gmail is unverified.
-
-The client's query encoder emits some shapes ungrouped: an `Or` whose
-operand is a multi-term `And` (or a two-sided date range, or the archive
-expansion) reads as `a AND (b OR c)`, and a `Body` value is emitted bare,
-so a body search for `in:trash` is a folder filter. The mock evaluates the
-query as Gmail would.
 
 ### Message fetch
 
@@ -189,12 +176,10 @@ query as Gmail would.
 GET /gmail/v1/users/me/messages/{messageId}?format=metadata|full|minimal|raw
 ```
 
-`metadata` / `full` / `minimal` all return the "Message model" shape; the
-client parses each leniently. `raw` drops `payload` and emits a top-level
-base64url `raw` field carrying the assembled RFC 822 bytes (the same bytes
-IMAP `BODY[]` and Graph `$value` serve); the client fails the message
-without it. Default format is `full`. Unknown id is 404 (`reason:
-notFound`).
+`metadata`, `full` and `minimal` return the "Message model" shape. `raw`
+drops `payload` and emits a top-level base64url `raw` field carrying the
+assembled RFC 822 bytes (the same bytes IMAP `BODY[]` and Graph `$value`
+serve). The default format is `full`. An unknown id is 404 `notFound`.
 
 ### Attachment fetch
 
@@ -230,17 +215,13 @@ GET /gmail/v1/users/me/history
 }
 ```
 
-The client persists `historyId` between cycles. A 404 on this endpoint (or
-an error mentioning `historyId`) triggers a full re-sync.
-
 `historyId` is the account's change counter plus one, so a freshly loaded
 fixture reports `1` and each transition of that account advances it by one
 (a step touching only another account leaves it alone). Each transition
 newer than `startHistoryId` becomes zero or more records:
 
 - A newly observed message lifetime: `messagesAdded` with the full
-  `message` (the client reads `labelIds` and treats each as a label
-  added).
+  `message`, including its initial `labelIds`.
 - A retired lifetime: `messagesDeleted` with the message id and the
   thread id observed for that lifetime.
 - A label-set change on a surviving message: `labelsAdded` /
@@ -262,22 +243,19 @@ carries the body and labels as observed at the transition boundary (from
 retirement, if the lifetime also ended inside the step), and polling later
 returns that snapshot.
 
-The client drains each record as every add, then every delete, then label
-changes, so one record cannot say "delete X, then add X". A transition is
-therefore cut into a new record exactly where an add follows a delete of
-the same id, with its label deltas on the last cut. A step that destroys
+Within a transition, the mock starts a new record when an add follows
+a delete of the same id, with its label deltas on the last cut. A step that destroys
 and recreates an id reads Destroyed, then Created. The cut records share
 the transition's id, a deliberate mock exception to Gmail's strictly
 increasing record ids: the response `historyId` is the cursor boundary
-(the client checkpoints only that), and a nested message `historyId`
+and a nested message `historyId`
 inside a cut group is not a resume point. Real Gmail never reissues a
 message id, so this is mock-only.
 
 Cursor rules:
 
 - A `startHistoryId` the retained log cannot answer, or one past the
-  current id (never issued), is 404 mentioning `historyId`, driving the
-  full re-sync.
+  current id (never issued), is 404 mentioning `historyId`.
 - Equal to the current id: empty `history[]` with the current id.
 - Present but not a number: `400 invalidArgument`. Omitted or `0` means
   from the seed.
@@ -356,17 +334,6 @@ POST   /gmail/v1/users/me/messages/batchModify
 POST   /gmail/v1/users/me/messages/batchDelete
 ```
 
-The client splits on target: a message target uses `messages/{id}/modify`,
-a thread target `threads/{id}/modify`, and a thread delete issues
-`DELETE /threads/{id}` only when the thread already sits in TRASH (every
-other destroy is a move-to-trash through `modify`). The bulk path posts
-`messages/batchModify` for flag changes and moves and
-`messages/batchDelete` for permanent deletion, up to 1000 ids per request.
-`batchModify` sends `ids`, `addLabelIds` and `removeLabelIds` (either
-label array may be empty). For a larger patch the client splits each label
-array into chunks of up to 100, each applied to the current batch of ids;
-after 404 bisection later chunks continue with the surviving ids.
-
 Bodies are `{ addLabelIds: [...], removeLabelIds: [...] }` (plus `ids` for
 the batch forms). `messages/{id}/modify` answers 200 with the updated
 Message, `threads/{id}/modify` 200 with `{ id, historyId, messages: [...]
@@ -378,15 +345,9 @@ and
 the client judges success by status). A thread the account cannot see is
 `notFound`.
 
-To stage the client's permanent-delete fallback, return
-`{ status = "403", message = "Permanent deletion is forbidden" }` from
-`on("gmail", "batch_delete", fn)`: the mock answers 403 with
-`errors[0].reason = "forbidden"` before deleting anything. Set `reason =
-"insufficientPermissions"` for the other fallback reason, or `reason =
-"domainPolicy"` for a policy refusal the client surfaces as a failure.
-After a scope refusal the client sends `batchModify` with `addLabelIds:
-["TRASH"]` and `removeLabelIds: ["INBOX", "SPAM"]`; declare a trash-role
-mailbox so the mock can apply it.
+The `batch_delete` Lua hook can return status `"403"` before mutation.
+The error reason defaults to `forbidden` and can be set explicitly,
+for example to `insufficientPermissions` or `domainPolicy`.
 
 #### Combined add-and-remove
 
@@ -631,18 +592,8 @@ Co-mounted Drive hosting is not hooked.
 }
 ```
 
-The client looks up these headers case-insensitively: `From`, `To`, `Cc`,
-`Bcc`, `Reply-To`, `Subject`, `Message-ID`, `References`, `In-Reply-To`,
-`List-Unsubscribe`, `List-Unsubscribe-Post`, `Disposition-Notification-To`,
-`Authentication-Results`.
-
-Body data is base64url without padding. The client skips `text/x-amp-html`
-parts and reads `text/vnd.google.email-reaction+json` parts as emoji
-reactions; the mock emits neither.
-
-A part is an attachment when `body.attachmentId` is non-null AND the part
-has a `filename` or a `Content-ID` header. The client deduplicates
-attachments by `attachmentId` when one blob appears in multiple parts.
+Body data is base64url without padding. The mock emits neither AMP HTML
+nor reaction MIME parts.
 
 ### What the mock emits
 
@@ -752,21 +703,13 @@ is not paged (see "History").
 
 ## Drive attachment hosting
 
-Ratatoskr's client hosts an over-limit Gmail attachment in Drive and sends
-a link. Real Drive is a separate host; the client joins every Drive URL to
-a configurable Drive base (default `https://www.googleapis.com`). The mock
-serves Drive on the Gmail listener (paths do not collide with `/gmail/v1`)
-rather than on a listener of its own, whose sentinel name the harness
-would reject. A harness run reaches it only once the consumer points
-`drive_base` at the Gmail endpoint.
+Drive file uploads can stage attachment links for Gmail messages.
 
 - `POST /upload/drive/v3/files?uploadType=resumable` (bearer; any other
   `uploadType` is 400), headers `X-Upload-Content-Type` /
   `X-Upload-Content-Length`, JSON `{ name, mimeType }`. 200 with the
   session URI in `Location`:
-  `{listener base}/upload/drive/v3/files/session/upload-N`. The client
-  admits a session URI only on the Drive base origin and under its
-  `upload/drive/v3/files` subtree. The base is the listener's bound
+  `{listener base}/upload/drive/v3/files/session/upload-N`. The base is the listener's bound
   address, never the request `Host`.
 - `PUT {session}` with `Content-Range: bytes a-b/total` (no bearer: the URI
   is the credential): `308` with `Range: bytes=0-N` and no `Location` until
@@ -780,8 +723,8 @@ would reject. A harness run reaches it only once the consumer points
   unknown or committed session is 404.
 - `POST /drive/v3/files/{id}/permissions` (bearer) `{ role: reader |
   commenter | writer, type: anyone | domain (+domain) | user / group
-  (+emailAddress) }` returns 200 `{ kind, id }` (the client needs a JSON
-  body before it reads the link). Recorded on the file.
+  (+emailAddress) }` returns 200 `{ kind, id }` and records the permission
+  on the file.
 - `GET /drive/v3/files/{id}` (bearer, `fields` ignored) returns the file
   with `webViewLink` on the listener base. A file of another account is
   404.

@@ -6,14 +6,11 @@
 //! `POST {me | users/{user}}/translateExchangeIds`, and converts a
 //! returned EWS id back.
 //!
-//! The mock's EWS handle for a mailbox record is `ews.` followed by the
-//! lowercase hex of the REST id: a pure function, so every surface agrees
-//! on one object's identity (a REST id a change script reissues aliases
-//! the same way on both sides). Hex keeps the handle free of whitespace
-//! and control characters whatever the fixture id holds, which the client
-//! requires of a translated id. The handle is untyped: a message and a
-//! mailbox may share a REST id, and EWS types the handle by position (an
-//! `ItemId` resolves only to a message, a `FolderId` only to a mailbox).
+//! Folders and unmoved messages use `ews.` plus the lowercase hex of
+//! the REST id. A moved message appends its decimal move count. EWS
+//! types the base handle by position, so a message and a mailbox may
+//! share a REST id. A suffixed item handle never names a folder.
+//! Hex keeps whitespace and control characters out of the handle.
 //! Public ids may never start `ews.` (the loader refuses one), so a handle
 //! is never ambiguous with the public tree.
 
@@ -27,12 +24,12 @@ use axum::{
 use serde_json::{Value, json};
 
 use super::{AppState, error, ok_json};
-use crate::fixture::{EWS_HANDLE_PREFIX, Fixture};
+use crate::fixture::{EWS_HANDLE_PREFIX, Email, Fixture};
 
 /// Graph's per-request cap on `inputIds`.
 pub const MAX_INPUTS: usize = 1000;
 
-/// The EWS handle of a mailbox record's REST id.
+/// Base handle for a folder or an unmoved message.
 pub fn encode(rest_id: &str) -> String {
     use std::fmt::Write;
     rest_id
@@ -43,10 +40,13 @@ pub fn encode(rest_id: &str) -> String {
         })
 }
 
-/// The REST id an EWS handle names, when `ews` is one.
+/// Decode only a base handle. Folder selectors must reject item suffixes.
 pub fn decode(ews: &str) -> Option<String> {
-    let hex = ews.strip_prefix(EWS_HANDLE_PREFIX)?;
-    if hex.is_empty() || hex.len() % 2 != 0 {
+    decode_hex(ews.strip_prefix(EWS_HANDLE_PREFIX)?)
+}
+
+fn decode_hex(hex: &str) -> Option<String> {
+    if hex.is_empty() || hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let bytes = (0..hex.len())
@@ -56,14 +56,48 @@ pub fn decode(ews: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Whether `rest_id` names a message or a mailbox of `account_id`. A
-/// message's REST id is its Graph item id (`Email::graph_id`).
-fn names_record(fixture: &Fixture, account_id: &str, rest_id: &str) -> bool {
-    fixture.graph_email(account_id, rest_id).is_some()
-        || fixture
-            .mailboxes
-            .iter()
-            .any(|m| m.id == rest_id && m.account_id == account_id)
+/// An item handle at a particular transition boundary, including for
+/// messages no longer live when streaming notifications are delivered.
+pub(crate) fn item_handle(graph_id: &str, generation: u64) -> String {
+    let base = encode(graph_id);
+    if generation == 0 {
+        base
+    } else {
+        format!("{base}.{generation}")
+    }
+}
+
+/// Resolve a mailbox ItemId against the live Graph item, including after
+/// a draft content replacement. Only its current generation is usable.
+pub(crate) fn resolve_item<'a>(fixture: &'a Fixture, handle: &str) -> Option<&'a Email> {
+    let payload = handle.strip_prefix(EWS_HANDLE_PREFIX)?;
+    let (hex, suffix) = match payload.split_once('.') {
+        Some((hex, suffix)) => (hex, Some(suffix)),
+        None => (payload, None),
+    };
+    let graph_id = decode_hex(hex)?;
+    let email = fixture.emails.iter().find(|e| e.graph_id() == graph_id)?;
+    let generation = fixture.ews_generation(&email.account_id, &graph_id);
+    let expected = (generation != 0).then(|| generation.to_string());
+    (suffix == expected.as_deref()).then_some(email)
+}
+
+fn to_handle(fixture: &Fixture, account: &str, rest: &str) -> Option<String> {
+    if fixture.graph_email(account, rest).is_some() {
+        return Some(item_handle(rest, fixture.ews_generation(account, rest)));
+    }
+    fixture
+        .mailboxes_for(account)
+        .any(|m| m.id == rest)
+        .then(|| encode(rest))
+}
+
+fn to_rest(fixture: &Fixture, account: &str, handle: &str) -> Option<String> {
+    if let Some(email) = resolve_item(fixture, handle).filter(|e| e.account_id == account) {
+        return Some(email.graph_id().to_string());
+    }
+    // A retired base ItemId can still be a live FolderId.
+    decode(handle).filter(|id| fixture.mailboxes_for(account).any(|m| m.id == *id))
 }
 
 pub fn router() -> Router<AppState> {
@@ -129,15 +163,15 @@ fn translate(fixture: &Fixture, account_id: &str, body: &Value) -> Response {
     let value: Vec<Value> = inputs
         .iter()
         .map(|&input| {
-            let rest = if to_ews {
-                Some(input.to_string())
+            let target = if to_ews {
+                to_handle(fixture, account_id, input)
             } else {
-                decode(input)
+                to_rest(fixture, account_id, input)
             };
-            match rest.filter(|r| names_record(fixture, account_id, r)) {
-                Some(rest) => json!({
+            match target {
+                Some(id) => json!({
                     "sourceId": input,
-                    "targetId": if to_ews { encode(&rest) } else { rest },
+                    "targetId": id,
                 }),
                 None => json!({
                     "sourceId": input,

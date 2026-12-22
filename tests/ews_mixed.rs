@@ -6,7 +6,8 @@
 //! a client builds them.
 //!
 //! Covers per-input `translateExchangeIds` verdicts and account scope (a
-//! mailbox and a message sharing a REST id), the lossless round trip of
+//! mailbox and a message sharing a REST id), queued move handles across
+//! Graph moves and a draft edit, stale item refusals, the lossless round trip of
 //! a mailbox message through a public folder and back (Cc, Message-ID,
 //! HTML body and attachment kept; `$draft` and the owner reaction
 //! dropped; attachment ids re-minted), an authored public item landing
@@ -163,6 +164,191 @@ async fn translate_exchange_ids_is_per_input_and_account_scoped() {
 
     let (status, _) = translate(&app, "me", &["m-rich"], "restId", "restImmutableEntryId").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+async fn move_rich(app: &axum::Router, folder: &str) {
+    let (status, out) = send(
+        app,
+        "POST",
+        "/v1.0/me/messages/m-rich/move",
+        "application/json",
+        json!({"destinationId": folder}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{out}");
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["id"], "m-rich");
+}
+
+async fn rich_handle(app: &axum::Router) -> String {
+    let (_, v) = translate(app, "me", &["m-rich"], "restId", "ewsId").await;
+    v["value"][0]["targetId"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn queued_moves_keep_each_handle_through_draft_replacement_and_deletion() {
+    let h = handle();
+    let app = app(&h);
+    // The fixture starts with two memberships. Narrowing to one is
+    // not a single-folder move.
+    move_rich(&app, "inbox").await;
+    let first = rich_handle(&app).await;
+    assert_eq!(first, encode("m-rich"));
+    let sub = ews_op(
+        &app,
+        r#"<m:Subscribe><m:StreamingSubscriptionRequest SubscribeToAllFolders="true">
+<t:EventTypes><t:EventType>MovedEvent</t:EventType><t:EventType>ModifiedEvent</t:EventType>
+<t:EventType>DeletedEvent</t:EventType></t:EventTypes>
+</m:StreamingSubscriptionRequest></m:Subscribe>"#,
+    )
+    .await;
+    let sub_id = ews::xml::element_text(&sub, "SubscriptionId").unwrap();
+
+    move_rich(&app, "archive").await;
+    let second = rich_handle(&app).await;
+    assert_ne!(first, second);
+    let (status, out) = send(
+        &app,
+        "PATCH",
+        "/v1.0/me/messages/m-rich",
+        "application/json",
+        json!({"subject": "Edited draft"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(rich_handle(&app).await, second);
+    move_rich(&app, "inbox").await;
+    let third = rich_handle(&app).await;
+    assert_ne!(third, first);
+    assert_ne!(third, second);
+
+    let future = format!("{first}.3");
+    let malformed = format!("{first}.02");
+    let (_, v) = translate(
+        &app,
+        "me",
+        &[&first, &second, &future, &malformed, &third],
+        "ewsId",
+        "restId",
+    )
+    .await;
+    for i in 0..4 {
+        assert_eq!(
+            v["value"][i]["errorDetails"]["code"],
+            "ErrorInvalidIdMalformed"
+        );
+    }
+    assert_eq!(v["value"][4]["targetId"], "m-rich");
+    let (_, v) = translate(
+        &app,
+        "users/shared%40example.com",
+        &[&third],
+        "ewsId",
+        "restId",
+    )
+    .await;
+    assert!(v["value"][0].get("errorDetails").is_some());
+    for stale in [&first, &second, &future, &malformed] {
+        let out = ews_op(&app, &move_body(stale, "pf-mail")).await;
+        assert_eq!(code(&out), "ErrorItemNotFound", "{out}");
+    }
+    let out = ews_op(&app, &move_body(&third, "pf-mail")).await;
+    assert_eq!(code(&out), "NoError", "{out}");
+    assert_eq!(
+        h.fixture
+            .read()
+            .unwrap()
+            .public_item(&new_item_id(&out))
+            .unwrap()
+            .subject,
+        "Edited draft"
+    );
+
+    // Drain after the mailbox item is gone. Each event must keep the
+    // handle that was current at its own transition.
+    let poll = format!(
+        "<m:GetStreamingEvents><m:SubscriptionIds><t:SubscriptionId>{sub_id}</t:SubscriptionId></m:SubscriptionIds></m:GetStreamingEvents>"
+    );
+    let out = ews_op(&app, &poll).await;
+    assert_eq!(
+        ews::xml::all_element_attr(&out, "OldItemId", "Id"),
+        [first.as_str(), second.as_str()]
+    );
+    assert_eq!(
+        ews::xml::all_element_attr(&out, "ItemId", "Id"),
+        [
+            second.as_str(),
+            second.as_str(),
+            third.as_str(),
+            third.as_str()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn moves_without_subscribers_replay_after_reset() {
+    let h = handle();
+    let app = app(&h);
+    let admin = saehrimnir::routes::router(saehrimnir::routes::AppState::for_test(h));
+    let base = encode("m-rich");
+    move_rich(&app, "inbox").await;
+    move_rich(&app, "archive").await;
+    let moved = rich_handle(&app).await;
+    assert_ne!(moved, base);
+    move_rich(&app, "archive").await;
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/v1.0/me/messages/m-rich/move",
+        "application/json",
+        json!({"destinationId": "shared-inbox"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(rich_handle(&app).await, moved);
+    let (status, _) = send(
+        &admin,
+        "POST",
+        "/test/fixture/reset",
+        "application/json",
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(rich_handle(&app).await, base);
+    let (_, v) = translate(&app, "me", &[&moved], "ewsId", "restId").await;
+    assert!(v["value"][0].get("errorDetails").is_some());
+    move_rich(&app, "inbox").await;
+    move_rich(&app, "archive").await;
+    assert_eq!(rich_handle(&app).await, moved);
+}
+
+#[tokio::test]
+async fn a_move_retires_only_the_item_when_a_folder_shares_its_id() {
+    let mut fixture =
+        saehrimnir::fixture::load(std::path::Path::new("fixtures/ews-mixed-moves.toml")).unwrap();
+    fixture.mailboxes.push(saehrimnir::fixture::Mailbox {
+        id: "m-rich".into(),
+        name: "Same id".into(),
+        role: None,
+        ..fixture.mailboxes[0].clone()
+    });
+    fixture.observe_all();
+    let app = app(&SharedHandles::for_test(fixture));
+    move_rich(&app, "inbox").await;
+    let folder = rich_handle(&app).await;
+    move_rich(&app, "archive").await;
+    let item = rich_handle(&app).await;
+    assert_ne!(item, folder);
+    let (_, v) = translate(&app, "me", &[&folder, &item], "ewsId", "restId").await;
+    assert_eq!(v["value"][0]["targetId"], "m-rich");
+    assert_eq!(v["value"][1]["targetId"], "m-rich");
+
+    let out = ews_op(&app, &move_body(&folder, "pf-mail")).await;
+    assert_eq!(code(&out), "ErrorItemNotFound", "{out}");
+    let out = ews_op(&app, &move_body("pi-1", &item)).await;
+    assert_eq!(code(&out), "ErrorFolderNotFound", "{out}");
+    let out = ews_op(&app, &move_body("pi-1", &folder)).await;
+    assert_eq!(code(&out), "NoError", "{out}");
 }
 
 /// Out of a mailbox into a public folder and back: the message survives

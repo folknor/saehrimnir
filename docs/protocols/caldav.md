@@ -1,6 +1,6 @@
-# Ratatoskr's CalDAV client surface
+# CalDAV mock protocol contract
 
-The CalDAV wire contract the mock serves to ratatoskr's CalDAV client.
+The listener serves fixture calendars and events over CalDAV.
 The listener projects the same `[[calendar]]` / `[[event]]` fixture
 records Graph, Google and JMAP serve, so a write through any of them is
 visible through the others (a CalDAV PUT surfaces in a Graph
@@ -66,14 +66,12 @@ Depth defaults to 0, and the mock lists at most one level of members.
 
    The mock returns `207 Multi-Status` with `current-user-principal`
    resolving to `/principals/{user}/`. The fallback path
-   responds identically; ratatoskr doesn't redirect so we don't
-   either. A recognized bearer token or a Basic username matching an
+   returns the same multistatus directly. A recognized bearer token or a Basic username matching an
    account id selects the discovered principal. Otherwise discovery uses
    the primary account. An explicit principal URL resolves the account
    named in its path.
 
-2. Depth 0 PROPFIND on `/principals/{user}/`. The client requests the
-   calendar home and the scheduling properties together.
+2. Depth 0 PROPFIND on `/principals/{user}/`. The calendar home and scheduling properties can be requested together.
 
    ```xml
    <propfind xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
@@ -92,9 +90,8 @@ Depth defaults to 0, and the mock lists at most one level of members.
 
 3. PROPFIND on `/calendars/{user}/` with Depth=1 listing
    `resourcetype`, `displayname`, `IC:calendar-color`,
-   `current-user-privilege-set` and `sync-token` (the client's
-   calendar-listing PROPFIND; `CS:getctag`, `supported-report-set` and
-   `supported-calendar-component-set` are served too when asked).
+   `current-user-privilege-set` and `sync-token`. Requests can also select `CS:getctag`,
+   `supported-report-set` and `supported-calendar-component-set`.
    Returns one `<response>` per calendar plus the home collection
    itself (with `resourcetype = collection` only - no `calendar`
    flag). Each calendar response carries `resourcetype =
@@ -160,8 +157,7 @@ properties get a 404 propstat. Query and multiget also accept
 `D:allprop` (base DAV properties, plus any `D:include`) and
 `D:propname` (available names). They default to `getetag` and
 `calendar-data` when the body has no selector. Sync-collection requires
-`D:prop`. Data is the full calendar object, as requested by the client
-with a bare `C:calendar-data` element. Component subsets and recurrence
+`D:prop`. Data is the full calendar object, when requested with a bare `C:calendar-data` element. Component subsets and recurrence
 expansion return 400. Unsupported calendar data formats return 403
 with `C:supported-calendar-data`.
 
@@ -189,8 +185,7 @@ status-only 404 row.
   occurrences skipped). DATE values are read in the zone the request's
   `<C:timezone>` names by TZID, else the collection's zone (RFC 4791
   7.3: the fixture `[[calendar]] time_zone`, or the zone a MKCALENDAR
-  `calendar-timezone` named), else UTC. The client's REPORTs carry no
-  `<C:timezone>`, so the collection zone is what frames them. A
+  `calendar-timezone` named), else UTC. A
   `<C:timezone>` must be an iCalendar object holding exactly one
   VTIMEZONE and no other component, with one TZID and at least one
   STANDARD / DAYLIGHT observance, each closed by its own name and
@@ -221,24 +216,17 @@ status-only 404 row.
   ignored: the bytes served are the raw ones).
 - `<C:prop-filter name="...">` with no test (the property is
   defined), `<C:is-not-defined/>`, or `<C:text-match>` with
-  `collation` and `negate-condition`. The client's event search sends
-  four text-match reports, one each for SUMMARY, DESCRIPTION, LOCATION
-  and ATTENDEE. Each requests `DAV:resourcetype` and `DAV:getetag`,
-  then the client hydrates candidates and filters them locally. Matched
-  against the SERVED iCalendar body, per VEVENT: every prop-filter
+  `collation` and `negate-condition`. Filters match against the SERVED iCalendar body, per VEVENT: every prop-filter
   must hold on the same VEVENT, a nested component's properties (a
   VALARM's DESCRIPTION) are not the event's, a raw multi-VEVENT
   resource matches when any one VEVENT does, and values are
-  TEXT-decoded the way the client decodes them (an undefined escape
+  TEXT-decoded (an undefined escape
   keeps its backslash). A text-match fails on an absent property
   under either polarity; `negate-condition` applies to each
   occurrence. Collations: `i;octet` exact, `i;ascii-casemap` (the
   default) ASCII fold, and `i;unicode-casemap` uses RFC 5051 simple
   titlecase followed by compatibility decomposition (NFKD). Matching
-  compares the resulting keys. The client's local Unicode lowercase
-  search can produce different matches.
-  The report matches a served ATTENDEE URI and the hydrated client
-  matches the percent-decoded mailbox of a `mailto:` attendee. A
+  compares the resulting keys. ATTENDEE matching uses the served URI. A
   served `mailto:ops%2Bday@example.test` matches `ops%2Bday` and
   misses `ops+day`. An unknown collation returns 403
   `<C:supported-collation/>`.
@@ -306,9 +294,7 @@ takes exactly one `<D:sync-token>`, one `<D:sync-level>` (`1`, or
   (destroyed, or moved to another calendar) is a status-only 404 row.
   No change is a 207 with no rows.
 - Any other token (malformed, another collection's, pre-reset, or
-  evicted from the log) is 403 `<D:valid-sync-token/>`. The client
-  surfaces `CursorInvalid` scoped to that calendar's events on this
-  response or on HTTP 410.
+  evicted from the log) is 403 `<D:valid-sync-token/>`.
 - A `<D:limit><D:nresults>` smaller than the result is 507
   `<D:number-of-matches-within-limits/>` (the whole result or none;
   part of it with the head token would lose the rest). No report is
@@ -323,10 +309,7 @@ reports exactly what changed in between (a REPORT during the gap is
 
 A `caldav_empty_report` calendar advertises no `sync-token` (and no
 `sync-collection` in `supported-report-set`), and a sync-collection
-on it is 403 `<D:supported-report/>`: it stages the client's
-empty-pull deletion guard, which lives on the tokenless snapshot
-path, and a token would move the client onto deltas seeded from that
-deliberately empty listing.
+on it is 403 `<D:supported-report/>`.
 
 `GET` on an event URL returns the iCalendar body verbatim with
 the `ETag` header set.
@@ -379,7 +362,7 @@ The structured projection emits one VCALENDAR with a master VEVENT:
   RFC 5545 has no fractional `UNTIL`, so the agreement is to the whole
   second, and a final start inside a DATE's last second is cut on this
   wire only.
-- `RDATE` then `EXDATE` (after `RRULE`, the order the client writes) -
+- `RDATE` then `EXDATE` (after `RRULE`) -
   one line per inclusion and per exclusion: `VALUE=DATE` for an all-day
   series, `TZID=<zone>` wall clock for a zoned one, bare for a floating
   one, UTC otherwise and for a zoned exclusion whose wall clock a fold
@@ -525,9 +508,7 @@ With `[caldav] scheduling = true` (the default), principal PROPFIND
 returns the requested `calendar-user-address-set` (the account's
 `mailto:` address) and `schedule-outbox-URL`
 (`/calendars/{user}/outbox/`). Each property is selected independently.
-The client needs a scheduling address and an outbox URL to offer RSVP.
-A configured Basic login mailbox can supply the address if discovery
-returns none. With scheduling disabled, an explicit request for either
+With scheduling disabled, an explicit request for either
 scheduling property receives a 404 propstat for that property, and the
 outbox POST returns 404.
 
@@ -541,8 +522,7 @@ default. Set `[caldav] schedule_response_xml` to serve a fixture-authored
 body verbatim on every outbox POST. A CalDAV `schedule-response` can
 report separate results using a `response` per recipient, each with a
 `recipient` containing a DAV `href` and a CalDAV `request-status`.
-Use the event organizer's address to stage the result the RSVP client
-checks before its event PUT. The request log captures the Originator
+The request log captures the Originator
 and Recipient headers and the iTIP body. The event PUT persists the
 attendee's PARTSTAT.
 
@@ -578,9 +558,8 @@ precondition. Relocation goes through `MOVE`. The CalDAV PUT also
 refuses a body `UID` other than the URL id (400).
 
 `MOVE` relocates an event between two calendars of one principal
-(RFC 4918 section 9.9). The client attempts a create-only PUT followed
-by source cleanup when MOVE receives a confirmed 405 or 501 refusal.
-The destination PUT would meet the 409 above while the source exists.
+(RFC 4918 section 9.9). A destination PUT would receive 409 while the
+source exists.
 The move is one in-place calendar change recording
 `event_updated`, so the change log reports an update account-wide, a
 tombstone in the calendar it left and a create in the one it joined.
@@ -602,10 +581,8 @@ DELETE removes the event from the fixture and records
 A PUT response carries the new strong ETag only when the body it
 stored is the body a GET will now serve, byte for byte (RFC 4791
 section 5.3.4): the mock stores the parsed record and serves its own
-projection, so a body in any other form gets no ETag and the client
-GETs or PROPFINDs for the validator (the client does not read the PUT
-response ETag). A PUT of the served bytes, edited in the server's own
-form, does get one. MOVE leaves the stored bytes unchanged and returns
+projection. A PUT of the served bytes, edited in the server's own form,
+gets an ETag. MOVE leaves the stored bytes unchanged and returns
 the destination's fresh tag.
 
 An unmodelled verb answers `405 Method Not Allowed` with the
@@ -621,7 +598,7 @@ destroyed in it or moved in or out. Both are monotone: a validator
 never returns to an earlier value, not after change-log eviction and not
 across `POST /test/fixture/reset`. Two resources touched in one
 transition may share a value; a tag is only meaningful against the same
-resource's earlier tag. The client only checks byte equality.
+resource's earlier tag.
 
 ## Edited instances
 
@@ -678,24 +655,16 @@ Bearer header, 401 `invalid_token` for a rejected token); see
   never evaluated: its TZID is resolved from the bundled tzdb, and none
   is emitted.
 
-The client sends no PROPPATCH, ACL,
-free-busy, schedule-inbox or `param-filter` request, and writes RDATE
-values bare, never as a PERIOD.
-
 ## DST folds
 
-CalDAV serves a zoned time in that endpoint's written zone. A DTEND
-under a different TZID keeps that zone, including in a detached VEVENT.
-Range REPORTs time every resource by the body it serves and expand
-recurrence in the DTSTART zone.
+CalDAV emits a zoned endpoint in its written zone. A distinct DTEND
+TZID is preserved, including on a detached VEVENT. Range REPORTs
+normally evaluate the served iCalendar representation, expanding
+recurrence in the DTSTART zone. See the `calendar-query` rules above for fallback
+behavior when the evaluator cannot expand the served body.
 
-RFC 5545 chooses the earlier side when a local time is ambiguous in
-its own zone. An instant on the later side, which only another
-protocol's write or an authored fixture can store (a CalDAV write of
-the same digits resolves to the earlier side), therefore reads back
-earlier by the fold's offset change, from GET and range REPORTs alike,
-while Graph and Google keep the stored instant; a GET-then-PUT of those bytes moves it there. This is an
-accepted wire limitation, not a defect to fix here: the
-mock keeps the zoned form, because a mixed zoned / UTC pair would fail
-the client's end validation and a UTC DTSTART would move recurrence
-expansion out of its zone.
+An ambiguous TZID local time resolves to the earlier instant. When the
+stored instant falls on the later side of a fold, GET and REPORT still
+emit the local time with its TZID. Range matching interprets that local
+time on the earlier side. A PUT of the served time likewise resolves to
+the earlier side, subject to ordinary write validation.

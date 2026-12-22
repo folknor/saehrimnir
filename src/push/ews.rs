@@ -13,7 +13,8 @@ pub struct EwsEvent {
     pub(crate) kind: EwsEventKind,
     pub(crate) object: EventObject,
     pub(crate) parent: FolderId,
-    pub(crate) old_parent: Option<FolderId>,
+    /// Previous object handle and parent, present together on a move.
+    pub(crate) old: Option<(String, FolderId)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +33,7 @@ impl FolderId {
     pub(crate) fn handle(&self) -> String {
         match self {
             Self::Mailbox(id) => exchange_ids::encode(id),
-            // The suffix sits outside the hex grammar for mailbox records
+            // The suffix sits outside the decimal grammar for item moves
             // and inside the ews. namespace reserved from public records.
             Self::Root(account) => format!("{}.root", exchange_ids::encode(account)),
         }
@@ -199,9 +200,9 @@ impl Subscriptions {
                     && sub.folders.as_ref().is_none_or(|folders| {
                         folders.contains(&event.parent)
                             || event
-                                .old_parent
+                                .old
                                 .as_ref()
-                                .is_some_and(|old| folders.contains(old))
+                                .is_some_and(|(_, parent)| folders.contains(parent))
                             || matches!(&event.object, EventObject::Folder(id) if folders.contains(id))
                     })
                 {
@@ -272,22 +273,26 @@ fn item_events(fixture: &Fixture, presence: &[Presence]) -> BTreeMap<String, Vec
             .as_ref()
             .and_then(|place| current.get(&(item_id, place.account_id.as_str())))
             .copied();
-        let old_folders = memberships(change.before.as_ref());
-        let new_folders = memberships(change.after.as_ref());
-        if old_folders.len() == 1
-            && new_folders.len() == 1
-            && let (Some(old), Some(new)) = (old_folders.first(), new_folders.first())
-            && old.0 == new.0
-            && old.1 != new.1
-        {
-            events.entry(new.0.to_string()).or_default().push(EwsEvent {
-                kind: EwsEventKind::Moved,
-                object: EventObject::Item(item_id.to_string()),
-                parent: FolderId::Mailbox(new.1.to_string()),
-                old_parent: Some(FolderId::Mailbox(old.1.to_string())),
-            });
+        if let Some((account, from, to)) = change.ews_move() {
+            // The transition has already advanced this item's generation.
+            // Freeze both ends before another transition can move it again.
+            let generation = fixture.ews_generation(account, item_id);
+            events
+                .entry(account.to_string())
+                .or_default()
+                .push(EwsEvent {
+                    kind: EwsEventKind::Moved,
+                    object: EventObject::Item(exchange_ids::item_handle(item_id, generation)),
+                    parent: FolderId::Mailbox(to.to_string()),
+                    old: Some((
+                        exchange_ids::item_handle(item_id, generation - 1),
+                        FolderId::Mailbox(from.to_string()),
+                    )),
+                });
             continue;
         }
+        let old_folders = memberships(change.before.as_ref());
+        let new_folders = memberships(change.after.as_ref());
         for &(account, folder) in old_folders.union(&new_folders) {
             let kind = match (
                 old_folders.contains(&(account, folder)),
@@ -297,12 +302,14 @@ fn item_events(fixture: &Fixture, presence: &[Presence]) -> BTreeMap<String, Vec
                 (true, false) => EwsEventKind::Deleted,
                 (false, _) => EwsEventKind::Created,
             };
+            let generation = fixture.ews_generation(account, item_id);
+            let item = || EventObject::Item(exchange_ids::item_handle(item_id, generation));
             let list = events.entry(account.to_string()).or_default();
             list.push(EwsEvent {
                 kind,
-                object: EventObject::Item(item_id.to_string()),
+                object: item(),
                 parent: FolderId::Mailbox(folder.to_string()),
-                old_parent: None,
+                old: None,
             });
             if change.before.is_none()
                 && !outgoing.contains(folder)
@@ -311,9 +318,9 @@ fn item_events(fixture: &Fixture, presence: &[Presence]) -> BTreeMap<String, Vec
             {
                 list.push(EwsEvent {
                     kind: EwsEventKind::NewMail,
-                    object: EventObject::Item(item_id.to_string()),
+                    object: item(),
                     parent: FolderId::Mailbox(folder.to_string()),
-                    old_parent: None,
+                    old: None,
                 });
             }
         }
@@ -373,7 +380,7 @@ fn append_folder_event(
             kind,
             object: EventObject::Folder(FolderId::Mailbox(folder.id.clone())),
             parent: folder_parent(folder),
-            old_parent,
+            old: old_parent.map(|parent| (exchange_ids::encode(&folder.id), parent)),
         });
 }
 

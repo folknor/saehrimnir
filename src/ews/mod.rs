@@ -45,8 +45,8 @@
 //! writable (read state, flag, categories, delete, move) with the
 //! folder's `EffectiveRights` enforced; see the public-item writes
 //! section. Streaming events identify the mailbox items and folders touched
-//! by a fixture step. Mailbox moves preserve the Graph id and thus the
-//! translated EWS handle in both ItemId and OldItemId. Public moves
+//! by a fixture step. Mailbox moves preserve the Graph id and capture
+//! distinct EWS handles for ItemId and OldItemId. Public moves
 //! mint fresh ids and are outside the streaming subscription scope.
 //!
 //! `ChangeKey`: an item's is `CK-<FNV-1a of its id>-<write revision>`;
@@ -63,8 +63,8 @@
 //! moves, redirects, streaming events) is
 //! `docs/protocols/ews.md`. Internals: public writes take
 //! the fixture write guard but record no change-log transition (public
-//! items belong to no account), and a mailbox handle is `ews.` + hex of
-//! the REST id (`crate::graph::exchange_ids`).
+//! items belong to no account). Mailbox handles and move generations
+//! are described in [`crate::graph::exchange_ids`].
 
 mod item_read;
 mod public_mail;
@@ -1480,16 +1480,7 @@ fn move_item(state: &AppState, body: &str) -> Response {
         let source_email = if fixture.public_item(&id).is_some() {
             None
         } else {
-            // The handle encodes the Graph item id (`Email::graph_id`,
-            // unique among live emails); resolve it to the email under
-            // the item now.
-            crate::graph::exchange_ids::decode(&id).and_then(|g| {
-                fixture
-                    .emails
-                    .iter()
-                    .find(|em| em.graph_id() == g)
-                    .map(|em| em.id.clone())
-            })
+            exchange_ids::resolve_item(&fixture, &id).map(|email| email.id.clone())
         };
         if let Some(mailbox_id) = &dest_mailbox {
             messages.push_str(&match (&source_email, fixture.public_item(&id)) {
@@ -2020,9 +2011,13 @@ fn get_streaming_events(state: &AppState, headers: &HeaderMap, body: &str) -> Re
 
 fn write_streaming_event(out: &mut String, event: &QueuedEvent) {
     let tag = event.event.kind.element_name();
+    let folder_handle;
     let (object_tag, old_object_tag, object_id) = match &event.event.object {
-        EventObject::Item(id) => ("ItemId", "OldItemId", exchange_ids::encode(id)),
-        EventObject::Folder(id) => ("FolderId", "OldFolderId", id.handle()),
+        EventObject::Item(id) => ("ItemId", "OldItemId", id.as_str()),
+        EventObject::Folder(id) => {
+            folder_handle = id.handle();
+            ("FolderId", "OldFolderId", folder_handle.as_str())
+        }
     };
     let parent_id = event.event.parent.handle();
     let watermark = xml::escape(&event.watermark);
@@ -2031,10 +2026,10 @@ fn write_streaming_event(out: &mut String, event: &QueuedEvent) {
         "<t:{tag}><t:Watermark>{watermark}</t:Watermark><t:TimeStamp>{timestamp}</t:TimeStamp>\
 <t:{object_tag} Id=\"{object_id}\"/><t:ParentFolderId Id=\"{parent_id}\"/>"
     ));
-    if let Some(old_parent) = &event.event.old_parent {
+    if let Some((old_id, old_parent)) = &event.event.old {
         let old_parent = old_parent.handle();
         out.push_str(&format!(
-            "<t:{old_object_tag} Id=\"{object_id}\"/><t:OldParentFolderId Id=\"{old_parent}\"/>"
+            "<t:{old_object_tag} Id=\"{old_id}\"/><t:OldParentFolderId Id=\"{old_parent}\"/>"
         ));
     }
     out.push_str(&format!("</t:{tag}>"));

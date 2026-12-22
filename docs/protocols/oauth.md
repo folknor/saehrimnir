@@ -1,15 +1,9 @@
-# OAuth surface
+# OAuth 2.0 mock protocol contract
 
 Mock OAuth 2.0 provider mounted on the JMAP HTTP listener (the
-JMAP port from the readiness sentinel). The harness passes
-`token_url = http://<jmap_endpoint>/oauth/token` and
-`user_info_url = http://<jmap_endpoint>/oauth/userinfo` to
-ratatoskr's `oauth.exchange_code`; there is no separate listener.
-
-The mock is permissive by design - any well-formed request body
-is accepted, no `client_id` / `client_secret` / `redirect_uri`
-validation. The point is to exercise ratatoskr's code paths, not
-to certify against a real provider.
+JMAP port from the readiness sentinel). Use `/oauth/token` for token exchange and `/oauth/userinfo` for account
+information. The mock accepts well-formed grants without validating
+`client_id`, `client_secret` or `redirect_uri`.
 
 ## Endpoints
 
@@ -182,13 +176,11 @@ in `GET /test/requests` and fires no announce trigger (the response
 file sink still sees it). `POST /test/fixture/reset` clears the
 store along with the request and submission logs.
 
-## Things ratatoskr should ignore (or that are out of scope)
+## Unsupported OAuth features
 
 - No `/oauth/authorize` endpoint. The mock accepts any `code` value
   at `/oauth/token`; drive it headless via the harness.
 - No `/oauth/jwks`, no signed JWTs. Tokens are opaque strings.
-  ratatoskr's OAuth client treats them as opaque too, so there's
-  nothing to verify.
 - No PKCE, no state-parameter checking, no nonce echo.
 - No multiple-account-per-token. A minted token names one account
   for its lifetime; mint a fresh token to change account.
