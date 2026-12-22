@@ -62,7 +62,7 @@ where
 
 /// Hard budget on graceful drain after SIGTERM: a clean shutdown
 /// within about a second.
-const SHUTDOWN_BUDGET: Duration = Duration::from_secs(1);
+pub(crate) const SHUTDOWN_BUDGET: Duration = Duration::from_secs(1);
 
 /// One bound listener socket. `sentinel` is the readiness-file name it
 /// is announced under, or `None` for a listener that binds and serves
@@ -466,7 +466,7 @@ async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
     // budget.
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
-    // JMAP server via axum + watch-driven graceful shutdown.
+    // JMAP server via straumr + watch-driven graceful shutdown.
     tasks.push(spawn_unit(serve_http(
         jmap.listener,
         app,
@@ -540,9 +540,8 @@ async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
     // same `SharedHandles`, each with its own `base_url`, so the
     // Autodiscover URLs a request gets back point at the listener it
     // arrived on. The merge is safe because the EWS router declares no
-    // fallback of its own (axum panics when merging two routers that
-    // both set one) and its three paths do not collide with any Graph
-    // route. The merged routes land OUTSIDE Graph's bearer and
+    // fallback of its own and its three paths do not collide with
+    // any Graph route. The merged routes land OUTSIDE Graph's bearer and
     // request-log layers (those wrap only what `graph::router` built),
     // which is why `ews::router` carries its own bearer layer: under
     // `[oauth] enforce` both mounts refuse a token-less request.
@@ -562,24 +561,22 @@ async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
     // whose session URLs must name the listener's own origin: each mount
     // carries its bound address as the `MountBase` those URLs are built
     // from, never the request Host header.
-    let mount_base = |addr: std::net::SocketAddr| {
-        axum::Extension(crate::cloud::MountBase(format!("http://{addr}")))
-    };
+    let mount_base = |addr: std::net::SocketAddr| crate::cloud::MountBase(format!("http://{addr}"));
     // Each router is built only for a bound listener (`--listeners`).
-    let http: Vec<(Bound, &str, axum::Router)> = [
+    let http: Vec<(Bound, &str, crate::web::Router)> = [
         graph.map(|b| {
             let app = graph::router(graph::AppState {
                 shared: shared.clone(),
             })
             .merge(ews_app(b.addr))
-            .layer(mount_base(b.addr));
+            .extension(mount_base(b.addr));
             (b, "graph", app)
         }),
         gmail.map(|b| {
             let app = gmail::router(gmail::AppState {
                 shared: shared.clone(),
             })
-            .layer(mount_base(b.addr));
+            .extension(mount_base(b.addr));
             (b, "gmail", app)
         }),
         caldav.map(|b| {

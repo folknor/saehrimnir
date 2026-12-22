@@ -353,14 +353,14 @@ impl Inner {
 /// Lowercase-hex SHA-256 over length-prefixed parts (so no two part
 /// lists collide by concatenation).
 fn digest(parts: &[&[u8]]) -> String {
-    use graviola::hashing::{Hash as _, HashContext as _, Sha256};
+    use straumr_tls::hash::{Digest as _, Sha256};
     let mut ctx = Sha256::new();
     for p in parts {
         ctx.update(&(p.len() as u64).to_be_bytes());
         ctx.update(p);
     }
     let mut out = String::with_capacity(64);
-    for byte in ctx.finish().as_ref() {
+    for byte in ctx.finalize().as_ref() {
         use std::fmt::Write as _;
         let _ = write!(out, "{byte:02x}");
     }

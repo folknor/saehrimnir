@@ -27,10 +27,10 @@
 //! different spelling or use a different Unicode mapping locally.
 //! An unknown collation is 403 CALDAV:supported-collation.
 
-use axum::http::StatusCode;
+use http::StatusCode;
 
 use crate::dav::Collation;
-use axum::response::Response;
+use crate::web::Response;
 
 use super::{
     Multistatus, ReportProps, calendar_events, dav_error, event_body, event_href, ical, xml,

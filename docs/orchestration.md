@@ -89,6 +89,16 @@ extension when both files share a stem.
   off also works. Cert generation or the write failing is fatal at
   startup.
 
+## Transport
+
+HTTP listeners serve HTTP/1.1. The `Date` header is fixed at the Unix
+epoch for repeatable responses. Send unencoded request bodies. A
+`Content-Encoding` header causes a 415 before protocol dispatch.
+
+The TLS handshake has a ten-second deadline, including after STARTTLS.
+TLS 1.3 and TLS 1.2 with extended master secret are supported. The
+listeners do not negotiate ALPN or request client certificates.
+
 ## Mock inputs and outputs
 
 Sæhrimnir takes its inputs through CLI flags. Run `sæhrimnir --help`

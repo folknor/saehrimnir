@@ -18,14 +18,8 @@
 //! personalNotes). The client requests a narrower projection for delta
 //! than for list and single reads.
 
-use axum::{
-    Json, Router,
-    body::Body,
-    extract::{Path, RawQuery, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    routing::get,
-};
+use crate::web::{Body, IntoResponse, Json, Path, RawQuery, Response, Router, State, get};
+use http::{HeaderMap, StatusCode};
 use serde_json::{Map, Value, json};
 
 use super::{AppState, error, odata, ok_json};
@@ -371,7 +365,7 @@ fn get_photo_impl(state: &AppState, account_id: &str, contact: &str) -> Response
     match &c.photo {
         Some(ContactPhoto::Inline(inline)) => (
             StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, inline.media_type())],
+            [(http::header::CONTENT_TYPE, inline.media_type())],
             inline.data().to_vec(),
         )
             .into_response(),
@@ -405,7 +399,7 @@ async fn put_photo_impl(
         return o;
     }
     let content_type = headers
-        .get(axum::http::header::CONTENT_TYPE)
+        .get(http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next())
         .map(|v| v.trim().to_ascii_lowercase());
@@ -416,7 +410,7 @@ async fn put_photo_impl(
             "a contact photo must be uploaded as image/jpeg",
         );
     }
-    let Ok(data) = axum::body::to_bytes(body, PHOTO_MAX_BYTES).await else {
+    let Ok(data) = crate::web::to_bytes(body, PHOTO_MAX_BYTES).await else {
         return error(
             StatusCode::BAD_REQUEST,
             "ErrorInvalidImage",
@@ -1273,7 +1267,7 @@ fn create_contact_core(
     let contact = fix.contacts.last().expect("contact just created");
     (
         StatusCode::CREATED,
-        axum::Json(serialize_contact(fix, contact)),
+        crate::web::Json(serialize_contact(fix, contact)),
     )
         .into_response()
 }
@@ -1878,7 +1872,7 @@ fn resolve_folder<'a>(
 
 fn host_or_default(headers: &HeaderMap) -> String {
     headers
-        .get(axum::http::header::HOST)
+        .get(http::header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("graph.microsoft.com")
         .to_string()

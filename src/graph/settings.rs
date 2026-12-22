@@ -25,13 +25,8 @@
 
 use std::collections::HashMap;
 
-use axum::{
-    Json, Router,
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::{get, post},
-};
+use crate::web::{IntoResponse, Json, Path, Query, Response, Router, State, get, post};
+use http::{HeaderMap, StatusCode, header};
 use serde_json::{Value, json};
 
 use super::{AppState, ok_json};
@@ -60,7 +55,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1.0/subscriptions", post(create_subscription))
         .route(
             "/v1.0/subscriptions/{id}",
-            axum::routing::patch(renew_subscription).delete(delete_subscription),
+            crate::web::patch(renew_subscription).delete(delete_subscription),
         )
 }
 
@@ -110,7 +105,7 @@ async fn create_rule(Json(mut body): Json<Value>) -> Response {
         m.entry("id".to_string())
             .or_insert_with(|| Value::String("mock-rule-1".to_string()));
     }
-    (StatusCode::CREATED, axum::Json(body)).into_response()
+    (StatusCode::CREATED, crate::web::Json(body)).into_response()
 }
 
 async fn get_rule(Path((_folder, _rule)): Path<(String, String)>) -> Response {
@@ -251,7 +246,7 @@ async fn create_subscription(
         });
     (
         StatusCode::CREATED,
-        axum::Json(json!({
+        crate::web::Json(json!({
             "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#subscriptions/$entity",
             "id": id,
             "resource": resource,

@@ -17,15 +17,11 @@
 //! every other change-script op uses, over a *live* IMAP connection
 //! opened before the first step and kept open across both of them.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, imap, routes};
@@ -34,7 +30,7 @@ const FIXTURE: &str = "fixtures/imap-acl-lifecycle.toml";
 
 /// JMAP/admin router plus the fixture handle an IMAP connection binds
 /// to, so a step driven over HTTP is observable on the IMAP wire.
-fn harness() -> (axum::Router, saehrimnir::shared::FixtureHandle) {
+fn harness() -> (saehrimnir::web::Router, saehrimnir::shared::FixtureHandle) {
     let fix = fixture::load(std::path::Path::new(FIXTURE)).unwrap();
     let handles = SharedHandles::for_test(fix);
     let handle = std::sync::Arc::clone(&handles.fixture);
@@ -42,12 +38,12 @@ fn harness() -> (axum::Router, saehrimnir::shared::FixtureHandle) {
     (router, handle)
 }
 
-async fn body_json(resp: axum::response::Response) -> Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+async fn body_json(resp: saehrimnir::web::Response) -> Value {
+    let bytes = resp.into_body().bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn get(router: &axum::Router, uri: &str) -> Value {
+async fn get(router: &saehrimnir::web::Router, uri: &str) -> Value {
     let resp = router
         .clone()
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -57,7 +53,7 @@ async fn get(router: &axum::Router, uri: &str) -> Value {
     body_json(resp).await
 }
 
-async fn step(router: &axum::Router, expect: &str) -> (StatusCode, Value) {
+async fn step(router: &saehrimnir::web::Router, expect: &str) -> (StatusCode, Value) {
     let resp = router
         .clone()
         .oneshot(

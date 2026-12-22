@@ -15,13 +15,9 @@
 //! Autodiscover redirect chain (SOAP address then URL redirect then
 //! settings at the target, POX, a loop, unserved paths).
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::ews;
 use saehrimnir::graph::exchange_ids::{decode, encode};
@@ -34,13 +30,13 @@ fn handle() -> SharedHandles {
 }
 
 /// Graph with EWS co-mounted, as `main.rs` serves it.
-fn app(h: &SharedHandles) -> axum::Router {
+fn app(h: &SharedHandles) -> saehrimnir::web::Router {
     saehrimnir::graph::router(saehrimnir::graph::AppState::for_test(h.clone()))
         .merge(ews::router(ews::AppState::for_test(h.clone())))
 }
 
 async fn send(
-    app: &axum::Router,
+    app: &saehrimnir::web::Router,
     method: &str,
     path: &str,
     ct: &str,
@@ -59,11 +55,11 @@ async fn send(
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
-async fn ews_op(app: &axum::Router, inner: &str) -> String {
+async fn ews_op(app: &saehrimnir::web::Router, inner: &str) -> String {
     let body = format!(
         "<?xml version=\"1.0\"?><soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\" \
 xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\" \
@@ -108,7 +104,7 @@ fn new_item_id(out: &str) -> String {
 }
 
 async fn translate(
-    app: &axum::Router,
+    app: &saehrimnir::web::Router,
     prefix: &str,
     ids: &[&str],
     from: &str,
@@ -166,7 +162,7 @@ async fn translate_exchange_ids_is_per_input_and_account_scoped() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
-async fn move_rich(app: &axum::Router, folder: &str) {
+async fn move_rich(app: &saehrimnir::web::Router, folder: &str) {
     let (status, out) = send(
         app,
         "POST",
@@ -179,7 +175,7 @@ async fn move_rich(app: &axum::Router, folder: &str) {
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["id"], "m-rich");
 }
 
-async fn rich_handle(app: &axum::Router) -> String {
+async fn rich_handle(app: &saehrimnir::web::Router) -> String {
     let (_, v) = translate(app, "me", &["m-rich"], "restId", "ewsId").await;
     v["value"][0]["targetId"].as_str().unwrap().to_string()
 }

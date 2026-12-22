@@ -4,14 +4,9 @@
 //! Drive on the Gmail listener, walked the way a client walks them, with the chunk shapes
 //! its resumable drivers send and the replays a lost response causes.
 
-use axum::{
-    Extension,
-    body::Body,
-    http::{HeaderMap, Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{HeaderMap, Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::cloud::MountBase;
 use saehrimnir::shared::SharedHandles;
@@ -24,18 +19,18 @@ fn handles() -> saehrimnir::shared::SharedHandles {
     )
 }
 
-fn graph(shared: &saehrimnir::shared::SharedHandles) -> axum::Router {
+fn graph(shared: &saehrimnir::shared::SharedHandles) -> saehrimnir::web::Router {
     saehrimnir::graph::router(saehrimnir::graph::AppState {
         shared: shared.clone(),
     })
-    .layer(Extension(MountBase(BASE.to_string())))
+    .extension(MountBase(BASE.to_string()))
 }
 
-fn gmail(shared: &saehrimnir::shared::SharedHandles) -> axum::Router {
+fn gmail(shared: &saehrimnir::shared::SharedHandles) -> saehrimnir::web::Router {
     saehrimnir::gmail::router(saehrimnir::gmail::AppState {
         shared: shared.clone(),
     })
-    .layer(Extension(MountBase(BASE.to_string())))
+    .extension(MountBase(BASE.to_string()))
 }
 
 struct Reply {
@@ -51,7 +46,7 @@ impl Reply {
 }
 
 async fn send(
-    app: &axum::Router,
+    app: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     headers: &[(&str, &str)],
@@ -68,7 +63,7 @@ async fn send(
         .unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     Reply {
         status,
         headers,
@@ -81,7 +76,7 @@ fn path_of(url: &str) -> &str {
 }
 
 /// A payload just over one 5 MiB chunk, so the first PUT is
-/// past axum's default body limit and the upload takes two windows.
+/// past the router's default body limit and the upload takes two windows.
 fn payload() -> Vec<u8> {
     (0u32..5 * 1024 * 1024 + 7)
         .map(|i| u8::try_from(i % 251).unwrap())

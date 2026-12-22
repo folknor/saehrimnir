@@ -1,6 +1,6 @@
 //! Graph conditional writes use the shared fixture's durable record revisions.
 
-use axum::http::{HeaderMap, header::IF_MATCH};
+use http::{HeaderMap, header::IF_MATCH};
 
 use crate::fixture::{Fixture, RecordKind};
 

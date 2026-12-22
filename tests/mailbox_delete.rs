@@ -13,15 +13,11 @@
 
 use std::sync::Arc;
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
-use tower::ServiceExt;
 
 use saehrimnir::fixture::{self, Fixture, Mailbox, MutationDiff};
 use saehrimnir::shared::SharedHandles;
@@ -191,7 +187,7 @@ async fn imap_delete_removes_messages_with_the_mailbox() {
 
 // -- Graph -------------------------------------------------------------
 
-async fn send(app: &axum::Router, method: &str, uri: &str) -> (StatusCode, Value) {
+async fn send(app: &saehrimnir::web::Router, method: &str, uri: &str) -> (StatusCode, Value) {
     let resp = app
         .clone()
         .oneshot(
@@ -204,7 +200,7 @@ async fn send(app: &axum::Router, method: &str, uri: &str) -> (StatusCode, Value
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v = if bytes.is_empty() {
         Value::Null
     } else {
@@ -386,7 +382,7 @@ async fn jmap_create_after_destroy_gets_a_fresh_id() {
                 )
                 .await
                 .unwrap();
-            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let bytes = resp.into_body().bytes().await.unwrap();
             let v: Value = serde_json::from_slice(&bytes).unwrap();
             v["methodResponses"][0][1].clone()
         }

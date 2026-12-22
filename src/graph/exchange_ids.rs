@@ -14,13 +14,8 @@
 //! Public ids may never start `ews.` (the loader refuses one), so a handle
 //! is never ambiguous with the public tree.
 
-use axum::{
-    Json, Router,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
-    response::Response,
-    routing::post,
-};
+use crate::web::{Json, Path, Response, Router, State, post};
+use http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
 
 use super::{AppState, error, ok_json};

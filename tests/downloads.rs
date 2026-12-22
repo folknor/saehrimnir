@@ -7,13 +7,9 @@
 
 use std::path::Path;
 
-use axum::{
-    body::Body,
-    http::{HeaderMap, Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{HeaderMap, Request, StatusCode, header};
+use saehrimnir::web::Body;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, routes};
@@ -40,13 +36,7 @@ async fn get_with(
         .unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = resp
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes()
-        .to_vec();
+    let bytes = resp.into_body().bytes().await.unwrap().to_vec();
     (status, headers, bytes)
 }
 
@@ -143,19 +133,14 @@ async fn truncated_body_errors_after_the_prefix() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(hv(resp.headers(), header::CONTENT_LENGTH), "100");
-    let mut body = resp.into_body();
+    let Body::Reader(mut body, Some(100)) = resp.into_body() else {
+        panic!("expected a stream")
+    };
     let mut got = Vec::new();
-    let mut errored = false;
-    while let Some(frame) = body.frame().await {
-        match frame {
-            Ok(f) => got.extend_from_slice(&f.into_data().unwrap()),
-            Err(_) => {
-                errored = true;
-                break;
-            }
-        }
-    }
-    assert!(errored, "a truncated body must end in an error");
+    assert_eq!(
+        body.read_to_end(&mut got).await.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionAborted
+    );
     assert_eq!(
         got,
         PATTERN
@@ -167,7 +152,7 @@ async fn truncated_body_errors_after_the_prefix() {
     );
 }
 
-/// Over a real socket hyper announces the full length, sends the prefix,
+/// Over a real socket the server announces the full length, sends the prefix,
 /// then closes: the shape a client sees from a dropped transfer. A range
 /// resume from the cut point does not span it, so it completes the file.
 #[tokio::test]
@@ -175,9 +160,8 @@ async fn truncated_body_over_tcp_closes_short() {
     let app = routes::router(routes::AppState::for_test(shared()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(saehrimnir::listener::serve_http(listener, app, rx));
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     stream
         .write_all(b"GET /files/cut HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -226,13 +210,7 @@ async fn get_hdrs(
         .unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = resp
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes()
-        .to_vec();
+    let bytes = resp.into_body().bytes().await.unwrap().to_vec();
     (status, headers, bytes)
 }
 
@@ -315,9 +293,6 @@ async fn if_range_gates_the_range() {
 /// resumes under If-Range.
 #[tokio::test]
 async fn https_listener_serves_with_extra_san_and_resumes() {
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, ServerName};
-
     let host = "cvws.icloud-content.com";
     let identity = saehrimnir::tls::make_identity_with(&[host.to_string()]).unwrap();
     let app = saehrimnir::downloads::router(routes::AppState::for_test(shared()));
@@ -330,27 +305,11 @@ async fn https_listener_serves_with_extra_san_and_resumes() {
         std::sync::Arc::clone(&identity.acceptor),
         rx,
     ));
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(CertificateDer::from_pem_slice(identity.cert_pem.as_bytes()).unwrap())
-        .unwrap();
-    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(
-        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls_graviola::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
-    ));
     let fetch = async |req: String| -> Vec<u8> {
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let mut tls = connector
-            .connect(ServerName::try_from(host).unwrap(), tcp)
-            .await
-            .unwrap();
+        let mut tls = tls_client::connect(&identity.cert_pem, host, tcp).await;
         tls.write_all(req.as_bytes()).await.unwrap();
-        // A dropped transfer ends without close_notify, which rustls
+        // A dropped transfer ends without close_notify, which the client
         // reports as an error: keep what arrived before it.
         let mut raw = Vec::new();
         let mut buf = [0u8; 4096];
@@ -417,3 +376,6 @@ fn lua_twin_matches_toml() {
     assert_eq!(a.downloads.len(), 5);
     assert_eq!(a, b);
 }
+
+#[path = "support/tls.rs"]
+mod tls_client;

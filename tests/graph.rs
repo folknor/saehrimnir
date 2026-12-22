@@ -1,22 +1,18 @@
 #![allow(clippy::unwrap_used)]
 
 //! End-to-end Microsoft Graph mail-sync tests against the canonical
-//! fixture, driven via `tower::ServiceExt::oneshot` (no socket bind).
+//! fixture, driven via `Router::oneshot` (no socket bind).
 
 use std::sync::Arc;
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, graph, lua};
 
-fn router() -> axum::Router {
+fn router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
     graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -25,12 +21,12 @@ async fn get_json(uri: &str) -> (StatusCode, Value) {
     get_json_with(router(), uri).await
 }
 
-async fn get_json_with(router: axum::Router, uri: &str) -> (StatusCode, Value) {
+async fn get_json_with(router: saehrimnir::web::Router, uri: &str) -> (StatusCode, Value) {
     get_json_with_consistency(router, uri, None).await
 }
 
 async fn get_json_with_consistency(
-    router: axum::Router,
+    router: saehrimnir::web::Router,
     uri: &str,
     consistency: Option<&str>,
 ) -> (StatusCode, Value) {
@@ -47,12 +43,15 @@ async fn get_json_with_consistency(
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     (status, v)
 }
 
-async fn get_raw(router: axum::Router, uri: &str) -> (StatusCode, Vec<u8>, axum::http::HeaderMap) {
+async fn get_raw(
+    router: saehrimnir::web::Router,
+    uri: &str,
+) -> (StatusCode, Vec<u8>, http::HeaderMap) {
     let resp = router
         .oneshot(
             Request::builder()
@@ -67,11 +66,11 @@ async fn get_raw(router: axum::Router, uri: &str) -> (StatusCode, Vec<u8>, axum:
         .unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, bytes.to_vec(), headers)
 }
 
-fn attach_router() -> axum::Router {
+fn attach_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-attach.toml")).unwrap();
     graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -79,7 +78,7 @@ fn attach_router() -> axum::Router {
 /// Send a request with an optional JSON body and return (status, body).
 /// Clones the router, so the same `app` can be reused across calls.
 async fn send_json(
-    app: &axum::Router,
+    app: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     body: Option<Value>,
@@ -88,7 +87,7 @@ async fn send_json(
 }
 
 async fn send_json_with_headers(
-    app: &axum::Router,
+    app: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     body: Option<Value>,
@@ -115,7 +114,7 @@ async fn send_json_with_headers(
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = if bytes.is_empty() {
         Value::Null
     } else {
@@ -276,7 +275,7 @@ async fn graph_raw_mime_draft_create_then_send() {
         .await
         .unwrap();
     assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
-    let bytes = malformed.into_body().collect().await.unwrap().to_bytes();
+    let bytes = malformed.into_body().bytes().await.unwrap();
     let error: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         error["error"]["code"],
@@ -298,7 +297,7 @@ async fn graph_raw_mime_draft_create_then_send() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["subject"], "Read: your message");
     assert_eq!(
@@ -357,7 +356,7 @@ async fn graph_draft_create_uses_the_named_accounts_live_mailboxes() {
             .await
             .unwrap();
         let status = response.status();
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let bytes = response.into_body().bytes().await.unwrap();
         (status, serde_json::from_slice::<Value>(&bytes).unwrap())
     };
     let mime = saehrimnir::b64::encode(b"Subject: A raw draft\r\n\r\nBody\r\n");
@@ -424,7 +423,7 @@ async fn graph_raw_mime_reply_stays_in_parent_conversation_after_send() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let bytes = response.into_body().bytes().await.unwrap();
     let draft: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(draft["conversationId"], conversation);
     assert_eq!(draft["parentFolderId"], "mbx-drafts");
@@ -472,7 +471,7 @@ async fn graph_json_draft_create_stores_file_attachments_and_refuses_unsupported
         .await
         .unwrap();
     assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
-    let bytes = malformed.into_body().collect().await.unwrap().to_bytes();
+    let bytes = malformed.into_body().bytes().await.unwrap();
     let error: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(error["error"]["code"], "BadRequest");
 
@@ -623,7 +622,7 @@ async fn graph_settings_stubs() {
 /// Folder CRUD needs a Deleted Items folder: a Graph DELETE is
 /// recoverable and moves the folder there (see `delete_folder_core`), so
 /// an account without one refuses the delete as a fixture gap.
-fn router_with_deleted_items() -> axum::Router {
+fn router_with_deleted_items() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/mailbox-delete.toml")).unwrap();
     graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -874,7 +873,7 @@ async fn graph_patch_message_updates_flags() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["isRead"], true);
     assert_eq!(v["flag"]["flagStatus"], "flagged");
@@ -929,7 +928,7 @@ async fn graph_move_message_changes_parent_folder() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["parentFolderId"], "mbx-archive");
 
@@ -1008,7 +1007,7 @@ async fn graph_batch_hydrates_messages() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     let responses = v["responses"].as_array().unwrap();
     assert_eq!(responses.len(), 3);
@@ -1054,7 +1053,7 @@ async fn graph_batch_routes_writes() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     let responses = v["responses"].as_array().unwrap();
     let by_id = |id: &str| responses.iter().find(|r| r["id"] == id).unwrap();
@@ -1642,7 +1641,7 @@ async fn child_folders_for_top_level_folder() {
 
 // ── Reactive-callback tests ────────────────────────────────────────
 
-fn router_with_lua_scenario(scenario: &str) -> axum::Router {
+fn router_with_lua_scenario(scenario: &str) -> saehrimnir::web::Router {
     let (fixture, dispatcher) = lua::load_source_with_dispatcher(scenario, "@cb").unwrap();
     graph::router(
         graph::AppState::for_test(SharedHandles::for_test(fixture))
@@ -1650,7 +1649,7 @@ fn router_with_lua_scenario(scenario: &str) -> axum::Router {
     )
 }
 
-async fn get_json_via(router: axum::Router, uri: &str) -> (StatusCode, Value) {
+async fn get_json_via(router: saehrimnir::web::Router, uri: &str) -> (StatusCode, Value) {
     let resp = router
         .oneshot(
             Request::builder()
@@ -1663,7 +1662,7 @@ async fn get_json_via(router: axum::Router, uri: &str) -> (StatusCode, Value) {
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
@@ -1863,7 +1862,7 @@ async fn graph_middleware_records_request_log_entries() {
 
 // ── Calendar surface (Microsoft Graph) ──────────────────────────────
 
-fn calendar_router() -> axum::Router {
+fn calendar_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
     graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -1871,7 +1870,9 @@ fn calendar_router() -> axum::Router {
 /// Router over the RSVP fixture (`calendar-rsvp-small.toml`), whose
 /// account address (`self@example.test`) is itself an attendee of
 /// `ev-rsvp`. Optionally wires a shared request log.
-fn rsvp_router_with_log(log: Option<saehrimnir::request_log::RequestLog>) -> axum::Router {
+fn rsvp_router_with_log(
+    log: Option<saehrimnir::request_log::RequestLog>,
+) -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/calendar-rsvp-small.toml")).unwrap();
     let state = graph::AppState::for_test(SharedHandles::for_test(fix));
     let state = match log {
@@ -1882,7 +1883,7 @@ fn rsvp_router_with_log(log: Option<saehrimnir::request_log::RequestLog>) -> axu
 }
 
 async fn json_request(
-    router: axum::Router,
+    router: saehrimnir::web::Router,
     method: &str,
     uri: &str,
     body: Option<Value>,
@@ -1903,7 +1904,7 @@ async fn json_request(
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = if bytes.is_empty() {
         Value::Null
     } else {
@@ -2411,7 +2412,7 @@ async fn graph_delete_event_404s_unknown_id() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+    let bytes = saehrimnir::web::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -2934,7 +2935,7 @@ async fn graph_calendar_mutations_round_trip_through_delta() {
 
 // ── Contact sync ─────────────────────────────────────────────────────
 
-fn router_contacts() -> axum::Router {
+fn router_contacts() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-contacts-small.toml")).unwrap();
     graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -3531,7 +3532,7 @@ async fn graph_contact_delta_refuses_links_from_before_fixture_reset() {
     assert_contact_sync_state_gone(graph, &link_path(&steady, "@odata.deltaLink")).await;
 }
 
-async fn assert_contact_sync_state_gone(app: axum::Router, path: &str) {
+async fn assert_contact_sync_state_gone(app: saehrimnir::web::Router, path: &str) {
     let (status, body) = get_json_with(app, path).await;
     assert_eq!(status, StatusCode::GONE, "{path}: {body}");
     assert_eq!(body["error"]["code"], "syncStateNotFound");
@@ -3636,12 +3637,12 @@ async fn graph_contact_child_folders_walk() {
 
 // ── Master categories ───────────────────────────────────────────────
 
-fn categories_router_with_log(log: saehrimnir::request_log::RequestLog) -> axum::Router {
+fn categories_router_with_log(log: saehrimnir::request_log::RequestLog) -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-categories-small.toml")).unwrap();
     graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)).with_request_log(log))
 }
 
-fn categories_router() -> axum::Router {
+fn categories_router() -> saehrimnir::web::Router {
     categories_router_with_log(saehrimnir::request_log::RequestLog::default())
 }
 
@@ -3903,7 +3904,7 @@ async fn graph_category_mutation_records_change_log_transition() {
 
 // ── Calendar recurrence ─────────────────────────────────────────────
 
-fn recurrence_calendar_router() -> axum::Router {
+fn recurrence_calendar_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new(
         "fixtures/calendar-recurrence-small.toml",
     ))
@@ -3962,7 +3963,7 @@ async fn graph_single_instance_event_omits_recurrence() {
 // inner handlers power both path families, scoped to the resolved
 // account.
 
-fn multi_account_graph_router() -> axum::Router {
+fn multi_account_graph_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
     graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -4386,7 +4387,7 @@ async fn graph_users_batch_subrequests_scope_by_account() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     let responses = v["responses"].as_array().unwrap();
     let by_id = |id: &str| responses.iter().find(|r| r["id"] == id).unwrap();
@@ -4910,7 +4911,7 @@ async fn folder_move_reparent_round_trips_through_list() {
 
 // ── Message reactions (singleValueExtendedProperties) ────────────────
 
-fn reactions_router() -> axum::Router {
+fn reactions_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-reactions.toml")).unwrap();
     graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -5301,7 +5302,7 @@ async fn graph_batch_reads_reactions_per_message() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     let responses = v["responses"].as_array().unwrap();
     let by_id = |id: &str| responses.iter().find(|r| r["id"] == id).unwrap();
@@ -5370,7 +5371,7 @@ async fn graph_batch_reads_reactions_from_the_nested_property_collection() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     let responses = v["responses"].as_array().unwrap();
     let by_id = |id: &str| responses.iter().find(|r| r["id"] == id).unwrap();
@@ -5607,12 +5608,12 @@ const RESERVED_MESSAGE_ID: &str = "AAMkAGI2+9/xZ0=";
 const SHARED_OWNER_ENC: &str = "shared%40contoso.com";
 const RESERVED_MESSAGE_ID_ENC: &str = "AAMkAGI2%2B9%2FxZ0%3D";
 
-fn reserved_ids_router() -> axum::Router {
+fn reserved_ids_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-reserved-ids.toml")).unwrap();
     graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
-async fn post_batch(app: axum::Router, body: &Value) -> (StatusCode, Value) {
+async fn post_batch(app: saehrimnir::web::Router, body: &Value) -> (StatusCode, Value) {
     let resp = app
         .oneshot(
             Request::builder()
@@ -5627,7 +5628,7 @@ async fn post_batch(app: axum::Router, body: &Value) -> (StatusCode, Value) {
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
@@ -5761,8 +5762,8 @@ async fn graph_batch_writes_route_through_percent_encoded_ids() {
     let moved_tag = &moved["body"]["@odata.etag"];
     assert_ne!(moved_tag, patched_tag);
 
-    // Persisted, and visible on the direct (axum-decoded) route too -
-    // the hand-rolled `$batch` parser and axum's `Path` extractor must
+    // Persisted, and visible on the direct (router-decoded) route too -
+    // the hand-rolled `$batch` parser and the router's `Path` extractor must
     // agree on what the id is.
     let (status, v) = get_json_with(
         app.clone(),
@@ -5809,7 +5810,7 @@ async fn graph_batch_writes_route_through_percent_encoded_ids() {
 
 // ---------------------------------------------------------------- search
 
-fn search_router() -> axum::Router {
+fn search_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-search.toml")).unwrap();
     graph::router(graph::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -6018,7 +6019,7 @@ const REFERENCES_ID: &str = "String 0x1039";
 // uses it again in the OData filter when recovering the draft.
 const SEND_MARKER_ID: &str = "String {d284110e-3aad-4110-a8c2-7d6bfe324147} Name BifrostSendDraft";
 
-fn send_router() -> (axum::Router, saehrimnir::shared::FixtureHandle) {
+fn send_router() -> (saehrimnir::web::Router, saehrimnir::shared::FixtureHandle) {
     let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
     let handles = SharedHandles::for_test(fix);
     let handle = Arc::clone(&handles.fixture);
@@ -6040,7 +6041,7 @@ fn threaded_draft() -> Value {
     })
 }
 
-async fn message_bytes(app: &axum::Router, id: &str) -> String {
+async fn message_bytes(app: &saehrimnir::web::Router, id: &str) -> String {
     let (status, raw, _) = get_raw(app.clone(), &format!("/v1.0/me/messages/{id}/$value")).await;
     assert_eq!(status, StatusCode::OK);
     String::from_utf8(raw).unwrap()
@@ -6048,7 +6049,7 @@ async fn message_bytes(app: &axum::Router, id: &str) -> String {
 
 /// The threading properties a nested-collection read returns, as
 /// `(id, value)` pairs.
-async fn threading_props(app: &axum::Router, id: &str) -> Vec<(String, String)> {
+async fn threading_props(app: &saehrimnir::web::Router, id: &str) -> Vec<(String, String)> {
     let filter = enc(&format!(
         "id eq '{IN_REPLY_TO_ID}' or id eq '{REFERENCES_ID}'"
     ));
@@ -6622,7 +6623,7 @@ async fn graph_threading_properties_read_any_message_header() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let created: Value = serde_json::from_slice(&bytes).unwrap();
     let id = created["id"].as_str().unwrap().to_string();
     assert_eq!(

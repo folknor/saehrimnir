@@ -2,7 +2,7 @@
 //!
 //! Everything lives here, the process entry included ([`run::run`];
 //! `main.rs` only calls it), so integration tests can drive the router
-//! via `tower::ServiceExt::oneshot` without binding a port, and a
+//! via [`web::Router::oneshot`] without binding a port, and a
 //! consumer depending on this crate can build the binary itself (Cargo
 //! builds only a dependency's library; `main.rs` is a one-line call).
 //!
@@ -16,7 +16,7 @@
 //! - [`fixture`]: canonical types, validation, change logs. [`scenario`]
 //!   pairs a loaded fixture with the optional [`lua`] dispatcher;
 //!   [`shared`] holds the process handles and the locking contract.
-//! - [`listener`], [`request_log`], [`latency`], [`announce`],
+//! - [`web`], [`listener`], [`request_log`], [`latency`], [`announce`],
 //!   [`oauth`], [`push`], [`test_admin`]: the cross-protocol plumbing
 //!   every listener shares.
 //! - [`discovery`], [`downloads`]: unauthenticated routes on the JMAP
@@ -84,4 +84,5 @@ pub mod templates;
 pub mod test_admin;
 pub mod timeutil;
 pub mod tls;
+pub mod web;
 mod windows_zones;

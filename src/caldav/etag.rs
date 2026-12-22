@@ -48,7 +48,7 @@ pub(crate) fn if_match(field: &str, current: Option<&str>) -> IfMatchOutcome {
 /// visible ASCII the whole precondition is malformed and the field read
 /// matches nothing (not even with `*` or a valid tag on another line),
 /// so it fails closed instead of reading as no precondition.
-pub(crate) fn if_match_field(headers: &axum::http::HeaderMap) -> Option<String> {
+pub(crate) fn if_match_field(headers: &http::HeaderMap) -> Option<String> {
     let mut lines = headers.get_all("if-match").iter().peekable();
     lines.peek()?;
     let mut joined = Vec::new();
@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn field_lines_join_and_malformed_bytes_fail_closed() {
-        use axum::http::{HeaderMap, HeaderValue};
+        use http::{HeaderMap, HeaderValue};
         let mut h = HeaderMap::new();
         assert_eq!(if_match_field(&h), None);
         h.append("if-match", HeaderValue::from_static("\"v1\""));

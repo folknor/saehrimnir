@@ -1,30 +1,26 @@
 #![allow(clippy::unwrap_used)]
 
-//! End-to-end tests that drive the router via `tower::ServiceExt::oneshot`
+//! End-to-end tests that drive the router via `Router::oneshot`
 //! without binding a TCP port. Faster than spawning the binary and
 //! sufficient for verifying the wire format - the subprocess + sentinel
 //! + SIGTERM path is exercised by `scripts/smoke.sh`.
 
 use std::sync::Arc;
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, lua, routes};
 
-fn router() -> axum::Router {
+fn router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
     routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
-async fn body_json(resp: axum::response::Response) -> Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+async fn body_json(resp: saehrimnir::web::Response) -> Value {
+    let bytes = resp.into_body().bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 
@@ -86,7 +82,7 @@ async fn participant_identity_get_returns_the_rsvp_address() {
     );
 }
 
-fn send_router() -> axum::Router {
+fn send_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
     routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -591,12 +587,12 @@ async fn session_resource_advertises_core_mail_and_principals() {
 
 // ── JMAP principals (RFC 9670) ──────────────────────────────────────
 
-fn shared_router() -> axum::Router {
+fn shared_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/shared-rights.toml")).unwrap();
     routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
-async fn post_jmap_to(app: axum::Router, envelope: Value) -> Value {
+async fn post_jmap_to(app: saehrimnir::web::Router, envelope: Value) -> Value {
     let resp = app
         .oneshot(
             Request::builder()
@@ -1196,7 +1192,7 @@ async fn thread_changes_projects_email_delta_onto_threads() {
     assert_eq!(v["methodResponses"][0][1]["type"], "cannotCalculateChanges");
 }
 
-fn contacts_router() -> axum::Router {
+fn contacts_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-contacts-small.toml")).unwrap();
     routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -1605,7 +1601,7 @@ async fn contact_card_set_and_changes_round_trip() {
     assert_eq!(v["methodResponses"][0][1]["notFound"], json!([new_id]));
 }
 
-fn attach_router() -> axum::Router {
+fn attach_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-attach.toml")).unwrap();
     routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -1678,7 +1674,7 @@ async fn jmap_download_returns_blob_bytes() {
         .to_str()
         .unwrap();
     assert!(cd.starts_with("attachment; filename*=UTF-8''sample.txt"));
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     assert!(bytes.starts_with(b"attachment payload"));
 }
 
@@ -1808,7 +1804,7 @@ async fn jmap_download_serves_whole_message_rfc822() {
         resp.headers().get(header::CONTENT_TYPE).unwrap(),
         "message/rfc822"
     );
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let body = String::from_utf8(bytes.to_vec()).unwrap();
     assert!(body.contains("Subject: Hello"), "got: {body}");
     assert!(body.contains("First message body."), "got: {body}");
@@ -1864,7 +1860,7 @@ async fn unknown_method_lands_in_response_not_http() {
 
 #[tokio::test]
 async fn malformed_json_yields_400() {
-    // Plain HTTP 400 (axum's Json extractor) - the only non-200 path.
+    // Plain HTTP 400 (the router's Json extractor) - the only non-200 path.
     let resp = router()
         .oneshot(
             Request::builder()
@@ -1929,7 +1925,7 @@ async fn full_initial_sync_dispatch_in_a_single_request() {
 #[tokio::test]
 async fn session_state_matches_session_resource_and_survives_email_set() {
     let app = router();
-    let session = |app: axum::Router| async move {
+    let session = |app: saehrimnir::web::Router| async move {
         let resp = app
             .oneshot(
                 Request::builder()
@@ -1997,10 +1993,9 @@ async fn responses_are_byte_identical_across_runs() {
         .await
         .unwrap()
         .into_body()
-        .collect()
+        .bytes()
         .await
-        .unwrap()
-        .to_bytes();
+        .unwrap();
     let bytes2 = router()
         .oneshot(
             Request::builder()
@@ -2013,16 +2008,15 @@ async fn responses_are_byte_identical_across_runs() {
         .await
         .unwrap()
         .into_body()
-        .collect()
+        .bytes()
         .await
-        .unwrap()
-        .to_bytes();
+        .unwrap();
     assert_eq!(bytes1, bytes2);
 }
 
 // ── Reactive-callback tests ────────────────────────────────────────
 
-fn router_with_lua_scenario(scenario: &str) -> axum::Router {
+fn router_with_lua_scenario(scenario: &str) -> saehrimnir::web::Router {
     let (fixture, dispatcher) = lua::load_source_with_dispatcher(scenario, "@cb-test").unwrap();
     routes::router(
         routes::AppState::for_test(SharedHandles::for_test(fixture))
@@ -2030,13 +2024,16 @@ fn router_with_lua_scenario(scenario: &str) -> axum::Router {
     )
 }
 
-async fn post_jmap(router: axum::Router, body: Value) -> Value {
+async fn post_jmap(router: saehrimnir::web::Router, body: Value) -> Value {
     let resp = post_jmap_response(router, body).await;
     assert_eq!(resp.status(), StatusCode::OK);
     body_json(resp).await
 }
 
-async fn post_jmap_response(router: axum::Router, body: Value) -> axum::response::Response {
+async fn post_jmap_response(
+    router: saehrimnir::web::Router,
+    body: Value,
+) -> saehrimnir::web::Response {
     router
         .oneshot(
             Request::builder()
@@ -2221,7 +2218,7 @@ async fn jmap_callback_ids_absent_when_request_omits_them() {
 
 // ── /test/smtp/submissions ─────────────────────────────────────────
 
-fn router_with_smtp_log(log: saehrimnir::smtp::SubmissionLog) -> axum::Router {
+fn router_with_smtp_log(log: saehrimnir::smtp::SubmissionLog) -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
     routes::router(
         routes::AppState::for_test(SharedHandles::for_test(fix)).with_submission_log(log),
@@ -2361,7 +2358,7 @@ async fn test_smtp_submissions_delete_clears_log() {
 fn router_with_logs(
     smtp_log: saehrimnir::smtp::SubmissionLog,
     request_log: saehrimnir::request_log::RequestLog,
-) -> axum::Router {
+) -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
     routes::router(
         routes::AppState::for_test(SharedHandles::for_test(fix))
@@ -2836,7 +2833,7 @@ async fn test_requests_stable_strips_received_at() {
 
 // ── /oauth/* + /test/oauth/invalidate ───────────────────────────────
 
-fn router_with_token_store(store: saehrimnir::oauth::TokenStore) -> axum::Router {
+fn router_with_token_store(store: saehrimnir::oauth::TokenStore) -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
     routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)).with_token_store(store))
 }
@@ -3201,7 +3198,7 @@ async fn fixture_reset_clears_token_store_too() {
 
 // ── Bearer enforcement ──────────────────────────────────────────────
 
-fn router_with_enforce(store: saehrimnir::oauth::TokenStore) -> axum::Router {
+fn router_with_enforce(store: saehrimnir::oauth::TokenStore) -> saehrimnir::web::Router {
     use saehrimnir::fixture::OAuthConfig;
     let mut fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
     fix.oauth = OAuthConfig {
@@ -3391,7 +3388,12 @@ async fn email_set_rejects_malformed_destroy_without_applying_it() {
     );
 }
 
-async fn jmap_call_on(router: &axum::Router, method: &str, args: Value, call_id: &str) -> Value {
+async fn jmap_call_on(
+    router: &saehrimnir::web::Router,
+    method: &str,
+    args: Value,
+    call_id: &str,
+) -> Value {
     let req_body = json!({
         "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
         "methodCalls": [[method, args, call_id]],
@@ -3993,7 +3995,7 @@ async fn email_set_if_in_state_mismatch_rejects_envelope() {
 // `/me/...`, IMAP, SMTP, Gmail, gcal, People) still scope to the
 // primary - Stage 3 grows per-account routing for them.
 
-fn multi_account_router() -> axum::Router {
+fn multi_account_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
     routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -4780,9 +4782,8 @@ async fn mailbox_set_create_move_round_trips_through_mailbox_get() {
 /// production path's helper so the test would catch a hex-encoding or
 /// wrong-input regression rather than agreeing with itself.
 fn reference_sha256(bytes: &[u8]) -> String {
-    use graviola::hashing::{Hash as _, Sha256};
-    let d = Sha256::hash(bytes);
-    d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    let d = straumr_tls::hash::sha256(bytes);
+    d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 async fn identity_of(fixture_path: &str) -> Value {
@@ -5266,7 +5267,7 @@ async fn mailbox_query_changes_cannot_calculate_and_unknown_account_errors() {
 // well-formed patch whose result is not a valid record. The mock must
 // tell the two apart rather than answering everything with one.
 
-async fn email_update_error(app: &axum::Router, patch: Value) -> Value {
+async fn email_update_error(app: &saehrimnir::web::Router, patch: Value) -> Value {
     let v = jmap_call_on(
         app,
         "Email/set",
@@ -5343,7 +5344,7 @@ async fn email_set_patch_keys_are_json_pointer_unescaped() {
     assert_eq!(kw["a~b"], true, "{kw:?}");
 }
 
-async fn mailbox_update(app: &axum::Router, patch: Value) -> Value {
+async fn mailbox_update(app: &saehrimnir::web::Router, patch: Value) -> Value {
     let v = jmap_call_on(
         app,
         "Mailbox/set",
@@ -5666,7 +5667,7 @@ email({ id = "hi", mailbox_ids = {"in"}, body_text = "sent", sent_at = "1970-01-
     let disabled = router_with_lua_scenario(SCENARIO);
     let enabled =
         router_with_lua_scenario(&format!("{SCENARIO}\njmap({{ stalwart_jmap = true }})"));
-    let session = |app: axum::Router| async move {
+    let session = |app: saehrimnir::web::Router| async move {
         let response = app
             .oneshot(
                 Request::builder()
@@ -5742,7 +5743,7 @@ fn email_sort_scenario() -> String {
         .replace("BODY_D", &"d".repeat(205))
 }
 
-async fn sorted_email_ids(app: &axum::Router, sort: Option<Value>) -> Value {
+async fn sorted_email_ids(app: &saehrimnir::web::Router, sort: Option<Value>) -> Value {
     let mut args = json!({ "accountId": "acct" });
     if let Some(sort) = sort {
         args["sort"] = sort;
@@ -6457,7 +6458,7 @@ async fn email_set_create_keeps_header_properties_and_compose_fields() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let raw = resp.into_body().collect().await.unwrap().to_bytes();
+    let raw = resp.into_body().bytes().await.unwrap();
     let raw = String::from_utf8(raw.to_vec()).unwrap();
     assert!(
         raw.contains("Disposition-Notification-To: test@example.com\r\n"),
@@ -6726,7 +6727,7 @@ async fn imap_deleted_messages_are_invisible_to_jmap() {
     assert_eq!(ch["created"], json!([]), "{ch:?}");
 }
 
-async fn mailbox_changes_on(app: &axum::Router, since: &str) -> Value {
+async fn mailbox_changes_on(app: &saehrimnir::web::Router, since: &str) -> Value {
     let v = jmap_call_on(
         app,
         "Mailbox/changes",
@@ -6737,7 +6738,7 @@ async fn mailbox_changes_on(app: &axum::Router, since: &str) -> Value {
     v["methodResponses"][0][1].clone()
 }
 
-async fn inbox_counts(app: &axum::Router) -> Value {
+async fn inbox_counts(app: &saehrimnir::web::Router) -> Value {
     let v = jmap_call_on(
         app,
         "Mailbox/get",
@@ -6967,7 +6968,7 @@ async fn jmap_header_only_draft_replacement_keeps_the_upload_identity() {
             .unwrap()
     };
     let raw = app.clone().oneshot(download(old_blob)).await.unwrap();
-    let raw = raw.into_body().collect().await.unwrap().to_bytes();
+    let raw = raw.into_body().bytes().await.unwrap();
     let mut spliced = std::str::from_utf8(&raw)
         .unwrap()
         .replace("Subject: Draft subject\r\n", "Subject: Spliced subject\r\n")
@@ -7035,10 +7036,7 @@ async fn jmap_header_only_draft_replacement_keeps_the_upload_identity() {
     assert_eq!(draft["subject"], "Spliced subject");
     let resp = app.oneshot(download(blob)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(
-        resp.into_body().collect().await.unwrap().to_bytes(),
-        spliced.as_slice()
-    );
+    assert_eq!(resp.into_body().bytes().await.unwrap(), spliced.as_slice());
 }
 
 #[tokio::test]
@@ -7090,10 +7088,7 @@ async fn jmap_raw_mime_has_matching_body_structure_values_and_blobs() {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            resp.into_body().collect().await.unwrap().to_bytes(),
-            expected
-        );
+        assert_eq!(resp.into_body().bytes().await.unwrap(), expected);
     }
 }
 

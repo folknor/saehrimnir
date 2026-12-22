@@ -31,7 +31,7 @@ pub struct OdataQuery {
 }
 
 impl OdataQuery {
-    /// Build from an axum `RawQuery` (which is the raw `?...` minus
+    /// Build from a `RawQuery` (which is the raw `?...` minus
     /// the leading `?`). Empty input yields an all-default
     /// `OdataQuery`.
     pub fn parse(raw: Option<&str>) -> Self {

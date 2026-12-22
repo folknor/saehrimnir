@@ -1,12 +1,7 @@
 //! Graph GAL search over the fixture's account-backed user collection.
 
-use axum::{
-    Router,
-    extract::{OriginalUri, RawQuery, State},
-    http::{HeaderMap, StatusCode, header},
-    response::Response,
-    routing::get,
-};
+use crate::web::{OriginalUri, RawQuery, Response, Router, State, get};
+use http::{HeaderMap, StatusCode, header};
 
 use super::{AppState, error, maybe_override, odata, ok_json, profile::serialize_user};
 use crate::lua::req_set_str;

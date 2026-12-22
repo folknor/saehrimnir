@@ -693,67 +693,10 @@ async fn smtp_dispatch_records_request_log_entries() {
     assert!(!end.to_string().contains("body"));
 }
 
-// STARTTLS test: spin up a real TCP listener with TLS, drive it with a
-// tokio-rustls client that trusts everything (the server cert is
-// self-signed so any cert verifier here is a no-op). Confirms the
-// upgrade path doesn't drop bytes and capture works post-upgrade.
+// Upgrade a real TCP connection, verify the published cert and capture DATA.
 mod starttls {
     use super::*;
-    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use rustls::{ClientConfig, DigitallySignedStruct, Error, SignatureScheme};
-    use std::sync::Arc;
     use tokio::net::TcpStream;
-    use tokio_rustls::TlsConnector;
-
-    #[derive(Debug)]
-    struct AcceptAny;
-    impl ServerCertVerifier for AcceptAny {
-        fn verify_server_cert(
-            &self,
-            _: &CertificateDer<'_>,
-            _: &[CertificateDer<'_>],
-            _: &ServerName<'_>,
-            _: &[u8],
-            _: UnixTime,
-        ) -> Result<ServerCertVerified, Error> {
-            Ok(ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            _: &[u8],
-            _: &CertificateDer<'_>,
-            _: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, Error> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-        fn verify_tls13_signature(
-            &self,
-            _: &[u8],
-            _: &CertificateDer<'_>,
-            _: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, Error> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            // Every scheme the server's provider can verify, so the
-            // handshake does not hinge on which key type the cert uses.
-            rustls_graviola::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
-    }
-
-    fn insecure_client_config() -> Arc<ClientConfig> {
-        let cfg =
-            ClientConfig::builder_with_provider(Arc::new(rustls_graviola::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(AcceptAny))
-                .with_no_client_auth();
-        Arc::new(cfg)
-    }
 
     #[tokio::test]
     async fn starttls_upgrade_then_data_round_trip() {
@@ -762,7 +705,8 @@ mod starttls {
         let log = SubmissionLog::new();
         let log_clone = log.clone();
         let (_tx, rx) = watch::channel(false);
-        let acceptor = Arc::new(saehrimnir::tls::make_acceptor().expect("acceptor"));
+        let identity = saehrimnir::tls::make_identity().unwrap();
+        let acceptor = identity.acceptor;
         let server_task = tokio::spawn(async move {
             smtp::serve(
                 listener,
@@ -809,9 +753,7 @@ mod starttls {
         assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("220 "));
 
         // Upgrade.
-        let connector = TlsConnector::from(insecure_client_config());
-        let domain = ServerName::try_from("localhost").unwrap();
-        let mut tls = connector.connect(domain, stream).await.unwrap();
+        let mut tls = tls_client::connect(&identity.cert_pem, "localhost", stream).await;
 
         // EHLO again, AUTH, MAIL, RCPT, DATA over TLS.
         let script = b"\
@@ -829,7 +771,8 @@ mod starttls {
         // Drain whatever the server replied; we just need the
         // connection to close cleanly.
         let mut sink = Vec::new();
-        let _ = tls.read_to_end(&mut sink).await;
+        tls.read_to_end(&mut sink).await.unwrap();
+        assert!(sink.ends_with(b"221 saehrimnir bye\r\n"));
 
         let snap = log.snapshot();
         assert_eq!(snap.len(), 1);
@@ -982,3 +925,6 @@ async fn smtp_no_auth_stays_on_primary() {
     assert_eq!(snap.len(), 1);
     assert_eq!(snap[0].account_id, "account-primary");
 }
+
+#[path = "support/tls.rs"]
+mod tls_client;

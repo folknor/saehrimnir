@@ -52,15 +52,10 @@
 
 use std::sync::Arc;
 
-use axum::{
-    Json, Router,
-    body::Body,
-    extract::{DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
-    http::{HeaderMap, StatusCode, header},
-    middleware::{self, Next},
-    response::{IntoResponse, Response},
-    routing::{get, post},
+use crate::web::{
+    Body, IntoResponse, Json, Next, Path, Request, Response, Router, State, get, post,
 };
+use http::{HeaderMap, StatusCode, header};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -153,7 +148,7 @@ impl AppState {
 ///     test-only admin routes; safe because `run.rs` binds the
 ///     listener on `127.0.0.1` only.
 ///
-/// 404-via-axum-default (no bypass risk):
+/// Unrouted (404):
 ///   - `/jmap/eventsource/...` is advertised in the session
 ///     resource but unrouted here.
 ///
@@ -185,25 +180,19 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/jmap/api",
             post(api)
-                .layer(DefaultBodyLimit::max(jmap_limits::MAX_SIZE_REQUEST))
-                .layer(middleware::from_fn_with_state(
-                    (
-                        Arc::new(Semaphore::new(jmap_limits::MAX_CONCURRENT_REQUESTS)),
-                        "maxConcurrentRequests",
-                    ),
-                    limit_concurrency,
+                .max_body(jmap_limits::MAX_SIZE_REQUEST)
+                .wrap(concurrency(
+                    jmap_limits::MAX_CONCURRENT_REQUESTS,
+                    "maxConcurrentRequests",
                 )),
         )
         .route(
             "/jmap/upload/{account_id}",
             post(upload)
-                .layer(DefaultBodyLimit::max(jmap_limits::MAX_SIZE_UPLOAD))
-                .layer(middleware::from_fn_with_state(
-                    (
-                        Arc::new(Semaphore::new(jmap_limits::MAX_CONCURRENT_UPLOAD)),
-                        "maxConcurrentUpload",
-                    ),
-                    limit_concurrency,
+                .max_body(jmap_limits::MAX_SIZE_UPLOAD)
+                .wrap(concurrency(
+                    jmap_limits::MAX_CONCURRENT_UPLOAD,
+                    "maxConcurrentUpload",
                 )),
         )
         .route("/jmap/ws", get(jmap_ws))
@@ -242,7 +231,7 @@ async fn root() -> &'static str {
 /// `principals` is served narrowly (`Principal/get` only, for
 /// owner-email resolution); the `ShareNotification` family it nominally
 /// unlocks stays `unknownMethod`.
-// The Err variant is an axum `Response` (large); boxing it would break
+// The Err variant is a `Response` (large); boxing it would break
 // the handler's `IntoResponse` impl, so allow rather than shrink. This
 // mirrors `enforce_bearer`, which boxes `Response` where it can.
 #[allow(clippy::result_large_err)]
@@ -529,8 +518,17 @@ fn problem_response(status: StatusCode, problem: &Value) -> Response {
         .into_response()
 }
 
+fn concurrency(
+    max: usize,
+    limit: &'static str,
+) -> impl Fn(Request, Next) -> std::pin::Pin<Box<dyn Future<Output = Response> + Send>> {
+    let slots = Arc::new(Semaphore::new(max));
+    move |request, next| Box::pin(limit_concurrency(Arc::clone(&slots), limit, request, next))
+}
+
 async fn limit_concurrency(
-    State((slots, limit)): State<(Arc<Semaphore>, &'static str)>,
+    slots: Arc<Semaphore>,
+    limit: &'static str,
     request: Request,
     next: Next,
 ) -> Response {
@@ -553,10 +551,10 @@ async fn api(
     State(state): State<AppState>,
     headers: HeaderMap,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    request: Result<Json<JmapRequest>, JsonRejection>,
+    request: Result<Json<JmapRequest>, StatusCode>,
 ) -> Result<Json<JmapResponse>, Response> {
     let Json(req) = request.map_err(|rejection| {
-        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        if rejection == StatusCode::PAYLOAD_TOO_LARGE {
             let status = StatusCode::BAD_REQUEST;
             problem_response(
                 status,
@@ -655,7 +653,7 @@ async fn api(
 /// `urn:ietf:params:jmap:error:forbidden` JSON body. This keeps the
 /// JMAP refusal in the same format as other JMAP request errors.
 ///
-/// Why this is a per-handler helper rather than a tower middleware
+/// Why this is a per-handler helper rather than listener middleware
 /// (see `listener::with_bearer`): the OAuth sub-
 /// routers (`/oauth/token`, `/oauth/userinfo`,
 /// `/test/oauth/invalidate`) are merged into this same router and
@@ -804,7 +802,7 @@ async fn upload(
     headers: HeaderMap,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
     Path(account_id): Path<String>,
-    body: axum::body::Bytes,
+    body: crate::web::Bytes,
 ) -> Response {
     if let Err(deny) = enforce_bearer(&state, &headers) {
         return *deny;
@@ -866,36 +864,51 @@ async fn upload(
 /// ignored (the mock does not serve JMAP method calls over WebSocket
 /// in v0). A close frame, a transport error, or a dropped receiver
 /// tears the registration down.
-async fn jmap_ws(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    ws: axum::extract::ws::WebSocketUpgrade,
-) -> Response {
+async fn jmap_ws(State(state): State<AppState>, headers: HeaderMap, req: Request) -> Response {
     let account_id = {
         let fix = state.shared.fixture.read().expect("fixture lock poisoned");
         crate::oauth::account_from_bearer(&fix, &state.shared.token_store, &headers)
     };
-    // RFC 8887 §3.1: the subprotocol token is "jmap".
-    ws.protocols(["jmap"])
-        .on_upgrade(move |socket| jmap_ws_loop(socket, state, account_id))
+    let Some(head) = req.extensions().get::<straumr_server::OwnedRequestHead>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let policy = straumr_ws::AcceptPolicy::new()
+        .with_endpoint(straumr_ws::Endpoint::Known(straumr_ws::Transport::Plain))
+        .with_protocols(&["jmap"])
+        .expect("valid subprotocol");
+    let reply = match policy.upgrade(&head.view()) {
+        Ok(upgrade) => {
+            let (response, connection) = upgrade.into_parts();
+            let rx = state.shared.push.register_jmap_ws(account_id);
+            straumr_server::web::Reply::upgrade(response, (connection, rx))
+        }
+        Err(refusal) => refusal.response().into(),
+    };
+    let status = StatusCode::from_u16(reply.response().status().as_u16()).expect("HTTP status");
+    (status, Body::Upgrade(Box::new(reply))).into_response()
 }
 
-/// Drive one upgraded JMAP WebSocket: forward push frames from the hub
-/// to the socket, drain inbound frames until close.
-async fn jmap_ws_loop(
-    mut socket: axum::extract::ws::WebSocket,
-    state: AppState,
-    account_id: String,
-) {
-    use axum::extract::ws::Message;
+type Subscription = (
+    straumr_ws::Connection,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+);
 
-    let mut rx = state.shared.push.register_jmap_ws(account_id);
+/// Forward push frames and let the WebSocket driver process control frames.
+pub(crate) async fn jmap_ws_loop(
+    up: straumr_server::web::Upgraded<Box<dyn crate::tls::Stream>>,
+) -> std::io::Result<()> {
+    use straumr_ws::{Message, tokio::WebSocket};
+    let (connection, mut rx) = *up
+        .state
+        .downcast::<Subscription>()
+        .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let mut socket = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
     loop {
         tokio::select! {
             frame = rx.recv() => {
                 match frame {
                     Some(text) => {
-                        if socket.send(Message::Text(text.into())).await.is_err() {
+                        if socket.send(Message::Text(text)).await.is_err() {
                             break;
                         }
                     }
@@ -913,6 +926,7 @@ async fn jmap_ws_loop(
             }
         }
     }
+    Ok(())
 }
 
 /// Percent-encode `s` for use as the value of an RFC 5987

@@ -186,10 +186,9 @@ impl FixtureIdentity {
 
 /// Lowercase-hex SHA-256 of `bytes`.
 fn sha256_hex(bytes: &[u8]) -> String {
-    use graviola::hashing::{Hash as _, Sha256};
-    let digest = Sha256::hash(bytes);
-    let mut out = String::with_capacity(digest.as_ref().len() * 2);
-    for byte in digest.as_ref() {
+    let digest = straumr_tls::hash::sha256(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
         use std::fmt::Write as _;
         // `write!` into a String is infallible; the lint budget here
         // forbids `unwrap`, and dropping the Result is the documented
@@ -2595,7 +2594,8 @@ impl Fixture {
                 )
             });
             log.push(trans);
-            if let Some((gmail_change_labels, graph_changes, listed_events_changed)) = notification {
+            if let Some((gmail_change_labels, graph_changes, listed_events_changed)) = notification
+            {
                 // Removing the last calendar can still change CalendarEvent state.
                 let has_calendars =
                     listed_events_changed || self.calendars_for(&account_id).next().is_some();
@@ -2654,7 +2654,11 @@ impl Fixture {
     fn observe_emails(
         &mut self,
         diff: &MutationDiff,
-    ) -> (Vec<JmapVisibility>, Vec<EmailLabelChange>, HashMap<String, EmailSeen>) {
+    ) -> (
+        Vec<JmapVisibility>,
+        Vec<EmailLabelChange>,
+        HashMap<String, EmailSeen>,
+    ) {
         let gone: HashMap<&str, &str> = diff
             .email_destroyed
             .iter()
@@ -11160,11 +11164,8 @@ mod tests {
 
     #[tokio::test]
     async fn fixture_reset_preserves_live_state_when_uidvalidity_is_exhausted() {
-        use axum::{
-            body::{Body, to_bytes},
-            http::{Request, StatusCode},
-        };
-        use tower::ServiceExt as _;
+        use crate::web::{Body, to_bytes};
+        use http::{Request, StatusCode};
 
         let mut fixture = load(Path::new("fixtures/imap-uid-reset.toml")).unwrap();
         // Use a baseline ledger above 1 to exercise the complete fit

@@ -9,18 +9,14 @@
 //! never-reissued ids, reset dropping the message, and refusals that
 //! mint nothing.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{lua, routes};
 
-fn router() -> axum::Router {
+fn router() -> saehrimnir::web::Router {
     let path = std::path::Path::new("fixtures/jmap-incremental.lua");
     let source = std::fs::read_to_string(path).unwrap();
     let chunk = format!("@{}", path.display());
@@ -29,7 +25,7 @@ fn router() -> axum::Router {
     routes::router(routes::AppState::for_test(handles))
 }
 
-async fn post(router: &axum::Router, uri: &str, body: &Value) -> (StatusCode, Value) {
+async fn post(router: &saehrimnir::web::Router, uri: &str, body: &Value) -> (StatusCode, Value) {
     let resp = router
         .clone()
         .oneshot(
@@ -43,7 +39,7 @@ async fn post(router: &axum::Router, uri: &str, body: &Value) -> (StatusCode, Va
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v = if bytes.is_empty() {
         Value::Null
     } else {
@@ -52,7 +48,7 @@ async fn post(router: &axum::Router, uri: &str, body: &Value) -> (StatusCode, Va
     (status, v)
 }
 
-async fn jmap(router: &axum::Router, method: &str, args: Value) -> Value {
+async fn jmap(router: &saehrimnir::web::Router, method: &str, args: Value) -> Value {
     let body = json!({
         "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
         "methodCalls": [[method, args, "c"]],

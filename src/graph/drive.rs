@@ -14,14 +14,8 @@
 //! because the client admits a plain-http upload URL only on its configured
 //! Graph origin. See `docs/protocols/graph.md` "OneDrive".
 
-use axum::{
-    Extension, Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::{post, put},
-};
+use crate::web::{Bytes, Extension, IntoResponse, Path, Response, Router, State, post, put};
+use http::{HeaderMap, StatusCode, header};
 use serde_json::{Value, json};
 
 use super::{AppState, error, ok_json};
@@ -31,7 +25,7 @@ use crate::cloud::{ChunkError, ChunkOutcome, CloudFile, MountBase, NewSession, P
 /// clock, and nothing expires a session.
 const SESSION_EXPIRY: &str = "2099-01-01T00:00:00Z";
 
-/// Upper bound on one chunk PUT body. The client sends 5 MiB chunks; axum's
+/// Upper bound on one chunk PUT body. The client sends 5 MiB chunks; the router's
 /// 2 MiB default would refuse the first one.
 pub const MAX_CHUNK: usize = 64 * 1024 * 1024;
 
@@ -50,7 +44,7 @@ pub fn upload_router() -> Router<AppState> {
             "/upload/onedrive/{session}",
             put(put_chunk).delete(cancel_session),
         )
-        .layer(DefaultBodyLimit::max(MAX_CHUNK))
+        .max_body(MAX_CHUNK)
 }
 
 fn base(ext: Option<Extension<MountBase>>) -> Result<String, Response> {
@@ -202,14 +196,14 @@ async fn put_chunk(
     {
         Ok(ChunkOutcome::Partial { next }) => (
             StatusCode::ACCEPTED,
-            axum::Json(json!({
+            crate::web::Json(json!({
                 "expirationDateTime": SESSION_EXPIRY,
                 "nextExpectedRanges": [format!("{next}-")],
             })),
         )
             .into_response(),
         Ok(ChunkOutcome::Complete(file)) => {
-            (StatusCode::CREATED, axum::Json(drive_item(&file))).into_response()
+            (StatusCode::CREATED, crate::web::Json(drive_item(&file))).into_response()
         }
         Err(ChunkError::UnknownSession) => error(
             StatusCode::NOT_FOUND,
@@ -279,7 +273,7 @@ fn create_link(state: &AppState, base: &str, account: &str, id: &str, body: &Val
     };
     (
         status,
-        axum::Json(json!({
+        crate::web::Json(json!({
             "id": format!("{id}-link-{n}"),
             "roles": [role],
             "link": {

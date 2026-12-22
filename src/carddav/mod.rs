@@ -50,14 +50,8 @@
 mod query;
 pub mod vcard;
 
-use axum::{
-    Router,
-    body::{Body, Bytes},
-    extract::State,
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, uri::Authority},
-    response::{IntoResponse, Response},
-    routing::any,
-};
+use crate::web::{Body, Bytes, IntoResponse, Response, Router, State, any};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, uri::Authority};
 use serde_json::json;
 
 use crate::caldav::etag::{IfMatchOutcome, if_match, if_match_field};
@@ -79,8 +73,7 @@ impl AppState {
 }
 
 /// Build the CardDAV router. Same single-`any`-fallback shape as
-/// CalDAV since PROPFIND / REPORT are not enumerable via axum's
-/// `MethodFilter`; bearer enforcement layers in front when the
+/// CalDAV for PROPFIND / REPORT. Bearer enforcement layers in front when the
 /// fixture flips `[oauth] enforce`, answering with the bare class
 /// status and challenge (see `crate::oauth::BearerFailure`).
 pub fn router(state: AppState) -> Router {
@@ -344,10 +337,7 @@ fn handle_directory(
             if !root.is(xml::CARDDAV, "addressbook-query") {
                 return (
                     StatusCode::FORBIDDEN,
-                    [(
-                        axum::http::header::CONTENT_TYPE,
-                        "application/xml; charset=utf-8",
-                    )],
+                    [(http::header::CONTENT_TYPE, "application/xml; charset=utf-8")],
                     r#"<D:error xmlns:D="DAV:"><D:supported-report/></D:error>"#,
                 )
                     .into_response();
@@ -629,10 +619,10 @@ async fn handle_get(state: &AppState, path: &str) -> Response {
             Some(c) => {
                 let body = vcard::contact_to_vcard(c);
                 let etag = contact_etag(&fixture, &c.id);
-                Response::builder()
+                http::Response::builder()
                     .status(StatusCode::OK)
                     .header(
-                        axum::http::header::CONTENT_TYPE,
+                        http::header::CONTENT_TYPE,
                         HeaderValue::from_static("text/vcard; charset=utf-8"),
                     )
                     .header("ETag", etag)
@@ -771,7 +761,7 @@ async fn handle_put(
     // canonical card, so it may promise that only when the card it now
     // serves matches the request body. GET, PROPFIND and REPORT expose
     // the validator for the stored representation.
-    let mut response = Response::builder().status(status);
+    let mut response = http::Response::builder().status(status);
     if fixture
         .contacts
         .iter()
@@ -903,14 +893,14 @@ async fn handle_delete(state: &AppState, path: &str, headers: &HeaderMap) -> Res
             ..Default::default()
         }
     });
-    Response::builder()
+    http::Response::builder()
         .status(StatusCode::NO_CONTENT)
         .body(Body::empty())
         .expect("static DELETE response builds")
 }
 
 fn handle_options() -> Response {
-    Response::builder()
+    http::Response::builder()
         .status(StatusCode::OK)
         .header("DAV", "1, 3, addressbook")
         .header("Allow", ALLOW)
@@ -1001,7 +991,7 @@ async fn handle_move(state: &AppState, uri: &Uri, headers: &HeaderMap) -> Respon
         }
     });
     let etag = contact_etag(&fixture, &contact_id);
-    Response::builder()
+    http::Response::builder()
         .status(StatusCode::CREATED)
         .header("ETag", etag)
         .header("Location", dest)

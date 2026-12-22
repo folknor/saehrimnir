@@ -63,12 +63,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use axum::{
-    Json,
-    extract::State,
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
-};
+use crate::web::{IntoResponse, Json, Response, State};
+use http::{HeaderMap, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -354,7 +350,7 @@ pub struct TokenEndpointState {
 pub async fn token_endpoint(
     State(state): State<TokenEndpointState>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: crate::web::Bytes,
 ) -> Response {
     let form = parse_token_body(&headers, &body);
     let grant_type = form.get("grant_type").map(String::as_str).unwrap_or("");
@@ -704,7 +700,7 @@ impl BearerFailure {
         *resp.status_mut() = self.status();
         resp.headers_mut().insert(
             header::WWW_AUTHENTICATE,
-            axum::http::HeaderValue::from_static(self.challenge()),
+            http::HeaderValue::from_static(self.challenge()),
         );
         resp
     }

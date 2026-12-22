@@ -8,13 +8,9 @@
 
 use std::path::Path;
 
-use axum::{
-    body::Body,
-    http::{Method, Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Method, Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{caldav, fixture, gcal, graph, routes, smtp};
@@ -22,11 +18,21 @@ use saehrimnir::{caldav, fixture, gcal, graph, routes, smtp};
 const FIXTURE: &str = "fixtures/calendar-occurrences.toml";
 
 /// gcal, Graph and JMAP routers over one fixture handle.
-fn routers() -> (axum::Router, axum::Router, axum::Router) {
+fn routers() -> (
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+) {
     routers_for(FIXTURE)
 }
 
-fn routers_for(path: &str) -> (axum::Router, axum::Router, axum::Router) {
+fn routers_for(
+    path: &str,
+) -> (
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+) {
     let fix = fixture::load(Path::new(path)).unwrap();
     let handles = SharedHandles::for_test(fix);
     (
@@ -45,7 +51,7 @@ fn routers_for(path: &str) -> (axum::Router, axum::Router, axum::Router) {
 }
 
 async fn http(
-    r: &axum::Router,
+    r: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     body: Option<Value>,
@@ -57,7 +63,7 @@ async fn http(
     let body = body.map_or_else(Body::empty, |v| Body::from(serde_json::to_vec(&v).unwrap()));
     let resp = r.clone().oneshot(req.body(body).unwrap()).await.unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v = if bytes.is_empty() {
         Value::Null
     } else {
@@ -388,7 +394,7 @@ async fn caldav_report(fixture_path: &str, uri: &str, body: &str) -> (StatusCode
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
@@ -623,7 +629,7 @@ DTEND:20260301T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 
 /// A GET with a delta `Prefer` (page size 2), returning the body
 /// and the path of whichever link it carries.
-async fn delta_page(r: &axum::Router, uri: &str) -> (StatusCode, Value) {
+async fn delta_page(r: &saehrimnir::web::Router, uri: &str) -> (StatusCode, Value) {
     let req = Request::builder()
         .method("GET")
         .uri(uri)
@@ -633,7 +639,7 @@ async fn delta_page(r: &axum::Router, uri: &str) -> (StatusCode, Value) {
         .unwrap();
     let resp = r.clone().oneshot(req).await.unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
@@ -686,7 +692,7 @@ async fn graph_delta_walks_occurrences_in_frozen_rounds() {
         .body(Body::empty())
         .unwrap();
     let resp = gr.clone().oneshot(req).await.unwrap();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let again: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(again["value"], page2["value"]);
     let delta = link(&page2, "@odata.deltaLink").unwrap();
@@ -728,7 +734,7 @@ async fn graph_delta_walks_occurrences_in_frozen_rounds() {
         .body(Body::empty())
         .unwrap();
     let resp = gr.clone().oneshot(req).await.unwrap();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let second: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(ids(&second, "value"), ["ev-daily_20260322"]);
     assert_eq!(second["value"][0]["subject"], "Renamed");
@@ -828,7 +834,7 @@ async fn caldav_get(fixture_path: &str, uri: &str) -> String {
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 

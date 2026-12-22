@@ -11,14 +11,10 @@
 //! existing `/test/fixture/step` path, and asserts the push fired with
 //! the real wire shape. Mirrors the `tests/step.rs` style.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{gmail, graph, imap, lua, routes, smtp};
@@ -27,7 +23,12 @@ use tokio::sync::watch;
 /// Build the JMAP / Gmail / Graph routers over one shared handle bag so
 /// a watch / subscription registered on one and a step driven on
 /// another hit the same `PushHub`.
-fn routers() -> (axum::Router, axum::Router, axum::Router, SharedHandles) {
+fn routers() -> (
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+    SharedHandles,
+) {
     let path = std::path::Path::new("fixtures/jmap-incremental.lua");
     let source = std::fs::read_to_string(path).unwrap();
     let chunk = format!("@{}", path.display());
@@ -36,13 +37,25 @@ fn routers() -> (axum::Router, axum::Router, axum::Router, SharedHandles) {
 }
 
 /// Same three-router bag over a TOML fixture.
-fn routers_toml(path: &str) -> (axum::Router, axum::Router, axum::Router, SharedHandles) {
+fn routers_toml(
+    path: &str,
+) -> (
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+    SharedHandles,
+) {
     routers_for(saehrimnir::fixture::load(std::path::Path::new(path)).unwrap())
 }
 
 fn routers_for(
     fix: saehrimnir::fixture::Fixture,
-) -> (axum::Router, axum::Router, axum::Router, SharedHandles) {
+) -> (
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+    SharedHandles,
+) {
     let shared = SharedHandles::for_test(fix);
     let jmap = routes::router(routes::AppState {
         shared: shared.clone(),
@@ -58,12 +71,12 @@ fn routers_for(
     (jmap, gmail_app, graph_app, shared)
 }
 
-async fn body_json(resp: axum::response::Response) -> Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+async fn body_json(resp: saehrimnir::web::Response) -> Value {
+    let bytes = resp.into_body().bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn get(router: &axum::Router, uri: &str) -> Value {
+async fn get(router: &saehrimnir::web::Router, uri: &str) -> Value {
     let resp = router
         .clone()
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -73,7 +86,11 @@ async fn get(router: &axum::Router, uri: &str) -> Value {
     body_json(resp).await
 }
 
-async fn post(router: &axum::Router, uri: &str, body: Value) -> axum::response::Response {
+async fn post(
+    router: &saehrimnir::web::Router,
+    uri: &str,
+    body: Value,
+) -> saehrimnir::web::Response {
     router
         .clone()
         .oneshot(
@@ -89,7 +106,7 @@ async fn post(router: &axum::Router, uri: &str, body: Value) -> axum::response::
 }
 
 /// Drive one `/test/fixture/step` against the JMAP listener.
-async fn step(jmap: &axum::Router, expect: &str) {
+async fn step(jmap: &saehrimnir::web::Router, expect: &str) {
     let resp = post(jmap, "/test/fixture/step", json!({ "expect": expect })).await;
     assert_eq!(resp.status(), StatusCode::OK, "step {expect}");
 }
@@ -405,7 +422,7 @@ async fn graph_validation_token_is_echoed() {
         .unwrap()
         .to_string();
     assert!(ct.starts_with("text/plain"), "content-type was {ct}");
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     assert_eq!(&bytes[..], b"abc-123");
 }
 
@@ -557,7 +574,7 @@ async fn expect_no_frame(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) 
 }
 
 async fn create_subscription(
-    graph_app: &axum::Router,
+    graph_app: &saehrimnir::web::Router,
     resource: &str,
     client_state: &str,
 ) -> String {
@@ -1002,4 +1019,67 @@ async fn imap_silent_store_does_not_hide_an_external_flag_change_from_idle() {
     read_until(&mut client, "a4 OK").await;
     drop(client);
     let _ = task.await;
+}
+
+/// Drive the complete HTTP upgrade, including bytes already read beyond
+/// the head. A masked ping in the same write must get a matching pong.
+#[tokio::test]
+async fn jmap_websocket_wire_upgrade_and_push() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    let (jmap, _, _, _) = routers();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (_stop, rx) = watch::channel(false);
+    tokio::spawn(saehrimnir::listener::serve_http(listener, jmap.clone(), rx));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        let mut request = b"GET /jmap/ws HTTP/1.1\r\nHost: localhost\r\n\
+            Connection: Upgrade\r\nUpgrade: websocket\r\n\
+            Sec-WebSocket-Version: 13\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Protocol: jmap\r\n\r\n"
+            .to_vec();
+        request.extend_from_slice(&[0x89, 0x81, 1, 2, 3, 4, b'x' ^ 1]);
+        tcp.write_all(&request).await.unwrap();
+        let mut reader = BufReader::new(tcp);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(
+                reader.read_line(&mut headers).await.unwrap(),
+                0,
+                "{headers}"
+            );
+        }
+        assert!(headers.starts_with("HTTP/1.1 101 "), "{headers}");
+        let field = |name: &str| {
+            headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim())
+        };
+        assert_eq!(field("Sec-WebSocket-Protocol"), Some("jmap"));
+        assert_eq!(
+            field("Sec-WebSocket-Accept"),
+            Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        );
+        let mut pong = [0; 3];
+        reader.read_exact(&mut pong).await.unwrap();
+        assert_eq!(pong, [0x8a, 1, b'x']);
+        step(&jmap, "new").await;
+        assert_eq!(reader.read_u8().await.unwrap(), 0x81);
+        let len = match reader.read_u8().await.unwrap() {
+            126 => usize::from(reader.read_u16().await.unwrap()),
+            n @ 0..=125 => usize::from(n),
+            n => panic!("unexpected length or mask {n}"),
+        };
+        let mut data = vec![0; len];
+        reader.read_exact(&mut data).await.unwrap();
+        let frame: Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(frame["@type"], "StateChange");
+        assert_eq!(frame["changed"]["account-1"]["Email"], "inc-0.1");
+    })
+    .await
+    .unwrap();
 }

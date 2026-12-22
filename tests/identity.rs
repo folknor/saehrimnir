@@ -4,13 +4,9 @@
 //! sending identities (`[[send_as]]`), plus its cross-protocol link to
 //! Gmail `settings/sendAs`.
 
-use axum::{
-    body::Body,
-    http::{Request, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, gmail, routes};
@@ -19,11 +15,11 @@ fn handle(path: &str) -> SharedHandles {
     SharedHandles::for_test(fixture::load(std::path::Path::new(path)).unwrap())
 }
 
-fn jmap(h: &SharedHandles) -> axum::Router {
+fn jmap(h: &SharedHandles) -> saehrimnir::web::Router {
     routes::router(routes::AppState::for_test(h.clone()))
 }
 
-async fn call(app: axum::Router, calls: Value) -> Value {
+async fn call(app: saehrimnir::web::Router, calls: Value) -> Value {
     let envelope = json!({
         "using": [
             "urn:ietf:params:jmap:core",
@@ -43,7 +39,7 @@ async fn call(app: axum::Router, calls: Value) -> Value {
         )
         .await
         .unwrap();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 
@@ -191,7 +187,7 @@ async fn identity_set_update_round_trips_across_protocols() {
             .await
             .unwrap();
         assert!(resp.status().is_success());
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let bytes = resp.into_body().bytes().await.unwrap();
         serde_json::from_slice::<Value>(&bytes).unwrap()
     };
     let g = get_send_as().await;

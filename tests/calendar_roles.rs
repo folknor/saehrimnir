@@ -11,13 +11,9 @@
 
 use std::path::Path;
 
-use axum::{
-    body::Body,
-    http::{Method, Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Method, Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{caldav, fixture, gcal, graph, routes, smtp};
@@ -25,15 +21,31 @@ use saehrimnir::{caldav, fixture, gcal, graph, routes, smtp};
 const FIXTURE: &str = "fixtures/gcal-roles.toml";
 
 /// Graph, JMAP and CalDAV routers over one fixture handle.
-fn routers() -> (axum::Router, axum::Router, axum::Router) {
+fn routers() -> (
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+) {
     calendar_routers(fixture::load(Path::new(FIXTURE)).unwrap())
 }
 
-fn calendar_routers(fixture: fixture::Fixture) -> (axum::Router, axum::Router, axum::Router) {
+fn calendar_routers(
+    fixture: fixture::Fixture,
+) -> (
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+) {
     routers_for_handles(SharedHandles::for_test(fixture))
 }
 
-fn routers_for_handles(handles: SharedHandles) -> (axum::Router, axum::Router, axum::Router) {
+fn routers_for_handles(
+    handles: SharedHandles,
+) -> (
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+) {
     (
         graph::router(graph::AppState {
             shared: handles.clone(),
@@ -48,7 +60,7 @@ fn routers_for_handles(handles: SharedHandles) -> (axum::Router, axum::Router, a
 }
 
 async fn send(
-    r: &axum::Router,
+    r: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     headers: &[(&str, &str)],
@@ -67,11 +79,16 @@ async fn send(
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
-async fn json_call(r: &axum::Router, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+async fn json_call(
+    r: &saehrimnir::web::Router,
+    method: &str,
+    uri: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     let (status, s) = send(
         r,
         method,
@@ -92,7 +109,7 @@ async fn json_call(r: &axum::Router, method: &str, uri: &str, body: Value) -> (S
     (status, v)
 }
 
-async fn jmap(r: &axum::Router, call: Value) -> Value {
+async fn jmap(r: &saehrimnir::web::Router, call: Value) -> Value {
     let (_, v) = json_call(
         r,
         "POST",
@@ -533,13 +550,17 @@ async fn graph_deleted_literal_default_never_retargets_a_write_or_delta() {
         // deleted before the handler acquires its write guard.
         let (body_started, wait_for_body) = tokio::sync::oneshot::channel();
         let (finish_body, wait_for_finish) = tokio::sync::oneshot::channel();
-        let body = http_body_util::Full::new(axum::body::Bytes::from(event.to_string()))
-            .with_trailers(async move {
-                body_started.send(()).unwrap();
-                wait_for_finish.await.unwrap();
-                None
-            });
-        let request = Request::post(&events).body(Body::new(body)).unwrap();
+        let (reader, mut writer) = tokio::io::duplex(1);
+        let data = event.to_string();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            writer.write_all(data.as_bytes()).await.unwrap();
+            body_started.send(()).unwrap();
+            wait_for_finish.await.unwrap();
+        });
+        let request = Request::post(&events)
+            .body(Body::reader(reader, None))
+            .unwrap();
         let in_flight = tokio::spawn(graph.clone().oneshot(request));
         wait_for_body.await.unwrap();
 

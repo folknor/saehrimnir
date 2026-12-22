@@ -3,10 +3,8 @@
 
 use crate::dav::Collation;
 
-use axum::{
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
+use crate::web::{IntoResponse, Response};
+use http::StatusCode;
 
 use super::{bad_request, contact_etag, segment, vcard, write_card};
 use crate::caldav::xml::{CARDDAV, DAV, Element, Multistatus, PropertySelection};
@@ -29,10 +27,7 @@ impl QueryError {
             Self::Malformed(message) => bad_request(&message),
             Self::Unsupported(condition) => (
                 StatusCode::FORBIDDEN,
-                [(
-                    axum::http::header::CONTENT_TYPE,
-                    "application/xml; charset=utf-8",
-                )],
+                [(http::header::CONTENT_TYPE, "application/xml; charset=utf-8")],
                 format!(
                     r#"<D:error xmlns:D="DAV:" xmlns:C="{CARDDAV}"><C:{condition}/></D:error>"#
                 ),
@@ -337,9 +332,8 @@ impl Card<'_> {
         match self {
             Self::Personal(contact) => contact_etag(fixture, &contact.id),
             Self::Directory(_) => {
-                use graviola::hashing::{Hash, Sha256};
-                let digest = Sha256::hash(body.as_bytes());
-                format!("\"directory-{}\"", crate::b64::encode_url(digest.as_ref()))
+                let digest = straumr_tls::hash::sha256(body.as_bytes());
+                format!("\"directory-{}\"", crate::b64::encode_url(&digest))
             }
         }
     }

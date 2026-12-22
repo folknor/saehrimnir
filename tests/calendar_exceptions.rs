@@ -12,13 +12,9 @@
 
 use std::path::Path;
 
-use axum::{
-    body::Body,
-    http::{Method, Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Method, Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{caldav, fixture, gcal, graph, routes, smtp};
@@ -28,10 +24,10 @@ const FIXTURE: &str = "fixtures/calendar-occurrences.toml";
 const OCC: &str = "ev-night_20260321T220000Z";
 
 struct Routers {
-    gcal: axum::Router,
-    graph: axum::Router,
-    jmap: axum::Router,
-    caldav: axum::Router,
+    gcal: saehrimnir::web::Router,
+    graph: saehrimnir::web::Router,
+    jmap: saehrimnir::web::Router,
+    caldav: saehrimnir::web::Router,
 }
 
 fn routers() -> Routers {
@@ -54,7 +50,7 @@ fn routers() -> Routers {
 }
 
 async fn http(
-    r: &axum::Router,
+    r: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     body: Option<Value>,
@@ -66,7 +62,7 @@ async fn http(
     let body = body.map_or_else(Body::empty, |v| Body::from(serde_json::to_vec(&v).unwrap()));
     let resp = r.clone().oneshot(req.body(body).unwrap()).await.unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v = if bytes.is_empty() {
         Value::Null
     } else {
@@ -75,7 +71,12 @@ async fn http(
     (status, v)
 }
 
-async fn dav(r: &axum::Router, method: &str, uri: &str, body: &str) -> (StatusCode, String) {
+async fn dav(
+    r: &saehrimnir::web::Router,
+    method: &str,
+    uri: &str,
+    body: &str,
+) -> (StatusCode, String) {
     let req = Request::builder()
         .method(Method::from_bytes(method.as_bytes()).unwrap())
         .uri(uri)
@@ -86,7 +87,7 @@ async fn dav(r: &axum::Router, method: &str, uri: &str, body: &str) -> (StatusCo
         .unwrap();
     let resp = r.clone().oneshot(req).await.unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 

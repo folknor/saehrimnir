@@ -64,13 +64,10 @@
 //!   the shared `PushHub` (`crate::push`); the response expiration is a
 //!   fixed far-future value so it stays byte-stable.
 
-use axum::{
-    Router,
-    extract::{Extension, OriginalUri, Path, RawQuery, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    routing::get,
+use crate::web::{
+    Extension, IntoResponse, OriginalUri, Path, RawQuery, Response, Router, State, get,
 };
+use http::{HeaderMap, StatusCode};
 use serde_json::{Map, Value, json};
 
 use super::{AppState, error, ok_json};
@@ -107,7 +104,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/gmail/v1/users/me/labels/{label_id}",
-            axum::routing::patch(patch_label).delete(delete_label),
+            crate::web::patch(patch_label).delete(delete_label),
         )
         .route("/gmail/v1/users/me/threads", get(list_threads))
         // Thread-target mutations. A client mutating a thread routes
@@ -117,7 +114,7 @@ pub fn router() -> Router<AppState> {
         // the shorter route.
         .route(
             "/gmail/v1/users/me/threads/{thread_id}/modify",
-            axum::routing::post(modify_thread),
+            crate::web::post(modify_thread),
         )
         .route(
             "/gmail/v1/users/me/threads/{thread_id}",
@@ -129,24 +126,24 @@ pub fn router() -> Router<AppState> {
         // (matchit 0.8 matches statics before params).
         .route(
             "/gmail/v1/users/me/messages/batchModify",
-            axum::routing::post(batch_modify),
+            crate::web::post(batch_modify),
         )
         .route(
             "/gmail/v1/users/me/messages/batchDelete",
-            axum::routing::post(batch_delete),
+            crate::web::post(batch_delete),
         )
         .route(
             "/gmail/v1/users/me/messages/send",
-            axum::routing::post(send_message),
+            crate::web::post(send_message),
         )
         .route(
             "/gmail/v1/users/me/messages/{message_id}/modify",
-            axum::routing::post(modify_message),
+            crate::web::post(modify_message),
         )
         .route("/gmail/v1/users/me/messages/{message_id}", get(get_message))
         .route("/gmail/v1/users/me/history", get(history))
-        .route("/gmail/v1/users/me/watch", axum::routing::post(watch))
-        .route("/gmail/v1/users/me/stop", axum::routing::post(stop))
+        .route("/gmail/v1/users/me/watch", crate::web::post(watch))
+        .route("/gmail/v1/users/me/stop", crate::web::post(stop))
         .route(
             "/gmail/v1/users/me/messages/{message_id}/attachments/{attachment_id}",
             get(get_attachment),
@@ -199,13 +196,13 @@ fn unique_thread_count(f: &Fixture, account_id: &str) -> usize {
 async fn watch(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Option<axum::Json<Value>>,
+    body: Option<crate::web::Json<Value>>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
     if let Some(r) = hook(&state, "watch", &account_id, &[], &[]) {
         return r;
     }
-    let body = body.map_or(Value::Null, |axum::Json(v)| v);
+    let body = body.map_or(Value::Null, |crate::web::Json(v)| v);
     let topic_name = body
         .get("topicName")
         .and_then(|v| v.as_str())
@@ -426,7 +423,7 @@ fn mailbox_label_error(reason: &str) -> Response {
 async fn create_label(
     State(state): State<AppState>,
     headers: HeaderMap,
-    axum::Json(body): axum::Json<Value>,
+    crate::web::Json(body): crate::web::Json<Value>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
     if let Some(r) = hook(&state, "create_label", &account_id, &[], &[]) {
@@ -506,7 +503,7 @@ async fn patch_label(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(label_id): Path<String>,
-    axum::Json(body): axum::Json<Value>,
+    crate::web::Json(body): crate::web::Json<Value>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
     if let Some(r) = hook(
@@ -1537,7 +1534,7 @@ pub(super) fn parse_thread_id(body: &Value) -> Result<Option<ThreadId>, &'static
 async fn send_message(
     State(state): State<AppState>,
     headers: HeaderMap,
-    axum::Json(body): axum::Json<Value>,
+    crate::web::Json(body): crate::web::Json<Value>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
     let thread_hint = body
@@ -1598,7 +1595,7 @@ async fn send_message(
 
     let fixture = state.fixture();
     match fixture.emails_for(&account_id).find(|e| e.id == message_id) {
-        Some(e) => (StatusCode::OK, axum::Json(message_value(e, &fixture))).into_response(),
+        Some(e) => (StatusCode::OK, crate::web::Json(message_value(e, &fixture))).into_response(),
         None => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "delivered message vanished",
@@ -1646,7 +1643,7 @@ async fn modify_message(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(message_id): Path<String>,
-    axum::Json(body): axum::Json<Value>,
+    crate::web::Json(body): crate::web::Json<Value>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
     let (add, remove) = match label_patch(&body) {
@@ -1727,7 +1724,7 @@ async fn modify_thread(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(thread_id): Path<String>,
-    axum::Json(body): axum::Json<Value>,
+    crate::web::Json(body): crate::web::Json<Value>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
     let (add, remove) = match label_patch(&body) {
@@ -1816,7 +1813,7 @@ async fn delete_thread(
 async fn batch_modify(
     State(state): State<AppState>,
     headers: HeaderMap,
-    axum::Json(body): axum::Json<Value>,
+    crate::web::Json(body): crate::web::Json<Value>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
     let ids = match label_list(&body, "ids") {
@@ -2048,7 +2045,7 @@ pub(super) fn writable_label(fix: &Fixture, account_id: &str, label: &str) -> bo
 async fn batch_delete(
     State(state): State<AppState>,
     headers: HeaderMap,
-    axum::Json(body): axum::Json<Value>,
+    crate::web::Json(body): crate::web::Json<Value>,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
     let ids = match label_list(&body, "ids") {
@@ -2458,7 +2455,7 @@ async fn patch_send_as(
     headers: HeaderMap,
     Path(send_as_email): Path<String>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: axum::body::Bytes,
+    body: crate::web::Bytes,
 ) -> Response {
     let send_as_email_lua = send_as_email.clone();
     if let Some(r) = super::maybe_override(&state, "send_as", move |s| {

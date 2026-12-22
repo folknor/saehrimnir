@@ -39,18 +39,13 @@
 //! last-verb and threading property shapes live in
 //! `extended_properties.rs`.
 
-use axum::{
-    Json, Router,
-    extract::{Path, RawQuery, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
-    response::Response,
-    routing::{get, post},
-};
+use crate::web::{Json, Path, RawQuery, Response, Router, State, get, post};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use serde_json::{Map, Value, json};
 
-use axum::body::Body as AxumBody;
-use axum::http::header;
-use axum::response::IntoResponse;
+use crate::web::Body as HttpBody;
+use crate::web::IntoResponse;
+use http::header;
 
 use super::error_body as batch_error;
 use super::extended_properties as xprops;
@@ -115,7 +110,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/v1.0/me/messages/{message_id}/singleValueExtendedProperties/{property_id}",
-            axum::routing::delete(delete_message_extended_property_me),
+            crate::web::delete(delete_message_extended_property_me),
         )
         .route(
             "/v1.0/me/messages/{message_id}",
@@ -184,7 +179,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/v1.0/users/{user}/messages/{message_id}/singleValueExtendedProperties/{property_id}",
-            axum::routing::delete(delete_message_extended_property_user),
+            crate::web::delete(delete_message_extended_property_user),
         )
         .route(
             "/v1.0/users/{user}/messages/{message_id}",
@@ -1132,7 +1127,7 @@ async fn get_message_attachment_value_impl(
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, att.content_type.clone())],
-        AxumBody::from(att.data.clone()),
+        HttpBody::from(att.data.clone()),
     )
         .into_response()
 }
@@ -1313,7 +1308,7 @@ async fn create_folder_impl(
         create_folder_core(&mut fix, account_id, parent.as_deref(), name)
     };
     match result {
-        Ok(folder) => (StatusCode::CREATED, axum::Json(folder)).into_response(),
+        Ok(folder) => (StatusCode::CREATED, crate::web::Json(folder)).into_response(),
         Err((status, code, message)) => error(status, code, &message),
     }
 }
@@ -1727,7 +1722,7 @@ async fn get_message_impl(
             if let Some(etag) = etag
                 && let Ok(hv) = HeaderValue::from_str(&etag)
             {
-                resp.headers_mut().insert(axum::http::header::ETAG, hv);
+                resp.headers_mut().insert(http::header::ETAG, hv);
             }
             resp
         }
@@ -1789,7 +1784,7 @@ async fn get_message_value_impl(state: AppState, account_id: &str, message_id: &
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain".to_string())],
-        AxumBody::from(bytes),
+        HttpBody::from(bytes),
     )
         .into_response()
 }
@@ -2386,7 +2381,7 @@ async fn move_message_impl(
 async fn create_draft_me(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: crate::web::Bytes,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
     create_draft_impl(state, &account_id, &headers, &body).await
@@ -2396,7 +2391,7 @@ async fn create_draft_user(
     State(state): State<AppState>,
     Path(user): Path<String>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: crate::web::Bytes,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
         Ok(id) => id,
@@ -2560,7 +2555,7 @@ fn create_draft_in(
         Err(r) => Err(r),
     };
     match projected {
-        Ok(value) => (StatusCode::CREATED, axum::Json(value)).into_response(),
+        Ok(value) => (StatusCode::CREATED, crate::web::Json(value)).into_response(),
         Err(r) => error(StatusCode::BAD_REQUEST, r.code, &r.message),
     }
 }
@@ -3394,7 +3389,7 @@ fn internet_message_headers(e: &Email) -> Value {
 
 fn host_or_default(headers: &HeaderMap) -> String {
     headers
-        .get(axum::http::header::HOST)
+        .get(http::header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("127.0.0.1")
         .to_string()

@@ -1,22 +1,18 @@
 #![allow(clippy::unwrap_used)]
 
 //! End-to-end Gmail mail-sync tests against the canonical fixture,
-//! driven via `tower::ServiceExt::oneshot` (no socket bind).
+//! driven via `Router::oneshot` (no socket bind).
 
 use std::sync::Arc;
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::Value;
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, gmail, lua};
 
-fn router() -> axum::Router {
+fn router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap();
     gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -25,7 +21,7 @@ async fn get_json(uri: &str) -> (StatusCode, Value) {
     get_json_with(router(), uri).await
 }
 
-async fn get_json_with(router: axum::Router, uri: &str) -> (StatusCode, Value) {
+async fn get_json_with(router: saehrimnir::web::Router, uri: &str) -> (StatusCode, Value) {
     let resp = router
         .oneshot(
             Request::builder()
@@ -38,27 +34,27 @@ async fn get_json_with(router: axum::Router, uri: &str) -> (StatusCode, Value) {
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     (status, v)
 }
 
-fn attach_router() -> axum::Router {
+fn attach_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/jmap-attach.toml")).unwrap();
     gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
-fn send_router() -> axum::Router {
+fn send_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
     gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
-async fn post_json(router: axum::Router, uri: &str, body: Value) -> (StatusCode, Value) {
+async fn post_json(router: saehrimnir::web::Router, uri: &str, body: Value) -> (StatusCode, Value) {
     write_json(router, "POST", uri, body).await
 }
 
 async fn write_json(
-    router: axum::Router,
+    router: saehrimnir::web::Router,
     method: &str,
     uri: &str,
     body: Value,
@@ -76,7 +72,7 @@ async fn write_json(
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = if bytes.is_empty() {
         Value::Null
     } else {
@@ -317,7 +313,7 @@ async fn list_threads_filter_after_drops_older() {
 
 // ── q search (fixtures/gmail-search.toml) ───────────────────────────
 
-fn search_router() -> axum::Router {
+fn search_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/gmail-search.toml")).unwrap();
     gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -743,13 +739,13 @@ async fn send_as_without_rows_lists_the_implicit_primary() {
     assert_eq!(list[0]["isDefault"], true);
 }
 
-fn multi_account_router() -> axum::Router {
+fn multi_account_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
     gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 async fn get_json_with_bearer(
-    router: axum::Router,
+    router: saehrimnir::web::Router,
     uri: &str,
     bearer: &str,
 ) -> (StatusCode, Value) {
@@ -765,7 +761,7 @@ async fn get_json_with_bearer(
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
@@ -830,7 +826,7 @@ async fn send_as_patch_replaces_listed_fields_only() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["signature"], "<p>new sig</p>");
     assert_eq!(v["displayName"], "Renamed User");
@@ -871,8 +867,7 @@ async fn send_as_patch_ignores_is_primary_per_real_gmail() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let v: Value =
-        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let v: Value = serde_json::from_slice(&resp.into_body().bytes().await.unwrap()).unwrap();
     assert_eq!(v["isPrimary"], true, "isPrimary should be read-only");
 }
 
@@ -934,8 +929,7 @@ async fn send_as_patch_records_account_and_body_in_request_log() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let v: Value =
-        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let v: Value = serde_json::from_slice(&resp.into_body().bytes().await.unwrap()).unwrap();
     assert_eq!(v["signature"], "<p>secondary sig</p>");
 
     // The enriched handler entry carries account + sendAs target +
@@ -962,7 +956,7 @@ async fn unimplemented_paths_return_gmail_shaped_404() {
 
 // ── Reactive-callback tests ────────────────────────────────────────
 
-fn router_with_lua_scenario(scenario: &str) -> axum::Router {
+fn router_with_lua_scenario(scenario: &str) -> saehrimnir::web::Router {
     let (fixture, dispatcher) = lua::load_source_with_dispatcher(scenario, "@cb").unwrap();
     gmail::router(
         gmail::AppState::for_test(SharedHandles::for_test(fixture))
@@ -970,7 +964,7 @@ fn router_with_lua_scenario(scenario: &str) -> axum::Router {
     )
 }
 
-async fn get_json_via(router: axum::Router, uri: &str) -> (StatusCode, Value) {
+async fn get_json_via(router: saehrimnir::web::Router, uri: &str) -> (StatusCode, Value) {
     let resp = router
         .oneshot(
             Request::builder()
@@ -983,7 +977,7 @@ async fn get_json_via(router: axum::Router, uri: &str) -> (StatusCode, Value) {
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
@@ -1093,13 +1087,17 @@ async fn gmail_middleware_records_request_log_entries() {
 // Gmail handlers scope reads by the bearer-token-resolved account
 // (falling back to primary when the bearer is unknown).
 
-fn multi_account_gmail_router(store: saehrimnir::oauth::TokenStore) -> axum::Router {
+fn multi_account_gmail_router(store: saehrimnir::oauth::TokenStore) -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
     let shared = SharedHandles::for_test(fix).with_token_store(store);
     gmail::router(gmail::AppState { shared })
 }
 
-async fn get_with_bearer(router: axum::Router, uri: &str, token: &str) -> (StatusCode, Value) {
+async fn get_with_bearer(
+    router: saehrimnir::web::Router,
+    uri: &str,
+    token: &str,
+) -> (StatusCode, Value) {
     let resp = router
         .oneshot(
             Request::builder()
@@ -1112,7 +1110,7 @@ async fn get_with_bearer(router: axum::Router, uri: &str, token: &str) -> (Statu
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     (status, v)
 }
@@ -1174,7 +1172,7 @@ async fn gmail_unknown_bearer_falls_back_to_primary() {
 /// Drive an arbitrary-method JSON request (PATCH / DELETE) against a
 /// reusable Gmail router so a stateful CRUD sequence shares one fixture.
 async fn send_method(
-    router: axum::Router,
+    router: saehrimnir::web::Router,
     method: &str,
     uri: &str,
     body: Option<Value>,
@@ -1194,7 +1192,7 @@ async fn send_method(
     };
     let resp = router.oneshot(req).await.unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = if bytes.is_empty() {
         Value::Null
     } else {
@@ -1290,7 +1288,7 @@ async fn label_create_rename_recolor_delete_round_trips_through_list() {
     );
 }
 
-fn repro_router() -> axum::Router {
+fn repro_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/gmail-initial-repro.toml")).unwrap();
     gmail::router(gmail::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -1408,7 +1406,7 @@ async fn gmail_initial_sync_replay_message_labels_are_known_scopes() {
 // membership alone" needs all three served, and needs `history.list` to
 // stay MESSAGE-scoped so the two shapes are distinguishable in a delta.
 
-fn threads_router() -> axum::Router {
+fn threads_router() -> saehrimnir::web::Router {
     let path = std::path::Path::new("fixtures/gmail-threads.lua");
     let source = std::fs::read_to_string(path).unwrap();
     let chunk = format!("@{}", path.display());
@@ -1619,13 +1617,13 @@ fn bulk_fixture() -> SharedHandles {
     SharedHandles::for_test(fixture::load(path).unwrap())
 }
 
-fn bulk_router(handle: &SharedHandles) -> axum::Router {
+fn bulk_router(handle: &SharedHandles) -> saehrimnir::web::Router {
     gmail::router(gmail::AppState::for_test(handle.clone()))
 }
 
 /// Gmail `labelIds` of one message, sorted, read straight off
 /// `messages.get`.
-async fn message_labels(router: axum::Router, id: &str) -> Vec<String> {
+async fn message_labels(router: saehrimnir::web::Router, id: &str) -> Vec<String> {
     let (status, v) = get_json_with(router, &format!("/gmail/v1/users/me/messages/{id}")).await;
     assert_eq!(status, StatusCode::OK, "messages.get {id}: {v}");
     let mut labels: Vec<String> = v["labelIds"]
@@ -1677,7 +1675,7 @@ async fn gmail_batch_modify_applies_add_and_remove_in_one_request() {
         .unwrap();
     // Gmail documents an empty success body. The mock uses HTTP 204.
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let bytes = response.into_body().bytes().await.unwrap();
     assert!(bytes.is_empty());
 
     for id in ["msg-1", "msg-2"] {
@@ -3089,7 +3087,7 @@ async fn gmail_draft_send_override_preserves_draft_and_uses_quoted_http_status()
 }
 
 /// Ids of one list page (`messages` or `threads`), in wire order.
-async fn listed(app: axum::Router, uri: &str, key: &str) -> Vec<String> {
+async fn listed(app: saehrimnir::web::Router, uri: &str, key: &str) -> Vec<String> {
     let (status, v) = get_json_with(app, uri).await;
     assert_eq!(status, StatusCode::OK, "{uri}: {v}");
     let ids: Vec<String> = v[key]
@@ -3201,7 +3199,7 @@ fn label_scenario() -> SharedHandles {
     SharedHandles::for_test(lua::load_source(scenario, "@labels").unwrap())
 }
 
-async fn has_label(app: axum::Router, id: &str, label: &str) -> bool {
+async fn has_label(app: saehrimnir::web::Router, id: &str, label: &str) -> bool {
     message_labels(app, id).await.iter().any(|l| l == label)
 }
 

@@ -16,13 +16,9 @@
 //! `fixtures/jmap-medium.lua`, `fixtures/jmap-huge-thread.lua` and
 //! `fixtures/jmap-many-folders.lua`.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, gmail, graph, routes};
@@ -77,20 +73,20 @@ fn named_scale_fixtures_load_with_expected_shapes() {
     );
 }
 
-fn jmap_router() -> axum::Router {
+fn jmap_router() -> saehrimnir::web::Router {
     routes::router(routes::AppState::for_test(bulk_fixture()))
 }
 
-fn graph_router() -> axum::Router {
+fn graph_router() -> saehrimnir::web::Router {
     graph::router(graph::AppState::for_test(bulk_fixture()))
 }
 
-fn gmail_router() -> axum::Router {
+fn gmail_router() -> saehrimnir::web::Router {
     gmail::router(gmail::AppState::for_test(bulk_fixture()))
 }
 
-async fn body_json(resp: axum::response::Response) -> Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+async fn body_json(resp: saehrimnir::web::Response) -> Value {
+    let bytes = resp.into_body().bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 

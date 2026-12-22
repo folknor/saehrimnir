@@ -34,7 +34,16 @@ path = "src/main.rs"
 
 [dependencies]
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "signal", "fs", "io-util", "net", "sync", "time"] }
-axum = { version = "0.8", features = ["ws"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+# Pin one revision for git consumers. Published manifests use the
+# registry versions, so publish the matching straumr crates first.
+straumr-server = { version = "0.1.0", git = "https://github.com/folknor/straumr.git", rev = "e1bf72efd75b191bb63c0ff327bc7ef267562e49", default-features = false, features = ["web", "tokio"] }
+straumr-tls = { version = "0.1.0", git = "https://github.com/folknor/straumr.git", rev = "e1bf72efd75b191bb63c0ff327bc7ef267562e49", default-features = false, features = ["tokio"] }
+straumr-ws = { version = "0.1.0", git = "https://github.com/folknor/straumr.git", rev = "e1bf72efd75b191bb63c0ff327bc7ef267562e49", default-features = false, features = ["tokio"] }
+http = "1"
+matchit = "0.8.4"
+bytes = "1"
+serde_urlencoded = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.1.2"
@@ -47,22 +56,12 @@ jiff = { version = "1.1.0", default-features = false, features = ["std", "serde"
 clap = { version = "4", features = ["derive"] }
 dellingr = "0.8.0"
 rand = "0.10"
-# TLS crypto is graviola (pure Rust + asm, no C toolchain; x86_64 and
-# aarch64 only), plugged into rustls as its provider. rcgen runs with no
-# crypto backend and signs through a graviola key (`src/tls.rs`).
-tokio-rustls = { version = "0.26", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["std"] }
-rustls-graviola = "0.4.6"
-rcgen = { version = "0.14.8", default-features = false, features = ["pem"] }
 mail-parser = "1.0.0"
 # NFC for JMAP `header:*:asText` (RFC 8621 section 4.1.2.2). Already in
 # Cargo.lock as a transitive dependency.
 icu_normalizer = "2"
 # Simple titlecase for RFC 5051 comparison keys.
 icu_casemap = "2"
-# SHA-256 (fixture identity, MIME boundaries, ETags, delta digests) and
-# the certificate key. Already in the tree under rustls-graviola.
-graviola = "0.4.6"
 # DAV request bodies (CalDAV / CardDAV). Namespace-aware, linear time,
 # no DTD or external entity expansion; the client under test parses
 # with the same crate.
@@ -75,19 +74,8 @@ percent-encoding = "2.3.2"
 # Standard base64 behind `src/b64.rs`. Already in Cargo.lock as a
 # transitive dependency.
 base64 = "0.23.1"
-# The `Body` trait behind `src/downloads.rs`, whose truncated body sends
-# a prefix and then errors so the connection drops mid-transfer. Already
-# in Cargo.lock as an axum transitive dependency.
-http-body = "1.1.0"
-# The TLS HTTP listener (`listener::serve_https`): axum::serve takes
-# plain TCP only, so the TLS stream is handed to hyper directly. Both
-# already in Cargo.lock as axum transitive dependencies.
-hyper = { version = "1.13.1", features = ["server", "http1"] }
-hyper-util = { version = "0.1.22", features = ["tokio", "service"] }
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
-http-body-util = "0.1"
 reqwest = { version = "0.13.3", default-features = false, features = ["blocking", "json"] }
 libc = "0.2"
 

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 //! End-to-end CalDAV tests against the canonical fixture, driven via
-//! `tower::ServiceExt::oneshot` (no socket bind). Exercises the
+//! `Router::oneshot` (no socket bind). Exercises the
 //! discovery walk + event listing + REPORT + PUT/DELETE round-trips.
 //!
 //! Also: OPTIONS and PROPFIND on a calendar (Depth 0 / 1); GET of the
@@ -16,22 +16,18 @@
 //! tokenless `caldav_empty_report` calendar); and a cross-protocol
 //! assertion that a CalDAV PUT surfaces in Graph `calendarView/delta`.
 
-use axum::{
-    body::Body,
-    http::{Method, Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
-use tower::ServiceExt;
+use http::{Method, Request, StatusCode, header};
+use saehrimnir::web::Body;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{caldav, fixture};
 
-fn router() -> axum::Router {
+fn router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
     caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
-fn router_with_enforce(store: saehrimnir::oauth::TokenStore) -> axum::Router {
+fn router_with_enforce(store: saehrimnir::oauth::TokenStore) -> saehrimnir::web::Router {
     use saehrimnir::fixture::OAuthConfig;
     let mut fix =
         fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
@@ -48,7 +44,7 @@ async fn send(method: &str, uri: &str, depth: Option<&str>, body: &str) -> (Stat
 }
 
 async fn send_with(
-    app: axum::Router,
+    app: saehrimnir::web::Router,
     method: &str,
     uri: &str,
     depth: Option<&str>,
@@ -65,7 +61,7 @@ async fn send_with(
     let req = req.body(Body::from(body.to_string())).unwrap();
     let resp = app.oneshot(req).await.unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
@@ -290,7 +286,7 @@ async fn get_event_returns_icalendar_with_etag() {
     let etag = resp.headers().get("ETag").unwrap().to_str().unwrap();
     // ETag is a quoted opaque string per RFC 7232.
     assert!(etag.starts_with('"') && etag.ends_with('"'), "got: {etag}");
-    let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body_bytes = resp.into_body().bytes().await.unwrap();
     let body = String::from_utf8(body_bytes.to_vec()).unwrap();
     // Minimum VEVENT shape: BEGIN/END markers, UID, SUMMARY, DTSTART,
     // DTEND, ORGANIZER. The fixture's ev-001 carries Standup.
@@ -519,7 +515,7 @@ async fn put_creates_new_event_and_returns_etag() {
         .to_str()
         .unwrap()
         .to_string();
-    let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body_bytes = resp.into_body().bytes().await.unwrap();
     let body = String::from_utf8(body_bytes.to_vec()).unwrap();
     assert!(body.contains("UID:ev-new"));
     assert!(body.contains("SUMMARY:Sprint planning"));
@@ -563,7 +559,7 @@ async fn put_creates_new_event_and_returns_etag() {
         resp.headers().get("ETag").unwrap().to_str().unwrap(),
         put_etag
     );
-    let served = resp.into_body().collect().await.unwrap().to_bytes();
+    let served = resp.into_body().bytes().await.unwrap();
     assert_eq!(String::from_utf8(served.to_vec()).unwrap(), edited);
 }
 
@@ -613,7 +609,7 @@ async fn put_keeps_unmodelled_properties_alongside_live_structured_fields() {
         .await
         .unwrap();
     assert_eq!(get.headers()[header::ETAG], etag);
-    assert_eq!(get.into_body().collect().await.unwrap().to_bytes(), edited);
+    assert_eq!(get.into_body().bytes().await.unwrap(), edited);
     let (_, delta) = sync(&app, "cal-work", &token).await;
     assert!(delta.contains(uri), "{delta}");
     let query = text_query("X-NOTE", "changed", "").replace("<D:getetag/>", "<C:calendar-data/>");
@@ -728,7 +724,10 @@ async fn detached_residue_alone_keeps_its_slot_and_retires_with_it() {
         events[2].contains("RECURRENCE-ID:20260603T120000Z") && events[2].contains("X-NOTE:third")
     );
 
-    let unsupported = input.replace("SUMMARY:Edit", "SUMMARY;ALTREP=\"https://example.test\":Edit");
+    let unsupported = input.replace(
+        "SUMMARY:Edit",
+        "SUMMARY;ALTREP=\"https://example.test\":Edit",
+    );
     assert_eq!(
         call_with(&app, "PUT", moved, &[], &unsupported).await,
         StatusCode::BAD_REQUEST
@@ -806,10 +805,10 @@ async fn put_logs_readable_text_before_validation_and_preconditions() {
         log.clear();
         let request = Request::put(format!("{path}?a=b"))
             .header(header::IF_NONE_MATCH, "*")
-            .extension(axum::extract::ConnectInfo(ConnInfo {
+            .extension(ConnInfo {
                 peer: "127.0.0.1:1234".parse().unwrap(),
                 id: 77,
-            }))
+            })
             .body(Body::from(bytes.to_vec()))
             .unwrap();
         assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
@@ -890,15 +889,7 @@ async fn put_updates_existing_event_and_etag_changes() {
         .unwrap();
     let new_etag = resp.headers().get("ETag").unwrap().to_str().unwrap();
     assert_ne!(new_etag, baseline_etag, "ETag must cycle on update");
-    let body = String::from_utf8(
-        resp.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let body = String::from_utf8(resp.into_body().bytes().await.unwrap().to_vec()).unwrap();
     assert!(body.contains("DTSTART:20260115T100000Z"));
     assert!(body.contains("Standup (rescheduled)"));
 }
@@ -1187,7 +1178,7 @@ async fn delete_then_put_same_href_reads_as_an_update() {
 
 /// One request against a shared fixture handle, with extra headers.
 async fn call_with(
-    app: &axum::Router,
+    app: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     headers: &[(&str, &str)],
@@ -1207,7 +1198,7 @@ async fn call_with(
         .status()
 }
 
-fn shared_router() -> (axum::Router, saehrimnir::shared::FixtureHandle) {
+fn shared_router() -> (saehrimnir::web::Router, saehrimnir::shared::FixtureHandle) {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
     let handles = SharedHandles::for_test(fix);
     let handle = std::sync::Arc::clone(&handles.fixture);
@@ -1430,7 +1421,7 @@ async fn caldav_put_visible_through_graph_calendar_view_delta() {
         )
         .await
         .unwrap();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let delta_link = v["@odata.deltaLink"].as_str().unwrap().to_string();
     let delta_path = delta_link
@@ -1465,7 +1456,7 @@ async fn caldav_put_visible_through_graph_calendar_view_delta() {
         )
         .await
         .unwrap();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let value = v["value"].as_array().unwrap();
     assert!(
@@ -1697,7 +1688,7 @@ async fn caldav_enforces_bearer_when_oauth_enforce_is_true() {
 
 // ── Recurrence ──────────────────────────────────────────────────────
 
-fn recurrence_router() -> axum::Router {
+fn recurrence_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new(
         "fixtures/calendar-recurrence-small.toml",
     ))
@@ -1962,7 +1953,7 @@ END:VEVENT\r\nEND:VCALENDAR\r\n";
 
 // ── Multi-account principal scoping ─────────────────────────────────
 
-fn multi_account_router() -> axum::Router {
+fn multi_account_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
     caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -2245,7 +2236,7 @@ async fn mkcalendar_visible_through_jmap_calendar_changes() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let body = &v["methodResponses"][0][1];
     assert_eq!(
@@ -2325,12 +2316,12 @@ const PROPFIND_ACCOUNT: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   </D:prop>
 </D:propfind>"#;
 
-fn rsvp_router() -> axum::Router {
+fn rsvp_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/calendar-rsvp-small.toml")).unwrap();
     caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
-fn rsvp_router_with_log(log: saehrimnir::request_log::RequestLog) -> axum::Router {
+fn rsvp_router_with_log(log: saehrimnir::request_log::RequestLog) -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/calendar-rsvp-small.toml")).unwrap();
     let shared = SharedHandles::for_test(fix).with_request_log(log);
     caldav::router(caldav::AppState { shared })
@@ -2438,7 +2429,7 @@ async fn principal_propfind_serves_only_requested_scheduling_props() {
     );
 }
 
-fn no_scheduling_router() -> axum::Router {
+fn no_scheduling_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/calendar-no-scheduling.toml")).unwrap();
     caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -2543,14 +2534,7 @@ async fn schedule_outbox_post_accepts_itip_reply_and_logs_it() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    assert!(
-        resp.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .is_empty()
-    );
+    assert!(resp.into_body().bytes().await.unwrap().is_empty());
 
     let snap = log.snapshot();
     let reply = snap
@@ -2602,10 +2586,7 @@ async fn schedule_outbox_serves_authored_recipient_results_verbatim() {
         resp.headers()[header::CONTENT_TYPE],
         "application/xml; charset=utf-8"
     );
-    assert_eq!(
-        resp.into_body().collect().await.unwrap().to_bytes(),
-        response
-    );
+    assert_eq!(resp.into_body().bytes().await.unwrap(), response);
     let requests = log.snapshot();
     let reply = requests
         .iter()
@@ -2832,7 +2813,7 @@ fn sync_token_of(body: &str) -> String {
     body[start..end].to_string()
 }
 
-async fn sync(app: &axum::Router, cal: &str, token: &str) -> (StatusCode, String) {
+async fn sync(app: &saehrimnir::web::Router, cal: &str, token: &str) -> (StatusCode, String) {
     send_with(
         app.clone(),
         "REPORT",
@@ -2843,7 +2824,7 @@ async fn sync(app: &axum::Router, cal: &str, token: &str) -> (StatusCode, String
     .await
 }
 
-async fn propfind_token(app: &axum::Router, cal: &str) -> String {
+async fn propfind_token(app: &saehrimnir::web::Router, cal: &str) -> String {
     let (status, body) = send_with(
         app.clone(),
         "PROPFIND",
@@ -3226,7 +3207,7 @@ fn text_query(property: &str, needle: &str, extra: &str) -> String {
     )
 }
 
-async fn query_hits(app: axum::Router, body: &str) -> (StatusCode, Vec<String>) {
+async fn query_hits(app: saehrimnir::web::Router, body: &str) -> (StatusCode, Vec<String>) {
     let (status, response) = send_with(
         app,
         "REPORT",
@@ -3681,7 +3662,7 @@ async fn bearer_bootstrap_discovers_the_secondary_account() {
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::MULTI_STATUS);
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let bytes = response.into_body().bytes().await.unwrap();
         let body = std::str::from_utf8(&bytes).unwrap();
         assert!(
             body.contains("<D:href>/principals/account-secondary/</D:href>"),

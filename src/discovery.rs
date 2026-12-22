@@ -13,11 +13,11 @@
 //!   -> Mozilla autoconfig XML (raw body, fixture-authored).
 //!
 //! `{prefix}` is whatever path segment(s) come before the
-//! well-known suffix. Axum 0.8 only allows the `{*name}` wildcard
+//! well-known suffix. The router only allows the `{*name}` wildcard
 //! at the end of a route, so the three shapes share a single
 //! `/{*discovery_path}` route that suffix-matches in the handler.
 //! Unmatched suffixes return 404. Literal routes (`/jmap/session`,
-//! `/.well-known/jmap`) win over the wildcard in axum's matcher, so
+//! `/.well-known/jmap`) win over the wildcard in the router, so
 //! they are not shadowed. A prefix with no entry (or no doc of the
 //! requested kind) is 404: JSON for WebFinger / OIDC, `<error>` XML
 //! for autoconfig. An absent `resource` echoes `acct:unknown@{prefix}`
@@ -30,13 +30,8 @@
 //! (`http://insecure.example`) pass through verbatim so negative
 //! tests can stage a non-HTTPS href.
 
-use axum::{
-    Json,
-    body::Body,
-    extract::{Path, Query, State},
-    http::{StatusCode, header},
-    response::{IntoResponse, Response},
-};
+use crate::web::{Body, IntoResponse, Json, Path, Query, Response, State};
+use http::{StatusCode, header};
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -58,7 +53,7 @@ pub struct WebFingerParams {
 }
 
 /// Single GET handler for every `/{prefix}/<known-suffix>` shape.
-/// Axum 0.8 only matches `{*name}` wildcards in terminal position;
+/// The router only matches `{*name}` wildcards in terminal position;
 /// the three discovery suffixes share one route and dispatch on
 /// the captured path's tail.
 pub async fn dispatch(
@@ -67,7 +62,7 @@ pub async fn dispatch(
     Query(params): Query<WebFingerParams>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
-    // axum captures the path without a leading `/`. Reconstruct
+    // The router captures the path without a leading `/`. Reconstruct
     // the leading slash so the suffix match is unambiguous (the
     // empty-prefix edge case `/{suffix}` strips down to "").
     let with_lead = format!("/{path}");

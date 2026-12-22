@@ -8,11 +8,8 @@
 //! PROPFIND and REPORT read namespace-resolved element trees. The legacy
 //! MKCALENDAR display name and color reader still uses local names.
 
-use axum::{
-    body::Body,
-    http::{HeaderValue, StatusCode},
-    response::Response,
-};
+use crate::web::{Body, Response};
+use http::{HeaderValue, StatusCode};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
@@ -543,10 +540,10 @@ impl Multistatus {
 
 /// Build a 207 Multi-Status response with the given XML body.
 pub(crate) fn multistatus(body: String) -> Response {
-    Response::builder()
+    http::Response::builder()
         .status(StatusCode::MULTI_STATUS)
         .header(
-            axum::http::header::CONTENT_TYPE,
+            http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/xml; charset=utf-8"),
         )
         .body(Body::from(body))

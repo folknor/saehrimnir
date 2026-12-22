@@ -1,37 +1,33 @@
 #![allow(clippy::unwrap_used)]
 
 //! CardDAV relocation and identity tests, driven via
-//! `tower::ServiceExt::oneshot` against `fixtures/graph-contacts-small.toml`
+//! `Router::oneshot` against `fixtures/graph-contacts-small.toml`
 //! (`contact-001` in `cf-default`, `contact-100` in `cf-vendors`).
 //! Pins that a card moves between address books by `MOVE` as one record,
 //! and that a PUT can never make a second live record under one id.
 //! Also the vCard store-or-refuse contract (labels, preference,
 //! organizations, addresses, photos) and that ETag / CTag never repeat.
 
-use axum::{
-    body::Body,
-    http::{Method, Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
-use tower::ServiceExt;
+use http::{Method, Request, StatusCode, header};
+use saehrimnir::web::Body;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{carddav, fixture};
 
-fn shared_router() -> (axum::Router, SharedHandles) {
+fn shared_router() -> (saehrimnir::web::Router, SharedHandles) {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-contacts-small.toml")).unwrap();
     let handle = SharedHandles::for_test(fix);
     (router(&handle), handle)
 }
 
-fn router(handle: &SharedHandles) -> axum::Router {
+fn router(handle: &SharedHandles) -> saehrimnir::web::Router {
     carddav::router(carddav::AppState {
         shared: handle.clone(),
     })
 }
 
 async fn call(
-    app: &axum::Router,
+    app: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     headers: &[(&str, &str)],
@@ -80,7 +76,7 @@ async fn principal_discovery_reports_the_requested_accounts_name() {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let bytes = resp.into_body().bytes().await.unwrap();
         let body = std::str::from_utf8(&bytes).unwrap();
         assert!(body.contains(&format!("<D:displayname>{name}</D:displayname>")));
         assert!(body.contains(&format!(
@@ -287,7 +283,7 @@ async fn put_with_body_uid_mismatch_returns_400() {
     );
 }
 
-async fn get(app: &axum::Router, uri: &str) -> (StatusCode, Option<String>, String) {
+async fn get(app: &saehrimnir::web::Router, uri: &str) -> (StatusCode, Option<String>, String) {
     let resp = app
         .clone()
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -298,11 +294,11 @@ async fn get(app: &axum::Router, uri: &str) -> (StatusCode, Option<String>, Stri
         .headers()
         .get(header::ETAG)
         .map(|v| v.to_str().unwrap().to_string());
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, etag, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
-async fn ctag(app: &axum::Router, book: &str) -> String {
+async fn ctag(app: &saehrimnir::web::Router, book: &str) -> String {
     let resp = app
         .clone()
         .oneshot(
@@ -317,7 +313,7 @@ async fn ctag(app: &axum::Router, book: &str) -> String {
         )
         .await
         .unwrap();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let body = std::str::from_utf8(&bytes).unwrap();
     let start = body.find("<CS:getctag>").expect("ctag served") + "<CS:getctag>".len();
     let end = body[start..].find('<').unwrap();
@@ -681,7 +677,7 @@ async fn unmodelled_verb_answers_405_with_allow() {
     );
 }
 
-async fn put(app: &axum::Router, uri: &str, body: &str) -> (StatusCode, Option<String>) {
+async fn put(app: &saehrimnir::web::Router, uri: &str, body: &str) -> (StatusCode, Option<String>) {
     let resp = app
         .clone()
         .oneshot(
@@ -958,12 +954,17 @@ async fn put_refuses_what_neither_the_model_nor_the_residue_can_hold() {
     assert_eq!(put(&app, C1, &photo).await.0, StatusCode::BAD_REQUEST);
 }
 
-async fn dav_xml(app: &axum::Router, method: &str, href: &str, body: &str) -> (StatusCode, String) {
+async fn dav_xml(
+    app: &saehrimnir::web::Router,
+    method: &str,
+    href: &str,
+    body: &str,
+) -> (StatusCode, String) {
     dav_xml_with_headers(app, method, href, &[], body).await
 }
 
 async fn dav_xml_with_headers(
-    app: &axum::Router,
+    app: &saehrimnir::web::Router,
     method: &str,
     href: &str,
     headers: &[(&str, &str)],
@@ -982,7 +983,7 @@ async fn dav_xml_with_headers(
         .await
         .unwrap();
     let status = response.status();
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let bytes = response.into_body().bytes().await.unwrap();
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 

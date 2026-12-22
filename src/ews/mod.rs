@@ -72,13 +72,8 @@ mod public_pim;
 mod public_read;
 pub mod xml;
 
-use axum::{
-    Router,
-    extract::State,
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::post,
-};
+use crate::web::{IntoResponse, Response, Router, State, post};
+use http::{HeaderMap, StatusCode, header};
 
 use crate::graph::exchange_ids;
 use crate::push::ews::{EventObject, FolderId, QueuedEvent, SubscriptionError};
@@ -127,7 +122,7 @@ impl AppState {
 /// Autodiscover is registered under both the lower-case path
 /// (`/autodiscover/autodiscover.{svc,xml}`) and the capitalised one
 /// real Outlook-family clients use (`/Autodiscover/Autodiscover.xml`);
-/// axum matches paths case-sensitively, so a client that picks the
+/// the router matches paths case-sensitively, so a client that picks the
 /// documented capitalisation would otherwise 404.
 ///
 /// When `fixture.oauth.enforce` is true, EWS and Autodiscover requests
@@ -341,7 +336,7 @@ const CANONICAL_AUTODISCOVER: [&str; 4] = [
 /// built from this mount's base URL.
 async fn autodiscover_entry(
     State(state): State<AppState>,
-    uri: axum::http::Uri,
+    uri: http::Uri,
     body: String,
 ) -> Response {
     let path = uri.path();

@@ -9,18 +9,14 @@
 //! concurrency caps, `maxChanges` validation and paging through
 //! intermediate states.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{lua, routes};
 
-fn router(path: &str) -> axum::Router {
+fn router(path: &str) -> saehrimnir::web::Router {
     let path = std::path::Path::new(path);
     let source = std::fs::read_to_string(path).unwrap();
     let chunk = format!("@{}", path.display());
@@ -28,14 +24,18 @@ fn router(path: &str) -> axum::Router {
     routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
-async fn post(router: &axum::Router, uri: &str, body: &Value) -> (StatusCode, Value) {
+async fn post(router: &saehrimnir::web::Router, uri: &str, body: &Value) -> (StatusCode, Value) {
     let response = post_body(router, uri, Body::from(serde_json::to_vec(body).unwrap())).await;
     let status = response.status();
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let bytes = response.into_body().bytes().await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
-async fn post_body(router: &axum::Router, uri: &str, body: Body) -> axum::response::Response {
+async fn post_body(
+    router: &saehrimnir::web::Router,
+    uri: &str,
+    body: Body,
+) -> saehrimnir::web::Response {
     router
         .clone()
         .oneshot(
@@ -51,7 +51,7 @@ async fn post_body(router: &axum::Router, uri: &str, body: Body) -> axum::respon
 }
 
 /// One method call; returns `(name, args)` of its response.
-async fn call(router: &axum::Router, method: &str, args: Value) -> (String, Value) {
+async fn call(router: &saehrimnir::web::Router, method: &str, args: Value) -> (String, Value) {
     let body = json!({
         "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
         "methodCalls": [[method, args, "c"]],
@@ -62,7 +62,7 @@ async fn call(router: &axum::Router, method: &str, args: Value) -> (String, Valu
     (r[0].as_str().unwrap().to_string(), r[1].clone())
 }
 
-async fn session_core(router: &axum::Router) -> Value {
+async fn session_core(router: &saehrimnir::web::Router) -> Value {
     let resp = router
         .clone()
         .oneshot(
@@ -73,7 +73,7 @@ async fn session_core(router: &axum::Router) -> Value {
         )
         .await
         .unwrap();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     v["capabilities"]["urn:ietf:params:jmap:core"].clone()
 }
@@ -103,13 +103,17 @@ const API: &str = "/jmap/api";
 const UPLOAD: &str = "/jmap/upload/account-1";
 const EMPTY_ENVELOPE: &str = r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[]}"#;
 
-async fn assert_limit_problem(response: axum::response::Response, status: StatusCode, limit: &str) {
+async fn assert_limit_problem(
+    response: saehrimnir::web::Response,
+    status: StatusCode,
+    limit: &str,
+) {
     assert_eq!(response.status(), status);
     assert_eq!(
         response.headers()[header::CONTENT_TYPE],
         "application/problem+json"
     );
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let bytes = response.into_body().bytes().await.unwrap();
     let problem: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(problem["type"], "urn:ietf:params:jmap:error:limit");
     assert_eq!(problem["status"], status.as_u16());
@@ -137,7 +141,7 @@ async fn body_size_limits_match_the_session() {
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let response = post_body(&app, UPLOAD, Body::from(vec![b'a'; upload_limit])).await;
     assert_eq!(response.status(), StatusCode::CREATED);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let bytes = response.into_body().bytes().await.unwrap();
     let upload: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(upload["size"], upload_limit);
 }

@@ -6,30 +6,26 @@
 //! envelope derivation, attachments from `Blob/upload`, the generated
 //! Message-ID, and `Email/queryChanges`.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, routes};
 
 const IDENTITY: &str = "identity-account-1-test_example_com";
 
-fn app() -> axum::Router {
+fn app() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
     routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
-async fn body_json(resp: axum::response::Response) -> Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+async fn body_json(resp: saehrimnir::web::Response) -> Value {
+    let bytes = resp.into_body().bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn call(app: &axum::Router, method: &str, args: Value) -> Value {
+async fn call(app: &saehrimnir::web::Router, method: &str, args: Value) -> Value {
     let envelope = json!({
         "using": [
             "urn:ietf:params:jmap:core",
@@ -55,7 +51,7 @@ async fn call(app: &axum::Router, method: &str, args: Value) -> Value {
 }
 
 async fn upload_status(
-    app: &axum::Router,
+    app: &saehrimnir::web::Router,
     account: &str,
     content_type: &str,
     bytes: &[u8],
@@ -76,7 +72,12 @@ async fn upload_status(
     (status, body_json(resp).await)
 }
 
-async fn upload(app: &axum::Router, account: &str, content_type: &str, bytes: &[u8]) -> String {
+async fn upload(
+    app: &saehrimnir::web::Router,
+    account: &str,
+    content_type: &str,
+    bytes: &[u8],
+) -> String {
     let (status, body) = upload_status(app, account, content_type, bytes).await;
     assert_eq!(status, StatusCode::CREATED);
     body["blobId"].as_str().unwrap().to_string()
@@ -89,7 +90,7 @@ fn held_envelope(until: &str) -> Value {
     })
 }
 
-async fn submission_get(app: &axum::Router, ids: Value) -> Value {
+async fn submission_get(app: &saehrimnir::web::Router, ids: Value) -> Value {
     call(
         app,
         "EmailSubmission/get",
@@ -99,7 +100,7 @@ async fn submission_get(app: &axum::Router, ids: Value) -> Value {
         .clone()
 }
 
-async fn draft_guard(app: &axum::Router, id: &str) -> Value {
+async fn draft_guard(app: &saehrimnir::web::Router, id: &str) -> Value {
     let response = call(app, "EmailSubmission/query", json!({
         "accountId": "account-1", "limit": 1,
         "filter": { "operator": "AND", "conditions": [
@@ -579,16 +580,7 @@ async fn structured_draft_replacement_carries_body_attachments_and_headers() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .as_ref(),
-        bytes
-    );
+    assert_eq!(response.into_body().bytes().await.unwrap().as_ref(), bytes);
 }
 
 /// Two submissions of one email in one call, the first destroying it on
@@ -699,7 +691,7 @@ async fn email_set_create_stores_uploaded_attachments_and_generates_message_id()
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     assert_eq!(&bytes[..], b"%PDF-1.4 tiny");
 }
 
@@ -951,13 +943,13 @@ async fn email_query_changes_cannot_calculate() {
     assert_eq!(res[0][1]["type"], "cannotCalculateChanges");
 }
 
-fn identities_app() -> axum::Router {
+fn identities_app() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/submission-identities.toml")).unwrap();
     routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// Send one request with optional `createdIds` and return the response envelope.
-async fn request(app: &axum::Router, calls: Value, created_ids: Option<Value>) -> Value {
+async fn request(app: &saehrimnir::web::Router, calls: Value, created_ids: Option<Value>) -> Value {
     let mut envelope = json!({
         "using": [
             "urn:ietf:params:jmap:core",
@@ -1008,7 +1000,7 @@ async fn empty_created_ids_echoes_the_created_submission() {
 /// and submit it under `identity` (with `envelope` when given), all in
 /// one request. Returns the `EmailSubmission/set` response.
 async fn submit_raw(
-    app: &axum::Router,
+    app: &saehrimnir::web::Router,
     headers: &str,
     identity: &str,
     envelope: Option<Value>,
@@ -1044,7 +1036,7 @@ async fn submit_raw(
 }
 
 /// The stored envelope of the submission a `submit_raw` response created.
-async fn stored_envelope(app: &axum::Router, set: &Value) -> Value {
+async fn stored_envelope(app: &saehrimnir::web::Router, set: &Value) -> Value {
     let id = set["created"]["s"]["id"]
         .as_str()
         .unwrap_or_else(|| panic!("{set}"));

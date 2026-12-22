@@ -1,25 +1,15 @@
-# Ratatoskr's Microsoft Graph client surface
+# Microsoft Graph
 
-This document describes the Microsoft Graph behavior Sæhrimnir supports for
-ratatoskr.
+Sæhrimnir serves Microsoft Graph resources under `/v1.0`. The Graph
+listener also mounts [EWS and Autodiscover](ews.md).
 
-One section per resource family the mock serves, each naming its
-`src/graph/` file. How the router and modules are built is in the `//!`
-docs of `src/graph/mod.rs`. EWS and Autodiscover are a separate SOAP
-listener: see `docs/protocols/ews.md`.
-
-## Profile / account-open (`src/graph/profile.rs`)
-
-When ratatoskr opens a Graph account, it issues `GET /me?$select=displayName,mail,userPrincipalName` as its
-FIRST request, then derives the account's own address from
-`profile.mail.or(profile.user_principal_name)`. This must succeed or
-the account never opens.
+## Profile (`src/graph/profile.rs`)
 
 | Endpoint | Behaviour |
 |---|---|
 | `GET /v1.0/me` | Bearer-resolved account (`oauth::account_from_bearer`, fallback-to-primary), projected as a Graph user: `id`, `displayName`, `mail`, `userPrincipalName` (all derived from `account.name` since the fixture `Account` carries only id + email). `$select` is ignored (we always emit the full set). |
 | `GET /v1.0/users/{id}` | The named declared account (id or name, see "Multi-account routing"); `me` aliases the primary; unknown user 404s `ResourceNotFound`. Same projection. |
-| `GET /v1.0/users` + `GET /v1.0/me/users` | GAL directory collection. The client uses the tenant-root `/v1.0/users` even for shared mailboxes. Both routes project the declared accounts as bare user entities in fixture order. |
+| `GET /v1.0/users` + `GET /v1.0/me/users` | GAL directory collection. Both routes project the declared accounts as bare user entities in fixture order. |
 
 Directory collection queries (`src/graph/directory.rs`):
 
@@ -27,22 +17,20 @@ Directory collection queries (`src/graph/directory.rs`):
 - `$search` requires one `ConsistencyLevel: eventual` header, including on
   continuations. The supported expression is one or more `"field:term"`
   clauses joined by `OR`, with backslash escaping for quotes and backslashes.
-  The directory search value decodes `%26` again after query decoding, so the
-  client's `%2526` workaround searches for a literal ampersand.
+  The search value decodes `%26` after ordinary query decoding, so send
+  `%2526` to search for a literal ampersand.
 - Searches are case-insensitive. `mail` and `userPrincipalName` match a prefix
   of the full address. `displayName` also matches when each alphanumeric word
   in the term prefixes a word of the account name, in any order. This is a
   deterministic approximation of the provider's display-name tokenization.
-  The client also asks for `givenName` and `surname`, which have no fixture
-  value and match no account.
+  `givenName` and `surname` have no fixture value and match no account.
 - `$filter` accepts `startswith(displayName,'X')` and `startswith(mail,'X')`
   joined by `or`, with a doubled apostrophe representing one apostrophe.
   Both fields match a case-insensitive prefix of the full address. When both
   query options are present, the row must satisfy both expressions.
 - Duplicate search or filter parameters and expressions outside the supported
   syntax return 400 `BadRequest`. A search without the required header returns
-  400 `Request_UnsupportedQuery`, the response that triggers the client's
-  initial-request fallback to `$filter`.
+  400 `Request_UnsupportedQuery`.
 - `$top` defaults to 100 and is capped at 999. `$skip` and `$skiptoken` page
   the filtered collection. The next link preserves the route and query.
   `$select` is ignored, as for the single-user profile projection.
@@ -54,7 +42,7 @@ with `on("graph", "list_users", fn)` on either alias. The callback receives
 before query validation. Returning `{ status = "Authorization_RequestDenied",
 message = "..." }` sends HTTP 403 with that Graph error code. Other tagged
 responses use HTTP 400. For example, return `Request_UnsupportedQuery` when
-`req.search` is present and return nil on the client's filter retry.
+`req.search` is present and return nil for requests using only `$filter`.
 
 A callback execution failure at this or any other Graph hook returns
 HTTP 500 `ErrorInternalServerError` before the operation runs. See
@@ -63,8 +51,7 @@ HTTP 500 `ErrorInternalServerError` before the operation runs. See
 ## Calendar (`src/graph/calendar.rs`)
 
 GET endpoints project calendars and events from the live fixture.
-Event writes update that fixture and record request details so tests
-can assert on what the client sent.
+Event writes update the fixture and record request details.
 
 | Endpoint | Notes |
 |----------|-------|
@@ -72,14 +59,14 @@ can assert on what the client sent.
 | `GET /v1.0/me/calendars/{id}` | Every id is literal, including `default`. A missing calendar returns 404 `ResourceNotFound`. Calendar-scoped event routes follow the same rule under both `me` and `users/{userId}`. Event list and calendarView continuation links, including delta links, address the literal calendar id. A link returns 404 while its calendar is unlisted. If CalDAV restores that collection with MKCALENDAR, a retained delta link can resume from its saved snapshot. |
 | `GET /v1.0/me/calendar` | Selects the account's marked default or its first calendar in declaration order. An empty account returns 404. `isDefaultCalendar` reports the stored flag. Also served under `/v1.0/users/{userId}/calendar`. The Lua `get_calendar` hook receives `req.calendar` for the plural route and an absent field for the singular route. |
 | `GET /v1.0/me/calendars/{id}/events` | `$top` / `$skiptoken` paginate; default top is 50, max 256. `@odata.nextLink` is emitted while a window remains. |
-| `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=` | The non-delta time-range read the client drives. Serves every single event (`type: singleInstance`) and every live OCCURRENCE of every series ending after `startDateTime` and starting before `endDateTime`, start-ordered; series masters are not listed. Occurrences come from the shared expander in `src/recurrence.rs` (wall clock kept in the series zone across DST, exact span per occurrence, deleted occurrences absent) and carry `type: occurrence` (`exception` once edited), id `{masterId}_{YYYYMMDDTHHMMSSZ}` (`_{YYYYMMDD}` all-day, the generated SLOT's start), `seriesMasterId`, `originalStart` (the slot's UTC start - the recurrence id, unchanged by a time move) and no `recurrence`. An edited occurrence is listed at its effective time, never at its slot, and found wherever it was moved (see "Edited occurrences" below). Both bounds are required, as on real Graph: a missing bound, one that is not a strict RFC 3339 date-time, or an end not after the start is 400 `ErrorInvalidParameter`. A window is never capped. An offsetless bound is UTC; the fraction is kept. An all-day event's dates are placed at the midnights of the zone a Graph write named for it (`UTC` kept explicit), else its calendar's fixture `time_zone`, else UTC; the row still emits the date labels at UTC midnight, the date labels. An occurrence ends after the exact stored span, or by the duration written for the event (nominal days counted from that occurrence's wall clock). `$top` / `$skiptoken` paginate; the `@odata.nextLink` keeps every other request parameter. |
-| `GET /v1.0/me/calendars/{id}/calendarView/delta` | The client's event inventory and change lane (a `now-90d` to `now+365d` window, `Prefer: odata.maxpagesize=50, outlook.timezone="UTC"`). Rows are exactly what `calendarView` serves for the window: one-offs and occurrences, never a series master. Served from server-side sync state (see the `src/delta_rounds.rs` module docs): the initial request needs both bounds (400 otherwise) and pages out one frozen round, so a write during the walk lands in the next round rather than shifting rows across pages. `@odata.nextLink` replays the page size fixed when the round was built (`Prefer: odata.maxpagesize`, else `$top`); a mangled or edited `$skiptoken` is 410, not skipped rows. A request carrying both `$skiptoken` and `$deltatoken` is 400. The final page's `@odata.deltaLink` is a content-derived token of the window and every row's digest. A follow-up round serves each row that is new or changed since that snapshot, then a tombstone (`{ id, "@removed": { reason: "deleted" } }`) for every id that left the window - deleted, excluded, moved to another calendar, moved out of the window, or replaced by a different instance id after a rule or start change - and an unchanged state hands back the same delta link. A token is bound to its calendar and window; a request naming other bounds is 400. An unknown or evicted token or round is 410 `syncStateNotFound` (the client restarts the scope); `$deltatoken=latest` is not served here. A round larger than the server retains is 507. Tokens survive `POST /test/fixture/reset` and are then diffed against the rewound fixture. An edited occurrence keeps its instance id, so an edit inside the window is one changed row (`type: exception`), a move out of the window its tombstone and a move in its row. Not modelled: Graph's extra tombstones for activity outside the window, replays of intermediate changes (a round reports the net difference). The contract is checkpoint-based reconciliation: a client holding the previous round's window that applies the whole new round reaches the same final rows; the change events it would emit for the missing rows, and a tombstone for an id it holds from another source, are not exercised. |
+| `GET /v1.0/me/calendars/{id}/calendarView?startDateTime=&endDateTime=` | Serves single events (`type: singleInstance`) and live series occurrences ending after `startDateTime` and starting before `endDateTime`, start-ordered; series masters are not listed. Occurrences come from the shared expander in `src/recurrence.rs` (wall clock kept in the series zone across DST, exact span per occurrence, deleted occurrences absent) and carry `type: occurrence` (`exception` once edited), id `{masterId}_{YYYYMMDDTHHMMSSZ}` (`_{YYYYMMDD}` all-day, the generated SLOT's start), `seriesMasterId`, `originalStart` (the slot's UTC start - the recurrence id, unchanged by a time move) and no `recurrence`. An edited occurrence is listed at its effective time, never at its slot, and found wherever it was moved (see "Edited occurrences" below). Both bounds are required, as on real Graph: a missing bound, one that is not a strict RFC 3339 date-time, or an end not after the start is 400 `ErrorInvalidParameter`. A window is never capped. An offsetless bound is UTC; the fraction is kept. An all-day event's dates are placed at the midnights of the zone a Graph write named for it (`UTC` kept explicit), else its calendar's fixture `time_zone`, else UTC; the row still emits the date labels at UTC midnight. An occurrence ends after the exact stored span, or by the duration written for the event (nominal days counted from that occurrence's wall clock). `$top` / `$skiptoken` paginate; the `@odata.nextLink` keeps every other request parameter. |
+| `GET /v1.0/me/calendars/{id}/calendarView/delta` | Rows are exactly what `calendarView` serves for the window: one-offs and occurrences, never a series master. Served from server-side sync state (see the `src/delta_rounds.rs` module docs): the initial request needs both bounds (400 otherwise) and pages out one frozen round, so a write during the walk lands in the next round rather than shifting rows across pages. `@odata.nextLink` replays the page size fixed when the round was built (`Prefer: odata.maxpagesize`, else `$top`); a mangled or edited `$skiptoken` is 410, not skipped rows. A request carrying both `$skiptoken` and `$deltatoken` is 400. The final page's `@odata.deltaLink` is a content-derived token of the window and every row's digest. A follow-up round serves each row that is new or changed since that snapshot, then a tombstone (`{ id, "@removed": { reason: "deleted" } }`) for every id that left the window - deleted, excluded, moved to another calendar, moved out of the window, or replaced by a different instance id after a rule or start change - and an unchanged state hands back the same delta link. A token is bound to its calendar and window; a request naming other bounds is 400. An unknown or evicted token or round is 410 `syncStateNotFound`; `$deltatoken=latest` is not served here. A round larger than the server retains is 507. Tokens survive `POST /test/fixture/reset` and are then diffed against the rewound fixture. An edited occurrence keeps its instance id, so an edit inside the window is one changed row (`type: exception`), a move out of the window its tombstone and a move in its row. Not modelled: Graph's extra tombstones for activity outside the window, replays of intermediate changes (a round reports the net difference). Applying the round to the previous snapshot's rows yields the current window. |
 | `GET /v1.0/me/events/{id}` | Single event (`type` `singleInstance` or `seriesMaster`). 404 if not declared. An occurrence id serves that occurrence; a deleted or never-generated one is 404. Occurrence ids are a reserved namespace: they route only through the series, and a fixture event stored under one is a 500 here and on `calendarView`. `DELETE` of an occurrence adds an exclusion to the master (`event_updated`), replacing any edit of it. `PATCH` and the RSVP actions on one edit that occurrence alone (see "Edited occurrences" below). Every calendar-scoped form (`/calendars/{cal}/events/{id}[/{action}]`, `me` and `users/{user}`) addresses the event only inside that calendar. |
 | `POST /v1.0/me/calendars/{id}/events` | 201 with the freshly created event projected via `serialize_event`. Server id is `mock-event-N` from `Fixture::mint_event_id`, never reissued within a run. Mutates the fixture under a write guard, bumps `Fixture::state`, records `event_created` in the change log. Logs `(graph, "POST /v1.0/me/calendars/{id}/events", { body })` to the request log. |
 | `POST /v1.0/me/calendar/events` | Applies the same create rules to the default selection in the named account, also served under `/v1.0/users/{userId}/calendar/events`. Selects under the write guard. A selected calendar without write access returns 403. The request log records the singular route and parsed body. |
 | `PATCH /v1.0/me/events/{id}` | 200 with the post-patch event. Honours `subject`, `start`, `end`, `body.content`, `location.displayName`, `isAllDay`, `attendees`, `showAs` and `sensitivity`. Records `event_updated`. |
 | `DELETE /v1.0/me/events/{id}` | 204 with no body. Removes the event and records `event_destroyed`. Logs `(graph, "DELETE /v1.0/me/events/{id}", { id })`. |
-| `POST /v1.0/me/events/{id}/{accept\|decline\|tentativelyAccept}` | RSVP. The client uses the calendar-scoped route for calendar-scoped event ids and the mailbox-scoped route for mailbox-scoped search hits. It sends `{"comment":null,"sendResponse":false}`. The mock returns 202 and changes the account's own attendee status, recording `event_updated` when the response changes (see "Edited occurrences" for per-slot answers). A caller absent from the attendee list gets 202 without a change. An ambiguous account match returns 400. Unknown action -> 400, unknown event -> 404. |
+| `POST /v1.0/me/events/{id}/{accept\|decline\|tentativelyAccept}` | The calendar-scoped `POST /v1.0/me/calendars/{cal}/events/{id}/{action}` is also supported. RSVP returns 202 and changes the account's own attendee status, recording `event_updated` when the response changes (see "Edited occurrences" for per-slot answers). A caller absent from the attendee list gets 202 without a change. An ambiguous account match returns 400. Unknown action -> 400, unknown event -> 404. |
 
 Mailbox-scoped event GET, PATCH, DELETE and RSVP under both `me` and
 `users/{userId}` return 404 `ResourceNotFound` while the event's calendar
@@ -104,7 +91,7 @@ so `W. Europe Standard Time` is stored as `Europe/Berlin`, and UTC is
 stored as no zone for timed events). An event keeps ONE zone: a
 `recurrence.range.recurrenceTimeZone` wins, else the start's on create
 and on a patch of a one-off, while a patch of an existing series keeps
-the series zone. The client can send UTC or a named time zone in a
+the series zone. Requests can carry UTC or a named time zone in a
 PATCH. An end
 naming another zone resolves to its own instant. A start written as an
 offsetless wall clock that falls in a DST gap of the kept zone is
@@ -160,7 +147,6 @@ the requested zone in both bounds. Its original zone is the event's frame,
 inheriting the calendar's zone if the event has none. The mock emits a
 multiword CLDR territory-001 Windows name when it resolves back to the
 same stored frame. Other frames retain their IANA name, with `UTC` for UTC.
-The client's one-bound writeback requires a writable zone name.
 
 Single-event GETs, ordinary event lists and create/PATCH responses carry
 `changeKey` and its weak `@odata.etag` form. The key is unchanged by a
@@ -169,15 +155,13 @@ advance with the series revision. PATCH and DELETE accept an absent
 `If-Match`, `*` for an existing writable target, or the exact weak tag.
 A mismatch returns 412 `ErrorPreconditionFailed` without mutating the
 fixture. Calendar view and calendar-view delta rows remain content-only,
-so an isolated occurrence edit reports one changed row. The client gets
-a version for a guarded write from the event itself.
+so an isolated occurrence edit reports one changed row.
 
 A recurring event's `recurrence.range` carries
 `recurrenceTimeZone` (the same stored zone) and a `startDate` that is
 the series' LOCAL start date in it, and the implicit pattern defaults
-(weekday, day of month, month) are local too: the client anchors a
-recurrence patch on `startDate` + `recurrenceTimeZone`, and a Monday
-00:30 Oslo series is a Monday series though it starts on Sunday UTC.
+(weekday, day of month, month) are local too. A Monday 00:30 Oslo
+series starts on Monday in its own frame and Sunday in UTC.
 `calendarView` expands occurrences in the anchor zone, keeping the
 written wall clock across DST. `start` / `end` `dateTime` carry a
 stored fractional second; a recurring series must start on a whole
@@ -207,11 +191,9 @@ than a different series (`calendarView` still lists its occurrences).
 
 ### Edited occurrences
 
-The client inventories through `calendarView/delta`, so the event ids it
-holds are occurrence ids, and its update, RSVP and time move PATCH or
-POST whatever id it holds. An occurrence write therefore edits that
-occurrence alone: the master keeps a sparse per-slot override
-(`Event::overrides`, rules in `src/recurrence/overrides.rs`) shared with
+A write by occurrence id edits only that slot. The master keeps a
+sparse override (`Event::overrides`, rules in
+`src/recurrence/overrides.rs`) shared with
 Google, CalDAV and JMAP.
 
 - `PATCH` on an occurrence id records exactly the properties the body
@@ -316,8 +298,7 @@ store or refuse; omitted = untouched, `null` = clear:
   one matching stored address (label and primary kept, `formatted`
   kept only when the structure is unchanged) or appends a new address
   labelled `home` / `work` / `other`; an all-empty object counts as
-  `null`, and `null` removes the matched address (no-op when none -
-  the client sends all three slots). Two or more stored addresses
+  `null`, and `null` removes the matched address (no-op when absent). Two or more stored addresses
   matching a written or nulled slot is a 400 (ambiguous). A
   `physicalAddress` key outside the five with a non-empty value is a
   400.
@@ -327,21 +308,21 @@ store or refuse; omitted = untouched, `null` = clear:
 
 | Endpoint | Notes |
 |----------|-------|
-| `GET /v1.0/me/contactFolders` | The folders directly inside the default Contacts folder, as real Graph lists them: never the `is_default` folder itself (the client adds its synthetic `contacts` book independently and syncs it via `/contacts/delta`), never a grandchild (reached via `childFolders`). A fixture folder with no `parent_folder_id` is a child of the account's default folder and reports it as `parentFolderId`; with no default declared, parentless folders are listed top-level with no `parentFolderId`. Paged via `$top` / `$skiptoken`; default top 100, max 250. Order = fixture declaration order. |
+| `GET /v1.0/me/contactFolders` | The folders directly inside the default Contacts folder, as real Graph lists them: never the `is_default` folder itself, never a grandchild (reached via `childFolders`). A fixture folder with no `parent_folder_id` is a child of the account's default folder and reports it as `parentFolderId`; with no default declared, parentless folders are listed top-level with no `parentFolderId`. Paged via `$top` / `$skiptoken`; default top 100, max 250. Order = fixture declaration order. |
 | `GET /v1.0/me/contactFolders/{id}` | `id` accepts the literal id or the alias `default` (resolves to the folder with `is_default = true`). A literal id of `default` is reserved for a folder marked `is_default = true`. |
 | `GET /v1.0/me/contactFolders/{id}/contacts` | Paged via `$top` / `$skiptoken`; default top 50, max 999. `$select` is parsed and ignored; we always emit the full contact projection above. |
 | `GET /v1.0/me/contactFolders/{id}/contacts/{cid}` | Single contact scoped to a folder. 404 if id mismatches the folder. |
 | `GET /v1.0/me/contacts/{cid}` | Folder-agnostic single-contact resolver. |
-| `GET /v1.0/me/contacts` | Lists the account's declared default Contacts folder, or an empty collection when it has none. The client uses this route for contact list and search when the book is unspecified or is the synthetic `contacts` book. `$top` / `$skiptoken` paginate; `$select` ignored (full projection always). |
+| `GET /v1.0/me/contacts` | Lists the account's declared default Contacts folder, or an empty collection when it has none. `$top` / `$skiptoken` paginate; `$select` ignored (full projection always). |
 | `POST /v1.0/me/contacts` / `POST .../contactFolders/{id}/contacts` | Resolves the folder and creates the contact under one fixture write guard. The bare route and the `default` alias use the account's declared default Contacts folder and return 404 when it has none. The folder route also accepts a folder id in the account. 201 with the contact; mints `mock-contact-N`; 400 stores nothing. |
 | `PATCH /v1.0/me/contacts/{id}` | Sparse update under the write rules above. 200 / 400 / 404. |
 | `DELETE /v1.0/me/contacts/{id}` | 204 / 404. Records `contact_destroyed`. |
-| `$filter=emailAddresses/any(a:a/address eq '...')` | The one contact-list filter, on both list endpoints and both prefixes: exactly this shape (any lambda variable, the same on both sides; optional whitespace around the parentheses and the `:`, at least one space either side of `eq`; none inside `emailAddresses/any` or `/address`), its literal OData-unescaped (`''` is one `'`; the client doubles a quote in the address), matched case-insensitively against each stored address. Any other filter, an empty one, or `$filter` given twice is 400 `BadRequest`, as on the message lists: never the full list or a different match. |
-| `PUT /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The client's contact photo upload (the photo leg after any field PATCH or move). Body: `Content-Type: image/jpeg`, JPEG start-of-image signature, at most 4 MB (Graph's documented bound); anything else is 400 `ErrorInvalidImage` with the photo untouched. Stores the bytes as the contact's photo (read by People, JMAP and CardDAV). 200, empty. Re-sending the stored JPEG is a no-op with no transition ; any other upload records `contact_updated`. No If-Match (none is documented), no DELETE (Graph documents photo deletion for users and groups, not contacts). |
+| `$filter=emailAddresses/any(a:a/address eq '...')` | The one contact-list filter, on both list endpoints and both prefixes: exactly this shape (any lambda variable, the same on both sides; optional whitespace around the parentheses and the `:`, at least one space either side of `eq`; none inside `emailAddresses/any` or `/address`), its literal OData-unescaped (`''` is one `'`), matched case-insensitively against each stored address. Any other filter, an empty one, or `$filter` given twice is 400 `BadRequest`, as on the message lists: never the full list or a different match. |
+| `PUT /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | Upload requirements: `Content-Type: image/jpeg`, JPEG start-of-image signature, at most 4 MB (Graph's documented bound); anything else is 400 `ErrorInvalidImage` with the photo untouched. Stores the bytes as the contact's photo (read by People, JMAP and CardDAV). 200, empty. Re-sending the stored JPEG is a no-op with no transition. A changed photo records `contact_updated`. No If-Match (none is documented), no DELETE (Graph documents photo deletion for users and groups, not contacts). |
 | `GET /v1.0/me/contacts/{id}/photo/$value` (and `/users/{userId}/...`) | The stored inline photo bytes with their canonical lowercase media type. 404 `ImageNotFound` when there is none or the stored photo is only a URI (Graph has no URI carrier). |
-| `GET /v1.0/me/contactFolders/{id}/contacts/delta` | A fresh walk pages through the folder by contact id, emitting `@odata.deltaLink` on the final page. Follow-ups walk the account's retained transition history. Created/updated contacts project as full bodies; destroyed contacts emit Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`), as does a contact that has moved out of the folder since the token's state (the calendar delta's rule). `$deltatoken=latest` returns an empty page with a fresh deltaLink (no contact dump). An unknown or expired continuation returns 410 `syncStateNotFound`. The client restarts the affected scope. |
-| `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. The client syncs its synthetic default book (id `contacts`) through this route. An account without a declared default returns an empty page with a deltaLink. The static `delta` segment outranks `/me/contacts/{cid}`. |
-| `GET /v1.0/me/contactFolders/{id}/childFolders` | Folders whose wire parent (see the list row above) is `{id}` - so the default folder's children equal the top-level listing, `$top` / `$skiptoken` paged. The client's address-book discovery walks this for every folder `/contactFolders` lists, so a leaf answers an empty collection; an unknown `{id}` 404s `ErrorItemNotFound`. |
+| `GET /v1.0/me/contactFolders/{id}/contacts/delta` | A fresh walk pages through the folder by contact id, emitting `@odata.deltaLink` on the final page. Follow-ups walk the account's retained transition history. Created/updated contacts project as full bodies; destroyed contacts emit Graph tombstones (`{ id, "@removed": { reason: "deleted" } }`), as does a contact that has moved out of the folder since the token's state (the calendar delta's rule). `$deltatoken=latest` returns an empty page with a fresh deltaLink (no contact dump). An unknown or expired continuation returns 410 `syncStateNotFound`. |
+| `GET /v1.0/me/contacts/delta` | Mailbox-level contact delta: the default Contacts folder's (`is_default`) contacts, same bootstrap / follow-up / `latest` semantics as the folder form. An account without a declared default returns an empty page with a deltaLink. The static `delta` segment outranks `/me/contacts/{cid}`. |
+| `GET /v1.0/me/contactFolders/{id}/childFolders` | Folders whose wire parent (see the list row above) is `{id}` - so the default folder's children equal the top-level listing, `$top` / `$skiptoken` paged. A leaf answers an empty collection; an unknown `{id}` 404s `ErrorItemNotFound`. |
 
 Contact delta links bind the account, folder selector, resolved folder,
 account state and fixture reset epoch. A fixed folder route returns 404
@@ -369,8 +350,7 @@ Live contact reads and create/PATCH responses carry `@odata.etag`.
 PATCH and DELETE accept an absent `If-Match`, `*` for an existing
 contact, or its exact weak tag. A mismatch returns 412
 `ErrorPreconditionFailed` without mutating the fixture. A changed photo
-also advances the contact's revision. The client uses the source read's
-tag for a same-folder field edit performed as part of a move request.
+also advances the contact's revision.
 
 Change-script ops (Lua `change({...})`):
 
@@ -419,7 +399,7 @@ folder scope - and exposed under
 Mutations land via `Fixture::mutate` and append
 `category_created` / `category_updated` / `category_destroyed`
 to the change log. Real Graph has no `masterCategories/delta`
-endpoint, so v0 doesn't expose one either - the change-log
+endpoint, so v0 does not expose one - the change-log
 entries are purely observability for tests asserting state
 moved.
 
@@ -429,12 +409,11 @@ The fixture format adds a flat `[[category]]` block (see
 ## Groups (`src/graph/group_sync.rs`)
 
 Cross-account groups: each `[[group]]` in the fixture names a
-`members` list of declared `[[account]]` ids. The wire surface
-ratatoskr's group-enumeration code path consumes:
+`members` list of declared `[[account]]` ids.
 
 | Endpoint | Notes |
 |----------|-------|
-| `GET /v1.0/groups` | List all groups. No paging in v0 - the group set is small. Members are NOT inlined; clients call `/groups/{id}/members` to expand (matches real Graph). |
+| `GET /v1.0/groups` | Returns all groups in one page. Read membership through `/groups/{id}/members`. |
 | `GET /v1.0/groups/{id}` | Single group; 404 on unknown id. |
 | `GET /v1.0/groups/{id}/members` | Project each member-account as a `#microsoft.graph.user` with `id`, `displayName`, `mail`, `userPrincipalName` populated from `account.name`. Real Graph emits each entry typed (user / group / device); v0 only models user-typed members. |
 | `GET /v1.0/groups/{id}/transitiveMembers[/microsoft.graph.user]` | Transitive-closure twin of `/members`. v0 has no nested groups, so the closure equals the direct member set, and the `microsoft.graph.user` OData type-cast is an all-pass filter (every member is user-typed). Both alias the `/members` handler. |
@@ -477,14 +456,10 @@ mail (`mailFolders`, `messages`, `messages/delta`,
 
 ## Connection / transport
 
-- Base URL: `https://graph.microsoft.com/v1.0` (a few flows use
-  `/beta`; ignored in v0). Mock will serve `/v1.0/...` over plain
-  HTTP on `--graph-port`.
-- HTTP/1.1, JSON, UTF-8.
-- Bearer auth: `Authorization: Bearer <token>` on every request.
-  Refresh-token cycle is invisible to us. The mock accepts any token
-  unless the fixture sets `[oauth] enforce = true`, which refuses an
-  inactive one (see `docs/protocols/oauth.md`).
+- The `--graph-port` listener serves `/v1.0/...` over plain HTTP.
+- HTTP/1.1 with UTF-8 JSON for structured requests and responses.
+- Auth accepts any credential by default. With `[oauth] enforce = true`,
+  the bearer must be active. See [OAuth](oauth.md).
 - The mock applies no per-mailbox concurrency cap.
 
 ## OData envelope
@@ -493,26 +468,20 @@ mail (`mailFolders`, `messages`, `messages/delta`,
 {
   "@odata.context": "<absolute or relative context URL>",
   "value": [ ... ],
-  "@odata.nextLink": "https://.../...?$skiptoken=...",
-  "@odata.deltaLink": "https://.../...?$deltatoken=..."
+  "@odata.nextLink": "http://.../...?$skiptoken=...",
+  "@odata.deltaLink": "http://.../...?$deltatoken=..."
 }
 ```
 
-Read by ratatoskr (`ODataCollection` in `types.rs`):
-
-- `value` - required, an array.
-- `@odata.nextLink` - absolute URL, optional. Client follows it
-  verbatim (`sync/folders.rs`). Relative URLs are not supported.
-- `@odata.deltaLink` - absolute URL, optional. Stored per folder for
-  the next delta cycle.
-- `@odata.context` - tolerated, not required.
-- Per-item `@odata.id` and `@odata.type` - tolerated, not required.
-- Deleted-item marker on a delta response: `{"@removed": ...}` -
-  any truthy value satisfies the parser (`sync/mod.rs`).
+Collection responses carry a `value` array. Paged collections emit an
+absolute `@odata.nextLink` while more pages remain. Delta collections
+emit an absolute `@odata.deltaLink` at the end of the walk. The
+endpoint determines the presence and contents of `@odata.context`.
+Delta removals carry the resource id and an `@removed` marker.
 
 ## Folder model
 
-Per `types.rs`, `parse.rs`, and `folder_mapper.rs`:
+Mail folders project the following fields.
 
 ```json
 {
@@ -526,30 +495,26 @@ Per `types.rs`, `parse.rs`, and `folder_mapper.rs`:
 }
 ```
 
-Well-known aliases (case-insensitive) and their corresponding labels. A folder with the role reports its `wellKnownName` camelCased (`sentItems`, `deletedItems`, `junkEmail`); a role-less folder, and the Important role, report null:
+Well-known aliases are case-insensitive. A folder with the role reports its `wellKnownName` camelCased (`sentItems`, `deletedItems`, `junkEmail`); a role-less folder, and the Important role, report null:
 
-| alias          | label   |
-|----------------|---------|
-| `inbox`        | INBOX   |
-| `drafts`       | DRAFT   |
-| `sentitems`    | SENT    |
-| `deleteditems` | TRASH   |
-| `junkemail`    | SPAM    |
-| `archive`      | archive |
+| Alias | Fixture mailbox role |
+|---|---|
+| `inbox` | `inbox` |
+| `drafts` | `drafts` |
+| `sentitems` | `sent` |
+| `deleteditems` | `trash` |
+| `junkemail` | `junk` |
+| `archive` | `archive` |
 
 The aliases double as path tokens: `GET /me/mailFolders/inbox`
 returns the same folder as `GET /me/mailFolders/{opaque-id}` for the
-inbox. v0 mock honours both.
+inbox.
 
 ## Mail-sync endpoints
 
 ### Single-message read + `$batch` hydration
 
-The client hydrates message metadata differently from the delta-only
-path the rest of this doc describes: after `messages/delta` surfaces
-ids, it batches per-id `GET /me/messages/{id}?$select=...`
-sub-requests through `POST /v1.0/$batch`. v0 serves:
-
+The mock serves individual message reads directly and through `$batch`.
 - `GET /v1.0/me/messages/{id}` + `/v1.0/users/{u}/messages/{id}` -
   single-message projection (reuses `message_value`), 404
   `ErrorItemNotFound` on unknown id. `$select` parsed + ignored.
@@ -591,14 +556,10 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   a PATCH followed by a move using the same pre-PATCH tag rejects the
   move with 412. The tag follows the Graph item's durable revision across
   native email replacement. Successful writes that return the item
-  project its committed tag. The client can refresh its cache from the
-  mutation response and invalidates the cached entry after move,
-  permanent delete, 404 or 412.
+  project its committed tag.
 - `POST /v1.0/me/messages/{id}/permanentDelete` (+ `/users/{u}` twin)
   and `DELETE /v1.0/me/messages/{id}` (+ `/users/{u}` twin) share the
-  mock's permanent deletion. The client batches the parameterless
-  POST action for message destroy and uses direct DELETE for draft
-  cleanup. Both retire the message's UID slots and record
+  mock's permanent deletion. Both retire the message's UID slots and record
   `email_destroyed` with the owning account, so the next
   `messages/delta` tombstones it. The mock returns 204 on success,
   404 on an absent message, and 412 on a supplied mismatched
@@ -615,14 +576,9 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   between two single-folder placements changes the EWS item handle
   (see `translateExchangeIds` below).
 - `POST /v1.0/me/messages` (draft create) + `POST
-  /v1.0/me/messages/{id}/send` (+ `/users/{u}` twins) - the client has
-  TWO send paths, both create-draft-then-send, not
-  `/sendMail`. The structured compose POSTs a JSON
-  Message (`Content-Type: application/json`); the raw-MIME import
-  (used by ratatoskr's MDN read-receipt dispatch
-  and any raw send) POSTs `Content-Type: text/plain` with the
-  STANDARD base64 of the RFC822 octets. The create handler branches on
-  the content type. JSON accepts an object with optional `subject`,
+  /v1.0/me/messages/{id}/send` (+ `/users/{u}` twins) - draft creation
+  accepts a structured Message (`application/json`) or standard base64
+  of RFC 822 bytes (`text/plain`). JSON accepts an object with optional `subject`,
   `body`, `from`, `toRecipients`, `ccRecipients`, `bccRecipients`,
   `replyTo`, `isReadReceiptRequested`, `singleValueExtendedProperties`,
   and `attachments`.
@@ -660,19 +616,16 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   `DRAFT` label delta and the JMAP mailbox counts derived from it see
   the whole send. An unknown id is 404 `ErrorItemNotFound`.
 - `GET /v1.0/me/messages/{id}/$value` (+ `/users/{u}` twin) -
-  assembled RFC 822 bytes (`text/plain`), the client's raw
-  body-fetch path. Reuses `crate::imap::assembled_rfc822`, so the
+  assembled RFC 822 bytes (`text/plain`). Reuses
+  `crate::imap::assembled_rfc822`, so the
   Graph `$value` and IMAP `BODY[]` surfaces are byte-identical (the
   shared MIME tree: `multipart/alternative` when both body
   representations are stored, `multipart/mixed` around it when the
   email carries attachments; see `docs/protocols/imap.md`
   "Message bodies").
 - `GET /v1.0/me/messages` (+ `/users/{u}` twin) - account-wide
-  message collection (not folder-scoped). The client fetches a whole
-  conversation here via `$filter=conversationId eq '<thread>'`; v0 maps `conversationId` to
-  the email's `thread_id`. `$top`/`$skiptoken` paginate. The client's
-  message search drives this route and the folder
-  list with EITHER `$filter` OR `$search`; see "Message search" below.
+  message collection. `$filter=conversationId eq '<thread>'` matches
+  the email's `thread_id`. `$top` and `$skiptoken` paginate.
 - Message search (`src/graph/search.rs`), shared by `GET .../messages`
   and `GET .../mailFolders/{id}/messages` on `/me` and `/users/{u}`.
   Both languages evaluate against the row as that route projects it
@@ -714,12 +667,10 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
 - `POST /v1.0/$batch` - `{ requests: [{id, method, url, headers?, body?}] }` ->
   `{ responses: [{id, status, headers, body}] }`. Runs sub-requests in
   input order through the shared message cores. Each item takes its
-  own fixture guard, so other requests can run between items. The
-  client batches GET hydration, PATCH, POST
-  `.../move`, POST `.../permanentDelete`, and extended-property
-  collection GET and property DELETE. Item ETags
-  can travel in each write's `If-Match` header. The mock also accepts a
-  batched message DELETE. URLs are relative (`/me/...` or
+  own fixture guard, so other requests can run between items. Supported
+  items include message GET, PATCH, DELETE, `move`, `permanentDelete`,
+  extended-property collection GET and property DELETE. Item ETags
+  can travel in each write's `If-Match` header. URLs are relative (`/me/...` or
   `/users/{u}/...`, with or without the `/v1.0` prefix). Each
   sub-request has its own status, including 404 for an unknown
   route (any path that is not `me/messages/{id}...` or
@@ -744,9 +695,8 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   `ErrorInternalServerError` for that item. The batch returns 200
   and continues with later items.
 
-  Sub-request URLs are percent-encoded per id component, as the client
-  sends them (`@`, `/`, `+`, `=`, `:` escaped), so a shared-mailbox
-  hydration GET arrives as
+  Percent-encode each id component (`@`, `/`, `+`, `=`, `:`). For
+  example, a shared-mailbox GET can use
   `/users/shared%40contoso.com/messages/AAMk%2Bx%2Fy%3D`. The mock
   decodes the path segments (not the query, where `+` is a space) and
   resolves the decoded account and message ids.
@@ -761,11 +711,9 @@ sub-requests through `POST /v1.0/$batch`. v0 serves:
   entry to delete either). Property ids resolve through the same
   parser as the read path's `$filter`, so a casing or
   spacing variant resolves the same way on read and on clear. The
-  same verb clears a reply-threading property (the client's
-  draft-update clear, sent unbatched); a PRESENT threading property
-  on a message whose threading may not be written is a 400, never a
-  404, because a 404 would read as a completed clear (see
-  "Reply threading").
+  same verb clears a reply-threading property. A present threading
+  property on a message whose threading may not be written returns
+  400 (see "Reply threading").
 
 ### Folder mutation
 
@@ -795,8 +743,7 @@ move, and recoverable delete also return `400 ErrorInvalidRequest`
 if the proposed tree would give a sibling or projected mailbox name
 two owners.
 
-`DELETE` follows Exchange's folder lifecycle (the client sends a plain
-`DELETE`, never `permanentDelete`):
+`DELETE` follows Exchange's folder lifecycle:
 
 - A default folder (any role-bearing mailbox), or a folder with one in
   its subtree, is refused: 400 `ErrorDeleteDistinguishedFolder` (the
@@ -821,7 +768,7 @@ GET /v1.0/me/mailFolders/{alias}
 ```
 
 Returns the single folder matching `alias` (well-known) or `id`
-(opaque). 404 if neither matches. See `sync/folders.rs`.
+(opaque). 404 if neither matches.
 
 ### Folder tree
 
@@ -830,16 +777,14 @@ GET /v1.0/me/mailFolders?$top=250
 GET /v1.0/me/mailFolders/{folderId}/childFolders?$top=250
 ```
 
-Returns `ODataCollection<Folder>`. Pagination via `@odata.nextLink`
-when the page is full. See `sync/folders.rs`.
+Returns a collection of mail folders. The page size defaults to 250 and
+is capped at 250. `@odata.nextLink` appears when more folders remain.
 
 ### Initial message fetch
 
 ```
 GET /v1.0/me/mailFolders/{folderId}/messages
     ?$filter=receivedDateTime ge 2025-02-01T00:00:00Z
-    &$select=<MESSAGE_SELECT>
-    &$expand=<EXPAND>
     &$top=50
     &$orderby=receivedDateTime desc
 ```
@@ -850,26 +795,9 @@ unmodelled one is a 400 rather than ignored. The date-time is strict
 RFC 3339; offsetless is UTC, the fraction is kept, and a malformed
 value is 400 `BadRequest` rather than a dropped filter.
 
-`MESSAGE_SELECT` fields (in `types.rs`):
-
-```
-id, conversationId, subject, bodyPreview, body, uniqueBody,
-from, toRecipients, ccRecipients, bccRecipients, replyTo,
-receivedDateTime, sentDateTime, isRead, isDraft, hasAttachments,
-importance, parentFolderId, categories, flag,
-inferenceClassification, isReadReceiptRequested,
-internetMessageHeaders, internetMessageId
-```
-
-`EXPAND` (in `types.rs`):
-
-```
-attachments($select=id,name,contentType,size,isInline,contentId,contentBytes),
-singleValueExtendedProperties($filter=...REACTIONS_GUID...)
-```
-
-Page size: 50 (`BATCH_SIZE` in `sync/mod.rs`). Pagination via
-`@odata.nextLink`.
+`$select` does not change the message projection. Use `$expand` to
+include attachments or supported extended properties. `$top` defaults
+to 50 and is capped at 256. Follow `@odata.nextLink` for more rows.
 
 ### Delta sync bootstrap
 
@@ -878,18 +806,16 @@ GET /v1.0/me/mailFolders/{folderId}/messages/delta
     ?$select=<...>&$expand=<...>
 ```
 
-Walks pages until a response carries `@odata.deltaLink` (no
-`nextLink`). The deltaLink is stored per folder, in
-`sync/delta_tokens.rs`.
+Tokenless delta lists the folder by descending received time, breaking
+ties by Graph id. The final page carries `@odata.deltaLink`.
 
-Minimal-bootstrap variant for newly discovered folders:
+To capture the current account state without listing messages, use:
 
 ```
 GET /v1.0/me/mailFolders/{folderId}/messages/delta?$deltatoken=latest
 ```
 
-Returns no messages, just a fresh `@odata.deltaLink`, from
-`sync/delta_tokens.rs`.
+This returns an empty `value` array and a fresh `@odata.deltaLink`.
 
 For backfill tests, a scripted stale-inventory window adds retired
 messages to the folder's plain message list and its tokenless delta
@@ -911,42 +837,34 @@ has since moved out or been deleted appears as an
 moved in appears as a full message. An item touched during the window
 and present at both ends appears once as an updated item, including a
 draft content edit that preserves the Graph id. Items absent from the
-folder at both ends are omitted. The client ignores the content of
-`@removed` (`sync/mod.rs`).
+folder at both ends are omitted.
 
 A "no changes since last cycle" response is empty `value[]` with an
 immediate `@odata.deltaLink`.
 
 ## Message model
 
-`types.rs`, `parse.rs`. The non-trivial fields:
+Selected fields in the mock's message projection:
 
-- `id` (string, required).
-- `conversationId` (string, optional). Falls back to `id` for
-  threading.
-- `subject`, `bodyPreview` (string, optional).
+- `id` is the Graph message handle. `@odata.etag` carries its revision.
+- `conversationId` is the fixture thread id.
+- `subject`, `bodyPreview`: string when staged, JSON null otherwise.
 - `body`: `{"contentType": "html"|"text", "content": "..."}`.
 - `from`: `{"emailAddress": {"address": "...", "name": "..."}}`.
 - `toRecipients`, `ccRecipients`, `bccRecipients`, `replyTo`: arrays
   of the same recipient shape.
-- `receivedDateTime`, `sentDateTime`: ISO 8601 strings (RFC 3339 or
-  naive accepted).
+- `receivedDateTime`, `sentDateTime`: UTC timestamps at second precision.
 - `isRead`, `isDraft`, `hasAttachments`: bool.
 - `importance`: stored Graph metadata, `"low"|"normal"|"high"`.
   Messages start at `"normal"` and message PATCH can overwrite it.
 - `parentFolderId`: opaque folder id.
 - `categories`: array of strings (custom keyword labels).
-- `flag`: `{"flagStatus": "flagged"|"notFlagged"|"complete"}`.
-- `inferenceClassification`: `"focused"|"other"`. `"focused"` adds a
-  FOCUSED label client-side.
+- `flag`: `{"flagStatus": "flagged"|"notFlagged"}`.
+- `inferenceClassification`: always `"focused"`.
 - `isReadReceiptRequested`: stored boolean, default false. Structured
   send can set it at draft creation, and the Sent copy retains it. It
   is Graph metadata and does not synthesize a MIME header.
 - `internetMessageHeaders`: `[{"name": "...", "value": "..."}]`.
-  Headers ratatoskr looks up case-insensitively (see `parse.rs`):
-  `Message-ID`, `References`, `In-Reply-To`,
-  `Authentication-Results`, `List-Unsubscribe`,
-  `List-Unsubscribe-Post`, `Disposition-Notification-To`.
 - `internetMessageId`: string.
 - `attachments`: array of attachment objects.
 - `singleValueExtendedProperties`: array of extended-property
@@ -961,12 +879,10 @@ Mapping from saehrimnir's fixture:
 - non-`$`-prefixed keywords -> `categories[]` entries.
 - fixture `body_html` -> `body: {contentType: "html", content: "..."}`
   whenever an HTML representation is stored (empty included), else
-  `body_text` -> `body: {contentType: "text", content: "..."}`. Graph
-  has one body, real Graph serves HTML by default, and the client
-  routes the content by `contentType`.
-  The structured draft create stores `body.content` as HTML when
-  `body.contentType` is `html` (any case; the client sends `HTML`), else
-  as plain text. `$filter` `contains(body/content, ...)` and KQL
+  `body_text` -> `body: {contentType: "text", content: "..."}`.
+  Structured draft writes store `body.content` as HTML when
+  `body.contentType` is `html` (any case), otherwise as plain text.
+  `$filter` `contains(body/content, ...)` and KQL
   `body:` match either stored representation, so adding HTML never
   hides a plain-text match.
 - fixture `from`, `to`, `cc`, `bcc`, `reply_to` -> the recipient
@@ -1009,8 +925,7 @@ GET /v1.0/me/messages/{id}
     ?$expand=singleValueExtendedProperties($filter=id eq '<owner id>'
                                             or id eq '<count id>')
 
-# 2. the nested property collection - THE shape the reaction refresh
-#    drives, one sub-request per message, chunked ~20 per $batch
+# 2. Read the nested property collection
 GET /v1.0/me/messages/{id}/singleValueExtendedProperties
     ?$filter=id eq '<owner id>' or id eq '<count id>'
 ```
@@ -1094,11 +1009,8 @@ clears it. Microsoft documents the property and verb values in
 
 ## Reply threading (`String 0x1042` / `String 0x1039`)
 
-Graph refuses standard headers in a JSON message's
-`internetMessageHeaders`, and `createReply` needs the parent's Graph id,
-so the client's Graph draft create, draft update and send carry reply
-threading as the MAPI properties Exchange converts to and from the
-header fields (MS-OXCMAIL):
+Structured drafts carry reply threading through the MAPI properties
+Exchange maps to and from the MIME header fields (MS-OXCMAIL):
 
 | Property id     | MAPI property              | Header field  |
 |-----------------|----------------------------|---------------|
@@ -1128,8 +1040,7 @@ The property IS the header field. There is no separate stored pair:
   the same property twice. No message-id grammar is imposed beyond
   that.
 - Clear: `DELETE .../singleValueExtendedProperties/String%200x1042`
-  (the PATCH-then-DELETE the client's draft update sends; an empty value
-  would still be a header). 204; 404 when the message does not carry
+  returns 204 on success and 404 when the message does not carry
   the field.
 - Who may be written: a write or a clear needs a structured draft,
   judged on the STORED message before any other field of the request
@@ -1151,15 +1062,10 @@ Message-ID carrying a comment with a double space.
 
 ### Draft content identity
 
-Exchange edits a draft in place: the Graph item id a create returned
-addresses the draft across every edit, and the client's draft update
-relies on it (PATCH, then the property DELETE, then a GET of the same
-id). JMAP cannot see that as one message (RFC 8621 section 4: only
-`keywords` and `mailboxIds` of an Email change, and a `blobId` names
-fixed bytes), nor can Gmail (a message id names fixed content; Gmail's
-own draft edit mints a new message under the draft handle). So the
-Graph message id is a handle over replaceable content
-(`Email::graph_id`, `Fixture::replace_email_content`):
+A Graph draft keeps its message id across edits. When its bytes
+change, the fixture replaces the underlying email so JMAP and Gmail
+can address the new content separately (`Email::graph_id`,
+`Fixture::replace_email_content`):
 
 - A Graph write that changes a draft's content - a content PATCH
   (`subject`, `body`, `from`, recipients, `replyTo`), a threading
@@ -1183,9 +1089,8 @@ Graph message id is a handle over replaceable content
   to JMAP at both ends, so neither is reported); the old id and its
   `blob-<id>` URLs no longer resolve. Gmail history records `messagesDeleted` for the old message
   and `messagesAdded` for the new one; a Gmail draft handle naming the
-  old message follows to the new one. IMAP sees the old UID expunged
-  and a new UID in each mailbox (a client never sees new bytes under a
-  cached UID). An `EmailSubmission` row keeps naming the old Email.
+  old message follows to the new one. IMAP expunges the old UID and assigns
+  a new UID in each mailbox. An `EmailSubmission` row keeps naming the old Email.
 - The retired id stays reserved until `POST /test/fixture/reset`: never
   minted again, and a change-script `email_create` of it, or of an id
   whose blob ids would alias its own, is refused (see
@@ -1197,7 +1102,6 @@ Graph message id is a handle over replaceable content
 
 ## Attachment model
 
-`types.rs`:
 
 ```json
 {
@@ -1206,35 +1110,28 @@ Graph message id is a handle over replaceable content
   "contentType": "application/pdf",
   "size": 1024000,
   "isInline": false,
-  "contentId": null,
-  "contentBytes": "<base64 or null>"
+  "contentId": "<content id, when set>",
+  "contentBytes": "<base64>"
 }
 ```
 
 The mock projects each fixture attachment as a
 `#microsoft.graph.fileAttachment` and always includes `contentBytes`
 (standard base64), whatever the size. Attachments are served on the
-message's `attachments` expand and at
+message's `attachments` expand, the message's `/attachments` collection and at
 `GET /v1.0/{me | users/{u}}/messages/{id}/attachments/{aid}` (JSON and
 `/$value`), with the fixture blob id as the attachment id. The `attachment`
 latency tag applies to the byte reads.
 
 ## Wire-format strictness
 
-- camelCase everywhere (`types.rs` uses
-  `#[serde(rename_all = "camelCase")]`).
-- The client accepts ISO 8601 dates with or without timezone, with
-  or without fractional seconds. The mock always emits
-  `<yyyy>-<mm>-<dd>T<HH>:<MM>:<SS>Z` (full UTC). What the mock
-  accepts from the client is strict RFC 3339 shape (`T` separator,
-  seconds present, `.` fraction of at most nine digits), with or
-  without an offset as each route above states; jiff's wider forms
-  (space separator, missing seconds, comma fraction) are refused.
-- `@odata.nextLink` MUST be an absolute URL or the client breaks
-  (`sync/folders.rs`).
-- 401 triggers token refresh; the mock returns 401 only under
-  `[oauth] enforce = true`.
-- 429 triggers exponential-backoff retry; v0 never emits.
+- JSON field names use Graph's camelCase spelling.
+- Date-time inputs use RFC 3339 syntax (`T` separator, seconds and an
+  optional `.` fraction of at most nine digits). Offset rules depend
+  on the route. Space separators, missing seconds and comma fractions
+  are refused.
+- Bearer enforcement is opt-in through `[oauth] enforce = true`.
+
 
 ## Account settings and webhook subscriptions (`src/graph/settings.rs`)
 
@@ -1279,22 +1176,15 @@ and message rules return shaped responses without storing writes.
 
 ## OneDrive attachment hosting (`src/graph/drive.rs`)
 
-The client hosts an over-limit attachment in the signed-in user's
-OneDrive and sends a link. It
-always uses the primary `/me` client, even for a shared mailbox.
-
 - `POST /v1.0/{me | users/{u}}/drive/root:/{path}:/createUploadSession`
-  (bearer) opens a session for `{path}` (the client sends
-  `Attachments/{name}`, with `%`, `#`, `?` percent-encoded). Only
-  `@microsoft.graph.conflictBehavior: "rename"` (what the client sends) is
+  opens a session for `{path}`. Percent-encode reserved characters
+  within each path component. Only `@microsoft.graph.conflictBehavior: "rename"` is
   modelled; any other value, or none, is 400. 200
   `{ uploadUrl, expirationDateTime, nextExpectedRanges: ["0-"] }`. The
   expiry is a constant; nothing expires a session.
 - `uploadUrl` is `{listener base}/upload/onedrive/upload-N`, built from
   the listener's bound address (`cloud::MountBase`), never the request
-  `Host`: the client admits a plain-http upload URL only on its configured
-  Graph origin. The session routes sit OUTSIDE the bearer layer (the
-  URL is the credential, and the client sends no token there) but inside
+  `Host`. Session routes sit outside the bearer layer and inside
   the request tap.
 - `PUT {uploadUrl}` with `Content-Range: bytes a-b/total`: 202
   `{ nextExpectedRanges: ["N-"] }` until the last byte, then 201 with the
@@ -1306,7 +1196,7 @@ always uses the primary `/me` client, even for a shared mailbox.
   chunk gets the answer it earned; a replay of the final window returns
   the same item, never a second one. A malformed range or a body whose
   length disagrees is 400; an unknown session 404. Chunk bodies up to
-  64 MiB are accepted (the client sends 5 MiB). `conflictBehavior: rename`
+  64 MiB are accepted. `conflictBehavior: rename`
   resolves at commit: a name the account's drive already holds becomes
   `stem 1.ext`, `stem 2.ext`, ...
 - `DELETE {uploadUrl}` cancels a live session (204). A committed or
@@ -1324,10 +1214,9 @@ whose id counters never rewind (see `docs/orchestration.md`).
 ## `translateExchangeIds` (`src/graph/exchange_ids.rs`)
 
 `POST /v1.0/{me | users/{u}}/translateExchangeIds`
-`{ inputIds, sourceIdType, targetIdType }`, driven by the client before an
-EWS move between a public folder and a mailbox
-(`account/public_write.rs`) and before an EWS streaming `Subscribe` on
-mailbox folders (`account/push/ews.rs`).
+accepts `{ inputIds, sourceIdType, targetIdType }`. The EWS handles
+address mailbox folders for streaming subscriptions and mailbox
+folders or messages for public-folder moves.
 
 - Only `restId` -> `ewsId` and `ewsId` -> `restId` are modelled; any
   other pair, or an `inputIds` that is not an array of strings, is 400

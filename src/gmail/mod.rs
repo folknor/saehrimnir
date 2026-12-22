@@ -1,6 +1,6 @@
 //! Gmail REST API mock.
 //!
-//! axum router serving `/gmail/v1/users/me/...` over plain HTTP.
+//! HTTP router serving `/gmail/v1/users/me/...` over plain HTTP.
 //! Mail sync (`mail.rs`) plus Google Drive attachment hosting
 //! (`drive.rs`, co-mounted here because the Google client's Drive base is
 //! configurable and a listener of its own would need a sentinel name the
@@ -15,13 +15,8 @@ pub(crate) mod settings;
 
 use std::sync::Arc;
 
-use axum::{
-    Router,
-    extract::Request,
-    http::StatusCode,
-    response::Response,
-    routing::{any, get, post},
-};
+use crate::web::{Request, Response, Router, any, get, post};
+use http::StatusCode;
 
 use crate::oauth::BearerFailure;
 use crate::shared::SharedHandles;
@@ -141,7 +136,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/gmail/v1/users/me/settings/filters/{id}",
-            axum::routing::delete(settings::delete_filter),
+            crate::web::delete(settings::delete_filter),
         )
         .route(
             "/gmail/v1/users/me/settings/vacation",

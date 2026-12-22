@@ -28,14 +28,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use axum::{
-    Router,
-    body::{Body, Bytes},
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::get,
-};
+use crate::web::{Body, IntoResponse, Path, Response, Router, State, get};
+use http::{HeaderMap, StatusCode, header};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -45,11 +39,11 @@ use crate::routes::AppState;
 /// the bytes at any offset are the same on every run.
 const PATTERN: &[u8] = b"saehrimnir download stand-in\n";
 
-/// Largest frame the body hands hyper at once.
+/// Largest slice generated at once.
 const CHUNK: u64 = 64 * 1024;
 
 /// How long a truncated body holds the connection after its prefix
-/// before dropping it (see `DownloadBody::poll_frame`).
+/// before dropping it (see `DownloadBody::poll_read`).
 const TRUNCATE_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// One fixture-declared download.
@@ -75,21 +69,18 @@ pub struct Download {
 /// multi-gigabyte pattern would cost load time for nothing; the size
 /// and pattern determine every byte).
 fn content_etag(content: &DownloadContent) -> String {
-    use graviola::hashing::{Hash as _, HashContext as _, Sha256};
+    use straumr_tls::hash::{Digest as _, Sha256};
     let digest = match content {
-        DownloadContent::Bytes(b) => Sha256::hash(b),
+        DownloadContent::Bytes(b) => straumr_tls::hash::sha256(b),
         DownloadContent::Synthetic(n) => {
             let mut ctx = Sha256::new();
             ctx.update(b"synthetic\0");
             ctx.update(&n.to_be_bytes());
             ctx.update(PATTERN);
-            ctx.finish()
+            ctx.finalize()
         }
     };
-    let hex: String = digest.as_ref()[..16]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
     format!("\"{hex}\"")
 }
 
@@ -114,18 +105,19 @@ impl DownloadContent {
         self.len() == 0
     }
 
-    /// The bytes in `[start, end)`. Callers keep `end <= len()` and the
-    /// span within [`CHUNK`].
-    #[allow(clippy::cast_possible_truncation)]
-    fn slice(&self, start: u64, end: u64) -> Bytes {
+    /// Fill the driver's own buffer. Even a multi-gigabyte synthetic
+    /// download needs no intermediate allocation per read.
+    fn fill(&self, start: u64, out: &mut [u8]) {
         match self {
-            Self::Bytes(b) => Bytes::copy_from_slice(&b[start as usize..end as usize]),
+            Self::Bytes(b) => {
+                let start = usize::try_from(start).expect("offset inside the file buffer");
+                out.copy_from_slice(&b[start..start + out.len()]);
+            }
             Self::Synthetic(_) => {
-                let plen = PATTERN.len() as u64;
-                (start..end)
-                    .map(|i| PATTERN[(i % plen) as usize])
-                    .collect::<Vec<u8>>()
-                    .into()
+                let offset = usize::try_from(start % PATTERN.len() as u64).expect("pattern offset");
+                for (dest, src) in out.iter_mut().zip(PATTERN.iter().cycle().skip(offset)) {
+                    *dest = *src;
+                }
             }
         }
     }
@@ -405,12 +397,11 @@ async fn serve(state: AppState, conn: Option<u64>, headers: &HeaderMap, id: Stri
         content: dl.content.clone(),
         pos: start,
         stop: cut.unwrap_or(end),
-        announced: end - start,
         fail_at_stop: cut.is_some(),
         failed: false,
         pause: None,
     };
-    let mut resp = Response::new(Body::new(body));
+    let mut resp = Response::new(Body::reader(body, Some(end - start)));
     *resp.status_mut() = status;
     let h = resp.headers_mut();
     let mut put = |name: header::HeaderName, value: String| {
@@ -432,39 +423,34 @@ async fn serve(state: AppState, conn: Option<u64>, headers: &HeaderMap, id: Stri
     resp
 }
 
-/// Streams `[pos, stop)` in [`CHUNK`] frames while announcing
-/// `announced` bytes. When `fail_at_stop` is set the body errors at
-/// `stop`, which makes hyper abort the connection short of the
-/// announced length: the truncated transfer a client must notice.
+/// Stream `[pos, stop)` in reads of at most [`CHUNK`] bytes.
+/// A staged error at `stop` makes straumr abort the connection
+/// before reaching the full length announced in the response.
 struct DownloadBody {
     content: DownloadContent,
     pos: u64,
     stop: u64,
-    announced: u64,
     fail_at_stop: bool,
     failed: bool,
     pause: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
-impl http_body::Body for DownloadBody {
-    type Data = Bytes;
-    type Error = std::io::Error;
-
-    fn poll_frame(
+impl tokio::io::AsyncRead for DownloadBody {
+    fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Bytes>, std::io::Error>>> {
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
         if self.pos < self.stop {
-            let end = (self.pos + CHUNK).min(self.stop);
-            let data = self.content.slice(self.pos, end);
-            self.pos = end;
-            return Poll::Ready(Some(Ok(http_body::Frame::data(data))));
-        }
-        if self.fail_at_stop && !self.failed {
-            // Park once before erroring: hyper flushes what it holds
-            // (head and prefix) when the body goes pending, whereas an
-            // error on the very next poll discards the unflushed bytes
-            // and the client would see no response at all.
+            let count = (self.stop - self.pos)
+                .min(CHUNK)
+                .min(buf.remaining() as u64);
+            let n = usize::try_from(count).expect("bounded by the read buffer");
+            self.content.fill(self.pos, buf.initialize_unfilled_to(n));
+            buf.advance(n);
+            self.pos += count;
+        } else if self.fail_at_stop && !self.failed {
+            // Leave a brief gap between the prefix and the staged drop.
             let pause = self
                 .pause
                 .get_or_insert_with(|| Box::pin(tokio::time::sleep(TRUNCATE_PAUSE)));
@@ -472,20 +458,12 @@ impl http_body::Body for DownloadBody {
                 return Poll::Pending;
             }
             self.failed = true;
-            return Poll::Ready(Some(Err(std::io::Error::new(
+            return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
                 "staged download truncation",
-            ))));
+            )));
         }
-        Poll::Ready(None)
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.pos >= self.stop && (!self.fail_at_stop || self.failed)
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        http_body::SizeHint::with_exact(self.announced)
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -548,7 +526,10 @@ mod tests {
     fn synthetic_bytes_follow_the_pattern() {
         let c = DownloadContent::Synthetic(100);
         let plen = PATTERN.len();
-        assert_eq!(&c.slice(0, 5)[..], &PATTERN[..5]);
-        assert_eq!(c.slice(plen as u64, plen as u64 + 3)[..], PATTERN[..3]);
+        let mut buf = [0; 5];
+        c.fill(0, &mut buf);
+        assert_eq!(buf, PATTERN[..5]);
+        c.fill(plen as u64, &mut buf[..3]);
+        assert_eq!(buf[..3], PATTERN[..3]);
     }
 }

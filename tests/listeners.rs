@@ -7,29 +7,25 @@
 //! only for mail-bearing steps, a Gmail cursor surviving eviction of
 //! mail-free transitions).
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{caldav, carddav, ews, gcal, gmail, graph, lua, people, routes, smtp};
 
-async fn body_json(resp: axum::response::Response) -> Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+async fn body_json(resp: saehrimnir::web::Response) -> Value {
+    let bytes = resp.into_body().bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }
 
 async fn send(
-    app: &axum::Router,
+    app: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     auth: Option<&str>,
     body: Option<Value>,
-) -> axum::response::Response {
+) -> saehrimnir::web::Response {
     let mut req = Request::builder().method(method).uri(uri);
     if let Some(a) = auth {
         req = req.header(header::AUTHORIZATION, a);
@@ -44,7 +40,7 @@ async fn send(
     app.clone().oneshot(req.body(body).unwrap()).await.unwrap()
 }
 
-fn challenge(resp: &axum::response::Response) -> Option<String> {
+fn challenge(resp: &saehrimnir::web::Response) -> Option<String> {
     resp.headers()
         .get(header::WWW_AUTHENTICATE)
         .map(|v| v.to_str().unwrap().to_string())
@@ -53,7 +49,12 @@ fn challenge(resp: &axum::response::Response) -> Option<String> {
 /// Every HTTP bearer-enforcing listener, over
 /// one handle bag, each with a request it would otherwise serve.
 fn enforcing_listeners() -> (
-    Vec<(&'static str, axum::Router, &'static str, &'static str)>,
+    Vec<(
+        &'static str,
+        saehrimnir::web::Router,
+        &'static str,
+        &'static str,
+    )>,
     SharedHandles,
 ) {
     let fix = saehrimnir::fixture::load(std::path::Path::new("fixtures/jmap-oauth.toml")).unwrap();
@@ -209,7 +210,7 @@ async fn denied_requests_are_not_tapped() {
     assert!(shared.request_log.snapshot().is_empty());
 }
 
-fn jmap_router(shared: &SharedHandles) -> axum::Router {
+fn jmap_router(shared: &SharedHandles) -> saehrimnir::web::Router {
     routes::router(routes::AppState {
         shared: shared.clone(),
         submission_log: smtp::SubmissionLog::default(),
@@ -280,7 +281,11 @@ for i = 1, 300 do
 end
 "#;
 
-fn churn() -> (axum::Router, axum::Router, SharedHandles) {
+fn churn() -> (
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+    SharedHandles,
+) {
     let fix = lua::load_source_with_dir(CHURN, "=churn", std::path::Path::new("fixtures")).unwrap();
     let shared = SharedHandles::for_test(fix);
     let jmap = jmap_router(&shared);
@@ -290,7 +295,7 @@ fn churn() -> (axum::Router, axum::Router, SharedHandles) {
     (jmap, gmail_app, shared)
 }
 
-async fn step(jmap: &axum::Router, expect: &str) {
+async fn step(jmap: &saehrimnir::web::Router, expect: &str) {
     let resp = send(
         jmap,
         "POST",
@@ -321,7 +326,11 @@ async fn gmail_pubsub_publishes_only_for_mail_bearing_steps() {
 
     step(&jmap, "mail").await;
     let msgs = body_json(send(&jmap, "GET", "/test/gmail/pubsub/messages", None, None).await).await;
-    assert_eq!(msgs.as_array().unwrap().len(), 2, "mail arrival publishes after registration");
+    assert_eq!(
+        msgs.as_array().unwrap().len(),
+        2,
+        "mail arrival publishes after registration"
+    );
 
     step(&jmap, "contact-1").await;
     let msgs = body_json(send(&jmap, "GET", "/test/gmail/pubsub/messages", None, None).await).await;
@@ -370,4 +379,60 @@ async fn gmail_cursor_survives_eviction_of_mail_free_transitions() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+/// The DAV method dispatcher also handles verbs unknown to straumr.
+/// Check keep-alive and process-wide ids across two independent servers.
+#[tokio::test]
+async fn dav_wire_methods_and_connection_ids() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let shared = SharedHandles::for_test(
+        saehrimnir::fixture::load(std::path::Path::new("fixtures/jmap-small.toml")).unwrap(),
+    );
+    for app in [
+        caldav::router(caldav::AppState::for_test(shared.clone())),
+        carddav::router(carddav::AppState::for_test(shared.clone())),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(saehrimnir::listener::serve_http(listener, app, rx));
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(
+                b"PROPFIND / HTTP/1.1\r\nHost: localhost\r\nDepth: 0\r\nContent-Length: 0\r\n\r\n\
+              PROPPATCH / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut raw = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_string(&mut raw),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(raw.starts_with("HTTP/1.1 207 "), "{raw}");
+        assert!(raw.contains("HTTP/1.1 405 "), "{raw}");
+        assert!(
+            raw.to_ascii_lowercase()
+                .contains("allow: options, propfind"),
+            "{raw}"
+        );
+        assert_eq!(raw.matches("Thu, 01 Jan 1970 00:00:00 GMT").count(), 2);
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
+    }
+    let rows = shared.request_log.snapshot();
+    assert_eq!(rows.len(), 4);
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|entry| entry.connection_id.unwrap())
+        .collect();
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(ids[2], ids[3]);
+    assert_ne!(ids[0], ids[2]);
 }

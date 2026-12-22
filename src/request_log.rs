@@ -52,10 +52,8 @@
 //! # Connection ids
 //!
 //! `connection_id::next()` is called once per accepted socket by the
-//! IMAP / SMTP `serve_connection` paths; HTTP listeners are built with
-//! `into_make_service_with_connect_info::<ConnInfo>` and handlers read
-//! the id through the infallible `OptConnId` extractor, so paths that
-//! bypass connect-info (`tower::ServiceExt::oneshot`) and direct
+//! mail and HTTP listeners. HTTP handlers read it through `OptConnId`.
+//! In-process calls without a `ConnInfo` extension and direct
 //! `RequestLog::record` calls record `None`. The `?stable=true`
 //! projection (`test_admin::list_requests`) builds its dense index per
 //! request from the snapshot, so it is stable across restarts.
@@ -120,8 +118,7 @@ pub struct RequestEntry {
     /// `crate::connection_id::next()` in the listener's
     /// `serve_connection` path. `None` when the entry was recorded
     /// outside any connection boundary - which today means
-    /// `tower::ServiceExt::oneshot` test paths (they bypass
-    /// axum's `into_make_service_with_connect_info`) and direct
+    /// in-process requests without metadata and direct
     /// `RequestLog` construction in unit tests. Harness scripts
     /// group entries by this field to assert per-session
     /// behavior (e.g. "one LOGIN + one SELECT per folder").
@@ -298,8 +295,7 @@ impl RequestLog {
 
     /// Like [`record`], but stamps a per-connection id. Used by the
     /// protocol layers from inside `serve_connection` (IMAP, SMTP)
-    /// or from an axum handler that extracted
-    /// `ConnectInfo<crate::connection_id::ConnInfo>`. Pass `None`
+    /// or from an HTTP handler that extracted `OptConnId`. Pass `None`
     /// when no connection boundary is meaningful (test-only paths,
     /// background recorders).
     pub fn record_with_conn(
@@ -389,37 +385,36 @@ impl RequestLog {
 /// the per-protocol logging middleware may never record. A no-op
 /// pass-through when the log has no sink.
 pub fn with_response_sink(
-    router: axum::Router,
+    router: crate::web::Router,
     log: RequestLog,
     protocol: &'static str,
-) -> axum::Router {
-    if log.sink.is_none() {
-        return router;
-    }
-    router.layer(axum::middleware::from_fn(
-        move |req: axum::extract::Request, next: axum::middleware::Next| {
+) -> straumr_server::web::App {
+    let mut app = straumr_server::web::App::default();
+    if log.sink.is_some() {
+        // Register before dispatch so straumr's own refusals (for
+        // example, unsupported Content-Encoding) are recorded too.
+        app.layer(move |req, next| {
             let log = log.clone();
             async move {
-                let method = req.method().to_string();
-                let path = req.uri().path().to_string();
-                let query = req.uri().query().map(str::to_string);
-                let conn = req
-                    .extensions()
-                    .get::<axum::extract::ConnectInfo<crate::connection_id::ConnInfo>>()
-                    .map(|c| c.id);
-                let resp = next.run(req).await;
+                let head = req.head.view();
+                let method = head.method();
+                let path = head.path().to_owned();
+                let query = head.query().map(str::to_owned);
+                let id = req.info.id;
+                let reply = next.run(req).await;
                 log.sink_response(
                     protocol,
-                    &method,
+                    method.as_str(),
                     &path,
                     query.as_deref(),
-                    resp.status().as_u16(),
-                    conn,
+                    reply.response().status().as_u16(),
+                    Some(id),
                 );
-                resp
+                reply
             }
-        },
-    ))
+        });
+    }
+    crate::listener::mount(app, router)
 }
 
 /// Inline mutation-body cap for request-log entries. Bodies whose

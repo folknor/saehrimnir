@@ -29,13 +29,8 @@
 //!   containing the named account (`me` aliases the bearer-resolved
 //!   primary; unknown id returns 404).
 
-use axum::{
-    Router,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
-    response::Response,
-    routing::get,
-};
+use crate::web::{Path, Response, Router, State, get};
+use http::{HeaderMap, StatusCode};
 use serde_json::{Map, Value, json};
 
 use super::{AppState, error, ok_json};

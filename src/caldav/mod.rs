@@ -87,14 +87,8 @@ mod sync;
 pub mod xml;
 use xml::{Multistatus, Properties, PropertySelection};
 
-use axum::{
-    Router,
-    body::{Body, Bytes},
-    extract::State,
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, uri::Authority},
-    response::{IntoResponse, Response},
-    routing::any,
-};
+use crate::web::{Body, Bytes, IntoResponse, Response, Router, State, any};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, uri::Authority};
 use serde_json::json;
 
 use crate::{dav, fixture::CalDavConfig, shared::SharedHandles};
@@ -111,11 +105,8 @@ impl AppState {
     }
 }
 
-/// Build the CalDAV router. CalDAV uses HTTP verbs (`PROPFIND`,
-/// `REPORT`) that axum's `MethodFilter` doesn't enumerate, so we
-/// install a single `any` fallback that dispatches internally on
-/// `(method, path)`. The verb name is matched textually so the
-/// extension verbs flow through without a custom `MethodFilter`.
+/// Dispatch DAV extension verbs by method and raw path. Even an
+/// unmodelled verb needs the DAV-specific Allow header.
 ///
 /// Bearer enforcement layers in front of dispatch when
 /// `fixture.oauth.enforce` is true, mirroring the Graph / Gmail /
@@ -133,11 +124,7 @@ pub fn router(state: AppState) -> Router {
     crate::listener::with_bearer(inner, &shared, crate::listener::empty_deny)
 }
 
-/// Method-name constants. Axum's `Method::PROPFIND` / `Method::REPORT`
-/// aren't compile-time constants; we match on `as_str()` against
-/// these uppercase strings. The HTTP spec requires methods are
-/// case-sensitive uppercase tokens, and reqwest (ratatoskr's HTTP
-/// stack) emits them that way.
+/// Extension methods are case-sensitive and have no `http::Method` constants.
 const PROPFIND: &str = "PROPFIND";
 const REPORT: &str = "REPORT";
 const MKCALENDAR: &str = "MKCALENDAR";
@@ -630,10 +617,10 @@ fn event_resource_props<'a>(
 /// `<D:error>` around one condition element, e.g.
 /// `<D:valid-sync-token/>` or `<C:supported-collation/>`.
 pub(crate) fn dav_error(status: StatusCode, condition: &str) -> Response {
-    Response::builder()
+    http::Response::builder()
         .status(status)
         .header(
-            axum::http::header::CONTENT_TYPE,
+            http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/xml; charset=utf-8"),
         )
         .body(Body::from(format!(
@@ -885,10 +872,10 @@ fn handle_get(state: &AppState, path: &str) -> Response {
                 Some(ev) => {
                     let body = event_body(&fixture, ev);
                     let etag = event_etag(&fixture, &ev.id);
-                    Response::builder()
+                    http::Response::builder()
                         .status(StatusCode::OK)
                         .header(
-                            axum::http::header::CONTENT_TYPE,
+                            http::header::CONTENT_TYPE,
                             HeaderValue::from_static("text/calendar; charset=utf-8"),
                         )
                         .header("ETag", etag)
@@ -950,7 +937,7 @@ fn handle_put(
         // (`recurrence::instance_id`); a stored record of that name would
         // let a stale occurrence id address it.
         if crate::recurrence::is_reserved_instance_id(&event_id) {
-            return Response::builder()
+            return http::Response::builder()
                 .status(StatusCode::FORBIDDEN)
                 .body(Body::from(format!(
                     "resource name {event_id:?} is reserved for recurrence instance ids"
@@ -1131,7 +1118,7 @@ fn handle_put(
     } else {
         StatusCode::NO_CONTENT
     };
-    let mut response = Response::builder().status(status);
+    let mut response = http::Response::builder().status(status);
     if stored_verbatim {
         response = response.header("ETag", event_etag(&fixture, &id));
     }
@@ -1198,7 +1185,7 @@ fn handle_delete(state: &AppState, path: &str, headers: &HeaderMap) -> Response 
             ..Default::default()
         }
     });
-    Response::builder()
+    http::Response::builder()
         .status(StatusCode::NO_CONTENT)
         .body(Body::empty())
         .expect("static DELETE response builds")
@@ -1252,7 +1239,7 @@ fn delete_calendar(
             ..Default::default()
         }
     });
-    Response::builder()
+    http::Response::builder()
         .status(StatusCode::NO_CONTENT)
         .body(Body::empty())
         .expect("static calendar DELETE response builds")
@@ -1285,10 +1272,10 @@ fn handle_schedule_outbox(
         connection_id,
     );
     let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
-    Response::builder()
+    http::Response::builder()
         .status(StatusCode::OK)
         .header(
-            axum::http::header::CONTENT_TYPE,
+            http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/xml; charset=utf-8"),
         )
         .body(Body::from(fixture.caldav.schedule_response_xml.clone()))
@@ -1304,7 +1291,7 @@ fn precondition_failed(msg: &str) -> Response {
 /// promises server-generated scheduling messages on calendar writes, and the
 /// draft calendar-schedule token promises per-recipient results and an inbox.
 fn handle_options(allow: &str) -> Response {
-    Response::builder()
+    http::Response::builder()
         .status(StatusCode::OK)
         .header("DAV", "1, calendar-access")
         .header("Allow", allow)
@@ -1371,7 +1358,7 @@ fn handle_mkcalendar(state: &AppState, path: &str, body: &[u8]) -> Response {
         // Existing calendar at this URL: RFC 4791 §5.3.1.2 (HTTP
         // 405). Real clients fall back to PROPPATCH; we simply
         // refuse the create.
-        return Response::builder()
+        return http::Response::builder()
             .status(StatusCode::METHOD_NOT_ALLOWED)
             .body(Body::from(format!(
                 "calendar {calendar_id:?} already exists",
@@ -1414,7 +1401,7 @@ fn handle_mkcalendar(state: &AppState, path: &str, body: &[u8]) -> Response {
             ..Default::default()
         }
     });
-    Response::builder()
+    http::Response::builder()
         .status(StatusCode::CREATED)
         .body(Body::empty())
         .expect("static MKCALENDAR response builds")
@@ -1557,7 +1544,7 @@ fn handle_move(state: &AppState, uri: &Uri, headers: &HeaderMap) -> Response {
         }
     });
     let etag = event_etag(&fixture, &event_id);
-    Response::builder()
+    http::Response::builder()
         .status(StatusCode::CREATED)
         .header("ETag", etag)
         // A 201 without Location identifies the request target, which
@@ -1594,7 +1581,7 @@ pub(crate) fn destination_path(uri: &Uri, headers: &HeaderMap) -> Result<String,
 /// 405 for a verb the listener does not model, naming the ones it does
 /// (RFC 9110 section 15.5.6 requires `Allow`).
 pub(crate) fn method_not_allowed(allow: &'static str) -> Response {
-    Response::builder()
+    http::Response::builder()
         .status(StatusCode::METHOD_NOT_ALLOWED)
         .header("Allow", allow)
         .body(Body::empty())

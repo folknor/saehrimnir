@@ -73,8 +73,8 @@ Downloads are static: no protocol mutates them, and
 - An unknown id is 404 with a short text body.
 - `truncate_at`: a response whose span crosses the offset announces its
   full `Content-Length`, sends the bytes up to the offset, holds the
-  connection briefly (so hyper flushes the prefix), then drops it. A
-  range starting at or past the offset does not span it and completes,
+  connection briefly, then drops it. A range starting at or past the
+  offset does not span it and completes,
   so a client that resumes from where the transfer stopped (with or
   without `If-Range: <etag>`) finishes the file; one that restarts from
   zero is cut again.

@@ -1,6 +1,6 @@
 //! Google Calendar v3 API mock.
 //!
-//! axum router serving `/calendar/v3/users/me/calendarList` and
+//! HTTP router serving `/calendar/v3/users/me/calendarList` and
 //! `/calendar/v3/calendars/{id}/events[/...]` over plain HTTP.
 //! Real Google Calendar lives at
 //! `https://www.googleapis.com/calendar/v3` - shares the
@@ -37,7 +37,8 @@ pub mod events;
 
 use std::sync::Arc;
 
-use axum::{Router, extract::Request, http::StatusCode, response::Response, routing::any};
+use crate::web::{Request, Response, Router, any};
+use http::StatusCode;
 
 use crate::oauth::BearerFailure;
 use crate::shared::SharedHandles;

@@ -2,8 +2,7 @@
 //! bearer tokens, and how it records and announces requests.
 //!
 //! Each protocol module keeps its own router, `AppState` and body
-//! envelopes (axum types state per router, and the envelopes are
-//! protocol contracts). The bearer middleware, the logging / announce
+//! envelopes. The bearer middleware, the logging / announce
 //! middleware, the serve loop and the Google-family error envelope live
 //! here once, parameterised by the protocol tag and the protocol's deny
 //! body.
@@ -15,91 +14,167 @@
 //! sink (`request_log::with_response_sink`) wraps the whole listener in
 //! `run.rs` and so does see denials.
 
-use axum::{
-    Json, Router,
-    extract::{Request, State},
-    http::StatusCode,
-    middleware::{self, Next},
-    response::{IntoResponse, Response},
-};
+use crate::web::{IntoResponse, Json, Next, Request, Response, Router};
+use http::StatusCode;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::oauth::{BearerDecision, BearerFailure};
 use crate::shared::SharedHandles;
 
-/// Serve one HTTP listener with per-connection ids (`ConnInfo`) until
-/// the shutdown watch flips to `true`.
+use std::sync::Arc;
+use straumr_server::web::{self, App, ContextInfo, runtime};
+use tokio_util::compat::FuturesAsyncReadCompatExt;
+
 pub async fn serve_http(
     listener: tokio::net::TcpListener,
-    app: Router,
-    mut shutdown_rx: watch::Receiver<bool>,
+    app: impl Into<App>,
+    shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<crate::connection_id::ConnInfo>(),
-    )
-    .with_graceful_shutdown(async move {
-        while shutdown_rx.changed().await.is_ok() {
-            if *shutdown_rx.borrow() {
-                return;
-            }
-        }
-    })
-    .await
+    serve(listener, app.into(), None, shutdown).await
 }
 
-/// Serve one HTTP listener over implicit TLS (HTTP/1.1 only; the shared
-/// acceptor offers no ALPN, which a client reads as HTTP/1.1) until the shutdown watch flips to `true`. `axum::serve`
-/// takes plain TCP alone, so this is its TLS twin: accept, handshake
-/// under [`crate::tls::HANDSHAKE_TIMEOUT`], then hand the stream to
-/// hyper with the same per-connection `ConnInfo` the plain path inserts.
-/// A failed handshake drops that connection only. Connections still open
-/// at shutdown are left to the process exit, as the plain listeners'
-/// graceful budget would be anyway.
 pub async fn serve_https(
     listener: tokio::net::TcpListener,
-    app: Router,
-    acceptor: std::sync::Arc<tokio_rustls::TlsAcceptor>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    app: impl Into<App>,
+    acceptor: Arc<crate::tls::TlsAcceptor>,
+    shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+    serve(listener, app.into(), Some(acceptor), shutdown).await
+}
+
+// Use straumr's per-connection driver so HTTP shares the process-wide
+// socket id allocator with IMAP and SMTP. Server::tcp numbers each
+// listener independently. The same handshake serves all TLS ports.
+async fn serve(
+    listener: tokio::net::TcpListener,
+    app: App,
+    tls: Option<Arc<crate::tls::TlsAcceptor>>,
+    mut shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let app = Arc::new(app);
+    // Keep Date stable across runs. Only the monotonic clock drives I/O deadlines.
+    let mut config = web::Config::default();
+    config.transport.clocks.wall = || std::time::UNIX_EPOCH;
+    let mut tasks = tokio::task::JoinSet::new();
     loop {
         let accepted = tokio::select! {
+            () = crate::shutdown::requested(&mut shutdown) => break,
+            Some(_) = tasks.join_next() => continue,
             r = listener.accept() => r,
-            () = async {
-                while shutdown_rx.changed().await.is_ok() {
-                    if *shutdown_rx.borrow() {
-                        return;
-                    }
-                }
-                std::future::pending::<()>().await;
-            } => return Ok(()),
         };
-        // A transient accept error (fd exhaustion, a reset in the
-        // backlog) is not fatal to the listener.
         let Ok((tcp, peer)) = accepted else {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             continue;
         };
-        let acceptor = std::sync::Arc::clone(&acceptor);
-        let app = app.clone();
-        tokio::spawn(async move {
-            let Ok(Ok(tls)) =
-                tokio::time::timeout(crate::tls::HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
-            else {
-                return;
-            };
-            let info = crate::connection_id::ConnInfo {
-                peer,
-                id: crate::connection_id::next(),
-            };
-            let svc = hyper_util::service::TowerToHyperService::new(
-                app.layer(axum::Extension(axum::extract::ConnectInfo(info))),
-            );
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
-                .await;
+        let app = Arc::clone(&app);
+        let tls = tls.clone();
+        let mut stop = shutdown.clone();
+        let info = ContextInfo {
+            id: crate::connection_id::next(),
+            peer: web::Peer::Tcp(peer),
+            shutdown: Some(stop.clone()),
+            ..Default::default()
+        };
+        tasks.spawn(async move {
+            let mut stream: Box<dyn crate::tls::Stream> = Box::new(tcp);
+            if let Some(config) = tls {
+                stream = tokio::select! {
+                    () = crate::shutdown::requested(&mut stop) => return Ok(()),
+                    result = crate::tls::accept(&config, stream) => result?,
+                };
+            }
+            if let Some(up) = runtime::serve_connection(stream, &app, config, info).await? {
+                tokio::select! {
+                    () = crate::shutdown::requested(&mut stop) => {},
+                    result = crate::routes::jmap_ws_loop(up) => result?,
+                }
+            }
+            Ok::<_, std::io::Error>(())
         });
     }
+    let _ = tokio::time::timeout(crate::run::SHUTDOWN_BUDGET, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    Ok(())
+}
+
+impl From<Router> for App {
+    fn from(router: Router) -> Self {
+        mount(App::default(), router)
+    }
+}
+
+pub(crate) fn mount(mut app: App, router: Router) -> App {
+    // Straumr admits request bodies by exact verb. The protocol router
+    // applies each endpoint's own cap inside its middleware, so JMAP can
+    // return a limit problem and DAV can dispatch extension verbs.
+    for verb in [
+        "GET",
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE",
+        "OPTIONS",
+        "PROPFIND",
+        "REPORT",
+        "MKCALENDAR",
+        "MOVE",
+    ] {
+        let router = router.clone();
+        app.route(
+            verb.parse().expect("HTTP method"),
+            "/*path",
+            straumr_server::BodyLimit(u64::MAX),
+            move |req| dispatch(router.clone(), req),
+        );
+    }
+    // Unknown verbs still go through the protocol's auth and logging.
+    app.layer(move |req, next| {
+        let router = router.clone();
+        async move {
+            if req.param("path").is_some()
+                || req.head.view().header("content-encoding").is_some()
+                || req.head.view().has_unknown_expectation()
+            {
+                next.run(req).await
+            } else {
+                dispatch(router, req).await
+            }
+        }
+    });
+    app
+}
+
+async fn dispatch(router: Router, req: web::Request) -> web::Reply {
+    // On a method miss App has disabled the body reader. DAV still
+    // needs to issue its protocol-specific 405 with Allow.
+    let body = if req.param("path").is_some() {
+        crate::web::Body::reader(req.body.compat(), None)
+    } else {
+        crate::web::Body::empty()
+    };
+    let head = req.head.view();
+    let mut builder = http::Request::builder()
+        .method(head.method())
+        .uri(head.target());
+    for (name, value) in head.headers() {
+        builder = builder.header(name, value);
+    }
+    if let web::Peer::Tcp(peer) = req.info.peer {
+        builder = builder.extension(crate::connection_id::ConnInfo {
+            peer,
+            id: req.info.id,
+        });
+    }
+    if head.path() == "/jmap/ws" {
+        builder = builder.extension(req.head);
+    }
+    let Ok(request) = builder.body(body) else {
+        return straumr_server::Response::new(straumr_server::FinalStatus::BAD_REQUEST).into();
+    };
+    crate::web::reply(router.dispatch(request).await)
 }
 
 /// Builds a listener's deny response body for a bearer failure. The
@@ -118,16 +193,14 @@ struct BearerGate {
 /// refused before anything inside runs. The answer is `deny`'s body with
 /// the class status and challenge (see `crate::oauth::BearerFailure`).
 pub fn with_bearer(router: Router, shared: &SharedHandles, deny: DenyBody) -> Router {
-    router.layer(middleware::from_fn_with_state(
-        BearerGate {
-            shared: shared.clone(),
-            deny,
-        },
-        enforce_bearer,
-    ))
+    let state = BearerGate {
+        shared: shared.clone(),
+        deny,
+    };
+    router.wrap(move |req, next| enforce_bearer(state.clone(), req, next))
 }
 
-async fn enforce_bearer(State(gate): State<BearerGate>, req: Request, next: Next) -> Response {
+async fn enforce_bearer(gate: BearerGate, req: Request, next: Next) -> Response {
     // The read guard drops before `next.run` awaits, so it never pins
     // the lock across the inner handler chain.
     let decision = {
@@ -157,21 +230,19 @@ struct RequestTap {
 /// `"<METHOD> <path>"` with the query in `detail.query`, sleep the
 /// protocol's latency, then run the handler.
 pub fn with_request_tap(router: Router, shared: &SharedHandles, protocol: &'static str) -> Router {
-    router.layer(middleware::from_fn_with_state(
-        RequestTap {
-            shared: shared.clone(),
-            protocol,
-        },
-        tap_request,
-    ))
+    let state = RequestTap {
+        shared: shared.clone(),
+        protocol,
+    };
+    router.wrap(move |req, next| tap_request(state.clone(), req, next))
 }
 
-async fn tap_request(State(tap): State<RequestTap>, mut req: Request, next: Next) -> Response {
+async fn tap_request(tap: RequestTap, mut req: Request, next: Next) -> Response {
     let line = format!("{} {}", req.method(), req.uri().path());
     let query = req.uri().query().map(str::to_string);
     let conn_id = req
         .extensions()
-        .get::<axum::extract::ConnectInfo<crate::connection_id::ConnInfo>>()
+        .get::<crate::connection_id::ConnInfo>()
         .map(|c| c.id);
     let epoch = crate::announce::RequestEpoch(
         tap.shared

@@ -3,13 +3,9 @@
 //! every stored contact field and the `ContactCard/set` store-or-refuse
 //! rule, against `fixtures/jmap-contacts-model.toml`.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::fixture::{ContactPhoto, Fixture};
 use saehrimnir::shared::FixtureHandle;
@@ -23,14 +19,14 @@ fn handles() -> SharedHandles {
     SharedHandles::for_test(fix)
 }
 
-fn app() -> (axum::Router, FixtureHandle) {
+fn app() -> (saehrimnir::web::Router, FixtureHandle) {
     let handles = handles();
     let handle = std::sync::Arc::clone(&handles.fixture);
     let router = routes::router(routes::AppState::for_test(handles));
     (router, handle)
 }
 
-async fn call(router: &axum::Router, method: &str, args: Value) -> Value {
+async fn call(router: &saehrimnir::web::Router, method: &str, args: Value) -> Value {
     let req_body = json!({
         "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:contacts"],
         "methodCalls": [[method, args, "c"]],
@@ -48,14 +44,14 @@ async fn call(router: &axum::Router, method: &str, args: Value) -> Value {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     let r = v["methodResponses"][0].clone();
     assert_eq!(r[0], method, "method-level error: {r}");
     r[1].clone()
 }
 
-async fn card(router: &axum::Router, id: &str) -> Value {
+async fn card(router: &saehrimnir::web::Router, id: &str) -> Value {
     let r = call(
         router,
         "ContactCard/get",
@@ -65,7 +61,7 @@ async fn card(router: &axum::Router, id: &str) -> Value {
     r["list"][0].clone()
 }
 
-async fn update(router: &axum::Router, id: &str, patch: Value) -> Value {
+async fn update(router: &saehrimnir::web::Router, id: &str, patch: Value) -> Value {
     call(
         router,
         "ContactCard/set",
@@ -74,7 +70,7 @@ async fn update(router: &axum::Router, id: &str, patch: Value) -> Value {
     .await
 }
 
-async fn create(router: &axum::Router, body: Value) -> Value {
+async fn create(router: &saehrimnir::web::Router, body: Value) -> Value {
     call(
         router,
         "ContactCard/set",
@@ -90,7 +86,7 @@ fn stored(handle: &FixtureHandle, id: &str) -> saehrimnir::fixture::Contact {
 
 /// Asserts a refused update names `prop` and changed nothing.
 async fn assert_update_refused(
-    router: &axum::Router,
+    router: &saehrimnir::web::Router,
     handle: &FixtureHandle,
     id: &str,
     patch: Value,
@@ -262,7 +258,7 @@ async fn private_address_label_is_canonicalized_only_when_addresses_are_written(
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let bytes = response.into_body().bytes().await.unwrap();
     let person: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(person["addresses"][0]["type"], "private");
 

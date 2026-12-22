@@ -55,13 +55,8 @@
 
 use std::collections::BTreeSet;
 
-use axum::{
-    Router,
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode, Uri},
-    response::Response,
-    routing::{get, post},
-};
+use crate::web::{Path, Query, Response, Router, State, get, post};
+use http::{HeaderMap, StatusCode, Uri};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -177,7 +172,7 @@ const UPDATABLE_FIELDS: &[&str] = &[
 /// `resourceName: "people/{id}"`. The client keeps the slash
 /// literal (`/v1/people/{id}[:verb]`, so the route captures the bare
 /// id); older callers percent-encoded it (`/v1/people/people%2F{id}`),
-/// which axum decodes back to `people/{id}`. Strip the `people/` prefix
+/// which the router decodes back to `people/{id}`. Strip the `people/` prefix
 /// (decoded or still-percent-encoded) so every form resolves the
 /// contacts the read path serves. A bare id passes through unchanged.
 fn fixture_contact_id(resource_name: &str) -> &str {
@@ -1374,7 +1369,7 @@ async fn create_contact(
     headers: HeaderMap,
     Query(params): Query<WriteParams>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: axum::body::Body,
+    body: crate::web::Body,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
     let parsed = match parse_json_body(body).await {
@@ -1502,7 +1497,7 @@ async fn patch_person(
     Path(spec): Path<String>,
     Query(params): Query<WriteParams>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: axum::body::Body,
+    body: crate::web::Body,
 ) -> Response {
     if let Some(resource_name) = spec.strip_suffix(":updateContactPhoto") {
         let id = fixture_contact_id(resource_name).to_string();
@@ -1671,7 +1666,7 @@ async fn update_contact_photo(
     headers: HeaderMap,
     id: String,
     connection_id: Option<u64>,
-    body: axum::body::Body,
+    body: crate::web::Body,
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
     let parsed = match parse_json_body(body).await {
@@ -1906,11 +1901,11 @@ async fn delete_person(
     ok_json(json!({}))
 }
 
-// Err is an axum `Response` (large); allow rather than box (every `?`
+// Err is a `Response` (large); allow rather than box (every `?`
 // caller would otherwise have to unbox).
 #[allow(clippy::result_large_err)]
-async fn parse_json_body(body: axum::body::Body) -> Result<Option<Value>, Response> {
-    let bytes = match axum::body::to_bytes(body, 1_048_576).await {
+async fn parse_json_body(body: crate::web::Body) -> Result<Option<Value>, Response> {
+    let bytes = match crate::web::to_bytes(body, 1_048_576).await {
         Ok(b) => b,
         Err(e) => {
             return Err(error(

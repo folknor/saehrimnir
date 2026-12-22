@@ -12,25 +12,21 @@
 //! hatches (404, `raw_body`, `http://` href, issuer mismatch), and that
 //! the catch-all does not shadow the existing JMAP routes.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode};
+use saehrimnir::web::Body;
 use serde_json::Value;
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, routes};
 
 const BASE: &str = "http://localhost";
 
-fn router() -> axum::Router {
+fn router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/discovery-small.toml")).unwrap();
     routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
-async fn get(path: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+async fn get(path: &str) -> (StatusCode, http::HeaderMap, Vec<u8>) {
     let resp = router()
         .oneshot(
             Request::builder()
@@ -43,13 +39,7 @@ async fn get(path: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
         .unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = resp
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes()
-        .to_vec();
+    let bytes = resp.into_body().bytes().await.unwrap().to_vec();
     (status, headers, bytes)
 }
 
@@ -89,7 +79,7 @@ async fn webfinger_serves_jrd_with_prefixed_href() {
 async fn webfinger_content_type_is_jrd() {
     let (_, headers, _) =
         get("/corp.test/.well-known/webfinger?resource=acct:user@corp.test").await;
-    let ct = headers.get(axum::http::header::CONTENT_TYPE).unwrap();
+    let ct = headers.get(http::header::CONTENT_TYPE).unwrap();
     assert_eq!(ct.to_str().unwrap(), "application/jrd+json");
 }
 
@@ -166,7 +156,7 @@ async fn autoconfig_serves_xml_with_base_substituted() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         headers
-            .get(axum::http::header::CONTENT_TYPE)
+            .get(http::header::CONTENT_TYPE)
             .unwrap()
             .to_str()
             .unwrap(),
@@ -198,7 +188,7 @@ async fn unknown_path_with_no_known_suffix_404s() {
 #[tokio::test]
 async fn known_jmap_routes_are_not_shadowed_by_catchall() {
     // The wildcard route must not intercept the well-known JMAP
-    // endpoints. Specific literal segments win in axum's matcher.
+    // endpoints. Specific literal segments win in the router.
     let (status, _, _) = get("/.well-known/jmap").await;
     assert_eq!(status, StatusCode::OK);
     let (status, _, _) = get("/jmap/session").await;

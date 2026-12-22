@@ -35,20 +35,16 @@ use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::Poll;
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::{fixture, gmail, graph, routes, shared::SharedHandles, smtp};
 
 /// JMAP/admin router (for `/test/...`) plus the Gmail router, over one
 /// shared handle bag so a watch registered on one and a trigger fired
 /// on the other reach the same `PushHub` and the same request log.
-fn routers(fixture_path: &str) -> (axum::Router, axum::Router) {
+fn routers(fixture_path: &str) -> (saehrimnir::web::Router, saehrimnir::web::Router) {
     let shared = load_shared(fixture_path);
     (admin_router(&shared), gmail_router(&shared))
 }
@@ -58,7 +54,7 @@ fn load_shared(path: &str) -> SharedHandles {
     SharedHandles::for_test(fixture)
 }
 
-fn admin_router(shared: &SharedHandles) -> axum::Router {
+fn admin_router(shared: &SharedHandles) -> saehrimnir::web::Router {
     routes::router(routes::AppState {
         shared: shared.clone(),
         submission_log: smtp::SubmissionLog::default(),
@@ -66,18 +62,18 @@ fn admin_router(shared: &SharedHandles) -> axum::Router {
     })
 }
 
-fn gmail_router(shared: &SharedHandles) -> axum::Router {
+fn gmail_router(shared: &SharedHandles) -> saehrimnir::web::Router {
     gmail::router(gmail::AppState {
         shared: shared.clone(),
     })
 }
 
-async fn body_json(resp: axum::response::Response) -> Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+async fn body_json(resp: saehrimnir::web::Response) -> Value {
+    let bytes = resp.into_body().bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn get(router: &axum::Router, uri: &str) -> Value {
+async fn get(router: &saehrimnir::web::Router, uri: &str) -> Value {
     let resp = router
         .clone()
         .oneshot(
@@ -97,7 +93,7 @@ async fn get(router: &axum::Router, uri: &str) -> Value {
 /// before the backfill starts. Without it the mutation still happens
 /// but nothing is published, and the race degrades into a plain
 /// mid-walk mutation.
-async fn watch(gmail_app: &axum::Router) {
+async fn watch(gmail_app: &saehrimnir::web::Router) {
     let resp = gmail_app
         .clone()
         .oneshot(
@@ -118,7 +114,7 @@ async fn watch(gmail_app: &axum::Router) {
 
 /// Walk `messages.list` to exhaustion at two ids per page, returning
 /// one Vec of ids per page. This is the backfill.
-async fn walk(gmail_app: &axum::Router) -> Vec<Vec<String>> {
+async fn walk(gmail_app: &saehrimnir::web::Router) -> Vec<Vec<String>> {
     let mut pages = Vec::new();
     let mut token: Option<String> = None;
     loop {
@@ -148,7 +144,7 @@ async fn walk(gmail_app: &axum::Router) -> Vec<Vec<String>> {
 
 /// Every logged command in order, so the trigger's position relative
 /// to the page requests can be asserted rather than assumed.
-async fn commands(jmap: &axum::Router) -> Vec<String> {
+async fn commands(jmap: &saehrimnir::web::Router) -> Vec<String> {
     get(jmap, "/test/requests")
         .await
         .as_array()
@@ -187,7 +183,7 @@ fn page_request_indices(commands: &[String]) -> Vec<usize> {
 }
 
 /// The Pub/Sub envelopes published onto the sink, newest last.
-async fn published(jmap: &axum::Router) -> Vec<Value> {
+async fn published(jmap: &saehrimnir::web::Router) -> Vec<Value> {
     get(jmap, "/test/gmail/pubsub/messages")
         .await
         .as_array()
@@ -197,7 +193,7 @@ async fn published(jmap: &axum::Router) -> Vec<Value> {
 
 /// Every `history.list` record from the seed cursor: what the feed
 /// tells the consumer to go and read.
-async fn history(jmap_gmail: &axum::Router) -> Value {
+async fn history(jmap_gmail: &saehrimnir::web::Router) -> Value {
     get(jmap_gmail, "/gmail/v1/users/me/history?startHistoryId=1").await
 }
 
@@ -447,11 +443,11 @@ async fn assert_held(mut page: Pin<&mut impl Future>) {
 }
 
 async fn request(
-    app: &axum::Router,
+    app: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     auth: &str,
-) -> axum::response::Response {
+) -> saehrimnir::web::Response {
     app.clone()
         .oneshot(
             Request::builder()
@@ -465,7 +461,7 @@ async fn request(
         .unwrap()
 }
 
-async fn next_gmail_page(gmail_app: &axum::Router) -> String {
+async fn next_gmail_page(gmail_app: &saehrimnir::web::Router) -> String {
     let first = get(gmail_app, FIRST_PAGE).await;
     assert_eq!(ids(&first, "messages"), ["msg-3", "msg-2"]);
     format!(

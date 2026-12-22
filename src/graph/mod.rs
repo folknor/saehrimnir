@@ -1,6 +1,6 @@
 //! Microsoft Graph mock.
 //!
-//! axum router serving `/v1.0/me/...` and `/v1.0/users/{id}/...` over
+//! HTTP router serving `/v1.0/me/...` and `/v1.0/users/{id}/...` over
 //! plain HTTP: mail, calendar, contacts, categories, groups, profile
 //! and settings, one sibling file per resource family; the wire
 //! contract is `docs/protocols/graph.md`. A new family is a
@@ -50,13 +50,8 @@ mod version;
 
 use std::sync::Arc;
 
-use axum::{
-    Json, Router,
-    extract::Request,
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    routing::any,
-};
+use crate::web::{IntoResponse, Json, Request, Response, Router, any};
+use http::StatusCode;
 use serde_json::{Value, json};
 
 use crate::oauth::BearerFailure;

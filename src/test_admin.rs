@@ -32,13 +32,8 @@
 //! its ops as one `MutationDiff` through one `Fixture::mutate`, so a
 //! failing op rewinds the whole step and leaves the cursor in place.
 
-use axum::{
-    Json, Router,
-    extract::State,
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    routing::{get, post},
-};
+use crate::web::{IntoResponse, Json, Response, Router, State, get, post};
+use http::StatusCode;
 use serde_json::{Map, Value, json};
 
 use crate::routes::AppState;
@@ -99,7 +94,7 @@ async fn list_cloud_files(State(state): State<AppState>) -> Json<Value> {
                 "name": f.name,
                 "mime_type": f.mime_type,
                 "size": f.bytes.len(),
-                "sha256": hex_lower(<graviola::hashing::Sha256 as graviola::hashing::Hash>::hash(&f.bytes).as_ref()),
+                "sha256": hex_lower(straumr_tls::hash::sha256(&f.bytes).as_ref()),
                 "shares": f.shares,
             })
         })
@@ -275,7 +270,7 @@ async fn clear_smtp_submissions(State(state): State<AppState>) -> StatusCode {
 /// Entries that recorded no connection (`None`) stay null.
 async fn list_requests(
     State(state): State<AppState>,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    crate::web::Query(params): crate::web::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let (snap, evicted) = state.shared.request_log.snapshot_counted();
     if params.get("stable").map(String::as_str) == Some("true") {

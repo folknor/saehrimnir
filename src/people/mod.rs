@@ -1,6 +1,6 @@
 //! Google People API mock.
 //!
-//! axum router serving `/v1/people/me/connections` and
+//! HTTP router serving `/v1/people/me/connections` and
 //! `/v1/otherContacts` over plain HTTP. Real Google People API
 //! lives on a separate host (`https://people.googleapis.com/v1`)
 //! from Gmail, so the mock serves it on a sibling listener.
@@ -48,7 +48,8 @@ pub mod contacts;
 
 use std::sync::Arc;
 
-use axum::{Router, extract::Request, http::StatusCode, response::Response, routing::any};
+use crate::web::{Request, Response, Router, any};
+use http::StatusCode;
 
 use crate::oauth::BearerFailure;
 use crate::shared::SharedHandles;

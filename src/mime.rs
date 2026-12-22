@@ -554,7 +554,7 @@ fn multipart(subtype: &'static str, children: Vec<Entity>) -> Entity {
 fn mint_boundary(subtype: &str, children: &[Vec<u8>]) -> String {
     let mut counter: u32 = 0;
     loop {
-        use graviola::hashing::{Hash as _, HashContext as _, Sha256};
+        use straumr_tls::hash::{Digest as _, Sha256};
         let mut ctx = Sha256::new();
         ctx.update(subtype.as_bytes());
         ctx.update(&counter.to_be_bytes());
@@ -562,9 +562,9 @@ fn mint_boundary(subtype: &str, children: &[Vec<u8>]) -> String {
             ctx.update(&(c.len() as u64).to_be_bytes());
             ctx.update(c);
         }
-        let digest = ctx.finish();
+        let digest = ctx.finalize();
         let mut hex = String::with_capacity(24);
-        for byte in &digest.as_ref()[..12] {
+        for byte in &digest[..12] {
             use std::fmt::Write as _;
             let _ = write!(hex, "{byte:02x}");
         }

@@ -15,14 +15,8 @@
 //! endpoint, so v0 also doesn't expose one - the change_log
 //! entries are observability for tests asserting state moved.
 
-use axum::{
-    Router,
-    body::Body as AxumBody,
-    extract::{OriginalUri, Path, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    routing::get,
-};
+use crate::web::{Body as HttpBody, IntoResponse, OriginalUri, Path, Response, Router, State, get};
+use http::StatusCode;
 use serde_json::{Map, Value, json};
 
 use super::{AppState, error, ok_json};
@@ -68,7 +62,7 @@ async fn create_category_me(
     State(state): State<AppState>,
     OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: AxumBody,
+    body: HttpBody,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
     create_category_impl(state, &account_id, body, connection_id, uri.path()).await
@@ -79,7 +73,7 @@ async fn patch_category_me(
     Path(category): Path<String>,
     OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: AxumBody,
+    body: HttpBody,
 ) -> Response {
     let account_id = state.fixture().primary_account().id.clone();
     patch_category_impl(
@@ -129,7 +123,7 @@ async fn create_category_user(
     Path(user): Path<String>,
     OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: AxumBody,
+    body: HttpBody,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
         Ok(id) => id,
@@ -143,7 +137,7 @@ async fn patch_category_user(
     Path((user, category)): Path<(String, String)>,
     OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: AxumBody,
+    body: HttpBody,
 ) -> Response {
     let account_id = match super::resolve_user_account(&state.fixture(), &user) {
         Ok(id) => id,
@@ -210,7 +204,7 @@ async fn get_category_impl(state: AppState, account_id: &str, category: &str) ->
 async fn create_category_impl(
     state: AppState,
     account_id: &str,
-    body: AxumBody,
+    body: HttpBody,
     connection_id: Option<u64>,
     path: &str,
 ) -> Response {
@@ -271,7 +265,7 @@ async fn create_category_impl(
     };
     (
         StatusCode::CREATED,
-        axum::Json(serialize_category(&category)),
+        crate::web::Json(serialize_category(&category)),
     )
         .into_response()
 }
@@ -280,7 +274,7 @@ async fn patch_category_impl(
     state: AppState,
     account_id: &str,
     category: &str,
-    body: AxumBody,
+    body: HttpBody,
     connection_id: Option<u64>,
     path: &str,
 ) -> Response {
@@ -417,11 +411,11 @@ fn not_found(id: &str) -> Response {
     )
 }
 
-// Err is an axum `Response` (large); allow rather than box (every `?`
+// Err is a `Response` (large); allow rather than box (every `?`
 // caller would otherwise have to unbox).
 #[allow(clippy::result_large_err)]
-async fn parse_json_body(body: AxumBody) -> Result<Value, Response> {
-    let bytes = match axum::body::to_bytes(body, 1_048_576).await {
+async fn parse_json_body(body: HttpBody) -> Result<Value, Response> {
+    let bytes = match crate::web::to_bytes(body, 1_048_576).await {
         Ok(b) => b,
         Err(e) => {
             return Err(error(

@@ -9,18 +9,14 @@
 
 use std::sync::Arc;
 
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
 use saehrimnir::{fixture, imap, tls};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
-use tokio_rustls::TlsConnector;
 
 struct Server {
     addr: std::net::SocketAddr,
-    connector: TlsConnector,
+    pem: String,
     _shutdown: watch::Sender<bool>,
 }
 
@@ -38,26 +34,11 @@ async fn start(transport: imap::Transport) -> Server {
     let (tx, rx) = watch::channel(false);
     tokio::spawn(imap::serve(listener, handles, transport, rx));
 
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(CertificateDer::from_pem_slice(identity.cert_pem.as_bytes()).unwrap())
-        .unwrap();
-    let config = ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls_graviola::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
     Server {
         addr,
-        connector: TlsConnector::from(Arc::new(config)),
+        pem: identity.cert_pem,
         _shutdown: tx,
     }
-}
-
-fn server_name() -> ServerName<'static> {
-    ServerName::try_from("127.0.0.1").unwrap()
 }
 
 async fn line<S: AsyncRead + Unpin>(r: &mut BufReader<S>) -> String {
@@ -104,11 +85,7 @@ async fn starttls_upgrades_the_plain_listener() {
     assert_eq!(r, vec!["a2 OK Begin TLS negotiation now\r\n".to_string()]);
     assert!(plain.buffer().is_empty());
 
-    let tls = srv
-        .connector
-        .connect(server_name(), plain.into_inner())
-        .await
-        .unwrap();
+    let tls = tls_client::connect(&srv.pem, "127.0.0.1", plain.into_inner()).await;
     let mut tls = BufReader::new(tls);
 
     // Encrypted now: STARTTLS is no longer on offer and is refused.
@@ -121,6 +98,8 @@ async fn starttls_upgrades_the_plain_listener() {
     assert!(r.last().unwrap().starts_with("b3 OK"), "{r:?}");
     let r = command(&mut tls, "b4", "SELECT INBOX").await;
     assert!(r.last().unwrap().starts_with("b4 OK"), "{r:?}");
+    command(&mut tls, "b5", "LOGOUT").await;
+    assert!(line(&mut tls).await.is_empty(), "expected clean TLS EOF");
 }
 
 #[tokio::test]
@@ -171,7 +150,7 @@ async fn starttls_with_pipelined_bytes_closes() {
 async fn implicit_tls_handshakes_before_the_greeting() {
     let srv = start(imap::Transport::ImplicitTls).await;
     let tcp = TcpStream::connect(srv.addr).await.unwrap();
-    let tls = srv.connector.connect(server_name(), tcp).await.unwrap();
+    let tls = tls_client::connect(&srv.pem, "127.0.0.1", tcp).await;
     let mut tls = BufReader::new(tls);
     assert_eq!(line(&mut tls).await, imap::GREETING);
     let caps = command(&mut tls, "a1", "CAPABILITY").await;
@@ -181,3 +160,6 @@ async fn implicit_tls_handshakes_before_the_greeting() {
     let r = command(&mut tls, "a3", "LOGIN alice@example.com pw").await;
     assert!(r.last().unwrap().starts_with("a3 OK"), "{r:?}");
 }
+
+#[path = "support/tls.rs"]
+mod tls_client;

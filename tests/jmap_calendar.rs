@@ -11,25 +11,21 @@
 
 use std::path::Path;
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, graph, routes, smtp};
 
-fn router() -> axum::Router {
+fn router() -> saehrimnir::web::Router {
     let fix = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
     routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// Two routers (JMAP + Graph) sharing one fixture handle. Used to
 /// assert that a JMAP mutation surfaces in a Graph delta call.
-fn cross_protocol_routers() -> (axum::Router, axum::Router) {
+fn cross_protocol_routers() -> (saehrimnir::web::Router, saehrimnir::web::Router) {
     let fix = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
     let shared_handles = SharedHandles::for_test(fix);
     let jmap_state = routes::AppState {
@@ -43,12 +39,12 @@ fn cross_protocol_routers() -> (axum::Router, axum::Router) {
     (routes::router(jmap_state), graph::router(graph_state))
 }
 
-async fn body_json(resp: axum::response::Response) -> Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+async fn body_json(resp: saehrimnir::web::Response) -> Value {
+    let bytes = resp.into_body().bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn graph_get(r: &axum::Router, uri: &str) -> Value {
+async fn graph_get(r: &saehrimnir::web::Router, uri: &str) -> Value {
     let resp = r
         .clone()
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -58,7 +54,7 @@ async fn graph_get(r: &axum::Router, uri: &str) -> Value {
     body_json(resp).await
 }
 
-async fn jmap_call(r: &axum::Router, method: &str, args: Value) -> Value {
+async fn jmap_call(r: &saehrimnir::web::Router, method: &str, args: Value) -> Value {
     let req_body = json!({
         "using": [
             "urn:ietf:params:jmap:core",
@@ -1079,7 +1075,7 @@ async fn calendar_event_set_applies_participant_path_patch() {
     assert_eq!(parts[&carol]["participationStatus"], "needs-action");
 }
 
-async fn participants(r: &axum::Router) -> serde_json::Map<String, Value> {
+async fn participants(r: &saehrimnir::web::Router) -> serde_json::Map<String, Value> {
     let resp = jmap_call(
         r,
         "CalendarEvent/get",
@@ -1092,7 +1088,7 @@ async fn participants(r: &axum::Router) -> serde_json::Map<String, Value> {
         .clone()
 }
 
-async fn participant_id(r: &axum::Router, email: &str) -> String {
+async fn participant_id(r: &saehrimnir::web::Router, email: &str) -> String {
     participants(r)
         .await
         .into_iter()
@@ -1750,7 +1746,7 @@ async fn jmap_event_move_tombstones_the_calendar_it_left() {
 
 // ── Recurrence ──────────────────────────────────────────────────────
 
-fn recurrence_router() -> axum::Router {
+fn recurrence_router() -> saehrimnir::web::Router {
     let fix = fixture::load(Path::new("fixtures/calendar-recurrence-small.toml")).unwrap();
     routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -2002,7 +1998,7 @@ async fn calendar_event_set_stores_the_written_time_zone() {
         "{resp}"
     );
     let id = resp[1]["created"]["z"]["id"].as_str().unwrap().to_string();
-    let get = |r: axum::Router, id: String| async move {
+    let get = |r: saehrimnir::web::Router, id: String| async move {
         let resp = jmap_call(
             &r,
             "CalendarEvent/get",
@@ -2092,7 +2088,12 @@ async fn calendar_event_query_compares_a_zoned_event_by_its_real_instants() {
     assert!(!has_tzid(&resp), "{resp}");
 }
 
-async fn graph_send(r: &axum::Router, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+async fn graph_send(
+    r: &saehrimnir::web::Router,
+    method: &str,
+    uri: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     let resp = r
         .clone()
         .oneshot(
@@ -2376,7 +2377,12 @@ async fn cancelled_calendar_events_hydrate_and_stay_live_across_protocols() {
     assert_eq!(row["isCancelled"], true);
 }
 
-fn calendar_routers() -> (axum::Router, axum::Router, axum::Router, axum::Router) {
+fn calendar_routers() -> (
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+    saehrimnir::web::Router,
+) {
     let fixture = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
     let shared = SharedHandles::for_test(fixture);
     (
@@ -2390,11 +2396,11 @@ fn calendar_routers() -> (axum::Router, axum::Router, axum::Router, axum::Router
 }
 
 async fn calendar_request(
-    router: &axum::Router,
+    router: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     body: &str,
-) -> axum::response::Response {
+) -> saehrimnir::web::Response {
     router
         .clone()
         .oneshot(
@@ -2514,16 +2520,7 @@ async fn calendar_roster_round_trips_uri_addresses_and_owner_rsvp() {
     assert_eq!(graph_row["attendees"][0]["status"]["response"], "declined");
 
     let served = calendar_request(&caldav, "GET", uri, "").await;
-    let served = String::from_utf8(
-        served
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let served = String::from_utf8(served.into_body().bytes().await.unwrap().to_vec()).unwrap();
     assert!(
         served.contains("ORGANIZER;CN=Chair:mailto:ops%2Bday@example.test"),
         "{served}"
@@ -2570,16 +2567,7 @@ async fn jmap_email_alarm_uses_the_calendar_owner_and_survives_caldav_echo() {
     let uri = format!("/calendars/account-secondary/cal-secondary/{id}.ics");
     let response = calendar_request(&dav, "GET", &uri, "").await;
     assert_eq!(response.status(), StatusCode::OK);
-    let body = String::from_utf8(
-        response
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let body = String::from_utf8(response.into_body().bytes().await.unwrap().to_vec()).unwrap();
     let alarm = concat!(
         "ACTION:EMAIL\r\nDESCRIPTION:Reminder\r\nSUMMARY:Reminder\r\n",
         "ATTENDEE:mailto:secondary@example.com\r\nTRIGGER:-PT10M\r\n"
@@ -2640,16 +2628,7 @@ async fn caldav_alarm_bytes_survive_jmap_override_echo_and_cancelled_rows_stay_l
     .await;
     assert!(echo[1]["notUpdated"].is_null(), "{echo}");
     let served = calendar_request(&caldav, "GET", uri, "").await;
-    let served = String::from_utf8(
-        served
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let served = String::from_utf8(served.into_body().bytes().await.unwrap().to_vec()).unwrap();
     assert!(served.contains("ACTION:AUDIO"), "{served}");
     assert!(
         served.contains("TRIGGER:-PT60M\r\nDESCRIPTION:Original\r\nREPEAT:2"),
@@ -2699,16 +2678,7 @@ async fn detached_caldav_echo_does_not_pin_inherited_participants() {
     assert!(updated[1]["notUpdated"].is_null(), "{updated}");
     let uri = "/calendars/account-1/cal-work/ev-001.ics";
     let served = calendar_request(&caldav, "GET", uri, "").await;
-    let body = String::from_utf8(
-        served
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
+    let body = String::from_utf8(served.into_body().bytes().await.unwrap().to_vec()).unwrap();
     assert_eq!(
         calendar_request(&caldav, "PUT", uri, &body).await.status(),
         StatusCode::NO_CONTENT

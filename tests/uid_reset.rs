@@ -10,15 +10,11 @@
 //! selected across the reset is closed with `* BYE`, because UIDs may
 //! not change meaning within a session (RFC 3501 2.3.1.1).
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, imap, routes};
@@ -26,7 +22,7 @@ use saehrimnir::{fixture, imap, routes};
 const FIXTURE: &str = "fixtures/imap-uid-reset.toml";
 
 struct Harness {
-    router: axum::Router,
+    router: saehrimnir::web::Router,
     handle: saehrimnir::shared::FixtureHandle,
 }
 
@@ -42,7 +38,7 @@ fn harness() -> Harness {
     Harness { router, handle }
 }
 
-async fn step(router: &axum::Router, expect: &str) -> (StatusCode, Value) {
+async fn step(router: &saehrimnir::web::Router, expect: &str) -> (StatusCode, Value) {
     let resp = router
         .clone()
         .oneshot(
@@ -58,7 +54,7 @@ async fn step(router: &axum::Router, expect: &str) -> (StatusCode, Value) {
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
@@ -235,7 +231,7 @@ async fn failed_step_rewinds_a_queued_reset() {
     assert!(!status.is_success());
 }
 
-async fn fixture_reset(router: &axum::Router) {
+async fn fixture_reset(router: &saehrimnir::web::Router) {
     let resp = router
         .clone()
         .oneshot(

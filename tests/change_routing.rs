@@ -9,19 +9,14 @@
 
 use std::path::Path;
 
-use axum::{
-    Router,
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
 use saehrimnir::shared::SharedHandles;
+use saehrimnir::web::{Body, Router};
 use saehrimnir::{
     fixture::{self, Body as EmailBody, ChangeOp, ChangeStep, Email},
     gmail, graph, routes,
 };
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 async fn post(
     router: &Router,
@@ -41,7 +36,7 @@ async fn post(
         .await
         .unwrap();
     let status = response.status();
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let bytes = response.into_body().bytes().await.unwrap();
     assert_eq!(
         status,
         expected,
@@ -130,7 +125,7 @@ async fn gmail_history(router: &Router, token: &str) -> Value {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let bytes = response.into_body().bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 

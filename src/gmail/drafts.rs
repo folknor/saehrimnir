@@ -22,12 +22,8 @@
 //! Message, not a draft wrapper. Handles of a replaced Graph draft are
 //! repointed through `GmailState::repoint_draft_message`.
 
-use axum::{
-    Json,
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-};
+use crate::web::{IntoResponse, Json, Path, Query, Response, State};
+use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 

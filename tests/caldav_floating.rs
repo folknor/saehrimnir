@@ -13,13 +13,9 @@
 
 use std::path::Path;
 
-use axum::{
-    body::Body,
-    http::{Method, Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Method, Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::Value;
-use tower::ServiceExt;
 
 use saehrimnir::shared::{FixtureHandle, SharedHandles};
 use saehrimnir::{caldav, fixture, gcal, graph, routes, smtp};
@@ -27,10 +23,10 @@ use saehrimnir::{caldav, fixture, gcal, graph, routes, smtp};
 const CAL: &str = "/calendars/account-1/";
 
 struct Apps {
-    caldav: axum::Router,
-    graph: axum::Router,
-    gcal: axum::Router,
-    jmap: axum::Router,
+    caldav: saehrimnir::web::Router,
+    graph: saehrimnir::web::Router,
+    gcal: saehrimnir::web::Router,
+    jmap: saehrimnir::web::Router,
     handle: FixtureHandle,
 }
 
@@ -55,7 +51,7 @@ fn apps() -> Apps {
 }
 
 async fn send(
-    app: &axum::Router,
+    app: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     headers: &[(&str, &str)],
@@ -74,7 +70,7 @@ async fn send(
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -412,7 +408,12 @@ async fn move_reframes_a_floating_event_in_the_destination() {
     );
 }
 
-async fn json(app: &axum::Router, method: &str, uri: &str, body: &str) -> (StatusCode, Value) {
+async fn json(
+    app: &saehrimnir::web::Router,
+    method: &str,
+    uri: &str,
+    body: &str,
+) -> (StatusCode, Value) {
     let (s, b) = send(
         app,
         method,

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 //! End-to-end EWS SOAP + Autodiscover tests, driven via
-//! `tower::ServiceExt::oneshot` (no socket bind). SOAP + POX
+//! `Router::oneshot` (no socket bind). SOAP + POX
 //! Autodiscover, the public-folder read path (FindFolder / FindItem /
 //! GetItem / GetAttachment), the Graph co-mount, and the streaming-
 //! notification lifecycle (Subscribe / GetStreamingEvents /
@@ -23,12 +23,8 @@
 //! (UpdateItem / DeleteItem / MoveItem), read-right gating and the
 //! public PIM views are covered too.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
-use tower::ServiceExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 
 use saehrimnir::ews;
 use saehrimnir::shared::SharedHandles;
@@ -45,12 +41,16 @@ fn handle_for(path: &str) -> SharedHandles {
 /// the Graph router over the same shared handles. `main.rs` does the
 /// same thing, because the harness driving this mock has no EWS
 /// endpoint variable and can only reach the surface through Graph.
-fn graph_mounted_router(fixture: SharedHandles) -> axum::Router {
+fn graph_mounted_router(fixture: SharedHandles) -> saehrimnir::web::Router {
     saehrimnir::graph::router(saehrimnir::graph::AppState::for_test(fixture.clone()))
         .merge(ews::router(ews::AppState::for_test(fixture)))
 }
 
-async fn post(router: axum::Router, path: &str, soap_body: &str) -> (StatusCode, String) {
+async fn post(
+    router: saehrimnir::web::Router,
+    path: &str,
+    soap_body: &str,
+) -> (StatusCode, String) {
     let resp = router
         .oneshot(
             Request::builder()
@@ -64,7 +64,7 @@ async fn post(router: axum::Router, path: &str, soap_body: &str) -> (StatusCode,
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
@@ -559,7 +559,7 @@ fn change_keys(out: &str) -> Vec<(String, String)> {
 /// primary-account change.
 /// Every public item's and folder's ChangeKey, via FindItem (IdOnly)
 /// per item-bearing folder plus a Deep FindFolder.
-async fn change_key_snapshot(app: &axum::Router) -> Vec<(String, String)> {
+async fn change_key_snapshot(app: &saehrimnir::web::Router) -> Vec<(String, String)> {
     let mut keys = Vec::new();
     for folder in ["pf-root-eng", "pf-root-announce"] {
         let body = envelope(&format!(
@@ -709,8 +709,10 @@ async fn legacy_item_reads_limit_message_fields_to_messages() {
 
         let out = ews(
             &app,
-            &format!(r#"<m:GetItem><m:ItemShape><t:BaseShape>AllProperties</t:BaseShape></m:ItemShape>
-<m:ItemIds><t:ItemId Id="{id}"/></m:ItemIds></m:GetItem>"#),
+            &format!(
+                r#"<m:GetItem><m:ItemShape><t:BaseShape>AllProperties</t:BaseShape></m:ItemShape>
+<m:ItemIds><t:ItemId Id="{id}"/></m:ItemIds></m:GetItem>"#
+            ),
         )
         .await;
         assert!(out.contains(&format!("<t:{element}><t:ItemId ")), "{out}");
@@ -887,7 +889,7 @@ fn streaming_poll(ids: &[&str]) -> String {
     ))
 }
 
-async fn deliver_for_streaming(admin: &axum::Router, mailbox: &str) -> String {
+async fn deliver_for_streaming(admin: &saehrimnir::web::Router, mailbox: &str) -> String {
     let response = admin.clone().oneshot(Request::post("/test/email")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::json!({
@@ -896,7 +898,7 @@ async fn deliver_for_streaming(admin: &axum::Router, mailbox: &str) -> String {
             "raw": "From: sender@example.com\r\nTo: user@example.com\r\nSubject: delivery\r\n\r\nHello"
         }).to_string())).unwrap()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let bytes = response.into_body().bytes().await.unwrap();
     serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["email_id"]
         .as_str()
         .unwrap()
@@ -1176,7 +1178,9 @@ fn enforcing_handles(store: saehrimnir::oauth::TokenStore) -> saehrimnir::shared
 /// Both mounts over one set of enforcing handles: the dedicated EWS
 /// router, and the Graph router with EWS merged in after Graph's
 /// layers, exactly as `main.rs` builds the Graph listener.
-fn enforcing_mounts(shared: &saehrimnir::shared::SharedHandles) -> (axum::Router, axum::Router) {
+fn enforcing_mounts(
+    shared: &saehrimnir::shared::SharedHandles,
+) -> (saehrimnir::web::Router, saehrimnir::web::Router) {
     let ews_state = || ews::AppState {
         shared: shared.clone(),
         base_url: "http://127.0.0.1:0".to_string(),
@@ -1190,7 +1194,7 @@ fn enforcing_mounts(shared: &saehrimnir::shared::SharedHandles) -> (axum::Router
 }
 
 async fn post_as(
-    router: axum::Router,
+    router: saehrimnir::web::Router,
     path: &str,
     body: &str,
     token: Option<&str>,
@@ -1212,7 +1216,7 @@ async fn post_as(
         .headers()
         .get(header::WWW_AUTHENTICATE)
         .map(|v| v.to_str().unwrap().to_string());
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     (status, www, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
@@ -1275,7 +1279,7 @@ async fn bearer_enforcement_covers_both_ews_mounts() {
         .unwrap();
     let resp = graph_mounted.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     assert!(
         String::from_utf8_lossy(&bytes).contains("InvalidAuthenticationToken"),
         "graph 401 envelope"
@@ -1353,13 +1357,13 @@ async fn streaming_subscription_is_owner_only_under_enforcement() {
 // builds them: fixed `m:` / `t:` prefixes,
 // one item per request, `&` escaped in ids and values.
 
-fn writes_app() -> (saehrimnir::shared::FixtureHandle, axum::Router) {
+fn writes_app() -> (saehrimnir::shared::FixtureHandle, saehrimnir::web::Router) {
     let handle = handle_for("fixtures/ews-public-writes.toml");
     let app = ews::router(ews::AppState::for_test(handle.clone()));
     (handle.fixture, app)
 }
 
-async fn ews(app: &axum::Router, inner: &str) -> String {
+async fn ews(app: &saehrimnir::web::Router, inner: &str) -> String {
     let (status, out) = post(app.clone(), "/EWS/Exchange.asmx", &envelope(inner)).await;
     assert_eq!(status, StatusCode::OK, "{out}");
     out
@@ -1896,7 +1900,7 @@ fn public_calendar_and_contact_builders_match_toml() {
     );
 }
 
-async fn public_pim_request(app: &axum::Router, body: &str) -> String {
+async fn public_pim_request(app: &saehrimnir::web::Router, body: &str) -> String {
     let (status, response) = post(app.clone(), "/EWS/Exchange.asmx", &envelope(body)).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     response

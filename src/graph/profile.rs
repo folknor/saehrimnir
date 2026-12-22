@@ -10,13 +10,8 @@
 //! `/me/memberOf` in `group_sync`); `/users/{id}` resolves the named
 //! account with `me` as an alias. Unknown ids 404 `ResourceNotFound`.
 
-use axum::{
-    Router,
-    extract::{Path, State},
-    http::HeaderMap,
-    response::Response,
-    routing::get,
-};
+use crate::web::{Path, Response, Router, State, get};
+use http::HeaderMap;
 use serde_json::{Map, Value};
 
 use super::{AppState, ok_json};

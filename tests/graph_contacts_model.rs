@@ -4,18 +4,14 @@
 //! `organizations[0]` as companyName / jobTitle / department, the three
 //! address slots, and the carry rule for every part Graph cannot see.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, graph, shared::FixtureHandle};
 
-fn app() -> (axum::Router, FixtureHandle) {
+fn app() -> (saehrimnir::web::Router, FixtureHandle) {
     let fix = fixture::load(std::path::Path::new("fixtures/graph-contacts-model.toml")).unwrap();
     let handles = SharedHandles::for_test(fix);
     let handle = std::sync::Arc::clone(&handles.fixture);
@@ -24,7 +20,7 @@ fn app() -> (axum::Router, FixtureHandle) {
 }
 
 async fn send(
-    app: &axum::Router,
+    app: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     body: Option<Value>,
@@ -47,7 +43,7 @@ async fn send(
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v = if bytes.is_empty() {
         Value::Null
     } else {
@@ -460,7 +456,7 @@ async fn contact_filter_is_the_exact_address_shape_or_refused() {
 }
 
 async fn put_photo(
-    app: &axum::Router,
+    app: &saehrimnir::web::Router,
     uri: &str,
     content_type: &str,
     bytes: Vec<u8>,
@@ -479,7 +475,7 @@ async fn put_photo(
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, v)
 }
@@ -575,7 +571,7 @@ async fn contact_photo_upload_stores_reads_back_and_refuses() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/jpeg");
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     assert_eq!(bytes.to_vec(), jpeg);
 
     // The /users/{id} form addresses the same contact.

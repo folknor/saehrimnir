@@ -40,13 +40,8 @@
 //! zone, and a timing write commits that reading first
 //! (`crate::recurrence::floating`).
 
-use axum::{
-    Router,
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode, Uri},
-    response::{IntoResponse, Response},
-    routing::{delete as delete_route, get},
-};
+use crate::web::{IntoResponse, Path, Query, Response, Router, State, get};
+use http::{HeaderMap, StatusCode, Uri};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -75,21 +70,12 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/calendar/v3/calendars/{calendar}/events/{event}",
-            get(get_event)
-                .patch(patch_event)
-                .delete(delete_event_route()),
+            get(get_event).patch(patch_event).delete(delete_event),
         )
         .route(
             "/calendar/v3/calendars/{calendar}/events/{event}/move",
-            axum::routing::post(move_event),
+            crate::web::post(move_event),
         )
-}
-
-// Workaround: axum's `MethodRouter::delete` re-exports clash with
-// our `delete_route` rename above. Wrap the handler so the axum
-// re-export resolves correctly via the `routing` import.
-fn delete_event_route() -> axum::routing::MethodRouter<AppState> {
-    delete_route(delete_event)
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1097,7 +1083,7 @@ async fn create_event(
     headers: HeaderMap,
     Path(calendar): Path<String>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: axum::body::Body,
+    body: crate::web::Body,
 ) -> Response {
     let parsed = match parse_json_body(body).await {
         Ok(v) => v,
@@ -1143,7 +1129,11 @@ async fn create_event(
             ..Default::default()
         }
     });
-    (StatusCode::OK, axum::Json(serialize_event(&fix, &view))).into_response()
+    (
+        StatusCode::OK,
+        crate::web::Json(serialize_event(&fix, &view)),
+    )
+        .into_response()
 }
 
 async fn patch_event(
@@ -1152,7 +1142,7 @@ async fn patch_event(
     headers: HeaderMap,
     Path((calendar, event_id)): Path<(String, String)>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: axum::body::Body,
+    body: crate::web::Body,
 ) -> Response {
     let parsed = match parse_json_body(body).await {
         Ok(v) => v,
@@ -1908,11 +1898,11 @@ fn parse_attendee(v: &Value) -> Option<EventParticipant> {
     Some(row)
 }
 
-// Err is an axum `Response` (large); boxing would force every `?`
+// Err is a `Response` (large); boxing would force every `?`
 // caller to unbox. Allow rather than reshape the helper.
 #[allow(clippy::result_large_err)]
-async fn parse_json_body(body: axum::body::Body) -> Result<Value, Response> {
-    let bytes = match axum::body::to_bytes(body, 1_048_576).await {
+async fn parse_json_body(body: crate::web::Body) -> Result<Value, Response> {
+    let bytes = match crate::web::to_bytes(body, 1_048_576).await {
         Ok(b) => b,
         Err(e) => {
             return Err(error(

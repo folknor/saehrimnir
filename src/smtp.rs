@@ -60,11 +60,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use crate::tls::TlsAcceptor;
 use jiff::Timestamp;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufStream};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio_rustls::TlsAcceptor;
 
 use crate::smtp_path::{EnvelopeError, PathKind};
 
@@ -322,10 +322,9 @@ impl SubmissionJson {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    use graviola::hashing::{Hash, Sha256};
     use std::fmt::Write;
-    let digest = <Sha256 as Hash>::hash(bytes);
-    digest.as_ref().iter().fold(String::new(), |mut s, b| {
+    let digest = straumr_tls::hash::sha256(bytes);
+    digest.iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02x}");
         s
     })
@@ -1186,7 +1185,11 @@ impl Conn {
     }
 
     async fn cmd_quit(&mut self) -> std::io::Result<()> {
-        self.write_line(221, "saehrimnir bye").await
+        self.write_line(221, "saehrimnir bye").await?;
+        if self.tls_active {
+            self.stream_mut().shutdown().await?;
+        }
+        Ok(())
     }
 }
 

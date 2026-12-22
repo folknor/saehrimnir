@@ -80,9 +80,8 @@ fn rows(req: &RequestLog, command: &str) -> Vec<serde_json::Value> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    use graviola::hashing::{Hash, Sha256};
-    <Sha256 as Hash>::hash(bytes)
-        .as_ref()
+    straumr_tls::hash::sha256(bytes)
+        .as_slice()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()

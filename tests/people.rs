@@ -5,7 +5,7 @@
 //! Drives `/v1/people/me/connections` and `/v1/otherContacts`
 //! against `fixtures/graph-contacts-small.toml` (whose contacts
 //! tables already cover multiple email shapes) via
-//! `tower::ServiceExt::oneshot`.
+//! `Router::oneshot`.
 //!
 //! Covers the no-token bootstrap and paging via `nextPageToken`, the
 //! same-token empty-delta contract, the unknown-token 410 recovery, the
@@ -19,20 +19,16 @@
 
 use std::path::Path;
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode};
+use saehrimnir::web::Body;
 use serde_json::Value;
-use tower::ServiceExt;
 
 use std::sync::Arc;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{carddav, fixture, graph, lua, people, routes, smtp};
 
-fn router() -> axum::Router {
+fn router() -> saehrimnir::web::Router {
     let fix = fixture::load(Path::new("fixtures/graph-contacts-small.toml")).unwrap();
     people::router(people::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -41,7 +37,9 @@ fn router() -> axum::Router {
 /// to drive `/test/fixture/step` from the routes router and read
 /// back via the People one. The dispatcher comes along for the
 /// ride so change-script ops fire in the right order.
-fn cross_protocol_routers(scenario_path: &str) -> (axum::Router, axum::Router) {
+fn cross_protocol_routers(
+    scenario_path: &str,
+) -> (saehrimnir::web::Router, saehrimnir::web::Router) {
     let (fix, dispatcher) =
         lua::load_source_with_dispatcher(&std::fs::read_to_string(scenario_path).unwrap(), "@fxt")
             .unwrap();
@@ -58,12 +56,12 @@ fn cross_protocol_routers(scenario_path: &str) -> (axum::Router, axum::Router) {
     (people::router(people_state), routes::router(routes_state))
 }
 
-async fn body_json(resp: axum::response::Response) -> Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+async fn body_json(resp: saehrimnir::web::Response) -> Value {
+    let bytes = resp.into_body().bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn get(r: &axum::Router, uri: &str) -> (StatusCode, Value) {
+async fn get(r: &saehrimnir::web::Router, uri: &str) -> (StatusCode, Value) {
     let resp = r
         .clone()
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -313,7 +311,7 @@ async fn connections_emits_metadata_deleted_tombstone_after_destroy() {
 }
 
 async fn request(
-    r: &axum::Router,
+    r: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     body: Body,
@@ -496,19 +494,23 @@ async fn unknown_path_falls_back_to_404_envelope() {
 
 // ── Multi-account (Stage 4: OAuth-scoped tokens) ────────────────────
 
-fn multi_account_people_router(store: saehrimnir::oauth::TokenStore) -> axum::Router {
+fn multi_account_people_router(store: saehrimnir::oauth::TokenStore) -> saehrimnir::web::Router {
     let fix = fixture::load(Path::new("fixtures/multi-account-small.toml")).unwrap();
     let shared = SharedHandles::for_test(fix).with_token_store(store);
     people::router(people::AppState { shared })
 }
 
-async fn get_with_bearer(router: &axum::Router, uri: &str, token: &str) -> (StatusCode, Value) {
+async fn get_with_bearer(
+    router: &saehrimnir::web::Router,
+    uri: &str,
+    token: &str,
+) -> (StatusCode, Value) {
     let resp = router
         .clone()
         .oneshot(
             Request::builder()
                 .uri(uri)
-                .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -560,10 +562,10 @@ async fn people_update_cross_account_returns_404() {
                 .method("PATCH")
                 .uri("/v1/people/people%2Fcontact-primary-001:updateContact?updatePersonFields=names")
                 .header(
-                    axum::http::header::AUTHORIZATION,
+                    http::header::AUTHORIZATION,
                     format!("Bearer {secondary_token}"),
                 )
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .header(http::header::CONTENT_TYPE, "application/json")
                 .body(Body::from("{}"))
                 .unwrap(),
         )
@@ -578,13 +580,13 @@ async fn people_update_cross_account_returns_404() {
 const CLIENT_PERSON_FIELDS: &str = "names,emailAddresses,phoneNumbers,addresses,organizations,photos,biographies,memberships,metadata";
 const CLIENT_OTHER_CONTACTS_MASK: &str = "names,emailAddresses,phoneNumbers,metadata";
 
-fn people_router() -> axum::Router {
+fn people_router() -> saehrimnir::web::Router {
     let fix = fixture::load(Path::new("fixtures/people-small.toml")).unwrap();
     people::router(people::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 async fn send_json(
-    r: &axum::Router,
+    r: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     body: &serde_json::Value,
@@ -1087,7 +1089,7 @@ async fn update_writes_only_selected_fields_behind_the_etag() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
-async fn create(r: &axum::Router, body: Value) -> Value {
+async fn create(r: &saehrimnir::web::Router, body: Value) -> Value {
     let (status, v) = send_json(
         r,
         "POST",
@@ -1225,7 +1227,7 @@ const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUg==";
 #[tokio::test]
 async fn photo_upload_reads_back_moves_the_etag_and_deletes() {
     let r = people_router();
-    let person = |r: &axum::Router| {
+    let person = |r: &saehrimnir::web::Router| {
         let r = r.clone();
         async move {
             get(

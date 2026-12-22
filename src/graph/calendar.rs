@@ -25,15 +25,11 @@
 //! transitions so subsequent `calendarView/delta` calls walk
 //! them.
 
-use axum::{
-    Router,
-    body::Body as AxumBody,
-    extract::{OriginalUri, Path, RawQuery, Request, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    routing::{get, post},
+use crate::web::{
+    Body as HttpBody, IntoResponse, OriginalUri, Path, RawQuery, Request, Response, Router, State,
+    get, post,
 };
-use serde::Deserialize;
+use http::{HeaderMap, StatusCode};
 use serde_json::{Map, Value, json};
 
 use super::{AppState, error, odata, ok_json};
@@ -694,10 +690,24 @@ async fn list_calendars_impl(
 }
 
 /// The route supplies a calendar id only under `/calendars/{calendar}`.
-#[derive(Deserialize)]
+#[derive(Default)]
 struct CalendarPath {
     user: Option<String>,
     calendar: Option<String>,
+}
+
+impl crate::web::FromPath for CalendarPath {
+    fn from_path(params: Vec<(String, String)>) -> Option<Self> {
+        let mut path = Self::default();
+        for (key, value) in params {
+            match key.as_str() {
+                "calendar" => path.calendar = Some(value),
+                "user" => path.user = Some(value),
+                _ => return None,
+            }
+        }
+        Some(path)
+    }
 }
 
 impl CalendarPath {
@@ -1656,7 +1666,7 @@ async fn create_event(
     Path(path): Path<CalendarPath>,
     OriginalUri(uri): OriginalUri,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
-    body: AxumBody,
+    body: HttpBody,
 ) -> Response {
     let account_id = match path.account_id(&state) {
         Ok(id) => id,
@@ -1710,7 +1720,7 @@ async fn create_event(
         ))
     };
     match result {
-        Ok(v) => (StatusCode::CREATED, axum::Json(v)).into_response(),
+        Ok(v) => (StatusCode::CREATED, crate::web::Json(v)).into_response(),
         Err(resp) => resp,
     }
 }
@@ -2400,11 +2410,11 @@ fn parse_graph_attendee(v: &Value) -> Option<EventParticipant> {
     Some(row)
 }
 
-// Err is an axum `Response` (large); allow rather than box (every `?`
+// Err is a `Response` (large); allow rather than box (every `?`
 // caller would otherwise have to unbox).
 #[allow(clippy::result_large_err)]
-async fn parse_json_body(body: AxumBody) -> Result<Value, Response> {
-    let bytes = match axum::body::to_bytes(body, 1_048_576).await {
+async fn parse_json_body(body: HttpBody) -> Result<Value, Response> {
+    let bytes = match crate::web::to_bytes(body, 1_048_576).await {
         Ok(b) => b,
         Err(e) => {
             return Err(error(
@@ -3205,7 +3215,7 @@ fn graph_event_tombstone(id: &str) -> Value {
 
 fn host_or_default(headers: &HeaderMap) -> String {
     headers
-        .get(axum::http::header::HOST)
+        .get(http::header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("graph.microsoft.com")
         .to_string()

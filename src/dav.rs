@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use axum::http::{HeaderMap, Uri, header, uri::Authority};
+use http::{HeaderMap, Uri, header, uri::Authority};
 
 use crate::{fixture::Fixture, oauth};
 

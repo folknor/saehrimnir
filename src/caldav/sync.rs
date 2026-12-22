@@ -28,8 +28,8 @@
 
 use std::collections::HashMap;
 
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
+use crate::web::Response;
+use http::{HeaderMap, StatusCode};
 
 use super::{
     Multistatus, ReportProps, bad_request, calendar_events, dav_error, event_href, segment, xml,

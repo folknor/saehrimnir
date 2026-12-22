@@ -1,21 +1,12 @@
-# ratatoskr EWS + Autodiscover surface
+# EWS and Autodiscover
 
-What ratatoskr's Exchange Web Services (EWS) client and the SOAP
-Autodiscover flow expect on the wire, and what the mock serves. Drives
-A5b (public folders + EWS-streaming push).
-
-The consumer is ratatoskr's Graph account client (vendored under
-`research/bifrost`, `crates/graph/src/ews/` for the SOAP client).
-Streaming moves carry both folder handles as defined by EWS. The client
-currently routes by the destination handle.
+Sæhrimnir serves public folders, cross-store mail moves, Autodiscover and
+streaming notifications over Exchange Web Services.
 
 ## Listener
 
-Own listener on `--ews-port`, with no sentinel line (brokkr's
-sentinel reader rejects protocol names it does not know, so
-announcing EWS fails the harness run before it starts; harness runs
-use the Graph co-mount instead). POST
-endpoints:
+The standalone listener is enabled with `--ews-port` and emits no
+readiness sentinel line. Both mounts serve these POST endpoints:
 
 - `/autodiscover/autodiscover.svc` - SOAP Autodiscover
   (`GetUserSettings`).
@@ -23,26 +14,22 @@ endpoints:
   shared-mailbox discovery).
 - `/EWS/Exchange.asmx` - EWS operations.
 
-Both Autodiscover paths are also served under the capitalised
-spelling real Outlook-family clients use
-(`/Autodiscover/Autodiscover.{svc,xml}`); axum matches paths
-case-sensitively. A fixture can add redirect-target paths under
+Both Autodiscover paths also accept `/Autodiscover/Autodiscover.{svc,xml}`.
+Path matching is case-sensitive. A fixture can add redirect-target paths under
 `/autodiscover/` (see "Autodiscover redirects").
 
 ### Also mounted on the Graph listener
 
 The same routes are merged into the Graph listener, so every path
-above answers identically on the Graph port. Harness runs use this
-mount because the harness has no EWS endpoint variable. Each mount
-advertises its own base URL, so the EWS / Autodiscover URLs a client
-gets back point at the listener its request arrived on. Bearer
+above answers identically on the Graph port. Each mount builds EWS and
+Autodiscover URLs from its own base URL. Bearer
 enforcement (below) is identical on both mounts. EWS requests log
 under the `ews` protocol tag; on the Graph port they do not produce a
 `graph`-tagged request row, fire announce triggers or take the
 `graph` latency knob.
 
-SOAP over plain HTTP; every response is `text/xml; charset=utf-8`
-wrapped in a `<s:Envelope><s:Body>...</s:Body></s:Envelope>`.
+SOAP operation responses use `text/xml; charset=utf-8`
+wrapped in `<s:Envelope><s:Body>...</s:Body></s:Envelope>`.
 
 Auth follows the fixture's `[oauth] enforce` switch like every other
 HTTP listener. Off (the default): accept-all, and a streaming
@@ -51,11 +38,9 @@ else the primary account. On: every EWS and Autodiscover route
 answers a request without an active bearer with an empty body and the
 status and `WWW-Authenticate` challenge of its refusal class (401 bare
 `Bearer` with no credentials, 400 `invalid_request` for a malformed
-Bearer header, 401 `invalid_token` for a rejected token; see
-`docs/protocols/oauth.md`), not a SOAP fault - a SOAP
-client classifies the HTTP status before parsing a body. No route is
-exempt; the client sends a bearer on Autodiscover and EWS alike. Under
-enforcement a streaming subscription is also owner-only: see below.
+Bearer header, 401 `invalid_token` for a rejected token). See
+[OAuth](oauth.md) for the HTTP auth contract. Under enforcement, a
+streaming subscription is also owner-only.
 
 ## Autodiscover (GetUserSettings)
 
@@ -63,9 +48,8 @@ enforcement a streaming subscription is also owner-only: see below.
 `GetUserSettingsRequestMessage` returns a `GetUserSettingsResponse`
 carrying `ErrorCode = NoError` and these `UserSetting`s:
 
-- `ExternalEwsUrl = <this listener>/EWS/Exchange.asmx`, always
-  (requested or not). Built from the mount's own base URL, so a client
-  that autodiscovers binds back to this process.
+- `ExternalEwsUrl = <this listener>/EWS/Exchange.asmx`, even
+  when omitted from the requested settings.
 - `PublicFolderInformation`, when requested and the asked Mailbox has a
   domain: the public-folder hierarchy mailbox,
   `PFMailbox1@<domain of the asked Mailbox>`.
@@ -74,25 +58,15 @@ carrying `ErrorCode = NoError` and these `UserSetting`s:
   case-insensitively) the public-folder mailbox
   `PFMailbox1@<domain>`; for any other address, the address itself.
 
-The client's public-folder discovery drives the chain: GetUserSettings
-(`PublicFolderInformation`, `InternalRpcClientServer`) for the
-hierarchy routing, `GetFolder` per folder for `PR_REPLICA_LIST`, then
-GetUserSettings (`AutoDiscoverSMTPAddress`) on `<guid>@<domain>` for
-each folder's content mailbox. Each unanswered link costs a
-support-only warning and a fallback route. One synthetic mailbox
-holds both
-hierarchy and every folder's content, which is the small-tenant shape;
-consequently the client tags public items with that mailbox as owner.
-Other settings (CasVersion, InternalRpcClientServer,
-ExternalMailboxServer, ...) are omitted, not reported as
-`UserSettingErrors`.
+The hierarchy address and every public folder replica resolve to the
+same synthetic mailbox. Other settings, including `CasVersion`,
+`InternalRpcClientServer` and `ExternalMailboxServer`, are omitted
+without a `UserSettingErrors` entry.
 
 ## Autodiscover POX (delegate / shared-mailbox discovery)
 
 `POST /autodiscover/autodiscover.xml` with a POX `<Autodiscover>`
-request. This is a different channel from the SOAP endpoint above: it
-is how a client performing delegate / shared-mailbox discovery learns
-which *other* mailboxes it should open.
+request returns the requesting account and its delegate mailbox entries.
 
 The `<EMailAddress>` in the request selects the requesting account
 (matched case-insensitively against the declared `[[account]]` names;
@@ -100,8 +74,7 @@ an unknown address falls back to the primary). The response carries:
 
 - `<User>` - DisplayName / EMailAddress / LegacyDN for that account.
 - `<Account><Protocol>` - an `EXCH` protocol block with `EwsUrl` /
-  `EmwsUrl` built from this mount's base URL, so a POX-discovering
-  client binds back to this process.
+  `EmwsUrl` built from this mount's base URL.
 - `<AlternativeMailboxes>` - one `<AlternativeMailbox>` per declared
   account *other* than the requesting one, each with
   `Type = Delegate`, DisplayName, SmtpAddress, OwnerSmtpAddress,
@@ -125,8 +98,6 @@ present, before `ResponseCode`. `DescriptiveLinkKey`, when present,
 follows the code. Operation-specific elements follow the base
 sequence. `GetItem` errors carry an empty `Items` container and
 `GetAttachment` errors carry an empty `Attachments` container.
-Bifrost can stop scanning at the response code, so text before the
-code is available for support diagnostics.
 [MS-OXWSCDATA messages schema](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxwscdata/8ce741e4-209d-4719-a56a-4852840b43db)
 
 ## Public folders
@@ -136,8 +107,7 @@ Backed by the fixture `[[public_folder]]`, `[[public_item]]`,
 scope). Dispatch on `/EWS/Exchange.asmx` is by
 operation local name anywhere in the body, in a fixed priority order,
 not by parsing the first `soap:Body` child.
-Request-side ids, ChangeKeys and category strings are entity-decoded,
-so an authored id holding `&` resolves when a client escapes it.
+Request-side ids, ChangeKeys and category strings are entity-decoded.
 
 - `FindFolder` - `Traversal="Deep"` returns the whole tree;
   `Shallow` (default) returns the children of the named parent
@@ -151,12 +121,10 @@ so an authored id holding `&` resolves when a client escapes it.
 - `GetFolder` - one `GetFolderResponseMessage` per `FolderIds/FolderId`,
   each carrying the same `t:Folder` projection as `FindFolder`. When the
   request's `AdditionalProperties` names `ExtendedFieldURI
-  PropertyTag="0x6698"` (`PR_REPLICA_LIST`, which the client always asks
-  for), the folder also carries an `ExtendedProperty` (placed before
-  `EffectiveRights`, per the schema) whose base64 `Value` is the
-  NUL-terminated ASCII `{GUID}` of the public-folder mailbox - see the
-  Autodiscover section for how a client resolves it. An unknown id
-  degrades that one message to `ErrorFolderNotFound`.
+  PropertyTag="0x6698"` (`PR_REPLICA_LIST`), the folder also carries an
+  `ExtendedProperty` before `EffectiveRights`. Its base64 `Value` is
+  the NUL-terminated ASCII `{GUID}` of the public-folder mailbox.
+  An unknown id returns `ErrorFolderNotFound` for that entry.
 - `FindItem` lists items in the single `ParentFolderIds/FolderId`.
   On the mail path, `IdOnly` emits `ItemId` and any requested fields
   from the supported projection. The default projection also includes
@@ -170,11 +138,7 @@ so an authored id holding `&` resolves when a client escapes it.
 - Item class: a `[[public_item]]` has no class of its own and inherits
   its folder's - `IPF.<X>` becomes `IPM.<X>`, anything else `IPM.Note`.
   The wire element follows it: `t:CalendarItem` for `IPM.Appointment*`,
-  `t:Contact` for `IPM.Contact*`, else `t:Message`. The `ItemClass`
-  element is REQUIRED by the consumer: it admits a public item to
-  the mail path only when its class is a mail class and its element a
-  message type, and an absent `ItemClass` reads as an empty, non-mail
-  class, so every item is dropped with only a support-only warning.
+  `t:Contact` for `IPM.Contact*`, else `t:Message`.
 - `GetItem` - hydrate item bodies by `ItemIds/ItemId`. Each requested
   id gets its own `GetItemResponseMessage`; an unknown id degrades that
   one message to `ErrorItemNotFound` (per-item, not batch-wide). The
@@ -184,9 +148,7 @@ so an authored id holding `&` resolves when a client escapes it.
   Categories (omitted when empty), DateTimeCreated, `HasAttachments`, Flag
   (`FlagStatus` `Flagged` / `NotFlagged`). Only message elements carry
   ToRecipients, From and IsRead. Omitted fixture timestamps are absent
-  from the response. The shape ignores `BaseShape`: an
-  `IdOnly` plus `item:Categories` observation (the client's category
-  read-before-write) gets the full item, which the client tolerates. A
+  from the response. The mail projection ignores `BaseShape`. A
   mail `GetItem` body that is not a strictly parsed SOAP request is
   read leniently for its `ItemId` values; one naming a typed item or
   a `RecurringMasterItemId` gets `ErrorInvalidRequest`. The body
@@ -207,9 +169,7 @@ Mail `FindItem` evaluates a `Restriction` over `item:DateTimeReceived`,
 The supported expressions are nonempty `And`, unary `Not`, `Exists`,
 and `IsGreaterThanOrEqualTo` against a constant. Timestamp bounds are
 compared as instants. A missing field fails `Exists` and compares
-false. The client uses existence guards to split received mail from
-items walked by creation time and to split a dense half-open time
-window into numbered and unnumbered items.
+false.
 
 One ascending `SortOrder` key may name any of the same three fields.
 Missing keys sort last. Equal keys and requests without a sort keep
@@ -227,11 +187,8 @@ emitted. Unsupported additional properties are ignored.
 
 ### Public calendar and contact reads
 
-The client discovers readable `IPF.Appointment` and `IPF.Contact`
-folders, including subclasses, in the public hierarchy and uses EWS
-for their reads. Mailbox calendars and contacts use Graph. The client
-rejects writes to public calendars and contact books before sending
-a request. The mock also refuses writes to their typed items.
+The public PIM read paths support `IPF.Appointment` and `IPF.Contact`
+folders and their subclasses. Writes to typed public items are refused.
 
 - Calendar range reads use `FindItem` with `CalendarView`. The mock
   collects singles and fixture-staged occurrences and exceptions whose
@@ -239,17 +196,16 @@ a request. The mock also refuses writes to their typed items.
   event matches when its start falls inside the window. `StartDate`
   must precede `EndDate`, the folder must be a public calendar and no
   `Restriction` is allowed. Rows sort by
-  effective start, then id. The cap and `IncludesLastItemInRange` let
-  the client bisect a dense window. Recurring masters appear only in
-  stored-item reads. The master rule is available for hydration and the
-  fixture determines which instances exist.
+  effective start, then id. The response caps the rows at the requested
+  limit and reports truncation through `IncludesLastItemInRange`.
+  Recurring masters appear only in stored-item reads. Hydration can
+  return the master rule. The fixture determines which instances exist.
 - Calendar search and contact list/search use `IndexedPageItemView`
   with `BasePoint="Beginning"`, an offset, and a positive
   `MaxEntriesReturned`. The mock filters before slicing in declaration
   order, reports the filtered count, and supplies an advancing
   `IndexedPagingOffset` on non-final pages. Calendar search sees singles
-  and masters. Contact list and search include distribution-list rows,
-  which the client can skip.
+  and masters. Contact list and search include distribution-list rows.
 - The supported typed-item restriction is substring `Contains` with
   `IgnoreCase`, alone or under a single `Or`. Calendar search matches
   subject, location and plain body. Contact search matches display name,
@@ -257,17 +213,14 @@ a request. The mock also refuses writes to their typed items.
   (`EmailAddress1` through `EmailAddress3`). `CalendarView` takes a
   window and cap.
 - `IdOnly` includes `ItemId` and the requested additional fields.
-  Calendar range and search ask for class and calendar item kind before
-  hydration. Contact list and search also ask for names, company, job
-  title, and keyed email, phone and address dictionaries, so the
-  client can project them directly. Email entries preserve the staged
-  `RoutingType`.
+  Supported fields include item class, calendar item kind, contact names,
+  company, job title and keyed email, phone and address dictionaries.
+  Email entries preserve the staged `RoutingType`.
 - `GetItem` returns one message per selector in request order, including
   missing ids. `ItemId` hydrates a stored item or staged instance.
   `RecurringMasterItemId OccurrenceId="..."` resolves an instance to its
-  same-folder master so the client can read the master's zone and
-  all-day mode. Typed hydration serves the requested calendar or contact
-  fields, including plain-text body or notes. Calendar times and
+  same-folder master. Typed hydration serves the requested calendar or
+  contact fields, including plain-text body or notes. Calendar times and
   `OriginalStart` are instants and the item reports its named zone.
 
 Typed rows require the corresponding folder class and have stable
@@ -279,9 +232,7 @@ class to exercise the mail path.
 ### Folder class
 
 `[[public_folder]] folder_class` (default `IPF.Note`) is emitted as
-`t:FolderClass`. Stage an `IPF.Appointment` (or `IPF.Contact`,
-`IPF.Task`, ...) folder alongside a mail one when a consumer has to
-prove it keeps non-mail public folders out of its mail path.
+`t:FolderClass`.
 
 ### Effective rights
 
@@ -312,82 +263,67 @@ revision advances on every effective write and never goes back, so an
 A to B to A edit still yields a new key (a content hash would revive
 the old one and let a stale `NeverOverwrite` through). A folder's is an
 FNV-1a hash of its own fixture properties (folders are not writable).
-Either way a key changes only when its own resource does: the client
-carries it as the item's server version. The synthetic
+A key changes only when its own resource does. The synthetic
 `publicfoldersroot` reports `ChangeKey="CK-root"`.
 
 ### Writes (UpdateItem / DeleteItem / MoveItem)
 
-The write set the client's public-folder mutations issue. Each requested item gets
-its own response message in request order; one refused item never
-fails its siblings. Error messages carry no item identity.
+Each requested item gets its own response message in request order.
+A refusal affects only that item. Error messages carry no item identity.
 
 - The mock's public write scope is mail projected as an `IPM.Note`
   class. Writes against public calendar and contact items return
-  `ErrorInvalidOperation`. The client's mail write parser rejects
-  calendar and contact elements inside `Items`.
-- The client sends `UpdateItem` with `MessageDisposition="SaveOnly"`
-  and `SuppressReadReceipts="true"`. Supported field edits are
+  `ErrorInvalidOperation`.
+- `UpdateItem` supports
   `SetItemField` on `message:IsRead` (a `t:Message` carrying `IsRead`), `item:Flag` (a
   `t:Item` carrying one `Flag/FlagStatus` of `Flagged` /
   `NotFlagged`), `item:Categories` (a `t:Item` carrying
   `Categories/String`s, text kept untrimmed), and `DeleteItemField` on
   `item:Categories`. Any other field or action, or a malformed value,
   refuses that whole `ItemChange` with `ErrorInvalidPropertySet` before
-  any field applies. `ConflictResolution="NeverOverwrite"` (the client's
-  single-category edit path) is guarded: no or blank `ChangeKey` ->
-  `ErrorChangeKeyRequiredForWriteOperations`, a key that is not the
-  current one -> `ErrorIrresolvableConflict` (the client reads it as a
-  concurrency conflict); the check and the apply share one write
-  guard. The client's flag updates use keyless `AlwaysOverwrite` and
-  can replace or clear categories along with read and flag state.
+  any field applies. `ConflictResolution="NeverOverwrite"` requires a
+  nonblank `ChangeKey` (`ErrorChangeKeyRequiredForWriteOperations` if
+  absent or blank). A stale key returns `ErrorIrresolvableConflict`.
+  The check and update share one write guard. `AlwaysOverwrite`
+  accepts an update without a key.
   Success echoes `Items` with the item element and the same id plus
   its current key; a write that changes nothing keeps the key.
-- The client sends `DeleteItem` with `DeleteType="HardDelete"` and
-  `SuppressReadReceipts="true"`. The mock retires the item for every
-  `DeleteType` because it has no recoverable-items store. Delete
-  replies omit `Items`. The client rejects any item inside a delete
-  reply. The mock returns `ErrorItemNotFound` for an absent id.
-  Exchange can report success for an already-absent id.
+- `DeleteItem` retires the item for every `DeleteType`. Deletion is
+  permanent. Replies omit `Items`. An absent id returns
+  `ErrorItemNotFound`.
 - `MoveItem` mints the moved item a new id, as Exchange does: a
   `pubitem-N` no item has held this run (authored ids included), with
-  the source entry retired. The client sends `ReturnNewItemIds=true`
-  and records the new id from `Items` as the replacement. The mock
-  sends an empty `Items` when `ReturnNewItemIds` is omitted or false. A move into the item's own folder is a
-  no-op success that keeps the id. A public destination's projected
+  the source entry retired. `ReturnNewItemIds` set to `true` or `1`
+  returns the new id in `Items`. An omitted or false value yields
+  an empty `Items`. A move into the item's own folder is a no-op
+  success that keeps the id. A public destination's projected
   item class must equal the source's (`ErrorMoveCopyFailed` otherwise -
   the mock derives class from the folder, so anything else would
   re-class the item). A destination that is neither a public folder nor
   a mailbox handle is `ErrorFolderNotFound`. Every check finishes before
   anything changes. A move may cross into or out of a mailbox: see
   "MoveItem across a mailbox" below.
-- Rights denials return `ErrorAccessDenied`. The client treats
-  `ErrorItemNotFound` on `UpdateItem` and `DeleteItem` as ambiguous
-  between missing items and access denials.
+- Rights denials return `ErrorAccessDenied`.
 
 A retired item (deleted, or a move's source) stays in
 the public item table with its payload dropped, so its id stays
-reserved: within a run an id a client still holds never comes to name a
-different item. Every read path skips it, and an attachment id whose
+reserved for the run. Every read path skips it, and an attachment id whose
 last live owner is retired answers `ErrorInvalidAttachmentId`.
 `IsRead` is one bit shared by every caller; real Exchange can keep
 per-user read state on a public folder, which the mock does not model.
 
 Writes land under the fixture write guard with no change-log
 transition: public items belong to no account, so no account state
-token, delta walk or push channel covers them. The client polls
-public-folder changes with `FindItem` walks and targeted `GetItem`
-reads. Push scope admission excludes public folders in both Graph
-webhook and EWS streaming modes. `POST /test/fixture/reset` rewinds
-writes, retirements and minted ids with the rest of the image.
+token, delta walk or push channel covers them. Push scope admission
+excludes public folders in both Graph webhook and EWS streaming modes.
+`POST /test/fixture/reset` rewinds writes, retirements and minted ids.
 
 ### MoveItem across a mailbox
 
-The client moves a message between a public folder and a mailbox folder
-(either direction) through EWS, after converting the mailbox side with
-Graph `translateExchangeIds` (the Graph side
-is `docs/protocols/graph.md` "`translateExchangeIds`").
-The base handle is `ews.` plus the lowercase hex of the REST id.
+`MoveItem` accepts a public folder and a mailbox folder as opposite
+ends of a move. Graph `translateExchangeIds` resolves mailbox handles
+(see [Graph](graph.md)). The base handle is `ews.` plus the lowercase
+hex of the REST id.
 A mailbox message that has moved carries a decimal move count suffix
 (see "Streaming notifications" below). A mailbox `ItemId` must be the
 message's current handle. An earlier handle returns `ErrorItemNotFound`.
@@ -407,9 +343,9 @@ never start `ews.`, so a handle is never ambiguous with the public tree.
   routed to its account, so Graph / JMAP / IMAP / Gmail all see it go.
 - Public item into a mailbox folder: the source folder needs `Delete`.
   The item becomes a fresh `mock-email-N` in the destination's account
-  and mailbox, returned under `ReturnNewItemIds` as its `ews.` handle
-  (the client translates it back). The message is the one the item
-  carries, else one built from the projection (subject, sender, To,
+  and mailbox, returned under `ReturnNewItemIds` as its `ews.` handle.
+  The mock restores the carried message when present. Otherwise it
+  builds a message from the projection (subject, sender, To,
   bodies, attachments re-minted `mock-email-N.<blob>`). Carried
   attachments retain their original mailbox blob ids. Those ids stay
   reserved against generated blob ids while the item is in the public
@@ -432,7 +368,7 @@ never start `ews.`, so a handle is never ambiguous with the public tree.
 ## Autodiscover redirects
 
 `[[autodiscover_redirect]]` fixture rows (`docs/fixture-format.md`)
-stage the redirect answers the client follows.
+stage address or URL redirects.
 
 Every Autodiscover request goes through one handler on
 `/autodiscover/...` and `/Autodiscover/...`. It serves the four
@@ -450,19 +386,16 @@ canonical paths. Otherwise the path answers ordinary settings built from
 the serving mount, so a redirect target terminates a chain. Redirect
 shapes:
 
-- SOAP: a response-level `NoError` with the redirect at the USER level
-  (how Exchange sends it, and the level the client reads first):
+- SOAP: a response-level `NoError` with the redirect at the user level:
   `<a:ErrorCode>RedirectAddress</a:ErrorCode>` or `RedirectUrl`, with
   `<a:RedirectTarget>`.
 - POX: `<Account><Action>redirectAddr</Action><RedirectAddr>` or
   `<Action>redirectUrl</Action><RedirectUrl>`.
 
 A path-relative `redirect_url` is emitted prefixed with the serving
-mount's base URL; an absolute one is emitted verbatim and never served
-(negative tests: a cross-origin target the client must refuse). The loader
-restricts relative paths to `/autodiscover/` plus unreserved ASCII
-segments so the emitted URL survives a client's URL parser unchanged.
-A loop is staged as written; detecting it is the client's job.
+mount's base URL. An absolute URL is emitted verbatim and its target
+is not mounted. The loader restricts relative paths to `/autodiscover/`
+plus unreserved ASCII segments. Redirect loops are served as authored.
 
 ## Streaming notifications (wired to PushHub)
 
@@ -537,24 +470,15 @@ folder-object events also match a subscription to the changed folder itself.
 Each matching event is queued once per subscription. Folder subscriptions
 are nonrecursive.
 
-This is a one-shot poll-drain model. The client sees a complete SOAP body
-and polls again. The response uses the
+Each poll returns a complete SOAP body and drains the queued events.
+The response uses the
 [MS-OXWSNTIF messages schema](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxwsntif/8aa7c9c7-e3c3-4dd5-93d9-32b4a4981ce0).
 
 ## Out of scope
 
-The following limitations cover client behavior outside this mock's EWS
-surface.
-
-- `CreateItem`, `CreateFolder` and the other folder writes, and
-  `SyncFolderHierarchy` / `SyncFolderItems`: the client issues none of
-  them (public folders are walked with FindFolder / FindItem).
-- Pull / push subscriptions (only streaming is modelled; the client
-  subscribes with `StreamingSubscriptionRequest`).
-- A held-open long-poll `GetStreamingEvents` (see above).
-- The SRV / CNAME stages of Autodiscover: DNS, not HTTP, so there is
-  nothing for an HTTP listener to answer.
-- A mailbox-to-mailbox `MoveItem` (`ErrorInvalidOperation`): the client
-  moves mailbox mail through Graph, and EWS only for a leg with a
-  public side.
-- NTLM / Basic auth (only bearer enforcement, opt-in, is modelled).
+- `CreateItem`, `CreateFolder`, other folder writes, and
+  `SyncFolderHierarchy` / `SyncFolderItems`.
+- Pull and push subscriptions, and held-open `GetStreamingEvents` polls.
+- DNS Autodiscover stages (SRV and CNAME).
+- Mailbox-to-mailbox `MoveItem` (returns `ErrorInvalidOperation`).
+- NTLM and Basic auth.

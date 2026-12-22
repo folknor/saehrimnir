@@ -6,13 +6,9 @@
 //! each step's mutation surfaces in the JMAP `Email/changes` delta
 //! path with the right RFC 8620 §5.2 dominance.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{gmail, imap, lua, routes};
@@ -22,7 +18,7 @@ use tokio::sync::watch;
 /// Build a router for the incremental fixture, threading the same
 /// `SharedHandles` into the AppState so a single instance survives
 /// across calls in one test.
-fn router() -> (axum::Router, saehrimnir::shared::FixtureHandle) {
+fn router() -> (saehrimnir::web::Router, saehrimnir::shared::FixtureHandle) {
     let path = std::path::Path::new("fixtures/jmap-incremental.lua");
     let source = std::fs::read_to_string(path).unwrap();
     let chunk = format!("@{}", path.display());
@@ -33,12 +29,17 @@ fn router() -> (axum::Router, saehrimnir::shared::FixtureHandle) {
     (router, handle)
 }
 
-async fn body_json(resp: axum::response::Response) -> Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+async fn body_json(resp: saehrimnir::web::Response) -> Value {
+    let bytes = resp.into_body().bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn jmap_call(router: &axum::Router, method: &str, args: Value, call_id: &str) -> Value {
+async fn jmap_call(
+    router: &saehrimnir::web::Router,
+    method: &str,
+    args: Value,
+    call_id: &str,
+) -> Value {
     let req_body = json!({
         "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
         "methodCalls": [[method, args, call_id]],
@@ -59,7 +60,7 @@ async fn jmap_call(router: &axum::Router, method: &str, args: Value, call_id: &s
     body_json(resp).await
 }
 
-async fn step(router: &axum::Router, body: Value) -> (StatusCode, Value) {
+async fn step(router: &saehrimnir::web::Router, body: Value) -> (StatusCode, Value) {
     let resp = router
         .clone()
         .oneshot(
@@ -77,7 +78,7 @@ async fn step(router: &axum::Router, body: Value) -> (StatusCode, Value) {
     (status, body)
 }
 
-async fn current_state(router: &axum::Router) -> String {
+async fn current_state(router: &saehrimnir::web::Router) -> String {
     let resp = jmap_call(
         router,
         "Mailbox/get",
@@ -91,7 +92,7 @@ async fn current_state(router: &axum::Router) -> String {
         .to_string()
 }
 
-async fn email_changes(router: &axum::Router, since: &str) -> Value {
+async fn email_changes(router: &saehrimnir::web::Router, since: &str) -> Value {
     let resp = jmap_call(
         router,
         "Email/changes",
@@ -1027,15 +1028,15 @@ async fn jmap_contact_move_reconciles_both_graph_folder_deltas() {
     assert!(rows[0].get("@removed").is_none(), "{destination}");
 }
 
-async fn graph_get_json(app: &axum::Router, uri: &str) -> Value {
+async fn graph_get_json(app: &saehrimnir::web::Router, uri: &str) -> Value {
     let resp = app
         .clone()
         .oneshot(
-            axum::http::Request::builder()
+            http::Request::builder()
                 .method("GET")
                 .uri(uri)
-                .header(axum::http::header::HOST, "127.0.0.1:9999")
-                .header(axum::http::header::AUTHORIZATION, "Bearer x")
+                .header(http::header::HOST, "127.0.0.1:9999")
+                .header(http::header::AUTHORIZATION, "Bearer x")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1123,7 +1124,7 @@ async fn fixture_step_request_log_records_step_endpoint_separately() {
 /// router (for `/gmail/v1/users/me/...`) sharing one fixture handle,
 /// loaded from `fixtures/gmail-incremental.lua`. The step path mutates
 /// the shared fixture; the Gmail path reads it.
-fn gmail_routers() -> (axum::Router, axum::Router) {
+fn gmail_routers() -> (saehrimnir::web::Router, saehrimnir::web::Router) {
     let path = std::path::Path::new("fixtures/gmail-incremental.lua");
     let source = std::fs::read_to_string(path).unwrap();
     let chunk = format!("@{}", path.display());
@@ -1134,7 +1135,7 @@ fn gmail_routers() -> (axum::Router, axum::Router) {
     (admin, mail)
 }
 
-async fn gmail_get(router: &axum::Router, uri: &str) -> (StatusCode, Value) {
+async fn gmail_get(router: &saehrimnir::web::Router, uri: &str) -> (StatusCode, Value) {
     let resp = router
         .clone()
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())

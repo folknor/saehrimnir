@@ -21,14 +21,10 @@
 //! path of their own outside the bearer layer). See
 //! `docs/protocols/gmail.md` "Drive".
 
-use axum::{
-    Extension, Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path, RawQuery, State},
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::{get, post, put},
+use crate::web::{
+    Bytes, Extension, IntoResponse, Path, RawQuery, Response, Router, State, get, post, put,
 };
+use http::{HeaderMap, StatusCode, header};
 use serde_json::{Value, json};
 
 use super::{AppState, error, ok_json};
@@ -50,7 +46,7 @@ pub fn upload_router() -> Router<AppState> {
             "/upload/drive/v3/files/session/{session}",
             put(put_chunk).delete(cancel_session),
         )
-        .layer(DefaultBodyLimit::max(crate::graph::drive::MAX_CHUNK))
+        .max_body(crate::graph::drive::MAX_CHUNK)
 }
 
 fn base(ext: Option<Extension<MountBase>>) -> Result<String, Response> {

@@ -4,18 +4,14 @@
 //! (it used to be refused at load) and the delivered message serves the
 //! attachment through the same projection as a baseline one.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, routes};
 
-async fn post(app: &axum::Router, uri: &str, body: Value) -> Value {
+async fn post(app: &saehrimnir::web::Router, uri: &str, body: Value) -> Value {
     let resp = app
         .clone()
         .oneshot(
@@ -29,7 +25,7 @@ async fn post(app: &axum::Router, uri: &str, body: Value) -> Value {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = resp.into_body().bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 

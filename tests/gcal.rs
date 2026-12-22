@@ -14,25 +14,21 @@
 
 use std::path::Path;
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, gcal, graph, smtp};
 
-fn router() -> axum::Router {
+fn router() -> saehrimnir::web::Router {
     let fix = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
     gcal::router(gcal::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// Two routers (gcal + graph) sharing one fixture handle. Used for
 /// the cross-protocol delta visibility test.
-fn cross_protocol_routers() -> (axum::Router, axum::Router) {
+fn cross_protocol_routers() -> (saehrimnir::web::Router, saehrimnir::web::Router) {
     let fix = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
     let shared_handles = SharedHandles::for_test(fix);
     let gcal_state = gcal::AppState {
@@ -45,13 +41,13 @@ fn cross_protocol_routers() -> (axum::Router, axum::Router) {
     (gcal::router(gcal_state), graph::router(graph_state))
 }
 
-async fn body_json(resp: axum::response::Response) -> Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+async fn body_json(resp: saehrimnir::web::Response) -> Value {
+    let bytes = resp.into_body().bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 
 async fn http(
-    r: &axum::Router,
+    r: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     body: Option<Value>,
@@ -70,7 +66,7 @@ async fn http(
     (status, v)
 }
 
-fn rsvp_router() -> axum::Router {
+fn rsvp_router() -> saehrimnir::web::Router {
     let fix = fixture::load(Path::new("fixtures/calendar-rsvp-small.toml")).unwrap();
     gcal::router(gcal::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -536,7 +532,7 @@ async fn gcal_create_surfaces_in_graph_calendar_view_delta() {
 
 // ── Recurrence ──────────────────────────────────────────────────────
 
-fn recurrence_router() -> axum::Router {
+fn recurrence_router() -> saehrimnir::web::Router {
     let fix = fixture::load(Path::new("fixtures/calendar-recurrence-small.toml")).unwrap();
     gcal::router(gcal::AppState::for_test(SharedHandles::for_test(fix)))
 }
@@ -692,13 +688,17 @@ async fn gcal_recurring_event_emits_rrule_array() {
 
 // ── Multi-account (Stage 4: OAuth-scoped tokens) ────────────────────
 
-fn multi_account_gcal_router(store: saehrimnir::oauth::TokenStore) -> axum::Router {
+fn multi_account_gcal_router(store: saehrimnir::oauth::TokenStore) -> saehrimnir::web::Router {
     let fix = fixture::load(Path::new("fixtures/multi-account-small.toml")).unwrap();
     let shared = SharedHandles::for_test(fix).with_token_store(store);
     gcal::router(gcal::AppState { shared })
 }
 
-async fn get_with_bearer(router: axum::Router, uri: &str, token: &str) -> (StatusCode, Value) {
+async fn get_with_bearer(
+    router: saehrimnir::web::Router,
+    uri: &str,
+    token: &str,
+) -> (StatusCode, Value) {
     let resp = router
         .oneshot(
             Request::builder()
@@ -860,7 +860,7 @@ async fn gcal_patch_recurrence_replaces_and_clears() {
 }
 
 /// The sync token each calendar's bootstrap list hands back.
-async fn sync_token(r: &axum::Router, calendar: &str) -> String {
+async fn sync_token(r: &saehrimnir::web::Router, calendar: &str) -> String {
     let (_, v) = http(
         r,
         "GET",
@@ -1022,7 +1022,7 @@ async fn move_refusals_and_same_calendar_no_op() {
     assert_eq!(sync_token(&r, "cal-work").await, token);
 }
 
-fn router_with_lua_scenario(scenario: &str) -> axum::Router {
+fn router_with_lua_scenario(scenario: &str) -> saehrimnir::web::Router {
     let (fixture, dispatcher) =
         saehrimnir::lua::load_source_with_dispatcher(scenario, "@cb").unwrap();
     gcal::router(
@@ -1127,14 +1127,14 @@ async fn mutating_verbs_consult_lua_callbacks() {
 
 // ── accessRole, etags and If-Match ──────────────────────────────────
 
-fn roles_router() -> axum::Router {
+fn roles_router() -> saehrimnir::web::Router {
     let fix = fixture::load(Path::new("fixtures/gcal-roles.toml")).unwrap();
     gcal::router(gcal::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
 /// `http` with an `If-Match` header.
 async fn http_if_match(
-    r: &axum::Router,
+    r: &saehrimnir::web::Router,
     method: &str,
     uri: &str,
     if_match: &str,

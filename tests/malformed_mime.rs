@@ -14,13 +14,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
+use saehrimnir::web::Body;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, gmail, lua, routes};
@@ -49,7 +45,7 @@ fn scenario_with_malformed(body_text: &str, raw: &str) -> String {
     )
 }
 
-fn jmap_router_from_scenario(scenario: &str) -> axum::Router {
+fn jmap_router_from_scenario(scenario: &str) -> saehrimnir::web::Router {
     let (fix, dispatcher) = lua::load_source_with_dispatcher(scenario, "@malformed").unwrap();
     let handles = SharedHandles::for_test(fix);
     let mut state = routes::AppState::for_test(handles);
@@ -57,7 +53,7 @@ fn jmap_router_from_scenario(scenario: &str) -> axum::Router {
     routes::router(state)
 }
 
-fn gmail_router_from_scenario(scenario: &str) -> axum::Router {
+fn gmail_router_from_scenario(scenario: &str) -> saehrimnir::web::Router {
     let (fix, dispatcher) = lua::load_source_with_dispatcher(scenario, "@malformed").unwrap();
     let handles = SharedHandles::for_test(fix);
     let mut state = gmail::AppState::for_test(handles);
@@ -65,8 +61,8 @@ fn gmail_router_from_scenario(scenario: &str) -> axum::Router {
     gmail::router(state)
 }
 
-async fn body_json(resp: axum::response::Response) -> Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+async fn body_json(resp: saehrimnir::web::Response) -> Value {
+    let bytes = resp.into_body().bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 

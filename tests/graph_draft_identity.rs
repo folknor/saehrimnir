@@ -12,19 +12,14 @@
 
 use std::path::Path;
 
-use axum::{
-    Router,
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use http_body_util::BodyExt;
+use http::{Request, StatusCode, header};
 use saehrimnir::shared::SharedHandles;
+use saehrimnir::web::{Body, Router};
 use saehrimnir::{
     fixture::{self, ChangeOp, ChangeStep},
     gmail, graph, routes,
 };
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 struct Apps {
     graph: Router,
@@ -65,7 +60,7 @@ async fn send(
         .await
         .unwrap();
     let status = response.status();
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let bytes = response.into_body().bytes().await.unwrap();
     let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, value)
 }

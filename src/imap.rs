@@ -83,10 +83,10 @@ mod utf7;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::tls::TlsAcceptor;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio_rustls::TlsAcceptor;
 
 use jiff::{Timestamp, civil};
 
@@ -924,6 +924,9 @@ impl Conn {
         self.write_line(&format!("{tag} OK LOGOUT completed"))
             .await?;
         self.state = State::Logout;
+        if self.tls_active {
+            self.io.get_mut().shutdown().await?;
+        }
         Ok(())
     }
 
