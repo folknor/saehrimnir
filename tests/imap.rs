@@ -61,6 +61,34 @@ async fn uid_fetch_envelope_and_modseq() {
     assert!(out.contains("MODSEQ (1)"));
 }
 
+#[tokio::test]
+async fn status_rejects_the_whole_invalid_request_before_enabling_condstore() {
+    let out = run_with_fixture(
+        b"a LOGIN u p\r\nb SELECT INBOX\r\n\
+          c STATUS INBOX (MESSAGES HIGHESTMODSEQ SIZE)\r\n\
+          d STATUS INBOX (HIGHESTMODSEQ) (UNSEEN)\r\n\
+          e STATUS INBOX (UIDNEXT) junk\r\n\
+          f STATUS INBOX ()\r\n\
+          g STATUS INBOX(MESSAGES)\r\n\
+          h STATUS Missing (UNKNOWN)\r\n\
+          i UID STORE 1 +FLAGS.SILENT (\\Seen)\r\n\
+          j STATUS INBOX (unseen RECENT messages)\r\n\
+          k LOGOUT\r\n",
+    )
+    .await;
+    for tag in ["c", "d", "e", "f", "g", "h"] {
+        assert!(out.contains(&format!("\r\n{tag} BAD STATUS")), "{out}");
+    }
+    assert!(!out.contains(" FETCH "), "CONDSTORE enabled: {out}");
+    assert_eq!(out.matches("* STATUS ").count(), 1, "{out}");
+    assert!(
+        out.contains(
+            "i OK UID STORE completed\r\n* STATUS \"INBOX\" (UNSEEN 1 RECENT 0 MESSAGES 2)\r\nj OK"
+        ),
+        "{out}"
+    );
+}
+
 /// Exercises the legacy whole-message initial-sync transcript.
 #[tokio::test]
 async fn full_initial_sync_transcript() {
@@ -1881,6 +1909,86 @@ async fn rename_reparents_child_under_parent_in_list() {
         !after.contains("\"HChild\"\r\n"),
         "child still listed at top level after reparent: {after}"
     );
+}
+
+#[tokio::test]
+async fn malformed_login_leaves_the_connection_ready_for_retry() {
+    let out = run_with_fixture(
+        b"a LOGIN\r\n\
+          b LOGIN alice\r\n\
+          c LOGIN alice pw extra\r\n\
+          d LOGIN alice \"unterminated\r\n\
+          e LOGIN \"alice\"\"pw\"\r\n\
+          f LOGIN {5}\r\nalicepw\r\n\
+          g LOGIN alice p*w\r\n\
+          h LOGIN alice \"bad\\escape\"\r\n\
+          i SELECT INBOX\r\n\
+          j LOGIN \"alice\" \"\"\r\n\
+          k SELECT INBOX\r\n",
+    )
+    .await;
+    for tag in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        assert!(out.contains(&format!("\r\n{tag} BAD LOGIN")), "{out}");
+    }
+    assert!(
+        out.contains("i BAD SELECT requires authentication"),
+        "{out}"
+    );
+    assert!(out.contains("j OK [CAPABILITY"), "{out}");
+    assert!(out.contains("k OK [READ-WRITE]"), "{out}");
+}
+
+#[tokio::test]
+async fn malformed_plain_leaves_the_connection_ready_for_retry() {
+    let mut script = b"a AUTHENTICATE PLAIN !!!\r\n\
+                       b AUTHENTICATE PLAIN\r\nZ=g=\r\n\
+                       c AUTHENTICATE PLAIN\r\n\xff\r\n\
+                       d AUTHENTICATE PLAIN =\r\n\
+                       e AUTHENTICATE PLAIN AHUA cA==\r\n\
+                       f AUTHENTICATE PLAIN AHUAcA===\r\n"
+        .to_vec();
+    let invalid: &[&[u8]] = &[
+        b"user",
+        b"user\0pass",
+        b"\0\0pass",
+        b"\0user\0",
+        b"\0user\0pass\0more",
+        b"\0user\0\xff",
+    ];
+    for (i, data) in invalid.iter().enumerate() {
+        let encoded = base64_encode(data);
+        script.extend_from_slice(format!("p{i} AUTHENTICATE PLAIN {encoded}\r\n").as_bytes());
+    }
+    // Only the middle field selects the account. The authorization
+    // identity and bearer-like text in the password both name primary.
+    let store = saehrimnir::oauth::TokenStore::default();
+    let token = store.mint("authorization_code", "account-primary");
+    let payload = format!("primary@example.com\0secondary@example.com\0pw\x01auth=Bearer {token}");
+    let valid = base64_encode(payload.as_bytes());
+    let retry = format!(
+        "g SELECT INBOX\r\nh AUTHENTICATE PLAIN\r\n{valid}\r\n\
+         i SELECT INBOX\r\nj UID FETCH 1 (ENVELOPE)\r\n"
+    );
+    script.extend_from_slice(retry.as_bytes());
+    let out = run_with_multi_account(&script, store).await;
+    for tag in ["a", "b", "c", "d", "e", "f"] {
+        assert!(
+            out.contains(&format!("\r\n{tag} BAD AUTHENTICATE")),
+            "{out}"
+        );
+    }
+    for i in 0..invalid.len() {
+        assert!(
+            out.contains(&format!("p{i} BAD AUTHENTICATE PLAIN")),
+            "{out}"
+        );
+    }
+    assert!(
+        out.contains("g BAD SELECT requires authentication"),
+        "{out}"
+    );
+    assert!(out.contains("+\r\nh OK [CAPABILITY"), "{out}");
+    assert!(out.contains("Hello secondary"), "{out}");
 }
 
 /// A LOGIN with an ordinary (non-sentinel) password still succeeds -

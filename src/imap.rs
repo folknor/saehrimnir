@@ -534,21 +534,6 @@ impl Conn {
         self.io.flush().await
     }
 
-    /// Read one CRLF-terminated line. Used both for top-level commands
-    /// and for AUTHENTICATE continuation responses; the latter never
-    /// races shutdown because the surrounding flow is bounded.
-    async fn read_line(&mut self) -> std::io::Result<Option<String>> {
-        let mut buf = String::new();
-        let n = self.io.read_line(&mut buf).await?;
-        if n == 0 {
-            Ok(None)
-        } else {
-            Ok(Some(strip_crlf(&buf).to_string()))
-        }
-    }
-
-    /// Read the next top-level command line, racing against shutdown so
-    /// SIGTERM during an idle connection exits cleanly.
     /// Acquire a brief read guard on the shared fixture. Callers must
     /// drop the guard before any `.await` or dispatcher callback;
     /// holding it across an await would block every subsequent
@@ -561,6 +546,8 @@ impl Conn {
         self.fixture.read().expect("fixture lock poisoned")
     }
 
+    /// Read the next top-level command line, racing against shutdown so
+    /// SIGTERM during an idle connection exits cleanly.
     async fn read_command_line(
         &mut self,
         shutdown: &mut watch::Receiver<bool>,
@@ -997,24 +984,20 @@ impl Conn {
                 .write_line(&format!("{tag} BAD LOGIN only valid pre-auth"))
                 .await;
         }
-        // v0 accepts any credential EXCEPT the reserved rejection
-        // sentinel. Parse both astrings: the user name binds the
-        // connection to the matching `[[account]]` (an unrecognised
-        // user stays on primary, matching the v0 "no auth" baseline),
-        // and the password is checked against `REJECT_AUTH_PASSWORD`
-        // so a harness script can deterministically drive an auth
-        // failure.
-        if let Some((user, pass)) = parse_two_astrings(args) {
-            if is_reject_password(&pass) {
-                return self
-                    .write_line(&format!(
-                        "{tag} NO [AUTHENTICATIONFAILED] LOGIN failed: invalid credentials"
-                    ))
-                    .await;
-            }
-            if let Some(id) = self.account_id_for_username(&user) {
-                self.account_id = id;
-            }
+        let Some((user, pass)) = parse_login_args(args) else {
+            return self
+                .write_line(&format!("{tag} BAD LOGIN expects username and password"))
+                .await;
+        };
+        if is_reject_password(&pass) {
+            return self
+                .write_line(&format!(
+                    "{tag} NO [AUTHENTICATIONFAILED] LOGIN failed: invalid credentials"
+                ))
+                .await;
+        }
+        if let Some(id) = self.account_id_for_username(&user) {
+            self.account_id = id;
         }
         self.state = State::Authenticated;
         self.write_line(&format!(
@@ -1057,7 +1040,7 @@ impl Conn {
         }
         let mut parts = args.splitn(2, ' ');
         let mech = parts.next().unwrap_or("").to_ascii_uppercase();
-        let initial_response = parts.next().map(|s| s.trim().to_string());
+        let initial_response = parts.next().map(|s| s.trim_start_matches(' ').to_string());
         match mech.as_str() {
             "LOGIN" => self.authenticate_login(tag, initial_response).await,
             "PLAIN" | "XOAUTH2" | "OAUTHBEARER" => {
@@ -1071,24 +1054,23 @@ impl Conn {
                         None => return Ok(()),
                     },
                 };
-                // Parse the SASL response for an account-binding hint.
-                // PLAIN: base64(`\0user\0pass`).
-                // XOAUTH2 / OAUTHBEARER: base64 of a key-value blob
-                //   containing `user=<email>` and `auth=Bearer <tok>`.
-                if let Some(decoded) = sasl_decode_b64(&response_b64) {
-                    // Reserved rejection sentinel: a PLAIN response
-                    // carrying `REJECT_AUTH_PASSWORD` fails auth so a
-                    // harness script can drive the same bad-password
-                    // failure over AUTHENTICATE that LOGIN exposes.
-                    if let Some(pass) = sasl_extract_password(mech.as_str(), &decoded)
-                        && is_reject_password(&pass)
-                    {
+                if mech == "PLAIN" {
+                    let Some((user, pass)) = parse_plain_response(&response_b64) else {
+                        return self
+                            .write_line(&format!("{tag} BAD AUTHENTICATE PLAIN invalid response"))
+                            .await;
+                    };
+                    if is_reject_password(&pass) {
                         return self
                             .write_line(&format!(
                                 "{tag} NO [AUTHENTICATIONFAILED] {mech} failed: invalid credentials"
                             ))
                             .await;
                     }
+                    if let Some(id) = self.account_id_for_username(&user) {
+                        self.account_id = id;
+                    }
+                } else if let Some(decoded) = sasl_decode_b64(&response_b64) {
                     // Resolved once, at AUTH: the binding is the session's
                     // identity, not a live token check. A later
                     // `POST /test/fixture/reset` or token invalidation
@@ -1124,23 +1106,31 @@ impl Conn {
 
     /// Send a SASL continuation `prompt` and read the response.
     /// `Ok(None)` means the exchange is over and nothing more may be
-    /// written for this tag: the peer closed, or it cancelled with `*`
-    /// (already answered `BAD` here, RFC 3501 6.2.2).
+    /// written for this tag. The peer closed, cancelled with `*` or
+    /// sent an invalid line (already answered `BAD` here).
     async fn sasl_continuation(
         &mut self,
         tag: &str,
         prompt: &str,
     ) -> std::io::Result<Option<String>> {
         self.write_line(prompt).await?;
-        let Some(cont) = self.read_line().await? else {
+        let mut line = Vec::new();
+        self.io.read_until(b'\n', &mut line).await?;
+        if !line.ends_with(b"\n") {
             return Ok(None); // peer closed mid-handshake
+        }
+        let Ok(text) = std::str::from_utf8(&line) else {
+            self.write_line(&format!("{tag} BAD AUTHENTICATE response is not base64"))
+                .await?;
+            return Ok(None);
         };
+        let cont = strip_crlf(text);
         if cont.trim() == "*" {
             self.write_line(&format!("{tag} BAD AUTHENTICATE aborted"))
                 .await?;
             return Ok(None);
         }
-        Ok(Some(cont))
+        Ok(Some(cont.to_string()))
     }
 
     /// `AUTHENTICATE LOGIN`: the de facto two-step mechanism
@@ -1673,11 +1663,7 @@ impl Conn {
         // another's UIDVALIDITY. The name resolves exactly as SELECT
         // resolves it, personal or `#user/<owner>/...`, and a shared
         // mailbox reports its OWNER's counts and modseq.
-        if parsed
-            .items
-            .iter()
-            .any(|item| item.eq_ignore_ascii_case("HIGHESTMODSEQ"))
-        {
+        if parsed.items.contains(&StatusItem::HighestModSeq) {
             self.condstore_enabled = true;
         }
         let snapshot = {
@@ -1705,14 +1691,13 @@ impl Conn {
         };
         let mut items = Vec::with_capacity(parsed.items.len());
         for item in &parsed.items {
-            let pair = match item.to_ascii_uppercase().as_str() {
-                "MESSAGES" => format!("MESSAGES {}", counts.exists),
-                "UNSEEN" => format!("UNSEEN {}", counts.unseen),
-                "RECENT" => "RECENT 0".to_string(),
-                "UIDNEXT" => format!("UIDNEXT {}", counts.uidnext),
-                "UIDVALIDITY" => format!("UIDVALIDITY {uidvalidity}"),
-                "HIGHESTMODSEQ" => format!("HIGHESTMODSEQ {hms}"),
-                _ => continue,
+            let pair = match item {
+                StatusItem::Messages => format!("MESSAGES {}", counts.exists),
+                StatusItem::Unseen => format!("UNSEEN {}", counts.unseen),
+                StatusItem::Recent => "RECENT 0".to_string(),
+                StatusItem::UidNext => format!("UIDNEXT {}", counts.uidnext),
+                StatusItem::UidValidity => format!("UIDVALIDITY {uidvalidity}"),
+                StatusItem::HighestModSeq => format!("HIGHESTMODSEQ {hms}"),
             };
             items.push(pair);
         }
@@ -4035,6 +4020,15 @@ fn parse_mailbox_operand(args: &str) -> Option<String> {
     utf7::decode(&a)
 }
 
+fn parse_login_args(args: &str) -> Option<(String, String)> {
+    let mut p = AstringParser { s: args, i: 0 };
+    let user = p.read_astring(true)?;
+    p.require_space()?;
+    let pass = p.read_astring(true)?;
+    p.skip_spaces();
+    p.eof().then_some((user, pass))
+}
+
 /// Parse exactly two astrings (either quoted or atom), returning their
 /// raw string contents. Returns `None` on syntax error.
 fn parse_two_astrings(args: &str) -> Option<(String, String)> {
@@ -4055,30 +4049,46 @@ fn parse_two_mailbox_operands(args: &str) -> Option<(String, String)> {
     Some((utf7::decode(&first)?, utf7::decode(&second)?))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StatusItem {
+    Messages,
+    Unseen,
+    Recent,
+    UidNext,
+    UidValidity,
+    HighestModSeq,
+}
+
 #[derive(Debug)]
 struct StatusArgs {
     name: String,
-    items: Vec<String>,
+    items: Vec<StatusItem>,
 }
 
 fn parse_status_args(args: &str) -> Option<StatusArgs> {
     let mut p = AstringParser { s: args, i: 0 };
     let name = utf7::decode(&p.next_astring()?)?;
-    p.skip_spaces();
+    p.require_space()?;
     if !p.consume('(') {
         return None;
     }
     let mut items = Vec::new();
-    p.skip_spaces();
-    while !p.consume(')') {
-        let item = p.next_atom()?;
-        items.push(item);
-        p.skip_spaces();
-        if p.eof() {
-            return None;
+    loop {
+        items.push(match p.next_atom()?.to_ascii_uppercase().as_str() {
+            "MESSAGES" => StatusItem::Messages,
+            "UNSEEN" => StatusItem::Unseen,
+            "RECENT" => StatusItem::Recent,
+            "UIDNEXT" => StatusItem::UidNext,
+            "UIDVALIDITY" => StatusItem::UidValidity,
+            "HIGHESTMODSEQ" => StatusItem::HighestModSeq,
+            _ => return None,
+        });
+        if p.consume(')') {
+            break;
         }
     }
-    Some(StatusArgs { name, items })
+    p.skip_spaces();
+    p.eof().then_some(StatusArgs { name, items })
 }
 
 // ── SASL helpers (AUTHENTICATE / account binding) ────────────────────
@@ -4106,7 +4116,7 @@ pub(crate) fn sasl_extract_bearer(decoded: &[u8]) -> Option<String> {
 }
 
 /// Extract the username from a SASL PLAIN / LOGIN / XOAUTH2 /
-/// OAUTHBEARER response. PLAIN uses `\0authzid\0user\0pass` (authzid
+/// OAUTHBEARER response. PLAIN uses `authzid\0user\0pass` (authzid
 /// is usually empty). XOAUTH2 / OAUTHBEARER prefix with `user=...`.
 /// LOGIN's first round-trip is literally the username; the
 /// `AUTHENTICATE LOGIN` handler runs the `Password:` prompt itself.
@@ -4164,21 +4174,29 @@ pub(crate) fn sasl_extract_username(mech: &str, decoded: &[u8]) -> Option<String
     }
 }
 
-/// Extract the password from a decoded SASL `PLAIN` response
-/// (`authzid\0user\0pass`). Only `PLAIN` carries a basic-auth password
-/// in the clear; `XOAUTH2` / `OAUTHBEARER` carry bearer tokens (handled
-/// separately) and `LOGIN` models only the username round-trip in v0.
-/// Returns `None` for any other mechanism or a malformed response.
-pub(crate) fn sasl_extract_password(mech: &str, decoded: &[u8]) -> Option<String> {
-    if mech != "PLAIN" {
+/// RFC 4616 PLAIN has exactly three UTF-8 fields. Only the authorization
+/// identity may be empty. Bind by authentication identity, even when
+/// another field happens to contain text resembling a bearer token.
+fn parse_plain_response(encoded: &str) -> Option<(String, String)> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+
+    // Accept omitted padding, but require one base64 token. The shared
+    // SASL decoder also joins whitespace-separated fragments.
+    let engine = if encoded.ends_with('=') {
+        STANDARD
+    } else {
+        STANDARD_NO_PAD
+    };
+    let decoded = engine.decode(encoded).ok()?;
+    let mut fields = std::str::from_utf8(&decoded).ok()?.split('\0');
+    let _authzid = fields.next()?;
+    let user = fields.next()?;
+    let pass = fields.next()?;
+    if user.is_empty() || pass.is_empty() || fields.next().is_some() {
         return None;
     }
-    let parts: Vec<&[u8]> = decoded.split(|b| *b == 0).collect();
-    if parts.len() >= 3 {
-        std::str::from_utf8(parts[2]).ok().map(str::to_string)
-    } else {
-        None
-    }
+    Some((user.to_string(), pass.to_string()))
 }
 
 /// Read a literal the command reader spliced in (`{n}\r\n` then exactly
@@ -4306,6 +4324,11 @@ impl<'a> AstringParser<'a> {
             self.i += 1;
         }
     }
+    fn require_space(&mut self) -> Option<()> {
+        let start = self.i;
+        self.skip_spaces();
+        (self.i > start).then_some(())
+    }
     fn consume(&mut self, c: char) -> bool {
         self.skip_spaces();
         if self.s[self.i..].starts_with(c) {
@@ -4321,6 +4344,11 @@ impl<'a> AstringParser<'a> {
         self.s[self.i..].starts_with(c)
     }
     fn next_astring(&mut self) -> Option<String> {
+        self.read_astring(false)
+    }
+    // LIST patterns and other mailbox operands use a more permissive
+    // atom parser. LOGIN requires ordinary astring syntax.
+    fn read_astring(&mut self, login: bool) -> Option<String> {
         self.skip_spaces();
         if self.eof() {
             return None;
@@ -4329,6 +4357,9 @@ impl<'a> AstringParser<'a> {
         if bytes[self.i] == b'{' {
             let (value, next) = take_literal(self.s, self.i)?;
             self.i = next;
+            if login && value.contains('\0') {
+                return None;
+            }
             return Some(value.to_string());
         }
         if bytes[self.i] == b'"' {
@@ -4348,12 +4379,21 @@ impl<'a> AstringParser<'a> {
                         self.i += 2;
                         start = self.i;
                     }
+                    b'\\' | b'\0' | b'\r' | b'\n' if login => return None,
                     _ => self.i += 1,
                 }
             }
             None
         } else {
-            self.next_atom()
+            let atom = self.next_atom()?;
+            if login
+                && !atom
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() && !b"(){%*\"\\".contains(&b))
+            {
+                return None;
+            }
+            Some(atom)
         }
     }
     fn next_atom(&mut self) -> Option<String> {
@@ -6821,7 +6861,7 @@ mod tests {
     fn parse_status_args_extracts_name_and_items() {
         let p = parse_status_args("\"INBOX\" (MESSAGES UNSEEN)").unwrap();
         assert_eq!(p.name, "INBOX");
-        assert_eq!(p.items, vec!["MESSAGES".to_string(), "UNSEEN".to_string()]);
+        assert_eq!(p.items, [StatusItem::Messages, StatusItem::Unseen]);
     }
 
     #[test]

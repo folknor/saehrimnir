@@ -88,8 +88,8 @@ but shows unexpected mail.
 
 | Command | How to supply the identity |
 |---|---|
-| `LOGIN user password` | Use ordinary IMAP strings, including quoted strings or literals. |
-| `AUTHENTICATE PLAIN` | Base64 of `\0user\0password`, with NUL separators. |
+| `LOGIN user password` | Send exactly two space-separated arguments. Use atoms, quoted strings or [literals](#literals). Quote passwords containing spaces, `*` or `%`. An empty password can be written as `""`. |
+| `AUTHENTICATE PLAIN` | Send one base64 token encoding `authzid\0user\0password` in UTF-8 with two NUL separators. Only `authzid` may be empty. The middle field selects the account. |
 | `AUTHENTICATE LOGIN` | Answer `+ VXNlcm5hbWU6` and `+ UGFzc3dvcmQ6` with separate base64 username and password lines. An initial username skips the first prompt. Invalid base64 gets `BAD`. |
 | `AUTHENTICATE XOAUTH2` or `OAUTHBEARER` | Base64 of the SASL data. An `auth=Bearer <token>` field for a declared account takes priority. Otherwise the mock tries `user=...` or `n,a=...,` in the `\x01`-separated fields. |
 
@@ -99,8 +99,10 @@ to a prompt cancels with tagged `BAD`. An unsupported mechanism gets
 `NO`. Account selection happens once. Invalidating a token leaves an
 open session bound to its account. See [OAuth](oauth.md).
 
-Use the reserved password for failure tests. The mock can accept a
-malformed LOGIN or invalid PLAIN or bearer data on the primary account.
+Malformed `LOGIN` arguments, invalid PLAIN base64 and malformed PLAIN
+fields get tagged `BAD`. You can retry on the same connection. For
+example, `LOGIN alice` gets `BAD`, while `LOGIN alice ""` succeeds.
+Malformed bearer data can still select the primary account.
 
 ## Folder listing
 
@@ -169,9 +171,11 @@ personal namespace. A shared grant cannot edit another account's tree.
 ## Opening a mailbox
 
 `STATUS INBOX (MESSAGES UNSEEN RECENT UIDNEXT UIDVALIDITY HIGHESTMODSEQ)`
-reads a folder without selecting it. Choose any subset of those items.
-The server returns known items in request order and skips unknown ones.
-`UNSEEN` here is a count.
+reads a folder without selecting it. Request at least one of those items
+in a single parenthesized list. Names are case-insensitive and the reply
+keeps request order. `UNSEEN` here is a count. An empty list, an unknown
+item or extra arguments after the list get tagged `BAD` with no
+`* STATUS` reply. A rejected list does not enable CONDSTORE.
 
 `SELECT INBOX` opens the folder for writes subject to
 [access rights](#shared-folders). `EXAMINE INBOX` always opens it
