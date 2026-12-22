@@ -104,6 +104,27 @@ async fn ranges_are_honoured() {
 }
 
 #[tokio::test]
+async fn empty_file_has_no_satisfiable_suffix() {
+    let fix = saehrimnir::lua::load_source(
+        r#"
+        fixture({ name = "empty" })
+        account({ id = "a", name = "a@example.test" })
+        download({ id = "empty", size = 0 })
+        "#,
+        "@empty",
+    )
+    .unwrap();
+    let s = SharedHandles::for_test(fix);
+    let (status, h, body) = get_with(&s, "/files/empty", Some("bytes=-1")).await;
+    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(hv(&h, header::CONTENT_RANGE), "bytes */0");
+    assert!(body.is_empty());
+    let (status, _, body) = get_with(&s, "/files/empty", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_empty());
+}
+
+#[tokio::test]
 async fn staged_status_and_unknown_id() {
     let (status, _, body) = get("/files/gone/x").await;
     assert_eq!(status, StatusCode::GONE);

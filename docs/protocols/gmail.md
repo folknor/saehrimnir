@@ -284,8 +284,8 @@ POST /gmail/v1/users/me/watch   { topicName, labelIds, labelFilterBehavior }
 POST /gmail/v1/users/me/stop
 ```
 
-Send a JSON object, for example `{"labelIds":["INBOX"]}`. Without a
-Content-Type header the server ignores the body and uses defaults.
+Send a JSON object, for example `{"labelIds":["INBOX"]}`. A nonempty body
+without a Content-Type header gets 415; an empty request uses defaults.
 `watch` registers a Cloud Pub/Sub watch for the bearer's account and
 returns `{ "historyId": "<string>", "expiration": "<unix-ms-string>" }`
 with fixed expiration `"4102444800000"`. There is one watch per account. Each
@@ -312,7 +312,8 @@ a corresponding `history.list` record. Decode `message.data` as padded
 standard base64 to get
 `{"emailAddress":"alice@example.com","historyId":2}`. Here the history
 id is a **number**. The mock retains envelopes in memory and can POST
-them to a registered endpoint. On the **JMAP listener**, use `GET` or
+them to a registered endpoint, which must be a plain HTTP loopback
+address. Any other endpoint can be registered but receives nothing. On the **JMAP listener**, use `GET` or
 `DELETE` on `/test/gmail/pubsub/messages` to inspect or clear the list. See the
 [control plane](../orchestration.md) for `push-endpoint` and `publish`
 (inject a notification without changing mail).

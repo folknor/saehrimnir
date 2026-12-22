@@ -1,151 +1,208 @@
-# How the ratatoskr harness drives sæhrimnir
+# Running sæhrimnir
 
-Run fixture-backed sync scripts from ratatoskr with `brokkr run sync SCRIPT`.
-Brokkr runs ratatoskr's harness tool, which launches the app's Lua harness.
-The app harness starts sæhrimnir before starting its Service child. For
-benchmarks, `brokkr bench sync --script SCRIPT` launches the same app
-harness through ratatoskr's bench script.
+Start one process per independent test run. The two required arguments
+are `--fixture PATH` and `--readiness-file PATH`. Run `saehrimnir --help`
+for the complete flag list. The server binds IPv4 loopback (`127.0.0.1`)
+and writes diagnostics, including each bound address, to stderr. Pass
+the addresses to your client in its own configuration.
 
-## Spawn lifecycle
+## Run a sync check
 
-For a script with `-- fixture: NAME`, the harness tool reads
-`mock_server_binary` and `fixtures_dir` from ratatoskr's
-`[data.harness]` table in `brokkr.toml` and passes them to the app as
-`RATATOSKR_HARNESS_MOCK_BINARY` and `RATATOSKR_HARNESS_FIXTURES_DIR`.
+This Python 3 example runs from a checkout with `saehrimnir` on PATH.
+You can also save it as `check.py` and run
+`python3 check.py "$(brokkr build saehrimnir --debug)"`. It gives the
+server a fresh directory under the current directory and leaves the
+logs there for inspection.
 
-```text
-app --test-harness SCRIPT
-  Spawn sæhrimnir with --fixture PATH and --readiness-file ARTEFACT/mock/readiness
-  Capture mock stderr in ARTEFACT/mock/stderr.log
-  Wait for the sentinel and parse the announced ports
-  Export these endpoints so the Service child inherits them
-    RATATOSKR_TEST_JMAP_ENDPOINT=http://127.0.0.1:<jmap-port>
-    RATATOSKR_TEST_IMAP_ENDPOINT=127.0.0.1:<imap-port>
-    RATATOSKR_TEST_SMTP_ENDPOINT=127.0.0.1:<smtp-port>
-    RATATOSKR_TEST_GRAPH_ENDPOINT=http://127.0.0.1:<graph-port>
-    RATATOSKR_TEST_GMAIL_ENDPOINT=http://127.0.0.1:<gmail-port>
-    RATATOSKR_TEST_CALDAV_ENDPOINT=http://127.0.0.1:<caldav-port>
-    RATATOSKR_TEST_CARDDAV_ENDPOINT=http://127.0.0.1:<carddav-port>
-    RATATOSKR_TEST_PEOPLE_ENDPOINT=http://127.0.0.1:<people-port>
-    RATATOSKR_TEST_GCAL_ENDPOINT=http://127.0.0.1:<gcal-port>
-  Run the harness script
-  Send SIGTERM to the mock process group on exit
-  Escalate to SIGKILL if the mock outlives the harness shutdown budget
+```python
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.request import Request, urlopen
+
+binary = sys.argv[1] if len(sys.argv) > 1 else "saehrimnir"
+directory = Path(tempfile.mkdtemp(dir=".", prefix="sync-"))
+ready = directory / "ready"
+print("Run directory", directory)
+server = subprocess.Popen([binary, "--fixture", "fixtures/jmap-incremental.toml",
+                           "--readiness-file", str(ready), "--listeners", "jmap"])
+try:
+    deadline = time.monotonic() + 10
+    while not ready.exists():
+        if server.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError("Server failed to start. Check stderr.")
+        time.sleep(0.02)
+    ports = dict(line.split() for line in ready.read_text().splitlines())
+    base = "http://127.0.0.1:" + ports["JMAP"]
+
+    def post(path, body):
+        req = Request(base + path, data=json.dumps(body).encode(),
+                      headers={"Content-Type": "application/json"})
+        with urlopen(req, timeout=5) as response:
+            return json.load(response)
+
+    def query():
+        result = post("/jmap/api", {
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [["Email/query", {"accountId": "account-1"}, "q"]]
+        })
+        return set(result["methodResponses"][0][1]["ids"])
+
+    before = query()
+    step = post("/test/fixture/step", {"expect": "new"})
+    assert step["step"] == "new"
+    assert query() - before == {"email-003"}
+    with urlopen(base + "/test/requests?stable=true", timeout=5) as response:
+        assert response.headers["x-saehrimnir-requests-evicted"] == "0"
+        print(json.load(response))
+finally:
+    if server.poll() is None:
+        server.terminate()
+    try:
+        code = server.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        server.wait()
+        raise
+    if code:
+        raise SystemExit(code)
 ```
-
-The harness resolves the named
-fixture under the configured directory. Use its `.toml` or `.lua`
-extension when both files share a stem.
 
 ## Readiness sentinel contract
 
-- **Path:** the harness supplies via `--readiness-file <PATH>`. We don't
-  pick the location.
-- **Trigger:** atomic write after the listeners are bound.
-  Write-temp-then-rename, so a reader can't catch us mid-write with
-  an empty file.
-- **Content:** one line per protocol, each `<NAME> <port>\n`, with
-  `<NAME>` upper-case: `JMAP`, `IMAP`, `SMTP`, `GRAPH`, `GMAIL`,
-  `CALDAV`, `CARDDAV`, `PEOPLE`, `GCAL`. Each of those lines is
-  required by the harness parser, which rejects missing, duplicate,
-  or unknown names and invalid ports.
+Use a new path for each run. Create its parent directory first. The
+server publishes the file by atomic rename after binding all selected
+sockets and writing the TLS certificate. A stale file survives shutdown
+and can fool a reader on the next launch. Check for early process exit
+and use a startup timeout appropriate to the fixture size.
 
-  Harness runs reach EWS through its co-mount on the Graph listener.
-  The dedicated `--ews-port` listener is for manual use and has no
-  sentinel entry.
+Each line is `NAME port\n`. Ports default to `0` (let the OS choose).
+Pass `--<name>-port PORT` with the lowercase name to pin one, for example
+`--imap-port 1143`. `--port` aliases `--jmap-port`. The default lines
+appear in this order.
 
-  Passing `--imaps-port <PORT>` also binds implicit-TLS IMAP and
-  announces `IMAPS <port>`. Use this option with a sentinel reader
-  that supports `IMAPS`. The ratatoskr harness parser currently
-  rejects it. The plain `IMAP` listener offers STARTTLS.
+| Name | Service |
+|---|---|
+| `JMAP` | [JMAP](protocols/jmap.md), [OAuth](protocols/oauth.md), [discovery](protocols/discovery.md), [downloads](downloads.md), `/test/*` and `GET /` (returns `saehrimnir` plus a newline) |
+| `IMAP` | [IMAP](protocols/imap.md) with STARTTLS |
+| `SMTP` | [Submission](protocols/smtp.md) with STARTTLS by default, implicit TLS with `smtp.implicit_tls = true` |
+| `GRAPH` | [Microsoft Graph](protocols/graph.md), OneDrive uploads, [EWS and Autodiscover](protocols/ews.md) |
+| `GMAIL` | [Gmail](protocols/gmail.md) and Google Drive uploads |
+| `CALDAV` | [CalDAV](protocols/caldav.md) |
+| `CARDDAV` | [CardDAV](protocols/carddav.md) |
+| `PEOPLE` | [Google People](protocols/people.md) |
+| `GCAL` | [Google Calendar](protocols/gcal.md) |
 
-  With [`smtp.implicit_tls = true`](protocols/smtp.md#fixture-controls),
-  the `SMTP` endpoint from `--smtp-port` uses implicit TLS.
+`--listeners imap,smtp` selects a subset. JMAP always binds. Use any
+lowercase names from the table, plus `ews` for the dedicated EWS socket.
+Unselected listeners stay off even if you give them port numbers.
+The following sockets need special handling.
 
-  `--files-tls-port <PORT>` binds an HTTPS listener serving only the
-  fixture downloads (`docs/downloads.md`). It has no sentinel
-  entry, so give it a fixed port.
+- The dedicated EWS listener binds by default and has no readiness line.
+  Use `--ews-port PORT` to pin it. EWS on Graph follows `graph` independently.
+- `--imaps-port PORT` adds an implicit TLS IMAP socket and appends an
+  `IMAPS` line, even if plain IMAP is off.
+- `--files-tls-port PORT` adds HTTPS for `/files/...` only, with no
+  readiness line. For either unannounced socket, port `0` reports the
+  assigned port on stderr.
 
-  `--listeners <list>` (comma-separated: `jmap`, `imap`, `smtp`,
-  `graph`, `gmail`, `caldav`, `carddav`, `people`, `gcal`, `ews`)
-  binds only the named listeners; the sentinel then lists only
-  those, in the order above. JMAP is bound and announced whether
-  named or not, because the test / admin control plane, OAuth,
-  discovery and downloads live on it. The EWS co-mount follows the
-  Graph listener; `ews` controls only the dedicated listener.
-  `--imaps-port` stays its own opt-in. Absent, every listener binds
-  as described above. A harness parser that requires every name
-  (the ratatoskr one does) must not be given this flag; it serves
-  consumers with their own reader that need only a subset.
-
-- **TLS certificate:** SMTP, IMAP and HTTPS downloads share one
-  self-signed certificate generated fresh per process, with
-  subject alt names `localhost`, `saehrimnir.test` and IP `127.0.0.1`,
-  plus each repeatable `--tls-san <NAME>`. Its PEM is
-  written atomically to `tls-cert.pem` beside the readiness file
-  (`--tls-cert-out <PATH>` moves it) BEFORE the sentinel, so once the
-  sentinel exists the cert does too. A client trusts the mock by
-  adding that file as a root certificate (a self-signed leaf is
-  accepted as an explicit trust anchor by OpenSSL / native-tls and
-  rustls alike) and connecting to `127.0.0.1`; turning verification
-  off also works. Cert generation or the write failing is fatal at
-  startup.
+A harness requiring exactly the nine default lines should omit
+`--listeners` and `--imaps-port` and reach EWS through Graph.
 
 ## Transport
 
-HTTP listeners serve HTTP/1.1. The `Date` header is fixed at the Unix
-epoch for repeatable responses. Send unencoded request bodies. A
-`Content-Encoding` header causes a 415 before protocol dispatch.
+All HTTP endpoints use plain HTTP/1.1 except the optional HTTPS file
+server. The HTTP `Date` header is fixed at the Unix epoch. Send unencoded
+bodies. A `Content-Encoding` header causes a 415 before protocol dispatch.
 
-The TLS handshake has a ten-second deadline, including after STARTTLS.
-TLS 1.3 and TLS 1.2 with extended master secret are supported. The
-listeners do not negotiate ALPN or request client certificates.
+SMTP, IMAP and HTTPS downloads share a fresh self-signed certificate.
+Trust the published PEM in your test client for this run. Names include
+`localhost`, `saehrimnir.test` and `127.0.0.1`. Repeat `--tls-san NAME`
+for additional names when overriding DNS. TLS handshakes have a ten-second
+deadline, including after STARTTLS. The listeners support TLS 1.3 and
+TLS 1.2 with extended master secret, without ALPN or client certificates.
 
-## Mock inputs and outputs
+## Outputs and shutdown
 
-Sæhrimnir takes its inputs through CLI flags. Run `sæhrimnir --help`
-for the full list. The harness passes the fixture and readiness paths
-and lets the mock choose the listener ports.
+Use a fresh output directory separate from your fixtures. Startup fails
+if the fixture source, readiness file, TLS certificate or enabled request
+log share a path, including through symlinks or Unix hard links. The same
+check covers the temporary siblings `.<name>.tmp` used to publish readiness
+and the certificate. Keep these paths clear of names reserved by the
+active SMTP spool. The server does not check files referenced by
+`body_path` or `data_path`.
 
-- `--readiness-file <PATH>` names the sentinel. The harness uses
-  `<artefact>/mock/readiness`.
-- Diagnostics go to stderr; redirect it to keep them.
-- `requests.jsonl` is streamed beside the readiness file by default.
-  It includes a status line per HTTP response. Use
-  `--request-log-file <PATH>` to move it or `--no-request-log` to
-  disable it. See `docs/request-log.md` for the format.
-- `tls-cert.pem` is written beside the sentinel by default. Use
-  `--tls-cert-out <PATH>` to move it.
-- `smtp/` beside the sentinel receives every logged SMTP submission as
-  `<n>.eml` + `<n>.json`, each pair published before the client's
-  reply. Use `--smtp-spool-dir <PATH>` to move it or `--no-smtp-spool`
-  to disable it. Claimed (earlier spool files removed) before the
-  sentinel is written. See `docs/protocols/smtp.md`
-  § "Submission spool".
+Defaults are relative to the readiness file's directory.
 
-On SIGTERM, sæhrimnir gives in-flight requests up to one second to
-drain. Each run starts from the fixture with fresh process state.
+| Output | Options | Startup behavior |
+|---|---|---|
+| `tls-cert.pem` | `--tls-cert-out PATH` | Always written, even for HTTP-only runs. Failure stops startup. |
+| [`requests.jsonl`](request-log.md) | `--request-log-file PATH` or `--no-request-log` | Truncated on startup. Creation failure is reported on stderr and the in-memory log remains available. |
+| [`smtp/`](protocols/smtp.md#submission-spool) | `--smtp-spool-dir PATH` or `--no-smtp-spool` | With SMTP enabled, removes earlier spool files before readiness. Use a dedicated directory. Check the `SPOOL` log entry for errors. |
 
-## Test / admin control plane
+SIGTERM, SIGINT and the [Lua exit helpers](lua.md) start a drain with
+a one-second budget. A normal stop returns 0. Startup failures and
+`mock_fail` return nonzero and print the error to stderr. A long Lua
+`wait` can delay shutdown. Check the exit code even after readiness.
 
-Tests-only routes mounted on the JMAP HTTP listener (the JMAP port
-from the sentinel). Sæhrimnir is a test-only binary, so no auth or
-feature gate guards these. All routes are scoped under `/test/`.
+If your Rust harness builds its own executable from a dependency, use
+this entry point in a separate process.
 
-- `GET /test/smtp/submissions` - JSON array of captured SMTP
-  submissions (parsed projection, see
-  `docs/protocols/smtp.md`).
-- `DELETE /test/smtp/submissions` -> 204; clears the SMTP log.
-- `GET /test/requests` - JSON array of the retained protocol-level
-  dispatch events across every listener, in arrival order. Entry
-  shape, tags, commands and the ring cap are in
-  `docs/request-log.md`. `received_at` is the one
-  non-deterministic field the mock emits anywhere.
-- `DELETE /test/requests` -> 204; clears the request log.
-- `GET /test/requests?stable=true` -> same array with `received_at`
-  dropped, for byte-deterministic snapshots.
-- `GET /test/snapshot-state` -> JSON projection of the fixture's
-  current mutable state across every resource family:
+```rust
+fn main() -> std::process::ExitCode {
+    saehrimnir::run::run(std::env::args_os())
+}
+```
+
+## Reproducible runs
+
+- `--time-anchor 2026-01-01T00:00:00Z` fixes [relative timestamps](fixture-format.md#timestamps).
+  Omit it or use `now` for process startup time.
+- `--uidvalidity-epoch N` offsets IMAP UIDVALIDITYs by an integer from
+  0 through 2147483647. `now` uses Unix seconds. For clients keeping UID
+  caches across restarts, choose an offset that puts the new values above
+  all previous ones. Two rapid restarts can share a second, and a mailbox
+  rebuild or reset can advance faster than the clock. Even explicit `0`
+  enables UIDVALIDITY changes on [reset](#reset-between-runs).
+- Fix ports if comparing absolute URLs. Keep fixture files, referenced
+  bytes, request order and client inputs fixed. Certificates, SMTP
+  submission times, log timestamps and concurrent arrival order vary. Use the
+  [stable request log](request-log.md#stable-projection) for assertions.
+
+## Test endpoints
+
+Use the JMAP port for all routes below. They require no credentials,
+even with `[oauth] enforce = true`. For JSON send
+`Content-Type: application/json`. On routes with optional JSON bodies,
+omit the header for an empty request or send `{}` as JSON. A nonempty
+body without a content type returns 415 and leaves state unchanged.
+Invalid JSON returns 400, unsupported media types 415 and JSON bodies
+over 2 MiB 413. These errors can have empty bodies.
+
+- [Inspect state and logs](#inspect-state-and-logs)
+- [Check push delivery](#check-push-delivery)
+- [Inject delays and failures](#inject-delays-and-failures)
+- [Reset between runs](#reset-between-runs)
+- [Advance a script](#advance-a-script)
+- [Deliver a message](#deliver-a-message)
+
+### Inspect state and logs
+
+- `GET /test/smtp/submissions` returns the [captured submissions](protocols/smtp.md).
+  `DELETE /test/smtp/submissions` clears the list (204) and leaves spool files.
+- `GET /test/requests` returns [dispatch events](request-log.md).
+  `?stable=true` drops timestamps and renumbers connections.
+  `DELETE /test/requests` clears the in-memory log and eviction count (204).
+- `GET /test/fixture/identity` returns `{"name":"...","path":"...","sha256":"..."}`.
+  Compare the lowercase hex digest with `sha256sum` of the source file.
+  It excludes referenced files and runtime settings. The path is absolute
+  for both TOML and Lua. Reset preserves the identity.
+- `GET /test/snapshot-state` -> JSON projection of selected fields across all accounts.
+  The arrays omit account ids. `state` is the primary account's data
+  token, which can stay unchanged after a secondary account write:
   ```text
   { "name": "...", "state": "<JMAP state token>",
     "mailboxes":        [{ "id", "name", "role", "parent_id",
@@ -167,10 +224,8 @@ feature gate guards these. All routes are scoped under `/test/`.
   suffix and the shortest fraction (`2026-01-15T10:00:00Z`; authored
   instants are whole seconds, so a fraction appears only on an
   instant a protocol write path stored with one).
-  `acls` is the live shared-folder grant set - mutable, since the
-  change script can grant / revoke mid-run. `public_folders` is the
-  org-wide tree (immutable in v0), included so a fixture staging
-  personal + shared + public resources is readable in one call.
+  The snapshot includes live ACLs and the public folder tree but omits
+  public items, calendar definitions, groups and sending identities.
   Body bytes and attachment data are deliberately excluded; tests
   that need the wire body fetch from the protocol's GET surface.
 - `GET /test/cloud/files` -> every completed cloud upload (OneDrive on
@@ -181,6 +236,16 @@ feature gate guards these. All routes are scoped under `/test/`.
   grants recorded on the file (OneDrive `type:scope`, Drive permission
   JSON). The mock serves no download of the hosted bytes, so this is
   how a harness checks them.
+
+### Check push delivery
+
+For Graph webhooks and Gmail Pub/Sub, use a plain HTTP receiver on
+`127.0.0.1`, another IPv4 loopback address, `[::1]` or `localhost`
+(which connects to `127.0.0.1`). The default port is 80. The server
+checks the URL at delivery time. Other destinations can appear in
+registrations and logs, but the server skips delivery and reports the
+error on stderr. It does not follow redirects.
+
 - `GET /test/push/jmap` / `GET /test/push/graph` -> what the push
   hub emitted: JMAP `StateChange` frames, and Graph change
   notifications as `{ "notification_url", "namespace", "body" }`.
@@ -188,9 +253,13 @@ feature gate guards these. All routes are scoped under `/test/`.
   Every account transition on the live fixture (protocol write,
   scripted or announced step, raw injection, SMTP Sent filing) pushes
   once for that account, in commit order. Graph and Gmail HTTP
-  callbacks run asynchronously. Gmail publishes only when the
-  transition carries Gmail history. A request that records no
-  transition emits no push.
+  callbacks run asynchronously. Gmail needs an active watch and
+  matching history for automatic change notifications. Registering
+  or renewing a watch also publishes the current checkpoint. Clear
+  the messages after registration to isolate subsequent changes.
+  Graph sends one notification body per matching subscription,
+  filtered by collection and change type. The JMAP log includes frames
+  even without a connected WebSocket.
 - `GET /test/push/subscriptions` -> every registered Graph
   subscription as `{ "id", "account_id", "resource", "change_type",
   "notification_url", "namespace", "emits" }`, ordered by id.
@@ -206,270 +275,205 @@ feature gate guards these. All routes are scoped under `/test/`.
   so they are dropped individually - the personal / shared
   subscriptions sharing that account still fire. Absence from
   `/test/push/graph` alone would not prove the exclusion (the
-  subscription could simply be missing); this route does.
-- `GET /test/latency` -> JSON object keyed by protocol tag (or
-  `"global"`); values are milliseconds. Empty `{}` when no knob
-  is set (the default).
-- `POST /test/latency` body: `{"global_ms": N, "per_protocol":
-  {"graph": M, ...}}`. Either field optional; setting a value to
-  `0` clears that key. Returns 200 + the post-update snapshot.
-  Each protocol's dispatch entry sleeps for
-  `global + per_protocol[<tag>]` ms before doing real work, so a
-  harness can simulate slow links for sync benchmarks. Cleared by
-  `POST /test/fixture/reset`.
+  subscription could simply be missing).
+- `GET /test/gmail/pubsub/messages` returns the published
+  [Gmail Pub/Sub](protocols/gmail.md) envelopes, oldest first.
+  `DELETE /test/gmail/pubsub/messages` clears this list (204) and
+  leaves watches and endpoints registered.
+- `POST /test/gmail/pubsub/push-endpoint` with
+  `{"account_id":"account-1","url":"http://127.0.0.1:8090/push"}`
+  sets the HTTP receiver for that account (204). Start your loopback
+  receiver first. Registration and log entries do not confirm receipt.
+- `POST /test/gmail/pubsub/publish` with
+  `{"emailAddress":"test@example.com","historyId":42,"account_id":"account-1"}`
+  publishes and returns an envelope (200), even without a watch. Use
+  a nonnegative integer for `historyId`. The optional `account_id`
+  selects the endpoint and defaults to the email string. Decode
+  `message.data` as standard base64 to get the email and history id
+  as JSON. This simulates a notification without changing the mailbox
+  or creating a corresponding history record.
 
-  The `"attachment"` tag is special: it fires once before serving
-  attachment bytes on every protocol that exposes a per-attachment
-  fetch endpoint - JMAP `/jmap/download/...`, Gmail
-  `/messages/{id}/attachments/{aid}`, Graph
-  `/messages/{id}/attachments/{aid}` (both the JSON-with-bytes and
-  the `/$value` raw-bytes variants), and IMAP `FETCH BODY[N]` for
-  `N >= 2` (the attachment-part path; `BODY[1]` is the text body
-  and is not gated). Stacks with the per-protocol sleep, so e.g.
-  `{"per_protocol": {"attachment": 2000}}` adds 2s to every
-  attachment fetch regardless of protocol. Lets a harness race a
-  SIGINT against an in-flight prefetch without flake.
+### Inject delays and failures
 
-  Per-attachment overrides keyed by blob_id stack on top:
-  `{"per_protocol": {"attachment:blob-att-001": 2000}}` adds 2s
-  to the sleep that fires when that one blob is served, leaving
-  the others at the base `attachment` value (default 0). The
-  blob_id is the canonical id across all four protocols (JMAP
-  blobId, Gmail attachmentId, Graph attachment id, and the
-  fixture-side `[[email.attachment]] blob_id` IMAP looks up via
-  `BODY[N]` -> `attachments[N-2]`).
+`GET /test/latency` returns the active delays in milliseconds (initially
+`{}`). `POST /test/latency` updates the supplied keys and returns the
+resulting map (200). Set a key to zero to remove it. Each value must be
+an integer from 0 through 60000. Use `global_ms` for the `global` key.
+The update applies all keys together. A 400 leaves the map unchanged.
+An unrecognized tag can appear in the map without delaying anything.
+
+```json
+{"global_ms": 10, "per_protocol": {"graph": 50, "attachment": 100, "attachment:blob-001": 250}}
+```
+
+Each of these operations waits for `global` plus its own tag.
+
+| Tag | Operation |
+|---|---|
+| `imap`, `smtp` | Command |
+| `graph`, `gmail`, `gcal`, `people`, `caldav`, `carddav` | HTTP dispatch, once for a Graph batch |
+| `jmap` | API envelope or blob upload |
+| `download` | [Linked file](downloads.md) request, plus any fixture delay |
+| `attachment` | JMAP blob download, Gmail or Graph attachment fetch (including Graph `/$value`), or IMAP UID FETCH of an attachment part |
+
+The attachment delay also adds `attachment:<blob_id>`, using the
+attachment's fixture id. This wait is separate from the protocol delay.
+For the example above, a Graph fetch of `blob-001` waits 60 ms plus
+360 ms. A JMAP download of that blob waits only the 360 ms. The JMAP
+download delay also applies to whole messages and body blobs. Session
+discovery, EWS, OAuth and admin calls have no general protocol delay.
+
+- `POST /test/oauth/invalidate` with `{"token":"..."}` invalidates an
+  active token (204) or returns 404. See [OAuth](protocols/oauth.md).
 - `POST /test/jmap/fail-open` -> arm the forced JMAP session-open
-  failure knob so a consumer's account-open / reopen attempt fails.
-  Body (all fields optional): `{"count": N, "sticky": false,
-  "status": 503, "message": "..."}`. `count` fails the next N
-  consecutive session opens then auto-clears (default 3, which
-  matches the client's three-attempt reopen budget); `sticky: true` fails every open
-  until cleared and overrides `count`; `status` is the HTTP code
-  returned on a forced failure (default 503, constrained to
-  400..=599); `message` is the error detail. An empty body / `{}`
-  arms `count = 3` at status 503; `count = 0` clears. Returns 200 +
-  `{"remaining": <null|"sticky"|N>}`. The `session` handler
-  (`GET /jmap/session`, the resource a client fetches
-  to open the account) consumes one attempt from the knob before serving, so
-  each open attempt while armed fails with the chosen status and a
-  JMAP-shaped `urn:ietf:params:jmap:error:serverUnavailable` body.
-  Cleared by
-  `DELETE /test/jmap/fail-open` (204) and by
-  `POST /test/fixture/reset`.
-- `GET /test/fixture/identity` -> 200 +
-  `{ "name": <fixture name>, "path": <absolute path|null>,
-  "sha256": <lowercase hex> }` for the fixture source this process
-  was launched with.
+  failure. All fields in `{"count":3,"sticky":false,"status":503,"message":"retry"}`
+  are optional. The defaults fail three attempts with HTTP 503.
+  `sticky: true` ignores the count and keeps failing until cleared.
+  Use an HTTP status from 400 through 599. The response is 200 with
+  `remaining` set to the count, `"sticky"` or `null` when disarmed.
+  Both `GET /jmap/session` and `GET /.well-known/jmap` consume attempts
+  before bearer checks. The response has the chosen status and a
+  `urn:ietf:params:jmap:error:serverUnavailable` problem body.
+  Clear with `{"count":0}`, `DELETE /test/jmap/fail-open` (204)
+  or fixture reset.
 
-  The digest is over the SOURCE BYTES as read off disk - before
-  parsing, before normalisation - so a consumer reproduces it with
-  plain `sha256sum <file>`, no shared code and no dependency on this
-  crate. `path` is absolute, resolved against the SERVER process's
-  cwd (never a compile-time manifest dir: sæhrimnir is a nested
-  workspace and the harness spawns the binary from a parent checkout), and
-  is diagnostic only. `sha256` is the empty string for a fixture that
-  never went through a loader, which a consumer should read as
-  "cannot verify".
+### Reset between runs
 
-  It lets a consumer holding its own copy of a fixture detect drift
-  between the copies. Publish-only: whether to compare is the
-  consumer's call. The value survives `POST /test/fixture/reset`.
-- `POST /test/fixture/reset` -> 204; reset in-process mutable
-  state to the post-load baseline. This section defines what
-  "reset" means. It clears:
-  - the SMTP submission log,
-  - the cross-protocol request log (everything `GET /test/requests`
-    would otherwise return - including the OAuth-mint envelopes
-    for tokens about to be dropped),
-  - the OAuth token store (every access + refresh token is
-    unregistered, the revoked-refresh set is emptied and the token
-    counter rewinds; a bearer-enforced call presenting a dropped
-    access token 401s, while a refresh grant presenting a dropped
-    refresh token takes the token endpoint's permissive
-    unknown-refresh fallback and mints for the primary account). The
-    counter rewind is what makes the token strings replay byte for
-    byte, and it means a post-reset mint can register a pre-reset
-    string again, possibly for a different account. A consumer must
-    therefore discard every credential it holds - access and refresh
-    tokens and any pending retry carrying one - before the next run,
-    and reconnect an IMAP / SMTP session that needs fresh
-    authentication (see below),
-  - the Lua dispatcher's per-(protocol, command) `call_index`
-    counters when a dispatcher is attached (so a scenario
-    asserting `req.call_index == 1` after reset gets a clean
-    window).
+`POST /test/fixture/reset` returns 204 on success. Pause the client
+and other admin requests first, let pending callbacks finish or discard
+them, and clear client sync state. Reset restores the post-load image,
+including data tokens. It does not reread the fixture or its files.
+Restart for a fresh process or after editing a scenario.
 
-  Reset additionally rewinds the fixture image itself to the
-  post-load baseline, zeros the `change_cursor`, drops
-  every entry from the latency knob, disarms the
-  `/test/jmap/fail-open` session-open failure knob, and drops every
-  cloud upload session and uploaded file (OneDrive, Google Drive).
-  Unlike the token counter, the upload id counters do NOT rewind: an
-  upload URL or file id from before the reset answers 404 rather than
-  reaching one minted after it, so upload ids are not byte-identical
-  across an in-process reset. A harness can re-run
-  the same `change(...)` script in one process by hitting reset
-  between runs; the fixture is back to its pristine post-load
-  shape and step-1 applies again.
+- The change cursor, announce counts and Lua `call_index` counters
+  rewind. Pending announce holds end with 409. Lua globals and captured
+  variables survive. Latency settings and JMAP open failures clear.
+- In-memory request and SMTP logs clear. Disk logs and the spool remain.
+  SMTP attempt and submission numbers, connection ids and push sequence
+  numbers continue.
+- The OAuth store, revoked-refresh set and token counter reset. Discard
+  all cached credentials and pending retries. A dropped access token
+  fails bearer enforcement until reissued, but the same string can be
+  minted for another account. Unknown refresh tokens can mint for the
+  primary account.
+- Graph `calendarView/delta` retains its separate, bounded store of
+  snapshots and pages. A retained next link can still serve a frozen
+  page from before reset. A retained delta link compares its snapshot
+  with the restored fixture.
+- Cloud uploads, sessions and files disappear. Upload ids keep advancing
+  so old URLs cannot reach a new upload.
+- Gmail watches, push endpoints, Pub/Sub messages, Graph and EWS
+  subscriptions, queued EWS events and push logs clear. JMAP WebSockets
+  stay connected. Reset emits no change notification. Already queued
+  frames and in-flight HTTP deliveries may still arrive.
+- Authenticated IMAP and SMTP connections keep their account binding.
+  Selected IMAP sessions receive `* BYE` on their next command or
+  immediately in IDLE. By default the original UIDVALIDITYs return.
+  With `--uidvalidity-epoch`, reset raises them above previous values.
+  If that would exceed the unsigned 32-bit maximum, reset returns
+  409 with `{"error":"UIDVALIDITY is exhausted"}` and leaves the run
+  intact. Restart to recover. See [IMAP](protocols/imap.md).
 
-  Every IMAP session that had a mailbox selected before the reset
-  is closed with `* BYE` on its next command, and an idling one at
-  once (the reset wakes every IDLE waiter). By default the rewind
-  restores the baseline UIDVALIDITYs, so it is not an incarnation
-  change a reconnecting client can detect: quiesce the consumer, clear
-  its sync state, reset, then resume it. Under the opt-in
-  `--uidvalidity-epoch` (below) the reset IS one: every mailbox comes
-  back above any UIDVALIDITY the run reported. If the resulting values
-  would exceed `u32::MAX`, the endpoint returns HTTP 409 with
-  `{"error":"UIDVALIDITY is exhausted"}`. The fixture, cursor, volatile
-  state and selected sessions remain intact. Further resets in that
-  process will also fail. See `docs/protocols/imap.md`
-  § "UID-space reset".
+### Advance a script
 
-  `--uidvalidity-epoch <N|now>` offsets every IMAP UIDVALIDITY by `N`
-  (`now` = process start in unix seconds; at most `2^31 - 1`), so a
-  consumer that keeps a UID cache across mock restarts resyncs through
-  its normal UIDVALIDITY handling instead of silently reading new
-  messages under old UIDs. Across restarts it is only as good as the
-  epoch is strictly growing past what the previous run reported: `now`
-  is, unless a run recreated or reset mailboxes more times than it ran
-  seconds. An explicit `0` keeps the initial 1-based numbering and
-  enables incarnation changes on reset. With the option absent,
-  reset restores the original numbering. A fixed numeric offset is
-  reproducible for the same sequence of operations.
+`POST /test/fixture/step` applies the next [TOML or Lua step](fixture-format.md#incremental-change-scripts).
+Send `{}` or an empty request to advance unconditionally. Prefer
+`{"expect":"new"}` to catch a script out of sync. The check runs only
+while a step remains. Always check the returned `step` as well.
 
-  `--time-anchor <RFC 3339|now>` fixes the instant relative authored
-  timestamps (`start-2d3h`) resolve against; absent, it is the process
-  start. Pass a fixed instant for reproducible runs of a relative
-  fixture. See `docs/fixture-format.md` § "Timestamps".
+A step commits atomically. Affected accounts each see one transition
+for their tracked changes. The response summarizes changes across
+accounts, but `state` is the primary account's data token. Group
+operations have no entry in `changes` and do not advance account state.
+`cursor` counts completed steps.
 
-  Push state: reset drops every push registration except live
-  connections - Gmail watches and push endpoints, the Pub/Sub sink,
-  Graph and EWS subscriptions (with queued EWS events) and the
-  `/test/push/*` logs all go; connected JMAP WebSockets and IMAP
-  IDLE waiters stay registered. Reset itself pushes nothing (no
-  JMAP `StateChange`, Pub/Sub message, Graph notification or EWS
-  event): per-account state tokens rewind with the image to their
-  baseline values, which a consumer may already have seen, so any
-  push would name a token that no longer means what it did.
-  Reset clears the push registries and logs after all earlier committed
-  transition snapshots reach the hub, before any new transition can publish.
-  It does not recall frames already queued to live connections or cancel
-  HTTP deliveries in flight. The harness still quiesces consumer and admin
-  requests, including subscriptions, and lets outstanding deliveries land
-  or be discarded before resetting.
-
-  A connection that authenticated before the reset keeps the
-  account it bound, including an IMAP or SMTP session bound through
-  an XOAUTH2 / OAUTHBEARER bearer the reset then dropped. Those
-  listeners never enforce credentials, and the baseline declares
-  the same accounts, so the binding stays valid; a selected IMAP
-  session is closed by the `* BYE` above regardless.
-- `POST /test/fixture/step` -> apply the cursor's current step
-  from the Lua-authored change script. Body is JSON; both `{}`
-  and an empty body are valid. An optional `{"expect": "step-id"}`
-  guard verifies the cursor is on the named step; mismatch
-  returns 409 without advancing.
-
-  Steps are applied atomically: every op in the step accumulates
-  into one `MutationDiff` routed through one `Fixture::mutate`
-  call, so the change_log gains exactly one transition per step
-  and protocol delta walks observe the step as a single unit.
-  Per-op errors rewind any partial mutation; the cursor stays
-  put.
-
-  Response shapes:
-
-  - 200 + step-applied envelope when the cursor advances:
-    ```text
-    { "ok": true, "fixture": "<name>", "step": "<id>",
-      "applied": 1, "cursor": <new-position>,
-      "changes": {
-        "emails":           { "created": [], "updated": [],
-                              "destroyed": [], "moved": [] },
-        "mailboxes":        { "created": [], "updated": [],
-                              "destroyed": [] },
-        "events":           { "created": [], "updated": [],
-                              "destroyed": [] },
-        "contact_folders":  { "created": [], "updated": [],
-                              "destroyed": [] },
-        "contacts":         { "created": [], "updated": [],
-                              "destroyed": [] },
-        "acls":             { "granted": [], "revoked": [] }
-      },
-      "state": "<post-step JMAP state token>" }
-    ```
-    `changes.acls.granted` / `.revoked` entries are
-    `{ "mailbox_id", "identifier", "owner_account_id" }` - the
-    shared-folder grant the `acl_grant` / `acl_revoke` ops added or
-    withdrew, with the owning account resolved for the harness (a
-    revoke leaves nothing behind to resolve it from). An ACL touch
-    advances both the owner's and the grantee's state token.
-
-    `changes.emails.moved` overlaps with `changes.emails.updated`
-    (a move is wire-equivalent to a `mailboxIds` update for
-    delta-walking purposes). The split is presentation-only so
-    a harness can distinguish move from flag-flip without
-    re-walking the resulting state.
-  - 200 + `{"ok": true, "fixture": "...", "step": null,
-    "applied": false}` when the cursor is past the script end.
-  - 400 + standard error envelope for a malformed body.
-  - 409 + `{"error": "expect mismatch", "cursor_step": "...",
-    "expect": "..."}` when the body's `expect` doesn't match
-    the cursor's current step.
-  - 422 + `{"error": "step apply failed", "step": "...",
-    "op_index": N, "kind": "...", "detail": "..."}` when an op
-    rejects (unknown id, duplicate id, invalid patch, ...).
-    `invalidMailboxTree` reports a conflict in the final tree or
-    exhausted UIDVALIDITY and names the last mailbox operation's
-    index. A refused step leaves the fixture and cursor unchanged.
-- `POST /test/email` -> deliver one raw RFC 822 message on demand,
-  with no authored change step. Body:
+- 200 + step-applied envelope when the cursor advances:
   ```text
-  { "mailbox_ids": ["<id>", ...],   required, non-empty, no repeats,
-                                    all in one account
-    "raw": "<RFC 822 text>",        required
-    "keywords": ["$seen", ...],     optional
-    "received_at": "<RFC 3339>",    optional, strict
-    "thread_id": "<id>" }           optional non-empty string
+  { "ok": true, "fixture": "<name>", "step": "<id>",
+    "applied": 1, "cursor": <new-position>,
+    "changes": {
+      "emails":           { "created": [], "updated": [],
+                            "destroyed": [], "moved": [] },
+      "mailboxes":        { "created": [], "updated": [],
+                            "destroyed": [] },
+      "events":           { "created": [], "updated": [],
+                            "destroyed": [] },
+      "contact_folders":  { "created": [], "updated": [],
+                            "destroyed": [] },
+      "contacts":         { "created": [], "updated": [],
+                            "destroyed": [] },
+      "acls":             { "granted": [], "revoked": [] }
+    },
+    "state": "<post-step JMAP state token>" }
   ```
-  An explicit empty `thread_id` returns 400. When the field is absent,
-  the message joins the thread its In-Reply-To or References names
-  if the subject matches. Otherwise it starts its own thread.
-  `raw` is a JSON string, so it carries text: binary parts must be
-  MIME-encoded (base64 / quoted-printable), as they are on the wire
-  anyway. The bytes are stored verbatim in the email's raw-bytes slot.
-  The structured fields follow the shared raw-delivery projection in
-  `docs/fixture-format.md`, including Cc, Bcc, Reply-To and the
-  sent timestamp from Date when valid, exactly as the protocol
-  raw-delivery paths (JMAP `Email/import`, Gmail `messages.send`, Graph raw-MIME
-  create) do; what each protocol then shows of the raw bytes is the
-  raw-bytes section of `docs/fixture-format.md` (MIME parts are
-  not projected into structured attachments). With no `received_at`
-  the message is stamped with the newest `received_at` in the whole
-  fixture (or `2026-01-01T00:00:00Z` when it holds no mail), not the
-  `Date:` header.
+  `changes.acls.granted` / `.revoked` entries are
+  `{ "mailbox_id", "identifier", "owner_account_id" }` - the
+  shared-folder grant the `acl_grant` / `acl_revoke` ops added or
+  withdrew, with the owning account resolved for the harness (a
+  revoke leaves nothing behind to resolve it from). An ACL touch
+  advances both the owner's and the grantee's state token.
 
-  The message is applied as a one-op `email_create` step through the
-  same transaction `POST /test/fixture/step` uses: one transition on
-  the owning account, IMAP UIDs assigned per mailbox, and the same
-  push fan-out (JMAP StateChange, Gmail Pub/Sub, Graph webhook, IMAP
-  IDLE, EWS). The change cursor does not move and no announce trigger
-  fires. The id is minted `mock-email-<n>` and never reissued
-  (minting skips any id a change script authored). Reset drops the
-  message with the rest of the post-load drift.
+  `changes.emails.moved` overlaps with `changes.emails.updated`
+  (a move is wire-equivalent to a `mailboxIds` update for
+  delta-walking purposes). The split is presentation-only so
+  a harness can distinguish move from flag-flip without
+  re-walking the resulting state.
+- 200 + `{"ok": true, "fixture": "...", "step": null,
+  "applied": false}` when the cursor is past the script end, even with `expect`.
+- 400 for an invalid body or non-string `expect`.
+- 409 + `{"error": "expect mismatch", "detail": "...", "cursor_step": "...",
+  "expect": "..."}` when the body's `expect` doesn't match
+  the cursor's current step.
+- 422 + `{"error": "step apply failed", "step": "...",
+  "op_index": N, "kind": "...", "detail": "..."}` when an op
+  rejects (unknown id, duplicate id, invalid patch, ...).
+  `op_index` is zero-based in execution order.
+  `invalidMailboxTree` reports a conflict in the final tree or
+  exhausted UIDVALIDITY and names the last mailbox operation's
+  index. A refused step leaves the fixture and cursor unchanged.
 
-  Responses:
-  - 200 + `{ "ok": true, "email_id": "<id>", "account_id": "<id>",
-    "state": "<owning account's post-delivery state token>",
-    "uids": { "<mailbox_id>": <uid>, ... } }`.
-  - 400 + `{ "error": "malformed body", "detail": "..." }` for a
-    shape error, a cross-account mailbox set or a bad timestamp.
-  - 404 + `{ "error": "unknownMailbox", "detail": "..." }`.
-  A refused request mutates nothing and mints no id.
+### Deliver a message
 
-The request log is process-scoped: a fresh start is an empty log.
+`POST /test/email` delivers one raw RFC 822 message on demand,
+without advancing a change script. For example, with the
+[first fixture](fixture-format.md#first-fixture) send
 
-The OAuth provider routes (`/oauth/token`, `/oauth/userinfo`,
-`/test/oauth/invalidate`) are also on the JMAP listener; see
-`docs/protocols/oauth.md`.
+```json
+{"mailbox_ids":["mb-inbox"],"raw":"From: carol@example.com\r\nSubject: Lunch?\r\n\r\nFree at noon?\r\n"}
+```
+
+The full request accepts these fields.
+
+```text
+{ "mailbox_ids": ["<id>", ...],   required, non-empty, no repeats,
+                                  all in one account
+  "raw": "<RFC 822 text>",        required
+  "keywords": ["$seen", ...],     optional, no repeats
+  "received_at": "<timestamp>",   optional, absolute or relative
+  "thread_id": "<id>" }           optional non-empty string
+```
+An explicit empty `thread_id` returns 400. When the field is absent,
+the message joins the thread its In-Reply-To or References names
+if the subject matches. Otherwise it starts its own thread.
+Use MIME transfer encoding such as base64 for binary parts in the
+`raw` JSON string. The server keeps the message bytes and
+[parses MIME](fixture-format.md#parsed-rfc-822-messages),
+including headers, bodies and attachments. With no `received_at`
+the message is stamped with the newest `received_at` in the whole
+fixture (or `2026-01-01T00:00:00Z` when it holds no mail), not the
+`Date:` header.
+
+Delivery advances the owning account once, assigns IMAP UIDs per
+mailbox and triggers normal push notifications. It fires no announce
+trigger. The server assigns a `mock-email-<n>` id. Avoid this prefix
+in scripted creates to prevent collisions. Reset removes the message.
+
+Responses:
+- 200 + `{ "ok": true, "email_id": "<id>", "account_id": "<id>",
+  "state": "<owning account's post-delivery state token>",
+  "uids": { "<mailbox_id>": <uid>, ... } }`.
+- 400 + `{ "error": "malformed body", "detail": "..." }` for a
+  shape error, a cross-account mailbox set or a bad timestamp.
+- 404 + `{ "error": "unknownMailbox", "detail": "..." }`.
+
+These input errors mint no id and leave the fixture unchanged.

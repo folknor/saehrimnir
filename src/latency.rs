@@ -1,48 +1,26 @@
 //! Per-protocol latency knob.
 //!
-//! Test-only delay injection so harness scripts can drive sync-bench
-//! scenarios under reproducible timing. Each protocol's dispatch
-//! entry calls [`LatencyKnob::sleep_for`] once per command (or once
-//! per HTTP request) before doing real work; the sleep duration is
-//! the sum of the `"global"` setting and the per-protocol setting
-//! for that key.
+//! Each delay adds the global and tag-specific settings. IMAP and SMTP
+//! delay commands. Graph, Gmail, Google Calendar, People and DAV delay
+//! HTTP dispatch. JMAP delays API envelopes and uploads. Linked files
+//! use the download tag. Session discovery, EWS, OAuth and admin calls
+//! have no general delay.
 //!
 //! Mutated by `POST /test/latency` and read by
 //! `GET /test/latency`. Reset by `POST /test/fixture/reset`. Lives
 //! on `crate::shared::SharedHandles` so every protocol's `AppState`
 //! sees the same view.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Shared, cheap-to-clone latency-knob handle. Backed by a
-/// `Mutex<HashMap<String, u64>>` keyed by protocol tag (`"jmap"`,
-/// `"imap"`, `"graph"`, ... - each listener's own tag) plus the special
-/// `"global"` key applied to every protocol. Values are
-/// milliseconds.
-///
-/// Beyond the per-protocol command sleep, the `"attachment"` tag
-/// fires once before serving attachment bytes on every protocol
-/// that exposes a per-attachment fetch: JMAP `/jmap/download/...`,
-/// Gmail `/messages/{id}/attachments/{aid}`, Graph
-/// `/messages/{id}/attachments/{aid}` (both the JSON-with-bytes
-/// and the `/$value` raw-bytes variants), and IMAP `FETCH BODY[N]`
-/// for `N >= 2` (the attachment-part path; `BODY[1]` is the text
-/// body and skipped). Lets a harness script race a SIGINT against
-/// an in-flight attachment fetch without flake.
-///
-/// Per-attachment overrides keyed by blob_id stack on top of
-/// `"attachment"`: setting `"attachment:<blob_id>"` to N adds N ms
-/// to the sleep that fires when that specific attachment is served,
-/// so a script can stage one slow attachment among several fast
-/// ones (set `"attachment"` to 0 to keep the others instant).
-/// Stacks symmetrically across all four protocols since each
-/// attachment carries the same `blob_id` regardless of wire shape.
-///
-/// Defaults to all-zero; a fresh process applies no latency.
+/// Milliseconds per tag, initially empty. JMAP blob downloads, Gmail
+/// and Graph attachment fetches and IMAP UID FETCH attachment parts
+/// use a separate delay of `global + attachment + attachment:<blob_id>`.
+/// This counts global twice when a dispatch delay also applies.
 #[derive(Debug, Clone, Default)]
-pub struct LatencyKnob(Arc<Mutex<HashMap<String, u64>>>);
+pub struct LatencyKnob(Arc<Mutex<BTreeMap<String, u64>>>);
 
 impl LatencyKnob {
     pub fn new() -> Self {
@@ -97,19 +75,30 @@ impl LatencyKnob {
     /// Set a per-key value. Pass `protocol = "global"` for the
     /// global knob.
     pub fn set(&self, protocol: &str, ms: u64) {
-        let mut g = self.0.lock().expect("latency knob mutex poisoned");
+        let mut settings = self.0.lock().expect("latency knob mutex poisoned");
+        Self::assign(&mut settings, protocol, ms);
+    }
+
+    fn assign(settings: &mut BTreeMap<String, u64>, key: &str, ms: u64) {
         if ms == 0 {
-            g.remove(protocol);
+            settings.remove(key);
         } else {
-            g.insert(protocol.to_string(), ms);
+            settings.insert(key.to_owned(), ms);
         }
     }
 
-    /// Snapshot the current settings as a sorted (BTreeMap-style)
-    /// map for byte-stable serialisation.
-    pub fn snapshot(&self) -> std::collections::BTreeMap<String, u64> {
-        let g = self.0.lock().expect("latency knob mutex poisoned");
-        g.iter().map(|(k, v)| (k.clone(), *v)).collect()
+    /// Apply a validated patch and capture its result under one lock.
+    pub(crate) fn update(&self, changes: &[(&str, u64)]) -> BTreeMap<String, u64> {
+        let mut settings = self.0.lock().expect("latency knob mutex poisoned");
+        for &(key, ms) in changes {
+            Self::assign(&mut settings, key, ms);
+        }
+        settings.clone()
+    }
+
+    /// Sorted for byte-stable serialisation.
+    pub fn snapshot(&self) -> BTreeMap<String, u64> {
+        self.0.lock().expect("latency knob mutex poisoned").clone()
     }
 
     /// Drop every entry. Called by `POST /test/fixture/reset` so a

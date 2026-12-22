@@ -4,10 +4,10 @@ use clap::Parser;
 
 /// Deterministic mock email-protocol server.
 ///
-/// Loads a fixture (TOML or Lua), binds one TCP port per protocol, writes
-/// a readiness file of `<NAME> <port>` lines, and serves until SIGTERM.
-/// Every port defaults to 0 (ephemeral); read the chosen ports from the
-/// readiness file. See `docs/orchestration.md`.
+/// Loads a TOML or Lua fixture and binds the selected listeners on loopback.
+/// The readiness file lists announced listeners as `<NAME> <port>`. Read
+/// stderr for the dedicated EWS and optional HTTPS file ports. Port 0
+/// selects an ephemeral port. See `docs/orchestration.md`.
 #[derive(Debug, Parser)]
 #[command(version)]
 pub struct Args {
@@ -107,8 +107,8 @@ pub struct Args {
 
     /// EWS SOAP + Autodiscover port. Not written to the readiness file.
     ///
-    /// The harness-side reader rejects unknown names, so a harness
-    /// reaches EWS through the Graph listener's co-mount instead.
+    /// Read the assigned port on stderr or use the Graph listener,
+    /// which also serves EWS.
     #[arg(
         long = "ews-port",
         value_name = "PORT",
@@ -157,7 +157,8 @@ pub struct Args {
     /// `requests.jsonl` beside the readiness file.
     ///
     /// One line per recorded request plus one per HTTP response status,
-    /// written as it happens (see `docs/request-log.md`).
+    /// written as it happens (see `docs/request-log.md`). Truncated at
+    /// startup. Use a separate file from the fixture and other outputs.
     #[arg(
         long,
         value_name = "PATH",

@@ -29,6 +29,45 @@ fn content(mut f: fixture::Fixture) -> fixture::Fixture {
 }
 
 #[test]
+fn scripted_email_files_resolve_beside_the_lua_fixture() {
+    let loaded = lua::load_source_with_dir(
+        r#"
+        fixture({ name = "scripted-files" })
+        account({ id = "a", name = "a@example.test" })
+        mailbox({ id = "in", name = "Inbox", role = "inbox" })
+        change({ id = "deliver", email_create = {
+            { id = "raw", mailbox_ids = {"in"}, received_at = "2026-01-01T00:00:00Z",
+              body_path = "body-raw.eml" },
+            { id = "attached", mailbox_ids = {"in"}, received_at = "2026-01-01T00:00:00Z",
+              from = "a@example.test", body_text = "Attached", attachments = {
+                { blob_id = "blob", name = "sample.txt", content_type = "text/plain",
+                  data_path = "blobs/sample.txt" }
+              } }
+        } })
+        "#,
+        "@scripted-files",
+        Path::new("fixtures"),
+    )
+    .unwrap();
+    assert_eq!(loaded.identity.path, None);
+    let [
+        fixture::ChangeOp::EmailCreate(raw),
+        fixture::ChangeOp::EmailCreate(attached),
+    ] = loaded.change_script[0].ops.as_slice()
+    else {
+        panic!("expected two creates");
+    };
+    assert_eq!(
+        raw.raw_bytes.as_ref().unwrap(),
+        &std::fs::read("fixtures/body-raw.eml").unwrap()
+    );
+    assert_eq!(
+        attached.attachments[0].data,
+        std::fs::read("fixtures/blobs/sample.txt").unwrap()
+    );
+}
+
+#[test]
 fn lua_group_change_ops_preserve_sparse_and_empty_replacements() {
     let loaded = lua::load_source(
         r#"
@@ -762,6 +801,26 @@ fn bulk_threads_received_at_monotonic_within_and_across_threads() {
     assert_eq!(ts[1].duration_since(ts[0]).as_secs(), 600);
     assert_eq!(ts[3].duration_since(ts[2]).as_secs(), 600);
     assert_eq!(ts[2].duration_since(ts[0]).as_secs(), 7200);
+}
+
+#[test]
+fn bulk_threads_validates_expansion_before_allocating() {
+    for (options, expected) in [
+        ("count = 4000000", "count * messages_per_thread"),
+        (
+            "count = 10, messages_per_thread = 1000000000000000000",
+            "count * messages_per_thread",
+        ),
+        ("count = 1, messages_per_thread = 5000", "References"),
+        (
+            "count = 2, messages_per_thread = 2, thread_interval_seconds = 1000000000000, reply_interval_seconds = -1000000000000",
+            "datetime range",
+        ),
+    ] {
+        let script = format!(r#"bulk_threads({{ mailbox = "in", {options} }})"#);
+        let err = lua::load_source(&script, "@limits").unwrap_err();
+        assert!(err.contains(expected), "{options}: {err}");
+    }
 }
 
 #[test]

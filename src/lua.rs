@@ -7,8 +7,8 @@
 //! the same `RawFixture` shape the TOML loader produces.
 //!
 //! Dynamic surface: the script registers callbacks via
-//! `on(protocol, command, function)`. Each protocol's handler
-//! consults [`Dispatcher::dispatch`] before generating its default
+//! `on(protocol, command, function)`. Handlers with hooks (see
+//! `docs/lua.md`) consult [`Dispatcher::dispatch`] before generating a
 //! response; the callback can return a table to override the wire
 //! response, or `nil` to pass through.
 //!
@@ -21,7 +21,7 @@
 //! [`crate::templates`]; `count` is capped by `MAX_BULK_COUNT`). All of
 //! them accumulate into a `Builder` held in the `State`'s user data
 //! (wrapped in `LuaExtras` beside the [`MockExit`] slot), and the result
-//! goes through `fixture::normalize` so validation is shared with the TOML
+//! goes through `fixture::normalize_with_dir` for validation with the TOML
 //! path. `LuaExtras` stays installed past load so dispatch-time
 //! `mock_done()` / `mock_fail()` can record their signal.
 //!
@@ -100,15 +100,17 @@ const MAX_BULK_COUNT: i64 = 10_000_000;
 /// Discards the dispatcher; for callback-aware loading, use
 /// [`crate::scenario::load`].
 pub fn load(path: &Path) -> Result<Fixture, String> {
+    load_with_dispatcher(path).map(|(fixture, _)| fixture)
+}
+
+pub(crate) fn load_with_dispatcher(path: &Path) -> Result<(Fixture, Dispatcher), String> {
     let source =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let chunk_name = format!("@{}", path.display());
     let dir = path.parent().unwrap_or(Path::new("."));
-    let mut fixture = load_source_with_dir(&source, &chunk_name, dir)?;
-    // `load_source_with_dir` already digested the source; only the
-    // backing path is knowable here.
+    let (mut fixture, dispatcher) = load_source_with_dispatcher_and_dir(&source, &chunk_name, dir)?;
     fixture.identity = std::mem::take(&mut fixture.identity).with_path(path);
-    Ok(fixture)
+    Ok((fixture, dispatcher))
 }
 
 /// Test-friendly entry point: parse and execute a Lua source string,
@@ -122,8 +124,7 @@ pub fn load_source(source: &str, chunk_name: &str) -> Result<Fixture, String> {
 }
 
 /// Like [`load_source`] but attachment `data_path` references resolve
-/// relative to `fixture_dir`. Used by [`load`] and by tests that
-/// exercise attachment loading from a temp dir.
+/// relative to `fixture_dir`, as do downloads and scripted creates.
 pub fn load_source_with_dir(
     source: &str,
     chunk_name: &str,
@@ -153,7 +154,9 @@ pub fn load_source_with_dispatcher_and_dir(
     fixture_dir: &Path,
 ) -> Result<(Fixture, Dispatcher), String> {
     let mut state = State::new();
-    state.set_user_data(LuaExtras::default());
+    let mut extras = LuaExtras::default();
+    extras.builder.fixture_dir = fixture_dir.to_owned();
+    state.set_user_data(extras);
     install_builders(&mut state).map_err(|e| format!("install builders for {chunk_name}: {e}"))?;
 
     Program::compile(source, Some(chunk_name.as_bytes()))
@@ -177,7 +180,7 @@ pub fn load_source_with_dispatcher_and_dir(
     let mut fixture = fixture::normalize_with_dir(raw, fixture_dir)?;
     // Digest the script source, not the normalised fixture: a
     // consumer with a byte-identical copy of the `.lua` reproduces
-    // this with `sha256sum`. `crate::lua::load` attaches the path.
+    // this with `sha256sum`. `load_with_dispatcher` attaches the path.
     fixture.identity = FixtureIdentity::of_source(source.as_bytes());
     fixture.change_script = change_script;
     // Announce triggers name change-script steps, and the script is
@@ -219,6 +222,7 @@ struct LuaExtras {
 
 #[derive(Debug, Default)]
 struct Builder {
+    fixture_dir: PathBuf,
     name: Option<String>,
     imap: Option<crate::fixture::ImapConfig>,
     state_token: Option<String>,
@@ -1645,7 +1649,8 @@ fn pad_width(count: i64) -> usize {
 /// `messages_per_thread` messages sharing a `thread_id`, with
 /// `In-Reply-To` and `References` headers chaining replies back to
 /// prior messages. Subjects on replies are prefixed `Re: `; the
-/// first message gets a synthesised subject.
+/// first message gets a synthesised subject. The total messages and
+/// total References entries are each capped at `MAX_BULK_COUNT`.
 ///
 /// ```lua
 /// bulk_threads({
@@ -1685,6 +1690,25 @@ fn builder_bulk_threads(state: &mut State) -> dellingr::Result<u8> {
     if messages_per_thread < 1 {
         return fail(state, "bulk_threads messages_per_thread must be >= 1");
     }
+    let Some(total) = count
+        .checked_mul(messages_per_thread)
+        .filter(|&n| n <= MAX_BULK_COUNT)
+    else {
+        return fail(
+            state,
+            format!(
+                "bulk_threads count * messages_per_thread exceeds MAX_BULK_COUNT={MAX_BULK_COUNT}"
+            ),
+        );
+    };
+    // Each reply clones the entire preceding chain. Bound the number of
+    // cloned ids too, or even a single long conversation can exhaust memory.
+    if total * (messages_per_thread - 1) / 2 > MAX_BULK_COUNT {
+        return fail(
+            state,
+            format!("bulk_threads total References entries exceed MAX_BULK_COUNT={MAX_BULK_COUNT}"),
+        );
+    }
     let seed = read_int_opt(state, 1, "seed")?.unwrap_or(42) as u64;
     let start_at_raw = read_string_opt(state, 1, "start_at")?
         .unwrap_or_else(|| "2026-01-01T00:00:00Z".to_string());
@@ -1697,16 +1721,17 @@ fn builder_bulk_threads(state: &mut State) -> dellingr::Result<u8> {
         Err(e) => return fail(state, format!("bulk_threads bad start_at: {e}")),
     };
 
-    // Worst-case timestamp: last thread's last message =
-    // start + (count-1)*thread_interval + (messages_per_thread-1)*reply_interval.
+    // Opposite-signed intervals can cancel at the last reply, so check
+    // both ends of the first and last thread before generating anything.
     if count > 0 {
-        let thread_offset = (count - 1).checked_mul(thread_interval);
-        let reply_offset = (messages_per_thread - 1).checked_mul(reply_interval);
-        let last = thread_offset
-            .zip(reply_offset)
-            .and_then(|(t, r)| t.checked_add(r))
-            .and_then(|s| start.checked_add(SignedDuration::from_secs(s)).ok());
-        if last.is_none() {
+        let thread = (count - 1).checked_mul(thread_interval);
+        let reply = (messages_per_thread - 1).checked_mul(reply_interval);
+        let last = thread.zip(reply).and_then(|(t, r)| t.checked_add(r));
+        if [thread, reply, last].into_iter().any(|offset| {
+            offset
+                .and_then(|s| start.checked_add(SignedDuration::from_secs(s)).ok())
+                .is_none()
+        }) {
             return fail(
                 state,
                 "bulk_threads extends past the supported datetime range; reduce count, messages_per_thread, or interval seconds",
@@ -1717,7 +1742,7 @@ fn builder_bulk_threads(state: &mut State) -> dellingr::Result<u8> {
     let mut rng = SmallRng::seed_from_u64(seed);
     let messages_per_thread = messages_per_thread as usize;
     let builder = builder_mut(state)?;
-    builder.emails.reserve(count as usize * messages_per_thread);
+    builder.emails.reserve(total as usize);
 
     let thread_pad = pad_width(count);
     let msg_pad = pad_width(messages_per_thread as i64);
@@ -2409,18 +2434,6 @@ fn read_email_create(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
         entries.push(raw);
     }
     state.pop(1)?;
-    // Normalise each entry against the mailbox set declared *so far*
-    // in script order. This is an early-error convenience for the
-    // common case where every `mailbox(...)` declaration comes before
-    // any `change(...)` call; later mailbox declarations or
-    // mailbox_create ops in earlier change steps are not reflected
-    // here. The authoritative check happens at apply time
-    // (`src/routes.rs::apply_change_step::EmailCreate`), which sees
-    // the live fixture including everything an earlier op in the
-    // current step has added - so a script that creates a mailbox
-    // in one op and an email pointing at it in the next op of the
-    // same step works fine even though the load-time check would
-    // not have known about the mailbox.
     // Build the same mb_ids + mb_accounts + account_ids context the
     // TOML loader passes to `normalize_email`, so the Lua- and
     // TOML-built `Email` values are byte-identical (asserted in
@@ -2468,7 +2481,7 @@ fn read_email_create(state: &mut State, t: isize, ops: &mut Vec<ChangeOp>) -> de
             &mb_ids,
             Some(&mb_accounts),
             Some(&account_ids),
-            std::path::Path::new("."),
+            &builder.fixture_dir,
         ) {
             Ok(e) => e,
             Err(e) => return fail(state, format!("email_create entry {}: {e}", i + 1)),

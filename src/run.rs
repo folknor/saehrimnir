@@ -5,6 +5,7 @@
 //! calling [`run`]. `src/main.rs` is exactly that.
 
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,96 +100,95 @@ async fn bind(
     })
 }
 
-/// Whether two output paths name the same file, seeing through `..`,
-/// `.` and symlinked directories: each path's parent is canonicalized
-/// (it must exist for us to write there anyway) and its file name
-/// re-attached. Falls back to a literal comparison when a parent
-/// cannot be resolved; the write that follows reports that error.
-fn same_location(a: &std::path::Path, b: &std::path::Path) -> bool {
-    fn resolve(p: &std::path::Path) -> Option<std::path::PathBuf> {
-        let parent = p
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        Some(std::fs::canonicalize(parent).ok()?.join(p.file_name()?))
-    }
-    match (resolve(a), resolve(b)) {
-        (Some(x), Some(y)) => x == y,
-        _ => a == b,
-    }
-}
-
-/// Whether writing `path` would touch a name the SMTP spool owns in
-/// `spool_dir`, judged at both places a write can land: the directory
-/// entry itself (an atomic rename replaces a symlink rather than
-/// following it, and cleanup would delete that entry) and the file a
-/// symlink chain leads to (`File::create` follows it).
-fn spool_owns(spool_dir: &std::path::Path, path: &std::path::Path) -> bool {
-    spool_owns_at(spool_dir, path, false) || spool_owns_at(spool_dir, path, true)
-}
-
-/// One of [`spool_owns`]'s two judgements: `path`'s own entry (its
-/// parent canonicalized, its name kept), or with `follow` the end of its
-/// symlink chain (dangling links included). `spool_dir` is compared in
-/// canonical form when it exists, else literally.
-fn spool_owns_at(spool_dir: &std::path::Path, path: &std::path::Path, follow: bool) -> bool {
-    if !follow {
+/// Keep both the directory entry (replaced by an atomic rename) and
+/// every destination in a symlink chain (followed by File::create).
+/// Canonicalize parents separately so dangling links to future outputs
+/// compare equal before the first write.
+fn path_entries(path: &Path) -> Vec<PathBuf> {
+    let mut entries = Vec::new();
+    let mut path = path.to_owned();
+    for _ in 0..=40 {
         let parent = path
             .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let same_dir = match (
-            std::fs::canonicalize(parent),
-            std::fs::canonicalize(spool_dir),
-        ) {
-            (Ok(p), Ok(d)) => p == d,
-            _ => parent == spool_dir,
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent = parent.canonicalize().unwrap_or_else(|_| parent.to_owned());
+        let Some(name) = path.file_name() else {
+            entries.push(path);
+            break;
         };
-        return same_dir
-            && path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(crate::smtp_spool::is_spool_name);
+        entries.push(parent.join(name));
+        let Ok(next) = std::fs::read_link(&path) else {
+            break;
+        };
+        path = parent.join(next);
     }
-    // Follow symlinks by hand first: a dangling link (its target not yet
-    // created) defeats `canonicalize` but is still where a write lands.
-    let mut followed = path.to_path_buf();
-    for _ in 0..40 {
-        match std::fs::read_link(&followed) {
-            Ok(next) => {
-                followed = match followed.parent() {
-                    Some(base) if next.is_relative() => base.join(next),
-                    _ => next,
-                };
-            }
-            Err(_) => break,
+    entries
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    // Distinct directory entries can still be hard links to the same
+    // inode. Truncating a request log through one changes both.
+    #[cfg(unix)]
+    if let (Ok(a), Ok(b)) = (a.metadata(), b.metadata()) {
+        use std::os::unix::fs::MetadataExt;
+        return a.dev() == b.dev() && a.ino() == b.ino();
+    }
+    a == b
+}
+
+/// Match the sibling names used by sentinel::write_atomic.
+fn staging_path(path: &Path) -> Option<PathBuf> {
+    let mut name = OsString::from(".");
+    name.push(path.file_name()?);
+    name.push(".tmp");
+    Some(path.with_file_name(name))
+}
+
+fn check_output_paths(args: &cli::Args, cert: &Path, spool: Option<&Path>) -> Result<(), String> {
+    let ready = &args.readiness_file;
+    let log = args.request_log_path();
+    let ready_tmp = staging_path(ready);
+    let cert_tmp = staging_path(cert);
+    let paths = [
+        ("fixture", Some(args.fixture.as_path())),
+        ("readiness file", Some(ready.as_path())),
+        ("tls cert", Some(cert)),
+        ("readiness staging file", ready_tmp.as_deref()),
+        ("tls cert staging file", cert_tmp.as_deref()),
+        ("request log", log.as_deref()),
+    ];
+    let spool = spool.map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.to_owned()));
+    let mut checked: Vec<(&str, &Path, Vec<PathBuf>)> = Vec::new();
+    for (what, path) in paths {
+        let Some(path) = path else { continue };
+        let entries = path_entries(path);
+        if let Some(dir) = &spool
+            && entries.iter().any(|p| {
+                p.parent() == Some(dir.as_path())
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(crate::smtp_spool::is_spool_name)
+            })
+        {
+            return Err(format!(
+                "{what} {} is a name the SMTP spool in {} owns; move one of them",
+                path.display(),
+                dir.display()
+            ));
         }
+        for (other, previous, aliases) in &checked {
+            if same_file(path, previous) || entries.iter().any(|p| aliases.contains(p)) {
+                return Err(format!(
+                    "{what} {} conflicts with {other} {}",
+                    path.display(),
+                    previous.display()
+                ));
+            }
+        }
+        checked.push((what, path, entries));
     }
-    let path = followed.as_path();
-    let target = std::fs::canonicalize(path).ok().or_else(|| {
-        let parent = path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        Some(std::fs::canonicalize(parent).ok()?.join(path.file_name()?))
-    });
-    let dir = std::fs::canonicalize(spool_dir).ok();
-    let (parent, name) = match &target {
-        Some(t) => (t.parent().map(std::path::Path::to_path_buf), t.file_name()),
-        None => (
-            path.parent().map(std::path::Path::to_path_buf),
-            path.file_name(),
-        ),
-    };
-    let in_dir = match (&dir, parent) {
-        (Some(d), Some(p)) => *d == p,
-        (None, Some(p)) => p == spool_dir,
-        _ => false,
-    };
-    in_dir
-        && name
-            .and_then(|n| n.to_str())
-            .is_some_and(crate::smtp_spool::is_spool_name)
+    Ok(())
 }
 
 async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
@@ -291,11 +291,8 @@ async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
     // far less legible handshake error.
     let tls_cert_path = args.tls_cert_path();
 
-    // No other output may land on a name the SMTP spool owns inside its
-    // directory: startup cleanup would delete it (the cert, an open
-    // request log) or a publication would replace it (the sentinel).
-    // Checked before any of them is written, against the file each will
-    // really open (symlinks followed).
+    // Check paths before publishing files, truncating the log or
+    // claiming the spool (which removes previous submissions).
     let spool_path = args
         .smtp_spool_path()
         .filter(|_| args.binds(Listener::Smtp));
@@ -304,33 +301,10 @@ async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
         // it canonicalizes and compares. Failing here is not fatal: the
         // claim below fails the same way and turns the spool off.
         let _ = std::fs::create_dir_all(dir);
-        let outputs = [
-            Some(("readiness file", args.readiness_file.clone())),
-            Some(("tls cert", tls_cert_path.clone())),
-            args.request_log_path().map(|p| ("request log", p)),
-        ];
-        for (what, path) in outputs.into_iter().flatten() {
-            if spool_owns(dir, &path) {
-                return Err(format!(
-                    "{what} {} is a name the SMTP spool in {} owns; move one of them",
-                    path.display(),
-                    dir.display()
-                )
-                .into());
-            }
-        }
     }
+    check_output_paths(&args, &tls_cert_path, spool_path.as_deref())?;
 
     let tls_identity = tls::make_identity_with(&args.tls_sans).map_err(|e| format!("tls: {e}"))?;
-    if same_location(&tls_cert_path, &args.readiness_file) {
-        // The sentinel would overwrite the cert, and readiness would
-        // then claim a certificate that is no longer on disk.
-        return Err(format!(
-            "tls cert path {} is the readiness file; pass a different --tls-cert-out",
-            tls_cert_path.display()
-        )
-        .into());
-    }
     sentinel::write_atomic(&tls_cert_path, tls_identity.cert_pem.as_bytes())
         .await
         .map_err(|e| format!("tls cert {}: {e}", tls_cert_path.display()))?;

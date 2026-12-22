@@ -1,9 +1,26 @@
 # Request log
 
-The mock records every command a client sends, across all protocols, so a
-harness script can assert "the client did / did not call X". This page is the
-contract those scripts can rely on: the entry shape, the HTTP routes, the
-on-disk mirror, and the `command` / `detail` keys each protocol records.
+Use `GET /test/requests` to check which operations reached protocol
+dispatch. Use `requests.jsonl` to see HTTP response codes, including
+for calls absent from the in-memory log. Neither is a packet capture.
+
+## Check a sync window
+
+1. Pause client traffic, then send `DELETE /test/requests` on the JMAP
+   port. This also removes the startup SMTP `SPOOL` row.
+2. Run one sync and wait for completion.
+3. Read `GET /test/requests?stable=true` and check that
+   `x-saehrimnir-requests-evicted` is `0` before asserting absence.
+   Filter by `protocol` and `command`. Count body rows separately for
+   writes. For example, this row shows a JMAP metadata fetch.
+
+```json
+{"protocol":"jmap","command":"Email/get","detail":{"call_id":"m","account_id":"account-1","ids":["e1"],"properties":["subject"]},"connection_id":0}
+```
+
+A row means the operation reached its logging point. It can still fail.
+For delivery assertions check [SMTP submissions](protocols/smtp.md) or
+[fixture state](orchestration.md#inspect-state-and-logs).
 
 ## Routes
 
@@ -12,7 +29,7 @@ All on the JMAP HTTP listener.
 - `GET /test/requests` returns a JSON array of the retained entries across
   every enabled listener, oldest first.
 - `GET /test/requests?stable=true` returns the same array in a
-  byte-deterministic form (see "Stable projection").
+  [stable projection](#stable-projection).
 - `DELETE /test/requests` clears the log (204).
 - `POST /test/fixture/reset` also clears the log.
 
@@ -29,7 +46,7 @@ uncapped.
 
 ```
 {
-  "protocol":      string,   lowercase tag of the recording listener
+  "protocol":      string,   lowercase tag of the operation
   "command":       string,   protocol-native verb (see below)
   "received_at":   string,   RFC 3339 UTC, exactly nine fractional digits,
                              e.g. "2026-01-15T10:00:00.100000000Z"
@@ -39,18 +56,15 @@ uncapped.
 ```
 
 `protocol` is one of `jmap`, `imap`, `smtp`, `graph`, `gmail`, `gcal`,
-`people`, `caldav`, `carddav`, `ews`, `download`.
+`people`, `caldav`, `carddav`, `ews`, `discovery`, `download`.
 
-`received_at` is the wall clock, so it is the one field that is not
-byte-stable across runs. Use `?stable=true`, or assert on `protocol`,
-`command` and `detail` and ignore it. The fixed width means it sorts as text.
-
-Rows are in arrival order. Rows recorded concurrently from different
-connections have no defined relative order.
+`received_at` is the wall clock at recording time. Its fixed width
+allows text sorting. Rows are in insertion order. Concurrent connections
+have no defined relative order. Delays can occur before logging.
 
 ### `connection_id`
 
-A `u64` allocated once per accepted TCP connection (IMAP, SMTP and every HTTP
+An unsigned 64-bit id allocated once per accepted TCP connection (IMAP, SMTP and every HTTP
 listener), starting at 1 per process. Every row a connection records carries
 it, so a script can group the log by session. For example, "one `LOGIN` and one
 `SELECT` per (account, folder)" is a group-by on `connection_id` over the
@@ -70,7 +84,9 @@ row.
 - `connection_id` is rewritten to a 0-based dense index in order of first
   appearance in that response. Rows without a connection still omit the field.
   The rewrite is per request, so two successive reads of an unchanged log
-  produce identical bytes.
+  produce identical bytes. It preserves row order and all of `detail`,
+  including the spool directory, query strings and process counters.
+  Those can still differ across runs.
 
 ## On-disk mirror (`requests.jsonl`)
 
@@ -82,11 +98,15 @@ what the mock was asked and what it answered even if nobody read
 - `--request-log-file <PATH>` sets an explicit location.
 - `--no-request-log` writes no file.
 
-A file that cannot be created is reported on stderr and skipped; the mock
-still boots. The file is truncated at startup, uncapped, and NOT cleared by
-`DELETE /test/requests` or `POST /test/fixture/reset`: it records the whole
-process lifetime. Each line is written whole to an unbuffered file, so a
-SIGKILLed mock still leaves every line it got to (at worst the last is torn).
+Use a dedicated file. A [path conflict](orchestration.md#outputs-and-shutdown)
+with the fixture source, readiness file, certificate, their staging files
+or a reserved SMTP spool name stops startup. Other creation errors are
+reported on stderr and the server continues with the in-memory log.
+
+The server truncates the file at startup. It grows without a cap for the
+whole run. Neither `DELETE /test/requests` nor `POST /test/fixture/reset`
+clears it. Write errors go to stderr and do not fail the operation.
+An abrupt stop can leave a partial final line.
 
 Two line kinds:
 
@@ -96,10 +116,14 @@ Two line kinds:
   rather than omitted.
 - `{"kind": "response", "protocol", "method", "path", "query", "status",
   "received_at", "connection_id"}`: one per HTTP request on every HTTP
-  listener, written after the handler returns. It also covers requests the
-  ring never records: bearer-denied requests, fallback 404s, and admin routes.
+  listener reaching the response logger. The status is captured before
+  a streamed body finishes, even on a truncated download. This includes
+  bearer denials, fallback 404s and admin calls even when the ring has
+  no corresponding row.
   `protocol` names the listener, so EWS calls through the Graph co-mount read
-  `"graph"`; the `path` tells them apart.
+  `"graph"`. Linked files use `"jmap"` or `"files-tls"`. The method
+  preserves HEAD. `query` is the raw string without `?` or `null`.
+  `received_at` on this line is the response logging time.
 
 IMAP and SMTP have no per-request status line; their `request` lines carry the
 command. Response lines are not in `GET /test/requests`.
@@ -110,8 +134,9 @@ recorders; the file is in write order.
 ## `command` and `detail` keys per protocol
 
 `detail` is a JSON object. The keys below are the ones scripts can rely on.
-Secrets are never recorded: the log is served unauthenticated, so credentials
-and bodies of auth exchanges are redacted or omitted.
+IMAP and SMTP mask authentication arguments as described below.
+The HTTP logs can include raw queries and selected message, contact
+and calendar data. Treat logs as test data and avoid real credentials.
 
 ### HTTP convention
 
@@ -120,7 +145,9 @@ Graph, Gmail, Google Calendar, People, CalDAV and CardDAV record
 `detail.query` as the raw query string (or `null`). Graph, Gmail, Google
 Calendar and People do so for every request they route, the catchall 404
 included, but not for a request refused for a missing or invalid bearer under
-`[oauth] enforce`.
+`[oauth] enforce`. OneDrive and Google Drive upload session requests
+are logged under `graph` and `gmail` even though their URLs work
+without a bearer.
 
 The contact and calendar body rows covered by this convention are the People,
 Google Calendar, CalDAV, CardDAV, and Graph routes listed below. Each covered
@@ -134,10 +161,18 @@ writes such as delete and move retain their documented identifiers. People
 create/update and Google Calendar create/patch log `detail.body: null` when
 sent an empty body. Gmail's sendAs PATCH uses the same body format.
 
+### Discovery
+
+[Discovery](protocols/discovery.md) records `webfinger`,
+`openid-configuration` or `autoconfig` under `discovery`.
+`detail.prefix` is the matched prefix without a leading slash.
+`resource` and `rel` appear when supplied as query parameters.
+The row precedes fixture lookup, so an unknown prefix can appear.
+
 ### JMAP
 
-One row per method call, so a batched envelope of 16 calls gives 16 rows (all
-with the same `received_at`).
+An accepted `POST /jmap/api` envelope gives one row per method call.
+All calls in that envelope share the same `received_at`.
 
 - `command`: the method name, e.g. `"Mailbox/get"`, `"Email/query"`.
 - `detail.call_id`: the call's `callId`.
@@ -151,11 +186,13 @@ with the same `received_at`).
 Filters and result references are deliberately not recorded.
 
 `POST /jmap/upload/{accountId}` records `command` `"Blob/upload"` with
-`detail.account_id`.
+`detail.account_id`. Session opens, JMAP blob downloads, OAuth
+requests and `/test/*` calls have no dispatch rows. Look for their
+response lines on disk. [Linked files](#file-downloads) log separately.
 
 ### IMAP
 
-One row per command line, even when `UID FETCH 1:*` matches many messages.
+One row per dispatched command line, even when `UID FETCH 1:*` matches many messages.
 
 - `command`: the verb in upper case; `UID` commands include the sub-verb
   (`"UID FETCH"`, `"UID SEARCH"`, `"UID STORE"`). A bare `UID` records as
@@ -164,11 +201,11 @@ One row per command line, even when `UID FETCH 1:*` matches many messages.
 - `detail.args`: the rest of the line, except `LOGIN` records `""` and
   `AUTHENTICATE` records only the mechanism token. The SASL continuation line
   is never recorded. A command with client literals is recorded once, whole,
-  each literal in its wire form `{n}\r\n<payload>`. `APPEND` records
-  `"<mailbox>" <n> octets` instead (empty when the command does not parse),
-  with the mailbox still in its wire encoding. A line refused while being
-  framed (oversized literal, `{n+}`, non-UTF-8) is answered `BAD` and not
-  recorded.
+  each literal rendered as `{n}\r\n<payload>` even when sent with
+  `{n+}`. `APPEND` records `"<mailbox>" <n> octets` instead (empty
+  when the command does not parse), with the mailbox still in its
+  wire encoding. Framing failures produce no row. See [IMAP](protocols/imap.md)
+  for literal limits and capability requirements.
 - `detail.attrs` (`UID FETCH` only): the parsed FETCH item list as an array of
   labels: `"UID"`, `"FLAGS"`, `"INTERNALDATE"`, `"RFC822.SIZE"`,
   `"ENVELOPE"`, `"MODSEQ"`, `"BODYSTRUCTURE"`, `"RFC822"`, `"RFC822.HEADER"`,
@@ -180,8 +217,9 @@ One row per command line, even when `UID FETCH 1:*` matches many messages.
   `"BODY[]<0.4194304>"`. The array is empty when the list fails to parse; the
   raw line is still in `detail.args`.
 - `detail.body` (`UID FETCH` only): `true` when any item asks for message bytes
-  (`BODY[...]` and `RFC822*`), `false` for metadata-only fetches. It lets a
-  script assert "no body refetch" while permitting a flag-only pass.
+  (`BODY[...]`, `RFC822`, `RFC822.HEADER` and `RFC822.TEXT`), `false` for metadata-only fetches. It lets a
+  script detect requests for bytes, including headers. `RFC822.SIZE`
+  alone is metadata. An unparseable list also gives `false`.
 
 ### SMTP
 
@@ -202,21 +240,24 @@ One row per command line, even when `UID FETCH 1:*` matches many messages.
 - `SUBMISSION`: the attempt's one terminal row. `detail.attempt` joins it to
   `DATA_END`. `detail.outcome` is `"accepted"` (with `seq`, and one of `file`,
   `spool_error` or `spool: "off"`), `"refused"` (with `code`), or `"dropped"`.
+  A disconnect with `record = true` counts as `"accepted"`.
+  Attempt and sequence numbers survive an in-process reset.
 - `SPOOL`: one row at startup (no connection) giving the spool's state:
   `{dir}`, `{dir, error}` or `{disabled: true}`.
 
 The `SUBMISSION` and `SPOOL` fields are specified with the spool in
-`docs/protocols/smtp.md`.
+[SMTP](protocols/smtp.md#submission-spool).
 
 ### Microsoft Graph
 
-- Every request: the HTTP convention above.
+- Graph follows the HTTP convention above, once per `POST /v1.0/$batch`.
+  Its individual items do not get separate HTTP rows.
 - A successful direct message `PATCH` on `/v1.0/me/messages/{id}` or
   `/v1.0/users/{user}/messages/{id}` carrying the `SystemTime 0x3FEF`
   extended property appends an acknowledgement with `command`
   `"deferred-send"`, `detail.message_id` (the path id) and `detail.hold_until`
   (the release time string as sent), and no connection id. A failed `PATCH` or
-  a refused `$batch` stamp records nothing.
+  a refused `$batch` stamp adds no acknowledgement.
 - Event writes append a row with the same method and path as the HTTP row.
   The path preserves percent-encoding and the scope used in the request
   (`/v1.0/me/...` or `/v1.0/users/{userId}/...`):
@@ -225,8 +266,9 @@ The `SUBMISSION` and `SPOOL` fields are specified with the spool in
     records the route as addressed, without a calendar id.
   - `DELETE` event: `detail.id`.
   - RSVP `POST .../events/{event}/{accept|decline|tentativelyAccept}`:
-    `detail.event`, `detail.action`, and `detail.response`, the resolved
-    `responseStatus.response` recorded for the authenticated attendee.
+    `detail.event`, `detail.action`, and `detail.response`, the
+    `responseStatus.response` the action asks for. The row records the request,
+    so it exists even when the event lookup then answers 404.
 - Master category writes (`POST`, `PATCH`, `DELETE` on
   `/v1.0/me/outlook/masterCategories[/{id}]` and
   `/v1.0/users/{userId}/outlook/masterCategories[/{id}]`) append a row
@@ -243,8 +285,9 @@ row, so only the HTTP-convention row exists.
   `detail.body`, `detail.account` (the bearer-resolved account) and
   `detail.sendAsEmail`, recorded before the not-found check so a mis-targeted
   write is still visible. Its `command` has the same encoded path as the
-  normal request row, while `detail.sendAsEmail` is the decoded address. No
-  other Gmail route adds a second row.
+  normal request row, while `detail.sendAsEmail` is the decoded address. A
+  request answered by a Lua callback, or refused for invalid JSON, gets no
+  such row. No other Gmail route adds a second row.
 
 ### Google Calendar
 
@@ -289,13 +332,16 @@ row, so only the HTTP-convention row exists.
 
 ### EWS
 
-`command` is the dispatched operation, and `detail` is an empty object, on the
-EWS listener and the Graph co-mount alike. The protocol tag is always `"ews"`
-and no connection id is recorded.
+Both mounts use `ews`, an empty `detail` and no connection id.
+Recognized SOAP operations log `POST /EWS <operation>`, for example
+`POST /EWS FindItem`. An unrecognized operation has no dispatch row.
+Canonical Autodiscover requests use `POST /autodiscover/autodiscover.svc`
+for SOAP and `POST /autodiscover/autodiscover.xml` for POX.
+Other Autodiscover paths use `POST <path>`.
 
 ### File downloads
 
-`download` rows record every `GET /files/{id}[/{name}]`, before any staged
+`download` rows record GET and HEAD on `/files/{id}[/{name}]`, before any staged
 delay, with `command` `"GET /files/{id}"` (the name segment dropped) and:
 
 - `detail.id`: the requested download id.
@@ -320,13 +366,12 @@ own row (other requests can log in between). It has no connection id.
 - `detail.request`: the request line (`"<METHOD> <path>"`).
 - `detail.applied`: `true` on success, with `detail.state` the post-mutation
   primary state token.
-- On failure `applied` is `false` and `detail.error` says why: the script was
-  exhausted, or the cursor was not at the named step (then also
-  `detail.status`). Both are authoring faults, recorded rather than swallowed
-  because a trigger that quietly did nothing leaves a race gate passing while
-  proving nothing.
+- On failure `applied` is `false`. Exhaustion gives a string
+  `detail.error`. A cursor mismatch or rejected operation gives the
+  step error object in `detail.error` and its HTTP code in `detail.status`.
+  Check this row even if the triggering request succeeded.
 
-With `hold_until`, the ANNOUNCE row also carries an integer
+With `hold_until`, a successful ANNOUNCE row also carries an integer
 `detail.barrier_id`, and the held request's own row lists its ids in
 `detail.barrier_ids` before it waits. When the hold ends, an
 `ANNOUNCE BARRIER <step id>` row is appended under the held request's protocol

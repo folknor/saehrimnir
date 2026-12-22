@@ -507,6 +507,45 @@ fn outputs_on_spool_names_are_refused_at_startup() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+#[test]
+fn request_log_collisions_fail_before_publication() {
+    let scratch = unique_scratch_dir("log-collisions");
+    let ready = scratch.join("ready");
+    let cert = scratch.join("tls-cert.pem");
+    let fixture = scratch.join("source.toml");
+    let original = std::fs::read(fixture_path()).unwrap();
+    std::fs::write(&fixture, &original).unwrap();
+    let alias = scratch.join("alias");
+    std::os::unix::fs::symlink("tls-cert.pem", &alias).unwrap();
+    let hard = scratch.join("hard");
+    std::fs::hard_link(&fixture, &hard).unwrap();
+
+    for log in [
+        ready.clone(),
+        cert.clone(),
+        fixture.clone(),
+        alias,
+        hard,
+        scratch.join(".ready.tmp"),
+        scratch.join(".tls-cert.pem.tmp"),
+    ] {
+        let child = Command::new(binary())
+            .args(["--listeners", "jmap", "--fixture"])
+            .arg(&fixture)
+            .arg("--readiness-file")
+            .arg(&ready)
+            .arg("--request-log-file")
+            .arg(&log)
+            .spawn()
+            .unwrap();
+        let status = wait_with_timeout(child, Duration::from_secs(5)).expect("exits");
+        assert!(!status.success(), "{log:?} must be refused");
+        assert!(!ready.exists() && !cert.exists());
+        assert_eq!(std::fs::read(&fixture).unwrap(), original);
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 /// `--request-log-file` overrides the default location;
 /// `--no-request-log` writes nothing.
 #[test]
@@ -588,6 +627,17 @@ fn binary_serves_lua_fixture_identically() {
         .send()
         .expect("GET /jmap/session");
     assert!(resp.status().is_success());
+
+    let identity: serde_json::Value = reqwest::blocking::Client::new()
+        .get(format!(
+            "http://127.0.0.1:{jmap_port}/test/fixture/identity"
+        ))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(identity["path"], lua_fixture.to_str().unwrap());
 
     send_sigterm(guard.pid());
     let child = guard.into_inner();

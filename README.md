@@ -1,124 +1,71 @@
 # sæhrimnir
 
-Deterministic mock email-protocol server. The boar that's slaughtered
-every evening and resurrected every morning - fitting for a
-fixture-driven test peer that comes up identical on every spawn.
+A local mock server for testing mail, calendar and contact sync. Start it
+with a TOML or Lua fixture, point your client at the loopback ports and
+inspect what it sent. The listeners share one dataset, so you can deliver
+a message, mark it read over IMAP and check the result over JMAP. Restart
+to replay the fixture from scratch.
 
-Used by ratatoskr's sync tests and orchestrated by brokkr. Each
-protocol projects from the same fixture, authored in TOML or Lua.
-The same fixture and request sequence produce deterministic protocol
-responses. Protocol writes and scripted changes can advance fixture
-state during a run.
+## Try an incremental sync
+
+From a checkout with Brokkr and the Rust toolchain installed, run
+
+```sh
+bin=$(brokkr build saehrimnir --debug) &&
+mkdir -p .smoke &&
+run_dir=$(mktemp -d .smoke/run.XXXXXXXX) &&
+echo "Readiness file: $run_dir/ready" &&
+"$bin" --fixture fixtures/jmap-incremental.toml --readiness-file "$run_dir/ready"
+```
+
+Leave the server running. Each line of the readiness file gives a listener
+name and a port. Use `127.0.0.1` and the `IMAP` port with STARTTLS, or
+open `http://127.0.0.1:<JMAP-port>/jmap/session`. For this fixture the
+login is `test@example.com` with any test password. Trust the run's
+`tls-cert.pem` for TLS. Use synthetic data and credentials. The test
+endpoints require no authentication.
+
+1. Sync the Inbox. It starts with "Welcome" and "Status update".
+2. On the JMAP port, send `POST /test/fixture/step` with
+   `Content-Type: application/json` and body `{"expect":"new"}`.
+3. Sync again. Look for "Lunch?" and inspect `GET /test/requests?stable=true`
+   to check which calls the client made. The next steps are `change`,
+   `delete` and `move`.
+4. Stop the server with Ctrl-C. The run directory retains the request
+   log, certificate and any spooled SMTP submissions.
+
+The [harness example](docs/orchestration.md#run-a-sync-check) automates
+startup, port discovery, the first step and shutdown with Python.
+
+## User guides
+
+- [Run the server](docs/orchestration.md) covers listener selection,
+  ports, TLS, outputs, reproducible runs and shutdown.
+- [Control a running test](docs/orchestration.md#test-endpoints)
+  covers state snapshots, message injection, steps, push, delays, failures
+  and reset.
+- [Write a fixture](docs/fixture-format.md) covers the shared data model,
+  scripted changes and request triggers in both formats.
+- [Write a Lua scenario](docs/lua.md) covers bulk data, callbacks and
+  scripted exits.
+- [Serve linked files](docs/downloads.md) covers ranges and interrupted
+  downloads.
+- [Read the request log](docs/request-log.md) covers assertions and
+  `requests.jsonl`.
+
+The [example fixtures](fixtures/) live in the repository. If you have
+only the packaged crate, start with the [minimal fixture](docs/fixture-format.md#first-fixture).
 
 ## Protocols
 
-See the [protocol contracts](docs/protocols/) for supported
-commands, routes, authentication, and fixture behavior. Run
-`saehrimnir --help` for the available listeners and port flags.
-
-## Fixtures
-
-Two equivalent authoring formats, dispatched by file extension:
-
-- **TOML** (`fixtures/<name>.toml`): plain declarative config. Easy
-  to read and diff. Static only.
-- **Lua** (`fixtures/<name>.lua`): Lua script run through
-  [dellingr](https://crates.io/crates/dellingr), a pure-Rust
-  deterministic sandboxed Lua VM with cost-bounded execution. The
-  script populates the same in-memory `Fixture` shape via four
-  builders - `fixture({...})`, `account({...})`, `mailbox({...})`,
-  `email({...})` - and runs through the same cross-reference
-  validation pass as the TOML loader. Both produce a byte-identical
-  `Fixture`; `fixtures/jmap-small.{toml,lua}` are the canonical
-  example pair.
-
-Lua scenarios can also register reactive callbacks via
-`on(protocol, command, function)`. The protocol layer consults the
-script before generating its default response; the callback receives
-a `req` table with `call_index` plus protocol-specific fields, and
-can return `{ status = "...", message = "..." }` to override the
-wire response (or `nil` to pass through). See the
-[fixture format](docs/fixture-format.md) for callback details.
-
-Inside callbacks (or at script load), three control helpers are
-also available:
-
-- `wait(ms)` - block the current dispatch for `ms` milliseconds.
-  Useful for latency injection. Other connections queue briefly on
-  the dispatcher mutex but unrelated protocol handling continues.
-- `mock_done()` - signal the runtime to shut the listeners down
-  cleanly (exit 0). First call wins, so a chatty script doesn't
-  override an earlier `mock_fail`.
-- `mock_fail("reason")` - signal a fault exit. The reason is
-  printed to stderr; the process returns a non-zero exit code.
-  Lets brokkr observe scenario success/failure via exit code
-  instead of polling.
-
-For scale-testing scenarios (test sync against tens of thousands of
-emails), `bulk_emails({ count = N, mailbox = "...", seed = ... })`
-generates synthetic emails directly into the fixture without going
-through per-email Lua allocation, and `bulk_threads({ count,
-messages_per_thread, ... })` builds threaded conversations with
-proper `In-Reply-To` / `References` chaining. Templates and pools
-are lifted from ratatoskr's `dev-seed` crate; deterministic via a
-seeded `SmallRng`. `fixtures/jmap-bulk.lua` shows the shape; loads
-10k emails in well under a second on a modern host.
-
-## Where to read
-
-- `AGENTS.md` - project rules, layout, and the `brokkr check` /
-  `scripts/smoke.sh` workflow.
-- `docs/orchestration.md` - how brokkr drives us: lifecycle,
-  sentinel, env vars.
-- `docs/fixture-format.md` - fixture shape and validation rules
-  (shared by the TOML and Lua loaders).
-- [Protocol contracts](docs/protocols/) - wire contracts for the mock listeners.
-
-## Running
-
-Build and run the `saehrimnir` binary:
-
-```sh
-"$(brokkr build saehrimnir)" \
-    --readiness-file .smoke/ready \
-    --fixture fixtures/jmap-small.toml
-```
-
-Each listener takes its own `--<proto>-port` flag. Passing `0`
-(the default) picks an ephemeral port. The readiness sentinel
-records each chosen port as a listener name and port number.
-
-Brokkr's `wait_for_sentinel` watches the file for presence; the
-calling code reads the file to extract the per-protocol port.
-
-`scripts/smoke.sh` builds the binary, boots it, drives protocol requests
-against the live process, sends SIGTERM, and verifies a
-clean exit within the 1-second graceful-shutdown budget.
-
-## Test / admin control plane
-
-A handful of tests-only routes mounted on the JMAP HTTP listener
-let harness scripts inspect and reset the binary's in-memory state
-across cohort cycles without restarting it:
-
-- `GET /test/smtp/submissions` / `DELETE /test/smtp/submissions` -
-  parsed projection of every captured SMTP submission.
-- `GET /test/requests` / `DELETE /test/requests` - cross-protocol
-  request log of protocol dispatch events (`(protocol, command, received_at, detail)`).
-- `GET /test/fixture/identity` - `{ name, path, sha256 }` for the
-  fixture source this process was launched with. The digest covers
-  the file's bytes as read, so a consumer holding its own copy can
-  `sha256sum` it and assert the mock it is driving is the copy it
-  thinks it is driving. Publishing is ours; checking is theirs.
-- `POST /test/fixture/reset` - restore the post-load fixture,
-  rewind the change script, and clear transient test state.
-- `POST /test/fixture/step` - apply the next authored change step
-  and return the resulting fixture state.
-- `POST /test/oauth/invalidate` - drop a token from the OAuth
-  store so subsequent userinfo / bearer-enforced requests reject
-  it.
-
-See `docs/orchestration.md` for the full contract.
+| Client | Wire contracts |
+|---|---|
+| Mail | [JMAP](docs/protocols/jmap.md), [IMAP](docs/protocols/imap.md), [SMTP](docs/protocols/smtp.md) |
+| JMAP extensions | [Calendars](docs/protocols/jmap-calendar.md), [Contacts](docs/protocols/jmap-contacts.md) |
+| Microsoft | [Graph](docs/protocols/graph.md), [EWS](docs/protocols/ews.md) |
+| Google | [Gmail](docs/protocols/gmail.md), [Calendar](docs/protocols/gcal.md), [People](docs/protocols/people.md) |
+| DAV | [CalDAV](docs/protocols/caldav.md), [CardDAV](docs/protocols/carddav.md) |
+| Account setup | [Discovery](docs/protocols/discovery.md), [OAuth](docs/protocols/oauth.md) |
 
 ## License
 

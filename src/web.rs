@@ -369,12 +369,16 @@ impl<S: Sync, T: DeserializeOwned> Extract<S> for Json<T> {
             })
     }
 }
+// A missing media type only means "no JSON" when the body is empty.
+// Check the stream itself so chunked requests cannot lose an expect guard.
 impl<S: Sync, T: DeserializeOwned> Extract<S> for Option<Json<T>> {
     async fn extract(state: &S, req: &mut Request) -> Result<Self, Rejection> {
         if req.headers().contains_key(header::CONTENT_TYPE) {
             Json::extract(state, req).await.map(Some)
-        } else {
+        } else if read_body(req).await?.is_empty() {
             Ok(None)
+        } else {
+            Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
         }
     }
 }

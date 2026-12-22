@@ -204,9 +204,9 @@ pub(crate) fn normalize(
                 Some(DownloadFailure::Status(s))
             }
             (None, Some(t)) => {
-                if t >= content.len() {
+                if t == 0 || t >= content.len() {
                     return Err(format!(
-                        "download {id:?}: truncate_at {t} must be below the file size {}",
+                        "download {id:?}: truncate_at {t} must be positive and below the file size {}",
                         content.len()
                     ));
                 }
@@ -301,7 +301,7 @@ fn parse_range(value: Option<&str>, total: u64) -> RangeAsk {
     match (first.is_empty(), last.is_empty()) {
         // Suffix range: the last N bytes.
         (true, false) => match parse(last) {
-            Some(0) => RangeAsk::Unsatisfiable,
+            Some(n) if n == 0 || total == 0 => RangeAsk::Unsatisfiable,
             Some(n) => RangeAsk::Span(total.saturating_sub(n), total),
             None => RangeAsk::Whole,
         },
@@ -492,6 +492,7 @@ mod tests {
             ("id = \"a/b\"\nsize = 1", "URL-safe"),
             ("id = \"..\"\nsize = 1", "URL-safe"),
             ("id = \"a\"", "exactly one of"),
+            ("id = \"a\"\nsize = 10\ntruncate_at = 0", "positive"),
             (
                 "id = \"a\"\nsize = 1\ndata_path = \"blobs/sample.txt\"",
                 "exactly one of",

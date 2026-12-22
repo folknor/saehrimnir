@@ -79,12 +79,13 @@ pub(crate) mod ews;
 pub use ews::EwsEvent;
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::fixture::{Presence, RecordKind};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 /// Deterministic stand-in for Pub/Sub's wall-clock `publishTime`. Real
@@ -844,28 +845,50 @@ fn graph_notification(sub: &GraphSubscription, p: &AccountPush) -> Option<Value>
     (!notes.is_empty()).then(|| json!({ "value": notes }))
 }
 
-/// Minimal fire-and-read loopback HTTP/1.1 POST. Targets only plain
-/// `http://` loopback endpoints (the harness's notification receivers);
-/// the response is read to EOF and discarded. Hand-rolled to avoid
-/// pulling a full HTTP client into the binary - the project hand-rolls
-/// its other small wire surfaces (base64url, CalDAV XML) for the same
-/// reason.
-async fn deliver_post(url: &str, content_type: &str, body: Vec<u8>) -> Result<(), String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("unsupported url scheme (want http://): {url}"))?;
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let host_port = if authority.contains(':') {
-        authority.to_string()
+/// Pin the destination before connecting. Never resolve user-supplied
+/// hostnames, even for localhost. Both push transports share this gate.
+fn loopback_receiver(url: &str) -> Result<(http::Uri, SocketAddr), &'static str> {
+    let uri: http::Uri = url.parse().map_err(|_| "invalid receiver URL")?;
+    if uri.scheme() != Some(&http::uri::Scheme::HTTP) {
+        return Err("expected an http:// receiver");
+    }
+    let authority = uri.authority().ok_or("missing receiver authority")?;
+    let host = authority.host();
+    let port = if authority.as_str() == host {
+        80
     } else {
-        format!("{authority}:80")
+        authority
+            .as_str()
+            .strip_prefix(host)
+            .and_then(|s| s.strip_prefix(':'))
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or("invalid receiver authority")?
     };
-    let mut stream = tokio::net::TcpStream::connect(&host_port)
+    let ip = if host.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        host.strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host)
+            .parse::<IpAddr>()
+            .map_err(|_| "expected a loopback receiver")?
+    };
+    if !ip.is_loopback() {
+        return Err("expected a loopback receiver");
+    }
+    Ok((uri, SocketAddr::new(ip, port)))
+}
+
+/// Plain HTTP/1.1 POST. Read the reply to EOF without following redirects.
+async fn deliver_post(url: &str, content_type: &str, body: Vec<u8>) -> Result<(), String> {
+    let (uri, addr) = loopback_receiver(url)?;
+    let authority = uri.authority().expect("validated receiver authority");
+    let path = uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    let mut stream = tokio::net::TcpStream::connect(addr)
         .await
-        .map_err(|e| format!("connect {host_port}: {e}"))?;
+        .map_err(|e| format!("connect {addr}: {e}"))?;
     let head = format!(
         "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -876,9 +899,7 @@ async fn deliver_post(url: &str, content_type: &str, body: Vec<u8>) -> Result<()
         .map_err(|e| e.to_string())?;
     stream.write_all(&body).await.map_err(|e| e.to_string())?;
     stream.flush().await.map_err(|e| e.to_string())?;
-    let mut sink = Vec::new();
-    stream
-        .read_to_end(&mut sink)
+    tokio::io::copy(&mut stream, &mut tokio::io::sink())
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -887,6 +908,27 @@ async fn deliver_post(url: &str, content_type: &str, body: Vec<u8>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_targets_are_pinned_to_loopback() {
+        for (url, address) in [
+            ("http://localhost/notify", "127.0.0.1:80"),
+            ("http://127.0.0.2:9000/notify?x=1", "127.0.0.2:9000"),
+            ("http://[::1]:8181/", "[::1]:8181"),
+        ] {
+            assert_eq!(loopback_receiver(url).unwrap().1.to_string(), address);
+        }
+        for url in [
+            "https://localhost/",
+            "http://example.test/",
+            "http://192.0.2.1/",
+            "http://[2001:db8::1]/",
+            "http://localhost:65536/",
+            "http://user@localhost/",
+        ] {
+            assert!(loopback_receiver(url).is_err(), "{url}");
+        }
+    }
 
     #[test]
     fn jmap_frame_gates_calendar_and_contacts() {

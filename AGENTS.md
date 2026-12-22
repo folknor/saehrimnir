@@ -16,9 +16,11 @@ Durable facts live in three places, and this file only points at them:
 - **Protocol contracts:** `docs/protocols/<protocol>.md`, one per
   protocol (`jmap`, `imap`, `smtp`, `graph`, `gmail`, `gcal`, `people`,
   `caldav`, `carddav`, `ews`, `oauth`, `discovery`). What the mock
-  accepts, answers and guarantees on the wire.
+  accepts, answers and guarantees on the wire. JMAP also has
+  `docs/protocols/jmap-calendar.md` and `docs/protocols/jmap-contacts.md`.
 - **Other contracts:** `docs/fixture-format.md` (fixture shape and
-  validation, shared by the TOML and Lua loaders),
+  validation, shared by the TOML and Lua loaders), `docs/lua.md`
+  (builders, callbacks and exit helpers),
   `docs/orchestration.md` (lifecycle, readiness sentinel, CLI,
   the `/test/*` control plane), `docs/downloads.md`
   (`[[download]]` files), `docs/request-log.md` (the `/test/requests`
@@ -34,14 +36,17 @@ reaching for the siblings (`../ratatoskr`, `../brokkr`).
 
 ## Project constraints
 
-- Determinism: same fixture in, byte-stable bytes out. No clocks, no
-  random ids, no unsorted iteration in anything a response is built
-  from; JSON goes through `serde_json::Map` (BTreeMap-backed). The
-  opt-in exceptions (relative fixture timestamps, `--uidvalidity-epoch`,
-  request-log `received_at`) are documented where they live.
-- Auth is opt-in: every protocol accepts any credential by default.
-  `[oauth] enforce = true` turns on RFC 6750 bearer enforcement on the
-  HTTP listeners; IMAP and SMTP keep their always-accept auth.
+- Keep fixture projections byte-stable for fixed inputs, runtime settings
+  and request order. Avoid clocks, random ids and unsorted iteration.
+  JSON uses `serde_json::Map` (BTreeMap-backed). Account for ephemeral
+  ports, fresh TLS certificates, time anchors, UIDVALIDITY offsets,
+  log and submission timestamps and concurrent request order. See
+  `docs/orchestration.md` under Reproducible runs.
+- `[oauth] enforce = true` enables bearer checks on protected HTTP routes.
+  Credentials can select an account even with enforcement off. Userinfo
+  always checks its bearer. Public routes include `/test/*` and `/files/*`.
+  See `docs/protocols/oauth.md` for coverage and exceptions. IMAP and
+  SMTP have their own authentication and account selection rules.
 - Every resource belongs to an account; every read and write is
   scoped to one. State is per account: a mutation advances only the
   logs of the accounts it touched.
@@ -63,8 +68,8 @@ reaching for the siblings (`../ratatoskr`, `../brokkr`).
 - `src/fixture.rs`, `src/fixture/` - the canonical model, loaders'
   shared normalizer, change logs; `src/lua.rs` the Lua loader and
   callback dispatcher; `src/scenario.rs` dispatch by extension.
-- One module or directory per protocol: `src/jmap*.rs` and
-  `src/jmap_calendar/`, `src/imap.rs`, `src/smtp*.rs`, `src/graph/`,
+- One module or directory per protocol: `src/jmap*.rs`, `src/jmap/`,
+  `src/jmap_calendar/`, `src/imap.rs`, `src/imap/`, `src/smtp*.rs`, `src/graph/`,
   `src/gmail/` (with co-mounted Google Drive), `src/gcal/`,
   `src/people/`, `src/caldav/`, `src/carddav/`, `src/ews/`,
   `src/oauth.rs`, `src/discovery.rs`, `src/downloads.rs`.

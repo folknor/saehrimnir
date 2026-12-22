@@ -198,6 +198,22 @@ async fn history(jmap_gmail: &saehrimnir::web::Router) -> Value {
 }
 
 #[tokio::test]
+async fn untyped_watch_does_not_install_default_filters_or_publish() {
+    let shared = load_shared("fixtures/backfill-race-created.lua");
+    let response = gmail_router(&shared)
+        .oneshot(
+            Request::post("/gmail/v1/users/me/watch")
+                .body(Body::from(r#"{"labelIds":["INBOX"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert!(shared.push.gmail_watch_get("account-1").is_none());
+    assert!(shared.push.pubsub_messages().is_empty());
+}
+
+#[tokio::test]
 async fn created_is_announced_mid_walk_and_also_served_by_a_later_page() {
     let (jmap, gmail_app) = routers("fixtures/backfill-race-created.lua");
     watch(&gmail_app).await;

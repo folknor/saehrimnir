@@ -397,11 +397,9 @@ async fn reset_fixture(State(state): State<AppState>) -> Response {
 
 /// `GET /test/latency` -> 200 + JSON snapshot of the per-protocol
 /// latency map. Empty object when unset (the default). Keys are
-/// `"global"` plus the protocol tags (`"jmap"` / `"imap"` /
-/// `"smtp"` / `"graph"` / `"gmail"`); values are milliseconds.
-async fn get_latency(State(state): State<AppState>) -> Json<Value> {
-    let snap = state.shared.latency.snapshot();
-    Json(json!(snap))
+/// `"global"` plus configured tags. Values are milliseconds.
+async fn get_latency(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.shared.latency.snapshot())
 }
 
 /// Upper bound on a single latency knob. Anything above this is a
@@ -438,6 +436,7 @@ async fn set_latency(State(state): State<AppState>, body: Option<Json<Value>>) -
                 .into_response();
         }
     };
+    let mut changes = Vec::new();
     if let Some(g) = body_obj.get("global_ms") {
         let n = match g.as_u64() {
             Some(n) => n,
@@ -464,7 +463,7 @@ async fn set_latency(State(state): State<AppState>, body: Option<Json<Value>>) -
             )
                 .into_response();
         }
-        state.shared.latency.set("global", n);
+        changes.push(("global", n));
     }
     if let Some(per) = body_obj.get("per_protocol") {
         let map = match per.as_object() {
@@ -516,10 +515,10 @@ async fn set_latency(State(state): State<AppState>, body: Option<Json<Value>>) -
                 )
                     .into_response();
             }
-            state.shared.latency.set(k, n);
+            changes.push((k.as_str(), n));
         }
     }
-    Json(json!(state.shared.latency.snapshot())).into_response()
+    Json(state.shared.latency.update(&changes)).into_response()
 }
 
 // ── Test-only forced session-open failure ───────────────────────────

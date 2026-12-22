@@ -196,6 +196,60 @@ async fn fixture_step_walks_new_change_delete_move_through_email_changes() {
 }
 
 #[tokio::test]
+async fn fixture_step_missing_content_type_cannot_bypass_expect() {
+    let (router, _) = router();
+    for (body, status) in [
+        (
+            Body::from(r#"{"expect":"wrong"}"#),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (Body::empty(), StatusCode::OK),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(Request::post("/test/fixture/step").body(body).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status);
+        if status == StatusCode::OK {
+            assert_eq!(body_json(resp).await["step"], "new");
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_latency_patch_leaves_all_settings_unchanged() {
+    let (router, _) = router();
+    for (body, status) in [
+        (
+            json!({"global_ms": 7, "per_protocol": {"graph": 10}}),
+            StatusCode::OK,
+        ),
+        (
+            json!({"global_ms": 0, "per_protocol": {"graph": 0, "imap": 60001}}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::post("/test/latency")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status);
+    }
+    let resp = router
+        .oneshot(Request::get("/test/latency").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(body_json(resp).await, json!({"global": 7, "graph": 10}));
+}
+
+#[tokio::test]
 async fn fixture_step_expect_mismatch_returns_409_without_advancing() {
     let (app, _handle) = router();
 
