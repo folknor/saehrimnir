@@ -676,7 +676,7 @@ async fn find_item_lists_folder_items() {
 }
 
 #[tokio::test]
-async fn find_item_limits_from_and_is_read_to_messages() {
+async fn legacy_item_reads_limit_message_fields_to_messages() {
     let (fixture, app) = writes_app();
     // Keep a legacy public_item in each folder so all three use the mail projection.
     fixture
@@ -689,10 +689,10 @@ async fn find_item_limits_from_and_is_read_to_messages() {
         .folder_class = "IPF.Contact.Team".into();
 
     let fields = r#"<t:FieldURI FieldURI="message:From"/><t:FieldURI FieldURI="message:IsRead"/>"#;
-    for (folder, element) in [
-        ("pf-rw", "Message"),
-        ("pf-cal", "CalendarItem"),
-        ("pf-ro", "Contact"),
+    for (folder, id, element) in [
+        ("pf-rw", "pi-rw-1", "Message"),
+        ("pf-cal", "pi-cal-1", "CalendarItem"),
+        ("pf-ro", "pubitem-5", "Contact"),
     ] {
         for request in [
             format!(
@@ -705,6 +705,21 @@ async fn find_item_limits_from_and_is_read_to_messages() {
             assert!(out.contains(&format!("<t:{element}><t:ItemId ")), "{out}");
             assert_eq!(out.contains("<t:From>"), element == "Message", "{out}");
             assert_eq!(out.contains("<t:IsRead>"), element == "Message", "{out}");
+        }
+
+        let out = ews(
+            &app,
+            &format!(r#"<m:GetItem><m:ItemShape><t:BaseShape>AllProperties</t:BaseShape></m:ItemShape>
+<m:ItemIds><t:ItemId Id="{id}"/></m:ItemIds></m:GetItem>"#),
+        )
+        .await;
+        assert!(out.contains(&format!("<t:{element}><t:ItemId ")), "{out}");
+        for field in ["From", "ToRecipients", "IsRead"] {
+            assert_eq!(
+                out.contains(&format!("<t:{field}>")),
+                element == "Message",
+                "{out}"
+            );
         }
     }
 }

@@ -182,11 +182,9 @@ so an authored id holding `&` resolves when a client escapes it.
   ItemId, ParentFolderId, ItemClass, Subject, `Body`, `Attachments`
   (metadata only, omitted when there are none), DateTimeReceived,
   Categories (omitted when empty), DateTimeCreated, `HasAttachments`, Flag
-  (`FlagStatus` `Flagged` / `NotFlagged`), ToRecipients and From.
-  Legacy `[[public_item]]` hydration emits ToRecipients and From even
-  on calendar and contact elements. Only messages carry IsRead.
-  Omitted fixture timestamps are
-  absent from the response. The shape ignores `BaseShape`: an
+  (`FlagStatus` `Flagged` / `NotFlagged`). Only message elements carry
+  ToRecipients, From and IsRead. Omitted fixture timestamps are absent
+  from the response. The shape ignores `BaseShape`: an
   `IdOnly` plus `item:Categories` observation (the client's category
   read-before-write) gets the full item, which the client tolerates. A
   mail `GetItem` body that is not a strictly parsed SOAP request is

@@ -974,17 +974,26 @@ fn get_item(state: &AppState, body: &str) -> Response {
         match public_read::item(&fixture, selector) {
             Ok(Item::Pim(item)) => messages.push_str(&public_pim::get(item, &shape)),
             Ok(Item::Mail(folder, it)) => {
-                let recipients: String = it
-                    .to
-                    .iter()
-                    .map(|a| {
-                        format!(
-                            "<t:Mailbox><t:EmailAddress>{}</t:EmailAddress></t:Mailbox>",
-                            xml::escape(&a.email)
-                        )
-                    })
-                    .collect();
                 let (class, element) = item_class_for(&folder.folder_class);
+                let message_addresses = if element == "Message" {
+                    let recipients: String = it
+                        .to
+                        .iter()
+                        .map(|a| {
+                            format!(
+                                "<t:Mailbox><t:EmailAddress>{}</t:EmailAddress></t:Mailbox>",
+                                xml::escape(&a.email)
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "<t:ToRecipients>{recipients}</t:ToRecipients>\
+<t:From><t:Mailbox><t:EmailAddress>{}</t:EmailAddress></t:Mailbox></t:From>",
+                        xml::escape(&it.from.email)
+                    )
+                } else {
+                    String::new()
+                };
                 let (categories, flag, is_read) = item_state_xml(it, element);
                 // Child order follows the EWS ItemType then MessageType
                 // sequence: ... Subject, Body, Attachments,
@@ -1000,14 +1009,11 @@ fn get_item(state: &AppState, body: &str) -> Response {
 {body}{attachments}\
 {received}{categories}{created}\
 <t:HasAttachments>{has_attachments}</t:HasAttachments>{flag}\
-<t:ToRecipients>{recipients}</t:ToRecipients>\
-<t:From><t:Mailbox><t:EmailAddress>{}</t:EmailAddress></t:Mailbox></t:From>\
-{is_read}</t:{element}></m:Items></m:GetItemResponseMessage>",
+{message_addresses}{is_read}</t:{element}></m:Items></m:GetItemResponseMessage>",
                     xml::escape(&it.id),
                     xml::escape(&it.folder_id),
                     xml::escape(&class),
                     xml::escape(&it.subject),
-                    xml::escape(&it.from.email),
                     received = public_mail::timestamp_xml("DateTimeReceived", it.received_at),
                     created = public_mail::timestamp_xml("DateTimeCreated", it.created_at),
                     ck = item_change_key(it),
