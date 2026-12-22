@@ -1397,46 +1397,71 @@ async fn request_log_records_one_read_row_and_flat_write_bodies() {
         (
             "POST",
             "/v1/people:createContact?personFields=names",
-            create_body.clone(),
+            Some(create_body.clone()),
             json!({"body": create_body}),
         ),
         (
             "PATCH",
-            "/v1/people/contact-001:updateContact?updatePersonFields=names",
-            update_body.clone(),
+            "/v1/people/people%2Fcontact-001:updateContact?updatePersonFields=names",
+            Some(update_body.clone()),
             json!({"updatePersonFields": "names", "body": update_body}),
         ),
         (
             "POST",
             "/v1/people:createContact?personFields=names",
-            large_contact.clone(),
+            Some(large_contact.clone()),
             json!({"body": large_contact_marker}),
         ),
         (
             "PATCH",
-            "/v1/people/contact-001:updateContact?updatePersonFields=biographies",
-            large_contact,
+            "/v1/people/people%2Fcontact-001:updateContact?updatePersonFields=biographies",
+            Some(large_contact),
             json!({"updatePersonFields": "biographies", "body": large_contact_marker}),
         ),
         (
             "PATCH",
-            "/v1/people/contact-001:updateContactPhoto",
-            photo_body.clone(),
+            "/v1/people/people%2Fcontact-001:updateContactPhoto",
+            Some(photo_body.clone()),
             json!({"id": "contact-001", "body": photo_body}),
         ),
         (
             "PATCH",
-            "/v1/people/contact-001:updateContactPhoto",
-            large_photo.clone(),
+            "/v1/people/people%2Fcontact-001:updateContactPhoto",
+            Some(large_photo.clone()),
             json!({
                 "id": "contact-001",
                 "body": {"truncated": true, "size": large_photo.to_string().len()}
             }),
         ),
+        (
+            "POST",
+            "/v1/people:createContact",
+            None,
+            json!({"body": null}),
+        ),
+        (
+            "PATCH",
+            "/v1/people/people%2Fcontact-001:updateContact?updatePersonFields=names",
+            None,
+            json!({"updatePersonFields": "names", "body": null}),
+        ),
+        (
+            "DELETE",
+            "/v1/people/people%2Fcontact-001:deleteContactPhoto",
+            None,
+            json!({"id": "contact-001"}),
+        ),
+        (
+            "DELETE",
+            "/v1/people/people%2Fcontact-001:deleteContact",
+            None,
+            json!({"id": "contact-001"}),
+        ),
     ];
     for (method, uri, body, expected) in cases {
         shared.request_log.clear();
-        send_json(&r, method, uri, &body).await;
+        let body = body.map_or_else(Body::empty, |value| Body::from(value.to_string()));
+        request(&r, method, uri, body, Some("application/json")).await;
         let (path, query) = uri
             .split_once('?')
             .map_or((uri, None), |(p, q)| (p, Some(q)));
@@ -1452,7 +1477,7 @@ async fn request_log_records_one_read_row_and_flat_write_bodies() {
     let (status, _) = request(
         &r,
         "PATCH",
-        "/v1/people/contact-001:updateContactPhoto",
+        "/v1/people/people%2Fcontact-001:updateContactPhoto",
         Body::empty(),
         Some("application/json"),
     )

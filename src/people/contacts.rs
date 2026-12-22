@@ -58,7 +58,7 @@ use std::collections::BTreeSet;
 use axum::{
     Router,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, Uri},
     response::Response,
     routing::{get, post},
 };
@@ -1370,6 +1370,7 @@ struct WriteParams {
 /// shapes the response and defaults to every field.
 async fn create_contact(
     State(state): State<AppState>,
+    uri: Uri,
     headers: HeaderMap,
     Query(params): Query<WriteParams>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
@@ -1382,7 +1383,7 @@ async fn create_contact(
     };
     state.shared.request_log.record_with_conn(
         "people",
-        "POST /v1/people:createContact".to_string(),
+        format!("POST {}", uri.path()),
         crate::request_log::body_detail(&parsed),
         connection_id,
     );
@@ -1496,6 +1497,7 @@ async fn create_contact(
 /// `:updateContactPhoto` stores a photo (see `update_contact_photo`).
 async fn patch_person(
     State(state): State<AppState>,
+    uri: Uri,
     headers: HeaderMap,
     Path(spec): Path<String>,
     Query(params): Query<WriteParams>,
@@ -1504,7 +1506,7 @@ async fn patch_person(
 ) -> Response {
     if let Some(resource_name) = spec.strip_suffix(":updateContactPhoto") {
         let id = fixture_contact_id(resource_name).to_string();
-        return update_contact_photo(state, headers, id, connection_id, body).await;
+        return update_contact_photo(state, uri, headers, id, connection_id, body).await;
     }
     let Some(resource_name) = spec.strip_suffix(":updateContact") else {
         return error(
@@ -1523,7 +1525,7 @@ async fn patch_person(
     detail["updatePersonFields"] = json!(params.update_person_fields);
     state.shared.request_log.record_with_conn(
         "people",
-        format!("PATCH /v1/people/{id}:updateContact"),
+        format!("PATCH {}", uri.path()),
         detail,
         connection_id,
     );
@@ -1665,6 +1667,7 @@ fn presented_etag(body: &Value, contact_id: &str) -> Result<String, String> {
 /// moves with the write.
 async fn update_contact_photo(
     state: AppState,
+    uri: Uri,
     headers: HeaderMap,
     id: String,
     connection_id: Option<u64>,
@@ -1681,7 +1684,7 @@ async fn update_contact_photo(
     detail["id"] = json!(id);
     state.shared.request_log.record_with_conn(
         "people",
-        format!("PATCH /v1/people/{id}:updateContactPhoto"),
+        format!("PATCH {}", uri.path()),
         detail,
         connection_id,
     );
@@ -1764,6 +1767,7 @@ struct DeleteParams {
 /// `personFields` is given, else `{}`.
 async fn delete_contact_photo(
     state: AppState,
+    uri: Uri,
     headers: HeaderMap,
     id: String,
     params: DeleteParams,
@@ -1772,7 +1776,7 @@ async fn delete_contact_photo(
     let account_id = bearer_account(&state, &headers);
     state.shared.request_log.record_with_conn(
         "people",
-        format!("DELETE /v1/people/{id}:deleteContactPhoto"),
+        format!("DELETE {}", uri.path()),
         json!({ "id": id }),
         connection_id,
     );
@@ -1837,6 +1841,7 @@ async fn delete_contact_photo(
 /// `:deleteContactPhoto` clears its photo.
 async fn delete_person(
     State(state): State<AppState>,
+    uri: Uri,
     headers: HeaderMap,
     Path(spec): Path<String>,
     Query(params): Query<DeleteParams>,
@@ -1844,7 +1849,7 @@ async fn delete_person(
 ) -> Response {
     if let Some(resource_name) = spec.strip_suffix(":deleteContactPhoto") {
         let id = fixture_contact_id(resource_name).to_string();
-        return delete_contact_photo(state, headers, id, params, connection_id).await;
+        return delete_contact_photo(state, uri, headers, id, params, connection_id).await;
     }
     let account_id = bearer_account(&state, &headers);
     let Some(resource_name) = spec.strip_suffix(":deleteContact") else {
@@ -1857,7 +1862,7 @@ async fn delete_person(
     let id = fixture_contact_id(resource_name).to_string();
     state.shared.request_log.record_with_conn(
         "people",
-        format!("DELETE /v1/people/{id}:deleteContact"),
+        format!("DELETE {}", uri.path()),
         json!({ "id": id }),
         connection_id,
     );

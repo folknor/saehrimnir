@@ -242,7 +242,8 @@ row, so only the HTTP-convention row exists.
 ### Google Calendar
 
 - Every request: the HTTP convention above.
-- Event writes append a row: `POST .../events` and `PATCH .../events/{id}`
+- Event writes append a row with the same encoded path in `command` as the
+  normal request row. `POST .../events` and `PATCH .../events/{id}`
   record `detail.body`; `DELETE .../events/{id}` records `detail.id`;
   `POST .../events/{id}/move` records `detail.id` and `detail.destination`.
 
@@ -250,7 +251,9 @@ row, so only the HTTP-convention row exists.
 
 - Every request: the HTTP convention above.
 - Single-person read `GET /v1/people/{id}` records only the normal request row.
-- Write verbs append a row: `:createContact` records `detail.body`;
+- Write verbs append a row with the same encoded path in `command` as the
+  normal request row. Where present, `detail.id` is the normalized contact
+  ID. `:createContact` records `detail.body`;
   `:updateContact` records `detail.updatePersonFields` and `detail.body`;
   `:updateContactPhoto` records `detail.id` and, when a body is supplied,
   `detail.body`; `:deleteContactPhoto` and `:deleteContact` record `detail.id`.

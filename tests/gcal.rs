@@ -1392,6 +1392,8 @@ async fn event_write_request_log_records_bodies_and_bodyless_identifiers() {
             Some(patch_body),
             json!({"body": {"truncated": true, "size": size}}),
         ),
+        ("POST", "", None, json!({"body": null})),
+        ("PATCH", "/event-unknown", None, json!({"body": null})),
         (
             "DELETE",
             "/event-unknown",
@@ -1406,7 +1408,7 @@ async fn event_write_request_log_records_bodies_and_bodyless_identifiers() {
         ),
     ] {
         shared.request_log.clear();
-        let uri = format!("/calendar/v3/calendars/cal-personal/events{suffix}");
+        let uri = format!("/calendar/v3/calendars/cal%2Dpersonal/events{suffix}");
         http(&r, method, &uri, body).await;
         let (path, query) = uri
             .split_once('?')

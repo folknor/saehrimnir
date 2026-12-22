@@ -43,7 +43,7 @@
 use axum::{
     Router,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{delete as delete_route, get},
 };
@@ -1093,6 +1093,7 @@ async fn get_event(
 
 async fn create_event(
     State(state): State<AppState>,
+    uri: Uri,
     headers: HeaderMap,
     Path(calendar): Path<String>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
@@ -1104,7 +1105,7 @@ async fn create_event(
     };
     state.shared.request_log.record_with_conn(
         "gcal",
-        format!("POST /calendar/v3/calendars/{calendar}/events"),
+        format!("POST {}", uri.path()),
         crate::request_log::body_detail(&parsed),
         connection_id,
     );
@@ -1147,6 +1148,7 @@ async fn create_event(
 
 async fn patch_event(
     State(state): State<AppState>,
+    uri: Uri,
     headers: HeaderMap,
     Path((calendar, event_id)): Path<(String, String)>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
@@ -1158,7 +1160,7 @@ async fn patch_event(
     };
     state.shared.request_log.record_with_conn(
         "gcal",
-        format!("PATCH /calendar/v3/calendars/{calendar}/events/{event_id}"),
+        format!("PATCH {}", uri.path()),
         crate::request_log::body_detail(&parsed),
         connection_id,
     );
@@ -1251,13 +1253,14 @@ async fn patch_event(
 
 async fn delete_event(
     State(state): State<AppState>,
+    uri: Uri,
     headers: HeaderMap,
     Path((calendar, event_id)): Path<(String, String)>,
     crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     state.shared.request_log.record_with_conn(
         "gcal",
-        format!("DELETE /calendar/v3/calendars/{calendar}/events/{event_id}"),
+        format!("DELETE {}", uri.path()),
         json!({"id": event_id}),
         connection_id,
     );
@@ -1341,6 +1344,7 @@ struct MoveParams {
 /// with no organizer is the account's own.
 async fn move_event(
     State(state): State<AppState>,
+    uri: Uri,
     headers: HeaderMap,
     Path((calendar, event_id)): Path<(String, String)>,
     Query(params): Query<MoveParams>,
@@ -1355,7 +1359,7 @@ async fn move_event(
     };
     state.shared.request_log.record_with_conn(
         "gcal",
-        format!("POST /calendar/v3/calendars/{calendar}/events/{event_id}/move"),
+        format!("POST {}", uri.path()),
         json!({"id": event_id, "destination": destination}),
         connection_id,
     );
