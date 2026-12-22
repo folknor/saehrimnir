@@ -30,7 +30,12 @@ struct Harness {
 /// binds to, so a step driven over HTTP is observable on the IMAP wire
 /// (including an IDLE wake).
 fn harness() -> Harness {
-    let fix = fixture::load(std::path::Path::new(FIXTURE)).unwrap();
+    harness_with_deferred_reads(false)
+}
+
+fn harness_with_deferred_reads(deferred: bool) -> Harness {
+    let mut fix = fixture::load(std::path::Path::new(FIXTURE)).unwrap();
+    fix.quirks.imap.defer_read_updates = deferred;
     let handles = SharedHandles::for_test(fix);
     let handle = std::sync::Arc::clone(&handles.fixture);
     let state = routes::AppState::for_test(handles);
@@ -401,5 +406,90 @@ async fn explicit_zero_epoch_advances_uidvalidity_when_rewind_reuses_a_uid() {
         append_and_fetch(&h, "Before reset", 1).await;
         fixture_reset(&h.router).await;
         append_and_fetch(&h, "After reset", rewound_validity).await;
+    }
+}
+
+#[tokio::test]
+async fn deferred_reads_keep_sequence_slots_until_idle_and_still_detect_resets() {
+    for deferred in [false, true] {
+        let h = harness_with_deferred_reads(deferred);
+        let mut reader = connect(&h);
+        let mut writer = connect(&h);
+        for client in [&mut reader, &mut writer] {
+            let out = exchange(
+                client,
+                "a LOGIN u p\r\nb SELECT INBOX\r\n",
+                "SELECT completed\r\n",
+            )
+            .await;
+            assert!(out.contains("* 3 EXISTS"), "{out}");
+        }
+        let out = exchange(
+            &mut writer,
+            "w UID STORE 3 +FLAGS.SILENT (\\Flagged)\r\nx APPEND INBOX {3}\r\nabc\r\n",
+            "APPEND completed\r\n",
+        )
+        .await;
+        assert!(out.contains("* 4 EXISTS"), "{out}");
+        assert_eq!(step(&h.router, "expunge-middle").await.0, StatusCode::OK);
+        // ENABLE also polls. Changes held until IDLE must then use
+        // VANISHED and MODSEQ even though they predate ENABLE.
+        let out = exchange(
+            &mut reader,
+            "c NOOP\r\nd STATUS INBOX (MESSAGES UIDNEXT)\r\ne UID SEARCH 3\r\n\
+             f UID FETCH 3:4 UID\r\nf2 ENABLE QRESYNC\r\ng IDLE\r\nDONE\r\nh IDLE\r\nDONE\r\n",
+            "h OK IDLE terminated\r\n",
+        )
+        .await;
+        let (before, during, seq, hit) = if deferred {
+            (
+                "",
+                "* VANISHED 2\r\n* 3 EXISTS\r\n* 0 RECENT\r\n* 2 FETCH (UID 3 FLAGS (\\Flagged) MODSEQ (2))\r\n",
+                3,
+                3,
+            )
+        } else {
+            (
+                "* 2 EXPUNGE\r\n* 3 EXISTS\r\n* 0 RECENT\r\n* 2 FETCH (UID 3 FLAGS (\\Flagged))\r\n",
+                "",
+                2,
+                4,
+            )
+        };
+        assert_eq!(
+            out,
+            format!(
+                "{before}c OK NOOP completed\r\n* STATUS \"INBOX\" (MESSAGES 3 UIDNEXT 5)\r\n\
+                 d OK STATUS completed\r\n* SEARCH {hit}\r\ne OK UID SEARCH completed\r\n\
+                 * {seq} FETCH (UID 3)\r\n* {} FETCH (UID 4)\r\nf OK UID FETCH completed\r\n\
+                 * ENABLED QRESYNC\r\nf2 OK ENABLE completed\r\n\
+                 + idling\r\n{during}g OK IDLE terminated\r\n+ idling\r\nh OK IDLE terminated\r\n",
+                seq + 1,
+            )
+        );
+
+        // The writer still has the old view. Expunge the missing slot
+        // before numbering its own STORE, then leave nothing for IDLE.
+        let out = exchange(
+            &mut writer,
+            "y UID STORE 3 +FLAGS (\\Seen)\r\nz IDLE\r\nDONE\r\n",
+            "z OK IDLE terminated\r\n",
+        )
+        .await;
+        assert!(
+            out.starts_with("* 2 EXPUNGE\r\n* 0 RECENT\r\n* 2 FETCH (UID 3 FLAGS ("),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("+ idling\r\nz OK IDLE terminated\r\n"),
+            "{out}"
+        );
+
+        assert_eq!(step(&h.router, "rebuild-inbox").await.0, StatusCode::OK);
+        reader.write_all(b"i NOOP\r\n").await.unwrap();
+        assert_eq!(
+            read_to_close(&mut reader).await,
+            "* BYE selected mailbox changed incarnation\r\n"
+        );
     }
 }

@@ -3883,3 +3883,252 @@ async fn conflicting_literal_quirk_uses_the_first_advertised_token() {
         assert!(out.contains("c OK"), "{out}");
     }
 }
+
+fn imap_small() -> fixture::Fixture {
+    fixture::load(std::path::Path::new("fixtures/imap-small.toml")).unwrap()
+}
+
+#[tokio::test]
+async fn status_quirks_separate_lenient_input_from_missing_uidvalidity() {
+    for partial in [false, true] {
+        for omit in [false, true] {
+            let mut fix = imap_small();
+            fix.quirks.imap.partial_status = partial;
+            fix.quirks.imap.omit_status_uidvalidity = omit;
+            let out = run_with_loaded_fixture(
+                fix,
+                b"a LOGIN u p\r\nb STATUS INBOX (UIDNEXT UIDVALIDITY)\r\n\
+                  c STATUS INBOX (SIZE MESSAGES HIGHESTMODSEQ) extra\r\n\
+                  d STATUS INBOX (UNKNOWN)\r\ne STATUS INBOX ()\r\n\
+                  f STATUS INBOX (UIDNEXT\r\ng SELECT INBOX\r\n\
+                  h UID STORE 1 +FLAGS.SILENT (\\Flagged)\r\n",
+            )
+            .await;
+            let expected = if omit {
+                "UIDNEXT 3"
+            } else {
+                "UIDNEXT 3 UIDVALIDITY 1"
+            };
+            assert!(
+                out.contains(&format!("* STATUS \"INBOX\" ({expected})\r\nb OK")),
+                "{out}"
+            );
+            if partial {
+                assert!(
+                    out.contains("* STATUS \"INBOX\" (MESSAGES 2 HIGHESTMODSEQ 1)\r\nc OK"),
+                    "{out}"
+                );
+                assert_eq!(out.matches("* STATUS \"INBOX\" ()").count(), 2, "{out}");
+            } else {
+                assert_eq!(out.matches("* STATUS ").count(), 1, "{out}");
+                for tag in ["c", "d", "e"] {
+                    assert!(out.contains(&format!("{tag} BAD STATUS")), "{out}");
+                }
+            }
+            assert!(out.contains("f BAD STATUS"), "{out}");
+            assert!(out.contains("* OK [UIDVALIDITY 1]"), "{out}");
+            assert_eq!(out.contains("FETCH (UID 1 MODSEQ (2))"), partial, "{out}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn lenient_auth_quirks_are_separate_and_single_account_only() {
+    for (login, plain) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (command, accepted) in [
+            ("LOGIN u", login),
+            ("LOGIN u p*w%", login),
+            ("AUTHENTICATE PLAIN dQBw", plain), // user NUL password
+            ("AUTHENTICATE PLAIN AHUA", plain), // empty password
+            ("AUTHENTICATE PLAIN\r\nAHUA cA==", plain),
+            ("AUTHENTICATE PLAIN !!!", false),
+            ("AUTHENTICATE PLAIN *", false),
+            ("AUTHENTICATE PLAIN\r\n*", false),
+        ] {
+            let mut fix = imap_small();
+            fix.quirks.imap.lenient_login = login;
+            fix.quirks.imap.lenient_plain = plain;
+            let script = format!("a {command}\r\nb SELECT INBOX\r\n");
+            let out = run_with_loaded_fixture(fix, script.as_bytes()).await;
+            let status = if accepted { "OK" } else { "BAD" };
+            for tag in ["a", "b"] {
+                assert!(
+                    out.contains(&format!("\r\n{tag} {status}")),
+                    "{command}: {out}"
+                );
+            }
+        }
+    }
+
+    let mut fix = imap_small();
+    fix.quirks.imap.lenient_login = true;
+    fix.quirks.imap.lenient_plain = true;
+    let password = imap::REJECT_AUTH_PASSWORD;
+    let encoded = base64_encode(format!("u\0{password}").as_bytes());
+    let script =
+        format!("a LOGIN u {password}\r\nb AUTHENTICATE PLAIN {encoded}\r\nc SELECT INBOX\r\n");
+    let out = run_with_loaded_fixture(fix, script.as_bytes()).await;
+    assert_eq!(out.matches("NO [AUTHENTICATIONFAILED]").count(), 2, "{out}");
+    assert!(out.contains("c BAD SELECT"), "{out}");
+
+    let mut fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
+    fix.quirks.imap.lenient_login = true;
+    fix.quirks.imap.lenient_plain = true;
+    let out = run_with_loaded_fixture(
+        fix,
+        b"a LOGIN secondary@example.com\r\nb AUTHENTICATE PLAIN dQBw\r\n\
+          c LOGIN secondary@example.com pw\r\nd SELECT INBOX\r\ne UID FETCH 1 ENVELOPE\r\n",
+    )
+    .await;
+    assert!(out.contains("a BAD LOGIN"), "{out}");
+    assert!(out.contains("b BAD AUTHENTICATE"), "{out}");
+    assert!(out.contains("Hello secondary"), "{out}");
+}
+
+#[tokio::test]
+async fn close_without_expunge_still_deselects_and_leaves_explicit_expunge_working() {
+    for enabled in [false, true] {
+        let mut fix = imap_small();
+        fix.quirks.imap.close_without_expunge = enabled;
+        let out = run_with_loaded_fixture(
+            fix,
+            b"a LOGIN u p\r\nb SELECT INBOX\r\nc UID STORE 1 +FLAGS.SILENT (\\Deleted)\r\n\
+              d CLOSE\r\ne UID SEARCH ALL\r\nf SELECT INBOX\r\ng UID SEARCH DELETED\r\n\
+              h UID EXPUNGE 1\r\ni UID SEARCH ALL\r\n",
+        )
+        .await;
+        assert!(
+            out.contains("d OK CLOSE completed\r\ne BAD UID requires SELECT"),
+            "{out}"
+        );
+        let after = out.split_once("e BAD").unwrap().1;
+        let (count, modseq) = if enabled { (2, 2) } else { (1, 3) };
+        assert!(after.contains(&format!("* {count} EXISTS")), "{out}");
+        assert!(
+            after.contains(&format!("[HIGHESTMODSEQ {modseq}]")),
+            "{out}"
+        );
+        assert_eq!(after.contains("* SEARCH 1\r\ng OK"), enabled, "{out}");
+        assert_eq!(after.contains("* 1 EXPUNGE"), enabled, "{out}");
+        assert!(after.contains("* SEARCH 2\r\ni OK"), "{out}");
+    }
+}
+
+#[tokio::test]
+async fn advertised_non_sync_literals_can_fail_without_losing_the_pipeline() {
+    for capability in ["LITERAL+", "LITERAL-"] {
+        for enabled in [false, true] {
+            let source = format!(
+                r#"
+                fixture({{ name = "literal" }})
+                account({{ id = "a", name = "user@example.com" }})
+                mailbox({{ id = "in", name = "Inbox", role = "inbox" }})
+                quirks({{ imap = {{ reject_non_sync_literals = {enabled} }} }})
+                imap({{ authenticated_capabilities = {{"IMAP4rev1", "{capability}"}} }})
+            "#
+            );
+            let fix = lua::load_source(&source, "@literal").unwrap();
+            // Exceed the text command budget on LITERAL+ and include
+            // a command-looking line that must stay inside the payload.
+            let padding = if capability == "LITERAL+" { 1 << 20 } else { 0 };
+            let message = format!("Subject: x\r\n\r\nx LOGOUT\r\n{}", "x".repeat(padding));
+            let script = format!(
+                "a LOGIN u p\r\nb APPEND {{5+}}\r\nINBOX {{{}+}}\r\n{message}\r\n\
+                 c NOOP\r\nd APPEND INBOX {{3}}\r\nabc\r\ne STATUS INBOX (MESSAGES)\r\n",
+                message.len()
+            );
+            let out = run_with_loaded_fixture(fix, script.as_bytes()).await;
+            assert!(
+                out.contains(&format!("[CAPABILITY IMAP4rev1 {capability}]")),
+                "{out}"
+            );
+            let (result, count) = if enabled { ("b BAD", 1) } else { ("b OK", 2) };
+            assert!(out.contains(result), "{out}");
+            assert!(
+                out.contains("c OK NOOP completed\r\n+ Ready for literal data\r\nd OK"),
+                "{out}"
+            );
+            assert!(
+                out.contains(&format!("* STATUS \"INBOX\" (MESSAGES {count})\r\ne OK")),
+                "{out}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn omitted_header_separator_changes_literals_before_slicing_only() {
+    let raw = include_str!("../fixtures/body-raw.eml");
+    let headers = raw.split_once("\r\n\r\n").unwrap().0;
+    let mime = raw
+        .split("--outer\r\n")
+        .nth(2)
+        .unwrap()
+        .split_once("\r\n\r\n")
+        .unwrap()
+        .0;
+    let subject = "Subject: Multipart delivery\r\n";
+    for enabled in [false, true] {
+        let mut fix = fixture::load(std::path::Path::new("fixtures/body-raw.toml")).unwrap();
+        fix.quirks.imap.omit_header_separator = enabled;
+        let script = format!(
+            "a LOGIN u p\r\nb SELECT INBOX\r\n\
+             c UID FETCH 1 (RFC822.SIZE RFC822 BODY[] RFC822.HEADER BODY.PEEK[HEADER] \
+             BODY[HEADER.FIELDS (SUBJECT)] BODY.PEEK[2.MIME] BODY[99.MIME] \
+             BODY[HEADER.FIELDS (SUBJECT)]<{}.5> BODY[2.MIME]<{}.2>)\r\n",
+            subject.len(),
+            mime.len() + 2,
+        );
+        let out = run_with_loaded_fixture(fix, script.as_bytes()).await;
+        let end = if enabled { "" } else { "\r\n" };
+        let literal = |bytes: &str| format!("{{{}}}\r\n{bytes}", bytes.len());
+        let header = literal(&format!("{headers}\r\n{end}"));
+        let expected = format!(
+            "* 1 FETCH (UID 1 RFC822.SIZE {} RFC822 {} BODY[] {} RFC822.HEADER {header} \
+             BODY[HEADER] {header} BODY[HEADER.FIELDS (SUBJECT)] {} BODY[2.MIME] {} \
+             BODY[99.MIME] NIL BODY[HEADER.FIELDS (SUBJECT)]<{}> {} BODY[2.MIME]<{}> {})\r\nc OK",
+            raw.len(),
+            literal(raw),
+            literal(raw),
+            literal(&format!("{subject}{end}")),
+            literal(&format!("{mime}\r\n{end}")),
+            subject.len(),
+            literal(end),
+            mime.len() + 2,
+            literal(end),
+        );
+        assert!(out.contains(&expected), "{out}");
+    }
+}
+
+#[tokio::test]
+async fn rejecting_header_fields_allows_retry_with_the_whole_header() {
+    for enabled in [false, true] {
+        let mut fix = imap_small();
+        fix.quirks.imap.reject_header_fields = enabled;
+        let out = run_with_loaded_fixture(
+            fix,
+            b"a LOGIN u p\r\nb SELECT INBOX\r\n\
+              c UID FETCH 1 (FLAGS BODY.PEEK[HEADER.FIELDS (Subject)])\r\n\
+              d UID FETCH 1 BODY[HEADER.FIELDS.NOT (Date)]<0.8>\r\n\
+              e UID FETCH 1 BODY.PEEK[HEADER]\r\n",
+        )
+        .await;
+        assert_eq!(
+            out.matches(" BAD UID FETCH").count(),
+            if enabled { 2 } else { 0 },
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("* 1 FETCH (").count(),
+            if enabled { 1 } else { 3 },
+            "{out}"
+        );
+        assert!(out.contains("BODY[HEADER] {"), "{out}");
+        assert!(out.contains("Subject: Hello\r\n"), "{out}");
+        assert!(
+            out.ends_with("\r\n\r\n)\r\ne OK UID FETCH completed\r\n"),
+            "{out}"
+        );
+    }
+}

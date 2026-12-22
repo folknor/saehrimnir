@@ -64,6 +64,8 @@
 //! commands snapshot the diff under the guard that numbers their own
 //! responses, then send it first. A sequence-number SEARCH defers
 //! removals and keeps the old positions until a safe boundary.
+//! With `defer_read_updates`, UID reads also retain old positions
+//! and leave all unsolicited changes pending for IDLE or a write.
 //! `Conn::cmd_idle` registers a waiter on the owning account before its
 //! first sync. Each wake triggers the same diff, so coalescing wakes
 //! loses no updates. IDLE has no observability log of its own.
@@ -119,6 +121,15 @@ pub use crate::mailbox_tree::SHARED_NAMESPACE_PREFIX;
 #[serde(default, deny_unknown_fields)]
 pub struct Quirks {
     pub conflicting_literals: bool,
+    pub reject_non_sync_literals: bool,
+    pub partial_status: bool,
+    pub omit_status_uidvalidity: bool,
+    pub lenient_login: bool,
+    pub lenient_plain: bool,
+    pub close_without_expunge: bool,
+    pub defer_read_updates: bool,
+    pub omit_header_separator: bool,
+    pub reject_header_fields: bool,
 }
 
 /// Reserved password for testing authentication failures. LOGIN and
@@ -291,15 +302,20 @@ async fn run_connection(
         latency,
         tls,
     } = handles;
-    let primary_account_id = fixture
-        .read()
-        .expect("fixture lock poisoned")
-        .primary_account()
-        .id
-        .clone();
+    let (primary_account_id, quirks) = {
+        let fix = fixture.read().expect("fixture lock poisoned");
+        let mut quirks = fix.quirks.imap;
+        // A malformed identity must never select among accounts.
+        if fix.accounts.len() != 1 {
+            quirks.lenient_login = false;
+            quirks.lenient_plain = false;
+        }
+        (fix.primary_account().id.clone(), quirks)
+    };
     let mut conn = Conn {
         io: BufReader::new(stream),
         state: State::NotAuthenticated,
+        quirks,
         fixture,
         dispatcher,
         token_store,
@@ -437,6 +453,7 @@ struct Conn {
     /// port, or a completed `STARTTLS`). An encrypted connection
     /// neither advertises nor accepts `STARTTLS` again.
     tls_active: bool,
+    quirks: Quirks,
     fixture: crate::shared::FixtureHandle,
     dispatcher: Option<Arc<crate::lua::Dispatcher>>,
     /// Token store. Used to resolve `AUTHENTICATE XOAUTH2` /
@@ -583,6 +600,10 @@ impl Conn {
         let mut budget = MAX_COMMAND_OCTETS;
         let mut tag: Option<String> = None;
         let mut refusal: Option<&'static str> = None;
+        // A valid {n+} mailbox can precede a {n+} APPEND message.
+        // Keep recognising the latter under its own 25 MiB budget
+        // even when the quirk will reject the entire command.
+        let mut literal_refusal = None;
         loop {
             // Bounded read: a line longer than what is left of the
             // budget is not buffered whole.
@@ -661,6 +682,9 @@ impl Conn {
                     None => {
                         refusal.get_or_insert("LITERAL+ is not advertised");
                     }
+                    Some(_) if self.quirks.reject_non_sync_literals => {
+                        literal_refusal = Some("non-synchronizing literal refused");
+                    }
                     _ => {}
                 }
             }
@@ -680,7 +704,7 @@ impl Conn {
                 refusal.get_or_insert("literal too large");
             }
             if !plus {
-                if let Some(reason) = refusal {
+                if let Some(reason) = refusal.or(literal_refusal) {
                     // Refused before `+`: the client sends no octets and
                     // abandons the command.
                     return Ok(ReadOutcome::Refused {
@@ -716,7 +740,7 @@ impl Conn {
                 }
             }
         }
-        Ok(match refusal {
+        Ok(match refusal.or(literal_refusal) {
             Some(reason) => ReadOutcome::Refused {
                 tag: tag.unwrap_or_default(),
                 reason,
@@ -843,7 +867,7 @@ impl Conn {
                     | "SEARCH"
             )
         {
-            self.catch_up().await?;
+            self.catch_up(UpdatePoint::Poll).await?;
             if self.state == State::Logout {
                 return Ok(());
             }
@@ -991,7 +1015,7 @@ impl Conn {
                 .write_line(&format!("{tag} BAD LOGIN only valid pre-auth"))
                 .await;
         }
-        let Some((user, pass)) = parse_login_args(args) else {
+        let Some((user, pass)) = parse_login_args(args, self.quirks.lenient_login) else {
             return self
                 .write_line(&format!("{tag} BAD LOGIN expects username and password"))
                 .await;
@@ -1062,7 +1086,9 @@ impl Conn {
                     },
                 };
                 if mech == "PLAIN" {
-                    let Some((user, pass)) = parse_plain_response(&response_b64) else {
+                    let Some((user, pass)) =
+                        parse_plain_response(&response_b64, self.quirks.lenient_plain)
+                    else {
                         return self
                             .write_line(&format!("{tag} BAD AUTHENTICATE PLAIN invalid response"))
                             .await;
@@ -1218,7 +1244,7 @@ impl Conn {
             self.write_line(&format!("* ENABLED {}", enabled.join(" ")))
                 .await?;
         }
-        self.catch_up().await?;
+        self.catch_up(UpdatePoint::Poll).await?;
         if self.state == State::Logout {
             return Ok(());
         }
@@ -1523,7 +1549,7 @@ impl Conn {
         let snapshot = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
             (!self.selection_is_stale(&fix)).then(|| {
-                let updates = self.pending_updates(&fix, false);
+                let updates = self.pending_updates(&fix, UpdatePoint::Flush);
                 let outcome = write(self, &mut fix);
                 let modseq = fix.imap_highestmodseq(self.effective_account());
                 (updates, outcome, modseq)
@@ -1656,7 +1682,7 @@ impl Conn {
                 .write_line(&format!("{tag} BAD STATUS requires authentication"))
                 .await;
         }
-        let parsed = match parse_status_args(args) {
+        let parsed = match parse_status_args(args, self.quirks.partial_status) {
             Some(p) => p,
             None => {
                 return self
@@ -1676,7 +1702,7 @@ impl Conn {
         let snapshot = {
             let fix = self.fix_read();
             (!self.selection_is_stale(&fix)).then(|| {
-                let updates = self.pending_updates(&fix, false);
+                let updates = self.pending_updates(&fix, UpdatePoint::Poll);
                 let status =
                     open_for_read(&fix, &self.account_id, &parsed.name, "STATUS").map(|resolved| {
                         let counts =
@@ -1703,6 +1729,7 @@ impl Conn {
                 StatusItem::Unseen => format!("UNSEEN {}", counts.unseen),
                 StatusItem::Recent => "RECENT 0".to_string(),
                 StatusItem::UidNext => format!("UIDNEXT {}", counts.uidnext),
+                StatusItem::UidValidity if self.quirks.omit_status_uidvalidity => continue,
                 StatusItem::UidValidity => format!("UIDVALIDITY {uidvalidity}"),
                 StatusItem::HighestModSeq => format!("HIGHESTMODSEQ {hms}"),
             };
@@ -1994,7 +2021,10 @@ impl Conn {
         let stale = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
             let stale = self.selection_is_stale(&fix);
-            if !stale && self.selection_write_refusal(&fix, "CLOSE", "e").is_none() {
+            if !stale
+                && self.selection_write_refusal(&fix, "CLOSE", "e").is_none()
+                && !self.quirks.close_without_expunge
+            {
                 self.expunge_deleted(&mut fix, None);
             }
             stale
@@ -2287,7 +2317,7 @@ impl Conn {
     }
 
     async fn emit_idle_updates(&mut self) -> std::io::Result<()> {
-        self.catch_up().await?;
+        self.catch_up(UpdatePoint::Flush).await?;
         if self.state != State::Logout {
             self.refresh_selection_status().await?;
         }
@@ -2296,10 +2326,10 @@ impl Conn {
 
     /// For IDLE and commands that do not themselves number messages.
     /// UID commands take this snapshot inside their own critical section.
-    async fn catch_up(&mut self) -> std::io::Result<()> {
+    async fn catch_up(&mut self, point: UpdatePoint) -> std::io::Result<()> {
         let sync = {
             let fix = self.fix_read();
-            (!self.selection_is_stale(&fix)).then(|| self.pending_updates(&fix, false))
+            (!self.selection_is_stale(&fix)).then(|| self.pending_updates(&fix, point))
         };
         match sync {
             Some(updates) => self.emit_updates(updates).await,
@@ -2308,7 +2338,12 @@ impl Conn {
     }
 
     /// Caller has checked the selection epoch under this same guard.
-    fn pending_updates(&self, fix: &Fixture, defer_removals: bool) -> Option<ViewSync> {
+    fn pending_updates(&self, fix: &Fixture, point: UpdatePoint) -> Option<ViewSync> {
+        let silent = self.quirks.defer_read_updates && !matches!(point, UpdatePoint::Flush);
+        if silent && matches!(point, UpdatePoint::Poll) {
+            return None;
+        }
+        let defer_removals = silent || matches!(point, UpdatePoint::SequenceSearch);
         let sel = self.selection.as_ref()?;
         let modseq = fix.imap_highestmodseq(&sel.owner);
         if modseq == sel.view.modseq && (!sel.view.deferred || defer_removals) {
@@ -2320,11 +2355,20 @@ impl Conn {
             modseq,
             self.condstore_enabled,
             defer_removals,
+            silent,
         ))
     }
 
+    /// With deferred reads, number live rows against a temporary map
+    /// that retains removed slots. Only IDLE or a write can announce
+    /// the changes and advance the selection's map and modseq.
+    fn uid_read_view<'a>(&'a self, updates: &'a Option<ViewSync>) -> &'a MailboxView {
+        let sel = self.selection.as_ref().expect("UID read requires SELECT");
+        updates.as_ref().map_or(&sel.view, |sync| &sync.view)
+    }
+
     async fn emit_updates(&mut self, sync: Option<ViewSync>) -> std::io::Result<()> {
-        let Some(sync) = sync else {
+        let Some(sync) = sync.filter(|sync| !sync.silent) else {
             return Ok(());
         };
         // Removals. Once QRESYNC is enabled every expunge report is
@@ -2436,6 +2480,21 @@ impl Conn {
                     .await;
             }
         };
+        if self.quirks.reject_header_fields
+            && attrs.iter().any(|attr| {
+                matches!(
+                    attr,
+                    FetchAttr::Body {
+                        section: BodySection::HeaderFields { .. },
+                        ..
+                    }
+                )
+            })
+        {
+            return self
+                .write_line(&format!("{tag} BAD UID FETCH HEADER.FIELDS unsupported"))
+                .await;
+        }
         // RFC 7162 3.1.4.1: when CHANGEDSINCE is present the server MUST
         // include MODSEQ in every FETCH response, even if the client did
         // not list it.
@@ -2504,18 +2563,19 @@ impl Conn {
             let fix = self.fix_read();
             let acct = self.effective_account();
             (!self.selection_is_stale(&fix)).then(|| {
-                let updates = self.pending_updates(&fix, false);
+                let updates = self.pending_updates(&fix, UpdatePoint::UidRead);
+                let view = self.uid_read_view(&updates);
                 let set = set.resolve_in(&fix, acct, &selected_id);
                 let gone = if vanished {
                     expunged_uids(&fix, &selected_id, Some(&set))
                 } else {
                     Vec::new()
                 };
-                let rows: Vec<_> = mailbox_messages(&fix, acct, &selected_id)
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, (uid, _))| set.matches(*uid))
-                    .filter_map(|(live_idx, (uid, email))| {
+                let live = mailbox_messages(&fix, acct, &selected_id);
+                let rows: Vec<_> = view
+                    .numbered(live)
+                    .filter(|(_, uid, _)| set.matches(*uid))
+                    .filter_map(|(seq, uid, email)| {
                         // Per-message CONDSTORE modseq drives both the
                         // emitted `MODSEQ (...)` attr and the CHANGEDSINCE
                         // filter (RFC 7162 3.1.5): keep only messages whose
@@ -2531,7 +2591,6 @@ impl Conn {
                         {
                             return None;
                         }
-                        let seq = u32::try_from(live_idx + 1).expect("seq fits in u32");
                         Some((seq, uid, modseq, email.clone()))
                     })
                     .collect();
@@ -2569,7 +2628,14 @@ impl Conn {
                     self.latency.sleep_for_attachment(&att.blob_id).await;
                 }
             }
-            let line = fetch_response_line(seq, uid, modseq, &email, &attrs);
+            let line = fetch_response_line(
+                seq,
+                uid,
+                modseq,
+                &email,
+                &attrs,
+                self.quirks.omit_header_separator,
+            );
             self.write_response(line).await?;
         }
         self.write_line(&format!("{tag} OK UID FETCH completed"))
@@ -2941,7 +3007,7 @@ impl Conn {
                 };
                 // Include an append to the selected mailbox in EXISTS
                 // before its tagged APPENDUID, after the full literal.
-                (self.pending_updates(&fix, false), outcome)
+                (self.pending_updates(&fix, UpdatePoint::Flush), outcome)
             })
         };
         let Some((updates, outcome)) = snapshot else {
@@ -3292,14 +3358,17 @@ impl Conn {
                     .await;
             }
         };
-        let defer = matches.iter().any(SearchKey::uses_sequence_numbers);
+        let point = if matches.iter().any(SearchKey::uses_sequence_numbers) {
+            UpdatePoint::SequenceSearch
+        } else {
+            UpdatePoint::UidRead
+        };
         let snapshot = {
             let fix = self.fix_read();
             (!self.selection_is_stale(&fix)).then(|| {
                 let acct = self.effective_account();
-                let updates = self.pending_updates(&fix, defer);
-                let selection = self.selection.as_ref().expect("UID SEARCH requires SELECT");
-                let view = updates.as_ref().map_or(&selection.view, |sync| &sync.view);
+                let updates = self.pending_updates(&fix, point);
+                let view = self.uid_read_view(&updates);
                 let live = mailbox_messages(&fix, acct, &selected_id);
                 let last_uid = live
                     .last()
@@ -3309,15 +3378,9 @@ impl Conn {
                     .iter()
                     .map(|k| k.resolve(last_uid, last_seq))
                     .collect();
-                // A retired slot cannot match, but it still occupies its
-                // announced position until its removal goes on the wire.
-                let mut positions = (1u32..).zip(&view.uids);
-                let hits: Vec<_> = live
-                    .into_iter()
-                    .filter_map(|(uid, email)| {
-                        let (seq, _) = positions
-                            .find(|(_, known)| **known == uid)
-                            .expect("every live UID has an announced position");
+                let hits: Vec<_> = view
+                    .numbered(live)
+                    .filter_map(|(seq, uid, email)| {
                         let mut msg = SearchMsg {
                             seq,
                             uid,
@@ -3927,13 +3990,26 @@ fn flags_fetch_line(seq: u32, uid: u32, modseq: u64, email: &Email, with_modseq:
     } else {
         &[FetchAttr::Uid, FetchAttr::Flags]
     };
-    String::from_utf8(fetch_response_line(seq, uid, modseq, email, attrs))
+    String::from_utf8(fetch_response_line(seq, uid, modseq, email, attrs, false))
         .expect("flag responses contain only text")
+}
+
+/// How a command uses the selected mailbox snapshot.
+#[derive(Clone, Copy)]
+enum UpdatePoint {
+    /// NOOP, STATUS and other commands without numbered rows.
+    Poll,
+    UidRead,
+    SequenceSearch,
+    /// IDLE, UID writes and APPEND always deliver pending updates.
+    Flush,
 }
 
 /// What the live mailbox holds that a session view does not know, as
 /// [`sync_view`] computes it under one guard.
 struct ViewSync {
+    /// Temporary numbering only. Do not send or advance the session view.
+    silent: bool,
     /// UIDs in the view that are no longer live, with their 1-based
     /// position in the view (the IMAP sequence number).
     removed: Vec<(u32, u32)>,
@@ -3944,16 +4020,34 @@ struct ViewSync {
     view: MailboxView,
 }
 
+impl MailboxView {
+    /// A retired slot cannot match, but it still occupies its announced
+    /// position until its removal goes on the wire.
+    fn numbered<'a>(
+        &self,
+        live: Vec<(u32, &'a Email)>,
+    ) -> impl Iterator<Item = (u32, u32, &'a Email)> {
+        let mut positions = (1u32..).zip(&self.uids);
+        live.into_iter().map(move |(uid, email)| {
+            let (seq, _) = positions
+                .find(|(_, known)| **known == uid)
+                .expect("every live UID has a position");
+            (seq, uid, email)
+        })
+    }
+}
+
 /// Merge two ascending UID lists. Within an incarnation every arrival
-/// sorts after every previously announced UID. Only a SEARCH containing
+/// sorts after every previously announced UID. A SEARCH containing
 /// sequence numbers keeps removed slots, including trailing ones, in
-/// the new map (RFC 7162 3.2.10.2).
+/// the new map (RFC 7162 3.2.10.2). Deferred reads do the same.
 fn sync_view(
     fixture: &Fixture,
     sel: &Selection,
     modseq: u64,
     with_modseq: bool,
     defer_removals: bool,
+    silent: bool,
 ) -> ViewSync {
     let live = mailbox_messages(fixture, &sel.owner, &sel.mailbox_id);
     let mut uids = Vec::with_capacity(live.len());
@@ -3964,6 +4058,9 @@ fn sync_view(
     for (i, &uid) in sel.view.uids.iter().enumerate() {
         if let Some((_, email)) = live.next_if(|(current, _)| *current == uid) {
             uids.push(uid);
+            if silent {
+                continue;
+            }
             let current = fixture.email_modseq(&sel.owner, &email.id);
             if current > sel.view.modseq {
                 let seq = u32::try_from(uids.len()).expect("seq fits in u32");
@@ -3979,6 +4076,7 @@ fn sync_view(
     let arrivals = live.len();
     uids.extend(live.map(|(uid, _)| uid));
     ViewSync {
+        silent,
         removed,
         arrivals,
         changed,
@@ -4027,11 +4125,27 @@ fn parse_mailbox_operand(args: &str) -> Option<String> {
     utf7::decode(&a)
 }
 
-fn parse_login_args(args: &str) -> Option<(String, String)> {
+fn parse_login_args(args: &str, lenient: bool) -> Option<(String, String)> {
     let mut p = AstringParser { s: args, i: 0 };
     let user = p.read_astring(true)?;
+    if lenient && p.eof() {
+        return Some((user, String::new()));
+    }
     p.require_space()?;
-    let pass = p.read_astring(true)?;
+    // Some peers accept an unquoted wildcard in a password. Keep
+    // quoted strings, literal framing and the two-argument limit strict.
+    let pass = if lenient && !p.peek('"') && !p.peek('{') {
+        let atom = p.next_atom()?;
+        if !atom
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b"{\\".contains(&b))
+        {
+            return None;
+        }
+        atom
+    } else {
+        p.read_astring(true)?
+    };
     p.skip_spaces();
     p.eof().then_some((user, pass))
 }
@@ -4072,7 +4186,7 @@ struct StatusArgs {
     items: Vec<StatusItem>,
 }
 
-fn parse_status_args(args: &str) -> Option<StatusArgs> {
+fn parse_status_args(args: &str, partial: bool) -> Option<StatusArgs> {
     let mut p = AstringParser { s: args, i: 0 };
     let name = utf7::decode(&p.next_astring()?)?;
     p.require_space()?;
@@ -4080,7 +4194,7 @@ fn parse_status_args(args: &str) -> Option<StatusArgs> {
         return None;
     }
     let mut items = Vec::new();
-    loop {
+    while !p.consume(')') {
         items.push(match p.next_atom()?.to_ascii_uppercase().as_str() {
             "MESSAGES" => StatusItem::Messages,
             "UNSEEN" => StatusItem::Unseen,
@@ -4088,14 +4202,12 @@ fn parse_status_args(args: &str) -> Option<StatusArgs> {
             "UIDNEXT" => StatusItem::UidNext,
             "UIDVALIDITY" => StatusItem::UidValidity,
             "HIGHESTMODSEQ" => StatusItem::HighestModSeq,
+            _ if partial => continue,
             _ => return None,
         });
-        if p.consume(')') {
-            break;
-        }
     }
     p.skip_spaces();
-    p.eof().then_some(StatusArgs { name, items })
+    (partial || (!items.is_empty() && p.eof())).then_some(StatusArgs { name, items })
 }
 
 // ── SASL helpers (AUTHENTICATE / account binding) ────────────────────
@@ -4184,23 +4296,27 @@ pub(crate) fn sasl_extract_username(mech: &str, decoded: &[u8]) -> Option<String
 /// RFC 4616 PLAIN has exactly three UTF-8 fields. Only the authorization
 /// identity may be empty. Bind by authentication identity, even when
 /// another field happens to contain text resembling a bearer token.
-fn parse_plain_response(encoded: &str) -> Option<(String, String)> {
+fn parse_plain_response(encoded: &str, lenient: bool) -> Option<(String, String)> {
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 
-    // Accept omitted padding, but require one base64 token. The shared
-    // SASL decoder also joins whitespace-separated fragments.
-    let engine = if encoded.ends_with('=') {
-        STANDARD
+    // Normally require one base64 token, with or without padding.
+    // The shared SASL decoder also joins space-separated fragments.
+    let decoded = if lenient {
+        sasl_decode_b64(encoded)?
+    } else if encoded.ends_with('=') {
+        STANDARD.decode(encoded).ok()?
     } else {
-        STANDARD_NO_PAD
+        STANDARD_NO_PAD.decode(encoded).ok()?
     };
-    let decoded = engine.decode(encoded).ok()?;
-    let mut fields = std::str::from_utf8(&decoded).ok()?.split('\0');
-    let _authzid = fields.next()?;
-    let user = fields.next()?;
-    let pass = fields.next()?;
-    if user.is_empty() || pass.is_empty() || fields.next().is_some() {
+    let (first, rest) = std::str::from_utf8(&decoded).ok()?.split_once('\0')?;
+    let (user, pass) = match rest.split_once('\0') {
+        Some(pair) => pair,
+        // Accept user NUL password without the initial authzid separator.
+        None if lenient => (first, rest),
+        None => return None,
+    };
+    if user.is_empty() || (pass.is_empty() && !lenient) || pass.contains('\0') {
         return None;
     }
     Some((user.to_string(), pass.to_string()))
@@ -5800,6 +5916,7 @@ fn fetch_response_line(
     modseq: u64,
     email: &Email,
     attrs: &[FetchAttr],
+    omit_header_separator: bool,
 ) -> Vec<u8> {
     use std::io::Write;
 
@@ -5879,7 +5996,21 @@ fn fetch_response_line(
                 }
                 match bytes {
                     Some(bytes) => {
-                        let bytes = partial.map_or(bytes.as_ref(), |range| range.slice(&bytes));
+                        // Strip only the empty line, before applying byte
+                        // ranges. Raw parts can use LF or lack a separator.
+                        let bytes = if omit_header_separator
+                            && matches!(
+                                section,
+                                BodySection::Header
+                                    | BodySection::Rfc822Header
+                                    | BodySection::HeaderFields { .. }
+                                    | BodySection::PartMime(_)
+                            ) {
+                            split_raw(&bytes).0
+                        } else {
+                            bytes.as_ref()
+                        };
+                        let bytes = partial.map_or(bytes, |range| range.slice(bytes));
                         push_fetch_literal(&mut out, &name, bytes);
                     }
                     None => write!(out, "{name} NIL").expect("writing to Vec succeeds"),
@@ -6868,7 +6999,7 @@ mod tests {
 
     #[test]
     fn parse_status_args_extracts_name_and_items() {
-        let p = parse_status_args("\"INBOX\" (MESSAGES UNSEEN)").unwrap();
+        let p = parse_status_args("\"INBOX\" (MESSAGES UNSEEN)", false).unwrap();
         assert_eq!(p.name, "INBOX");
         assert_eq!(p.items, [StatusItem::Messages, StatusItem::Unseen]);
     }

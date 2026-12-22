@@ -33,6 +33,7 @@ e OK UID FETCH completed
 | Writeback and removal | [Changing messages](#changing-messages) and [CLOSE](#close-and-uid-expunge) |
 | Shared access and revocation | [Shared folders](#shared-folders) |
 | Polling, push and reconnects | [Selected mailbox updates](#selected-mailbox-updates), [resync](#condstore-and-qresync) and [UID resets](#uid-space-reset) |
+| Handling broken server replies and permissive parsing | [IMAP quirks](#imap-quirks) |
 
 ## Connection lifecycle
 
@@ -715,6 +716,56 @@ SEARCH strings, FETCH header names and the final APPEND message.
   Exceeding the `LITERAL-` limit on APPEND adds `[TOOBIG]`. Exceeding
   the framing budget with `{n+}` closes the connection with
   `* BYE [TOOBIG]`.
+
+### IMAP quirks
+
+The behaviour above is the default. Enable individual
+[server quirks](../fixture-format.md#server-quirks) in `[quirks.imap]`
+or use `quirks({ imap = { ... } })` in Lua. For example, add this
+to `fixtures/imap-small.toml` to test two ways a client can get a
+misleading success.
+
+```toml
+[quirks.imap]
+omit_status_uidvalidity = true
+close_without_expunge = true
+```
+
+Now `STATUS INBOX (MESSAGES UIDNEXT UIDVALIDITY)` succeeds with
+`* STATUS "INBOX" (MESSAGES 2 UIDNEXT 3)`. SELECT still supplies the
+missing UIDVALIDITY. After the STORE and CLOSE in the
+[removal example](#close-and-uid-expunge), reselect INBOX and try
+`UID SEARCH DELETED`. UID 1 is still there.
+
+| Switch | Effect when true |
+|---|---|
+| `partial_status` | Skip unknown item names and ignore arguments after the first closed STATUS list. An empty or all-unknown list succeeds with `()`. A recognized HIGHESTMODSEQ in that list still enables CONDSTORE. |
+| `omit_status_uidvalidity` | Leave UIDVALIDITY out of STATUS replies even for a valid request. Asking only for UIDVALIDITY returns `()`. |
+| `close_without_expunge` | CLOSE succeeds and deselects without removing marked messages or advancing state. UID EXPUNGE still works. |
+| `defer_read_updates` | Hold back unsolicited membership and flag changes during polls and reads. See the two-session example below. |
+| `omit_header_separator` | Omit the final blank line from HEADER, RFC822.HEADER, HEADER.FIELDS, HEADER.FIELDS.NOT and numbered MIME sections. Keep the last field's line ending. Partial ranges and literal sizes use the shorter bytes. Complete messages, RFC822.SIZE and TEXT stay unchanged. |
+| `reject_header_fields` | Return tagged BAD for the entire UID FETCH if it requests HEADER.FIELDS or HEADER.FIELDS.NOT, including PEEK and partial forms. The refusal precedes the Lua callback. Retry with BODY.PEEK[HEADER]. |
+| `reject_non_sync_literals` | Advertise the configured capabilities but reject even permitted `{n+}` literals with tagged BAD. Normal framing limits apply. Retry with `{n}` and wait for the continuation. |
+| `conflicting_literals` | Allow both LITERAL+ and LITERAL- in a capability list. The first controls the size rule. |
+| `lenient_login` | In a single-account fixture, accept LOGIN with the password omitted or an unquoted password containing `*` or `%`. |
+| `lenient_plain` | In a single-account fixture, accept AUTHENTICATE PLAIN with an empty password, a two-field `user\0password` payload, or spaces and irregular trailing padding in base64. The username must still be nonempty and the fields valid UTF-8. |
+
+Both authentication switches preserve cancellation and the
+[rejection password](#authentication). Neither changes AUTHENTICATE
+LOGIN or bearer mechanisms. With multiple accounts both switches have
+no effect.
+
+To test `defer_read_updates`, select INBOX on two connections. On the
+first, move UID 1 to Archive and mark UID 2 seen. On the second, NOOP gives
+only its tagged OK. STATUS, UID SEARCH and UID FETCH see live data.
+UID 2 still occupies sequence position 2 because the reader has yet
+to see the removal. New arrivals follow the old slots.
+
+Start IDLE on the reader to receive the pending changes after
+`+ idling`, with UID 2 now at position 1. UID writes and APPEND also
+deliver pending changes so the client can interpret their replies.
+Reselecting replaces the old view. Rights announcements and disconnects
+for stale selections still happen as usual.
 
 ### Testing retries and downloads
 
