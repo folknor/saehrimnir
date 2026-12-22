@@ -273,21 +273,14 @@ struct GetParams {
 }
 
 /// `GET /v1/people/{resourceName}` returns one Person and requires
-/// `personFields`. The `{id}:verb` forms retain their PATCH and DELETE
-/// handlers.
+/// `personFields`. Only PATCH and DELETE interpret a `:verb` suffix.
+/// On GET any colons belong to the contact id.
 async fn get_person(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(spec): Path<String>,
     Query(params): Query<GetParams>,
 ) -> Response {
-    if spec.contains(':') {
-        return error(
-            StatusCode::NOT_FOUND,
-            &format!("v0 mock does not implement GET /v1/people/{spec}"),
-            "notFound",
-        );
-    }
     let account_id = bearer_account(&state, &headers);
     if let Some(o) = super::maybe_override(&state, "get_contact", {
         let spec = spec.clone();

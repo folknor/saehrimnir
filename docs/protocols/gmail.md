@@ -1,24 +1,45 @@
-# Gmail REST API mock protocol contract
+# Gmail and Drive uploads
 
-The Gmail REST wire contract for mail sync, plus Drive attachment hosting
-co-mounted on the same listener (see "Drive attachment hosting"). Handler
-internals are in the module docs of `src/gmail/mail.rs`.
+Use the `GMAIL` port from the readiness file (`--gmail-port`).
+The mail base is `http://127.0.0.1:<GMAIL>/gmail/v1/users/me`. Short
+paths such as `/drafts` below are relative to that base. [Drive
+uploads](#drive-attachment-hosting) use the same host and port with
+their own paths. [People](people.md) and [Calendar](gcal.md) run on
+separate listeners.
 
-## Connection / transport
+Send JSON with `Content-Type: application/json`. A recognized bearer
+token selects its account. Missing or unknown tokens fall back to the
+primary account unless `[oauth] enforce = true` requires a valid
+[bearer token](oauth.md). Gmail errors carry `error.code`,
+`error.message` and `error.errors[0].reason`. Unknown paths return
+404 `notFound`. Use [Lua hooks](#lua-hooks) to stage rate limits.
 
-- Real base URL: `https://www.googleapis.com/gmail/v1/users/me`. The mock
-  serves `/gmail/v1/users/me/...` over plain HTTP (`--gmail-port`).
-- People API is its own listener; see `docs/protocols/people.md`.
-- HTTP/1.1, JSON, UTF-8, camelCase keys.
-- Bearer tokens scope requests to their bound account. Missing or unknown
-  tokens fall back to the primary account unless `[oauth] enforce = true`
-  requires a valid bearer (see [OAuth](oauth.md)).
-- The mock never emits 429 on its own and caps no concurrency; a Lua hook
-  can stage a 429 (see "Lua hooks").
-- Errors use the Google envelope (`error.code`, `error.message`,
-  `error.errors[0].reason`). Anything unrouted is a 404 in that envelope.
+Keep JSON bodies (including encoded mail) within 2 MiB and individual
+Drive upload chunks within 64 MiB. Larger bodies can return 413
+before the handler runs.
+Malformed JSON and missing JSON content types on required JSON routes
+can give bare 400 and 415 responses respectively. An unsupported method
+on a known path returns 405 with `Allow`.
 
-## Mail-sync endpoints
+## Sync an account
+
+1. Fetch `/profile` and save the account's `historyId`. Fetch `/labels`
+   for the mapping from ids to names.
+2. Page through `/messages?includeSpamTrash=true` for a complete
+   inventory, or use `/threads` to group by conversation. Fetch full
+   messages or threads by id. The lists are live, so keep the fixture
+   stable while paging for a repeatable inventory.
+3. Apply [history](#history-incremental-sync) since the saved checkpoint.
+   Save the response's top-level `historyId` even if `history` is empty.
+   If the cursor expires, restart at the profile.
+4. Optionally [register a watch](#push-notifications). Use notifications
+   to trigger another history read from the last processed checkpoint.
+
+For move, draft and send tests, declare the corresponding
+[mailbox roles](../fixture-format.md#mailboxes). A system label can
+appear in `/labels` even when a write using it would fail.
+
+## Read mail
 
 ### Profile
 
@@ -29,13 +50,13 @@ GET /gmail/v1/users/me/profile
 ```json
 {
   "emailAddress": "alice@example.com",
-  "messagesTotal": <int>,
-  "threadsTotal": <int>,
-  "historyId": "<u64-as-string>"
+  "messagesTotal": 42,
+  "threadsTotal": 40,
+  "historyId": "1"
 }
 ```
 
-`historyId` is the account checkpoint for the History API.
+Totals include Spam and Trash. `historyId` is a decimal string.
 
 ### Labels
 
@@ -43,34 +64,19 @@ GET /gmail/v1/users/me/profile
 GET /gmail/v1/users/me/labels
 ```
 
-```json
-{
-  "labels": [
-    {
-      "id": "INBOX",
-      "name": "INBOX",
-      "type": "system",
-      "messageListVisibility": "show",
-      "labelListVisibility": "labelShow",
-      "messagesTotal": 42,
-      "messagesUnread": 5,
-      "threadsTotal": 40,
-      "threadsUnread": 3
-    },
-    { "id": "Label_42", "name": "Newsletters", "type": "user", ... }
-  ]
-}
-```
-
-System labels are always present, whether or not a fixture mailbox carries
-the role. User-label create / patch / delete are under "Label
-semantics".
+`labels[]` includes all system labels, even without a matching
+fixture mailbox, followed by user labels. Each entry carries `id`,
+`name`, `type` (`system` or `user`), `messageListVisibility: "show"`,
+`labelListVisibility: "labelShow"`, `messagesTotal`, `messagesUnread`,
+`threadsTotal` and `threadsUnread`. A thread counts as unread for a
+label if an unread message in that thread carries the label. User
+labels can also have `color`. See [label semantics](#label-semantics).
 
 ### Thread list
 
 ```
 GET /gmail/v1/users/me/threads
-    ?includeSpamTrash=true&q=<gmail query>&maxResults=100&pageToken=<token>
+    ?includeSpamTrash=true&maxResults=1
 ```
 
 - `includeSpamTrash` accepts `true` or `false`. Other values return 400
@@ -83,13 +89,18 @@ GET /gmail/v1/users/me/threads
 
 ```json
 {
-  "threads": [{"id": "<thread-id>", "snippet": "...", "historyId": "<u64>"}, ...],
-  "nextPageToken": "<opaque>",
+  "threads": [{"id": "t1", "snippet": "Hello", "historyId": "1"}],
+  "nextPageToken": "t.1",
   "resultSizeEstimate": 42
 }
 ```
 
-`nextPageToken` is absent on the last page.
+Both lists sort newest first with lexicographic id as the tiebreaker.
+`resultSizeEstimate` counts all matching rows. Repeat the query with
+`pageToken` set to `nextPageToken` until that key is absent. The token
+is `t.<offset>` into the current list. Malformed tokens restart at zero,
+out-of-range offsets yield an empty page and an unparseable `maxResults`
+uses the default.
 
 #### Spam and Trash in the list base
 
@@ -113,62 +124,65 @@ snippet nor moves the thread up the page.
 GET /gmail/v1/users/me/threads/{threadId}?format=full
 ```
 
-Returns a thread with nested `messages[]`, each in the "Message model"
-shape.
+The response has `id`, account `historyId`, the latest snippet and
+`messages[]` in oldest-first order. Fetch includes **all live messages**
+in the thread, even those hidden from a list by Spam, Trash or a search.
+`format` is ignored here. A missing thread returns 404 `notFound`.
 
 ### Message list
 
 ```
 GET /gmail/v1/users/me/messages
-    ?includeSpamTrash=true&q=<gmail query>&maxResults=100&pageToken=<token>
+    ?includeSpamTrash=true&maxResults=1
 ```
 
 ```json
 {
-  "messages": [{"id": "<message-id>", "threadId": "<thread-id>"}, ...],
-  "nextPageToken": "<opaque>",
+  "messages": [{"id": "m1", "threadId": "t1"}],
+  "nextPageToken": "t.1",
   "resultSizeEstimate": 42
 }
 ```
 
-Same parameters and paging as the thread list. Most recent message first,
-id-lexicographic tiebreak.
+The parameters, order and paging rules are the same as for [threads](#thread-list).
 
 ### Search (`q`)
 
-Both list routes evaluate `q`; the full rule set is in the module docs of
-`src/gmail/search.rs`. The query is parsed and validated whole before any
-message is read; an unmodelled piece is a hard 400 (`reason:
-invalidQuery`) whose message names it, never a silent full-list dump.
-`resultSizeEstimate` and paging count matches only.
+For example, `GET /messages?q=from%3Aada%40example.test+has%3Aattachment`
+finds messages from `ada@example.test` with attachments. Omit `q` for
+an unfiltered list. An empty, whitespace-only or unsupported query gives
+400 `invalidQuery`. Filtering happens before counting and paging.
 
-- Grammar: juxtaposition is AND; upper-case `OR` binds tighter than
-  juxtaposition, as in Gmail (`a b OR c` is `a AND (b OR c)`);
-  parentheses; a leading `-` negates a term or group; quoted values with
-  `\"` / `\\` escapes. Refused: `AND`, `{...}`, `+word`, `field:(...)`
-  groups, every other operator.
-- Operators: `from:` / `to:` (`to:` covers To, Cc and Bcc; a bare mailbox
-  address compares equal under ASCII case folding, anything else is a word phrase), `subject:`,
-  `filename:`, a bare term (senders, recipients, subject, body text and
-  HTML text, attachment names), `has:attachment`,
-  `in:inbox|sent|drafts|trash|spam|anywhere`, `label:` (case-insensitive
-  display name, with exact folded names preferred over matches that
-  replace spaces and `/` with `-`), `after:`
-  (inclusive) / `before:` (exclusive) as Unix seconds or `YYYY/M/D` at UTC
-  midnight against `internalDate`, and `larger:` / `smaller:` (`K` / `M`,
-  1024-based, suffix case-insensitive) strictly against `sizeEstimate`.
-  The `has:`, `in:`, date and size operands must be unquoted.
-- Text matches whole words, case-insensitively, in adjacent order within
-  one field value, with the same rule for quoted and unquoted terms. Bare terms
-  search raw fixture bodies as lossy UTF-8 and structured HTML with
-  tags removed and supported entities decoded.
-- A thread is listed when one of its eligible messages matches both
-  the whole query and every supplied `labelIds` value.
+Adjacent terms mean AND. Uppercase `OR` binds more tightly, so
+`a b OR c` means `a AND (b OR c)`. Lowercase `or` is a word. Group
+with parentheses and negate terms or groups with `-`. Quoted values
+accept `\"` and `\\` escapes. Explicit `AND`, `{...}`, `+word` and
+field groups such as `subject:(a b)` are refused.
 
-Quote a display name containing punctuation, operator text or non-ASCII
-characters, for example `label:"{OR}:e"`. An opaque label ID matches only
-if it is also a label's display name. Quoted, non-ASCII and nested name
-matching are mock rules whose behavior on live Gmail is unverified.
+| Term | Match |
+|---|---|
+| `from:`, `to:` | Address or display name. `to:` includes Cc and Bcc. A bare mailbox address uses ASCII case-insensitive equality. |
+| `subject:`, `filename:` | Subject or an attachment name. `filename:pdf` matches `q3.pdf`. |
+| Bare text | Sender, recipients, subject, body or attachment names |
+| `has:attachment` | Fixture `has_attachment` flag |
+| `in:` | `inbox`, `sent`, `drafts`, `trash`, `spam` or `anywhere` |
+| `label:` | Case-insensitive display name. Exact folded names take precedence over matches replacing spaces and `/` with `-`. |
+| `after:`, `before:` | Inclusive lower and exclusive upper bounds on `internalDate`. Use Unix seconds or `YYYY/M/D` at UTC midnight. |
+| `larger:`, `smaller:` | Strict comparison with `sizeEstimate` in bytes. Optional `K` and `M` suffixes are case-insensitive and use powers of 1024. |
+
+Leave `has:`, `in:`, dates and sizes unquoted. Quote display names
+containing punctuation, operator text or non-ASCII characters, for
+example `label:"{OR}:e"`. Use `labelIds` for opaque ids.
+
+Text matches case-insensitive whole words in adjacent order within one
+field value. For structured mail the search checks plain text and HTML
+text separately, removing tags and decoding supported entities. For
+mail stored as raw bytes, even parsed MIME, it searches the raw block
+as lossy UTF-8. A match on decoded body text is therefore not guaranteed.
+
+A listed thread needs one eligible message matching the entire query
+and every `labelIds` value. Its snippet and sort time can come from
+a different eligible message in the thread.
 
 ### Message fetch
 
@@ -176,10 +190,11 @@ matching are mock rules whose behavior on live Gmail is unverified.
 GET /gmail/v1/users/me/messages/{messageId}?format=metadata|full|minimal|raw
 ```
 
-`metadata`, `full` and `minimal` return the "Message model" shape. `raw`
+Only `raw` changes the response. `metadata`, `minimal`, unknown formats
+and the default `full` all return the [full payload](#message-model). `raw`
 drops `payload` and emits a top-level base64url `raw` field carrying the
 assembled RFC 822 bytes (the same bytes IMAP `BODY[]` and Graph `$value`
-serve). The default format is `full`. An unknown id is 404 `notFound`.
+serve). An unknown id is 404 `notFound`.
 
 ### Attachment fetch
 
@@ -190,115 +205,90 @@ GET /gmail/v1/users/me/messages/{messageId}/attachments/{attachmentId}
 Returns `{ "data": "<base64url>", "size": <int> }`. An unknown message or
 attachment id is 404.
 
-### History (incremental sync)
+## History (incremental sync)
 
 ```
 GET /gmail/v1/users/me/history
-    ?startHistoryId=<u64>&maxResults=500
-    &historyTypes=messageAdded&historyTypes=messageDeleted
-    &historyTypes=labelAdded&historyTypes=labelRemoved&pageToken=<opaque>
+    ?startHistoryId=1&historyTypes=labelAdded&historyTypes=labelRemoved
 ```
+
+For example, marking a message read can return the following. Empty
+change arrays within a record are omitted.
 
 ```json
 {
-  "history": [
-    {
-      "id": "<u64>",
-      "messagesAdded":   [{"message": <GmailMessage>}, ...],
-      "messagesDeleted": [{"message": <GmailMessage>}, ...],
-      "labelsAdded":     [{"message": <GmailMessage>, "labelIds": [...]}, ...],
-      "labelsRemoved":   [{"message": <GmailMessage>, "labelIds": [...]}, ...]
-    }
-  ],
-  "historyId": "<u64>",
-  "nextPageToken": "<opaque>"
+  "history": [{
+    "id": "2",
+    "labelsRemoved": [
+      {"message": {"id": "m1", "threadId": "t1"}, "labelIds": ["UNREAD"]}
+    ]
+  }],
+  "historyId": "2"
 }
 ```
 
-`historyId` is the account's change counter plus one, so a freshly loaded
-fixture reports `1` and each transition of that account advances it by one
-(a step touching only another account leaves it alone). Each transition
-newer than `startHistoryId` becomes zero or more records:
+A fresh fixture starts at `historyId` `"1"`. Each change to account
+state advances that account's id by one. A poll returns records newer
+than `startHistoryId`. Changes from other protocols appear too.
 
-- A newly observed message lifetime: `messagesAdded` with the full
-  `message`, including its initial `labelIds`.
-- A retired lifetime: `messagesDeleted` with the message id and the
-  thread id observed for that lifetime.
-- A label-set change on a surviving message: `labelsAdded` /
-  `labelsRemoved` with the precise `labelIds` that moved, carrying the
-  thread id observed when the labels changed. A created or destroyed
-  message gets no label record. A mailbox role change relabels its members
-  and reports label records only.
+| Record field | Meaning |
+|---|---|
+| `messagesAdded` | Each `message` is a full snapshot including its initial labels and the record's history id. |
+| `messagesDeleted` | Each `message` has just the id and thread id at deletion. |
+| `labelsAdded`, `labelsRemoved` | Each entry has `message` with id and thread id at the change, plus the exact `labelIds` added or removed. |
 
-Label records are message-scoped, never thread-scoped, which lets a
-consumer tell "one message of this thread changed" from "every message
-changed". Every protocol's write reports label movement (a Graph send
-reports `DRAFT` removed and `SENT` added), and a multi-op change step
-reports its net change. A replacement with the same id starts a new
-lifetime even if it keeps account and thread.
+Label changes are per message. A mailbox role change can relabel its
+members. New and deleted messages have no separate label changes.
+A multi-operation fixture step reports the net label change for each
+surviving message. An addition captures the message at the end of the
+step or just before deletion if deleted within the step. Later polls
+return that snapshot. If the step reuses an id across accounts, each
+account sees only its own additions or deletions.
 
-An add or delete from a change step is logged under the account that owned
-that lifetime, even when the step reuses the id in another account. An add
-carries the body and labels as observed at the transition boundary (from
-retirement, if the lifetime also ended inside the step), and polling later
-returns that snapshot.
+When a step deletes and recreates an id, the deletion precedes the
+new addition in separate records with **the same record id**. Process
+all records in order. Resume from the top-level `historyId`.
 
-Within a transition, the mock starts a new record when an add follows
-a delete of the same id, with its label deltas on the last cut. A step that destroys
-and recreates an id reads Destroyed, then Created. The cut records share
-the transition's id, a deliberate mock exception to Gmail's strictly
-increasing record ids: the response `historyId` is the cursor boundary
-and a nested message `historyId`
-inside a cut group is not a resume point. Real Gmail never reissues a
-message id, so this is mock-only.
-
-Cursor rules:
+### History cursor rules
 
 - A `startHistoryId` the retained log cannot answer, or one past the
   current id (never issued), is 404 mentioning `historyId`.
 - Equal to the current id: empty `history[]` with the current id.
 - Present but not a number: `400 invalidArgument`. Omitted or `0` means
   from the seed.
-- `historyTypes` repeats; each named type keeps its half of a record,
-  omitting it keeps all four, and an unrecognised value is
+- Repeat `historyTypes` to select `messageAdded`, `messageDeleted`,
+  `labelAdded` or `labelRemoved`. Omit it to keep all four. An unknown value is
   `400 invalidArgument`.
-- Non-mail transitions (category, sending identity, calendar, contact)
-  advance `historyId` but produce no record; a record is emitted only if
-  it carries a change of a requested type, and `historyId` is monotonic
-  but not dense. The top-level `historyId` is always the account head, so
-  a page whose records were all filtered still moves the checkpoint.
-  Record ids are the transition's own id whatever was filtered around it.
-- Evicting non-mail transitions from the bounded log does not invalidate a
-  cursor: only a cursor from before an evicted mail change (message added
-  or deleted, or a label change) gets the 404.
-- `history.list` is not paged: it ignores `maxResults` and `pageToken` and
-  returns the whole filtered walk with no `nextPageToken`, which the
-  client reads as the final page.
+- Changes to calendars, contacts, sending identities and Graph master
+  categories can advance the account checkpoint without a record.
+  Filtering can also leave gaps in the record ids. Only eviction of
+  mail changes invalidates an older cursor.
+- `history.list` ignores `maxResults` and `pageToken` and returns all
+  matching changes without `nextPageToken`.
 
-A message body carries the history counter of its last email or Gmail
-label change, `1` for an untouched fixture message; the client uses it as
-the message's server version. It survives change-log eviction. A mailbox
-role change can advance the version of a message whose Gmail labels
-changed. Messages embedded in `messagesAdded` carry the record's history
-id; the profile and thread envelopes report the account head.
+A message's own `historyId` tracks its last email or label change,
+or `"1"` for untouched fixture mail. It survives change-log eviction.
+Profile and thread envelopes report the account checkpoint instead.
 
 An opted-in stale-inventory window can surface a retired message id in
 `messages.list` and its contribution to `threads.list`. Single-message and
 thread reads resolve live mail. A held inventory request can depend on this
-history handler building the response with the announced record after
-`historyTypes` filtering. See
+history response including the announced record after `historyTypes`
+filtering. See
 [fixture change triggers](../fixture-format.md#request-ordered-change-triggers-optional).
 
-### Push (watch / Pub/Sub)
+## Push notifications
 
 ```
 POST /gmail/v1/users/me/watch   { topicName, labelIds, labelFilterBehavior }
 POST /gmail/v1/users/me/stop
 ```
 
+Send a JSON object, for example `{"labelIds":["INBOX"]}`. Without a
+Content-Type header the server ignores the body and uses defaults.
 `watch` registers a Cloud Pub/Sub watch for the bearer's account and
 returns `{ "historyId": "<string>", "expiration": "<unix-ms-string>" }`
-(a fixed far-future expiration, so responses stay byte-stable). Each
+with fixed expiration `"4102444800000"`. There is one watch per account. Each
 successful registration or renewal immediately publishes a notification
 with the account email address and the same history checkpoint. `stop`
 cancels it with 204.
@@ -311,20 +301,23 @@ the added message's labels, deletions using the retired message's labels,
 and label changes using the union of the message's before and after
 labels. An empty or omitted list accepts all Gmail history changes.
 `labelFilterBehavior` takes precedence over the legacy `labelFilterAction`.
+Only `"exclude"` selects exclusion. The default topic is
+`projects/saehrimnir/topics/mock`.
 
 A state advance publishes to a watching account only when that account's
 own transition carries Gmail history (a message added or deleted, or a
 label change), so a calendar-, contact- or identity-only step moves
 `historyId` but sends nothing. Each notification from a state advance has
-a corresponding `history.list` record. The envelope is `message.data` =
-standard-base64 of `{ "emailAddress", "historyId" }`; it lands in an
-in-memory sink and, if a push endpoint is registered, is POSTed there.
-Harness routes: `GET` / `DELETE /test/gmail/pubsub/messages`,
-`POST /test/gmail/pubsub/publish` (explicit `{emailAddress, historyId}`,
-not gated), `POST /test/gmail/pubsub/push-endpoint`. Other push surfaces
-are in `src/push.rs`.
+a corresponding `history.list` record. Decode `message.data` as padded
+standard base64 to get
+`{"emailAddress":"alice@example.com","historyId":2}`. Here the history
+id is a **number**. The mock retains envelopes in memory and can POST
+them to a registered endpoint. On the **JMAP listener**, use `GET` or
+`DELETE` on `/test/gmail/pubsub/messages` to inspect or clear the list. See the
+[control plane](../orchestration.md) for `push-endpoint` and `publish`
+(inject a notification without changing mail).
 
-### Mutations
+## Modify and delete mail
 
 ```
 POST   /gmail/v1/users/me/messages/{id}/modify
@@ -334,85 +327,62 @@ POST   /gmail/v1/users/me/messages/batchModify
 POST   /gmail/v1/users/me/messages/batchDelete
 ```
 
-Bodies are `{ addLabelIds: [...], removeLabelIds: [...] }` (plus `ids` for
-the batch forms). `messages/{id}/modify` answers 200 with the updated
-Message, `threads/{id}/modify` 200 with `{ id, historyId, messages: [...]
-}`, and `batchModify` / `batchDelete` / `DELETE /threads/{id}` 204 with a
-zero-byte body (Gmail documents an empty success body for both
-[batchModify](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/batchModify)
-and
-[batchDelete](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/batchDelete);
-the client judges success by status). A thread the account cannot see is
-`notFound`.
+For a move, explicitly remove the old labels. For example, send this
+to `/messages/batchModify` to move two messages from Inbox to Trash.
+
+```json
+{"ids":["m1","m2"],"addLabelIds":["TRASH"],"removeLabelIds":["INBOX"]}
+```
+
+Omit `ids` for message or thread modify. Both return 200 with the
+updated Message or a thread containing `id`, `historyId` and `messages`.
+Batch modify returns 204. To delete permanently, use `batchDelete`
+with just `{"ids":["m1"]}` or DELETE the entire thread. Both return
+204 with no body. A missing thread gives 404 `notFound`. There is no
+single-message DELETE or separate trash action.
 
 The `batch_delete` Lua hook can return status `"403"` before mutation.
 The error reason defaults to `forbidden` and can be set explicitly,
 for example to `insufficientPermissions` or `domainPolicy`.
 
-#### Combined add-and-remove
+### Combined add-and-remove
 
-Gmail has no move verb. A bulk move is one `batchModify` that adds the
-destination label and removes the other exclusive container labels
-(`INBOX`, `SPAM`, `TRASH`), plus a supplied source label if it still needs
-removal. An archive move has an empty `addLabelIds` because All Mail has
-no label. Message, thread and batch modify all apply both halves together.
+A move adds the destination label and removes the old ones in one
+request. Adding a label alone keeps the other memberships. Additions
+apply first, so a label in both arrays ends up removed. For example,
+to restore a message to Inbox, add `INBOX` and remove `SPAM` and
+`TRASH` in the same request.
 
-Adds apply first, then removes. That makes `add INBOX` + `remove [SPAM,
-TRASH]` (un-spam / un-trash, where the removed containers outrank the
-added one) resolve to plain inbox membership and keeps a move from passing
-through a container-less state. A label named in both lists nets out to
-removed (unspecified in real Gmail; the mock pins a deterministic
-answer). `SPAM` and `TRASH` removals resolve through the account's `junk`
-and `trash` role mailboxes.
+### Archive and missing mailbox roles
 
-#### Archive and the two refusals
+To archive, remove `INBOX` without adding a destination. All Mail
+has no label. If the patch would leave the message in no mailbox,
+the mock files it in the account's `role = "archive"` mailbox, which
+contributes no label. Other mailbox memberships can keep the message
+filed without this fallback.
 
-Removing a message's last container label with nothing added archives it:
-the message stays in All Mail with no container label. The fixture spells
-that as membership in a `role = "archive"` mailbox, which projects to no
-Gmail label, so an archived message reads back exactly as real Gmail
-serves it. A patch that would empty the mailbox set therefore lands the
-message in the archive mailbox. That fallback is Gmail-only: the same
-shape on JMAP (`Email/set` emptying `mailboxIds`) is refused with
-`invalidProperties`; see `docs/protocols/jmap.md`
-§ "`mailboxIds` can never end up empty".
+The entire modify request fails with 400 `invalidArgument` if it
+needs an archive mailbox that the account lacks or tries to add
+`INBOX`, `TRASH`, `SPAM` or `IMPORTANT` without the corresponding
+[role mailbox](#label-semantics). Even `IMPORTANT` requires a mailbox.
 
-Two cases the fixture cannot represent are refused with `400
-invalidArgument` naming the missing declaration, before anything is
-applied (no partial application, no state advance, no history record):
+### Batch errors and limits
 
-- the patch would empty the mailbox set and the account declares no
-  `role = "archive"` mailbox;
-- `addLabelIds` names a role-backed system label (`INBOX` / `TRASH` /
-  `SPAM` / `IMPORTANT`) the account declares no role mailbox for.
-  `IMPORTANT` is a flag in real Gmail, but the mock models it as
-  membership in a `role = "important"` mailbox.
+- Message and thread modify accept up to 100 `addLabelIds` and 100
+  `removeLabelIds` separately. `batchModify` accepts up to 1000 `ids`.
+  Duplicates count toward limits but each message changes at most once.
+  After the Lua hook, an oversized array gives 400 `invalidArgument`
+  with the field and maximum in `error.message`.
+- Thread and batch modify validate every target before making changes.
+  If any message needs a missing mailbox, none change. Repeating a
+  patch that leaves all memberships and flags unchanged adds no history.
+- `batchModify` checks shared label operands before resolving message
+  ids. An id absent from this account fails the entire request with
+  404 `notFound`. To test retry logic, mix live and absent ids, then
+  retry with just the live ones. `batchDelete` skips absent ids and
+  returns 204 after deleting the live ones.
 
-Every form judges the whole request first (target set resolved, each
-target's final memberships planned) and commits only if all targets are
-representable, atomically against concurrent steps. A thread or batch
-whose last message would need the missing archive mailbox leaves the
-earlier messages untouched too. A message whose final sets equal its
-current ones is not written, so a repeated patch records no transition.
-Duplicate modify ids apply once.
-
-For `batchModify`, a message absent from the requesting account refuses
-the entire patch with `404 notFound`; shared label operands are checked
-first, then all message ids resolve before any patch is planned. A fixture
-can thereby drive the client's 404 bisection with a batch mixing live and
-absent ids, and a retry with only live ids succeeds. `batchDelete` skips
-absent ids and returns 204 after deleting the live ones.
-
-Limits: `batchModify` allows up to 1000 `ids`; message and thread `modify`
-each allow up to 100 `addLabelIds` and independently up to 100
-`removeLabelIds`. Duplicates count. After the Lua hook and before
-resolving any target, an over-limit array is `400 invalidArgument` with the
-field name and maximum in `error.message`, changing nothing. See Gmail's
-[batchModify](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/batchModify),
-[message modify](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/modify) and
-[thread modify](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.threads/modify).
-
-#### Label ids a client may write
+### Label ids a client may write
 
 Every id in both `addLabelIds` and `removeLabelIds` must be writable, else
 the whole request is `400 invalidArgument` ("Invalid label: ..."):
@@ -436,16 +406,16 @@ category ids in `addLabelIds` the last wins. Removals run after additions
 and clear the category only if it matches. A replacement reports the old id
 in `labelsRemoved` and the new in `labelsAdded`, subject to `historyTypes`.
 
-The thread form is the message form looped over the thread's messages, one
-commit per message, so `history.list` emits one record per message whose
-labels actually moved and none for an unchanged one, as real Gmail does.
+Thread and batch modify produce one history record per changed message.
 That keeps a whole-thread change distinguishable from a single-message one.
 
-`fixtures/gmail-bulk-move.lua` stages every container the bulk paths can
-name; `fixtures/gmail-threads.lua` declares a junk mailbox with a message
-in it, so its un-spam path is observable too.
+[gmail-bulk-move.lua](../../fixtures/gmail-bulk-move.lua) stages
+the mailbox roles for moves. [gmail-threads.lua](../../fixtures/gmail-threads.lua)
+includes mail in Junk for testing removal of `SPAM`.
 
-### SendAs / signatures
+## Sending and settings
+
+### SendAs and signatures
 
 ```
 GET   /gmail/v1/users/me/settings/sendAs
@@ -453,57 +423,65 @@ GET   /gmail/v1/users/me/settings/sendAs/{email}
 PATCH /gmail/v1/users/me/settings/sendAs/{email}
 ```
 
-Rows project from the fixture's sending identities (`[[send_as]]`, see
-`docs/fixture-format.md`), the same rows JMAP `Identity` serves, and
-scope to the bearer's account. The list is never empty: every account
-carries its own address as the primary (and, unless another row is
-authored default, the default) identity. `{email}` is the row's
-`sendAsEmail` spelled exactly as the list returns it, matched as an exact
-string, so `sales@EXAMPLE.com` or `"sales"@example.com` does not find a
-`sales@example.com` row; rows spelling one mailbox differently are
-distinct resources.
+The fixture's [sending identities](../fixture-format.md#sending-identities-optional)
+also appear as JMAP identities. `sendAs[]` always includes the account
+address as primary and, unless another default is declared, default.
+Use the exact `sendAsEmail` spelling returned by the list. Changing
+case or adding quotes can give 404 even for the same mailbox.
 
-PATCH is a sparse merge of `displayName` / `replyToAddress` / `signature`
-/ `isDefault` / `treatAsAlias`; `isDefault: true` clears the flag on the
-account's other rows, and `isPrimary` is ignored. A non-object body, a
-string field holding anything but a string or `null`, or a flag holding a
-non-bool is `400 invalidArgument` with nothing applied. Echoing the
-current `replyToAddress` keeps a longer JMAP `replyTo` list intact; a
-different value replaces it. A change to `displayName`, `replyToAddress` or
-`signature` advances the account state (it is also a JMAP Identity
-change), moving `historyId` with no `history.list` record; `isDefault` /
-`treatAsAlias` alone record nothing.
+PATCH returns the updated identity. Omitted fields are unchanged.
+
+- `displayName`, `replyToAddress` and `signature` take strings.
+  `null` or an empty string clears the field. Echoing the first reply
+  address preserves a longer JMAP `replyTo` list. A different value
+  replaces it. Changes to these fields advance `historyId` without a
+  mail history record.
+- `isDefault`, `treatAsAlias` and `isPrimary` take booleans. Making one
+  address default clears the flag on all others. `isDefault: false`
+  and `isPrimary` have no effect. Flag changes alone leave `historyId`
+  unchanged.
+- Wrong field types and non-object bodies give 400 `invalidArgument`
+  without applying changes. Unknown keys are ignored. The parsed body
+  and target appear in an additional [request row](../request-log.md#gmail).
 
 ### Sending and thread ids
 
-`POST /messages/send` accepts base64url RFC 822 `raw` and an optional
-`threadId`. With none, the sent message starts its own thread. An explicit
+`POST /messages/send` takes `{"raw":"<base64url RFC 822>"}` and an
+optional `threadId`. It returns 200 with a new, read Message in the
+`sent` mailbox, or 404 `notFound` if the account lacks that role.
+It does not deliver to recipient inboxes. Standard base64 and folded
+input also work here. Unlike drafts, direct send checks the encoding
+but does not require the decoded message to parse. Without `threadId`
+the new message starts its own thread. An explicit
 thread id is an opaque non-empty string; send and draft writes reject an
 empty or non-string `threadId` with 400 `invalidArgument`.
 
 ### Drafts
 
-The client creates drafts with `POST /drafts` and a `message` containing
-base64url RFC 822 `raw` and an optional `threadId`. The response carries a
-stable draft `id` and its current `message`. Handles are scoped to the
-bearer account.
+`POST /drafts` takes `{"message":{"raw":"<base64url RFC 822>"}}`.
+The only other message field allowed is `threadId`. Draft writes
+require nonempty, parseable mail and accept padded or unpadded base64url.
+Unknown fields return 400. Save the returned draft `id` separately from
+`message.id`. Only a created draft has a handle. Fixture mail with
+`DRAFT` can be listed through `/messages` but there is no GET `/drafts`.
+A handle resolves only while its message is live in the account and
+still has the `DRAFT` label.
 
 - `GET /drafts/{id}?format=full` includes the structured MIME payload;
   `format=raw` returns the original bytes as base64url.
-- `PUT /drafts/{id}` replaces the message under the same handle; a
+- `PUT /drafts/{id}` replaces the message under the same handle. The
   replacement inherits the old thread when `threadId` is omitted.
-  Replaying the current bytes and thread in the Drafts mailbox returns the
+  Replaying the current bytes and thread when filed only in Drafts returns the
   existing message.
 - `DELETE /drafts/{id}` retires the draft, 204.
 - `POST /drafts/send` takes the draft `id` and optionally a replacement
-  `message` (the client restamps the Date header at send time), retires
-  the draft and returns a new message filed in Sent. A refused send leaves
-  the draft readable under its original handle.
+  `message`, retires the draft and returns a new message filed in Sent.
+  A refused send leaves the draft readable under its original handle.
 
-Create and update require a Drafts-role mailbox; send requires a
-Sent-role mailbox (a missing one is 404 `notFound`). Send answers the new
-Message itself, not a draft wrapper. Each replacement or send records the old message's
-deletion and the new message's creation in one account transition.
+Create and update require a Drafts-role mailbox. Send requires a
+Sent-role mailbox and returns the new Message directly. A missing
+mailbox gives 404 `notFound`. Each replacement or send records the old
+message's deletion and the new message's creation in one account transition.
 
 ### Filters and vacation
 
@@ -521,28 +499,40 @@ are not applied. Settings writes leave mail history unchanged. Deleting a
 label leaves stored filter actions naming it as written. Fixture reset
 restores draft handles, filters and vacation to their initial state.
 
-### Lua hooks
+Both `criteria` and `action` must be objects. Unsupported keys and
+incorrect types give 400 `invalidArgument`.
 
-Every Gmail handler consults `on("gmail", <command>, fn)` once per
-request, before any semantic check or mutation, so an override means the
-operation did nothing (an independently triggered announce may still have
-advanced the fixture). A quoted 4xx or 5xx status string selects the HTTP
-status; any other status string selects HTTP 400 and supplies its default
-reason. The optional Gmail-only `reason` sets `errors[0].reason`
-independently: omitted or `nil` keeps the status's default, a non-blank
-UTF-8 string is emitted verbatim, and anything else (non-string, empty or
+| Object | Accepted fields |
+|---|---|
+| `criteria` | Strings `from`, `to`, `subject`, `query`, `negatedQuery`. Booleans `hasAttachment`, `excludeChats`. Supply unsigned integer `size` together with `sizeComparison` (`smaller` or `larger`). |
+| `action` | Writable label arrays `addLabelIds`, `removeLabelIds` and string `forward` |
+| Vacation | Booleans `enableAutoReply`, `restrictToContacts`, `restrictToDomain`. Strings `responseSubject`, `responseBodyPlainText`, `responseBodyHtml`. Send `startTime` and `endTime` as unsigned decimal strings. |
+
+## Lua hooks
+
+In [Lua scenarios](../lua.md), use `on("gmail", command, fn)` to override an operation before it
+changes mail. Request decoding and some checks, including the draft
+send id and modify array types, can fail before the hook runs.
+A quoted 4xx or 5xx code selects the HTTP status. Default reasons
+are `authError` (401), `forbidden` (403), `notFound` (404), `conflict`
+(409), `rateLimitExceeded` (429), `badRequest` (other 4xx) and
+`backendError` (5xx). Any other status string gives HTTP 400 with
+that string as the default reason. The optional Gmail-only `reason` sets
+`errors[0].reason` independently. Omit it or use `nil` to keep the default.
+A non-blank UTF-8 string is emitted verbatim. Anything else (non-string, empty or
 whitespace-only, invalid UTF-8) returns HTTP 500 `internalError` before the
 operation runs, with a stderr diagnostic naming the hook. A callback
 execution failure also returns 500 `internalError`; see
 [Lua callback execution failures](../fixture-format.md#lua-callback-execution-failures).
 Co-mounted Drive hosting is not hooked.
 
-- Reads: `profile`, `list_labels`, `list_threads`, `get_thread`,
+- Reads: `profile`, `list_labels`, `list_threads`, `get_thread` (`req.thread_id`),
   `list_messages`, `get_message` (`req.message_id`), `history`,
   `get_attachment` (`req.message_id`, `req.attachment_id`), `get_draft`
   (`req.draft_id`), `list_filters`, `get_vacation`.
 - `send_as`: one command for the SendAs list, get and PATCH, consulted
-  before the PATCH body is decoded, with no request fields.
+  before the PATCH body is decoded. GET by address and PATCH provide
+  `req.send_as_email`. The list supplies no request fields.
 - Every other write carries `req.account_id` (the bearer's account) and
   the request's targets: `modify_message` (`message_id`), `modify_thread` /
   `delete_thread` (`thread_id`), `batch_modify` / `batch_delete` (`ids`),
@@ -555,70 +545,43 @@ Co-mounted Drive hosting is not hooked.
 
 ## Message model
 
-```json
-{
-  "id": "<opaque>",
-  "threadId": "<opaque>",
-  "labelIds": ["INBOX", "UNREAD", "Label_42"],
-  "snippet": "first 100 chars of body",
-  "historyId": "<u64>",
-  "internalDate": "<unix-ms-as-string>",
-  "sizeEstimate": <bytes>,
-  "payload": <MimePart>,
-  "raw": null
-}
-```
+A Message includes `id`, `threadId`, a sorted `labelIds` array,
+`snippet`, `historyId`, `internalDate`, `sizeEstimate` and either
+`payload` or `raw`. Both `historyId` and `internalDate` (Unix
+milliseconds) are decimal strings.
 
-`internalDate` is Unix milliseconds as a quoted string, not ISO 8601.
-`historyId` is quoted too. `labelIds` is always an array, never null.
+- `sizeEstimate` counts UTF-8 bytes of plain text plus HTML for
+  structured mail. It excludes headers and attachments. For mail
+  stored as raw bytes it counts the entire block. Search uses this
+  same value for `larger:` and `smaller:`.
+- `snippet` takes up to 100 characters of plain text, falling back
+  to HTML source. An unparsed raw block uses lossy UTF-8 for the
+  message snippet. Thread snippets use the stored text or HTML.
 
 ### MIME payload tree
 
-```json
-{
-  "partId": "0",
-  "mimeType": "multipart/alternative",
-  "filename": "",
-  "headers": [{"name": "From", "value": "..."}, ...],
-  "body": {"size": 0, "data": null, "attachmentId": null},
-  "parts": [
-    {
-      "partId": "0.0",
-      "mimeType": "text/plain",
-      "headers": [...],
-      "body": {"size": 13, "data": "<base64url of body>", "attachmentId": null}
-    }
-  ]
-}
-```
+Each part has `partId`, `mimeType`, `filename`, `headers` (an array of
+`name` and `value` pairs) and `body`. The root id is `""`. Children
+are numbered `"0"`, `"1"` and so on, with nested ids like `"0.1"`.
 
-Body data is base64url without padding. The mock emits neither AMP HTML
-nor reaction MIME parts.
+| Part | Example `body` | How to read |
+|---|---|---|
+| Multipart | `{"size":0}` | Walk the sibling `parts[]` array |
+| Text | `{"size":5,"data":"SGVsbG8"}` | Decode unpadded base64url |
+| Attachment | `{"size":42,"attachmentId":"a1"}` | Fetch by message id and blob id |
 
-### What the mock emits
+Structured mail with one body uses a `text/plain` or `text/html` root.
+With both, `multipart/alternative` holds plain text first and HTML
+second. Attachments add a `multipart/mixed` root holding that body
+followed by one leaf per attachment.
 
-A structured message's payload walks the same MIME tree IMAP serves
-(`src/mime.rs`; `docs/protocols/imap.md` "Message bodies"): a
-root `text/plain` or `text/html` leaf, a root `multipart/alternative`
-(plain then HTML) when both are stored, and a root `multipart/mixed`
-holding that body first and one attachment leaf per attachment. The root
-carries the message headers plus its own `Content-Type`; every node
-carries its own MIME headers. Part ids: root `""`, its children `"0"`,
-`"1"`, ..., a nested child `"0.1"`. Text leaves carry the decoded value as
-base64url `body.data`; attachment leaves carry `body.attachmentId` (the
-blob id) and no data; a multipart carries `body.size` 0. `snippet` is cut
-from the plain text, or the HTML source when only HTML is stored. A
-raw-bytes message is one root `text/plain` leaf over the whole raw block.
+[Parsed RFC 822 mail](../fixture-format.md#parsed-rfc-822-messages)
+exposes the parsed headers, MIME tree and decoded parts. The
+[raw-bytes escape hatch](../fixture-format.md#cross-protocol-raw-bytes-escape-hatch)
+instead produces a single `text/plain` leaf containing the entire block.
+Use `format=raw` on a message GET to retrieve the RFC 822 bytes.
 
 ## Label semantics
-
-`labelIds` on a message drives every keyword / folder relationship the
-client cares about: `UNREAD` means not read (absence means read),
-`STARRED` starred, `IMPORTANT` important, the container labels (`INBOX`,
-`SENT`, `DRAFT`, `TRASH`, `SPAM`) the container the message lives in, and
-anything else a user tag.
-
-Projection from the fixture:
 
 | mailbox role | label |
 |---|---|
@@ -646,6 +609,17 @@ and keywords, so category-only writes produce no JMAP email change or IMAP
 flag change.
 
 ### User labels
+
+- `POST /labels` requires a nonempty string `name` and accepts `color`.
+- `PATCH /labels/{id}` accepts `name` and `color`. Both writes return
+  200 with the label. On PATCH, omit `color` to keep it or send
+  `"color": null` to clear it.
+- To set a color, supply both `textColor` and `backgroundColor` as
+  strings inside `color`. An incomplete pair or a wrong type returns
+  400 `invalidArgument`. The server rejects the whole request, including
+  any rename.
+- `DELETE /labels/{id}` returns 204. PATCH and DELETE return 404 for
+  unknown ids and system labels.
 
 The wire id `Label_<x>` is a function of the suffix `<x>`, backed by a
 roleless mailbox `<x>` of the account and/or the raw keyword `<x>` on its
@@ -696,38 +670,39 @@ every message:
   promoting the children would conflict with the shared mailbox tree, the
   delete is `400 invalidArgument` before anything is removed.
 
-## Pagination
-
-Thread and message lists use opaque `nextPageToken` cursors. `history.list`
-is not paged (see "History").
-
 ## Drive attachment hosting
 
-Drive file uploads can stage attachment links for Gmail messages.
+Use the Gmail origin for these URLs. Opening a session, reading file
+metadata and setting permissions follow the normal account and bearer
+rules. The session URI itself authorizes upload and cancellation even
+with OAuth enforcement enabled.
 
-- `POST /upload/drive/v3/files?uploadType=resumable` (bearer; any other
-  `uploadType` is 400), headers `X-Upload-Content-Type` /
-  `X-Upload-Content-Length`, JSON `{ name, mimeType }`. 200 with the
-  session URI in `Location`:
-  `{listener base}/upload/drive/v3/files/session/upload-N`. The base is the listener's bound
-  address, never the request `Host`.
+- `POST /upload/drive/v3/files?uploadType=resumable` requires the literal
+  `uploadType=resumable` query parameter and JSON with a string `name`.
+  Optional `mimeType` overrides `X-Upload-Content-Type`, defaulting to
+  `application/octet-stream`. Optional `X-Upload-Content-Length` must
+  be positive. Success returns 200 with `Location` set to
+  `{listener base}/upload/drive/v3/files/session/upload-N`. The base
+  comes from the listener's bound address, regardless of `Host`.
 - `PUT {session}` with `Content-Range: bytes a-b/total` (no bearer: the URI
   is the credential): `308` with `Range: bytes=0-N` and no `Location` until
   the last byte, then 200 `{ kind, id: "gdrive-file-N", name, mimeType }`.
-  The total must equal the declared `X-Upload-Content-Length`. The byte
-  rule is the one OneDrive shares (see `docs/protocols/graph.md`
-  "OneDrive"): gaps and differing overlaps are refused (400 here), a window
-  is acknowledged at most to its own end, a replayed final window returns
-  the same file.
+  The total must be consistent and match
+  `X-Upload-Content-Length` if supplied. Upload
+  gaps, differing overlaps and body lengths that disagree with the range
+  return 400. A chunk is acknowledged at most to its own end. Replaying
+  the final chunk returns the same file.
 - `DELETE {session}` cancels a live session with Google's `499`; an
   unknown or committed session is 404.
-- `POST /drive/v3/files/{id}/permissions` (bearer) `{ role: reader |
+- `POST /drive/v3/files/{id}/permissions` `{ role: reader |
   commenter | writer, type: anyone | domain (+domain) | user / group
   (+emailAddress) }` returns 200 `{ kind, id }` and records the permission
-  on the file.
-- `GET /drive/v3/files/{id}` (bearer, `fields` ignored) returns the file
-  with `webViewLink` on the listener base. A file of another account is
+  on the file. Repeating an identical permission returns the same id.
+- `GET /drive/v3/files/{id}` (`fields` ignored) returns the file
+  with `webViewLink` on the listener base. The link is for testing link generation.
+  The mock does not serve a Drive viewer. A file of another account is
   404.
 
 Uploads are process-volatile, listed on `GET /test/cloud/files`, and
 cleared by `POST /test/fixture/reset` (id counters never rewind).
+Both harness routes use the JMAP listener.

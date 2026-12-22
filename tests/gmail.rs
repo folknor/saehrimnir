@@ -1208,6 +1208,51 @@ fn label_by_name<'a>(list: &'a Value, name: &str) -> Option<&'a Value> {
         .find(|l| l["name"] == serde_json::json!(name))
 }
 
+#[tokio::test]
+async fn invalid_label_color_rejects_the_whole_write() {
+    use serde_json::json;
+
+    let app = router();
+    let labels = "/gmail/v1/users/me/labels";
+    let color = json!({"textColor": "#ffffff", "backgroundColor": "#fb4c2f"});
+    let (status, created) = post_json(
+        app.clone(),
+        labels,
+        json!({"name": "Original", "color": color}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let path = format!("{labels}/{}", created["id"].as_str().unwrap());
+    let (_, before) = get_json_with(app.clone(), labels).await;
+    for invalid in [
+        json!({"textColor": "#ffffff"}),
+        json!({"backgroundColor": "#fb4c2f"}),
+        json!({"textColor": null, "backgroundColor": "#fb4c2f"}),
+        json!({"textColor": "#ffffff", "backgroundColor": 42}),
+        json!("red"),
+    ] {
+        for (method, uri) in [("POST", labels), ("PATCH", path.as_str())] {
+            let body = json!({"name": "Rejected", "color": invalid});
+            let (status, reply) = write_json(app.clone(), method, uri, body).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{method} {invalid}: {reply}"
+            );
+            assert_eq!(reply["error"]["errors"][0]["reason"], "invalidArgument");
+        }
+    }
+    assert_eq!(get_json_with(app.clone(), labels).await.1, before);
+
+    let (_, renamed) = write_json(app.clone(), "PATCH", &path, json!({"name": "New"})).await;
+    assert_eq!(renamed["color"], color);
+    let (status, cleared) = write_json(app.clone(), "PATCH", &path, json!({"color": null})).await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert!(cleared.get("color").is_none());
+    let (_, list) = get_json_with(app, labels).await;
+    assert!(label_by_name(&list, "New").unwrap().get("color").is_none());
+}
+
 /// Gmail label CRUD over HTTP: a user
 /// label is created, renamed, recolored, and deleted, and every
 /// `labels.list` readback (the gate's `containers_list`) must reflect

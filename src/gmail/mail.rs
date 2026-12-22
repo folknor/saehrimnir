@@ -360,20 +360,21 @@ fn label_value(
     obj
 }
 
-/// Parse the Gmail `color` object (`{ textColor, backgroundColor }`)
-/// off a `labels.create` / `labels.patch` body. Yields `None` when the
-/// key is absent, null, or the pair is incomplete.
-fn parse_label_color(body: &Value) -> Option<GmailLabelColor> {
-    let color = body.get("color")?;
+/// A supplied color is either an explicit clear or a complete pair.
+fn parse_label_color(color: &Value) -> Result<Option<GmailLabelColor>, &'static str> {
     if color.is_null() {
-        return None;
+        return Ok(None);
     }
-    let text = color.get("textColor").and_then(Value::as_str)?;
-    let bg = color.get("backgroundColor").and_then(Value::as_str)?;
-    Some(GmailLabelColor {
+    let (Some(text), Some(bg)) = (
+        color["textColor"].as_str(),
+        color["backgroundColor"].as_str(),
+    ) else {
+        return Err("label color requires textColor and backgroundColor strings");
+    };
+    Ok(Some(GmailLabelColor {
         text_color: text.to_string(),
         background_color: bg.to_string(),
-    })
+    }))
 }
 
 fn mailbox_label_location(
@@ -439,7 +440,10 @@ async fn create_label(
             );
         }
     };
-    let color = parse_label_color(&body);
+    let color = match parse_label_color(&body["color"]) {
+        Ok(color) => color,
+        Err(reason) => return mailbox_label_error(reason),
+    };
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
     let (parent_id, leaf) = mailbox_label_location(&fix, &account_id, None, &name);
     let saved_seq = fix.synthetic_mailbox_seq;
@@ -526,16 +530,15 @@ async fn patch_label(
         return not_found();
     };
     let new_name = body.get("name").and_then(Value::as_str).map(str::to_string);
-    // Tri-state: absent (leave), null (clear), object (set).
-    let color_update: Option<Option<GmailLabelColor>> = match body.get("color") {
-        None => None,
-        Some(v) if v.is_null() => Some(None),
-        Some(_) => Some(parse_label_color(&body)),
-    };
     let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
     let Some(label) = fix.gmail_user_label(&account_id, &suffix) else {
         drop(fix);
         return not_found();
+    };
+    // Validate before a rename can change the mailbox or keyword label.
+    let color_update = match body.get("color").map(parse_label_color).transpose() {
+        Ok(update) => update,
+        Err(reason) => return mailbox_label_error(reason),
     };
     let key = (account_id.clone(), suffix.clone());
     if let Some(name) = new_name {

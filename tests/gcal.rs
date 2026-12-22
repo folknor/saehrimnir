@@ -323,6 +323,103 @@ async fn event_write_reads_offsetless_date_time_in_its_time_zone() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn event_writes_check_the_resulting_interval() {
+    let r = router();
+    let events = "/calendar/v3/calendars/cal-personal/events";
+    let token = sync_token(&r, "cal-personal").await;
+    for body in [
+        json!({
+            "start": {"dateTime": "2026-06-01T09:00:00Z"},
+            "end": {"dateTime": "2026-06-01T10:00:00+02:00"}
+        }),
+        json!({"start": {"date": "2026-06-01"}, "end": {"date": "2026-06-01"}}),
+        json!({"start": {"date": "2026-06-02"}, "end": {"date": "2026-06-01"}}),
+    ] {
+        let (status, reply) = http(&r, "POST", events, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert_eq!(reply["error"]["errors"][0]["reason"], "invalid");
+    }
+    assert_eq!(sync_token(&r, "cal-personal").await, token);
+
+    // Equal instants are valid for timed events, even across offsets.
+    let body = json!({
+        "start": {"dateTime": "2026-06-01T09:00:00Z"},
+        "end": {"dateTime": "2026-06-01T11:00:00+02:00"},
+        "recurrence": ["RRULE:FREQ=DAILY;COUNT=2"]
+    });
+    let (status, created) = http(&r, "POST", events, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let path = format!("{events}/{}", created["id"].as_str().unwrap());
+    let token = sync_token(&r, "cal-personal").await;
+    for patch in [
+        json!({"summary": "Rejected", "start": {"dateTime": "2026-06-01T10:00:00Z"}}),
+        json!({"end": {"dateTime": "2026-06-01T08:59:59.999Z"}}),
+        json!({"start": {"date": "2026-06-01"}, "end": {"date": "2026-06-01"}}),
+    ] {
+        let (status, reply) = http(&r, "PATCH", &path, Some(patch)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    }
+    assert_eq!(http(&r, "GET", &path, None).await.1, created);
+    assert_eq!(sync_token(&r, "cal-personal").await, token);
+}
+
+#[tokio::test]
+async fn start_patch_carries_a_stored_duration_but_keeps_an_instances_end() {
+    let fix = fixture::load(Path::new("fixtures/calendar-frames.toml")).unwrap();
+    let r = gcal::router(gcal::AppState::for_test(SharedHandles::for_test(fix)));
+    let master = "/calendar/v3/calendars/cal-oslo/events/ev-day";
+    // Move beyond the old end. One nominal day across the Oslo DST change is 23 hours.
+    let patch = json!({"start": {"dateTime": "2026-03-28T11:00:00Z"}});
+    let (status, moved) = http(&r, "PATCH", master, Some(patch)).await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["end"]["dateTime"], "2026-03-29T10:00:00Z");
+
+    let instance = format!("{master}_20260328T110000Z");
+    for patch in [
+        json!({"start": {"dateTime": "2026-03-29T11:00:00Z"}}),
+        json!({"attendees": [{"email": "bad"}]}),
+    ] {
+        let (status, reply) = http(&r, "PATCH", &instance, Some(patch)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert_eq!(reply["error"]["errors"][0]["reason"], "invalid");
+    }
+    assert_eq!(http(&r, "GET", master, None).await.1, moved);
+}
+
+#[tokio::test]
+async fn invalid_participants_reject_the_whole_event_write() {
+    let r = router();
+    let events = "/calendar/v3/calendars/cal-work/events";
+    let path = format!("{events}/ev-001");
+    let (_, original) = http(&r, "GET", &path, None).await;
+    let token = sync_token(&r, "cal-work").await;
+    for mut body in [
+        json!({"attendees": [{"email": "valid@example.com"}, {"email": "bad"}]}),
+        json!({"attendees": [{"displayName": "Missing email"}]}),
+        json!({"attendees": [null]}),
+        json!({"attendees": {}}),
+        json!({"attendees": null}),
+        json!({"organizer": {"email": "bad"}}),
+    ] {
+        body["summary"] = json!("Rejected");
+        let (status, reply) = http(&r, "PATCH", &path, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        body["start"] = original["start"].clone();
+        body["end"] = original["end"].clone();
+        let (status, reply) = http(&r, "POST", events, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    }
+    assert_eq!(http(&r, "GET", &path, None).await.1, original);
+    assert_eq!(sync_token(&r, "cal-work").await, token);
+
+    let clear = json!({"attendees": [], "organizer": null});
+    let (status, cleared) = http(&r, "PATCH", &path, Some(clear)).await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert!(cleared.get("attendees").is_none());
+    assert!(cleared.get("organizer").is_none());
+}
+
 /// A supplied `timeMin` / `timeMax` must be RFC 3339 with an offset;
 /// anything else is a 400, not an open bound.
 #[tokio::test]

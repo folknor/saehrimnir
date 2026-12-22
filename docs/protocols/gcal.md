@@ -1,229 +1,89 @@
-# Google Calendar mock protocol contract
+# Google Calendar
 
-The Google Calendar v3 wire contract for the mock.
+Point the client at
+`http://127.0.0.1:<GCAL>/calendar/v3` with the port from the readiness
+file (`--gcal-port`). A recognized bearer token selects the account. Otherwise
+requests use the primary account unless `[oauth] enforce = true` requires a valid
+[bearer token](oauth.md). Calendar errors carry `error.code`,
+`error.message` and `error.errors[0].reason`. Malformed query parameters
+such as `maxResults=abc` can return a bare 400 before Calendar handles
+the request.
 
-## Connection
+## Discover calendars
 
-- Google Calendar lives at `https://www.googleapis.com/calendar/v3`.
-  The mock serves the API on the dedicated `--gcal-port` listener.
-- Bearer auth via the same Google OAuth token Gmail uses.
+`GET /calendar/v3/users/me/calendarList` returns all listed calendars
+in `items[]` with an account-wide `etag`. Each entry has `id`, `summary`,
+`accessRole` and `timeZone` (fixture `time_zone`, default `UTC`).
+`backgroundColor` appears when set and `primary: true` marks the default.
+Use the returned id in `/calendar/v3/calendars/{id}/events`. There is
+no special `primary` alias. See the
+[calendar and event fixture fields](../fixture-format.md#calendars-and-events-optional).
 
-## Endpoints invoked
+## List events
 
-In order:
+Choose a request according to what the client needs to cache. These
+examples use a calendar whose fixture id is `work`.
 
-1. `GET /calendar/v3/users/me/calendarList` - first call. Reads
-   each entry's `id`, `summary`, `backgroundColor`, `primary`,
-   `accessRole` (one of `"owner"`, `"writer"`, `"reader"`,
-   `"freeBusyReader"`; only owner / writer permit mutation).
-   Each entry also carries `timeZone`, the
-   fixture `[[calendar]] time_zone` (`UTC` when unset): the zone whose
-   midnights place an all-day date on this listener's range reads, as
-   Google reads all-day dates in the calendar's zone.
+| Goal | GET under `/calendar/v3/calendars/work/` | Sync token on last page |
+|---|---|---|
+| Sync events and series masters | `events?maxResults=250` | Yes |
+| Display individual occurrences in June | `events?singleEvents=true&orderBy=startTime&timeMin=2026-06-01T00:00:00Z&timeMax=2026-07-01T00:00:00Z` | No |
+| Search for a meeting | `events?singleEvents=true&q=planning` | No |
 
-2. `GET /calendar/v3/calendars/{id}/events` - paged events.
-   Query params:
-   - `maxResults=250` (default; at most 2500).
-   - First call: `timeMin=<now-90d>` / `timeMax=<now+365d>` /
-     `singleEvents=true`.
-   - Subsequent calls: `syncToken=<previous>` instead of
-     `timeMin`/`timeMax`.
-   - All calls: optional `pageToken` for mid-list paging.
-   - Event search: `singleEvents=true&orderBy=startTime&q=...` with
-     `showDeleted=true` when the caller requests cancelled events
-     (see "Event search" below).
-   - Mock: a supplied `timeMin` / `timeMax` must be a strict RFC 3339
-     date-time WITH an offset (Google requires it), else 400
-     `badRequest`; an absent one is open. The sub-second part is
-     ignored, as Google documents. Both present with `timeMax <=
-     timeMin` is 400. `singleEvents=true` expands recurring events
-     (see "Recurrence instances" below). An all-day date overlaps the
-     window as the calendar zone's midnight-to-midnight (see item 1).
-   An unknown or evicted sync token returns HTTP 410 with reason
-   `fullSyncRequired`.
+Read `items[]`. The envelope's `summary` is the calendar id. Follow
+`nextPageToken` by repeating the request with `pageToken`. `maxResults`
+defaults to 250 and is clamped to 1 through 2500. A page token is a
+`p.<offset>` into the current matches. An unparseable token restarts
+at zero. An offset beyond the result gives 400 `badRequest`. Keep
+the data stable while paging.
 
-3. `POST /calendar/v3/calendars/{id}/events` - create. Echoes
-   the created event in the 200 response. `start` / `end`
-   `dateTime` is a strict RFC 3339 date-time; per the Calendar v3
-   contract an offset is required unless `timeZone` names the zone.
-   So an offset wins, else the reading is placed in the IANA
-   `timeZone` (bundled tzdb). No offset and no zone, a `timeZone`
-   that is not a string or not a known IANA id (checked even when
-   the offset wins), or a non-RFC 3339 shape: 400. The fraction is
-   kept. The start's `timeZone` is stored as the event's zone (UTC
-   as none) and read back on both halves' `timeZone` - the zone
-   Google expands a recurrence in, so a weekly 09:00 Oslo series
-   keeps 09:00 across DST - while `dateTime` stays the absolute UTC
-   instant. An event keeps ONE zone, the start's; an `end` naming
-   another zone resolves to its own instant. An offsetless start that
-   falls in a DST gap of its zone is stored at the resolved instant
-   with the written clock kept as the series anchor, so later
-   occurrences repeat the written clock.
-4. `PATCH /calendar/v3/calendars/{id}/events/{eid}` - update. Each
-   supplied `start` / `end` half replaces its side under the same
-   rules (an absent half keeps the stored one); a malformed half, or
-   halves mixing timed and all-day, is 400. A supplied `start` that
-   names a `timeZone` replaces the stored zone (`UTC` as none); one
-   spelled with only an offset keeps it. Google ends are instants: an
-   `end` replaces a duration another protocol wrote, and a start moved
-   alone carries that duration along.
-5. `DELETE /calendar/v3/calendars/{id}/events/{eid}` - 204 / no
-   body. `GET .../events/{eid}` serves one event (or instance).
-6. `POST /calendar/v3/calendars/{id}/events/{eid}/move?destination=<cal>`
-   with body `{}` - Google `events.move`. A successful move keeps
-   the event id and returns 200 with the moved event. `destination` is a query value
-   and is percent-decoded. One `event_updated` transition: the change
-   log reads a cross-calendar move as an update account-wide and as a
-   tombstone in the source plus a create in the destination for the
-   per-calendar walks (this listener's sync tokens, Graph
-   `calendarView/delta`). A same-calendar move answers the event and
-   records no change-log transition (it is still request-logged and
-   its Lua hook still fires). Missing `destination` is 400 `required`; an event
-   not in the source calendar, or a destination that is not a calendar
-   of the account, is 404. Google lets only the organizer move an
-   event and hands it to the destination calendar's owner; every
-   calendar here belongs to one account principal, so the organizer is
-   kept, and an event whose explicit organizer is someone other than
-   the account (an attendee copy) is 403 `cannotChangeOrganizer`,
-   same-calendar moves included. An event with no organizer is the
-   account's own.
+- The default order is by id. `orderBy=startTime` uses start then id.
+  For a master, the sort key uses the series start even when a later
+  occurrence matched the window. An unexpanded floating start sorts by
+  its written clock as if UTC. Expanded recurring instances sort by
+  their effective start in the calendar zone.
+- A matching event ends after `timeMin` and starts before `timeMax`.
+  Omit either bound to leave it open. Use RFC 3339 with an offset
+  (encode `+` as `%2B`). Fractions on bounds are ignored. Malformed
+  bounds or `timeMax <= timeMin` return 400 `badRequest`. All-day dates
+  run from midnight to midnight in the calendar's zone.
+- `singleEvents=true` expands recurring events. Otherwise a series
+  appears once when any non-excluded occurrence overlaps. Use expansion
+  to see [individual edits and cancellations](#recurrence-instances).
+- Ordinary lists hide events with `status: "cancelled"` unless you
+  include `showDeleted=true`. Expansion uses each occurrence's effective
+  status. A retained cancelled event still has a full representation.
 
-PATCH, DELETE and `move` check the event's placement (account,
-calendar and id together) atomically with the commit, so a request
-addressed to the calendar an event has just left 404s rather than
-landing on it. Every write is visible cross-protocol: a Google create
-surfaces in a Graph `calendarView/delta`, CalDAV and JMAP, and the
-reverse.
+## Incremental sync
 
-### accessRole
+1. List without `singleEvents=true` or `q`. Save `nextSyncToken` from
+   the final page. Even a time-limited master list issues a token,
+   but the following delta covers the entire calendar.
+2. Repeat the GET with `syncToken` set to the saved token. The response
+   contains all net changes in one `items` array and a new `nextSyncToken`.
+   Paging, range, sorting and `showDeleted` options do not filter a delta.
+   Combining `syncToken` with `singleEvents=true` or any `q` (even `q=`)
+   returns 400 `badRequest`.
+3. Store created and updated events, including full cancelled events.
+   Remove deleted or moved-out events identified by a short tombstone
+   such as `{"kind":"calendar#event","id":"meeting","status":"cancelled"}`.
+   An instance edit changes the master ETag. Refresh expanded views
+   separately to see the edited occurrence.
+4. Save the returned token even when `items` is empty. Tokens track
+   account state, so changes elsewhere may advance the token. Polling
+   with the current token returns `items: []` and the same token.
+   On 410 `fullSyncRequired` (unknown or evicted token), restart with
+   a full list.
 
-`calendarList` serves each calendar's fixture `access_role`
-(`[[calendar]] access_role`, owner by default; a CalDAV MKCALENDAR
-creates an owner calendar). Owner and writer roles permit writes. Event
-create, PATCH and DELETE on a `reader` or `freeBusyReader` calendar
-are 403 `requiredAccessLevel`, and `move` needs write access at both
-ends. The role is checked after placement and before the version check
-below. The same role is projected and enforced by every calendar
-listener (Graph `canEdit`, the CalDAV privilege set, JMAP
-`myRights`). Reads are not gated by role: it
-simulates write capability, not free/busy isolation.
-
-### Event etag and If-Match
-
-Each event's `etag` is a quoted strong validator: the DAV record
-tag shared with CalDAV and CardDAV, which moves on every transition that
-touches the event through any protocol, never returns to an earlier
-value, and does not move when another event changes. PATCH and DELETE honor `If-Match` under RFC 9110 section 13.1.1
-strong comparison: a bare `*` matches the existing event, a listed
-quoted tag must equal the current one (a weak `W/` tag, a quoted
-`"*"`, or a member with trailing junk never matches), and a stale tag
-is 412 `conditionNotMet`. Several field lines form one list; a line
-that is not visible ASCII voids the whole field. `move` ignores `If-Match`.
-
-### Recurrence lines
-
-`recurrence` entries are iCalendar content lines. On write, `RRULE`
-is stored as written after RFC 5545 checks against the start's kind:
-an all-day start takes a DATE `UNTIL`, a timed one a UTC `UNTIL`, and
-`COUNT` with `UNTIL` is refused. `EXDATE` and `RDATE` lines are read
-with their parameters: `TZID=<zone>` is that zone's wall clock,
-`VALUE=DATE` or a bare eight-digit value is a date, `Z` is UTC, and a
-bare timed value is read as UTC digits. An `RDATE` is an extra
-instance (the series is the start, the rule's instances and every
-RDATE; `COUNT` and `UNTIL` bound the rule alone; an RDATE-only
-`recurrence` makes a series). A DATE value on a timed series, a
-DATE-TIME one on an all-day series, a DATE with a TZID, a `VALUE` or
-`TZID` given twice, an unknown zone, an `RDATE;VALUE=PERIOD`, an RDATE
-before the start, in a gap of its zone or on a fold's second side, an
-`EXDATE` with no RRULE or RDATE, an entry that is not exactly one
-well-formed content line, or any other property is 400, never dropped.
-A PATCH `recurrence` replaces the rule, inclusions and exclusions
-together (null clears all three; edits on surviving instances carry),
-and a timed / all-day flip must restate it when either list is
-non-empty.
-
-On read the RRULE `UNTIL` is lowered to the start's kind (a stored
-DATE bound beside a timed start becomes the last second of that local
-day in UTC). Inclusions then exclusions follow the rule, served
-without parameters: a bare `YYYYMMDD` for an all-day series, UTC for a
-timed one. CalDAV serves the RFC forms.
-`singleEvents=true` lists RDATE instances under ordinary instance ids
-(`{id}_{YYYYMMDDTHHMMSSZ}`), which GET, PATCH and DELETE address as
-any other instance.
-
-A stored fractional second is printed on a timed `dateTime`.
-
-## Request log
-
-Event create and patch add a row with the parsed JSON body. Event delete and
-move add a row with the event id, and move includes the destination. See the
-[request-log contract](../request-log.md#google-calendar) for the row shapes.
-
-## Lua callbacks
-
-`on("gcal", <command>, fn)` hooks: `calendar_list`, `list_events`
-(`req.calendar`, `req.sync_token`, `req.q`), `get_event`, and the mutating
-verbs `create_event` (`req.calendar`), `patch_event` / `delete_event`
-(`req.calendar`, `req.event`) and `move_event` (`req.calendar`,
-`req.event`, `req.destination`). The mutating hooks fire after the
-request is logged and before any fixture lock or placement check.
-For `list_events`, `req.q` is the decoded search query as supplied,
-including an empty string for `?q=`. It is absent when the request omits `q`.
-
-An override's `status` that is a quoted HTTP error code
-(`status = "429"`, 400 to 599) is answered with that HTTP status and
-the Google reason real Calendar sends for it (401 `authError`, 403
-`forbidden`, 404 `notFound`, 409 `conflict`, 410 `fullSyncRequired`,
-412 `conditionNotMet`, 429 `rateLimitExceeded`, 5xx `backendError`,
-other 4xx `badRequest`); any other `status` is HTTP 400 with `status`
-as the reason. That is how a script stages the rate-limit and auth
-failures the client must recover from on the PATCH leg after a committed
-move.
-
-A callback execution failure returns HTTP 500 `backendError` before
-the operation runs. See [Lua callback execution failures](../fixture-format.md#lua-callback-execution-failures).
-
-## Event JSON shape
-
-The event projection uses this shape:
-
-```
-{
-  "id": "<remote id>",
-  "iCalUID": "<uid>",
-  "etag": "<etag>",
-  "status": "confirmed" | "cancelled" | ...,
-  "summary": "<title>",
-  "description": "<body>",
-  "location": "<plain string>",
-  "start": { "dateTime": "<rfc3339>", "timeZone": "..." }
-        | { "date": "<yyyy-mm-dd>" },
-  "end":   <same shape>,
-  "organizer": { "email": "...", "displayName": "..." },
-  "attendees": [<mailbox participants with displayName, responseStatus and optional role flags>],
-  "htmlLink": "<url?>",
-  "recurrence": ["RRULE:..."],
-  "visibility": "default" | "public" | "private" | "confidential",
-  "transparency": "opaque" | "transparent"
-}
-```
-
-
-## Sync-token contract
-
-- Token unknown (evicted from the change log - the seed too, once
-  anything has been evicted) and not the current `state` →
-  HTTP 410 with `error.errors[0].reason = "fullSyncRequired"`.
-- Token equals current `state` → empty `items[]`, same token
-  echoed as `nextSyncToken`.
-- No token → event list, paged via `nextPageToken`. The terminating
-  page carries `nextSyncToken` for an unexpanded list without `q`.
-  Mid-pages carry only `nextPageToken`.
+When a CalDAV DELETE unlists the calendar, its event list, item
+and occurrence URLs return 404 `notFound`. A move requires a
+listed source and destination. CalDAV MKCALENDAR restores the
+retained items. A previous list token can resume if still retained.
 
 ## Event search
 
-The mock treats `q` as a literal substring after trimming whitespace
-and lowercasing both the query and the candidate fields. Absent, empty
+The mock trims `q` and searches for a literal substring after lowercasing
+both the query and the candidate fields. Absent, empty
 and whitespace-only queries match all text. The substring must occur
 within one field: `summary`, `description`, `location`, or an
 organizer or attendee email address or display name.
@@ -238,47 +98,158 @@ pagination walks the sorted set of matches.
 Combining `q` with `syncToken` is 400 `badRequest`, even for
 `q=`. A search page carries no `nextSyncToken`.
 
-## Tombstones
+## Read and write one event
 
-A live event can carry `confirmed`, `tentative` or `cancelled`.
-Create and PATCH accept these status values. Ordinary lists hide
-live cancelled rows unless `showDeleted=true`; instance expansion
-checks the effective occurrence status. GET and incremental sync
-serve the full cancelled row. `transparency` and `visibility` project
-the shared availability and privacy. A PATCH of an occurrence can
-assign its status and transparency. Visibility is series-wide.
+Use `/calendar/v3/calendars/{id}/events` as the collection URL.
 
-Google's roster contains only mailbox addresses. Reads omit URI-only
-organizers and attendees. A mailbox roster PATCH carries URI-only
-participants and retains richer same-row metadata when the visible
-fields are echoed. The move check treats a URI-only organizer as
-foreign to the account.
+| Request | Result |
+|---|---|
+| `GET .../events/{eid}` | One event or instance, including a retained cancellation |
+| `POST .../events` | 200 with the created event and server-assigned `mock-event-<n>` id |
+| `PATCH .../events/{eid}` | 200 with the updated event or instance |
+| `DELETE .../events/{eid}` | 204 with no body |
+| `POST .../events/{eid}/move?destination={otherId}` | 200 with the moved event |
 
-Event deletes surface as `{ "id": "...", "status": "cancelled" }`
-in the events list. A `syncToken`
-list walks the calendar's change-log presence (the same ledger
-Graph / CalDAV / JMAP writes feed): an event that left the calendar
-since the token - deleted, or moved to another calendar - comes back
-as that stub, and an event that arrived or changed comes back whole.
-A list without a token returns live events and, for an expanded list
-with `showDeleted=true`, cancelled recurrence instances.
-When a CalDAV DELETE unlists the calendar, its event list, item
-and occurrence URLs return 404 `notFound`. A move requires a
-listed source and destination. CalDAV MKCALENDAR restores the
-retained items and a previous list token resumes with the stored
-event changes made since that token.
+A missing calendar, event in another calendar or resource outside the
+account gives 404 `notFound`. Changes are shared with Graph, CalDAV and
+JMAP. Create and PATCH take JSON objects up to 1 MiB (400 if larger). For example, POST
+this to create a weekly meeting that stays at 09:00 across a DST change.
 
-## Recurrence instances (`singleEvents=true`)
+```json
+{
+  "summary": "Planning",
+  "start": {"dateTime": "2026-03-23T09:00:00", "timeZone": "Europe/Oslo"},
+  "end": {"dateTime": "2026-03-23T09:30:00", "timeZone": "Europe/Oslo"},
+  "recurrence": ["RRULE:FREQ=WEEKLY;COUNT=3"]
+}
+```
 
-With `singleEvents=true` every recurring
-event is replaced by its instances, generated by the expander shared with every calendar listener (RFC
-5545 rules in the `recurrence` module docs):
+### Event fields
+
+- Reads include `kind: "calendar#event"`, `id`, `iCalUID` in the form
+  `{id}@saehrimnir.test`, `etag`, `summary` (default empty), `status`,
+  `start` and `end`. Create assigns the id even if the body supplies one.
+  Unknown properties are ignored. Do not rely on a successful write to
+  validate a field outside this list.
+- `description` and `location` are optional strings. PATCH with `null`
+  clears them. A non-string value also clears them, while a non-string
+  `summary` is ignored.
+- `status` accepts `confirmed` (default), `tentative` or `cancelled`.
+  `transparency` accepts `opaque` or `transparent`. `visibility` accepts
+  `public`, `private`, `confidential` or `default`. On a master, `null`
+  clears these settings. Unset transparency and visibility are omitted,
+  as is `default` visibility.
+- `organizer` and each `attendees` entry take `email` and optional
+  `displayName`. Attendees can have `optional` or `resource` flags and
+  `responseStatus` (`needsAction`, `accepted`, `declined`, `tentative`).
+  Missing or unknown responses default to `needsAction`. A delegated
+  attendee also reads as `needsAction`.
+  An attending organizer appears with `organizer: true`.
+- Send `attendees` as an array. PATCH replaces the mailbox attendee list,
+  so send `[]` to clear it or omit the field to keep it. On a master,
+  `"organizer": null` clears a mailbox organizer. The server rejects the
+  whole write with 400 `invalid` if `attendees` is not an array or if any
+  attendee or organizer lacks a valid email address.
+  URI-only participants are hidden on read and survive a mailbox
+  attendee edit. Echoing visible fields preserves richer
+  metadata for the same participants.
+
+### Dates and times
+
+Create requires both `start` and `end`. Use `{"date":"2026-06-01"}` on
+both sides for all-day dates, with an exclusive end date. For timed
+events, use `dateTime` with an RFC 3339 offset or supply an IANA
+`timeZone` for a local clock reading. An explicit offset determines the
+instant. Any supplied zone must still be a known IANA name or the write
+returns 400. Fractions are preserved.
+
+The response shows UTC instants and the start's zone on both endpoints
+(default `UTC`). An end in another zone resolves to its own instant.
+For an offsetless start in a DST gap, the mock preserves the written
+clock for later occurrences.
+
+PATCH replaces each supplied endpoint. Mixing timed and all-day values
+or sending a malformed endpoint returns 400. A named start replaces the
+zone. An offset alone keeps the old zone. An omitted end keeps the old
+end unless a duration from another protocol moves with the start.
+Writing an end replaces that duration.
+
+On create or when changing either endpoint, the resulting end must
+be at or after the start for timed events and on a later date for
+all-day events. The mock compares timed values after resolving offsets
+and time zones. An invalid interval returns 400 `invalid` and leaves
+the calendar unchanged.
+
+### Move between calendars
+
+Percent-encode the destination id in the query. Missing or empty
+`destination` gives 400 `required`. A move preserves the id and
+organizer. It appears as a removal in the source and an addition in
+the destination. A same-calendar move still runs the Lua hook and
+permission checks but makes no change. A foreign organizer (including
+a URI-only organizer) gives 403 `cannotChangeOrganizer` even for a
+same-calendar move. An event with no organizer belongs to the account.
+
+### Calendar permissions
+
+`accessRole` comes from the fixture's `access_role`, defaulting to
+`owner`. A CalDAV MKCALENDAR creates an owner calendar. Owners and
+writers can change events. On `reader` and `freeBusyReader` calendars,
+writes return 403 `requiredAccessLevel`. A move needs write access at
+both ends. The mock checks placement, then permission, then the
+version. All roles can read full events.
+
+### Event ETag and If-Match
+
+The `etag` is a quoted strong validator shared with CalDAV. A write
+to the event through any protocol changes it. Other events do not
+affect it. Send the quoted value in `If-Match` on PATCH or DELETE.
+A bare `*` matches an existing event. A quoted tag must match the
+current value. Weak tags, a quoted `"*"` and members with trailing
+junk never match. Multiple field lines form one list. Bytes outside
+visible ASCII invalidate the field. A stale tag gives 412
+`conditionNotMet`. The `move` route ignores `If-Match`.
+
+## Recurrence lines
+
+Supply `recurrence` as an array of iCalendar content lines, one property
+per entry. A PATCH that includes it replaces the whole schedule, including
+inclusions and exclusions. Omitting it retains the existing schedule.
+`null` clears recurrence. Edits survive on slots the new series keeps.
+Restate `recurrence` when switching between all-day and timed events
+with inclusions or exclusions.
+
+| Property | Write rules |
+|---|---|
+| `RRULE` | One rule. Use a DATE `UNTIL` for an all-day event and UTC `UNTIL` for a timed event. Choose either `COUNT` or `UNTIL` if bounding the rule. |
+| `RDATE` | Adds instances independently of `COUNT` and `UNTIL`. RDATE alone can make a series. |
+| `EXDATE` | Removes instances, including those added by RDATE. Requires a rule or an RDATE. |
+
+For inclusions and exclusions, use `VALUE=DATE` or eight date digits
+for all-day series. Timed values use `TZID` for a zone's local time.
+Bare timed values and values ending in `Z` use UTC. Use whole seconds
+for a recurring start, inclusions and exclusions.
+
+The server returns 400 for unsupported lines or rules (including
+sub-daily frequency, `RSCALE` and extension parts), mixed date kinds,
+a TZID on a date, duplicate VALUE or TZID parameters, unknown zones,
+`RDATE;VALUE=PERIOD`, or an RDATE before the start, in a DST gap or on
+the second side of a fold.
+
+On read, the rule's `UNTIL` uses the start's value kind. A stored
+date cutoff on a timed event becomes the last whole second of that
+local day expressed in UTC. Inclusions then exclusions follow, each
+without parameters, using `YYYYMMDD` or a UTC timestamp.
+
+## Recurrence instances
+
+With `singleEvents=true`, each recurring event is replaced by its instances.
 
 - An instance is listed when it ends after `timeMin` and starts before
   `timeMax` (an absent bound is open). Its id is
   `{masterId}_{YYYYMMDDTHHMMSSZ}` (UTC start), `{masterId}_{YYYYMMDD}`
   (all-day) or `{masterId}_{YYYYMMDDTHHMMSS}` (a floating series' civil
-  slot), Google's convention, naming the generated SLOT; it carries
+  slot). The id names the original slot. Each instance carries
   `recurringEventId`, `originalStartTime` (the slot's start in the
   master's shape, unchanged by a move), the instance's effective
   `start` / `end` and fields (an edited instance's own, see below), the
@@ -295,59 +266,75 @@ event is replaced by its instances, generated by the expander shared with every 
 - Without `singleEvents` a recurring master is listed when one of its
   live occurrences overlaps the window.
 
-The instance id shape is reserved: a stored event may not carry an id
-that splits as `{x}_{stamp}`. Lookup routes such an id only through
-the series, so a stale instance id never reaches a stored record; a
-fixture event holding one is refused at load and by the change script.
+These id shapes are reserved. The fixture loader and change steps
+reject stored events with instance-shaped ids.
 
-- `GET .../events/{instanceId}` serves the instance; an excluded one
-  the cancelled stub. A stamp the series does not generate is 404.
-- `DELETE .../events/{instanceId}` cancels it, dropping any edit of
-  it: an exclusion on the master (one `event_updated` on the master;
-  `If-Match` and the role are the master's). A second DELETE is 410
-  `deleted`.
-- `PATCH .../events/{instanceId}` edits that instance alone (an
-  exception), after the role and the master's `If-Match`: the
-  properties the body names (`summary`, `description`, `location`,
-  `attendees`, `start`, `end`, `status`, `transparency`) are recorded on the instance's slot and
-  every other one keeps following the series, including later series
-  edits. A `start` without an `end` keeps the instance's end. A
-  non-null `recurrence`, an `organizer`, or times of the other kind
-  (timed vs all-day) are 400; a PATCH of a cancelled instance is 410.
-  The answer, an instance GET and the `singleEvents` rows serve the
-  same instance. The edit is one `event_updated` on the master and
-  moves its `etag`. The rules are shared with Graph, CalDAV and JMAP.
-- `move` of an instance to another calendar is 400 after the role
-  check: an instance cannot leave its series (a time move is a PATCH).
+### Edit a single occurrence
 
-Every write leaves a recurring series on a whole-second start with
-whole-second exclusions (400 otherwise), so instance ids and EXDATEs
-compare exactly; a PATCH flipping a series between timed and all-day
-must restate `recurrence` when it has exclusions; an RRULE the
-expander does not model (a sub-daily `FREQ`, `RSCALE`, an extension
-part, RFC 5545 MUST-NOT combinations) is 400.
+Use the instance id in the usual event URL. Writes check the series
+permissions and ETag. A successful edit or deletion changes that ETag
+for the whole series.
 
-Floating events (only CalDAV writes one; see the CalDAV surface,
-"Floating times") read as they do in the calendar's zone (item 1's
-`time_zone`, else UTC): list, GET, window membership and instance
-rows alike. A floating series' instance ids keep its civil slot,
-`{id}_{YYYYMMDDTHHMMSS}` (no `Z`), the same whatever the calendar
-zone. A metadata patch or an instance DELETE keeps the event
-floating; a write touching timing (`start`, `end`, `recurrence`, or
-an instance's `start` / `end`), and any write to an event mixing a
-floating and a zoned endpoint, first commits the event as it reads in
-the calendar zone, re-keying exclusions
-and edits by their civil slot; an instance write then answers with
-the zoned instance id. It is 400 rather than losing an edit or
-exclusion (two landing on one zoned slot, an edit's slot gone, or the
-addressed instance landing on another one's edit).
+- GET returns the instance or, for an excluded slot, the cancelled stub.
+  A slot the series does not generate returns 404.
+- DELETE adds an exclusion to the master and drops any edit at that
+  slot. DELETE or PATCH on an already excluded instance returns 410
+  `deleted` after permission and precondition checks. Setting
+  `status: "cancelled"` by PATCH keeps a full, editable instance.
+- PATCH can override `summary`, `description`, `location`, `attendees`,
+  `start`, `end`, `status` and `transparency`. Unchanged inherited
+  properties follow later series edits. A start-only edit keeps the
+  instance's current end. The response shows the effective instance.
+  A non-null `recurrence`, any `organizer` or `visibility`, or switching
+  between timed and all-day returns 400.
+- An instance cannot move to another calendar. Use PATCH to change
+  its time. The `move` route returns 400 after the role check.
 
-## What v0 doesn't surface
+### Floating times from CalDAV
 
-- Edited instances in the unexpanded (no `singleEvents`) list: it
-  serves masters only, so an edit shows there only as the master's
-  `etag` moving.
-- Calendar-level mutation (`POST /calendarList`, etc.).
-- Free/busy queries.
-- `eventTypes`, `attachments`, `conferenceData`. Reserved for
-  fixture-format growth.
+[CalDAV floating times](caldav.md#floating-times) read in the calendar
+zone, or UTC by default. Floating series use civil instance ids without
+`Z`. A metadata-only PATCH on a fully floating event or deleting one
+occurrence keeps it floating.
+
+A PATCH that changes timing (`start`, `end` or the schedule), or a
+PATCH on an event mixing floating and zoned endpoints, first converts
+the event to the calendar zone. Exclusions and edits follow the civil
+slot. An instance PATCH can therefore return a new zoned instance id.
+A conversion that would lose an edit or merge two excluded slots
+returns 400.
+
+## Unsupported operations
+
+Calendar creation or editing, free/busy queries, `eventTypes`,
+`attachments` and `conferenceData` are outside this listener's scope.
+
+## Request log
+
+Event create and patch add a row with the parsed JSON body. Event delete and
+move add a row with the event id, and move includes the destination. See the
+[request-log contract](../request-log.md#google-calendar) for the row shapes.
+
+## Lua callbacks
+
+In [Lua scenarios](../lua.md), use `on("gcal", command, fn)`. Read hooks include `calendar_list`,
+`list_events`
+(`req.calendar`, `req.sync_token`, `req.q`), `get_event`. Write hooks include
+`create_event` (`req.calendar`), `patch_event` / `delete_event`
+(`req.calendar`, `req.event`) and `move_event` (`req.calendar`,
+`req.event`, `req.destination`). The mutating hooks fire after the
+request is logged and before checking the target calendar or event.
+For `list_events`, `req.q` is the decoded search query as supplied,
+including an empty string for `?q=`. It is absent when the request omits `q`.
+
+An override's `status` that is a quoted HTTP error code
+(`status = "429"`, 400 to 599) is answered with that HTTP status and
+a Google error reason (401 `authError`, 403
+`forbidden`, 404 `notFound`, 409 `conflict`, 410 `fullSyncRequired`,
+412 `conditionNotMet`, 429 `rateLimitExceeded`, 5xx `backendError`,
+other 4xx `badRequest`); any other `status` is HTTP 400 with `status`
+as the reason. For example, override `patch_event` to test a failure
+after `move_event` has already succeeded.
+
+A callback execution failure returns HTTP 500 `backendError` before
+the operation runs. See [Lua callback execution failures](../fixture-format.md#lua-callback-execution-failures).

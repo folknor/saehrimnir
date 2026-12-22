@@ -106,6 +106,31 @@ async fn get_single_person_returns_projection_and_404s_unknown() {
 }
 
 #[tokio::test]
+async fn single_get_reads_colons_in_a_listed_contact_id() {
+    let fix = lua::load_source(
+        r#"
+        fixture { name = "colon" }
+        account { id = "a", name = "test@example.com" }
+        mailbox { id = "inbox", name = "Inbox", role = "inbox" }
+        contact_folder { id = "cf", display_name = "Contacts" }
+        contact { id = "team:ada:updateContact", folder_id = "cf", display_name = "Ada" }
+        "#,
+        "@colon",
+    )
+    .unwrap();
+    let r = people::router(people::AppState::for_test(SharedHandles::for_test(fix)));
+    let (_, list) = get(&r, "/v1/people/me/connections?personFields=names").await;
+    let contact = &list["connections"][0];
+    let name = contact["resourceName"].as_str().unwrap();
+    assert_eq!(name, "people/team:ada:updateContact");
+    for path in [name, "people/people%2Fteam%3Aada%3AupdateContact"] {
+        let (status, person) = get(&r, &format!("/v1/{path}?personFields=names")).await;
+        assert_eq!(status, StatusCode::OK, "{person}");
+        assert_eq!(&person, contact);
+    }
+}
+
+#[tokio::test]
 async fn connections_initial_listing_returns_full_set_with_sync_token() {
     let r = router();
     let (status, v) = get(

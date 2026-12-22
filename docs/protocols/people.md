@@ -1,226 +1,253 @@
-# Google People API mock protocol contract
+# Google People API
 
-The mock serves paged contact inventories, token-based deltas, search and contact writes.
+Use `http://127.0.0.1:<PEOPLE>/v1` with the port from the readiness
+file (`--people-port`). People has its own listener, separate from
+[Gmail](gmail.md). A recognized bearer token selects the account for
+reads and writes. Otherwise the primary account is used unless
+`[oauth] enforce = true` requires a valid [bearer token](oauth.md).
 
-## Connection
+## Sync personal contacts
 
-- Real Google People API host: `https://people.googleapis.com/v1`,
-  a different host from Gmail, so the mock serves People on its own
-  listener (`--people-port`, sentinel line `PEOPLE`). Bearer auth
-  reuses the Gmail OAuth token; reads scope to the bearer's account.
-- Every error uses the Google envelope: `error.code`, `error.message`,
-  `error.errors[0].reason`, plus `error.status` where the HTTP status
-  has one canonical spelling (`INVALID_ARGUMENT`, `FAILED_PRECONDITION`
-  for a 400 with reason `failedPrecondition`, `UNAUTHENTICATED`,
-  `PERMISSION_DENIED`, `NOT_FOUND`).
+Declare [contact folders and contacts](../fixture-format.md#contact-folders-and-contacts-optional).
+Connections span all folders in the account. A contact with id `ada`
+has resource name `people/ada`. For a single read use
+`GET /v1/people/ada?personFields=metadata,names,emailAddresses`.
+The personal routes also accept `people%2Fada` in the id segment.
+Colons in the id can be literal or encoded as `%3A`. For example,
+read `people/team:ada` at `GET /v1/people/team:ada?personFields=names`.
 
-## Resource names in paths
+1. Start with `GET /v1/people/me/connections?personFields=metadata,names,emailAddresses&pageSize=100`.
+   Include `metadata` if you plan to update contacts.
+2. Read `connections[]`. While the response has `nextPageToken`, repeat
+   the request with that value as `pageToken`. Only the last page has
+   `nextSyncToken`, even for an empty address book.
+3. On the next poll send the same mask and `syncToken` set to the saved
+   `nextSyncToken`. This returns the net changes in one response,
+   ignoring `pageSize` and `pageToken`. Apply new and updated Persons
+   first, then remove records with `metadata.deleted: true` by
+   `resourceName`. Save the new token even if `connections` is empty.
+4. An unknown or expired token returns HTTP 410 with reason `expired`.
+   Restart without either token.
 
-`serialize_person` projects a contact as `resourceName:
-"people/{id}"`. The routes accept a literal resource id or an encoded
-prefix (`/v1/people/people%2F{id}`). `fixture_contact_id` strips a decoded
-or still-encoded `people/` prefix, so every form resolves the bare
-fixture id.
+`totalPeople` and `totalItems` both count the whole inventory on a full
+list, or the returned changes on a delta. The token tracks the account,
+so an unrelated write can advance it without changing any contacts.
+The current token gives `connections: []` and the same token back.
 
-## Endpoints
+## Other contacts, groups and directory
 
-| Request | Mock response |
-|---|---|
-| `GET /v1/people/me/connections?personFields=..&pageSize=1000[&pageToken]` | Every contact of the account, id-sorted, `p.<offset>` page tokens; final page carries `nextSyncToken`. |
-| same with `syncToken` | Current token: empty delta, same token. Known older token: created / updated as Persons, destroyed as tombstones. Unknown / evicted: 410 `expired`. Page size defaults to 100 and is clamped to 1..1000. |
-| `GET /v1/otherContacts?readMask=..&pageSize=1000[&pageToken]` | Pages `[[other_contact]]`; the final page carries `nextSyncToken`. A `syncToken` the fixture never issued is 410 `expired`; a known one still returns the full list. |
-| `GET /v1/otherContacts/{id}?personFields=..` | One other contact, or 404. |
-| `GET /v1/people/{id}?personFields=..` | One contact, or 404. |
-| `GET /v1/contactGroups?groupFields=..&pageSize=1000` | `[[contact_group]]` rows; an empty collection returns 200. |
-| `GET /v1/people:searchContacts?query=&readMask=..` then `?query=Q&readMask=..[&pageSize]` | See "Search". |
-| `GET /v1/people:listDirectoryPeople` / `:searchDirectoryPeople` | `[[directory_person]]` rows, substring search over name / email / organization names. Access is `Fixture::directory_permitted`, judged before search and paging: the account's `[[account]] directory = true / false`, else whether it has any directory rows. A refused account answers 403. A permitted account with no matches gets an empty page. |
-| `POST /v1/people:createContact?personFields=..` | See "Writes". |
-| `PATCH /v1/people/{id}:updateContact?updatePersonFields=..&personFields=..` | See "Writes". |
-| `DELETE /v1/people/{id}:deleteContact` | Removes the contact, records `contact_destroyed`, returns `{}`; the next delta carries a tombstone. |
-| `PATCH /v1/people/{id}:updateContactPhoto`, `DELETE /v1/people/{id}:deleteContactPhoto` | Store / clear the photo, see "Photos". |
+The [fixture](../fixture-format.md#google-only-contact-surfaces-optional)
+defines these read-only collections separately from personal contacts.
 
-A People content or photo edit clears the shared contact's modification
-date. The Person projection and its ETag are based on People-visible
-fields.
+| GET under `/v1/` | Required mask | Result |
+|---|---|---|
+| `otherContacts` | `readMask` | `otherContacts[]` from `[[other_contact]]`, `totalSize` and a final `nextSyncToken` |
+| `otherContacts/{id}` | `personFields` | One Person with resource name `otherContacts/{id}`, or 404 |
+| `contactGroups` | None | `contactGroups[]` from `[[contact_group]]` and `totalItems`, even when empty |
+| `people:listDirectoryPeople` | `readMask` | `people[]` from `[[directory_person]]` |
+| `people:searchDirectoryPeople?query=ada` | `readMask` | Matching `people[]` |
 
-## Request log
+These lists and the full connections list sort by fixture id. `pageSize`
+defaults to 100 and is clamped to 1 through 1000. `nextPageToken` is
+`p.<offset>` into the current result. A malformed `pageToken` or an
+offset beyond the end returns 400. Keep the fixture stable during a walk.
 
-Single-person reads record one request row. Contact create, update, and
-photo update record parsed JSON bodies in an additional row. See the
-[request-log contract](../request-log.md#people) for the accompanying fields.
+- Other contacts always return a full list, even with a known `syncToken`.
+  The seed, current state and retained states are accepted. Other tokens
+  return 410 `expired`.
+- Groups expose `resourceName`, `name`, the same `formattedName` and
+  `groupType: "USER_CONTACT_GROUP"`. `groupFields` is ignored. Use the
+  group resource name when writing memberships.
+- Directory lookup requires `directory = true` on the account or, when
+  omitted, at least one directory row. A valid mask with no access
+  returns 403 `forbidden`. With access, no matches gives 200 and an empty
+  list. Search matches a case-insensitive substring of the display name,
+  an email address or an organization name. Missing or empty `query`
+  matches everyone. Spaces are significant.
+- Groups and directory responses have no sync token.
+
+## Search personal contacts
+
+`GET /v1/people:searchContacts?query=ada%20l&readMask=names,emailAddresses`
+searches personal contacts only. The mock trims the query and matches
+a case-insensitive phrase prefix at the start of a field or after any
+non-alphanumeric character. It checks display name, email, phone and
+organization name. `ada l` matches `Ada Lovelace` but `ovelace` does
+not. Missing `query` is 400. An empty query returns `{"results":[]}`.
+
+Read each Person at `results[].person`. Results are id-sorted and
+limited to `pageSize` (default or zero means 10, maximum 30).
+There is no continuation. Sending `pageToken` returns 400.
 
 ## Field masks
 
-Every Person-emitting route enforces its mask. The response keeps
-`resourceName` and `etag` plus exactly the named fields; a named field
-the record does not hold is absent.
+Use comma-separated, case-sensitive field names. A required mask that is
+missing or blank, or an unknown field, returns 400 `INVALID_ARGUMENT`.
+`resourceName` and `etag` survive every read mask. Tombstones always
+include `metadata.deleted: true`. Live records have `deleted: false`
+when `metadata` is requested. Unavailable fields are generally absent.
+`emailAddresses` can be an empty array.
 
-- Required (400 `INVALID_ARGUMENT` when missing or empty):
-  `personFields` on connections and both single-resource GETs,
-  `readMask` on otherContacts, searchContacts and both directory
-  routes.
-- Optional (absent means every field): `personFields` on
-  `createContact` and `updateContact`.
-- Vocabulary: the People `Person` fields (`addresses`, `biographies`,
-  `emailAddresses`, `memberships`, `metadata`, `names`,
-  `organizations`, `phoneNumbers`, `photos`, and the rest of the
-  documented list). An entry outside it is a 400 naming it. The
-  otherContacts LIST takes only its documented subset
-  (`emailAddresses`, `metadata`, `names`, `phoneNumbers`, `photos`);
-  the single other-contact GET takes the full vocabulary because
-  the client reads it with the same `personFields` as a personal contact.
-- Tombstones are never masked: `metadata.deleted: true` is the only
-  signal a deleted Person carries. A live Person carries
-  `metadata.deleted: false` when `metadata` is requested.
+Connections and personal GET require `personFields`. Personal search
+requires `readMask`. On create and update, optional `personFields` limits
+the response only. Omit it to get the whole Person.
+
+- The fields the mock can return are `addresses`, `biographies`,
+  `emailAddresses`, `memberships`, `metadata`, `names`, `organizations`,
+  `phoneNumbers` and `photos`.
+- Full masks also accept `ageRanges`, `birthdays`, `calendarUrls`,
+  `clientData`, `coverPhotos`, `events`, `externalIds`, `genders`,
+  `imClients`, `interests`, `locales`, `locations`, `miscKeywords`,
+  `nicknames`, `occupations`, `relations`, `sipAddresses`, `skills`,
+  `urls` and `userDefined`. These fields have no data.
+- The other contacts **list** accepts only `emailAddresses`, `metadata`,
+  `names`, `phoneNumbers` and `photos`. Its single GET accepts the full mask.
 
 ## Person shape
 
-- `resourceName`: `people/{id}` (other contacts and directory people
-  carry their fixture id, which is already a resource name).
-- `etag`, and `metadata.sources[0]` = `{ type: "CONTACT", id, etag }`
-  with the same token: a hash of the account and the contact's full
-  unmasked People projection. It moves exactly when the People-visible
-  content moves, from any protocol's write, and is stable across reads
-  and masks. Being content-derived, a write that restores earlier
-  content revalidates the earlier token: a precondition against the
-  current value, not a revision counter.
+For a live personal contact, expect the following fields when selected.
+
+- `resourceName` is `people/{id}`.
+- `etag` and `metadata.sources[0].etag` carry the same token. The
+  source also has `type: "CONTACT"` and the bare contact id. The token
+  depends on the account and all People-visible content, regardless
+  of mask. Restoring that content restores the earlier token.
 - `names[0]` includes `displayName` and preserves the supplied
   `givenName` and `familyName`, including a family name on its own.
   With a display name alone, the last word supplies the family name
   when there are at least two words. A write through another protocol
   keeps the People name parts if the display name is unchanged.
   Changing or clearing the display name discards those parts.
-- `emailAddresses[]`: `value`, and `type` only when a label is stored
-  (a fabricated one would read back as a label nobody wrote).
+- `emailAddresses[]`: `value`, and `type` only when a label is stored.
 - `phoneNumbers[]`: `value`, `type` = the stored kind when present.
 - `addresses[]`: `formattedValue`, `streetAddress` (street lines,
   newline-joined), `city`, `region`, `postalCode`, `country`, `type`
   (label), each only when stored.
 - Preference, on emails, phones and addresses alike: every non-empty
   list marks `metadata.primary: true` on exactly one entry (the stored
-  primary, else the first - `effective_primary`), and
+  primary, else the first), and
   `metadata.sourcePrimary: true` only on a stored primary. An entry
   with neither carries no `metadata`.
 - `organizations[]`, in order, each `name` / `title` / `department`
   when stored.
 - `photos`: `[{ "url": <photo URI>, "metadata": { "primary": true } }]`
   when a photo is stored (an inline photo is a base64 `data:` URI), with
-  no `default` key, which the client reads as a provided photo rather than
-  a generated letter avatar. Omitted when none is stored.
+  no `default` key. Omitted when none is stored.
 - `biographies[0].value`;
   `memberships[].contactGroupMembership.contactGroupResourceName`.
-- Other contacts and directory people project emails and phones the
-  same way; directory people also carry their `organizations`.
 
-## Search
+Other contacts and directory people use their full fixture ids as
+resource names and `etag-{id}` as the top-level ETag. Their metadata
+source types are `OTHER_CONTACT` and `DIRECTORY` respectively, without
+a source ETag. They expose the display name, emails and phones.
+Directory people can also have organizations.
 
-`people:searchContacts` searches the account's personal contacts
-(not other contacts, not the directory). A missing `query` is 400; an
-empty one is accepted and answers `{ "results": [] }`. A
-contact matches when the query is a case-insensitive phrase prefix
-starting at a word boundary of its name, an email address, a phone
-number or an organization name (`ada l` matches `Ada Lovelace`, `ovelace` does
-not). Results are `{ "results": [{ "person": Person }] }`, id-sorted.
-The real endpoint does not page: `pageSize` absent or 0 means 10, above
-30 is capped to 30, no `nextPageToken` is ever emitted, and a `pageToken` is
-refused rather than silently replaying page one. The client filters by
-group membership after the cap, as against real Google.
+## Create, update and delete
 
-## Writes: store or refuse
+- `POST /v1/people:createContact` with a Person object creates
+  `people/mock-contact-<n>` in the default contact folder or, failing
+  that, the account's first folder. No folder gives 403 `forbidden`.
+- `PATCH /v1/people/{id}:updateContact?updatePersonFields=...` replaces
+  only the selected fields. Both writes return 200 with the Person.
+- `DELETE /v1/people/{id}:deleteContact` needs no ETag and returns `{}`.
+  A subsequent delta from before deletion includes a tombstone for a
+  previously synced contact. Missing personal contacts return 404.
 
-`createContact` and `updateContact` never acknowledge a field they did
-not store. One decoder (`decode_write`) turns the written fields into
-fixture changes or a 400 `INVALID_ARGUMENT` naming the first field the
-fixture `Contact` cannot hold.
+To replace Ada's phone list, fetch `people/ada` with
+`personFields=metadata,phoneNumbers`. Send the following body to
+`PATCH /v1/people/ada:updateContact?updatePersonFields=phoneNumbers`,
+substituting the returned source tag.
 
-Stored: email `value` + `type` (label), phone `value` + `type` (kind),
-address `formattedValue` / `streetAddress` / `city` / `region` /
-`postalCode` / `country` / `type`, every `organizations` entry
-(`name` / `title` / `department`), and `metadata.sourcePrimary: true`
-on an email, phone or address entry as that entry's preference. An
-email's per-address display name (Graph's `emailAddress.name`) has no
-People spelling; it carries from the stored entry with the same address
-(`carry_hidden`), so a People update does not erase it. The merged
-contact must pass `Contact::check_preferences`.
+```json
+{
+  "metadata": {"sources": [{"type": "CONTACT", "id": "ada", "etag": "<tag>"}]},
+  "phoneNumbers": [{"value": "+15550100", "type": "work"}]
+}
+```
 
-Refused:
+Exactly one `CONTACT` source is required. Only when its `etag` key is
+absent does the top-level `etag` supply the token. It must be a nonempty
+string. If present, the source id and `resourceName` must match the URL.
+A stale token gives 400 `failedPrecondition` (`FAILED_PRECONDITION`).
+Fetch the latest Person and reconcile changes before retrying.
 
-- more than one `metadata.sourcePrimary: true` in one field;
-- `metadata.sourcePrimary: true` on a field with no preference slot
-  (`names`, `organizations`, ...), or a non-boolean `sourcePrimary`;
-- an address `poBox`, `extendedAddress` or `countryCode` (no slot), an
-  address or organization entry carrying no value;
-- more than one `names` or `biographies` entry;
-- writable name fields beyond `givenName` / `familyName` /
-  `displayName`, including a non-empty `unstructuredName`. The
-  output-only `displayNameLastFirst` is ignored.
-- Organization keys beyond `name` / `title` / `department` or a biography
-  `contentType` other than `TEXT_PLAIN`.
-- on create, any output-only content field carrying something: the
-  Person fields a read can return but `updatePersonFields` cannot name,
-  other than `metadata` (`photos`, `coverPhotos`, `ageRanges`,
-  `skills`). Missing, `null` and `[]` say nothing; every other shape
-  (`[{}]`, `{}`, `""`, `false`) is refused rather than read as empty.
-  Photo bytes go through `updateContactPhoto`. `metadata`,
-  `resourceName` and `etag` are bookkeeping a client echoes from a
-  read, and are ignored;
-- a membership naming a contact group the account does not declare;
-- any other writable Person field (`birthdays`, `urls`, ...) carrying
-  a value.
+`updatePersonFields` is required. It takes the full mask vocabulary
+except `metadata`, `photos`, `ageRanges`, `coverPhotos` and `skills`.
+A field outside it is untouched. A selected field omitted from the body,
+`null` or `[]` clears the list, except that `memberships` requires at
+least one group when written. A content or photo change clears the
+shared modification date. The JSON body limit is 1 MiB, including
+base64 for photo uploads. Larger bodies return 400.
 
-Output-only keys (`formattedType`, `canonicalForm`, the rest of an
-entry's `metadata`) are ignored. A selected field that is absent or
-empty clears. A name write composes the display name from its given
-and family parts when supplied. A display-only write stores
-`displayName`, and a write that echoes its derived parts keeps the
-exact display spelling. The mock returns 400 `INVALID_ARGUMENT` for any
-other non-empty `displayName` that conflicts with the supplied parts.
-Google treats `displayName` as output-only.
+### Writes: store or refuse
 
-- **Create.** Every writable field present in the body is decoded
-  before an id is minted, so a refusal mints nothing. The contact lands
-  in the account's default contact folder (else its first; an account
-  with no folder answers 403), gets `mock-contact-<n>` through
-  `Fixture::mint_contact_id`, and records `contact_created`, so it
-  surfaces on every protocol.
-- **Update.** `updatePersonFields` is required and selects what is
-  written: the client re-sends the whole prefetched Person, and a field
-  outside the mask is left alone even when the body carries it. An
-  unknown mask entry is a 400, and so is selecting `memberships`
-  without a membership. The precondition is the body's unique `CONTACT`
-  source etag (or, when that source carries none, the top-level
-  `etag`), compared under the same write guard as the write; a
-  mismatch is 400 with reason `failedPrecondition`, which the client
-  classifies as a concurrency conflict. No `CONTACT` source, or
-  several, is a malformed request. The update records
-  `contact_updated`.
+Send arrays of objects. Replace the full list for each selected field.
+Unsupported nonempty values return 400 `INVALID_ARGUMENT`.
+
+| Field | Values to send |
+|---|---|
+| `names` | One entry with `givenName`, `familyName` or `displayName` |
+| `emailAddresses`, `phoneNumbers` | Nonempty `value`, optional `type` |
+| `addresses` | `formattedValue`, `streetAddress`, `city`, `region`, `postalCode`, `country`, `type` |
+| `organizations` | `name`, `title`, `department` |
+| `biographies` | One `value`, optional `contentType` of `TEXT_PLAIN` |
+| `memberships` | `contactGroupMembership.contactGroupResourceName` naming a declared group |
+
+- The mock composes a display name from given and family names. It
+  preserves a display-only name and its exact spelling when you echo
+  the derived parts. A conflicting nonempty `displayName` or nonempty
+  `unstructuredName` returns 400.
+- Only emails, phones and addresses accept `metadata.sourcePrimary: true`.
+  Use a boolean and select at most one preferred entry per list. The
+  mock ignores output fields such as `metadata.primary`, `formattedType`,
+  `canonicalForm` and `displayNameLastFirst`. Email display names from
+  other protocols survive updates by matching the address. Writing an
+  address with conflicting hidden names on stored duplicates gives 400.
+- Empty address and organization entries are refused, as are unsupported
+  address components such as `poBox`, `extendedAddress` and `countryCode`.
+- On create, unknown top-level keys are refused. `photos`, `coverPhotos`,
+  `ageRanges` and `skills` must be absent, `null` or `[]`. The mock
+  ignores `metadata`, `resourceName` and `etag` on create.
 
 ## Photos
 
-- **`PATCH /v1/people/{id}:updateContactPhoto`**, body
-  `{ "photoBytes": <standard base64>, "personFields"?: "..." }`
-  (`sources` is accepted and ignored; any other key is a 400). The
-  bytes must decode and be a JPEG, PNG, GIF or WebP
-  (`ContactPhoto::sniff`); anything else is 400 `INVALID_ARGUMENT`. The
-  photo is stored inline, `contact_updated` is recorded, and the
-  response is `{ "person": Person }`, projected through the body's
-  `personFields` when given (the client sends none and discards the
-  response).
-- **`DELETE /v1/people/{id}:deleteContactPhoto[?personFields=..]`**
-  clears the photo and records `contact_updated`; on a contact with no
-  photo it is a no-op success. The response is `{ "person": Person }`
-  when `personFields` is given, else `{}`.
-- Neither verb takes an etag precondition, as on the real API. The
-  contact etag hashes the projection, photo included, so it moves on
-  every photo write. Both 404 an unknown contact, scoped to the bearer
-  account.
+Upload a photo with `PATCH /v1/people/{id}:updateContactPhoto`. Supply
+`photoBytes` as standard base64 in a JSON object. The optional
+`personFields` string in the **body** selects fields for the returned
+`{"person": ...}`. `sources` is ignored. Other keys return 400.
+The decoded bytes must be nonempty and have a JPEG, PNG, GIF or WebP
+signature. Otherwise the server returns 400 `INVALID_ARGUMENT`.
 
-## Things that WILL break sync if wrong
+`DELETE /v1/people/{id}:deleteContactPhoto` succeeds even if the
+contact has no photo. Set `personFields` in the **query** for a
+`{"person": ...}` response. Omit it or leave it blank to get `{}`.
 
-- A pre-final connections page that emits `nextSyncToken`.
-- A 200 instead of 410 on an unknown sync token.
-- `{}` instead of `{"connections": [], ...}` on an empty delta.
-- A 404 on `/v1/contactGroups`.
-- A versioned update requires a unique `CONTACT` source ETag. For an
-  unversioned update with CONTACT metadata and no source ETag, the
-  client can use the prefetched Person's top-level ETag.
+Both operations skip the ETag check and return 404 for an unknown
+contact. Uploading identical bytes with the same media type can leave
+the People ETag unchanged.
+
+## Errors and harness controls
+
+People errors carry `error.code`, `error.message` and
+`error.errors[0].reason`. `error.status` is `INVALID_ARGUMENT` or
+`FAILED_PRECONDITION` for 400, `UNAUTHENTICATED` for 401,
+`PERMISSION_DENIED` for 403 and `NOT_FOUND` for 404. A 410 has no
+`error.status`. Malformed parameters such as `pageSize=abc` can
+return a bare 400 before People handles the request.
+
+Use `on("people", command, fn)` in [Lua scenarios](../lua.md). A tagged override returns
+**HTTP 400** with its `status` string as the reason, even for `"429"`.
+A callback failure returns 500 `internalError`.
+
+| Command | Additional request fields when supplied |
+|---|---|
+| `list_connections` | `sync_token`, `page_token` |
+| `list_other_contacts` | `sync_token` |
+| `list_contact_groups`, `list_directory_people`, `create_contact` | None |
+| `search_contacts`, `search_directory_people` | `query` |
+| `get_contact`, `delete_contact`, `update_contact_photo`, `delete_contact_photo` | `contact_id` |
+| `update_contact` | `contact_id`, `update_person_fields` |
+
+Single-person reads record one request row. Contact create, update and
+photo update record parsed JSON bodies in an additional row. See the
+[request log](../request-log.md#people).

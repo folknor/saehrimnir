@@ -1015,7 +1015,7 @@ fn patch_instance(
     if obj.contains_key("location") {
         ov.location = Some(eff.location.clone());
     }
-    if obj.get("attendees").is_some_and(Value::is_array) {
+    if obj.contains_key("attendees") {
         // The replacement list carries each attendee's own status.
         ov.participants = Some(eff.participants.clone());
         ov.statuses.clear();
@@ -1467,18 +1467,19 @@ fn build_event_from_create(
         parse_event_times(obj.get("start"), obj.get("end")).ok_or_else(|| {
             Box::new(error(
                 StatusCode::BAD_REQUEST,
-                "start / end missing, malformed or in different time zones",
+                "start / end missing, malformed or mixing timed and all-day values",
                 "badRequest",
             ))
         })?;
     let is_all_day = start_when.all_day;
+    check_interval(start_when.at, end_when.at, is_all_day)?;
     let time_zone = start_when.zone.clone().filter(|_| !is_all_day);
 
-    let organizer = obj.get("organizer").and_then(parse_address);
-    let attendees: Vec<EventParticipant> = obj
+    let organizer = parse_organizer(&body["organizer"])?;
+    let attendees = obj
         .get("attendees")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(parse_attendee).collect())
+        .map(parse_attendees)
+        .transpose()?
         .unwrap_or_default();
 
     let id = fix.mint_event_id();
@@ -1494,8 +1495,7 @@ fn build_event_from_create(
             exdates: Vec::new(),
             rdates: Vec::new(),
         },
-        Some(v) => parse_gcal_recurrence(v, is_all_day)
-            .map_err(|m| Box::new(error(StatusCode::BAD_REQUEST, &m, "invalid")))?,
+        Some(v) => parse_gcal_recurrence(v, is_all_day).map_err(|m| invalid(&m))?,
     };
     let mut event = Event {
         id,
@@ -1716,10 +1716,11 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
         if end.is_none() && event.recompute_end().is_none() {
             return Err(bad("start (duration out of range)"));
         }
+        check_interval(event.start, event.end, event.is_all_day)?;
     }
-    if let Some(arr) = obj.get("attendees").and_then(Value::as_array) {
+    if let Some(value) = obj.get("attendees") {
         event.participants = crate::fixture::replace_mailbox_attendees(
-            arr.iter().filter_map(parse_attendee).collect(),
+            parse_attendees(value)?,
             &event.participants,
             |row, old| row.graph_type() == old.graph_type(),
             |new, old| new.as_google() == old.as_google(),
@@ -1728,7 +1729,7 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
     // The calendar PATCH accepts an organizer in the same address
     // shape as event creation.
     if let Some(value) = obj.get("organizer") {
-        if let Some(mut organizer) = parse_address(value) {
+        if let Some(mut organizer) = parse_organizer(value)? {
             if let Some(prior) = event.organizer() {
                 organizer.carry_dav_spelling(&prior.address);
             }
@@ -1759,22 +1760,38 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
             event.participants.retain(EventParticipant::attends);
         }
     }
-    // A PATCH carrying `recurrence: null` clears recurrence on the
-    // event; an array replaces it; any other shape silently leaves
-    // the existing fields alone (matches real gcal's PATCH semantics
-    // where absent / null clears).
+    // A null clears recurrence, an array replaces it and omission keeps it.
     if let Some(v) = obj.get("recurrence") {
         if v.is_null() {
             event.recurrence_rule = None;
             event.recurrence_exdates.clear();
             event.recurrence_rdates.clear();
         } else {
-            let r = parse_gcal_recurrence(v, event.is_all_day)
-                .map_err(|m| Box::new(error(StatusCode::BAD_REQUEST, &m, "invalid")))?;
+            let r = parse_gcal_recurrence(v, event.is_all_day).map_err(|m| invalid(&m))?;
             event.recurrence_rule = r.rule;
             event.recurrence_exdates = r.exdates;
             event.recurrence_rdates = r.rdates;
         }
+    }
+    Ok(())
+}
+
+fn invalid(message: &str) -> Box<Response> {
+    Box::new(error(StatusCode::BAD_REQUEST, message, "invalid"))
+}
+
+/// Compare resolved instants (date labels for all-day events). On PATCH
+/// the end may have moved with a duration inherited from another protocol.
+fn check_interval(
+    start: jiff::Timestamp,
+    end: jiff::Timestamp,
+    all_day: bool,
+) -> Result<(), Box<Response>> {
+    if end < start {
+        return Err(invalid("the event ends before it starts"));
+    }
+    if all_day && end == start {
+        return Err(invalid("an all-day event must span at least one day"));
     }
     Ok(())
 }
@@ -1873,6 +1890,28 @@ fn parse_address(v: &Value) -> Option<CalendarAddress> {
         .and_then(Value::as_str)
         .map(str::to_string);
     CalendarAddress::from_mailbox(email, name)
+}
+
+fn parse_organizer(value: &Value) -> Result<Option<CalendarAddress>, Box<Response>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    parse_address(value)
+        .map(Some)
+        .ok_or_else(|| invalid("organizer requires a valid email address"))
+}
+
+fn parse_attendees(value: &Value) -> Result<Vec<EventParticipant>, Box<Response>> {
+    value
+        .as_array()
+        .ok_or_else(|| invalid("attendees must be an array"))?
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            parse_attendee(entry)
+                .ok_or_else(|| invalid(&format!("attendees[{i}] requires a valid email address")))
+        })
+        .collect()
 }
 
 /// Parse a Google Calendar attendee: the `{email, displayName}`
