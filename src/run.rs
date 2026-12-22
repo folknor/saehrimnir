@@ -282,8 +282,8 @@ async fn serve(args: cli::Args) -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
 
-    // The one TLS identity every TLS-capable listener serves (SMTP and
-    // IMAP STARTTLS, implicit-TLS IMAP, HTTPS downloads), with any
+    // The one TLS identity every TLS-capable listener serves (SMTP,
+    // IMAP and HTTPS downloads), with any
     // `--tls-san` names added. Generated and its certificate
     // published BEFORE the sentinel, so a harness that waits on
     // readiness can load the cert as a trust root. Failure is fatal: a

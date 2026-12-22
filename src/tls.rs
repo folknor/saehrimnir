@@ -1,6 +1,6 @@
 //! The process-wide TLS identity shared by every TLS-capable listener:
-//! SMTP STARTTLS, IMAP STARTTLS, the opt-in implicit-TLS IMAP port, and
-//! the opt-in HTTPS downloads port.
+//! SMTP and IMAP (STARTTLS or implicit TLS) and the opt-in HTTPS
+//! downloads port.
 //!
 //! Each saehrimnir process generates one fresh ephemeral self-signed
 //! cert at startup and wraps it in a straumr server configuration. The

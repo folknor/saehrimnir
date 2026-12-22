@@ -67,6 +67,18 @@ the primary account when absent. Validation rules:
 `<fixtures_dir>/<name>.toml`); sæhrimnir just consumes whatever file
 path it's handed via `--fixture`.
 
+## SMTP and IMAP settings
+
+Use optional `[smtp]` and `[imap]` tables in TOML or the corresponding
+`smtp { ... }` and `imap { ... }` calls in Lua. Each Lua call may
+appear once. The options compose independently and omitted options
+use the standard mock behavior. In Lua, nest a reply rule as
+`smtp { post_auth_ehlo = { commands = {"NOOP"}, replies = {"421 closing"}, disconnect = true } }`.
+
+See the [IMAP](protocols/imap.md#fixture-controls) and
+[SMTP](protocols/smtp.md#fixture-controls) wire contracts and the
+example in `fixtures/altibox.toml`.
+
 ## Mailboxes
 
 ```toml

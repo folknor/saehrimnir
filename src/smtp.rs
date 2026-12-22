@@ -5,10 +5,11 @@
 //! `AsyncRead + AsyncWrite`. Captured submissions land in the shared
 //! [`SubmissionLog`] which the test harness reads directly.
 //!
-//! Scope: plaintext with STARTTLS when the listener holds an
-//! acceptor, accept any credential. A connection may carry several
+//! By default, the listener serves plaintext with STARTTLS when it holds
+//! an acceptor. Fixtures can opt into implicit TLS. SMTP accepts
+//! any credential. A connection may carry several
 //! transactions: the envelope clears after each DATA, `RSET` and `EHLO`.
-//! CHUNKING, DSN, and PIPELINING are deliberately not advertised. The
+//! The default EHLO omits CHUNKING, DSN, and PIPELINING. The
 //! `MAIL FROM:` / `RCPT TO:` argument grammar is [`crate::smtp_path`].
 //! See `docs/protocols/smtp.md` for the wire surface.
 //!
@@ -410,8 +411,8 @@ pub const GREETING: &str = "220 saehrimnir ESMTP ready\r\n";
 
 /// Run the accept loop until `shutdown` flips. One task per accepted
 /// connection. Cancels accept on shutdown. When `tls_acceptor` is
-/// `Some`, EHLO advertises `STARTTLS` and the upgrade path is wired
-/// through the per-connection state machine.
+/// `Some`, the default configuration offers STARTTLS. With implicit
+/// TLS enabled, the acceptor negotiates TLS before the greeting.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listener: TcpListener,
@@ -459,8 +460,9 @@ pub async fn serve(
 /// consult it before applying default behaviour. An
 /// `Override::Tagged { status, message, .. }` becomes a wire response
 /// `<status> <message>`, where `status` is interpreted as the SMTP
-/// numeric code (e.g. `"452"`). When `tls_acceptor` is `Some`, EHLO
-/// advertises `STARTTLS` and the connection accepts a TLS upgrade.
+/// numeric code (e.g. `"452"`). The default profile accepts a TLS
+/// upgrade when `tls_acceptor` is present. Implicit TLS requires
+/// an acceptor and negotiates TLS before sending the greeting.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_connection<S>(
     stream: S,
@@ -476,7 +478,20 @@ pub async fn serve_connection<S>(
 where
     S: AsyncStream + 'static,
 {
-    let boxed: Box<dyn AsyncStream> = Box::new(stream);
+    let config = fixture.read().expect("fixture lock poisoned").smtp.clone();
+    let implicit_tls = config.implicit_tls;
+    let boxed: Box<dyn AsyncStream> = if implicit_tls {
+        let acceptor = tls_acceptor
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("Implicit SMTP TLS requires a TLS identity"))?;
+        tokio::select! {
+            biased;
+            _ = crate::shutdown::requested(shutdown) => return Ok(()),
+            stream = crate::tls::accept(acceptor, Box::new(stream)) => stream?,
+        }
+    } else {
+        Box::new(stream)
+    };
     let primary_account_id = fixture
         .read()
         .expect("fixture lock poisoned")
@@ -491,7 +506,8 @@ where
         fixture,
         token_store,
         tls_acceptor,
-        tls_active: false,
+        tls_active: implicit_tls,
+        config,
         request_log,
         latency,
         account_id: primary_account_id,
@@ -510,7 +526,9 @@ where
         };
         conn.latency.sleep_for("smtp").await;
         if conn.dispatch(&line).await? {
-            // Handler signalled QUIT.
+            if conn.tls_active && !conn.dropped {
+                conn.stream_mut().shutdown().await?;
+            }
             return Ok(());
         }
     }
@@ -522,6 +540,7 @@ where
 #[derive(Debug, Default)]
 struct SmtpState {
     ehlo: Option<String>,
+    post_auth_ehlo: bool,
     auth: Option<String>,
     /// `None` until a `MAIL FROM:` is accepted; `Some("")` is an
     /// accepted null reverse path.
@@ -545,6 +564,7 @@ struct Conn {
     token_store: crate::oauth::TokenStore,
     tls_acceptor: Option<Arc<TlsAcceptor>>,
     tls_active: bool,
+    config: crate::fixture::SmtpConfig,
     request_log: crate::request_log::RequestLog,
     latency: crate::latency::LatencyKnob,
     /// Account this connection's pending submission belongs to.
@@ -655,7 +675,7 @@ impl Conn {
         }
     }
 
-    /// Returns `true` if the connection should close (QUIT).
+    /// Returns `true` if the connection should close.
     async fn dispatch(&mut self, line: &[u8]) -> std::io::Result<bool> {
         let Ok(line) = std::str::from_utf8(line) else {
             // The undecodable line could contain an AUTH initial response.
@@ -694,8 +714,24 @@ impl Conn {
             serde_json::json!({ "args": logged_args }),
             Some(self.connection_id),
         );
+        if let Some(rule) = &self.config.post_auth_ehlo
+            && rule.commands.contains(&upper)
+        {
+            let (reply, disconnect) = if self.state.post_auth_ehlo {
+                (Some(rule.replies.join("\r\n")), rule.disconnect)
+            } else {
+                (rule.before.clone(), false)
+            };
+            if let Some(reply) = reply {
+                if upper == "RSET" && !disconnect {
+                    self.reset_envelope();
+                }
+                self.write_str(&format!("{reply}\r\n")).await?;
+                return Ok(disconnect);
+            }
+        }
         let quit = match upper.as_str() {
-            "EHLO" | "HELO" => self.cmd_ehlo(rest).await.map(|_| false),
+            "EHLO" | "HELO" => self.cmd_ehlo(rest, upper == "EHLO").await.map(|_| false),
             "STARTTLS" => self.cmd_starttls().await.map(|_| false),
             "AUTH" => self.cmd_auth(rest).await.map(|_| false),
             "MAIL" => self.cmd_mail(rest).await.map(|_| false),
@@ -707,7 +743,7 @@ impl Conn {
                 .write_line(502, "command not implemented")
                 .await
                 .map(|_| false),
-            "QUIT" => self.cmd_quit().await.map(|_| true),
+            "QUIT" => self.write_line(221, "saehrimnir bye").await.map(|_| true),
             "" => self.write_line(500, "empty command").await.map(|_| false),
             other => self
                 .write_line(500, &format!("unknown command {other}"))
@@ -720,20 +756,40 @@ impl Conn {
 
     // ── Commands ────────────────────────────────────────────────────
 
-    async fn cmd_ehlo(&mut self, rest: &str) -> std::io::Result<()> {
+    async fn cmd_ehlo(&mut self, rest: &str, extended: bool) -> std::io::Result<()> {
         let host = rest.trim();
         self.state.ehlo = Some(host.to_string());
-        // Reset envelope state on every (EH)LO.
-        self.state.from = None;
-        self.state.from_params.clear();
-        self.state.rcpts.clear();
-        self.state.rcpt_params.clear();
+        self.reset_envelope();
+        self.state.post_auth_ehlo |= extended && self.state.auth.is_some();
+        let greeting = self
+            .config
+            .ehlo_greeting
+            .as_deref()
+            .unwrap_or("saehrimnir greets you");
+        if !extended
+            && (self.config.ehlo_greeting.is_some() || self.config.ehlo_capabilities.is_some())
+        {
+            let reply = format!("250 {greeting}\r\n");
+            return self.write_str(&reply).await;
+        }
+        if let Some(capabilities) = &self.config.ehlo_capabilities {
+            let reply = if let Some((last, preceding)) = capabilities.split_last() {
+                let mut reply = format!("250-{greeting}\r\n");
+                for capability in preceding {
+                    reply.push_str(&format!("250-{capability}\r\n"));
+                }
+                reply.push_str(&format!("250 {last}\r\n"));
+                reply
+            } else {
+                format!("250 {greeting}\r\n")
+            };
+            return self.write_str(&reply).await;
+        }
+        let greeting = format!("250-{greeting}\r\n");
         let advertise_starttls = self.tls_acceptor.is_some() && !self.tls_active;
         // Multi-line 250 reply per RFC 5321: each line except the
         // last uses `250-`; the last uses `250 ` (space).
-        self.stream_mut()
-            .write_all(b"250-saehrimnir greets you\r\n")
-            .await?;
+        self.stream_mut().write_all(greeting.as_bytes()).await?;
         // Advertise a SIZE limit well above any message a harness gate
         // sends. The SMTP client parses this advertised limit and refuses
         // (client-side, before DATA) any message whose octet length
@@ -1176,20 +1232,16 @@ impl Conn {
         }
     }
 
-    async fn cmd_rset(&mut self) -> std::io::Result<()> {
+    fn reset_envelope(&mut self) {
         self.state.from = None;
         self.state.from_params.clear();
         self.state.rcpts.clear();
         self.state.rcpt_params.clear();
-        self.write_line(250, "OK").await
     }
 
-    async fn cmd_quit(&mut self) -> std::io::Result<()> {
-        self.write_line(221, "saehrimnir bye").await?;
-        if self.tls_active {
-            self.stream_mut().shutdown().await?;
-        }
-        Ok(())
+    async fn cmd_rset(&mut self) -> std::io::Result<()> {
+        self.reset_envelope();
+        self.write_line(250, "OK").await
     }
 }
 

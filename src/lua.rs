@@ -220,6 +220,7 @@ struct LuaExtras {
 #[derive(Debug, Default)]
 struct Builder {
     name: Option<String>,
+    imap: Option<crate::fixture::ImapConfig>,
     state_token: Option<String>,
     accounts: Vec<RawAccount>,
     mailboxes: Vec<RawMailbox>,
@@ -231,7 +232,7 @@ struct Builder {
     /// CalDAV server-capability block set via `caldav({...})`.
     caldav: Option<crate::fixture::RawCalDav>,
     /// SMTP provider block set via `smtp({...})`.
-    smtp: Option<crate::fixture::RawSmtp>,
+    smtp: Option<crate::fixture::SmtpConfig>,
     /// Request-ordered change-script triggers via `announce({...})`.
     announce: Vec<crate::fixture::RawAnnounce>,
     /// Discovery entries accumulated via `discovery({...})`. Keyed
@@ -288,6 +289,7 @@ impl Builder {
         }
         let raw = RawFixture {
             name,
+            imap: self.imap.unwrap_or_default(),
             state: self.state_token,
             accounts: self.accounts,
             mailboxes: self.mailboxes,
@@ -333,6 +335,7 @@ fn install_builders(state: &mut State) -> dellingr::Result<()> {
         ("account", builder_account),
         ("oauth", builder_oauth),
         ("jmap", builder_jmap),
+        ("imap", builder_imap),
         ("caldav", builder_caldav),
         ("smtp", builder_smtp),
         ("announce", builder_announce),
@@ -508,6 +511,29 @@ fn builder_jmap(state: &mut State) -> dellingr::Result<u8> {
     Ok(0)
 }
 
+/// Lua twin of the TOML [imap] table.
+fn builder_imap(state: &mut State) -> dellingr::Result<u8> {
+    require_one_table_arg(state, "imap")?;
+    let imap = crate::fixture::ImapConfig {
+        capabilities: read_string_array_opt_present(state, 1, "capabilities")?,
+        authenticated_capabilities: read_string_array_opt_present(
+            state,
+            1,
+            "authenticated_capabilities",
+        )?,
+        list_children: read_bool_opt(state, 1, "list_children")?.unwrap_or_default(),
+        list_special_use: read_bool_opt(state, 1, "list_special_use")?.unwrap_or_default(),
+        list_suppress_flags: read_string_array_opt(state, 1, "list_suppress_flags")?,
+        list_unmarked_subtrees: read_string_array_opt(state, 1, "list_unmarked_subtrees")?,
+    };
+    let builder = builder_mut(state)?;
+    if builder.imap.is_some() {
+        return fail(state, "imap { ... } may only be called once");
+    }
+    builder.imap = Some(imap);
+    Ok(0)
+}
+
 /// Lua twin of the TOML [caldav] block.
 fn builder_caldav(state: &mut State) -> dellingr::Result<u8> {
     require_one_table_arg(state, "caldav")?;
@@ -539,12 +565,37 @@ fn builder_caldav(state: &mut State) -> dellingr::Result<u8> {
 /// submissions out of every mailbox. Rejected on a second call.
 fn builder_smtp(state: &mut State) -> dellingr::Result<u8> {
     require_one_table_arg(state, "smtp")?;
-    let file_sent = read_bool_opt(state, 1, "file_sent")?;
+    let file_sent = read_bool_opt(state, 1, "file_sent")?.unwrap_or_default();
+    let implicit_tls = read_bool_opt(state, 1, "implicit_tls")?.unwrap_or_default();
+    let ehlo_greeting = read_string_opt(state, 1, "ehlo_greeting")?;
+    let ehlo_capabilities = read_string_array_opt_present(state, 1, "ehlo_capabilities")?;
+    let post_auth_ehlo = match lookup(state, 1, "post_auth_ehlo")? {
+        LuaType::Nil => None,
+        LuaType::Table => {
+            let Ok(table) = isize::try_from(state.get_top()) else {
+                return fail(state, "Lua stack index out of range");
+            };
+            Some(crate::fixture::SmtpReplyRule {
+                commands: read_string_array(state, table, "commands")?,
+                replies: read_string_array(state, table, "replies")?,
+                disconnect: read_bool_opt(state, table, "disconnect")?.unwrap_or_default(),
+                before: read_string_opt(state, table, "before")?,
+            })
+        }
+        _ => return fail(state, "post_auth_ehlo must be a table"),
+    };
+    state.pop(1)?;
     let builder = builder_mut(state)?;
     if builder.smtp.is_some() {
         return fail(state, "smtp { ... } may only be called once");
     }
-    builder.smtp = Some(crate::fixture::RawSmtp { file_sent });
+    builder.smtp = Some(crate::fixture::SmtpConfig {
+        file_sent,
+        implicit_tls,
+        ehlo_greeting,
+        ehlo_capabilities,
+        post_auth_ehlo,
+    });
     Ok(0)
 }
 

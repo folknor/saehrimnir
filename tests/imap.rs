@@ -14,7 +14,11 @@ async fn run_with_fixture(script: &[u8]) -> String {
 }
 
 async fn run_with_fixture_path(path: &str, script: &[u8]) -> String {
-    let fix = saehrimnir::shared::handle(fixture::load(std::path::Path::new(path)).unwrap());
+    run_with_loaded_fixture(fixture::load(std::path::Path::new(path)).unwrap(), script).await
+}
+
+async fn run_with_loaded_fixture(fix: fixture::Fixture, script: &[u8]) -> String {
+    let fix = saehrimnir::shared::handle(fix);
     let (server, mut client) = tokio::io::duplex(32 * 1024);
     let (_tx, rx) = watch::channel(false);
     let task = tokio::spawn(async move {
@@ -648,7 +652,8 @@ async fn imap_uid_fetch_log_distinguishes_body_from_metadata() {
         a6 UID FETCH 1 (body.peek[]<00.4> BODY[]<4.4>)\r\n\
         a7 UID FETCH 1 (FLAGS BODY.PEEK[]<0.0>)\r\n\
         a8 UID FETCH 1 (rfc822 rfc822.header rfc822.text BODY.PEEK[] BODY.PEEK[HEADER] BODY.PEEK[TEXT])\r\n\
-        a9 LOGOUT\r\n";
+        a9 UID FETCH 1 (BODY.PEEK[HEADER.FIELDS ({4}\r\nFrom \"To\")])\r\n\
+        a10 LOGOUT\r\n";
     client.write_all(script).await.unwrap();
     client.shutdown().await.unwrap();
     let mut buf = Vec::new();
@@ -660,7 +665,12 @@ async fn imap_uid_fetch_log_distinguishes_body_from_metadata() {
         .into_iter()
         .filter(|e| e.command == "UID FETCH")
         .collect();
-    assert_eq!(fetches.len(), 6);
+    assert_eq!(fetches.len(), 7);
+    // A literal header name survives into the logged item list.
+    assert_eq!(
+        fetches[6].detail["attrs"],
+        serde_json::json!(["BODY[HEADER.FIELDS (FROM TO)]"])
+    );
 
     // Metadata-only fetch.
     let attrs0: Vec<&str> = fetches[0].detail["attrs"]
@@ -720,6 +730,10 @@ async fn imap_uid_fetch_log_distinguishes_body_from_metadata() {
             &bytes.as_bytes()[..size.parse::<usize>().unwrap()]
         };
         assert_eq!(literal(alias), literal(body), "{alias}");
+        // The structured render path includes the separator line too.
+        if *body == "BODY[HEADER]" {
+            assert!(literal(body).ends_with(b"\r\n\r\n"));
+        }
     }
 }
 
@@ -873,11 +887,9 @@ async fn body_raw_bytes_emits_verbatim_through_imap_fetch() {
     );
     assert!(out.contains("c OK UID FETCH completed"));
 
-    // BODY[HEADER] = headers terminated by the last field's CRLF
-    // (NOT the blank-line CRLF; that's the separator, not part of
-    // the header section per the BODY[HEADER] convention used by
-    // the structured render path).
-    let head = &raw[..raw.find("\r\n\r\n").unwrap() + 2];
+    // BODY[HEADER] = headers through the blank separator line, which
+    // RFC 9051 section 6.4.5 includes in every header fetch.
+    let head = &raw[..raw.find("\r\n\r\n").unwrap() + 4];
     assert!(
         out.contains(&format!("BODY[HEADER] {{{}}}\r\n{head}", head.len())),
         "BODY[HEADER] slice wrong: {out:?}"
@@ -1202,6 +1214,73 @@ async fn client_literals_are_read_by_octet_count() {
     assert!(out.contains("e BAD literal too large"), "{out}");
     assert!(out.contains("f BAD LITERAL+ is not advertised"), "{out}");
     assert!(out.contains("g OK"), "stream stays in step: {out}");
+}
+
+#[tokio::test]
+async fn literal_plus_frames_text_and_append_octets() {
+    let script = b"\
+        a CAPABILITY\r\n\
+        b LOGIN {1+}\r\nu {0+}\r\n\r\n\
+        c APPEND {4+}\r\nSent {18+}\r\nSubject: x\r\n\r\n\xffabc\r\n\
+        d SELECT {4+}\r\nSent\r\n\
+        e UID SEARCH SUBJECT {1+}\r\nx\r\n\
+        f UID FETCH 1 BODY[HEADER.FIELDS ({7+}\r\nSubject)]\r\n\
+        g UID FETCH 1 BODY[TEXT]<1.3>\r\n\
+        h APPEND INBOX {26214401+}\r\n";
+    let out = run_with_fixture_path("fixtures/altibox.toml", script).await;
+    for prefix in ["* CAPABILITY ", "b OK [CAPABILITY "] {
+        assert!(
+            out.lines().any(|line| {
+                line.starts_with(prefix) && line.split_ascii_whitespace().any(|t| t == "LITERAL+")
+            }),
+            "{out}"
+        );
+    }
+    assert!(out.contains("c OK [APPENDUID "), "{out}");
+    assert!(out.contains("d OK [READ-WRITE] SELECT"), "{out}");
+    assert!(out.contains("* SEARCH 1\r\ne OK"), "{out}");
+    assert!(out.contains("Subject: x\r\n\r\n)\r\nf OK"), "{out}");
+    assert!(out.contains("BODY[TEXT]<1> {3}\r\nabc)\r\ng OK"), "{out}");
+    assert!(
+        out.ends_with("* BYE [TOOBIG] APPEND message too large\r\n"),
+        "{out}"
+    );
+    assert!(!out.contains("+ Ready for literal data"), "{out}");
+}
+
+#[tokio::test]
+async fn literal_minus_checks_each_literal_and_preserves_pipelining() {
+    let mut fix = fixture::load(std::path::Path::new("fixtures/imap-small.toml")).unwrap();
+    fix.imap.authenticated_capabilities = Some(vec!["IMAP4rev1".into(), "LITERAL-".into()]);
+    let mut script = b"a LOGIN {1+}\r\nu pw\r\nb LOGIN u pw\r\nc SELECT INBOX\r\n".to_vec();
+    for (tag, command, size, suffix) in [
+        ("d", "UID SEARCH SUBJECT", 4096, "+"),
+        ("e", "UID SEARCH SUBJECT", 4097, "+"),
+        ("f", "APPEND INBOX", 4097, "+"),
+        ("g", "APPEND INBOX", 4097, ""),
+    ] {
+        script.extend_from_slice(format!("{tag} {command} {{{size}{suffix}}}\r\n").as_bytes());
+        let headers = b"Subject: boundary\r\n\r\n";
+        script.extend_from_slice(headers);
+        script.resize(script.len() + size - headers.len(), b'x');
+        script.extend_from_slice(b"\r\n");
+    }
+    script.extend_from_slice(b"h NOOP\r\ni LOGOUT\r\n");
+    let out = run_with_loaded_fixture(fix, &script).await;
+    assert!(out.contains("a BAD LITERAL+ is not advertised"), "{out}");
+    assert!(
+        out.contains("b OK [CAPABILITY IMAP4rev1 LITERAL-]"),
+        "{out}"
+    );
+    assert!(out.contains("d OK"), "{out}");
+    assert!(out.contains("e BAD LITERAL- exceeds 4096 octets"), "{out}");
+    assert!(
+        out.contains("f BAD [TOOBIG] LITERAL- exceeds 4096 octets"),
+        "{out}"
+    );
+    assert!(out.contains("g OK [APPENDUID "), "{out}");
+    assert!(out.contains("h OK"), "{out}");
+    assert_eq!(out.matches("+ Ready for literal data").count(), 1, "{out}");
 }
 
 /// Command bytes that are not UTF-8 are a tagged BAD after the command is

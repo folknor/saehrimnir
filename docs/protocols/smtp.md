@@ -5,12 +5,13 @@ The SMTP wire contract for the mock.
 ## Connection lifecycle
 
 - The mock greets with `220 saehrimnir ESMTP ready\r\n`.
-- The mock serves plaintext plus STARTTLS, offered in the EHLO
+- By default the listener serves plaintext and offers STARTTLS in the EHLO
   capability list until the upgrade. The certificate is the per-process
   self-signed one every TLS listener shares; a client either trusts the
   PEM the mock writes beside the readiness file or skips verification
-  (see `docs/orchestration.md`). There is no direct-TLS listener
-  (port 465 style): `"tls"` mode cannot be served.
+  (see `docs/orchestration.md`).
+- With [`smtp.implicit_tls = true`](#fixture-controls) the same listener
+  negotiates TLS before sending the greeting.
 
 ## Authentication
 
@@ -45,7 +46,7 @@ The SMTP wire contract for the mock.
 
 ## EHLO / capabilities
 
-- Capabilities the mock advertises:
+- Capabilities the mock advertises by default:
   - `SIZE 268435456` (256 MiB) is advisory.
   - `8BITMIME`.
   - `AUTH PLAIN LOGIN XOAUTH2`. `AUTH OAUTHBEARER` is also accepted.
@@ -55,7 +56,7 @@ The SMTP wire contract for the mock.
     `from_params` as soon as DATA completes. The limits are advisory
     and the submission log is available immediately.
   - `STARTTLS` - before the upgrade only (see "Connection lifecycle").
-- NOT advertised: `CHUNKING`, `BURL`, `DSN`, `PIPELINING`.
+- Not advertised by default: `CHUNKING`, `BURL`, `DSN`, `PIPELINING`.
 
 ## Submission flow
 
@@ -314,7 +315,6 @@ drop logs nothing and files nothing.
 
 ## Out of scope
 
-- Direct TLS (STARTTLS only).
 - CHUNKING / BDAT.
 - DSN: NOTIFY / ORCPT are captured but the mock never emits a DSN.
 - SIZE enforcement: `SIZE=` is captured, never checked.
@@ -338,3 +338,33 @@ drop logs nothing and files nothing.
   terminator is recognised first, so `..\r\n` is a data line holding
   one dot). A peer that closes before the terminator has submitted
   nothing: no `DATA_END` row, no attempt, no submission.
+
+## Fixture controls
+
+In `[smtp]`, set `implicit_tls = true` to negotiate TLS before the
+server greeting. Use `--smtp-port 465` or `--smtp-port 0` for an
+ephemeral port, and add `--tls-san` with the hostname the client
+verifies. The port alone does not select the TLS mode.
+
+Set `ehlo_greeting` to override the first EHLO reply line's text.
+Set `ehlo_capabilities` to replace the advertised extensions with an
+ordered list, including an empty list for a single-line EHLO reply.
+With either override, HELO replies with just the greeting text.
+The advertisement is literal, independent of TLS state, command
+support and message limits.
+
+An optional `[smtp.post_auth_ehlo]` rule replaces handling for the
+case-insensitive verbs in `commands`. After successful AUTH followed
+by EHLO, the server sends the ordered `replies` in one flush and closes
+the connection if `disconnect = true` (default false). Each reply is
+a complete SMTP status line without its line ending. Before the
+sequence, a matching verb uses the optional single `before` reply
+or normal command handling when omitted. A matching override bypasses
+normal command handling, with RSET still clearing the envelope when
+the connection stays open.
+
+`fixtures/altibox.toml` combines implicit TLS, a literal EHLO
+advertisement and a rule for NOOP and RSET. Both verbs reply with
+`250 2.0.0 Ok` before the sequence. After it, both send that reply
+followed by `421 4.7.0 alti-v7-smtp3.altibox.no Error: too many errors`
+and disconnect. QUIT and message submission still work.

@@ -1,0 +1,84 @@
+# Altibox wire profile with an archive hierarchy and special-use folders.
+# Exercised by tests/altibox.rs.
+
+name = "altibox-wire"
+[smtp]
+implicit_tls = true
+ehlo_greeting = "alti-v7-smtp3.altibox.no"
+ehlo_capabilities = [
+  "PIPELINING", "SIZE 52428800", "ETRN", "STARTTLS", "AUTH PLAIN LOGIN",
+  "AUTH=PLAIN LOGIN", "ENHANCEDSTATUSCODES", "8BITMIME", "DSN",
+]
+
+[smtp.post_auth_ehlo]
+commands = ["NOOP", "RSET"]
+before = "250 2.0.0 Ok"
+replies = [
+  "250 2.0.0 Ok",
+  "421 4.7.0 alti-v7-smtp3.altibox.no Error: too many errors",
+]
+disconnect = true
+
+[imap]
+capabilities = [
+  "IMAP4rev1", "SASL-IR", "LOGIN-REFERRALS", "ID", "ENABLE", "IDLE",
+  "LITERAL+", "STARTTLS", "AUTH=PLAIN", "AUTH=LOGIN",
+]
+authenticated_capabilities = [
+  "IMAP4rev1", "SASL-IR", "LOGIN-REFERRALS", "ID", "ENABLE", "IDLE",
+  "SORT", "SORT=DISPLAY", "THREAD=REFERENCES", "THREAD=REFS",
+  "THREAD=ORDEREDSUBJECT", "MULTIAPPEND", "URL-PARTIAL", "CATENATE",
+  "UNSELECT", "CHILDREN", "NAMESPACE", "UIDPLUS", "LIST-EXTENDED",
+  "I18NLEVEL=1", "CONDSTORE", "QRESYNC", "ESEARCH", "ESORT", "SEARCHRES",
+  "WITHIN", "CONTEXT=SEARCH", "LIST-STATUS", "BINARY", "MOVE",
+  "SNIPPET=FUZZY", "PREVIEW=FUZZY", "PREVIEW", "STATUS=SIZE", "SAVEDATE",
+  "LITERAL+", "NOTIFY", "SPECIAL-USE", "QUOTA", "ACL", "RIGHTS=texk",
+]
+list_children = true
+list_special_use = true
+list_suppress_flags = ['\Inbox', '\Archive']
+list_unmarked_subtrees = ["Archives"]
+
+[[account]]
+id = "account-1"
+name = "test@example.com"
+
+[[mailbox]]
+id = "inbox"
+name = "Inbox"
+role = "inbox"
+
+[[mailbox]]
+id = "archives"
+name = "Archives"
+role = "archive"
+
+[[mailbox]]
+id = "2025"
+name = "2025"
+parent_id = "archives"
+
+[[mailbox]]
+id = "2026"
+name = "2026"
+parent_id = "archives"
+
+[[mailbox]]
+id = "sent"
+name = "Sent"
+role = "sent"
+
+[[mailbox]]
+id = "drafts"
+name = "Drafts"
+role = "drafts"
+
+[[mailbox]]
+id = "junk"
+name = "Junk"
+role = "junk"
+
+[[mailbox]]
+id = "trash"
+name = "Trash"
+role = "trash"

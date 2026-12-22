@@ -215,6 +215,7 @@ fn absolutise(path: &Path) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fixture {
     pub name: String,
+    pub imap: ImapConfig,
     /// Source-identity digest of the file this fixture was loaded
     /// from. Populated by the loaders; see [`FixtureIdentity`].
     pub identity: FixtureIdentity,
@@ -4725,16 +4726,9 @@ pub struct JmapConfig {
     pub stalwart_jmap: bool,
 }
 
-/// Fixture-side SMTP provider behaviour.
-///
-/// One knob today: whether an accepted submission is filed into the
-/// submitting account's Sent mailbox, as Gmail and Exchange do. A
-/// client that leaves Sent filing to the provider can only reconcile
-/// an ambiguous ending (a dropped `DATA_END` reply) by finding that
-/// copy, so a scenario testing that path needs a provider that files
-/// one. Defaults to off: every fixture authored before the block
-/// existed captures submissions without touching any mailbox.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Fixture-side SMTP settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SmtpConfig {
     /// When true, every submission the SMTP listener logs (including
     /// one a `DATA_END` drop records) from an `AUTH`-ed connection is
@@ -4742,6 +4736,33 @@ pub struct SmtpConfig {
     /// `role = "sent"` mailbox, through one `email_create` transition.
     /// An account with no Sent mailbox files nothing.
     pub file_sent: bool,
+    pub implicit_tls: bool,
+    pub ehlo_greeting: Option<String>,
+    pub ehlo_capabilities: Option<Vec<String>>,
+    pub post_auth_ehlo: Option<SmtpReplyRule>,
+}
+
+/// Replace matching command replies after successful AUTH followed by EHLO.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmtpReplyRule {
+    pub commands: Vec<String>,
+    pub replies: Vec<String>,
+    #[serde(default)]
+    pub disconnect: bool,
+    pub before: Option<String>,
+}
+
+/// Fixture-side IMAP advertisements and LIST attributes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImapConfig {
+    pub capabilities: Option<Vec<String>>,
+    pub authenticated_capabilities: Option<Vec<String>>,
+    pub list_children: bool,
+    pub list_special_use: bool,
+    pub list_suppress_flags: Vec<String>,
+    pub list_unmarked_subtrees: Vec<String>,
 }
 
 /// Account-discovery surface served on the JMAP HTTP listener.
@@ -7208,6 +7229,8 @@ pub(crate) fn parse_message_headers(msg: mail_parser::MessageRef<'_>) -> ParsedR
 pub(crate) struct RawFixture {
     pub(crate) name: String,
     #[serde(default)]
+    pub(crate) imap: ImapConfig,
+    #[serde(default)]
     pub(crate) state: Option<String>,
     /// `[[account]]` repeated. At least one entry; exactly one
     /// flagged `primary = true` (or, when none is flagged, the
@@ -7228,7 +7251,7 @@ pub(crate) struct RawFixture {
     #[serde(default)]
     pub(crate) caldav: Option<RawCalDav>,
     #[serde(default)]
-    pub(crate) smtp: Option<RawSmtp>,
+    pub(crate) smtp: Option<SmtpConfig>,
     #[serde(default, rename = "announce")]
     pub(crate) announce: Vec<RawAnnounce>,
     /// `[discovery."prefix"]` table. Iteration order matters
@@ -8080,14 +8103,6 @@ pub(crate) struct RawCalDav {
     pub(crate) schedule_response_xml: String,
 }
 
-/// TOML form: `[smtp] file_sent = true`. See [`SmtpConfig`].
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RawSmtp {
-    #[serde(default)]
-    pub(crate) file_sent: Option<bool>,
-}
-
 /// TOML form: `[discovery."prefix"]` map. The bare table is the
 /// path-prefix key; nested `webfinger` / `oidc` / `autoconfig`
 /// are the per-shape docs. Authoring shape mirrors the user-
@@ -8684,9 +8699,66 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     if !caldav.scheduling && !caldav.schedule_response_xml.is_empty() {
         return Err("caldav.schedule_response_xml requires scheduling to be enabled".into());
     }
-    let smtp = SmtpConfig {
-        file_sent: raw.smtp.and_then(|s| s.file_sent).unwrap_or(false),
-    };
+    let mut smtp = raw.smtp.unwrap_or_default();
+    let valid_line = |line: &str| !line.is_empty() && !line.contains(['\r', '\n', '\0']);
+    if !smtp
+        .ehlo_greeting
+        .iter()
+        .chain(smtp.ehlo_capabilities.iter().flatten())
+        .all(|line| valid_line(line))
+    {
+        return Err("smtp EHLO fields must contain nonempty single lines".into());
+    }
+    if let Some(rule) = &mut smtp.post_auth_ehlo {
+        if rule.commands.is_empty()
+            || rule.replies.is_empty()
+            || !rule
+                .commands
+                .iter()
+                .all(|verb| !verb.is_empty() && verb.bytes().all(|b| b.is_ascii_alphabetic()))
+            || !rule.replies.iter().chain(rule.before.iter()).all(|line| {
+                valid_line(line)
+                    && line.split_once(' ').is_some_and(|(code, _)| {
+                        code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
+        {
+            return Err(
+                "smtp.post_auth_ehlo requires command verbs and complete reply lines".into(),
+            );
+        }
+        for verb in &mut rule.commands {
+            verb.make_ascii_uppercase();
+        }
+    }
+    if !raw
+        .imap
+        .capabilities
+        .iter()
+        .flatten()
+        .chain(raw.imap.authenticated_capabilities.iter().flatten())
+        .chain(&raw.imap.list_suppress_flags)
+        .all(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()))
+    {
+        return Err("imap capabilities and LIST flags must be nonempty ASCII tokens".into());
+    }
+
+    for tokens in raw
+        .imap
+        .capabilities
+        .iter()
+        .chain(&raw.imap.authenticated_capabilities)
+    {
+        if tokens
+            .iter()
+            .any(|token| token.eq_ignore_ascii_case("LITERAL+"))
+            && tokens
+                .iter()
+                .any(|token| token.eq_ignore_ascii_case("LITERAL-"))
+        {
+            return Err("an imap capability list cannot contain both LITERAL+ and LITERAL-".into());
+        }
+    }
 
     let mut announce = Vec::with_capacity(raw.announce.len());
     for raw_trigger in raw.announce {
@@ -9275,6 +9347,7 @@ pub(crate) fn normalize_with_dir(raw: RawFixture, fixture_dir: &Path) -> Result<
     let mut fixture = Fixture {
         observed: Observed::default(),
         name: raw.name,
+        imap: raw.imap,
         // Stamped by the loader that owns the source bytes; normalize
         // only ever sees the parsed `RawFixture`.
         identity: FixtureIdentity::default(),

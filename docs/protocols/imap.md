@@ -67,7 +67,7 @@ The server greets with `* OK saehrimnir IMAP4rev1 ready`.
 
 ## Capabilities
 
-The full advertised list, post-authentication and pre-STARTTLS alike
+The default advertised list, post-authentication and pre-STARTTLS alike
 (`STARTTLS` is added only pre-auth on an unencrypted connection):
 `IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR
 IDLE ENABLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL
@@ -125,9 +125,9 @@ Also advertised:
   is always zero on SELECT, EXAMINE, STATUS and IDLE. RFC 3501 7.3.2
   counts flagged messages. RFC 9051 deprecates the flag and response.
 
-NOT advertised:
+The default list omits these extensions (see [Fixture controls](#fixture-controls)).
 
-- `NOTIFY`, `COMPRESS`, `MULTIAPPEND`, `LITERAL+`, `BINARY`,
+- `NOTIFY`, `COMPRESS`, `MULTIAPPEND`, `LITERAL+`, `LITERAL-`, `BINARY`,
   `XLIST` (Google extension; client falls back to LIST + attributes).
   Plain `APPEND` is base IMAP4rev1, not a capability, and is served
   (see "Mutation surface").
@@ -311,6 +311,19 @@ same part tree with its original MIME boundaries, transfer encodings
 and part slices. The opaque `body_raw_bytes` fixture override
 answers `BODYSTRUCTURE` with one text/plain leaf and only section `1`
 (see `docs/fixture-format.md`).
+
+Top-level `BODY[HEADER.FIELDS (Name ...)]` and
+`BODY[HEADER.FIELDS.NOT (Name ...)]` select or omit case-insensitive
+header names, each an atom, a quoted string or a literal. They preserve
+field order, repeated fields and folded lines. The response echoes the
+names upper-cased, as atoms where they fit and as strings otherwise.
+The `BODY.PEEK` forms return the same section names and bytes.
+
+Every header fetch (`BODY[HEADER]`, the `HEADER.FIELDS` forms,
+`RFC822.HEADER` and `BODY[section.MIME]`) includes the blank line that
+ends the header block (RFC 9051 section 6.4.5), so `BODY[HEADER]`
+followed by `BODY[TEXT]` is exactly `BODY[]`. A raw message with no
+blank line has none to include.
 
 Every supported `BODY[...]` and `BODY.PEEK[...]` section accepts
 `<offset.count>` (RFC 3501 sections 6.4.5 and 9). The offset is a
@@ -507,17 +520,23 @@ has no `MODSEQ` criterion in the mock, so it is not an enabler here.
 - Client-sent literals (RFC 3501 4.3) are read by octet count wherever
   the grammar takes a string: every astring argument (LOGIN, SELECT,
   LIST, CREATE, RENAME, DELETE, STATUS, MYRIGHTS, GETACL, the COPY /
-  MOVE target and the APPEND mailbox) and every SEARCH string operand. A synchronizing `{n}`
-  is answered `+ Ready for literal data` before its octets are read.
-  One command may occupy at most 1 MiB, lines and literals
-  together: a `{n}` past that is refused with a tagged `BAD` instead
-  of `+`. A line past the limit closes the
-  connection with `* BYE`, since it cannot be skipped. `{n+}`
-  (LITERAL+) is not advertised: its octets are consumed and the
-  command refused `BAD`. The mock reads commands as UTF-8 (a
-  supported-subset choice, not byte-faithful literal support): a line
-  or literal that is not is a tagged `BAD` after the command is framed,
-  so the next command is read in step.
+  MOVE target and the APPEND mailbox), SEARCH string operands and
+  FETCH header field names. The mock answers a synchronizing `{n}`
+  with `+ Ready for literal data` before reading its octets.
+  Command lines and text literals share a 1 MiB budget and must be
+  UTF-8. Invalid UTF-8 gets a tagged `BAD` after framing so the next
+  command stays in step. A `{n}` beyond the budget gets a tagged
+  `BAD` instead of `+`. A line past the limit closes the connection
+  with `* BYE`. The final APPEND message literal has a separate 25 MiB
+  budget and can contain non-UTF-8 bytes (see "Mutation surface").
+- With `LITERAL+` or `LITERAL-` enabled for the current authentication
+  phase, `{n+}` sends a literal without waiting for a continuation.
+  `LITERAL-` limits each such literal to 4096 octets (RFC 7888).
+  If neither extension is enabled (the default) or the literal exceeds
+  the `LITERAL-` limit, the mock consumes the octets within its framing
+  budget and replies with a tagged `BAD`. An APPEND exceeding the
+  `LITERAL-` limit also gets the `[TOOBIG]` response code. A `{n+}`
+  beyond the framing budget closes the connection with `* BYE [TOOBIG]`.
 - All lines end `\r\n`.
 
 ## Mutation surface
@@ -807,3 +826,30 @@ drives it.
 - Every SELECT / EXAMINE reports `UIDVALIDITY`.
 - `CHANGEDSINCE` is accepted because CONDSTORE is advertised.
 - `ENABLE QRESYNC` is answered with `* ENABLED QRESYNC`.
+
+## Fixture controls
+
+In `[imap]`, `capabilities` and `authenticated_capabilities` can
+independently replace the ordered CAPABILITY tokens before and after
+authentication. The authenticated list also appears in the tagged
+LOGIN and AUTHENTICATE completion. A configured advertisement is
+literal, including STARTTLS if present. Command support still follows
+the mock implementation. Each list can enable either `LITERAL+` or
+`LITERAL-`; the loader rejects a list containing both. The default
+capability list enables neither extension.
+
+For LIST, `list_children = true` adds `\HasChildren` or
+`\HasNoChildren` based on visible mailbox paths.
+`list_special_use = true` accepts `RETURN (SPECIAL-USE)`, which
+returns the same matching mailboxes and omits the child flags.
+`list_suppress_flags` removes the specified role flags
+case-insensitively. `list_unmarked_subtrees` adds `\UnMarked` to
+each listed mailbox path and its descendants, with case-sensitive
+path matching. These settings apply to real mailbox entries.
+Synthesized hierarchy parents keep their normal `\Noselect` reply.
+
+`fixtures/altibox.toml` supplies both observed capability lists and
+configures LIST to suppress the Inbox and Archive flags and mark the
+Archives subtree as `\UnMarked`. For implicit TLS use
+`--imaps-port 993` or `--imaps-port 0` for an ephemeral port, with
+`--tls-san imap.altibox.no` if the client verifies that hostname.

@@ -59,6 +59,9 @@ extension when both files share a stem.
   that supports `IMAPS`. The ratatoskr harness parser currently
   rejects it. The plain `IMAP` listener offers STARTTLS.
 
+  With [`smtp.implicit_tls = true`](protocols/smtp.md#fixture-controls),
+  the `SMTP` endpoint from `--smtp-port` uses implicit TLS.
+
   `--files-tls-port <PORT>` binds an HTTPS listener serving only the
   fixture downloads (`docs/downloads.md`). It has no sentinel
   entry, so give it a fixed port.
@@ -75,9 +78,8 @@ extension when both files share a stem.
   (the ratatoskr one does) must not be given this flag; it serves
   consumers with their own reader that need only a subset.
 
-- **TLS certificate:** every TLS-capable listener (SMTP and IMAP
-  STARTTLS, the implicit-TLS IMAP port, the HTTPS downloads port)
-  serves one self-signed certificate generated fresh per process, with
+- **TLS certificate:** SMTP, IMAP and HTTPS downloads share one
+  self-signed certificate generated fresh per process, with
   subject alt names `localhost`, `saehrimnir.test` and IP `127.0.0.1`,
   plus each repeatable `--tls-san <NAME>`. Its PEM is
   written atomically to `tls-cert.pem` beside the readiness file

@@ -42,7 +42,7 @@ pub struct Args {
     )]
     pub imap_port: u16,
 
-    /// SMTP submission port (plain, with STARTTLS).
+    /// SMTP submission port (STARTTLS by default, implicit TLS with smtp.implicit_tls).
     #[arg(
         long = "smtp-port",
         value_name = "PORT",

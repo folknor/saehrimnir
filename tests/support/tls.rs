@@ -3,9 +3,13 @@ use straumr_tls::{
     TlsStream,
     tls::{Config, Connection, RootCertStore},
 };
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 
-pub async fn connect(pem: &str, host: &str, tcp: TcpStream) -> TlsStream<TcpStream> {
+pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+    pem: &str,
+    host: &str,
+    stream: S,
+) -> TlsStream<S> {
     let mut roots = RootCertStore::new();
     roots.add_pem(pem).unwrap();
     let config = Config::builder()
@@ -14,7 +18,7 @@ pub async fn connect(pem: &str, host: &str, tcp: TcpStream) -> TlsStream<TcpStre
         .server_name(host)
         .build()
         .unwrap();
-    TlsStream::new_async(tcp, Connection::client(&config).unwrap())
+    TlsStream::new_async(stream, Connection::client(&config).unwrap())
         .await
         .unwrap()
 }

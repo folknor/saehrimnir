@@ -4210,6 +4210,7 @@ mod tests {
         let ts = utc_ymd_hms(2026, 1, 15, 10, 0, 0).unwrap();
         Fixture {
             name: "t".into(),
+            imap: crate::fixture::ImapConfig::default(),
             identity: crate::fixture::FixtureIdentity::default(),
             reset_epoch: 0,
             calendar_delta: Default::default(),
@@ -4558,6 +4559,7 @@ mod tests {
         let mk = |y, m, d, hh| utc_ymd_hms(y, m, d, hh, 0, 0).unwrap();
         Fixture {
             name: "q".into(),
+            imap: crate::fixture::ImapConfig::default(),
             identity: crate::fixture::FixtureIdentity::default(),
             reset_epoch: 0,
             calendar_delta: Default::default(),
@@ -5009,6 +5011,7 @@ mod tests {
         let sent = utc_ymd_hms(2026, 1, 15, 9, 59, 50).unwrap();
         Fixture {
             name: "g".into(),
+            imap: crate::fixture::ImapConfig::default(),
             identity: crate::fixture::FixtureIdentity::default(),
             reset_epoch: 0,
             calendar_delta: Default::default(),
