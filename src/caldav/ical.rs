@@ -1174,6 +1174,30 @@ pub(super) fn parse_resource(body: &str) -> Result<ParsedResource, String> {
     })
 }
 
+/// Reject parameters the structured VEVENT projection would discard.
+/// Unmodelled properties keep their whole content line in residue.
+fn check_event_params(cl: &ContentLine<'_>) -> Result<(), String> {
+    let supported: &[&str] = match cl.name.as_str() {
+        "DTSTART" | "DTEND" | "EXDATE" | "RDATE" => &["VALUE", "TZID"],
+        "RECURRENCE-ID" => &["VALUE", "TZID", "RANGE"],
+        "ORGANIZER" => &["CN"],
+        "ATTENDEE" => &["CN", "PARTSTAT", "ROLE", "CUTYPE", "RSVP"],
+        "UID" | "TRANSP" | "CLASS" | "STATUS" | "SUMMARY" | "DESCRIPTION" | "LOCATION"
+        | "DURATION" | "RRULE" => &[],
+        "X-MICROSOFT-CDO-ALLDAYEVENT" if cl.value.eq_ignore_ascii_case("TRUE") => &[],
+        _ => return Ok(()),
+    };
+    for (name, _) in &cl.params {
+        if !supported.contains(&name.as_str()) {
+            return Err(format!(
+                "VEVENT {} parameter {name} is not supported",
+                cl.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_component(
     props: &[(ContentLine<'_>, &str)],
     reminders: Vec<crate::fixture::Reminder>,
@@ -1197,6 +1221,7 @@ fn parse_component(
     let mut rdates = Vec::new();
     let mut residue = String::new();
     for (cl, line) in props {
+        check_event_params(cl)?;
         let value = cl.value;
         match cl.name.as_str() {
             "UID" => uid = Some(unescape_text(value)),

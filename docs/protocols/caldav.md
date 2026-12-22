@@ -417,6 +417,14 @@ id or slot is later reused. Property filters see the same VEVENT lines
 as GET. A modelled property the server cannot hold is 400, as are
 `EXRULE` and a VEVENT carrying both `DTEND` and `DURATION`.
 
+Parameters on structured VEVENT properties must be supported by the
+projection. The supported names are `VALUE` and `TZID` on date and time
+properties, `CN` on `ORGANIZER`, and `CN`, `PARTSTAT`, `ROLE`,
+`CUTYPE` and `RSVP` on `ATTENDEE`. A parameter outside this list,
+such as `LANGUAGE` on `SUMMARY` or an extension on `DTSTART`, causes
+PUT to return 400 before changing the stored event. This also applies
+to detached VEVENTs.
+
 PUT stores every modeled VEVENT field: summary, description,
 location, status, transparency, classification, participants, the times, the zone,
 recurrence, exclusions and alarms. A PUT replaces any authored raw

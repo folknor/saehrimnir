@@ -659,6 +659,25 @@ async fn put_keeps_unmodelled_properties_alongside_live_structured_fields() {
             StatusCode::BAD_REQUEST
         );
     }
+    for (original, replacement) in [
+        ("SUMMARY:", "SUMMARY;language=en:"),
+        ("DTSTART:", "DTSTART;X-CUSTOM=1:"),
+        (
+            "SUMMARY:",
+            concat!(
+                "ATTENDEE;CN=Person;DELEGATED-TO=\"mailto:other@example.test\":",
+                "mailto:person@example.test\r\nSUMMARY:"
+            ),
+        ),
+    ] {
+        assert!(EV_001_ICAL.contains(original));
+        let bad = EV_001_ICAL.replace(original, replacement);
+        assert_eq!(
+            call_with(&app, "PUT", uri, &[], &bad).await,
+            StatusCode::BAD_REQUEST,
+            "{replacement}"
+        );
+    }
     assert_eq!(propfind_token(&app, "cal-work").await, token);
     assert_eq!(
         send_with(app.clone(), "GET", uri, None, "").await.1,
@@ -707,6 +726,16 @@ async fn detached_residue_alone_keeps_its_slot_and_retires_with_it() {
     );
     assert!(
         events[2].contains("RECURRENCE-ID:20260603T120000Z") && events[2].contains("X-NOTE:third")
+    );
+
+    let unsupported = input.replace("SUMMARY:Edit", "SUMMARY;ALTREP=\"https://example.test\":Edit");
+    assert_eq!(
+        call_with(&app, "PUT", moved, &[], &unsupported).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send_with(app.clone(), "GET", moved, None, "").await.1,
+        served
     );
 
     // Another writer shortens and then restores the series.
