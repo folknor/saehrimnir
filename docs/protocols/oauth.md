@@ -79,13 +79,20 @@ only a refresh token binds a refresh grant.
 
 ### `GET /oauth/userinfo`
 
-Reads `Authorization: Bearer <token>` (scheme case-insensitive).
+Userinfo, listener enforcement, and bearer-based account selection
+share one parser. The scheme is case-insensitive and requires one or
+more ASCII spaces before the token. A tab is allowed in surrounding
+field whitespace, but is invalid between the scheme and token. The
+token consists of one or more ASCII letters, digits, or characters
+from `-._~+/`, optionally followed by one or more `=` characters
+(RFC 6750 section 2.1 and RFC 9110 section 11.1).
+
 Denials follow RFC 6750 section 3:
 
 - no `Authorization` header, or a non-Bearer scheme: 401, bare
   `WWW-Authenticate: Bearer`, empty body;
-- a malformed Bearer header (empty token, embedded whitespace, a
-  repeated `Authorization` field): 400,
+- a malformed Bearer header, a repeated `Authorization` field, or a
+  non-ASCII field value: 400,
   `WWW-Authenticate: Bearer error="invalid_request"`, JSON
   `{ error, error_description }`;
 - a token that is not an active access token (unknown,
@@ -132,6 +139,9 @@ set along with the active tokens.
 ## Bearer enforcement on mail listeners
 
 Gated by `fixture.oauth.enforce`, default `false` (no auth checked).
+With enforcement off, bearer-based account selection still uses a
+valid account binding when available and falls back to the primary
+account otherwise.
 
 When `true`, a refused request is classified exactly as userinfo
 classifies it (`oauth::BearerFailure`, one rule for every listener):
@@ -139,7 +149,7 @@ classifies it (`oauth::BearerFailure`, one rule for every listener):
 | Request carries | Status | `WWW-Authenticate` |
 |---|---|---|
 | no `Authorization`, or a non-Bearer scheme | 401 | `Bearer` |
-| a malformed Bearer header (no token, embedded whitespace, a repeated header, non-ASCII) | 400 | `Bearer error="invalid_request"` |
+| a malformed Bearer header, a repeated field, or a non-ASCII field value | 400 | `Bearer error="invalid_request"` |
 | a token that is not an active ACCESS token (unknown, invalidated, a refresh token) | 401 | `Bearer error="invalid_token"` |
 
 Each listener keeps its own body envelope, with the class status in

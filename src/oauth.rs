@@ -573,15 +573,24 @@ fn classify_authorization(headers: &HeaderMap) -> Authorization {
     let Ok(raw) = value.to_str() else {
         return Authorization::Malformed;
     };
-    let raw = raw.trim();
-    // RFC 9110 auth-scheme and token68 are separated by SP; a TAB there
-    // is tolerated rather than read as an unknown scheme.
-    let (scheme, rest) = raw.split_once([' ', '\t']).unwrap_or((raw, ""));
+    let raw = raw.trim_matches([' ', '\t']);
+    let scheme_end = raw.find([' ', '\t']).unwrap_or(raw.len());
+    let (scheme, rest) = raw.split_at(scheme_end);
     if !scheme.eq_ignore_ascii_case("bearer") {
         return Authorization::Absent;
     }
-    let token = rest.trim();
-    if token.is_empty() || token.contains(char::is_whitespace) {
+    // RFC 6750 section 2.1 and RFC 9110 section 11.1 require 1*SP
+    // followed by a nonempty token with optional trailing '=' padding.
+    let Some(rest) = rest.strip_prefix(' ') else {
+        return Authorization::Malformed;
+    };
+    let token = rest.trim_start_matches(' ');
+    let unpadded = token.trim_end_matches('=');
+    if unpadded.is_empty()
+        || !unpadded.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        })
+    {
         return Authorization::Malformed;
     }
     Authorization::Bearer(token.to_string())
@@ -634,16 +643,9 @@ pub async fn invalidate_endpoint(
 /// case-insensitively (RFC 9110 section 11.1: `bearer` is as valid as
 /// `Bearer`).
 pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, rest) = raw.trim().split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    let token = rest.trim();
-    if token.is_empty() {
-        None
-    } else {
-        Some(token.to_string())
+    match classify_authorization(headers) {
+        Authorization::Bearer(token) => Some(token),
+        Authorization::Absent | Authorization::Malformed => None,
     }
 }
 
@@ -931,6 +933,40 @@ mod tests {
             header::AUTHORIZATION,
             "Basic dXNlcg==".parse().expect("header value"),
         );
+        assert_eq!(bearer_token(&headers), None);
+    }
+
+    #[test]
+    fn bearer_credential_syntax() {
+        let mut headers = HeaderMap::new();
+        for raw in [
+            "Bearer\ttok",
+            "Bearer \ttok",
+            "Bearer tok extra",
+            "Bearer tok\textra",
+            "Bearer",
+            "Bearer ===",
+            "Bearer ab=c",
+            "Bearer tok,",
+        ] {
+            headers.insert(header::AUTHORIZATION, raw.parse().expect("header value"));
+            assert!(
+                matches!(classify_authorization(&headers), Authorization::Malformed),
+                "{raw:?}"
+            );
+            assert_eq!(bearer_token(&headers), None, "{raw:?}");
+        }
+
+        headers.insert(
+            header::AUTHORIZATION,
+            " \tBeArEr   Az09-._~+/== \t".parse().expect("header value"),
+        );
+        assert_eq!(bearer_token(&headers).as_deref(), Some("Az09-._~+/=="));
+        headers.append(header::AUTHORIZATION, "Bearer other".parse().unwrap());
+        assert!(matches!(
+            classify_authorization(&headers),
+            Authorization::Malformed
+        ));
         assert_eq!(bearer_token(&headers), None);
     }
 
